@@ -164,11 +164,17 @@ struct map_memory
     uint64_t self{0}, relays{0}, dns{0}, filter{0};
     std::unordered_map<uint32_t, uint64_t> peers;
     std::vector<std::string> users;
+    // What the last answer was: the whole map, and how many peers it named as new or changed.
+    bool whole{false};
+    size_t changed{0};
 };
 // The map for a client whose stream holds what `mem` says: the whole map the first time, then a delta map of what
 // changed (PeersChanged, PeersRemoved, and Node, DERPMap, DNSConfig, PacketFilter where they differ), as Tailscale's
 // own coordination sends; empty where nothing did. `mem` is moved to what the client holds after it.
 std::string encode_delta(const map_answer& m, map_memory& mem);
+// Peers whose endpoints alone moved, as a patch (PeersChangedPatch) of those the client holds, no map built; empty
+// where it holds none of them. Each one patched is marked in `mem`, so the next delta map sends it whole once.
+std::string encode_moved(const std::vector<std::pair<uint32_t, std::vector<std::string>>>& moved, map_memory& mem);
 std::string keep_alive();
 // One message of a map stream: its length in four bytes little-endian and the JSON, in a zstd frame where asked.
 void frame_map(std::string& out, std::string_view json, bool zstd);

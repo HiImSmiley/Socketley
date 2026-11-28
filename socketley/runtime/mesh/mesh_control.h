@@ -230,7 +230,16 @@ private:
     int64_t m_join_next_ms{0};
     std::string m_join_why;
     // Every link sent the netmap it should have now.
-    void send_netmaps();
+    // `moved_only`: nothing but endpoints changed, which the links are told in their netmap and a Tailscale client was
+    // told already, by ts_patch_round.
+    void send_netmaps(bool moved_only = false);
+    // Endpoints moved: every Tailscale client told at once of the peers it holds, as a patch, no map built, at most
+    // every 100 ms; the one that moved is sent its own delta map.
+    void ts_patch_round();
+    // A node's endpoints as its peers are told them: the one the coordination saw, then the ones it reported.
+    std::vector<std::string> endpoints_of(uint32_t id) const;
+    // A map message onto a Tailscale client's map stream, counted.
+    void ts_push(const std::shared_ptr<http::server_conn>& c, const std::string& json);
     // Which node routes each approved prefix now.
     void choose_routers();
     std::string verb_routes(std::vector<std::string_view>& args, bool& ok);
@@ -340,13 +349,18 @@ private:
     std::unordered_map<uint32_t, int64_t> m_gone_at;
     // Endpoints a report changed, whose netmaps go with the next tick rather than the next turn.
     bool m_endpoints_due{false};
+    // The nodes whose endpoints moved since the Tailscale clients were last told, which they are as a patch.
+    std::vector<uint32_t> m_endpoints_moved;
+    int64_t m_patched_ms{0};
     uint64_t m_serial{0};
 
     struct counters
     {
         uint64_t ts_clients{0};
         uint64_t registrations{0}, refused{0}, handshakes_failed{0}, netmaps{0}, netmap_bytes{0}, relay_packets{0},
-            relay_bytes{0}, relay_dropped{0}, joins{0}, barred{0}, busy{0}, netmaps_unchanged{0};
+            relay_bytes{0}, relay_dropped{0}, joins{0}, barred{0}, busy{0}, netmaps_unchanged{0},
+            ts_whole{0}, ts_whole_bytes{0}, ts_peers_changed{0}, map_rounds{0}, map_round_us{0}, map_build_us{0},
+            map_encode_us{0};
     } m_c;
 };
 

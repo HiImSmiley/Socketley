@@ -19,6 +19,7 @@
 #include "../../shared/util/wall_clock.h"
 
 #include <algorithm>
+#include <chrono>
 #include <charconv>
 
 namespace socketley::mesh
@@ -391,6 +392,7 @@ void control_run::ts_map(const std::shared_ptr<http::server_conn>& c, uint32_t s
         {
             have = std::move(eps);
             m_endpoints_due = true;
+            m_endpoints_moved.push_back(n->id);
         }
     }
     // What it offers to route (`tailscale set --advertise-routes`, `--advertise-exit-node`) is taken as a node's
@@ -448,13 +450,10 @@ void control_run::ts_map(const std::shared_ptr<http::server_conn>& c, uint32_t s
 
 void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const node_record& n)
 {
-    namespace h2 = socketley::h2;
     auto& f = static_cast<front_conn&>(*c);
-    if (!f.ts || !f.ts->map_sid)
+    if (!f.ts || !f.ts->map_sid || !f.ts->owned.contains(f.ts->map_sid))
         return;
-    const auto it = f.ts->owned.find(f.ts->map_sid);
-    if (it == f.ts->owned.end())
-        return;
+    const auto began = std::chrono::steady_clock::now();
     const int64_t now = wall::now_sec();
     const netmap m = node_live(n, now) ? netmap_for(n) : netmap{};
     ts::map_answer a;
@@ -524,6 +523,11 @@ void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const
     for (const route_record& x : m_reg.routes)
         if (x.node == n.id && x.approved && !x.app)
             a.self.routes.push_back(x.prefix);
+    // The registry's nodes by id, found once for the peers rather than searched for each.
+    std::unordered_map<uint32_t, const node_record*> by_id;
+    by_id.reserve(m_reg.nodes.size());
+    for (const node_record& r : m_reg.nodes)
+        by_id.emplace(r.id, &r);
     for (const peer_info& p : m.peers)
     {
         // A static member is its hub's to carry, and no peer a client could reach by itself.
@@ -544,21 +548,38 @@ void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const
         x.exit = p.exit;
         if (const auto h = m_ts_home.find(p.id); h != m_ts_home.end())
             x.home_relay = h->second;
-        if (const node_record* r = m_reg.node_by_id(p.id))
+        if (const auto at = by_id.find(p.id); at != by_id.end())
         {
+            const node_record* r = at->second;
             x.machine = r->machine;
             x.created = r->created;
             x.expires = static_cast<uint64_t>(std::max<int64_t>(0, r->expires));
         }
         a.peers.push_back(std::move(x));
     }
+    const auto built = std::chrono::steady_clock::now();
     const std::string json = ts::encode_delta(a, f.ts->map);
+    const auto us = [](auto d) { return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(d).count()); };
+    m_c.map_build_us += us(built - began);
+    m_c.map_encode_us += us(std::chrono::steady_clock::now() - built);
     if (json.empty())
     {
         ++m_c.netmaps_unchanged;
         return;
     }
-    f.ts->last_sent = now;
+    ts_push(c, json);
+}
+
+void control_run::ts_push(const std::shared_ptr<http::server_conn>& c, const std::string& json)
+{
+    namespace h2 = socketley::h2;
+    auto& f = static_cast<front_conn&>(*c);
+    if (!f.ts || !f.ts->map_sid)
+        return;
+    const auto it = f.ts->owned.find(f.ts->map_sid);
+    if (it == f.ts->owned.end())
+        return;
+    f.ts->last_sent = wall::now_sec();
     h2::stream& st = *it->second->h2s;
     if (st.tx_off == st.tx.size())
     {
@@ -569,6 +590,12 @@ void control_run::ts_send_map(const std::shared_ptr<http::server_conn>& c, const
     h2::enqueue(f.ts->s, st);
     ++m_c.netmaps;
     m_c.netmap_bytes += json.size();
+    if (f.ts->map.whole)
+    {
+        ++m_c.ts_whole;
+        m_c.ts_whole_bytes += json.size();
+    }
+    m_c.ts_peers_changed += f.ts->map.changed;
     if (!f.ts->in_serve)
         ts_schedule(c);
 }

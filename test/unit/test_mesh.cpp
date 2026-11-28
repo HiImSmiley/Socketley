@@ -1073,6 +1073,19 @@ TEST_CASE("a Tailscale client's stream is sent the whole map once, then what cha
     CHECK(json::member(d, "PacketFilter"));
     CHECK_FALSE(json::member(d, "PeersChanged"));
 
+    // Endpoints alone moved: a patch for the peers it holds, none for one it does not, and each patched peer goes
+    // whole in the next delta map.
+    const std::string patch = ts::encode_moved({{4, {"198.51.100.1:41641"}}, {99, {"198.51.100.2:41641"}}}, mem);
+    d = doc(patch);
+    REQUIRE(json::member(d, "PeersChangedPatch"));
+    REQUIRE(json::member(d, "PeersChangedPatch")->items.size() == 1);
+    CHECK(patch.find("{\"NodeID\":4,\"Endpoints\":[\"198.51.100.1:41641\"]}") != std::string::npos);
+    CHECK(ts::encode_moved({{99, {"198.51.100.2:41641"}}}, mem).empty());
+    a.peers[0].endpoints = {"198.51.100.1:41641"};
+    d = doc(ts::encode_delta(a, mem));
+    REQUIRE(json::member(d, "PeersChanged"));
+    CHECK(json::member(d, "PeersChanged")->items.size() == 1);
+
     // A stream begun again is sent the whole map.
     mem = {};
     d = doc(ts::encode_delta(a, mem));

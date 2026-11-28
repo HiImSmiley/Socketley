@@ -387,6 +387,52 @@ uint64_t hash_of(std::string_view bytes)
     return std::hash<std::string_view>{}(bytes);
 }
 
+// A peer as the bytes its entry is made of, so an unchanged one is known without writing its JSON: every field
+// put_node reads, each length-prefixed, and the domain its name ends in.
+uint64_t fingerprint(const map_node& n, std::string_view domain, std::string& scratch)
+{
+    scratch.clear();
+    const auto raw = [&](const void* p, size_t len) { scratch.append(static_cast<const char*>(p), len); };
+    const auto text = [&](std::string_view t) {
+        const uint32_t len = static_cast<uint32_t>(t.size());
+        raw(&len, sizeof len);
+        scratch.append(t);
+    };
+    const auto block = [&](const ip_block& b) {
+        raw(&b.family, 1);
+        raw(b.addr, sizeof b.addr);
+        raw(&b.bits, 1);
+    };
+    raw(&n.id, sizeof n.id);
+    text(n.name);
+    text(n.user);
+    text(domain);
+    raw(n.key.data(), n.key.size());
+    raw(n.machine.data(), n.machine.size());
+    raw(n.disco.data(), n.disco.size());
+    block(n.v4);
+    block(n.v6);
+    const uint32_t routes = static_cast<uint32_t>(n.routes.size());
+    raw(&routes, sizeof routes);
+    for (const ip_block& r : n.routes)
+        block(r);
+    const uint32_t endpoints = static_cast<uint32_t>(n.endpoints.size());
+    raw(&endpoints, sizeof endpoints);
+    for (const std::string& e : n.endpoints)
+        text(e);
+    const uint32_t tags = static_cast<uint32_t>(n.tags.size());
+    raw(&tags, sizeof tags);
+    for (const std::string& t : n.tags)
+        text(t);
+    raw(&n.expires, sizeof n.expires);
+    raw(&n.created, sizeof n.created);
+    const uint8_t flags = static_cast<uint8_t>((n.online ? 1 : 0) | (n.exit ? 2 : 0));
+    raw(&flags, 1);
+    raw(&n.home_relay, sizeof n.home_relay);
+    // 0 is the mark a patched peer carries, so no fingerprint is 0.
+    return hash_of(scratch) | 1;
+}
+
 }   // namespace
 
 std::string encode(const map_answer& m)
@@ -398,6 +444,8 @@ std::string encode(const map_answer& m)
 std::string encode_delta(const map_answer& m, map_memory& mem)
 {
     const bool whole = !mem.sent;
+    mem.whole = whole;
+    mem.changed = 0;
     std::string o = "{\"KeepAlive\":false";
     bool changed = whole;
     std::string part;
@@ -422,19 +470,18 @@ std::string encode_delta(const map_answer& m, map_memory& mem)
     // The peers: the whole list the first time, then the new and changed ones and the ones gone.
     std::unordered_map<uint32_t, uint64_t> now;
     now.reserve(m.peers.size());
-    std::string peers;
+    std::string peers, scratch;
     for (const map_node& p : m.peers)
     {
-        part.clear();
-        put_node(part, p, m.domain, false);
-        const uint64_t h = hash_of(part);
+        const uint64_t h = fingerprint(p, m.domain, scratch);
         now.emplace(p.id, h);
         if (!whole)
             if (const auto was = mem.peers.find(p.id); was != mem.peers.end() && was->second == h)
                 continue;
         if (!peers.empty())
             peers += ',';
-        peers += part;
+        put_node(peers, p, m.domain, false);
+        ++mem.changed;
     }
     if (whole)
         o += ",\"Peers\":[" + peers + "]";
@@ -485,6 +532,28 @@ std::string encode_delta(const map_answer& m, map_memory& mem)
     if (!changed)
         return {};
     o += '}';
+    return o;
+}
+
+std::string encode_moved(const std::vector<std::pair<uint32_t, std::vector<std::string>>>& moved, map_memory& mem)
+{
+    mem.whole = false;
+    mem.changed = 0;
+    std::string o;
+    for (const auto& [id, endpoints] : moved)
+    {
+        const auto held = mem.peers.find(id);
+        if (held == mem.peers.end() || endpoints.empty())
+            continue;
+        o += o.empty() ? "{\"KeepAlive\":false,\"PeersChangedPatch\":[{\"NodeID\":" : ",{\"NodeID\":";
+        o += std::to_string(id);
+        put_list(o, "Endpoints", endpoints);
+        o += '}';
+        held->second = 0;
+        ++mem.changed;
+    }
+    if (!o.empty())
+        o += "]}";
     return o;
 }
 

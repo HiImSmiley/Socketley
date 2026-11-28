@@ -5,6 +5,7 @@
 #include "mesh_control_conn.h"
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <charconv>
 #include <cstring>
@@ -524,6 +525,7 @@ void control_run::adopt()
     }
     if (m_replicas)
         m_replicas->peers(m_reg.replicas.empty() ? m_told : m_reg.replicas);
+    m_policy.set_network(m_reg.prefix4, m_reg.prefix6);
     m_netmap_due = true;
 }
 
@@ -1015,6 +1017,8 @@ void control_run::on_loop_turn()
         m_replicas->on_loop_turn();
     if (m_netmap_due && m_front)
         send_netmaps();
+    else if (!m_endpoints_moved.empty() && m_front && socketley::rate_clock_ms() - m_patched_ms >= 100)
+        ts_patch_round();
 }
 
 void control_run::on_cqe(struct io_uring_cqe* cqe)
@@ -1228,8 +1232,9 @@ void control_run::tick()
         }
         else
             ++it;
-    if (m_endpoints_due)
-        m_netmap_due = true;
+    // Endpoints alone moved: a round of patches, no map built for a Tailscale client.
+    if (m_endpoints_due && !m_netmap_due)
+        send_netmaps(true);
     // A link that was owed a netmap while its last one waited for credit gets the one of now, once it took the last.
     for (const auto& [id, weak] : m_links)
         if (const auto c = weak.lock(); c && static_cast<front_conn&>(*c).l)
@@ -1267,6 +1272,10 @@ std::string control_run::stats() const
            "\npreauth_keys:" + std::to_string(m_reg.keys.size()) + "\nmap_sessions:" + std::to_string(m_links.size()) +
            "\nmap_updates:" + std::to_string(m_c.netmaps) + "\nmap_bytes:" + std::to_string(m_c.netmap_bytes) +
            "\nmap_unchanged:" + std::to_string(m_c.netmaps_unchanged) +
+           "\nts_map_whole:" + std::to_string(m_c.ts_whole) + "\nts_map_whole_bytes:" + std::to_string(m_c.ts_whole_bytes) +
+           "\nts_peers_changed:" + std::to_string(m_c.ts_peers_changed) + "\nmap_rounds:" + std::to_string(m_c.map_rounds) +
+           "\nmap_round_us:" + std::to_string(m_c.map_round_us) + "\nmap_build_us:" + std::to_string(m_c.map_build_us) +
+           "\nmap_encode_us:" + std::to_string(m_c.map_encode_us) +
            "\nregistrations:" + std::to_string(m_c.registrations) + "\nregistrations_refused:" +
            std::to_string(m_c.refused) + "\nhandshakes_failed:" + std::to_string(m_c.handshakes_failed) +
            "\ntailscale_clients:" + std::to_string(m_c.ts_clients) +
@@ -2055,6 +2064,7 @@ void control_run::message(link& l, kind k, std::string& body)
         have = std::move(eps);
         // Sent with the next tick, so a node that reports in every turn costs the netmaps once a second.
         m_endpoints_due = true;
+        m_endpoints_moved.push_back(l.node_id);
     }
 }
 
@@ -2077,6 +2087,50 @@ void control_run::datagram(link& l, uint32_t flow, std::string_view bytes)
 }
 
 // ─── netmaps ────────────────────────────────────────────────────────────────
+
+void control_run::ts_patch_round()
+{
+    m_patched_ms = socketley::rate_clock_ms();
+    std::sort(m_endpoints_moved.begin(), m_endpoints_moved.end());
+    m_endpoints_moved.erase(std::unique(m_endpoints_moved.begin(), m_endpoints_moved.end()), m_endpoints_moved.end());
+    std::vector<std::pair<uint32_t, std::vector<std::string>>> moved;
+    for (const uint32_t id : m_endpoints_moved)
+    {
+        moved.emplace_back(id, endpoints_of(id));
+        // No endpoint left is nothing a patch says: a whole round, now.
+        if (moved.back().second.empty())
+        {
+            m_netmap_due = true;
+            return;
+        }
+    }
+    m_endpoints_moved.clear();
+    for (const auto& [id, weak] : m_links)
+    {
+        const auto c = weak.lock();
+        if (!c || !static_cast<front_conn&>(*c).ts)
+            continue;
+        node_record* n = m_reg.node_by_id(id);
+        if (!n)
+            continue;
+        if (std::any_of(moved.begin(), moved.end(), [&](const auto& x) { return x.first == id; }))
+            ts_send_map(c, *n);
+        else if (const std::string patch = ts::encode_moved(moved, static_cast<front_conn&>(*c).ts->map); !patch.empty())
+            ts_push(c, patch);
+    }
+}
+
+std::vector<std::string> control_run::endpoints_of(uint32_t id) const
+{
+    std::vector<std::string> out;
+    if (const auto it = m_observed.find(id); it != m_observed.end())
+        out.push_back(it->second);
+    if (const auto it = m_endpoints.find(id); it != m_endpoints.end())
+        for (const std::string& e : it->second)
+            if (std::find(out.begin(), out.end(), e) == out.end())
+                out.push_back(e);
+    return out;
+}
 
 netmap control_run::netmap_for(const node_record& self) const
 {
@@ -2224,12 +2278,7 @@ netmap control_run::netmap_for(const node_record& self) const
                 if (g.find_first_of(", \t\r\n") == std::string::npos && p.groups.size() + g.size() < 4000)
                     p.groups += (p.groups.empty() ? "" : ",") + g;
         }
-        if (const auto it = m_observed.find(n.id); it != m_observed.end())
-            p.endpoints.push_back(it->second);
-        if (const auto it = m_endpoints.find(n.id); it != m_endpoints.end())
-            for (const std::string& e : it->second)
-                if (std::find(p.endpoints.begin(), p.endpoints.end(), e) == p.endpoints.end())
-                    p.endpoints.push_back(e);
+        p.endpoints = endpoints_of(n.id);
         if (const auto it = m_disco.find(n.id); it != m_disco.end())
             p.disco = it->second;
         if (const auto it = m_links.find(n.id); it != m_links.end())
@@ -2869,10 +2918,15 @@ void control_run::look_dns(int64_t now)
     }
 }
 
-void control_run::send_netmaps()
+void control_run::send_netmaps(bool moved_only)
 {
+    const auto began = std::chrono::steady_clock::now();
+    ++m_c.map_rounds;
     choose_routers();
     write_names();
+    // A whole round tells the Tailscale clients every move too.
+    if (!moved_only)
+        m_endpoints_moved.clear();
     m_netmap_due = false;
     m_endpoints_due = false;
     ++m_serial;
@@ -2883,7 +2937,8 @@ void control_run::send_netmaps()
         node_record* n = m_reg.node_by_id(id);
         if (c && n && static_cast<front_conn&>(*c).ts)
         {
-            ts_send_map(c, *n);
+            if (!moved_only)
+                ts_send_map(c, *n);
             continue;
         }
         if (!c || !n || !static_cast<front_conn&>(*c).l)
@@ -2918,6 +2973,8 @@ void control_run::send_netmaps()
     }
     send_members();
     tend_sessions(now);
+    m_c.map_round_us += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - began).count());
 }
 
 // ─── the daemon's verbs ─────────────────────────────────────────────────────
@@ -3735,6 +3792,7 @@ bool control_run::take_policy(std::string_view text, std::string& why)
     policy p;
     if (!p.parse(text, why))
         return false;
+    p.set_network(m_reg.prefix4, m_reg.prefix6);
     if (!p.run_tests(devices(), who(), why))
         return false;
     m_policy = std::move(p);
