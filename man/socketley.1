@@ -16456,7 +16456,10 @@ FSCTL_SRV_COPYCHUNK_WRITE): Windows Explorer and robocopy ask for it, and so doe
 cp on a Linux mount, through copy_file_range(2). Only the requests cross the
 network, up to 16 MiB of chunks of at most 1 MiB each. The file system makes the
 copy, with copy_file_range(2): on XFS or btrfs a clone that shares the source's
-blocks, so a copy of any size takes about the time of its metadata. The copy is
+blocks, so a copy of any size takes about the time of its metadata. Measured on
+a virtual machine (2026\-11\-28): a 10 GiB copy took 8 ms on XFS, 60 ms on btrfs,
+and 23 s on ext4, where it also takes another 10 GiB of the disk. A storage whose
+drives copy or keep versions of large files belongs on XFS or btrfs. The copy is
 committed as any write is, and an 8 MiB part copied whole from the same place of
 the source keeps the source's digests instead of being read back to hash.
 .PP
