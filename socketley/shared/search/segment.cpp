@@ -729,6 +729,27 @@ private:
                     m_b.occ.push_back({si->second, m_o, make_pos(id, pos)});
                 }
             }
+            // Its grams beside it, where the index takes an edge_ngram or ngram filter: "hel" finds "hello".
+            if (m_roles && (m_roles->edge_max || m_roles->gram_max))
+            {
+                std::vector<std::string> grams;
+                if (m_roles->edge_max)
+                    grams = edge_ngrams(p.lemma, m_roles->edge_min, m_roles->edge_max);
+                if (m_roles->gram_max)
+                    for (std::string& g : ngrams(p.lemma, m_roles->gram_min, m_roles->gram_max))
+                        grams.push_back(std::move(g));
+                std::sort(grams.begin(), grams.end());
+                grams.erase(std::unique(grams.begin(), grams.end()), grams.end());
+                for (const std::string& g : grams)
+                {
+                    if (g == p.lemma)
+                        continue;
+                    auto [gi, gmade] = m_b.word_ids.try_emplace(g, static_cast<uint32_t>(m_b.word_names.size()));
+                    if (gmade)
+                        m_b.word_names.push_back(g);
+                    m_b.occ.push_back({gi->second, m_o, make_pos(id, pos)});
+                }
+            }
         }
     }
 
@@ -854,7 +875,7 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
     // One stemmer for the batch, where the index stems.
     std::unique_ptr<stemmer> stems;
     if (roles && !roles->stem.empty())
-        stems = std::make_unique<stemmer>(roles->stem);
+        stems = stemmer_for(roles->stem);
     // Compounds split by the words the index holds and the batch holds, each counted once a document.
     std::unordered_map<std::string, uint64_t> batch_words;
     std::unique_ptr<decompounder> parts;
@@ -890,6 +911,14 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
         std::string why;
         if (!roles->decompound_dict.empty())
             parts->load_dictionary(roles->decompound_dict, why);
+        if (!roles->decompound_words.empty())
+        {
+            std::vector<std::string> words;
+            words.reserve(roles->decompound_words.size());
+            for (const std::string& w : roles->decompound_words)
+                words.push_back(cutter.normalize(w));
+            parts->take_words(words);
+        }
     }
     for (staged_doc& d : docs)
     {

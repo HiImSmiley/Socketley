@@ -497,7 +497,8 @@ private:
     std::map<std::string, std::string> es_types(const api_index& ix) const;
     std::string es_mapping(const api_index& ix) const;
     std::string es_settings(const api_index& ix) const;
-    std::string es_check_analysis(const json::jvalue& settings) const;
+    // An index's analysis and mapping read into the switches its cutting comes to; the reason where one cannot be.
+    std::string es_check_analysis(const json::jvalue* settings, const json::jvalue* mappings, es_cutting* out = nullptr) const;
     std::vector<api_index*> es_targets(std::string_view names, es_error& err, bool must_exist);
     // An index as a search of it reads it, taken on the loop so the search itself may run on the query pool.
     struct es_target

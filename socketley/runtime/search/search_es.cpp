@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <functional>
 #include <set>
 #include <tuple>
 
@@ -18,6 +19,7 @@
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/search/dates.h"
 #include "../../shared/search/geo.h"
+#include "../../shared/search/stem.h"
 #include "../../shared/util/version.h"
 #include "search_es.h"
 #include "search_instance.h"
@@ -748,6 +750,69 @@ std::vector<uint64_t> search_run::es_create_index(const std::string& uid, const 
         sg.k = jvalue::kind::string;
         sg.s = family;
         patch.members.emplace_back("x-socketley-segmentation", sg);
+    }
+    // The analysis on the index's own switches; a chain that cannot be was refused before the index was made.
+    es_cutting cut;
+    if (es_check_analysis(settings, mappings, &cut).empty())
+    {
+        const auto str = [](std::string s) {
+            jvalue v;
+            v.k = jvalue::kind::string;
+            v.s = std::move(s);
+            return v;
+        };
+        const auto list = [&](const std::vector<std::string>& xs) {
+            jvalue v;
+            v.k = jvalue::kind::array;
+            for (const std::string& x : xs)
+                v.items.push_back(str(x));
+            return v;
+        };
+        if (!cut.stop_words.empty())
+            patch.members.emplace_back("stopWords", list(cut.stop_words));
+        if (!cut.synonyms.empty())
+        {
+            jvalue syn;
+            syn.k = jvalue::kind::object;
+            for (auto [word, others] : cut.synonyms)
+            {
+                std::sort(others.begin(), others.end());
+                others.erase(std::unique(others.begin(), others.end()), others.end());
+                syn.members.emplace_back(word, list(others));
+            }
+            patch.members.emplace_back("synonyms", syn);
+        }
+        if (!cut.stem.empty())
+            patch.members.emplace_back("x-socketley-stemming", str(cut.stem));
+        jvalue yes;
+        yes.k = jvalue::kind::boolean;
+        yes.b = true;
+        if (cut.decompound)
+            patch.members.emplace_back("x-socketley-decompound", cut.decompound_words.empty() ? yes : list(cut.decompound_words));
+        if (cut.german_normalization)
+            patch.members.emplace_back("x-socketley-german-normalization", yes);
+        if (cut.edge_max || cut.gram_max)
+        {
+            const auto pair = [](uint32_t a, uint32_t b) {
+                jvalue v;
+                v.k = jvalue::kind::array;
+                for (const uint32_t x : {a, b})
+                {
+                    jvalue n;
+                    n.k = jvalue::kind::number;
+                    n.s = std::to_string(x);
+                    v.items.push_back(n);
+                }
+                return v;
+            };
+            jvalue grams;
+            grams.k = jvalue::kind::object;
+            if (cut.edge_max)
+                grams.members.emplace_back("edge", pair(cut.edge_min, cut.edge_max));
+            if (cut.gram_max)
+                grams.members.emplace_back("all", pair(cut.gram_min, cut.gram_max));
+            patch.members.emplace_back("x-socketley-grams", grams);
+        }
     }
     if (!mapping.members.empty())
         patch.members.emplace_back("x-socketley-mapping", mapping);
@@ -1988,6 +2053,10 @@ search_run::response search_run::route_es(request& r)
                 std::erase_if(body.members, [](const auto& kv) { return kv.first == "mappings" || kv.first == "settings"; });
                 body.members.emplace_back("template", t);
             }
+            // A template's analysis is read now, so an index it makes later is not refused part-way through a bulk.
+            if (const jvalue* t = es_at(body, "template"))
+                if (const std::string bad = es_check_analysis(es_at(*t, "settings"), es_at(*t, "mappings")); !bad.empty())
+                    return fail(400, "illegal_argument_exception", bad);
             m_es_templates[name] = body;
             save_es_meta();
             return ok("{\"acknowledged\":true}");
@@ -2434,9 +2503,8 @@ search_run::response search_run::route_es(request& r)
             jvalue body;
             if (!read_body(body))
                 return fail(400, "parse_exception", "request body is not JSON");
-            if (const jvalue* settings = es_at(body, "settings"))
-                if (const std::string bad = es_check_analysis(*settings); !bad.empty())
-                    return fail(400, "illegal_argument_exception", bad);
+            if (const std::string bad = es_check_analysis(es_at(body, "settings"), es_at(body, "mappings")); !bad.empty())
+                return fail(400, "illegal_argument_exception", bad);
             const auto tasks = es_create_index(uid, es_at(body, "mappings"), es_at(body, "settings"));
             m_es_creating.insert(uid);
             if (const jvalue* als = es_at(body, "aliases"); als && als->k == jvalue::kind::object)
@@ -2529,6 +2597,32 @@ search_run::response search_run::route_es(request& r)
                 mapping.members.emplace_back("properties", empty);
                 props = &mapping.members.back().second;
             }
+            // The analyzers the text fields are cut with ("" for the index's default), which a new field must keep to.
+            std::function<void(const jvalue&, std::set<std::string>&)> analyzers = [&](const jvalue& p,
+                                                                                       std::set<std::string>& out) {
+                for (const auto& [f, spec] : p.members)
+                {
+                    const jvalue* t = es_at(spec, "type");
+                    if (t && (text_of(*t) == "text" || text_of(*t) == "match_only_text"))
+                        for (const char* k : {"analyzer", "search_analyzer"})
+                            out.insert(es_at(spec, k) ? text_of(*es_at(spec, k)) : std::string());
+                    for (const char* k : {"properties", "fields"})
+                        if (const jvalue* sub = es_at(spec, k); sub && sub->k == jvalue::kind::object)
+                            analyzers(*sub, out);
+                }
+            };
+            if (const jvalue* np = es_at(body, "properties"); np && np->k == jvalue::kind::object)
+            {
+                std::set<std::string> had, want;
+                analyzers(*props, had);
+                analyzers(*np, want);
+                for (const std::string& a : want)
+                    if (!had.empty() && !had.count(a))
+                        return fail(400, "illegal_argument_exception",
+                                    "analyzer [" + (a.empty() ? std::string("default") : a) +
+                                        "] is not one the index's fields are cut with: socketley cuts every field "
+                                        "of an index alike, its analysis set when the index is made");
+            }
             if (const jvalue* np = es_at(body, "properties"); np && np->k == jvalue::kind::object)
                 for (const auto& [f, spec] : np->members)
                 {
@@ -2580,8 +2674,11 @@ search_run::response search_run::route_es(request& r)
             jvalue body;
             if (!read_body(body))
                 return fail(400, "parse_exception", "request body is not JSON");
-            if (const std::string bad = es_check_analysis(body); !bad.empty())
-                return fail(400, "illegal_argument_exception", bad);
+            // Analysis is set when an index is made, as Elasticsearch takes it on a closed index alone.
+            const jvalue* idx = es_at(body, "index");
+            if (es_at(body, "analysis") || (idx && es_at(*idx, "analysis")))
+                return fail(400, "illegal_argument_exception",
+                            "Can't update non dynamic settings [[index.analysis]] for open indices [[" + uid + "]]");
             return ok("{\"acknowledged\":true}");
         }
         std::string body = "{";
@@ -2680,54 +2777,395 @@ std::string search_run::es_settings(const api_index& ix) const
            "\",\"version\":{\"created\":\"8190099\"}}}";
 }
 
-std::string search_run::es_check_analysis(const jvalue& settings) const
+namespace
 {
-    // Analysis is read as the index's own cutting does it: a chain naming what that cannot be is refused by name,
-    // never quietly replaced (plan 7.2).
-    const jvalue* idx = es_at(settings, "index");
-    const jvalue* analysis = es_at(idx ? *idx : settings, "analysis");
-    if (!analysis)
+
+// Lucene's stop words of English (EnglishAnalyzer) and German (GermanAnalyzer, Snowball's list), Elasticsearch's
+// _english_ and _german_.
+constexpr std::string_view english_stop[] = {
+    "a", "an", "and", "are", "as", "at", "be", "but", "by", "for", "if", "in", "into", "is", "it", "no", "not", "of",
+    "on", "or", "such", "that", "the", "their", "then", "there", "these", "they", "this", "to", "was", "will", "with"};
+constexpr std::string_view german_stop[] = {
+    "aber", "alle", "allem", "allen", "aller", "alles", "als", "also", "am", "an", "ander", "andere", "anderem",
+    "anderen", "anderer", "anderes", "anderm", "andern", "anderr", "anders", "auch", "auf", "aus", "bei", "bin", "bis",
+    "bist", "da", "damit", "dann", "der", "den", "des", "dem", "die", "das", "daß", "dass", "derselbe", "derselben",
+    "denselben", "desselben", "demselben", "dieselbe", "dieselben", "dasselbe", "dazu", "dein", "deine", "deinem",
+    "deinen", "deiner", "deines", "denn", "derer", "dessen", "dich", "dir", "du", "dies", "diese", "diesem", "diesen",
+    "dieser", "dieses", "doch", "dort", "durch", "ein", "eine", "einem", "einen", "einer", "eines", "einig", "einige",
+    "einigem", "einigen", "einiger", "einiges", "einmal", "er", "ihn", "ihm", "es", "etwas", "euer", "eure", "eurem",
+    "euren", "eurer", "eures", "für", "gegen", "gewesen", "hab", "habe", "haben", "hat", "hatte", "hatten", "hier",
+    "hin", "hinter", "ich", "mich", "mir", "ihr", "ihre", "ihrem", "ihren", "ihrer", "ihres", "euch", "im", "in",
+    "indem", "ins", "ist", "jede", "jedem", "jeden", "jeder", "jedes", "jene", "jenem", "jenen", "jener", "jenes",
+    "jetzt", "kann", "kein", "keine", "keinem", "keinen", "keiner", "keines", "können", "könnte", "machen", "man",
+    "manche", "manchem", "manchen", "mancher", "manches", "mein", "meine", "meinem", "meinen", "meiner", "meines",
+    "mit", "muss", "musste", "nach", "nicht", "nichts", "noch", "nun", "nur", "ob", "oder", "ohne", "sehr", "sein",
+    "seine", "seinem", "seinen", "seiner", "seines", "selbst", "sich", "sie", "ihnen", "sind", "so", "solche",
+    "solchem", "solchen", "solcher", "solches", "soll", "sollte", "sondern", "sonst", "über", "um", "und", "uns",
+    "unsere", "unserem", "unseren", "unser", "unseres", "unter", "viel", "vom", "von", "vor", "während", "war",
+    "waren", "warst", "was", "weg", "weil", "weiter", "welche", "welchem", "welchen", "welcher", "welches", "wenn",
+    "werde", "werden", "wie", "wieder", "will", "wir", "wird", "wirst", "wo", "wollen", "wollte", "würde", "würden",
+    "zu", "zum", "zur", "zwar", "zwischen"};
+
+std::string lower_ascii(std::string s)
+{
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+std::string trimmed(std::string_view s)
+{
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+        s.remove_prefix(1);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+        s.remove_suffix(1);
+    return std::string(s);
+}
+
+std::vector<std::string> comma_list(std::string_view s)
+{
+    std::vector<std::string> out;
+    for (size_t at = 0; at <= s.size();)
+    {
+        const size_t comma = std::min(s.find(',', at), s.size());
+        if (std::string w = trimmed(s.substr(at, comma - at)); !w.empty())
+            out.push_back(lower_ascii(std::move(w)));
+        at = comma + 1;
+    }
+    return out;
+}
+
+// A stop list as Elasticsearch names one: _english_, _german_, _none_, or the words themselves.
+std::string stop_words_of(const jvalue* v, const std::string& filter, std::vector<std::string>& out)
+{
+    out.clear();
+    // A stop filter without a list takes English's.
+    const std::string name = v && v->k == jvalue::kind::string ? v->s : std::string(v ? "" : "_english_");
+    if (v && v->k == jvalue::kind::array)
+    {
+        for (const jvalue& w : v->items)
+            out.push_back(lower_ascii(text_of(w)));
         return {};
+    }
+    if (name == "_english_")
+        out.assign(std::begin(english_stop), std::end(english_stop));
+    else if (name == "_german_")
+        out.assign(std::begin(german_stop), std::end(german_stop));
+    else if (name != "_none_")
+        return "stop words [" + name + "] of filter [" + filter + "] are not served by socketley: _english_, _german_, "
+               "_none_ or a list";
+    return {};
+}
+
+// The stemming role an Elasticsearch stemmer language names, empty where it names none socketley has.
+std::string stem_role_of(std::string language)
+{
+    language = lower_ascii(std::move(language));
+    static const std::pair<std::string_view, std::string_view> named[] = {
+        {"english", "en"}, {"porter", "en"}, {"porter2", "en"}, {"light_english", "light:en"},
+        {"minimal_english", "minimal:en"}, {"possessive_english", "possessive:en"}, {"kstem", "minimal:en"},
+        {"german", "de"}, {"german2", "de"}, {"light_german", "light:de"}};
+    for (const auto& [k, v] : named)
+        if (language == k)
+            return std::string(v);
+    if (language.starts_with("light_"))
+    {
+        const char* sb = stemmer::snowball_name(language.substr(6));
+        if (!sb)
+            return {};
+        // The light stemmer by the language's two letters, as stemmer takes them.
+        for (const std::string_view iso : {"de", "es", "it", "sv", "en"})
+            if (stemmer::snowball_name(iso) && std::string_view(stemmer::snowball_name(iso)) == sb)
+                return "light:" + std::string(iso);
+        return {};
+    }
+    return stemmer::snowball_name(language) ? language : std::string();
+}
+
+// One filter of a chain applied to the switches it comes to.
+std::string apply_filter(const jvalue* analysis, const std::string& name, const std::string& analyzer, es_cutting& c)
+{
+    const jvalue* defs = analysis ? es_at(*analysis, "filter") : nullptr;
+    const jvalue* spec = defs ? es_at(*defs, name) : nullptr;
+    const jvalue* t = spec ? es_at(*spec, "type") : nullptr;
+    const std::string type = t ? text_of(*t) : name;
+    const auto param = [&](const char* k) { return spec ? es_at(*spec, k) : nullptr; };
+    const auto refuse = [&](const std::string& why) {
+        return "filter [" + name + "]" + (analyzer.empty() ? std::string() : " of analyzer [" + analyzer + "]") + " " + why;
+    };
+    const auto set_stem = [&](const std::string& role) -> std::string {
+        if (role.empty())
+            return refuse("names a stemmer socketley does not have");
+        // English's possessive filter comes before its stemmer, which removes a trailing 's as well.
+        if (c.stem.empty() || c.stem == "possessive:en")
+            c.stem = role;
+        else if (role != "possessive:en" && role != c.stem)
+            return refuse("is a second stemmer after [" + c.stem + "]: socketley stems each word once");
+        return {};
+    };
+    if (type == "lowercase" || type == "asciifolding" || type == "icu_folding" || type == "trim" || type == "unique" ||
+        type == "elision" || type == "cjk_width")
+        return {};
+    if (type == "stop")
+    {
+        if (param("stopwords_path"))
+            return refuse("reads its stop words from a file, which socketley does not: give them inline");
+        std::vector<std::string> words;
+        if (std::string bad = stop_words_of(param("stopwords"), name, words); !bad.empty())
+            return bad;
+        for (std::string& w : words)
+            if (std::find(c.stop_words.begin(), c.stop_words.end(), w) == c.stop_words.end())
+                c.stop_words.push_back(std::move(w));
+        return {};
+    }
+    if (type == "stemmer")
+    {
+        const jvalue* l = param("language");
+        if (!l)
+            l = param("name");
+        return set_stem(stem_role_of(l ? text_of(*l) : std::string("english")));
+    }
+    if (type == "snowball")
+    {
+        const jvalue* l = param("language");
+        const std::string lang = lower_ascii(l ? text_of(*l) : std::string("english"));
+        return set_stem(stemmer::snowball_name(lang) ? lang : std::string());
+    }
+    if (type == "porter_stem")
+        return set_stem("en");
+    if (type == "kstem")
+        return set_stem("minimal:en");
+    if (type == "german_stem")
+        return set_stem("de");
+    if (type == "german_normalization")
+    {
+        c.german_normalization = true;
+        return {};
+    }
+    if (type == "dictionary_decompounder" || type == "hyphenation_decompounder")
+    {
+        // Compounds split by the word list's words where it gives one, else by the index's own; hyphenation patterns
+        // are not read.
+        if (param("word_list_path") || param("hyphenation_patterns_path"))
+            if (!param("word_list"))
+                return refuse("reads its words from a file, which socketley does not: give word_list inline");
+        c.decompound = true;
+        if (const jvalue* wl = param("word_list"); wl && wl->k == jvalue::kind::array)
+            for (const jvalue& w : wl->items)
+                c.decompound_words.push_back(text_of(w));
+        return {};
+    }
+    if (type == "synonym" || type == "synonym_graph")
+    {
+        if (param("synonyms_path") || param("synonyms_set"))
+            return refuse("reads its synonyms from a file or a set, which socketley does not: give them inline");
+        const jvalue* rules = param("synonyms");
+        if (!rules || rules->k != jvalue::kind::array)
+            return refuse("has no inline synonyms");
+        // Solr's rules: `a, b, c` each the others, `a, b => c` a and b found as c.
+        for (const jvalue& r : rules->items)
+        {
+            const std::string rule = text_of(r);
+            if (const size_t arrow = rule.find("=>"); arrow != std::string::npos)
+            {
+                const auto from = comma_list(std::string_view(rule).substr(0, arrow));
+                const auto to = comma_list(std::string_view(rule).substr(arrow + 2));
+                for (const std::string& f : from)
+                    for (const std::string& x : to)
+                        if (x != f)
+                            c.synonyms[f].push_back(x);
+                continue;
+            }
+            const auto all = comma_list(rule);
+            for (const std::string& f : all)
+                for (const std::string& x : all)
+                    if (x != f)
+                        c.synonyms[f].push_back(x);
+        }
+        return {};
+    }
+    if (type == "edge_ngram" || type == "edgeNGram" || type == "ngram" || type == "nGram")
+    {
+        const jvalue* lo = param("min_gram");
+        const jvalue* hi = param("max_gram");
+        const long a = lo ? std::atol(text_of(*lo).c_str()) : 1, b = hi ? std::atol(text_of(*hi).c_str()) : 2;
+        if (a < 1 || b < a || b > 20)
+            return refuse("has grams of " + std::to_string(a) + " to " + std::to_string(b) +
+                          " code points: socketley takes 1 <= min_gram <= max_gram <= 20");
+        const bool edge = type == "edge_ngram" || type == "edgeNGram";
+        (edge ? c.edge_min : c.gram_min) = static_cast<uint32_t>(a);
+        (edge ? c.edge_max : c.gram_max) = static_cast<uint32_t>(b);
+        return {};
+    }
+    return refuse("is not served by socketley");
+}
+
+}   // namespace
+
+std::string search_run::es_check_analysis(const jvalue* settings, const jvalue* mappings, es_cutting* out) const
+{
+    // Analysis is read as the index's own cutting does it, which cuts every field alike: a chain naming what that
+    // cannot be is refused by name, never quietly replaced (plan 7.2).
+    const jvalue* idx = settings ? es_at(*settings, "index") : nullptr;
+    const jvalue* analysis = settings ? es_at(idx ? *idx : *settings, "analysis") : nullptr;
     static constexpr std::string_view tokenizers[] = {"standard", "whitespace", "letter", "lowercase", "classic",
                                                        "uax_url_email", "icu_tokenizer", "keyword",
                                                        "kuromoji_tokenizer", "nori_tokenizer", "smartcn_tokenizer"};
-    static constexpr std::string_view filters[] = {"lowercase", "asciifolding", "icu_folding", "trim", "unique",
-                                                    "elision", "cjk_width"};
-    for (const char* group : {"analyzer", "tokenizer", "filter", "char_filter", "normalizer"})
-        if (const jvalue* g = es_at(*analysis, group); g && g->k == jvalue::kind::object)
-            for (const auto& [name, spec] : g->members)
-            {
-                const jvalue* t = es_at(spec, "type");
-                const std::string type = t ? text_of(*t) : std::string();
-                if (std::string_view(group) == "analyzer")
+    const jvalue* defined = analysis ? es_at(*analysis, "analyzer") : nullptr;
+    if (analysis)
+        for (const char* group : {"tokenizer", "char_filter", "normalizer"})
+            if (const jvalue* g = es_at(*analysis, group); g && g->k == jvalue::kind::object)
+                for (const auto& [name, spec] : g->members)
                 {
-                    if (type != "custom" && type != "standard" && type != "simple" && type != "kuromoji" &&
-                        type != "nori" && type != "smartcn" && !type.empty())
-                        return "analyzer [" + name + "] of type [" + type +
-                               "] is not served: socketley cuts text as its index does (lower case, marks folded)";
-                    if (const jvalue* tk = es_at(spec, "tokenizer"))
-                        if (std::find(std::begin(tokenizers), std::end(tokenizers), text_of(*tk)) == std::end(tokenizers) &&
-                            !(es_at(*analysis, "tokenizer") && es_at(*es_at(*analysis, "tokenizer"), text_of(*tk))))
-                            return "tokenizer [" + text_of(*tk) + "] of analyzer [" + name + "] is not served by socketley";
-                    if (const jvalue* fl = es_at(spec, "filter"); fl && fl->k == jvalue::kind::array)
-                        for (const jvalue& f : fl->items)
-                            if (std::find(std::begin(filters), std::end(filters), text_of(f)) == std::end(filters) &&
-                                !(es_at(*analysis, "filter") && es_at(*es_at(*analysis, "filter"), text_of(f))))
-                                return "filter [" + text_of(f) + "] of analyzer [" + name + "] is not served by socketley";
-                }
-                else if (std::string_view(group) == "tokenizer")
-                {
+                    const jvalue* t = es_at(spec, "type");
+                    const std::string type = t ? text_of(*t) : std::string();
+                    if (std::string_view(group) != "tokenizer")
+                        return std::string(group) + " [" + name + "] is not served by socketley";
                     if (std::find(std::begin(tokenizers), std::end(tokenizers), type) == std::end(tokenizers))
                         return "tokenizer [" + name + "] of type [" + type + "] is not served by socketley";
                 }
-                else if (std::string_view(group) == "filter")
-                {
-                    if (std::find(std::begin(filters), std::end(filters), type) == std::end(filters))
-                        return "filter [" + name + "] of type [" + type + "] is not served by socketley";
-                }
-                else
-                    return std::string(group) + " [" + name + "] is not served by socketley";
+    // One analyzer, built in or defined, as the switches it comes to.
+    const auto read = [&](const std::string& name, es_cutting& c) -> std::string {
+        const jvalue* spec = defined ? es_at(*defined, name) : nullptr;
+        const jvalue* t = spec ? es_at(*spec, "type") : nullptr;
+        const std::string type = spec ? (t ? text_of(*t) : std::string("custom")) : name;
+        const auto stop_param = [&](const char* fallback) -> std::string {
+            std::vector<std::string> words;
+            const jvalue* sw = spec ? es_at(*spec, "stopwords") : nullptr;
+            if (spec && es_at(*spec, "stopwords_path"))
+                return "analyzer [" + name + "] reads its stop words from a file, which socketley does not";
+            jvalue dflt;
+            dflt.k = jvalue::kind::string;
+            dflt.s = fallback;
+            if (std::string bad = stop_words_of(sw ? sw : &dflt, name, words); !bad.empty())
+                return bad;
+            c.stop_words = std::move(words);
+            return {};
+        };
+        if (type == "standard" || type == "simple" || type == "whitespace" || type == "keyword" ||
+            type == "kuromoji" || type == "nori" || type == "smartcn")
+            return type == "standard" ? stop_param("_none_") : std::string();
+        if (type == "stop")
+            return stop_param("_english_");
+        if (type == "english")
+        {
+            c.stem = "en";
+            return stop_param("_english_");
+        }
+        if (type == "german")
+        {
+            c.stem = "light:de";
+            c.german_normalization = true;
+            return stop_param("_german_");
+        }
+        if (type == "custom" && !spec)
+            return "analyzer [" + name + "] has not been configured in the index's analysis";
+        if (type != "custom")
+            return "analyzer [" + name + "] of type [" + type +
+                   "] is not served: socketley cuts text as its index does (lower case, marks folded; english, german "
+                   "and custom chains of the filters it has)";
+        if (const jvalue* cf = es_at(*spec, "char_filter"); cf && !(cf->k == jvalue::kind::array && cf->items.empty()))
+            return "char_filter of analyzer [" + name + "] is not served by socketley";
+        if (const jvalue* tk = es_at(*spec, "tokenizer"))
+            if (std::find(std::begin(tokenizers), std::end(tokenizers), text_of(*tk)) == std::end(tokenizers) &&
+                !(es_at(*analysis, "tokenizer") && es_at(*es_at(*analysis, "tokenizer"), text_of(*tk))))
+                return "tokenizer [" + text_of(*tk) + "] of analyzer [" + name + "] is not served by socketley";
+        if (const jvalue* fl = es_at(*spec, "filter"))
+        {
+            std::vector<std::string> names;
+            if (fl->k == jvalue::kind::array)
+                for (const jvalue& f : fl->items)
+                    names.push_back(text_of(f));
+            else
+                names.push_back(text_of(*fl));
+            for (const std::string& f : names)
+                if (std::string bad = apply_filter(analysis, f, name, c); !bad.empty())
+                    return bad;
+        }
+        return {};
+    };
+    // Every filter and analyzer defined is read, as Elasticsearch reads each when the index is made.
+    if (const jvalue* fs = analysis ? es_at(*analysis, "filter") : nullptr; fs && fs->k == jvalue::kind::object)
+        for (const auto& [name, spec] : fs->members)
+        {
+            es_cutting alone;
+            if (std::string bad = apply_filter(analysis, name, {}, alone); !bad.empty())
+                return bad;
+        }
+    std::map<std::string, es_cutting> cuts;
+    if (defined && defined->k == jvalue::kind::object)
+        for (const auto& [name, spec] : defined->members)
+            if (std::string bad = read(name, cuts[name]); !bad.empty())
+                return bad;
+    const auto cutting_of = [&](const std::string& name, es_cutting& c) -> std::string {
+        if (const auto it = cuts.find(name); it != cuts.end())
+        {
+            c = it->second;
+            return {};
+        }
+        return read(name, c);
+    };
+    // The analyzer each text field is cut with, and the one its queries are: the field's, else the index's default.
+    const std::string fallback = cuts.count("default") ? "default" : "standard";
+    const std::string fallback_search = cuts.count("default_search") ? "default_search" : fallback;
+    std::vector<std::tuple<std::string, std::string, std::string>> fields;   // field, analyzer, search analyzer
+    std::function<void(const jvalue&, const std::string&)> walk = [&](const jvalue& props, const std::string& prefix) {
+        if (props.k != jvalue::kind::object)
+            return;
+        for (const auto& [f, spec] : props.members)
+        {
+            const std::string path = prefix.empty() ? f : prefix + "." + f;
+            const jvalue* t = es_at(spec, "type");
+            const std::string type = t ? text_of(*t) : std::string();
+            if (type == "text" || type == "match_only_text" || type == "search_as_you_type")
+            {
+                const jvalue* a = es_at(spec, "analyzer");
+                const jvalue* sa = es_at(spec, "search_analyzer");
+                const std::string an = a ? text_of(*a) : fallback;
+                fields.emplace_back(path, an, sa ? text_of(*sa) : (a ? an : fallback_search));
             }
+            if (const jvalue* sub = es_at(spec, "properties"))
+                walk(*sub, path);
+            if (const jvalue* sub = es_at(spec, "fields"))
+                walk(*sub, path);
+        }
+    };
+    const jvalue* props = mappings ? es_at(*mappings, "properties") : nullptr;
+    if (props)
+        walk(*props, "");
+    else
+        fields.emplace_back("*", fallback, fallback_search);
+    es_cutting whole;
+    std::string first_field, first_analyzer;
+    for (const auto& [field, an, san] : fields)
+    {
+        es_cutting c, s;
+        if (std::string bad = cutting_of(an, c); !bad.empty())
+            return bad;
+        if (std::string bad = cutting_of(san, s); !bad.empty())
+            return bad;
+        // The query is cut as the documents are, their grams aside: socketley grams the documents alone.
+        es_cutting c_words = c;
+        c_words.edge_min = c_words.edge_max = c_words.gram_min = c_words.gram_max = 0;
+        if (s.edge_max || s.gram_max)
+            return "search analyzer [" + san + "] of field [" + field + "] grams the query: socketley grams the "
+                   "documents alone, so give the field a search_analyzer without the gram filter";
+        if (!(s == c) && !(s == c_words))
+            return "field [" + field + "] is searched with analyzer [" + san + "] and indexed with [" + an +
+                   "]: socketley cuts a field's queries as its documents";
+        if (first_field.empty())
+        {
+            whole = c;
+            first_field = field;
+            first_analyzer = an;
+        }
+        else if (!(c == whole))
+            return "fields [" + first_field + "] and [" + field + "] are cut by different analyzers [" +
+                   first_analyzer + "] and [" + an + "]: socketley cuts every field of an index alike";
+    }
+    if (out)
+        *out = std::move(whole);
     return {};
 }
 

@@ -862,6 +862,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
     for (const auto& [name, value] : patch.members)
     {
         bool known = name == tenant_filter_setting || name == "x-socketley-stemming" || name == "x-socketley-decompound" ||
+                     name == "x-socketley-german-normalization" || name == "x-socketley-grams" ||
                      name == "x-socketley-segmentation" || name == "x-socketley-dates" || name == "x-socketley-live" || name == "x-socketley-mapping" || name == "x-socketley-typesense" ||
                      name == "x-socketley-storedAttributes";
         for (const auto& [n, path] : setting_names())
@@ -964,32 +965,79 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
             }
             continue;
         }
-        // socketley's own: compounds split into their parts (true), or not (false, null).
+        // socketley's own: compounds split into their parts (true, or the words that are the only parts), or not
+        // (false, null).
         if (name == "x-socketley-decompound")
         {
+            const bool words = value.k == jvalue::kind::array && !value.items.empty() &&
+                               std::all_of(value.items.begin(), value.items.end(),
+                                           [](const jvalue& w) { return w.k == jvalue::kind::string; });
             if (value.k == jvalue::kind::null || (value.k == jvalue::kind::boolean && !value.b))
                 std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-decompound"; });
-            else if (value.k == jvalue::kind::boolean)
+            else if (value.k == jvalue::kind::boolean || words)
                 set_member(next, name, value);
             else
             {
-                err = api_fail("invalid_settings_decompound", type_error(".x-socketley-decompound", "a boolean", value));
+                err = api_fail("invalid_settings_decompound",
+                               type_error(".x-socketley-decompound", "a boolean or an array of words", value));
                 return false;
             }
             continue;
         }
-        // socketley's own: a stemming language (ISO 639) or null for none, shown only once set.
+        // socketley's own: German's written-out umlauts read as the umlauts (true), or not (false, null).
+        if (name == "x-socketley-german-normalization")
+        {
+            if (value.k == jvalue::kind::null || (value.k == jvalue::kind::boolean && !value.b))
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-german-normalization"; });
+            else if (value.k == jvalue::kind::boolean)
+                set_member(next, name, value);
+            else
+            {
+                err = api_fail("invalid_settings_german_normalization",
+                               type_error(".x-socketley-german-normalization", "a boolean", value));
+                return false;
+            }
+            continue;
+        }
+        // socketley's own: each word's grams indexed beside it, {"edge": [min, max], "all": [min, max]}, or null.
+        if (name == "x-socketley-grams")
+        {
+            if (value.k == jvalue::kind::null)
+            {
+                std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-grams"; });
+                continue;
+            }
+            bool good = value.k == jvalue::kind::object && !value.members.empty();
+            if (good)
+                for (const auto& [k, v] : value.members)
+                {
+                    uint64_t lo = 0, hi = 0;
+                    good = good && (k == "edge" || k == "all") && v.k == jvalue::kind::array && v.items.size() == 2 &&
+                           is_uint(v.items[0], lo) && is_uint(v.items[1], hi) && lo >= 1 && lo <= hi && hi <= 20;
+                }
+            if (!good)
+            {
+                err = api_fail("invalid_settings_grams",
+                               "Invalid value at `.x-socketley-grams`: expected an object of `edge` and `all`, each "
+                               "[min, max] with 1 <= min <= max <= 20, or null.");
+                return false;
+            }
+            set_member(next, name, value);
+            continue;
+        }
+        // socketley's own: a stemming language (ISO 639) or null for none, shown only once set; `light:`, `minimal:`
+        // or `possessive:` before the language names that kind of stemmer.
         if (name == "x-socketley-stemming")
         {
             if (value.k == jvalue::kind::null)
                 std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-stemming"; });
-            else if (value.k == jvalue::kind::string && stemmer::snowball_name(value.s))
+            else if (value.k == jvalue::kind::string && stem_role_known(value.s))
                 set_member(next, name, value);
             else
             {
                 err = api_fail("invalid_settings_stemming",
                                "Invalid value at `.x-socketley-stemming`: expected a language Snowball stems, such as "
-                               "`en` or `deu`, or null.");
+                               "`en` or `deu`, `light:de`, `minimal:en`, `possessive:en`, or null.");
                 return false;
             }
             continue;
@@ -1193,6 +1241,23 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
             t.roles.live.push_back(x.s);
     if (const jvalue* dc = value_at(s, "x-socketley-decompound"); dc && dc->k == jvalue::kind::boolean)
         t.roles.decompound = dc->b;
+    else if (dc && dc->k == jvalue::kind::array)
+    {
+        t.roles.decompound = true;
+        for (const jvalue& w : dc->items)
+            t.roles.decompound_words.push_back(w.s);
+    }
+    if (const jvalue* gn = value_at(s, "x-socketley-german-normalization"); gn && gn->k == jvalue::kind::boolean)
+        t.german_normalization = gn->b;
+    if (const jvalue* gr = value_at(s, "x-socketley-grams"); gr && gr->k == jvalue::kind::object)
+        for (const auto& [k, v] : gr->members)
+        {
+            uint64_t lo = 0, hi = 0;
+            if (v.items.size() != 2 || !is_uint(v.items[0], lo) || !is_uint(v.items[1], hi))
+                continue;
+            (k == "edge" ? t.roles.edge_min : t.roles.gram_min) = static_cast<uint32_t>(lo);
+            (k == "edge" ? t.roles.edge_max : t.roles.gram_max) = static_cast<uint32_t>(hi);
+        }
     if (const jvalue* em = value_at(s, "embedders"); em && em->k == jvalue::kind::object)
         for (const auto& [name, e] : em->members)
         {

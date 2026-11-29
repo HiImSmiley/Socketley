@@ -26064,8 +26064,48 @@ of any kind (Painless,
 .BR script_score ),
 ingest pipelines, snapshots, ILM, SQL and the security API beyond
 .BR _security/_authenticate ;
-an analyzer, tokenizer or filter the index's own cutting cannot be is refused
-with its name. A mapping's
+an index's analysis is read onto the index's own switches, which cut every
+field alike: the analyzers
+.BR standard ,
+.BR simple ,
+.BR whitespace ,
+.BR stop ,
+.B english
+and
+.BR german ,
+and custom chains of
+.BR lowercase ,
+.BR asciifolding ,
+.BR stop
+.RB ( _english_ ,
+.BR _german_ ,
+.B _none_
+or a list),
+.BR stemmer ,
+.BR snowball ,
+.BR porter_stem ,
+.BR kstem ,
+.BR german_normalization ,
+.B dictionary_decompounder
+and
+.B hyphenation_decompounder
+(by their
+.BR word_list ),
+.B synonym
+and
+.B synonym_graph
+(inline; Solr's
+.B "a, b => c"
+read as a search for a finding c),
+.B edge_ngram
+and
+.B ngram
+(documents alone: a field's
+.B search_analyzer
+must leave the grams out), and the CJK tokenizers. Refused with its name:
+any other analyzer, tokenizer, filter or char filter, a file of stop words,
+synonyms or words, two text fields cut by different analyzers, and an
+analysis change on an open index. A mapping's
 .B dense_vector
 field is searched by
 .B knn
@@ -26365,6 +26405,17 @@ line asks for it with the word
 .B stemming
 and
 .BR lang= .
+.BR light: ,
+.B minimal:
+or
+.B possessive:
+before the language names that stemmer instead
+.RB ( light:de
+is Elasticsearch's
+.BR light_german ,
+.B minimal:en
+its
+.BR minimal_english ).
 Changing it cuts every document again.
 .PP
 With
@@ -26380,6 +26431,25 @@ is found by
 .B Haus
 and
 .BR Boot .
+Given a list of words instead, only those are parts, each one even where the
+index holds it nowhere alone. A search's own words are not split.
+.PP
+With
+.B x\-socketley\-german\-normalization
+true, German's umlauts written out are read as the umlauts in documents and
+searches alike:
+.B Muenchen
+is found by
+.BR München .
+.B x\-socketley\-grams
+.RB ( {"edge":[2,6]} ,
+.BR {"all":[3,3]} )
+indexes each word's leading grams, or all of them, of those lengths beside
+it, so
+.B hel
+finds
+.BR hello ;
+a search is not cut into grams. Changing either cuts every document again.
 .PP
 The index setting
 .B x\-socketley\-storedAttributes

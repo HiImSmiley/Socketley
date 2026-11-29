@@ -44,6 +44,12 @@ private:
     mutable std::mutex m_mu;   // a Snowball stemmer keeps state between calls
 };
 
+// The stemmer an index's stemming role names: a language for its Snowball stemmer, or `light:`, `minimal:` or
+// `possessive:` before one for that kind (an Elasticsearch analysis's light_german, minimal_english, possessive_english).
+std::unique_ptr<stemmer> stemmer_for(std::string_view role);
+// Whether a stemming role names a stemmer that stems.
+bool stem_role_known(std::string_view role);
+
 // The light and minimal stemmers alone, on a folded word.
 std::string light_stem(std::string_view iso639_1, std::string_view word);
 std::string minimal_english(std::string_view word);

@@ -29,6 +29,7 @@ text_rules index_settings::text() const
     r.dictionary = dictionary;
     r.stop_words = stop_words;
     r.cjk_pairs = cjk_pairs;
+    r.german_normalization = german_normalization;
     if (!segmentation.empty())
         r.dict = cjk_dict_of(segmentation);
     return r;
@@ -38,9 +39,11 @@ bool index_settings::cuts_differently(const index_settings& o) const
 {
     return separator_tokens != o.separator_tokens || non_separator_tokens != o.non_separator_tokens ||
            dictionary != o.dictionary || stop_words != o.stop_words || cjk_pairs != o.cjk_pairs ||
-           segmentation != o.segmentation ||
+           segmentation != o.segmentation || german_normalization != o.german_normalization ||
+           roles.edge_min != o.roles.edge_min || roles.edge_max != o.roles.edge_max ||
+           roles.gram_min != o.roles.gram_min || roles.gram_max != o.roles.gram_max ||
            roles.stem != o.roles.stem || roles.decompound != o.roles.decompound ||
-           roles.decompound_dict != o.roles.decompound_dict || roles.embedders != o.roles.embedders ||
+           roles.decompound_dict != o.roles.decompound_dict || roles.decompound_words != o.roles.decompound_words || roles.embedders != o.roles.embedders ||
            roles.dates != o.roles.dates || roles.geo_field != o.roles.geo_field;
 }
 

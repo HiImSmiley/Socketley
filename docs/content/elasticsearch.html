@@ -12,7 +12,7 @@ curl -H 'Authorization: ApiKey SECRET' -X PUT localhost:9200/logs -H 'Content-Ty
 <div class="feats">
 <div><b>Queries</b><p><code>match</code>, <code>multi_match</code>, <code>bool</code>, <code>term</code>, <code>range</code>, <code>query_string</code>, <code>prefix</code>, <code>wildcard</code>, <code>fuzzy</code>, <code>exists</code>, geo queries and <code>knn</code>.</p></div>
 <div><b>Aggregations</b><p><code>terms</code>, histograms and date histograms, ranges, filters, min, max, avg, sum, stats, cardinality, <code>top_hits</code>, <code>missing</code> and <code>global</code>, nested up to four deep.</p></div>
-<div><b>Analysis</b><p>Language analyzers with their stemmers and stop words; kuromoji, nori and smartcn map onto the CJK dictionaries.</p></div>
+<div><b>Analysis</b><p>The <code>english</code> and <code>german</code> analyzers and custom chains of stop words, stemmers, <code>german_normalization</code>, the decompounders, inline synonyms and edge n-grams, read onto the index's own switches; kuromoji, nori and smartcn map onto the CJK dictionaries.</p></div>
 <div><b>Vectors</b><p>A <code>dense_vector</code> field is searched by <code>knn</code>; <code>index_options.type</code> chooses int8 (the default), <code>bbq_hnsw</code> or plain <code>hnsw</code>.</p></div>
 <div><b>Highlighting and suggest</b><p><code>highlight</code> with its tags, the <code>term</code> suggester (only words a search could find), <code>collapse</code> on a field.</p></div>
 <div><b>Operations</b><p><code>_refresh</code>, <code>_flush</code> and <code>_forcemerge</code> answer; a write is visible once its task is done, <code>refresh=wait_for</code> waits for it.</p></div>
@@ -22,7 +22,7 @@ curl -H 'Authorization: ApiKey SECRET' -X PUT localhost:9200/logs -H 'Content-Ty
 <ul>
 <li><code>keyword</code> compares regardless of case, as Meilisearch's facets do.</li>
 <li>Time zones are offsets such as <code>+01:00</code>, not names.</li>
-<li>An analyzer, tokenizer or filter the index cannot be is refused by name, never replaced by another.</li>
+<li>An index cuts every field alike: two text fields with different analyzers, a filter the index cannot be, stop words, synonyms or words from a file, and grams on the query side are refused by name, never replaced by another. A search's own compounds are not split.</li>
 <li>Scores are BM25 as Lucene computes it, its statistics summed over every partition of an index.</li>
 <li>A document whose <code>_acl</code> holds none of a key's tokens is not there for that key: not found, counted, aggregated or suggested from.</li>
 <li>No scripts (Painless, <code>script_score</code>), ingest pipelines, snapshots, ILM, SQL, <code>percentiles</code> or the completion suggester; <code>_geo_distance</code> sorts by the distance from one point. For old data use <code>--keep</code> with day indexes and <code>--archive</code>.</li>

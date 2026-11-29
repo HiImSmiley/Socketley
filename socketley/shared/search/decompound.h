@@ -22,6 +22,9 @@ public:
     explicit decompounder(std::function<uint64_t(std::string_view)> freq, size_t min_part = 3, size_t max_parts = 4);
     // The words of a dictionary file, one a line, '#' a comment; parts not in it are then never taken.
     bool load_dictionary(const std::string& path, std::string& why);
+    // An Elasticsearch decompounder's word list, cut as the index cuts words: only they are parts, and each is a part
+    // even where the index holds it nowhere alone.
+    void take_words(const std::vector<std::string>& words);
     // The parts `word` splits into, each as the index holds it; empty where it stays whole.
     std::vector<std::string> split(std::string_view word) const;
 
@@ -30,6 +33,7 @@ private:
     std::function<uint64_t(std::string_view)> m_freq;
     size_t m_min, m_max;
     std::unordered_set<std::string> m_dict;
+    bool m_listed{false};
 };
 
 }   // namespace socketley::search

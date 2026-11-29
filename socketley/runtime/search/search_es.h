@@ -3,6 +3,7 @@
 // one view, and the names and ids an ES client uses mapped onto the runtime's indexes.
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -16,6 +17,8 @@
 namespace socketley::search
 {
 
+class stemmer;
+
 // ES's error: its type and reason, and the status it answers with.
 struct es_error
 {
@@ -23,6 +26,20 @@ struct es_error
     std::string type{"parsing_exception"};
     std::string reason;
     std::string json() const;
+};
+
+// What an index's Elasticsearch analysis comes to on the index's own switches, which cut every field alike: its stop
+// words, its synonyms, its stemmer (a stemming role, stem.h), compounds split, German's umlauts written out read as
+// the umlauts, and each word's grams indexed beside it.
+struct es_cutting
+{
+    std::vector<std::string> stop_words;
+    std::map<std::string, std::vector<std::string>> synonyms;
+    std::string stem;
+    bool decompound{false}, german_normalization{false};
+    std::vector<std::string> decompound_words;
+    uint32_t edge_min{0}, edge_max{0}, gram_min{0}, gram_max{0};
+    bool operator==(const es_cutting&) const = default;
 };
 
 // What a query is read against: the partition's view, the index's mapping (field -> ES type), the time `now` means.
@@ -33,6 +50,8 @@ struct es_context
     int64_t now_ms{0};
     // How deep es_query is in the query it reads.
     mutable int depth{0};
+    // The index's stemmer, made the first time a query word is stemmed.
+    mutable std::shared_ptr<stemmer> stems;
 };
 
 // One action of an ES _bulk body: its verb, its index (the URL's where it names none), its id, its metadata, and its

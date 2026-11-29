@@ -60,6 +60,8 @@ struct index_settings
     bool cjk_pairs{true};
     // The dictionary file Han, kana, Hangul and Thai are cut by instead (x-socketley-segmentation); none where empty.
     std::string segmentation;
+    // x-socketley-german-normalization: words cut with German's umlauts written out read as the umlauts.
+    bool german_normalization{false};
     // localizedAttributes: each rule's attribute patterns and the locales its fields are written in.
     std::vector<std::pair<std::vector<std::string>, std::vector<std::string>>> localized;
     // What the owner has each field used for; not a Meilisearch setting, so never written with them.

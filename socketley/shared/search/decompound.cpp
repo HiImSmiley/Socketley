@@ -1,5 +1,6 @@
 #include "decompound.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 
@@ -39,11 +40,19 @@ bool decompounder::load_dictionary(const std::string& path, std::string& why)
     return true;
 }
 
+void decompounder::take_words(const std::vector<std::string>& words)
+{
+    for (const std::string& w : words)
+        if (!w.empty())
+            m_dict.insert(w);
+    m_listed = !m_dict.empty();
+}
+
 uint64_t decompounder::known(std::string_view part) const
 {
     if (!m_dict.empty() && !m_dict.count(std::string(part)))
         return 0;
-    return m_freq(part);
+    return m_listed ? std::max<uint64_t>(m_freq(part), 1) : m_freq(part);
 }
 
 std::vector<std::string> decompounder::split(std::string_view word) const

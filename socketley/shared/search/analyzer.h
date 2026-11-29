@@ -47,12 +47,6 @@ struct analyzer_options
     uint32_t gram_min{0}, gram_max{0};
 };
 
-// Lucene's GermanNormalizationFilter on a folded word: ä ö ü to a o u, ß to ss, and ae, oe, ue to a, o, u (the ue of
-// "que" kept).
-std::string german_normalize(std::string_view word);
-// A word's grams of `min` to `max` code points: from its start alone (edge), or from every place.
-std::vector<std::string> edge_ngrams(std::string_view word, uint32_t min, uint32_t max);
-std::vector<std::string> ngrams(std::string_view word, uint32_t min, uint32_t max);
 
 class analyzer
 {

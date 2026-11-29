@@ -10,6 +10,7 @@
 #include "../../shared/search/dates.h"
 #include "../../shared/search/regex_terms.h"
 #include "../../shared/search/segment.h"
+#include "../../shared/search/stem.h"
 #include "../../shared/search/text.h"
 #include "../../shared/util/nesting.h"
 
@@ -217,6 +218,31 @@ query_node::term word_term(const es_context& c, const std::string& w, const jval
                 t.words.push_back(std::move(x));
     if (std::none_of(t.words.begin(), t.words.end(), [&](const auto& y) { return y.first == w; }))
         t.words.insert(t.words.begin(), {w, 1.0});
+    // The word's stem and its synonyms where the index has them, as an analysis gives a query the documents' tokens.
+    if (!c.v || !c.v->settings)
+        return t;
+    const index_settings& s = *c.v->settings;
+    const auto add = [&](std::string x) {
+        if (!x.empty() && std::none_of(t.words.begin(), t.words.end(), [&](const auto& y) { return y.first == x; }))
+            t.words.emplace_back(std::move(x), 1.0);
+    };
+    if (!s.roles.stem.empty())
+    {
+        if (!c.stems)
+            c.stems = stemmer_for(s.roles.stem);
+        if (c.stems->active())
+            if (const std::string st = c.stems->stem(w); !st.empty())
+            {
+                // A word that is its own stem is indexed as the word alone, another word's stem after "\x01".
+                if (st != w)
+                    add(st);
+                add("\x01" + st);
+            }
+    }
+    if (const auto it = s.synonyms.find(w); it != s.synonyms.end())
+        for (const std::string& syn : it->second)
+            if (const auto ws = analyze(c, syn); ws.size() == 1)
+                add(ws[0]);
     return t;
 }
 

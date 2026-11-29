@@ -276,6 +276,36 @@ stemmer::stemmer(std::string_view lang, kind k) : m_kind(k)
 
 stemmer::~stemmer() = default;
 
+std::unique_ptr<stemmer> stemmer_for(std::string_view role)
+{
+    const size_t colon = role.find(':');
+    if (colon == std::string_view::npos)
+        return std::make_unique<stemmer>(role);
+    const std::string_view k = role.substr(0, colon), lang = role.substr(colon + 1);
+    if (k == "light")
+        return std::make_unique<stemmer>(lang, stemmer::kind::light);
+    if (k == "minimal")
+        return std::make_unique<stemmer>(lang, stemmer::kind::minimal_english);
+    if (k == "possessive")
+        return std::make_unique<stemmer>(lang, stemmer::kind::possessive_english);
+    return std::make_unique<stemmer>(role);
+}
+
+bool stem_role_known(std::string_view role)
+{
+    const size_t colon = role.find(':');
+    if (colon == std::string_view::npos)
+        return stemmer::snowball_name(role) != nullptr;
+    const std::string_view k = role.substr(0, colon), lang = role.substr(colon + 1);
+    const char* name = stemmer::snowball_name(lang);
+    if (!name)
+        return false;
+    if (k == "light")
+        return stemmer(lang, stemmer::kind::light).active();
+    // The minimal and possessive stemmers are English's alone.
+    return (k == "minimal" || k == "possessive") && std::string_view(name) == "english";
+}
+
 std::string stemmer::stem(std::string_view word) const
 {
     switch (m_kind)

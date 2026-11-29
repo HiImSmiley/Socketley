@@ -331,9 +331,83 @@ const char* unicode_version()
 
 }   // namespace text
 
+namespace
+{
+
+std::vector<size_t> code_point_starts(std::string_view w)
+{
+    std::vector<size_t> at;
+    for (size_t i = 0; i < w.size();)
+    {
+        at.push_back(i);
+        const size_t b = i;
+        if (unicode::decode(w, i) == unicode::invalid)
+            i = b + 1;
+    }
+    at.push_back(w.size());
+    return at;
+}
+
+}   // namespace
+
+std::vector<std::string> edge_ngrams(std::string_view word, uint32_t min, uint32_t max)
+{
+    std::vector<std::string> out;
+    const auto at = code_point_starts(word);
+    const size_t n = at.size() - 1;
+    for (size_t len = std::max<uint32_t>(min, 1); len <= max && len <= n; ++len)
+        out.emplace_back(word.substr(0, at[len]));
+    return out;
+}
+
+std::vector<std::string> ngrams(std::string_view word, uint32_t min, uint32_t max)
+{
+    std::vector<std::string> out;
+    const auto at = code_point_starts(word);
+    const size_t n = at.size() - 1;
+    for (size_t len = std::max<uint32_t>(min, 1); len <= max && len <= n; ++len)
+        for (size_t i = 0; i + len <= n; ++i)
+            out.emplace_back(word.substr(at[i], at[i + len] - at[i]));
+    return out;
+}
+
+std::string german_normalize(std::string_view word)
+{
+    std::string out;
+    out.reserve(word.size());
+    for (size_t i = 0; i < word.size();)
+    {
+        const size_t b = i;
+        const uint32_t c = unicode::decode(word, i);
+        if (c == unicode::invalid)
+        {
+            out += word[b];
+            i = b + 1;
+            continue;
+        }
+        switch (c)
+        {
+            case 0xE4: out += 'a'; break;
+            case 0xF6: out += 'o'; break;
+            case 0xFC: out += 'u'; break;
+            case 0xDF: out += "ss"; break;
+            case 'e':
+                // ae, oe, ue as the umlaut written out; not the e of "que" nor a doubled e.
+                if (!out.empty() && (out.back() == 'a' || out.back() == 'o' ||
+                                     (out.back() == 'u' && !(out.size() >= 2 && out[out.size() - 2] == 'q'))))
+                    break;
+                out += 'e';
+                break;
+            default: unicode::append(out, c); break;
+        }
+    }
+    return out;
+}
+
 text_cutter::text_cutter() : text_cutter(text_rules{}) {}
 
-text_cutter::text_cutter(const text_rules& rules) : m_cjk_pairs(rules.cjk_pairs), m_dict(rules.dict)
+text_cutter::text_cutter(const text_rules& rules)
+    : m_cjk_pairs(rules.cjk_pairs), m_dict(rules.dict), m_german(rules.german_normalization)
 {
     const auto hard_text = [](std::string_view s) {
         for (const auto& m : multi_separators)
@@ -393,7 +467,8 @@ bool text_cutter::single_separator(uint32_t cp) const
 std::string text_cutter::normalize(std::string_view word) const
 {
     const auto cps = decode_all(word);
-    return last_steps(first_steps(cps), main_script(cps));
+    std::string out = last_steps(first_steps(cps), main_script(cps));
+    return m_german ? german_normalize(out) : out;
 }
 
 void text_cutter::cut_into(std::string_view text, std::vector<piece>& out) const
@@ -408,6 +483,8 @@ void text_cutter::cut_into(std::string_view text, std::vector<piece>& out) const
         if (!m_stop.empty() && m_stop.count(encode_all(first)))
             p.kind = piece_kind::stop_word;
         p.lemma = last_steps(first, sc);
+        if (m_german)
+            p.lemma = german_normalize(p.lemma);
         out.push_back(std::move(p));
     };
     // The text between two matches: one word if it is all digits and punctuation, else a word per script run, a run of

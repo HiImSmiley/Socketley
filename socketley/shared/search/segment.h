@@ -114,6 +114,11 @@ struct field_roles
     // words where one is named.
     bool decompound{false};
     std::string decompound_dict;
+    // An Elasticsearch decompounder's word list: the only parts, each one even where the index holds it nowhere alone.
+    std::vector<std::string> decompound_words;
+    // Each word's leading grams (edge) or all its grams of these code point lengths indexed beside it, at its
+    // position (an Elasticsearch edge_ngram or ngram filter); none where the bound is 0.
+    uint32_t edge_min{0}, edge_max{0}, gram_min{0}, gram_max{0};
     // The embedders whose vectors documents carry in `_vectors`.
     std::vector<embedder_role> embedders;
     // Fields (attribute patterns, `*` for all) whose ISO 8601 strings are also numbers, their milliseconds since

@@ -1244,6 +1244,13 @@ Three more come with the fleet:
 
 - the dashboard's group table of a stream shows each group's lag, the records behind summed over its topics and how
   long behind, from the stream's stats;
+- search: the Elasticsearch API reads an index's analysis onto the index's own switches instead of refusing it: the
+  `english` and `german` analyzers and custom chains of `stop` (`_english_`, `_german_`, a list), `stemmer`,
+  `snowball`, `porter_stem`, `kstem`, `german_normalization`, the decompounders (by their `word_list`), inline
+  `synonym`/`synonym_graph` and `edge_ngram`/`ngram`. An index cuts every field alike, so two text fields with
+  different analyzers, files of words, grams on the query side and an analysis change on an open index are refused
+  by name. The index settings `x-socketley-german-normalization` and `x-socketley-grams` are new, and
+  `x-socketley-stemming` names a stemmer kind (`light:de`, `minimal:en`), `x-socketley-decompound` a word list.
 - search: the Elasticsearch API sorts by `_geo_distance` (a `geo_point` field's distance from one point, in the unit
   asked for, ascending or descending), as Rally's geonames track asks; it was refused with `400` before.
 - stream: `--amqp <port>` speaks AMQP 0-9-1 and AMQP 1.0 to queues kept on the log (the topic `amqp.<vhost>.<queue>`

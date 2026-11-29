@@ -38,7 +38,17 @@ struct text_rules
     bool cjk_pairs{true};
     // Han, kana, Hangul and Thai cut by a dictionary's words, where the index names one.
     std::shared_ptr<const class cjk_dict> dict;
+    // German's written-out umlauts read as the umlauts (Lucene's GermanNormalizationFilter), after the stop words.
+    bool german_normalization{false};
 };
+
+// Lucene's GermanNormalizationFilter on a folded word: ä ö ü to a o u, ß to ss, and ae, oe, ue to a, o, u (the ue of
+// "que" kept).
+std::string german_normalize(std::string_view word);
+
+// A word's grams of `min` to `max` code points: from its start alone (edge), or from every place.
+std::vector<std::string> edge_ngrams(std::string_view word, uint32_t min, uint32_t max);
+std::vector<std::string> ngrams(std::string_view word, uint32_t min, uint32_t max);
 
 class text_cutter
 {
@@ -76,6 +86,7 @@ private:
     std::unordered_set<std::string> m_stop;
     bool m_cjk_pairs{true};
     std::shared_ptr<const cjk_dict> m_dict;
+    bool m_german{false};
 };
 
 // Helpers the rest of the library shares.

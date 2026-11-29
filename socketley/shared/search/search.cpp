@@ -2025,7 +2025,7 @@ public:
         : m_v(v), m_r(r), m_uid(uid), m_s(*v.settings), m_f(rules_for(v, r)), m_words(v, m_f, m_s.typo_off_numbers)
     {
         if (!m_s.roles.stem.empty())
-            m_stems = std::make_unique<stemmer>(m_s.roles.stem);
+            m_stems = stemmer_for(m_s.roles.stem);
     }
 
     bool run(search_result& out, search_error& err);
