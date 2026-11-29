@@ -361,6 +361,34 @@ fuzz_corpus_of() {
         fuzz_amqp)           corpus=amqp ;;
         fuzz_nats)           corpus=nats ;;
         fuzz_sasl_scram)     corpus=sasl_scram ;;
+        # The drives' (share_P76) and the targets that came without a line here (mesh, search, cluster).
+        fuzz_cluster_ops)    corpus=clusterops ;;
+        fuzz_derp)           corpus=derp ;;
+        fuzz_ftp)            corpus=ftp ;;
+        fuzz_ftp_session)    corpus=ftpsession ;;
+        fuzz_krb5)           corpus=krb5 ;;
+        fuzz_mesh_policy)    corpus=meshpolicy ;;
+        fuzz_mesh_relay_note) corpus=meshrelaynote ;;
+        fuzz_mesh_ts2021)    corpus=meshts2021 ;;
+        fuzz_nfs4)           corpus=nfs4 ;;
+        fuzz_oncrpc)         corpus=oncrpc ;;
+        fuzz_overload)       corpus=overload ;;
+        fuzz_portmap)        corpus=portmap ;;
+        fuzz_rsync)          corpus=rsync ;;
+        fuzz_search_cdc)     corpus=searchcdc ;;
+        fuzz_search_documents) corpus=searchdocuments ;;
+        fuzz_search_es_bulk) corpus=searchesbulk ;;
+        fuzz_search_index_files) corpus=searchindexfiles ;;
+        fuzz_search_rank_diff) corpus=searchrankdiff ;;
+        fuzz_search_template) corpus=searchtemplate ;;
+        fuzz_sftp)           corpus=sftp ;;
+        fuzz_shard_wire)     corpus=shardwire ;;
+        fuzz_smb_sd)         corpus=smbsd ;;
+        fuzz_ssh)            corpus=ssh ;;
+        fuzz_tls_hello)      corpus=tlshello ;;
+        fuzz_wireguard)      corpus=wireguard ;;
+        fuzz_wsd)            corpus=wsd ;;
+        fuzz_xpress)         corpus=xpress ;;
         *)                   corpus= ;;
     esac
 }
