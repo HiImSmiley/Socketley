@@ -13,6 +13,7 @@
 #   * a query of the DSL answered with the wrong documents or order (match, operator, phrase, bool, range on dates
 #     and numbers, fuzziness, query_string (* alone every document, a trailing NOT refused, groups nested past 20 refused), ?q=, index patterns, ids)
 #   * highlights, terms/date_histogram/stats/cardinality, collapse or suggest answered wrongly
+#   * a hit without the fields and docvalue_fields asked for (VectorDBBench reads its ids from them)
 #   * _count, _msearch, _mget, a scroll's second page wrong
 #   * an update, a stale if_seq_no, an external version below the current one taken wrongly
 #   * geo_distance, geo_bounding_box, knn, knn beside a query, or RRF answered wrongly
@@ -99,6 +100,9 @@ same "a bare /_all names no index: DELETE /_all refused, every index kept" \
     "$(E DELETE /_all | jq_py 'print(d["status"])') $(E HEAD /logs-a -o /dev/null -w '%{http_code}') $(E HEAD /logs-b -o /dev/null -w '%{http_code}')" "400 200 200"
 same "highlight" "$(S '{"query":{"match":{"msg":"disk"}},"highlight":{"fields":{"msg":{}}}}' | jq_py 'print([h.get("highlight") for h in d["hits"]["hits"]][:2])')" "[{'msg': ['<em>disk</em> almost full']}, {'msg': ['<em>disk</em> full on node seven']}]"
 same "ids" "$(S '{"query":{"ids":{"values":["a/b c"]}}}' | ids)" "a/b c"
+same "docvalue_fields and fields in each hit, _source off, as VectorDBBench reads its ids" \
+    "$(S '{"query":{"match":{"msg":"disk"}},"_source":false,"docvalue_fields":["n"],"fields":[{"field":"level"}],"stored_fields":"_none_"}' | jq_py 'print(sorted((h["_id"], h.get("fields"), "_source" in h) for h in d["hits"]["hits"]))')" \
+    "[('1', {'level': ['ERROR'], 'n': [3]}, False), ('a/b c', {'level': ['WARN'], 'n': [8]}, False)]"
 a=$(S '{"size":0,"aggs":{"lv":{"terms":{"field":"level"}},"per_day":{"date_histogram":{"field":"@timestamp","calendar_interval":"day"}},"st":{"stats":{"field":"n"}},"c":{"cardinality":{"field":"level"}}}}')
 same "terms" "$(echo "$a" | jq_py 'print([(b["key"],b["doc_count"]) for b in d["aggregations"]["lv"]["buckets"]])')" "[('ERROR', 1), ('INFO', 1), ('WARN', 1)]"
 same "date_histogram" "$(echo "$a" | jq_py 'print([(b["key_as_string"],b["doc_count"]) for b in d["aggregations"]["per_day"]["buckets"]])')" "[('2026-11-20T00:00:00.000Z', 2), ('2026-11-21T00:00:00.000Z', 1)]"
@@ -149,4 +153,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 56 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 57 ] || exit 1

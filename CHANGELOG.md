@@ -201,6 +201,8 @@ Three more come with the fleet:
 
 ### Fixed
 
+- search: an Elasticsearch search's `fields` and `docvalue_fields` show each hit's values of those fields under
+  `fields`, as VectorDBBench reads its ids; they were ignored.
 - search: the Elasticsearch API's `_forcemerge?wait_for_completion=false` answers its task, and `GET /_tasks/<id>`
   and `GET /_tasks?actions=` report it, as VectorDBBench and Rally poll them; the call was answered as if it had waited,
   without a task, and `_tasks` refused.

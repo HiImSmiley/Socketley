@@ -1388,6 +1388,12 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
     }
     out.from = from;
     out.size = size;
+    // fields and docvalue_fields: each a name or a pattern, as a string or {"field": name}.
+    for (const char* k : {"fields", "docvalue_fields"})
+        if (const jvalue* fl = es_at(body, k); fl && fl->k == jvalue::kind::array)
+            for (const jvalue& x : fl->items)
+                if (const jvalue* name = x.k == jvalue::kind::object ? es_at(x, "field") : &x; name && !text_of(*name).empty())
+                    out.fields_asked.push_back(text_of(*name));
     // collapse: the hits in order, the first of each value of the field kept (one group for those without it).
     if (const jvalue* col = es_at(body, "collapse"); col && es_at(*col, "field"))
     {
@@ -1584,8 +1590,50 @@ std::string search_run::es_hit_json(const es_hit& h, const source_filter_spec& s
     const bool kept_none = h.v->settings && h.v->settings->roles.stored && h.v->settings->roles.stored->empty();
     if (!f.none && !kept_none)
         out += ",\"_source\":" + src;
-    if (h.group && !res.collapse_field.empty())
-        out += ",\"fields\":{" + q(res.collapse_field) + ":[" + q(*h.group) + "]}";
+    // fields: each asked field's values from the document, an array as Elasticsearch shows them, the collapse
+    // field's group beside them.
+    std::string fields;
+    if (!res.fields_asked.empty())
+    {
+        jvalue d;
+        const std::string whole = source_of(*h.v, stored.text, {}, nullptr);
+        if (json::json_reader(whole, json::json_policy{json::document_depth, true, false, false}).document(d))
+        {
+            std::map<std::string, std::string> found;
+            const std::function<void(const jvalue&, const std::string&)> walk = [&](const jvalue& x, const std::string& at) {
+                if (x.k == jvalue::kind::object)
+                {
+                    for (const auto& [k, v] : x.members)
+                        walk(v, at.empty() ? k : at + "." + k);
+                    return;
+                }
+                if (!std::any_of(res.fields_asked.begin(), res.fields_asked.end(),
+                                 [&](const std::string& pat) { return pat == at || (pat.find('*') != std::string::npos && pattern_matches(pat, at)); }))
+                    return;
+                std::string& vals = found[at];
+                const auto add = [&](const jvalue& one) {
+                    if (one.k == jvalue::kind::object || one.k == jvalue::kind::null)
+                        return;
+                    vals += vals.empty() ? "" : ",";
+                    write_json(vals, one);
+                };
+                if (x.k == jvalue::kind::array)
+                    for (const jvalue& one : x.items)
+                        add(one);
+                else
+                    add(x);
+                if (vals.empty())
+                    found.erase(at);
+            };
+            walk(d, "");
+            for (const auto& [name, vals] : found)
+                fields += (fields.empty() ? "" : ",") + q(name) + ":[" + vals + "]";
+        }
+    }
+    if (h.group && !res.collapse_field.empty() && !fields.contains(q(res.collapse_field) + ":"))
+        fields += (fields.empty() ? "" : ",") + q(res.collapse_field) + ":[" + q(*h.group) + "]";
+    if (!fields.empty())
+        out += ",\"fields\":{" + fields + "}";
     if (!res.sorted_by_score)
     {
         out += ",\"sort\":[";

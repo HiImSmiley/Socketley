@@ -422,6 +422,8 @@ private:
         bool has_aggs{false};
         bool keep_all{false};   // every hit kept in order, for a scroll
         std::string collapse_field;
+        // The fields each hit shows under `fields` (the request's fields and docvalue_fields), patterns with `*`.
+        std::vector<std::string> fields_asked;
         std::string suggest;    // the inside of the answer's `suggest`, where one was asked
     };
     struct es_scroll_state
