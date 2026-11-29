@@ -143,7 +143,9 @@ trap 'kill "$SAMPLER_PID" 2>/dev/null; cleanup' EXIT
 NS_ROOT=""
 if [ -z "${SUITE_NO_NS:-}" ] && suite_ns_ok; then
     # On what /tmp is, tmpfs or a disk, so a file's syncs cost what they cost when it runs alone.
-    NS_ROOT=$(mktemp -d /tmp/socketley-ns.XXXXXX)
+    # SUITE_NS_TMP puts the files' /tmp elsewhere: a machine whose /tmp is a tmpfs with a quota for the user (7.8 GiB on
+    # the desktop) has no room for twenty files' data side by side.
+    NS_ROOT=$(mktemp -d "${SUITE_NS_TMP:-/tmp}/socketley-ns.XXXXXX")
 fi
 export NS_ROOT SCRIPT_DIR
 ALONE_ONLY=""
@@ -452,6 +454,9 @@ PAR_LIST=$(mktemp); SERIAL_LIST=$(mktemp); QUIET_LIST=$(mktemp); RESDIR=$(mktemp
 for script in "$SCRIPT_DIR"/integration/test_*.sh; do
     [ -f "$script" ] || continue
     suite_in_shard "$(basename "$script")" || continue
+    # SUITE_ONLY, a file of names (test_x.sh, one a line), runs those alone of the integration files: a gate chosen by
+    # content, side by side as the whole suite runs, rather than one after another.
+    [ -z "${SUITE_ONLY:-}" ] || grep -qxF "$(basename "$script")" "$SUITE_ONLY" || continue
     # SUITE_SKIP names files a machine cannot measure, which its caller gives the reason for; listed with the skips.
     case " ${SUITE_SKIP:-} " in *" $(basename "$script") "*)
         PASS=$((PASS+1)); SKIPPED="$SKIPPED$(basename "$script"): SKIP: named in SUITE_SKIP"$'\n'; continue ;; esac
