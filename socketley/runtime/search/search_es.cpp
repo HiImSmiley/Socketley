@@ -4,6 +4,8 @@
 // them.
 #include "search_run.h"
 
+#include <sys/resource.h>
+
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -1797,10 +1799,29 @@ search_run::response search_run::route_es(request& r)
     {
         if (auto e = auth("stats.get"))
             return *e;
+        // _nodes/stats as the monitoring clients read it (Rally's JVM summary, Metricbeat): the process's own figures
+        // where there is one, and the JVM's collectors and pools at zero, as no garbage is collected here.
+        std::string stats;
+        if (std::find(p.begin(), p.end(), "stats") != p.end())
+        {
+            struct rusage ru{};
+            ::getrusage(RUSAGE_SELF, &ru);
+            const uint64_t rss = static_cast<uint64_t>(ru.ru_maxrss) * 1024;
+            const uint64_t cpu_ms = static_cast<uint64_t>(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000 +
+                                    static_cast<uint64_t>(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec) / 1000;
+            const std::string zero = "{\"collection_count\":0,\"collection_time_in_millis\":0}";
+            const std::string pool = "{\"used_in_bytes\":0,\"max_in_bytes\":0,\"peak_used_in_bytes\":0,\"peak_max_in_bytes\":0}";
+            stats = ",\"timestamp\":" + std::to_string(wall_ms()) + ",\"host\":\"127.0.0.1\",\"jvm\":{\"mem\":{\"heap_used_in_bytes\":" +
+                    std::to_string(rss) + ",\"heap_max_in_bytes\":" + std::to_string(rss) + ",\"pools\":{\"young\":" + pool +
+                    ",\"survivor\":" + pool + ",\"old\":" + pool + "}},\"gc\":{\"collectors\":{\"young\":" + zero +
+                    ",\"old\":" + zero + "}}},\"process\":{\"cpu\":{\"total_in_millis\":" + std::to_string(cpu_ms) +
+                    "},\"mem\":{\"total_virtual_in_bytes\":" + std::to_string(rss) + "}},\"ingest\":{\"total\":{\"count\":0,"
+                    "\"time_in_millis\":0,\"current\":0,\"failed\":0},\"pipelines\":{}}";
+        }
         return ok("{\"_nodes\":{\"total\":1,\"successful\":1,\"failed\":0},\"cluster_name\":\"socketley\",\"nodes\":{" +
                   q(m_es_cluster_uuid.substr(0, 22)) + ":{\"name\":" + q(std::string(m_owner.get_name())) +
                   ",\"version\":\"8.19.0\",\"roles\":[\"data\",\"ingest\",\"master\"],\"http\":{\"publish_address\":\"127.0.0.1:" +
-                  std::to_string(m_owner.effective_port()) + "\"}}}}");
+                  std::to_string(m_owner.effective_port()) + "\"}" + stats + "}}}");
     }
     if (first == "_license" || first == "_xpack")
         return ok(first == "_license"

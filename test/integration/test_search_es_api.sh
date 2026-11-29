@@ -17,6 +17,7 @@
 #   * an update, a stale if_seq_no, an external version below the current one taken wrongly
 #   * geo_distance, geo_bounding_box, knn, knn beside a query, or RRF answered wrongly
 #   * a sort by _geo_distance refused, out of order, or its sort value not the distance in the unit asked for
+#   * _nodes/stats without the JVM section Rally and Metricbeat read (Rally's race stops with KeyError 'jvm')
 #   * a day index past --keep kept, or one in the future dropped
 #   * a wrong Basic password answered as anything but 401 security_exception
 set -uo pipefail
@@ -45,6 +46,7 @@ ids() { jq_py 'print(",".join(h["_id"] for h in d["hits"]["hits"]))'; }
 h=$(curl -s -D - -u elastic:s3cretkey0123456789 -H 'Accept: application/vnd.elasticsearch+json; compatible-with=9' "$B/" | tr -d '\r')
 same "the node says it is Elasticsearch" "$(echo "$h" | awk -F': ' 'tolower($1)=="x-elastic-product" {print $2}')" "Elasticsearch"
 same "health" "$(E GET /_cluster/health | jq_py 'print(d["status"], d["number_of_nodes"])')" "green 1"
+same "_nodes/stats as Rally's JVM summary reads it" "$(E GET /_nodes/stats/jvm | jq_py 'n=list(d["nodes"].values())[0]; print(sorted(n["jvm"]["gc"]["collectors"]), sorted(n["jvm"]["mem"]["pools"]), n["jvm"]["mem"]["heap_used_in_bytes"] > 0)')" "['old', 'young'] ['old', 'survivor', 'young'] True"
 same "an index made with its mapping" "$(E PUT /logs-a --data '{"mappings":{"properties":{"@timestamp":{"type":"date"},"msg":{"type":"text"},"level":{"type":"keyword"},"n":{"type":"long"}}}}' | jq_py 'print(d["acknowledged"])')" "True"
 same "an existing index and a bad name refused" "$(E PUT /logs-a --data '{}' | jq_py 'print(d["error"]["type"])') $(E PUT /Bad --data '{}' | jq_py 'print(d["error"]["type"])')" "resource_already_exists_exception invalid_index_name_exception"
 printf '%s\n' \
@@ -130,4 +132,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 51 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 52 ] || exit 1
