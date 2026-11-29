@@ -446,7 +446,17 @@ bool storage_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
     addr.sin_addr.s_addr = bind_in_addr();
     addr.sin_port        = htons(port);
     prepare_bind(fd);
-    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
+    // A worker the daemon starts again after a kill finds its port held a moment longer by the one it replaces: that
+    // worker's ring lets go of the listening socket only once its writes in flight (a large PUT's) are over, which
+    // took past the restart on Linux 7.0, and the runtime failed for good (test_storage_notify). Asked again for up
+    // to 2 s; a port another program holds is refused after that, as before.
+    int bound = ::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    for (int i = 0; bound < 0 && errno == EADDRINUSE && i < 40; ++i)
+    {
+        ::usleep(50000);
+        bound = ::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    }
+    if (bound < 0)
     {
         LOG_ERROR(("storage: port " + std::to_string(port) + " could not be bound: " +
                    std::string(std::strerror(errno)) + low_port_note(port)).c_str());
