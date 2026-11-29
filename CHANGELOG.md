@@ -201,6 +201,9 @@ Three more come with the fleet:
 
 ### Fixed
 
+- search: the Elasticsearch API's `_refresh`, `_flush` and `_forcemerge` take an index expression as Elasticsearch
+  does (`_all`, a pattern, a comma list, an alias), as Rally's force-merge and OpenSearch Benchmark's refresh send
+  them; they were answered `404` or `400` before. A bare `DELETE /_all` is still refused.
 - **A daemon run as root keeps its metrics and stream runtimes over a package upgrade**: the package hands the
   system state directory to the service account on every upgrade, and a runtime that keeps its data in a directory of
   its user's alone then refused it ("not a directory of this user's alone") and did not start. Root takes a directory

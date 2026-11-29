@@ -18,6 +18,8 @@
 #   * geo_distance, geo_bounding_box, knn, knn beside a query, or RRF answered wrongly
 #   * a sort by _geo_distance refused, out of order, or its sort value not the distance in the unit asked for
 #   * _nodes/stats without the JVM section Rally and Metricbeat read (Rally's race stops with KeyError 'jvm')
+#   * _refresh or _forcemerge over _all, a comma list or a pattern refused (Rally's force-merge, OpenSearch
+#     Benchmark's refresh), or a bare DELETE /_all taken as every index
 #   * a day index past --keep kept, or one in the future dropped
 #   * a wrong Basic password answered as anything but 401 security_exception
 set -uo pipefail
@@ -83,6 +85,11 @@ same "?q=" "$(E GET '/logs-a/_search?q=user' | ids)" "2"
 same "a window past 10,000 or a negative size is refused, a negative slop read as none" "$(S '{"query":{"match_all":{}},"from":9995,"size":10}' | jq_py 'print(d["status"])') $(S '{"query":{"match_all":{}},"size":-1}' | jq_py 'print(d["status"])') $(S '{"query":{"match_phrase":{"msg":{"query":"almost full","slop":-1}}}}' | ids)" "400 400 a/b c"
 same "query_string * and *:* are every document, as Grafana sends them" "$(S '{"query":{"query_string":{"query":"*","analyze_wildcard":true}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"query_string":{"query":"*:*"}}}' | jq_py 'print(d["hits"]["total"]["value"])')" "$(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])') $(S '{"query":{"match_all":{}}}' | jq_py 'print(d["hits"]["total"]["value"])')"
 same "an index pattern" "$(E POST '/logs-*/_search' --data '{"query":{"match":{"msg":"disk"}},"size":5}' | jq_py 'print(sorted((h["_index"],h["_id"]) for h in d["hits"]["hits"]))')" "[('logs-a', '1'), ('logs-a', 'a/b c'), ('logs-b', 'b1')]"
+same "refresh and force-merge over an index expression, as Rally and OpenSearch Benchmark send them" \
+    "$(E POST /_all/_refresh -o /dev/null -w '%{http_code}') $(E POST '/logs-a,logs-b/_forcemerge?max_num_segments=1' -o /dev/null -w '%{http_code}') $(E POST '/logs-*/_refresh' -o /dev/null -w '%{http_code}') $(E POST /logs-a,nope/_refresh | jq_py 'print(d["status"])')" \
+    "200 200 200 404"
+same "a bare /_all names no index: DELETE /_all refused, every index kept" \
+    "$(E DELETE /_all | jq_py 'print(d["status"])') $(E HEAD /logs-a -o /dev/null -w '%{http_code}') $(E HEAD /logs-b -o /dev/null -w '%{http_code}')" "400 200 200"
 same "highlight" "$(S '{"query":{"match":{"msg":"disk"}},"highlight":{"fields":{"msg":{}}}}' | jq_py 'print([h.get("highlight") for h in d["hits"]["hits"]][:2])')" "[{'msg': ['<em>disk</em> almost full']}, {'msg': ['<em>disk</em> full on node seven']}]"
 same "ids" "$(S '{"query":{"ids":{"values":["a/b c"]}}}' | ids)" "a/b c"
 a=$(S '{"size":0,"aggs":{"lv":{"terms":{"field":"level"}},"per_day":{"date_histogram":{"field":"@timestamp","calendar_interval":"day"}},"st":{"stats":{"field":"n"}},"c":{"cardinality":{"field":"level"}}}}')
@@ -132,4 +139,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 52 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 54 ] || exit 1

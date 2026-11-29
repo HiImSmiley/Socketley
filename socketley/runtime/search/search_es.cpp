@@ -2402,7 +2402,8 @@ search_run::response search_run::route_es(request& r)
                 waits.push_back(u);
         return es_wait(r, waits, [this, r] { return es_out(r, 200, "{\"_shards\":" + shards_json() + "}"); });
     }
-    if (first.starts_with('_'))
+    // _all is the index expression of every index before an action, never an index of its own.
+    if (first.starts_with('_') && !(first == "_all" && p.size() >= 2))
         return fail(400, "illegal_argument_exception", "request [" + m + " " + r.path + "] is not served by socketley");
 
     // ---- one index ----
@@ -2590,11 +2591,23 @@ search_run::response search_run::route_es(request& r)
     }
     if (action == "_refresh" || action == "_flush" || action == "_forcemerge")
     {
-        if (auto e = auth("indexes.get", uid))
-            return *e;
-        if (!find_index(uid))
-            return fail(404, "index_not_found_exception", "no such index [" + uid + "]");
-        return es_wait(r, es_pending(uid), [this, r] { return es_out(r, 200, "{\"_shards\":" + shards_json() + "}"); });
+        // The target is an index expression as Elasticsearch reads it: _all, a pattern, a comma list or an alias.
+        es_error err;
+        const auto targets = es_targets(uid, err, true);
+        if (err.status == 404)
+            return es_fail(r, err);
+        std::vector<uint64_t> waits;
+        for (api_index* ix : targets)
+        {
+            if (auto e = auth("indexes.get", ix->uid))
+                return *e;
+            for (const uint64_t u : es_pending(ix->uid))
+                waits.push_back(u);
+        }
+        if (targets.empty())
+            if (auto e = auth("indexes.get"))
+                return *e;
+        return es_wait(r, waits, [this, r] { return es_out(r, 200, "{\"_shards\":" + shards_json() + "}"); });
     }
     if (action == "_doc" || action == "_create" || action == "_source" || action == "_update")
         return es_document(r, w, authed, uid, params);
