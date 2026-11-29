@@ -936,6 +936,12 @@ constexpr family mesh_peer_handshake{"socketley_mesh_peer_handshake_age_seconds"
 constexpr family mesh_peer_path{"socketley_mesh_peer_path", kind::gauge,
                                 "How a node reaches a peer: 0 not at all, 1 directly, 3 through the relay."};
 
+constexpr field sql_fields[] = {
+    counter("accepted", "socketley_sql_accepted_total", "Client connections a sql runtime took."),
+    counter("refused", "socketley_sql_refused_total", "Client connections and statements a sql runtime refused."),
+    gauge("clients", "socketley_sql_clients", "Client connections a sql runtime holds.", merge::sum),
+};
+
 constexpr field mesh_fields[] = {
     // A node's peers by name, the 256 with the most traffic, which the node itself holds its figures to.
     field{"peer_rx_", mesh_peer_rx, "peer", {}, merge::sum, true},
@@ -1012,6 +1018,7 @@ constexpr type_entry entries[] = {
     {runtime_stream, stream_fields,
      {"socketley_stream_stat", kind::untyped, "A stream runtime's other stats figures, by name."}},
     {runtime_mesh, mesh_fields, {"socketley_mesh_stat", kind::untyped, "A mesh runtime's other stats figures, by name."}},
+    {runtime_sql, sql_fields, {"socketley_sql_stat", kind::untyped, "A sql runtime's other stats figures, by name."}},
 };
 
 // Each type's keys sorted, for the one lookup a figure costs; built once, on first use, by whichever thread comes.

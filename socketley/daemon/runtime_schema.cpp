@@ -13,7 +13,7 @@ namespace
 {
 
 // The types a flag is offered for, one letter each: Server, Client, Proxy, cache (K), sTorage, Dns, sYnc, Idp, dB, Mqtt,
-// mail (E), tunnel (U), metRics, mcp (X), Web, stream (L, for log), searcH, mesh (N, for network).
+// mail (E), tunnel (U), metRics, mcp (X), Web, stream (L, for log), searcH, mesh (N, for network), sQl.
 struct row
 {
     std::string_view flag, types, kind, label, help, section, choices = {}, placeholder = {}, aliases = {};
@@ -22,43 +22,43 @@ struct row
 
 constexpr row rows[] = {
     // ── basics ──────────────────────────────────────────────────────────────
-    {"-p", "SCPKTDIBMEURXWLHN", "int", "Port", "The port it listens on (a client: the port of its target).", "Basics", {}, "8080"},
-    {"-s", "SCPKTDIBMEURXWLHN", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
+    {"-p", "SCPKTDIBMEURXWLHNQ", "int", "Port", "The port it listens on (a client: the port of its target).", "Basics", {}, "8080"},
+    {"-s", "SCPKTDIBMEURXWLHNQ", "switch", "Start now", "Start it as soon as it is made.", "Basics"},
     {"-g", "SCPKTDME", "text", "Group", "Puts it in a group; a proxy with --backend @group reaches every member.", "Basics", {}, "web", "--group"},
-    {"--lua", "SCPKTMEXDHLN", "path", "Lua script", "A script with the runtime's callbacks, run at start.", "Basics", {}, "/etc/socketley/app.lua"},
+    {"--lua", "SCPKTMEXDHLNQ", "path", "Lua script", "A script with the runtime's callbacks, run at start.", "Basics", {}, "/etc/socketley/app.lua"},
     {"--lua-ffi", "SCPKTMEXWHL", "switch", "Lua FFI", "Let the script require(\"ffi\"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process.", "Basics"},
-    {"--test", "SCPKTDIBMEURXWLHN", "switch", "Dry run", "Check the type, the name and every flag, and keep nothing.", "Basics", {}, {}, {}, true},
+    {"--test", "SCPKTDIBMEURXWLHNQ", "switch", "Dry run", "Check the type, the name and every flag, and keep nothing.", "Basics", {}, {}, {}, true},
 
     // ── network ─────────────────────────────────────────────────────────────
-    {"--bind", "SPKTDIBMEURXWLHN", "text", "Bind address", "Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
-    {"--listen", "SPKT", "text", "Unix socket", "Listen on a unix socket instead of a port.", "Network", {}, "unix:/run/socketley/app.sock"},
-    {"--shards", "SPKTDIBMEXWLN", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
-    {"--domain", "SPKTIBEURXWLDHN", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
-    {"--cpus", "SCPKTDIBMERXWLHN", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
+    {"--bind", "SPKTDIBMEURXWLHNQ", "text", "Bind address", "Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it.", "Network", {}, "127.0.0.1"},
+    {"--listen", "SPKTQ", "text", "Unix socket", "Listen on a unix socket instead of a port.", "Network", {}, "unix:/run/socketley/app.sock"},
+    {"--shards", "SPKTDIBMEXWLNQ", "int", "Shards", "Worker processes sharing the port: the way one runtime uses more than one core.", "Network", {}, "4"},
+    {"--domain", "SPKTIBEURXWLDHNQ", "list", "Names", "The names it is reached by through the entrance; empty for its own name.", "Network", {}, "chat, api.example.com"},
+    {"--cpus", "SCPKTDIBMERXWLHNQ", "text", "CPUs", "The CPUs its I/O may run on, as 0-3,6.", "Network", {}, "0-3"},
 
     // ── TLS ─────────────────────────────────────────────────────────────────
-    {"--tls", "SCPKTMEDLN", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
-    {"--cert", "SCPKTMEDLN", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
-    {"--key", "SCPKTMEDLN", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
-    {"--ca", "SCPKTML", "path", "CA", "On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against.", "TLS", {}, "/etc/ssl/ca.pem"},
+    {"--tls", "SCPKTMEDLNQ", "switch", "TLS", "Encrypt its transport: terminate TLS on its port, or dial over it.", "TLS"},
+    {"--cert", "SCPKTMEDLNQ", "path", "Certificate", "The PEM certificate (chain allowed) a listener presents.", "TLS", {}, "/etc/ssl/site.pem"},
+    {"--key", "SCPKTMEDLNQ", "path", "Key", "The PEM key of the certificate.", "TLS", {}, "/etc/ssl/site.key"},
+    {"--ca", "SCPKTMLQ", "path", "CA", "On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against.", "TLS", {}, "/etc/ssl/ca.pem"},
     {"--acme", "SPKT", "list", "ACME names", "Names to get a Let's Encrypt certificate for, renewed by itself.", "TLS", {}, "example.com, www.example.com"},
     {"--acme-email", "SPKT", "text", "ACME e-mail", "The address the CA writes to about the certificate.", "TLS", {}, "ops@example.com"},
 
     // ── limits ──────────────────────────────────────────────────────────────
-    {"--max-connections", "SPKTIBMEXWLHN", "int", "Max connections", "The most clients at once.", "Limits", {}, "10000", "--max-conn"},
-    {"--rate-limit", "SPKDWIBRXH", "int", "Rate limit", "Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429.", "Limits", {}, "100"},
+    {"--max-connections", "SPKTIBMEXWLHNQ", "int", "Max connections", "The most clients at once.", "Limits", {}, "10000", "--max-conn"},
+    {"--rate-limit", "SPKDWIBRXHQ", "int", "Rate limit", "Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429.", "Limits", {}, "100"},
     {"--global-rate-limit", "SPKWIBRXH", "int", "Global rate limit", "Messages a second over all connections; an HTTP runtime's requests.", "Limits", {}, "10000"},
     {"--memory", "SCPKTDIBMEURXWLHN", "size", "Memory limit", "The most memory its processes may hold, held by its cgroup; max for none.", "Limits", {}, "256M"},
     {"--cpu", "SCPKTDIBMEURXWLHN", "text", "CPU limit", "The cores its processes may use, held by its cgroup, as 0.5; max for none.", "Limits", {}, "0.5"},
     {"--congestion", "SPKTIBMEURXWLHN", "text", "Congestion control", "The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss.", "Limits", {}, "bbr"},
-    {"--idle-timeout", "SPKTLD", "duration", "Idle timeout", "Close a connection that has received nothing for this long; off unless given.", "Limits", {}, "5m"},
-    {"--read-buffer", "SCPKT", "size", "Read buffer", "How much data may pile up from one connection before it is refused; 1M unless given.", "Limits", {}, "1M"},
-    {"--write-buffer", "SCPKTM", "size", "Write buffer", "How much unsent data may queue up for one connection before it is dropped; 8M unless given.", "Limits", {}, "8M"},
-    {"--drain", "SPKT", "switch", "Drain on stop", "Finish what is in flight before stopping.", "Limits"},
+    {"--idle-timeout", "SPKTLDQ", "duration", "Idle timeout", "Close a connection that has received nothing for this long; off unless given.", "Limits", {}, "5m"},
+    {"--read-buffer", "SCPKTQ", "size", "Read buffer", "How much data may pile up from one connection before it is refused; 1M unless given.", "Limits", {}, "1M"},
+    {"--write-buffer", "SCPKTMQ", "size", "Write buffer", "How much unsent data may queue up for one connection before it is dropped; 8M unless given.", "Limits", {}, "8M"},
+    {"--drain", "SPKTQ", "switch", "Drain on stop", "Finish what is in flight before stopping.", "Limits"},
     {"--reconnect", "C", "int", "Reconnect", "Reconnect with backoff when the connection drops: the most attempts, 0 for no limit.", "Limits", {}, "0"},
 
     // ── output ──────────────────────────────────────────────────────────────
-    {"--log", "SCPKTDMEURXWLHN", "path", "State log", "A file it appends each state change to.", "Output", {}, "/var/log/socketley/app.log"},
+    {"--log", "SCPKTDMEURXWLHNQ", "path", "State log", "A file it appends each state change to.", "Output", {}, "/var/log/socketley/app.log"},
     {"-w", "SC", "path", "Message file", "A file every received message is written to.", "Output", {}, "/var/log/socketley/msgs"},
     {"-b", "SC", "switch", "Print messages", "Print every received message.", "Output"},
     {"-bp", "SC", "switch", "…with name", "Print them with the runtime's name before each.", "Output"},
@@ -341,6 +341,24 @@ constexpr row rows[] = {
     {"--archive", "R", "text", "Archive", "An S3 bucket every finished block is copied to, so it outlives --keep.", "Archive", {}, "https://s3.example.com/metrics/home"},
     {"--archive-credentials", "R", "path", "Archive keys", "A file with the bucket's access_key and secret_key, in the form sync reads.", "Archive", {}, "/etc/socketley/metrics.s3"},
 
+    // ── sql ─────────────────────────────────────────────────────────────────
+    {"--protocol", "Q", "choice", "Protocol", "What the port and the servers behind it speak.", "SQL", "postgres,mysql"},
+    {"--backend", "Q", "list", "Servers", "The database servers: host:port, unix:/path, a runtime or @group; the pooler finds the primary itself.", "SQL", {}, "10.0.0.5:5432, 10.0.0.6:5432"},
+    {"--backend-timeout", "Q", "duration", "Server timeout", "How long connecting and signing in to a server may take; 2s unless given.", "SQL", {}, "2s"},
+    {"--health-check", "Q", "choice", "Health check", "Check the servers by connecting, or by asking each its role (pg_is_in_recovery, @@read_only).", "SQL", "tcp,query"},
+    {"--health-interval", "Q", "duration", "Every", "Time between two checks of a server.", "SQL", {}, "5s"},
+    {"--health-threshold", "Q", "int", "Failures", "Failed checks before a server is out.", "SQL", {}, "3"},
+    {"--pool", "Q", "choice", "Pooling", "How long a client keeps a server connection: its session, its transaction or its statement.", "SQL", "session,transaction,statement"},
+    {"--pool-size", "Q", "int", "Pool size", "Server connections for each database and user, shared by every shard; 20 unless given.", "SQL", {}, "20"},
+    {"--users", "Q", "path", "Users", "The client accounts, as `socketley sql passwd` writes them: a scrypt hash and the SCRAM fields.", "SQL", {}, "/etc/socketley/pg.users"},
+    {"--credentials", "Q", "path", "Credentials", "The passwords the pooler signs in to the servers with, user:password a line, read again when it changes.", "SQL", {}, "/etc/socketley/pg.credentials"},
+    {"--idp", "Q", "text", "Identity provider", "The idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket.", "SQL", {}, "auth"},
+    {"--idp-audience", "Q", "list", "Token clients", "The idp's clients whose access tokens it takes.", "SQL", {}, "psql"},
+    {"--databases", "Q", "path", "Databases", "Databases, aliases and per-database pool settings, a line each, read again when it changes.", "SQL", {}, "/etc/socketley/pg.databases"},
+    {"--rules", "Q", "path", "Rules", "Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes.", "SQL", {}, "/etc/socketley/pg.rules"},
+    {"--query-timeout", "Q", "duration", "Query timeout", "The longest a statement may run, its wait for a server included; 0 for no bound.", "SQL", {}, "30s"},
+    {"--slow", "Q", "duration", "Slow log", "Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none.", "SQL", {}, "1s"},
+
     // ── mqtt ────────────────────────────────────────────────────────────────
     {"--users", "M", "path", "Users", "Password accounts, one user:hash per line, as `socketley mqtt passwd` writes them.", "MQTT", {}, "/etc/socketley/mqtt.users"},
     {"--idp", "M", "text", "Identity provider", "The idp runtime whose access tokens sign clients in, given as the password; a connection ends with its sign-in.", "MQTT", {}, "auth"},
@@ -589,6 +607,10 @@ constexpr state_key_row state_keys[] = {
     {"--every", "every"},
     {"--repositories", "repositories"},
     {"--users", "users"},
+    {"--pool", "pool"},
+    {"--pool-size", "pool_size"},
+    {"--databases", "databases"},
+    {"--slow", "slow"},
     {"--acl", "acl"},
     {"--routes", "routes"},
     {"--ws", "ws_port"},
@@ -701,7 +723,7 @@ constexpr std::pair<char, runtime_type> letters[] = {
     {'D', runtime_dns},    {'Y', runtime_sync},   {'I', runtime_idp},   {'B', runtime_db},     {'M', runtime_mqtt},
     {'E', runtime_mail},   {'U', runtime_tunnel}, {'R', runtime_metrics}, {'X', runtime_mcp},
     {'W', runtime_web},    {'L', runtime_stream},
-    {'H', runtime_search}, {'N', runtime_mesh},
+    {'H', runtime_search}, {'N', runtime_mesh}, {'Q', runtime_sql},
 };
 
 char letter_of(runtime_type type)

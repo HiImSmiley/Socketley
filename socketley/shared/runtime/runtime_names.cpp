@@ -145,6 +145,7 @@ bool speaks_http(const runtime_instance& rt)
         case runtime_mqtt:
         case runtime_mail:
         case runtime_stream:
+        case runtime_sql:
             return false;
     }
     // A registered type speaks what its manifest says, which is not HTTP behind the entrance.

@@ -38,6 +38,7 @@
 #include "../runtime/stream/stream_instance.h"
 #include "../runtime/search/search_instance.h"
 #include "../runtime/mesh/mesh_instance.h"
+#include "../runtime/sql/sql_instance.h"
 #include "../shared/ipc/stream_command.h"
 #include "../shared/util/duration_parse.h"
 #include "../shared/persist/replaced_file.h"
@@ -7492,6 +7493,12 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     result = parse_mesh_flags(static_cast<mesh_instance*>(instance), pa, i, name);
                     break;
                 }
+                case runtime_sql:
+                    // A sql runtime reads its flags when it starts; its files it reads again when they change.
+                    if (refused_at_start("a sql runtime", pa.args[i]))
+                        return 1;
+                    result = parse_sql_flags(static_cast<sql_instance*>(instance), pa, i, name);
+                    break;
                 default:
                     // A registered type's fields reach its worker at the next
                     // start, which is when the config frame is built.
@@ -10122,7 +10129,8 @@ bool daemon_handler::serve_map_request(const std::string& op,
         if (cfg.type == runtime_sync || cfg.type == runtime_idp || cfg.type == runtime_db ||
             cfg.type == runtime_mqtt || cfg.type == runtime_mail || cfg.type == runtime_tunnel ||
             cfg.type == runtime_metrics || cfg.type == runtime_mcp || cfg.type == runtime_web ||
-            cfg.type == runtime_stream || cfg.type == runtime_search || cfg.type == runtime_mesh)
+            cfg.type == runtime_stream || cfg.type == runtime_search || cfg.type == runtime_mesh ||
+            cfg.type == runtime_sql)
             inst->mark_out_of_process();
         inst->set_lua_created(true);
         inst->set_child_policy(

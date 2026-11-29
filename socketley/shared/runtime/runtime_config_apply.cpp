@@ -21,6 +21,8 @@
 #include "../../runtime/stream/stream_instance.h"
 #include "../../runtime/search/search_instance.h"
 #include "../../runtime/mesh/mesh_instance.h"
+#include "../../runtime/sql/sql_instance.h"
+#include "../net/service_mesh_defaults.h"
 #include "../../runtime/mqtt/mqtt_instance.h"
 #include "../../runtime/mail/mail_instance.h"
 
@@ -332,6 +334,49 @@ void apply_web_config(web_instance& wb, const runtime_config& cfg, bool by_prese
         wb.set_backend(cfg.backends.empty() ? std::string() : cfg.backends.front());
     if (asked("fastcgi_root", !cfg.fcgi_remote_root.empty()))
         wb.set_fastcgi_root(cfg.fcgi_remote_root);
+}
+
+void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_presence)
+{
+    auto asked = [&](std::string_view key, bool nondefault) {
+        return by_presence ? cfg.has(key) : nondefault;
+    };
+    if (sql_instance::protocol p{}; asked("protocol", cfg.sql_protocol != "postgres") && sql_instance::protocol_of(cfg.sql_protocol, p))
+        sq.set_protocol(p);
+    if (asked("backends", !cfg.backends.empty()))
+    {
+        sq.clear_backends();
+        for (const auto& b : cfg.backends)
+            sq.add_backend(b);
+    }
+    if (asked("backend_timeout", cfg.backend_timeout != socketley::service_mesh_defaults::backend_timeout))
+        sq.set_backend_timeout(cfg.backend_timeout);
+    if (asked("health_check", cfg.sql_health_check != "query"))
+        sq.set_health_check(cfg.sql_health_check == "tcp" ? sql_instance::health::tcp : sql_instance::health::query);
+    if (asked("health_interval", cfg.health_interval != socketley::service_mesh_defaults::health_interval))
+        sq.set_health_interval(cfg.health_interval);
+    if (asked("health_threshold", cfg.health_threshold != socketley::service_mesh_defaults::health_threshold))
+        sq.set_health_threshold(cfg.health_threshold);
+    if (sql_instance::pool_mode m{}; asked("pool", cfg.sql_pool != "session") && sql_instance::pool_of(cfg.sql_pool, m))
+        sq.set_pool(m);
+    if (asked("pool_size", cfg.sql_pool_size != 20))
+        sq.set_pool_size(cfg.sql_pool_size);
+    if (asked("users", !cfg.sql_users.empty()))
+        sq.set_users_path(cfg.sql_users);
+    if (asked("credentials", !cfg.sql_credentials.empty()))
+        sq.set_credentials_path(cfg.sql_credentials);
+    if (asked("databases", !cfg.sql_databases.empty()))
+        sq.set_databases_path(cfg.sql_databases);
+    if (asked("rules", !cfg.sql_rules.empty()))
+        sq.set_rules_path(cfg.sql_rules);
+    if (asked("query_timeout", cfg.sql_query_timeout_s != 0))
+        sq.set_query_timeout(cfg.sql_query_timeout_s);
+    if (asked("slow", cfg.sql_slow_ms != 1000))
+        sq.set_slow_ms(cfg.sql_slow_ms);
+    if (asked("idp", !cfg.idp.empty()))
+        sq.set_idp(cfg.idp);
+    if (asked("idp_audience", !cfg.idp_audience.empty()))
+        sq.set_idp_audience(cfg.idp_audience);
 }
 
 void apply_search_config(search_instance& se, const runtime_config& cfg, bool by_presence)
@@ -1064,6 +1109,9 @@ bool apply_typed_config(runtime_instance& rt, const runtime_config& cfg, bool by
             break;
         case runtime_mesh:
             apply_mesh_config(static_cast<mesh_instance&>(rt), cfg, by_presence);
+            break;
+        case runtime_sql:
+            apply_sql_config(static_cast<sql_instance&>(rt), cfg, by_presence);
             break;
     }
 

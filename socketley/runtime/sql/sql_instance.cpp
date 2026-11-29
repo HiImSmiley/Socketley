@@ -1,0 +1,116 @@
+#include "sql_instance.h"
+
+#include "sql_run.h"
+#include "../../shared/net/service_mesh_defaults.h"
+
+sql_instance::sql_instance(std::string_view name) : runtime_instance(runtime_sql, name)
+{
+    m_backend_timeout_s = socketley::service_mesh_defaults::backend_timeout;
+    m_health_interval_s = socketley::service_mesh_defaults::health_interval;
+    m_health_threshold = socketley::service_mesh_defaults::health_threshold;
+}
+
+sql_instance::~sql_instance() = default;
+
+bool sql_instance::protocol_of(std::string_view s, protocol& out)
+{
+    if (s == "postgres")
+        out = protocol::postgres;
+    else if (s == "mysql")
+        out = protocol::mysql;
+    else
+        return false;
+    return true;
+}
+
+const char* sql_instance::pool_name(pool_mode m)
+{
+    switch (m)
+    {
+        case pool_mode::session:     return "session";
+        case pool_mode::transaction: return "transaction";
+        case pool_mode::statement:   return "statement";
+    }
+    return "session";
+}
+
+bool sql_instance::pool_of(std::string_view s, pool_mode& out)
+{
+    if (s == "session")
+        out = pool_mode::session;
+    else if (s == "transaction")
+        out = pool_mode::transaction;
+    else if (s == "statement")
+        out = pool_mode::statement;
+    else
+        return false;
+    return true;
+}
+
+std::string sql_instance::config_refusal() const
+{
+    if (m_backends.empty())
+        return "sql: give --backend, the database servers it pools: host:port, unix:/path, a runtime or @group\n";
+    for (const std::string* p : {&m_users, &m_credentials, &m_databases, &m_rules})
+        if (!p->empty() && p->front() != '/')
+            return "sql: --users, --credentials, --databases and --rules require absolute paths\n";
+    if (!m_idp.empty() && m_idp_audience.empty())
+        return "sql: --idp requires --idp-audience, the idp's clients whose tokens it takes\n";
+    if (m_pool_size == 0)
+        return "sql: --pool-size requires at least 1\n";
+    if (m_protocol == protocol::mysql)
+        return "sql: --protocol mysql is not served yet; this build pools Postgres\n";
+    return {};
+}
+
+bool sql_instance::serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload)
+{
+    return m_run && m_run->serve_deferred(ticket, target, payload);
+}
+
+void sql_instance::on_cqe(struct io_uring_cqe*)
+{
+    // Every completion belongs to the run, which is its own owner; nothing lands here.
+}
+
+bool sql_instance::setup(event_loop& loop)
+{
+    return m_run.setup("sql", *this, loop);
+}
+
+void sql_instance::teardown(event_loop&)
+{
+    m_run.teardown();
+}
+
+bool sql_instance::runs_drained()
+{
+    return m_run.drained();
+}
+
+void sql_instance::on_loop_turn()
+{
+    m_run.on_loop_turn();
+}
+
+size_t sql_instance::get_connection_count() const
+{
+    return m_run ? m_run->conn_count() : 0;
+}
+
+std::string sql_instance::stats_lines() const
+{
+    return m_run ? m_run->stats() : std::string();
+}
+
+void sql_instance::listen_addresses(std::vector<std::string>& out) const
+{
+    out.push_back("tcp:" + std::to_string(effective_port()));
+}
+
+uint16_t sql_instance::effective_port() const
+{
+    if (get_port())
+        return get_port();
+    return m_protocol == protocol::mysql ? 6033 : 6432;
+}

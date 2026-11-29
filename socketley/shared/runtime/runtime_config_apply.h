@@ -23,6 +23,7 @@ class mcp_instance;
 class web_instance;
 class stream_instance;
 class search_instance;
+class sql_instance;
 class mesh_instance;
 class runtime_instance;
 struct runtime_config;
@@ -66,6 +67,7 @@ void apply_mcp_config(mcp_instance& mc, const runtime_config& cfg, bool by_prese
 void apply_web_config(web_instance& wb, const runtime_config& cfg, bool by_presence = false);
 void apply_stream_config(stream_instance& sm, const runtime_config& cfg, bool by_presence = false);
 void apply_search_config(search_instance& se, const runtime_config& cfg, bool by_presence = false);
+void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_presence = false);
 void apply_mesh_config(mesh_instance& ms, const runtime_config& cfg, bool by_presence = false);
 void apply_mqtt_config(mqtt_instance& mq, const runtime_config& cfg, bool by_presence = false);
 void apply_mail_config(mail_instance& ml, const runtime_config& cfg, bool by_presence = false);
@@ -101,7 +103,7 @@ inline constexpr std::string_view live_config_keys[] = {
 
 // The types that read every setting of their own when they start, so a running one takes none of the keys above and
 // `edit` refuses its flags with --restart named (daemon_handler's edit).
-inline constexpr std::string_view start_only_types[] = {"tunnel", "metrics", "web", "stream", "search", "mesh"};
+inline constexpr std::string_view start_only_types[] = {"tunnel", "metrics", "web", "stream", "search", "mesh", "sql"};
 
 // A server's own fields. An upstream whose port is no port is said into `refusal` and the rest left unapplied when
 // one is given, and logged and skipped when not, since a restore has nobody to refuse to.

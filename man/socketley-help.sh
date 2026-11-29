@@ -243,7 +243,7 @@ cli_commands() {
 
     echo -e "${BOLD}create <type> <name> [flags]${NC}"
     echo "  Create a new runtime: server, client, proxy, cache, storage, dns, sync, idp, db,"
-    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, or a type"
+    echo "  mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or a type"
     echo "  registered by a manifest in the daemon's types directory"
     echo "  (/etc/socketley/types/ or ~/.config/socketley/types/), whose"
     echo "  schema keys become --<key> flags. See REGISTERED TYPES in man."
@@ -1243,6 +1243,20 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Verbs: nodes, approve, expire, forget, rename, key, member,    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   peers (a node's)                                             ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} No way direct: packets go through the coordination's relay.    ${CYAN}│${NC}"
+    echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
+    echo ""
+
+    echo -e "${CYAN}┌─────────────────────────────────────────────────────────────────┐${NC}"
+    echo -e "${CYAN}│${NC} ${BOLD}SQL${NC}                                                            ${CYAN}│${NC}"
+    echo -e "${CYAN}├─────────────────────────────────────────────────────────────────┤${NC}"
+    echo -e "${CYAN}│${NC} A Postgres pooler: many clients share a few server connections.${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --protocol postgres --backend host:port,... (roles found)      ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --pool session|transaction|statement --pool-size 20            ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --users file (sql passwd) --credentials file (user:password)   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --idp auth --idp-audience psql: tokens as passwords over TLS   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --databases file --rules file --query-timeout 30s --slow 1s    ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} --backend-timeout, --health-check tcp|query, --health-*        ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Without --tls it listens on 127.0.0.1 unless --bind says so.   ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""
 
@@ -4217,7 +4231,7 @@ sdk_node() {
 plain_help() {
     cat <<'EOF'
 socketley — a daemon for long-living network runtimes (server, client, proxy, cache, storage, dns, sync, idp,
-db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh)
+db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql)
 
 USAGE
   socketley <command> [options]
@@ -4228,7 +4242,7 @@ USAGE
 
 RUNTIMES
   create <type> <name> [flags]   create a server, client, proxy, cache, storage, dns, sync, idp,
-                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, or a manifest-registered
+                                 db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql, or a manifest-registered
                                  type (man: REGISTERED TYPES)
   start|stop|restart <name>      lifecycle
   remove <name>                  remove a runtime

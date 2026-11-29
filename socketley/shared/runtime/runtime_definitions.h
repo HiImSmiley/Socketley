@@ -30,7 +30,8 @@ enum runtime_type : uint8_t
     runtime_web     = 14,
     runtime_stream  = 15,
     runtime_search  = 16,
-    runtime_mesh    = 17
+    runtime_mesh    = 17,
+    runtime_sql     = 18
 };
 
 // The names, once.  Five places had this switch -- lua_context,

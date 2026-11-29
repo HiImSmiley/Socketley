@@ -5,7 +5,7 @@ newoption { trigger = "sdk-runtimes", value = "mcp,web,...", description = "The 
 
 -- What the SDK leaves out: a type the factory cannot make is dead code the linker drops.
 local function sdk_without()
-    local all = { "cache", "server", "client", "proxy", "storage", "dns", "sync", "idp", "db", "mqtt", "mail", "tunnel", "metrics", "mcp", "web", "stream", "search", "mesh" }
+    local all = { "cache", "server", "client", "proxy", "storage", "dns", "sync", "idp", "db", "mqtt", "mail", "tunnel", "metrics", "mcp", "web", "stream", "search", "mesh", "sql" }
     local out = {}
     if not _OPTIONS["sdk-runtimes"] then return out end
     local keep = {}

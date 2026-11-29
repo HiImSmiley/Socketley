@@ -34,6 +34,7 @@
 #include "../runtime/web/web_instance.h"
 #include "../runtime/stream/stream_instance.h"
 #include "../runtime/search/search_instance.h"
+#include "../runtime/sql/sql_instance.h"
 #include "../runtime/mesh/mesh_instance.h"
 #include "../shared/http/http_url.h"
 #include "../runtime/metrics/metrics_query.h"
@@ -618,7 +619,7 @@ static int parse_shared_flags(runtime_instance* instance, const parsed_args& pa,
             if (t != runtime_server && t != runtime_proxy && t != runtime_cache && t != runtime_storage &&
                 t != runtime_tunnel && t != runtime_mqtt && t != runtime_mail && t != runtime_db && t != runtime_idp &&
                 t != runtime_web && t != runtime_metrics && t != runtime_mcp && t != runtime_stream &&
-                t != runtime_search && t != runtime_mesh)
+                t != runtime_search && t != runtime_mesh && t != runtime_sql)
             {
                 flag_out() << "--congestion applies to a runtime that accepts TCP connections and sends on them: a "
                              "client, dns or sync runtime takes none\n";
@@ -4302,6 +4303,187 @@ static int refuse_running_trust(std::string_view flag)
     return 1;
 }
 
+// A duration that may be below a second: "<n>ms", or any of parse_duration_seconds' forms, at most a day.
+static bool parse_millis(std::string_view v, uint32_t& out)
+{
+    if (v.size() > 2 && v.ends_with("ms"))
+    {
+        uint32_t n = 0;
+        if (!socketley::parse_whole(v.substr(0, v.size() - 2), n) || n > 86400000u)
+            return false;
+        out = n;
+        return true;
+    }
+    uint64_t secs = 0;
+    if (v.empty() || parse_duration_seconds(v, 86400, secs) != duration_parse::ok)
+        return false;
+    out = static_cast<uint32_t>(secs * 1000);
+    return true;
+}
+
+int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::string_view /*name*/)
+{
+    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
+    if (const int taken = take_idp_pair(
+            pa, i, [&](std::string_view v) { sq->set_idp(v); }, [&](std::string_view v) { sq->set_idp_audience(v); });
+        taken >= 0)
+        return taken;
+    // A file flag's value, which must be absolute because the worker reads it from another directory.
+    auto path = [&](const char* usage, auto set) {
+        if (next.empty() || next.front() != '/')
+        {
+            flag_out() << usage;
+            return 1;
+        }
+        set(pa.args[++i]);
+        return 0;
+    };
+    switch (pa.hashes[i])
+    {
+        case fnv1a("--protocol"):
+        {
+            sql_instance::protocol p{};
+            if (!sql_instance::protocol_of(next, p))
+            {
+                flag_out() << "--protocol on a sql runtime requires postgres or mysql\n";
+                return 1;
+            }
+            ++i;
+            sq->set_protocol(p);
+            return 0;
+        }
+        // The same value form as the proxy's --backend: a comma list, a doubled comma no server.
+        case fnv1a("--backend"):
+        {
+            if (next.empty())
+            {
+                flag_out() << "--backend requires a value\n";
+                return 1;
+            }
+            std::string_view list = pa.args[++i];
+            sq->clear_backends();
+            while (!list.empty())
+                if (const std::string_view one = socketley::take_item(list); !one.empty())
+                    sq->add_backend(one);
+            return 0;
+        }
+        case fnv1a("--backend-timeout"):
+        {
+            if (next.empty())
+            {
+                flag_out() << "--backend-timeout requires a value\n";
+                return 1;
+            }
+            uint64_t secs;
+            if (!parse_duration_flag("backend-timeout", pa.args[++i], std::numeric_limits<int>::max(), secs))
+                return 1;
+            sq->set_backend_timeout(static_cast<int>(secs));
+            return 0;
+        }
+        case fnv1a("--health-check"):
+            if (next == "tcp")
+                sq->set_health_check(sql_instance::health::tcp);
+            else if (next == "query")
+                sq->set_health_check(sql_instance::health::query);
+            else
+            {
+                flag_out() << "--health-check on a sql runtime requires tcp or query\n";
+                return 1;
+            }
+            ++i;
+            return 0;
+        case fnv1a("--health-interval"):
+        {
+            if (next.empty())
+            {
+                flag_out() << "--health-interval requires a value\n";
+                return 1;
+            }
+            uint64_t secs;
+            if (!parse_duration_flag("health-interval", pa.args[++i], std::numeric_limits<int>::max(), secs))
+                return 1;
+            if (secs == 0)
+            {
+                flag_out() << "invalid health-interval value\n";
+                return 1;
+            }
+            sq->set_health_interval(static_cast<int>(secs));
+            return 0;
+        }
+        case fnv1a("--health-threshold"):
+        {
+            int n = 0;
+            if (next.empty() || !socketley::parse_whole(next, n) || n < 1)
+            {
+                flag_out() << "--health-threshold requires a positive number\n";
+                return 1;
+            }
+            ++i;
+            sq->set_health_threshold(n);
+            return 0;
+        }
+        case fnv1a("--pool"):
+        {
+            sql_instance::pool_mode m{};
+            if (!sql_instance::pool_of(next, m))
+            {
+                flag_out() << "--pool requires session, transaction or statement\n";
+                return 1;
+            }
+            ++i;
+            sq->set_pool(m);
+            return 0;
+        }
+        case fnv1a("--pool-size"):
+        {
+            uint32_t n = 0;
+            if (next.empty() || !socketley::parse_whole(next, n) || n < 1 || n > 10000)
+            {
+                flag_out() << "--pool-size requires the server connections of each database and user, 1 to 10000\n";
+                return 1;
+            }
+            ++i;
+            sq->set_pool_size(n);
+            return 0;
+        }
+        case fnv1a("--users"):
+            return path("--users requires the absolute path of a file socketley sql passwd writes\n",
+                        [&](std::string_view v) { sq->set_users_path(v); });
+        case fnv1a("--credentials"):
+            return path("--credentials requires the absolute path of a file of user:password lines\n",
+                        [&](std::string_view v) { sq->set_credentials_path(v); });
+        case fnv1a("--databases"):
+            return path("--databases requires the absolute path of a file with one database a line: name key=value...\n",
+                        [&](std::string_view v) { sq->set_databases_path(v); });
+        case fnv1a("--rules"):
+            return path("--rules requires the absolute path of a file with one rule a line: selection actions\n",
+                        [&](std::string_view v) { sq->set_rules_path(v); });
+        case fnv1a("--query-timeout"):
+        {
+            uint64_t secs = 0;
+            if (!take_duration(pa, i, 0, 86400,
+                               "--query-timeout requires how long a statement may run, up to 24h, as 30s; 0 for no bound\n",
+                               secs))
+                return 1;
+            sq->set_query_timeout(static_cast<uint32_t>(secs));
+            return 0;
+        }
+        case fnv1a("--slow"):
+        {
+            uint32_t ms = 0;
+            if (!parse_millis(next, ms))
+            {
+                flag_out() << "--slow requires how long a statement takes before it is logged, as 250ms or 1s; 0 for none\n";
+                return 1;
+            }
+            ++i;
+            sq->set_slow_ms(ms);
+            return 0;
+        }
+    }
+    return -1;
+}
+
 int parse_create_flag(runtime_instance* instance, runtime_type type, const parsed_args& pa, size_t& i, bool& autostart,
                       std::string& lua_script, runtime_manager* manager, std::string_view name)
 {
@@ -4327,6 +4509,7 @@ int parse_create_flag(runtime_instance* instance, runtime_type type, const parse
         case runtime_stream:  return parse_stream_flags(static_cast<stream_instance*>(instance), pa, i, name);
         case runtime_search:  return parse_search_flags(static_cast<search_instance*>(instance), pa, i, name);
         case runtime_mesh:    return parse_mesh_flags(static_cast<mesh_instance*>(instance), pa, i, name);
+        case runtime_sql:     return parse_sql_flags(static_cast<sql_instance*>(instance), pa, i, name);
         // A registered type's flags come from its manifest schema.
         default:              return type_manifest::parse_registered_flag(instance, pa, i);
     }

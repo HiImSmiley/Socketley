@@ -27878,8 +27878,124 @@ They are
 .B socketley_mesh_*
 in
 .BR /metrics .
+.SH SQL FLAGS
+A
+.B sql
+runtime is a pooler and proxy in front of Postgres servers that run
+elsewhere: their distribution, Patroni or a provider runs them, and the
+pooler follows their roles.
+Many client connections share a few server connections, held for a client's
+session, its transaction or its statement.
+Clients connect to it as to Postgres: psql, libpq, pgjdbc, psycopg, asyncpg,
+pgx and the others change their address and nothing else.
+.PP
+.nf
+.RS 4
+socketley create sql pg \-p 6432 \-\-protocol postgres \e
+    \-\-backend 10.0.0.5:5432,10.0.0.6:5432 \-\-pool transaction \e
+    \-\-pool\-size 20 \-\-users /etc/socketley/pg.users \e
+    \-\-credentials /etc/socketley/pg.credentials \-\-shards 4 \-s
+psql "host=127.0.0.1 port=6432 dbname=app user=alice"
+.RE
+.fi
+.PP
+Without
+.B \-\-tls
+the port answers on 127.0.0.1 alone, since statements and passwords then go in
+the clear;
+.B \-\-bind
+opens it to other machines.
+.TP
+.BI \-\-protocol " postgres" \fR|\fB mysql
+What the port and the servers behind it speak; postgres unless given.
+MySQL is not served by this build.
+.TP
+.BI \-p " port"
+The port clients connect to; 6432 for postgres unless given.
+.TP
+.BI \-\-backend " servers"
+The database servers, comma-separated:
+.IR host : port ,
+.BI unix: path\fR,
+a runtime's name or
+.BI @ group\fR.
+Each is asked its role, and writes go to the one that is not in recovery.
+.TP
+.BI \-\-backend\-timeout " duration"
+How long connecting and signing in to a server may take; 2s unless given,
+0 waits for ever.
+.TP
+.BI \-\-health\-check " tcp" \fR|\fB query
+How a server is checked: by connecting, or by asking it
+.B pg_is_in_recovery()
+(the default).
+.TP
+.BI \-\-health\-interval " duration"
+Time between two checks of a server; 5s unless given.
+.TP
+.BI \-\-health\-threshold " n"
+Failed checks before a server is out; 3 unless given.
+.TP
+.BI \-\-pool " session" \fR|\fB transaction\fR|\fB statement
+How long a client keeps a server connection when
+.B \-\-databases
+names nothing else: its session (the default), its transaction or its
+statement.
+.TP
+.BI \-\-pool\-size " n"
+Server connections for each database and user, shared out over the shards;
+20 unless given.
+.TP
+.BI \-\-users " file"
+The client accounts, as
+.B socketley sql passwd
+writes them: a scrypt hash and the SCRAM fields after it.
+.TP
+.BI \-\-credentials " file"
+The passwords the pooler signs in to the servers with,
+.IB user : password
+a line, the password after the first colon.
+.TP
+.BI \-\-idp " runtime" " \-\-idp\-audience " clients
+An idp runtime whose access tokens sign clients in, given as the password
+over TLS or the unix socket, and the clients whose tokens it takes.
+.TP
+.BI \-\-databases " file"
+The databases, their aliases and pool settings, a line each.
+.TP
+.BI \-\-rules " file"
+Rules by statement, a line each, the first that matches winning.
+.TP
+.BI \-\-query\-timeout " duration"
+The longest a statement may run, its wait for a server included; the client
+then gets SQLSTATE 57014.
+0, the default, sets no bound.
+.TP
+.BI \-\-slow " duration"
+A statement that takes longer is logged with its fingerprint; 1s unless given,
+as 250ms or 1s, and 0 for none.
+.PP
+The common flags
+.BR \-\-bind ,
+.BR \-\-shards ,
+.BR \-\-tls ,
+.BR \-\-cert ,
+.BR \-\-key ,
+.BR \-\-ca ,
+.BR \-\-max\-connections ,
+.BR \-\-idle\-timeout ,
+.BR \-\-rate\-limit ,
+.BR \-\-read\-buffer ,
+.BR \-\-write\-buffer ,
+.BR \-\-drain ,
+.BR \-\-lua ,
+.BR \-\-log ,
+.B \-\-cpus
+and
+.B \-\-domain
+mean what they mean everywhere.
 .SH REGISTERED TYPES
-A runtime type beyond the built-in eighteen is delivered as a manifest plus a
+A runtime type beyond the built-in nineteen is delivered as a manifest plus a
 worker binary.
 The manifest is a declarative file, never code.
 From it, the daemon learns the type's name, its worker executable and the schema of its configuration keys.

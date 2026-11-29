@@ -382,6 +382,14 @@ struct runtime_config
     uint64_t search_max_bytes = 0;
     std::string search_notify_targets;
     std::string search_schema;
+    // Sql (its servers, deadline and health figures in the proxy's fields above, its idp in idp/idp_audience)
+    std::string sql_protocol = "postgres";
+    std::string sql_health_check = "query";
+    std::string sql_pool = "session";
+    uint32_t sql_pool_size = 20;
+    std::string sql_users, sql_credentials, sql_databases, sql_rules;
+    uint32_t sql_query_timeout_s = 0;
+    uint32_t sql_slow_ms = 1000;
     bool web_lua_pages = false;
 
     // Metrics

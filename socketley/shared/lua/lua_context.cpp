@@ -3339,6 +3339,7 @@ void lua_context::register_bindings(runtime_instance* owner)
         case runtime_mail:
         case runtime_tunnel:
         case runtime_metrics:
+        case runtime_sql:
             // No verbs of their own yet.
             break;
         case runtime_web:
