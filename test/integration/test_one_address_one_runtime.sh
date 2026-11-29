@@ -197,6 +197,26 @@ ready_tcp 127.0.0.1 "$P_MIX" >/dev/null 2>&1 || true
 refused_naming "a proxy is refused off a server's port" oa_tcp oa_proxy \
     "$BIN" start oa_proxy
 
+# ─── 3b. A storage, whose listener takes SO_REUSEPORT as server and proxy do (57cf746ae) ──────────────────────────
+# So its worker started again after a kill binds beside the connections the killed one left; a second runtime on its
+# port, of either type, is refused before any bind, and the port keeps one listener.
+P_STG=$((SL_PORT_BASE+1855))
+STG_KEY=AKIAONEADDR000000001; STG_SEC=oneaddrsecretoneaddrsecretoneaddr00001
+create_ok "a storage on its port" "$BIN" create storage oa_stg -p "$P_STG" --dir "$SOCKETLEY_TMPD/stg1" \
+    --access-key "$STG_KEY" --secret-key "$STG_SEC"
+create_ok "a second storage on it" "$BIN" create storage oa_stg2 -p "$P_STG" --dir "$SOCKETLEY_TMPD/stg2" \
+    --access-key "$STG_KEY" --secret-key "$STG_SEC"
+create_ok "a server on it" "$BIN" create server oa_stgsrv -p "$P_STG"
+accepted "the storage starts" "$BIN" start oa_stg
+ready_tcp 127.0.0.1 "$P_STG" >/dev/null 2>&1 || true
+refused_naming "a second storage is refused off a storage's port" oa_stg oa_stg2 "$BIN" start oa_stg2
+refused_naming "and a server too" oa_stg oa_stgsrv "$BIN" start oa_stgsrv
+check "and the storage's port has one listener" "1" "$(listeners_on "$P_STG")"
+n=0; for _ in $(seq 1 10); do
+    [ "$(curl -s -o /dev/null -w '%{http_code}' --aws-sigv4 aws:amz:us-east-1:s3 -u "$STG_KEY:$STG_SEC" "http://127.0.0.1:$P_STG/")" = 200 ] && n=$((n + 1))
+done
+check "every S3 request reaches the storage that owns it" "10" "$n"
+
 # ─── 4. What must NOT be refused ────────────────────────────────────────────
 # Datagrams and streams are separate namespaces in the kernel: measured, both
 # came up and each heard only its own traffic.
