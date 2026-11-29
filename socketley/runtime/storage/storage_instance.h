@@ -225,7 +225,7 @@ public:
     request_sink* as_request_sink() override { return sink_or(this); }
 
 private:
-    bool open_listener(uint16_t port, bool reuseport, int& out_fd);
+    bool open_listener(uint16_t port, int& out_fd);
 
     std::string m_dir;
     bool        m_anonymous{false};

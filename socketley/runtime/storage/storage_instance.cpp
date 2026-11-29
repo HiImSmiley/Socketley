@@ -422,7 +422,7 @@ void storage_instance::on_cqe(struct io_uring_cqe*)
     // owes nothing.
 }
 
-bool storage_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
+bool storage_instance::open_listener(uint16_t port, int& out_fd)
 {
     const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0)
@@ -430,8 +430,10 @@ bool storage_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
 
     int opt = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    if (reuseport)
-        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+    // SO_REUSEPORT with one shard too, as server and proxy set it: a worker the daemon starts again after a kill binds
+    // beside the connections the killed one leaves behind, which keep its port in FIN-WAIT and the like (SO_REUSEADDR
+    // passes TIME-WAIT alone), and which inherited the option from its listener.
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
     // The buffers are left to the kernel: a body of gigabytes is what autotuning
     // is for, and the sizes a small-message runtime pins would cap it.
     socket_tuning::tcp_listener_defaults(fd, 0, 0);
@@ -446,17 +448,7 @@ bool storage_instance::open_listener(uint16_t port, bool reuseport, int& out_fd)
     addr.sin_addr.s_addr = bind_in_addr();
     addr.sin_port        = htons(port);
     prepare_bind(fd);
-    // A worker the daemon starts again after a kill finds its port held a moment longer by the one it replaces: that
-    // worker's ring lets go of the listening socket only once its writes in flight (a large PUT's) are over, which
-    // took past the restart on Linux 7.0, and the runtime failed for good (test_storage_notify). Asked again for up
-    // to 2 s; a port another program holds is refused after that, as before.
-    int bound = ::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-    for (int i = 0; bound < 0 && errno == EADDRINUSE && i < 40; ++i)
-    {
-        ::usleep(50000);
-        bound = ::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
-    }
-    if (bound < 0)
+    if (::bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) < 0)
     {
         LOG_ERROR(("storage: port " + std::to_string(port) + " could not be bound: " +
                    std::string(std::strerror(errno)) + low_port_note(port)).c_str());
@@ -709,7 +701,7 @@ bool storage_instance::setup(event_loop& loop)
         fd = r.fd;
         m_bound_listen_path = mine;
     }
-    else if (!open_listener(effective_port(), /*reuseport=*/get_shards() > 1, fd))
+    else if (!open_listener(effective_port(), fd))
     {
         m_graveyard.retire(std::move(run));
         return false;
