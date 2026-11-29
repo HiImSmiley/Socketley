@@ -308,7 +308,8 @@ elif step == "ext":
     say("a part of an encoding none decodes is NO [UNKNOWN-CTE]", "[UNKNOWN-CTE]" in r[-1], r)
     r = b.cmd("UID FETCH %d (EMAILID THREADID)" % u4)
     eid = re.search(r"EMAILID \((\w+)\)", r[0])
-    say("FETCH gives an EMAILID and a THREADID of NIL", eid is not None and "THREADID NIL" in r[0], r)
+    # The conversation the store keeps for it, as JMAP's threadId (01c2f74ef), no longer NIL.
+    say("FETCH gives an EMAILID and its THREADID", eid is not None and re.search(r"THREADID \(T\w+\)", r[0]) is not None, r)
     r = b.cmd("UID SEARCH EMAILID %s" % (eid.group(1) if eid else "x"))
     say("and SEARCH EMAILID finds that message alone", r[0].split()[2:] == [str(u4)], r)
     b.cmd("CREATE Work/2026/Q1")
