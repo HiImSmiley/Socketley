@@ -201,6 +201,9 @@ Three more come with the fleet:
 
 ### Fixed
 
+- search: the Elasticsearch API's `_forcemerge?wait_for_completion=false` answers its task, and `GET /_tasks/<id>`
+  and `GET /_tasks?actions=` report it, as VectorDBBench and Rally poll them; the call was answered as if it had waited,
+  without a task, and `_tasks` refused.
 - search: a `function_score` decay (`gauss`, `exp`, `linear`) over a `geo_point` field scores by the distance from its
   origin (`"lat, lon"`, `{lat, lon}`, `[lon, lat]`; scale and offset as `500km`, `10mi`), as Rally's geonames track
   asks; it was answered `400` (the origin read as a date) before.

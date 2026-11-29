@@ -491,6 +491,30 @@ search_run::response search_run::es_wait(const request& r, std::vector<uint64_t>
     return out;
 }
 
+bool search_run::es_ended(const std::vector<uint64_t>& tasks) const
+{
+    return std::all_of(tasks.begin(), tasks.end(), [&](uint64_t u) {
+        const auto it = m_task_by_uid.find(u);
+        return it == m_task_by_uid.end() || it->second->status == "succeeded" || it->second->status == "failed" ||
+               it->second->status == "canceled";
+    });
+}
+
+search_run::response search_run::es_settle(const request& r, std::vector<uint64_t> waits, bool merge,
+                                           const std::map<std::string, std::string>& params)
+{
+    if (const auto it = params.find("wait_for_completion"); merge && it != params.end() && it->second == "false")
+    {
+        // The task is kept until it is asked for once done, at most 1,000 of them.
+        if (m_es_merges.size() >= 1000)
+            m_es_merges.erase(m_es_merges.begin());
+        const uint64_t id = m_es_merge_next++;
+        m_es_merges[id] = std::move(waits);
+        return es_out(r, 200, "{\"task\":" + q(m_es_cluster_uuid.substr(0, 22) + ":" + std::to_string(id)) + "}");
+    }
+    return es_wait(r, waits, [this, r] { return es_out(r, 200, "{\"_shards\":" + shards_json() + "}"); });
+}
+
 std::vector<uint64_t> search_run::es_pending(const std::string& uid) const
 {
     std::vector<uint64_t> out;
@@ -2469,7 +2493,47 @@ search_run::response search_run::route_es(request& r)
         for (const auto& [uid, ix] : m_indexes)
             for (const uint64_t u : es_pending(uid))
                 waits.push_back(u);
-        return es_wait(r, waits, [this, r] { return es_out(r, 200, "{\"_shards\":" + shards_json() + "}"); });
+        return es_settle(r, std::move(waits), first == "_forcemerge", params);
+    }
+    // The tasks of force-merges told not to wait, as a client polls them (VectorDBBench, Rally's merges' wait).
+    if (first == "_tasks" && m == "GET")
+    {
+        if (auto e = auth("indexes.get"))
+            return *e;
+        const std::string node = m_es_cluster_uuid.substr(0, 22);
+        const auto task_json = [&](uint64_t id) {
+            return "{\"node\":" + q(node) + ",\"id\":" + std::to_string(id) +
+                   ",\"type\":\"transport\",\"action\":\"indices:admin/forcemerge\",\"description\":\"Force-merge indices\","
+                   "\"start_time_in_millis\":0,\"running_time_in_nanos\":0,\"cancellable\":false}";
+        };
+        if (p.size() >= 2)
+        {
+            const size_t colon = p[1].rfind(':');
+            const uint64_t id = colon == std::string::npos ? 0 : std::strtoull(p[1].c_str() + colon + 1, nullptr, 10);
+            const auto it = m_es_merges.find(id);
+            if (it == m_es_merges.end())
+                return fail(404, "resource_not_found_exception",
+                            "task [" + p[1] + "] isn't running and hasn't stored its results");
+            const bool done = es_ended(it->second);
+            const std::string body = "{\"completed\":" + std::string(done ? "true" : "false") + ",\"task\":" +
+                                     task_json(id) +
+                                     (done ? ",\"response\":{\"_shards\":" + shards_json() + "}}" : std::string("}"));
+            if (done)
+                m_es_merges.erase(it);
+            return ok(body);
+        }
+        // The running ones, all of them force-merges; another action asked for lists none.
+        const auto act = params.find("actions");
+        const bool merges = act == params.end() || pattern_matches(act->second, "indices:admin/forcemerge") ||
+                            act->second.find("forcemerge") != std::string::npos;
+        std::string tasks;
+        if (merges)
+            for (const auto& [id, waits] : m_es_merges)
+                if (!es_ended(waits))
+                    tasks += (tasks.empty() ? "" : ",") + q(node + ":" + std::to_string(id)) + ":" + task_json(id);
+        return ok(tasks.empty() ? std::string("{\"nodes\":{}}")
+                                : "{\"nodes\":{" + q(node) + ":{\"name\":" + q(std::string(m_owner.get_name())) +
+                                      ",\"tasks\":{" + tasks + "}}}}");
     }
     // _all is the index expression of every index before an action, never an index of its own.
     if (first.starts_with('_') && !(first == "_all" && p.size() >= 2))
@@ -2704,7 +2768,7 @@ search_run::response search_run::route_es(request& r)
         if (targets.empty())
             if (auto e = auth("indexes.get"))
                 return *e;
-        return es_wait(r, waits, [this, r] { return es_out(r, 200, "{\"_shards\":" + shards_json() + "}"); });
+        return es_settle(r, std::move(waits), action == "_forcemerge", params);
     }
     if (action == "_doc" || action == "_create" || action == "_source" || action == "_update")
         return es_document(r, w, authed, uid, params);

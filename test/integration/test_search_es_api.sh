@@ -21,6 +21,8 @@
 #   * _nodes/stats without the JVM section Rally and Metricbeat read (Rally's race stops with KeyError 'jvm')
 #   * _refresh or _forcemerge over _all, a comma list or a pattern refused (Rally's force-merge, OpenSearch
 #     Benchmark's refresh), or a bare DELETE /_all taken as every index
+#   * a force-merge with wait_for_completion=false answered without its task, or the task not found done
+#     (VectorDBBench's optimize, Rally's wait for merges)
 #   * a day index past --keep kept, or one in the future dropped
 #   * a wrong Basic password answered as anything but 401 security_exception
 set -uo pipefail
@@ -89,6 +91,10 @@ same "an index pattern" "$(E POST '/logs-*/_search' --data '{"query":{"match":{"
 same "refresh and force-merge over an index expression, as Rally and OpenSearch Benchmark send them" \
     "$(E POST /_all/_refresh -o /dev/null -w '%{http_code}') $(E POST '/logs-a,logs-b/_forcemerge?max_num_segments=1' -o /dev/null -w '%{http_code}') $(E POST '/logs-*/_refresh' -o /dev/null -w '%{http_code}') $(E POST /logs-a,nope/_refresh | jq_py 'print(d["status"])')" \
     "200 200 200 404"
+tid=$(E POST '/logs-a/_forcemerge?max_num_segments=1&wait_for_completion=false' | jq_py 'print(d["task"])')
+same "a force-merge told not to wait answers its task, which _tasks reports done, and lists none running" \
+    "$(E GET "/_tasks/$tid" | jq_py 'print(d["completed"], d["task"]["action"], "_shards" in d["response"])') $(E GET '/_tasks?actions=*forcemerge*' | jq_py 'print(d["nodes"])')" \
+    "True indices:admin/forcemerge True {}"
 same "a bare /_all names no index: DELETE /_all refused, every index kept" \
     "$(E DELETE /_all | jq_py 'print(d["status"])') $(E HEAD /logs-a -o /dev/null -w '%{http_code}') $(E HEAD /logs-b -o /dev/null -w '%{http_code}')" "400 200 200"
 same "highlight" "$(S '{"query":{"match":{"msg":"disk"}},"highlight":{"fields":{"msg":{}}}}' | jq_py 'print([h.get("highlight") for h in d["hits"]["hits"]][:2])')" "[{'msg': ['<em>disk</em> almost full']}, {'msg': ['<em>disk</em> full on node seven']}]"
@@ -143,4 +149,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 55 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 56 ] || exit 1

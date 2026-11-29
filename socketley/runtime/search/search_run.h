@@ -459,6 +459,12 @@ private:
     response es_fail(const request& r, const es_error& e) const;
     // Answered once the tasks are done (a write with refresh, an index made), at once where they are.
     response es_wait(const request& r, std::vector<uint64_t> tasks, std::function<response()> make);
+    // A refresh, flush or force-merge waiting for `waits`; a force-merge told wait_for_completion=false answers its
+    // task at once, which GET /_tasks/<id> then reports done or running.
+    response es_settle(const request& r, std::vector<uint64_t> waits, bool merge,
+                       const std::map<std::string, std::string>& params);
+    // Whether every one of `tasks` has ended.
+    bool es_ended(const std::vector<uint64_t>& tasks) const;
     std::vector<uint64_t> es_pending(const std::string& uid) const;
     uint64_t es_write(const std::string& uid, std::string docs_json, size_t count, bool update, const who& w);
     uint64_t es_delete(const std::string& uid, const std::vector<std::string>& keys);
@@ -1236,6 +1242,9 @@ private:
     // Done-hooks of tasks a client waits on (an ES write with refresh, an index made).
     std::map<uint64_t, std::vector<std::function<void(const task&)>>> m_task_hooks;
     std::map<std::string, std::set<std::string>> m_es_aliases;
+    // Force-merges asked not to wait (wait_for_completion=false), by task number, with the tasks they wait for.
+    std::map<uint64_t, std::vector<uint64_t>> m_es_merges;
+    uint64_t m_es_merge_next{1};
     std::map<std::string, json::jvalue> m_es_templates;
     std::map<std::string, es_scroll_state> m_es_scrolls;
     std::map<std::string, es_pit> m_es_pits;
