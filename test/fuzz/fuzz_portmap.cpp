@@ -12,7 +12,7 @@
 //   * a NAT-PMP or PCP answer that reads has the length its form says, and one byte less does not read;
 //   * an SSDP answer that reads names a location inside what the datagram held;
 //   * a description that names a service gives a control URL that is http:// and no longer than what went in;
-//   * a SOAP answer's value lies inside the body, and a fault's code is one a router could say.
+//   * a SOAP answer's value lies inside the body, and a fault's code is never negative.
 //
 // WHAT THIS TARGET DOES NOT COVER: the HTTP client the description is fetched with (fuzz_http_response.cpp) and the
 // order a node tries the three protocols in.
@@ -81,8 +81,8 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             std::string v;
             if (pm::upnp::answer_value(text, "NewExternalIPAddress", v))
                 FUZZ_CHECK(v.size() <= text.size(), "a SOAP value longer than its body");
-            const int code = pm::upnp::fault_code(text);
-            FUZZ_CHECK(code >= 0 && code <= 99999, "a fault code no router says");
+            // The UPnP Device Architecture gives an action error's errorCode no upper bound, so any positive one is read.
+            FUZZ_CHECK(pm::upnp::fault_code(text) >= 0, "a negative fault code");
             break;
         }
     }

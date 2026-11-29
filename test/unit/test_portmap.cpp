@@ -265,6 +265,8 @@ TEST_CASE("UPnP: a call is SOAP with its action header, its arguments escaped, a
     CHECK(upnp::fault_code(fault) == upnp::only_permanent_leases);
     CHECK(upnp::fault_code("<a><errorCode>seven</errorCode></a>") == 0);
     CHECK(upnp::fault_code("<a><errorCode>-3</errorCode></a>") == 0);
+    // A code past UPnP's ranges is read as said, for the refusal to name it.
+    CHECK(upnp::fault_code("<a><errorCode>999999</errorCode></a>") == 999999);
     CHECK(upnp::fault_code("not xml") == 0);
     CHECK_FALSE(upnp::answer_value(std::string(upnp::max_answer + 1, ' '), "x", value));
 }
