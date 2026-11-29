@@ -3659,8 +3659,7 @@ void mail_run::command(uint64_t ticket, std::string_view payload)
             }
             // Asked of the resolvers this machine uses, off the loop, as a sender elsewhere would ask them.
             auto out = std::make_shared<std::string>();
-            m_pool.submit(0, [records = records_text(), out] { *out = dns_check_text(records); },
-                          [answer, out] { answer(*out); });
+            off_resolver([records = records_text(), out] { *out = dns_check_text(records); }, [answer, out] { answer(*out); });
             return;
         }
         case verb::unsubscribed:
@@ -4126,8 +4125,7 @@ void mail_run::check_own_name()
 {
     auto said = std::make_shared<std::string>();
     auto unsure = std::make_shared<bool>(false);
-    m_pool.submit(0,
-                  [host = m_hostname, said, unsure] {
+    off_resolver([host = m_hostname, said, unsure] {
                       bool nx = false;
                       auto r = system_check_resolver(5000);
                       std::vector<std::string> addrs;
@@ -4174,8 +4172,7 @@ void mail_run::check_own_listing()
     if (!m_dnsbl || !m_dnsbl->enabled())
         return;
     auto addrs = std::make_shared<std::vector<std::string>>();
-    m_pool.submit(0,
-                  [host = m_hostname, addrs] {
+    off_resolver([host = m_hostname, addrs] {
                       bool nx = false;
                       auto r = system_check_resolver(5000);
                       if (!r->addrs4(host, *addrs, nx))

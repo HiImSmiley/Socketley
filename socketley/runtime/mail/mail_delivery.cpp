@@ -1583,8 +1583,7 @@ void delivery::lookup(route& r)
     auto no = std::make_shared<bool>(false);
     auto ok = std::make_shared<bool>(false);
     const std::string key = r.key;
-    m_run.pool().submit(0,
-                        [key, out, no, ok] {
+    m_run.off_resolver([key, out, no, ok] {
                             // The system's resolver, at the nameservers a test points the loop's at too.
                             uint8_t buf[8192];
                             bool nx = false, answered = false;
@@ -2422,7 +2421,7 @@ void delivery::conn_connect(out_conn& c)
                 c.deadline_ms = wall::now_ms_coarse() + 60000;
                 auto got = std::make_shared<std::vector<endpoint>>();
                 const uint64_t id = c.id, gen = c.gen;
-                m_run.pool().submit(0, [host = c.host, got] {
+                m_run.off_resolver([host = c.host, got] {
                                         *got = socketley::resolve_now(host, nullptr, AF_UNSPEC, std::chrono::seconds(20));
                                     },
                                     [this, id, gen, got, alive = m_alive] {

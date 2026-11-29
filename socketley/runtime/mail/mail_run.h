@@ -103,6 +103,9 @@ public:
     hash_pool& pool() { return m_pool; }
     // A lane for work that only computes, spread over every thread but the first, which waits on files and the network.
     uint32_t cpu_lane() { return 1 + m_pool.next_lane() % (m_pool.threads() > 1 ? m_pool.threads() - 1 : 1); }
+    // Work that waits on a resolver goes to the checks' threads, since on the pool's first lane a resolver that does not
+    // answer held a delivery's files up for its whole timeout.
+    void off_resolver(hash_pool::work job, hash_pool::completion done) { m_checks.submit(m_checks.next_lane(), std::move(job), std::move(done)); }
     spool& queue() { return m_spool; }
     // The webmail's filter rules, the Sieve script "webmail" (jmap_session::hooks::filters), off the loop.
     void web_filters(const std::string& user, std::optional<std::string> script, std::function<void(int, std::string)> done);
