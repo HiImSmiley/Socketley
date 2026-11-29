@@ -56,6 +56,11 @@ std::string number_text(std::string_view json_number);
 // A document as compact JSON.
 void write_json(std::string& out, const jvalue& v);
 // A facet string normalized as Meilisearch compares filter and facet values: trimmed, decomposed, lower case.
+// A facet value is kept to its first facet_bytes (cut at a character's start), as Elasticsearch's dynamic keyword
+// ignores a longer one and Meilisearch's filter finds none such: a text kept whole as every document's facet value made
+// the merge of a large index hold its texts twice over (W1b, 13.8 GB).
+constexpr size_t facet_bytes = 256;
+std::string_view facet_cut(std::string_view s, size_t bytes);
 std::string facet_norm(std::string_view s);
 
 // One position of a word: its field in the top 16 bits, its position in the field below.
@@ -116,6 +121,9 @@ struct field_roles
     std::string decompound_dict;
     // An Elasticsearch decompounder's word list: the only parts, each one even where the index holds it nowhere alone.
     std::vector<std::string> decompound_words;
+    // Its bounds (min_subword_size, max_subword_size, min_word_size, only_longest_match).
+    uint32_t decompound_min_sub{2}, decompound_max_sub{15}, decompound_min_word{5};
+    bool decompound_longest{false};
     // Each word's leading grams (edge) or all its grams of these code point lengths indexed beside it, at its
     // position (an Elasticsearch edge_ngram or ngram filter); none where the bound is 0.
     uint32_t edge_min{0}, edge_max{0}, gram_min{0}, gram_max{0};
@@ -329,16 +337,26 @@ struct segment
     size_t memory() const;
     bitmap all() const { return bitmap::from_sorted(ordinals); }
 
+    // Where a merge too large to hold wrote the postings as it built them (post_doc, post_pos and positions empty
+    // then): write() copies their pages from there and page_out() lets them go.
+    struct spilled
+    {
+        u32_spill post_doc, post_pos, positions;
+    };
+    std::shared_ptr<spilled> spill;
     // On-disk form (v3: parts 4 KiB apart, a TOC with a CRC32C each, the file's CRC32C last), and back whole into
     // memory; false for bytes that are not a whole segment.
     void write(std::string& out) const;
+    // The same bytes handed to `out` part by part, never all held at once; false where `out` or a spilled read failed.
+    bool write_to(const std::function<bool(std::string_view)>& out) const;
     static bool read(std::string_view in, segment& out);
     // A segment file opened: a v3 one with its postings and field lengths paged, an older one read whole.
     static std::shared_ptr<segment> open_file(const std::string& path, std::string& why);
     // Its postings and field lengths read from the file it was just written to from now on, their memory let go.
     bool page_out(const std::string& path, std::string& why);
-    // A copy with every paged part in memory, for a merge.
-    std::shared_ptr<const segment> materialized() const;
+    // A copy with every paged part in memory, for a merge; without `postings` the postings stay paged, read a page at
+    // a time by a merge too large to hold.
+    std::shared_ptr<const segment> materialized(bool postings = true) const;
     // The body of v1/v2, the `meta` part of v3 (the paged arrays in it only with `arrays`, the facets, geo points,
     // trigram and run postings only with `groups`), and back; `counts` are the
     // paged arrays' lengths where they stand in parts of their own.
@@ -364,9 +382,11 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
                                        const std::function<uint64_t(std::string_view)>& vocabulary = {},
                                        std::string_view primary_key = {});
 // Several segments made into one, in order, the documents in `drop` and those each later one deletes left out; their
-// text written to `sink` where given, else held in the segment.
+// text written to `sink` where given, else held in the segment.  With `spill` (a path to put files beside, every
+// part on disk) the parts' postings are read a page at a time and the merged ones written to spill files as they are
+// made, segment::spill, so the merge holds no segment's postings whole; null where a spill file cannot be written.
 std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& parts,
                                         const std::vector<bitmap>& deleted, bool keep_tombstones,
-                                        doc_writer* sink = nullptr);
+                                        doc_writer* sink = nullptr, const std::string& spill = {});
 
 }   // namespace socketley::search

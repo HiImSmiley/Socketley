@@ -8,8 +8,9 @@
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
-#   * a German or English chain refused, or taken and not applied: a compound's part, a written-out umlaut, an
-#     inflected form or a stop word found otherwise than Elasticsearch finds it
+#   * a German or English chain refused, or taken and not applied: a compound's part (a listed word inside it,
+#     whether or not the listed words make up the whole compound), a written-out umlaut, an inflected form or a
+#     stop word found otherwise than Elasticsearch finds it
 #   * synonyms of the chain not found, or an edge n-gram field not found by its start
 #   * the default cutting changed by the switches: an index without analysis stemming or normalizing
 #   * a chain the index cannot cut (two analyzers on two fields, synonyms from a file, a gram filter on the query
@@ -43,7 +44,7 @@ import sys
 from elasticsearch import Elasticsearch, ApiError
 es = Elasticsearch(sys.argv[1], basic_auth=("elastic", sys.argv[3] if len(sys.argv) > 3 else "s3cretkey0123456789"), request_timeout=30)
 GERMAN = {"settings": {"analysis": {
-    "filter": {"de_parts": {"type": "dictionary_decompounder", "word_list": ["fussball", "welt", "meisterschaft"]},
+    "filter": {"de_parts": {"type": "dictionary_decompounder", "word_list": ["fussball", "welt", "meisterschaft", "spiel", "platz"]},
                "de_stop": {"type": "stop", "stopwords": "_german_"},
                "de_stem": {"type": "stemmer", "language": "light_german"}},
     "analyzer": {"de": {"type": "custom", "tokenizer": "standard",
@@ -53,7 +54,8 @@ GERMAN = {"settings": {"analysis": {
 DOCS = {"1": {"title": "Die Häuser am Fluss", "body": "Zwei alte Häuser stehen am Ufer."},
         "2": {"title": "Fussballweltmeisterschaft", "body": "Das Endspiel war in Muenchen."},
         "3": {"title": "Ein Haus", "body": "Das Haus ist alt und groß."},
-        "4": {"title": "Der Ball", "body": "Der Ball und das Spiel."}}
+        "4": {"title": "Der Ball", "body": "Der Ball und das Spiel."},
+        "5": {"title": "Kinderspielplatz", "body": "Draußen im Park."}}
 ENGLISH = {"settings": {"analysis": {
     "filter": {"syn": {"type": "synonym", "synonyms": ["football, soccer", "car => automobile"]}},
     "analyzer": {"en": {"type": "custom", "tokenizer": "standard", "filter": ["lowercase", "syn", "porter_stem"]}}}},
@@ -85,7 +87,7 @@ def refused(fn):
 what = sys.argv[2]
 if what == "german":
     made("de", GERMAN, DOCS)
-    for q in ("haus", "häuser", "münchen", "meisterschaft", "fussball", "der", "spiele"):
+    for q in ("haus", "häuser", "münchen", "meisterschaft", "fussball", "der", "spiele", "platz"):
         print(q, ids("de", q, ["title", "body"]))
 elif what == "plain":
     made("plain", {"mappings": GERMAN["mappings"] | {"properties": {"title": {"type": "text"}, "body": {"type": "text"}}}}, DOCS)
@@ -114,7 +116,7 @@ A() { "$PY" "$T/ask.py" "http://127.0.0.1:$P" "$1" 2>&1 | tr '\n' ';'; }
 
 # The hits Elasticsearch 9.5.5 gives for the same mapping, documents and queries (cachyos, 2026-11-29).
 same "the German chain: stems, compounds, written-out umlauts and stop words as Elasticsearch finds them" "$(A german)" \
-    "haus 1,3;häuser 1,3;münchen 2;meisterschaft 2;fussball 2;der -;spiele 4;"
+    "haus 1,3;häuser 1,3;münchen 2;meisterschaft 2;fussball 2;der -;spiele 2,4,5;platz 5;"
 same "an index without analysis cuts as before: no stems, no parts, no umlauts read" "$(A plain)" \
     "haus 3;münchen -;meisterschaft -;"
 same "English with synonyms: football finds soccer, car finds automobile, run finds running" "$(A english)" \

@@ -38,6 +38,8 @@ struct es_cutting
     std::string stem;
     bool decompound{false}, german_normalization{false};
     std::vector<std::string> decompound_words;
+    // The dictionary_decompounder's bounds as it names them; empty where it gives none.
+    std::map<std::string, std::string> decompound_bounds;
     uint32_t edge_min{0}, edge_max{0}, gram_min{0}, gram_max{0};
     bool operator==(const es_cutting&) const = default;
 };

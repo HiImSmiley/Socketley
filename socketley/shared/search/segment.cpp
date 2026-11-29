@@ -159,13 +159,25 @@ void write_json(std::string& out, const jvalue& v)
     }
 }
 
+std::string_view facet_cut(std::string_view s, size_t bytes)
+{
+    if (s.size() <= bytes)
+        return s;
+    // Back to the start of the character the bound falls in.
+    size_t at = bytes;
+    while (at > 0 && (static_cast<unsigned char>(s[at]) & 0xC0) == 0x80)
+        --at;
+    return s.substr(0, at);
+}
+
 std::string facet_norm(std::string_view s)
 {
     while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\n' || s.front() == '\r'))
         s.remove_prefix(1);
     while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\n' || s.back() == '\r'))
         s.remove_suffix(1);
-    return text::lower(text::nfkd(s));
+    // Lower case and NFKD act a character at a time, so a value's first bytes normalize as its whole would.
+    return std::string(facet_cut(text::lower(text::nfkd(facet_cut(s, 4 * facet_bytes))), facet_bytes));
 }
 
 void segment::index_keys()
@@ -660,7 +672,7 @@ private:
             return;
         auto& slot = f.strings[norm];
         if (slot.second.empty())
-            slot.first = original;
+            slot.first = facet_cut(original, facet_bytes);
         slot.second.push_back(m_o);
     }
 
@@ -917,7 +929,8 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
             words.reserve(roles->decompound_words.size());
             for (const std::string& w : roles->decompound_words)
                 words.push_back(cutter.normalize(w));
-            parts->take_words(words);
+            parts->take_words(words, roles->decompound_min_sub, roles->decompound_max_sub, roles->decompound_min_word,
+                              roles->decompound_longest);
         }
     }
     for (staged_doc& d : docs)
@@ -1163,13 +1176,24 @@ std::shared_ptr<segment> build_segment(std::vector<staged_doc>& docs, std::vecto
 // ---- merging ----
 
 std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const segment>>& on_disk,
-                                        const std::vector<bitmap>& deleted, bool keep_tombstones, doc_writer* sink)
+                                        const std::vector<bitmap>& deleted, bool keep_tombstones, doc_writer* sink,
+                                        const std::string& spill)
 {
-    // The parts read whole, so the merge walks memory; it runs off the loop.
+    // The parts read whole, so the merge walks memory, or their postings left paged where it spills; it runs off the
+    // loop.
+    const bool streaming = !spill.empty() && std::all_of(on_disk.begin(), on_disk.end(), [](const auto& p) { return p->file != nullptr; });
     std::vector<std::shared_ptr<const segment>> parts;
     for (const auto& p : on_disk)
-        parts.push_back(p->file ? p->materialized() : p);
+        parts.push_back(p->file ? p->materialized(!streaming) : p);
     auto seg = std::make_shared<segment>();
+    if (streaming)
+    {
+        seg->spill = std::make_shared<segment::spilled>();
+        std::string why;
+        if (!seg->spill->post_doc.open(spill + ".pd.tmp", why) || !seg->spill->post_pos.open(spill + ".pp.tmp", why) ||
+            !seg->spill->positions.open(spill + ".ps.tmp", why))
+            return nullptr;
+    }
     // The documents that live, from every part, by ordinal; an ordinal lives in at most one part.
     struct live
     {
@@ -1217,7 +1241,102 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
     }
     // Words: a k-way merge of the parts' sorted lists.
     std::vector<size_t> cursor(parts.size(), 0);
-    while (true)
+    if (streaming)
+    {
+        // Each word's entries from the parts' pages, written out as they are made, its term statistics beside them.
+        segment::spilled& out = *seg->spill;
+        std::vector<uint32_t> bmax, fdf, fdf_at;
+        std::vector<std::pair<uint16_t, uint32_t>> per_field;
+        std::vector<segment::posting> held(parts.size());
+        struct entry
+        {
+            ordinal o;
+            uint32_t part;
+            uint32_t k;
+        };
+        std::vector<entry> entries;
+        while (true)
+        {
+            const std::string* least = nullptr;
+            for (size_t p = 0; p < parts.size(); ++p)
+                if (cursor[p] < parts[p]->words.size() && (!least || parts[p]->words[cursor[p]] < *least))
+                    least = &parts[p]->words[cursor[p]];
+            if (!least)
+                break;
+            const std::string word = *least;
+            entries.clear();
+            for (uint32_t p = 0; p < parts.size(); ++p)
+            {
+                const segment& s = *parts[p];
+                held[p] = segment::posting{};
+                if (cursor[p] >= s.words.size() || s.words[cursor[p]] != word)
+                    continue;
+                const size_t w = cursor[p]++;
+                held[p] = s.posting_of(w);
+                // A page that cannot be read fails the merge: its entries are not dropped.
+                if (held[p].docs.size() != s.word_post[w + 1] - s.word_post[w])
+                    return nullptr;
+                for (uint32_t k = 0; k < held[p].docs.size(); ++k)
+                    if (!deleted[p].contains(held[p].docs[k]))
+                        entries.push_back({held[p].docs[k], p, k});
+            }
+            if (entries.empty())
+                continue;
+            std::sort(entries.begin(), entries.end(), [](const entry& a, const entry& b) { return a.o < b.o; });
+            seg->words.push_back(word);
+            seg->word_post.push_back(static_cast<uint32_t>(out.post_doc.size()));
+            fdf_at.push_back(static_cast<uint32_t>(fdf.size()));
+            per_field.clear();
+            uint32_t most = 0;
+            for (size_t n = 0; n < entries.size(); ++n)
+            {
+                const entry& e = entries[n];
+                const segment::posting& ps = held[e.part];
+                const uint32_t* p0 = ps.pos_begin(e.k);
+                const uint32_t* p1 = ps.pos_end(e.k);
+                out.post_doc.push(e.o);
+                out.post_pos.push(static_cast<uint32_t>(out.positions.size()));
+                out.positions.push(p0, static_cast<size_t>(p1 - p0));
+                // As make_term_stats() takes them: per block of entries the most positions, per field its entries.
+                most = std::max(most, static_cast<uint32_t>(p1 - p0));
+                if ((n + 1) % segment::stat_block == 0 || n + 1 == entries.size())
+                {
+                    bmax.push_back(most);
+                    most = 0;
+                }
+                int last = -1;
+                for (const uint32_t* q = p0; q < p1; ++q)
+                {
+                    const int fid = static_cast<int>(pos_fid(*q));
+                    if (fid == last)
+                        continue;
+                    last = fid;
+                    const auto it = std::find_if(per_field.begin(), per_field.end(), [&](const auto& x) { return x.first == fid; });
+                    if (it == per_field.end())
+                        per_field.push_back({static_cast<uint16_t>(fid), 1});
+                    else
+                        ++it->second;
+                }
+            }
+            std::sort(per_field.begin(), per_field.end());
+            for (const auto& [fid, n] : per_field)
+            {
+                fdf.push_back(fid);
+                fdf.push_back(n);
+            }
+        }
+        seg->word_post.push_back(static_cast<uint32_t>(out.post_doc.size()));
+        out.post_pos.push(static_cast<uint32_t>(out.positions.size()));
+        fdf_at.push_back(static_cast<uint32_t>(fdf.size()));
+        std::string why;
+        if (!out.post_doc.finish(why) || !out.post_pos.finish(why) || !out.positions.finish(why))
+            return nullptr;
+        seg->post_bmax.mem = std::move(bmax);
+        seg->word_fdf.mem = std::move(fdf);
+        seg->word_fdf_at.mem = std::move(fdf_at);
+        seg->index_term_stats();
+    }
+    while (!streaming)
     {
         const std::string* least = nullptr;
         for (size_t p = 0; p < parts.size(); ++p)
@@ -1257,8 +1376,11 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
                                   s.positions.mem.begin() + s.post_pos.mem[e.at + 1]);
         }
     }
-    seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.mem.size()));
-    seg->post_pos.mem.push_back(static_cast<uint32_t>(seg->positions.mem.size()));
+    if (!streaming)
+    {
+        seg->word_post.push_back(static_cast<uint32_t>(seg->post_doc.mem.size()));
+        seg->post_pos.mem.push_back(static_cast<uint32_t>(seg->positions.mem.size()));
+    }
     // Facets: values merged by value, their documents unioned and cut to those that live.
     std::unordered_map<uint16_t, std::vector<const segment::facet*>> by_field;
     std::unordered_map<uint16_t, std::vector<uint32_t>> part_of;
@@ -1446,7 +1568,8 @@ std::shared_ptr<segment> merge_segments(const std::vector<std::shared_ptr<const 
             seg->vectors.push_back({name, std::move(g)});
         }
     }
-    seg->make_term_stats();
+    if (!streaming)
+        seg->make_term_stats();
     return seg;
 }
 
@@ -1864,11 +1987,31 @@ constexpr const char* stat_names[3] = {"post_bmax", "word_fdf", "word_fdf_at"};
 
 void segment::write(std::string& out) const
 {
+    write_to([&out](std::string_view b) {
+        out += b;
+        return true;
+    });
+}
+
+bool segment::write_to(const std::function<bool(std::string_view)>& sink) const
+{
     // v3 (8.3.4): the magic, the resident part `meta` (v2's body, the paged arrays empty in it), each paged array as
     // its pages and their index, a TOC of every part (place, length, CRC32C, count), its length and the CRC32C of all
     // after the magic, a part of 4 KiB or more on a 4 KiB boundary.
     const bool outside = !doc_index.empty();
-    out.append(seg_magic3, 8);
+    uint64_t pos = 0;
+    uint32_t all = 0;
+    bool ok = true;
+    // Bytes on their way out, the file's CRC32C taken over all after the magic.
+    const auto emit = [&](std::string_view b) {
+        if (!ok || b.empty())
+            return;
+        if (pos >= 8)
+            all = crc::crc32c(b, all);
+        pos += b.size();
+        ok = sink(b);
+    };
+    emit(std::string_view(seg_magic3, 8));
     struct part
     {
         std::string name;
@@ -1877,19 +2020,39 @@ void segment::write(std::string& out) const
         uint64_t count{0};
     };
     std::vector<part> parts;
+    const auto pad = [&](uint64_t len) {
+        if (len >= 4096 && pos % 4096)
+            emit(std::string(4096 - pos % 4096, '\0'));
+    };
     const auto add = [&](std::string name, const std::string& bytes, uint64_t count) {
-        if (bytes.size() >= 4096)
-            out.append((4096 - out.size() % 4096) % 4096, '\0');
-        parts.push_back({std::move(name), out.size(), bytes.size(), crc::crc32c(bytes), count});
-        out += bytes;
+        pad(bytes.size());
+        parts.push_back({std::move(name), pos, bytes.size(), crc::crc32c(bytes), count});
+        emit(bytes);
     };
     std::string meta;
     meta += static_cast<char>(outside ? 1 : 0);
     write_body(meta, outside, false, false);
     add("meta", meta, 0);
     const u32_array* arrays[5] = {&post_doc, &post_pos, &positions, &doc_fields, &field_words};
+    const u32_spill* spilled_arrays[3] = {spill ? &spill->post_doc : nullptr, spill ? &spill->post_pos : nullptr,
+                                          spill ? &spill->positions : nullptr};
     for (int i = 0; i < 5; ++i)
     {
+        if (i < 3 && spilled_arrays[i])
+        {
+            // A merge's spilled postings copied page by page, their CRC32C taken as they pass.
+            const u32_spill& sp = *spilled_arrays[i];
+            pad(sp.bytes());
+            part pt{paged_names[i], pos, sp.bytes(), 0, sp.size()};
+            ok = ok && sp.copy_pages([&](std::string_view chunk) {
+                pt.crc = crc::crc32c(chunk, pt.crc);
+                emit(chunk);
+                return ok;
+            });
+            parts.push_back(std::move(pt));
+            add(std::string(paged_names[i]) + ".idx", sp.index(), sp.size());
+            continue;
+        }
         const std::vector<uint32_t> values = arrays[i]->all();
         std::string pages, index;
         u32_array::write_pages(values, pages, index);
@@ -1946,9 +2109,16 @@ void segment::write(std::string& out) const
         put_v(toc, p.count);
         bytes::append32(toc, p.crc);
     }
-    out += toc;
-    bytes::append32(out, static_cast<uint32_t>(toc.size()));
-    bytes::append32(out, crc::crc32c(std::string_view(out).substr(8)));
+    emit(toc);
+    std::string tail;
+    bytes::append32(tail, static_cast<uint32_t>(toc.size()));
+    emit(tail);
+    // The CRC32C of all after the magic, itself not in it.
+    std::string last;
+    bytes::append32(last, all);
+    if (ok)
+        ok = sink(last);
+    return ok;
 }
 
 void segment::write_body(std::string& out, bool outside, bool arrays, bool groups) const
@@ -2531,8 +2701,12 @@ bool segment::page_out(const std::string& path, std::string& why)
     const auto opened = open_file(path, why);
     if (!opened || !opened->file)
         return why = why.empty() ? path + " is no v3 segment" : why, false;
-    if (opened->post_doc.size() != post_doc.size() || opened->positions.size() != positions.size())
+    const size_t docs_n = spill ? spill->post_doc.size() : post_doc.size();
+    const size_t pos_n = spill ? spill->positions.size() : positions.size();
+    if (opened->post_doc.size() != docs_n || opened->positions.size() != pos_n)
         return why = path + " does not hold the segment just written", false;
+    // A merge's spill files are let go: the postings are read from the segment's own file now.
+    spill.reset();
     post_doc = std::move(opened->post_doc);
     post_pos = std::move(opened->post_pos);
     positions = std::move(opened->positions);
@@ -2633,7 +2807,7 @@ std::vector<uint16_t> segment::facet_fids() const
     return out;
 }
 
-std::shared_ptr<const segment> segment::materialized() const
+std::shared_ptr<const segment> segment::materialized(bool postings) const
 {
     auto copy = std::make_shared<segment>(*this);
     if (file)
@@ -2653,10 +2827,14 @@ std::shared_ptr<const segment> segment::materialized() const
     }
     // Its own prefix summaries: the cache is per segment and holds no paged bytes.
     copy->prefixes = std::make_shared<prefix_cache>();
-    for (u32_array* a : {&copy->post_doc, &copy->post_pos, &copy->positions, &copy->doc_fields, &copy->field_words,
-                         &copy->post_bmax, &copy->word_fdf, &copy->word_fdf_at})
+    for (u32_array* a : {&copy->doc_fields, &copy->field_words, &copy->post_bmax, &copy->word_fdf, &copy->word_fdf_at})
         a->unpage();
-    copy->file.reset();
+    if (postings)
+    {
+        for (u32_array* a : {&copy->post_doc, &copy->post_pos, &copy->positions})
+            a->unpage();
+        copy->file.reset();
+    }
     return copy;
 }
 

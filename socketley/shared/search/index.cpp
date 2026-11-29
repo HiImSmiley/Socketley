@@ -43,7 +43,9 @@ bool index_settings::cuts_differently(const index_settings& o) const
            roles.edge_min != o.roles.edge_min || roles.edge_max != o.roles.edge_max ||
            roles.gram_min != o.roles.gram_min || roles.gram_max != o.roles.gram_max ||
            roles.stem != o.roles.stem || roles.decompound != o.roles.decompound ||
-           roles.decompound_dict != o.roles.decompound_dict || roles.decompound_words != o.roles.decompound_words || roles.embedders != o.roles.embedders ||
+           roles.decompound_dict != o.roles.decompound_dict || roles.decompound_words != o.roles.decompound_words ||
+           roles.decompound_min_sub != o.roles.decompound_min_sub || roles.decompound_max_sub != o.roles.decompound_max_sub ||
+           roles.decompound_min_word != o.roles.decompound_min_word || roles.decompound_longest != o.roles.decompound_longest || roles.embedders != o.roles.embedders ||
            roles.dates != o.roles.dates || roles.geo_field != o.roles.geo_field;
 }
 
@@ -1680,7 +1682,16 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
         }
         sink.emplace([&docs_file](std::string_view block) { return docs_file.write(block); });
     }
-    auto merged = merge_segments(parts, gone, best > 0, sink ? &*sink : nullptr);
+    // On disk, the postings too go out as they are made, so the merge holds no segment whole (W1b: a merge into one
+    // segment of a 5.5 GB index peaked at 13.8 GB when it held them).
+    const std::string spill = m_opts.dir.empty() ? std::string() : m_opts.dir + "/" + seg_name(b.seg_id) + ".spill";
+    auto merged = merge_segments(parts, gone, best > 0, sink ? &*sink : nullptr, spill);
+    if (!merged)
+    {
+        b.ok = false;
+        b.error = "the postings of a merged segment could not be written beside it in " + m_opts.dir;
+        return b;
+    }
     if (sink)
     {
         const bool written = sink->finish();
@@ -1709,10 +1720,14 @@ std::optional<built_batch> index::plan_merge(bool write_manifest, bool whole) co
     b.manifest = manifest_text(ids, *v.fields, v.settings_text, v.primary_key);
     if (!m_opts.dir.empty())
     {
-        std::string bytes;
-        merged->write(bytes);
-        if (!write_vectors_file(m_opts.dir, b.seg_id, *merged, m_opts.sync, b.error) ||
-            !write_file(seg_name(b.seg_id), bytes, b.error) ||
+        // The segment file written part by part, its spilled postings copied, never the whole file held.
+        replaced_writer seg_file_out;
+        const bool streamed = seg_file_out.open(m_opts.dir + "/" + seg_name(b.seg_id)) &&
+                              merged->write_to([&seg_file_out](std::string_view part) { return seg_file_out.write(part); }) &&
+                              seg_file_out.commit(m_opts.sync ? durability::data_and_dir : durability::none);
+        if (!streamed)
+            b.error = "the merged segment could not be written in " + m_opts.dir;
+        if (!streamed || !write_vectors_file(m_opts.dir, b.seg_id, *merged, m_opts.sync, b.error) ||
             (write_manifest && !write_file("MANIFEST", b.manifest, b.error)) ||
             !merged->page_out(m_opts.dir + "/" + seg_name(b.seg_id), b.error))
             b.ok = false;

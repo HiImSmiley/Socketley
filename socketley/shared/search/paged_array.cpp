@@ -85,6 +85,91 @@ std::shared_ptr<const seg_file> seg_file::open(const std::string& path, std::str
     return f;
 }
 
+u32_spill::~u32_spill()
+{
+    if (m_fd >= 0)
+        ::close(m_fd);
+    if (!m_path.empty())
+        ::unlink(m_path.c_str());
+}
+
+bool u32_spill::open(const std::string& path, std::string& why)
+{
+    m_fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (m_fd < 0)
+    {
+        why = path + " cannot be made: " + std::strerror(errno);
+        return false;
+    }
+    m_path = path;
+    m_page.reserve(u32_array::page_values);
+    return true;
+}
+
+void u32_spill::flush_page()
+{
+    if (m_page.empty())
+        return;
+    const size_t from = m_buf.size();
+    int64_t prev = 0;
+    for (const uint32_t v : m_page)
+    {
+        const int64_t d = static_cast<int64_t>(v) - prev;
+        put_var(m_buf, static_cast<uint64_t>((d << 1) ^ (d >> 63)));
+        prev = v;
+    }
+    bytes::append64(m_index, m_bytes);
+    bytes::append32(m_index, crc::crc32c(std::string_view(m_buf).substr(from)));
+    m_bytes += m_buf.size() - from;
+    m_page.clear();
+    if (m_buf.size() >= (1u << 20))
+        m_failed = m_failed || !write_buffer();
+}
+
+bool u32_spill::write_buffer()
+{
+    for (size_t at = 0; at < m_buf.size();)
+    {
+        const ssize_t n = ::write(m_fd, m_buf.data() + at, m_buf.size() - at);
+        if (n <= 0)
+        {
+            if (n < 0 && errno == EINTR)
+                continue;
+            return false;
+        }
+        at += static_cast<size_t>(n);
+    }
+    m_buf.clear();
+    return true;
+}
+
+bool u32_spill::finish(std::string& why)
+{
+    flush_page();
+    m_failed = m_failed || !write_buffer();
+    bytes::append64(m_index, m_bytes);
+    if (m_failed)
+        why = m_path + " could not be written: " + std::strerror(errno);
+    return !m_failed;
+}
+
+bool u32_spill::read_chunk(uint64_t at, size_t n, std::string& out) const
+{
+    out.resize(n);
+    for (size_t got = 0; got < n;)
+    {
+        const ssize_t r = ::pread(m_fd, out.data() + got, n - got, static_cast<off_t>(at + got));
+        if (r <= 0)
+        {
+            if (r < 0 && errno == EINTR)
+                continue;
+            return false;
+        }
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
 void u32_array::write_pages(const std::vector<uint32_t>& values, std::string& out, std::string& index)
 {
     const size_t base = out.size();

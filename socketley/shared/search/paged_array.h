@@ -128,4 +128,64 @@ private:
     uint64_t first_of(size_t p) const;
 };
 
+// An array a merge too large to hold writes as it builds it: its values a page at a time into a file of its own,
+// each page encoded as u32_array::write_pages encodes it, so the page being filled, a write buffer and the pages'
+// index are all that stays in memory; the file is gone with the object.
+class u32_spill
+{
+public:
+    u32_spill() = default;
+    u32_spill(const u32_spill&) = delete;
+    u32_spill& operator=(const u32_spill&) = delete;
+    ~u32_spill();
+
+    // False with `why` where the file cannot be made.
+    bool open(const std::string& path, std::string& why);
+    void push(uint32_t v)
+    {
+        m_page.push_back(v);
+        ++m_count;
+        if (m_page.size() == u32_array::page_values)
+            flush_page();
+    }
+    void push(const uint32_t* p, size_t n)
+    {
+        for (size_t i = 0; i < n; ++i)
+            push(p[i]);
+    }
+    size_t size() const { return m_count; }
+    // The last page written and the index closed; false with `why` where a write failed.
+    bool finish(std::string& why);
+    // The encoded pages, `bytes()` of them, handed to `out` a chunk at a time; false where a read or `out` failed.
+    template <typename F>
+    bool copy_pages(F&& out) const
+    {
+        std::string chunk;
+        for (uint64_t at = 0; at < m_bytes;)
+        {
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(m_bytes - at, 1 << 20));
+            if (!read_chunk(at, n, chunk) || !out(std::string_view(chunk)))
+                return false;
+            at += n;
+        }
+        return true;
+    }
+    uint64_t bytes() const { return m_bytes; }
+    // The pages' places and CRCs as write_pages writes them, whole once finish() returned.
+    const std::string& index() const { return m_index; }
+
+private:
+    void flush_page();
+    bool write_buffer();
+    bool read_chunk(uint64_t at, size_t n, std::string& out) const;
+    int m_fd{-1};
+    std::string m_path;
+    std::vector<uint32_t> m_page;
+    std::string m_buf;
+    uint64_t m_bytes{0};
+    size_t m_count{0};
+    std::string m_index;
+    bool m_failed{false};
+};
+
 }   // namespace socketley::search

@@ -811,8 +811,23 @@ std::vector<uint64_t> search_run::es_create_index(const std::string& uid, const 
         jvalue yes;
         yes.k = jvalue::kind::boolean;
         yes.b = true;
-        if (cut.decompound)
-            patch.members.emplace_back("x-socketley-decompound", cut.decompound_words.empty() ? yes : list(cut.decompound_words));
+        if (cut.decompound && cut.decompound_words.empty())
+            patch.members.emplace_back("x-socketley-decompound", yes);
+        else if (cut.decompound)
+        {
+            jvalue dc;
+            dc.k = jvalue::kind::object;
+            dc.members.emplace_back("words", list(cut.decompound_words));
+            for (const auto& [k, v] : cut.decompound_bounds)
+            {
+                jvalue x;
+                x.k = k == "only_longest_match" ? jvalue::kind::boolean : jvalue::kind::number;
+                x.b = v == "true";
+                x.s = v;
+                dc.members.emplace_back(k, x);
+            }
+            patch.members.emplace_back("x-socketley-decompound", dc);
+        }
         if (cut.german_normalization)
             patch.members.emplace_back("x-socketley-german-normalization", yes);
         if (cut.edge_max || cut.gram_max)
@@ -3066,6 +3081,17 @@ std::string apply_filter(const jvalue* analysis, const std::string& name, const 
         if (const jvalue* wl = param("word_list"); wl && wl->k == jvalue::kind::array)
             for (const jvalue& w : wl->items)
                 c.decompound_words.push_back(text_of(w));
+        for (const char* k : {"min_subword_size", "max_subword_size", "min_word_size", "only_longest_match"})
+            if (const jvalue* x = param(k))
+            {
+                const std::string v = text_of(*x);
+                const long n = std::atol(v.c_str());
+                const bool flag = std::string_view(k) == "only_longest_match";
+                if (flag ? (v != "true" && v != "false") : (n < 1 || n > 64 || std::to_string(n) != v))
+                    return refuse("has " + std::string(k) + " [" + v + "]: socketley takes " +
+                                  (flag ? std::string("true or false") : std::string("1 to 64")));
+                c.decompound_bounds[k] = v;
+            }
         return {};
     }
     if (type == "synonym" || type == "synonym_graph")

@@ -40,19 +40,24 @@ bool decompounder::load_dictionary(const std::string& path, std::string& why)
     return true;
 }
 
-void decompounder::take_words(const std::vector<std::string>& words)
+void decompounder::take_words(const std::vector<std::string>& words, size_t min_subword, size_t max_subword,
+                              size_t min_word, bool longest_only)
 {
     for (const std::string& w : words)
         if (!w.empty())
             m_dict.insert(w);
     m_listed = !m_dict.empty();
+    m_min_sub = std::max<size_t>(min_subword, 1);
+    m_max_sub = std::max(max_subword, m_min_sub);
+    m_min_word = min_word;
+    m_longest = longest_only;
 }
 
 uint64_t decompounder::known(std::string_view part) const
 {
     if (!m_dict.empty() && !m_dict.count(std::string(part)))
         return 0;
-    return m_listed ? std::max<uint64_t>(m_freq(part), 1) : m_freq(part);
+    return m_freq(part);
 }
 
 std::vector<std::string> decompounder::split(std::string_view word) const
@@ -68,6 +73,32 @@ std::vector<std::string> decompounder::split(std::string_view word) const
     }
     at.push_back(word.size());
     const size_t n = at.size() - 1;
+    if (m_listed)
+    {
+        // Lucene's dictionary decompounding: every listed word found inside, at each place the longest where asked.
+        std::vector<std::string> found;
+        if (n < m_min_word)
+            return found;
+        for (size_t i = 0; i + m_min_sub <= n; ++i)
+        {
+            std::string_view longest;
+            for (size_t len = m_min_sub; len <= m_max_sub && i + len <= n; ++len)
+            {
+                const std::string_view piece = word.substr(at[i], at[i + len] - at[i]);
+                if (piece.size() == word.size() || !m_dict.count(std::string(piece)))
+                    continue;
+                if (m_longest)
+                    longest = piece;
+                else
+                    found.emplace_back(piece);
+            }
+            if (!longest.empty())
+                found.emplace_back(longest);
+        }
+        std::sort(found.begin(), found.end());
+        found.erase(std::unique(found.begin(), found.end()), found.end());
+        return found;
+    }
     if (n < 2 * m_min)
         return {};
     static constexpr std::string_view linking[] = {"es", "en", "er", "s", "n", "e"};

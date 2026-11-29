@@ -969,9 +969,19 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
         // (false, null).
         if (name == "x-socketley-decompound")
         {
-            const bool words = value.k == jvalue::kind::array && !value.items.empty() &&
-                               std::all_of(value.items.begin(), value.items.end(),
-                                           [](const jvalue& w) { return w.k == jvalue::kind::string; });
+            // A word list alone, or one with its bounds as Elasticsearch's dictionary_decompounder names them.
+            const jvalue* list = value.k == jvalue::kind::object ? value_at(value, "words") : &value;
+            bool words = list && list->k == jvalue::kind::array && !list->items.empty() &&
+                         std::all_of(list->items.begin(), list->items.end(),
+                                     [](const jvalue& w) { return w.k == jvalue::kind::string; });
+            if (words && value.k == jvalue::kind::object)
+                for (const auto& [k, v] : value.members)
+                {
+                    uint64_t n = 0;
+                    words = words && (k == "words" || (k == "only_longest_match" && v.k == jvalue::kind::boolean) ||
+                                      ((k == "min_subword_size" || k == "max_subword_size" || k == "min_word_size") &&
+                                       is_uint(v, n) && n >= 1 && n <= 64));
+                }
             if (value.k == jvalue::kind::null || (value.k == jvalue::kind::boolean && !value.b))
                 std::erase_if(next.members, [](const auto& m) { return m.first == "x-socketley-decompound"; });
             else if (value.k == jvalue::kind::boolean || words)
@@ -979,7 +989,7 @@ bool merge_settings(jvalue& settings, const jvalue& patch, std::string_view key,
             else
             {
                 err = api_fail("invalid_settings_decompound",
-                               type_error(".x-socketley-decompound", "a boolean or an array of words", value));
+                               type_error(".x-socketley-decompound", "a boolean, an array of words or an object of words and their bounds", value));
                 return false;
             }
             continue;
@@ -1241,11 +1251,22 @@ index_settings typed_settings(const jvalue& s, std::string_view dictionaries)
             t.roles.live.push_back(x.s);
     if (const jvalue* dc = value_at(s, "x-socketley-decompound"); dc && dc->k == jvalue::kind::boolean)
         t.roles.decompound = dc->b;
-    else if (dc && dc->k == jvalue::kind::array)
+    else if (dc && (dc->k == jvalue::kind::array || dc->k == jvalue::kind::object))
     {
         t.roles.decompound = true;
-        for (const jvalue& w : dc->items)
-            t.roles.decompound_words.push_back(w.s);
+        const jvalue* list = dc->k == jvalue::kind::object ? value_at(*dc, "words") : dc;
+        if (list && list->k == jvalue::kind::array)
+            for (const jvalue& w : list->items)
+                t.roles.decompound_words.push_back(w.s);
+        uint64_t n = 0;
+        if (const jvalue* x = value_at(*dc, "min_subword_size"); x && is_uint(*x, n))
+            t.roles.decompound_min_sub = static_cast<uint32_t>(n);
+        if (const jvalue* x = value_at(*dc, "max_subword_size"); x && is_uint(*x, n))
+            t.roles.decompound_max_sub = static_cast<uint32_t>(n);
+        if (const jvalue* x = value_at(*dc, "min_word_size"); x && is_uint(*x, n))
+            t.roles.decompound_min_word = static_cast<uint32_t>(n);
+        if (const jvalue* x = value_at(*dc, "only_longest_match"); x && x->k == jvalue::kind::boolean)
+            t.roles.decompound_longest = x->b;
     }
     if (const jvalue* gn = value_at(s, "x-socketley-german-normalization"); gn && gn->k == jvalue::kind::boolean)
         t.german_normalization = gn->b;

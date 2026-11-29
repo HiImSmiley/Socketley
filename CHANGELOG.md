@@ -201,6 +201,12 @@ Three more come with the fleet:
 
 ### Fixed
 
+- search: a merge of an index's segments on disk (the tiered merges as it grows, a compaction into one segment)
+  writes the merged postings out as it makes them and reads its sources a page at a time, instead of holding the
+  merged segment, its sources and its file whole: the merge into one of a 5.5 GB index peaked at 13.8 GB of memory and
+  was killed on a machine with less. A facet value is kept to its first 256 bytes, as Elasticsearch's dynamic
+  `keyword` ignores a longer one and Meilisearch's filter finds no such value whole: a filter, a facet distribution or
+  a sort on a longer string reads its first 256 bytes, where it held the whole text of every document twice.
 - search: an Elasticsearch search's `fields` and `docvalue_fields` show each hit's values of those fields under
   `fields`, as VectorDBBench reads its ids; they were ignored.
 - search: the Elasticsearch API's `_forcemerge?wait_for_completion=false` answers its task, and `GET /_tasks/<id>`

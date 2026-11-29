@@ -22,9 +22,12 @@ public:
     explicit decompounder(std::function<uint64_t(std::string_view)> freq, size_t min_part = 3, size_t max_parts = 4);
     // The words of a dictionary file, one a line, '#' a comment; parts not in it are then never taken.
     bool load_dictionary(const std::string& path, std::string& why);
-    // An Elasticsearch decompounder's word list, cut as the index cuts words: only they are parts, and each is a part
-    // even where the index holds it nowhere alone.
-    void take_words(const std::vector<std::string>& words);
+    // An Elasticsearch dictionary_decompounder's word list, cut as the index cuts words, and its bounds: a word of
+    // min_word code points or more is then split as Lucene's DictionaryCompoundWordTokenFilter splits it, into every
+    // listed word of min_subword to max_subword code points found inside it (the longest at each place alone where
+    // longest_only), whether or not they make up the whole word.
+    void take_words(const std::vector<std::string>& words, size_t min_subword = 2, size_t max_subword = 15,
+                    size_t min_word = 5, bool longest_only = false);
     // The parts `word` splits into, each as the index holds it; empty where it stays whole.
     std::vector<std::string> split(std::string_view word) const;
 
@@ -34,6 +37,8 @@ private:
     size_t m_min, m_max;
     std::unordered_set<std::string> m_dict;
     bool m_listed{false};
+    size_t m_min_sub{2}, m_max_sub{15}, m_min_word{5};
+    bool m_longest{false};
 };
 
 }   // namespace socketley::search

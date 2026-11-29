@@ -25760,7 +25760,11 @@ A segment on disk keeps little in memory: its words, its keys and the place of
 each of its parts. The postings, their positions and each document's field
 lengths are read in pages of 4096 values, each with its CRC32C, and a facet
 field, the geo points, the trigram and the run postings each as a part read
-whole when a search first needs it; the documents in 16\ KiB blocks. All of them
+whole when a search first needs it; the documents in 16\ KiB blocks. A merge
+reads its segments' postings a page at a time and writes the merged ones to a
+file beside it as it makes them, so it holds no segment whole. A facet value is
+kept to its first 256 bytes: a filter, a facet distribution or a sort on a
+longer string reads those. All of them
 go through one cache whose bound is
 .BR \-\-cache ,
 the coldest let go first. A search of an index with segments on disk runs on
