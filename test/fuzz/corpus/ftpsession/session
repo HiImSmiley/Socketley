@@ -1,0 +1,15 @@
+ USER ann
+PASS x
+USER AKIAFUZZFTP000000001
+PASS fuzzftpsecretfuzzftpsecret0000000001
+PWD
+MKD /bkt/a
+CWD /bkt/a
+RNFR x
+RNTO y
+REST 10
+PASV
+EPSV
+ABOR
+NOOP
+QUIT

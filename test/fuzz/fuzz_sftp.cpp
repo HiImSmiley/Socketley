@@ -9,11 +9,16 @@
 //   * nothing is written outside the share's folder: every key the backing holds is one a path under / could name;
 //   * the backing holds no more files than the input had packets that make one (OPEN, MKDIR, SYMLINK, copy-data).
 //
-// WHAT THIS TARGET DOES NOT COVER: the key exchange and the sign-in before it (fuzz_ssh), SCP's records, and the
-// store's own judgement of a request (the memory backing allows every one).
+// A first byte of 0x80 or more takes the rest as legacy SCP's records instead (runtime/storage/sftp/scp.h): the bytes a
+// client sends to `scp -t -r /up` (C, D, E and T lines and the files' bytes), with the same checks on the keys, and no
+// more files made than the input has C lines.
+//
+// WHAT THIS TARGET DOES NOT COVER: the key exchange and the sign-in before it (fuzz_ssh), SCP's source side (scp -f),
+// and the store's own judgement of a request (the memory backing allows every one).
 
 #include "fuzz_common.h"
 #include "../unit/fs_memory_backing.h"
+#include "runtime/storage/sftp/scp.h"
 #include "runtime/storage/sftp/sftp_server.h"
 #include "shared/net/ssh_connection.h"
 #include "shared/net/ssh_transport.h"
@@ -55,9 +60,20 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     ::fuzz::set_current(data, size);
     if (size < 1 || size > 256 * 1024 || !host_key())
         return 0;
-    // The packets that may make a file or folder, counted from the input as the session will read it.
+    const bool scp_mode = data[0] >= 0x80;
+    // The packets that may make a file or folder, counted from the input as the session will read it; for SCP, the
+    // C and D lines.
     size_t makers = 0;
-    for (size_t at = 1; at + 5 <= size;)
+    if (scp_mode)
+    {
+        bool line_start = true;
+        for (size_t at = 1; at < size; ++at)
+        {
+            makers += line_start && (data[at] == 'C' || data[at] == 'D') ? 1 : 0;
+            line_start = data[at] == '\n';
+        }
+    }
+    for (size_t at = 1; !scp_mode && at + 5 <= size;)
     {
         const uint32_t len = be32(data + at);
         const uint8_t type = data[at + 4];
@@ -81,6 +97,17 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     w.user = "ann";
     w.protocol = "sftp";
     w.address = "127.0.0.1:2222";
+    if (scp_mode)
+    {
+        std::unique_ptr<storage::sftp::scp> s = storage::sftp::scp::make(store, w, "scp -t -r /up", out, [] {});
+        FUZZ_CHECK(s != nullptr, "scp -t -r was not taken as scp");
+        const size_t piece = 1 + data[0] % 64;
+        for (size_t at = 1; s && at < size; at += piece)
+            s->data(std::string_view(reinterpret_cast<const char*>(data) + at, std::min(piece, size - at)));
+        if (s)
+            s->eof();
+    }
+    else
     {
         storage::sftp::session s(store, w, 1000, 1000, out, [] {});
         const size_t piece = 1 + data[0] % 64;

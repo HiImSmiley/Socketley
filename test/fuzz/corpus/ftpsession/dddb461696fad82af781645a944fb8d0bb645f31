@@ -1,0 +1,8 @@
+ USER ann
+PAS001
+PASS fuzzftpsecr•‹fuzzftpsecret0y
+REST 2FEATASV
+EPSV
+
+POO
+NQUIT

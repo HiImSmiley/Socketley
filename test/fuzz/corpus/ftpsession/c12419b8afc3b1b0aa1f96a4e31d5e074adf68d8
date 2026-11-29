@@ -1,0 +1,7 @@
+ ESUR ann ESUR ann
+PASS xç
+USFUZZFTP000000001FEAT
+PASS fuzzftpsecret
+PASS xkt/a
+RNFR xBOR
+NOOPA

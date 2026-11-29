@@ -6,6 +6,7 @@
 
 #include <charconv>
 
+#include "drive_codecs.h"
 #include "s3_tagging.h"
 #include "storage_fs.h"
 #include "storage_instance.h"
@@ -80,10 +81,7 @@ std::string storage_run::rpc_runtime_of(std::string_view bucket) const
 }
 
 // A changes_since token: each shard's start and the number of its last change answered, in shard order, as
-// "<start>.<number>" joined by '-'.
-namespace
-{
-
+// "<start>.<number>" joined by '-' (drive_codecs.h).
 bool parse_changes_token(std::string_view token, std::vector<std::pair<uint64_t, uint64_t>>& out)
 {
     out.clear();
@@ -102,8 +100,6 @@ bool parse_changes_token(std::string_view token, std::vector<std::pair<uint64_t,
     }
     return true;
 }
-
-}   // namespace
 
 std::string storage_run::changes_part(std::string_view body)
 {

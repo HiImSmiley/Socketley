@@ -1,0 +1,8 @@
+ ESUR ann
+PASS x
+USER AKIAFUZZFTP000000001
+PASS fuzzfÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿtpse AK
+RNTO yKD /bkt/aV
+ABOR
+NOOP
+QUIT

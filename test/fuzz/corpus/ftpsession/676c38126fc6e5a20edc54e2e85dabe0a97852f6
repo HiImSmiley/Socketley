@@ -1,0 +1,14 @@
+ ESUR ann
+PASS xSU
+ER AKIAFUZZFTP000000001
+PASS fuzzftpsecretfuzzftpret0000000001ö¯¨»òõ²¸D /bkt/a
+CWD /bkt/aR
+NOOP
+QUITc
+ABOOR
+
+NOOP
+QUITc
+ABOOR
+NOOP
+QUIT

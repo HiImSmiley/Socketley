@@ -80,6 +80,8 @@ uint64_t persistent_id()
     return v;
 }
 
+}   // namespace
+
 // A persistent open as the durable table's file keeps it, tab-separated: its persistent id, the user, the CreateGuid,
 // the share, the key, writable, the access and share access, the lease (its key in the table, the client's key, v2,
 // what it caches), whether an oplock, its timeout, its byte-range locks (offset:length:x|s, comma-separated) and,
@@ -139,6 +141,9 @@ bool parse_persistent_line(std::string_view line, connection::open_record& r)
                                         r.oplock = f[13] == "1", true) &&
            !r.key.empty() && r.lease_key.size() <= 16;
 }
+
+namespace
+{
 
 // The persistent open's line in `table` with the time its client must be back by (0: its client holds it again).
 void set_deadline(durable_table& table, uint64_t id, uint64_t deadline_ms)

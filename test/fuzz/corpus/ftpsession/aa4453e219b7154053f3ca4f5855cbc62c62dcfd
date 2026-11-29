@@ -1,0 +1,8 @@
+ USER annUS‘ER anonymous
+PASS a@b
+FEAT
+PASS a@b
+FEAT
+OPTS UTF8 ONOR
+POO
+NQUIT

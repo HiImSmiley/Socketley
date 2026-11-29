@@ -1,0 +1,11 @@
+ ESUR ann
+PASR x
+USER AKYAFUZZFTP615 fuzzftpsecZkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkFTP000000001
+PASS fuzzft
+
+REST 20P
+ASV
+EPSV
+ABOR
+NOOP
+QUIT

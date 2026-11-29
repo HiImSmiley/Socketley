@@ -1,0 +1,6 @@
+USER anonymous
+PASS a@b
+FEAT
+PASS a@b
+FEAT
+OPTz

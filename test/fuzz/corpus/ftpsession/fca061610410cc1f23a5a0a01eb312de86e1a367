@@ -1,0 +1,7 @@
+ US~R ann
+PASS x
+USER AKIAFUZZFTP000000001
+PASS fuzzftpsecr•‹fuzzftpsecret0000000000
+PWD
+MKD /bkt/a
+CWD /bk

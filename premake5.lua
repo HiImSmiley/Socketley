@@ -3519,6 +3519,7 @@ project "fuzz_sftp"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/runtime/storage/sftp/sftp_server.cpp",
+        "socketley/runtime/storage/sftp/scp.cpp",
         "socketley/shared/net/ssh_connection.cpp",
         "socketley/shared/net/ssh_transport.cpp",
         "socketley/shared/crypto/ssh_cipher.cpp",
@@ -3930,6 +3931,23 @@ project "fuzz_metrics_remote"
 -- An LZ4 block and a compressed body's table, a SelectObjectContent request and its records, an ACL and grant headers,
 -- and a JWT against a JWK Set: what a client sends and what the disk holds, each read whole.  Links the SDK, whose
 -- storage files they are.
+
+project "fuzz_ftp_session"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "thirdparty/sol2", "thirdparty/luajit", "sdk/include/linux" }
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
+
+    files {
+        "test/fuzz/fuzz_ftp_session.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h"
+    }
+
+    fuzz_target_settings()
 
 project "fuzz_storage_parsers"
     kind "ConsoleApp"

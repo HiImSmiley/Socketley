@@ -1,0 +1,7 @@
+ ESUR ann
+PASS xç
+USER AKIAFUZZFTP000000001
+PASS fuzzftpsecretfuzzftpseckt/a
+RNFR xBOR
+NOOP
+QUIT

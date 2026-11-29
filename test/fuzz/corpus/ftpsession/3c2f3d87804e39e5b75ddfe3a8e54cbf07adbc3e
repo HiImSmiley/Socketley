@@ -1,0 +1,11 @@
+ ESUR ESUR ann
+PASS x
+USER AKIA001ö¯¨»òõ²¸D /bkt/a
+CWD /bkt/a
+RNFR x
+RNTO y
+REST 10P
+VSAE
+PSVON
+OP
+QUIT

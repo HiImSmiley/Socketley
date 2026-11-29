@@ -1,0 +1,13 @@
+ USER ann
+cretfuzzftpsecret0000000001
+PWD
+MKD /zkt/a
+CWD /bkt/a
+RNFR x
+RNTO y
+REST 10
+PASV
+E
+PAVOSBR
+NOOP
+QUIT

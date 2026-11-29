@@ -1,0 +1,12 @@
+ USER ‹nfrMKD /bkt/a1&
+PWD
+MKD /bkt/a
+CWD /bkt/a
+RNFR x
+RNTO 01
+PWD
+MKD /zkt/a
+CWD NQUI1&
+PWD
+MKD /bkt/a
+CWT

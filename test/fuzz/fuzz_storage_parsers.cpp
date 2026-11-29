@@ -21,6 +21,11 @@
 // and 0xE9 the whois file a mesh node writes for the drives' `from = mesh:` (names and tags come from the
 //      coordination) up to the first NUL, then an IPv4 and an IPv6 address looked up in it (4 and 16 bytes)
 // and 0xEB what clamd answers a scan (--clamav)
+// and 0xE0 to 0xE8 what the network drives read whole: a durable journal (0xE8), a share's snapshots file (0xE7), a
+//      times change of the meta journal (0xE6), a storage_rpc changes_since token (0xE5), a WebDAV AppleDouble body
+//      (0xE4), the dead properties kept beside a file (0xE3), a Nextcloud path (0xE2) and its history path, trashbin
+//      or versions by the next byte (0xE1), and a persistent SMB open's line of the durable table (0xE0)
+// and 0xDF the NFS server's records of its clients (state_table::load, the owners a restart lets reclaim)
 //
 // Properties checked, beyond "did it crash":
 //   * any bytes compressed open back to themselves, and a block opens to no more than the room it is given;
@@ -42,8 +47,13 @@
 //   * an x-amz-meta-mtime that parses is written as one that parses to the same time, and any time written parses
 //     back to itself;
 //   * a whois file that parses is written as one that parses to the same text;
-//   * a clamd answer ending in FOUND is a find, never nothing found, named by what stands before it.
+//   * a clamd answer ending in FOUND is a find, never nothing found, named by what stands before it;
+//   * a durable journal's records lie inside the file and end where its sound part ends; a snapshots file, a times
+//     change, a changes token, an AppleDouble, dead properties and a persistent line that read are written as bytes
+//     that read back to the same; every owner an NFS records file gives is one of its lines decoded, no more of them
+//     than it has lines.
 
+#include <algorithm>
 #include <chrono>
 
 #include "fuzz_common.h"
@@ -62,8 +72,16 @@
 #include "runtime/storage/s3_federation.h"
 #include "runtime/storage/s3_replication.h"
 #include "runtime/storage/s3_select.h"
+#include "runtime/storage/drive_codecs.h"
+#include "runtime/storage/fs_snapshots.h"
+#include "runtime/storage/object_store.h"
+#include "runtime/storage/nextcloud/nc_api.h"
+#include "runtime/storage/smb/smb_server.h"
+#include "runtime/storage/nfs/nfs4_server.h"
 
 #include <cstring>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <netinet/in.h>
 #include <string>
 #include <string_view>
@@ -408,6 +426,116 @@ void lock_case(std::string_view in)
     FUZZ_CHECK(t.size() == 0, "a table kept an entry it forgot");
 }
 
+void nfs_records_case(std::string_view in)
+{
+    const int fd = ::memfd_create("records", MFD_CLOEXEC);
+    if (fd < 0)
+        return;
+    if (::write(fd, in.data(), in.size()) == static_cast<ssize_t>(in.size()))
+    {
+        nfs::state_table st;
+        st.load("/proc/self/fd/" + std::to_string(fd), 1000, 90);
+        const size_t lines = static_cast<size_t>(std::count(in.begin(), in.end(), '\n')) + 1;
+        FUZZ_CHECK(st.reclaimable.size() <= lines, "more owners to reclaim than lines in the records file");
+        FUZZ_CHECK(st.grace_until_ms == 1000 + 90 * 1000, "a grace that is not the lease after the start");
+    }
+    ::close(fd);
+}
+
+void drive_case(uint8_t which, std::string_view in)
+{
+    switch (which)
+    {
+        case 0xE8:
+        {
+            const int fd = ::memfd_create("durable", MFD_CLOEXEC);
+            if (fd < 0)
+                return;
+            if (::write(fd, in.data(), in.size()) == static_cast<ssize_t>(in.size()))
+            {
+                durable_journal j;
+                if (read_durable_journal(fd, j))
+                {
+                    FUZZ_CHECK(j.end <= in.size(), "a durable journal's sound part ran past the file");
+                    for (const durable_record& r : j.records)
+                        FUZZ_CHECK(r.at <= j.end && r.len <= j.end - r.at && (r.kind == 'W' || r.len == 0), "a durable record lay outside the sound part");
+                }
+            }
+            ::close(fd);
+            return;
+        }
+        case 0xE7:
+        {
+            std::vector<share_snapshot> all, again;
+            std::string why;
+            if (!parse_snapshots(in, all, why))
+                return;
+            const std::string text = format_snapshots(all);
+            FUZZ_CHECK(parse_snapshots(text, again, why), "a snapshots file written did not read");
+            FUZZ_CHECK(format_snapshots(again) == text, "a snapshots file read back as other text");
+            return;
+        }
+        case 0xE6:
+        {
+            socketley::fs::time_set t, u;
+            if (!decode_times_change(in, t))
+                return;
+            const std::string v = times_change_value(t);
+            FUZZ_CHECK(decode_times_change(v, u), "a times change written did not decode");
+            FUZZ_CHECK(times_change_value(u) == v, "a times change read back as another value");
+            return;
+        }
+        case 0xE5:
+        {
+            std::vector<std::pair<uint64_t, uint64_t>> tok, again;
+            if (!parse_changes_token(in, tok))
+                return;
+            std::string joined;
+            for (const auto& [a, b] : tok)
+                joined += (joined.empty() ? "" : "-") + std::to_string(a) + "." + std::to_string(b);
+            FUZZ_CHECK(parse_changes_token(joined, again) && again == tok, "a changes token joined again read as another");
+            return;
+        }
+        case 0xE4:
+        {
+            apple_double a, b;
+            if (!parse_apple_double(in, a))
+                return;
+            FUZZ_CHECK(a.finder.size() == 32, "an AppleDouble's Finder info is not 32 bytes");
+            FUZZ_CHECK(parse_apple_double(build_apple_double(a), b), "an AppleDouble built did not parse");
+            FUZZ_CHECK(b.finder == a.finder && b.resource == a.resource && b.attrs == a.attrs, "an AppleDouble built read back as another");
+            return;
+        }
+        case 0xE3:
+        {
+            const std::vector<dead_prop> props = decode_dead(in);
+            const std::string bytes = encode_dead(props);
+            const std::vector<dead_prop> again = decode_dead(bytes);
+            FUZZ_CHECK(again.size() == props.size() && encode_dead(again) == bytes, "dead properties written read back as others");
+            return;
+        }
+        case 0xE2:
+            (void)nextcloud::classify(in);
+            return;
+        case 0xE1:
+            if (!in.empty())
+                (void)nextcloud::parse_history(in[0] & 1, in.substr(1));
+            return;
+        default:
+        {
+            smb::connection::open_record r, again;
+            if (!smb::parse_persistent_line(in, r))
+                return;
+            std::string line = smb::persistent_line(r);
+            FUZZ_CHECK(!line.empty() && line.back() == '\n', "a persistent line written does not end in a line break");
+            line.pop_back();
+            FUZZ_CHECK(smb::parse_persistent_line(line, again), "a persistent line written did not read");
+            FUZZ_CHECK(smb::persistent_line(again) == smb::persistent_line(r), "a persistent line read back as another open");
+            return;
+        }
+    }
+}
+
 }   // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
@@ -467,30 +595,37 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     }
     if (data[0] == 0xE9)
     {
+        // The whois file a mesh node writes (shared/net/mesh_whois): one that reads is written as one that reads back
+        // to the same text; and every drive client's address looked up in it, as the drives ask.
         const size_t z = in.find('\0');
         const std::string_view text_in = in.substr(0, z), addrs = z == std::string_view::npos ? std::string_view() : in.substr(z + 1);
-        socketley::mesh::whois_table t;
+        socketley::net::whois_table t;
         std::string why;
-        if (socketley::mesh::parse_whois(t, text_in, why))
+        if (socketley::net::parse_whois(text_in, t, why))
         {
-            const std::string text = socketley::mesh::encode_whois(t);
-            socketley::mesh::whois_table again;
-            FUZZ_CHECK(socketley::mesh::parse_whois(again, text, why) && socketley::mesh::encode_whois(again) == text,
-                       "a whois file written does not read back to itself");
-        }
-        if (addrs.size() >= 20)
-        {
-            sockaddr_in a4{};
-            a4.sin_family = AF_INET;
-            std::memcpy(&a4.sin_addr, addrs.data(), 4);
-            sockaddr_in6 a6{};
-            a6.sin6_family = AF_INET6;
-            std::memcpy(&a6.sin6_addr, addrs.data() + 4, 16);
-            for (const sockaddr* sa : {reinterpret_cast<const sockaddr*>(&a4), reinterpret_cast<const sockaddr*>(&a6)})
+            const std::string text = socketley::net::render_whois(t);
+            socketley::net::whois_table again;
+            // The table is a map, so the file it writes lists the addresses in no set order: what it says, not its text,
+            // is what must come back.
+            bool same = socketley::net::parse_whois(text, again, why) && again.ranges.size() == t.ranges.size() &&
+                        again.by_address.size() == t.by_address.size();
+            for (const auto& [k, id] : t.by_address)
             {
-                // Asked of every drive client's address; a name that does not fit the file is written empty.
-                socketley::mesh::is_mesh_address(t, sa);
-                socketley::mesh::lookup(t, sa);
+                const auto it = again.by_address.find(k);
+                same = same && it != again.by_address.end() && it->second.name == id.name && it->second.user == id.user &&
+                       it->second.tags == id.tags && it->second.groups == id.groups && it->second.member == id.member;
+            }
+            FUZZ_CHECK(same, "a whois file written does not read back to the same table");
+            if (addrs.size() >= 20)
+            {
+                const auto look = [&t](const void* bytes, size_t n)
+                {
+                    const auto it = t.by_address.find(std::string(static_cast<const char*>(bytes), n));
+                    if (it != t.by_address.end())
+                        (void)it->second.is("tag:laptop");
+                };
+                look(addrs.data(), 4);
+                look(addrs.data() + 4, 16);
             }
         }
         return 0;
@@ -545,6 +680,16 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
             part_digests_case(in);
         else
             apply_case(in);
+        return 0;
+    }
+    if (data[0] == 0xDF)
+    {
+        nfs_records_case(in);
+        return 0;
+    }
+    if (data[0] >= 0xE0 && data[0] <= 0xE8)
+    {
+        drive_case(data[0], in);
         return 0;
     }
     switch (data[0] % 6)

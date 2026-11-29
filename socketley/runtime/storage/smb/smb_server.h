@@ -935,4 +935,9 @@ private:
     std::string          m_oplock_prefix;
 };
 
+// A persistent open as the durable table's file keeps it, one line, and the line read back (false for one that is
+// none: the file is the disk's, and a start reads it).
+std::string persistent_line(const connection::open_record& r);
+bool parse_persistent_line(std::string_view line, connection::open_record& r);
+
 }   // namespace socketley::storage::smb

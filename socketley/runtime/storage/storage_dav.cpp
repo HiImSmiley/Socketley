@@ -4,6 +4,7 @@
 // operation for, a folder's listing, making, removal, copy and move, is done here over the keys under it.
 #include "storage_run.h"
 #include "storage_dav.h"
+#include "drive_codecs.h"
 #include "storage_fs.h"
 #include "storage_instance.h"
 
@@ -97,14 +98,10 @@ void put_be32(std::string& o, uint32_t v)
         o += static_cast<char>((v >> (8 * i)) & 0xff);
 }
 
-// An AppleDouble file (RFC 1740, version 2, as macOS writes `._` files): the Finder's 32 bytes, the extended
-// attributes macOS packs behind them in the same entry, and the resource fork.
-struct apple_double
-{
-    std::string finder;
-    std::string attrs;
-    std::string resource;
-};
+}   // namespace
+
+// The codecs of what a WebDAV client hands the drives whole, outside the anonymous namespace for their fuzz target
+// (drive_codecs.h).
 
 // macOS's layout: two entries, the Finder's at 0x32, the resource fork after it; the attributes' own offsets count
 // from the file's start, so they are kept only where the Finder's entry stood there.
@@ -162,7 +159,7 @@ std::string build_apple_double(const apple_double& a)
 
 // AFP_AfpInfo as SMB's clients keep it (60 bytes): "AFP" and a NUL, version 1, a reserved word, the backup time
 // (never), the Finder's 32 bytes, ProDOS's 6 and 6 reserved.
-std::string afp_info_of(std::string_view finder)
+static std::string afp_info_of(std::string_view finder)
 {
     std::string o("AFP\0", 4);
     put_be32(o, 0x00010000);
@@ -178,11 +175,6 @@ std::string afp_info_of(std::string_view finder)
 constexpr std::string_view stream_afp_info = "AFP_AfpInfo", stream_resource = "AFP_Resource",
                            stream_apple_attrs = "AFP_AppleDouble";
 
-// Dead properties as the stream dav:props keeps them: namespace, name and text of each.
-struct dead_prop
-{
-    std::string ns, name, value;
-};
 constexpr std::string_view dead_props_stream = "dav:props";
 constexpr std::string_view ns_win32 = "urn:schemas-microsoft-com:";
 
@@ -215,6 +207,9 @@ std::vector<dead_prop> decode_dead(std::string_view in)
     }
     return out;
 }
+
+namespace
+{
 
 // The properties as elements of a PROPFIND's prop, each in its own namespace.
 // A property's empty element, in its namespace: one in no namespace undoes the default one, as a prefix may not be

@@ -1,0 +1,6 @@
+USER anonymÅous
+ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿPASS a@b
+FEAT
+OPTS UF8 ON
+POTR 127,0,0,1,4,0
+RNTO z

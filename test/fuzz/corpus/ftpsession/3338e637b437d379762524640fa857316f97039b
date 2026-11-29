@@ -1,0 +1,19 @@
+ ESUR ann
+PASS fuzzftpsecretfuzzftpsecret0000000001
+PWD
+MKD /bkt/a
+CWD /bkt/a
+RNFR x
+RNTO y
+REST 10
+PASV
+EPSV
+ABOR
+NOOP
+QUIT
+ 10P
+ASV
+EPSV
+ABOR
+NOOP
+QUIT
