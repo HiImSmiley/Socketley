@@ -2,6 +2,7 @@
 // Signing in, both ways: a client to the pooler (SCRAM-SHA-256 and -PLUS on crypto/sasl's server, cleartext over TLS)
 // and the pooler to a server (SCRAM as a client with its keys cached, md5 for old servers, cleartext).
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 
@@ -23,6 +24,7 @@ class scram_client
 {
 public:
     scram_client(std::string_view password, std::string_view cbind = {});
+    ~scram_client();
     // The mechanism to name in SASLInitialResponse among those the server offered (a nul-separated list), empty when
     // none of them is one this client takes.
     std::string_view choose(std::string_view offered) const;
@@ -34,7 +36,51 @@ public:
     bool server_final(std::string_view msg, std::string& why);
 
 private:
-    std::string m_password, m_cbind, m_nonce, m_client_first_bare, m_auth_message, m_server_key;
+    std::unique_ptr<socketley::sasl::scram_client> m_scram;
+    std::string m_cbind;
+    // What choose() picked, which decides the channel binding flag of client_first().
+    mutable bool m_plus{false};
+};
+
+// The exchange with a client after its startup named the user: start_scram() or start_cleartext(), then take() for
+// every PasswordMessage ('p') until the step is no longer `more`.
+class auth_server
+{
+public:
+    enum class step : uint8_t
+    {
+        more,    // `out` holds the next Authentication message; wait for the client's answer
+        check,   // a cleartext password arrived (password()): the caller checks it, then calls finish()
+        ok,      // the client proved it (`out` holds SASLFinal for SCRAM); the caller sends AuthenticationOk
+        fail,    // `out` holds the FATAL ErrorResponse (28P01, or 08P01 for a broken exchange); close after it
+    };
+
+    // SCRAM against `cred`, a stand-in for an unknown user so the answer says nothing of who exists; -PLUS is offered
+    // when `cbind` (the connection's tls-server-end-point hash) is not empty.  `out` gets AuthenticationSASL.
+    void start_scram(std::string user, const socketley::sasl::scram_credential& cred, std::string cbind,
+                     std::string& out);
+    // A cleartext password (an idp token, a scrypt line), only over TLS or a local socket: the caller's to know.
+    void start_cleartext(std::string user, std::string& out);
+    step take(std::string_view body, std::string& out);
+    // The caller's verdict after step::check; `out` gets the ErrorResponse when the password does not hold.
+    step finish(bool holds, std::string& out);
+
+    const std::string& user() const { return m_user; }
+    // The password of step::check, wiped by finish().
+    const std::string& password() const { return m_password; }
+    // Whether the client signed in with SCRAM-SHA-256-PLUS, bound to this TLS connection.
+    bool bound() const { return m_plus; }
+    // Why the exchange failed, for the log; the client is told only Postgres' own words.
+    const std::string& why() const { return m_why; }
+
+private:
+    step refuse(std::string& out, bool protocol);
+
+    enum class phase : uint8_t { none, sasl_initial, sasl_final, cleartext, checking, done };
+    phase m_phase{phase::none};
+    std::string m_user, m_password, m_cbind, m_why;
+    socketley::sasl::scram_credential m_cred;
+    socketley::sasl::scram_server m_scram{socketley::sasl::scram_hash::sha256};
     bool m_plus{false};
 };
 
