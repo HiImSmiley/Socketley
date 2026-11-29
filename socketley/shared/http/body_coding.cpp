@@ -9,6 +9,7 @@
 #include "../util/gzip.h"
 #include "../util/inflate.h"
 #include "../util/text_list.h"
+#include "../util/zlib.h"
 #include "encoding.h"
 
 namespace socketley::http
@@ -32,74 +33,36 @@ bool named(std::string_view a, std::string_view b)
     return true;
 }
 
-uint32_t adler32(std::string_view s)
-{
-    uint32_t a = 1, b = 0;
-    for (size_t i = 0; i < s.size();)
-    {
-        // 5552 bytes is the most that cannot overflow b before the modulo (zlib's NMAX).
-        const size_t end = std::min(s.size(), i + 5552);
-        for (; i < end; ++i)
-        {
-            a += static_cast<uint8_t>(s[i]);
-            b += a;
-        }
-        a %= 65521;
-        b %= 65521;
-    }
-    return b << 16 | a;
-}
-
-// Raw DEFLATE from `in`, at most `limit` bytes into `out`; `rest` is what follows the stream.
-body_coding_status inflate_raw(std::string_view in, std::string& out, size_t limit, std::string_view& rest)
-{
-    inflater z;
-    z.feed(reinterpret_cast<const uint8_t*>(in.data()), in.size());
-    z.end();
-    inflater::result r = z.run(out, limit);
-    if (r == inflater::result::output_full)
-    {
-        // Exactly `limit` bytes may still be the whole stream: one more byte asked for tells.
-        std::string probe;
-        r = z.run(probe, 1);
-        if (!probe.empty())
-            return body_coding_status::too_large;
-    }
-    if (r != inflater::result::done)
-        return body_coding_status::bad;
-    rest = in.substr(in.size() - z.rest().size());
-    return body_coding_status::ok;
-}
-
 // RFC 1950's zlib stream, which "deflate" names; a body without its header is taken as the raw DEFLATE some clients
 // send under that name.
 body_coding_status inflate_body(std::string_view in, std::string& out, size_t limit, std::string& why)
 {
-    const bool zlib = in.size() >= 2 && (static_cast<uint8_t>(in[0]) & 0x0f) == 8 &&
-                      (static_cast<uint8_t>(in[0]) >> 4) <= 7 &&
-                      ((static_cast<unsigned>(static_cast<uint8_t>(in[0])) << 8) | static_cast<uint8_t>(in[1])) % 31 == 0;
-    if (zlib && (static_cast<uint8_t>(in[1]) & 0x20))
+    if (zlib::has_header(in))
     {
-        why = "a deflate body names a preset dictionary";
+        switch (zlib::decompress(in, out, limit))
+        {
+        case zlib::status::ok:
+            return body_coding_status::ok;
+        case zlib::status::dictionary:
+            why = "a deflate body names a preset dictionary";
+            return body_coding_status::bad;
+        case zlib::status::too_large:
+            why = "the deflate body opens past the size limit";
+            return body_coding_status::too_large;
+        case zlib::status::bad:
+            break;
+        }
+        why = "the deflate body is not DEFLATE, or its Adler-32 does not match what it holds";
         return body_coding_status::bad;
     }
     std::string_view rest;
-    const body_coding_status s = inflate_raw(zlib ? in.substr(2) : in, out, limit, rest);
-    if (s != body_coding_status::ok)
+    const zlib::status s = zlib::inflate_raw(in, out, limit, rest);
+    if (s != zlib::status::ok)
     {
-        why = s == body_coding_status::too_large ? "the deflate body opens past the size limit" : "the deflate body is not DEFLATE";
-        return s;
+        why = s == zlib::status::too_large ? "the deflate body opens past the size limit" : "the deflate body is not DEFLATE";
+        return s == zlib::status::too_large ? body_coding_status::too_large : body_coding_status::bad;
     }
-    if (zlib)
-    {
-        const auto u = [&](size_t i) { return static_cast<uint32_t>(static_cast<uint8_t>(rest[i])); };
-        if (rest.size() != 4 || (u(0) << 24 | u(1) << 16 | u(2) << 8 | u(3)) != adler32(out))
-        {
-            why = "the deflate body's Adler-32 does not match what it holds";
-            return body_coding_status::bad;
-        }
-    }
-    else if (!rest.empty())
+    if (!rest.empty())
     {
         why = "bytes follow the deflate body's end";
         return body_coding_status::bad;
@@ -175,13 +138,8 @@ std::string encode_body(std::string_view coding, std::string_view in)
         return gzip_of(in, deflater::effort::fast);
     if (coding == "deflate")
     {
-        std::string out("\x78\x01", 2);
-        deflater z(deflater::effort::fast);
-        z.compress(in, out);
-        z.finish(out);
-        const uint32_t a = adler32(in);
-        for (int shift = 24; shift >= 0; shift -= 8)
-            out += static_cast<char>((a >> shift) & 0xff);
+        std::string out;
+        zlib::compress(in, out);
         return out;
     }
     if (coding == "br")

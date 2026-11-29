@@ -30,6 +30,28 @@ inline void append16(std::string& out, uint16_t v)
     out.append(b, 2);
 }
 
+// Three bytes, low first: MySQL's packet length and its binlog's medium integers.
+inline void store24(void* at, uint32_t v)
+{
+    auto* p = static_cast<unsigned char*>(at);
+    p[0] = static_cast<unsigned char>(v);
+    p[1] = static_cast<unsigned char>(v >> 8);
+    p[2] = static_cast<unsigned char>(v >> 16);
+}
+
+inline uint32_t load24(const void* at)
+{
+    const auto* p = static_cast<const unsigned char*>(at);
+    return static_cast<uint32_t>(p[0] | p[1] << 8 | p[2] << 16);
+}
+
+inline void append24(std::string& out, uint32_t v)
+{
+    char b[3];
+    store24(b, v);
+    out.append(b, 3);
+}
+
 inline void store32(void* at, uint32_t v)
 {
     auto* p = static_cast<unsigned char*>(at);
