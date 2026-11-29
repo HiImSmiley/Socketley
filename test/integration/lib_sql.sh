@@ -103,3 +103,7 @@ sql_ready() {
     done
     return 1
 }
+
+# SQL_DIRECT=1 points a test's clients at Postgres itself, which checks the fixture: what a test asserts of
+# Postgres's answers must be green there, and only the pooler's own assertions (bounds, reuse) may be red.
+sql_direct() { [ "${SQL_DIRECT:-}" = 1 ]; }

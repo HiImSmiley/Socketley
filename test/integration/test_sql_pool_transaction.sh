@@ -44,24 +44,30 @@ pg_start "$PGP" || { echo "  FAIL: Postgres did not start"; tail -5 "$T/pg.log" 
 pg_role app app-server-pw >/dev/null || { echo "  FAIL: role app"; exit 1; }
 pg_sql "CREATE TABLE kv (k int PRIMARY KEY, v text); ALTER TABLE kv OWNER TO app" app >/dev/null
 
-sql_users "$T/users" app app-client-pw || { echo "  FAIL: no users line written"; exit 1; }
+CPW=app-client-pw; sql_direct && CPW=app-server-pw
+export CPW
+sql_users "$T/users" app "$CPW" || { echo "  FAIL: no users line written"; exit 1; }
 chmod 600 "$T/users"
 sql_creds "$T/creds" app app-server-pw
 
-daemon_start "$BIN"
-out=$("$BIN" create sql pg -p "$P" --backend "127.0.0.1:$PGP" --pool transaction --pool-size 1 \
-      --users "$T/users" --credentials "$T/creds" -s 2>&1)
-ok "$?" 0 "create sql with --pool transaction starts ($out)"
-sql_ready "$P" || { echo "  FAIL: the pooler never answered on $P"; exit 1; }
+if ! sql_direct; then
+    daemon_start "$BIN"
+    out=$("$BIN" create sql pg -p "$P" --backend "127.0.0.1:$PGP" --pool transaction --pool-size 1 \
+          --users "$T/users" --credentials "$T/creds" -s 2>&1)
+    ok "$?" 0 "create sql with --pool transaction starts ($out)"
+    sql_ready "$P" || { echo "  FAIL: the pooler never answered on $P"; exit 1; }
+else
+    P=$PGP
+fi
 
-q() { sql_psql "$P" app app-client-pw app "$@"; }
+q() { sql_psql "$P" app "$CPW" app "$@"; }
 ok "$(q 'SELECT 1')" "1" "SELECT 1 through the pooler"
 
 # Everything with interleaved clients runs in one psycopg script, each check printed as `name value`.
 python3 - "$P" "$PG_SOCK" "$PGP" <<'PY' > "$T/tx.out" 2>&1
-import sys, threading, time, psycopg
+import os, sys, threading, time, psycopg
 port, sock, pgp = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-dsn = f"host=127.0.0.1 port={port} user=app password=app-client-pw dbname=app sslmode=disable connect_timeout=10"
+dsn = f"host=127.0.0.1 port={port} user=app password={os.environ['CPW']} dbname=app sslmode=disable connect_timeout=10"
 direct = psycopg.connect(f"host={sock} port={pgp} user=postgres password=postgres dbname=app", autocommit=True)
 def say(k, v): print(k, v, flush=True)
 
@@ -163,10 +169,10 @@ grep -q Traceback "$T/tx.out" && { echo "  python said:"; tail -5 "$T/tx.out" | 
 
 # ── pgbench, simple and extended query ─────────────────────────────────────
 PGB="$(pg_bin)/pgbench"
-PGPASSWORD=app-client-pw "$PGB" -i -q -s 1 -h 127.0.0.1 -p "$P" -U app app >"$T/pgbinit.log" 2>&1
+PGPASSWORD="$CPW" "$PGB" -i -q -s 1 -h 127.0.0.1 -p "$P" -U app app >"$T/pgbinit.log" 2>&1
 ok "$?" 0 "pgbench -i through the pooler"
 for mode in simple extended; do
-    PGPASSWORD=app-client-pw "$PGB" -n -M "$mode" -c 8 -j 4 -T 4 -h 127.0.0.1 -p "$P" -U app app >"$T/pgb.$mode.log" 2>&1
+    PGPASSWORD="$CPW" "$PGB" -n -M "$mode" -c 8 -j 4 -T 4 -h 127.0.0.1 -p "$P" -U app app >"$T/pgb.$mode.log" 2>&1
     ok "$?" 0 "pgbench -M $mode, 8 clients over one server, 4 s ($(grep -o 'tps = [0-9.]*' "$T/pgb.$mode.log"))"
     ok "$(grep -o 'number of failed transactions: [0-9]*' "$T/pgb.$mode.log")" "number of failed transactions: 0" "-M $mode: no transaction failed"
 done
