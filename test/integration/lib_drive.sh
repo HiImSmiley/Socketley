@@ -17,6 +17,26 @@ KB=AKIADRIVEBEN00000000; SB=drivebensecretdrivebensecretdriveben0000
 KC=AKIADRIVECID00000000; SC=drivecidsecretdrivecidsecretdrivecid0000
 ANN="$KA:$SA"; BEN="$KB:$SB"; CID="$KC:$SC"
 
+# drive_unmount MNT...: each mount gone while its server still runs -- unmounted, after up to 3 s for a program in it
+# to end, then forced, lazily only last -- since a hard mount left behind a stopped server retries it for ever, and a
+# later mount of that address and user takes over its session.
+drive_unmount() {
+    local m _
+    for m in "$@"; do
+        [ -n "$m" ] || continue
+        for _ in $(seq 1 30); do
+            awk -v m="$m" '$2 == m {f = 1} END {exit !f}' /proc/mounts || break
+            sudo -n umount "$m" 2>/dev/null && break
+            sleep 0.1
+        done
+        if awk -v m="$m" '$2 == m {f = 1} END {exit !f}' /proc/mounts; then
+            sudo -n umount -f "$m" 2>/dev/null || sudo -n umount -f -l "$m" 2>/dev/null
+        fi
+        rmdir "$m" 2>/dev/null
+    done
+    return 0
+}
+
 drive_start() {
     local name=$1; shift
     T="$SOCKETLEY_TMPD"

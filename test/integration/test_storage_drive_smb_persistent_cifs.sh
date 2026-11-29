@@ -31,7 +31,7 @@ MNT=""
 WP=""
 cleanup() {
     [ -n "$WP" ] && sudo -n kill "$WP" 2>/dev/null
-    [ -n "$MNT" ] && { sudo -n umount -f -l "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null; }
+    drive_unmount "$MNT"
     daemon_stop
 }
 trap cleanup EXIT

@@ -35,7 +35,7 @@ done
 sudo -n true 2>/dev/null || { echo "  SKIP: mounting needs sudo -n"; exit 0; }
 daemon_isolate rdcommit
 MNTS=()
-cleanup() { for m in "${MNTS[@]}"; do sudo -n umount -l "$m" 2>/dev/null; done; daemon_stop; }
+cleanup() { drive_unmount "${MNTS[@]}"; daemon_stop; }
 trap cleanup EXIT
 daemon_start "$BIN"
 T="$SOCKETLEY_TMPD"

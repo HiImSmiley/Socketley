@@ -31,7 +31,7 @@ command -v mount.nfs4 >/dev/null 2>&1 || { echo "  SKIP: mount.nfs4 is not insta
 sudo -n true 2>/dev/null || { echo "  SKIP: mounting needs sudo -n"; exit 0; }
 daemon_isolate drinplace
 MNT=""
-cleanup() { [ -n "$MNT" ] && { sudo -n umount -f -l "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null; }; daemon_stop; }
+cleanup() { drive_unmount "$MNT"; daemon_stop; }
 trap cleanup EXIT
 daemon_start "$BIN"
 T="$SOCKETLEY_TMPD"

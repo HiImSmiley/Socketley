@@ -30,7 +30,7 @@ daemon_isolate smbnfs
 MS=""; MN=""; HN=""
 cleanup() {
     [ -n "$HN" ] && sudo -n kill "$HN" 2>/dev/null
-    for m in "$MS" "$MN"; do [ -n "$m" ] && { sudo -n umount -f -l "$m" 2>/dev/null; rmdir "$m" 2>/dev/null; }; done
+    drive_unmount "$MS" "$MN"
     daemon_stop
 }
 trap cleanup EXIT

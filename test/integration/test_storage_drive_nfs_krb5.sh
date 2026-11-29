@@ -38,7 +38,7 @@ daemon_isolate nfskrb
 MNT=""
 GSSD_PID=""
 cleanup() {
-    [ -n "$MNT" ] && { sudo -n umount -f -l "$MNT" 2>/dev/null; rmdir "$MNT" 2>/dev/null; }
+    drive_unmount "$MNT"
     [ -n "$GSSD_PID" ] && sudo -n kill "$GSSD_PID" 2>/dev/null
     sudo -n rm -rf "$SOCKETLEY_TMPD/cc" 2>/dev/null
     daemon_stop
