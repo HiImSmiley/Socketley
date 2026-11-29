@@ -15,6 +15,7 @@
 #include "../../shared/net/peer_address.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/search/dates.h"
+#include "../../shared/search/geo.h"
 #include "../../shared/util/version.h"
 #include "search_es.h"
 #include "search_instance.h"
@@ -1131,6 +1132,27 @@ bool search_run::es_search(const std::vector<es_target>& targets, const jvalue& 
                 const std::string& f = sorts[si].field;
                 if (f == "_score" || f == "_doc")
                     continue;
+                // A hit's distance from the sort's point, from the geo point its newest segment keeps.
+                if (sorts[si].geo)
+                {
+                    hits.docs.each([&](uint32_t o) {
+                        size_t s = 0, l = 0;
+                        if (!v->locate(o, s, l))
+                            return true;
+                        const auto gp = v->segs[s]->geo_points();
+                        const segment::geo_set& gs = *gp;
+                        const auto at = std::lower_bound(gs.geo_doc.begin(), gs.geo_doc.end(), o);
+                        if (at != gs.geo_doc.end() && *at == o)
+                        {
+                            const size_t g = static_cast<size_t>(at - gs.geo_doc.begin());
+                            const double d = geo::haversine_m(sorts[si].lat, sorts[si].lng, gs.geo_lat[g], gs.geo_lng[g]) /
+                                             sorts[si].unit_m;
+                            keys[si].numbers.emplace(o, std::make_pair(d, d));
+                        }
+                        return true;
+                    });
+                    continue;
+                }
                 const std::string field = f == "_id" ? std::string("_id") : es_field(c, f);
                 const view::field_values fv = v->values_of(field, false);
                 for (size_t i = 0; i < fv.numbers.size(); ++i)

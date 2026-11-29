@@ -1762,6 +1762,59 @@ bool es_aggs(const jvalue& aggs, const es_context& c, std::vector<agg_request>& 
 
 bool es_sorts(const jvalue& s, std::vector<es_sort>& out, es_error& err)
 {
+    // _geo_distance's point (the one member that is no option: {lat, lon}, [lon, lat], "lat,lon", or a list of them,
+    // whose first is taken) and its unit.
+    const auto geo_sort = [&](const jvalue& spec, es_sort& k) {
+        k.geo = true;
+        bool found = false;
+        for (const auto& [n, x] : spec.members)
+        {
+            if (n == "order" || n == "unit" || n == "mode" || n == "distance_type" || n == "ignore_unmapped" ||
+                n == "nested")
+                continue;
+            const jvalue* p = &x;
+            if (p->k == jvalue::kind::array && !p->items.empty() && p->items[0].k != jvalue::kind::number)
+                p = &p->items[0];
+            double la = 1e9, lo = 1e9;
+            if (p->k == jvalue::kind::object)
+            {
+                la = number_of(key_of(*p, "lat"), 1e9);
+                lo = number_of(key_of(*p, "lon") ? key_of(*p, "lon") : key_of(*p, "lng"), 1e9);
+            }
+            else if (p->k == jvalue::kind::array && p->items.size() >= 2)
+            {
+                lo = number_of(&p->items[0], 1e9);
+                la = number_of(&p->items[1], 1e9);
+            }
+            else if (p->k == jvalue::kind::string)
+            {
+                const size_t comma = p->s.find(',');
+                la = std::strtod(p->s.substr(0, comma).c_str(), nullptr);
+                lo = comma == std::string::npos ? 1e9 : std::strtod(p->s.substr(comma + 1).c_str(), nullptr);
+            }
+            found = la >= -90 && la <= 90 && lo >= -180 && lo <= 180;
+            k.lat = la;
+            k.lng = lo;
+        }
+        static const std::pair<std::string_view, double> units[] = {
+            {"m", 1}, {"meters", 1}, {"km", 1000}, {"kilometers", 1000}, {"cm", 0.01}, {"mm", 0.001},
+            {"mi", 1609.344}, {"miles", 1609.344}, {"yd", 0.9144}, {"ft", 0.3048}, {"in", 0.0254}, {"nmi", 1852},
+            {"NM", 1852}};
+        if (const jvalue* u = key_of(spec, "unit"))
+        {
+            const std::string unit = text_of(*u);
+            const auto it = std::find_if(std::begin(units), std::end(units), [&](const auto& x) { return x.first == unit; });
+            if (it == std::end(units))
+            {
+                err = fail("[_geo_distance] has no unit [" + unit + "]");
+                return false;
+            }
+            k.unit_m = it->second;
+        }
+        if (!found)
+            err = fail("[_geo_distance] requires a geo point such as {\"lat\": 52.5, \"lon\": 13.4}");
+        return found;
+    };
     const auto one = [&](const jvalue& x) {
         es_sort k;
         if (x.k == jvalue::kind::string)
@@ -1792,11 +1845,13 @@ bool es_sorts(const jvalue& s, std::vector<es_sort>& out, es_error& err)
                 if (const jvalue* m = key_of(spec, "mode"))
                     k.mode = text_of(*m);
             }
-            if (field == "_geo_distance" || field == "_script")
+            if (field == "_script")
             {
                 err = fail("sorting by [" + field + "] is not served by socketley", "illegal_argument_exception");
                 return false;
             }
+            if (field == "_geo_distance" && !geo_sort(spec, k))
+                return false;
             out.push_back(k);
         }
         return true;

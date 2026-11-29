@@ -68,6 +68,9 @@ struct es_sort
     bool desc{false};
     bool missing_first{false};
     std::string mode;
+    // _geo_distance: the point the documents' geo_point is measured from, and metres to the unit asked for.
+    bool geo{false};
+    double lat{0}, lng{0}, unit_m{1};
 };
 bool es_sorts(const json::jvalue& s, std::vector<es_sort>& out, es_error& err);
 

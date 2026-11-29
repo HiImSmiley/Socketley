@@ -26180,10 +26180,12 @@ compares regardless of case; time zones are offsets; analyzers beyond what the
 index's own cutting does are refused by name rather than replaced; scores are
 BM25 as Lucene's but idf is a partition's own; there are no scripts, ingest
 pipelines, snapshots, ILM (use
-.BR \-\-keep ),
-SQL or
+.BR \-\-keep )
+or SQL;
 .B _geo_distance
-sorting; a write is visible once its task is done
+sorts by the distance of a
+.B geo_point
+from one point; a write is visible once its task is done
 .RB ( refresh=wait_for
 waits for it).
 .PP

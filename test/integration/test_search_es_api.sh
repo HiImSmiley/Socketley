@@ -16,6 +16,7 @@
 #   * _count, _msearch, _mget, a scroll's second page wrong
 #   * an update, a stale if_seq_no, an external version below the current one taken wrongly
 #   * geo_distance, geo_bounding_box, knn, knn beside a query, or RRF answered wrongly
+#   * a sort by _geo_distance refused, out of order, or its sort value not the distance in the unit asked for
 #   * a day index past --keep kept, or one in the future dropped
 #   * a wrong Basic password answered as anything but 401 security_exception
 set -uo pipefail
@@ -111,6 +112,8 @@ E POST '/_bulk?refresh=true' -H 'Content-Type: application/x-ndjson' --data-bina
 PS() { E POST /places/_search --data "$1"; }
 same "geo_distance over the three point forms" "$(PS '{"query":{"geo_distance":{"distance":"40km","loc":{"lat":52.5,"lon":13.4}}}}' | jq_py 'print(sorted(h["_id"] for h in d["hits"]["hits"]))')" "['berlin', 'potsdam']"
 same "geo_bounding_box" "$(PS '{"query":{"geo_bounding_box":{"loc":{"top_left":{"lat":53,"lon":11},"bottom_right":{"lat":48,"lon":14}}}}}' | jq_py 'print(sorted(h["_id"] for h in d["hits"]["hits"]))')" "['berlin', 'munich', 'potsdam']"
+same "sorted by _geo_distance from Munich, in km" "$(PS '{"query":{"match_all":{}},"sort":[{"_geo_distance":{"loc":{"lat":48.137,"lon":11.576},"order":"asc","unit":"km"}}]}' | jq_py 'print(",".join(h["_id"] for h in d["hits"]["hits"]), [round(h["sort"][0]) for h in d["hits"]["hits"]])')" "munich,potsdam,berlin [0, 485, 504]"
+same "and descending from a [lon, lat] point" "$(PS '{"sort":[{"_geo_distance":{"loc":[11.576,48.137],"order":"desc"}}]}' | ids)" "berlin,potsdam,munich"
 same "knn" "$(PS '{"knn":{"field":"emb","query_vector":[1,0,0],"k":2,"num_candidates":10}}' | ids)" "berlin,potsdam"
 same "knn beside a query" "$(PS '{"query":{"match":{"name":"altstadt"}},"knn":{"field":"emb","query_vector":[1,0,0],"k":1,"num_candidates":10}}' | ids)" "berlin,munich"
 same "RRF of a query and knn" "$(PS '{"retriever":{"rrf":{"retrievers":[{"standard":{"query":{"match":{"name":"altstadt"}}}},{"knn":{"field":"emb","query_vector":[1,0,0],"k":2,"num_candidates":10}}],"rank_window_size":5}}}' | jq_py 'print([(h["_id"], round(h["_score"],4)) for h in d["hits"]["hits"]])')" "[('berlin', 0.0164), ('munich', 0.0164), ('potsdam', 0.0161)]"
@@ -127,4 +130,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 49 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 51 ] || exit 1

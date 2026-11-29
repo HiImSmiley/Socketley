@@ -25,7 +25,7 @@ curl -H 'Authorization: ApiKey SECRET' -X PUT localhost:9200/logs -H 'Content-Ty
 <li>An analyzer, tokenizer or filter the index cannot be is refused by name, never replaced by another.</li>
 <li>Scores are BM25 as Lucene computes it, its statistics summed over every partition of an index.</li>
 <li>A document whose <code>_acl</code> holds none of a key's tokens is not there for that key: not found, counted, aggregated or suggested from.</li>
-<li>No scripts (Painless, <code>script_score</code>), ingest pipelines, snapshots, ILM, SQL, <code>percentiles</code>, the completion suggester or <code>_geo_distance</code> sorting. For old data use <code>--keep</code> with day indexes and <code>--archive</code>.</li>
+<li>No scripts (Painless, <code>script_score</code>), ingest pipelines, snapshots, ILM, SQL, <code>percentiles</code> or the completion suggester; <code>_geo_distance</code> sorts by the distance from one point. For old data use <code>--keep</code> with day indexes and <code>--archive</code>.</li>
 <li>A cluster of <code>--nodes</code> keeps a full copy on every node; a follower answers a write with a redirect to the leader.</li>
 </ul>
 

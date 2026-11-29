@@ -1241,6 +1241,8 @@ Three more come with the fleet:
 
 - the dashboard's group table of a stream shows each group's lag, the records behind summed over its topics and how
   long behind, from the stream's stats;
+- search: the Elasticsearch API sorts by `_geo_distance` (a `geo_point` field's distance from one point, in the unit
+  asked for, ascending or descending), as Rally's geonames track asks; it was refused with `400` before.
 - stream: `--amqp <port>` speaks AMQP 0-9-1 and AMQP 1.0 to queues kept on the log (the topic `amqp.<vhost>.<queue>`
   and its share group, so Kafka clients and share consumers read the same queue): exchanges of the four types and
   their bindings, publisher confirms after the disk, prefetch, ack/nack/reject, transactions, dead-letter
