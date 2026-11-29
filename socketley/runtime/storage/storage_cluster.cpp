@@ -208,6 +208,22 @@ bool storage_run::cluster_mark(const std::shared_ptr<conn>& c, object_meta& m, s
         }
         set_legal_hold_extra(m, v);
     }
+    // The file's id as its node has it (node_headers); one garbled is refused as a garbled lock is.
+    if (const std::string_view v = http_trim_ows(r.header(cluster_file_id_header)); !v.empty())
+    {
+        uint64_t id = 0;
+        uint32_t gen = 0;
+        const char* b = v.data();
+        const bool shaped = v.size() == 25 && v[16] == '.';
+        const auto r1 = shaped ? std::from_chars(b, b + 16, id, 16) : std::from_chars_result{b, std::errc::invalid_argument};
+        const auto r2 = shaped ? std::from_chars(b + 17, b + 25, gen, 16) : r1;
+        if (!shaped || r1.ec != std::errc{} || r1.ptr != b + 16 || r2.ec != std::errc{} || r2.ptr != b + 25 || id == 0)
+        {
+            err = make_error("InvalidRequest");
+            return false;
+        }
+        set_file_id(m, id, gen);
+    }
     set_cluster_extra(m, s);
     return true;
 }

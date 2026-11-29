@@ -42,6 +42,9 @@ bool load_cluster(const std::string& path, cluster_config& out, std::string& why
 inline constexpr std::string_view cluster_stamp_header      = "x-socketley-cluster-stamp";
 inline constexpr std::string_view cluster_retention_header  = "x-socketley-cluster-retention";
 inline constexpr std::string_view cluster_legal_hold_header = "x-socketley-cluster-legal-hold";
+// A file's id and generation, "<16 hex>.<8 hex>": a file is the same file on every node, so a named stream another node
+// sends by the id is found under it here (stream_put), and a handle names it alike.
+inline constexpr std::string_view cluster_file_id_header   = "x-socketley-cluster-fid";
 // The query of a POST that applies a record of a bucket's or a version's change, and the most such a record holds.
 inline constexpr std::string_view cluster_query = "x-socketley-cluster";
 inline constexpr uint64_t         cluster_max_body = 2u << 20;

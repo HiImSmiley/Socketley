@@ -1349,6 +1349,14 @@ std::vector<std::pair<std::string, std::string>> node_headers(const object_meta&
         else if (n == legal_hold_extra)
             h.emplace_back(std::string(cluster_legal_hold_header), v);
     }
+    // The file's id, which its named streams are kept by: without it the node made one of its own, and a stream this
+    // node sent it (a WebDAV dead property, an EA past the header's room) was there and not found.
+    if (uint64_t id = 0; recorded_file_id(m, id))
+    {
+        char v[26];
+        std::snprintf(v, sizeof v, "%016llx.%08x", static_cast<unsigned long long>(id), file_generation(m));
+        h.emplace_back(std::string(cluster_file_id_header), v);
+    }
     h.emplace_back(std::string(cluster_stamp_header), cluster_stamp_text({version_of(m), m.mtime_ms}));
     return h;
 }
