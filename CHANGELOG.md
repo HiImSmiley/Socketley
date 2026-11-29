@@ -201,6 +201,10 @@ Three more come with the fleet:
 
 ### Fixed
 
+- search: the Elasticsearch API's `fuzziness` (and a cache runtime's fuzzy `%word%`) counts an edit of a word's first
+  letter as any other edit, as Lucene does: a word whose first letter differs was held to one edit fewer, Meilisearch's
+  rule, so a typo that swaps the first two letters (`suer` for `user`, `ohtels` for `hotels`) found nothing under
+  `AUTO`. The Meilisearch API keeps its rule.
 - metrics: a LogQL line filter (`|=`, `|~`) over more than four days no longer reads every day's trigrams again on
   each query and makes today's again from all its lines: up to 16 days that are over stay in memory beside today's,
   and a day's `.grams` file is read for the trigrams a query asks for alone. A `|= "<id>"` over 14 days of 100,000

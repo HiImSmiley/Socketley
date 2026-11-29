@@ -12,6 +12,8 @@
 #     an index made by the lines before it
 #   * a query of the DSL answered with the wrong documents or order (match, operator, phrase, bool, range on dates
 #     and numbers, fuzziness, query_string (* alone every document, a trailing NOT refused, groups nested past 20 refused), ?q=, index patterns, ids)
+#   * a fuzzy match that holds a word to one edit fewer where its first letter differs (Meilisearch's rule, not
+#     Lucene's), so a swap of the first two letters finds nothing
 #   * highlights, terms/date_histogram/stats/cardinality, collapse or suggest answered wrongly
 #   * a hit without the fields and docvalue_fields asked for (VectorDBBench reads its ids from them)
 #   * _count, _msearch, _mget, a scroll's second page wrong
@@ -76,6 +78,8 @@ same "bool with a term filter" "$(S '{"query":{"bool":{"must":[{"match":{"msg":"
 same "a date range, sorted" "$(S '{"query":{"range":{"@timestamp":{"gte":"2026-11-20T11:00:00Z","lt":"2026-11-22"}}},"sort":[{"@timestamp":"asc"}]}' | jq_py 'print([(h["_id"], h["sort"]) for h in d["hits"]["hits"]])')" "[('2', [1795174200000]), ('a/b c', [1795252500000])]"
 same "a number range, _source filtered" "$(S '{"query":{"range":{"n":{"gt":3}}},"sort":[{"n":{"order":"desc"}}],"_source":["n"]}' | jq_py 'print([(h["_id"], h["_source"]) for h in d["hits"]["hits"]])')" "[('a/b c', {'n': 8}), ('2', {'n': 5})]"
 same "fuzziness AUTO" "$(S '{"query":{"match":{"msg":{"query":"dsik","fuzziness":"AUTO"}}}}' | ids)" "a/b c,1"
+same "fuzziness counts an edit of the first letter as any other, as Lucene does: suer finds user" \
+    "$(S '{"query":{"match":{"msg":{"query":"suer","fuzziness":"AUTO"}}}}' | ids)" "2"
 same "query_string" "$(S '{"query":{"query_string":{"query":"msg:disk AND NOT level:WARN"}}}' | ids)" "1"
 same "a query_string ending in NOT is refused, as Elasticsearch refuses it" \
     "$(S '{"query":{"query_string":{"query":"msg:disk NOT"}}}' | jq_py 'print(d["status"], d["error"]["type"])')" "400 query_shard_exception"
@@ -153,4 +157,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 57 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 58 ] || exit 1

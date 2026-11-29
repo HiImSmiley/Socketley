@@ -698,7 +698,7 @@ uint32_t osa(const std::string& a, const std::string& b)
 }
 }   // namespace
 
-TEST_CASE("the typo walk finds exactly the words a naive distance finds, as words and as prefixes")
+TEST_CASE("the typo walk finds exactly the words a naive distance finds, as words and as prefixes, with either first-letter rule")
 {
     // Small alphabets and short words, so that every query has neighbours at one and two edits.
     std::mt19937 rng(17);
@@ -736,24 +736,27 @@ TEST_CASE("the typo walk finds exactly the words a naive distance finds, as word
             const std::vector<uint32_t> a(q.begin(), q.end());
             for (const uint32_t max : {1u, 2u})
                 for (const bool prefix : {false, true})
-                {
-                    std::vector<std::pair<const std::string*, uint32_t>> got;
-                    typo_walk_segment(seg, a, max, prefix, got);
-                    std::map<std::string, uint32_t> want, have;
-                    for (const auto& w : seg.words)
+                    for (const bool first_spends : {true, false})
                     {
-                        uint32_t dist = osa(q, w);
-                        if (prefix)
-                            for (size_t k = 0; k <= w.size(); ++k)
-                                dist = std::min(dist, osa(q, w.substr(0, k)));
-                        const int64_t limit = w[0] == q[0] ? int64_t{max} : int64_t{max} - 1;
-                        if (int64_t{dist} <= limit)
-                            want[w] = dist;
+                        std::vector<std::pair<const std::string*, uint32_t>> got;
+                        typo_walk_segment(seg, a, max, prefix, got, first_spends);
+                        std::map<std::string, uint32_t> want, have;
+                        for (const auto& w : seg.words)
+                        {
+                            uint32_t dist = osa(q, w);
+                            if (prefix)
+                                for (size_t k = 0; k <= w.size(); ++k)
+                                    dist = std::min(dist, osa(q, w.substr(0, k)));
+                            // Meilisearch's rule holds a word whose first letter differs to one edit fewer; Lucene's not.
+                            const int64_t limit = !first_spends || w[0] == q[0] ? int64_t{max} : int64_t{max} - 1;
+                            if (int64_t{dist} <= limit)
+                                want[w] = dist;
+                        }
+                        for (const auto& [w, dist] : got)
+                            have[*w] = dist;
+                        CHECK_MESSAGE(have == want, "query " << q << " max " << max << " prefix " << prefix
+                                                              << " first_spends " << first_spends);
                     }
-                    for (const auto& [w, dist] : got)
-                        have[*w] = dist;
-                    CHECK_MESSAGE(have == want, "query " << q << " max " << max << " prefix " << prefix);
-                }
         }
     }
 }

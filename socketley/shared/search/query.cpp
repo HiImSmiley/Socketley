@@ -1239,7 +1239,8 @@ std::vector<std::pair<std::string, double>> fuzzy_words(const view& v, std::stri
     for (const auto& seg : v.segs)
     {
         std::vector<std::pair<const std::string*, uint32_t>> near;
-        typo_walk_segment(*seg, a, fuzziness, false, near);
+        // Lucene's fuzziness counts a first letter's edit as any other, so a swap of the first two is one edit.
+        typo_walk_segment(*seg, a, fuzziness, false, near, false);
         for (const auto& [w, d] : near)
         {
             const std::vector<uint32_t> c = code_points(*w);

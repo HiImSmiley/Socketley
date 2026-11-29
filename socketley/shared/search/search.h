@@ -127,9 +127,10 @@ struct search_error
 };
 
 // The words of one segment within `max` edits (a transposition one edit) of the query's code points `a`, or of a
-// start of them where `prefix`, as (word, distance) in byte order, exposed for its test against a naive distance.
+// start of them where `prefix`, as (word, distance) in byte order, exposed for its test against a naive distance; a
+// first code point not the query's spends one of the `max` where `first_spends` (Meilisearch's rule, not Lucene's).
 void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
-                       std::vector<std::pair<const std::string*, uint32_t>>& out);
+                       std::vector<std::pair<const std::string*, uint32_t>>& out, bool first_spends = true);
 // One word's distance to the query's code points `a` as typo_walk_segment() finds it, or max + 1 out of reach, which
 // finds a keystroke's words among the last keystroke's, since a longer query is never nearer a word.
 uint32_t typo_distance(const std::vector<uint32_t>& a, std::string_view w, uint32_t max, bool prefix);

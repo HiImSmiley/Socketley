@@ -1480,12 +1480,13 @@ uint32_t first_cp(std::string_view s)
 }
 
 // The words of one segment within `max` edits of the query code points `a` (of a start of them where `prefix`), in
-// byte order, as (word, distance): a first code point not the query's spends a typo, as Meilisearch counts, each word
-// reuses the rows of what it shares with the one before, and a start that cannot come within `max` skips its words.
+// byte order, as (word, distance): a first code point not the query's spends a typo where `first_spends`, as Meilisearch
+// counts, each word reuses the rows of what it shares with the one before, and a start that cannot come within `max`
+// skips its words.
 }   // namespace
 
 void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint32_t max, bool prefix,
-                       std::vector<std::pair<const std::string*, uint32_t>>& out)
+                       std::vector<std::pair<const std::string*, uint32_t>>& out, bool first_spends)
 {
     const size_t n = a.size(), stride = n + 1, count = seg.words.size();
     if (seg.word_lcp.size() != count)
@@ -1511,7 +1512,7 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
         size_t decoded = common;
         size_t pruned = 0;
         int64_t limit = static_cast<int64_t>(max);
-        if (common > 0 && n > 0 && c[0] != a[0])
+        if (first_spends && common > 0 && n > 0 && c[0] != a[0])
             limit = static_cast<int64_t>(max) - 1;
         size_t d = common;
         while (offs[d] < w.size())
@@ -1536,7 +1537,7 @@ void typo_walk_segment(const segment& seg, const std::vector<uint32_t>& a, uint3
             offs[d] = at + len;
             decoded = d;
             if (d == 1)
-                limit = n > 0 && c[0] != a[0] ? static_cast<int64_t>(max) - 1 : static_cast<int64_t>(max);
+                limit = first_spends && n > 0 && c[0] != a[0] ? static_cast<int64_t>(max) - 1 : static_cast<int64_t>(max);
             // Only the cells within `max` of the diagonal can be within reach (Ukkonen): the band is computed,
             // values held at cap, and a cap written either side of it for the rows after to read.
             uint32_t* row = &rows[d * stride];
