@@ -333,16 +333,19 @@ std::string_view build_parse(arena& a, std::string_view name, std::string_view q
     char* p = arena_bytes(a, head_size + body);
     put_head(p, 'P', body);
     char* w = p + head_size;
-    std::memcpy(w, name.data(), name.size());
+    if (!name.empty())
+        std::memcpy(w, name.data(), name.size());
     w += name.size();
     *w++ = '\0';
-    std::memcpy(w, query.data(), query.size());
+    if (!query.empty())
+        std::memcpy(w, query.data(), query.size());
     w += query.size();
     *w++ = '\0';
     socketley::bytes::store_be16(w, param_count);
     w += 2;
     if (!param_types.empty())
-        std::memcpy(w, param_types.data(), param_types.size());
+        if (!param_types.empty())
+            std::memcpy(w, param_types.data(), param_types.size());
     return {p, head_size + body};
 }
 
@@ -352,10 +355,12 @@ std::string_view build_bind_head(arena& a, std::string_view portal, std::string_
     char* p = arena_bytes(a, head_size + own);
     put_head(p, 'B', own + rest_len);
     char* w = p + head_size;
-    std::memcpy(w, portal.data(), portal.size());
+    if (!portal.empty())
+        std::memcpy(w, portal.data(), portal.size());
     w += portal.size();
     *w++ = '\0';
-    std::memcpy(w, statement.data(), statement.size());
+    if (!statement.empty())
+        std::memcpy(w, statement.data(), statement.size());
     w += statement.size();
     *w = '\0';
     return {p, head_size + own};
@@ -370,7 +375,8 @@ std::string_view build_target(arena& a, char type, char kind, std::string_view n
     char* p = arena_bytes(a, head_size + body);
     put_head(p, type, body);
     p[head_size] = kind;
-    std::memcpy(p + head_size + 1, name.data(), name.size());
+    if (!name.empty())
+        std::memcpy(p + head_size + 1, name.data(), name.size());
     p[head_size + 1 + name.size()] = '\0';
     return {p, head_size + body};
 }
@@ -392,7 +398,8 @@ std::string_view build_query(arena& a, std::string_view text)
     const size_t body = text.size() + 1;
     char* p = arena_bytes(a, head_size + body);
     put_head(p, 'Q', body);
-    std::memcpy(p + head_size, text.data(), text.size());
+    if (!text.empty())
+        std::memcpy(p + head_size, text.data(), text.size());
     p[head_size + text.size()] = '\0';
     return {p, head_size + body};
 }
@@ -624,6 +631,12 @@ void build_cancel(std::string& out, uint32_t pid, std::string_view secret)
     u32(out, cancel_request_code);
     u32(out, pid);
     out.append(secret);
+}
+
+void build_ssl_request(std::string& out)
+{
+    u32(out, 8);
+    u32(out, ssl_request_code);
 }
 
 void build_terminate(std::string& out)

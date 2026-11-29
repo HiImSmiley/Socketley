@@ -163,6 +163,7 @@ void build_password(std::string& out, std::string_view password);   // 'p' with 
 void build_sasl_initial(std::string& out, std::string_view mechanism, std::string_view data);
 void build_sasl_response(std::string& out, std::string_view data);
 void build_cancel(std::string& out, uint32_t pid, std::string_view secret);
+void build_ssl_request(std::string& out);
 void build_terminate(std::string& out);
 
 // The SQLSTATE codes the pooler answers with (plan 6.6).

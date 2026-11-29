@@ -4555,6 +4555,49 @@ def streamcluster_seeds():
     return out
 
 
+def sqlpgwire_seeds():
+    # fuzz_sql_pg_wire_ops: byte 0 & 3 = 0 a client's messages, 1 a server's, 2 a startup packet, 3 fields NUL-split
+    # into builders; byte 1 where the streams are cut.
+    import struct
+
+    def m(t, body):
+        return t + struct.pack(">I", 4 + len(body)) + body
+
+    def be(v):
+        return struct.pack(">I", v)
+
+    front = (m(b"Q", b"SELECT 1\0") + m(b"P", b"s1\0SELECT $1\0\0\x01" + be(23)) +
+             m(b"B", b"\0s1\0\0\x01\0\x01\0\x01" + be(1) + b"7\0\0") + m(b"D", b"Ps1\0") +
+             m(b"E", b"\0" + be(0)) + m(b"C", b"Ss1\0") + m(b"S", b"") + m(b"H", b"") + m(b"X", b""))
+    back = (m(b"R", be(10) + b"SCRAM-SHA-256-PLUS\0SCRAM-SHA-256\0\0") + m(b"R", be(0)) +
+            m(b"S", b"server_version\x0018.1\0") + m(b"K", be(42) + b"abcd") + m(b"Z", b"I") +
+            m(b"1", b"") + m(b"2", b"") + m(b"T", b"\0\x01a\0" + b"\0" * 18) + m(b"D", b"\0\x01" + be(1) + b"1") +
+            m(b"C", b"SELECT 1\0") + m(b"N", b"SNOTICE\0C00000\0Mhi\0\0") +
+            m(b"E", b"SERROR\0VERROR\0C42P01\0Mno such table\0P8\0\0") + m(b"A", be(7) + b"jobs\0done\0") +
+            m(b"Z", b"E"))
+    startup = b"user\0alice\0database\0app\0application_name\0psql\0\0"
+    return {
+        "front_whole": b"\x00\xff" + front,
+        "front_cut3": b"\x00\x02" + front,
+        "front_bad_len": b"\x00\x05" + b"Q\0\0\0\x02" + front,
+        "front_nul_missing": b"\x00\x10" + m(b"Q", b"SELECT 1") + m(b"P", b"s1\0SELECT 1\0\0\x02"),
+        "back_whole": b"\x01\xff" + back,
+        "back_cut1": b"\x01\x00" + back,
+        "back_long_key": b"\x01\x10" + m(b"K", be(1) + b"k" * 300) + m(b"C", b"INSERT 0 99999999999999999999\0"),
+        "startup30": b"\x02\x00" + be(8 + len(startup)) + be(196608) + startup,
+        "startup32": b"\x02\x00" + be(8 + len(startup)) + be(196610) + startup,
+        "startup_no_end": b"\x02\x00" + be(8 + len(startup) - 1) + be(196608) + startup[:-1],
+        "ssl": b"\x02\x00" + be(8) + be(80877103),
+        "gssenc": b"\x02\x00" + be(8) + be(80877104),
+        "cancel30": b"\x02\x00" + be(16) + be(80877102) + be(9) + b"abcd",
+        "cancel32": b"\x02\x00" + be(44) + be(80877102) + be(9) + b"s" * 32,
+        "direct_tls": b"\x02\x00\x16\x03\x01\x02\x00",
+        "fields": b"\x03\x00name\0SELECT $1\0" + be(23) + b"\0rest\0x",
+        "fields_kinds": b"\x0f\x00\0\0\0\0",
+        "fields_startup": b"\x07\x00user\0alice\0database\0app\0options\0-c search_path=x",
+    }
+
+
 def nats_seeds():
     # fuzz_nats: byte 0 even = a connection's bytes (byte 1 where a socket cuts them), odd = pattern NUL subject.
     session = (b"CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"user\":\"app\",\"pass\":\"x\"}\r\n"
@@ -4634,6 +4677,7 @@ def main(argv):
                         ("kafka", kafka_seeds()),
                         ("streamcluster", streamcluster_seeds()),
                         ("nats", nats_seeds()),
+                        ("sqlpgwire", sqlpgwire_seeds()),
                         ("decompress", decompress_seeds()),
                         ("protobufwire", protobufwire_seeds()),
                         ("searchtokenizer", searchtokenizer_seeds()),
