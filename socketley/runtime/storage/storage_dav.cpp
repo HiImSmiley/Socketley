@@ -2315,9 +2315,10 @@ void storage_run::dav_tree(const std::shared_ptr<conn>& c, std::string bucket, s
                     return;
                 }
                 notify_put(raw->dst_bucket, dst_key, pr.meta);
-                // Its attributes past the header's room with it (xattr_stream), then the source gone or kept.
+                // Its attributes past the header's room with it (xattr_stream), then the source gone or kept. That
+                // stream ends later, off this completion, so it holds the walk too: `raw` alone was freed under it.
                 copy_xattr_stream(raw->bucket, src_fid, raw->dst_bucket, file_id_of(pr.meta, raw->dst_bucket, dst_key),
-                                  [raw, done, remove_then_done, src_key, held]()
+                                  [raw, done, remove_then_done, src_key, held, hold]()
                 {
                     if (!raw->keep_source)
                         remove_then_done(src_key, held);
