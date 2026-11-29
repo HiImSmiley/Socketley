@@ -19,6 +19,8 @@ socketley cluster drain node-b --wait
 socketley cluster undrain node-b
 socketley cluster update --binary /opt/socketley-0.2.2
 socketley cluster update --status</pre>
+<p>Measured on three nodes of 4 vCPU and 2.5 GB, 1 ms apart:</p>
+<x-bench rt="fleet"></x-bench>
 <x-man s="common-flags.limits" fold></x-man>
 <x-man s="lua-configuration.cluster-introspection-api" fold></x-man>
 <x-man s="lua-configuration.cluster-event-callbacks" fold></x-man>

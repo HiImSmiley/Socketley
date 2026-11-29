@@ -51,6 +51,8 @@ const RT = [
   ['web', 'Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in', 'nginx'],
 ];
 const RTI = Object.fromEntries(RT.map(r => [r[0], r]));
+// The guide page of a benchmark set that is about no runtime type.
+const GUIDE_OF = { fleet: 'cluster' };
 // Why a runtime has no comparison on the benchmarks page.
 const NOBENCH = {
 };
@@ -388,7 +390,8 @@ function benchFor(rt, legend = true) {
     box.append(el('div', { class: 'bnone', text: NOBENCH[rt] || (RTI[rt]?.[2] ? 'Not measured on the current build yet. The comparison planned is against ' + RTI[rt][2] + '.' : 'No comparison is published for this runtime.') }));
     return box;
   }
-  if (legend) box.append(benchLegend());
+  // The legend explains ratios, which a set of socketley's own figures alone does not have.
+  if (legend && sets.some(s => s.arms.length > 1)) box.append(benchLegend());
   for (const s of sets) box.append(benchSet(s));
   return box;
 }
@@ -587,6 +590,9 @@ async function pageBench(C, rt) {
     if (!done.includes(t)) continue;
     main.append(el('h2', { class: 'h2', id: 'b-' + t }, el('a', { href: '#/rt/' + t, class: 'hl2', text: t })), benchFor(t, false));
   }
+  // Sets of no runtime type, the fleet's: under their name, linked to the guide that explains them.
+  for (const t of done.filter(t => !RT.some(r => r[0] === t)))
+    main.append(el('h2', { class: 'h2', id: 'b-' + t }, el('a', { href: '#/' + (GUIDE_OF[t] || t), class: 'hl2', text: t })), benchFor(t, false));
   const left = RT.filter(r => !done.includes(r[0]));
   if (left.length) main.append(el('h2', { class: 'h2', text: 'Without a comparison' }), el('ul', { class: 'prose' }, left.map(r => el('li', {}, el('b', { text: r[0] }), ': ' + (NOBENCH[r[0]] || 'not measured on the current build yet.')))));
   for (const h of text.querySelectorAll('h2')) h.classList.add('h2');
