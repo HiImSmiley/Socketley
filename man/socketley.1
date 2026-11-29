@@ -31793,6 +31793,36 @@ A proxy's
 for a cluster runtime reaches every ready replica of it (a cache's primary
 alone), wherever it runs, and follows a move.
 .PP
+.B Over a mesh network.
+With
+.BI "\-\-raft\-listen mesh:" node : port
+on every node, the fleet needs no certificates and no addresses of its own:
+.B {node.addr}
+in a runtime's flags is the node's address in the network, so a replica bound
+there is reached by the network's other machines, and a move or a drain takes
+it to the next node's address.
+.PP
+.B An anycast resolver.
+.B "socketley cluster create dns"
+.I name
+.B "\-\-bind"
+.I anycast-address
+.B "\-\-health \-\-replicas all"
+puts a resolver on the same address on every node, which each node holds on its
+loopback.
+Each node's BGP daemon announces the address while the replica's health file
+says up, as
+.B examples/dns/anycast\-health.sh
+does for BIRD 2 and FRR, so a router sends each client to a node whose resolver
+answers.
+A drained node's replica writes down as it stops, and its route is withdrawn
+at the script's next look (every five seconds);
+.B undrain
+brings it back, and it is announced again once its health is up.
+Inside a mesh network the node's
+.B \-\-anycast
+offers the address instead of BGP.
+.PP
 .B On each node,
 a reconciliation runs at the end of every Raft tick.
 It compares what the log says the node owns with what the node runs.
