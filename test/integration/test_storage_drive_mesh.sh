@@ -43,7 +43,11 @@ mkdir -p "$SD/mesh/home"; chmod 700 "$SD/mesh" "$SD/mesh/home"
 WF="$SD/mesh/home/whois"
 # A netmap: this machine's address (127.0.0.1) as the given line says. The storage looks again at most once a second.
 netmap() {
-    printf 'socketley-mesh-whois 1\nnetwork home\nprefix 100.64.0.0/10\n%s\n' "$1" > "$WF.new" && mv "$WF.new" "$WF"
+    # The node's file as shared/net/mesh_whois writes it: the network's range, then each member's own address, its
+    # name, user and tags. A routed address (a subnet router's LAN) has no line: the node names only its members.
+    local line="${1#node }"
+    case $1 in route\ *) line="";; esac
+    { printf 'socketley-mesh-whois 1\nrange 100.64.0.0/10\n'; [ -n "$line" ] && printf '%s\n' "$line"; } > "$WF.new" && mv "$WF.new" "$WF"
     sleep 1.3
 }
 netmap "node 127.0.0.1 laptop ann tag:laptop"

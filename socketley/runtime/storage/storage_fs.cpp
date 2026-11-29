@@ -3849,9 +3849,9 @@ bool storage_backing::mesh_login_of(const fs::who& w, std::string& user, std::st
     for (const share_rule& r : file->shares)
         if (r.mesh_login && (r.protocols & share_smb))
             for (const share_rule::mesh_from& m : r.from_mesh)
-                if (const socketley::mesh::whois* wf = m_run.mesh_whois_of(m.node))
-                    if (const auto id = wf->lookup(psa);
-                        id && id->via.empty() && !id->user.empty() && (m.tag.empty() || id->has_tag(m.tag)))
+                if (const socketley::net::mesh_whois* wf = m_run.mesh_whois_of(m.node))
+                    if (const socketley::net::mesh_identity* id = wf->lookup(psa);
+                        id && !id->user.empty() && (m.tag.empty() || id->is(m.tag)))
                     {
                         user = id->user;
                         account = "mesh:" + m.node;
@@ -4085,21 +4085,21 @@ std::vector<fs::share> storage_backing::shares(const fs::who& w)
         // member's own address, with a tag only a member that has it; behind a router the router's, never a user.
         const sockaddr* psa = reinterpret_cast<const sockaddr*>(&peer);
         const bool by_block = !r.from.empty() && addressed && ip_block::any_contains(r.from, psa);
-        std::optional<socketley::mesh::identity> mesh_id;
+        std::optional<socketley::net::mesh_identity> mesh_id;
         std::string mesh_node;
         if (!by_block && !r.from_mesh.empty() && addressed)
             for (const share_rule::mesh_from& m : r.from_mesh)
-                if (const socketley::mesh::whois* wf = m_run.mesh_whois_of(m.node))
-                    if (auto id = wf->lookup(psa); id && (m.tag.empty() || (id->via.empty() && id->has_tag(m.tag))))
+                if (const socketley::net::mesh_whois* wf = m_run.mesh_whois_of(m.node))
+                    if (const socketley::net::mesh_identity* id = wf->lookup(psa); id && (m.tag.empty() || id->is(m.tag)))
                     {
-                        mesh_id = std::move(id);
+                        mesh_id = *id;
                         mesh_node = m.node;
                         break;
                     }
         if ((!r.from.empty() || !r.from_mesh.empty()) && !by_block && !mesh_id)
             continue;
         // The mesh user of the address, where it is a member's own and the member has one.
-        const std::string mesh_user = mesh_id && mesh_id->via.empty() ? mesh_id->user : std::string();
+        const std::string mesh_user = mesh_id ? mesh_id->user : std::string();
         // bind_user = mesh: a signed-in session only by that user (an SMB, SFTP or FTP session; NFS is that user).
         if (r.bind_user_mesh && !nfs && (mesh_user.empty() || user.empty() || user != mesh_user))
             continue;

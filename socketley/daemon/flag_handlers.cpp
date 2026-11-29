@@ -2352,21 +2352,6 @@ int take_idp_pair(const parsed_args& pa, size_t& i, Idp set_idp, Audience set_au
     }
 }
 
-// --notify-targets, the file of `name url` lines events go to, the same on every runtime that sends them: 0 taken, 1
-// refused.
-template <class Set>
-int take_notify_targets(const parsed_args& pa, size_t& i, Set set)
-{
-    const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};
-    if (next.empty() || next.front() != '/')
-    {
-        flag_out() << "--notify-targets requires the absolute path of a file of `name url` lines\n";
-        return 1;
-    }
-    set(pa.args[++i]);
-    return 0;
-}
-
 int parse_db_flags(db_instance* db, const parsed_args& pa, size_t& i, std::string_view /*name*/)
 {
     const std::string_view next = i + 1 < pa.count ? pa.args[i + 1] : std::string_view{};

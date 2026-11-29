@@ -2021,7 +2021,7 @@ public:
     std::string snapshot_verb(const std::vector<std::string>& words);
     // The whois file of the mesh runtime `node` (`from = mesh:<node>`, share_P76 5.4), looked at again at most once a
     // second; null while no good one was read.
-    const socketley::mesh::whois* mesh_whois_of(const std::string& node);
+    const socketley::net::mesh_whois* mesh_whois_of(const std::string& node);
     // Why the share file cannot be served as it is: a mesh node it names whose whois file is not there. Empty when it
     // can.
     std::string mesh_refusal(const share_set& shares);
@@ -2029,9 +2029,12 @@ private:
     socketley::watched<share_set> m_shares;
     struct mesh_seen
     {
-        socketley::mesh::whois file;
+        explicit mesh_seen(const std::string& node) : file(node) {}
+        socketley::net::mesh_whois file;
         uint64_t looked{0};
         bool said{false};
+        // A good file was read once: its table stands until another reads.
+        bool present{false};
     };
     std::unordered_map<std::string, std::unique_ptr<mesh_seen>> m_mesh_whois;
     // The shares' snapshots (fs_snapshots.h), <dir>/.fs/snapshots, looked at again at most once a second.

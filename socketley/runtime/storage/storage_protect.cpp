@@ -635,14 +635,11 @@ std::string storage_run::audit_join(const std::vector<std::string>& words, const
 namespace socketley::storage
 {
 
-const socketley::mesh::whois* storage_run::mesh_whois_of(const std::string& node)
+const socketley::net::mesh_whois* storage_run::mesh_whois_of(const std::string& node)
 {
     auto& slot = m_mesh_whois[node];
     if (!slot)
-    {
-        slot = std::make_unique<mesh_seen>();
-        slot->file.set_node(node);
-    }
+        slot = std::make_unique<mesh_seen>(node);
     if (const uint64_t now = m_store.now_ms(); slot->looked == 0 || now - slot->looked >= 1000)
     {
         slot->looked = now;
@@ -652,14 +649,17 @@ const socketley::mesh::whois* storage_run::mesh_whois_of(const std::string& node
             // Said once until it is read again; a table read before stays.
             if (!slot->said)
                 LOG_WARN(("storage: the whois file of the mesh runtime " + node + ": " + why +
-                          (slot->file.present() ? "; the one read before stays" : ""))
+                          (slot->present ? "; the one read before stays" : ""))
                              .c_str());
             slot->said = true;
         }
         else
+        {
             slot->said = false;
+            slot->present = true;
+        }
     }
-    return slot->file.present() ? &slot->file : nullptr;
+    return slot->present ? &slot->file : nullptr;
 }
 
 std::string storage_run::mesh_refusal(const share_set& shares)
@@ -668,7 +668,7 @@ std::string storage_run::mesh_refusal(const share_set& shares)
         for (const share_rule::mesh_from& m : r.from_mesh)
             if (!mesh_whois_of(m.node))
                 return "the share " + r.name + " has from = mesh:" + m.node + ", and " +
-                       socketley::mesh::whois_path(m.node) +
+                       socketley::net::whois_path(m.node) +
                        " is not there: a mesh runtime of that name (--mode node) runs on this daemon and writes it";
     return {};
 }
