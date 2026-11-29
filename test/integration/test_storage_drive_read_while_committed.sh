@@ -92,7 +92,7 @@ PY
 }
 # early <copy dir>: how many copies were an earlier state, not yet the final file -- a reader that came while commits landed.
 early() { local n=0 c; for c in "$1"/*; do [ -f "$c" ] && ! cmp -s "$c" "$T/final/${c##*/}" && n=$((n + 1)); done; echo $n; }
-final_bad=0; mixed=0; failed=0
+final_bad=0; mixed=0; failed=0; no_room=0
 for r in 1 2 3 4; do
     # A name of its own each round, so no file has a version from a round before.
     fio --name="j$r" --directory="$dirs" --ioengine=libaio --direct=1 --rw=write --bs=1M --iodepth=8 --numjobs=64 --size=16M \
@@ -104,8 +104,8 @@ for r in 1 2 3 4; do
     ( rclone --contimeout 10s --timeout 120s copy --transfers 16 --include "j$r.*" skl:/fotos "$T/sftp" > "$T/rc$r.out" 2>&1
       echo "rc=$?" >> "$T/rc$r.out" ) &
     rf=$!
-    seq 0 63 | xargs -P 16 -I{} curl -s -m 120 --aws-sigv4 "aws:amz:us-east-1:s3" -u "$ANN" -o "$T/s3/j$r.{}.0" \
-        -w '%{http_code}\n' "$U/fotos/j$r.{}.0" > "$T/s3codes$r"
+    seq 0 63 | xargs -P 16 -I{} curl -sS -m 120 --aws-sigv4 "aws:amz:us-east-1:s3" -u "$ANN" -o "$T/s3/j$r.{}.0" \
+        -w '%{http_code}\n' "$U/fotos/j$r.{}.0" > "$T/s3codes$r" 2> "$T/s3err$r"
     wait "$nf" "$rf"
     # Then the files as they are once every commit is in: the writers' 1 s of quiet and their closes past.
     sleep 3
@@ -123,8 +123,15 @@ for r in 1 2 3 4; do
     echo "  round $r: final $fb bad blocks; copies no state of their file: NFS $nm, SFTP $sm, S3 $tm; reads failed $fl; earlier states read: $ea"
     cat "$T/pn$r" "$T/ps$r" "$T/pt$r" | head -4 | sed 's/^/    /'
     final_bad=$((final_bad + fb)); mixed=$((mixed + nm + sm + tm)); failed=$((failed + fl))
+    # A copy this side could not keep (its /tmp full or over quota) is no reading of the server's: told apart, as no
+    # room, rather than counted as a state no file passed through.
+    room=$(cat "$T/nfs$r.err" "$T/rc$r.out" "$T/s3err$r" 2>/dev/null | grep -ciE 'quota exceeded|no space left')
+    [ "$room" -gt 0 ] && no_room=$((no_room + room))
     rm -rf "$T/nfs-c" "$T/sftp" "$T/s3" "$T/final"
+    # And the round's files out of the store, so four rounds keep one round's bytes on this disk, not four.
+    seq 0 63 | xargs -P 16 -I{} curl -s -o /dev/null -m 60 --aws-sigv4 "aws:amz:us-east-1:s3" -u "$ANN" -X DELETE "$U/fotos/j$r.{}.0"
 done
+check "the copies had room here (no copy cut short by this side's disk)" "$no_room" 0
 check "the files once committed are what was written" "$final_bad" 0
 check "every copy made over NFS, SFTP or S3 while the commits landed is a state its file passed through" "$mixed" 0
 check "and every read was answered" "$failed" 0
