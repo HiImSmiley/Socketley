@@ -3,8 +3,8 @@
 # suite: host -- its containers are on the host's network, which a network namespace of its own cannot reach
 # Integration test: the search runtime's Typesense API against typesense-server 30.2 itself -- the same collection,
 # documents and searches sent to both with Typesense's own HTTP API, and their answers compared: found, the hits'
-# ids in order, facet counts, groups, an import's per-line results, a scoped key's filter.  Skipped without docker
-# or the image (typesense/typesense:30.2).
+# ids in order, facet counts, groups, an import's per-line results, a scoped key's filter.  Against typesense-server
+# 30.2 itself where TYPESENSE_BIN or PATH names it, else its image (typesense/typesense:30.2); skipped without either.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -22,18 +22,33 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_search.sh"
 
 IMAGE=typesense/typesense:30.2
-command -v docker >/dev/null 2>&1 && docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "  SKIP: docker with $IMAGE is required"; exit 0; }
+# typesense-server 30.2 itself where TYPESENSE_BIN or PATH has it, else its image under docker.
+TS_BIN=${TYPESENSE_BIN:-$(command -v typesense-server 2>/dev/null)}
+if [ -z "$TS_BIN" ] || [ ! -x "$TS_BIN" ]; then
+    TS_BIN=""
+    command -v docker >/dev/null 2>&1 && docker image inspect "$IMAGE" >/dev/null 2>&1 || { echo "  SKIP: typesense-server 30.2 (TYPESENSE_BIN) or docker with $IMAGE is required"; exit 0; }
+fi
 
 daemon_isolate search_vs_typesense
 T="$SOCKETLEY_TMPD"
 P=$((SL_PORT_BASE+1956))
 TP=$((SL_PORT_BASE+1957))
 NAME="skl-vs-typesense-$$"
-trap 'docker rm -f "$NAME" >/dev/null 2>&1; daemon_stop' EXIT
+TS_PID=""
+trap '[ -n "$TS_PID" ] && kill "$TS_PID" 2>/dev/null; [ -z "$TS_BIN" ] && docker rm -f "$NAME" >/dev/null 2>&1; daemon_stop' EXIT
 
 echo "=== Integration: the Typesense API against typesense-server 30.2 ==="
-docker run -d --rm --name "$NAME" --network host --tmpfs /data "$IMAGE" --data-dir /data --api-key=tsAdminKey0123456789 \
-    --api-port "$TP" --enable-cors >/dev/null 2>&1 || { echo "  SKIP: typesense did not start"; exit 0; }
+if [ -n "$TS_BIN" ]; then
+    mkdir -p "$T/ts"
+    "$TS_BIN" --data-dir "$T/ts" --api-key=tsAdminKey0123456789 --api-port "$TP" --peering-port $((TP+1)) --enable-cors \
+        >"$T/ts.log" 2>&1 &
+    TS_PID=$!
+    for _ in $(seq 1 100); do curl -s "http://127.0.0.1:$TP/health" | grep -q '"ok":true' && break; sleep 0.2; done
+    curl -s "http://127.0.0.1:$TP/health" | grep -q '"ok":true' || { echo "  SKIP: typesense did not start"; exit 0; }
+else
+    docker run -d --rm --name "$NAME" --network host --tmpfs /data "$IMAGE" --data-dir /data --api-key=tsAdminKey0123456789 \
+        --api-port "$TP" --enable-cors >/dev/null 2>&1 || { echo "  SKIP: typesense did not start"; exit 0; }
+fi
 daemon_start "$BIN"
 printf 'admin tsAdminKey0123456789 admin\n' > "$T/keys"
 "$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" --apis meilisearch,typesense -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
