@@ -1,0 +1,1 @@
+SET autocommit=0, @@session.sql_mode='ANSI', NAMES utf8mb4 COLLATE utf8mb4_bin, @x := 5

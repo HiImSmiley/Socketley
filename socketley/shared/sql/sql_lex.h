@@ -18,7 +18,8 @@ enum class kind : uint8_t { select, insert, update, remove, ddl, copy, begin, co
 const char* kind_name(kind k);
 
 // Why a statement ties its client to its server connection for the rest of the session (plan 6.4).
-enum class pin : uint8_t { none, temp_table, advisory_lock, with_hold, load, set_role, listen, prepare_sql };
+enum class pin : uint8_t { none, temp_table, advisory_lock, with_hold, load, set_role, listen, prepare_sql,
+                           lock_tables, user_variable, found_rows };   // the last three MySQL's (plan 6.13)
 const char* pin_name(pin p);
 
 // A SET, SET SESSION or RESET the pooler carries between server connections; SET LOCAL is never one.

@@ -1,0 +1,1 @@
+INSERT INTO sbtest1 (id, k, c, pad) VALUES (0, 5021, '683-1', '6729'),(1, 2, 'a', 'b')
