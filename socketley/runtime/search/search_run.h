@@ -997,6 +997,9 @@ private:
     // Under --fsync always the answer to a request that enqueued a task goes out once the task's line is on the disk,
     // so no uid a client was told is given out again after a crash: true when `out` was put off until then.
     bool m_line_wait{false};
+    // With shards the answer to a change of the keys goes once keys.json holds it, which the other shards read for a key
+    // they lack: one answered before the file is written is refused there (403) for a moment.
+    bool m_keys_wait{false};
     bool answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
                            const std::string& origin);
     // A task's line of tasks.log as it stands, with what it sent while it is still to run or, by `with_work`, for a
@@ -1019,8 +1022,8 @@ private:
     std::map<uint64_t, std::unique_ptr<task>> m_read_tasks;
     bool m_tasks_read{false};
     // tasks.log rewritten as the tasks stand, the bodies of finished writes let go but for the newest `keep`, which
-    // a replica may still be sent; one behind them is sent a copy.
-    void compact_tasks(size_t keep);
+    // a replica may still be sent; one behind them is sent a copy; `then` runs once the new file is in place.
+    void compact_tasks(size_t keep, std::function<void()> then = {});
     // Finished tasks forgotten as a taskDeletion forgets them, and past max_tasks the oldest of them.
     void drop_tasks(const std::vector<uint64_t>& gone);
     void trim_tasks();

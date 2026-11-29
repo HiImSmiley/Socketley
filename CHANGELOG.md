@@ -201,6 +201,10 @@ Three more come with the fleet:
 
 ### Fixed
 
+- search: `search repair` ends once the task log written again without the deleted documents is in place; under load
+  it said `succeeded` while a deleted document's text was still in `tasks.log` for a moment.
+- search: with `--shards`, a change of the keys (`/keys`) is answered once `keys.json` holds it, which the other shards
+  read for a key they lack; a key just made could be refused there with `403` for a moment.
 - search: the Elasticsearch API's `fuzziness` (and a cache runtime's fuzzy `%word%`) counts an edit of a word's first
   letter as any other edit, as Lucene does: a word whose first letter differs was held to one edit fewer, Meilisearch's
   rule, so a typo that swaps the first two letters (`suer` for `user`, `ohtels` for `hotels`) found nothing under

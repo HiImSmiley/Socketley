@@ -700,12 +700,22 @@ void search_run::on_shard(uint64_t ticket, std::string_view payload)
             r.accept = std::move(f.accept);
             r.parts = path_parts(r.path);
             m_line_wait = false;
+            m_keys_wait = false;
             const int64_t started = mono_ns();
             const std::string_view api = api_of(r, f.has_typesense_key);
             const response out = api == "elasticsearch" ? route_es(r)
                                  : api == "typesense"   ? route_typesense(r, f.typesense_key)
                                                         : route(r);
             count_request(r, api, out.status, started);
+            // A change of the keys goes back to the shard that asked once keys.json holds it, which that shard reads.
+            if (m_keys_wait)
+            {
+                m_keys_wait = false;
+                m_lane.submit(0, [] {}, [mgr, ticket, answer = encode_answer(out.status, out.extra, out.body)] {
+                    mgr->requests().complete_deferred(ticket, request_status::ok, answer);
+                });
+                return;
+            }
             // A task's uid goes back to the shard that asked once its line is on the disk (--fsync always).
             if (m_line_wait)
             {

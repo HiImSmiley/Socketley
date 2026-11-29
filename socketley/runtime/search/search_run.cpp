@@ -1315,6 +1315,7 @@ const std::string& search_run::key_of(const api_key& k) const
 void search_run::save_keys()
 {
     const std::string path = m_dir + "/keys.json";
+    m_keys_wait = m_keys_wait || m_nshards > 1;
     // The lane also builds every batch, so a write of the file as it was sixty keys ago is not queued before one.
     bool start = false;
     {
@@ -2507,6 +2508,20 @@ void search_run::persist_task(const task& t)
 bool search_run::answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
                                    const std::string& origin)
 {
+    if (m_keys_wait)
+    {
+        m_keys_wait = false;
+        // The lane writes keys.json in order: what is queued now runs once the file holds the change.
+        c->waiting = true;
+        m_lane.submit(0, [] {}, [this, c, out, origin] {
+            c->waiting = false;
+            if (c->dead)
+                return;
+            answer(c, out, origin);
+            m_http.resume(c);
+        });
+        return true;
+    }
     if (!m_line_wait)
         return false;
     m_line_wait = false;
@@ -2522,10 +2537,14 @@ bool search_run::answer_after_line(const std::shared_ptr<socketley::http::server
     return true;
 }
 
-void search_run::compact_tasks(size_t keep)
+void search_run::compact_tasks(size_t keep, std::function<void()> then)
 {
     if (m_log_fd < 0)
+    {
+        if (then)
+            then();
         return;
+    }
     size_t kept = 0;
     uint64_t kept_bytes = 0;
     const std::unordered_set<uint64_t> held = journal_held();
@@ -2578,7 +2597,10 @@ void search_run::compact_tasks(size_t keep)
             if (::dup3(fresh, fd, O_CLOEXEC) < 0) {}
             ::close(fresh);
         }
-    }, [] {});
+    }, [then = std::move(then)] {
+        if (then)
+            then();
+    });
 }
 
 void search_run::read_tasks()

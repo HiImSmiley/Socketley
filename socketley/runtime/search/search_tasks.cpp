@@ -851,12 +851,14 @@ void search_run::run_batch(std::vector<task*> batch)
                     (*merged)[k].reset();
                     libs[k]->collect();
                 }
-                compact_tasks(0);
+                // The task ends once the rewritten log is in place: "succeeded" says no file holds what was erased.
                 const std::string post = std::to_string(still ? still->memory() : 0) + " B";
-                for (task* t : *b)
-                    finish(*t, "{\"preCompactionSize\":" + jstr(pre) + ",\"postCompactionSize\":" + jstr(post) + "}",
-                           error.empty() ? std::string() : api_fail("internal", error).json());
-                done_all(*b);
+                compact_tasks(0, [this, b, pre, post, error, done_all]() mutable {
+                    for (task* t : *b)
+                        finish(*t, "{\"preCompactionSize\":" + jstr(pre) + ",\"postCompactionSize\":" + jstr(post) + "}",
+                               error.empty() ? std::string() : api_fail("internal", error).json());
+                    done_all(*b);
+                });
             });
         });
         return;
