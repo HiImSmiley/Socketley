@@ -633,6 +633,39 @@ void build_cancel(std::string& out, uint32_t pid, std::string_view secret)
     out.append(secret);
 }
 
+void build_bind_text(std::string& out, std::string_view portal, std::string_view statement,
+                     const std::string_view* values, const bool* nulls, size_t n)
+{
+    size_t at;
+    begin(out, 'B', at);
+    cstr(out, portal);
+    cstr(out, statement);
+    // No format codes either way: all text.
+    u16(out, 0);
+    u16(out, static_cast<uint16_t>(n));
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (nulls && nulls[i])
+        {
+            u32(out, 0xffffffffu);
+            continue;
+        }
+        u32(out, static_cast<uint32_t>(values[i].size()));
+        out.append(values[i]);
+    }
+    u16(out, 0);
+    end(out, at);
+}
+
+void build_execute(std::string& out, std::string_view portal, uint32_t max_rows)
+{
+    size_t at;
+    begin(out, 'E', at);
+    cstr(out, portal);
+    u32(out, max_rows);
+    end(out, at);
+}
+
 void build_ssl_request(std::string& out)
 {
     u32(out, 8);

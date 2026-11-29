@@ -1169,6 +1169,46 @@ project "test_managed_runtime"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: the Postgres adapter against stand-ins of the pooler's core ───
+
+project "test_sql_pg_adapter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        ".",
+        "thirdparty/doctest",
+        "thirdparty/sol2",
+        "thirdparty/luajit",
+        "socketley",
+        "sdk/include/linux"
+    }
+
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
+
+    files { "test/unit/test_sql_pg_adapter.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Unit: the Postgres wire codec, every message read and built ───
 
 project "test_sql_pg_wire"
@@ -3592,6 +3632,27 @@ project "fuzz_sql_change_event_ops"
     }
 
     fuzz_target_settings()
+
+project "fuzz_sql_pg_auth_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+    links { "crypto" }
+
+    files {
+        "test/fuzz/fuzz_sql_pg_auth_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/sql/pg_auth.cpp",
+        "socketley/shared/sql/pg_wire.cpp",
+        "socketley/shared/crypto/sasl.cpp",
+        "socketley/shared/util/base64.cpp"
+    }
+
+    fuzz_target_settings()
+
 
 project "fuzz_nats"
     kind "ConsoleApp"

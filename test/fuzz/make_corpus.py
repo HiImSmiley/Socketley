@@ -4865,6 +4865,36 @@ def sqlmybinlog_seeds():
     }
 
 
+def sqlpgauth_seeds():
+    # fuzz_sql_pg_auth_ops: byte 0 & 3 = 0 raw SASL bodies, 1 a valid exchange with one byte of the final changed
+    # (byte 1 how, bytes 2-3 where; the first byte of the rest odd to change), 2 the pooler as a client, 3 cleartext.
+    import struct
+    initial = b"SCRAM-SHA-256\0" + struct.pack(">I", 32) + b"n,,n=,r=abcdefghijklmnopqrstuvwx"
+    return {
+        "raw_initial_only": b"\x00\x00\x00\x00" + initial,
+        "raw_both": b"\x00\x00\x00\x00" + initial + b"\0c=biws,r=abcdefghijklmnopqrstuvwxSRV,p=" + b"A" * 43 + b"=",
+        "raw_plus_unoffered": b"\x00\x00\x00\x00SCRAM-SHA-256-PLUS\0" + struct.pack(">I", 8) + b"p=x,,n=,",
+        "raw_short": b"\x00\x00\x00\x00SCRAM-SHA-256\0\0\0",
+        "valid": b"\x01\x00\x00\x00\x00",
+        "valid_plus": b"\x01\x01\x00\x00\x00",
+        "changed_nonce": b"\x01\x02\x0c\x00\x01",
+        "changed_proof": b"\x01\x04\x50\x00\x01",
+        "changed_last": b"\x01\x06\xff\x00\x01",
+        "client_plain": b"\x02\x02\x00\x00SCRAM-SHA-256\0SRV,s=c2FsdA==,i=4096\0v=AAAA",
+        "client_plus": b"\x02\x03\x00\x00SCRAM-SHA-256-PLUS,SCRAM-SHA-256\0SRV,s=c2FsdA==,i=100000\0e=invalid-proof",
+        "client_too_many": b"\x02\x02\x00\x00SCRAM-SHA-256\0SRV,s=c2FsdA==,i=100001\0v=",
+        "client_other_nonce": b"\x02\x00\x00\x00SCRAM-SHA-256\0r=zz,s=c2FsdA==,i=4096\0v=",
+        "client_oauth": b"\x02\x00\x00\x00OAUTHBEARER\0\0",
+        "cleartext": b"\x03\x00\x00\x00token-123\0",
+        "cleartext_empty": b"\x03\x00\x00\x00\0",
+        "cleartext_no_nul": b"\x03\x00\x00\x00token",
+        "cleartext_two": b"\x03\x00\x00\x00a\0b\0",
+    }
+
+
+
+
+
 def nats_seeds():
     # fuzz_nats: byte 0 even = a connection's bytes (byte 1 where a socket cuts them), odd = pattern NUL subject.
     session = (b"CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"user\":\"app\",\"pass\":\"x\"}\r\n"
@@ -4944,6 +4974,7 @@ def main(argv):
                         ("kafka", kafka_seeds()),
                         ("streamcluster", streamcluster_seeds()),
                         ("nats", nats_seeds()),
+                        ("sqlpgauth", sqlpgauth_seeds()),
                         ("sqlpgwire", sqlpgwire_seeds()),
                         ("sqlpglogical", sqlpglogical_seeds()),
                         ("sqlchange", sqlchange_seeds()),

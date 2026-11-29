@@ -164,6 +164,10 @@ void build_sasl_initial(std::string& out, std::string_view mechanism, std::strin
 void build_sasl_response(std::string& out, std::string_view data);
 void build_cancel(std::string& out, uint32_t pid, std::string_view secret);
 void build_ssl_request(std::string& out);
+// A Bind of `statement` to `portal` with every parameter and result in text, a parameter NULL where `nulls` says.
+void build_bind_text(std::string& out, std::string_view portal, std::string_view statement,
+                     const std::string_view* values, const bool* nulls, size_t n);
+void build_execute(std::string& out, std::string_view portal, uint32_t max_rows);
 void build_terminate(std::string& out);
 
 // The SQLSTATE codes the pooler answers with (plan 6.6).
