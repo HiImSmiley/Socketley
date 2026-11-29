@@ -2071,7 +2071,8 @@ bool proxy_instance::setup(event_loop& loop)
         }
         // h2 is offered only where this listener can serve it: an entrance in HTTP mode, whose streams are routed
         // by their own `:authority`.
-        ctx->enable_h2(h2_offered());
+        if (h2_offered())
+            ctx->set_alpn({"h2"});
         m_tls = std::move(ctx);
         // And HTTP/3 beside it, on the same port over UDP; its own certificate context is the endpoint's, because
         // QUIC's TLS is not this one's record layer.

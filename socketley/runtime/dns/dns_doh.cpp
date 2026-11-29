@@ -225,7 +225,7 @@ bool doh_server::load_tls()
     auto tls = std::make_unique<tls_context>();
     if (!tls->init_server(m_owner.get_cert_path(), m_owner.get_key_path()))
         return false;
-    tls->enable_h2(true);
+    tls->set_alpn({"h2"});
     m_tls = std::move(tls);
     m_https.use_tls(m_tls.get());
     return true;

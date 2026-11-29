@@ -764,11 +764,42 @@ int acme_client_hello(SSL* ssl, int* /*alert*/, void* /*arg*/)
     return SSL_CLIENT_HELLO_SUCCESS;
 }
 
-// A handshake given the challenge certificate speaks acme-tls/1. Every other one negotiates "h2" when the context
-// offers it and the client lists it, and no protocol otherwise, as before. The client's list is walked here rather
-// than by SSL_select_next_proto, whose overread (CVE-2024-5535) the OpenSSL in use may still have.
+// The protocols a server context negotiates by ALPN, in its order of preference, and whether a client that lists
+// others is refused rather than served with none.
+struct alpn_choice
+{
+    std::vector<std::string> protocols;
+    bool require{false};
+};
+
+int alpn_ex_index()
+{
+    static const int idx = SSL_CTX_get_ex_new_index(
+        0, nullptr, nullptr, nullptr,
+        [](void*, void* p, CRYPTO_EX_DATA*, int, long, void*) { delete static_cast<alpn_choice*>(p); });
+    return idx;
+}
+
+// Whether the client's wire-form list names `want`; the list is walked here rather than by SSL_select_next_proto,
+// whose overread (CVE-2024-5535) the OpenSSL in use may still have.
+const unsigned char* listed(const unsigned char* in, unsigned int inlen, std::string_view want)
+{
+    for (unsigned int p = 0; p < inlen;)
+    {
+        const unsigned int n = in[p];
+        if (n == 0 || p + 1 + n > inlen)
+            break;
+        if (n == want.size() && std::memcmp(in + p + 1, want.data(), n) == 0)
+            return in + p + 1;
+        p += 1 + n;
+    }
+    return nullptr;
+}
+
+// A handshake given the challenge certificate speaks acme-tls/1. Every other one negotiates the first of the
+// context's protocols the client lists, and no protocol otherwise, unless the context requires one.
 int acme_alpn_select(SSL* ssl, const unsigned char** out, unsigned char* outlen, const unsigned char* in,
-                     unsigned int inlen, void* arg)
+                     unsigned int inlen, void*)
 {
     if (SSL_get_ex_data(ssl, acme_ex_index()))
     {
@@ -777,43 +808,24 @@ int acme_alpn_select(SSL* ssl, const unsigned char** out, unsigned char* outlen,
         return SSL_TLSEXT_ERR_OK;
     }
     // RPC-over-TLS (RFC 9289 4.1) negotiates "sunrpc", which no HTTP or DNS client lists, on any context that is asked.
-    for (unsigned int p = 0; p < inlen;)
+    if (const unsigned char* at = listed(in, inlen, "sunrpc"))
     {
-        const unsigned int n = in[p];
-        if (n == 0 || p + 1 + n > inlen)
-            break;
-        if (n == 6 && std::memcmp(in + p + 1, "sunrpc", 6) == 0)
-        {
-            *out = in + p + 1;
-            *outlen = 6;
-            return SSL_TLSEXT_ERR_OK;
-        }
-        p += 1 + n;
+        *out = at;
+        *outlen = 6;
+        return SSL_TLSEXT_ERR_OK;
     }
-    if (!arg)
+    const auto* choice = static_cast<const alpn_choice*>(SSL_CTX_get_ex_data(SSL_get_SSL_CTX(ssl), alpn_ex_index()));
+    if (!choice)
         return SSL_TLSEXT_ERR_NOACK;
-    // 1: HTTP/2; 2: DNS over TLS ("dot", RFC 7858 and the ALPN registry).
-    const bool dot = reinterpret_cast<uintptr_t>(arg) == 2;
-    for (unsigned int p = 0; p < inlen;)
-    {
-        const unsigned int n = in[p];
-        if (n == 0 || p + 1 + n > inlen)
-            break;
-        if (!dot && n == 2 && in[p + 1] == 'h' && in[p + 2] == '2')
+    for (const std::string& want : choice->protocols)
+        if (const unsigned char* at = listed(in, inlen, want))
         {
-            *out = in + p + 1;
-            *outlen = 2;
+            *out = at;
+            *outlen = static_cast<unsigned char>(want.size());
             return SSL_TLSEXT_ERR_OK;
         }
-        if (dot && n == 3 && in[p + 1] == 'd' && in[p + 2] == 'o' && in[p + 3] == 't')
-        {
-            *out = in + p + 1;
-            *outlen = 3;
-            return SSL_TLSEXT_ERR_OK;
-        }
-        p += 1 + n;
-    }
-    return SSL_TLSEXT_ERR_NOACK;
+    // RFC 7301 3.2: a server that supports none of the client's protocols sends no_application_protocol.
+    return choice->require ? SSL_TLSEXT_ERR_ALERT_FATAL : SSL_TLSEXT_ERR_NOACK;
 }
 
 }   // namespace
@@ -1642,23 +1654,27 @@ bool tls_context::pin_peer_name(SSL* ssl, std::string_view name)
 #endif
 }
 
-void tls_context::enable_h2(bool on)
+bool tls_context::set_alpn(std::vector<std::string> protocols, bool require)
 {
 #if SOCKETLEY_HAS_TLS
-    if (m_ctx)
-        SSL_CTX_set_alpn_select_cb(m_ctx, acme_alpn_select, on ? reinterpret_cast<void*>(1) : nullptr);
+    if (!m_ctx)
+        return false;
+    for (const std::string& p : protocols)
+        if (p.empty() || p.size() > 255)
+            return false;
+    auto* old = static_cast<alpn_choice*>(SSL_CTX_get_ex_data(m_ctx, alpn_ex_index()));
+    alpn_choice* now = protocols.empty() ? nullptr : new alpn_choice{std::move(protocols), require};
+    if (SSL_CTX_set_ex_data(m_ctx, alpn_ex_index(), now) != 1)
+    {
+        delete now;
+        return false;
+    }
+    delete old;
+    return true;
 #else
-    (void)on;
-#endif
-}
-
-void tls_context::enable_dot(bool on)
-{
-#if SOCKETLEY_HAS_TLS
-    if (m_ctx)
-        SSL_CTX_set_alpn_select_cb(m_ctx, acme_alpn_select, on ? reinterpret_cast<void*>(2) : nullptr);
-#else
-    (void)on;
+    (void)protocols;
+    (void)require;
+    return false;
 #endif
 }
 
@@ -2031,6 +2047,87 @@ std::string tls_context::peer_dn(SSL* ssl)
             }
             BIO_free(b);
         }
+    X509_free(cert);
+    return out;
+#else
+    (void)ssl;
+    return {};
+#endif
+}
+
+bool tls_context::peer_names_user(SSL* ssl, std::string_view user)
+{
+#if SOCKETLEY_HAS_TLS
+    if (!ssl || user.empty() || SSL_get_verify_result(ssl) != X509_V_OK)
+        return false;
+    X509* cert = SSL_get1_peer_certificate(ssl);
+    if (!cert)
+        return false;
+    bool named = false;
+    const int at = X509_NAME_get_index_by_NID(X509_get_subject_name(cert), NID_commonName, -1);
+    if (at >= 0)
+    {
+        const ASN1_STRING* cn = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(X509_get_subject_name(cert), at));
+        named = cn && std::string_view(reinterpret_cast<const char*>(ASN1_STRING_get0_data(cn)),
+                                       static_cast<size_t>(ASN1_STRING_length(cn))) == user;
+    }
+    if (!named)
+        if (auto* names = static_cast<GENERAL_NAMES*>(X509_get_ext_d2i(cert, NID_subject_alt_name, nullptr, nullptr)))
+        {
+            for (int i = 0; !named && i < sk_GENERAL_NAME_num(names); ++i)
+            {
+                const GENERAL_NAME* g = sk_GENERAL_NAME_value(names, i);
+                const ASN1_IA5STRING* v = g->type == GEN_DNS ? g->d.dNSName
+                                        : g->type == GEN_EMAIL ? g->d.rfc822Name
+                                        : g->type == GEN_URI ? g->d.uniformResourceIdentifier : nullptr;
+                named = v && std::string_view(reinterpret_cast<const char*>(ASN1_STRING_get0_data(v)),
+                                              static_cast<size_t>(ASN1_STRING_length(v))) == user;
+            }
+            GENERAL_NAMES_free(names);
+        }
+    X509_free(cert);
+    return named;
+#else
+    (void)ssl;
+    (void)user;
+    return false;
+#endif
+}
+
+#if SOCKETLEY_HAS_TLS
+namespace
+{
+std::string end_point_hash(X509* cert)
+{
+    int md_nid = NID_undef;
+    if (!cert || !X509_get_signature_info(cert, &md_nid, nullptr, nullptr, nullptr))
+        return {};
+    // RFC 5929 4.1: a certificate signed over MD5 or SHA-1 is hashed with SHA-256.
+    const EVP_MD* md = md_nid == NID_md5 || md_nid == NID_sha1 ? EVP_sha256() : EVP_get_digestbynid(md_nid);
+    unsigned char out[EVP_MAX_MD_SIZE];
+    unsigned int n = 0;
+    if (!md || !X509_digest(cert, md, out, &n))
+        return {};
+    return std::string(reinterpret_cast<const char*>(out), n);
+}
+}   // namespace
+#endif
+
+std::string tls_context::server_end_point_hash(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    return ssl ? end_point_hash(SSL_get_certificate(ssl)) : std::string{};
+#else
+    (void)ssl;
+    return {};
+#endif
+}
+
+std::string tls_context::peer_end_point_hash(SSL* ssl)
+{
+#if SOCKETLEY_HAS_TLS
+    X509* cert = ssl ? SSL_get1_peer_certificate(ssl) : nullptr;
+    std::string out = end_point_hash(cert);
     X509_free(cert);
     return out;
 #else

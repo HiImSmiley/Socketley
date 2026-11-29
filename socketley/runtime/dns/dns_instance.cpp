@@ -951,7 +951,7 @@ bool dns_run::open_dot(std::string& why)
         why = "--dot: the certificate " + std::string(m_owner.get_cert_path()) + " or its key could not be loaded";
         return false;
     }
-    tls->enable_dot(true);
+    tls->set_alpn({"dot"});
     m_tls = std::move(tls);
     const uint16_t port = m_owner.get_dot_port();
     if (!open_tcp(AF_INET, port, m_owner.bind_in_addr(), true))

@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <string>
+#include <vector>
 #include <string_view>
 #include <cstdint>
 
@@ -178,12 +179,11 @@ public:
     // nothing of OpenSSL's waiting; or end.  How the caller writes and waits stays its own.
     enum class kernel_drain { cipher, clear, wait, failed };
     static kernel_drain drain_to_kernel(SSL* ssl, std::string& out, size_t max = SIZE_MAX);
-    // Offers HTTP/2 by ALPN to a client that asks for "h2", HTTP/1.1 being what one that does not speaks; off unless a
-    // runtime that serves HTTP/2 turns it on. Whether a finished handshake chose it.
-    void enable_h2(bool on);
-    // Accepts "dot" from a DoT client that lists it, as RFC 7858's ALPN registration has it; a client that lists
-    // none is served the same.
-    void enable_dot(bool on);
+    // The protocols this server context negotiates by ALPN, in its order of preference ({"h2"} for HTTP/2, {"dot"}
+    // for DoT, {"postgresql"} for Postgres' direct TLS); none when empty, as a new context has. A client that lists
+    // none of them is served with no protocol, or with `require` refused by the no_application_protocol alert; one
+    // that lists no ALPN at all is the caller's to judge from negotiated_alpn(). False for a name ALPN cannot carry.
+    bool set_alpn(std::vector<std::string> protocols, bool require = false);
     // A client's ALPN offer, in the wire's form (each protocol after its length byte), and what the server chose.
     static bool offer_alpn(SSL* ssl, std::string_view wire_list);
     static std::string_view negotiated_alpn(SSL* ssl);
@@ -221,6 +221,15 @@ public:
     static std::string peer_principal(SSL* ssl);
     // The verified client certificate's subject in RFC 2253's form (CN=…,OU=…,O=…), empty when there is none.
     static std::string peer_dn(SSL* ssl);
+    // Whether the verified client certificate names `user`, as Postgres' cert method asks: its common name, or one
+    // of its subjectAltName entries (DNS, email, URI), equal byte for byte.
+    static bool peer_names_user(SSL* ssl, std::string_view user);
+    // RFC 5929's tls-server-end-point, SCRAM-*-PLUS's channel binding: the hash of this side's own certificate (a
+    // server's) under the hash its signature uses, SHA-256 for MD5 and SHA-1; empty for a certificate whose signature
+    // names no hash (Ed25519), which so offers no binding, as Postgres and libpq have it.
+    static std::string server_end_point_hash(SSL* ssl);
+    // The same of the peer's certificate, what a client binds to.
+    static std::string peer_end_point_hash(SSL* ssl);
     // A context with --ca requires every client's certificate; on this connection one is asked for, and checked when
     // given, but a client without one is let through as no one (a protocol that names its clients otherwise too).
     static void client_cert_optional(SSL* ssl);

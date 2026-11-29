@@ -485,7 +485,8 @@ bool storage_instance::setup(event_loop& loop)
             return false;
         }
         // A browser that asks for HTTP/2 by ALPN is given it, unless SOCKETLEY_STORAGE_HTTP2=0.
-        tls->enable_h2(socketley::settings::flag("SOCKETLEY_STORAGE_HTTP2", true));
+        if (socketley::settings::flag("SOCKETLEY_STORAGE_HTTP2", true))
+            tls->set_alpn({"h2"});
     }
 
     // Read here, at every start, so an edited cluster file is the one a restart takes.
