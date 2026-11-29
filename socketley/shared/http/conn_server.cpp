@@ -478,8 +478,11 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
             m_loop.close_fd(fd);
         else if (auto c = open_conn(fd))
         {
-            arm_read(c);
+            // The hook first, as for an adopted one: a hook that hands the connection to another process before a
+            // byte is read (an SSH client may wait for the server's banner before it sends its own) arms no read here.
             m_hooks.accepted(c);
+            if (!c->dead)
+                arm_read(c);
         }
     }
     // Out of descriptors, an accept again at once fails again at once, so it waits for a close or the next sweep.

@@ -138,8 +138,10 @@ bool listener::listen_handover(uint32_t shard, uint32_t shards, std::function<st
 void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
 {
     auto* c = static_cast<conn*>(sc.get());
-    // The next shard's turn: one that goes elsewhere is given no session here, and is handed over at its first read
-    // (serve), with what the client sent, which is its banner -- it waits for the server's before it sends more.
+    // The next shard's turn: one that goes elsewhere is handed over at once, before anything is read or sent. Its first
+    // read was the moment before, which a client waiting for the server's banner first (ssh-keyscan) never gave: it
+    // and this shard waited on each other until the client gave up. serve() still hands over one the mailbox refused
+    // here, at its first read, with what was read.
     if (c->route_to < 0)
     {
         c->route_to = m_shard;
@@ -149,7 +151,14 @@ void listener::accepted(const std::shared_ptr<http::server_conn>& sc)
             m_turn = (m_turn + 1) % m_shards;
         }
         if (c->route_to != m_shard)
-            return;
+        {
+            if (c->unsent() == 0 && !c->rd.pending && m_box->give(m_box_path(static_cast<uint32_t>(c->route_to)), c->fd, {}))
+            {
+                m_server.give_away(sc);
+                return;
+            }
+            c->route_to = m_shard;
+        }
     }
     if (m_on_accept)
         m_on_accept();

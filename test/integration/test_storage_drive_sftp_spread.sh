@@ -51,4 +51,21 @@ for p in "${HELD[@]}"; do for _ in $(seq 1 100); do kill -0 "$p" 2>/dev/null || 
 HELD=()
 n=0; for i in $(seq 1 8); do grep -qx /fotos "$T/out$i" 2>/dev/null && n=$((n + 1)); done
 check "and each session, handed over or not, signs in and lists the shares" "$n" 8
+# A client that reads the server's banner before it sends its own (ssh-keyscan does): every connection, whichever shard
+# it goes to, is greeted. Handed over only at its first read, three of four waited with the client until it gave up.
+greeted=$(python3 - "$PF" <<'PY'
+import socket, sys
+n = 0
+for _ in range(8):
+    s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), 3)
+    s.settimeout(3)
+    try:
+        n += s.recv(64).startswith(b"SSH-2.0-")
+    except OSError:
+        pass
+    s.close()
+print(n)
+PY
+)
+check "a client that waits for the server's banner first is greeted on every shard" "$greeted" 8
 drive_done
