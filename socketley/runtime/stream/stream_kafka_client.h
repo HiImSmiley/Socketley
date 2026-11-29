@@ -13,6 +13,7 @@
 
 #include <sys/socket.h>
 
+#include "../../shared/crypto/sasl.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/loop/event_loop_definitions.h"
 
@@ -102,7 +103,7 @@ private:
     };
     std::vector<later> m_later;
     // SCRAM's state between its rounds.
-    std::string m_nonce, m_first_bare, m_server_signature;
+    std::unique_ptr<socketley::sasl::scram_client> m_scram;
     int m_scram_round{0};
 };
 

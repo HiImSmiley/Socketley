@@ -5,14 +5,10 @@
 #include <netinet/tcp.h>
 #include <unistd.h>
 
-#include <openssl/evp.h>
 
 #include "kafka/kafka_messages.h"
-#include "../../shared/crypto/mac.h"
 #include "../../shared/loop/event_loop.h"
 #include "../../shared/net/socket_tuning.h"
-#include "../../shared/util/base64.h"
-#include "../../shared/util/random_id.h"
 #include "../../shared/util/wall_clock.h"
 
 namespace socketley::stream
@@ -28,27 +24,6 @@ int16_t first_flexible_of(int16_t api)
         if (s.key == api)
             return s.first_flexible;
     return -1;
-}
-
-// SCRAM's saslname: ',' and '=' escaped.
-std::string sasl_name(std::string_view s)
-{
-    std::string out;
-    for (const char c : s)
-        out += c == ',' ? std::string("=2C") : c == '=' ? std::string("=3D") : std::string(1, c);
-    return out;
-}
-
-std::string attr(std::string_view msg, char key)
-{
-    for (size_t at = 0; at < msg.size();)
-    {
-        const size_t comma = std::min(msg.find(',', at), msg.size());
-        if (comma - at >= 2 && msg[at] == key && msg[at + 1] == '=')
-            return std::string(msg.substr(at + 2, comma - at - 2));
-        at = comma + 1;
-    }
-    return {};
 }
 }   // namespace
 
@@ -159,9 +134,10 @@ void kafka_client::sign_in()
         }
         else
         {
-            m_nonce = socketley::random_hex(24);
-            m_first_bare = "n=" + sasl_name(m_auth.user) + ",r=" + m_nonce;
-            token = "n,," + m_first_bare;
+            const auto h = m_auth.mechanism == "SCRAM-SHA-512" ? socketley::sasl::scram_hash::sha512
+                                                                 : socketley::sasl::scram_hash::sha256;
+            m_scram = std::make_unique<socketley::sasl::scram_client>(h, m_auth.user, m_auth.password);
+            token = m_scram->first();
             m_scram_round = 1;
         }
         // SaslAuthenticate v2 (flexible): the token, then tagged fields.
@@ -200,31 +176,18 @@ void kafka_client::sign_in_done()
 
 void kafka_client::scram_step(std::string_view server)
 {
-    const EVP_MD* md = m_auth.mechanism == "SCRAM-SHA-512" ? EVP_sha512() : EVP_sha256();
-    const size_t hlen = m_auth.mechanism == "SCRAM-SHA-512" ? 64 : 32;
+    std::string why;
     if (m_scram_round == 1)
     {
-        const std::string nonce = attr(server, 'r'), salt64 = attr(server, 's'), iters = attr(server, 'i');
-        std::string salt;
-        const int i = std::atoi(iters.c_str());
         // Kafka's client takes 4096 to 16384 rounds; more would hold this loop in PBKDF2 at the source's word.
-        if (!nonce.starts_with(m_nonce) || nonce.size() <= m_nonce.size() || !socketley::base64::decode(salt64, salt) ||
-            i < 4096 || i > 16384)
+        if (!m_scram->take_server_first(server, why))
             return fail("the source's SCRAM challenge does not read");
-        const std::string salted = socketley::crypto::pbkdf2(md, m_auth.password, salt, i, hlen);
-        const std::string client_key = socketley::crypto::hmac(md, salted, "Client Key");
-        const std::string stored = socketley::crypto::digest(md, client_key);
-        const std::string without_proof = "c=biws,r=" + nonce;
-        const std::string auth_message = m_first_bare + "," + std::string(server) + "," + without_proof;
-        const std::string signature = socketley::crypto::hmac(md, stored, auth_message);
-        std::string proof = client_key;
-        for (size_t n = 0; n < proof.size() && n < signature.size(); ++n)
-            proof[n] = static_cast<char>(proof[n] ^ signature[n]);
-        const std::string server_key = socketley::crypto::hmac(md, salted, "Server Key");
-        m_server_signature = socketley::crypto::hmac(md, server_key, auth_message);
+        const std::string final_msg = m_scram->client_final();
+        if (final_msg.empty())
+            return fail("the source's SCRAM challenge does not read");
         m_scram_round = 2;
         k::writer a;
-        a.compact_bytes(without_proof + ",p=" + socketley::base64::encode(proof), false);
+        a.compact_bytes(final_msg, false);
         a.uvarint(0);
         send_raw(36, 2, a.out(), [this](bool ok, std::string_view b) {
             k::reader r(b);
@@ -239,10 +202,10 @@ void kafka_client::scram_step(std::string_view server)
         return flush();
     }
     // The server's signature, which proves it held the credentials too.
-    std::string got;
-    if (!socketley::base64::decode(attr(server, 'v'), got) || got != m_server_signature)
+    if (!m_scram->verify_server_final(server, why))
         return fail("the source's SCRAM signature does not match: it is not the server the credentials are for");
     m_scram_round = 0;
+    m_scram.reset();
     sign_in_done();
 }
 

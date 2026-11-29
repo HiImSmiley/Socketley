@@ -1,6 +1,7 @@
 #include "sasl.h"
 
 #include <charconv>
+#include <mutex>
 
 #include "mac.h"
 #include "../util/base64.h"
@@ -156,24 +157,61 @@ bool scram_server::client_first(std::string_view msg, std::string& user, std::st
         return false;
     }
     m_started = true;
-    // gs2-header: "n," or "y," (no binding), then an optional "a=authzid", then ','.
-    if (msg.size() < 3 || (msg[0] != 'n' && msg[0] != 'y') || msg[1] != ',')
-    {
-        why = msg.starts_with("p=") ? "channel binding is not offered" : "not a client-first-message";
-        return false;
-    }
-    const size_t end = msg.find(',', 2);
+    // gs2-header: a channel binding flag ("n", "y" or "p=<type>"), an optional "a=authzid", each ended by ','.
+    const size_t flag_end = msg.find(',');
+    const size_t end = flag_end == std::string_view::npos ? flag_end : msg.find(',', flag_end + 1);
     if (end == std::string_view::npos)
     {
         why = "not a client-first-message";
         return false;
     }
+    const std::string_view flag = msg.substr(0, flag_end);
+    if (flag == "n")
+    {
+        if (m_plus)
+        {
+            why = "the -PLUS mechanism without a channel binding";
+            return false;
+        }
+    }
+    else if (flag == "y")
+    {
+        // The client could have bound and believes the server could not: someone took -PLUS out of the offer.
+        if (m_plus || !m_binding.empty())
+        {
+            why = "the client could bind the channel the server offered";
+            return false;
+        }
+    }
+    else if (flag.starts_with("p="))
+    {
+        if (!m_plus || m_binding.empty() || flag.substr(2) != tls_server_end_point)
+        {
+            why = "channel binding is not offered";
+            return false;
+        }
+        m_bound = true;
+    }
+    else
+    {
+        why = "not a client-first-message";
+        return false;
+    }
     m_gs2 = std::string(msg.substr(0, end + 1));
-    const std::string_view authz = msg.substr(2, end - 2);
+    const std::string_view authz = msg.substr(flag_end + 1, end - flag_end - 1);
     m_client_first_bare = std::string(msg.substr(end + 1));
     bool found = false;
     const std::string_view name = attr(m_client_first_bare, 'n', found);
-    if (!found || !unescape(name, m_user) || !m_client_first_bare.starts_with("n="))
+    if (m_user_given)
+    {
+        if (!found || !m_client_first_bare.starts_with("n="))
+        {
+            why = "the client-first-message names no user";
+            return false;
+        }
+        m_user = m_given_user;
+    }
+    else if (!found || !unescape(name, m_user) || !m_client_first_bare.starts_with("n="))
     {
         why = "the client-first-message names no user";
         return false;
@@ -235,7 +273,7 @@ bool scram_server::client_final(std::string_view msg, std::string& server_final,
     bool found = false;
     const std::string_view binding = attr(without_proof, 'c', found);
     std::string gs2;
-    if (!found || !socketley::base64::decode(binding, gs2) || gs2 != m_gs2)
+    if (!found || !socketley::base64::decode(binding, gs2) || gs2 != m_gs2 + (m_bound ? m_binding : std::string()))
     {
         why = "the channel binding is not the header the exchange began with";
         server_final = "e=channel-bindings-dont-match";
@@ -263,6 +301,186 @@ bool scram_server::client_final(std::string_view msg, std::string& server_final,
         return false;
     }
     server_final = "v=" + socketley::base64::encode(crypto::hmac(md, m_cred.server_key, auth));
+    return true;
+}
+
+namespace
+{
+// SCRAM's saslname: ',' and '=' escaped.
+std::string escape(std::string_view s)
+{
+    std::string out;
+    for (const char c : s)
+        out += c == ',' ? std::string("=2C") : c == '=' ? std::string("=3D") : std::string(1, c);
+    return out;
+}
+
+// A few derivations, since one process signs in to few servers under few passwords.
+struct client_key_cache
+{
+    struct slot
+    {
+        scram_hash hash{scram_hash::sha256};
+        int iterations{0};
+        std::string password, salt;
+        scram_client_keys keys;
+    };
+    std::mutex lock;
+    slot slots[16];
+    size_t next{0};
+
+    slot* find(scram_hash h, std::string_view password, std::string_view salt, int iterations)
+    {
+        for (slot& e : slots)
+            if (e.iterations == iterations && e.hash == h && e.salt == salt && crypto::secure_equal(e.password, password))
+                return &e;
+        return nullptr;
+    }
+};
+
+client_key_cache& key_cache()
+{
+    static client_key_cache c;
+    return c;
+}
+
+void wipe(std::string& s)
+{
+    OPENSSL_cleanse(s.data(), s.size());
+    s.clear();
+}
+}   // namespace
+
+bool scram_client_keys_cached(scram_hash h, std::string_view password, std::string_view salt, int iterations)
+{
+    client_key_cache& c = key_cache();
+    std::lock_guard g(c.lock);
+    return c.find(h, password, salt, iterations) != nullptr;
+}
+
+scram_client_keys scram_client_keys_of(scram_hash h, std::string_view password, std::string_view salt, int iterations)
+{
+    client_key_cache& c = key_cache();
+    {
+        std::lock_guard g(c.lock);
+        if (const auto* e = c.find(h, password, salt, iterations))
+            return e->keys;
+    }
+    const EVP_MD* md = md_of(h);
+    std::string salted = crypto::pbkdf2(md, password, salt, iterations, size_of(h));
+    if (salted.empty())
+        return {};
+    scram_client_keys k{crypto::hmac(md, salted, "Client Key"), crypto::hmac(md, salted, "Server Key")};
+    wipe(salted);
+    if (k.client_key.empty() || k.server_key.empty())
+        return {};
+    std::lock_guard g(c.lock);
+    client_key_cache::slot& e = c.slots[c.next++ % std::size(c.slots)];
+    wipe(e.password);
+    wipe(e.keys.client_key);
+    wipe(e.keys.server_key);
+    e = {h, iterations, std::string(password), std::string(salt), k};
+    return k;
+}
+
+scram_client::scram_client(scram_hash h, std::string user, std::string password, scram_limits limits)
+    : m_hash(h), m_limits(limits), m_user(std::move(user)), m_password(std::move(password))
+{
+}
+
+scram_client::~scram_client() { wipe(m_password); }
+
+void scram_client::bind_channel(std::string data, bool plus)
+{
+    m_binding = std::move(data);
+    if (plus && !m_binding.empty())
+        m_gs2 = "p=" + std::string(tls_server_end_point) + ",,";
+    else
+        m_gs2 = m_binding.empty() ? "n,," : "y,,";
+}
+
+std::string scram_client::first(std::string_view nonce)
+{
+    m_nonce = nonce.empty() ? socketley::random_b64url(18) : std::string(nonce);
+    m_first_bare = "n=" + escape(m_user) + ",r=" + m_nonce;
+    return m_gs2 + m_first_bare;
+}
+
+bool scram_client::take_server_first(std::string_view msg, std::string& why)
+{
+    why = "the server's SCRAM challenge does not read";
+    if (m_nonce.empty() || !m_server_first.empty())
+        return false;
+    bool found = false;
+    // RFC 5802 5.1: a mandatory extension (m=) this client does not know ends the exchange.
+    if (msg.starts_with("m="))
+        return false;
+    const std::string_view nonce = attr(msg, 'r', found);
+    if (!found || !nonce.starts_with(m_nonce) || nonce.size() <= m_nonce.size())
+        return false;
+    const std::string_view salt = attr(msg, 's', found);
+    if (!found || !socketley::base64::decode(salt, m_salt) || m_salt.empty())
+        return false;
+    const std::string_view count = attr(msg, 'i', found);
+    int i = 0;
+    const auto [p, ec] = std::from_chars(count.data(), count.data() + count.size(), i);
+    if (!found || ec != std::errc() || p != count.data() + count.size())
+        return false;
+    if (i < m_limits.min_iterations || i > m_limits.max_iterations)
+    {
+        why = "the server asks for " + std::to_string(i) + " SCRAM iterations, outside " +
+              std::to_string(m_limits.min_iterations) + ".." + std::to_string(m_limits.max_iterations);
+        return false;
+    }
+    m_iterations = i;
+    m_server_nonce = std::string(nonce);
+    m_server_first = std::string(msg);
+    why.clear();
+    return true;
+}
+
+std::string scram_client::client_final(const scram_client_keys* keys)
+{
+    if (m_server_first.empty())
+        return {};
+    scram_client_keys own;
+    if (!keys)
+    {
+        own = scram_client_keys_of(m_hash, m_password, m_salt, m_iterations);
+        keys = &own;
+    }
+    if (keys->client_key.size() != size_of(m_hash) || keys->server_key.size() != size_of(m_hash))
+        return {};
+    const EVP_MD* md = md_of(m_hash);
+    const bool plus = m_gs2.starts_with("p=");
+    const std::string without_proof =
+        "c=" + socketley::base64::encode(m_gs2 + (plus ? m_binding : std::string())) + ",r=" + m_server_nonce;
+    const std::string auth = m_first_bare + "," + m_server_first + "," + without_proof;
+    std::string proof = xor_of(keys->client_key, crypto::hmac(md, crypto::digest(md, keys->client_key), auth));
+    m_server_signature = crypto::hmac(md, keys->server_key, auth);
+    std::string out = without_proof + ",p=" + socketley::base64::encode(proof);
+    wipe(proof);
+    wipe(own.client_key);
+    wipe(own.server_key);
+    return out;
+}
+
+bool scram_client::verify_server_final(std::string_view msg, std::string& why)
+{
+    bool found = false;
+    const std::string_view error = attr(msg, 'e', found);
+    if (found)
+    {
+        why = "the server refused the SCRAM proof: " + std::string(error);
+        return false;
+    }
+    std::string got;
+    if (m_server_signature.empty() || !socketley::base64::decode(attr(msg, 'v', found), got) || !found ||
+        !crypto::secure_equal(got, m_server_signature))
+    {
+        why = "the server's SCRAM signature does not match: it is not the server the credentials are for";
+        return false;
+    }
     return true;
 }
 
