@@ -3468,26 +3468,10 @@ void durable_build(durable_work& w)
     uint64_t size = j.base.size;
     for (const durable_record& r : j.records)
         size = std::max(size, r.kind == 'S' ? r.off : r.off + r.len);
+    // The object's holes stay holes in the file its journal is replayed into.
     const auto copy = [](int from, uint64_t src, int to, uint64_t dst, uint64_t len)
     {
-        loff_t in = static_cast<loff_t>(src), out = static_cast<loff_t>(dst);
-        while (len > 0)
-        {
-            const ssize_t n = ::copy_file_range(from, &in, to, &out, static_cast<size_t>(std::min<uint64_t>(len, 1u << 30)), 0);
-            if (n > 0)
-            {
-                len -= static_cast<uint64_t>(n);
-                continue;
-            }
-            std::string b(static_cast<size_t>(std::min<uint64_t>(len, 1u << 20)), '\0');
-            const ssize_t r = ::pread(from, b.data(), b.size(), in);
-            if (r <= 0 || ::pwrite(to, b.data(), static_cast<size_t>(r), out) != r)
-                return false;
-            in += r;
-            out += r;
-            len -= static_cast<uint64_t>(r);
-        }
-        return true;
+        return copy_keeping_holes(from, src, to, dst, len) == 0;
     };
     bool good = copy(ofd, at, w.fd, at, j.base.size);
     for (const durable_record& r : j.records)
@@ -4263,19 +4247,10 @@ void object_store::copy(std::string_view src_bucket, std::string_view src_key, s
                                 k->done   = n;
                                 return;
                             }
-                            loff_t in = static_cast<loff_t>(src_off), out = static_cast<loff_t>(dst_off);
-                            while (k->done < n)
-                            {
-                                const ssize_t w = ::copy_file_range(src, &in, dst, &out,
-                                    static_cast<size_t>(std::min<uint64_t>(n - k->done, 64ull << 20)), 0);
-                                if (w > 0)
-                                {
-                                    k->done += static_cast<uint64_t>(w);
-                                    continue;
-                                }
-                                k->err = w == 0 ? EIO : errno;
-                                break;
-                            }
+                            // A sparse object's copy keeps its holes; one that failed is pumped from its start.
+                            k->err = copy_keeping_holes(src, src_off, dst, dst_off, n);
+                            if (k->err == 0)
+                                k->done = n;
                         }, [this, alive, cs, finish, pump, k]()
                         {
                             if (!*alive)

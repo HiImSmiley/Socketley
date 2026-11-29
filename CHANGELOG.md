@@ -294,6 +294,10 @@ Three more come with the fleet:
 - Network drives: where a file's data lies (SMB's QUERY_ALLOCATED_RANGES) leaves out a hole punched in
   it after a FLUSH committed it, and another open of the file than the one that punched it is told the hole too;
   both answered the whole file as data (xfstests generic/255, 316 over cifs).
+- Network drives: a sparse file keeps its holes when a commit takes the bytes it did not write from the stored
+  file, and when a server-side copy (SMB's COPYCHUNK, S3's CopyObject) takes them from another file; on a file
+  system that shares no extents (ext4, tmpfs) each hole was written as zeros and the file allocated over all of it
+  (xfstests generic/255 over the cifs of Linux 7.0).
 - `edit` to `--rate-limit 0`, `--global-rate-limit 0`, `--max-connections 0` or
   `--idle-timeout 0` lifts the bound on a running worker, where the worker kept the
   old one until it started again.

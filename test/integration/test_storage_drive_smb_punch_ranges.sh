@@ -2,13 +2,17 @@
 # Integration test: where a file's data lies (FSCTL_QUERY_ALLOCATED_RANGES) after a hole is punched in it
 # (FSCTL_SET_ZERO_DATA), as Linux's cifs asks it for fiemap (xfstests generic/255 and 316): the hole is no range, in a
 # file being written, in one whose staging lies over its object after a FLUSH committed it, and asked through another
-# open of the file than the one that punched it (cifs keeps the first open past its close and opens anew).
+# open of the file than the one that punched it (cifs keeps the first open past its close and opens anew). And a hole
+# a sparse file keeps when a commit takes its bytes from the object below (generic/255's "unwritten -> data" over the
+# cifs of Linux 7.0) or a server-side copy takes them from another file.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * a staging over an object answered as all allocated (the hole after a FLUSH read as data)
 #   * another open answered from the object, which had no hole before the punch's commit
 #   * the hole lost at the close's commit
+#   * a commit over the object, or a COPYCHUNK, writing the source's hole as zeros (copy_file_range on ext4 and tmpfs):
+#     the file allocated over all of it
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -61,6 +65,31 @@ for tag in ("open", "flushed", "other"):
     r, _ = d.open(tag)
     print("%s_closed=%s" % (tag, ranges(r)))
     r.close()
+# A sparse file of 320 KiB, all hole, committed; then its first 256 KiB written over that object and committed.
+o, _ = d.open("kept", access=ops.READ | ops.WRITE, disposition=CreateDisposition.FILE_OVERWRITE_IF)
+d.ioctl(o, 0x900c4, b"\1")
+d.set_info(o, 1, 20, struct.pack("<Q", 320 * K))                # FileEndOfFileInformation
+o.close()
+o, _ = d.open("kept", access=ops.READ | ops.WRITE)
+o.write(b"B" * 256 * K, 0)
+o.flush()
+o.close()
+r, _ = d.open("kept")
+print("kept_ranges=%s" % ranges(r))
+print("kept_tail=%s" % ("zeros" if r.read(256 * K, 64 * K) == b"\0" * 64 * K else "bytes"))
+# The same file copied on the server (FSCTL_SRV_REQUEST_RESUME_KEY, FSCTL_SRV_COPYCHUNK_WRITE) into a sparse file.
+st, key = d.ioctl(r, 0x140078, b"", 32)
+c, _ = d.open("copied", access=ops.READ | ops.WRITE, disposition=CreateDisposition.FILE_OVERWRITE_IF)
+d.ioctl(c, 0x900c4, b"\1")
+st2, _ = d.ioctl(c, 0x1480f2, key[:24] + struct.pack("<II", 1, 0) + struct.pack("<QQII", 0, 0, 320 * K, 0), 4096)
+print("copied_status=%s" % st2)
+print("copied_ranges=%s" % ranges(c))
+c.close()
+r.close()
+r, _ = d.open("copied")
+print("copied_closed=%s" % ranges(r))
+print("copied_bytes=%s" % ("same" if r.read(0, 320 * K) == b"B" * 256 * K + b"\0" * 64 * K else "differ"))
+r.close()
 PYTHON
 )
 v() { sed -n "s/^$1=//p" <<<"$out" | head -1; }
@@ -72,4 +101,10 @@ check "a hole punched after a FLUSH committed the file is none either" "$(v flus
 check "nor once that file is closed" "$(v flushed_closed)" "0+64 192+128"
 check "another open of the file is told the hole too" "$(v other_ranges)" "0+64 192+128"
 check "and so is one after the close" "$(v other_closed)" "0+64 192+128"
+check "a sparse file's hole the commit over its object did not write is no allocated range" "$(v kept_ranges)" "0+256"
+check "and reads as zeros" "$(v kept_tail)" zeros
+check "the server-side copy of that file is taken" "$(v copied_status)" 0
+check "and keeps its hole" "$(v copied_ranges)" "0+256"
+check "once it is committed too" "$(v copied_closed)" "0+256"
+check "with the bytes of the file it copies" "$(v copied_bytes)" same
 drive_done

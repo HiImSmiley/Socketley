@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "digest.h"
@@ -134,5 +135,20 @@ int64_t apply_journal(int jfd, uint64_t data_at, int ffd, const apply_plan& p, b
 bool apply_matches(const apply_plan& p, const object_meta& now);
 // Whether the file reads as the version the plan goes to already (its header written, its bytes maybe not all).
 bool apply_reaches(const apply_plan& p, const object_meta& now);
+
+// ─── COPIES THAT KEEP HOLES ─────────────────────────────────────────────────
+// copy_file_range clones only where the file system shares extents; elsewhere (ext4, tmpfs) it reads a hole as zeros
+// and writes them, so a sparse file's copy -- a commit's bytes from the object below, a server-side copy -- would be
+// allocated over all of it.
+
+// The data ranges of [start, stop) of `fd`, as offsets from `base`, by SEEK_DATA/SEEK_HOLE; false where the file
+// system cannot tell (the caller then says all of it is data).
+bool data_ranges(int fd, uint64_t base, uint64_t start, uint64_t stop, std::vector<std::pair<uint64_t, uint64_t>>& out);
+// [out, out + len) of `dst` made zeros as a range of no blocks where the file system can (a hole punched), else
+// unwritten blocks, else zeros written; `dst` ends no sooner than it. 0, or the errno that stopped it.
+int zero_keeping_holes(int dst, uint64_t out, uint64_t len);
+// [in, in + len) of `src` copied to `out` of `dst`: its data by copy_file_range (through the thread where that fails),
+// its holes as zero_keeping_holes makes them. 0, or the errno that stopped it (EIO when `src` ends before `in + len`).
+int copy_keeping_holes(int src, uint64_t in, int dst, uint64_t out, uint64_t len);
 
 }   // namespace socketley::storage

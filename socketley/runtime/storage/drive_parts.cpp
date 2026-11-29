@@ -5,6 +5,7 @@
 #include <csignal>
 
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -386,6 +387,109 @@ bool apply_matches(const apply_plan& p, const object_meta& now)
 bool apply_reaches(const apply_plan& p, const object_meta& now)
 {
     return same_bytes(now, p.to);
+}
+
+bool data_ranges(int fd, uint64_t base, uint64_t start, uint64_t stop, std::vector<std::pair<uint64_t, uint64_t>>& out)
+{
+    uint64_t pos = start;
+    while (pos < stop)
+    {
+        const off_t d = ::lseek(fd, static_cast<off_t>(pos), SEEK_DATA);
+        if (d < 0)
+        {
+            if (errno == ENXIO)
+                break;
+            return false;
+        }
+        if (static_cast<uint64_t>(d) >= stop)
+            break;
+        off_t h = ::lseek(fd, d, SEEK_HOLE);
+        if (h < 0)
+            return false;
+        const uint64_t e = std::min<uint64_t>(static_cast<uint64_t>(h), stop);
+        out.emplace_back(static_cast<uint64_t>(d) - base, e - static_cast<uint64_t>(d));
+        pos = e;
+    }
+    return true;
+}
+
+int zero_keeping_holes(int dst, uint64_t out, uint64_t len)
+{
+    if (len == 0)
+        return 0;
+    const off_t at = static_cast<off_t>(out), n = static_cast<off_t>(len);
+    if (::fallocate(dst, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, at, n) == 0)
+    {
+        // A punch keeps the size: a hole at the end is the file's length still to be made.
+        struct stat st{};
+        if (::fstat(dst, &st) != 0)
+            return errno;
+        if (static_cast<uint64_t>(st.st_size) < out + len && ::ftruncate(dst, at + n) != 0)
+            return errno;
+        return 0;
+    }
+    if (::fallocate(dst, FALLOC_FL_ZERO_RANGE, at, n) == 0)
+        return 0;
+    const std::string zeros(static_cast<size_t>(std::min<uint64_t>(len, 1u << 20)), '\0');
+    for (uint64_t left = len; left > 0;)
+    {
+        const size_t k = static_cast<size_t>(std::min<uint64_t>(left, zeros.size()));
+        if (::pwrite(dst, zeros.data(), k, static_cast<off_t>(out)) != static_cast<ssize_t>(k))
+            return errno ? errno : EIO;
+        out += k;
+        left -= k;
+    }
+    return 0;
+}
+
+int copy_keeping_holes(int src, uint64_t in, int dst, uint64_t out, uint64_t len)
+{
+    if (len == 0)
+        return 0;
+    struct stat st{};
+    if (::fstat(src, &st) != 0)
+        return errno;
+    if (in > static_cast<uint64_t>(st.st_size) || len > static_cast<uint64_t>(st.st_size) - in)
+        return EIO;
+    std::vector<std::pair<uint64_t, uint64_t>> data;
+    if (!data_ranges(src, 0, in, in + len, data))
+        data.assign(1, {in, len});
+    const auto bytes = [src, dst](uint64_t from, uint64_t to, uint64_t n) -> int
+    {
+        loff_t i = static_cast<loff_t>(from), o = static_cast<loff_t>(to);
+        while (n > 0)
+        {
+            const ssize_t c = ::copy_file_range(src, &i, dst, &o, static_cast<size_t>(std::min<uint64_t>(n, 1u << 30)), 0);
+            if (c > 0)
+            {
+                n -= static_cast<uint64_t>(c);
+                continue;
+            }
+            if (c < 0 && (errno == ENOSPC || errno == EDQUOT))
+                return errno;
+            // A file system without it, or across mounts: the bytes through this thread.
+            std::string bounce(static_cast<size_t>(std::min<uint64_t>(n, 1u << 20)), '\0');
+            const ssize_t r = ::pread(src, bounce.data(), bounce.size(), i);
+            if (r <= 0)
+                return r < 0 && errno ? errno : EIO;
+            if (::pwrite(dst, bounce.data(), static_cast<size_t>(r), o) != r)
+                return errno ? errno : EIO;
+            i += r;
+            o += r;
+            n -= static_cast<uint64_t>(r);
+        }
+        return 0;
+    };
+    uint64_t at = in;
+    for (const auto& [a, n] : data)
+    {
+        if (const int e = a > at ? zero_keeping_holes(dst, out + (at - in), a - at) : 0)
+            return e;
+        if (const int e = bytes(a, out + (a - in), n))
+            return e;
+        at = a + n;
+    }
+    return at < in + len ? zero_keeping_holes(dst, out + (at - in), in + len - at) : 0;
 }
 
 }   // namespace socketley::storage

@@ -130,32 +130,6 @@ uint64_t id_of(std::string_view bucket, std::string_view key)
     return default_file_id(bucket, key);
 }
 
-// The data ranges of [start, stop) of `fd`, as offsets from `base`, by SEEK_DATA/SEEK_HOLE; false where the file
-// system cannot tell (the caller then says all of it is data).
-bool data_ranges(int fd, uint64_t base, uint64_t start, uint64_t stop, std::vector<std::pair<uint64_t, uint64_t>>& out)
-{
-    uint64_t pos = start;
-    while (pos < stop)
-    {
-        const off_t d = ::lseek(fd, static_cast<off_t>(pos), SEEK_DATA);
-        if (d < 0)
-        {
-            if (errno == ENXIO)
-                break;
-            return false;
-        }
-        if (static_cast<uint64_t>(d) >= stop)
-            break;
-        off_t h = ::lseek(fd, d, SEEK_HOLE);
-        if (h < 0)
-            return false;
-        const uint64_t e = std::min<uint64_t>(static_cast<uint64_t>(h), stop);
-        out.emplace_back(static_cast<uint64_t>(d) - base, e - static_cast<uint64_t>(d));
-        pos = e;
-    }
-    return true;
-}
-
 fs::node file_node(std::string_view bucket, std::string_view key, const object_meta& m)
 {
     fs::node n;
@@ -986,61 +960,15 @@ public:
         const uint64_t base = m_hdr + off;
         copier().submit(m_lane, [v, failed, dst, base, from]()
         {
+            // The source's holes, and zeros past what the file below it held, as ranges of no blocks where the file
+            // system can.
             for (const copy_view::piece& pc : v->pieces)
             {
-                loff_t out = static_cast<loff_t>(base + (pc.at - from));
-                if (pc.fd < 0)
-                {
-                    // Zeros past what the file below it held: as a range of no blocks where the file system can.
-                    if (::fallocate(dst, FALLOC_FL_ZERO_RANGE, out, static_cast<off_t>(pc.len)) == 0)
-                        continue;
-                    const std::string zeros(static_cast<size_t>(std::min<uint64_t>(pc.len, 1u << 20)), '\0');
-                    for (uint64_t left = pc.len; left > 0;)
-                    {
-                        const size_t n = static_cast<size_t>(std::min<uint64_t>(left, zeros.size()));
-                        if (::pwrite(dst, zeros.data(), n, out) != static_cast<ssize_t>(n))
-                        {
-                            *failed = errno ? errno : EIO;
-                            break;
-                        }
-                        out += static_cast<loff_t>(n);
-                        left -= n;
-                    }
-                    continue;
-                }
-                loff_t in = static_cast<loff_t>(pc.from);
-                uint64_t left = pc.len;
-                while (left > 0 && !*failed)
-                {
-                    const ssize_t n = ::copy_file_range(pc.fd, &in, dst, &out, static_cast<size_t>(left), 0);
-                    if (n > 0)
-                    {
-                        left -= static_cast<uint64_t>(n);
-                        continue;
-                    }
-                    if (n == 0)
-                    {
-                        // The source ends before the bytes it was said to have.
-                        *failed = EIO;
-                        break;
-                    }
-                    if (errno == ENOSPC || errno == EDQUOT)
-                    {
-                        *failed = errno;
-                        break;
-                    }
-                    // A file system without it, or across mounts: the bytes through this thread.
-                    std::string bounce(static_cast<size_t>(std::min<uint64_t>(left, 1u << 20)), '\0');
-                    const ssize_t r = ::pread(pc.fd, bounce.data(), bounce.size(), in);
-                    if (r <= 0 || ::pwrite(dst, bounce.data(), static_cast<size_t>(r), out) != r)
-                    {
-                        *failed = r < 0 && errno ? errno : EIO;
-                        break;
-                    }
-                    in += r;
-                    out += r;
-                    left -= static_cast<uint64_t>(r);
-                }
+                const uint64_t out = base + (pc.at - from);
+                *failed = pc.fd < 0 ? zero_keeping_holes(dst, out, pc.len)
+                                    : copy_keeping_holes(pc.fd, pc.from, dst, out, pc.len);
+                if (*failed)
+                    break;
             }
             v->close_all();
         }, [this, self, v, failed, from, off, end, first_part, last_part, cb]()
@@ -2899,31 +2827,13 @@ private:
         const uint64_t src_off = m_under_off, dst_off = m_hdr;
         copier().submit(m_lane, [gaps, failed, src, dst, src_off, dst_off]()
         {
+            // The object's holes stay holes in the file that becomes it.
             for (const auto& [a, b] : gaps)
-            {
-                loff_t in = static_cast<loff_t>(src_off + a), out = static_cast<loff_t>(dst_off + a);
-                uint64_t left = b - a;
-                while (left > 0)
+                if (copy_keeping_holes(src, src_off + a, dst, dst_off + a, b - a) != 0)
                 {
-                    const ssize_t n = ::copy_file_range(src, &in, dst, &out, static_cast<size_t>(left), 0);
-                    if (n > 0)
-                    {
-                        left -= static_cast<uint64_t>(n);
-                        continue;
-                    }
-                    // A file system without it, or across mounts: the bytes through this thread.
-                    std::string bounce(std::min<uint64_t>(left, 1u << 20), '\0');
-                    const ssize_t r = ::pread(src, bounce.data(), bounce.size(), in);
-                    if (r <= 0 || ::pwrite(dst, bounce.data(), static_cast<size_t>(r), out) != r)
-                    {
-                        *failed = true;
-                        return;
-                    }
-                    in += r;
-                    out += r;
-                    left -= static_cast<uint64_t>(r);
+                    *failed = true;
+                    return;
                 }
-            }
         }, [this, self, failed, then]()
         {
             if (*failed)
