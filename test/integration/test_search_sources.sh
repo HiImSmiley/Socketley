@@ -44,6 +44,8 @@ got=""; for _ in $(seq 1 100); do got=$(api "$P" POST /indexes/products/search -
 same "an addition is followed" "$got" "c"
 for _ in $(seq 1 100); do [ "$(api "$P" GET /indexes/products/documents/b -o /dev/null -w '%{http_code}')" = 404 ] && break; sleep 0.1; done
 same "a deletion is followed" "$(api "$P" GET /indexes/products/documents/b -o /dev/null -w '%{http_code}')" "404"
+# The change is the last of the three, after the deletion waited for: waited for itself.
+for _ in $(seq 1 100); do [ "$(api "$P" GET /indexes/products/documents/a | jq_py 'print(d.get("name"))')" = "red apple crisp" ] && break; sleep 0.1; done
 same "a change is followed" "$(api "$P" GET /indexes/products/documents/a | jq_py 'print(d["name"])')" "red apple crisp"
 wait_idle "$P"; sleep 1
 n0=$(api "$P" GET '/tasks?limit=1000' | jq_py 'print(d["total"])')

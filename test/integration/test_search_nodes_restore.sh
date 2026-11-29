@@ -88,6 +88,8 @@ same "by a snapshot" "$([ "$(restored "$F" "")" -ge 1 ] && echo yes)" "yes"
 same "taking the writes after its last task, no copy of the index" \
     "$(restored "$F" "by a copy") $([ "$(taken "$F")" -ge 20 ] && echo tasks)" "0 tasks"
 same "the deleted document is gone there" "$(api "${PORT[$F]}" GET /indexes/books/documents/5 -o /dev/null -w '%{http_code}')" "404"
+# The settings change is the log's last write, taken after the deletion the count waited for: waited for itself.
+for _ in $(seq 1 300); do [ "$(api "${PORT[$F]}" GET /indexes/books/settings/filterable-attributes)" = '["t"]' ] && break; sleep 0.1; done
 same "and the settings changed" "$(api "${PORT[$F]}" GET /indexes/books/settings/filterable-attributes)" '["t"]'
 same "a task uid of the writes it took is the same task there" \
     "$(api "${PORT[$F]}" GET "/tasks/$tw" | jq_py 'print(d["type"], d["status"], d["indexUid"])')" "documentAdditionOrUpdate succeeded books"

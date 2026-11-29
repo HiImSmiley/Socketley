@@ -43,8 +43,11 @@ same "every record of both partitions is a document" "$(wait_docs "$P" orders 3)
 same "a JSON record's key is its id" "$(api "$P" POST /indexes/orders/search --data '{"q":"shoes"}' | hit_ids)" "a1"
 same "a text record is kept as value" "$(api "$P" POST /indexes/orders/search --data '{"q":"plain"}' | jq_py 'print(d["hits"][0]["value"], d["hits"][0]["id"].startswith("orders-"))')" "plain text line True"
 "$BIN" ev produce orders --key a2 '{"title":"blue cap","price":11}' >/dev/null
-same "a key written again replaces its document" "$(wait_docs "$P" orders 3) $(api "$P" POST /indexes/orders/search --data '{"q":"cap"}' | hit_ids)" "3 a2"
-sleep 0.5
+# The second write's document is waited for, as the count was already three before it: under load it lands later.
+for _ in $(seq 1 300); do [ "$(api "$P" POST /indexes/orders/search --data '{"q":"cap"}' | hit_ids)" = a2 ] && break; sleep 0.1; done
+same "a key written again replaces its document, the later write kept" \
+    "$(wait_docs "$P" orders 3) $(api "$P" POST /indexes/orders/search --data '{"q":"cap"}' | hit_ids) [$(api "$P" POST /indexes/orders/search --data '{"q":"hat"}' | hit_ids)]" "3 a2 []"
+for _ in $(seq 1 100); do [ "$(sort "$T/s/sources/orders.stream" 2>/dev/null | tr '\n' ' ')" = "0 1 1 3 " ] && break; sleep 0.1; done
 same "where each partition stands is kept" "$(sort "$T/s/sources/orders.stream" | tr '\n' ' ')" "0 1 1 3 "
 
 "$BIN" stop s >/dev/null 2>&1

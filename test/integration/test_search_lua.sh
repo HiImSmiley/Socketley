@@ -92,11 +92,12 @@ function on_client_message(client_id, msg)
         local t, code = S.update("find", "movies", { { id = 1, year = 2017 } })
         if not t then return say(client_id, "err", code) end
         local uid = t.taskUid
+        -- Asked until it ends, for at most 8 s of the callback's 10 s: under load it takes longer than a count of asks.
         local done
-        for _ = 1, 200 do
+        local deadline = os.time() + 8
+        repeat
             done = S.task("find", uid)
-            if done.status == "succeeded" or done.status == "failed" then break end
-        end
+        until done.status == "succeeded" or done.status == "failed" or os.time() > deadline
         say(client_id, "nowait", t.status, done.status, done.type)
     elseif w[1] == "cb" then
         S.search("find", "movies", { q = "wonder" }, function(r, code)
