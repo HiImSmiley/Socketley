@@ -123,7 +123,7 @@ suite_ns_run() {   # root file [command] -> the exit of the file, or of the comm
         return
     fi
     local dir="$1/$(basename "$2" .sh)"
-    rm -rf "$dir" "$dir.hosts"; mkdir -p "$dir"
+    rm -rf "$dir" "$dir.hosts" "$dir.sshconf"; mkdir -p "$dir" "$dir.sshconf"
     # The machine's name is its address beside the loopback, as the host's resolver, out of reach here, would say --
     # and only that: a line of the host's own for it (a container's, a cloud image's) comes first and names an address
     # this namespace does not have, so its name is taken out of every line that has it.
@@ -158,6 +158,10 @@ suite_ns_run() {   # root file [command] -> the exit of the file, or of the comm
         { ip link add sl0 type dummy 2>/dev/null && ip addr add 198.19.255.1/24 dev sl0 && ip link set sl0 up; } \
             || ip addr add 198.19.255.1/32 dev lo || exit 2
         mount --bind "$1.hosts" /etc/hosts || exit 2
+        # The ssh client'"'"'s drop-in folder, empty here: its files are root'"'"'s, an owner this namespace does not map, and
+        # OpenSSH 10 refuses a configuration file it cannot tell is root'"'"'s ("Bad owner or permissions on
+        # /etc/ssh/ssh_config.d/20-systemd-ssh-proxy.conf"), so every SFTP, SCP and rsync file failed in the namespace.
+        [ -d /etc/ssh/ssh_config.d ] && { mount --bind "$1.sshconf" /etc/ssh/ssh_config.d || exit 2; }
         mount --bind "$1" /tmp || exit 2
         export HOME=/tmp/home SOCKETLEY_SOCKET=/tmp/suite.sock
         mkdir -p "$HOME"
@@ -165,7 +169,7 @@ suite_ns_run() {   # root file [command] -> the exit of the file, or of the comm
         exec setpriv --inh-caps=-all --ambient-caps=-all bash "$2"' _ "$dir" "$2" "${3:-}"
     local rc=$?
     # Its /tmp goes with it, as on tmpfs it is memory.
-    chmod -R u+rwx "$dir" 2>/dev/null; rm -rf "$dir" "$dir.hosts"
+    chmod -R u+rwx "$dir" 2>/dev/null; rm -rf "$dir" "$dir.hosts" "$dir.sshconf"
     return "$rc"
 }
 
