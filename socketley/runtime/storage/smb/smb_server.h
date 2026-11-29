@@ -232,6 +232,9 @@ public:
     {
         uint64_t    id{0};
         std::string user, create_guid, share, key, fs_lease_key, lease_key;
+        // The ClientGuid of the connection that made it, which a leased open is taken back by; empty in a line of
+        // the builds before it was kept.
+        std::string client_guid;
         bool        writable{false}, lease_v2{false}, leased{false}, oplock{false};
         uint32_t    access{0}, share_access{0}, cached{0}, durable_ms{0};
         std::vector<fs::range_req> locks;

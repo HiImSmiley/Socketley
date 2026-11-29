@@ -3,6 +3,10 @@
 # (storage_run::drain_answers): Linux's cifs (persistenthandles,hard) with a program syncing a file over and over, a
 # FLUSH at work when the stop comes. Before, the stop closed the connection under it: cifs.ko answered the program
 # EAGAIN, or sent the FLUSH again after the restart with a handle that was gone (STATUS_FILE_CLOSED, EBADF).
+# Red about 1 run in 4 on Linux 7.0 (cifs 2.59), 10/10 green on 7.2: the program syncs without pause, so its next FLUSH
+# leaves 40-140 us after the stop's last answer, crosses the close, and 7.0's cifs.ko fails it with EBADF at once, with
+# no reconnect and no retry (captured 2026-11-29, twelve of twelve red runs). No server can close that moment, so a red
+# run here is the client's and not a lost answer.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #

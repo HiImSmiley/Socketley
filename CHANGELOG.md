@@ -298,6 +298,9 @@ Three more come with the fleet:
   file, and when a server-side copy (SMB's COPYCHUNK, S3's CopyObject) takes them from another file; on a file
   system that shares no extents (ext4, tmpfs) each hole was written as zeros and the file allocated over all of it
   (xfstests generic/255 over the cifs of Linux 7.0).
+- Network drives: a persistent open under a lease (as Linux's cifs makes every one) is taken back by its client after
+  the storage stopped and started; its ClientGuid was not kept, so the reconnect was refused as not found and cifs
+  opened the file anew, without the lease, the locks or a FLUSH it had in flight (EBADF).
 - `edit` to `--rate-limit 0`, `--global-rate-limit 0`, `--max-connections 0` or
   `--idle-timeout 0` lifts the bound on a running worker, where the worker kept the
   old one until it started again.

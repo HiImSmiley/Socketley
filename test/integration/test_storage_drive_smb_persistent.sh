@@ -17,6 +17,8 @@
 #   * the restored open without its share modes (the other writer let in), or without its byte-range locks (another
 #     client's lock of the same bytes granted)
 #   * the open's writes lost across the restart
+#   * a leased open's ClientGuid not kept across the restart: its client's DH2C OBJECT_NAME_NOT_FOUND, which cifs.ko
+#     answers a FLUSH in flight at the stop with EBADF (test_storage_drive_smb_stop_drains)
 # suite: isolated
 set -uo pipefail
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -65,9 +67,16 @@ check "and its open locks bytes 0-9" "$(val "$o" locked)" 0x0
 p=$(lib plain "$T/plain.json" open)
 check "a share without it is not" "$(val "$p" ca)" False
 check "and gives no persistent handle (no lease: no durable one either)" "$(val "$p" granted)" none
+lo=$(lib ca "$T/lease.json" leaseopen)
+check "a persistent open under a lease, as cifs makes one" "$(val "$lo" leaseopen)" 0x0
 restart
-check "the waiting open is in the durable file of the worker that stopped" \
-    "$(cat "$T"/d/.fs/handles.* 2>/dev/null | grep -c .)" 1
+check "the waiting opens are in the durable file of the worker that stopped" \
+    "$(cat "$T"/d/.fs/handles.* 2>/dev/null | grep -c .)" 2
+check "after the restart, another client is not given the leased open" \
+    "$(val "$(lib ca "$T/lease.json" leasestranger)" leasestranger)" 0xc0000034
+lr=$(lib ca "$T/lease.json" leasereconnect)
+check "its own client reconnects it (a restart kept its ClientGuid)" "$(val "$lr" leasereconnect)" 0x0
+check "and reads what it wrote" "$(val "$lr" leasereconnect_read)" "leased me"
 check "after the restart, another client's open for writing is a sharing violation" \
     "$(val "$(lib ca "$T/x.json" other)" other)" 0xc0000043
 check "after the restart, another client's lock of those bytes is refused: the lock came back" \

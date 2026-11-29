@@ -9,6 +9,9 @@ other: another client opening p.txt for writing: its status. otherlock: another 
 share mode lets it) and locking bytes 0-9 at once: its status.
 reconnect: the first client again (its GUID), a CREATE with DH2C naming the open: its status, then what the open
 reads, its unlock of bytes 0-9 (the lock is still its own), and a CLOSE.
+leaseopen: a persistent open of l.txt under a lease (RWH, v2), as Linux's cifs asks for one, "leased me" written and the
+connection dropped; its client GUID, CreateGuid, file id and lease key kept in STATE. leasereconnect: that client again,
+DH2C with the same lease: its status and what it reads. leasestranger: the same with another client GUID: its status.
 replay: a persistent open of r.txt, then its CREATE sent again with SMB2_FLAGS_REPLAY_OPERATION (as a client sends it
 on another channel when the first one failed): its status and whether it names the same file id; then the same CREATE
 without the flag, which is a second open and meets the first one's share mode.
@@ -140,6 +143,55 @@ elif mode == "replay":
     _, s = make(False)
     print("replay_unflagged", s)
     conn.disconnect()
+elif mode.startswith("lease"):
+    from smbprotocol.create_contexts import LeaseState, SMB2CreateRequestLeaseV2
+    from smbprotocol.open import RequestedOplockLevel
+
+    def leased(tree, disposition, durable, key):
+        rq = SMB2CreateRequestLeaseV2()
+        rq["lease_key"] = key
+        rq["parent_lease_key"] = b"\0" * 16
+        rq["epoch"] = 0
+        rq["reserved"] = 0
+        rq["lease_state"] = (LeaseState.SMB2_LEASE_READ_CACHING | LeaseState.SMB2_LEASE_HANDLE_CACHING |
+                             LeaseState.SMB2_LEASE_WRITE_CACHING)
+        f = Open(tree, "l.txt")
+        f.create(ImpersonationLevel.Impersonation, RW, FileAttributes.FILE_ATTRIBUTE_NORMAL, ShareAccess.FILE_SHARE_READ,
+                 disposition, CreateOptions.FILE_NON_DIRECTORY_FILE,
+                 create_contexts=[durable, context(CreateContextName.SMB2_CREATE_REQUEST_LEASE, rq)],
+                 oplock_level=RequestedOplockLevel.SMB2_OPLOCK_LEVEL_LEASE)
+        return f
+
+    if mode == "leaseopen":
+        guid, create_guid, key = uuid.uuid4(), uuid.uuid4(), uuid.uuid4().bytes
+        conn, tree = tree_of(guid)
+        dh = SMB2CreateDurableHandleRequestV2()
+        dh["timeout"] = 120000
+        dh["flags"].set_flag(DurableHandleFlags.SMB2_DHANDLE_FLAG_PERSISTENT)
+        dh["create_guid"] = create_guid
+        f = leased(tree, CreateDisposition.FILE_OVERWRITE_IF,
+                   context(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_REQUEST_V2, dh), key)
+        f.write(b"leased me", 0)
+        json.dump({"guid": str(guid), "create_guid": str(create_guid), "file_id": f.file_id.hex(), "key": key.hex()},
+                  open(state, "w"))
+        print("leaseopen", "0x0")
+        conn.disconnect(close=False)
+    else:
+        s = json.load(open(state))
+        conn, tree = tree_of(uuid.UUID(s["guid"]) if mode == "leasereconnect" else uuid.uuid4())
+        dc = SMB2CreateDurableHandleReconnectV2()
+        dc["file_id"] = bytes.fromhex(s["file_id"])
+        dc["create_guid"] = uuid.UUID(s["create_guid"])
+        dc["flags"].set_flag(DurableHandleFlags.SMB2_DHANDLE_FLAG_PERSISTENT)
+        try:
+            f = leased(tree, CreateDisposition.FILE_OPEN,
+                       context(CreateContextName.SMB2_CREATE_DURABLE_HANDLE_RECONNECT_V2, dc), bytes.fromhex(s["key"]))
+            print(mode, "0x0")
+            print(mode + "_read", f.read(0, 64).decode())
+            f.close()
+        except SMBResponseException as e:
+            print(mode, hex(e.status))
+        conn.disconnect()
 else:
     s = json.load(open(state))
     conn, tree = tree_of(uuid.UUID(s["guid"]))

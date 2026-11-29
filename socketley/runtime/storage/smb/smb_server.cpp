@@ -84,8 +84,9 @@ uint64_t persistent_id()
 
 // A persistent open as the durable table's file keeps it, tab-separated: its persistent id, the user, the CreateGuid,
 // the share, the key, writable, the access and share access, the lease (its key in the table, the client's key, v2,
-// what it caches), whether an oplock, its timeout, its byte-range locks (offset:length:x|s, comma-separated) and,
-// once parked, the time its client must be back by; a line written before them has 15 or 16 fields; hex where bytes.
+// what it caches), whether an oplock, its timeout, its byte-range locks (offset:length:x|s, comma-separated), once
+// parked the time its client must be back by, and its ClientGuid; a line written before them has 15 to 17 fields; hex
+// where bytes.
 std::string persistent_line(const connection::open_record& r)
 {
     const auto hx = [](std::string_view b) { return hex_encode(b); };
@@ -97,7 +98,7 @@ std::string persistent_line(const connection::open_record& r)
            std::to_string(r.share_access) + "\t" + hx(r.fs_lease_key) + "\t" + hx(r.lease_key) + "\t" +
            (r.lease_v2 ? "1" : "0") + "\t" + std::to_string(r.cached) + "\t" + (r.leased ? "1" : "0") +
            (r.oplock ? "\t1\t" : "\t0\t") + std::to_string(r.durable_ms) + "\t" + locks + "\t" +
-           std::to_string(r.deadline_ms) + "\n";
+           std::to_string(r.deadline_ms) + "\t" + hx(r.client_guid) + "\n";
 }
 
 bool parse_persistent_line(std::string_view line, connection::open_record& r)
@@ -131,9 +132,12 @@ bool parse_persistent_line(std::string_view line, connection::open_record& r)
         }
     // A line of the builds before the deadline was kept has 15 or 16 fields: its open counts its time from the restart.
     r.deadline_ms = 0;
-    if (f.size() == 17 && !num(f[16], r.deadline_ms))
+    if (f.size() >= 17 && !num(f[16], r.deadline_ms))
         return false;
-    const bool fields = f.size() >= 15 && f.size() <= 17;
+    r.client_guid.clear();
+    if (f.size() == 18 && (!hex_decode(f[17], r.client_guid) || (!r.client_guid.empty() && r.client_guid.size() != 16)))
+        return false;
+    const bool fields = f.size() >= 15 && f.size() <= 18;
     return fields && num(f[0], r.id) && hex_decode(f[1], r.user) && hex_decode(f[2], r.create_guid) &&
            hex_decode(f[3], r.share) && hex_decode(f[4], r.key) && num(f[6], r.access) && num(f[7], r.share_access) &&
            hex_decode(f[8], r.fs_lease_key) && hex_decode(f[9], r.lease_key) && num(f[11], r.cached) &&
@@ -976,6 +980,7 @@ void connection::persist(const open& o)
     rec.cached = o.cached;
     rec.durable_ms = o.durable_ms;
     rec.locks = o.held;
+    rec.client_guid = o.client_guid;
     m_cfg.durable->persistent[o.id.persistent] = persistent_line(rec);
     m_cfg.durable->persistent_dirty = true;
 }
@@ -2859,6 +2864,7 @@ void connection::restore_persistent(const server_config& cfg, fs::backing& store
                 o->durable = true;
                 o->durable_ms = rec.durable_ms;
                 o->create_guid = rec.create_guid;
+                o->client_guid = rec.client_guid;
                 o->persistent = true;
                 o->share_access = rec.share_access;
                 o->fs_lease_key = rec.fs_lease_key;
@@ -2975,7 +2981,8 @@ bool connection::durable_reconnect(const std::shared_ptr<work>& w, uint64_t sid,
     auto parked = std::static_pointer_cast<open>(it->second.open);
     // A leased open is its client's: taken back by the same ClientGuid alone (MS-SMB2 3.3.5.9.7, smbtorture
     // smb2.durable-open.reopen1a-lease).
-    if (parked->leased &&
+    // One a restart loaded from a line without its ClientGuid (an older build's) is taken by its lease and name alone.
+    if (parked->leased && !parked->client_guid.empty() &&
         parked->client_guid != std::string(reinterpret_cast<const char*>(m_offer.client_guid.data()), 16))
     {
         r(status::object_name_not_found, {});
