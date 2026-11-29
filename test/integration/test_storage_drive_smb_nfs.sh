@@ -48,6 +48,7 @@ for _ in $(seq 1 100); do (exec 3<>"/dev/tcp/127.0.0.1/$PN") 2>/dev/null && brea
 s3 "$ANN" -o /dev/null -X PUT "$U/fotos"
 # One file a case, so each begins with the reader's cache granted afresh: a lease broken to none is not given back
 # while the other client holds the file open (an upgrade is had whole), and a reader without one keeps attributes.
+for i in $(seq 1 8); do s3 "$ANN" -o /dev/null -X PUT --data-binary "to_nfs holds this" "$U/fotos/s3made$i.txt"; done
 for f in to_nfs to_nfs2 to_smb to_smb2; do
     s3 "$ANN" -o /dev/null -X PUT --data-binary "${f%2} holds this" "$U/fotos/$f.txt"
 done
@@ -95,6 +96,25 @@ printf 'an overwrite from SMB' | dd of="$MS/to_nfs2.txt" conv=fsync status=none
 check "and a SMB overwrite of it is what the NFS mount reads next" "$(fresh "$MN/to_nfs2.txt" 'an overwrite from SMB')" \
     "an overwrite from SMB"
 nfs_lets_go
+
+# Fresh SMB and NFS mounts each round, so the two land on whichever shards they do: an SMB write in place is what the
+# NFS mount reads next, every time. The write recalls the NFS client's read delegation; the client's next OPEN came a
+# few ms later and was given a new one, under which it read the pages it cached before the write on, for good (no
+# READ, no GETATTR on the wire; 2 of 8 rounds before, 10 of 25 in a longer run; knfsd, which gives no delegation of a
+# file for a while after a recall of it, 12 of 12 fresh).
+CIFSOPT="port=$PS,username=$KA,password=$SA,vers=3.1.1,uid=$(id -u),gid=$(id -g),actimeo=30"
+stale=0
+for i in $(seq 1 8); do
+    sudo -n umount "$MS" && sudo -n mount -t cifs "//127.0.0.1/fotos" "$MS" -o "$CIFSOPT" || { stale=$((stale + 100)); break; }
+    sudo -n umount "$MN" && sudo -n mount -t nfs4 "127.0.0.1:/fotos" "$MN" -o "vers=4.2,port=$PN,proto=tcp,hard,timeo=50" \
+        || { stale=$((stale + 100)); break; }
+    nfs_holds "s3made$i.txt"
+    cat "$MN/s3made$i.txt" > /dev/null
+    printf 'SMB' | dd of="$MS/s3made$i.txt" conv=notrunc,fsync status=none
+    [ "$(fresh "$MN/s3made$i.txt" 'SMBnfs holds this')" = "SMBnfs holds this" ] || stale=$((stale + 1))
+    nfs_lets_go
+done
+check "a SMB write in place of a file S3 made is what the NFS mount reads next, on any shards (8 rounds)" "$stale" 0
 
 # NFS writes, SMB reads: the SMB mount holds the file open under its read lease.
 smb_holds() {   # file

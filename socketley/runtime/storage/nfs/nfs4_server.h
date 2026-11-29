@@ -123,6 +123,11 @@ public:
         // stateid answers DELEG_REVOKED until the client frees it (RFC 8881 10.2.1, 8.2.4).
         int64_t     recalled_ms{0};
         bool        revoked{false};
+        // A delegation's file's change attribute when it was granted, which the client's cache is of: told it while the
+        // delegation is being recalled, so a write the recall let through before the DELEGRETURN is seen as a change once
+        // the delegation is back (knfsd holds that write until then; a client told the new change under its delegation
+        // took it as current and read its old pages on).
+        uint64_t    deleg_change{0};
         std::string session;
         std::string fh;
         std::shared_ptr<fs::handle>  handle;
@@ -174,6 +179,14 @@ public:
     int64_t grace_until_ms{0};
 
     static constexpr size_t max_clients = 4096, max_states = 65536, max_slots = 64;
+
+    // When a file's delegation was last recalled, by share and key: none is given for it again for a while, as knfsd
+    // does. A client that opens the file again just after it returned one would otherwise hold a new read delegation
+    // over the pages it cached before the write that recalled it, and read those on.
+    std::unordered_map<std::string, int64_t> recalled_at;
+    static constexpr int64_t recall_quiet_ms = 30000;
+    bool recently_recalled(const std::string& share, const std::string& key, int64_t now_ms);
+    void note_recall(const std::string& share, const std::string& key, int64_t now_ms);
 
 private:
     void write_records() const;

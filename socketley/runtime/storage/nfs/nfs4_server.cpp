@@ -1979,7 +1979,17 @@ void connection::with_attrs(const std::shared_ptr<compound>& c, const fh& f, std
             });
             return;
         }
-        const uint64_t ch = change_of(n);
+        uint64_t ch = change_of(n);
+        // While this client's delegation of the file is being recalled: the change it was granted with (deleg_change).
+        if (!m_st.recalled_at.empty() && m_st.recalled_at.count(f.share.name + '\0' + f.key))
+            if (const auto ss = m_st.sessions.find(c->session); ss != m_st.sessions.end())
+                for (const auto& [o, st] : m_st.states)
+                    if (st.deleg && st.recalled_ms && !st.revoked && st.deleg_change && st.client == ss->second.client &&
+                        st.key == f.key && st.share.name == f.share.name)
+                    {
+                        ch = st.deleg_change;
+                        break;
+                    }
         cb(ok, attrs(f, n, want, c->uid, c->gid, ch));
     });
 }
@@ -3906,6 +3916,11 @@ void connection::delegate(const std::shared_ptr<compound>& c, const fs::share& s
         return;
     }
     const uint64_t client = s->second.client;
+    if (m_st.recently_recalled(share.name, key, socketley::wall::now_ms()))
+    {
+        none();
+        return;
+    }
     // One delegation of a file per client: a second OPEN of it is under the first. And none while another client
     // has the file open to write (RFC 8881 10.4.1): the lease table breaks a read lease at the write, not at an
     // open that came before it.
@@ -3955,6 +3970,13 @@ void connection::delegate(const std::shared_ptr<compound>& c, const fs::share& s
         uint32_t seqid = 0;
         std::string other;
         const std::string sid = new_stateid(std::move(d), seqid, other);
+        m_store.stat(who_for(share), share, key, [this, alive, other](fs::node n)
+        {
+            if (!*alive || n.err != fs::fs_err::ok)
+                return;
+            if (const auto st = m_st.states.find(other); st != m_st.states.end() && !st->second.recalled_ms)
+                st->second.deleg_change = change_of(n);
+        });
         // A break of the lease, which another client's open makes, is the delegation's recall.
         h->on_break([this, alive, other](const fs::lease_break&)
         {
@@ -4026,12 +4048,36 @@ bool connection::deleg_in_way(const fs::share& share, const std::string& key, ui
     return wait;
 }
 
+bool state_table::recently_recalled(const std::string& share, const std::string& key, int64_t now_ms)
+{
+    const auto it = recalled_at.find(share + '\0' + key);
+    if (it == recalled_at.end())
+        return false;
+    if (now_ms - it->second < recall_quiet_ms)
+        return true;
+    recalled_at.erase(it);
+    return false;
+}
+
+void state_table::note_recall(const std::string& share, const std::string& key, int64_t now_ms)
+{
+    // Bounded: once it is large, the entries past their quiet go first, and failing that the whole table.
+    if (recalled_at.size() >= max_states)
+    {
+        std::erase_if(recalled_at, [now_ms](const auto& e) { return now_ms - e.second >= recall_quiet_ms; });
+        if (recalled_at.size() >= max_states)
+            recalled_at.clear();
+    }
+    recalled_at[share + '\0' + key] = now_ms;
+}
+
 void connection::recall(const std::string& other)
 {
     const auto d = m_st.states.find(other);
     if (d == m_st.states.end() || !d->second.deleg || d->second.revoked || d->second.recalled_ms)
         return;
     d->second.recalled_ms = socketley::wall::now_ms();
+    m_st.note_recall(d->second.share.name, d->second.key, d->second.recalled_ms);
     const auto s = m_st.sessions.find(d->second.session);
     const auto alive = s == m_st.sessions.end() ? std::shared_ptr<bool>() : s->second.back_alive.lock();
     if (!alive || !*alive || !s->second.back_send)
