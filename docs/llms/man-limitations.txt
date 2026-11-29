@@ -135,6 +135,8 @@ A storage's drives (SMB, NFS, SFTP, FTP, WebDAV) are its buckets seen as files, 
 
 **SMB over QUIC signs as over TCP.** TRANSPORT_CAPABILITIES is not answered, so a client signs on a QUIC connection as it would on TCP, whatever QUIC already protects.
 
+**Linux's cifs drops READ answers under signing after a copy_range.** With signing (the default, and required), cifs.ko verifies the signature of a READ answer that follows a server-side copy into the same file (**copy_file_range**, FSCTL_SRV_COPYCHUNK_WRITE) as wrong and drops it ("sign fail cmd 0x8"), and the program sees an I/O error; xfstests generic/075 and generic/112 show it. Samba with server signing = required is answered the same way, so it is the client's. With **seal** (encryption, **mount -t cifs -o seal**) it does not happen, and that is what a Linux client should mount with.
+
 **Persistent handles live on one node.** A continuously available share keeps its handles through a worker's restart on the node that holds them (*<dir>/.fs/handles.<shard>*); another node of a cluster does not take them over.
 
 **What is not yet tried with the real client.** Windows' SMB Multichannel over two interfaces, IAKerb without a way to the KDC, SMB over QUIC from Windows 11, the Finder and Time Machine have run against smbtorture, Samba's and the kernel's clients only.

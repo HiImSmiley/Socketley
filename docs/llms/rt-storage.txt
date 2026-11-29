@@ -119,7 +119,7 @@ Every flag a storage runtime takes, by group.
 
 | flag | value | what it does |
 |---|---|---|
-| `--smb` | text | SMB port: Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445; with ,quic also over QUIC, on -p with --tls or through the entrance with --domain. |
+| `--smb` | text | SMB port: Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445, or mesh:<node>:port, the two addresses a mesh node of this machine has in its network; with ,quic also over QUIC, on -p with --tls or through the entrance with --domain. |
 | `--nfs` | text | NFS port: Serve the shares that name nfs, from and squash over NFSv4.1 on this port, or address:port, such as 2049 or 192.168.1.10:2049. |
 | `--sftp` | text | SFTP port: Serve the shares over SFTP and SCP on this port, or address:port, such as 2222 or 192.168.1.10:22; users sign in with their ssh_key lines, idp certificates or passwords. |
 | `--ftp` | text | FTP port: Serve the shares over FTP on this port, or address:port, such as 21; with --tls a client signs in after AUTH TLS, and in the clear only from a private network to the shares whose from names it. |
