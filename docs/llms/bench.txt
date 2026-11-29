@@ -448,3 +448,64 @@ nginx + php-fpm, socketley + php-fpm, 5 passes, 2026-11-11, socketley 2b8768a1.
 | hello, a connection per request, 32 at once | 41 K req/s (1.00 cores) | 12 K req/s (0.98 cores) | 14 K req/s (0.99 cores) | 3.58× (3.19–3.81) | 2.92× (2.90–3.10) |
 
 How it was measured: wrk 8 threads, 6 s a run; every process of each arm on the same one core (php-fpm's workers too), wrk (8 threads) on 20 others. socketley create web --lua-pages runs each page as a .lua file in its own LuaJIT; nginx (one worker) hands the same page as a .php file to php-fpm (pm static, 8 workers, OPcache on as PHP ships it, JIT off) over a unix socket; the third arm is the same php-fpm behind socketley create web --backend fastcgi://. Every page answers the same bytes in each language, checked before each row. The kernel keeps at most 2,048 connections in TIME-WAIT for every arm (net.ipv4.tcp_max_tw_buckets, 131,072 by default), so a pass with a connection per request does not wait out the closed connections of the one before.
+
+## A node or the leader lost
+
+1 passes, 2026-11-29, socketley 2b8766f1.
+
+| case | socketley |  |
+|---|---|
+| F1 a node lost, until its replica answers elsewhere | 4.06 s |  |
+| F8 the leader lost, until another leads | 1.25 s |  |
+
+How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. A node is cut off with 100 % loss both ways (tc on its tap), not killed. The node row is until the one replica of a service answers on another node, at the default timing (a node is down after 4 s without a lease request); the leader row is until another node leads.
+
+## What the fleet costs on each node
+
+1 passes, 2026-11-29, socketley 2b8766f1.
+
+| case | socketley |  |
+|---|---|
+| F3 the daemon without Raft | 1.7 MB |  |
+| F3 a node of an empty fleet | 1.8 MB |  |
+| F3 a node of a fleet with 50 replicas | 4.6 MB |  |
+| F4 CPU of a node, idle | 2.3 ms/s |  |
+| F4 CPU of the node planning a move | 2.0 ms/s |  |
+
+How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Memory is RssAnon+RssShmem of the daemon (its own cgroup, without the runtimes' workers), the mean of the three nodes, beside the same daemon without Raft; 50 replicas are 25 server runtimes of two, each at 0.05 cores and 128 MB. CPU is the daemon's cgroup over 20 s idle, and on the node that planned a move through it (F1).
+
+## A rolling update of all three nodes
+
+1 passes, 2026-11-29, socketley 2b8766f1.
+
+| case | socketley |  |
+|---|---|
+| F2 time to update all three | 22.4 s |  |
+| F2 requests lost | 0.00 s |  |
+
+How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. Three nodes with 15 replicas, a service of two among them. `cluster update --binary` to a copy that says the next version, gate 5 s; a client asks every 50 ms, trying the three nodes' addresses in turn, 0.3 s each, and a request is lost when none answers.
+
+## A runtime under attack, and its neighbour
+
+1 passes, 2026-11-29, socketley 2b8766f1.
+
+| case | socketley |  |
+|---|---|
+| F5 neighbour's throughput kept beside a flood | 83.5 % |  |
+| F5 neighbour's p99 beside the flood | 1.94 ms |  |
+| F6 neighbour's failed connections in a SYN flood | 0.0 % |  |
+
+Caveat: the neighbour stays within 10 % only of a weaker flood: the flooded runtime, held to one core, answered 128,000 requests a second, and the neighbour shares the node's one link with them; beside a flood of 26,000 a second it kept all of its throughput (+6.6 %, p99 1.26 ms).
+
+How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. On one node, a runtime held to 1 core and 256 MB is flooded (wrk, 256 connections; then hping3, 10,000 SYN a second from random sources, the taps without netem) while a neighbour on the same node is measured: its throughput beside the HTTP flood as a share of its throughput alone, its p99 there, and its failed connections out of 1000 during the SYN flood. Ports go straight to the machine, no NAT, no conntrack.
+
+## Placing 30 runtimes of mixed demand
+
+1 passes, 2026-11-29, socketley 2b8766f1.
+
+| case | socketley |  |
+|---|---|
+| F7 replicas placed of 51 | 51.0 |  |
+| F7 the fullest node | 3.3 cores |  |
+
+How it was measured: the rig's own clients (a poller a node, wrk, hping3) in a network namespace of the rig's own; three nodes, VMs of 4 vCPU and 2.5 GB each (nested KVM), 1 ms netem into each, Raft over TLS-less links on the rig's bridge, each daemon in a unit with a delegated cgroup. 30 runtimes, 51 replicas at most one a node, demands of 0.04-0.4 cores and 64-192 MB each, 9.4 cores and 5.9 GB in all, on three nodes that give 3.5 cores and 2.2 GB each; placed is what runs after 90 s, the fullest node in cores of what was placed.
