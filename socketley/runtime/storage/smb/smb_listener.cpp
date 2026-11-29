@@ -549,6 +549,18 @@ bool listener::listen(const std::string& host, uint16_t port, std::string& why)
     return true;
 }
 
+bool listener::listen_mesh(const std::string& v4, const std::string& v6, uint16_t port, std::string& why)
+{
+    m_cfg.bound = v4;
+    m_server.set_freebind(true);
+    if (!m_server.listen_tcp(v4, port, true, false, why))
+        return false;
+    if (std::string why6; !v6.empty() && !m_server.listen_tcp(v6, port, true, false, why6))
+        LOG_WARN(("SMB on the mesh node's IPv6 address: " + why6 + "; served over IPv4 alone").c_str());
+    m_server.start_accepting();
+    return true;
+}
+
 bool listener::listen_handover(uint32_t shard, uint32_t shards, std::function<std::string(uint32_t)> path_of,
                                std::string& why)
 {

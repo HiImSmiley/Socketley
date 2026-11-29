@@ -260,6 +260,9 @@ public:
     // address of IPv4 and of IPv6 -- each family a listener of its own, IPv6's V6ONLY -- or, with `loopback`, 127.0.0.1
     // and ::1. A machine without IPv6 is served
     // over IPv4 and the log says so; false with `why` when IPv4 cannot be bound.
+    // Listeners bound from here on take an address no interface has yet (IP_FREEBIND): a mesh node's, whose interface
+    // may come up after the runtime (--smb mesh:<node>).
+    void set_freebind(bool on) { m_freebind = on; }
     bool listen_tcp(std::string_view bind, uint16_t port, bool shared, bool loopback, std::string& why);
     // A Unix socket at `path`, made 0660 in place of whatever was there; false with `why` when it cannot be.
     bool listen_unix(const std::string& path, std::string& why);
@@ -436,6 +439,7 @@ private:
     bool m_accept_pending{false};
     // The IPv6 listener beside the IPv4 one, for a runtime without --bind.
     int m_listen6_fd{-1};
+    bool m_freebind{false};
     io_request m_accept6_req{};
     bool m_accept6_pending{false};
     // The last accept failed for want of descriptors and none is armed.

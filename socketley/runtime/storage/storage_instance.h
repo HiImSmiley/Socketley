@@ -131,6 +131,8 @@ public:
     uint16_t smb_port() const;
     // The address --smb names, IPv4 or IPv6 without its brackets; empty for --bind's.
     std::string smb_host() const;
+    // --smb mesh:<node>:<port>'s node, empty for any other place.
+    std::string smb_mesh() const;
     // `--smb ...,seal`: every session is sealed, and one that cannot seal is refused.
     bool smb_seal() const;
     // `--smb ...,quic`: SMB over QUIC under ALPN "smb" -- on the runtime's own QUIC endpoint with --tls, and without

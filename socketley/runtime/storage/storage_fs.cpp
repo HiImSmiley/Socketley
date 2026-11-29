@@ -8171,8 +8171,32 @@ bool storage_run::fs_start(std::string& err)
     if (!port)
         return true;
     std::string why;
-    const std::string host = m_owner.smb_host();
-    if (!m_smb->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
+    std::string host = m_owner.smb_host();
+    // --smb mesh:<node>:<port>: the node's two addresses in its network, which it keeps in its state once it joined
+    // (shared/net/mesh_whois); bound before its interface is up, as --bind mesh:<node> is.
+    if (const std::string node = m_owner.smb_mesh(); !node.empty())
+    {
+        socketley::ip_block v4, v6;
+        if (!socketley::net::node_addresses(node, v4, v6))
+        {
+            err = "storage: --smb mesh:" + node + ":" + std::to_string(port) + " is the address of the mesh node \"" +
+                  node + "\" of this machine, and no node of that name has joined";
+            m_smb.reset();
+            return false;
+        }
+        char a4[INET_ADDRSTRLEN] = {}, a6[INET6_ADDRSTRLEN] = {};
+        ::inet_ntop(AF_INET, v4.addr, a4, sizeof a4);
+        if (v6.family)
+            ::inet_ntop(AF_INET6, v6.addr, a6, sizeof a6);
+        if (!m_smb->listen_mesh(a4, a6, port, why))
+        {
+            err = "storage: --smb mesh:" + node + ":" + std::to_string(port) + ": " + why;
+            m_smb.reset();
+            return false;
+        }
+        host = a4;
+    }
+    else if (!m_smb->listen(host.empty() ? std::string(m_owner.get_bind_address()) : host, port, why))
     {
         err = "storage: --smb " + std::to_string(port) + ": " + why +
               storage_instance::low_port_note(port);

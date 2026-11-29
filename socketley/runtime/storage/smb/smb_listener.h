@@ -30,6 +30,8 @@ public:
     // The port on `host`, an IPv4 or IPv6 address, or with none on every address of both, every shard's at once;
     // false with `why` when it cannot be had.
     bool listen(const std::string& host, uint16_t port, std::string& why);
+    // The port on a mesh node's addresses, `v4` and `v6` (empty for none), bound before the node's interface is up.
+    bool listen_mesh(const std::string& v4, const std::string& v6, uint16_t port, std::string& why);
     // The node an entrance hands SMB over QUIC to (quic_relay.h): every connection on it begins with the preamble
     // that names its client, and only a process of this user may open one. false with `why` when it cannot be bound.
     bool listen_relay(const std::string& path, std::string& why);

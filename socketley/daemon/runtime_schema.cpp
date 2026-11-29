@@ -141,7 +141,7 @@ constexpr row rows[] = {
     {"--notify-targets", "T", "path", "Webhooks", "The webhooks event notifications may go to.", "Storage extras"},
     {"--replication-targets", "T", "path", "Replication targets", "The S3 endpoints buckets may replicate to; only an admin may name one.", "Storage extras"},
     {"--tiers", "T", "path", "Tiers", "The S3 endpoints lifecycle may move versions to.", "Storage extras"},
-    {"--smb", "T", "text", "SMB port", "Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445; with ,quic also over QUIC, on -p with --tls or through the entrance with --domain.", "Network drives"},
+    {"--smb", "T", "text", "SMB port", "Serve the buckets as network drives over SMB 2 and 3 on this port, or address:port, such as 445 or [fd00::10]:445, or mesh:<node>:port, the two addresses a mesh node of this machine has in its network; with ,quic also over QUIC, on -p with --tls or through the entrance with --domain.", "Network drives"},
     {"--nfs", "T", "text", "NFS port", "Serve the shares that name nfs, from and squash over NFSv4.1 on this port, or address:port, such as 2049 or 192.168.1.10:2049.", "Network drives"},
     {"--sftp", "T", "text", "SFTP port", "Serve the shares over SFTP and SCP on this port, or address:port, such as 2222 or 192.168.1.10:22; users sign in with their ssh_key lines, idp certificates or passwords.", "Network drives"},
     {"--ftp", "T", "text", "FTP port", "Serve the shares over FTP on this port, or address:port, such as 21; with --tls a client signs in after AUTH TLS, and in the clear only from a private network to the shares whose from names it.", "Network drives"},

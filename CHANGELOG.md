@@ -122,6 +122,9 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- A storage's `--smb mesh:<node>:<port>` serves the network drives on the two addresses a mesh node of this machine
+  has in its network, and nowhere else, as `--bind mesh:<node>` does for a runtime's own port; bound before the node's
+  interface is up, and refused at the start when the node never joined.
 - A share file takes `veto` (names or globs no part of a path may have: not listed, not found, neither made nor
   renamed to; a WebDAV COPY or MOVE onto one is `403`), `extensions_denied` (file endings a file is not written with:
   an open to write one or a rename to one is refused, ACCESS_DENIED, what is there is read as before), `max_file` (the

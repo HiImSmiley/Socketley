@@ -97,6 +97,12 @@ std::string storage_instance::smb_host() const
     return socketley::storage::smb::parse_smb_flag(m_smb, f) ? f.host : std::string{};
 }
 
+std::string storage_instance::smb_mesh() const
+{
+    socketley::storage::smb::smb_flag f;
+    return socketley::storage::smb::parse_smb_flag(m_smb, f) ? f.mesh : std::string{};
+}
+
 uint16_t storage_instance::nfs_port() const
 {
     socketley::storage::smb::smb_flag f;

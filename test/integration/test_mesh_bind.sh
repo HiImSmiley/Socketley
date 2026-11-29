@@ -11,6 +11,8 @@
 #   * a runtime that cannot start before its node: no listener while the node's interface is not there
 #   * the value not kept as given: show, and the state over the daemon's restart, saying an address that may change
 #   * a node that never joined, or a mesh runtime itself, given as mesh:<node> without a word why not
+#   * a storage's --smb mesh:<node>:<port> bound anywhere but the node's two addresses, or started for a node that
+#     never joined
 set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -115,6 +117,30 @@ check "a server's listener is bound the same" \
     '[ "$(ss -ltnH "sport = :$PV" | awk "{print \$4}")" = "$AA:$PV" ] && inb timeout 3 bash -c "exec 3<>/dev/tcp/$AA/$PV" 2>/dev/null && ! inb timeout 2 bash -c "exec 3<>/dev/tcp/10.9.0.1/$PV" 2>/dev/null' \
     "$(ss -ltnH "sport = :$PV" 2>&1)"
 check "show gives the value as it was given" '"$BIN" show site | grep -q "\"bind\": *\"mesh:a\""' "$("$BIN" show site 2>&1 | grep bind)"
+
+# ─── a storage's network drives on the node's addresses alone (--smb mesh:<node>:<port>) ───
+PS=$((SL_PORT_BASE + 1924)); PSH=$((SL_PORT_BASE + 1925))
+mkdir -p "$T/drives"
+out=$("$BIN" create storage drv -p "$PSH" --dir "$T/drives" --access-key AKIDMESHSMB000001 --secret-key meshsmbsecretmeshsmbsecret000001 \
+      --smb "mesh:a:$PS" -s 2>&1)
+for _ in $(seq 1 50); do ss -ltn "sport = :$PS" | grep -q LISTEN && break; sleep 0.1; done
+check "--smb mesh:a:<port> listens on the node's two mesh addresses and no other" \
+    '[ "$(ss -ltnH "sport = :$PS" | awk "{print \$4}" | sort | tr "\n" " ")" = "$(printf "%s\n" "$AA:$PS" "[$A6]:$PS" | sort | tr "\n" " ")" ]' \
+    "$out; $(ss -ltnH "sport = :$PS" 2>&1); want $AA and $A6; $(grep drv "$SOCKETLEY_DLOG" | tail -2)"
+check "the other node reaches the drives at the node's mesh address, a peer of the LAN not" \
+    'inb timeout 3 bash -c "exec 3<>/dev/tcp/$AA/$PS" 2>/dev/null && ! inb timeout 2 bash -c "exec 3<>/dev/tcp/10.9.0.1/$PS" 2>/dev/null' \
+    "$(ss -ltnH "sport = :$PS" 2>&1)"
+"$BIN" remove drv >/dev/null 2>&1
+out=$("$BIN" create storage drv2 -p "$PSH" --dir "$T/drives" --access-key AKIDMESHSMB000001 --secret-key meshsmbsecretmeshsmbsecret000001 \
+      --smb "mesh:nowhere:$PS" -s 2>&1)
+said=""
+for _ in $(seq 1 30); do grep -q 'smb mesh:nowhere:'"$PS"' is the address of the mesh node "nowhere" of this machine, and no node of that name has joined' "$SOCKETLEY_DLOG" && said=1 && break; sleep 0.1; done
+check "--smb mesh:<node> of a node that never joined does not start, and says which node" \
+    '[ -n "$said" ] && ! ss -ltn "sport = :$PS" | grep -q LISTEN' "$out; $(grep drv2 "$SOCKETLEY_DLOG" | tail -2)"
+"$BIN" remove drv2 >/dev/null 2>&1
+out=$("$BIN" create storage drv3 -p "$PSH" --dir "$T/drives" --smb "mesh:../x:$PS" 2>&1); rc=$?
+"$BIN" remove drv3 >/dev/null 2>&1
+check "--smb mesh:<node> that is no runtime's name is refused" '[ "$rc" -ne 0 ] && [[ "$out" == *"mesh:<node>:port"* ]]' "rc $rc: $out"
 
 # ─── the runtime before its node ───
 "$BIN" stop site >/dev/null 2>&1

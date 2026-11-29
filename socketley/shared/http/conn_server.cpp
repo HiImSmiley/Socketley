@@ -52,6 +52,11 @@ bool conn_server::bind_one(int family, const sockaddr* a, socklen_t len, uint16_
     if (family == AF_INET6)
         ::setsockopt(out, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
     m_rt.prepare_bind(out);
+    if (m_freebind)
+    {
+        if (family == AF_INET6 ? ::setsockopt(out, IPPROTO_IPV6, IPV6_FREEBIND, &one, sizeof one) < 0
+                               : ::setsockopt(out, IPPROTO_IP, IP_FREEBIND, &one, sizeof one) < 0) {}
+    }
     if (::bind(out, a, len) < 0 || ::listen(out, socket_tuning::listen_backlog) < 0)
     {
         why = "port " + std::to_string(port) + (family == AF_INET6 ? " over IPv6" : "") + " could not be bound: " +

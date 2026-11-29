@@ -4160,8 +4160,9 @@ int parse_storage_flags(storage_instance* stg, const parsed_args& pa, size_t& i,
         {
             if (i + 1 >= pa.count || !field_rule::smb_port(pa.args[i + 1]))
             {
-                flag_out() << "--smb requires a port from 1 to 65535, an address:port or quic, such as 445, "
-                              "192.168.1.10:445, [fd00::10]:445 or 445,quic, and takes ,seal to seal every session\n";
+                flag_out() << "--smb requires a port from 1 to 65535, an address:port, mesh:<node>:port or quic, such as 445, "
+                              "192.168.1.10:445, [fd00::10]:445, mesh:home:445 or 445,quic, and takes ,seal to seal every "
+                              "session\n";
                 return 1;
             }
             stg->set_smb(pa.args[++i]);

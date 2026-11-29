@@ -10515,7 +10515,7 @@ The file also names the users those identities sign as.
 It is read at every start. See
 .BR "Federated identities" .
 .TP
-.BI \-\-smb " port" "\fR|\fP" address:port "\fR[\fP" ,quic "\fR][\fP" ,seal "\fR]\fP"
+.BI \-\-smb " port" "\fR|\fP" address:port "\fR|\fP" mesh:node:port "\fR[\fP" ,quic "\fR][\fP" ,seal "\fR]\fP"
 Serves the buckets as network drives over SMB 2.0.2 to 3.1.1 on this port of every
 address of
 .B \-\-bind
@@ -10525,6 +10525,14 @@ brackets, such as
 .B 192.168.1.10:445
 or
 .BR [fd00::10]:445 .
+.BI mesh: node : port
+binds the port on the two addresses the mesh node
+.I node
+of this machine has in its network (its IPv4 and IPv6 ones), and nowhere else, as
+.B \-\-bind mesh:
+does for a runtime's own port: the drives are reached inside the network alone,
+also while the node's interface is not up yet. A node that never joined is
+refused at the start, naming it.
 Each bucket the user may list is a share of its name, and
 .B IPC$
 is answered. A user signs in with NTLMv2: the access key is the user name and its

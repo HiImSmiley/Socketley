@@ -35,8 +35,8 @@ std::string import_field_refusal(const runtime_instance& rt, const runtime_confi
             const std::pair<const char*, const std::string*> ports[] = {
                 {"nfs", &cfg.storage_nfs}, {"sftp", &cfg.storage_sftp}, {"ftp", &cfg.storage_ftp}, {"ftps", &cfg.storage_ftps}};
             if (named("smb", cfg.storage_smb) && !field_rule::smb_port(cfg.storage_smb))
-                return "\"smb\": requires a port from 1 to 65535, an address:port or quic, such as 445, 192.168.1.10:445, "
-                       "[fd00::10]:445 or 445,quic, and takes ,seal to seal every session\n";
+                return "\"smb\": requires a port from 1 to 65535, an address:port, mesh:<node>:port or quic, such as 445, "
+                       "192.168.1.10:445, [fd00::10]:445, mesh:home:445 or 445,quic, and takes ,seal to seal every session\n";
             for (const auto& [key, v] : ports)
                 if (named(key, *v) && !field_rule::drive_port(*v))
                     return std::string("\"") + key + "\": requires a port from 1 to 65535 or an address:port, such as "
