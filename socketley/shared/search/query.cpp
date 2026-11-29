@@ -9,6 +9,7 @@
 #include <queue>
 
 #include "bm25.h"
+#include "geo.h"
 #include "hnsw.h"
 #include "search.h"
 #include "segment.h"
@@ -772,7 +773,25 @@ struct runner
             prepared p{&f, std::nullopt, {}};
             if (f.filter)
                 p.only = v.filtered(*f.filter);
-            if (!f.field.empty())
+            if (f.geo)
+            {
+                // Each matching document's distance from the origin, from the geo point its newest segment keeps.
+                base.docs.each([&](uint32_t o) {
+                    size_t s = 0, l = 0;
+                    if (!v.locate(o, s, l))
+                        return true;
+                    const auto gp = v.segs[s]->geo_points();
+                    const segment::geo_set& gs = *gp;
+                    const auto at = std::lower_bound(gs.geo_doc.begin(), gs.geo_doc.end(), o);
+                    if (at != gs.geo_doc.end() && *at == o)
+                    {
+                        const size_t g = static_cast<size_t>(at - gs.geo_doc.begin());
+                        p.values.emplace(o, geo::haversine_m(f.lat, f.lng, gs.geo_lat[g], gs.geo_lng[g]));
+                    }
+                    return true;
+                });
+            }
+            else if (!f.field.empty())
                 p.values = numbers_of(v, f.field);
             fs.push_back(std::move(p));
         }

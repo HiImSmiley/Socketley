@@ -17,6 +17,7 @@
 #   * an update, a stale if_seq_no, an external version below the current one taken wrongly
 #   * geo_distance, geo_bounding_box, knn, knn beside a query, or RRF answered wrongly
 #   * a sort by _geo_distance refused, out of order, or its sort value not the distance in the unit asked for
+#   * a decay over a geo_point (function_score gauss from an origin, a scale in km) refused or scored otherwise
 #   * _nodes/stats without the JVM section Rally and Metricbeat read (Rally's race stops with KeyError 'jvm')
 #   * _refresh or _forcemerge over _all, a comma list or a pattern refused (Rally's force-merge, OpenSearch
 #     Benchmark's refresh), or a bare DELETE /_all taken as every index
@@ -123,6 +124,9 @@ same "geo_distance over the three point forms" "$(PS '{"query":{"geo_distance":{
 same "geo_bounding_box" "$(PS '{"query":{"geo_bounding_box":{"loc":{"top_left":{"lat":53,"lon":11},"bottom_right":{"lat":48,"lon":14}}}}}' | jq_py 'print(sorted(h["_id"] for h in d["hits"]["hits"]))')" "['berlin', 'munich', 'potsdam']"
 same "sorted by _geo_distance from Munich, in km" "$(PS '{"query":{"match_all":{}},"sort":[{"_geo_distance":{"loc":{"lat":48.137,"lon":11.576},"order":"asc","unit":"km"}}]}' | jq_py 'print(",".join(h["_id"] for h in d["hits"]["hits"]), [round(h["sort"][0]) for h in d["hits"]["hits"]])')" "munich,potsdam,berlin [0, 485, 504]"
 same "and descending from a [lon, lat] point" "$(PS '{"sort":[{"_geo_distance":{"loc":[11.576,48.137],"order":"desc"}}]}' | ids)" "berlin,potsdam,munich"
+same "a gauss decay over a geo_point's distance, as Rally's geonames asks it" \
+    "$(PS '{"query":{"function_score":{"query":{"match_all":{}},"gauss":{"loc":{"origin":"48.137, 11.576","scale":"500km","offset":"0km","decay":0.1}}}}}' | jq_py 'print([(h["_id"], round(h["_score"], 2)) for h in d["hits"]["hits"]])')" \
+    "[('munich', 1.0), ('potsdam', 0.12), ('berlin', 0.1)]"
 same "knn" "$(PS '{"knn":{"field":"emb","query_vector":[1,0,0],"k":2,"num_candidates":10}}' | ids)" "berlin,potsdam"
 same "knn beside a query" "$(PS '{"query":{"match":{"name":"altstadt"}},"knn":{"field":"emb","query_vector":[1,0,0],"k":1,"num_candidates":10}}' | ids)" "berlin,munich"
 same "RRF of a query and knn" "$(PS '{"retriever":{"rrf":{"retrievers":[{"standard":{"query":{"match":{"name":"altstadt"}}}},{"knn":{"field":"emb","query_vector":[1,0,0],"k":2,"num_candidates":10}}],"rank_window_size":5}}}' | jq_py 'print([(h["_id"], round(h["_score"],4)) for h in d["hits"]["hits"]])')" "[('berlin', 0.0164), ('munich', 0.0164), ('potsdam', 0.0161)]"
@@ -139,4 +143,4 @@ for _ in $(seq 1 40); do [ "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_co
 same "--keep drops a past day index and keeps a future one" "$(E HEAD /logs-2020.01.01 -o /dev/null -w '%{http_code}') $(E HEAD /logs-2099.01.01 -o /dev/null -w '%{http_code}')" "404 200"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 54 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 55 ] || exit 1

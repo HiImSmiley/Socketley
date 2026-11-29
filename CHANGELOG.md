@@ -201,6 +201,9 @@ Three more come with the fleet:
 
 ### Fixed
 
+- search: a `function_score` decay (`gauss`, `exp`, `linear`) over a `geo_point` field scores by the distance from its
+  origin (`"lat, lon"`, `{lat, lon}`, `[lon, lat]`; scale and offset as `500km`, `10mi`), as Rally's geonames track
+  asks; it was answered `400` (the origin read as a date) before.
 - search: the Elasticsearch API's `_refresh`, `_flush` and `_forcemerge` take an index expression as Elasticsearch
   does (`_all`, a pattern, a comma list, an alias), as Rally's force-merge and OpenSearch Benchmark's refresh send
   them; they were answered `404` or `400` before. A bare `DELETE /_all` is still refused.

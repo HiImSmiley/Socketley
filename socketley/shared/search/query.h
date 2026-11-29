@@ -70,6 +70,9 @@ struct query_node
         std::string modifier{"none"};
         // decay: origin, scale, offset, decay
         double origin{0}, scale{1}, offset{0}, decay{0.5};
+        // A decay over the distance (metres) of a document's geo point from lat/lng, origin 0, where geo is set.
+        bool geo{false};
+        double lat{0}, lng{0};
         uint64_t seed{0};
     };
     std::vector<function> functions;

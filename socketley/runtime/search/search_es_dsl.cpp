@@ -471,6 +471,56 @@ std::vector<std::pair<std::string, double>> boosted_fields(const es_context& c, 
     return out;
 }
 
+// A geo point as Elasticsearch writes one: {lat, lon}, [lon, lat] or "lat,lon".
+bool geo_point_of(const jvalue& x, double& lat, double& lng)
+{
+    lat = lng = 1e9;
+    if (x.k == jvalue::kind::object)
+    {
+        lat = number_of(key_of(x, "lat"), 1e9);
+        lng = number_of(key_of(x, "lon") ? key_of(x, "lon") : key_of(x, "lng"), 1e9);
+    }
+    else if (x.k == jvalue::kind::array && x.items.size() >= 2)
+    {
+        lng = number_of(&x.items[0], 1e9);
+        lat = number_of(&x.items[1], 1e9);
+    }
+    else if (x.k == jvalue::kind::string)
+    {
+        const size_t comma = x.s.find(',');
+        lat = std::strtod(x.s.substr(0, comma).c_str(), nullptr);
+        lng = comma == std::string::npos ? 1e9 : std::strtod(x.s.substr(comma + 1).c_str(), nullptr);
+    }
+    return lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+}
+
+// A distance as Elasticsearch writes one ("500km", "10mi", a number of metres), in metres.
+bool metres_of(const jvalue& x, double& out)
+{
+    if (x.k == jvalue::kind::number)
+    {
+        out = number_of(&x, 0);
+        return true;
+    }
+    const std::string text = text_of(x);
+    double n = 0;
+    const auto r = std::from_chars(text.data(), text.data() + text.size(), n);
+    std::string unit(r.ptr, static_cast<size_t>(text.data() + text.size() - r.ptr));
+    while (!unit.empty() && unit.front() == ' ')
+        unit.erase(0, 1);
+    static const std::pair<std::string_view, double> units[] = {
+        {"km", 1000}, {"kilometers", 1000}, {"m", 1}, {"meters", 1}, {"", 1}, {"cm", 0.01}, {"mm", 0.001},
+        {"mi", 1609.344}, {"miles", 1609.344}, {"yd", 0.9144}, {"ft", 0.3048}, {"in", 0.0254}, {"nmi", 1852},
+        {"NM", 1852}};
+    for (const auto& [u, m] : units)
+        if (unit == u && r.ec == std::errc{})
+        {
+            out = n * m;
+            return true;
+        }
+    return false;
+}
+
 bool decay_function(const es_context& c, const jvalue& spec, query_node::function& f, es_error& err)
 {
     for (const auto& [field, o] : spec.members)
@@ -484,6 +534,30 @@ bool decay_function(const es_context& c, const jvalue& spec, query_node::functio
         {
             err = fail("[" + field + "] must have a scale");
             return false;
+        }
+        // A geo_point field decays over the distance from its origin.
+        if (const auto t = c.types.find(f.field); t != c.types.end() && t->second == "geo_point")
+        {
+            f.geo = true;
+            f.origin = 0;
+            if (!origin || !geo_point_of(*origin, f.lat, f.lng))
+            {
+                err = fail("[" + field + "] must have an origin such as \"52.37, 4.89\" or {\"lat\": 52.37, \"lon\": 4.89}");
+                return false;
+            }
+            const jvalue* off = key_of(o, "offset");
+            if (!metres_of(*scale, f.scale) || (off && !metres_of(*off, f.offset)))
+            {
+                err = fail("unable to parse scale [" + text_of(*scale) + "] of [" + field + "] as a distance");
+                return false;
+            }
+            f.decay = number_of(key_of(o, "decay"), 0.5);
+            if (f.scale <= 0 || f.decay <= 0 || f.decay >= 1)
+            {
+                err = fail("[" + field + "] decay must be in (0, 1) and scale positive");
+                return false;
+            }
+            return true;
         }
         const bool dated = is_date(c, f.field) || (origin && origin->k == jvalue::kind::string) ||
                            (scale->k == jvalue::kind::string);
