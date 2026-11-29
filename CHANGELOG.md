@@ -201,6 +201,11 @@ Three more come with the fleet:
 
 ### Fixed
 
+- metrics: a LogQL line filter (`|=`, `|~`) over more than four days no longer reads every day's trigrams again on
+  each query and makes today's again from all its lines: up to 16 days that are over stay in memory beside today's,
+  and a day's `.grams` file is read for the trigrams a query asks for alone. A `|= "<id>"` over 14 days of 100,000
+  lines took 567 ms, where scanning the lines took 138 ms; it takes 40 ms. A `.grams` file written before is made
+  again once.
 - search: a merge of an index's segments on disk (the tiered merges as it grows, a compaction into one segment)
   writes the merged postings out as it makes them and reads its sources a page at a time, instead of holding the
   merged segment, its sources and its file whole: the merge into one of a 5.5 GB index peaked at 13.8 GB of memory and

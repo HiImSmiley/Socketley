@@ -1,9 +1,10 @@
 #pragma once
 // The trigrams of each day file's lines (ASCII letters of either case alike, as search's segments fold them), so a
 // LogQL line filter `|= "text"` or `|~ "re"` reads only the lines that may hold what it looks for and judges those as
-// before.  A day's postings are made the first time a query reads it and grow with the file as it does; a day that is
-// over keeps them beside its file (`<file>.grams`, the search library's roaring bitmaps) for the next query, and a few
-// days stay in memory.
+// before.  A day's postings are made the first time a query reads it and grow with the file as it does, the day being
+// written always kept in memory; a day that is over keeps them beside its file (`<file>.grams`, the search library's
+// roaring bitmaps after a table of the trigrams in order), from which a query reads the postings of its own trigrams
+// alone.
 #include <cstdint>
 #include <list>
 #include <optional>
@@ -37,10 +38,19 @@ private:
     struct day
     {
         size_t indexed{0};
+        bool finished{false};
+        // Postings in memory: all of a day made here, those asked for of a day read from its file.
         std::unordered_map<uint32_t, search::bitmap> post;
+        // A day read from its file: its table's every 1,024th trigram, and where the table and the postings start.
+        bool from_file{false};
+        std::vector<uint32_t> top;
+        uint32_t count{0};
+        uint64_t table_at{0}, postings_at{0};
     };
     day& of(const std::string& path, bool finished, size_t records);
     bool load(const std::string& path, day& d, size_t records);
+    // The postings of trigram `gram` of a day read from its file; null where no record holds it.
+    const search::bitmap* posting(const std::string& path, day& d, uint32_t gram);
     void save(const std::string& path, const day& d);
 
     std::list<std::pair<std::string, day>> m_days;   // most recently used first
