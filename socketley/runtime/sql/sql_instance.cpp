@@ -1,5 +1,6 @@
 #include "sql_instance.h"
 
+#include "sql_adapter.h"
 #include "sql_run.h"
 #include "../../shared/net/service_mesh_defaults.h"
 
@@ -58,8 +59,8 @@ std::string sql_instance::config_refusal() const
         return "sql: --idp requires --idp-audience, the idp's clients whose tokens it takes\n";
     if (m_pool_size == 0)
         return "sql: --pool-size requires at least 1\n";
-    if (m_protocol == protocol::mysql)
-        return "sql: --protocol mysql is not served yet; this build pools Postgres\n";
+    if (!socketley::sql::make_adapter(protocol_name(m_protocol)))
+        return std::string("sql: --protocol ") + protocol_name(m_protocol) + " is not served by this build\n";
     return {};
 }
 
