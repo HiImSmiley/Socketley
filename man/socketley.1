@@ -16596,8 +16596,8 @@ SMB offers Kerberos beside NTLM: a client with a ticket for
 (MIT
 .BR "kinit alice@EXAMPLE.COM" ,
 whose password is one of the account's device passwords, then
-.B "smbclient \-\-use\-kerberos=required"
-or
+.B smbclient
+with Kerberos required (its option use\-kerberos=required) or
 .BR "mount \-t cifs \-o sec=krb5" )
 signs in in one round, its session the storage's user of the account's name.
 The storage reads the idp's keytab, looked at again once a minute. A client that
@@ -16615,7 +16615,7 @@ are folders of one tree,
 with the same opens, share modes, byte-range locks and commits as SMB, so a file
 open over one is seen open over the other. NFSv4.1 and 4.2: sessions with a reply
 cache per slot, OPEN, READ, WRITE, COMMIT, LOCK, RENAME, symbolic links, COPY and
-CLONE inside the server (\fBcp \-\-reflink\fP and
+CLONE inside the server (a reflink copy by \fBcp\fP and
 .BR copy_file_range (2)
 send no bytes), SEEK, ALLOCATE, DEALLOCATE and READ_PLUS for sparse files, and
 extended attributes
