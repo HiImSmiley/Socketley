@@ -175,7 +175,8 @@ TEST_CASE("child_process: a child does not outlive the process that started it, 
     bool gone = false;
     for (int i = 0; i < 200 && !gone; ++i)
     {
-        gone = ::kill(orphan, 0) != 0;
+        // Where this test is the reaper of orphans (pid 1 of run_all.sh's namespace) the dead child stays a zombie until reaped here.
+        gone = ::waitpid(orphan, nullptr, WNOHANG) == orphan || ::kill(orphan, 0) != 0;
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     CHECK(gone);

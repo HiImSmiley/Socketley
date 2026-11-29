@@ -146,7 +146,9 @@ TEST_CASE("refusals: no controllers, the root cgroup, other processes")
         CHECK(t.refusal().find("cgroup v1") != std::string::npos);
     }
     {
-        image img("cpu memory pids", std::to_string(::getpid()) + "\n1\n");
+        // Not pid 1 where the test is that itself, as in the process namespace run_all.sh gives each binary.
+        const pid_t other = ::getpid() == 1 ? 2 : 1;
+        image img("cpu memory pids", std::to_string(::getpid()) + "\n" + std::to_string(other) + "\n");
         cg::tree t;
         CHECK_FALSE(t.open(img.mount.string(), img.own, ::getpid(), true));
         CHECK(t.refusal().find("other processes") != std::string::npos);
