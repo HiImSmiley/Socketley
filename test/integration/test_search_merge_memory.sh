@@ -30,7 +30,13 @@ systemd-run --user --scope --quiet -p MemoryMax=64M true >/dev/null 2>&1 || { ec
 daemon_isolate search_merge_memory
 T="$SOCKETLEY_TMPD"
 P=$((SL_PORT_BASE+1995))
-trap daemon_stop EXIT
+# The index on a disk: on a tmpfs /tmp its files are memory, charged to the scope beside what the merge holds.
+S="$T/s"
+if [ "$(stat -f -c %T "$T")" = tmpfs ]; then
+    [ "$(stat -f -c %T /var/tmp 2>/dev/null)" != tmpfs ] && S=$(mktemp -d /var/tmp/socketley-merge-XXXXXX) ||
+        { echo "  SKIP: /tmp and /var/tmp are tmpfs, so the index's files would count against the bound"; exit 0; }
+fi
+trap 'daemon_stop; [ "$S" = "$T/s" ] || rm -rf "$S"' EXIT
 
 echo "=== Integration: a merge into one segment under a memory bound ($DOCS documents, MemoryMax=$LIMIT) ==="
 cat > "$T/limited" <<EOF
@@ -40,7 +46,7 @@ EOF
 chmod +x "$T/limited"
 daemon_start "$T/limited"
 search_keys "$T/keys"
-"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$T/s" --fsync never -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
+"$BIN" create search s -p "$P" --keys "$T/keys" --dir "$S" --fsync never -s >/dev/null 2>&1 || bad "create" "$(tail -3 "$SOCKETLEY_DLOG")"
 wait_health "$P"
 H=(-H "Authorization: Bearer $SKEY" -H 'Content-Type: application/json')
 api() { curl -s -X "$1" "${H[@]}" "http://127.0.0.1:$P$2" ${3:+--data-binary "$3"}; }
