@@ -13,6 +13,9 @@
 #   * TLS still asked for, or --raft-insecure still needed, inside the network
 #   * a machine outside the network let into the cluster's port
 #   * Raft bound before the mesh interface is up refused, so a restart of the daemon loses the cluster
+#   * {node.addr} of a fleet runtime not made the node's mesh address: the replica bound where the other machine
+#     cannot reach it through the network
+#   * a drain over the network not moving the replica: nothing answers on the other node's mesh address
 set -u
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -154,6 +157,30 @@ PY
 check "a machine outside the network gets nothing from the cluster's port" '! grep -q answered "${TMPD[x]}/stranger"' \
     "$(cat "${TMPD[x]}/stranger"); $(cli a cluster raft-status 2>&1 | grep mesh)"
 echo "  the stranger: $(cat "${TMPD[x]}/stranger"); $(cli a cluster raft-status 2>/dev/null | grep '^mesh')"
+
+# A fleet runtime over the network: its replica binds its node's mesh address and moves with a drain.
+B=$("$BIN" home show b 2>/dev/null | sed -n 's/^address: *//p' | head -1)
+PW=$((SL_PORT_BASE + 1932))
+mkdir -p "${TMPD[a]}/www"; echo "fleet over mesh" > "${TMPD[a]}/www/a.txt"
+out=$(cli a cluster create server mw -p "$PW" --bind "{node.addr}" --http "${TMPD[a]}/www" --replicas 1 2>&1); rc=$?
+check "the fleet takes a runtime bound to {node.addr} over the network" '[ "$rc" = 0 ]' "exit $rc: $out"
+holder() { cli a cluster placement 2>/dev/null | awk '$1 == "mw" { for (i = 6; i <= NF && $i !~ /^\(/; i++) printf "%s ", $i }' | xargs -n1 2>/dev/null | grep -vx -- - | sort | xargs; }
+h=""
+check "the fleet places the runtime on one of the two nodes" 'until_ok 150 "h=\$(holder); [ \"\$h\" = a ] || [ \"\$h\" = b ]"' "$(cli a cluster placement 2>&1)"
+o=b; [ "$h" = b ] && o=a
+addr_of() { [ "$1" = a ] && echo "$A" || echo "$B"; }
+get() { nsenter -t "${NS[$1]}" -n -- curl -s -m 2 "http://$2:$PW/a.txt" 2>/dev/null; }
+check "its replica answers on its node's mesh address, asked from the other machine through the network" \
+    'until_ok 150 "[ \"\$(get $o $(addr_of $h))\" = \"fleet over mesh\" ]"' \
+    "holder $h at $(addr_of $h): '$(get $o "$(addr_of $h)")'; $(nsenter -t "${NS[$h]}" -n -- ss -ltn "sport = :$PW")"
+cli a cluster drain "$h" >/dev/null 2>&1
+check "drained, the replica moves and answers on the other node's mesh address" \
+    'until_ok 200 "[ \"\$(holder)\" = $o ] && [ \"\$(get $h $(addr_of $o))\" = \"fleet over mesh\" ]"' \
+    "placement: $(cli a cluster placement 2>&1 | grep '^mw'); answer '$(get "$h" "$(addr_of $o)")'"
+check "and nothing serves it on the drained node any more" \
+    'until_ok 100 "! nsenter -t ${NS[$h]} -n -- ss -ltn \"sport = :$PW\" | grep -q LISTEN"' \
+    "$(nsenter -t "${NS[$h]}" -n -- ss -ltn "sport = :$PW")"
+cli a cluster undrain "$h" >/dev/null 2>&1
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
