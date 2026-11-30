@@ -464,7 +464,7 @@ copy_reader::result copy_reader::text_row(std::vector<std::optional<std::string>
     m_at = next;
     ++m_line;
     // Fields split at unescaped delimiters; a field equal (as written) to the NULL string is NULL.
-    size_t i = 0;
+    i = 0;
     for (;;)
     {
         const size_t start = i;
