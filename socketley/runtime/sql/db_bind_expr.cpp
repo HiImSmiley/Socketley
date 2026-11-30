@@ -446,7 +446,7 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                     found_rte = v.rte;
                     found_att = static_cast<int>(i);
                 }
-            if (!rel.empty() && found_rte < 0)
+            if (!rel.empty() && found_rte < 0 && col != "ctid" && col != "tableoid")
                 return fail("42703", "column " + rel + "." + col + " does not exist", c.loc);
         }
         if (found_rte >= 0)
@@ -456,6 +456,44 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                 sc.q->has_sublinks = true;
             (void)p;
             return true;
+        }
+        if (col == "ctid" || col == "tableoid")
+        {
+            // A system column of the one table the name can mean, when no column of that name hides it.
+            int at = -1;
+            for (const visible& v : s->names)
+            {
+                const range_entry& r = s->q->rtable[v.rte];
+                if (r.t != range_entry::type::relation || !r.rel || (!rel.empty() && (!v.by_alias || r.alias != rel)))
+                    continue;
+                if (at >= 0 && at != v.rte)
+                    return fail("42702", "column reference \"" + col + "\" is ambiguous", c.loc);
+                at = v.rte;
+            }
+            if (at >= 0)
+            {
+                range_entry& r = s->q->rtable[static_cast<size_t>(at)];
+                if (level > 0)
+                    sc.q->has_sublinks = true;
+                if (col == "tableoid")
+                {
+                    out = typed_constant(std::to_string(r.rel->id), {types::oid, -1}, c.loc);
+                    return true;
+                }
+                // ctid is the row id a table without a primary key keeps its rows by; the scan gives it at attno 0.
+                if (!r.rel->hidden_key)
+                    return fail("0A000", "ctid is kept only for tables without a primary key; \"" + r.rel->name +
+                                             "\" has one", c.loc);
+                r.wants_row_id = true;
+                auto k = make<bound::column>();
+                k->rte = static_cast<uint16_t>(at);
+                k->attno = 0;
+                k->levels_up = level;
+                k->type = {types::tid, -1};
+                k->loc = c.loc;
+                out = std::move(k);
+                return true;
+            }
         }
         if (!rel.empty())
         {

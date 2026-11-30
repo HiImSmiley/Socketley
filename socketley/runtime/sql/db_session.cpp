@@ -5,6 +5,7 @@
 #include <set>
 
 #include "db_bind_internal.h"
+#include "db_pgcatalog.h"
 #include "db_stats.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -253,6 +254,15 @@ struct row_out final : sink
                     {
                         const oid id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
                         s = relation_name(*cat, id, std::move(s), path);
+                    }
+                    else if (b.cols[c].type.oid == types::regtype)
+                    {
+                        // regtypeout: format_type's name of a type there is, else the number.
+                        const auto id = static_cast<type_oid>(std::strtoul(s.c_str(), nullptr, 10));
+                        if (const enum_desc* en = cat ? cat->enum_type(id) : nullptr)
+                            s = en->name;
+                        else if (type_of(id))
+                            s = format_type(id, -1);
                     }
                     row[c] = std::move(s);
                 }

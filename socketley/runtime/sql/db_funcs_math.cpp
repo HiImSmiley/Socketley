@@ -705,6 +705,14 @@ ROW_FN(num_nulls_fn)
     return true;
 }
 
+// pg_typeof: the argument's type, NULL or not.
+ROW_FN(pg_typeof_fn)
+{
+    UNUSED_ROW;
+    o.i32 = cx.types.empty() ? 0 : static_cast<int32_t>(cx.types[0]);
+    return true;
+}
+
 // to_bin and to_oct: the two's complement of a negative value, as to_hex writes it.
 template <int BASE, bool WIDE>
 ROW_FN(to_base_fn)
@@ -935,6 +943,7 @@ void register_math(registry& g)
         {"message", text}, {"detail", text}, {"hint", text}, {"sql_error_code", text}};
     add_fn(g, "pg_sleep", {float8}, void_, pg_sleep_fn, true, volatility::volatile_);
     add_fn(g, "num_nulls", {any}, int4, num_nulls_fn<true>, false, volatility::immutable, true);
+    add_fn(g, "pg_typeof", {any}, regtype, pg_typeof_fn, false, volatility::stable);
     add_fn(g, "num_nonnulls", {any}, int4, num_nulls_fn<false>, false, volatility::immutable, true);
     add_fn(g, "to_bin", {int4}, text, to_base_fn<2, false>);
     add_fn(g, "to_bin", {int8}, text, to_base_fn<2, true>);

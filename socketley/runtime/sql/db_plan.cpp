@@ -146,6 +146,16 @@ void rtes_of(const bound::expr& e, std::set<uint16_t>& out, bool& opaque)
     each_child(e, [&](const bound::expr& x) { rtes_of(x, out, opaque); });
 }
 
+// Whether the expression reads a table's row id (ctid), which only its scan gives.
+bool reads_row_id(const bound::expr& e)
+{
+    if (e.k == bound::kind::column)
+        return static_cast<const bound::column&>(e).attno == 0;
+    bool found = false;
+    each_child(e, [&](const bound::expr& x) { found = found || reads_row_id(x); });
+    return found;
+}
+
 // The predicate reads only range entries of `in` (and at least one), and no sublink.
 bool reads_only(const bound::expr& e, const std::set<uint16_t>& in)
 {
@@ -926,7 +936,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     std::vector<type_ref> given = table_columns;
     out.base_rte = rte;
     add_columns(out, rte, table_columns);
-    if (r.hidden_key && m_rowid_rte == rte)
+    if (r.hidden_key && (m_rowid_rte == rte || e.wants_row_id))
     {
         columns.push_back(hidden_row_id);
         given.push_back({types::int8, -1});
@@ -2793,8 +2803,9 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         std::vector<const bound::expr*> preds, mine;
         conjuncts(q.from.where.get(), preds);
         const std::set<uint16_t> self{q.result_rte};
+        // A row's newer version keeps its row id, so a condition on ctid holds for it as it did.
         for (const bound::expr* p : preds)
-            if (reads_only(*p, self))
+            if (reads_only(*p, self) && !reads_row_id(*p))
                 mine.push_back(p);
         if (!mine.empty())
         {
@@ -2808,6 +2819,8 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     }
     for (const target_entry& t : q.returning)
     {
+        if (reads_row_id(*t.e))
+            return fail("0A000", "RETURNING ctid is not supported yet");
         program p;
         if (!compile(*t.e, row, p))
             return false;

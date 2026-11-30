@@ -208,6 +208,7 @@ struct range_entry
     bool ordinality{false};
     bool lateral{false};
     bool in_from{true};                      // false for the target of UPDATE/DELETE when not also in FROM
+    bool wants_row_id{false};                // relation: ctid is read, so its scan gives the row id
     // join: its two sides, type and condition; USING's and NATURAL's merged columns are its own columns
     enum class join_type : uint8_t { inner, left, right, full, cross } jt{join_type::inner};
     uint16_t left{0}, right{0};

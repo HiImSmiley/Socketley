@@ -34,14 +34,15 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           timestamptz = 1184, interval = 1186, timetz = 1266, numeric = 1700, regclass = 2205,
                           regtype = 2206, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
                           anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776,
-                          anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079;
+                          anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079,
+                          tid = 27;
 // The array types of the built-in ones.
 inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
                           text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
                           float8_array = 1022, oid_array = 1028, bpchar_array = 1014, date_array = 1182,
                           time_array = 1183, timestamp_array = 1115, timestamptz_array = 1185,
                           interval_array = 1187, numeric_array = 1231, uuid_array = 2951, json_array = 199,
-                          jsonb_array = 3807, name_array = 1003;
+                          jsonb_array = 3807, name_array = 1003, tid_array = 1010;
 }   // namespace types
 
 // A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.

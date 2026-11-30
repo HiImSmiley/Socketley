@@ -897,7 +897,8 @@ WANT
 )"
 drop_ptx
 
-# A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes and the transaction warnings.
+# A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes, tid and ctid, and the
+# transaction warnings.
 check_in iso $'' "$(cat <<'WANT'
 ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
 DETAIL:  Failing row contains (1, null, z).
@@ -1028,6 +1029,63 @@ ERROR:  duplicate key value violates unique constraint "ptx_x1_upper_idx"
 DETAIL:  Key (upper(a))=(Q) already exists.
 WANT
 )" 'CREATE TABLE ptx_x1 (a text)' 'CREATE UNIQUE INDEX ON ptx_x1 (upper(a)) WHERE a <> '\'''\''' 'INSERT INTO ptx_x1 VALUES ('\'''\''), ('\'''\''), ('\''q'\'')' 'INSERT INTO ptx_x1 VALUES ('\''Q'\'')'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+  tid  |        tid         |      tid       
+-------+--------------------+----------------
+ (0,1) | (4294967295,65535) | (4294967295,0)
+(1 row)
+
+ERROR:  invalid input syntax for type tid: "( 1 , 2)"
+LINE 1: SELECT '( 1 , 2)'::tid
+               ^
+ERROR:  invalid input syntax for type tid: "(1,65536)"
+LINE 1: SELECT '(1,65536)'::tid
+               ^
+ERROR:  invalid input syntax for type tid: "1,2"
+LINE 1: SELECT '1,2'::tid
+               ^
+ ?column? | ?column? | pg_typeof 
+----------+----------+-----------
+ t        | t        | tid
+(1 row)
+WANT
+)" 'SELECT '\''(0,1)'\''::tid, '\''(4294967295,65535)'\''::tid, '\''(-1,0)'\''::tid' 'SELECT '\''( 1 , 2)'\''::tid' 'SELECT '\''(1,65536)'\''::tid' 'SELECT '\''1,2'\''::tid' 'SELECT '\''(0,1)'\''::tid < '\''(1,0)'\''::tid, '\''(0,2)'\''::tid = '\''(0,2)'\''::tid, pg_typeof('\''(0,2)'\''::tid)'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ ctid  | a 
+-------+---
+ (0,1) | 1
+ (0,2) | 2
+ (0,3) | 3
+(3 rows)
+
+ a 
+---
+ 2
+(1 row)
+
+ a | b 
+---+---
+ 2 | y
+ 3 | z
+(2 rows)
+
+ ?column? | count 
+----------+-------
+ t        |     2
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ERROR:  column reference "ctid" is ambiguous
+LINE 1: SELECT ctid FROM ptx_t1 t, ptx_t1 u
+               ^
+WANT
+)" 'CREATE TABLE ptx_t1 (a int, b text)' 'INSERT INTO ptx_t1 VALUES (1, '\''x'\''), (2, '\''y'\''), (3, '\''z'\'')' 'SELECT ctid, a FROM ptx_t1 ORDER BY a' 'SELECT a FROM ptx_t1 WHERE ctid = '\''(0,2)'\''' 'DELETE FROM ptx_t1 WHERE ctid = '\''(0,1)'\''' 'SELECT a, b FROM ptx_t1 WHERE ctid > '\''(0,1)'\'' ORDER BY 1' 'SELECT tableoid = '\''ptx_t1'\''::regclass, count(*) FROM ptx_t1 GROUP BY 1' 'SELECT t.ctid IS NOT NULL FROM ptx_t1 t, ptx_t1 u WHERE t.a = u.a ORDER BY 1 LIMIT 1' 'SELECT ctid FROM ptx_t1 t, ptx_t1 u'
 drop_ptx
 check_in iso $'' "$(cat <<'WANT'
 WARNING:  there is no transaction in progress

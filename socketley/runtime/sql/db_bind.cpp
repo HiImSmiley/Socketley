@@ -931,7 +931,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                     if (c.levels_up == 0 && !grouped_cols.count({c.rte, c.attno}) && !grouped_by_pk.count(c.rte))
                     {
                         ok = false;
-                        bad = q->rtable[c.rte].alias + "." + q->rtable[c.rte].names[c.attno - 1];
+                        bad = q->rtable[c.rte].alias + "." +
+                              (c.attno ? q->rtable[c.rte].names[c.attno - 1] : std::string("ctid"));
                     }
                     return;
                 }

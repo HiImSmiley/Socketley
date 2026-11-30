@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
@@ -43,6 +44,8 @@ const type_info builtin[] = {
     {types::regproc, "regproc", C::numeric, false, phys::int32, 0, 1008, 4},
     {types::text, "text", C::string, true, phys::bytes, 0, types::text_array, -1},
     {types::oid, "oid", C::numeric, true, phys::int32, 0, types::oid_array, 4},
+    // A row's place: the block in the high bits, the item in the low 16, as one int64 that sorts as Postgres' tid.
+    {types::tid, "tid", C::user, false, phys::int64, 0, types::tid_array, 6},
     {types::json, "json", C::user, false, phys::bytes, 0, types::json_array, -1},
     {types::float4, "float4", C::numeric, false, phys::float32, 0, types::float4_array, 4},
     {types::float8, "float8", C::numeric, true, phys::float64, 0, types::float8_array, 8},
@@ -85,6 +88,7 @@ const type_info builtin[] = {
     {types::float4_array, "_float4", C::array, false, phys::bytes, types::float4, 0, -1},
     {types::float8_array, "_float8", C::array, false, phys::bytes, types::float8, 0, -1},
     {types::oid_array, "_oid", C::array, false, phys::bytes, types::oid, 0, -1},
+    {types::tid_array, "_tid", C::array, false, phys::bytes, types::tid, 0, -1},
     {types::timestamp_array, "_timestamp", C::array, false, phys::bytes, types::timestamp, 0, -1},
     {types::date_array, "_date", C::array, false, phys::bytes, types::date, 0, -1},
     {types::time_array, "_time", C::array, false, phys::bytes, types::time, 0, -1},
@@ -601,6 +605,9 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::regtype:
     case types::regproc: out += std::to_string(d.i32); return;
     case types::oid: out += std::to_string(static_cast<uint32_t>(d.i32)); return;
+    case types::tid:
+        out += "(" + std::to_string(static_cast<uint64_t>(d.i64) >> 16) + "," + std::to_string(d.i64 & 0xffff) + ")";
+        return;
     case types::int8: out += std::to_string(d.i64); return;
     case types::float4: out += float4_text(d.f32, tz ? tz->extra_float_digits : 1); return;
     case types::float8: out += float8_text(d.f64, tz ? tz->extra_float_digits : 1); return;
@@ -711,6 +718,37 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     }
     switch (t.oid)
     {
+    case types::tid:
+    {
+        // Postgres' tidin: "(block,item)", each read by strtoul, a block that wraps from a negative int32 taken.
+        const std::string str(text);
+        const auto bad = [&] {
+            e = err("22P02", "invalid input syntax for type tid: \"" + str + "\"");
+            return false;
+        };
+        const char* coord[2] = {nullptr, nullptr};
+        int n = 0;
+        for (const char* p = str.c_str(); *p && n < 2 && *p != ')'; ++p)
+            if (*p == ',' || (*p == '(' && n == 0))
+                coord[n++] = p + 1;
+        if (n < 2)
+            return bad();
+        char* end = nullptr;
+        errno = 0;
+        const unsigned long blk = std::strtoul(coord[0], &end, 10);
+        if (errno || *end != ',')
+            return bad();
+        const auto block = static_cast<uint32_t>(blk);
+        if (blk != static_cast<unsigned long>(block) &&
+            blk != static_cast<unsigned long>(static_cast<long>(static_cast<int32_t>(block))))
+            return bad();
+        errno = 0;
+        const unsigned long item = std::strtoul(coord[1], &end, 10);
+        if (errno || *end != ')' || item > 0xffff)
+            return bad();
+        out.i64 = static_cast<int64_t>((static_cast<uint64_t>(block) << 16) | item);
+        return true;
+    }
     case types::bool_:
         if (!parse_bool(text, out.b))
         {
