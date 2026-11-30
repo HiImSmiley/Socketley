@@ -761,7 +761,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 co_return false;
             }
         reply<db_error> rp;
-        e.t->insert(t.tree, nw->key, encode_table_row(t, *nw), rp.sink());
+        // A table without a primary key is keyed by a new row id here, which no other transaction holds.
+        e.t->insert(t.tree, nw->key, encode_table_row(t, *nw), rp.sink(), false, !old && t.rowid_state != 0);
         SQL_AWAIT_REPLY(rp);
         db_error err = **rp.v;
         if (err)

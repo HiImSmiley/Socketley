@@ -113,10 +113,10 @@ struct env
         return l;
     }
 
-    later<db_error> insert(txn& t, std::string key, std::string row)
+    later<db_error> insert(txn& t, std::string key, std::string row, bool fresh = false)
     {
         later<db_error> l;
-        t.insert(T, std::move(key), std::move(row), l.fn());
+        t.insert(T, std::move(key), std::move(row), l.fn(), false, fresh);
         pump();
         return l;
     }
@@ -296,6 +296,21 @@ TEST_CASE("an insert locks its key: a committed or concurrent row under it is a 
     REQUIRE_FALSE(t6->erase(T, "a"));
     CHECK_FALSE(*e.insert(*t6, "a", "3"));
     CHECK(e.read(*t6, "a") == "3");
+}
+
+TEST_CASE("a fresh key (a new row id) goes in without a lock or a look for a committed row")
+{
+    env e(0.3);
+    auto t1 = e.begin(1);
+    for (int i = 0; i < 100; ++i)
+    {
+        auto r = e.insert(*t1, "r" + std::to_string(i), "v", true);
+        REQUIRE(r.ready());
+        REQUIRE_FALSE(*r);
+    }
+    CHECK(e.locks.targets() == 0);
+    REQUIRE_FALSE(e.commit(*t1)->first);
+    CHECK(e.st.now(T, "r42") == "v");
 }
 
 TEST_CASE("a unique index refuses a second entry of the same key columns")

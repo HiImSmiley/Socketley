@@ -501,10 +501,15 @@ void txn::lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<v
         (*shared)(st == lock_status::granted ? db_error{} : lock_error(st, false));
 }
 
-void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe)
+void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe,
+                 bool fresh)
 {
     if (db_error e = writable())
         return done(std::move(e));
+    // A key no one else can have (a new row id) needs no lock and no look for a committed row, as Postgres takes no
+    // lock on an inserted tuple.
+    if (fresh)
+        return done(write(t, key, std::move(row)));
     const auto duplicate = [](txn& x, bool soft) {
         return soft ? db_error{"23505", "duplicate key value violates unique constraint", {}}
                     : x.fail("23505", "duplicate key value violates unique constraint");

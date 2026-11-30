@@ -161,7 +161,8 @@ public:
     void lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<void(db_error)> done);
     // Inserts a row under a key that must be free: locks the key, 23505 when a committed or own row holds it.  A
     // `probe` (ON CONFLICT's arbiter) answers 23505 without ending the transaction and writes nothing then.
-    void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe = false);
+    void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe = false,
+                bool fresh = false);
     // A unique index's check before its entry goes in: no entry with `prefix` (its key columns) is committed or own.
     void check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done, bool probe = false);
     // A check that runs at commit (a deferred foreign key): its error ends the commit, which rolls back then.  One
