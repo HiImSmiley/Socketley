@@ -56,6 +56,8 @@ void db_engine::close()
     auto held = std::move(m_held);
     m_held.clear();
     held.clear();
+    m_plans.clear();
+    m_plan_lru.clear();
     m_txns.reset();
     m_sequences.reset();
     m_locks.reset();
@@ -174,6 +176,38 @@ void db_engine::tick()
         m_txns->tick();
         m_txns->enforce_bound();
     }
+}
+
+std::shared_ptr<void> db_engine::cached_plan(const std::string& key, const catalog_view* at)
+{
+    const auto it = m_plans.find(key);
+    if (it == m_plans.end())
+        return nullptr;
+    if (it->second.at.get() != at)
+    {
+        m_plan_lru.erase(it->second.lru);
+        m_plans.erase(it);
+        return nullptr;
+    }
+    m_plan_lru.splice(m_plan_lru.begin(), m_plan_lru, it->second.lru);
+    ++m_plan_hits;
+    return it->second.plan;
+}
+
+void db_engine::cache_plan(std::string key, std::shared_ptr<const catalog_view> at, std::shared_ptr<void> p)
+{
+    if (const auto it = m_plans.find(key); it != m_plans.end())
+    {
+        m_plan_lru.erase(it->second.lru);
+        m_plans.erase(it);
+    }
+    while (m_plans.size() >= plan_cache_entries && !m_plan_lru.empty())
+    {
+        m_plans.erase(m_plan_lru.back());
+        m_plan_lru.pop_back();
+    }
+    m_plan_lru.push_front(key);
+    m_plans.emplace(std::move(key), cached{std::move(at), std::move(p), m_plan_lru.begin()});
 }
 
 std::vector<oid> db_engine::due_analyses()

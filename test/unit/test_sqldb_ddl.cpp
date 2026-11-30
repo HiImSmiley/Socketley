@@ -191,13 +191,17 @@ TEST_CASE("DROP refuses what others depend on unless CASCADE, which takes them a
     CHECK(f.rel("k")->indexes.size() == 2);
 }
 
-TEST_CASE("ALTER TABLE: constant defaults need no rewrite, others are refused; constraints to check over the rows")
+TEST_CASE("ALTER TABLE: constant defaults need no rewrite, others fill each row; constraints to check over the rows")
 {
     fixture f;
     REQUIRE(f.run("CREATE TABLE t (id int PRIMARY KEY, name varchar(10))"));
     REQUIRE(f.run("ALTER TABLE t ADD COLUMN flag boolean DEFAULT true"));
     CHECK(f.rel("t")->columns[2].missing_text == std::optional<std::string>("t"));
-    CHECK(f.refused("ALTER TABLE t ADD COLUMN at timestamptz DEFAULT now()") == "0A000");
+    CHECK(f.last.column_fills.empty());
+    REQUIRE(f.run("ALTER TABLE t ADD COLUMN at timestamptz DEFAULT now()"));
+    REQUIRE(f.last.column_fills.size() == 1);
+    CHECK(f.last.column_fills[0].column == "at");
+    CHECK(f.last.column_fills[0].relation == f.rel("t")->id);
     REQUIRE(f.run("ALTER TABLE t ADD COLUMN must int NOT NULL"));
     REQUIRE(f.last.validations.size() == 1);
     CHECK(f.last.validations[0].k == db::ddl_effect::validation::kind::not_null);

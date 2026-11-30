@@ -546,8 +546,6 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
                                  "\"", cd.loc);
     if (serial || c.ident != column_desc::identity::none)
     {
-        if (existing)
-            return fail("0A000", "adding a serial or identity column to a table with rows is not supported yet", cd.loc);
         c.not_null = true;
         const ast::sequence_options* o = nullptr;
         for (const ast::constraint& k : cd.constraints)
@@ -566,8 +564,11 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
         return false;
     if (existing)
     {
-        // Rows stored before the column read its default when it is a constant (Postgres' attmissingval).
-        if (c.default_sql)
+        // Rows stored before the column read its default when it is a constant (Postgres' attmissingval); a
+        // sequence's numbers are given to each of them, as Postgres rewrites the table for them.
+        if (serial || c.ident != column_desc::identity::none)
+            m_out.column_fills.push_back({r.id, c.name});
+        else if (c.default_sql)
         {
             auto rel = std::make_shared<relation_desc>(r);
             bound::expr_ptr e;
@@ -594,8 +595,7 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
                 }
             }
             else
-                return fail("0A000", "ADD COLUMN with a default that is not a constant needs a table rewrite, which "
-                                     "is not supported yet", cd.loc);
+                m_out.column_fills.push_back({r.id, c.name});
         }
         if (c.not_null && !c.missing_text)
             m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null, c.name});

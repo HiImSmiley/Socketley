@@ -3,7 +3,9 @@
 // catalog, as every session of the process shares them, and the turns of the loop the sessions' parked work runs on.
 #include <cstdint>
 #include <functional>
+#include <list>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -103,6 +105,13 @@ public:
     // _scale_factor), their counts taken back to zero; temporary ones are the sessions' own, as autovacuum skips them.
     std::vector<oid> due_analyses();
     uint64_t auto_analyses() const { return m_auto_analyses; }
+    // The plans of the simple protocol's statements, by their full text and what their binding read (the session's
+    // key); one holds for the catalog it was made under alone, so DDL and new statistics leave it behind.
+    std::shared_ptr<void> cached_plan(const std::string& key, const catalog_view* at);
+    void cache_plan(std::string key, std::shared_ptr<const catalog_view> at, std::shared_ptr<void> p);
+    uint64_t plan_cache_hits() const { return m_plan_hits; }
+    size_t plan_cache_size() const { return m_plans.size(); }
+    static constexpr size_t plan_cache_entries = 1024;
     // What the engine keeps alive until it lets it go or closes (a session of its own dropping temporary schemas).
     void hold(std::shared_ptr<void> p) { m_held.push_back(std::move(p)); }
     void let_go(const void* p)
@@ -131,6 +140,15 @@ private:
     timer_fn m_timer;
     uint64_t m_sessions{0}, m_temps{0}, m_auto_analyses{0};
     std::map<tree_id, uint64_t> m_changes;
+    struct cached
+    {
+        std::shared_ptr<const catalog_view> at;     // held, so a later view never reuses its address
+        std::shared_ptr<void> plan;
+        std::list<std::string>::iterator lru;
+    };
+    std::unordered_map<std::string, cached> m_plans;
+    std::list<std::string> m_plan_lru;               // the most recently used first
+    uint64_t m_plan_hits{0};
     std::vector<std::shared_ptr<void>> m_held;
 };
 

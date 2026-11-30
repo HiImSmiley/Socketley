@@ -4,10 +4,27 @@
 #include <cstring>
 
 #include "db_keys.h"
+#include "db_txn.h"
 #include "../../shared/util/byte_codec.h"
 
 namespace socketley::sql::db
 {
+
+std::shared_ptr<const missing_values> missing_values_of(const relation_desc& r)
+{
+    if (std::none_of(r.columns.begin(), r.columns.end(), [](const column_desc& c) { return c.missing_text.has_value(); }))
+        return nullptr;
+    auto m = std::make_shared<missing_values>();
+    m->has.assign(r.columns.size(), false);
+    m->v.assign(r.columns.size(), datum{});
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        if (const column_desc& c = r.columns[i]; c.missing_text && !c.dropped)
+        {
+            db_error e;
+            m->has[i] = from_text(c.type, *c.missing_text, m->a, m->v[i], e, nullptr);
+        }
+    return m;
+}
 
 namespace
 {

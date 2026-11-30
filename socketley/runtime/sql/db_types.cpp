@@ -1325,7 +1325,7 @@ void encode_row(std::span<const type_ref> types, std::span<const datum> values, 
 }
 
 bool decode_row(std::span<const type_ref> types, std::string_view row, std::span<const uint16_t> want, arena& a,
-                std::span<datum> values, std::span<bool> nulls)
+                std::span<datum> values, std::span<bool> nulls, const missing_values* missing)
 {
     size_t at = 0;
     uint64_t n = 0;
@@ -1359,6 +1359,13 @@ bool decode_row(std::span<const type_ref> types, std::string_view row, std::span
         if (!null && !get_value(types[i].oid, row, at, a, values[w]))
             return false;
     }
+    if (missing)
+        for (size_t w = 0; w < want.size(); ++w)
+            if (const size_t i = want[w]; i >= n && i < missing->has.size() && missing->has[i])
+            {
+                nulls[w] = false;
+                values[w] = missing->v[i];
+            }
     return true;
 }
 

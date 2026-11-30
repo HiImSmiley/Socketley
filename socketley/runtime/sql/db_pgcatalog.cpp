@@ -482,7 +482,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
                                t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(c.default_sql.has_value()),
                                b(c.missing_text.has_value()), ch(ident), ch(c.generated_sql ? 's' : 0), b(c.dropped),
-                               b(true), n(0), n(texty(ty) ? 100 : 0), null, null, null, null, null});
+                               b(true), n(0), n(texty(ty) ? 100 : 0), null, null, null, null,
+                               c.missing_text ? t("{" + *c.missing_text + "}") : null});
             }
             for (const index_desc& x : r->indexes)
                 for (size_t k = 0; k < x.columns.size(); ++k)

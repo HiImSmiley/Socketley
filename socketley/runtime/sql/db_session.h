@@ -112,6 +112,8 @@ private:
     void run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done);
     // 53100 when the database's files are past --max-bytes, for a statement that would add to them.
     db_error room_to_write() const;
+    // The plan cache's key of the query string being run (db_engine::cached_plan).
+    std::string plan_key(const bind_context& cx) const;
 
     // The transaction a statement runs in: the open one, or one begun for it (implicit).
     db_error ensure_txn();
@@ -181,6 +183,7 @@ private:
 
     // The simple query running.
     std::vector<ast::statement_ptr> m_stmts;
+    std::string m_query_text;                 // the simple query's text, the plan cache's key
     size_t m_at{0};
     pg::result_sink* m_out{nullptr};
     std::unique_ptr<work> m_work;        // the statement running now: its run, its sink, its arena

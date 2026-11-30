@@ -45,6 +45,7 @@ public:
 private:
     std::shared_ptr<const relation_desc> m_r;
     std::vector<type_ref> m_types;
+    std::shared_ptr<const missing_values> m_missing;
     std::vector<uint16_t> m_all;
     uint64_t m_rows{0};
     std::vector<uint64_t> m_nulls;

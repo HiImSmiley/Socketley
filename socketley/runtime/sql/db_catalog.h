@@ -64,6 +64,10 @@ struct column_desc
     std::optional<std::string> missing_text;
 };
 
+struct relation_desc;
+// The attmissingval of `r`'s columns, decoded for decode_row; null when no column has one.
+std::shared_ptr<const missing_values> missing_values_of(const relation_desc& r);
+
 struct index_desc
 {
     oid id{0};

@@ -176,6 +176,7 @@ struct scan_node final : node
 {
     tree_id tree{0};
     std::vector<type_ref> table_columns;  // the stored row's columns, to decode it
+    std::shared_ptr<const missing_values> missing;   // what rows stored before an ADD COLUMN read for it
     std::vector<uint16_t> columns;        // which of them it gives, in this order; hidden_row_id the row's key
     key_range range;
     bool reverse{false};
@@ -189,6 +190,7 @@ struct index_scan_node final : node
     tree_id index{0}, table{0};
     std::vector<type_ref> index_columns;  // the entry's columns, then the primary key's (the row id without one)
     std::vector<type_ref> table_columns;
+    std::shared_ptr<const missing_values> missing;
     std::vector<uint16_t> columns;        // of the table row (hidden_row_id too), or of the entry when index_only
     bool index_only{false};
     key_range range;
@@ -411,6 +413,7 @@ struct lock_rows_node final : node
         std::vector<type_ref> key_types;
         std::vector<uint16_t> row_columns;   // where the table's columns sit in the output, to put the newer row
         std::vector<type_ref> table_columns;
+        std::shared_ptr<const missing_values> missing;
     };
     std::vector<target> targets;
     row_mode mode{row_mode::update};
@@ -426,6 +429,7 @@ struct target_table
     tree_id tree{0};
     tree_id rowid_state{0};                           // without a primary key: where its row ids come from
     std::vector<type_ref> columns;
+    std::shared_ptr<const missing_values> missing;   // what rows stored before an ADD COLUMN read for it
     std::vector<uint16_t> key;                        // the primary key's columns
     std::vector<bool> key_desc;
     struct index

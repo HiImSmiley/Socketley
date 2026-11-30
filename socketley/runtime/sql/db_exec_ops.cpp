@@ -169,7 +169,7 @@ std::string start_key(const range_check& rc, bool reverse)
 
 // The table row's columns asked for into the batch's next row; the hidden row id is the key's int8.
 bool decode_into(const std::vector<type_ref>& table_columns, const std::vector<uint16_t>& want, std::string_view row,
-                 std::string_view key, batch& out, db_error& err)
+                 std::string_view key, batch& out, db_error& err, const missing_values* missing = nullptr)
 {
     std::vector<uint16_t> stored;
     for (const uint16_t c : want)
@@ -177,7 +177,7 @@ bool decode_into(const std::vector<type_ref>& table_columns, const std::vector<u
             stored.push_back(c);
     std::vector<datum> vals(stored.size());
     const std::unique_ptr<bool[]> nulls(new bool[stored.size() + 1]);
-    if (!decode_row(table_columns, row, stored, out.values, vals, std::span<bool>(nulls.get(), stored.size())))
+    if (!decode_row(table_columns, row, stored, out.values, vals, std::span<bool>(nulls.get(), stored.size()), missing))
     {
         err = db_error{"XX001", "a stored row that does not decode"};
         return false;
@@ -284,7 +284,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 if (n.reverse ? rc.above(k) : rc.below(k))
                     continue;
                 db_error err;
-                if (!decode_into(n.table_columns, n.columns, row, k, out, err))
+                if (!decode_into(n.table_columns, n.columns, row, k, out, err, n.missing.get()))
                 {
                     e.fail(err);
                     SQL_FAIL();
@@ -382,7 +382,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                     }
                     if (g == step::end)
                         continue;
-                    if (!decode_into(n.table_columns, n.columns, trow, tkey, out, err))
+                    if (!decode_into(n.table_columns, n.columns, trow, tkey, out, err, n.missing.get()))
                     {
                         e.fail(err);
                         SQL_FAIL();

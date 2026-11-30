@@ -208,10 +208,19 @@ bool zone_of(std::string_view name, zone& out);
 // variable ones behind a varint length.  The trees' keys are db_keys' encoding of the key columns, apart from this.
 void encode_row(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
                 std::string& out);
+// What a row stored before ADD COLUMN reads for the columns it lacks (Postgres' attmissingval): per table column a
+// value or none (NULL); the values' bytes live in `a`.
+struct missing_values
+{
+    std::vector<bool> has;
+    std::vector<datum> v;
+    arena a;
+};
+
 // The columns `want` (indexes into `types`) of a stored row into `values`/`nulls`, bytes copied into `a`; false for
-// bytes that are no such row.
+// bytes that are no such row.  A column the row was stored without reads its value from `missing` when given.
 bool decode_row(std::span<const type_ref> types, std::string_view row, std::span<const uint16_t> want, arena& a,
-                std::span<datum> values, std::span<bool> nulls);
+                std::span<datum> values, std::span<bool> nulls, const missing_values* missing = nullptr);
 // A key's columns as db_keys writes them, for a primary key or an index entry.
 void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
                 std::span<const bool> desc, std::string& out);

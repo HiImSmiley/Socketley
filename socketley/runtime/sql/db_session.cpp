@@ -1052,6 +1052,7 @@ void db_session::run(std::string_view sql, pg::result_sink& out)
         return;
     }
     m_stmts.clear();
+    m_query_text.assign(sql);
     pg::sql_error err;
     if (!parse_one(sql, m_stmts, err))
     {
@@ -1126,12 +1127,20 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::update:
     case K::delete_:
     {
+        auto cat = catalog_for_statement();
+        bind_context cx = binding(*cat);
+        // A query string of this one statement, under the committed catalog: its plan may be one made before.
+        std::string key;
+        if (m_stmts.size() == 1 && m_cat_changes.empty() && cat == m_engine.catalog_now())
+        {
+            key = plan_key(cx);
+            if (auto hit = std::static_pointer_cast<prepared>(m_engine.cached_plan(key, cat.get())))
+                return run_query(std::move(hit), {}, *m_out, true, 0, std::move(done));
+        }
         auto p = std::make_shared<prepared>();
         p->runs_plan = true;
         // The tree is the simple query's; it is borrowed for the statement's binding, never freed here.
         pg::sql_error err;
-        auto cat = catalog_for_statement();
-        bind_context cx = binding(*cat);
         bind_error be;
         if (!db::bind(s, cx, p->q, be))
             return done(failed(be), {});
@@ -1142,6 +1151,12 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         p->made_at = cat.get();
         if (!shape_of(*p, err))
             return done(db_error{err.sqlstate, err.message}, {});
+        if (!key.empty())
+        {
+            // Kept, its tree with it: the bound query points into the tree.
+            p->ast.push_back(std::move(m_stmts[0]));
+            m_engine.cache_plan(std::move(key), cat, p);
+        }
         return run_query(p, {}, *m_out, true, 0, std::move(done));
     }
     case K::transaction: return run_transaction(s, std::move(done));
@@ -2199,9 +2214,10 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         auto rewrites = std::make_shared<size_t>(0);
         auto fills = std::make_shared<size_t>(0);
         auto checks = std::make_shared<size_t>(0);
+        auto col_fills = std::make_shared<size_t>(0);
         auto finish = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weak_finish = finish;
-        *finish = [this, alive, eff, rewrites, fills, checks, weak_finish, done]() mutable {
+        *finish = [this, alive, eff, rewrites, fills, col_fills, checks, weak_finish, done]() mutable {
             if (alive.expired())
                 return;
             auto finish = weak_finish.lock();
@@ -2226,6 +2242,22 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
                         return fail(e);
                     (*finish)();
                 });
+            }
+            if (*col_fills < eff->column_fills.size())
+            {
+                const auto& cf = eff->column_fills[(*col_fills)++];
+                auto cat = catalog_for_statement();
+                const relation_desc* rel = cat->relation(cf.relation);
+                const schema_desc* sc = rel ? cat->schema(rel->schema) : nullptr;
+                if (!rel || !sc)
+                    return (*finish)();
+                return run_internal_tag("UPDATE " + quote_identifier(sc->name) + "." + quote_identifier(rel->name) +
+                                            " SET " + quote_identifier(cf.column) + " = DEFAULT",
+                                        true, [finish, fail](db_error e, uint64_t, std::string) mutable {
+                                            if (!e.sqlstate.empty())
+                                                return fail(e);
+                                            (*finish)();
+                                        });
             }
             if (*checks < eff->validations.size())
             {
@@ -2263,8 +2295,10 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
         tree_id to{0};
         std::string relation, pk_name;
         std::vector<std::string> names;
+        std::shared_ptr<const missing_values> missing;
     };
     auto st = std::make_shared<state>();
+    st->missing = missing_values_of(*r);
     for (size_t i = 0; i < r->columns.size(); ++i)
     {
         st->types.push_back(r->columns[i].type);
@@ -2312,7 +2346,7 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
                 return done({});
             a.clear();
             std::span<bool> ns(nulls.get(), st->types.size());
-            if (!decode_row(st->types, row, st->all, a, vals, ns))
+            if (!decode_row(st->types, row, st->all, a, vals, ns, st->missing.get()))
                 return done(db_error{"XX001", "a row of \"" + st->relation + "\" does not decode"});
             for (size_t k = 0; k < st->key_cols.size(); ++k)
             {
@@ -2430,7 +2464,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             }
             a.clear();
             std::span<bool> ns(nulls.get(), fs->types.size());
-            if (!decode_row(fs->types, row, fs->all, a, vals, ns))
+            if (!decode_row(fs->types, row, fs->all, a, vals, ns, fs->tt.missing.get()))
                 return done(db_error{"XX001", "a row of \"" + fs->relation + "\" does not decode"});
             const target_table::index& ix = fs->tt.indexes[fs->ix];
             if (ix.unique)
@@ -2571,6 +2605,23 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
         m_work = std::move(*saved);
         done(e, c->rows, std::move(tag));
     });
+}
+
+std::string db_session::plan_key(const bind_context& cx) const
+{
+    // What binding and planning read besides the text: who (the rights), where (the path), and how constants parse.
+    std::string k = m_user;
+    k += '\0';
+    for (const std::string& s : cx.search_path)
+        k += s + ',';
+    for (const char* g : {"timezone", "datestyle", "intervalstyle"})
+    {
+        k += '\0';
+        k += setting(g);
+    }
+    k += '\0';
+    k += m_query_text;
+    return k;
 }
 
 db_error db_session::room_to_write() const

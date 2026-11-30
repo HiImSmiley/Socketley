@@ -190,7 +190,7 @@ bool decode_all(const target_table& t, std::string_view bytes, table_row& r)
         all[i] = static_cast<uint16_t>(i);
     r.v.assign(t.columns.size(), datum{});
     const std::unique_ptr<bool[]> nb(new bool[t.columns.size() + 1]);
-    if (!decode_row(t.columns, bytes, all, r.a, r.v, std::span<bool>(nb.get(), t.columns.size())))
+    if (!decode_row(t.columns, bytes, all, r.a, r.v, std::span<bool>(nb.get(), t.columns.size()), t.missing.get()))
         return false;
     r.null.assign(t.columns.size(), false);
     for (size_t i = 0; i < t.columns.size(); ++i)
@@ -1438,7 +1438,7 @@ stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer)
                             all[i] = static_cast<uint16_t>(i);
                         std::vector<datum> vals(all.size());
                         const std::unique_ptr<bool[]> nb(new bool[all.size() + 1]);
-                        if (!decode_row(tg.table_columns, lo.row, all, out.values, vals, std::span<bool>(nb.get(), all.size())))
+                        if (!decode_row(tg.table_columns, lo.row, all, out.values, vals, std::span<bool>(nb.get(), all.size()), tg.missing.get()))
                         {
                             e.fail("XX001", "a stored row that does not decode");
                             SQL_FAIL();

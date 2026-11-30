@@ -937,6 +937,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         auto s = make<scan_node>();
         s->tree = r.tree;
         s->table_columns = table_columns;
+        s->missing = missing_values_of(r);
         s->columns = columns;
         const bool keyed = range.lower || range.upper;
         s->range = std::move(range);
@@ -959,6 +960,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         else
             s->index_columns.push_back({types::int8, -1});
         s->table_columns = table_columns;
+        s->missing = missing_values_of(r);
         s->columns = columns;
         s->range = std::move(range);
         s->filter = std::move(filter);
@@ -1795,6 +1797,7 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
                 tg.row_columns.push_back(cur.l.cols.at({l.rte, static_cast<uint16_t>(i + 1)}));
                 tg.table_columns.push_back(r.columns[i].type);
             }
+            tg.missing = missing_values_of(r);
             lk->targets.push_back(std::move(tg));
             lk->mode = l.strength == ast::locking::strength::update          ? row_mode::update
                        : l.strength == ast::locking::strength::no_key_update ? row_mode::no_key_update
@@ -2288,6 +2291,7 @@ void table_shape(const relation_desc& r, target_table& t)
     t.tree = r.tree;
     t.rowid_state = r.rowid_state;
     t.relation = r.name;
+    t.missing = missing_values_of(r);
     for (const column_desc& c : r.columns)
     {
         t.columns.push_back(c.type);

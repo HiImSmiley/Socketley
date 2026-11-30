@@ -721,3 +721,82 @@ TEST_CASE("joins of three and four tables give the same rows in every order FROM
     CHECK(f.run(s, "SELECT count(*) FROM o JOIN c ON o.cust = c.id JOIN i ON o.item = i.id").rows == rows{{"400"}});
     CHECK(f.run(s, "SELECT count(*) FROM c JOIN r ON c.id = r.cust").rows == rows{{"50"}});
 }
+
+TEST_CASE("the plan cache: the same text again runs the plan made before, never across a catalog change, a zone, a user or a temporary table")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session a(*f.e, "app", "app", true), b(*f.e, "other", "app", true);
+    REQUIRE(f.run(a, "CREATE TABLE t (id int PRIMARY KEY, v text)").state.empty());
+    REQUIRE(f.run(a, "INSERT INTO t VALUES (1, 'one'), (2, 'two')").state.empty());
+    const uint64_t h0 = f.e->plan_cache_hits();
+    CHECK(f.run(a, "SELECT * FROM t ORDER BY id").rows == rows{{"1", "one"}, {"2", "two"}});
+    CHECK(f.run(a, "SELECT * FROM t ORDER BY id").rows == rows{{"1", "one"}, {"2", "two"}});
+    CHECK(f.e->plan_cache_hits() == h0 + 1);
+    // Another user binds it again (the rights are checked at binding).
+    CHECK(f.run(b, "SELECT * FROM t ORDER BY id").rows.size() == 2);
+    CHECK(f.e->plan_cache_hits() == h0 + 1);
+    // DDL makes a new catalog: the plan made before is not taken, and SELECT * has the new column.
+    REQUIRE(f.run(a, "ALTER TABLE t ADD COLUMN w int DEFAULT 7").state.empty());
+    CHECK(f.run(a, "SELECT * FROM t ORDER BY id").rows == rows{{"1", "one", "7"}, {"2", "two", "7"}});
+    CHECK(f.e->plan_cache_hits() == h0 + 1);
+    // So does ANALYZE's new figures.
+    CHECK(f.run(a, "SELECT * FROM t ORDER BY id").rows.size() == 2);
+    CHECK(f.e->plan_cache_hits() == h0 + 2);
+    REQUIRE(f.run(a, "ANALYZE t").state.empty());
+    CHECK(f.run(a, "SELECT * FROM t ORDER BY id").rows.size() == 2);
+    CHECK(f.e->plan_cache_hits() == h0 + 2);
+    // A constant is read in the session's zone when the plan is made.
+    const std::string ts = "SELECT '2024-01-01 00:00'::timestamptz";
+    CHECK(f.run(a, ts).rows == rows{{"2024-01-01 00:00:00+00"}});
+    REQUIRE(f.run(a, "SET TimeZone = 'Europe/Berlin'").state.empty());
+    CHECK(f.run(a, ts).rows == rows{{"2024-01-01 00:00:00+01"}});
+    // A temporary table of the same name is the session's own: the other session's plan is not taken.
+    REQUIRE(f.run(b, "CREATE TEMP TABLE t (note text)").state.empty());
+    REQUIRE(f.run(b, "INSERT INTO t VALUES ('b')").state.empty());
+    CHECK(f.run(b, "SELECT * FROM t").rows == rows{{"b"}});
+    CHECK(f.run(a, "SELECT * FROM t").rows.size() == 2);
+    CHECK(f.run(b, "SELECT * FROM t").rows == rows{{"b"}});
+    // Two statements in one string, or a transaction's own DDL, are planned as they come.
+    REQUIRE(f.run(a, "BEGIN").state.empty());
+    REQUIRE(f.run(a, "CREATE TABLE u (x int)").state.empty());
+    CHECK(f.run(a, "SELECT count(*) FROM u").rows == rows{{"0"}});
+    REQUIRE(f.run(a, "ROLLBACK").state.empty());
+    CHECK(f.run(a, "SELECT count(*) FROM u").state == "42P01");
+}
+
+TEST_CASE("ADD COLUMN with a default: the rows already there read it, a constant without a rewrite, now() and serial by one")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE t (id int PRIMARY KEY, name text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (1, 'a'), (2, 'b'), (3, 'c')").state.empty());
+    REQUIRE(f.run(s, "ALTER TABLE t ADD COLUMN a int DEFAULT 7").state.empty());
+    CHECK(f.run(s, "SELECT id, a FROM t ORDER BY id").rows == rows{{"1", "7"}, {"2", "7"}, {"3", "7"}});
+    REQUIRE(f.run(s, "INSERT INTO t (id, name) VALUES (4, 'd')").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t (id, name, a) VALUES (5, 'e', NULL)").state.empty());
+    CHECK(f.run(s, "SELECT id, a FROM t WHERE id > 3 ORDER BY id").rows == rows{{"4", "7"}, {"5", "<null>"}});
+    CHECK(f.run(s, "SELECT atthasmissing, attmissingval FROM pg_attribute WHERE attrelid = 't'::regclass AND attname = 'a'")
+              .rows == rows{{"t", "{7}"}});
+    // NOT NULL with a default holds for the old rows; without one it is refused.
+    CHECK(f.run(s, "ALTER TABLE t ADD COLUMN b int NOT NULL DEFAULT 0").state.empty());
+    CHECK(f.run(s, "ALTER TABLE t ADD COLUMN e text NOT NULL").state == "23502");
+    // An index, ANALYZE and an UPDATE of an old row read the missing value too.
+    REQUIRE(f.run(s, "CREATE INDEX t_a ON t (a)").state.empty());
+    CHECK(f.run(s, "SELECT count(*) FROM t WHERE a = 7").rows == rows{{"4"}});
+    REQUIRE(f.run(s, "UPDATE t SET name = 'A' WHERE id = 1").state.empty());
+    CHECK(f.run(s, "SELECT name, a, b FROM t WHERE id = 1").rows == rows{{"A", "7", "0"}});
+    // Defaults that are not one constant are taken row by row.
+    REQUIRE(f.run(s, "ALTER TABLE t ADD COLUMN at timestamptz DEFAULT now()").state.empty());
+    CHECK(f.run(s, "SELECT count(*), count(at), count(DISTINCT at) FROM t").rows == rows{{"5", "5", "1"}});
+    REQUIRE(f.run(s, "ALTER TABLE t ADD COLUMN n serial").state.empty());
+    CHECK(f.run(s, "SELECT count(DISTINCT n), min(n), max(n) FROM t").rows == rows{{"5", "1", "5"}});
+    REQUIRE(f.run(s, "ALTER TABLE t ADD COLUMN g int GENERATED BY DEFAULT AS IDENTITY").state.empty());
+    CHECK(f.run(s, "SELECT count(DISTINCT g), count(g) FROM t").rows == rows{{"5", "5"}});
+    // Read back after a restart: the catalog keeps the missing value.
+    f.e->close();
+    f.open();
+    db::db_session s2(*f.e, "app", "app", true);
+    CHECK(f.run(s2, "SELECT id, a, b FROM t WHERE id <= 2 ORDER BY id").rows == rows{{"1", "7", "0"}, {"2", "7", "0"}});
+}

@@ -63,6 +63,7 @@ analyzer::analyzer(std::shared_ptr<const relation_desc> r, uint64_t seed) : m_r(
         m_types.push_back(m_r->columns[i].type);
         m_all.push_back(static_cast<uint16_t>(i));
     }
+    m_missing = missing_values_of(*m_r);
     m_nulls.assign(m_types.size(), 0);
     m_distinct.resize(m_types.size());
     m_values.resize(m_types.size());
@@ -74,7 +75,7 @@ bool analyzer::add(std::string_view stored_row)
 {
     m_arena.clear();
     std::span<bool> flags(m_null_flags.get(), m_types.size());
-    if (!decode_row(m_types, stored_row, m_all, m_arena, m_values, flags))
+    if (!decode_row(m_types, stored_row, m_all, m_arena, m_values, flags, m_missing.get()))
         return false;
     for (size_t i = 0; i < m_types.size(); ++i)
     {
@@ -111,7 +112,7 @@ table_stats analyzer::finish(double pages) const
     std::vector<std::vector<datum>> cols(m_types.size());
     for (const std::string& row : m_sample)
     {
-        if (!decode_row(m_types, row, m_all, a, vals, nulls))
+        if (!decode_row(m_types, row, m_all, a, vals, nulls, m_missing.get()))
             continue;
         for (size_t i = 0; i < m_types.size(); ++i)
             if (!nulls[i])
