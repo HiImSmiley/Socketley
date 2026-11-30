@@ -4605,6 +4605,62 @@ project "fuzz_sql_parse_ops"
 
     fuzz_target_settings()
 
+project "fuzz_sqldb_expr_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "test/unit", "sdk/include/linux" }
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
+
+    files {
+        "test/fuzz/fuzz_sqldb_expr_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/sql/db_exec.cpp",
+        "socketley/runtime/sql/db_exec_eval.cpp",
+        "socketley/runtime/sql/db_exec_ops.cpp",
+        "socketley/runtime/sql/db_exec_modify.cpp",
+        "socketley/runtime/sql/db_copy.cpp",
+        "socketley/runtime/sql/db_exec_spill.cpp",
+        "socketley/runtime/sql/db_sequence.cpp",
+        "socketley/runtime/sql/db_txn.cpp",
+        "socketley/runtime/sql/db_locks.cpp",
+        "socketley/runtime/sql/db_json.cpp",
+        "socketley/runtime/sql/db_funcs_json.cpp",
+        "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_time.cpp",
+        "socketley/runtime/sql/db_funcs_text.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/runtime/sql/db_bind.cpp",
+        "socketley/runtime/sql/db_bind_expr.cpp",
+        "socketley/runtime/sql/db_plan.cpp",
+        "socketley/runtime/sql/db_plan_expr.cpp",
+        "socketley/runtime/sql/db_catalog.cpp",
+        "socketley/runtime/sql/db_storage.cpp",
+        "socketley/runtime/sql/db_store.cpp",
+        "socketley/runtime/sql/db_buffer.cpp",
+        "socketley/runtime/sql/db_btree.cpp",
+        "socketley/runtime/sql/db_pages.cpp",
+        "socketley/runtime/sql/db_versions.cpp",
+        "socketley/runtime/sql/db_wal.cpp",
+        "socketley/runtime/sql/db_checkpoint.cpp",
+        "socketley/runtime/sql/db_keys.cpp",
+        "socketley/runtime/sql/db_numeric.cpp",
+        "socketley/runtime/sql/db_numeric_math.cpp",
+        "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_datetime.cpp",
+        "socketley/runtime/sql/db_funcs.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/regex.cpp",
+        "socketley/shared/sql/sql_parse.cpp",
+        "socketley/shared/sql/sql_deparse.cpp",
+        "socketley/runtime/sql/db_stats.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_sql_my_binlog_ops"
     kind "ConsoleApp"
     language "C++"

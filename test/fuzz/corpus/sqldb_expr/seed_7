@@ -1,0 +1,1 @@
+!(SELECT max(i) FROM t t2 WHERE t2.id < t.id)

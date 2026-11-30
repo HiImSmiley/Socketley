@@ -597,9 +597,10 @@ numeric numeric::rescale(int32_t scale, bool round) const
     return make(m_neg, std::move(mag), keep);
 }
 
-numeric numeric::round(int32_t scale) const { return rescale(std::max(scale, -max_weight_digits), true); }
+// The scale held to NUMERIC_MAX_RESULT_SCALE either way, as Postgres' numeric_round and numeric_trunc hold it.
+numeric numeric::round(int32_t scale) const { return rescale(std::clamp(scale, -2000, 2000), true); }
 
-numeric numeric::trunc(int32_t scale) const { return rescale(std::max(scale, -max_weight_digits), false); }
+numeric numeric::trunc(int32_t scale) const { return rescale(std::clamp(scale, -2000, 2000), false); }
 
 numeric numeric::ceil() const
 {
