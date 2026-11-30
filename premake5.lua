@@ -1205,6 +1205,45 @@ project "test_sql_pg_wire"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: --rules of the sql runtime, every selection and action, refusals, profile strict ───
+
+project "test_sql_rules"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_sql_rules.cpp",
+        "socketley/runtime/sql/sql_rules.cpp",
+        "socketley/shared/sql/sql_lex.cpp",
+        "socketley/shared/util/regex.cpp",
+        "socketley/shared/util/unicode.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Unit: pgoutput, the replication envelope, Postgres values as JSON, the change line ───
 
 project "test_sql_pg_logical"

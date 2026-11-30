@@ -1,5 +1,7 @@
 #include "sql_rules.h"
 
+#include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdlib>
 
@@ -204,7 +206,8 @@ bool rules::parse(std::string_view text, std::string& why)
             if (t.size() >= 2 && t.front() == '"' && t.back() == '"')
                 t = t.substr(1, t.size() - 2);
             r.by = select::statement;
-            r.word.assign(t);
+            // Normalized as the statement is, so a rule written with other case or spacing still names it.
+            r.word = normalize(t, dialect::postgres);
         }
         else if (sel == "regex")
         {
@@ -307,42 +310,104 @@ verdict rules::judge(const rule_input& in) const
     return {};
 }
 
+namespace
+{
+
+// The words of a normalized statement (lower-case, comments gone, every literal $n) at token boundaries, a quoted
+// identifier without its quotes, so "pg_read_file"(...) and pg_catalog.pg_read_file(...) both name the function.
+std::vector<std::string> words_of(std::string_view t)
+{
+    std::vector<std::string> out;
+    size_t i = 0;
+    const auto word = [](char c) {
+        return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$' || static_cast<unsigned char>(c) >= 0x80;
+    };
+    while (i < t.size())
+    {
+        const char c = t[i];
+        if (c == '"')
+        {
+            const size_t end = t.find('"', i + 1);
+            const size_t stop = end == std::string_view::npos ? t.size() : end;
+            out.push_back(lower(t.substr(i + 1, stop - i - 1)));
+            i = stop + 1;
+        }
+        else if (word(c))
+        {
+            size_t j = i;
+            while (j < t.size() && word(t[j]))
+                ++j;
+            out.emplace_back(t.substr(i, j - i));
+            i = j;
+        }
+        else
+        {
+            if (!std::isspace(static_cast<unsigned char>(c)))
+                out.emplace_back(1, c);
+            ++i;
+        }
+    }
+    return out;
+}
+
+bool literal(const std::string& w) { return w.size() > 1 && w[0] == '$' && std::isdigit(static_cast<unsigned char>(w[1])); }
+
+}   // namespace
+
 std::string_view strict_refusal(const rule_input& in)
 {
     if (in.statements > 1)
         return "more than one statement in one query is refused by the strict profile";
-    const std::string t = lower(in.text);
-    // Each found as a word, outside nothing finer than the text: the lexer's kind already said it is no literal-only.
-    static constexpr std::pair<std::string_view, std::string_view> words[] = {
+    // Judged on the normalized text, so whitespace and comments change nothing and a literal's content never counts.
+    const std::string own = in.normalized.empty() ? normalize(in.text, dialect::postgres) : std::string();
+    const auto w = words_of(in.normalized.empty() ? std::string_view(own) : in.normalized);
+    static constexpr std::pair<std::string_view, std::string_view> calls[] = {
         {"pg_read_file", "pg_read_file is refused by the strict profile"},
         {"pg_read_binary_file", "pg_read_binary_file is refused by the strict profile"},
         {"lo_import", "lo_import is refused by the strict profile"},
         {"lo_export", "lo_export is refused by the strict profile"},
-        {"alter system", "ALTER SYSTEM is refused by the strict profile"},
-        {"create extension", "CREATE EXTENSION is refused by the strict profile"},
-        {"into outfile", "INTO OUTFILE is refused by the strict profile"},
-        {"into dumpfile", "INTO DUMPFILE is refused by the strict profile"},
-        {"load data", "LOAD DATA is refused by the strict profile"},
         {"load_file", "LOAD_FILE is refused by the strict profile"},
     };
-    for (const auto& [w, why] : words)
-        if (t.find(w) != std::string::npos)
-            return why;
-    if (in.kind == static_cast<uint8_t>(kind::copy) && (t.find(" program ") != std::string::npos ||
-                                                       t.find(" from '") != std::string::npos ||
-                                                       t.find(" to '") != std::string::npos))
-        return "COPY to or from a file or a program is refused by the strict profile";
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 5> pairs{{
+        {"alter", "system"}, {"create", "extension"}, {"into", "outfile"}, {"into", "dumpfile"}, {"load", "data"}}};
+    static constexpr std::string_view pair_why[] = {
+        "ALTER SYSTEM is refused by the strict profile", "CREATE EXTENSION is refused by the strict profile",
+        "INTO OUTFILE is refused by the strict profile", "INTO DUMPFILE is refused by the strict profile",
+        "LOAD DATA is refused by the strict profile"};
+    for (size_t i = 0; i < w.size(); ++i)
+    {
+        for (const auto& [name, why] : calls)
+            if (w[i] == name)
+                return why;
+        if (i + 1 < w.size())
+            for (size_t k = 0; k < pairs.size(); ++k)
+                if (w[i] == pairs[k].first && w[i + 1] == pairs[k].second)
+                    return pair_why[k];
+    }
+    if (w.empty())
+        return {};
     // DO blocks and LOAD, by the statement's first word.
-    size_t i = 0;
-    while (i < t.size() && std::isspace(static_cast<unsigned char>(t[i])))
-        ++i;
-    const std::string_view first = std::string_view(t).substr(i);
-    if (first.starts_with("do ") || first.starts_with("do\n") || first.starts_with("do$") || first.starts_with("load "))
+    if (w[0] == "do" || w[0] == "load")
         return "DO and LOAD are refused by the strict profile";
-    if (first.starts_with("create") && t.find(" function ") != std::string::npos &&
-        (t.find("language plpythonu") != std::string::npos || t.find("language plperlu") != std::string::npos ||
-         t.find("language pltclu") != std::string::npos || t.find("language c") != std::string::npos))
-        return "CREATE FUNCTION in an untrusted language is refused by the strict profile";
+    // COPY with PROGRAM, or TO/FROM followed by a literal (a file name) where STDIN or STDOUT would stand.
+    if (w[0] == "copy")
+        for (size_t i = 1; i < w.size(); ++i)
+            if (w[i] == "program" || ((w[i] == "to" || w[i] == "from") && i + 1 < w.size() && literal(w[i + 1])))
+                return "COPY to or from a file or a program is refused by the strict profile";
+    // A function or procedure in an untrusted language: one whose name ends in u, C, internal, or a name given as a
+    // string, which cannot be told apart.
+    if (w[0] == "create")
+    {
+        const bool routine = std::find(w.begin(), w.end(), "function") != w.end() ||
+                             std::find(w.begin(), w.end(), "procedure") != w.end();
+        for (size_t i = 0; routine && i + 1 < w.size(); ++i)
+            if (w[i] == "language")
+            {
+                const std::string& l = w[i + 1];
+                if (l == "c" || l == "internal" || literal(l) || (l.size() > 2 && l.back() == 'u'))
+                    return "CREATE FUNCTION in an untrusted language is refused by the strict profile";
+            }
+    }
     return {};
 }
 
