@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 
+#include "pg_repl.h"
+
 class event_loop;
 
 namespace socketley::sql
@@ -25,6 +27,9 @@ struct target
     std::string user, db, password;
     tls_mode tls{tls_mode::off};
     std::string application_name{"socketley"};
+    // A logical replication connection (Postgres' replication=database): IDENTIFY_SYSTEM and the slot commands as
+    // queries, then start_replication.
+    bool replication{false};
 };
 
 // A parameter of an extended query: text, or SQL NULL.
@@ -60,6 +65,8 @@ struct result
 using columns_fn = std::function<void(std::span<const column_desc>)>;
 using row_fn = std::function<void(const row_view&)>;
 using done_fn = std::function<void(const result&)>;
+// One XLogData of a replication stream: where its WAL begins and ends, and the pgoutput message it carries.
+using xlog_fn = std::function<void(uint64_t wal_start, uint64_t wal_end, std::string_view data)>;
 
 class sql_client
 {
@@ -75,6 +82,12 @@ public:
                done_fn on_done, uint32_t timeout_ms);
     // Asks the server to cancel the query that runs now, over a connection of its own.
     void cancel();
+    // On a replication connection: START_REPLICATION of `spec` from `from_lsn`, each XLogData to `on_xlog`, keepalives
+    // that ask answered at once and a standby status every 10 s; `on_end` once the stream ends (the server's error,
+    // a lost connection, close()).
+    void start_replication(const pg::slot_spec& spec, uint64_t from_lsn, xlog_fn on_xlog, done_fn on_end);
+    // The WAL up to `lsn` is the owner's for good: reported flushed and applied, so the server may let it go.
+    void confirm(uint64_t lsn);
     // Ends the connection; queries still waiting are done with 08006.
     void close();
 
