@@ -1253,7 +1253,10 @@ project "test_sqldb_numeric"
     files {
         "test/unit/test_sqldb_numeric.cpp",
         "socketley/runtime/sql/db_numeric.cpp",
-        "socketley/runtime/sql/db_types.cpp"
+        "socketley/runtime/sql/db_numeric_math.cpp",
+        "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_datetime.cpp",
+        "socketley/runtime/sql/db_keys.cpp"
     }
 
     filter "configurations:Debug"
@@ -1287,7 +1290,85 @@ project "test_sqldb_datetime"
     files {
         "test/unit/test_sqldb_datetime.cpp",
         "socketley/runtime/sql/db_numeric.cpp",
+        "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_datetime.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- ─── Unit: db_types, text in and out of every type ───
+
+project "test_sqldb_types"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs { "thirdparty/doctest", "socketley", "test/unit" }
+
+    files {
+        "test/unit/test_sqldb_types.cpp",
+        "socketley/runtime/sql/db_numeric.cpp",
+        "socketley/runtime/sql/db_numeric_math.cpp",
+        "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_datetime.cpp",
+        "socketley/runtime/sql/db_keys.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- ─── Unit: db_funcs, casts, operators, functions and their resolution ───
+
+project "test_sqldb_funcs"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs { "thirdparty/doctest", "socketley", "test/unit" }
+
+    files {
+        "test/unit/test_sqldb_funcs.cpp",
+        "socketley/runtime/sql/db_numeric.cpp",
+        "socketley/runtime/sql/db_numeric_math.cpp",
+        "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_datetime.cpp",
+        "socketley/runtime/sql/db_keys.cpp",
+        "socketley/runtime/sql/db_funcs.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/regex.cpp"
     }
 
     filter "configurations:Debug"

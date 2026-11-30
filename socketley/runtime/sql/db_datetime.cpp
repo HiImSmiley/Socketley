@@ -975,10 +975,10 @@ void put_ymd(std::string& o, int64_t y, int m, int d)
     o += buf;
 }
 
-void put_time(std::string& o, int64_t us, bool hours_free = false)
+void put_time(std::string& o, uint64_t us, bool hours_free = false)
 {
     char buf[48];
-    const int64_t secs = us / usecs_per_sec, frac = us % usecs_per_sec;
+    const auto secs = static_cast<int64_t>(us / usecs_per_sec), frac = static_cast<int64_t>(us % usecs_per_sec);
     if (hours_free)
         std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", static_cast<long long>(secs / 3600),
                       static_cast<long long>(secs / 60 % 60), static_cast<long long>(secs % 60));
@@ -1015,7 +1015,7 @@ std::string date_text(int32_t days)
 std::string time_text(int64_t us)
 {
     std::string o;
-    put_time(o, us);
+    put_time(o, static_cast<uint64_t>(us));
     return o;
 }
 
@@ -1030,7 +1030,7 @@ std::string timestamp_text(int64_t us)
     std::string o;
     put_ymd(o, v.y, v.m, v.d);
     o += ' ';
-    put_time(o, us - day * usecs_per_day);
+    put_time(o, static_cast<uint64_t>(us - day * usecs_per_day));
     if (v.y <= 0)
         o += " BC";
     return o;
@@ -1047,7 +1047,7 @@ std::string timestamptz_text(int64_t us, const zone& z)
     std::string o;
     put_ymd(o, v.y, v.m, v.d);
     o += ' ';
-    put_time(o, local - day * usecs_per_day);
+    put_time(o, static_cast<uint64_t>(local - day * usecs_per_day));
     const int32_t a = std::abs(off);
     char buf[24];
     std::snprintf(buf, sizeof buf, "%c%02d", off < 0 ? '-' : '+', a / 3600);
@@ -1069,6 +1069,8 @@ std::string timestamptz_text(int64_t us, const zone& z)
 
 std::string interval_text(const interval_v& iv)
 {
+    if (const int inf = interval_infinite(iv))
+        return inf > 0 ? "infinity" : "-infinity";
     std::string o;
     bool is_before = false, is_zero = true;
     const auto field = [&](int64_t value, const char* unit, const char* units) {
@@ -1095,7 +1097,7 @@ std::string interval_text(const interval_v& iv)
         else if (is_before)
             o += '+';
         const uint64_t a = minus ? static_cast<uint64_t>(-(iv.micros + 1)) + 1 : static_cast<uint64_t>(iv.micros);
-        put_time(o, static_cast<int64_t>(a), true);
+        put_time(o, a, true);
     }
     return o;
 }
@@ -1303,6 +1305,11 @@ bool parse_interval(std::string_view input, int32_t typmod, interval_v& out, db_
         s.remove_prefix(1);
     while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
         s.remove_suffix(1);
+    if (const std::string l = lower(s); l == "infinity" || l == "+infinity" || l == "-infinity")
+    {
+        out = l[0] == '-' ? interval_neg_inf : interval_pos_inf;
+        return true;
+    }
     if (!s.empty() && (s[0] == 'P' || s[0] == 'p') && s.find(' ') == std::string_view::npos)
     {
         if (!iso8601(s, iv))
@@ -1443,11 +1450,36 @@ bool parse_interval(std::string_view input, int32_t typmod, interval_v& out, db_
 
 // ── arithmetic ──────────────────────────────────────────────────────────────
 
-interval_v interval_neg(const interval_v& a) { return interval_v{-a.micros, -a.days, -a.months}; }
+interval_v interval_neg(const interval_v& a)
+{
+    if (const int inf = interval_infinite(a))
+        return inf > 0 ? interval_neg_inf : interval_pos_inf;
+    return interval_v{-a.micros, -a.days, -a.months};
+}
 
 interval_v interval_add(const interval_v& a, const interval_v& b)
 {
     return interval_v{a.micros + b.micros, a.days + b.days, a.months + b.months};
+}
+
+bool interval_add(const interval_v& a, const interval_v& b, interval_v& out)
+{
+    const int ia = interval_infinite(a), ib = interval_infinite(b);
+    if (ia || ib)
+    {
+        if (ia && ib && ia != ib)
+            return false;
+        out = (ia ? ia : ib) > 0 ? interval_pos_inf : interval_neg_inf;
+        return true;
+    }
+    int64_t us = 0;
+    int32_t d = 0, m = 0;
+    if (__builtin_add_overflow(a.micros, b.micros, &us) || __builtin_add_overflow(a.days, b.days, &d) ||
+        __builtin_add_overflow(a.months, b.months, &m))
+        return false;
+    out = interval_v{us, d, m};
+    // A finite sum that lands on an infinity's fields is out of range too.
+    return !interval_infinite(out);
 }
 
 int interval_compare(const interval_v& a, const interval_v& b)
@@ -1461,6 +1493,23 @@ int interval_compare(const interval_v& a, const interval_v& b)
 
 bool interval_mul(const interval_v& a, double f, interval_v& out)
 {
+    if (std::isnan(f))
+        return false;
+    if (const int inf = interval_infinite(a))
+    {
+        if (f == 0)
+            return false;
+        out = (inf > 0) == (f > 0) ? interval_pos_inf : interval_neg_inf;
+        return true;
+    }
+    if (std::isinf(f))
+    {
+        if (a.micros == 0 && a.days == 0 && a.months == 0)
+            return false;
+        const bool pos = (interval_compare(a, interval_v{0, 0, 0}) > 0) == (f > 0);
+        out = pos ? interval_pos_inf : interval_neg_inf;
+        return true;
+    }
     // Postgres' interval_mul step by step: each field truncated, the months' remainder as days, what is left as
     // seconds, each rounded to the microsecond.
     const auto tsround = [](double x) { return std::rint(x * 1e6) / 1e6; };
@@ -1477,7 +1526,8 @@ bool interval_mul(const interval_v& a, double f, interval_v& out)
     }
     rd += static_cast<int32_t>(month_remainder_days);
     const double us = std::rint(a.micros * f + sec_remainder * 1e6);
-    if (std::isnan(us) || std::fabs(us) > 9.2e18)
+    // FLOAT8_FITS_IN_INT64: from -2^63 up to but not including 2^63.
+    if (std::isnan(us) || us < -9223372036854775808.0 || us >= 9223372036854775808.0)
         return false;
     out = interval_v{static_cast<int64_t>(us), rd, rm};
     return true;
@@ -1485,6 +1535,8 @@ bool interval_mul(const interval_v& a, double f, interval_v& out)
 
 interval_v justify_hours(interval_v iv)
 {
+    if (interval_infinite(iv))
+        return iv;
     int64_t whole = iv.micros / usecs_per_day;
     iv.micros -= whole * usecs_per_day;
     iv.days += static_cast<int32_t>(whole);
@@ -1503,6 +1555,8 @@ interval_v justify_hours(interval_v iv)
 
 interval_v justify_interval(interval_v r)
 {
+    if (interval_infinite(r))
+        return r;
     // As Postgres: days into months first where both signs agree, then the time's whole days, then the signs evened.
     if ((r.days > 0 && r.micros > 0) || (r.days < 0 && r.micros < 0))
     {
@@ -1541,6 +1595,8 @@ interval_v justify_interval(interval_v r)
 
 interval_v justify_days(interval_v iv)
 {
+    if (interval_infinite(iv))
+        return iv;
     const int32_t whole = iv.days / 30;
     iv.days -= whole * 30;
     iv.months += whole;
@@ -1559,9 +1615,18 @@ interval_v justify_days(interval_v iv)
 
 bool add_interval(int64_t ts, const interval_v& iv, const zone* tz, int64_t& out)
 {
+    const int inf = interval_infinite(iv);
     if (ts == ts_pos_inf || ts == ts_neg_inf)
     {
+        // infinity plus -infinity has no answer.
+        if (inf && (inf > 0) != (ts == ts_pos_inf))
+            return false;
         out = ts;
+        return true;
+    }
+    if (inf)
+    {
+        out = inf > 0 ? ts_pos_inf : ts_neg_inf;
         return true;
     }
     int64_t t = ts;
@@ -1601,11 +1666,18 @@ bool add_interval(int64_t ts, const interval_v& iv, const zone* tz, int64_t& out
 
 interval_v subtract(int64_t a, int64_t b)
 {
+    if (a == ts_pos_inf || a == ts_neg_inf)
+        return a == b ? interval_v{0, 0, 0} : a == ts_pos_inf ? interval_pos_inf : interval_neg_inf;
+    if (b == ts_pos_inf || b == ts_neg_inf)
+        return b == ts_pos_inf ? interval_neg_inf : interval_pos_inf;
     return justify_hours(interval_v{a - b, 0, 0});
 }
 
 interval_v age(int64_t a, int64_t b, const zone* tz)
 {
+    // With an infinite end the answer is infinite (Postgres 17), as subtract gives it.
+    if (a == ts_pos_inf || a == ts_neg_inf || b == ts_pos_inf || b == ts_neg_inf)
+        return subtract(a, b);
     // Postgres' timestamp_age: the fields of each, subtracted, then the negatives borrowed upward.
     const auto split = [&](int64_t u, ymd& d, int64_t& time) {
         int64_t l = u;
@@ -1647,6 +1719,85 @@ interval_v age(int64_t a, int64_t b, const zone* tz)
     return neg ? interval_neg(r) : r;
 }
 
+// A unit's name as Postgres' DecodeUnits and DecodeSpecial read it (its first ten letters, its abbreviations), in
+// the one spelling this file tests; empty for a name Postgres does not know.
+std::string unit_of(std::string_view field, bool special = true)
+{
+    std::string f = lower(field);
+    if (f.size() > 10)
+        f.resize(10);
+    static const std::pair<const char*, const char*> names[] = {
+        {"c", "century"}, {"cent", "century"}, {"centuries", "century"}, {"century", "century"},
+        {"d", "day"}, {"day", "day"}, {"days", "day"},
+        {"dec", "decade"}, {"decade", "decade"}, {"decades", "decade"}, {"decs", "decade"},
+        {"h", "hour"}, {"hour", "hour"}, {"hours", "hour"}, {"hr", "hour"}, {"hrs", "hour"},
+        {"m", "minute"}, {"min", "minute"}, {"mins", "minute"}, {"minute", "minute"}, {"minutes", "minute"}, {"mm", "minute"},
+        {"microsecon", "microseconds"}, {"us", "microseconds"}, {"usec", "microseconds"}, {"useconds", "microseconds"},
+        {"usecs", "microseconds"},
+        {"mil", "millennium"}, {"millennia", "millennium"}, {"millennium", "millennium"}, {"mils", "millennium"},
+        {"millisecon", "milliseconds"}, {"ms", "milliseconds"}, {"msec", "milliseconds"}, {"mseconds", "milliseconds"},
+        {"msecs", "milliseconds"},
+        {"mon", "month"}, {"mons", "month"}, {"month", "month"}, {"months", "month"},
+        {"qtr", "quarter"}, {"quarter", "quarter"},
+        {"s", "second"}, {"sec", "second"}, {"second", "second"}, {"seconds", "second"}, {"secs", "second"},
+        {"timezone", "timezone"}, {"timezone_h", "timezone_hour"}, {"timezone_m", "timezone_minute"},
+        {"w", "week"}, {"week", "week"}, {"weeks", "week"},
+        {"y", "year"}, {"year", "year"}, {"years", "year"}, {"yr", "year"}, {"yrs", "year"},
+        {"dow", "dow"}, {"doy", "doy"}, {"isodow", "isodow"}, {"isoyear", "isoyear"}, {"j", "julian"}, {"jd", "julian"},
+        {"julian", "julian"}, {"epoch", "epoch"}};
+    // DecodeSpecial's names, which date_trunc does not read.
+    static const char* const special_only[] = {"dow", "doy", "isodow", "isoyear", "j", "jd", "julian", "epoch", "mm"};
+    if (!special)
+        for (const char* x : special_only)
+            if (f == x)
+                return {};
+    for (const auto& [k, v] : names)
+        if (f == k)
+            return v;
+    return {};
+}
+
+bool trunc_interval(std::string_view field, const interval_v& iv, interval_v& out, db_error& e)
+{
+    const std::string f = unit_of(field, false);
+    if (f.empty())
+    {
+        e = err("22023", "unit \"" + lower(field) + "\" not recognized for type interval");
+        return false;
+    }
+    static const char* const order[] = {"millennium", "century", "decade", "year", "quarter", "month", "day", "hour",
+                                        "minute", "second", "milliseconds", "microseconds"};
+    int at = -1;
+    for (int i = 0; i < 12; ++i)
+        if (f == order[i])
+            at = i;
+    if (at < 0)
+    {
+        e = err("0A000", "unit \"" + lower(field) + "\" not supported for type interval");
+        return false;
+    }
+    if (interval_infinite(iv))
+        return out = iv, true;
+    // Postgres' interval2itm, its fields cleared from the unit down, and itm2interval; C's division throughout.
+    int64_t year = iv.months / 12, mon = iv.months % 12, mday = iv.days;
+    int64_t hour = iv.micros / 3600000000LL, rest = iv.micros % 3600000000LL;
+    int64_t min = rest / 60000000LL, sec = rest % 60000000LL / 1000000, usec = rest % 1000000;
+    if (at <= 0) year = year / 1000 * 1000;
+    if (at <= 1) year = year / 100 * 100;
+    if (at <= 2) year = year / 10 * 10;
+    if (at <= 3) mon = 0;
+    if (at <= 4) mon = 3 * (mon / 3);
+    if (at <= 5) mday = 0;
+    if (at <= 6) hour = 0;
+    if (at <= 7) min = 0;
+    if (at <= 8) sec = 0;
+    if (at <= 9) usec = 0;
+    if (at == 10) usec = usec / 1000 * 1000;
+    out = interval_v{hour * 3600000000LL + min * 60000000LL + sec * 1000000 + usec, static_cast<int32_t>(mday),
+                     static_cast<int32_t>(year * 12 + mon)};
+    return true;
+}
+
 bool trunc(std::string_view field, int64_t ts, const zone* tz, int64_t& out, db_error& e)
 {
     if (ts == ts_pos_inf || ts == ts_neg_inf)
@@ -1654,7 +1805,7 @@ bool trunc(std::string_view field, int64_t ts, const zone* tz, int64_t& out, db_
         out = ts;
         return true;
     }
-    const std::string f = lower(field);
+    const std::string f = unit_of(field, false);
     int64_t l = ts;
     if (tz)
         l += static_cast<int64_t>(utc_offset(*tz, floor_div(ts, usecs_per_sec) + epoch_days_1970 * secs_per_day)) * usecs_per_sec;
@@ -1694,12 +1845,15 @@ bool trunc(std::string_view field, int64_t ts, const zone* tz, int64_t& out, db_
         r = days_of(v.y > 0 ? (v.y - 1) / 1000 * 1000 + 1 : -((-v.y) / 1000 * 1000) - 999, 1, 1) * usecs_per_day;
     else
     {
-        e = err("22023", "unit \"" + std::string(field) + "\" not recognized for type " +
+        e = err(f.empty() ? "22023" : "0A000", "unit \"" + lower(field) + (f.empty() ? "\" not recognized for type " : "\" not supported for type ") +
                              (tz ? "timestamp with time zone" : "timestamp without time zone"));
         return false;
     }
     (void)time;
-    if (tz)
+    // Below a day the value keeps its own offset, as Postgres' timestamptz_trunc does not redo the zone there.
+    if (tz && (f == "hour" || f == "minute" || f == "second" || f == "milliseconds" || f == "microseconds"))
+        r -= l - ts;
+    else if (tz)
     {
         const int64_t secs = floor_div(r, usecs_per_sec), frac = r - secs * usecs_per_sec;
         r = (local_to_utc(*tz, secs + epoch_days_1970 * secs_per_day) - epoch_days_1970 * secs_per_day) * usecs_per_sec + frac;
@@ -1729,7 +1883,34 @@ std::string scaled(int64_t v, int scale)
 
 bool extract(std::string_view field, what w, int64_t v, const zone* tz, std::string& out, db_error& e)
 {
-    const std::string f = lower(field);
+    const std::string f = unit_of(field);
+    const char* type_name = w == what::date ? "date" : w == what::time ? "time without time zone"
+                          : w == what::timestamp ? "timestamp without time zone" : "timestamp with time zone";
+    if (f.empty())
+    {
+        e = err("22023", "unit \"" + lower(field) + "\" not recognized for type " + type_name);
+        return false;
+    }
+    const bool inf = w == what::date ? (v == date_pos_inf || v == date_neg_inf)
+                   : w != what::time && (v == ts_pos_inf || v == ts_neg_inf);
+    if (inf)
+    {
+        // Postgres' NonFiniteTimestampTzPart: the growing units are infinite, the cyclic ones NULL (empty here).
+        static const char* const growing[] = {"year", "decade", "century", "millennium", "julian", "isoyear", "epoch"};
+        static const char* const cyclic[] = {"microseconds", "milliseconds", "second", "minute", "hour", "day", "month",
+                                             "quarter", "week", "dow", "isodow", "doy", "timezone", "timezone_hour",
+                                             "timezone_minute"};
+        const bool neg = v == date_neg_inf || v == ts_neg_inf;
+        for (const char* g : growing)
+            if (f == g)
+                return out = neg ? "-Infinity" : "Infinity", true;
+        for (const char* c : cyclic)
+            if (f == c && (w != what::date || (f != "microseconds" && f != "milliseconds" && f != "second" &&
+                                               f != "minute" && f != "hour" && f.rfind("timezone", 0) != 0)))
+                return out.clear(), true;
+        e = err("0A000", "unit \"" + lower(field) + "\" not supported for type " + type_name);
+        return false;
+    }
     int64_t l = v, day = 0, time = 0;
     if (w == what::date)
         day = v;
@@ -1838,7 +2019,7 @@ bool extract(std::string_view field, what w, int64_t v, const zone* tz, std::str
     }
     else
     {
-        e = err("22023", "unit \"" + std::string(field) + "\" not recognized for type " +
+        e = err("0A000", "unit \"" + lower(field) + "\" not supported for type " +
                              (w == what::date ? "date" : w == what::time ? "time without time zone"
                                                   : w == what::timestamp ? "timestamp without time zone"
                                                                          : "timestamp with time zone"));
@@ -1849,7 +2030,24 @@ bool extract(std::string_view field, what w, int64_t v, const zone* tz, std::str
 
 bool extract_interval(std::string_view field, const interval_v& iv, std::string& out, db_error& e)
 {
-    const std::string f = lower(field);
+    const std::string f = unit_of(field);
+    if (f.empty())
+    {
+        e = err("22023", "unit \"" + lower(field) + "\" not recognized for type interval");
+        return false;
+    }
+    if (const int inf = interval_infinite(iv))
+    {
+        // Postgres' NonFiniteIntervalPart.
+        for (const char* g : {"hour", "day", "year", "decade", "century", "millennium", "epoch"})
+            if (f == g)
+                return out = inf < 0 ? "-Infinity" : "Infinity", true;
+        for (const char* c : {"microseconds", "milliseconds", "second", "minute", "week", "month", "quarter"})
+            if (f == c)
+                return out.clear(), true;
+        e = err("0A000", "unit \"" + lower(field) + "\" not supported for type interval");
+        return false;
+    }
     if (f == "epoch")
     {
         // Postgres: years as 365.25 days, months as 30 days.
@@ -1894,7 +2092,7 @@ bool extract_interval(std::string_view field, const interval_v& iv, std::string&
     }
     else
     {
-        e = err("22023", "unit \"" + std::string(field) + "\" not recognized for type interval");
+        e = err("0A000", "unit \"" + lower(field) + "\" not supported for type interval");
         return false;
     }
     return true;

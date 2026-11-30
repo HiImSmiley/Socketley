@@ -1,11 +1,1521 @@
 #include "db_types.h"
 
+#include <array>
+
+#include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <mutex>
+
+#include "../../shared/json/json_doc.h"
+#include "../../shared/json/json_escape.h"
+#include "../../shared/util/utf8.h"
+#include "db_datetime.h"
+#include "db_keys.h"
+#include "db_txn.h"
 
 namespace socketley::sql::db
 {
+
+namespace
+{
+
+db_error err(std::string state, std::string msg) { return db_error{std::move(state), std::move(msg)}; }
+
+using C = category;
+
+// Postgres' pg_type rows for the built-in types the engine knows: OID, name, category, preferred, the datum's
+// member, element, array, typlen.
+const type_info builtin[] = {
+    {types::bool_, "bool", C::boolean, true, phys::boolean, 0, types::bool_array, 1},
+    {types::bytea, "bytea", C::user, false, phys::bytes, 0, types::bytea_array, -1},
+    {types::char_, "char", C::string, false, phys::bytes, 0, 1002, 1},
+    {types::name, "name", C::string, false, phys::bytes, 0, types::name_array, 64},
+    {types::int8, "int8", C::numeric, false, phys::int64, 0, types::int8_array, 8},
+    {types::int2, "int2", C::numeric, false, phys::int16, 0, types::int2_array, 2},
+    {types::int4, "int4", C::numeric, false, phys::int32, 0, types::int4_array, 4},
+    {types::regproc, "regproc", C::numeric, false, phys::int32, 0, 1008, 4},
+    {types::text, "text", C::string, true, phys::bytes, 0, types::text_array, -1},
+    {types::oid, "oid", C::numeric, true, phys::int32, 0, types::oid_array, 4},
+    {types::json, "json", C::user, false, phys::bytes, 0, types::json_array, -1},
+    {types::float4, "float4", C::numeric, false, phys::float32, 0, types::float4_array, 4},
+    {types::float8, "float8", C::numeric, true, phys::float64, 0, types::float8_array, 8},
+    {types::unknown, "unknown", C::unknown, false, phys::bytes, 0, 0, -2},
+    {types::bpchar, "bpchar", C::string, false, phys::bytes, 0, types::bpchar_array, -1},
+    {types::varchar, "varchar", C::string, false, phys::bytes, 0, types::varchar_array, -1},
+    {types::date, "date", C::datetime, false, phys::int32, 0, types::date_array, 4},
+    {types::time, "time", C::datetime, false, phys::int64, 0, types::time_array, 8},
+    {types::timestamp, "timestamp", C::datetime, false, phys::int64, 0, types::timestamp_array, 8},
+    {types::timestamptz, "timestamptz", C::datetime, true, phys::int64, 0, types::timestamptz_array, 8},
+    {types::interval, "interval", C::timespan, true, phys::interval, 0, types::interval_array, 16},
+    {types::numeric, "numeric", C::numeric, false, phys::numeric, 0, types::numeric_array, -1},
+    {types::regclass, "regclass", C::numeric, false, phys::int32, 0, 2210, 4},
+    {types::regtype, "regtype", C::numeric, false, phys::int32, 0, 2211, 4},
+    {types::uuid, "uuid", C::user, false, phys::uuid, 0, types::uuid_array, 16},
+    {types::jsonb, "jsonb", C::user, false, phys::bytes, 0, types::jsonb_array, -1},
+    {types::record, "record", C::pseudo, false, phys::bytes, 0, 2287, -1},
+    {types::cstring, "cstring", C::pseudo, false, phys::bytes, 0, 1263, -2},
+    {types::any, "any", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {types::anyarray, "anyarray", C::pseudo, false, phys::bytes, 0, 0, -1},
+    {types::void_, "void", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {types::anyelement, "anyelement", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {types::anyenum, "anyenum", C::pseudo, false, phys::int32, 0, 0, 4},
+    {types::anynonarray, "anynonarray", C::pseudo, false, phys::bytes, 0, 0, 4},
+    // their arrays
+    {types::bool_array, "_bool", C::array, false, phys::bytes, types::bool_, 0, -1},
+    {types::bytea_array, "_bytea", C::array, false, phys::bytes, types::bytea, 0, -1},
+    {1002, "_char", C::array, false, phys::bytes, types::char_, 0, -1},
+    {types::name_array, "_name", C::array, false, phys::bytes, types::name, 0, -1},
+    {types::int2_array, "_int2", C::array, false, phys::bytes, types::int2, 0, -1},
+    {types::int4_array, "_int4", C::array, false, phys::bytes, types::int4, 0, -1},
+    {1008, "_regproc", C::array, false, phys::bytes, types::regproc, 0, -1},
+    {types::text_array, "_text", C::array, false, phys::bytes, types::text, 0, -1},
+    {types::bpchar_array, "_bpchar", C::array, false, phys::bytes, types::bpchar, 0, -1},
+    {types::varchar_array, "_varchar", C::array, false, phys::bytes, types::varchar, 0, -1},
+    {types::int8_array, "_int8", C::array, false, phys::bytes, types::int8, 0, -1},
+    {types::float4_array, "_float4", C::array, false, phys::bytes, types::float4, 0, -1},
+    {types::float8_array, "_float8", C::array, false, phys::bytes, types::float8, 0, -1},
+    {types::oid_array, "_oid", C::array, false, phys::bytes, types::oid, 0, -1},
+    {types::timestamp_array, "_timestamp", C::array, false, phys::bytes, types::timestamp, 0, -1},
+    {types::date_array, "_date", C::array, false, phys::bytes, types::date, 0, -1},
+    {types::time_array, "_time", C::array, false, phys::bytes, types::time, 0, -1},
+    {types::timestamptz_array, "_timestamptz", C::array, false, phys::bytes, types::timestamptz, 0, -1},
+    {types::interval_array, "_interval", C::array, false, phys::bytes, types::interval, 0, -1},
+    {types::numeric_array, "_numeric", C::array, false, phys::bytes, types::numeric, 0, -1},
+    {2210, "_regclass", C::array, false, phys::bytes, types::regclass, 0, -1},
+    {2211, "_regtype", C::array, false, phys::bytes, types::regtype, 0, -1},
+    {types::uuid_array, "_uuid", C::array, false, phys::bytes, types::uuid, 0, -1},
+    {types::json_array, "_json", C::array, false, phys::bytes, types::json, 0, -1},
+    {types::jsonb_array, "_jsonb", C::array, false, phys::bytes, types::jsonb, 0, -1},
+    {2287, "_record", C::pseudo, false, phys::bytes, types::record, 0, -1},
+    {1263, "_cstring", C::array, false, phys::bytes, types::cstring, 0, -1},
+};
+
+struct user_types
+{
+    std::mutex m;
+    std::map<type_oid, type_info> infos;
+    std::map<type_oid, std::string> names;
+    std::map<type_oid, std::vector<std::string>> labels;
+};
+
+user_types& users()
+{
+    static user_types u;
+    return u;
+}
+
+const char* int_name(type_oid t) { return t == types::int2 ? "smallint" : t == types::int8 ? "bigint" : "integer"; }
+
+// Leading and trailing blanks, which the numeric input functions allow.
+std::string_view strip(std::string_view s)
+{
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+        s.remove_prefix(1);
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
+        s.remove_suffix(1);
+    return s;
+}
+
+// int2in, int4in, int8in as of Postgres 16: a sign, decimal digits with single underscores, or 0x, 0o, 0b.
+bool parse_int(std::string_view in, type_oid t, int64_t& out, db_error& e)
+{
+    const std::string q = "\"" + std::string(in) + "\"";
+    const auto syntax = [&] {
+        e = err("22P02", std::string("invalid input syntax for type ") + int_name(t) + ": " + q);
+        return false;
+    };
+    const auto range = [&] {
+        e = err("22003", "value " + q + " is out of range for type " + int_name(t));
+        return false;
+    };
+    std::string_view s = strip(in);
+    bool neg = false;
+    if (!s.empty() && (s[0] == '+' || s[0] == '-'))
+    {
+        neg = s[0] == '-';
+        s.remove_prefix(1);
+    }
+    int base = 10;
+    if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X' || s[1] == 'o' || s[1] == 'O' || s[1] == 'b' || s[1] == 'B'))
+    {
+        base = (s[1] | 0x20) == 'x' ? 16 : (s[1] | 0x20) == 'o' ? 8 : 2;
+        s.remove_prefix(2);
+    }
+    if (s.empty())
+        return syntax();
+    unsigned __int128 v = 0;
+    bool digit = false, over = false;
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        const char c = s[i];
+        int d = -1;
+        if (c >= '0' && c <= '9')
+            d = c - '0';
+        else if (base == 16 && (c | 0x20) >= 'a' && (c | 0x20) <= 'f')
+            d = (c | 0x20) - 'a' + 10;
+        if (c == '_' && digit && i + 1 < s.size() && s[i + 1] != '_')
+            continue;
+        if (d < 0 || d >= base)
+            return syntax();
+        digit = true;
+        v = v * base + static_cast<unsigned>(d);
+        if (v > (unsigned __int128)(std::numeric_limits<uint64_t>::max()))
+            over = true;
+    }
+    if (!digit)
+        return syntax();
+    const unsigned __int128 lim_pos = t == types::int2 ? 32767 : t == types::int4 ? 2147483647 : 9223372036854775807ULL;
+    if (over || v > lim_pos + (neg ? 1 : 0))
+        return range();
+    out = neg ? static_cast<int64_t>(-static_cast<__int128>(v)) : static_cast<int64_t>(v);
+    return true;
+}
+
+bool parse_float(std::string_view in, bool single, double& out, db_error& e)
+{
+    // float8in and float4in: strtod's syntax (hex floats and inf among it), no underscores; out of range only where
+    // the value overflows or underflows to zero, denormals taken.
+    const std::string q = "\"" + std::string(in) + "\"";
+    const char* tname = single ? "real" : "double precision";
+    const std::string s(strip(in));
+    char* end = nullptr;
+    errno = 0;
+    const double v = single ? static_cast<double>(std::strtof(s.c_str(), &end)) : std::strtod(s.c_str(), &end);
+    if (s.empty() || end != s.c_str() + s.size())
+    {
+        e = err("22P02", std::string("invalid input syntax for type ") + tname + ": " + q);
+        return false;
+    }
+    if (errno == ERANGE && (v == 0 || std::isinf(v)))
+    {
+        e = err("22003", q + " is out of range for type " + tname);
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_bool(std::string_view in, bool& out)
+{
+    std::string s(strip(in));
+    for (char& c : s)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // Postgres takes any unique prefix of true, false, yes, no; on and off need two letters.
+    const auto prefix = [&](std::string_view word, size_t min) { return s.size() >= min && word.starts_with(s); };
+    if (prefix("true", 1) || prefix("yes", 1) || s == "on" || s == "1")
+        return out = true, true;
+    if (prefix("false", 1) || prefix("no", 1) || s == "off" || s == "of" || s == "0")
+        return out = false, true;
+    return false;
+}
+
+size_t char_count(std::string_view s)
+{
+    size_t n = 0;
+    for (const char c : s)
+        if ((static_cast<unsigned char>(c) & 0xc0) != 0x80)
+            ++n;
+    return n;
+}
+
+// The byte length of the first `n` characters.
+size_t char_prefix(std::string_view s, size_t n)
+{
+    size_t chars = 0;
+    for (size_t i = 0; i < s.size(); ++i)
+        if ((static_cast<unsigned char>(s[i]) & 0xc0) != 0x80 && chars++ == n)
+            return i;
+    return s.size();
+}
+
+int hexval(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if ((c | 0x20) >= 'a' && (c | 0x20) <= 'f')
+        return (c | 0x20) - 'a' + 10;
+    return -1;
+}
+
+bool parse_bytea(std::string_view s, std::string& out, db_error& e)
+{
+    if (s.size() >= 2 && s[0] == '\\' && s[1] == 'x')
+    {
+        for (size_t i = 2; i < s.size();)
+        {
+            if (std::isspace(static_cast<unsigned char>(s[i])))
+            {
+                ++i;
+                continue;
+            }
+            const int a = hexval(s[i]), b = i + 1 < s.size() ? hexval(s[i + 1]) : -1;
+            if (a < 0 || b < 0)
+            {
+                e = err("22023", b < 0 && a >= 0 ? "invalid hexadecimal data: odd number of digits"
+                                                 : "invalid hexadecimal digit: \"" + std::string(1, s[i]) + "\"");
+                return false;
+            }
+            out += static_cast<char>(a * 16 + b);
+            i += 2;
+        }
+        return true;
+    }
+    for (size_t i = 0; i < s.size(); ++i)
+    {
+        if (s[i] != '\\')
+        {
+            out += s[i];
+            continue;
+        }
+        if (i + 1 < s.size() && s[i + 1] == '\\')
+        {
+            out += '\\';
+            ++i;
+        }
+        else if (i + 3 < s.size() && s[i + 1] >= '0' && s[i + 1] <= '3' && s[i + 2] >= '0' && s[i + 2] <= '7' &&
+                 s[i + 3] >= '0' && s[i + 3] <= '7')
+        {
+            out += static_cast<char>((s[i + 1] - '0') * 64 + (s[i + 2] - '0') * 8 + (s[i + 3] - '0'));
+            i += 3;
+        }
+        else
+        {
+            e = err("22P02", "invalid input syntax for type bytea");
+            return false;
+        }
+    }
+    return true;
+}
+
+bool parse_uuid(std::string_view in, uint8_t (&out)[16], db_error& e)
+{
+    std::string_view s = in;
+    const bool braces = !s.empty() && s.front() == '{';
+    if (braces)
+    {
+        if (s.back() != '}')
+            goto bad;
+        s = s.substr(1, s.size() - 2);
+    }
+    {
+        size_t n = 0, i = 0;
+        while (i < s.size() && n < 32)
+        {
+            // A hyphen may follow any group of four digits.
+            if (s[i] == '-' && n > 0 && n % 4 == 0 && i + 1 < s.size() && s[i + 1] != '-')
+            {
+                ++i;
+                continue;
+            }
+            const int h = hexval(s[i]);
+            if (h < 0)
+                goto bad;
+            if (n % 2 == 0)
+                out[n / 2] = static_cast<uint8_t>(h << 4);
+            else
+                out[n / 2] |= static_cast<uint8_t>(h);
+            ++n;
+            ++i;
+        }
+        if (n == 32 && i == s.size())
+            return true;
+    }
+bad:
+    e = err("22P02", "invalid input syntax for type uuid: \"" + std::string(in) + "\"");
+    return false;
+}
+
+// ── jsonb: kept as Postgres writes it ───────────────────────────────────────
+
+void jsonb_write(const json::jvalue& v, std::string& out);
+
+void jsonb_string(std::string_view s, std::string& out)
+{
+    out += '"';
+    json::escape_into(out, s);
+    out += '"';
+}
+
+// Postgres' jsonb keeps an object's keys shorter first, then in byte order, the last of a duplicate winning.
+void jsonb_object(const json::jvalue& v, std::string& out)
+{
+    std::vector<const std::pair<std::string, json::jvalue>*> m;
+    for (const auto& p : v.members)
+    {
+        auto it = std::find_if(m.begin(), m.end(), [&](const auto* x) { return x->first == p.first; });
+        if (it != m.end())
+            *it = &p;
+        else
+            m.push_back(&p);
+    }
+    std::sort(m.begin(), m.end(), [](const auto* a, const auto* b) {
+        return a->first.size() != b->first.size() ? a->first.size() < b->first.size() : a->first < b->first;
+    });
+    out += '{';
+    for (size_t i = 0; i < m.size(); ++i)
+    {
+        if (i)
+            out += ", ";
+        jsonb_string(m[i]->first, out);
+        out += ": ";
+        jsonb_write(m[i]->second, out);
+    }
+    out += '}';
+}
+
+void jsonb_write(const json::jvalue& v, std::string& out)
+{
+    switch (v.k)
+    {
+    case json::jvalue::kind::null: out += "null"; break;
+    case json::jvalue::kind::boolean: out += v.b ? "true" : "false"; break;
+    case json::jvalue::kind::number:
+    {
+        // A number as numeric writes it: 1.0 stays 1.0, 1e2 becomes 100.
+        numeric n;
+        if (numeric::parse(v.s, n))
+            out += n.text();
+        else
+            out += v.s;
+        break;
+    }
+    case json::jvalue::kind::string: jsonb_string(v.s, out); break;
+    case json::jvalue::kind::array:
+        out += '[';
+        for (size_t i = 0; i < v.items.size(); ++i)
+        {
+            if (i)
+                out += ", ";
+            jsonb_write(v.items[i], out);
+        }
+        out += ']';
+        break;
+    case json::jvalue::kind::object: jsonb_object(v, out); break;
+    }
+}
+
+bool parse_json(std::string_view s, bool binary, std::string& out, db_error& e)
+{
+    json::json_policy p;
+    p.object_root = false;
+    p.unique_names = false;
+    p.max_depth = 6400;
+    json::jvalue v;
+    json::json_reader r(s, p);
+    if (!r.document(v))
+    {
+        e = err("22P02", std::string("invalid input syntax for type ") + (binary ? "jsonb" : "json"));
+        return false;
+    }
+    if (!binary)
+        out.assign(s);
+    else
+        jsonb_write(v, out);
+    return true;
+}
+
+// ── arrays ──────────────────────────────────────────────────────────────────
+// An array's bytes: the element type, the dimensions with their lengths and lower bounds, a null map, then each
+// element as a row's column is written.
+
+void put_varint(std::string& out, uint64_t v)
+{
+    while (v >= 0x80)
+    {
+        out += static_cast<char>((v & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out += static_cast<char>(v);
+}
+
+bool get_varint(std::string_view s, size_t& at, uint64_t& v)
+{
+    v = 0;
+    for (int shift = 0; shift < 64; shift += 7)
+    {
+        if (at >= s.size())
+            return false;
+        const auto b = static_cast<uint8_t>(s[at++]);
+        v |= uint64_t{static_cast<uint8_t>(b & 0x7f)} << shift;
+        if (!(b & 0x80))
+            return true;
+    }
+    return false;
+}
+
+void put_le(std::string& out, const void* p, size_t n) { out.append(static_cast<const char*>(p), n); }
+
+}   // namespace
+
+// ── types ───────────────────────────────────────────────────────────────────
+
+const type_info* type_of(type_oid t)
+{
+    // The built-in OIDs are all below 4096: one table, built once, answers them without a search.
+    static const std::array<const type_info*, 4096> by_oid = [] {
+        std::array<const type_info*, 4096> m{};
+        for (const type_info& i : builtin)
+            if (i.oid < m.size())
+                m[i.oid] = &i;
+        return m;
+    }();
+    if (t < by_oid.size())
+        return by_oid[t];
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    const auto it = u.infos.find(t);
+    return it == u.infos.end() ? nullptr : &it->second;
+}
+
+const type_info* type_by_name(std::string_view typname)
+{
+    for (const type_info& i : builtin)
+        if (i.name == typname)
+            return &i;
+    return nullptr;
+}
+
+int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view interval_fields, db_error& e)
+{
+    const auto bad = [&](std::string state, std::string msg) {
+        e = db_error{std::move(state), std::move(msg)};
+        return INT32_MIN;
+    };
+    if (mods.empty() && (t != types::interval || interval_fields.empty()))
+        return -1;
+    switch (t)
+    {
+    case types::varchar:
+    case types::bpchar:
+    {
+        const char* what = t == types::varchar ? "varchar" : "char";
+        if (mods.size() != 1)
+            return bad("22023", "invalid type modifier");
+        if (mods[0] < 1)
+            return bad("22023", std::string("length for type ") + what + " must be at least 1");
+        if (mods[0] > 10485760)
+            return bad("22023", std::string("length for type ") + what + " cannot exceed 10485760");
+        return static_cast<int32_t>(mods[0]) + 4;
+    }
+    case types::numeric:
+    {
+        if (mods.size() > 2)
+            return bad("22023", "invalid NUMERIC type modifier");
+        const int64_t p = mods[0], sc = mods.size() > 1 ? mods[1] : 0;
+        if (p < 1 || p > 1000)
+            return bad("22023", "NUMERIC precision " + std::to_string(p) + " must be between 1 and 1000");
+        if (sc < -1000 || sc > 1000)
+            return bad("22023", "NUMERIC scale " + std::to_string(sc) + " must be between -1000 and 1000");
+        return static_cast<int32_t>(((p << 16) | (sc & 0x7ff)) + 4);
+    }
+    case types::time:
+    case types::timetz:
+    case types::timestamp:
+    case types::timestamptz:
+    {
+        const char* what = t == types::time ? "TIME(" : t == types::timetz ? "TIME(" : "TIMESTAMP(";
+        const char* tz = t == types::timetz || t == types::timestamptz ? " WITH TIME ZONE" : "";
+        if (mods.size() != 1)
+            return bad("22023", "invalid type modifier");
+        if (mods[0] < 0)
+            return bad("22023", std::string(what) + std::to_string(mods[0]) + ")" + tz + " precision must not be negative");
+        // Past 6 Postgres warns and takes 6.
+        return static_cast<int32_t>(std::min<int64_t>(mods[0], 6));
+    }
+    case types::interval:
+    {
+        if (mods.size() > 1)
+            return bad("22023", "invalid INTERVAL type modifier");
+        int32_t precision = -1;
+        if (!mods.empty())
+        {
+            if (mods[0] < 0)
+                return bad("22023", "INTERVAL(" + std::to_string(mods[0]) + ") precision must not be negative");
+            precision = static_cast<int32_t>(std::min<int64_t>(mods[0], 6));
+        }
+        return dt::interval_typmod(interval_fields, precision);
+    }
+    default:
+    {
+        const type_info* i = type_of(t);
+        return bad("42601", std::string("type modifier is not allowed for type \"") + (i ? std::string(i->name) : "?") + "\"");
+    }
+    }
+}
+
+void register_type(const type_info& t, std::vector<std::string> enum_labels)
+{
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    auto& name = u.names[t.oid];
+    name.assign(t.name);
+    type_info copy = t;
+    copy.name = name;
+    u.infos[t.oid] = copy;
+    if (!enum_labels.empty())
+        u.labels[t.oid] = std::move(enum_labels);
+}
+
+const std::vector<std::string>* enum_labels(type_oid t)
+{
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    const auto it = u.labels.find(t);
+    return it == u.labels.end() ? nullptr : &it->second;
+}
+
+bytes_view arena::copy(std::string_view s) { return own(std::string(s)); }
+
+bytes_view arena::own(std::string&& s)
+{
+    m_bytes += s.size();
+    m_strings.push_back(std::move(s));
+    const std::string& r = m_strings.back();
+    return bytes_view{r.data(), static_cast<uint32_t>(r.size())};
+}
+
+const numeric* arena::own(numeric&& n)
+{
+    m_numerics.push_back(std::move(n));
+    m_bytes += 32;
+    return &m_numerics.back();
+}
+
+void arena::clear()
+{
+    m_strings.clear();
+    m_numerics.clear();
+    m_bytes = 0;
+}
+
+bool zone_of(std::string_view name, zone& out) { return dt::load_zone(name, out); }
+
+// ── text ────────────────────────────────────────────────────────────────────
+
+namespace
+{
+
+void array_to_text(type_oid elem, std::string_view bytes, std::string& out, const zone* tz);
+bool array_from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz,
+                     bool explicit_cast);
+
+const zone& utc()
+{
+    static const zone z = [] {
+        zone x;
+        dt::load_zone("UTC", x);
+        return x;
+    }();
+    return z;
+}
+
+}   // namespace
+
+void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
+{
+    const type_info* info = type_of(t.oid);
+    if (info && info->cat == category::array)
+        return array_to_text(info->element, d.s.view(), out, tz);
+    if (info && info->cat == category::enumeration)
+    {
+        const auto* l = enum_labels(t.oid);
+        if (l && d.i32 >= 0 && static_cast<size_t>(d.i32) < l->size())
+            out += (*l)[static_cast<size_t>(d.i32)];
+        return;
+    }
+    switch (t.oid)
+    {
+    case types::bool_: out += d.b ? 't' : 'f'; return;
+    case types::int2: out += std::to_string(d.i16); return;
+    case types::int4:
+    case types::regclass:
+    case types::regtype:
+    case types::regproc: out += std::to_string(d.i32); return;
+    case types::oid: out += std::to_string(static_cast<uint32_t>(d.i32)); return;
+    case types::int8: out += std::to_string(d.i64); return;
+    case types::float4: out += float4_text(d.f32); return;
+    case types::float8: out += float8_text(d.f64); return;
+    case types::numeric: out += d.num->text(); return;
+    case types::date: out += dt::date_text(d.i32); return;
+    case types::time: out += dt::time_text(d.i64); return;
+    case types::timestamp: out += dt::timestamp_text(d.i64); return;
+    case types::timestamptz: out += dt::timestamptz_text(d.i64, tz ? *tz : utc()); return;
+    case types::interval: out += dt::interval_text(d.iv); return;
+    case types::bytea:
+    {
+        static constexpr char hex[] = "0123456789abcdef";
+        out += "\\x";
+        for (size_t i = 0; i < d.s.n; ++i)
+        {
+            const auto c = static_cast<uint8_t>(d.s.p[i]);
+            out += hex[c >> 4];
+            out += hex[c & 15];
+        }
+        return;
+    }
+    case types::uuid:
+    {
+        static constexpr char hex[] = "0123456789abcdef";
+        for (int i = 0; i < 16; ++i)
+        {
+            if (i == 4 || i == 6 || i == 8 || i == 10)
+                out += '-';
+            out += hex[d.uuid[i] >> 4];
+            out += hex[d.uuid[i] & 15];
+        }
+        return;
+    }
+    default: out.append(d.s.p, d.s.n); return;
+    }
+}
+
+// varchar(n) and bpchar(n) as their input functions hold a value: too long is 22001 unless the rest is blanks, which
+// go; bpchar pads with blanks to n.
+bool hold_string(type_ref t, std::string& s, db_error& e, bool explicit_cast)
+{
+    if (t.typmod < 4 || (t.oid != types::varchar && t.oid != types::bpchar))
+        return true;
+    const size_t n = static_cast<size_t>(t.typmod - 4);
+    const size_t len = char_count(s);
+    if (len > n)
+    {
+        const size_t cut = char_prefix(s, n);
+        if (!explicit_cast && s.find_first_not_of(' ', cut) != std::string::npos)
+        {
+            e = err("22001", std::string("value too long for type ") +
+                                 (t.oid == types::varchar ? "character varying(" : "character(") + std::to_string(n) + ")");
+            return false;
+        }
+        s.resize(cut);
+    }
+    else if (t.oid == types::bpchar && len < n)
+        s.append(n - len, ' ');
+    return true;
+}
+
+bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz)
+{
+    return from_text(t, text, a, out, e, tz, false);
+}
+
+bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz, bool explicit_cast)
+{
+    const type_info* info = type_of(t.oid);
+    if (!info)
+    {
+        e = err("42704", "type with OID " + std::to_string(t.oid) + " does not exist");
+        return false;
+    }
+    if (info->cat == category::array)
+        return array_from_text(t, text, a, out, e, tz, explicit_cast);
+    if (info->cat == category::enumeration)
+    {
+        const auto* l = enum_labels(t.oid);
+        for (size_t i = 0; l && i < l->size(); ++i)
+            if ((*l)[i] == text)
+            {
+                out.i32 = static_cast<int32_t>(i);
+                return true;
+            }
+        e = err("22P02", "invalid input value for enum " + std::string(info->name) + ": \"" + std::string(text) + "\"");
+        return false;
+    }
+    switch (t.oid)
+    {
+    case types::bool_:
+        if (!parse_bool(text, out.b))
+        {
+            e = err("22P02", "invalid input syntax for type boolean: \"" + std::string(text) + "\"");
+            return false;
+        }
+        return true;
+    case types::int2:
+    case types::int4:
+    case types::int8:
+    case types::oid:
+    case types::regproc:
+    case types::regclass:
+    case types::regtype:
+    {
+        int64_t v = 0;
+        const type_oid as = t.oid == types::oid || t.oid == types::regclass || t.oid == types::regtype || t.oid == types::regproc
+                                ? types::int8 : t.oid;
+        if (!parse_int(text, as, v, e))
+            return false;
+        if (t.oid == types::int2)
+            out.i16 = static_cast<int16_t>(v);
+        else if (t.oid == types::int8)
+            out.i64 = v;
+        else if (t.oid == types::int4)
+            out.i32 = static_cast<int32_t>(v);
+        else
+        {
+            if (v < 0 || v > 0xffffffffLL)
+            {
+                e = err("22003", "value \"" + std::string(text) + "\" is out of range for type oid");
+                return false;
+            }
+            out.i32 = static_cast<int32_t>(static_cast<uint32_t>(v));
+        }
+        return true;
+    }
+    case types::float4:
+    case types::float8:
+    {
+        double v = 0;
+        if (!parse_float(text, t.oid == types::float4, v, e))
+            return false;
+        if (t.oid == types::float4)
+            out.f32 = static_cast<float>(v);
+        else
+            out.f64 = v;
+        return true;
+    }
+    case types::numeric:
+    {
+        numeric n;
+        bool over = false;
+        if (!numeric::parse(text, n, &over))
+        {
+            e = over ? err("22003", "value overflows numeric format")
+                     : err("22P02", "invalid input syntax for type numeric: \"" + std::string(text) + "\"");
+            return false;
+        }
+        if (t.typmod >= 4)
+        {
+            const int32_t m = t.typmod - 4;
+            std::string why;
+            if (!n.apply_typmod(m >> 16, static_cast<int16_t>(m & 0xffff), why))
+            {
+                e = err("22003", "numeric field overflow");
+                e.message += "\n" + why;
+                return false;
+            }
+        }
+        out.num = a.own(std::move(n));
+        return true;
+    }
+    case types::date:
+    case types::time:
+    case types::timestamp:
+    case types::timestamptz:
+    {
+        const dt::what w = t.oid == types::date ? dt::what::date : t.oid == types::time ? dt::what::time
+                         : t.oid == types::timestamp ? dt::what::timestamp : dt::what::timestamptz;
+        int64_t v = 0;
+        if (!dt::parse(text, w, tz ? tz : &utc(), 0, t.oid == types::date ? -1 : t.typmod, v, e))
+            return false;
+        if (t.oid == types::date)
+            out.i32 = static_cast<int32_t>(v);
+        else
+            out.i64 = v;
+        return true;
+    }
+    case types::interval: return dt::parse_interval(text, t.typmod, out.iv, e);
+    case types::bytea:
+    {
+        std::string b;
+        if (!parse_bytea(text, b, e))
+            return false;
+        out.s = a.own(std::move(b));
+        return true;
+    }
+    case types::uuid: return parse_uuid(strip(text), out.uuid, e);
+    case types::json:
+    case types::jsonb:
+    {
+        std::string j;
+        if (!parse_json(text, t.oid == types::jsonb, j, e))
+            return false;
+        out.s = a.own(std::move(j));
+        return true;
+    }
+    case types::name:
+    {
+        std::string s(text);
+        if (s.size() > 63)
+            s.resize(char_prefix(s, char_count(s.substr(0, 63))));
+        out.s = a.own(std::move(s));
+        return true;
+    }
+    default:
+    {
+        std::string s(text);
+        if (!utf8::valid(s))
+        {
+            e = err("22021", "invalid byte sequence for encoding \"UTF8\"");
+            return false;
+        }
+        if (!hold_string(t, s, e, explicit_cast))
+            return false;
+        out.s = a.own(std::move(s));
+        return true;
+    }
+    }
+}
+
+// ── arrays ──────────────────────────────────────────────────────────────────
+
+namespace
+{
+
+// One element written as a row writes a column.
+void put_value(type_oid t, const datum& d, std::string& out);
+bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out);
+
+// Whether an array element's text needs quotes: empty, NULL, blanks, or one of {}," \.
+bool needs_quotes(std::string_view s)
+{
+    if (s.empty())
+        return true;
+    std::string l(s);
+    for (char& c : l)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (l == "null")
+        return true;
+    for (const char c : s)
+        if (c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' || std::isspace(static_cast<unsigned char>(c)))
+            return true;
+    return false;
+}
+
+struct array_head
+{
+    type_oid elem{0};
+    std::vector<int32_t> dims, lbounds;
+    std::vector<bool> nulls;
+    size_t count() const
+    {
+        size_t n = dims.empty() ? 0 : 1;
+        for (const int32_t d : dims)
+            n *= static_cast<size_t>(d);
+        return n;
+    }
+};
+
+bool read_head(std::string_view s, array_head& h, size_t& at)
+{
+    at = 0;
+    if (s.size() < 5)
+        return s.empty();
+    std::memcpy(&h.elem, s.data(), 4);
+    at = 4;
+    const auto nd = static_cast<uint8_t>(s[at++]);
+    for (int i = 0; i < nd; ++i)
+    {
+        uint64_t d = 0, lb = 0;
+        if (!get_varint(s, at, d) || !get_varint(s, at, lb))
+            return false;
+        h.dims.push_back(static_cast<int32_t>(d));
+        h.lbounds.push_back(static_cast<int32_t>(static_cast<int64_t>(lb) - 0x40000000));
+    }
+    const size_t n = h.count();
+    h.nulls.assign(n, false);
+    if ((n + 7) / 8 > s.size() - at)
+        return false;
+    for (size_t i = 0; i < n; ++i)
+        h.nulls[i] = (static_cast<uint8_t>(s[at + i / 8]) >> (i % 8)) & 1;
+    at += (n + 7) / 8;
+    return true;
+}
+
+void write_head(const array_head& h, std::string& out)
+{
+    put_le(out, &h.elem, 4);
+    out += static_cast<char>(h.dims.size());
+    for (size_t i = 0; i < h.dims.size(); ++i)
+    {
+        put_varint(out, static_cast<uint64_t>(h.dims[i]));
+        put_varint(out, static_cast<uint64_t>(static_cast<int64_t>(h.lbounds[i]) + 0x40000000));
+    }
+    std::string bits((h.nulls.size() + 7) / 8, '\0');
+    for (size_t i = 0; i < h.nulls.size(); ++i)
+        if (h.nulls[i])
+            bits[i / 8] = static_cast<char>(bits[i / 8] | (1 << (i % 8)));
+    out += bits;
+}
+
+void array_to_text(type_oid elem, std::string_view bytes, std::string& out, const zone* tz)
+{
+    array_head h;
+    size_t at = 0;
+    if (!read_head(bytes, h, at) || h.dims.empty())
+    {
+        out += "{}";
+        return;
+    }
+    if (std::any_of(h.lbounds.begin(), h.lbounds.end(), [](int32_t b) { return b != 1; }))
+    {
+        for (size_t i = 0; i < h.dims.size(); ++i)
+            out += "[" + std::to_string(h.lbounds[i]) + ":" + std::to_string(h.lbounds[i] + h.dims[i] - 1) + "]";
+        out += "=";
+    }
+    arena a;
+    const size_t n = h.count();
+    // The braces of each dimension open and close where the element's index wraps.
+    std::vector<size_t> idx(h.dims.size(), 0);
+    for (size_t d = 0; d < h.dims.size(); ++d)
+        out += '{';
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (i > 0)
+        {
+            // Close the dimensions that wrapped, then reopen them.
+            size_t closed = 0;
+            for (size_t d = h.dims.size(); d-- > 1;)
+            {
+                if (idx[d] == 0)
+                    ++closed;
+                else
+                    break;
+            }
+            for (size_t k = 0; k < closed; ++k)
+                out += '}';
+            out += ',';
+            for (size_t k = 0; k < closed; ++k)
+                out += '{';
+        }
+        if (h.nulls[i])
+            out += "NULL";
+        else
+        {
+            datum d{};
+            get_value(elem, bytes, at, a, d);
+            std::string s;
+            to_text(type_ref{elem, -1}, d, s, tz);
+            if (needs_quotes(s))
+            {
+                out += '"';
+                for (const char c : s)
+                {
+                    if (c == '"' || c == '\\')
+                        out += '\\';
+                    out += c;
+                }
+                out += '"';
+            }
+            else
+                out += s;
+        }
+        for (size_t d = h.dims.size(); d-- > 0;)
+        {
+            if (++idx[d] < static_cast<size_t>(h.dims[d]))
+                break;
+            idx[d] = 0;
+        }
+    }
+    for (size_t d = 0; d < h.dims.size(); ++d)
+        out += '}';
+}
+
+bool array_from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz,
+                     bool explicit_cast)
+{
+    const type_info* info = type_of(t.oid);
+    const type_oid elem = info->element;
+    const std::string q = "\"" + std::string(text) + "\"";
+    const auto bad = [&](const char* detail) {
+        e = err("22P02", "malformed array literal: " + q);
+        e.message += std::string("\n") + detail;
+        return false;
+    };
+    std::string_view s = strip(text);
+    array_head h;
+    h.elem = elem;
+    std::vector<int32_t> given_lb;
+    // [1:3]={...}: the bounds first.
+    if (!s.empty() && s[0] == '[')
+    {
+        while (!s.empty() && s[0] == '[')
+        {
+            const size_t close = s.find(']');
+            if (close == std::string_view::npos)
+                return bad("Missing \"]\" after array dimensions.");
+            const std::string_view b = s.substr(1, close - 1);
+            const size_t colon = b.find(':');
+            given_lb.push_back(colon == std::string_view::npos ? 1 : std::atoi(std::string(b.substr(0, colon)).c_str()));
+            s.remove_prefix(close + 1);
+        }
+        if (s.empty() || s[0] != '=')
+            return bad("Missing \"=\" after array dimensions.");
+        s.remove_prefix(1);
+        s = strip(s);
+    }
+    if (s.empty() || s[0] != '{')
+        return bad("Array value must start with \"{\" or dimension information.");
+    // Elements and the shape they come in.
+    std::vector<std::optional<std::string>> items;
+    std::vector<int32_t> counts;   // elements per level seen in the current group
+    std::vector<int32_t> dims;
+    int depth = 0, max_depth = 0;
+    size_t i = 0;
+    bool expect_item = true;
+    std::vector<int32_t> level_count;
+    while (i < s.size())
+    {
+        const char c = s[i];
+        if (std::isspace(static_cast<unsigned char>(c)))
+        {
+            ++i;
+            continue;
+        }
+        if (c == '{')
+        {
+            ++depth;
+            max_depth = std::max(max_depth, depth);
+            if (level_count.size() < static_cast<size_t>(depth))
+                level_count.push_back(0);
+            level_count[static_cast<size_t>(depth - 1)] = 0;
+            ++i;
+            expect_item = true;
+            continue;
+        }
+        if (c == '}')
+        {
+            if (depth == 0)
+                return bad("Unexpected \"}\" character.");
+            const int32_t n = level_count[static_cast<size_t>(depth - 1)];
+            if (dims.size() < static_cast<size_t>(depth))
+                dims.resize(static_cast<size_t>(depth), -1);
+            if (dims[static_cast<size_t>(depth - 1)] == -1)
+                dims[static_cast<size_t>(depth - 1)] = n;
+            else if (dims[static_cast<size_t>(depth - 1)] != n)
+                return bad("Multidimensional arrays must have sub-arrays with matching dimensions.");
+            --depth;
+            if (depth > 0)
+                ++level_count[static_cast<size_t>(depth - 1)];
+            ++i;
+            expect_item = false;
+            if (depth == 0)
+                break;
+            continue;
+        }
+        if (c == ',')
+        {
+            ++i;
+            expect_item = true;
+            continue;
+        }
+        if (depth == 0 || !expect_item)
+            return bad("Unexpected array element.");
+        std::string v;
+        bool quoted = false;
+        if (c == '"')
+        {
+            quoted = true;
+            ++i;
+            while (i < s.size() && s[i] != '"')
+            {
+                if (s[i] == '\\' && i + 1 < s.size())
+                    ++i;
+                v += s[i++];
+            }
+            if (i >= s.size())
+                return bad("Unexpected end of input.");
+            ++i;
+        }
+        else
+        {
+            while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != '{')
+            {
+                if (s[i] == '\\' && i + 1 < s.size())
+                    ++i;
+                v += s[i++];
+            }
+            while (!v.empty() && std::isspace(static_cast<unsigned char>(v.back())))
+                v.pop_back();
+        }
+        std::string lv = v;
+        for (char& ch : lv)
+            ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+        items.push_back(!quoted && lv == "null" ? std::nullopt : std::optional<std::string>(v));
+        ++level_count[static_cast<size_t>(depth - 1)];
+        expect_item = false;
+    }
+    if (depth != 0)
+        return bad("Unexpected end of input.");
+    if (i < s.size() && !strip(s.substr(i)).empty())
+        return bad("Junk after closing right brace.");
+    if (items.empty())
+        dims.clear();
+    h.dims = dims;
+    h.lbounds.assign(dims.size(), 1);
+    for (size_t k = 0; k < given_lb.size() && k < h.lbounds.size(); ++k)
+        h.lbounds[k] = given_lb[k];
+    if (h.count() != items.size())
+        return bad("Multidimensional arrays must have sub-arrays with matching dimensions.");
+    h.nulls.assign(items.size(), false);
+    std::string body;
+    for (size_t k = 0; k < items.size(); ++k)
+    {
+        if (!items[k])
+        {
+            h.nulls[k] = true;
+            continue;
+        }
+        datum d{};
+        if (!from_text(type_ref{elem, t.typmod}, *items[k], a, d, e, tz, explicit_cast))
+            return false;
+        put_value(elem, d, body);
+    }
+    std::string enc;
+    write_head(h, enc);
+    enc += body;
+    out.s = a.own(std::move(enc));
+    return true;
+}
+
+phys phys_of(type_oid t)
+{
+    const type_info* i = type_of(t);
+    return i ? i->rep : phys::bytes;
+}
+
+void put_value(type_oid t, const datum& d, std::string& out)
+{
+    switch (phys_of(t))
+    {
+    case phys::boolean: out += static_cast<char>(d.b ? 1 : 0); break;
+    case phys::int16: put_le(out, &d.i16, 2); break;
+    case phys::int32: put_le(out, &d.i32, 4); break;
+    case phys::int64: put_le(out, &d.i64, 8); break;
+    case phys::float32: put_le(out, &d.f32, 4); break;
+    case phys::float64: put_le(out, &d.f64, 8); break;
+    case phys::interval: put_le(out, &d.iv, 16); break;
+    case phys::uuid: put_le(out, d.uuid, 16); break;
+    case phys::numeric:
+    {
+        const std::string s = d.num->text();
+        put_varint(out, s.size());
+        out += s;
+        break;
+    }
+    case phys::bytes:
+        put_varint(out, d.s.n);
+        out.append(d.s.p, d.s.n);
+        break;
+    }
+}
+
+bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
+{
+    const auto fixed = [&](void* dst, size_t n) {
+        if (at + n > s.size())
+            return false;
+        std::memcpy(dst, s.data() + at, n);
+        at += n;
+        return true;
+    };
+    switch (phys_of(t))
+    {
+    case phys::boolean:
+    {
+        uint8_t b = 0;
+        if (!fixed(&b, 1))
+            return false;
+        out.b = b != 0;
+        return true;
+    }
+    case phys::int16: return fixed(&out.i16, 2);
+    case phys::int32: return fixed(&out.i32, 4);
+    case phys::int64: return fixed(&out.i64, 8);
+    case phys::float32: return fixed(&out.f32, 4);
+    case phys::float64: return fixed(&out.f64, 8);
+    case phys::interval: return fixed(&out.iv, 16);
+    case phys::uuid: return fixed(out.uuid, 16);
+    case phys::numeric:
+    {
+        uint64_t n = 0;
+        if (!get_varint(s, at, n) || at + n > s.size())
+            return false;
+        numeric v;
+        if (!numeric::parse(s.substr(at, n), v))
+            return false;
+        at += n;
+        out.num = a.own(std::move(v));
+        return true;
+    }
+    case phys::bytes:
+    {
+        uint64_t n = 0;
+        if (!get_varint(s, at, n) || at + n > s.size())
+            return false;
+        out.s = a.copy(s.substr(at, n));
+        at += n;
+        return true;
+    }
+    }
+    return false;
+}
+
+// Skips one stored value without decoding it.
+bool skip_value(type_oid t, std::string_view s, size_t& at)
+{
+    size_t n = 0;
+    switch (phys_of(t))
+    {
+    case phys::boolean: n = 1; break;
+    case phys::int16: n = 2; break;
+    case phys::int32:
+    case phys::float32: n = 4; break;
+    case phys::int64:
+    case phys::float64: n = 8; break;
+    case phys::interval:
+    case phys::uuid: n = 16; break;
+    case phys::numeric:
+    case phys::bytes:
+    {
+        uint64_t len = 0;
+        if (!get_varint(s, at, len))
+            return false;
+        n = len;
+        break;
+    }
+    }
+    if (at + n > s.size())
+        return false;
+    at += n;
+    return true;
+}
+
+}   // namespace
+
+// ── rows ────────────────────────────────────────────────────────────────────
+
+void encode_row(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
+                std::string& out)
+{
+    put_varint(out, types.size());
+    std::string bits((types.size() + 7) / 8, '\0');
+    for (size_t i = 0; i < types.size(); ++i)
+        if (nulls[i])
+            bits[i / 8] = static_cast<char>(bits[i / 8] | (1 << (i % 8)));
+    out += bits;
+    for (size_t i = 0; i < types.size(); ++i)
+        if (!nulls[i])
+            put_value(types[i].oid, values[i], out);
+}
+
+bool decode_row(std::span<const type_ref> types, std::string_view row, std::span<const uint16_t> want, arena& a,
+                std::span<datum> values, std::span<bool> nulls)
+{
+    size_t at = 0;
+    uint64_t n = 0;
+    if (!get_varint(row, at, n) || (n + 7) / 8 > row.size() - at)
+        return false;
+    const size_t bits_at = at;
+    at += (n + 7) / 8;
+    const auto is_null = [&](size_t i) { return (static_cast<uint8_t>(row[bits_at + i / 8]) >> (i % 8)) & 1; };
+    // The stored columns in order; a column added after the row was written reads as NULL here (its missing value is
+    // the caller's).
+    std::vector<int> slot(types.size(), -1);
+    for (size_t w = 0; w < want.size(); ++w)
+        if (want[w] < types.size())
+            slot[want[w]] = static_cast<int>(w);
+    for (size_t w = 0; w < want.size(); ++w)
+        nulls[w] = true;
+    size_t last = 0;
+    for (const uint16_t w : want)
+        last = std::max<size_t>(last, w + 1u);
+    for (size_t i = 0; i < std::min<size_t>(n, last); ++i)
+    {
+        const bool null = is_null(i);
+        if (slot[i] < 0)
+        {
+            if (!null && i < types.size() && !skip_value(types[i].oid, row, at))
+                return false;
+            continue;
+        }
+        const auto w = static_cast<size_t>(slot[i]);
+        nulls[w] = null;
+        if (!null && !get_value(types[i].oid, row, at, a, values[w]))
+            return false;
+    }
+    return true;
+}
+
+void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
+                std::span<const bool> desc, std::string& out)
+{
+    for (size_t i = 0; i < types.size(); ++i)
+    {
+        const bool d = i < desc.size() && desc[i];
+        if (nulls[i])
+        {
+            keys::put_null(out, d);
+            continue;
+        }
+        const datum& v = values[i];
+        switch (phys_of(types[i].oid))
+        {
+        case phys::boolean: keys::put_bool(out, v.b, d); break;
+        case phys::int16: keys::put_int(out, v.i16, d); break;
+        case phys::int32:
+            keys::put_int(out, types[i].oid == types::oid ? static_cast<int64_t>(static_cast<uint32_t>(v.i32)) : v.i32, d);
+            break;
+        case phys::int64: keys::put_int(out, v.i64, d); break;
+        case phys::float32: keys::put_float(out, v.f32, d); break;
+        case phys::float64: keys::put_float(out, v.f64, d); break;
+        case phys::numeric: keys::put_numeric(out, v.num->text(), d); break;
+        case phys::interval: keys::put_interval(out, v.iv.micros, v.iv.days, v.iv.months, d); break;
+        case phys::uuid: keys::put_uuid(out, v.uuid, d); break;
+        case phys::bytes:
+            // bpchar compares without its trailing blanks.
+            if (types[i].oid == types::bpchar)
+            {
+                std::string_view s = v.s.view();
+                while (!s.empty() && s.back() == ' ')
+                    s.remove_suffix(1);
+                keys::put_bytes(out, s, d);
+            }
+            else
+                keys::put_bytes(out, v.s.view(), d);
+            break;
+        }
+    }
+}
+
+// ── order and hash ──────────────────────────────────────────────────────────
+
+namespace
+{
+
+int cmp3(auto a, auto b) { return a < b ? -1 : a > b ? 1 : 0; }
+
+// Postgres' float order: NaN after everything and equal to itself, -0 equal to 0.
+int float_cmp(double a, double b)
+{
+    const bool na = std::isnan(a), nb = std::isnan(b);
+    if (na || nb)
+        return na && nb ? 0 : na ? 1 : -1;
+    return cmp3(a, b);
+}
+
+uint64_t mix(uint64_t h)
+{
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33;
+    return h;
+}
+
+uint64_t hash_bytes(std::string_view s)
+{
+    uint64_t h = 1469598103934665603ULL;
+    for (const char c : s)
+        h = (h ^ static_cast<uint8_t>(c)) * 1099511628211ULL;
+    return mix(h);
+}
+
+std::string_view unpad(bytes_view v)
+{
+    std::string_view s = v.view();
+    while (!s.empty() && s.back() == ' ')
+        s.remove_suffix(1);
+    return s;
+}
+
+}   // namespace
+
+int compare(type_oid t, const datum& a, const datum& b)
+{
+    if (t == types::bpchar)
+    {
+        const int c = unpad(a.s).compare(unpad(b.s));
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
+    }
+    if (t == types::oid)
+        return cmp3(static_cast<uint32_t>(a.i32), static_cast<uint32_t>(b.i32));
+    const type_info* info = type_of(t);
+    if (info && info->cat == category::array)
+    {
+        // Element by element, then the shorter first, as Postgres' array_cmp.
+        array_head ha, hb;
+        size_t pa = 0, pb = 0;
+        read_head(a.s.view(), ha, pa);
+        read_head(b.s.view(), hb, pb);
+        arena ar;
+        const size_t na = ha.count(), nb = hb.count();
+        for (size_t i = 0; i < std::min(na, nb); ++i)
+        {
+            if (ha.nulls[i] || hb.nulls[i])
+            {
+                if (ha.nulls[i] != hb.nulls[i])
+                    return ha.nulls[i] ? 1 : -1;
+                continue;
+            }
+            datum x{}, y{};
+            get_value(info->element, a.s.view(), pa, ar, x);
+            get_value(info->element, b.s.view(), pb, ar, y);
+            if (const int c = compare(info->element, x, y))
+                return c;
+        }
+        return cmp3(na, nb);
+    }
+    switch (phys_of(t))
+    {
+    case phys::boolean: return cmp3(a.b, b.b);
+    case phys::int16: return cmp3(a.i16, b.i16);
+    case phys::int32: return cmp3(a.i32, b.i32);
+    case phys::int64: return cmp3(a.i64, b.i64);
+    case phys::float32: return float_cmp(a.f32, b.f32);
+    case phys::float64: return float_cmp(a.f64, b.f64);
+    case phys::numeric: return a.num->compare(*b.num);
+    case phys::interval: return dt::interval_compare(a.iv, b.iv);
+    case phys::uuid: return cmp3(std::memcmp(a.uuid, b.uuid, 16), 0);
+    case phys::bytes:
+    {
+        const int c = a.s.view().compare(b.s.view());
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
+    }
+    }
+    return 0;
+}
+
+uint64_t hash(type_oid t, const datum& d)
+{
+    if (t == types::bpchar)
+        return hash_bytes(unpad(d.s));
+    switch (phys_of(t))
+    {
+    case phys::boolean: return mix(d.b ? 1 : 0);
+    case phys::int16: return mix(static_cast<uint64_t>(static_cast<int64_t>(d.i16)));
+    case phys::int32: return mix(static_cast<uint64_t>(static_cast<int64_t>(d.i32)));
+    case phys::int64: return mix(static_cast<uint64_t>(d.i64));
+    case phys::float32:
+    case phys::float64:
+    {
+        double v = phys_of(t) == phys::float32 ? d.f32 : d.f64;
+        if (v == 0)
+            v = 0;   // -0 hashes as 0
+        if (std::isnan(v))
+            return mix(0x7ff8000000000000ULL);
+        uint64_t bits = 0;
+        std::memcpy(&bits, &v, 8);
+        return mix(bits);
+    }
+    case phys::numeric: return hash_bytes(d.num->canonical().text());
+    case phys::interval:
+    {
+        const __int128 span = static_cast<__int128>(d.iv.months) * 30 * dt::usecs_per_day +
+                              static_cast<__int128>(d.iv.days) * dt::usecs_per_day + d.iv.micros;
+        return mix(static_cast<uint64_t>(span) ^ static_cast<uint64_t>(span >> 64));
+    }
+    case phys::uuid: return hash_bytes(std::string_view(reinterpret_cast<const char*>(d.uuid), 16));
+    case phys::bytes: return hash_bytes(d.s.view());
+    }
+    return 0;
+}
+
+// ── floats ──────────────────────────────────────────────────────────────────
 
 namespace
 {

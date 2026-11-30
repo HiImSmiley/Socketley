@@ -58,6 +58,14 @@ public:
     numeric floor() const;
     int sign() const;
 
+    // power, sqrt, exp, ln and log(base, x) with Postgres' result scales; false with the SQLSTATE and message in
+    // `state` and `msg` for what Postgres refuses (2201E, 2201F, 22003, 22012).
+    static bool power(const numeric& b, const numeric& e, numeric& out, std::string& state, std::string& msg);
+    static bool sqrt(const numeric& x, numeric& out, std::string& state, std::string& msg);
+    static bool exp(const numeric& x, numeric& out, std::string& state, std::string& msg);
+    static bool ln(const numeric& x, numeric& out, std::string& state, std::string& msg);
+    static bool log(const numeric& base, const numeric& x, numeric& out, std::string& state, std::string& msg);
+
     // numeric(p, s): rounded to s, then refused past p digits (22003 with Postgres' detail in `why`).
     bool apply_typmod(int precision, int scale, std::string& why);
 
@@ -81,6 +89,14 @@ private:
     // The decimal exponent of the leading digit and the leading base-10000 digit, as Postgres' select_div_scale sees
     // its operands.
     void weight10000(int& weight, int& first) const;
+    // The value's base-10000 digits as Postgres keeps them (no leading or trailing zero digits) and its weight.
+    void nbase_digits(int& weight, std::vector<int>& digits) const;
+    // A finite value's sqrt, exp and ln, correctly rounded to `scale` digits.
+    static numeric sqrt_at(const numeric& x, int32_t scale);
+    static bool exp_at(const numeric& x, int32_t scale, numeric& out);
+    static numeric ln_at(const numeric& x, int32_t scale);
+    static int estimate_ln_dweight(const numeric& x);
+    static bool power_int(const numeric& b, int64_t e, int32_t e_scale, numeric& out, std::string& state, std::string& msg);
     // Rescales a finite value to `scale` digits, rounding half away from zero or truncating.
     numeric rescale(int32_t scale, bool round) const;
 

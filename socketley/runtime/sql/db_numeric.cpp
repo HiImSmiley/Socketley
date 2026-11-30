@@ -224,6 +224,45 @@ bool numeric::parse(std::string_view s, numeric& out, bool* overflow)
     }
     if (lower_is(body, "infinity") || lower_is(body, "inf"))
         return out = special(neg ? kind::neg_inf : kind::pos_inf), true;
+    // 0x, 0o and 0b integers, as Postgres 16 reads them.
+    if (body.size() > 2 && body[0] == '0' && (std::tolower(static_cast<unsigned char>(body[1])) == 'x' ||
+                                              std::tolower(static_cast<unsigned char>(body[1])) == 'o' ||
+                                              std::tolower(static_cast<unsigned char>(body[1])) == 'b'))
+    {
+        const int radix = std::tolower(static_cast<unsigned char>(body[1])) == 'x' ? 16
+                        : std::tolower(static_cast<unsigned char>(body[1])) == 'o' ? 8 : 2;
+        limbs mag;
+        bool any = false;
+        for (size_t k = 2; k < body.size(); ++k)
+        {
+            const char c = body[k];
+            if (c == '_' && any && k + 1 < body.size() && body[k + 1] != '_')
+                continue;
+            const int d = std::isdigit(static_cast<unsigned char>(c)) ? c - '0'
+                        : (std::tolower(static_cast<unsigned char>(c)) >= 'a' && std::tolower(static_cast<unsigned char>(c)) <= 'f')
+                            ? std::tolower(static_cast<unsigned char>(c)) - 'a' + 10 : -1;
+            if (d < 0 || d >= radix)
+                return false;
+            // mag = mag * radix + d
+            uint64_t carry = static_cast<uint64_t>(d);
+            for (uint32_t& x : mag)
+            {
+                const uint64_t v = static_cast<uint64_t>(x) * static_cast<uint64_t>(radix) + carry;
+                x = static_cast<uint32_t>(v % base);
+                carry = v / base;
+            }
+            while (carry)
+            {
+                mag.push_back(static_cast<uint32_t>(carry % base));
+                carry /= base;
+            }
+            any = true;
+        }
+        if (!any)
+            return false;
+        out = make(neg, std::move(mag), 0);
+        return true;
+    }
     std::string digits;
     int32_t frac = 0;
     size_t i = 0;

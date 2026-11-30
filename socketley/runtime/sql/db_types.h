@@ -87,6 +87,13 @@ struct type_info
 
 // The type of an OID: a built-in one, or (for enums and their arrays) one db_catalog registered; null for none.
 const type_info* type_of(type_oid t);
+// A built-in type by pg_type.typname (int4, varchar, timestamptz, _int4 for int4[]); null for any other name.
+const type_info* type_by_name(std::string_view typname);
+// The typmod of a type name's modifiers, as Postgres' typmodin functions make it: varchar(n) and bpchar(n), numeric(p
+// [, s]), time, timetz, timestamp and timestamptz (p), interval with its `interval_fields` ("day to second", empty
+// for none) and an optional precision; -1 for no modifiers.  False with 22023 for a value out of bounds, 42601 for a
+// type that takes none.
+int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view interval_fields, db_error& err);
 // Registers a user type (an enum and its array) for this process; db_catalog calls it when it loads or makes one.
 void register_type(const type_info& t, std::vector<std::string> enum_labels = {});
 // An enum's labels in their order.
@@ -148,6 +155,12 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz = null
 // A value from its text form, as the type's input function reads it, then held to the typmod: 22P02, 22003, 22007,
 // 22008, 22001 (a varchar too long) as Postgres refuses it.
 bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& err, const zone* tz = nullptr);
+// The same as an explicit cast to `t` reads a literal: varchar(n) and char(n) cut past n instead of refusing.
+bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& err, const zone* tz, bool explicit_cast);
+
+// varchar(n) and bpchar(n) holding a value: past n characters 22001, unless the rest is blanks or the cast is explicit
+// (then cut); bpchar padded to n.
+bool hold_string(type_ref t, std::string& s, db_error& err, bool explicit_cast);
 
 // Sorting and hashing as Postgres' btree and hash opclasses do: -1, 0, 1 (text in byte order, the C collation;
 // numeric 12.5 equal to 12.50 and hashed alike; NaN after everything).
@@ -202,6 +215,11 @@ struct cast_info
 const cast_info* find_cast(type_oid from, type_oid to);
 // Whether `from` may become `to` in `context` (find_cast's context reaching it, or the same type).
 bool can_coerce(type_oid from, type_oid to, cast_context context);
+// The type COALESCE, CASE, UNION, VALUES, ARRAY[], GREATEST and LEAST give their inputs, Postgres' select_common_type:
+// the first known type, moved to a later one of its category that it casts to implicitly and that does not cast
+// back; text when all are unknown.  False with 42804 "<context> types x and y cannot be matched" for two categories,
+// or 42846 for an input that does not cast to it.
+bool common_type(std::span<const type_oid> inputs, std::string_view context, type_oid& out, db_error& err);
 
 // ── operators and functions ─────────────────────────────────────────────────
 
@@ -248,6 +266,7 @@ struct resolved
 {
     const func_info* func{nullptr};
     std::vector<const cast_info*> casts;
+    std::vector<type_oid> args;        // the type each argument becomes, an unknown literal's too
     type_ref result;
 };
 

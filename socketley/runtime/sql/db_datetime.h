@@ -48,6 +48,17 @@ inline constexpr int64_t usecs_per_sec = 1000000LL;
 inline constexpr int32_t date_neg_inf = INT32_MIN, date_pos_inf = INT32_MAX;
 inline constexpr int64_t ts_neg_inf = INT64_MIN, ts_pos_inf = INT64_MAX;
 
+// Postgres' infinite intervals (since 17): every field at its bound.
+inline constexpr interval_v interval_pos_inf{INT64_MAX, INT32_MAX, INT32_MAX};
+inline constexpr interval_v interval_neg_inf{INT64_MIN, INT32_MIN, INT32_MIN};
+// 1 for infinity, -1 for -infinity, 0 for a finite interval.
+inline int interval_infinite(const interval_v& iv)
+{
+    if (iv.micros == INT64_MAX && iv.days == INT32_MAX && iv.months == INT32_MAX)
+        return 1;
+    return iv.micros == INT64_MIN && iv.days == INT32_MIN && iv.months == INT32_MIN ? -1 : 0;
+}
+
 struct ymd
 {
     int64_t y;   // astronomical: 0 is 1 BC
@@ -95,6 +106,8 @@ interval_v subtract(int64_t a, int64_t b);
 // Interval comparison as Postgres: months as 30 days, days as 24 hours.
 int interval_compare(const interval_v& a, const interval_v& b);
 interval_v interval_add(const interval_v& a, const interval_v& b);
+// interval_pl: false past the range or for infinity plus -infinity (22008).
+bool interval_add(const interval_v& a, const interval_v& b, interval_v& out);
 interval_v interval_neg(const interval_v& a);
 bool interval_mul(const interval_v& a, double f, interval_v& out);
 // justify_hours, justify_days, justify_interval.
@@ -107,6 +120,9 @@ int32_t interval_typmod(std::string_view fields, int32_t precision);
 interval_v age(int64_t a, int64_t b, const zone* tz);
 // date_trunc(field, ts) in `tz` (null for timestamp); false for a field it does not know (22023).
 bool trunc(std::string_view field, int64_t ts, const zone* tz, int64_t& out, db_error& err);
+// date_trunc(field, interval): the fields below the unit cleared; false for a unit it does not know (22023) or one
+// it does not truncate to (0A000).
+bool trunc_interval(std::string_view field, const interval_v& iv, interval_v& out, db_error& err);
 // extract(field from ts) as numeric's text; `w` says what the value is.
 bool extract(std::string_view field, what w, int64_t v, const zone* tz, std::string& out, db_error& err);
 bool extract_interval(std::string_view field, const interval_v& iv, std::string& out, db_error& err);
