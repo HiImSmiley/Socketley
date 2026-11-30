@@ -82,48 +82,38 @@ for mode in session:$PS transaction:$PT; do
     ok "$(md5sum < "$T/out.$name.tsv" | cut -c1-32)" "$WANT" "$name: COPY TO STDOUT gives back the file byte for byte"
 done
 
-# CopyFail from the client: psycopg raises inside the copy block, which sends CopyFail.
-python3 - "$PT" "$PGP" "$PG_SOCK" <<'PY' > "$T/fail.out" 2>&1
-import sys, os, signal, socket, time, psycopg
+# CopyFail and a cut written by hand (psycopg turns a CopyFail into the caller's own exception), then BEGIN; COPY;
+# ROLLBACK through psycopg.
+PYTHONPATH="$HERE" python3 - "$PT" "$PGP" "$PG_SOCK" <<'PY' > "$T/fail.out" 2>&1
+import sys, time, psycopg
+from lib_sql_pg import Raw
 port, pgp, sock = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=app sslmode=disable"
 direct = psycopg.connect(f"host={sock} port={pgp} user=postgres password=postgres dbname=app", autocommit=True)
 def say(k, v): print(k, v, flush=True)
 direct.execute("TRUNCATE big")
-c = psycopg.connect(dsn, autocommit=True)
-try:
-    with c.cursor().copy("COPY big FROM STDIN") as cp:
-        for i in range(1000):
-            cp.write_row((i, "y" * 100))
-        raise RuntimeError("client gives up")
-except Exception as e:
-    say("copyfail_error", type(e).__name__)
+c = Raw(port, "app", "app-pw", "app")
+rows = [f"{i}\t{'y' * 100}\n".encode() for i in range(1000)]
+say("copyfail_error", c.copy_in("COPY big FROM STDIN", rows, fail="client gives up"))
 say("copyfail_rows", direct.execute("SELECT count(*) FROM big").fetchone()[0])
-say("copyfail_then", c.execute("SELECT 'served'").fetchone()[0])
-
-# BEGIN; COPY; ROLLBACK
-with c.transaction(force_rollback=True):
-    with c.cursor().copy("COPY big FROM STDIN") as cp:
+r, err = c.query("SELECT 'served'")
+say("copyfail_then", r[0][0] if r else err)
+c.close()
+p = psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname=app sslmode=disable", autocommit=True)
+with p.transaction(force_rollback=True):
+    with p.cursor().copy("COPY big FROM STDIN") as cp:
         for i in range(500):
             cp.write_row((i, "z"))
 say("rollback_rows", direct.execute("SELECT count(*) FROM big").fetchone()[0])
-
-# a client that vanishes half way through a COPY: its socket cut under psycopg once the rows are on the wire
-v = psycopg.connect(dsn, autocommit=True)
-cp = v.cursor().copy("COPY big FROM STDIN").__enter__()
-for i in range(2000):
-    cp.write_row((i, "w" * 50))
-socket.socket(fileno=os.dup(v.pgconn.socket)).shutdown(socket.SHUT_RDWR)
+v = Raw(port, "app", "app-pw", "app")
+v.copy_in("COPY big FROM STDIN", [f"{i}\t{'w' * 50}\n".encode() for i in range(2000)], cut=True)
 time.sleep(1.0)
 say("vanished_rows", direct.execute("SELECT count(*) FROM big").fetchone()[0])
-try:
-    with psycopg.connect(dsn, autocommit=True, connect_timeout=5) as n:
-        say("vanished_then", n.execute("SELECT 'served'").fetchone()[0])
-except Exception as e:
-    say("vanished_then", repr(e)[:120])
+n = Raw(port, "app", "app-pw", "app")
+r, err = n.query("SELECT 'served'")
+say("vanished_then", r[0][0] if r else err)
 PY
 v() { sed -n "s/^$1 //p" "$T/fail.out" | head -1; }
-ok "$(v copyfail_error)" "QueryCanceled" "a CopyFail comes back to the client as Postgres's error (57014)"
+ok "$(v copyfail_error)" "57014" "a CopyFail comes back to the client as Postgres's error (57014)"
 ok "$(v copyfail_rows)" "0" "and none of its rows are kept"
 ok "$(v copyfail_then)" "served" "and the server serves the client's next statement"
 ok "$(v rollback_rows)" "0" "a COPY inside a rolled-back transaction keeps nothing"

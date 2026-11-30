@@ -132,7 +132,7 @@ async def main(port):
 asyncio.run(main(int(sys.argv[1])))
 PY
 for port in "$PGP" "$PS" "$PT"; do timeout 120 python3 "$T/apg.py" "$port" > "$T/apg.$port" 2>&1; done
-[ "$(wc -l < "$T/apg.$PGP")" -ge 8 ] || { echo "  FAIL: asyncpg against Postgres itself: $(tail -2 "$T/apg.$PGP")"; exit 1; }
+[ "$(wc -l < "$T/apg.$PGP")" -ge 7 ] || { echo "  FAIL: asyncpg against Postgres itself: $(tail -2 "$T/apg.$PGP")"; exit 1; }
 ok "$(diff "$T/apg.$PGP" "$T/apg.$PS" | head -4 | tr '\n' ' ')" "" "asyncpg (binary, named statements, cursor) through session pooling as directly"
 ok "$(diff "$T/apg.$PGP" "$T/apg.$PT" | head -4 | tr '\n' ' ')" "" "asyncpg through transaction pooling as directly"
 

@@ -114,15 +114,7 @@ case "$R" in *"password authentication failed"*) ok refused refused "a wrong pas
 R=$(sql_psql "$P" nobody x app 'SELECT 1')
 case "$R" in *"password authentication failed"*|*"authentication failed"*) ok refused refused "a user not in --users is refused alike";;
              *) ok "$R" "authentication failed" "an unknown user";; esac
-R=$(python3 - "$P" <<'PY' 2>&1
-import sys, psycopg
-try:
-    psycopg.connect(f"host=127.0.0.1 port={sys.argv[1]} user=app password=bad dbname=app sslmode=disable")
-    print("let in")
-except psycopg.OperationalError as e:
-    print(getattr(e, "sqlstate", None) or str(e).split("\n")[0])
-PY
-)
+R=$(PYTHONPATH="$HERE" python3 -c "from lib_sql_pg import Raw; print(Raw($P, 'app', 'bad', 'app').refused)" 2>&1)
 ok "$R" "28P01" "and the refusal carries SQLSTATE 28P01"
 
 # ── pgbench ────────────────────────────────────────────────────────────────
