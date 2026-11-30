@@ -4,6 +4,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cstdlib>
+#include <cstring>
 
 namespace socketley::sql::db
 {
@@ -375,7 +376,17 @@ copy_reader::result copy_reader::text_row(std::vector<std::optional<std::string>
     const char* const nl_found = "literal newline found in data";
     const char* const nl_hint = "Use \"\\n\" to represent newline.";
     size_t end = std::string::npos, next = 0;
-    for (size_t i = m_at; i < m_buf.size(); ++i)
+    size_t i = m_at;
+    // Most lines hold no backslash and no CR: memchr finds their end at once.
+    if (m_eol != eol::cr && m_eol != eol::crnl)
+    {
+        const char* const base = m_buf.data();
+        const void* nl = std::memchr(base + m_at, '\n', m_buf.size() - m_at);
+        const size_t stop = nl ? static_cast<size_t>(static_cast<const char*>(nl) - base) : m_buf.size();
+        if (!std::memchr(base + m_at, '\\', stop - m_at) && !std::memchr(base + m_at, '\r', stop - m_at))
+            i = stop;
+    }
+    for (; i < m_buf.size(); ++i)
     {
         const char c = m_buf[i];
         if (c == '\\')
