@@ -17,6 +17,11 @@
 #include "db_txn.h"
 #include "db_types.h"
 
+namespace socketley
+{
+class file_io;
+}
+
 namespace socketley::sql::db
 {
 
@@ -480,6 +485,9 @@ struct plan
     std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
 };
 
+// The bytes every statement of the process spilled to temp files so far (metrics, EXPLAIN ANALYZE).
+uint64_t spill_bytes_written();
+
 // ── index entries ───────────────────────────────────────────────────────────
 
 // A secondary index's entry for a table row, as db_exec writes and reads it and as CREATE INDEX builds it: the key is
@@ -514,6 +522,7 @@ struct exec_options
     std::function<uint64_t()> now_us;     // the clock of the budget and of statement_timeout
     uint64_t deadline_us{0};              // statement_timeout: 57014 past it, 0 for none
     std::function<void(std::function<void()>)> later;   // runs a parked statement again on a later loop turn
+    socketley::file_io* io{nullptr};      // the spill files' reads and writes on the ring; none: plain calls
 };
 
 // A statement being run: start() runs it as far as it goes in this turn; `done` runs once, with the row count or the

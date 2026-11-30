@@ -243,6 +243,9 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
 void statement_run::cancel()
 {
     m->e.cancelled = true;
+    // A statement waiting (a lock, a page) ends now, not when its wait would have ended.
+    if (!m->running && !m->finished && m->root)
+        m->e.wake();
 }
 
 }   // namespace socketley::sql::db

@@ -5,6 +5,7 @@
 #include "doctest.h"
 
 #include <algorithm>
+#include <array>
 #include <map>
 #include <cstdio>
 #include <cstdlib>
@@ -261,6 +262,8 @@ struct fixture
     }
 
     // A statement run in a transaction of its own; its rows, its tag, or its SQLSTATE.
+    uint64_t work_mem = 64u << 20;
+
     std::string run(const std::string& sql)
     {
         std::vector<ast::statement_ptr> stmts;
@@ -284,6 +287,8 @@ struct fixture
         db::eval_context cx{nullptr, &utc, 1000, 1};
         cx.host = &host;
         db::exec_options eo;
+        eo.work_mem = work_mem;
+        eo.temp_dir = "/tmp";
         bool done = false;
         db::db_error result;
         uint64_t count = 0;
@@ -348,6 +353,88 @@ void run_all(double wait_chance)
 }   // namespace
 
 TEST_CASE("statements answer as Postgres does") { run_all(0.0); }
+
+TEST_CASE("an aggregate past work_mem spills its new groups' rows to partitions and aggregates them after")
+{
+    for (const double w : {0.0, 0.3})
+    {
+        fixture f(w);
+        const std::string q = "SELECT g % 2003, count(*), sum(g), min(g::text), string_agg((g % 7)::text, '' ORDER BY g), "
+                              "count(DISTINCT g % 5) FROM generate_series(1, 30000) g GROUP BY 1 ORDER BY 1";
+        const std::string in_memory = f.run(q);
+        f.work_mem = 32 << 10;
+        const uint64_t before = db::spill_bytes_written();
+        CHECK(f.run(q) == in_memory);
+        CHECK(db::spill_bytes_written() > before);
+        CHECK(std::count(in_memory.begin(), in_memory.end(), '\n') == 2002);
+    }
+}
+
+TEST_CASE("a statement waiting on a row lock ends with 57014 when it is cancelled")
+{
+    fixture f(0.0);
+    REQUIRE(f.run("INSERT INTO t VALUES (100, 1, 'x', 1)") == "INSERT 0 1");
+    // Another transaction holds the row; the update waits on its lock until the cancel.
+    auto holder = f.mgr.begin(2, {});
+    REQUIRE(!holder->statement_begin());
+    bool locked = false;
+    std::string key;
+    const db::type_ref i4{db::types::int4, -1};
+    db::datum id{};
+    id.i32 = 100;
+    const bool no[1] = {false};
+    db::encode_key(std::span<const db::type_ref>(&i4, 1), std::span<const db::datum>(&id, 1), no, no, key);
+    const db::relation_desc* rel = f.view->relation(db::public_namespace, "t");
+    REQUIRE(rel);
+    holder->lock_row(rel->tree, key, db::row_mode::update, db::lock_wait::block,
+                     [&](db::txn::lock_outcome o) { locked = o.k == db::txn::lock_outcome::kind::ok; });
+    f.settle();
+    REQUIRE(locked);
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    REQUIRE(ast::parse("UPDATE t SET k = 2 WHERE id = 100", stmts, pe));
+    std::unique_ptr<db::query> q;
+    db::bind_error be;
+    REQUIRE(db::bind(*stmts[0], f.bcx, q, be));
+    db::plan_options o;
+    o.bind = &f.bcx;
+    db::plan pl;
+    db::plan_error err;
+    REQUIRE(db::make_plan(*q, o, pl, err));
+    auto t = f.mgr.begin(1, {});
+    collect out(&f.utc);
+    db::eval_context cx{nullptr, &f.utc, 1000, 1};
+    db::statement_run sr(pl, *t, {}, cx, db::exec_options{}, out);
+    bool done = false;
+    db::db_error result;
+    sr.start([&](db::db_error e, uint64_t) {
+        done = true;
+        result = std::move(e);
+    });
+    f.settle();
+    CHECK_FALSE(done);   // waiting on the row's lock
+    sr.cancel();
+    f.settle();
+    CHECK(done);
+    CHECK(result.sqlstate == "57014");
+    t->rollback();
+    holder->rollback();
+}
+
+TEST_CASE("a sort past work_mem spills sorted runs and merges them into the same order")
+{
+    for (const double w : {0.0, 0.3})
+    {
+        fixture f(w);
+        const std::string q = "SELECT g, (g * 7919) % 3001 FROM generate_series(1, 3000) g ORDER BY (g * 7919) % 3001 DESC, g";
+        const std::string in_memory = f.run(q);
+        f.work_mem = 16 << 10;
+        const uint64_t before = db::spill_bytes_written();
+        CHECK(f.run(q) == in_memory);
+        CHECK(db::spill_bytes_written() > before);
+        CHECK(in_memory.substr(0, 9) == "1913|3000");
+    }
+}
 
 TEST_CASE("sequences give each value once, from blocks reserved before they are given; tables without a key have row ids")
 {

@@ -207,6 +207,26 @@ struct checkpoint_awaiter
     void await_resume() const noexcept {}
 };
 
+// A temporary file a sort or an aggregate spills to past work_mem: unnamed in temp_dir, gone when closed; written
+// at its end, read anywhere, through the ring when the statement has one.
+class spill_file
+{
+public:
+    explicit spill_file(env& e) : m_e(e) {}
+    ~spill_file();
+    spill_file(const spill_file&) = delete;
+    spill_file& operator=(const spill_file&) = delete;
+    task<bool> append(std::string bytes, uint64_t& at);
+    task<bool> read(uint64_t off, uint32_t len, std::string& out);
+    uint64_t size() const { return m_size; }
+
+private:
+    task<bool> open();
+    env& m_e;
+    int m_fd{-1};
+    uint64_t m_size{0};
+};
+
 // Program evaluation: the registers of one program, kept between batches.
 struct evaluator
 {

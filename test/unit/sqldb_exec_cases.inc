@@ -76,6 +76,7 @@ static const exec_case exec_cases[] = {
     {"SELECT * FROM unnest(ARRAY['a', NULL, 'b']) WITH ORDINALITY u(v, o) ORDER BY o", "a|1\nNULL|2\nb|3"},
     {"SELECT * FROM jsonb_array_elements_text('[1, \"x\", null]') ORDER BY 1", "1\nx\nNULL"},
     {"SELECT string_agg(v, ',' ORDER BY id), array_agg(id ORDER BY id DESC), count(DISTINCT k) FROM t", "conflict!,dd,e,new|{7,5,4,2}|4"},
+    {"SELECT string_agg(v, ',' ORDER BY k DESC, id), array_agg(v ORDER BY n NULLS FIRST, id) FROM t", "new,e,dd,conflict!|{e,conflict!,new,dd}"},
     {"SELECT count(*) FILTER (WHERE k > 50), sum(k) FILTER (WHERE v IS NOT NULL) FROM t", "2|153"},
     {"SELECT jsonb_agg(id ORDER BY id), json_agg(v ORDER BY id) FROM t", "[2, 4, 5, 7]|[\"conflict!\", \"dd\", \"e\", \"new\"]"},
     {"SELECT k % 2, count(*) FROM t GROUP BY k % 2 ORDER BY 1", "0|1\n1|3"},

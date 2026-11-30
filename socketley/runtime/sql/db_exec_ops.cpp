@@ -617,16 +617,171 @@ eval_status key_batch(const std::vector<sort_key>& keys, const batch& b, const r
     return eval_status::ok;
 }
 
+// The bytes a buffer of rows takes, its values and their vectors.
+size_t held(const row_buffer& b, const keyed& k)
+{
+    const size_t cols = b.rows.empty() ? 0 : b.rows.front().size() + (k.k.empty() ? 0 : k.k.front().size());
+    return b.a.bytes() + k.a.bytes() + b.rows.size() * (cols * 24 + 96);
+}
+
+void put_varint(std::string& out, uint64_t v)
+{
+    while (v >= 0x80)
+    {
+        out += static_cast<char>((v & 0x7f) | 0x80);
+        v >>= 7;
+    }
+    out += static_cast<char>(v);
+}
+
+// A sorted run written to the spill file: where it starts and how many bytes it has.
+struct sort_run
+{
+    uint64_t at{0}, bytes{0};
+};
+
+// The rows of a buffer in order, each its keys then its columns as a stored row behind its length, written as one run.
+task<bool> write_run(spill_file& f, const std::vector<sort_key>& keys, const std::vector<type_ref>& cols,
+                     row_buffer& buf, keyed& kk, std::vector<sort_run>& runs)
+{
+    std::vector<size_t> order(buf.rows.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::stable_sort(order.begin(), order.end(),
+                     [&](size_t x, size_t y) { return compare_keys(keys, kk.k[x], kk.kn[x], kk.k[y], kk.kn[y]) < 0; });
+    std::vector<type_ref> types;
+    for (const sort_key& k : keys)
+        types.push_back(k.expr.type);
+    types.insert(types.end(), cols.begin(), cols.end());
+    sort_run run;
+    std::string chunk;
+    bool first = true;
+    const std::unique_ptr<bool[]> nb(new bool[types.size() + 1]);
+    std::vector<datum> vals(types.size());
+    for (const size_t i : order)
+    {
+        for (size_t c = 0; c < keys.size(); ++c)
+        {
+            vals[c] = kk.k[i][c];
+            nb[c] = kk.kn[i][c];
+        }
+        for (size_t c = 0; c < cols.size(); ++c)
+        {
+            vals[keys.size() + c] = buf.rows[i][c];
+            nb[keys.size() + c] = buf.nulls[i][c];
+        }
+        std::string row;
+        encode_row(types, vals, std::span<const bool>(nb.get(), types.size()), row);
+        put_varint(chunk, row.size());
+        chunk += row;
+        if (chunk.size() >= (1u << 20))
+        {
+            uint64_t at = 0;
+            if (!co_await f.append(std::move(chunk), at))
+                co_return false;
+            if (first)
+                run.at = at;
+            first = false;
+            chunk.clear();
+        }
+    }
+    if (!chunk.empty() || first)
+    {
+        uint64_t at = 0;
+        if (!co_await f.append(std::move(chunk), at))
+            co_return false;
+        if (first)
+            run.at = at;
+    }
+    run.bytes = f.size() - run.at;
+    runs.push_back(run);
+    buf.clear();
+    kk.k.clear();
+    kk.kn.clear();
+    kk.a.clear();
+    co_return true;
+}
+
+// One run read back in blocks, its current row decoded.
+struct run_reader
+{
+    sort_run run;
+    uint64_t read{0};          // bytes of the run fetched so far
+    std::string block;
+    size_t pos{0};
+    std::vector<datum> vals;
+    std::vector<bool> nulls;
+    arena a;
+    bool has{false};
+};
+
+task<bool> advance(env& e, spill_file& f, run_reader& r, const std::vector<type_ref>& types)
+{
+    r.has = false;
+    r.a.clear();
+    for (;;)
+    {
+        // A whole record in the block: its length, then its bytes.
+        uint64_t len = 0;
+        size_t p = r.pos;
+        bool have_len = false;
+        for (int shift = 0; shift < 64 && p < r.block.size(); shift += 7)
+        {
+            const auto b = static_cast<uint8_t>(r.block[p++]);
+            len |= uint64_t{static_cast<uint8_t>(b & 0x7f)} << shift;
+            if (!(b & 0x80))
+            {
+                have_len = true;
+                break;
+            }
+        }
+        if (have_len && p + len <= r.block.size())
+        {
+            std::vector<uint16_t> all(types.size());
+            std::iota(all.begin(), all.end(), uint16_t{0});
+            r.vals.assign(types.size(), datum{});
+            const std::unique_ptr<bool[]> nb(new bool[types.size() + 1]);
+            if (!decode_row(types, std::string_view(r.block).substr(p, len), all, r.a, r.vals,
+                            std::span<bool>(nb.get(), types.size())))
+            {
+                e.fail("XX001", "a spilled row that does not decode");
+                co_return false;
+            }
+            r.nulls.assign(nb.get(), nb.get() + types.size());
+            r.pos = p + len;
+            r.has = true;
+            co_return true;
+        }
+        if (r.read >= r.run.bytes)
+            co_return true;   // the run is through
+        // The rest of the block kept, the next part of the run behind it.
+        std::string more;
+        const uint32_t want = static_cast<uint32_t>(std::min<uint64_t>(256u << 10, r.run.bytes - r.read));
+        if (!co_await f.read(r.run.at + r.read, want, more))
+            co_return false;
+        if (more.empty())
+            co_return true;
+        r.read += more.size();
+        r.block = r.block.substr(r.pos) + more;
+        r.pos = 0;
+    }
+}
+
 stream sort_op(const sort_node& n, env& e, const row_ref* outer)
 {
     stream child = build(*n.children[0], e, outer);
     std::vector<evaluator> evs(n.keys.size());
     evaluator cev;
     batch out;
+    std::vector<type_ref> spill_types;
+    for (const sort_key& k : n.keys)
+        spill_types.push_back(k.expr.type);
+    spill_types.insert(spill_types.end(), n.out.begin(), n.out.end());
     for (;;)
     {
         row_buffer buf;
         keyed keys;
+        std::unique_ptr<spill_file> file;
+        std::vector<sort_run> runs;
         int64_t limit = -1;
         if (n.count)
         {
@@ -645,32 +800,84 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
             SQL_TRY_EVAL(key_batch(n.keys, *in, outer, e, evs, keys));
             for (uint16_t r = 0; r < in->rows; ++r)
                 buf.add(*in, r);
-            // Spilling past work_mem is not built: the sort holds its rows in memory up to 16 times it.
-            if (e.opt.work_mem && keys.a.bytes() + buf.a.bytes() > e.opt.work_mem * 16)
+            // Past work_mem the rows so far go to a sorted run of the spill file (a top-n keeps only its first rows).
+            if (limit < 0 && e.opt.work_mem && held(buf, keys) > e.opt.work_mem)
             {
-                e.fail("53200", "out of memory: a sort far past work_mem");
-                SQL_FAIL();
+                if (!file)
+                    file = std::make_unique<spill_file>(e);
+                if (!co_await write_run(*file, n.keys, n.out, buf, keys, runs))
+                    SQL_FAIL();
             }
         }
-        std::vector<size_t> order(buf.rows.size());
-        std::iota(order.begin(), order.end(), size_t{0});
-        const auto less = [&](size_t x, size_t y) { return compare_keys(n.keys, keys.k[x], keys.kn[x], keys.k[y], keys.kn[y]) < 0; };
-        if (limit >= 0 && static_cast<size_t>(limit) < order.size())
+        shape(out, n.out);
+        if (runs.empty())
         {
-            std::partial_sort(order.begin(), order.begin() + limit, order.end(), less);
-            order.resize(static_cast<size_t>(limit));
-            std::stable_sort(order.begin(), order.end(), less);
+            std::vector<size_t> order(buf.rows.size());
+            std::iota(order.begin(), order.end(), size_t{0});
+            const auto less = [&](size_t x, size_t y) { return compare_keys(n.keys, keys.k[x], keys.kn[x], keys.k[y], keys.kn[y]) < 0; };
+            if (limit >= 0 && static_cast<size_t>(limit) < order.size())
+            {
+                std::partial_sort(order.begin(), order.begin() + limit, order.end(), less);
+                order.resize(static_cast<size_t>(limit));
+                std::stable_sort(order.begin(), order.end(), less);
+            }
+            else
+                std::stable_sort(order.begin(), order.end(), less);
+            for (const size_t i : order)
+            {
+                buf.put(i, out);
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
         }
         else
-            std::stable_sort(order.begin(), order.end(), less);
-        shape(out, n.out);
-        for (const size_t i : order)
         {
-            buf.put(i, out);
-            if (out.rows == batch_rows)
+            // The rest as a last run, then the runs merged: the least head of all, the earlier run on ties.
+            if (!buf.rows.empty() && !co_await write_run(*file, n.keys, n.out, buf, keys, runs))
+                SQL_FAIL();
+            std::vector<std::unique_ptr<run_reader>> readers;
+            for (const sort_run& r : runs)
             {
-                co_yield &out;
-                shape(out, n.out);
+                auto rd = std::make_unique<run_reader>();
+                rd->run = r;
+                if (!co_await advance(e, *file, *rd, spill_types))
+                    SQL_FAIL();
+                readers.push_back(std::move(rd));
+            }
+            const size_t nk = n.keys.size();
+            const auto key_less = [&](const run_reader& x, const run_reader& y) {
+                std::vector<datum> xa(x.vals.begin(), x.vals.begin() + static_cast<ptrdiff_t>(nk));
+                std::vector<bool> xn(x.nulls.begin(), x.nulls.begin() + static_cast<ptrdiff_t>(nk));
+                std::vector<datum> ya(y.vals.begin(), y.vals.begin() + static_cast<ptrdiff_t>(nk));
+                std::vector<bool> yn(y.nulls.begin(), y.nulls.begin() + static_cast<ptrdiff_t>(nk));
+                return compare_keys(n.keys, xa, xn, ya, yn) < 0;
+            };
+            for (;;)
+            {
+                run_reader* best = nullptr;
+                for (auto& rd : readers)
+                    if (rd->has && (!best || key_less(*rd, *best)))
+                        best = rd.get();
+                if (!best)
+                    break;
+                const uint16_t o = out.rows++;
+                for (size_t c = 0; c < n.out.size(); ++c)
+                {
+                    const bool null = best->nulls[nk + c];
+                    out.cols[c].set_null(o, null);
+                    if (!null)
+                        copy_value(out.cols[c].type, best->vals[nk + c], out.values, out.cols[c].values[o]);
+                }
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+                if (!co_await advance(e, *file, *best, spill_types))
+                    SQL_FAIL();
             }
         }
         if (out.rows)
@@ -879,6 +1086,150 @@ bool final_agg(const agg_call& c, agg_state& s, eval_context& cx, std::span<cons
     return ai->final(cx, std::span<const datum>(&s.v, 1), std::span<const bool>(nb, 1), out, null, err);
 }
 
+// One row's input to the aggregates: its group key and each call's arguments, evaluated, and whether the call's
+// FILTER left the row out.
+struct agg_input
+{
+    std::vector<datum> keys;
+    std::vector<bool> key_nulls;
+    std::vector<std::vector<datum>> args;   // each call's arguments, then its ORDER BY keys
+    std::vector<std::vector<bool>> arg_nulls;
+    std::vector<bool> skip;
+};
+
+// The groups of one pass over the input (the child's rows, or a spilled partition's).
+struct agg_pass
+{
+    std::deque<group> groups;
+    std::unordered_map<std::string, size_t> index;
+    arena key_arena;
+    size_t state_bytes{0};
+    size_t bytes(size_t per_group) const { return key_arena.bytes() + state_bytes + groups.size() * per_group; }
+};
+
+// A call's step for one row of its group: DISTINCT's check, ORDER BY's keeping, else the step itself.
+bool feed(const agg_call& c, agg_state& s, const std::vector<datum>& av, const std::vector<bool>& an,
+          std::span<const type_oid> types, eval_context& cx, size_t& state_bytes, db_error& err)
+{
+    if (c.distinct)
+    {
+        std::vector<type_ref> at;
+        for (const program& p : c.args)
+            at.push_back(p.type);
+        const std::vector<datum> a0(av.begin(), av.begin() + static_cast<ptrdiff_t>(c.args.size()));
+        const std::vector<bool> n0(an.begin(), an.begin() + static_cast<ptrdiff_t>(c.args.size()));
+        std::string k = encode_values(at, a0, n0);
+        state_bytes += k.size() + 32;
+        if (!s.seen.insert(std::move(k)).second)
+            return true;
+    }
+    if (!c.order.empty())
+    {
+        // The arguments and the order keys kept together, sorted and stepped when the group is whole.
+        const size_t width = c.args.size() + c.order.size();
+        batch one;
+        one.reset(width);
+        for (size_t j = 0; j < width; ++j)
+        {
+            one.cols[j].type = j < c.args.size() ? c.args[j].type : c.order[j - c.args.size()].type;
+            one.cols[j].values[0] = av[j];
+            one.cols[j].set_null(0, an[j]);
+        }
+        one.rows = 1;
+        const size_t before = s.ordered.a.bytes();
+        s.ordered.add(one, 0);
+        state_bytes += s.ordered.a.bytes() - before + width * 24 + 64;
+        return true;
+    }
+    const std::unique_ptr<bool[]> nb(new bool[an.size() + 1]);
+    for (size_t j = 0; j < an.size(); ++j)
+        nb[j] = an[j];
+    const size_t before = s.bytes.size();
+    if (!step_agg(c, s, av, std::span<const bool>(nb.get(), an.size()), types, cx, err))
+        return false;
+    if (s.bytes.size() > before)
+        state_bytes += s.bytes.size() - before;
+    return true;
+}
+
+// A group's row: its keys, then each call's result (ORDER BY's kept arguments stepped in their order first).
+eval_status finish_group(const aggregate_node& n, group& g, const std::vector<std::vector<type_oid>>& arg_types,
+                         env& e, batch& out)
+{
+    eval_context cx = e.cx;
+    arena step_arena;
+    cx.out = &step_arena;
+    db_error err;
+    for (size_t a = 0; a < n.aggs.size(); ++a)
+    {
+        const agg_call& c = n.aggs[a];
+        if (c.order.empty())
+            continue;
+        agg_state& s = g.aggs[a];
+        std::vector<sort_key> sk;
+        for (size_t j = 0; j < c.order.size(); ++j)
+            sk.push_back(sort_key{c.order[j], j < c.order_desc.size() && c.order_desc[j], false});
+        std::vector<size_t> order(s.ordered.rows.size());
+        std::iota(order.begin(), order.end(), size_t{0});
+        std::vector<std::vector<datum>> kv(order.size());
+        std::vector<std::vector<bool>> kn(order.size());
+        for (size_t i = 0; i < order.size(); ++i)
+        {
+            kv[i].assign(s.ordered.rows[i].begin() + static_cast<ptrdiff_t>(c.args.size()), s.ordered.rows[i].end());
+            kn[i].assign(s.ordered.nulls[i].begin() + static_cast<ptrdiff_t>(c.args.size()), s.ordered.nulls[i].end());
+        }
+        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return compare_keys(sk, kv[x], kn[x], kv[y], kn[y]) < 0; });
+        for (const size_t i : order)
+        {
+            const std::unique_ptr<bool[]> nb(new bool[c.args.size() + 1]);
+            for (size_t j = 0; j < c.args.size(); ++j)
+                nb[j] = s.ordered.nulls[i][j];
+            if (!step_agg(c, s, std::span<const datum>(s.ordered.rows[i]).first(c.args.size()),
+                          std::span<const bool>(nb.get(), c.args.size()), arg_types[a], cx, err))
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            step_arena.clear();
+        }
+    }
+    const uint16_t r = out.rows;
+    for (size_t k = 0; k < g.keys.size(); ++k)
+    {
+        out.cols[k].set_null(r, g.key_nulls[k]);
+        if (!g.key_nulls[k])
+            copy_value(out.cols[k].type, g.keys[k], out.values, out.cols[k].values[r]);
+    }
+    for (size_t a = 0; a < n.aggs.size(); ++a)
+    {
+        datum v{};
+        bool null = false;
+        eval_context fx = e.cx;
+        fx.out = &out.values;
+        if (!final_agg(n.aggs[a], g.aggs[a], fx, arg_types[a], v, null, err))
+        {
+            e.fail(err);
+            return eval_status::error;
+        }
+        column& c = out.cols[g.keys.size() + a];
+        c.set_null(r, null);
+        if (!null)
+            copy_value(c.type, v, out.values, c.values[r]);
+    }
+    ++out.rows;
+    return eval_status::ok;
+}
+
+// A partition of rows a hash aggregate spilled, to be aggregated in a pass of its own.
+struct agg_partition
+{
+    std::unique_ptr<spill_file> file;
+    std::string chunk;   // what is not written yet
+    int depth{0};
+};
+
+constexpr size_t agg_partitions = 32;
+
 stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
 {
     stream child = build(*n.children[0], e, outer);
@@ -886,233 +1237,285 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
     std::vector<std::vector<evaluator>> aev(n.aggs.size());
     std::vector<evaluator> fev(n.aggs.size());
     for (size_t i = 0; i < n.aggs.size(); ++i)
-        aev[i].resize(n.aggs[i].args.size());
+        aev[i].resize(n.aggs[i].args.size() + n.aggs[i].order.size());
     batch out;
     if (!n.grouping_sets.empty())
     {
         e.fail("0A000", "GROUPING SETS, ROLLUP and CUBE are not supported by the executor yet");
         SQL_FAIL();
     }
+    std::vector<type_ref> ktypes;
+    for (const program& p : n.keys)
+        ktypes.push_back(p.type);
+    std::vector<std::vector<type_oid>> arg_types(n.aggs.size());
+    // A spilled row: its keys, every call's arguments, then each call's FILTER verdict.
+    std::vector<type_ref> spill_types = ktypes;
+    for (size_t a = 0; a < n.aggs.size(); ++a)
+    {
+        for (const program& p : n.aggs[a].args)
+        {
+            arg_types[a].push_back(p.type.oid);
+            spill_types.push_back(p.type);
+        }
+        for (const program& p : n.aggs[a].order)
+            spill_types.push_back(p.type);
+    }
+    for (size_t a = 0; a < n.aggs.size(); ++a)
+        spill_types.push_back(type_ref{types::bool_, -1});
+    const size_t per_group = 96 + n.keys.size() * 24 + n.aggs.size() * sizeof(agg_state);
+    const bool sorted = n.kind == node_kind::sort_agg;
     for (;;)
     {
-        std::deque<group> groups;
-        std::unordered_map<std::string, size_t> index;
-        arena key_arena;
-        eval_context cx = e.cx;
-        arena step_arena;
-        cx.out = &step_arena;
-        db_error err;
-        // The argument types each aggregate's steps see.
-        std::vector<std::vector<type_oid>> arg_types(n.aggs.size());
-        for (size_t a = 0; a < n.aggs.size(); ++a)
-            for (const program& p : n.aggs[a].args)
-                arg_types[a].push_back(p.type.oid);
-        const auto new_group = [&](std::vector<datum> k, std::vector<bool> kn) {
-            group g;
-            g.keys = std::move(k);
-            g.key_nulls = std::move(kn);
-            g.aggs.resize(n.aggs.size());
-            for (size_t a = 0; a < n.aggs.size(); ++a)
-                init_state(n.aggs[a], g.aggs[a]);
-            groups.push_back(std::move(g));
-            return groups.size() - 1;
-        };
-        if (n.keys.empty())
-            new_group({}, {});
+        // The passes: the child's rows first, then each partition spilled on the way.
+        std::deque<agg_partition> todo;   // a deque: the pass reading one adds others behind it
+        size_t next_part = 0;
+        bool from_child = true;
+        int depth = 0;
         for (;;)
         {
-            const batch* in = co_await child.next();
-            if (e.failed())
-                SQL_FAIL();
-            if (!in)
-                break;
-            for (size_t k = 0; k < n.keys.size(); ++k)
-                SQL_TRY_EVAL(run_program(n.keys[k], in, in->rows, outer, e, kev[k]));
-            for (size_t a = 0; a < n.aggs.size(); ++a)
+            agg_pass p;
+            eval_context cx = e.cx;
+            arena step_arena;
+            cx.out = &step_arena;
+            db_error err;
+            bool spilling = false;
+            std::vector<agg_partition> parts(agg_partitions);
+            const auto new_group = [&](std::vector<datum> k, std::vector<bool> kn) {
+                group g;
+                g.keys = std::move(k);
+                g.key_nulls = std::move(kn);
+                g.aggs.resize(n.aggs.size());
+                for (size_t a = 0; a < n.aggs.size(); ++a)
+                    init_state(n.aggs[a], g.aggs[a]);
+                p.groups.push_back(std::move(g));
+                return p.groups.size() - 1;
+            };
+            if (n.keys.empty())
+                new_group({}, {});
+            shape(out, n.out);
+            // One input row to its group; a row of a new group once the pass is past work_mem goes to a partition.
+            // The sorted aggregate gives a group as soon as the next one begins.
+            agg_input in_row;
+            bool have_row = false;
+            const batch* in = nullptr;
+            uint16_t r = 0;
+            std::unique_ptr<run_reader> reader;
+            agg_partition* source = nullptr;
+            if (!from_child)
             {
-                for (size_t j = 0; j < n.aggs[a].args.size(); ++j)
-                    SQL_TRY_EVAL(run_program(n.aggs[a].args[j], in, in->rows, outer, e, aev[a][j]));
-                if (n.aggs[a].filter)
-                    SQL_TRY_EVAL(run_program(*n.aggs[a].filter, in, in->rows, outer, e, fev[a]));
+                source = &todo[next_part - 1];
+                reader = std::make_unique<run_reader>();
+                reader->run = sort_run{0, source->file->size()};
+                depth = source->depth;
             }
-            std::vector<type_ref> ktypes;
-            for (const program& p : n.keys)
-                ktypes.push_back(p.type);
-            for (uint16_t r = 0; r < in->rows; ++r)
+            for (;;)
             {
+                // The next row: from the child's batches or the partition's file.
+                have_row = false;
+                if (from_child)
+                {
+                    while (!in || r >= in->rows)
+                    {
+                        in = co_await child.next();
+                        r = 0;
+                        if (e.failed())
+                            SQL_FAIL();
+                        if (!in)
+                            break;
+                        for (size_t k = 0; k < n.keys.size(); ++k)
+                            SQL_TRY_EVAL(run_program(n.keys[k], in, in->rows, outer, e, kev[k]));
+                        for (size_t a = 0; a < n.aggs.size(); ++a)
+                        {
+                            for (size_t j = 0; j < n.aggs[a].args.size(); ++j)
+                                SQL_TRY_EVAL(run_program(n.aggs[a].args[j], in, in->rows, outer, e, aev[a][j]));
+                            for (size_t j = 0; j < n.aggs[a].order.size(); ++j)
+                                SQL_TRY_EVAL(run_program(n.aggs[a].order[j], in, in->rows, outer, e, aev[a][n.aggs[a].args.size() + j]));
+                            if (n.aggs[a].filter)
+                                SQL_TRY_EVAL(run_program(*n.aggs[a].filter, in, in->rows, outer, e, fev[a]));
+                        }
+                        step_arena.clear();
+                    }
+                    if (in)
+                    {
+                        in_row.keys.assign(n.keys.size(), datum{});
+                        in_row.key_nulls.assign(n.keys.size(), false);
+                        for (size_t k = 0; k < n.keys.size(); ++k)
+                        {
+                            const column& c = kev[k].regs[n.keys[k].result];
+                            in_row.key_nulls[k] = c.null(r);
+                            if (!c.null(r))
+                                in_row.keys[k] = c.values[r];
+                        }
+                        in_row.args.assign(n.aggs.size(), {});
+                        in_row.arg_nulls.assign(n.aggs.size(), {});
+                        in_row.skip.assign(n.aggs.size(), false);
+                        for (size_t a = 0; a < n.aggs.size(); ++a)
+                        {
+                            if (n.aggs[a].filter)
+                            {
+                                const column& f = fev[a].regs[n.aggs[a].filter->result];
+                                in_row.skip[a] = f.null(r) || !f.values[r].b;
+                            }
+                            const size_t na = n.aggs[a].args.size();
+                            for (size_t j = 0; j < na + n.aggs[a].order.size(); ++j)
+                            {
+                                const program& prog = j < na ? n.aggs[a].args[j] : n.aggs[a].order[j - na];
+                                const column& col = aev[a][j].regs[prog.result];
+                                in_row.arg_nulls[a].push_back(col.null(r));
+                                in_row.args[a].push_back(col.null(r) ? datum{} : col.values[r]);
+                            }
+                        }
+                        ++r;
+                        have_row = true;
+                    }
+                }
+                else
+                {
+                    if (!co_await advance(e, *source->file, *reader, spill_types))
+                        SQL_FAIL();
+                    if (reader->has)
+                    {
+                        size_t at = 0;
+                        in_row.keys.assign(reader->vals.begin(), reader->vals.begin() + static_cast<ptrdiff_t>(n.keys.size()));
+                        in_row.key_nulls.assign(reader->nulls.begin(), reader->nulls.begin() + static_cast<ptrdiff_t>(n.keys.size()));
+                        at = n.keys.size();
+                        in_row.args.assign(n.aggs.size(), {});
+                        in_row.arg_nulls.assign(n.aggs.size(), {});
+                        for (size_t a = 0; a < n.aggs.size(); ++a)
+                            for (size_t j = 0; j < n.aggs[a].args.size() + n.aggs[a].order.size(); ++j, ++at)
+                            {
+                                in_row.args[a].push_back(reader->vals[at]);
+                                in_row.arg_nulls[a].push_back(reader->nulls[at]);
+                            }
+                        in_row.skip.assign(n.aggs.size(), false);
+                        for (size_t a = 0; a < n.aggs.size(); ++a, ++at)
+                            in_row.skip[a] = reader->vals[at].b;
+                        have_row = true;
+                    }
+                }
+                if (!have_row)
+                    break;
                 size_t gi = 0;
                 if (!n.keys.empty())
                 {
-                    std::vector<datum> kv(n.keys.size());
-                    std::vector<bool> kn(n.keys.size());
-                    for (size_t k = 0; k < n.keys.size(); ++k)
-                    {
-                        const column& c = kev[k].regs[n.keys[k].result];
-                        kn[k] = c.null(r);
-                        if (!kn[k])
-                            kv[k] = c.values[r];
-                    }
                     // GROUP BY's equality is the key encoding's: NULLs form one group, 12.5 and 12.50 one.
-                    const std::string key = encode_values(ktypes, kv, kn);
-                    const auto it = index.find(key);
-                    if (it != index.end())
+                    const std::string key = encode_values(ktypes, in_row.keys, in_row.key_nulls);
+                    const auto it = p.index.find(key);
+                    if (it != p.index.end())
                         gi = it->second;
-                    else
+                    else if (spilling)
                     {
-                        for (size_t k = 0; k < kv.size(); ++k)
-                            if (!kn[k])
-                                copy_value(ktypes[k], kv[k], key_arena, kv[k]);
-                        gi = new_group(std::move(kv), std::move(kn));
-                        index.emplace(key, gi);
-                    }
-                }
-                group& g = groups[gi];
-                for (size_t a = 0; a < n.aggs.size(); ++a)
-                {
-                    const agg_call& c = n.aggs[a];
-                    if (c.filter)
-                    {
-                        const column& f = fev[a].regs[c.filter->result];
-                        if (f.null(r) || !f.values[r].b)
-                            continue;
-                    }
-                    std::vector<datum> av(c.args.size());
-                    std::vector<bool> an(c.args.size());
-                    for (size_t j = 0; j < c.args.size(); ++j)
-                    {
-                        const column& col = aev[a][j].regs[c.args[j].result];
-                        an[j] = col.null(r);
-                        if (!an[j])
-                            av[j] = col.values[r];
-                    }
-                    if (c.distinct)
-                    {
-                        std::vector<type_ref> at;
-                        for (const program& p : c.args)
-                            at.push_back(p.type);
-                        if (!g.aggs[a].seen.insert(encode_values(at, av, an)).second)
-                            continue;
-                    }
-                    if (!c.order.empty())
-                    {
-                        // Kept with its order keys, stepped once the group is whole.
-                        batch one;
-                        one.reset(c.args.size());
-                        for (size_t j = 0; j < c.args.size(); ++j)
+                        // A row of a group not in memory: its partition, by the key's hash at this depth.
+                        const size_t part = std::hash<std::string>{}(key + static_cast<char>('A' + depth)) % agg_partitions;
+                        agg_partition& pt = parts[part];
+                        std::vector<datum> vals = in_row.keys;
+                        std::vector<bool> nulls = in_row.key_nulls;
+                        for (size_t a = 0; a < n.aggs.size(); ++a)
                         {
-                            one.cols[j].type = c.args[j].type;
-                            one.cols[j].values[0] = av[j];
-                            one.cols[j].set_null(0, an[j]);
+                            vals.insert(vals.end(), in_row.args[a].begin(), in_row.args[a].end());
+                            nulls.insert(nulls.end(), in_row.arg_nulls[a].begin(), in_row.arg_nulls[a].end());
                         }
-                        one.rows = 1;
-                        g.aggs[a].ordered.add(one, 0);
+                        for (size_t a = 0; a < n.aggs.size(); ++a)
+                        {
+                            datum b{};
+                            b.b = in_row.skip[a];
+                            vals.push_back(b);
+                            nulls.push_back(false);
+                        }
+                        const std::unique_ptr<bool[]> nb(new bool[nulls.size() + 1]);
+                        for (size_t k = 0; k < nulls.size(); ++k)
+                            nb[k] = nulls[k];
+                        std::string row;
+                        encode_row(spill_types, vals, std::span<const bool>(nb.get(), nulls.size()), row);
+                        put_varint(pt.chunk, row.size());
+                        pt.chunk += row;
+                        if (pt.chunk.size() >= (1u << 20))
+                        {
+                            if (!pt.file)
+                                pt.file = std::make_unique<spill_file>(e);
+                            uint64_t at = 0;
+                            if (!co_await pt.file->append(std::move(pt.chunk), at))
+                                SQL_FAIL();
+                            pt.chunk.clear();
+                        }
                         continue;
                     }
-                    const std::unique_ptr<bool[]> nb(new bool[an.size() + 1]);
-                    for (size_t j = 0; j < an.size(); ++j)
-                        nb[j] = an[j];
-                    if (!step_agg(c, g.aggs[a], av, std::span<const bool>(nb.get(), an.size()), arg_types[a], cx, err))
+                    else
                     {
-                        e.fail(err);
-                        SQL_FAIL();
-                    }
-                }
-            }
-            step_arena.clear();
-        }
-        // ORDER BY inside a call: evaluate its keys over the kept arguments, sort, then step in that order.
-        for (size_t a = 0; a < n.aggs.size(); ++a)
-        {
-            const agg_call& c = n.aggs[a];
-            if (c.order.empty())
-                continue;
-            std::vector<sort_key> sk;
-            for (size_t j = 0; j < c.order.size(); ++j)
-                sk.push_back(sort_key{c.order[j], j < c.order_desc.size() && c.order_desc[j], false});
-            for (group& g : groups)
-            {
-                agg_state& s = g.aggs[a];
-                // The order keys are over the child's columns; the arguments kept are what the call reads, so the
-                // keys are evaluated over a batch of the arguments when the planner gave them as such.
-                std::vector<size_t> order(s.ordered.rows.size());
-                std::iota(order.begin(), order.end(), size_t{0});
-                std::vector<std::vector<datum>> kv(order.size());
-                std::vector<std::vector<bool>> kn(order.size());
-                for (size_t i = 0; i < order.size(); ++i)
-                {
-                    batch one;
-                    one.reset(c.args.size());
-                    for (size_t j = 0; j < c.args.size(); ++j)
-                        one.cols[j].type = c.args[j].type;
-                    s.ordered.put(i, one);
-                    for (size_t j = 0; j < sk.size(); ++j)
-                    {
-                        evaluator kev2;
-                        const eval_status st = run_program(sk[j].expr, &one, 1, outer, e, kev2);
-                        if (st != eval_status::ok)
+                        if (sorted && !p.groups.empty())
                         {
-                            if (st == eval_status::wait)
-                                e.fail("0A000", "a sublink in an aggregate's ORDER BY");
-                            SQL_FAIL();
+                            // The sorted input's group before this one is whole.
+                            if (finish_group(n, p.groups.front(), arg_types, e, out) != eval_status::ok)
+                                SQL_FAIL();
+                            p.groups.clear();
+                            p.index.clear();
+                            p.key_arena.clear();
+                            p.state_bytes = 0;
+                            if (out.rows == batch_rows)
+                            {
+                                co_yield &out;
+                                shape(out, n.out);
+                            }
                         }
-                        const column& r = kev2.regs[sk[j].expr.result];
-                        kn[i].push_back(r.null(0));
-                        datum cpy{};
-                        if (!r.null(0))
-                            copy_value(sk[j].expr.type, r.values[0], s.ordered.a, cpy);
-                        kv[i].push_back(cpy);
+                        std::vector<datum> kv = in_row.keys;
+                        for (size_t k = 0; k < kv.size(); ++k)
+                            if (!in_row.key_nulls[k])
+                                copy_value(ktypes[k], in_row.keys[k], p.key_arena, kv[k]);
+                        gi = new_group(std::move(kv), in_row.key_nulls);
+                        p.index.emplace(key, gi);
+                        if (!sorted && depth < 4 && e.opt.work_mem && p.bytes(per_group) > e.opt.work_mem)
+                            spilling = true;
                     }
                 }
-                std::stable_sort(order.begin(), order.end(),
-                                 [&](size_t x, size_t y) { return compare_keys(sk, kv[x], kn[x], kv[y], kn[y]) < 0; });
-                for (const size_t i : order)
+                group& g = p.groups[gi];
+                for (size_t a = 0; a < n.aggs.size(); ++a)
                 {
-                    const std::unique_ptr<bool[]> nb(new bool[c.args.size() + 1]);
-                    for (size_t j = 0; j < c.args.size(); ++j)
-                        nb[j] = s.ordered.nulls[i][j];
-                    if (!step_agg(c, s, s.ordered.rows[i], std::span<const bool>(nb.get(), c.args.size()), arg_types[a], cx, err))
+                    if (in_row.skip[a])
+                        continue;
+                    if (!feed(n.aggs[a], g.aggs[a], in_row.args[a], in_row.arg_nulls[a], arg_types[a], cx, p.state_bytes, err))
                     {
                         e.fail(err);
                         SQL_FAIL();
                     }
-                    step_arena.clear();
                 }
             }
-        }
-        shape(out, n.out);
-        for (group& g : groups)
-        {
-            const uint16_t r = out.rows;
-            for (size_t k = 0; k < g.keys.size(); ++k)
+            // The partitions' rest written, each a pass of its own after this one.
+            for (agg_partition& pt : parts)
             {
-                out.cols[k].set_null(r, g.key_nulls[k]);
-                if (!g.key_nulls[k])
-                    copy_value(out.cols[k].type, g.keys[k], out.values, out.cols[k].values[r]);
-            }
-            for (size_t a = 0; a < n.aggs.size(); ++a)
-            {
-                datum v{};
-                bool null = false;
-                eval_context fx = e.cx;
-                fx.out = &out.values;
-                if (!final_agg(n.aggs[a], g.aggs[a], fx, arg_types[a], v, null, err))
+                if (pt.chunk.empty() && !pt.file)
+                    continue;
+                if (!pt.file)
+                    pt.file = std::make_unique<spill_file>(e);
+                if (!pt.chunk.empty())
                 {
-                    e.fail(err);
-                    SQL_FAIL();
+                    uint64_t at = 0;
+                    if (!co_await pt.file->append(std::move(pt.chunk), at))
+                        SQL_FAIL();
+                    pt.chunk.clear();
                 }
-                column& c = out.cols[g.keys.size() + a];
-                c.set_null(r, null);
-                if (!null)
-                    copy_value(c.type, v, out.values, c.values[r]);
+                pt.depth = depth + 1;
+                todo.push_back(std::move(pt));
             }
-            if (++out.rows == batch_rows)
+            for (group& g : p.groups)
+            {
+                if (finish_group(n, g, arg_types, e, out) != eval_status::ok)
+                    SQL_FAIL();
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+            if (out.rows)
             {
                 co_yield &out;
                 shape(out, n.out);
             }
+            if (next_part >= todo.size())
+                break;
+            ++next_part;
+            from_child = false;
         }
-        if (out.rows)
-            co_yield &out;
         co_yield nullptr;
     }
 }
