@@ -721,7 +721,8 @@ bool ddl::create_table(const ast::create_table_statement& s)
     r.temporary = s.p == ast::create_table_statement::persistence::temp;
     r.tree = m_env.create_tree();
     r.id = first_user_oid + r.tree;
-    r.rows = 0;
+    // Never analyzed, as Postgres 14 marks reltuples: the planner's defaults, not "no rows".
+    r.rows = -1;
     std::vector<ast::constraint> table_constraints;
     // A column's own constraints borrow its expressions; they are given back, not freed, below.
     for (const ast::column_def& c : s.columns)
@@ -1273,7 +1274,7 @@ bool ddl::truncate(const ast::truncate_statement& s)
                 x.tree = m_env.create_tree();
             }
         }
-        r.rows = 0;
+        r.rows = -1;
         put(r);
         if (s.restart_identity)
             for (const auto& q : m_cur->relations())
