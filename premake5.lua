@@ -1239,6 +1239,36 @@ project "test_sqldb_keys"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: db_pages, the page format and its check ───
+
+project "test_sqldb_pages"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs { "thirdparty/doctest", "socketley" }
+
+    files { "test/unit/test_sqldb_pages.cpp", "socketley/runtime/sql/db_pages.cpp", "socketley/shared/util/crc.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── A Postgres server of pg_server and the test engine, for test_sql_pg_clients.sh ───
 
 project "test_sql_pg_live"
@@ -3812,6 +3842,23 @@ project "fuzz_sql_change_event_ops"
         "socketley/shared/sql/pg_logical.cpp",
         "socketley/shared/sql/pg_types.cpp",
         "socketley/shared/sql/change_event.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_sqldb_page_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_sqldb_page_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/crc.cpp"
     }
 
     fuzz_target_settings()

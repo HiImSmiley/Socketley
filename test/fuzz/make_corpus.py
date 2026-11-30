@@ -4910,6 +4910,44 @@ def sqlpgserver_seeds():
     }
 
 
+def sqldbpage_seeds():
+    # fuzz_sqldb_page_ops: byte 0 odd makes the CRC right (the structure is what is tested), even leaves it; the
+    # rest is an 8 KiB page of db_pages' format, here written out by hand.
+    import struct
+    PAGE, HEAD = 8192, 32
+    def page(kind, level, cells, number=7, link=0, lsn=9, used=0, body=b""):
+        out = bytearray(PAGE)
+        end = PAGE
+        offs = []
+        for c in cells:
+            end -= len(c); out[end:end + len(c)] = c; offs.append(end)
+        struct.pack_into("<IBBHIIQHHHH", out, 0, 0, kind, level, len(cells), number, link, lsn, end, 0, used, 0)
+        for i, o in enumerate(offs):
+            struct.pack_into("<H", out, HEAD + 2 * i, o)
+        if body:
+            out[HEAD:HEAD + len(body)] = body
+        return bytes(out)
+    def leaf(key, row, ts=5, overflow=None):
+        flags = 1 if overflow else 0
+        c = struct.pack("<HHB", len(key), len(row), flags) + struct.pack("<Q", ts)[:6] + key + row
+        if overflow:
+            c += struct.pack("<II", *overflow)
+        return c
+    def inner(key, child):
+        return struct.pack("<HI", len(key), child) + key
+    leaves = [leaf(b"k%04d" % i, b"row %d" % i) for i in range(40)]
+    return {
+        "leaf": b"\x01" + page(1, 0, leaves),
+        "leaf_overflow": b"\x01" + page(1, 0, [leaf(b"big", b"h" * 2048, overflow=(9000, 12))]),
+        "inner": b"\x01" + page(2, 1, [inner(b"d", 101), inner(b"m", 102), inner(b"t", 103)], link=100),
+        "overflow": b"\x01" + page(3, 0, [], used=100, link=13, body=b"o" * 100),
+        "empty_leaf": b"\x01" + page(1, 0, []),
+        "keys_out_of_order": b"\x01" + page(1, 0, [leaf(b"b", b""), leaf(b"a", b"")]),
+        "bad_crc": b"\x00" + page(1, 0, leaves[:3]),
+        "short": b"\x01" + page(1, 0, leaves[:2])[:200],
+    }
+
+
 def sqlpgauth_seeds():
     # fuzz_sql_pg_auth_ops: byte 0 & 3 = 0 raw SASL bodies, 1 a valid exchange with one byte of the final changed
     # (byte 1 how, bytes 2-3 where; the first byte of the rest odd to change), 2 the pooler as a client, 3 cleartext.
@@ -5021,6 +5059,7 @@ def main(argv):
                         ("nats", nats_seeds()),
                         ("sqlpgauth", sqlpgauth_seeds()),
                         ("sqlpgserver", sqlpgserver_seeds()),
+                        ("sqldbpage", sqldbpage_seeds()),
                         ("sqlpgwire", sqlpgwire_seeds()),
                         ("sqlpglogical", sqlpglogical_seeds()),
                         ("sqlchange", sqlchange_seeds()),
