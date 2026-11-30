@@ -1209,6 +1209,36 @@ project "test_sql_pg_server"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: db_keys, keys whose byte order is their values' order ───
+
+project "test_sqldb_keys"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs { "thirdparty/doctest", "socketley" }
+
+    files { "test/unit/test_sqldb_keys.cpp", "socketley/runtime/sql/db_keys.cpp" }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── A Postgres server of pg_server and the test engine, for test_sql_pg_clients.sh ───
 
 project "test_sql_pg_live"
