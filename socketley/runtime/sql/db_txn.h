@@ -4,6 +4,7 @@
 // newest committed state (READ COMMITTED reads the newer row again, REPEATABLE READ ends with 40001); commit hands the
 // store one change list and releases the locks once it is applied.  The version store is bounded: past
 // store::retained_bound() the transaction holding the oldest snapshot is ended (72000).
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -34,6 +35,7 @@ struct db_error
     std::string detail;   // the protocol's D field ("Key (id)=(1) already exists.")
     std::string hint;     // the H field
     uint32_t position{0}; // the P field, 1-based in the statement's text, 0 for none
+    std::string context;  // the W field
     explicit operator bool() const { return !sqlstate.empty(); }
 };
 
@@ -190,6 +192,12 @@ public:
     const std::optional<std::string>* own(tree_id t, std::string_view key) const;
     // A tree this transaction made: nobody else sees it until the commit.
     bool created_here(tree_id t) const;
+    // One made since the last savepoint still open (Postgres' current subtransaction), for COPY FREEZE.
+    bool created_in_subtransaction(tree_id t) const
+    {
+        const auto& c = m_layers.back().created;
+        return std::find(c.begin(), c.end(), t) != c.end();
+    }
 
 private:
     friend class txn_manager;

@@ -15,6 +15,18 @@ namespace socketley::sql::db
 namespace
 {
 
+// regclassout: the name of the relation or index the OID is, else the number.
+std::string relation_name(const catalog_view& cat, oid id, std::string number)
+{
+    if (const relation_desc* rel = cat.relation(id))
+        return rel->name;
+    for (const auto& r : cat.relations())
+        for (const index_desc& x : r->indexes)
+            if (x.id == id)
+                return x.name;
+    return number;
+}
+
 // The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
 const std::map<std::string, std::string>& default_gucs()
 {
@@ -206,8 +218,7 @@ struct row_out final : sink
                     std::string s;
                     to_text(b.cols[c].type, b.cols[c].values[r], s, tz);
                     if (b.cols[c].type.oid == types::regclass && cat)
-                        if (const relation_desc* rel = cat->relation(static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10))))
-                            s = rel->name;
+                        s = relation_name(*cat, static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10)), std::move(s));
                     row[c] = std::move(s);
                 }
             if (full())
@@ -440,7 +451,14 @@ pg::sql_error db_session::to_pg(const db_error& e)
     out.detail = e.detail;
     out.hint = e.hint;
     out.position = e.position;
+    out.context = e.context;
     return out;
+}
+
+void db_session::notice(const db_error& n)
+{
+    if (m_out)
+        m_out->notice(to_pg(n));
 }
 
 pg::sql_error db_session::to_pg(const bind_error& e)
@@ -1573,10 +1591,9 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
         return done(db_error{"0A000", "COPY to or from a file or a program is not supported: use STDIN or STDOUT, as "
                                       "psql's \\copy does"},
                     {});
+    // The relation first, then the options, then the columns, as Postgres' DoCopy meets them.
     copy_options opts;
     db_error oe;
-    if (!copy_options_of(s.options, s.from, opts, oe))
-        return done(oe, {});
     auto cat = catalog_for_statement();
     bind_context cx = binding(*cat);
     auto p = std::make_shared<prepared>();
@@ -1592,7 +1609,13 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
         else if (const schema_desc* sc = s.table.parts.size() == 2 ? cat->schema(s.table.parts[0]) : nullptr)
             r = cat->relation(sc->id, s.table.parts[1]);
         if (!r)
-            return done(db_error{"42P01", "relation \"" + s.table.last() + "\" does not exist"}, {});
+        {
+            db_error ne{"42P01", "relation \"" + s.table.last() + "\" does not exist"};
+            return done(ne, {});
+        }
+        if (!copy_options_of(s.options, s.from, opts, oe))
+            return done(oe, {});
+        // Postgres' CopyGetAttnums: no generated column, none twice.
         std::vector<uint16_t> cols;
         if (s.columns.empty())
         {
@@ -1607,7 +1630,14 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
                 if (!c)
                     return done(db_error{"42703", "column \"" + n + "\" of relation \"" + r->name + "\" does not exist"},
                                 {});
-                cols.push_back(static_cast<uint16_t>(c->attnum - 1));
+                if (c->generated_sql)
+                    return done(db_error{"42P10", "column \"" + n + "\" is a generated column",
+                                         "Generated columns cannot be used in COPY."},
+                                {});
+                const uint16_t at = static_cast<uint16_t>(c->attnum - 1);
+                if (std::find(cols.begin(), cols.end(), at) != cols.end())
+                    return done(db_error{"42701", "column \"" + n + "\" specified more than once"}, {});
+                cols.push_back(at);
             }
         for (const uint16_t c : cols)
             names.push_back(r->columns[c].name);
@@ -1621,9 +1651,30 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
             if (s.where)
             {
                 bind_error be;
-                if (!bind_expression(ast::to_sql(*s.where), rel, cx, type_ref{types::bool_, -1}, where, be))
-                    return done(db_error{be.sqlstate, be.message}, {});
+                if (!bind_expression(*s.where, rel, cx, type_ref{types::bool_, -1}, where, be, expression_kind::copy_where))
+                {
+                    db_error we{be.sqlstate, be.message, be.detail};
+                    we.hint = be.hint;
+                    we.position = be.position;
+                    return done(we, {});
+                }
             }
+            if (r->k != relation_desc::kind::table)
+            {
+                const char* what = r->k == relation_desc::kind::view                ? "view"
+                                   : r->k == relation_desc::kind::materialized_view ? "materialized view"
+                                   : r->k == relation_desc::kind::sequence          ? "sequence"
+                                                                                    : "non-table relation";
+                db_error ke{"42809", std::string("cannot copy to ") + what + " \"" + r->name + "\""};
+                if (r->k == relation_desc::kind::view)
+                    ke.hint = "To enable copying to a view, provide an INSTEAD OF INSERT trigger.";
+                return done(ke, {});
+            }
+            // FREEZE writes rows nobody else may see before the commit: the table's tree must be this subtransaction's.
+            if (opts.freeze && !(m_txn && m_txn->created_in_subtransaction(r->tree)))
+                return done(db_error{"55000", "cannot perform COPY FREEZE because the table was not created or "
+                                              "truncated in the current subtransaction"},
+                            {});
             if (!make_copy_plan(*r, cols, opts, where.get(), planning(cx), *p->p, pe))
                 return done(db_error{pe.sqlstate, pe.message}, {});
             p->made_at = cat.get();
@@ -1652,6 +1703,8 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
     }
     else
     {
+        if (!copy_options_of(s.options, s.from, opts, oe))
+            return done(oe, {});
         bind_error be;
         detail::binder b(cx, be);
         if (!b.select(*s.query, nullptr, p->q))

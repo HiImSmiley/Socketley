@@ -362,6 +362,8 @@ public:
     // pg_notify(channel, payload): held by the session's transaction until it commits (db_notify); 0A000 where the
     // session has none.
     virtual bool notify(std::string_view channel, std::string_view payload, db_error& err);
+    // A NOTICE to the client while the statement runs (COPY's skipped rows); dropped where there is none.
+    virtual void notice(const db_error& n) { (void)n; }
     // pg_listening_channels(): the channels the session listens on.
     virtual std::vector<std::string> listening_channels() { return {}; }
     // pg_sleep: `wait` until `seconds` have passed since the first ask (then `ready`), `ok` on the ask after; a host

@@ -593,6 +593,7 @@ struct create_table_statement final : statement
     std::vector<constraint> constraints;
     std::vector<qname> inherits;
     std::vector<std::pair<qname, std::string>> like;   // LIKE t INCLUDING ALL / EXCLUDING ...
+    std::vector<size_t> like_at;                       // how many columns precede each LIKE
     // PARTITION BY RANGE (a) / PARTITION OF parent FOR VALUES ...
     std::string partition_by;   // as written after PARTITION BY, kept as text
     qname partition_of;

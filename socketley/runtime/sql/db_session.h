@@ -63,6 +63,7 @@ public:
     bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
     answer sleep(double seconds, std::function<void()> ready) override;
     std::vector<std::string> listening_channels() override;
+    void notice(const db_error& n) override;
     bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
                      db_error& err) override;
     bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,

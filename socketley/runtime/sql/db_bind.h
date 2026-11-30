@@ -318,10 +318,17 @@ struct bind_error
     uint32_t position{0};                    // 1-based in the statement's text
 };
 
+// Where a catalog expression stands, for what it may hold and the messages, as Postgres' ParseExprKind.
+enum class expression_kind : uint8_t { check, column_default, index_expression, index_predicate, generated, copy_where };
+
 // An expression kept as text in the catalog (a column's DEFAULT, a CHECK, an index's WHERE) bound over `rel`'s columns
 // as range entry 0, made `want` by an assignment cast when `want` is given.
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
-                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err);
+                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err,
+                     expression_kind kind = expression_kind::check);
+// The same over the expression as the client wrote it, its errors placed in that statement.
+bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
+                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind);
 
 // SELECT, INSERT, UPDATE, DELETE and VALUES; false with `err`.  Other statements are executed by the session (DDL,
 // utility statements) and never bound here.

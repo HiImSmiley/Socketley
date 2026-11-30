@@ -26,6 +26,10 @@ struct copy_options
     std::vector<std::string> force_quote, force_not_null, force_null;   // by column name, as given
     std::optional<std::string> default_string;   // DEFAULT 'x': a field equal to it takes the column's default
     bool freeze{false};
+    bool force_not_null_all{false}, force_null_all{false};   // FORCE_NOT_NULL *, FORCE_NULL *
+    bool on_error_ignore{false};          // ON_ERROR IGNORE: a row a value of does not read is skipped
+    enum class log_verbosity : uint8_t { silent, normal, verbose } verbosity{log_verbosity::normal};
+    int64_t reject_limit{0};              // REJECT_LIMIT: past this many skipped rows the COPY fails; 0 for none
 };
 
 // A COPY statement's options (WITH (...) and the old words) checked as Postgres does: 42601 for one named twice or
@@ -45,18 +49,33 @@ public:
     result next(std::vector<std::optional<std::string>>& fields, std::vector<bool>& quoted, bool final, db_error& err);
     // The line of the row just read, from 1, for the CONTEXT of an error.
     uint64_t line() const { return m_line; }
+    // The row just read as it came, valid until the next feed() or next().
+    std::string_view raw() const { return m_raw; }
+    // Whether field `i` of the row just read was DEFAULT's marker (read as NULL).
+    bool defaulted(size_t i) const { return i < m_defaulted.size() && m_defaulted[i]; }
+    // HEADER MATCH: the header line must give these names in this order.
+    void expect_header(std::vector<std::string> names) { m_names = std::move(names); }
 
 private:
     result text_row(std::vector<std::optional<std::string>>& fields, bool final, db_error& err);
     result csv_row(std::vector<std::optional<std::string>>& fields, std::vector<bool>& quoted, bool final, db_error& err);
     copy_options m_o;
     size_t m_columns;
+    bool header_matches(const std::vector<std::optional<std::string>>& fields, db_error& err) const;
     std::string m_buf;
     size_t m_at{0};
     uint64_t m_line{0};
+    std::string_view m_raw;
+    std::vector<std::string> m_names;
+    std::vector<bool> m_defaulted;
+    // Text: the newline style the first line ends in, which every later line and the end marker must keep.
+    enum class eol : uint8_t { unknown, nl, cr, crnl } m_eol{eol::unknown};
     bool m_header_done{false};
     bool m_ended{false};
 };
+
+// Postgres' limit_printout_length: a value in a CONTEXT line, cut to 100 bytes and "..." past that.
+std::string copy_printout(std::string_view s);
 
 // COPY TO's line of one row (its newline included): each value by its type's output, NULL as the NULL string,
 // escaped (text) or quoted (CSV) as Postgres writes them.  `force_quote` per column (CSV).

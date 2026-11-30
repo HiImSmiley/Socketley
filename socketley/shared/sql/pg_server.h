@@ -28,6 +28,7 @@ struct sql_error
     std::string message;
     std::string detail, hint;
     uint32_t position{0};   // 1-based in the statement's text, 0 for none
+    std::string context{};  // the W field: where it happened ("COPY t, line 3")
 };
 
 // A result column.

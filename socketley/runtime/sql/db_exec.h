@@ -360,6 +360,7 @@ struct copy_source_node final : node
     std::vector<std::string> names;               // the columns, for HEADER MATCH and the messages
     std::string relation;
     std::optional<program> where;                 // COPY FROM ... WHERE, over the row
+    std::vector<std::optional<program>> defaults; // DEFAULT 'x': per column of `out`, none for NULL
     copy_source_node() : node(node_kind::copy_source) {}
 };
 

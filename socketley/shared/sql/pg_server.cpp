@@ -79,6 +79,11 @@ void error_message(std::string& out, char type, std::string_view severity, const
         out += 'P';
         cstr(out, std::to_string(e.position));
     }
+    if (!e.context.empty())
+    {
+        out += 'W';
+        cstr(out, e.context);
+    }
     out += '\0';
     end_message(out, at);
 }
@@ -569,6 +574,11 @@ bool server_session::message(char type, std::string_view body)
         sync();
         return true;
     case 'H':
+        return true;
+    case 'd':
+    case 'c':
+    case 'f':
+        // The rest of a COPY that failed while the client still sent it, ignored as Postgres does.
         return true;
     case 'F':
         fail_extended(err("0A000", "the fastpath function call protocol is not supported"));

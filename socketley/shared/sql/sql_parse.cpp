@@ -3348,6 +3348,8 @@ private:
         do
         {
             option o;
+            // Where the option's name is, as Postgres' DefElem points its errors.
+            o.loc = peek() ? peek()->off : 0;
             o.name = col_label();
             if (!at(tk::comma) && !at(tk::rparen))
                 option_value(o, true);
@@ -4013,9 +4015,14 @@ private:
                         {
                             how += (how.empty() ? "" : " ") + v();
                             advance();
+                            static constexpr std::string_view options[] = {"comments", "compression", "constraints",
+                                "defaults", "generated", "identity", "indexes", "statistics", "storage", "all"};
+                            if (std::find(std::begin(options), std::end(options), v()) == std::end(options))
+                                fail();
                             how += " " + name(nm::label);
                         }
                         s->like.emplace_back(std::move(q), std::move(how));
+                        s->like_at.push_back(s->columns.size());
                     }
                     else if (at_table_constraint())
                         s->constraints.push_back(table_constraint());

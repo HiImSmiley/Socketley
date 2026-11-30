@@ -2285,20 +2285,38 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
         row.cols[{0, static_cast<uint16_t>(cols[i] + 1)}] = static_cast<uint16_t>(i);
     }
     // FORCE_NOT_NULL and FORCE_NULL name columns of the data, as Postgres checks them.
-    const auto per_column = [&](const std::vector<std::string>& names, std::vector<bool>& into, const char* what) {
-        into.assign(cols.size(), false);
+    const auto per_column = [&](const std::vector<std::string>& names, std::vector<bool>& into, const char* what,
+                                bool all) {
+        into.assign(cols.size(), all);
         for (const std::string& n : names)
         {
             const auto it = std::find(src->names.begin(), src->names.end(), n);
+            if (!r.column(n))
+                return fail("42703", "column \"" + n + "\" of relation \"" + r.name + "\" does not exist");
             if (it == src->names.end())
                 return fail("42P10", std::string(what) + " column \"" + n + "\" not referenced by COPY");
             into[static_cast<size_t>(it - src->names.begin())] = true;
         }
         return true;
     };
-    if (!per_column(opts.force_not_null, src->force_not_null, "FORCE_NOT_NULL") ||
-        !per_column(opts.force_null, src->force_null, "FORCE_NULL"))
+    if (!per_column(opts.force_not_null, src->force_not_null, "FORCE_NOT_NULL", opts.force_not_null_all) ||
+        !per_column(opts.force_null, src->force_null, "FORCE_NULL", opts.force_null_all))
         return false;
+    if (opts.default_string)
+    {
+        src->defaults.resize(cols.size());
+        for (size_t i = 0; i < cols.size(); ++i)
+        {
+            const column_desc& c = r.columns[cols[i]];
+            if (!c.default_sql)
+                continue;
+            bound::expr_ptr d;
+            program p;
+            if (!bind_text(*c.default_sql, r, c.type, d) || !compile(*d, none, p))
+                return false;
+            src->defaults[i] = std::move(p);
+        }
+    }
     if (where)
     {
         program p;

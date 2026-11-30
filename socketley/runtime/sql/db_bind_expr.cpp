@@ -35,8 +35,27 @@ const char* place_name(place p)
     case place::conflict: return "ON CONFLICT";
     case place::function_args: return "function arguments";
     case place::check: return "check constraints";
+    case place::column_default: return "DEFAULT expressions";
+    case place::index_expression: return "index expressions";
+    case place::index_predicate: return "index predicates";
+    case place::generated: return "column generation expressions";
+    case place::copy_where: return "COPY FROM WHERE conditions";
     }
     return "this place";
+}
+
+const char* catalog_place(place p)
+{
+    switch (p)
+    {
+    case place::check: return "check constraint";
+    case place::column_default: return "DEFAULT expression";
+    case place::index_expression: return "index expression";
+    case place::index_predicate: return "index predicate";
+    case place::generated: return "column generation expression";
+    case place::copy_where: return "COPY FROM WHERE condition";
+    default: return nullptr;
+    }
 }
 
 bool binder::fail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string hint)
@@ -375,6 +394,8 @@ bound::expr_ptr binder::column_of(const query& q, uint16_t rte, uint16_t attno, 
 bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::expr_ptr& out)
 {
     const std::vector<std::string>& f = c.fields;
+    if (p == place::column_default)
+        return fail("0A000", "cannot use column reference in DEFAULT expression", c.loc);
     if (f.empty() || f.back() == "*")
         return fail("42601", "\"*\" is not allowed here", c.loc);
     if (f.size() > 3)
@@ -479,7 +500,8 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
 
 bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr_ptr& out)
 {
-    (void)p;
+    if (const char* where = catalog_place(p))
+        return fail("0A000", std::string("cannot use subquery in ") + where, s.loc);
     auto l = make<bound::sublink>();
     l->loc = s.loc;
     if (!select(*s.sub, &sc, l->sub))
@@ -689,7 +711,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     if (r.func->agg)
     {
         if (p == place::where || p == place::join_on || p == place::group_by || p == place::function_args ||
-            p == place::values || p == place::set || p == place::check || p == place::limit)
+            p == place::values || p == place::set || p == place::limit || catalog_place(p))
             return fail("42803", std::string("aggregate functions are not allowed in ") + place_name(p), f.loc);
         if (m_in_aggregate)
             return fail("42803", "aggregate function calls cannot be nested", f.loc);
@@ -719,6 +741,13 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     }
     if (f.agg_star || f.agg_distinct || !f.agg_order.empty() || f.filter)
         return fail("42809", name + " is not an aggregate function", f.loc);
+    if (r.func->set_returning && catalog_place(p))
+        return fail("0A000", std::string("set-returning functions are not allowed in ") + place_name(p), f.loc);
+    // An index's and a generated column's expressions give the same value for the same row, ever.
+    if (r.func->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
+        return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
+    if (r.func->vol != volatility::immutable && p == place::generated)
+        return fail("42P17", "generation expression is not immutable", 0);
     auto c = make<bound::call>();
     c->func = r.func;
     c->args = std::move(args);

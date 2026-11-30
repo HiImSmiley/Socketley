@@ -10,9 +10,12 @@ namespace socketley::sql::db::detail
 
 // Where an expression stands, for what it may hold (aggregates, windows, DEFAULT, sublinks) and for the messages.
 enum class place : uint8_t { target, where, join_on, group_by, having, order_by, limit, values, set, returning,
-                             conflict, function_args, check };
+                             conflict, function_args, check, column_default, index_expression, index_predicate,
+                             generated, copy_where };
 
 const char* place_name(place p);
+// A catalog expression's place (CHECK, DEFAULT, an index's, a generation's, COPY's WHERE), its name in the singular.
+const char* catalog_place(place p);
 
 // One name the FROM clause makes visible: a range entry reachable by its alias and/or by its columns unqualified.
 struct visible

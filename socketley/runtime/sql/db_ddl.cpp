@@ -1,6 +1,7 @@
 // DDL into catalog descriptors, as Postgres' tablecmds.c, indexcmds.c, sequence.c and dependency.c decide it.
 #include "db_ddl.h"
 
+#include <cctype>
 #include <cerrno>
 #include <algorithm>
 #include <cstdlib>
@@ -56,8 +57,9 @@ private:
     bool creation_schema(const ast::qname& n, oid& schema, std::string& name);
     const relation_desc* lookup(const ast::qname& n, bool missing_ok, const char* what);
     bool name_taken(oid schema, std::string_view name) const;
-    // Postgres' ChooseRelationName: base_suffix, cut to fit, numbered until free.
-    std::string choose(oid schema, const std::string& base, const std::string& suffix) const;
+    // Postgres' ChooseRelationName: base_suffix, cut to fit, numbered until free, also of the indexes `r` is given.
+    std::string choose(oid schema, const std::string& base, const std::string& suffix,
+                       const relation_desc* r = nullptr) const;
     bool owner(const relation_desc& r);
 
     // ── statements ──────────────────────────────────────────────────────────
@@ -80,8 +82,18 @@ private:
     bool add_constraint(relation_desc& r, const ast::constraint& c, bool existing);
     bool sequence_from(const ast::sequence_options& o, sequence_desc& d, bool alter, std::optional<int64_t>* restart);
     // A sequence owned by `r`'s column `attnum`, its default nextval of it.
-    bool owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o);
-    bool check_default(const relation_desc& r, const column_desc& c, const std::string& sql);
+    bool owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o,
+                        const sequence_desc* like = nullptr);
+    // CREATE TABLE's LIKE: the source's columns into `r`, and what INCLUDING names of the rest for after them.
+    struct like_rest
+    {
+        std::vector<index_desc> indexes;
+        std::vector<std::pair<int16_t, std::string>> comments;
+    };
+    bool like_table(relation_desc& r, const ast::qname& src, const std::string& how,
+                    std::vector<ast::constraint>& table_constraints, like_rest& rest);
+    // A DEFAULT binds as Postgres binds it at CREATE, over `e` as written when there is one.
+    bool check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e);
     std::vector<int16_t> attnums(const relation_desc& r, const std::vector<std::string>& names, ast::loc_t loc, bool& ok);
     // Drops a relation and, with `cascade`, what depends on it; without it 2BP01 for the first dependent.
     bool drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gone);
@@ -166,15 +178,37 @@ bool ddl::name_taken(oid schema, std::string_view name) const
     return false;
 }
 
-std::string ddl::choose(oid schema, const std::string& base, const std::string& suffix) const
+std::string ddl::choose(oid schema, const std::string& base, const std::string& suffix, const relation_desc* r) const
 {
     for (int n = 0;; ++n)
     {
         const std::string tail = (suffix.empty() ? "" : "_" + suffix) + (n ? std::to_string(n) : "");
         std::string b = base.substr(0, std::min(base.size(), name_max - std::min(name_max, tail.size())));
-        if (!name_taken(schema, b + tail))
+        if (!name_taken(schema, b + tail) &&
+            (!r || std::none_of(r->indexes.begin(), r->indexes.end(),
+                                [&](const index_desc& i) { return i.name == b + tail; })))
             return b + tail;
     }
+}
+
+// Postgres' FigureIndexColname for an index expression's text: a function's name, a column's, else "expr".
+static std::string index_column_name(std::string_view sql)
+{
+    size_t i = 0;
+    while (i < sql.size() && sql[i] == '(')
+        ++i;
+    size_t j = i;
+    while (j < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[j])) || sql[j] == '_'))
+        ++j;
+    if (j == i || std::isdigit(static_cast<unsigned char>(sql[i])))
+        return "expr";
+    const std::string_view word = sql.substr(i, j - i);
+    if (j < sql.size() && sql[j] == '(')
+        return std::string(word);
+    size_t k = j;
+    while (k < sql.size() && sql[k] == ')')
+        ++k;
+    return k == sql.size() && k - j == i ? std::string(word) : "expr";
 }
 
 bool ddl::owner(const relation_desc& r)
@@ -224,13 +258,13 @@ bool ddl::column_type(const ast::type_name& t, type_ref& out, bool& serial, type
     return m_binder.type_of_name(t, out);
 }
 
-bool ddl::check_default(const relation_desc& r, const column_desc& c, const std::string& sql)
+bool ddl::check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e)
 {
-    // A default that does not bind is refused now, as Postgres refuses it at CREATE.
     auto rel = std::make_shared<relation_desc>(r);
-    bound::expr_ptr e;
+    bound::expr_ptr b;
     bind_error be;
-    if (!bind_expression(sql, rel, m_cx, c.type, e, be))
+    if (e ? !bind_expression(*e, rel, m_cx, c.type, b, be, expression_kind::column_default)
+          : !bind_expression(sql, rel, m_cx, c.type, b, be, expression_kind::column_default))
     {
         m_err = be;
         return false;
@@ -371,7 +405,7 @@ bool ddl::sequence_from(const ast::sequence_options& o, sequence_desc& d, bool a
         d.cache = 1;
     return true;
 }
-bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o)
+bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o, const sequence_desc* like)
 {
     relation_desc s;
     s.k = relation_desc::kind::sequence;
@@ -389,6 +423,8 @@ bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_o
         return false;
     if (!o && !sequence_from({}, d, false, nullptr))
         return false;
+    if (like)
+        d = *like;
     d.owned_by_relation = r.id;
     d.owned_by_column = c.attnum;
     d.state = s.tree;
@@ -475,7 +511,12 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
             return false;
     }
     // The nextval default made here is not bound yet: the sequence is part of this same statement.
-    if (c.default_sql && !serial && c.ident == column_desc::identity::none && !check_default(r, c, *c.default_sql))
+    const ast::expr* written = nullptr;
+    for (const ast::constraint& k : cd.constraints)
+        if (k.t == ast::constraint::type::default_)
+            written = k.e.get();
+    if (c.default_sql && !serial && c.ident == column_desc::identity::none &&
+        !check_default(r, c, *c.default_sql, written))
         return false;
     if (existing)
     {
@@ -485,7 +526,7 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
             auto rel = std::make_shared<relation_desc>(r);
             bound::expr_ptr e;
             bind_error be;
-            if (!bind_expression(*c.default_sql, rel, m_cx, c.type, e, be))
+            if (!bind_expression(*c.default_sql, rel, m_cx, c.type, e, be, expression_kind::column_default))
             {
                 m_err = be;
                 return false;
@@ -546,7 +587,7 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         std::string cols;
         for (const std::string& n : c.columns)
             cols += (cols.empty() ? "" : "_") + n;
-        x.name = !c.name.empty() ? c.name : choose(r.schema, pk ? r.name : r.name + "_" + cols, pk ? "pkey" : "key");
+        x.name = !c.name.empty() ? c.name : choose(r.schema, pk ? r.name : r.name + "_" + cols, pk ? "pkey" : "key", &r);
         if (name_taken(r.schema, x.name) ||
             std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.name == x.name; }))
             return fail("42P07", "relation \"" + x.name + "\" already exists", c.loc);
@@ -621,7 +662,7 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         auto rel = std::make_shared<relation_desc>(r);
         bound::expr_ptr e;
         bind_error be;
-        if (!bind_expression(*d.check_sql, rel, m_cx, type_ref{types::bool_, -1}, e, be))
+        if (!bind_expression(*c.e, rel, m_cx, type_ref{types::bool_, -1}, e, be, expression_kind::check))
         {
             m_err = be;
             return false;
@@ -731,6 +772,127 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
     }
 }
 
+bool ddl::like_table(relation_desc& r, const ast::qname& src, const std::string& how,
+                     std::vector<ast::constraint>& table_constraints, like_rest& rest)
+{
+    const relation_desc* t = lookup(src, false, "relation");
+    if (!t)
+        return false;
+    if (t->k == relation_desc::kind::sequence)
+    {
+        fail("42809", "relation \"" + t->name + "\" is invalid in LIKE clause", src.loc);
+        m_err.detail = "This operation is not supported for sequences.";
+        return false;
+    }
+    // INCLUDING and EXCLUDING apply in their order, the last one naming an option winning.
+    bool defaults = false, constraints = false, generated = false, identity = false, indexes = false,
+         comments = false;
+    for (size_t i = 0; i < how.size();)
+    {
+        const size_t sp = how.find(' ', i);
+        const size_t end = std::min(how.find(' ', sp + 1), how.size());
+        const bool on = how.compare(i, sp - i, "including") == 0;
+        const std::string_view what(how.data() + sp + 1, end - sp - 1);
+        if (what == "all")
+            defaults = constraints = generated = identity = indexes = comments = on;
+        else if (what == "defaults")
+            defaults = on;
+        else if (what == "constraints")
+            constraints = on;
+        else if (what == "generated")
+            generated = on;
+        else if (what == "identity")
+            identity = on;
+        else if (what == "indexes")
+            indexes = on;
+        else if (what == "comments")
+            comments = on;
+        i = end + 1;
+    }
+    // A source attnum's place in `r`, by name, for its indexes and comments.
+    std::vector<int16_t> at(t->columns.size() + 1, 0);
+    for (const column_desc& sc : t->columns)
+    {
+        if (sc.dropped)
+            continue;
+        if (r.column(sc.name))
+            return fail("42701", "column \"" + sc.name + "\" specified more than once");
+        if (r.columns.size() >= 1600)
+            return fail("54011", "tables can have at most 1600 columns");
+        column_desc c;
+        c.name = sc.name;
+        c.attnum = static_cast<int16_t>(r.columns.size() + 1);
+        c.type = sc.type;
+        c.not_null = sc.not_null;
+        c.collation = sc.collation;
+        if (defaults && sc.default_sql && sc.ident == column_desc::identity::none)
+            c.default_sql = sc.default_sql;
+        if (generated && sc.generated_sql)
+            c.generated_sql = sc.generated_sql;
+        if (identity && sc.ident != column_desc::identity::none)
+        {
+            c.ident = sc.ident;
+            const sequence_desc* from = nullptr;
+            for (const auto& q : m_cur->relations())
+                if (q->sequence && q->sequence->owned_by_relation == t->id && q->sequence->owned_by_column == sc.attnum)
+                    from = &*q->sequence;
+            if (!owned_sequence(r, c, nullptr, from))
+                return false;
+        }
+        at[static_cast<size_t>(sc.attnum)] = c.attnum;
+        r.columns.push_back(std::move(c));
+        if (comments)
+            for (const comment_desc* cd : m_cur->comments(t->id))
+                if (cd->sub == sc.attnum)
+                    rest.comments.emplace_back(at[static_cast<size_t>(sc.attnum)], cd->text);
+    }
+    if (constraints)
+        for (const constraint_desc& k : t->constraints)
+            if (k.k == constraint_desc::kind::check)
+            {
+                constraint_desc d = k;
+                d.id = m_env.new_oid();
+                for (int16_t& a : d.columns)
+                    a = at[static_cast<size_t>(a)];
+                r.constraints.push_back(std::move(d));
+            }
+    if (!indexes)
+        return true;
+    const auto name_of = [&](int16_t a) { return t->columns[static_cast<size_t>(a - 1)].name; };
+    for (const index_desc& x : t->indexes)
+    {
+        // An index made by PRIMARY KEY or UNIQUE comes back as that constraint, with a name chosen for `r`.
+        const bool constraint = std::any_of(t->constraints.begin(), t->constraints.end(), [&](const constraint_desc& k) {
+            return k.index == x.id && (k.k == constraint_desc::kind::primary || k.k == constraint_desc::kind::unique);
+        });
+        if (constraint || x.primary)
+        {
+            ast::constraint k;
+            k.t = x.primary ? ast::constraint::type::primary_key : ast::constraint::type::unique;
+            for (const int16_t a : x.columns)
+                k.columns.push_back(name_of(a));
+            for (const int16_t a : x.include)
+                k.include.push_back(name_of(a));
+            k.nulls_not_distinct = x.nulls_not_distinct;
+            table_constraints.push_back(std::move(k));
+            continue;
+        }
+        index_desc y = x;
+        std::string cols;
+        for (size_t i = 0; i < y.columns.size(); ++i)
+        {
+            cols += (cols.empty() ? "" : "_") + (y.columns[i] ? name_of(y.columns[i]) : index_column_name(y.exprs[i]));
+            if (y.columns[i])
+                y.columns[i] = at[static_cast<size_t>(y.columns[i])];
+        }
+        for (int16_t& a : y.include)
+            a = at[static_cast<size_t>(a)];
+        y.name = cols;
+        rest.indexes.push_back(std::move(y));
+    }
+    return true;
+}
+
 bool ddl::create_table(const ast::create_table_statement& s)
 {
     m_out.tag = "CREATE TABLE";
@@ -740,8 +902,6 @@ bool ddl::create_table(const ast::create_table_statement& s)
         return fail("0A000", "partitioned tables are not supported yet", s.loc);
     if (!s.inherits.empty())
         return fail("0A000", "INHERITS is not supported", s.loc);
-    if (!s.like.empty())
-        return fail("0A000", "CREATE TABLE ... LIKE is not supported yet", s.loc);
     relation_desc r;
     if (!creation_schema(s.name, r.schema, r.name))
         return false;
@@ -763,27 +923,80 @@ bool ddl::create_table(const ast::create_table_statement& s)
     // Never analyzed, as Postgres 14 marks reltuples: the planner's defaults, not "no rows".
     r.rows = -1;
     std::vector<ast::constraint> table_constraints;
+    like_rest rest;
     // A column's own constraints borrow its expressions; they are given back, not freed, below.
-    for (const ast::column_def& c : s.columns)
-    {
-        if (!add_column(r, c, table_constraints, false))
+    const auto give_back = [&] {
+        for (auto& t : table_constraints)
         {
-            for (auto& t : table_constraints)
+            ast::expr* given_back = t.e.release();
+            (void)given_back;
+        }
+    };
+    // LIKE's columns go in where the clause stands among the table's own.
+    for (size_t i = 0; i <= s.columns.size(); ++i)
+    {
+        for (size_t l = 0; l < s.like.size(); ++l)
+            if (s.like_at[l] == i && !like_table(r, s.like[l].first, s.like[l].second, table_constraints, rest))
             {
-                ast::expr* given_back = t.e.release();
-                (void)given_back;
+                give_back();
+                return false;
             }
+        if (i < s.columns.size() && !add_column(r, s.columns[i], table_constraints, false))
+        {
+            give_back();
             return false;
         }
     }
+    // A generation expression may read any column of the table, so it binds once they are all there.
+    for (const column_desc& c : r.columns)
+        if (c.generated_sql)
+        {
+            const ast::expr* written = nullptr;
+            for (const ast::column_def& cd : s.columns)
+                for (const ast::constraint& k : cd.constraints)
+                    if (cd.name == c.name && k.t == ast::constraint::type::generated)
+                        written = k.e.get();
+            auto rel = std::make_shared<relation_desc>(r);
+            bound::expr_ptr e;
+            bind_error be;
+            if (written ? !bind_expression(*written, rel, m_cx, c.type, e, be, expression_kind::generated)
+                        : !bind_expression(*c.generated_sql, rel, m_cx, c.type, e, be, expression_kind::generated))
+            {
+                m_err = be;
+                give_back();
+                return false;
+            }
+        }
     bool ok = true;
     // PRIMARY KEY first, so the table's tree is keyed before the other constraints look at it.
+    // Postgres' transformIndexConstraints: a UNIQUE or PRIMARY KEY equal to one made before it makes no index of its own.
+    const auto redundant = [&](const ast::constraint& c) {
+        if (c.t != ast::constraint::type::unique && c.t != ast::constraint::type::primary_key)
+            return false;
+        bool found_cols = true, found_inc = true;
+        const auto cols = attnums(r, c.columns, c.loc, found_cols);
+        const auto inc = attnums(r, c.include, c.loc, found_inc);
+        // A column that is not there is add_constraint's to report.
+        m_err = {};
+        if (!found_cols || !found_inc)
+            return false;
+        for (const index_desc& x : r.indexes)
+        {
+            const auto k = std::find_if(r.constraints.begin(), r.constraints.end(),
+                                        [&](const constraint_desc& d) { return d.index == x.id; });
+            if (k != r.constraints.end() && x.columns == cols && x.include == inc &&
+                x.nulls_not_distinct == c.nulls_not_distinct && k->deferrable == c.deferrable &&
+                k->initially_deferred == c.initially_deferred)
+                return true;
+        }
+        return false;
+    };
     const auto each = [&](bool primary) {
         for (const ast::constraint& c : table_constraints)
-            if ((c.t == ast::constraint::type::primary_key) == primary && ok)
+            if ((c.t == ast::constraint::type::primary_key) == primary && ok && !redundant(c))
                 ok = add_constraint(r, c, false);
         for (const ast::constraint& c : s.constraints)
-            if ((c.t == ast::constraint::type::primary_key) == primary && ok)
+            if ((c.t == ast::constraint::type::primary_key) == primary && ok && !redundant(c))
                 ok = add_constraint(r, c, false);
     };
     each(true);
@@ -795,14 +1008,24 @@ bool ddl::create_table(const ast::create_table_statement& s)
     }
     if (ok)
         each(false);
-    for (auto& t : table_constraints)
-    {
-        ast::expr* given_back = t.e.release();
-        (void)given_back;
-    }
+    give_back();
     if (!ok)
         return false;
+    for (index_desc& x : rest.indexes)
+    {
+        x.name = choose(r.schema, r.name + "_" + x.name, "idx", &r);
+        x.tree = m_env.create_tree();
+        x.id = first_user_oid + x.tree;
+        r.indexes.push_back(std::move(x));
+    }
     put(r);
+    if (!rest.comments.empty())
+    {
+        std::vector<catalog_change> ch;
+        for (auto& [a, text] : rest.comments)
+            catalog::put_comment({r.id, a, std::move(text)}, ch);
+        apply(std::move(ch));
+    }
     m_out.view = m_cur;
     return true;
 }
@@ -841,12 +1064,12 @@ bool ddl::create_index(const ast::create_index_statement& s)
             auto rel = std::make_shared<relation_desc>(r);
             bound::expr_ptr b;
             bind_error be;
-            if (!bind_expression(x.exprs.back(), rel, m_cx, std::nullopt, b, be))
+            if (!bind_expression(*e.e, rel, m_cx, std::nullopt, b, be, expression_kind::index_expression))
             {
                 m_err = be;
                 return false;
             }
-            cols += (cols.empty() ? "" : "_") + std::string("expr");
+            cols += (cols.empty() ? "" : "_") + index_column_name(x.exprs.back());
         }
         x.desc.push_back(e.d == ast::sort_by::dir::desc);
         x.opclass.push_back(e.opclass.parts.empty() ? std::string() : e.opclass.last());
@@ -862,7 +1085,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
         auto rel = std::make_shared<relation_desc>(r);
         bound::expr_ptr b;
         bind_error be;
-        if (!bind_expression(*x.where_sql, rel, m_cx, type_ref{types::bool_, -1}, b, be))
+        if (!bind_expression(*s.where, rel, m_cx, type_ref{types::bool_, -1}, b, be, expression_kind::index_predicate))
         {
             m_err = be;
             return false;
@@ -1459,7 +1682,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             if (col->ident != column_desc::identity::none)
                 return fail("42601", "column \"" + col->name + "\" of relation \"" + r.name + "\" is an identity column");
             col->default_sql = ast::to_sql(*c.e);
-            if (!check_default(r, *col, *col->default_sql))
+            if (!check_default(r, *col, *col->default_sql, c.e.get()))
                 return false;
             break;
         case T::drop_default:

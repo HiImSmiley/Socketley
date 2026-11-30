@@ -1483,7 +1483,7 @@ bool binder::check_rights(const query& q)
 }   // namespace detail
 
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
-                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err)
+                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind)
 {
     std::vector<ast::statement_ptr> stmts;
     ast::parse_error pe;
@@ -1501,25 +1501,38 @@ bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> 
         err.message = "the catalog's expression is not one expression: " + std::string(sql);
         return false;
     }
+    if (bind_expression(*sel.targets[0].value, std::move(rel), cx, want, out, err, kind))
+        return true;
+    // A place in the catalog's text, not in what the client wrote.
+    err.position = 0;
+    return false;
+}
+
+bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
+                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind)
+{
     detail::binder b(cx, err);
     query q;
     detail::scope sc;
     sc.q = &q;
     if (rel)
     {
-        range_entry e;
-        e.t = range_entry::type::relation;
-        e.rel = rel;
-        e.alias = rel->name;
+        range_entry re;
+        re.t = range_entry::type::relation;
+        re.rel = rel;
+        re.alias = rel->name;
         for (const column_desc& c : rel->columns)
         {
-            e.names.push_back(c.dropped ? std::string() : c.name);
-            e.types.push_back(c.type);
+            re.names.push_back(c.dropped ? std::string() : c.name);
+            re.types.push_back(c.type);
         }
-        q.rtable.push_back(std::move(e));
+        q.rtable.push_back(std::move(re));
         sc.names.push_back({0, true, true});
     }
-    if (!b.expr(*sel.targets[0].value, sc, detail::place::check, out))
+    using P = detail::place;
+    static constexpr P places[] = {P::check, P::column_default, P::index_expression, P::index_predicate, P::generated,
+                                   P::copy_where};
+    if (!b.expr(e, sc, places[static_cast<size_t>(kind)], out))
         return false;
     if (want)
         return b.coerce(out, *want, cast_context::assignment, 0);

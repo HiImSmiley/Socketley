@@ -2439,12 +2439,14 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
     batch out;
     std::vector<std::optional<std::string>> fields;
     std::vector<bool> quoted;
-    if (n.options.default_string)
-    {
-        e.fail("0A000", "COPY's DEFAULT option is not supported yet");
-        SQL_FAIL();
-    }
-    bool header_checked = !n.options.header_match;
+    uint64_t skipped = 0;   // rows ON_ERROR IGNORE left out
+    // A field given as DEFAULT's marker takes its column's default, made per row.
+    evaluator dev;
+    batch none;
+    none.reset(0);
+    none.rows = 1;
+    if (n.options.header_match)
+        rd.expect_header(n.names);
     for (;;)
     {
         shape(out, n.out);
@@ -2465,7 +2467,8 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
             const auto r = rd.next(fields, quoted, e.copy.done, err);
             if (r == copy_reader::result::error)
             {
-                e.fail(db_error{err.sqlstate, err.message, "COPY " + n.relation + ", line " + std::to_string(rd.line())});
+                err.context = "COPY " + n.relation + ", line " + std::to_string(rd.line()) + err.context;
+                e.fail(std::move(err));
                 SQL_FAIL();
             }
             if (r == copy_reader::result::end)
@@ -2488,32 +2491,49 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                                       }};
                 continue;
             }
-            const auto where = [&] { return "COPY " + n.relation + ", line " + std::to_string(rd.line()); };
-            if (!header_checked)
-            {
-                header_checked = true;
-                (void)where;
-            }
-            if (fields.size() < n.out.size())
-            {
-                e.fail(db_error{"22P04", "missing data for column \"" + n.names[fields.size()] + "\"", where()});
-                SQL_FAIL();
-            }
+            // Postgres' CONTEXT: the line, or the column and its value when one does not read.
+            const auto where = [&](std::string m, const std::string* column, std::string_view value) {
+                db_error x{"22P04", std::move(m)};
+                x.context = "COPY " + n.relation + ", line " + std::to_string(rd.line()) +
+                            (column ? ", column " + *column : std::string()) + ": \"" + copy_printout(value) + "\"";
+                return x;
+            };
             if (fields.size() > n.out.size())
             {
-                e.fail(db_error{"22P04", "extra data after last expected column", where()});
+                e.fail(where("extra data after last expected column", nullptr, rd.raw()));
                 SQL_FAIL();
             }
+            // Column by column, as Postgres reads them: a field missing, a value that does not read, in that order.
             const uint16_t o = out.rows;
-            for (size_t c = 0; c < n.out.size(); ++c)
+            bool skip = false;
+            for (size_t c = 0; c < n.out.size() && !skip; ++c)
             {
+                if (c >= fields.size())
+                {
+                    e.fail(where("missing data for column \"" + n.names[c] + "\"", nullptr, rd.raw()));
+                    SQL_FAIL();
+                }
                 // CSV: FORCE_NOT_NULL reads an unquoted NULL string as itself, FORCE_NULL a quoted one as NULL.
                 std::optional<std::string>& f = fields[c];
                 const bool q = c < quoted.size() && quoted[c];
-                if (!f && c < n.force_not_null.size() && n.force_not_null[c])
+                if (!f && !rd.defaulted(c) && c < n.force_not_null.size() && n.force_not_null[c])
                     f = n.options.null_string;
                 else if (f && q && c < n.force_null.size() && n.force_null[c] && *f == n.options.null_string)
                     f.reset();
+                if (!f && rd.defaulted(c))
+                {
+                    if (!n.defaults[c])
+                    {
+                        out.cols[c].set_null(o, true);
+                        continue;
+                    }
+                    SQL_TRY_EVAL(run_program(*n.defaults[c], &none, 1, outer, e, dev));
+                    const column& v = dev.regs[n.defaults[c]->result];
+                    out.cols[c].set_null(o, v.null(0));
+                    if (!v.null(0))
+                        copy_value(n.out[c], v.values[0], out.values, out.cols[c].values[o]);
+                    continue;
+                }
                 if (!f)
                 {
                     out.cols[c].set_null(o, true);
@@ -2522,12 +2542,43 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 datum d{};
                 if (!from_text(n.out[c], *f, out.values, d, err, e.cx.tz))
                 {
-                    e.fail(db_error{err.sqlstate, err.message, where() + ", column " + n.names[c] + ": \"" + *f + "\""});
+                    if (n.options.on_error_ignore)
+                    {
+                        // ON_ERROR IGNORE: the row is skipped, and told of one by one with LOG_VERBOSITY VERBOSE.
+                        ++skipped;
+                        if (n.options.verbosity == copy_options::log_verbosity::verbose)
+                        {
+                            db_error note{"00000", "skipping row due to data type incompatibility at line " +
+                                                       std::to_string(rd.line()) + " for column \"" + n.names[c] +
+                                                       "\": \"" + copy_printout(*f) + "\""};
+                            note.context = "COPY " + n.relation;
+                            e.cx.host->notice(note);
+                        }
+                        if (n.options.reject_limit > 0 && static_cast<int64_t>(skipped) > n.options.reject_limit)
+                        {
+                            db_error x = where("skipped more than REJECT_LIMIT (" +
+                                                   std::to_string(n.options.reject_limit) +
+                                                   ") rows due to data type incompatibility",
+                                               nullptr, rd.raw());
+                            x.sqlstate = "22P02";
+                            e.fail(std::move(x));
+                            SQL_FAIL();
+                        }
+                        skip = true;
+                        break;
+                    }
+                    db_error x = where(std::move(err.message), &n.names[c], *f);
+                    x.sqlstate = err.sqlstate;
+                    x.detail = std::move(err.detail);
+                    x.hint = std::move(err.hint);
+                    e.fail(std::move(x));
                     SQL_FAIL();
                 }
                 out.cols[c].values[o] = d;
                 out.cols[c].set_null(o, false);
             }
+            if (skip)
+                continue;
             ++out.rows;
             if (n.where)
             {
@@ -2553,6 +2604,9 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 co_await checkpoint_awaiter{e};
             }
         }
+        if (skipped && n.options.verbosity != copy_options::log_verbosity::silent)
+            e.cx.host->notice(db_error{"00000", std::to_string(skipped) + (skipped == 1 ? " row was" : " rows were") +
+                                                    " skipped due to data type incompatibility"});
         if (out.rows)
             co_yield &out;
         co_yield nullptr;
