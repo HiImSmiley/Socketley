@@ -15,6 +15,7 @@ struct hello
     std::string_view sni;   // the host_name the client asks for, as it sent it; empty for none
     bool h2{false};         // ALPN offers h2
     bool acme{false};       // ALPN offers acme-tls/1, a CA's TLS-ALPN-01 validation
+    bool postgresql{false}; // ALPN offers postgresql, libpq's direct TLS (sslnegotiation=direct)
 };
 
 // False unless `d` begins with one whole ClientHello inside its first record: a hello cut over two records, or not
@@ -106,6 +107,8 @@ inline bool read(const uint8_t* d, size_t n, hello& out)
                     out.h2 = true;
                 else if (name == "acme-tls/1")
                     out.acme = true;
+                else if (name == "postgresql")
+                    out.postgresql = true;
                 q += 1 + pl;
             }
         }

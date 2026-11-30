@@ -1545,6 +1545,9 @@ private:
     // The `passthrough` lines, exact names and wildcards (longest first), and the connections passed through.
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> m_entrance_pass;
     std::vector<std::pair<std::string, entrance_route>> m_entrance_pass_wild;
+    // The `postgresql` lines: a sql runtime's own port for a ClientHello offering ALPN postgresql under its names.
+    std::unordered_map<std::string, entrance_route, string_hash, string_equal> m_entrance_pg;
+    std::vector<std::pair<std::string, entrance_route>> m_entrance_pg_wild;
     uint64_t m_passed{0};
     std::unordered_map<std::string, uint32_t, string_hash, string_equal> m_entrance_addr;
     std::optional<socketley::file_stamp> m_entrance_stamp;

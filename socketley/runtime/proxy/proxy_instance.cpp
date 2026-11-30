@@ -3729,7 +3729,8 @@ void proxy_instance::handle_client_read(struct io_uring_cqe* cqe, io_request* re
         std::string gathered;
         if (!conn->hello_seen)
         {
-            if (!m_entrance_pass.empty() || !m_entrance_pass_wild.empty())
+            if (!m_entrance_pass.empty() || !m_entrance_pass_wild.empty() || !m_entrance_pg.empty() ||
+                !m_entrance_pg_wild.empty())
             {
                 const pass_verdict v = pass_through(conn, fd, read_data, feed_len);
                 if (v != pass_verdict::not_ours)
@@ -6175,6 +6176,8 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
     std::vector<std::pair<std::string, entrance_route>> wild;
     std::unordered_map<std::string, entrance_route, string_hash, string_equal> pass_exact;
     std::vector<std::pair<std::string, entrance_route>> pass_wild;
+    std::unordered_map<std::string, entrance_route, string_hash, string_equal> pg_exact;
+    std::vector<std::pair<std::string, entrance_route>> pg_wild;
     std::vector<std::string> zones;
     std::unordered_map<std::string, std::string, string_hash, string_equal> smb;
     for (size_t p = 0; p < text.size();)
@@ -6227,11 +6230,13 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
         }
         // `passthrough <name> <addr>...`: a runtime that ends its own TLS, reached with the connection as it came.
         const bool pass = line.starts_with("passthrough ");
-        if (!pass && !line.starts_with("route "))
+        // `postgresql <name> <addr>...`: a sql runtime's port for a client's direct TLS offering ALPN postgresql.
+        const bool pgl = line.starts_with("postgresql ");
+        if (!pass && !pgl && !line.starts_with("route "))
             continue;   // a zone line, or one this version does not know
 
         std::vector<std::string_view> words;
-        for (size_t w = pass ? 12 : 6; w < line.size();)
+        for (size_t w = pass ? 12 : pgl ? 11 : 6; w < line.size();)
         {
             const size_t sp = std::min(line.find(' ', w), line.size());
             if (sp > w)
@@ -6274,7 +6279,14 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
             continue;
 
         std::string name(words[0]);
-        if (pass)
+        if (pgl)
+        {
+            if (name.starts_with("*."))
+                pg_wild.emplace_back(name.substr(1), std::move(route));
+            else
+                pg_exact[std::move(name)] = std::move(route);
+        }
+        else if (pass)
         {
             if (name.starts_with("*."))
                 pass_wild.emplace_back(name.substr(1), std::move(route));
@@ -6290,8 +6302,12 @@ void proxy_instance::entrance_load(std::chrono::milliseconds min_gap)
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     std::sort(pass_wild.begin(), pass_wild.end(),
               [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
+    std::sort(pg_wild.begin(), pg_wild.end(),
+              [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
     m_entrance_pass = std::move(pass_exact);
     m_entrance_pass_wild = std::move(pass_wild);
+    m_entrance_pg = std::move(pg_exact);
+    m_entrance_pg_wild = std::move(pg_wild);
     m_entrance_exact = std::move(exact);
     // A name's turn among its mailboxes carries over a table read again.
     for (auto& [name, d] : doh)
@@ -6329,16 +6345,18 @@ proxy_instance::pass_verdict proxy_instance::pass_through(proxy_client_connectio
     for (char& c : name)
         if (c >= 'A' && c <= 'Z')
             c = static_cast<char>(c | 0x20);
-    entrance_route* r = nullptr;
-    if (const auto it = m_entrance_pass.find(name); it != m_entrance_pass.end())
-        r = &it->second;
-    else
-        for (auto& [suffix, route] : m_entrance_pass_wild)
+    const auto find = [&](auto& exact, auto& wild) -> entrance_route* {
+        if (const auto it = exact.find(name); it != exact.end())
+            return &it->second;
+        for (auto& [suffix, route] : wild)
             if (name.size() > suffix.size() && name.ends_with(suffix))
-            {
-                r = &route;
-                break;
-            }
+                return &route;
+        return nullptr;
+    };
+    // A Postgres client's direct TLS goes to the name's sql runtime, whatever serves the name's HTTP.
+    entrance_route* r = h.postgresql ? find(m_entrance_pg, m_entrance_pg_wild) : nullptr;
+    if (r == nullptr)
+        r = find(m_entrance_pass, m_entrance_pass_wild);
     if (r == nullptr || r->idx.empty())
         return pass_verdict::not_ours;
     const uint32_t idx = r->idx[r->next++ % r->idx.size()];

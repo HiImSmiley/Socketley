@@ -6,6 +6,7 @@
 #include "../../runtime/dns/dns_instance.h"
 #include "../../runtime/tunnel/tunnel_instance.h"
 #include "../../runtime/mesh/mesh_instance.h"
+#include "../../runtime/sql/sql_instance.h"
 #include "../util/text_list.h"
 
 #include <algorithm>
@@ -197,6 +198,21 @@ std::string pass_address(const runtime_instance& r)
     return (bind.empty() || bind == "0.0.0.0" ? std::string("127.0.0.1") : std::string(bind)) + ":" + std::to_string(port);
 }
 
+// Where the entrance passes a Postgres client's direct TLS (ALPN postgresql) for a sql runtime that ends its own TLS:
+// its own port, also when its --web port takes the name's HTTP; MySQL's TLS starts after a greeting, so never.
+std::string postgres_address(const runtime_instance& r)
+{
+    if (r.get_type() != runtime_sql || !r.get_tls() || !r.get_listen_path().empty() ||
+        static_cast<const sql_instance&>(r).get_protocol() != sql_instance::protocol::postgres)
+        return {};
+    const std::string_view bind = r.get_bind_address();
+    const uint16_t port = r.effective_port() != 0 ? r.effective_port() : r.get_port();
+    if (port == 0)
+        return {};
+    return (bind.empty() || bind == "0.0.0.0" || bind == "::" ? std::string("127.0.0.1") : std::string(bind)) + ":" +
+           std::to_string(port);
+}
+
 }   // namespace
 
 std::string refusal(const runtime_instance& rt, const std::vector<const runtime_instance*>& others)
@@ -370,6 +386,36 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
         }
     }
     std::sort(smb.begin(), smb.end());
+    // Postgres' direct TLS by ALPN, decided before the names' HTTP routes and passthroughs.
+    std::vector<std::pair<std::string, std::vector<std::string>>> pgs;
+    for (const runtime_instance* r : all)
+    {
+        if (!r || r == &entrance)
+            continue;
+        const std::string addr = postgres_address(*r);
+        if (addr.empty())
+            continue;
+        for (const auto& n : own(*r, /*with_buckets=*/false))
+        {
+            const bool relative = n.find('.') == std::string::npos ||
+                                  (n.starts_with("*.") && n.find('.', 2) == std::string::npos);
+            std::vector<std::string> names;
+            if (!relative)
+                names.push_back(n);
+            else
+                for (const auto& z : zones)
+                    names.push_back(n + "." + z);
+            for (const auto& full : names)
+            {
+                auto it = std::find_if(pgs.begin(), pgs.end(), [&](const auto& e) { return e.first == full; });
+                if (it == pgs.end())
+                    pgs.push_back({full, {addr}});
+                else if (std::find(it->second.begin(), it->second.end(), addr) == it->second.end())
+                    it->second.push_back(addr);
+            }
+        }
+    }
+    std::sort(pgs.begin(), pgs.end());
     std::string out;
     for (const auto& z : zones)
         out += "zone " + z + "\n";
@@ -389,6 +435,15 @@ std::string entrance_table(const runtime_instance& entrance, const std::vector<c
     {
         std::sort(addrs.begin(), addrs.end());
         out += "passthrough " + name;
+        for (const auto& a : addrs)
+            out += " " + a;
+        out += "\n";
+    }
+    // Last, so an entrance that does not know the line skips it.
+    for (auto& [name, addrs] : pgs)
+    {
+        std::sort(addrs.begin(), addrs.end());
+        out += "postgresql " + name;
         for (const auto& a : addrs)
             out += " " + a;
         out += "\n";
