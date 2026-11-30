@@ -6,6 +6,7 @@
 // Nothing is evicted inside page() or fresh(), since a bundle being applied holds views into old pages; trim() does
 // it between operations, clean pages first by a clock.
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -76,6 +77,11 @@ public:
     // Pages whose read is on its way, each with what waits for it.
     size_t loading() const { return m_loading.size(); }
     uint64_t evictions() const { return m_evictions; }
+    // Writes in the ring now, and those waiting for one of them to end.
+    size_t writes_out() const { return m_writes_out; }
+    size_t writes_waiting() const { return m_write_wait.size(); }
+    // At most this many page writes are in the ring at once, far below its completion queue.
+    static constexpr size_t max_writes = 256;
 
 private:
     struct frame
@@ -91,6 +97,7 @@ private:
     slot* find(page_no p);
     bool read_now(page_no p, std::string& why);
     bool write_now(page_no p);
+    void pump_writes();
 
     size_t m_bound;
     int m_fd{-1};
@@ -104,6 +111,8 @@ private:
     uint32_t m_file_pages{0};          // pages the file may hold; a fresh page past them extends it
     size_t m_dirty{0};
     std::unordered_map<page_no, std::vector<std::function<void(bool, const std::string&)>>> m_loading;
+    size_t m_writes_out{0};
+    std::deque<std::function<void()>> m_write_wait;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     uint64_t m_reads{0}, m_evictions{0};
 };

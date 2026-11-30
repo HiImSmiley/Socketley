@@ -872,6 +872,8 @@ std::string sql_run::stats() const
         line(o, "db_page_reads", st->pool().reads());
         line(o, "db_page_reads_waiting", st->pool().loading());
         line(o, "db_io_in_flight", m_fio.inflight());
+        line(o, "db_page_writes", st->pool().writes_out());
+        line(o, "db_page_writes_waiting", st->pool().writes_waiting());
         line(o, "db_parked", m_db->later_count());
         line(o, "db_parked_armed", m_later_armed);
         line(o, "db_timers", m_timers.size());

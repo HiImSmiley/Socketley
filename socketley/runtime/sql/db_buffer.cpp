@@ -44,6 +44,7 @@ void buffer_pool::close()
     m_map.clear();
     m_clock.clear();
     m_loading.clear();
+    m_write_wait.clear();
     m_dirty = 0;
     if (m_fd >= 0)
         ::close(m_fd);
@@ -260,8 +261,30 @@ void buffer_pool::write(page_no p, std::function<void(bool)> done)
             }
         done(ok);
     };
-    if (!m_io->pwrite(m_fd, copy->bytes, static_cast<uint32_t>(page_size), uint64_t(p) * page_size, finish))
-        finish(-EIO);
+    // A checkpoint asks for every dirty page at once: the copies are taken now, the writes wait for room.
+    m_write_wait.push_back([this, p, copy, finish, alive = std::weak_ptr<bool>(m_alive)] {
+        ++m_writes_out;
+        const auto ended = [this, finish, alive](int64_t res) {
+            if (!alive.lock())
+                return;
+            --m_writes_out;
+            finish(res);
+            pump_writes();
+        };
+        if (!m_io->pwrite(m_fd, copy->bytes, static_cast<uint32_t>(page_size), uint64_t(p) * page_size, ended))
+            ended(-EIO);
+    });
+    pump_writes();
+}
+
+void buffer_pool::pump_writes()
+{
+    while (m_writes_out < max_writes && !m_write_wait.empty())
+    {
+        auto issue = std::move(m_write_wait.front());
+        m_write_wait.pop_front();
+        issue();
+    }
 }
 
 void buffer_pool::sync(std::function<void(bool)> done)

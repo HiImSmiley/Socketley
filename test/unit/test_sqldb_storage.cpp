@@ -13,6 +13,8 @@
 
 #include "runtime/sql/db_keys.h"
 #include "runtime/sql/db_storage.h"
+#include "shared/loop/event_loop.h"
+#include "shared/loop/file_io.h"
 
 namespace db = socketley::sql::db;
 namespace fs = std::filesystem;
@@ -275,6 +277,72 @@ TEST_CASE("pages waiting only for the checkpoint are no snapshot's: a reader of 
     CHECK(s->retained_bytes() > 0);
     now.reset();
     CHECK(s->retained_bytes() == 0);
+}
+
+TEST_CASE("a checkpoint of thousands of dirty pages on the ring keeps at most max_writes of them in it at once")
+{
+    // A small ring, as a runtime's is small beside a checkpoint after a bulk load: its completion queue holds 128.
+    struct rig : io_handler
+    {
+        event_loop loop{64};
+        std::unique_ptr<socketley::file_io> io;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (req && socketley::file_io::owns_type(req->type))
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir d;
+    auto s = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = d.path;
+    o.cache_bytes = 256u << 20;
+    o.checkpoint_bytes = 1ull << 40;
+    o.checkpoint_dirty_share = 0;
+    std::string why;
+    REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
+    const auto until = [&](const bool& flag) {
+        for (int i = 0; i < 20000 && !flag; ++i)
+            r.loop.poll_completions(1);
+        return flag;
+    };
+    const db::tree_id t = s->new_tree();
+    db::commit c;
+    c.created = {t};
+    for (int i = 0; i < 40000; ++i)
+        c.changes.push_back({t, key(i), std::string(400, 'x')});
+    std::vector<db::commit> v;
+    v.push_back(std::move(c));
+    bool committed = false, ok = false;
+    s->commit(std::move(v), [&](bool r2, std::vector<uint64_t>) {
+        ok = r2;
+        committed = true;
+    });
+    REQUIRE(until(committed));
+    REQUIRE(ok);
+    REQUIRE(s->pool().dirty_count() > 1500);
+    bool written = false;
+    ok = false;
+    s->checkpoint([&](bool r2) {
+        ok = r2;
+        written = true;
+    });
+    size_t most = r.io->inflight();
+    for (int i = 0; i < 20000 && !written; ++i)
+    {
+        r.loop.poll_completions(1);
+        most = std::max(most, r.io->inflight());
+    }
+    CHECK(written);
+    CHECK(ok);
+    MESSAGE("most file operations in the ring at once: ", most);
+    // The bound itself, not the constant: a pool that lifts it fails here.
+    CHECK(most <= 256 + 2);
+    CHECK(s->pool().dirty_count() == 0);
+    CHECK(scan(*s, s->latest(), t).size() == 40000);
 }
 
 TEST_CASE("dropping a tree takes its root out of the catalog; later snapshots do not see it")
