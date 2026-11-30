@@ -1,0 +1,77 @@
+#pragma once
+// A database's write-ahead log (plan sqldb_P61 8.5): its commit bundles as framed records in segments named by the
+// position they begin at, appended to the newest, made durable by a group sync through the ring.  A position (LSN) is
+// the byte after a record in the log's whole stream, so a bundle's LSN orders it and a checkpoint at LSN L needs only
+// the records after L.  A checkpoint begins a new segment and drops the ones wholly before its LSN.
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+
+#include "../../shared/persist/group_sync.h"
+#include "../../shared/persist/mutation_journal.h"
+
+namespace socketley
+{
+class file_io;
+}
+
+namespace socketley::sql::db
+{
+
+class wal
+{
+public:
+    wal();
+    ~wal();
+    wal(const wal&) = delete;
+    wal& operator=(const wal&) = delete;
+
+    // The records of the segments in `dir` after `from`, in order, each with its LSN; `end` the LSN after the last.
+    // A torn tail of the newest segment ends the log there; damage anywhere else is false with `why`.
+    static bool replay(const std::string& dir, uint64_t from,
+                       const std::function<void(uint64_t lsn, std::string_view bundle)>& apply, uint64_t& end,
+                       std::string& why);
+
+    // Appending from here: the newest segment in `dir`, or a first one at `end` (replay's).  With `io` the syncs go
+    // through the ring, else each append syncs at once.
+    bool open(const std::string& dir, uint64_t end, socketley::file_io* io, std::string& why);
+    void close();
+    bool is_open() const { return m_journal.is_open(); }
+
+    // A bundle written to the newest segment; its LSN, or 0 with `why` when the disk refused it (53100 to the
+    // commit, the database read-only until there is room).
+    uint64_t append(std::string_view bundle, std::string& why);
+    // `then(ok)` once every bundle appended so far is on the disk.
+    void when_durable(std::function<void(bool)> then);
+    // Answers that do not wait for the disk (--fsync interval, never): a sync only when asked for or when_durable.
+    void set_lazy(bool lazy) { m_lazy = lazy; }
+    void sync_soon() { m_sync.sync_soon(); }
+
+    // A new segment from the current end, for the checkpoint about to begin.
+    bool rotate(std::string& why);
+    // The segments wholly before `lsn` unlinked (a checkpoint at `lsn` is durable).
+    void drop_before(uint64_t lsn);
+
+    uint64_t end() const { return m_end; }
+    uint64_t durable() const { return m_durable; }
+    bool broken() const { return m_broken; }
+    static std::string segment_name(uint64_t start);
+
+private:
+    bool open_segment(uint64_t start, std::string& why);
+    void start_sync(std::function<void(bool)> done);
+
+    std::string m_dir;
+    socketley::file_io* m_io{nullptr};
+    mutation_journal m_journal;
+    uint64_t m_start{0};      // the LSN the open segment begins at
+    uint64_t m_end{0};        // the LSN after the last record appended
+    uint64_t m_flushed{0};    // the LSN the file holds, which a sync begun now covers
+    uint64_t m_durable{0};
+    uint64_t m_gen{0};
+    bool m_lazy{false}, m_broken{false};
+    persist::group_sync m_sync{[this](std::function<void(bool)> done) { start_sync(std::move(done)); }};
+};
+
+}   // namespace socketley::sql::db
