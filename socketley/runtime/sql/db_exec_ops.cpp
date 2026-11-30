@@ -235,6 +235,11 @@ bool read_entry(std::string_view row, std::string_view& table_key, std::string_v
             for (;;)                                                                                                   \
                 co_yield nullptr;                                                                                      \
         }                                                                                                              \
+        if (std::exchange(e.pending_host, false))                                                                      \
+        {                                                                                                              \
+            co_await wait_awaiter{e, e.host_arm()};                                                                    \
+            continue;                                                                                                  \
+        }                                                                                                              \
         sublink_run* const pending_ = std::exchange(e.pending_sublink, nullptr);                                       \
         co_await hand_awaiter{&pending_->s};                                                                           \
     }
@@ -1877,6 +1882,112 @@ stream cte_scan_op(const cte_scan_node& n, env& e, const row_ref* outer)
     }
 }
 
+// ── WITH RECURSIVE ──────────────────────────────────────────────────────────
+
+// The first child's rows, then the second's over the rows the round before gave, until a round gives none.
+stream recursive_union_op(const recursive_union_node& n, env& e, const row_ref* outer)
+{
+    stream first = build(*n.children[0], e, outer);
+    stream rest = build(*n.children[1], e, outer);
+    batch out;
+    for (;;)
+    {
+        std::unordered_set<std::string> seen;
+        std::vector<std::shared_ptr<row_buffer>> kept;   // every round's rows, alive until the end of this one
+        auto next = std::make_shared<row_buffer>();
+        kept.push_back(next);
+        // A row new to the output (always with UNION ALL) goes out and into the next round's worktable.
+        const auto take = [&](const batch& b, uint16_t r) {
+            if (!n.all)
+            {
+                std::vector<type_ref> t;
+                std::vector<datum> v(b.cols.size());
+                std::vector<bool> nn(b.cols.size());
+                for (size_t c = 0; c < b.cols.size(); ++c)
+                {
+                    t.push_back(b.cols[c].type);
+                    nn[c] = b.cols[c].null(r);
+                    if (!nn[c])
+                        v[c] = b.cols[c].values[r];
+                }
+                if (!seen.insert(encode_values(t, v, nn)).second)
+                    return false;
+            }
+            next->add(b, r);
+            return true;
+        };
+        for (stream* s = &first;;)
+        {
+            const size_t from = next->rows.size();
+            for (;;)
+            {
+                const batch* b = co_await s->next();
+                if (e.failed())
+                    SQL_FAIL();
+                if (!b)
+                    break;
+                for (uint16_t r = 0; r < b->rows; ++r)
+                    take(*b, r);
+            }
+            shape(out, n.out);
+            for (size_t i = from; i < next->rows.size(); ++i)
+            {
+                next->put(i, out);
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+            if (out.rows)
+                co_yield &out;
+            if (next->rows.size() == from && s == &rest)
+                break;
+            // This round's new rows are the worktable of the next.
+            auto work = std::make_shared<row_buffer>();
+            for (size_t i = from; i < next->rows.size(); ++i)
+            {
+                work->rows.push_back(next->rows[i]);
+                work->nulls.push_back(next->nulls[i]);
+            }
+            if (work->rows.empty())
+                break;
+            e.ctes_work[n.id] = work;
+            kept.push_back(work);
+            s = &rest;
+            co_await checkpoint_awaiter{e};
+        }
+        e.ctes_work.erase(n.id);
+        co_yield nullptr;
+    }
+}
+
+// The rows the last round of its recursive union gave.
+stream worktable_scan_op(const worktable_scan_node& n, env& e, const row_ref* outer)
+{
+    (void)outer;
+    batch out;
+    for (;;)
+    {
+        const auto it = e.ctes_work.find(n.id);
+        const std::shared_ptr<row_buffer> work = it == e.ctes_work.end() ? nullptr : std::static_pointer_cast<row_buffer>(it->second);
+        shape(out, n.out);
+        if (work)
+            for (size_t i = 0; i < work->rows.size(); ++i)
+            {
+                work->put(i, out);
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        if (out.rows)
+            co_yield &out;
+        co_yield nullptr;
+    }
+}
+
 // ── window functions ────────────────────────────────────────────────────────
 
 stream window_op(const window_node& n, env& e, const row_ref* outer)
@@ -2656,11 +2767,8 @@ stream build(const node& n, env& e, const row_ref* outer)
     case node_kind::materialize: return materialize_op(n, e, outer);
     case node_kind::cte_scan: return cte_scan_op(static_cast<const cte_scan_node&>(n), e, outer);
     case node_kind::result: break;
-    case node_kind::recursive_union:
-    case node_kind::worktable_scan:
-        // The planner's form is there; the operator follows (sql-h2).
-        e.fail("0A000", "WITH RECURSIVE is not supported yet");
-        break;
+    case node_kind::recursive_union: return recursive_union_op(static_cast<const recursive_union_node&>(n), e, outer);
+    case node_kind::worktable_scan: return worktable_scan_op(static_cast<const worktable_scan_node&>(n), e, outer);
     }
     // A node with no input of its own: one row of no columns.
     static const values_node* one_row = [] {

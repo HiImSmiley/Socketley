@@ -5,6 +5,7 @@
 #include "doctest.h"
 
 #include <algorithm>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -14,6 +15,7 @@
 #include "runtime/sql/db_datetime.h"
 #include "runtime/sql/db_exec.h"
 #include "runtime/sql/db_plan.h"
+#include "runtime/sql/db_sequence.h"
 #include "shared/sql/sql_parse.h"
 #include "sqldb_mem_store.h"
 
@@ -78,6 +80,81 @@ private:
     const db::zone* m_tz;
 };
 
+// The session's side of sequences and row ids, over the store's block allocator.
+class test_host final : public db::session_host
+{
+public:
+    explicit test_host(db::store& s) : alloc(s) {}
+    db::block_allocator alloc;
+    db::session_sequences used;
+    struct seq
+    {
+        db::tree_id state;
+        db::sequence_desc d;
+        std::string name;
+    };
+    std::map<uint32_t, seq> seqs;
+
+    answer nextval(uint32_t id, int64_t& out, db::db_error& err, std::function<void()> ready) override
+    {
+        const auto it = seqs.find(id);
+        if (it == seqs.end())
+        {
+            err = db::db_error{"42P01", "no such sequence"};
+            return answer::error;
+        }
+        const auto a = static_cast<answer>(alloc.next(it->second.state, it->second.d, it->second.name, out, err, std::move(ready)));
+        if (a == answer::ok)
+            used.used(id, out);
+        return a;
+    }
+    answer setval(uint32_t id, int64_t v, bool is_called, db::db_error& err, std::function<void()> ready) override
+    {
+        const auto it = seqs.find(id);
+        if (it == seqs.end())
+        {
+            err = db::db_error{"42P01", "no such sequence"};
+            return answer::error;
+        }
+        const auto a = static_cast<answer>(alloc.set(it->second.state, it->second.d, it->second.name, v, is_called, err, std::move(ready)));
+        if (a == answer::ok && is_called)
+            used.used(id, v);
+        return a;
+    }
+    bool currval(uint32_t id, int64_t& out, db::db_error& err) override
+    {
+        const auto it = used.last.find(id);
+        if (it == used.last.end())
+        {
+            err = db::db_error{"55000", "currval of sequence is not yet defined in this session"};
+            return false;
+        }
+        out = it->second;
+        return true;
+    }
+    bool lastval(int64_t& out, db::db_error& err) override
+    {
+        if (!used.last_used)
+        {
+            err = db::db_error{"55000", "lastval is not yet defined in this session"};
+            return false;
+        }
+        out = used.last[used.last_used];
+        return true;
+    }
+    answer next_row_id(uint32_t state, int64_t& out, db::db_error& err, std::function<void()> ready) override
+    {
+        return static_cast<answer>(alloc.next_row_id(state, out, err, std::move(ready)));
+    }
+    bool setting(std::string_view name, std::string& out) override
+    {
+        if (name != "work_mem")
+            return false;
+        out = "64MB";
+        return true;
+    }
+};
+
 // The schema of exec_oracle.py, as the catalog keeps it.
 struct fixture
 {
@@ -87,6 +164,9 @@ struct fixture
     std::shared_ptr<const db::catalog_view> view;
     db::bind_context bcx;
     db::zone utc;
+    test_host host{store};
+    db::oid seq_oid{0};
+    db::tree_id seq_tree{0};
 
     explicit fixture(double wait_chance)
     {
@@ -149,6 +229,22 @@ struct fixture
         r.indexes.push_back(index("r_pkey", next++, {1}, true, true));
         r.constraints.push_back(fk("r_p_id_fkey", 2, p.id, db::fk_action::no_action));
         db::catalog::put_relation(r, ch);
+        // s(id int4 DEFAULT nextval(<s_id_seq>), v text) with a sequence of max 40, and nk(a, b) without a key.
+        seq_oid = next++;
+        seq_tree = db::catalog::tree_of(seq_oid);
+        db::sequence_desc sd;
+        sd.max = 40;
+        sd.type = i8;
+        host.seqs[static_cast<uint32_t>(seq_oid)] = test_host::seq{seq_tree, sd, "s_id_seq"};
+        auto sid = col("id", 1, i4, true);
+        sid.default_sql = "nextval(" + std::to_string(seq_oid) + ")";
+        auto st = table("s", {sid, col("v", 2, txt)});
+        st.indexes.push_back(index("s_pkey", next++, {1}, true, true));
+        db::catalog::put_relation(st, ch);
+        auto nk = table("nk", {col("a", 1, i4), col("b", 2, txt)});
+        nk.hidden_key = true;
+        nk.rowid_state = db::catalog::tree_of(next++);
+        db::catalog::put_relation(nk, ch);
         db::catalog_view empty;
         view = db::catalog::with(empty, ch);
         bcx.catalog = view.get();
@@ -186,6 +282,7 @@ struct fixture
         auto t = mgr.begin(1, {});
         collect out(&utc);
         db::eval_context cx{nullptr, &utc, 1000, 1};
+        cx.host = &host;
         db::exec_options eo;
         bool done = false;
         db::db_error result;
@@ -251,5 +348,55 @@ void run_all(double wait_chance)
 }   // namespace
 
 TEST_CASE("statements answer as Postgres does") { run_all(0.0); }
+
+TEST_CASE("sequences give each value once, from blocks reserved before they are given; tables without a key have row ids")
+{
+    for (const double w : {0.0, 0.3})
+    {
+        fixture f(w);
+        const std::string seq = std::to_string(f.seq_oid);
+        CHECK(f.run("INSERT INTO s (v) VALUES ('a'), ('b') RETURNING id, v") == "INSERT 0 2\n1|a\n2|b");
+        CHECK(f.run("SELECT currval(" + seq + "), lastval()") == "2|2");
+        CHECK(f.run("SELECT nextval(" + seq + ")") == "3");
+        // The first block reserved 32 values before the first was given: its state says 33.
+        {
+            auto snap = f.store.latest();
+            db::row_view rv;
+            db::step st = db::step::wait;
+            while ((st = f.store.get(snap, f.seq_tree, "", rv, [] {})) == db::step::wait)
+                f.settle();
+            REQUIRE(st == db::step::row);
+            int64_t next = 0;
+            REQUIRE(db::read_sequence_state(rv.bytes, next));
+            CHECK(next == 33);
+        }
+        // No value goes out before the commit of its block is through: a fresh tree waits, then starts at 1.
+        {
+            db::block_allocator a2(f.store);
+            db::sequence_desc d;
+            int64_t v = 0;
+            db::db_error e;
+            bool ready = false;
+            CHECK(a2.next(987654, d, "fresh", v, e, [&] { ready = true; }) == db::block_allocator::answer::wait);
+            CHECK_FALSE(ready);   // the block's commit is still on its way
+            CHECK(a2.next(987654, d, "fresh", v, e, [] {}) == db::block_allocator::answer::wait);
+            f.settle();
+            CHECK(ready);
+            CHECK(a2.next(987654, d, "fresh", v, e, [] {}) == db::block_allocator::answer::ok);
+            CHECK(v == 1);
+        }
+        CHECK(f.run("SELECT setval(" + seq + ", 30)") == "30");
+        CHECK(f.run("INSERT INTO s (v) VALUES ('c') RETURNING id") == "INSERT 0 1\n31");
+        CHECK(f.run("SELECT nextval(" + seq + ") FROM generate_series(1, 9)") ==
+              "32\n33\n34\n35\n36\n37\n38\n39\n40");
+        CHECK(f.run("SELECT nextval(" + seq + ")") == "ERROR 2200H");
+        CHECK(f.run("SELECT setval(" + seq + ", 0)") == "ERROR 22003");
+        CHECK(f.run("INSERT INTO nk VALUES (1, 'x'), (2, 'y'), (3, NULL)") == "INSERT 0 3");
+        CHECK(f.run("UPDATE nk SET b = 'z' WHERE a = 2 RETURNING a, b") == "UPDATE 1\n2|z");
+        CHECK(f.run("DELETE FROM nk WHERE b IS NULL") == "DELETE 1");
+        CHECK(f.run("SELECT * FROM nk") == "1|x\n2|z");
+        CHECK(f.run("SELECT current_setting('work_mem'), current_setting('nope', true)") == "64MB|NULL");
+    }
+}
 
 TEST_CASE("statements answer as Postgres does while reads wait for their pages") { run_all(0.3); }

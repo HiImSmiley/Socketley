@@ -172,6 +172,15 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
     std::vector<mask> masks{all_rows(rows)};
     eval_context cx = e.cx;
     cx.out = &ev.scratch;
+    // A function that waits on the session calls this, which wakes the operator armed on it.
+    e.host_wait->fired = false;
+    e.host_wait->wake = nullptr;
+    cx.ready = [slot = e.host_wait] {
+        if (slot->wake)
+            std::exchange(slot->wake, nullptr)();
+        else
+            slot->fired = true;
+    };
     db_error err;
     std::vector<datum> args;
     std::vector<bool> anulls;
@@ -226,6 +235,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         }
         case opcode::call:
         {
+            // A wait of the session (a sequence's next block): the batch is evaluated again once it may go on.
             atypes.clear();
             for (const reg a : in.args)
                 atypes.push_back(p.regs[a].oid);
@@ -255,6 +265,11 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             });
             if (failed)
             {
+                if (err.sqlstate == "!wait")
+                {
+                    e.pending_host = true;
+                    return eval_status::wait;
+                }
                 e.fail(err);
                 return eval_status::error;
             }

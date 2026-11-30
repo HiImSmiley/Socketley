@@ -258,8 +258,30 @@ struct env
     std::map<std::pair<const void*, std::string>, std::unique_ptr<sublink_run>> sublinks;
     // A sublink that suspended, which the operator waits on before it evaluates again.
     sublink_run* pending_sublink{nullptr};
+    // A function that waits on the session (nextval): its `ready` lands here, and the operator arms its wake on it.
+    struct host_slot
+    {
+        bool fired{false};
+        std::function<void()> wake;
+    };
+    std::shared_ptr<host_slot> host_wait = std::make_shared<host_slot>();
+    bool pending_host{false};
+    std::function<void(std::function<void()>)> host_arm()
+    {
+        return [slot = host_wait](std::function<void()> cb) {
+            if (slot->fired)
+            {
+                slot->fired = false;
+                cb();
+                return;
+            }
+            slot->wake = std::move(cb);
+        };
+    }
     // The materialized CTEs, by their subplan, computed at the first read.
     std::map<uint32_t, std::shared_ptr<void>> ctes;
+    // WITH RECURSIVE: each recursive union's worktable, the rows its last round gave, by its id.
+    std::map<uint32_t, std::shared_ptr<void>> ctes_work;
 
     // The rows a change wrote, deleted or changed, for the command tag.
     uint64_t affected{0};

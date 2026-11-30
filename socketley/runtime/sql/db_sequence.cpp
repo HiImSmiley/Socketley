@@ -1,0 +1,183 @@
+#include "db_sequence.h"
+
+#include <algorithm>
+#include <utility>
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+// Values reserved at once at least, as Postgres logs a sequence 32 values ahead (SEQ_LOG_VALS).
+constexpr int64_t min_block = 32;
+constexpr int64_t rowid_block = 1024;
+
+sequence_desc rowid_sequence()
+{
+    sequence_desc d;
+    d.start = 1;
+    d.increment = 1;
+    d.min = 1;
+    d.max = INT64_MAX;
+    d.cache = rowid_block;
+    return d;
+}
+
+}   // namespace
+
+std::string sequence_state(int64_t next)
+{
+    const type_ref t{types::int8, -1};
+    datum d{};
+    d.i64 = next;
+    const bool nulls[1] = {false};
+    std::string row;
+    encode_row(std::span<const type_ref>(&t, 1), std::span<const datum>(&d, 1), std::span<const bool>(nulls, 1), row);
+    return row;
+}
+
+bool read_sequence_state(std::string_view row, int64_t& next)
+{
+    const type_ref t{types::int8, -1};
+    const uint16_t want[1] = {0};
+    datum d{};
+    bool null[1] = {false};
+    arena a;
+    if (!decode_row(std::span<const type_ref>(&t, 1), row, want, a, std::span<datum>(&d, 1), null) || null[0])
+        return false;
+    next = d.i64;
+    return true;
+}
+
+block_allocator::answer block_allocator::next(tree_id state, const sequence_desc& d, std::string_view name, int64_t& out,
+                                              db_error& err, std::function<void()> ready)
+{
+    slot& s = m_slots[state];
+    if (s.failed)
+    {
+        err = std::exchange(s.failed, db_error{});
+        return answer::error;
+    }
+    if (s.left > 0 && !s.reserving)
+    {
+        out = s.next;
+        s.next += d.increment;
+        --s.left;
+        return answer::ok;
+    }
+    s.waiters.push_back(std::move(ready));
+    if (!s.reserving)
+        reserve(state, d, std::string(name));
+    return answer::wait;
+}
+
+block_allocator::answer block_allocator::next_row_id(tree_id state, int64_t& out, db_error& err, std::function<void()> ready)
+{
+    return next(state, rowid_sequence(), "row ids", out, err, std::move(ready));
+}
+
+void block_allocator::reserve(tree_id state, sequence_desc d, std::string name)
+{
+    m_slots[state].reserving = true;
+    // The next value no block took yet, as the newest committed state says.
+    snapshot snap = m_store.latest();
+    row_view rv;
+    const step st = m_store.get(snap, state, "", rv, [this, state, d, name] {
+        // The page came in: read again from the newest state.
+        m_slots[state].reserving = false;
+        reserve(state, d, name);
+    });
+    if (st == step::wait)
+        return;
+    if (st == step::error)
+        return finish(state, db_error{"XX000", "the state of sequence \"" + name + "\" could not be read"}, 0, 0);
+    int64_t first = d.start;
+    if (st == step::row && !read_sequence_state(rv.bytes, first))
+        return finish(state, db_error{"XX001", "the state of sequence \"" + name + "\" does not decode"}, 0, 0);
+    const int64_t inc = d.increment ? d.increment : 1;
+    if (inc > 0 && first > d.max)
+    {
+        if (!d.cycle)
+            return finish(state, db_error{"2200H", "nextval: reached maximum value of sequence \"" + name + "\" (" +
+                                                       std::to_string(d.max) + ")"}, 0, 0);
+        first = d.min;
+    }
+    if (inc < 0 && first < d.min)
+    {
+        if (!d.cycle)
+            return finish(state, db_error{"2200H", "nextval: reached minimum value of sequence \"" + name + "\" (" +
+                                                       std::to_string(d.min) + ")"}, 0, 0);
+        first = d.max;
+    }
+    // As many as the block holds, up to the bound.
+    const __int128 room = inc > 0 ? (static_cast<__int128>(d.max) - first) / inc + 1
+                                  : (static_cast<__int128>(first) - d.min) / -inc + 1;
+    const int64_t count = static_cast<int64_t>(std::min<__int128>(std::max<int64_t>(d.cache, min_block), room));
+    const __int128 after = static_cast<__int128>(first) + static_cast<__int128>(inc) * count;
+    const int64_t next = after > INT64_MAX ? INT64_MAX : after < INT64_MIN ? INT64_MIN : static_cast<int64_t>(after);
+    commit c;
+    c.changes.push_back(change{state, std::string(), sequence_state(next)});
+    std::vector<commit> cs;
+    cs.push_back(std::move(c));
+    m_store.commit(std::move(cs), [this, state, first, count](bool ok, std::vector<uint64_t>) {
+        finish(state, ok ? db_error{} : db_error{"53100", "could not write to the sequence's state: the disk is full"},
+               first, count);
+    });
+}
+
+void block_allocator::finish(tree_id state, db_error err, int64_t first, int64_t count)
+{
+    slot& s = m_slots[state];
+    s.reserving = false;
+    if (err)
+        s.failed = std::move(err);
+    else
+    {
+        s.next = first;
+        s.left = count;
+    }
+    auto waiters = std::move(s.waiters);
+    s.waiters.clear();
+    for (auto& w : waiters)
+        if (w)
+            w();
+}
+
+block_allocator::answer block_allocator::set(tree_id state, const sequence_desc& d, std::string_view name, int64_t v,
+                                             bool is_called, db_error& err, std::function<void()> ready)
+{
+    if (v < d.min || v > d.max)
+    {
+        err = db_error{"22003", "setval: value " + std::to_string(v) + " is out of bounds for sequence \"" +
+                                    std::string(name) + "\" (" + std::to_string(d.min) + ".." + std::to_string(d.max) + ")"};
+        return answer::error;
+    }
+    slot& s = m_slots[state];
+    if (s.reserving)
+    {
+        s.waiters.push_back(std::move(ready));
+        return answer::wait;
+    }
+    // Written at once; the values after it are given only once it is durable, so the next call waits for it.
+    const int64_t next = is_called ? (d.increment > 0 && v > INT64_MAX - d.increment ? INT64_MAX : v + d.increment) : v;
+    s.left = 0;
+    s.reserving = true;
+    commit c;
+    c.changes.push_back(change{state, std::string(), sequence_state(next)});
+    std::vector<commit> cs;
+    cs.push_back(std::move(c));
+    m_store.commit(std::move(cs), [this, state](bool ok, std::vector<uint64_t>) {
+        finish(state, ok ? db_error{} : db_error{"53100", "could not write to the sequence's state: the disk is full"}, 0, 0);
+    });
+    return answer::ok;
+}
+
+void block_allocator::forget(tree_id state)
+{
+    auto it = m_slots.find(state);
+    if (it != m_slots.end() && !it->second.reserving)
+        it->second.left = 0;
+}
+
+}   // namespace socketley::sql::db

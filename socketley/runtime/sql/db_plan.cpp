@@ -1908,6 +1908,7 @@ namespace
 void table_shape(const relation_desc& r, target_table& t)
 {
     t.tree = r.tree;
+    t.rowid_state = r.rowid_state;
     t.relation = r.name;
     for (const column_desc& c : r.columns)
     {

@@ -387,6 +387,7 @@ struct lock_rows_node final : node
 struct target_table
 {
     tree_id tree{0};
+    tree_id rowid_state{0};                           // without a primary key: where its row ids come from
     std::vector<type_ref> columns;
     std::vector<uint16_t> key;                        // the primary key's columns
     std::vector<bool> key_desc;

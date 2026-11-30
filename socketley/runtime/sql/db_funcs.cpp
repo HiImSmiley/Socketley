@@ -913,6 +913,52 @@ ROW_FN(float_cbrt)
     return true;
 }
 
+// nextval, setval, currval, lastval: through the session, which keeps the blocks and what it used last.
+template <int F>
+ROW_FN(sequence_fn)
+{
+    UNUSED_ROW;
+    if (!cx.host)
+    {
+        e = err("0A000", "sequences need a session");
+        return false;
+    }
+    session_host::answer r = session_host::answer::ok;
+    switch (F)
+    {
+    case 0: r = cx.host->nextval(static_cast<uint32_t>(a[0].i32), o.i64, e, cx.ready); break;
+    case 1:
+    case 2:
+        r = cx.host->setval(static_cast<uint32_t>(a[0].i32), a[1].i64, F == 1 ? true : a[2].b, e, cx.ready);
+        o.i64 = a[1].i64;
+        break;
+    case 3: return cx.host->currval(static_cast<uint32_t>(a[0].i32), o.i64, e);
+    default: return cx.host->lastval(o.i64, e);
+    }
+    if (r == session_host::answer::wait)
+    {
+        e = err("!wait", "");
+        return false;
+    }
+    return r == session_host::answer::ok;
+}
+
+ROW_FN(current_setting_fn)
+{
+    UNUSED_ROW;
+    std::string v;
+    if (!cx.host || !cx.host->setting(sv(a[0]), v))
+    {
+        // current_setting(name, missing_ok): NULL for one that does not exist.
+        if (a.size() > 1 && !n[1] && a[1].b)
+            return on = true, true;
+        e = err("42704", "unrecognized configuration parameter \"" + std::string(sv(a[0])) + "\"");
+        return false;
+    }
+    o = bytes_out(cx, std::move(v));
+    return true;
+}
+
 ROW_FN(float_sign)
 {
     UNUSED_ROW;
@@ -2142,6 +2188,13 @@ registry& reg()
         add_fn(g, "substring", {text, text, text}, text, similar_substring_fn);
         add_fn(g, "sign", {float8}, float8, float_sign);
         add_fn(g, "like_escape", {text, text}, text, like_escape_fn);
+        add_fn(g, "nextval", {regclass}, int8, sequence_fn<0>, true, volatility::volatile_);
+        add_fn(g, "setval", {regclass, int8}, int8, sequence_fn<1>, true, volatility::volatile_);
+        add_fn(g, "setval", {regclass, int8, bool_}, int8, sequence_fn<2>, true, volatility::volatile_);
+        add_fn(g, "currval", {regclass}, int8, sequence_fn<3>, true, volatility::volatile_);
+        add_fn(g, "lastval", {}, int8, sequence_fn<4>, true, volatility::volatile_);
+        add_fn(g, "current_setting", {text}, text, current_setting_fn, true, volatility::stable);
+        add_fn(g, "current_setting", {text, bool_}, text, current_setting_fn, true, volatility::stable);
         add_fn(g, "similar_to_escape", {text, text}, text, similar_to_escape_fn);
         add_fn(g, "similar_to_escape", {text}, text, similar_to_escape_fn);
         add_op(g, "~", text, text, bool_, regex_match_fn<false, false>, {}, "!~");

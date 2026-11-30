@@ -109,6 +109,9 @@ namespace
     co_yield nullptr
 
 #define SQL_AWAIT_SUBLINK()                                                                                            \
+    if (std::exchange(e.pending_host, false))                                                                          \
+        co_await wait_awaiter{e, e.host_arm()};                                                                        \
+    else                                                                                                               \
     {                                                                                                                  \
         sublink_run* const pending_ = std::exchange(e.pending_sublink, nullptr);                                       \
         co_await hand_awaiter{&pending_->s};                                                                           \
@@ -611,7 +614,7 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
         }
         cs.cev.resize(std::max<size_t>(cs.cev.size(), ct.checks.size()));
         TASK_TRY_EVAL(check_row(ct, cnew, e, cs.cev));
-        cnew.key = table_key_of(ct, cnew);
+        cnew.key = ct.key.empty() ? cold.key : table_key_of(ct, cnew);
         if (!co_await write_change(e, ct, &cold, &cnew, cs, false))
             co_return false;
     }
@@ -814,14 +817,18 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
     };
     fresh();
     const bool is_insert = n.kind == node_kind::insert, is_update = n.kind == node_kind::update;
-    if (t.key.empty())
+    // Without a primary key the rows' key is their row id (int8), which an insert takes from the session.
+    const bool hidden = t.key.empty();
+    if (hidden && !e.cx.host)
     {
-        e.fail("0A000", "changing a table without a primary key is not supported yet");
+        e.fail("0A000", "a table without a primary key needs a session for its row ids");
         SQL_FAIL();
     }
     std::vector<type_ref> key_types;
     for (const uint16_t c : t.key)
         key_types.push_back(t.columns[c]);
+    if (hidden)
+        key_types.push_back(type_ref{types::int8, -1});
     const std::unique_ptr<bool[]> key_desc = flags(t.key_desc);
     // RETURNING over a table row into `out`.
     const auto give = [&](const table_row& r, batch& b) {
@@ -880,7 +887,39 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                                                      "\" violates not-null constraint", {}});
                         SQL_FAIL();
                     }
-                nr.key = table_key_of(t, nr);
+                if (hidden)
+                {
+                    int64_t id = 0;
+                    for (;;)
+                    {
+                        auto slot = std::make_shared<env::host_slot>();
+                        db_error err;
+                        const auto a = e.cx.host->next_row_id(t.rowid_state, id, err, [slot] {
+                            if (slot->wake)
+                                std::exchange(slot->wake, nullptr)();
+                            else
+                                slot->fired = true;
+                        });
+                        if (a == session_host::answer::ok)
+                            break;
+                        if (a == session_host::answer::error)
+                        {
+                            e.fail(err);
+                            SQL_FAIL();
+                        }
+                        co_await wait_awaiter{e, [slot](std::function<void()> cb) {
+                                                  if (slot->fired)
+                                                      return cb();
+                                                  slot->wake = std::move(cb);
+                                              }};
+                    }
+                    datum d{};
+                    d.i64 = id;
+                    const type_ref i8{types::int8, -1};
+                    nr.key = key_of(std::span<const type_ref>(&i8, 1), std::span<const datum>(&d, 1), {});
+                }
+                else
+                    nr.key = table_key_of(t, nr);
                 bool row_written = false;
                 std::string existing;   // ON CONFLICT: the key of the row in the way
                 if (n.on_conflict)
@@ -1027,7 +1066,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                                 copy_value(t.columns[col], v.values[0], nw.a, nw.v[col]);
                         }
                         SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
-                        nw.key = table_key_of(t, nw);
+                        nw.key = hidden ? old.key : table_key_of(t, nw);
                         if (!co_await write_change(e, t, &old, &nw, cs, false))
                             SQL_FAIL();
                         ++e.affected;
@@ -1047,7 +1086,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                     key_null = key_null || in->cols[c].null(r);
                 if (key_null)
                     continue;
-                const std::string key = key_of(key_types, kv, std::span<const bool>(key_desc.get(), t.key.size()));
+                const std::string key = key_of(key_types, kv, std::span<const bool>(key_desc.get(), hidden ? 0 : t.key.size()));
                 if (cs.touched.contains(key))
                     continue;
                 txn::lock_outcome lo;
@@ -1115,7 +1154,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                                 copy_value(t.columns[col], v.values[r], nw.a, nw.v[col]);
                         }
                     SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
-                    nw.key = table_key_of(t, nw);
+                    nw.key = hidden ? old.key : table_key_of(t, nw);
                     if (nw.key != old.key)
                         cs.touched.insert(nw.key);
                     if (!co_await write_change(e, t, &old, &nw, cs, false))

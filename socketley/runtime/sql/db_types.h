@@ -5,6 +5,7 @@
 // runs what it resolved.  numeric's arithmetic lives in db_numeric.h.
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <span>
 #include <string>
@@ -307,6 +308,8 @@ const func_info* function_of(uint32_t oid);
 std::span<const func_info> functions();
 std::span<const operator_info> operators();
 
+class session_host;
+
 // What a function sees while it runs: the session's settings it may read and the arena its results go in.
 struct eval_context
 {
@@ -317,6 +320,28 @@ struct eval_context
     // The argument types of the call running (its resolved.args; an aggregate's arguments, not its state), which a
     // polymorphic or "any" function reads its values by.
     std::span<const type_oid> types{};
+    // The session, for sequences and settings; and what a function that has to wait (session_host answered `wait`)
+    // hands it to be called once it may ask again, after which it fails with the SQLSTATE "!wait".
+    session_host* host{nullptr};
+    std::function<void()> ready{};
+};
+
+// What a function asks of the session it runs in.  A step that waits (a sequence's block being reserved) answers
+// `wait` and calls `ready` once it may be asked again.
+class session_host
+{
+public:
+    enum class answer : uint8_t { ok, wait, error };
+    virtual ~session_host() = default;
+    virtual answer nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready) = 0;
+    virtual answer setval(uint32_t seq, int64_t v, bool is_called, db_error& err, std::function<void()> ready) = 0;
+    // 55000 when the session has not used the sequence (or any, for lastval).
+    virtual bool currval(uint32_t seq, int64_t& out, db_error& err) = 0;
+    virtual bool lastval(int64_t& out, db_error& err) = 0;
+    // A table's next row id, from its rowid_state tree.
+    virtual answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) = 0;
+    // current_setting(name): false (42704) for one that does not exist.
+    virtual bool setting(std::string_view name, std::string& out) = 0;
 };
 
 // float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the
