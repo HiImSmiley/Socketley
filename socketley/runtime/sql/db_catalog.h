@@ -1,0 +1,211 @@
+#pragma once
+// A database's catalog (plan sqldb_P61 8.9): schemas, relations, columns, indexes, constraints, sequences, enum types,
+// views, comments and privileges, kept as ordinary rows of the catalog tree (db_store.h's catalog_tree) under keys of
+// their own kind, so DDL is transactional like any write (8.4).  Readers -- the binder, the planner, the executor's
+// changes, pg_catalog's views -- take a catalog_view: the descriptors of one catalog state, built once per state and
+// shared, never changed.  OIDs are stable per object, user objects from 16384 as in Postgres.
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "db_store.h"
+#include "db_types.h"
+
+namespace socketley::sql::db
+{
+
+using oid = uint32_t;
+inline constexpr oid first_user_oid = 16384;
+inline constexpr oid pg_catalog_namespace = 11;
+inline constexpr oid public_namespace = 2200;
+
+struct schema_desc
+{
+    oid id{0};
+    std::string name;
+    std::string owner;
+};
+
+struct column_desc
+{
+    std::string name;
+    int16_t attnum{0};                     // 1-based, as pg_attribute counts; a dropped column keeps its number
+    type_ref type;
+    bool not_null{false};
+    bool dropped{false};
+    std::optional<std::string> default_sql;    // the DEFAULT expression's text, bound where it is used
+    enum class identity : uint8_t { none, always, by_default } ident{identity::none};
+    std::optional<std::string> generated_sql;  // GENERATED ALWAYS AS (...) STORED
+    oid collation{0};                       // 0 for the type's default (C)
+};
+
+struct index_desc
+{
+    oid id{0};
+    std::string name;
+    tree_id tree{0};
+    // The key's parts in order: a column's attnum, or 0 for an expression in `exprs` at the same place.
+    std::vector<int16_t> columns;
+    std::vector<std::string> exprs;
+    std::vector<bool> desc;
+    std::vector<int16_t> include;           // INCLUDE columns, kept in the leaves
+    bool unique{false}, primary{false}, nulls_not_distinct{false};
+    std::optional<std::string> where_sql;   // a partial index
+    bool valid{true};                       // false while CREATE INDEX builds it
+};
+
+enum class fk_action : uint8_t { no_action, restrict, cascade, set_null, set_default };
+
+struct constraint_desc
+{
+    oid id{0};
+    std::string name;
+    enum class kind : uint8_t { primary, unique, check, foreign, not_null } k{kind::check};
+    std::vector<int16_t> columns;
+    oid index{0};                           // primary, unique: the index that holds it
+    std::optional<std::string> check_sql;
+    // foreign: the referenced relation and its columns (a unique index's), the actions, the deferral.
+    oid ref_relation{0};
+    std::vector<int16_t> ref_columns;
+    fk_action on_delete{fk_action::no_action}, on_update{fk_action::no_action};
+    bool match_full{false};
+    bool deferrable{false}, initially_deferred{false};
+    bool validated{true};
+};
+
+struct sequence_desc
+{
+    int64_t start{1}, increment{1}, min{1}, max{INT64_MAX}, cache{1};
+    bool cycle{false};
+    type_ref type;                          // int2, int4 or int8
+    oid owned_by_relation{0};
+    int16_t owned_by_column{0};
+    tree_id state{0};                       // the tree holding its last value (not transactional, as in Postgres)
+};
+
+struct relation_desc
+{
+    oid id{0};
+    oid schema{public_namespace};
+    std::string name;
+    enum class kind : uint8_t { table, view, materialized_view, sequence } k{kind::table};
+    std::string owner;
+    tree_id tree{0};                        // a table's rows by its primary key, or by its hidden row id without one
+    bool hidden_key{false};                 // no PRIMARY KEY: the rows' key is a 64-bit row id ctid is made from
+    std::vector<column_desc> columns;       // in attnum order, dropped ones included
+    std::vector<index_desc> indexes;        // the primary key's first when there is one
+    std::vector<constraint_desc> constraints;
+    std::optional<sequence_desc> sequence;
+    std::string view_sql;                   // a view's query, as deparsed (sql_deparse)
+    bool temporary{false};
+    // What ANALYZE found (db_stats): rows and pages, for the planner and pg_class.reltuples.
+    double rows{-1};
+    uint64_t pages{0};
+
+    const column_desc* column(std::string_view name) const;
+    const index_desc* primary() const;
+};
+
+struct enum_desc
+{
+    oid id{0};
+    oid schema{public_namespace};
+    std::string name;
+    std::vector<std::string> labels;        // in sort order
+};
+
+// The comments (COMMENT ON) and privileges (GRANT) of an object, for pg_description and the binder's checks.
+struct comment_desc
+{
+    oid object{0};
+    int16_t sub{0};                         // a column's attnum, 0 for the object itself
+    std::string text;
+};
+
+struct privilege_desc
+{
+    oid object{0};
+    std::string grantee;                    // a role, or "" for PUBLIC
+    uint32_t rights{0};                     // Postgres' ACL bits: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, ...
+    bool grant_option{false};
+};
+
+// The descriptors of one catalog state, built once and shared by every statement that reads that state.
+class catalog_view
+{
+public:
+    uint64_t commit_ts() const { return m_commit_ts; }
+
+    const schema_desc* schema(std::string_view name) const;
+    const schema_desc* schema(oid id) const;
+    const relation_desc* relation(oid id) const;
+    const relation_desc* relation(oid schema, std::string_view name) const;
+    // `name` by the search path, as Postgres resolves an unqualified name (pg_catalog first unless the path names it).
+    const relation_desc* resolve(std::string_view name, const std::vector<std::string>& search_path) const;
+    const relation_desc* by_tree(tree_id t) const;
+    const enum_desc* enum_type(oid id) const;
+    const enum_desc* enum_type(oid schema, std::string_view name) const;
+    // The relations whose foreign keys reference `id`, for the actions of a delete or an update of it.
+    std::vector<const relation_desc*> referencing(oid id) const;
+    std::vector<const comment_desc*> comments(oid object) const;
+    std::vector<const privilege_desc*> privileges(oid object) const;
+
+    const std::vector<schema_desc>& schemas() const { return m_schemas; }
+    const std::vector<std::shared_ptr<const relation_desc>>& relations() const { return m_relations; }
+    const std::vector<enum_desc>& enums() const { return m_enums; }
+    oid next_oid() const { return m_next_oid; }
+
+private:
+    friend class catalog;
+    uint64_t m_commit_ts{0};
+    std::vector<schema_desc> m_schemas;
+    std::vector<std::shared_ptr<const relation_desc>> m_relations;
+    std::vector<enum_desc> m_enums;
+    std::vector<comment_desc> m_comments;
+    std::vector<privilege_desc> m_privileges;
+    std::unordered_map<oid, size_t> m_by_oid;
+    std::unordered_map<tree_id, size_t> m_by_tree;
+    oid m_next_oid{first_user_oid};
+};
+
+// A change of the catalog as rows of the catalog tree, for a transaction's write set (db_txn).
+struct catalog_change
+{
+    std::string key;
+    std::optional<std::string> row;
+};
+
+// Reading and writing the catalog.  A view is built from the catalog tree at a snapshot and cached by its commit_ts;
+// a DDL statement turns its new or changed descriptors into catalog_changes the transaction writes and, for its own
+// later statements, a view of its own with them applied.
+class catalog
+{
+public:
+    explicit catalog(store& s) : m_store(s) {}
+
+    // The view at `s`: `wait` with `ready` called while a page is read; `error` for rows that do not decode.
+    step view_at(const snapshot& s, std::shared_ptr<const catalog_view>& out, std::function<void()> ready);
+
+    // The rows a descriptor is kept as, written or deleted.
+    static void put_schema(const schema_desc& d, std::vector<catalog_change>& out);
+    static void put_relation(const relation_desc& d, std::vector<catalog_change>& out);
+    static void drop_relation(const relation_desc& d, std::vector<catalog_change>& out);
+    static void put_enum(const enum_desc& d, std::vector<catalog_change>& out);
+    static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);
+    static void put_privilege(const privilege_desc& d, std::vector<catalog_change>& out);
+    // A view of `base` with `changes` applied: what a transaction's later statements see of its own DDL.
+    static std::shared_ptr<const catalog_view> with(const catalog_view& base, const std::vector<catalog_change>& changes);
+
+    // The objects every database has: pg_catalog, public, information_schema.
+    static void initial(std::vector<catalog_change>& out);
+
+private:
+    store& m_store;
+    std::shared_ptr<const catalog_view> m_cached;
+};
+
+}   // namespace socketley::sql::db
