@@ -41,6 +41,9 @@ struct column_desc
     enum class identity : uint8_t { none, always, by_default } ident{identity::none};
     std::optional<std::string> generated_sql;  // GENERATED ALWAYS AS (...) STORED
     oid collation{0};                       // 0 for the type's default (C)
+    // A column ADD COLUMN gave a default without rewriting the rows: what rows stored before it read as (Postgres'
+    // attmissingval), in its text form; none reads NULL.
+    std::optional<std::string> missing_text;
 };
 
 struct index_desc
@@ -52,6 +55,7 @@ struct index_desc
     std::vector<int16_t> columns;
     std::vector<std::string> exprs;
     std::vector<bool> desc;
+    std::vector<std::string> opclass;       // per part, empty for the type's default (pg_dump and \d show them)
     std::vector<int16_t> include;           // INCLUDE columns, kept in the leaves
     bool unique{false}, primary{false}, nulls_not_distinct{false};
     std::optional<std::string> where_sql;   // a partial index
@@ -96,6 +100,7 @@ struct relation_desc
     std::string owner;
     tree_id tree{0};                        // a table's rows by its primary key, or by its hidden row id without one
     bool hidden_key{false};                 // no PRIMARY KEY: the rows' key is a 64-bit row id ctid is made from
+    tree_id rowid_state{0};                 // and the tree holding the next row id, given out in blocks
     std::vector<column_desc> columns;       // in attnum order, dropped ones included
     std::vector<index_desc> indexes;        // the primary key's first when there is one
     std::vector<constraint_desc> constraints;
@@ -113,6 +118,7 @@ struct relation_desc
 struct enum_desc
 {
     oid id{0};
+    oid array_id{0};                        // its array type, _name, as Postgres makes one with every type
     oid schema{public_namespace};
     std::string name;
     std::vector<std::string> labels;        // in sort order
@@ -187,6 +193,11 @@ class catalog
 public:
     explicit catalog(store& s) : m_store(s) {}
 
+    // A new object's OID, not transactional (as in Postgres): one of the store's tree numbers past first_user_oid, so
+    // a relation's OID and the number of the tree made with it can be one call.
+    oid new_oid() { return first_user_oid + m_store.new_tree(); }
+    static tree_id tree_of(oid id) { return id - first_user_oid; }
+
     // The view at `s`: `wait` with `ready` called while a page is read; `error` for rows that do not decode.
     step view_at(const snapshot& s, std::shared_ptr<const catalog_view>& out, std::function<void()> ready);
 
@@ -204,8 +215,17 @@ public:
     static void initial(std::vector<catalog_change>& out);
 
 private:
+    // One catalog row into `v`, or out of it for none; false for a row that does not decode.
+    static bool apply_row(catalog_view& v, std::string_view key, const std::string* row);
+    // The lookups rebuilt after rows changed.
+    static void reindex(catalog_view& v);
+
     store& m_store;
     std::shared_ptr<const catalog_view> m_cached;
+    // A view being read: its rows so far and the cursor reading them, kept over a wait.
+    std::shared_ptr<catalog_view> m_building;
+    std::unique_ptr<cursor> m_reading;
+    uint64_t m_building_ts{0};
 };
 
 }   // namespace socketley::sql::db
