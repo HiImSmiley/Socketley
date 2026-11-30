@@ -1,0 +1,132 @@
+#pragma once
+// One session's database side (plan sqldb_P61 8.13): its settings, its transaction, its prepared statements and
+// portals, and each statement through parse, bind, plan and db_exec -- or through db_ddl, the transaction commands,
+// SET/SHOW, EXPLAIN -- with its rows and tags reported as Postgres reports them.
+#include <deque>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "db_ddl.h"
+#include "db_engine.h"
+#include "db_exec.h"
+#include "db_plan.h"
+#include "../../shared/sql/pg_server.h"
+
+namespace socketley::sql::db
+{
+
+class db_session final : public session_host
+{
+public:
+    db_session(db_engine& e, std::string user, std::string database, bool superuser);
+    ~db_session();
+    db_session(const db_session&) = delete;
+    db_session& operator=(const db_session&) = delete;
+
+    // pg::executor's calls, the rules already judged by sql_session.
+    void run(std::string_view sql, pg::result_sink& out);
+    bool prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
+                 pg::statement_shape& out, pg::sql_error& err);
+    bool statement(std::string_view name, pg::statement_shape& out);
+    bool bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
+              pg::sql_error& err);
+    bool portal(std::string_view name, std::vector<pg::column>& out);
+    void execute(std::string_view portal, uint32_t max_rows, pg::result_sink& out);
+    void close(char kind, std::string_view name);
+    void sync();
+    char tx_status() const;
+    void cancel();
+
+    // A setting as SHOW gives it; empty for one that does not exist.
+    std::string setting(std::string_view name) const;
+
+    // session_host: the sequences and settings the functions of a statement ask for.
+    answer nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready) override;
+    answer setval(uint32_t seq, int64_t v, bool is_called, db_error& err, std::function<void()> ready) override;
+    bool currval(uint32_t seq, int64_t& out, db_error& err) override;
+    bool lastval(int64_t& out, db_error& err) override;
+    answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) override;
+    bool setting(std::string_view name, std::string& out) override;
+
+    struct prepared;
+    struct portal_state;
+    struct work;
+
+private:
+    // The statements of a simple query, one after the other; each ends with next().
+    void next();
+    void finish_query();
+    void statement_done(const db_error& e, std::string tag);
+    void run_statement(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
+                   bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
+                   std::function<void()> parked = {});
+    void run_ddl(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_transaction(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_set(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_show(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_explain(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done);
+    void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);
+    // A statement of ours over the transaction (a constraint's check): `found` when it gives a row.
+    void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);
+
+    // The transaction a statement runs in: the open one, or one begun for it (implicit).
+    db_error ensure_txn();
+    // The end of the implicit transaction: committed when it went well, rolled back when not.
+    void end_implicit(bool ok, std::function<void(db_error)> done);
+    void commit_txn(std::function<void(db_error, bool rolled_back)> done);
+    void drop_txn();
+    // The catalog this statement sees: the last committed one with the transaction's own DDL on it.
+    std::shared_ptr<const catalog_view> catalog_for_statement();
+    bind_context binding(const catalog_view& cat, std::vector<type_oid> params = {}) const;
+    plan_options planning(const bind_context& cx) const;
+    bool parse_one(std::string_view sql, std::vector<ast::statement_ptr>& out, pg::sql_error& err);
+    bool shape_of(prepared& p, pg::sql_error& err);
+    static pg::sql_error to_pg(const db_error& e);
+    static pg::sql_error to_pg(const bind_error& e);
+
+    db_engine& m_engine;
+    std::string m_user, m_database;
+    bool m_superuser{false};
+    uint64_t m_id{0};
+
+    std::shared_ptr<txn> m_txn;
+    bool m_explicit{false};              // inside BEGIN ... COMMIT
+    bool m_failed{false};                // a statement failed in the block: 25P02 until ROLLBACK
+    std::vector<catalog_change> m_cat_changes;   // the transaction's own DDL
+    bool m_cat_written{false};
+    std::vector<tree_id> m_seq_written;   // sequence states the transaction set, their blocks forgotten at commit
+    session_sequences m_seqs;
+    struct savepoint_mark
+    {
+        std::string name;
+        size_t cat_changes;
+    };
+    std::vector<savepoint_mark> m_savepoints;
+    std::shared_ptr<const catalog_view> m_cat_base, m_cat_view;
+    txn_options m_next_txn;              // SET TRANSACTION / BEGIN's options for the next one
+    txn_options m_default_txn;           // default_transaction_isolation and read_only
+
+    // Settings by lower-case name; the session's, and those the open transaction changed (rolled back with it).
+    std::map<std::string, std::string> m_gucs, m_gucs_at_begin;
+    zone m_zone;
+    std::vector<std::string> m_search_path{"public"};
+
+    std::map<std::string, std::shared_ptr<prepared>, std::less<>> m_prepared;
+    std::map<std::string, std::shared_ptr<portal_state>, std::less<>> m_portals;
+
+    // The simple query running.
+    std::vector<ast::statement_ptr> m_stmts;
+    size_t m_at{0};
+    pg::result_sink* m_out{nullptr};
+    std::unique_ptr<work> m_work;        // the statement running now: its run, its sink, its arena
+    bool m_cancel{false};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+};
+
+}   // namespace socketley::sql::db

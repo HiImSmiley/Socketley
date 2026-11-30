@@ -2,6 +2,7 @@
 
 #include "sql_run.h"
 #include "../../shared/ipc/worker_protocol.h"
+#include "../../shared/persist/paths.h"
 
 sql_instance::sql_instance(std::string_view name) : runtime_instance(runtime_sql, name) {}
 
@@ -16,6 +17,11 @@ bool sql_instance::protocol_of(std::string_view s, protocol& out)
     else
         return false;
     return true;
+}
+
+std::string sql_instance::data_dir() const
+{
+    return m_dir.empty() ? (socketley_paths::resolve().state_dir / "sql" / std::string(get_name())).string() : m_dir;
 }
 
 std::string sql_instance::config_refusal() const

@@ -1,0 +1,1646 @@
+#include "db_session.h"
+
+#include <algorithm>
+#include <chrono>
+#include <set>
+
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+// The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
+const std::map<std::string, std::string>& default_gucs()
+{
+    static const std::map<std::string, std::string> d{
+        {"application_name", ""},
+        {"client_encoding", "UTF8"},
+        {"datestyle", "ISO, MDY"},
+        {"default_transaction_isolation", "read committed"},
+        {"default_transaction_read_only", "off"},
+        {"extra_float_digits", "1"},
+        {"idle_in_transaction_session_timeout", "0"},
+        {"integer_datetimes", "on"},
+        {"intervalstyle", "postgres"},
+        {"is_superuser", "off"},
+        {"jit", "off"},
+        {"lock_timeout", "0"},
+        {"max_identifier_length", "63"},
+        {"search_path", "\"$user\", public"},
+        {"server_encoding", "UTF8"},
+        {"server_version", "18.0"},
+        {"server_version_num", "180000"},
+        {"standard_conforming_strings", "on"},
+        {"statement_timeout", "0"},
+        {"timezone", "UTC"},
+        {"transaction_isolation", "read committed"},
+        {"transaction_read_only", "off"},
+        {"work_mem", "4MB"},
+    };
+    return d;
+}
+
+// Settings SET may not change (they describe the server), and those whose value is checked.
+bool read_only_guc(std::string_view n)
+{
+    return n == "server_version" || n == "server_version_num" || n == "server_encoding" || n == "integer_datetimes" ||
+           n == "max_identifier_length" || n == "is_superuser";
+}
+
+std::string lower(std::string_view s)
+{
+    std::string out(s);
+    for (char& c : out)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return out;
+}
+
+// Microseconds since 2000-01-01 UTC, Postgres' epoch for now().
+int64_t pg_now_us()
+{
+    using namespace std::chrono;
+    const int64_t us = duration_cast<microseconds>(system_clock::now().time_since_epoch()).count();
+    return us - int64_t{946684800} * 1000000;
+}
+
+uint64_t mono_us()
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+// A time setting's milliseconds ("5s", "200", "1min"); false for text that is none.
+bool duration_ms(std::string_view v, uint64_t& out)
+{
+    std::string s = lower(v);
+    while (!s.empty() && s.back() == ' ')
+        s.pop_back();
+    char* end = nullptr;
+    const double n = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || n < 0)
+        return false;
+    std::string unit(end);
+    while (!unit.empty() && unit.front() == ' ')
+        unit.erase(unit.begin());
+    const double mul = unit.empty() || unit == "ms" ? 1 : unit == "s" ? 1000 : unit == "min" ? 60000 : unit == "h" ? 3600000
+                       : unit == "d"                                ? 86400000
+                       : unit == "us"                               ? 0.001
+                                                                    : -1;
+    if (mul < 0)
+        return false;
+    out = static_cast<uint64_t>(n * mul);
+    return true;
+}
+
+std::vector<std::string> split_path(std::string_view v)
+{
+    std::vector<std::string> out;
+    std::string cur;
+    bool quoted = false;
+    for (const char c : v)
+    {
+        if (c == '"')
+            quoted = !quoted;
+        else if (c == ',' && !quoted)
+        {
+            out.push_back(cur);
+            cur.clear();
+        }
+        else if (c != ' ' || quoted)
+            cur += c;
+    }
+    if (!cur.empty())
+        out.push_back(cur);
+    return out;
+}
+
+// The rows of a plan as the protocol sends them: each value in its text form.
+struct row_out final : sink
+{
+    pg::result_sink* to{nullptr};
+    const zone* tz{nullptr};
+    const catalog_view* cat{nullptr};    // regclass values are sent as their relation's name
+    uint32_t limit{0};                 // an Execute's row limit, 0 for all
+    uint64_t sent{0};
+    std::vector<std::vector<std::optional<std::string>>> held;   // rows past the limit, for the next Execute
+    std::function<void()> resume;      // the parked run, when the limit stopped it
+    std::function<void()> parked;      // told when the limit stopped it
+    std::vector<type_ref> types;
+
+    void columns(const std::vector<std::string>&, const std::vector<type_ref>& t) override { types = t; }
+    void emit(const std::vector<std::optional<std::string>>& r)
+    {
+        std::vector<pg::text_value> v(r.size());
+        for (size_t i = 0; i < r.size(); ++i)
+            if (r[i])
+                v[i] = {false, *r[i]};
+        to->row(v);
+        ++sent;
+    }
+    bool full() const { return limit && sent >= limit; }
+    bool rows(const batch& b) override
+    {
+        for (uint16_t r = 0; r < b.rows; ++r)
+        {
+            std::vector<std::optional<std::string>> row(b.cols.size());
+            for (size_t c = 0; c < b.cols.size(); ++c)
+                if (!b.cols[c].null(r))
+                {
+                    std::string s;
+                    to_text(b.cols[c].type, b.cols[c].values[r], s, tz);
+                    if (b.cols[c].type.oid == types::regclass && cat)
+                        if (const relation_desc* rel = cat->relation(static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10))))
+                            s = rel->name;
+                    row[c] = std::move(s);
+                }
+            if (full())
+                held.push_back(std::move(row));
+            else
+                emit(row);
+        }
+        return !full();
+    }
+    void when_writable(std::function<void()> f) override
+    {
+        resume = std::move(f);
+        if (parked)
+            parked();
+    }
+    // A new limit: the held rows first, then the run again when there is room.
+    bool more(uint32_t new_limit)
+    {
+        limit = new_limit;
+        sent = 0;
+        size_t i = 0;
+        for (; i < held.size() && !full(); ++i)
+            emit(held[i]);
+        held.erase(held.begin(), held.begin() + static_cast<ptrdiff_t>(i));
+        return !full();
+    }
+};
+
+// What DDL needs of the transaction: its trees, and the catalog's OIDs.
+struct txn_env final : ddl_env
+{
+    txn& t;
+    catalog& c;
+    txn_env(txn& tt, catalog& cc) : t(tt), c(cc) {}
+    tree_id create_tree() override { return t.create_tree(); }
+    oid new_oid() override { return c.new_oid(); }
+};
+
+// The trees a plan reads and changes, with the table lock each takes (AccessShare, RowExclusive).
+void tables_of(const node& n, std::map<tree_id, table_mode>& out)
+{
+    const auto at_least = [&](tree_id t, table_mode m) {
+        auto [it, fresh] = out.emplace(t, m);
+        if (!fresh && it->second < m)
+            it->second = m;
+    };
+    switch (n.kind)
+    {
+    case node_kind::scan: at_least(static_cast<const scan_node&>(n).tree, table_mode::access_share); break;
+    case node_kind::index_scan: at_least(static_cast<const index_scan_node&>(n).table, table_mode::access_share); break;
+    case node_kind::insert:
+    case node_kind::update:
+    case node_kind::delete_: at_least(static_cast<const modify_node&>(n).table.tree, table_mode::row_exclusive); break;
+    case node_kind::lock_rows:
+        for (const auto& t : static_cast<const lock_rows_node&>(n).targets)
+            at_least(t.tree, table_mode::row_share);
+        break;
+    default: break;
+    }
+    for (const auto& c : n.children)
+        tables_of(*c, out);
+}
+
+std::string tag_of(const plan& p, uint64_t n)
+{
+    if (p.tag == "INSERT")
+        return "INSERT 0 " + std::to_string(n);
+    return p.tag + " " + std::to_string(n);
+}
+
+}   // namespace
+
+// A statement made ready to run: its text, its tree, the query bound and the plan made, for the catalog it was made
+// against.
+struct db_session::prepared
+{
+    std::string sql;
+    std::vector<ast::statement_ptr> ast;
+    std::vector<type_oid> client_types;
+    std::unique_ptr<query> q;
+    std::shared_ptr<plan> p;
+    const catalog_view* made_at{nullptr};
+    pg::statement_shape shape;
+    bool runs_plan{false};             // SELECT, INSERT, UPDATE, DELETE, VALUES; the rest runs as a command
+};
+
+struct db_session::portal_state
+{
+    std::shared_ptr<prepared> st;
+    arena args;
+    std::vector<std::pair<datum, bool>> params;
+    std::unique_ptr<work> running;     // a run an Execute's row limit stopped
+    bool done{false};
+};
+
+struct db_session::work
+{
+    arena eval;
+    arena args;
+    std::shared_ptr<prepared> p;
+    std::shared_ptr<plan> keep;
+    row_out out;
+    std::unique_ptr<statement_run> run;
+    std::function<void(db_error, std::string)> done;
+};
+
+db_session::db_session(db_engine& e, std::string user, std::string database, bool superuser)
+    : m_engine(e), m_user(std::move(user)), m_database(std::move(database)), m_superuser(superuser)
+{
+    m_id = e.new_session();
+    m_gucs = default_gucs();
+    m_gucs["is_superuser"] = superuser ? "on" : "off";
+    zone_of("UTC", m_zone);
+}
+
+db_session::~db_session()
+{
+    *m_alive = false;
+    m_work.reset();
+    m_portals.clear();
+    if (m_txn && !m_txn->finished())
+        m_txn->rollback();
+}
+
+pg::sql_error db_session::to_pg(const db_error& e)
+{
+    pg::sql_error out;
+    out.sqlstate = e.sqlstate.empty() ? "XX000" : e.sqlstate;
+    out.message = e.message;
+    out.detail = e.detail;
+    return out;
+}
+
+pg::sql_error db_session::to_pg(const bind_error& e)
+{
+    pg::sql_error out;
+    out.sqlstate = e.sqlstate.empty() ? "XX000" : e.sqlstate;
+    out.message = e.message;
+    out.detail = e.detail;
+    out.hint = e.hint;
+    out.position = e.position;
+    return out;
+}
+
+char db_session::tx_status() const
+{
+    if (!m_explicit)
+        return 'I';
+    return m_failed ? 'E' : 'T';
+}
+
+std::string db_session::setting(std::string_view name) const
+{
+    const auto it = m_gucs.find(lower(name));
+    return it == m_gucs.end() ? std::string() : it->second;
+}
+
+// ── what functions ask of the session ───────────────────────────────────────
+
+session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready)
+{
+    const relation_desc* r = catalog_for_statement()->relation(seq);
+    if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
+    {
+        err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
+        return answer::error;
+    }
+    const auto a = static_cast<answer>(m_engine.sequences().next(r->sequence->state, *r->sequence, r->name, out, err,
+                                                                 std::move(ready)));
+    if (a == answer::ok)
+        m_seqs.used(seq, out);
+    return a;
+}
+
+session_host::answer db_session::setval(uint32_t seq, int64_t v, bool is_called, db_error& err,
+                                        std::function<void()> ready)
+{
+    const relation_desc* r = catalog_for_statement()->relation(seq);
+    if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
+    {
+        err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
+        return answer::error;
+    }
+    const auto a = static_cast<answer>(
+        m_engine.sequences().set(r->sequence->state, *r->sequence, r->name, v, is_called, err, std::move(ready)));
+    if (a == answer::ok && is_called)
+        m_seqs.used(seq, v);
+    return a;
+}
+
+bool db_session::currval(uint32_t seq, int64_t& out, db_error& err)
+{
+    const auto it = m_seqs.last.find(seq);
+    if (it == m_seqs.last.end())
+    {
+        const relation_desc* r = catalog_for_statement()->relation(seq);
+        err = db_error{"55000", "currval of sequence \"" + (r ? r->name : std::to_string(seq)) +
+                                    "\" is not yet defined in this session"};
+        return false;
+    }
+    out = it->second;
+    return true;
+}
+
+bool db_session::lastval(int64_t& out, db_error& err)
+{
+    if (!m_seqs.last_used)
+    {
+        err = db_error{"55000", "lastval is not yet defined in this session"};
+        return false;
+    }
+    out = m_seqs.last[m_seqs.last_used];
+    return true;
+}
+
+session_host::answer db_session::next_row_id(uint32_t rowid_state, int64_t& out, db_error& err,
+                                             std::function<void()> ready)
+{
+    return static_cast<answer>(m_engine.sequences().next_row_id(rowid_state, out, err, std::move(ready)));
+}
+
+bool db_session::setting(std::string_view name, std::string& out)
+{
+    const auto it = m_gucs.find(lower(name));
+    if (it == m_gucs.end())
+        return false;
+    out = it->second;
+    return true;
+}
+
+// ── the transaction ─────────────────────────────────────────────────────────
+
+db_error db_session::ensure_txn()
+{
+    if (m_txn)
+        return {};
+    txn_options o = m_next_txn;
+    uint64_t lt = 0;
+    if (duration_ms(setting("lock_timeout"), lt))
+        o.lock_timeout_ms = lt;
+    m_txn = m_engine.txns().begin(m_id, o);
+    m_next_txn = m_default_txn;
+    m_cat_changes.clear();
+    m_cat_written = false;
+    m_savepoints.clear();
+    m_gucs_at_begin = m_gucs;
+    return {};
+}
+
+void db_session::drop_txn()
+{
+    if (m_txn && !m_txn->finished())
+        m_txn->rollback();
+    m_txn.reset();
+    m_explicit = false;
+    m_failed = false;
+    m_cat_changes.clear();
+    m_cat_view.reset();
+    m_savepoints.clear();
+    m_seq_written.clear();
+}
+
+void db_session::commit_txn(std::function<void(db_error, bool)> done)
+{
+    if (!m_txn)
+        return done({}, false);
+    auto t = m_txn;
+    const bool catalog = m_cat_written;
+    auto seqs = std::move(m_seq_written);
+    m_seq_written.clear();
+    std::weak_ptr<bool> alive = m_alive;
+    t->commit([this, t, catalog, seqs, alive, done = std::move(done)](db_error e, uint64_t) mutable {
+        if (alive.expired())
+            return;
+        const bool rolled = t->rolled_back();
+        // A sequence the transaction set starts again from what it wrote.
+        if (!rolled && e.sqlstate.empty())
+            for (const tree_id s : seqs)
+                m_engine.sequences().forget(s);
+        m_txn.reset();
+        m_explicit = false;
+        m_failed = false;
+        m_cat_changes.clear();
+        m_cat_view.reset();
+        m_savepoints.clear();
+        // The new catalog is read before the next statement, so this session sees its own DDL at once.
+        if (catalog && !rolled && e.sqlstate.empty())
+            m_engine.catalog_changed([e, rolled, done = std::move(done)]() mutable { done(e, rolled); });
+        else
+            done(e, rolled);
+    });
+}
+
+void db_session::end_implicit(bool ok, std::function<void(db_error)> done)
+{
+    if (!m_txn || m_explicit)
+        return done({});
+    if (!ok)
+    {
+        m_gucs = m_gucs_at_begin;
+        drop_txn();
+        return done({});
+    }
+    commit_txn([done = std::move(done)](db_error e, bool) { done(e); });
+}
+
+std::shared_ptr<const catalog_view> db_session::catalog_for_statement()
+{
+    auto base = m_engine.catalog_now();
+    if (m_cat_changes.empty())
+        return base;
+    if (!m_cat_view || m_cat_base != base)
+    {
+        m_cat_base = base;
+        m_cat_view = catalog::with(*base, m_cat_changes);
+    }
+    return m_cat_view;
+}
+
+bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> params) const
+{
+    bind_context cx;
+    cx.catalog = &cat;
+    cx.search_path.clear();
+    for (const std::string& s : split_path(setting("search_path")))
+        cx.search_path.push_back(s == "$user" ? m_user : s);
+    cx.user = m_user;
+    cx.superuser = m_superuser;
+    cx.param_types = std::move(params);
+    cx.time_zone = &m_zone;
+    return cx;
+}
+
+plan_options db_session::planning(const bind_context& cx) const
+{
+    plan_options o;
+    o.bind = &cx;
+    o.time_zone = &m_zone;
+    return o;
+}
+
+bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>& out, pg::sql_error& err)
+{
+    ast::parse_error pe;
+    if (!ast::parse(sql, out, pe))
+    {
+        err = pg::sql_error{};
+        err.sqlstate = pe.sqlstate.empty() ? "42601" : pe.sqlstate;
+        err.message = pe.message;
+        err.position = pe.position;
+        return false;
+    }
+    return true;
+}
+
+// ── a simple query ──────────────────────────────────────────────────────────
+
+void db_session::run(std::string_view sql, pg::result_sink& out)
+{
+    m_out = &out;
+    m_cancel = false;
+    if (!m_engine.ready())
+    {
+        if (!m_engine.failure().empty())
+        {
+            pg::sql_error e;
+            e.sqlstate = "58030";
+            e.message = m_engine.failure();
+            out.error(e);
+            out.finished();
+            return;
+        }
+        // The catalog is still being read at start: the query runs once it is.
+        std::string text(sql);
+        std::weak_ptr<bool> alive = m_alive;
+        m_engine.when_ready([this, alive, text, &out] {
+            if (!alive.expired())
+                run(text, out);
+        });
+        return;
+    }
+    m_stmts.clear();
+    pg::sql_error err;
+    if (!parse_one(sql, m_stmts, err))
+    {
+        if (m_explicit)
+            m_failed = true;
+        out.error(err);
+        out.finished();
+        return;
+    }
+    if (m_stmts.empty())
+    {
+        out.empty();
+        out.finished();
+        return;
+    }
+    m_at = 0;
+    next();
+}
+
+void db_session::next()
+{
+    if (m_at >= m_stmts.size())
+        return finish_query();
+    const ast::statement& s = *m_stmts[m_at];
+    std::weak_ptr<bool> alive = m_alive;
+    run_statement(s, [this, alive](db_error e, std::string tag) {
+        if (alive.expired())
+            return;
+        statement_done(e, std::move(tag));
+    });
+}
+
+void db_session::statement_done(const db_error& e, std::string tag)
+{
+    m_work.reset();
+    if (!e.sqlstate.empty())
+    {
+        m_out->error(to_pg(e));
+        // The rest of the query does not run; the implicit transaction rolls back, an explicit one stays failed.
+        if (m_explicit)
+            m_failed = true;
+        pg::result_sink* out = m_out;
+        end_implicit(false, [out](db_error) { out->finished(); });
+        return;
+    }
+    if (!tag.empty())
+        m_out->complete(tag);
+    ++m_at;
+    next();
+}
+
+void db_session::finish_query()
+{
+    pg::result_sink* out = m_out;
+    end_implicit(true, [out](db_error e) {
+        if (!e.sqlstate.empty())
+            out->error(to_pg(e));
+        out->finished();
+    });
+}
+
+void db_session::run_statement(const ast::statement& s, std::function<void(db_error, std::string)> done)
+{
+    using K = ast::stmt_kind;
+    if (m_failed && s.kind != K::transaction)
+        return done(db_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block"},
+                    {});
+    switch (s.kind)
+    {
+    case K::select:
+    case K::insert:
+    case K::update:
+    case K::delete_:
+    {
+        auto p = std::make_shared<prepared>();
+        p->runs_plan = true;
+        // The tree is the simple query's; it is borrowed for the statement's binding, never freed here.
+        pg::sql_error err;
+        auto cat = catalog_for_statement();
+        bind_context cx = binding(*cat);
+        bind_error be;
+        if (!db::bind(s, cx, p->q, be))
+            return done(db_error{be.sqlstate, be.message, be.detail}, {});
+        p->p = std::make_shared<plan>();
+        plan_error pe;
+        if (!make_plan(*p->q, planning(cx), *p->p, pe))
+            return done(db_error{pe.sqlstate, pe.message}, {});
+        p->made_at = cat.get();
+        if (!shape_of(*p, err))
+            return done(db_error{err.sqlstate, err.message}, {});
+        return run_query(p, {}, *m_out, true, 0, std::move(done));
+    }
+    case K::transaction: return run_transaction(s, std::move(done));
+    case K::set:
+    case K::reset: return run_set(s, std::move(done));
+    case K::show: return run_show(s, std::move(done));
+    case K::explain: return run_explain(s, std::move(done));
+    case K::discard:
+    {
+        m_prepared.clear();
+        m_portals.clear();
+        if (static_cast<const ast::discard_statement&>(s).what == "all")
+            m_gucs = default_gucs();
+        return done({}, "DISCARD " + lower(static_cast<const ast::discard_statement&>(s).what == "all" ? "ALL" : "PLANS"));
+    }
+    case K::deallocate:
+    {
+        const auto& d = static_cast<const ast::deallocate_statement&>(s);
+        if (d.name.empty())
+            m_prepared.clear();
+        else if (!m_prepared.erase(d.name))
+            return done(db_error{"26000", "prepared statement \"" + d.name + "\" does not exist"}, {});
+        return done({}, d.name.empty() ? "DEALLOCATE ALL" : "DEALLOCATE");
+    }
+    default:
+        if (is_ddl(s.kind))
+            return run_ddl(s, std::move(done));
+        return done(db_error{"0A000", "this statement is not supported yet"}, {});
+    }
+}
+
+bool db_session::shape_of(prepared& p, pg::sql_error&)
+{
+    p.shape = {};
+    for (const type_ref& t : p.p->params)
+        p.shape.param_types.push_back(t.oid);
+    size_t i = 0;
+    const std::vector<target_entry>& targets = p.q->cmd == query::command::select || p.q->cmd == query::command::values
+                                                   ? p.q->targets
+                                                   : p.q->returning;
+    for (const target_entry& t : targets)
+    {
+        if (t.junk)
+            continue;
+        pg::column c;
+        c.name = i < p.p->names.size() ? p.p->names[i] : t.name;
+        const type_ref ty = i < p.p->types.size() ? p.p->types[i] : t.e->type;
+        c.type_oid = ty.oid == types::unknown ? types::text : ty.oid;
+        const type_info* info = type_of(c.type_oid);
+        c.type_len = info ? info->length : -1;
+        c.type_mod = ty.typmod;
+        c.table_oid = t.source_table;
+        c.table_column = static_cast<uint16_t>(t.source_column);
+        p.shape.columns.push_back(std::move(c));
+        ++i;
+    }
+    return true;
+}
+
+void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
+                           bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
+                           std::function<void()> parked)
+{
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    // A plan made before the catalog changed is made again (a prepared statement over a table altered since).
+    auto cat = catalog_for_statement();
+    if (p->made_at != cat.get() && !p->ast.empty())
+    {
+        bind_context cx = binding(*cat, p->client_types);
+        bind_error be;
+        std::unique_ptr<query> q;
+        if (!db::bind(*p->ast[0], cx, q, be))
+            return done(db_error{be.sqlstate, be.message, be.detail}, {});
+        auto np = std::make_shared<plan>();
+        plan_error pe;
+        if (!make_plan(*q, planning(cx), *np, pe))
+            return done(db_error{pe.sqlstate, pe.message}, {});
+        p->q = std::move(q);
+        p->p = std::move(np);
+        p->made_at = cat.get();
+    }
+    if (send_columns && !p->shape.columns.empty())
+        out.columns(p->shape.columns);
+    m_work = std::make_unique<work>();
+    work& w = *m_work;
+    w.p = p;
+    w.keep = p->p;
+    w.out.to = &out;
+    w.out.tz = &m_zone;
+    w.out.cat = cat.get();
+    w.out.limit = max_rows;
+    w.out.parked = std::move(parked);
+    w.done = std::move(done);
+    // The tables first, in the modes Postgres takes for them, so a concurrent DROP or ALTER waits for this one.
+    std::map<tree_id, table_mode> locks;
+    tables_of(*w.keep->root, locks);
+    for (const auto& s : w.keep->subplans)
+        tables_of(*s, locks);
+    auto order = std::make_shared<std::vector<std::pair<tree_id, table_mode>>>(locks.begin(), locks.end());
+    std::weak_ptr<bool> alive = m_alive;
+    auto params_held = std::make_shared<std::vector<std::pair<datum, bool>>>(std::move(params));
+    // The steps hold themselves weakly; a lock wait's callback holds them while it waits.
+    auto step = std::make_shared<std::function<void(size_t)>>();
+    std::weak_ptr<std::function<void(size_t)>> weak_step = step;
+    *step = [this, alive, order, params_held, weak_step](size_t i) {
+        if (alive.expired() || !m_work)
+            return;
+        work& w = *m_work;
+        if (i < order->size())
+        {
+            auto step = weak_step.lock();
+            m_txn->lock_table((*order)[i].first, (*order)[i].second, lock_wait::block, [this, alive, step, i](db_error e) {
+                if (alive.expired() || !m_work)
+                    return;
+                if (!e.sqlstate.empty())
+                {
+                    m_txn->abort_with(e);
+                    auto d = std::move(m_work->done);
+                    return d(e, {});
+                }
+                (*step)(i + 1);
+            });
+            return;
+        }
+        exec_options o;
+        o.temp_dir = m_engine.options().temp_dir;
+        o.now_us = mono_us;
+        uint64_t timeout = 0;
+        if (duration_ms(setting("statement_timeout"), timeout) && timeout)
+            o.deadline_us = mono_us() + timeout * 1000;
+        o.later = [this, alive](std::function<void()> f) {
+            m_engine.later([alive, f = std::move(f)] {
+                if (!alive.expired())
+                    f();
+            });
+        };
+        eval_context cx{&w.eval, &m_zone, pg_now_us(), m_id};
+        cx.host = this;
+        w.run = std::make_unique<statement_run>(*w.keep, *m_txn, std::move(*params_held), cx, o, w.out);
+        if (m_cancel)
+            w.run->cancel();
+        w.run->start([this, alive](db_error e, uint64_t n) {
+            if (alive.expired() || !m_work)
+                return;
+            work& w = *m_work;
+            auto d = std::move(w.done);
+            if (!e.sqlstate.empty())
+                return d(e, {});
+            d({}, tag_of(*w.keep, w.keep->tag == "SELECT" ? w.out.sent : n));
+        });
+    };
+    (*step)(0);
+}
+
+// ── transaction commands, SET, SHOW, EXPLAIN ────────────────────────────────
+
+void db_session::run_transaction(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::transaction_statement&>(st);
+    using T = ast::transaction_statement::type;
+    const auto options = [&](txn_options& o) -> db_error {
+        if (s.isolation == "serializable")
+            return db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and REPEATABLE "
+                                     "READ, never a weaker level silently"};
+        if (s.isolation == "repeatable read")
+            o.level = isolation::repeatable_read;
+        else if (s.isolation == "read committed" || s.isolation == "read uncommitted")
+            o.level = isolation::read_committed;
+        if (s.access == ast::transaction_statement::rw::read_only)
+            o.read_only = true;
+        else if (s.access == ast::transaction_statement::rw::read_write)
+            o.read_only = false;
+        return {};
+    };
+    switch (s.t)
+    {
+    case T::begin:
+    case T::start:
+    {
+        if (m_explicit)
+        {
+            m_out->notice(pg::sql_error{"25001", "there is already a transaction in progress", "", "", 0});
+            return done({}, "BEGIN");
+        }
+        txn_options o = m_default_txn;
+        if (db_error e = options(o); !e.sqlstate.empty())
+            return done(e, {});
+        if (!m_txn)
+            m_next_txn = o;
+        m_explicit = true;
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {});
+        return done({}, "BEGIN");
+    }
+    case T::commit:
+    {
+        if (!m_explicit)
+        {
+            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0});
+            return done({}, "COMMIT");
+        }
+        if (m_failed)
+        {
+            m_gucs = m_gucs_at_begin;
+            drop_txn();
+            return done({}, "ROLLBACK");
+        }
+        m_explicit = false;
+        commit_txn([done = std::move(done)](db_error e, bool rolled) {
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            done({}, rolled ? "ROLLBACK" : "COMMIT");
+        });
+        return;
+    }
+    case T::rollback:
+        if (!m_explicit)
+            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0});
+        else
+            m_gucs = m_gucs_at_begin;
+        drop_txn();
+        return done({}, "ROLLBACK");
+    case T::savepoint:
+    {
+        if (!m_explicit)
+            return done(db_error{"25P01", "SAVEPOINT can only be used in transaction blocks"}, {});
+        if (db_error e = m_txn->savepoint(s.savepoint); !e.sqlstate.empty())
+            return done(e, {});
+        m_savepoints.push_back({s.savepoint, m_cat_changes.size()});
+        return done({}, "SAVEPOINT");
+    }
+    case T::release:
+    {
+        if (!m_explicit)
+            return done(db_error{"25P01", "RELEASE SAVEPOINT can only be used in transaction blocks"}, {});
+        if (db_error e = m_txn->release(s.savepoint); !e.sqlstate.empty())
+            return done(e, {});
+        for (size_t i = m_savepoints.size(); i-- > 0;)
+            if (m_savepoints[i].name == s.savepoint)
+            {
+                m_savepoints.resize(i);
+                break;
+            }
+        return done({}, "RELEASE");
+    }
+    case T::rollback_to:
+    {
+        if (!m_explicit)
+            return done(db_error{"25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks"}, {});
+        if (db_error e = m_txn->rollback_to(s.savepoint); !e.sqlstate.empty())
+            return done(e, {});
+        // The DDL after the savepoint goes with it.
+        for (size_t i = m_savepoints.size(); i-- > 0;)
+            if (m_savepoints[i].name == s.savepoint)
+            {
+                m_cat_changes.resize(m_savepoints[i].cat_changes);
+                m_savepoints.resize(i + 1);
+                m_cat_view.reset();
+                break;
+            }
+        m_failed = false;
+        return done({}, "ROLLBACK");
+    }
+    default:
+        return done(db_error{"0A000", "prepared transactions are not supported"}, {});
+    }
+}
+
+void db_session::run_set(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    if (st.kind == ast::stmt_kind::reset)
+    {
+        const auto& r = static_cast<const ast::reset_statement&>(st);
+        if (r.name.empty() || r.name == "all")
+            m_gucs = default_gucs();
+        else if (default_gucs().count(r.name))
+            m_gucs[r.name] = default_gucs().at(r.name);
+        if (r.name == "timezone" || r.name.empty() || r.name == "all")
+            zone_of("UTC", m_zone);
+        return done({}, "RESET");
+    }
+    const auto& s = static_cast<const ast::set_statement&>(st);
+    if (s.transaction)
+    {
+        // SET TRANSACTION and SET SESSION CHARACTERISTICS AS TRANSACTION.
+        txn_options& o = s.characteristics ? m_default_txn : m_next_txn;
+        const ast::transaction_statement& t = *s.transaction;
+        if (t.isolation == "serializable")
+            return done(db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and "
+                                          "REPEATABLE READ, never a weaker level silently"},
+                        {});
+        if (!s.characteristics && m_txn && !t.isolation.empty())
+            return done(db_error{"25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query"}, {});
+        if (t.isolation == "repeatable read")
+            o.level = isolation::repeatable_read;
+        else if (!t.isolation.empty())
+            o.level = isolation::read_committed;
+        if (t.access == ast::transaction_statement::rw::read_only)
+            o.read_only = true;
+        else if (t.access == ast::transaction_statement::rw::read_write)
+            o.read_only = false;
+        if (s.characteristics)
+            m_next_txn = m_default_txn;
+        return done({}, "SET");
+    }
+    const std::string name = lower(s.name);
+    std::string value;
+    for (size_t i = 0; i < s.values.size(); ++i)
+    {
+        const ast::expr& e = *s.values[i];
+        std::string one;
+        if (e.kind == ast::expr_kind::constant)
+            one = static_cast<const ast::constant&>(e).value;
+        else
+            one = ast::to_sql(e);
+        value += (i ? ", " : "") + one;
+    }
+    if (s.to_default)
+        value = default_gucs().count(name) ? default_gucs().at(name) : std::string();
+    if (read_only_guc(name))
+        return done(db_error{"55P02", "parameter \"" + name + "\" cannot be changed"}, {});
+    if (name == "timezone")
+    {
+        zone z;
+        if (!zone_of(value, z))
+            return done(db_error{"22023", "invalid value for parameter \"TimeZone\": \"" + value + "\""}, {});
+        m_zone = z;
+    }
+    else if (name == "statement_timeout" || name == "lock_timeout" || name == "idle_in_transaction_session_timeout")
+    {
+        uint64_t ms = 0;
+        if (!duration_ms(value, ms))
+            return done(db_error{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""}, {});
+        if (name == "lock_timeout" && m_txn)
+            m_txn->set_lock_timeout(ms);
+    }
+    else if (name == "client_encoding" && lower(value) != "utf8" && lower(value) != "unicode")
+        return done(db_error{"0A000", "only the UTF8 client encoding is supported"}, {});
+    else if (name == "standard_conforming_strings" && lower(value) != "on")
+        return done(db_error{"0A000", "standard_conforming_strings is always on"}, {});
+    else if (name == "default_transaction_isolation")
+    {
+        const std::string v = lower(value);
+        if (v == "serializable")
+            return done(db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and "
+                                          "REPEATABLE READ, never a weaker level silently"},
+                        {});
+        m_default_txn.level = v == "repeatable read" ? isolation::repeatable_read : isolation::read_committed;
+        if (!m_txn)
+            m_next_txn.level = m_default_txn.level;
+    }
+    m_gucs[name] = value;
+    return done({}, "SET");
+}
+
+void db_session::run_show(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::show_statement&>(st);
+    const std::string name = lower(s.name);
+    if (name == "all")
+    {
+        std::vector<pg::column> cols(3);
+        cols[0].name = "name";
+        cols[1].name = "setting";
+        cols[2].name = "description";
+        m_out->columns(cols);
+        for (const auto& [k, v] : m_gucs)
+        {
+            const pg::text_value row[3] = {{false, k}, {false, v}, {false, ""}};
+            m_out->row(row);
+        }
+        return done({}, "SHOW");
+    }
+    const auto it = m_gucs.find(name == "time zone" ? "timezone" : name);
+    if (it == m_gucs.end())
+        return done(db_error{"42704", "unrecognized configuration parameter \"" + s.name + "\""}, {});
+    std::vector<pg::column> cols(1);
+    // Postgres names the column as the parameter is spelled (TimeZone, DateStyle).
+    cols[0].name = name == "timezone" ? "TimeZone" : name == "datestyle" ? "DateStyle" : name == "intervalstyle" ? "IntervalStyle" : name;
+    m_out->columns(cols);
+    const pg::text_value row[1] = {{false, it->second}};
+    m_out->row(row);
+    return done({}, "SHOW");
+}
+
+void db_session::run_explain(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::explain_statement&>(st);
+    bool analyze = false, costs = true;
+    for (const ast::option& o : s.options)
+    {
+        const bool off = lower(o.value) == "false" || lower(o.value) == "off" || o.value == "0";
+        if (o.name == "analyze")
+            analyze = !off;
+        else if (o.name == "costs")
+            costs = !off;
+    }
+    const ast::statement& inner = *s.stmt;
+    if (inner.kind != ast::stmt_kind::select && inner.kind != ast::stmt_kind::insert &&
+        inner.kind != ast::stmt_kind::update && inner.kind != ast::stmt_kind::delete_)
+        return done(db_error{"0A000", "EXPLAIN of this statement is not supported"}, {});
+    auto cat = catalog_for_statement();
+    bind_context cx = binding(*cat);
+    auto p = std::make_shared<prepared>();
+    p->runs_plan = true;
+    bind_error be;
+    if (!db::bind(inner, cx, p->q, be))
+        return done(db_error{be.sqlstate, be.message, be.detail}, {});
+    p->p = std::make_shared<plan>();
+    plan_error pe;
+    if (!make_plan(*p->q, planning(cx), *p->p, pe))
+        return done(db_error{pe.sqlstate, pe.message}, {});
+    p->made_at = cat.get();
+    auto send = [this, p, costs, analyze, done](db_error e) {
+        if (!e.sqlstate.empty())
+            return done(e, {});
+        std::vector<pg::column> cols(1);
+        cols[0].name = "QUERY PLAN";
+        m_out->columns(cols);
+        const std::string text = explain(*p->p, costs, analyze);
+        size_t at = 0;
+        while (at <= text.size())
+        {
+            const size_t nl = text.find('\n', at);
+            const std::string line = text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+            const pg::text_value row[1] = {{false, line}};
+            m_out->row(row);
+            if (nl == std::string::npos)
+                break;
+            at = nl + 1;
+        }
+        done({}, "EXPLAIN");
+    };
+    if (!analyze)
+        return send({});
+    // ANALYZE runs it, its rows counted and dropped, for the figures the nodes then hold.
+    struct discard final : pg::result_sink
+    {
+        void columns(std::span<const pg::column>) override {}
+        void row(std::span<const pg::text_value>) override {}
+        void complete(std::string_view) override {}
+        void suspended() override {}
+        void empty() override {}
+        void notice(const pg::sql_error&) override {}
+        void error(const pg::sql_error&) override {}
+        void copy_in(uint16_t, bool) override {}
+        void copy_out(uint16_t, bool) override {}
+        void copy_data(std::string_view) override {}
+        void finished() override {}
+    };
+    auto sink_keep = std::make_shared<discard>();
+    run_query(p, {}, *sink_keep, false, 0, [send, sink_keep](db_error e, std::string) mutable { send(e); });
+}
+
+// ── DDL ─────────────────────────────────────────────────────────────────────
+
+void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, std::string)> done)
+{
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    if (m_txn->read_only())
+        return done(db_error{"25006", "cannot execute DDL in a read-only transaction"}, {});
+    auto before = catalog_for_statement();
+    bind_context cx = binding(*before);
+    txn_env env(*m_txn, m_engine.cat());
+    auto eff = std::make_shared<ddl_effect>();
+    bind_error be;
+    if (!execute_ddl(s, cx, env, *eff, be))
+    {
+        db_error e{be.sqlstate, be.message, be.detail};
+        m_txn->abort_with(e);
+        return done(e, {});
+    }
+    for (const std::string& n : eff->notices)
+        m_out->notice(pg::sql_error{"00000", n, "", "", 0});
+    // The relations it changes or drops are locked AccessExclusive first, as Postgres' DDL takes them.
+    std::vector<tree_id> trees;
+    for (const auto& r : before->relations())
+    {
+        const relation_desc* after = eff->view->relation(r->id);
+        bool same = false;
+        for (const auto& a : eff->view->relations())
+            if (a.get() == r.get())
+                same = true;
+        if ((!after || !same) && r->tree)
+            trees.push_back(r->tree);
+        (void)after;
+    }
+    std::weak_ptr<bool> alive = m_alive;
+    auto step = std::make_shared<std::function<void(size_t)>>();
+    std::weak_ptr<std::function<void(size_t)>> weak_step = step;
+    *step = [this, alive, trees, eff, weak_step, done](size_t i) mutable {
+        if (alive.expired())
+            return;
+        if (i < trees.size())
+        {
+            auto step = weak_step.lock();
+            m_txn->lock_table(trees[i], table_mode::access_exclusive, lock_wait::block,
+                              [this, alive, step, i, done](db_error e) mutable {
+                                  if (alive.expired())
+                                      return;
+                                  if (!e.sqlstate.empty())
+                                  {
+                                      m_txn->abort_with(e);
+                                      return done(e, {});
+                                  }
+                                  (*step)(i + 1);
+                              });
+            return;
+        }
+        // The catalog's rows, the trees that go, the sequences set.
+        for (const catalog_change& c : eff->changes)
+        {
+            db_error e = c.row ? m_txn->put(catalog_tree, c.key, *c.row) : m_txn->erase(catalog_tree, c.key);
+            if (!e.sqlstate.empty())
+                return done(e, {});
+        }
+        for (const tree_id t : eff->dropped)
+            if (db_error e = m_txn->drop_tree(t); !e.sqlstate.empty())
+                return done(e, {});
+        for (const auto& [state, v] : eff->sequence_sets)
+        {
+            const std::string row = sequence_state(v);
+            if (db_error e = m_txn->put(state, "", row); !e.sqlstate.empty())
+                return done(e, {});
+            m_seq_written.push_back(state);
+        }
+        m_cat_changes.insert(m_cat_changes.end(), eff->changes.begin(), eff->changes.end());
+        m_cat_written = m_cat_written || !eff->changes.empty();
+        m_cat_view.reset();
+        // The indexes to fill and the constraints to check, one after the other, over the rows the table has.
+        auto fills = std::make_shared<size_t>(0);
+        auto checks = std::make_shared<size_t>(0);
+        auto finish = std::make_shared<std::function<void()>>();
+        std::weak_ptr<std::function<void()>> weak_finish = finish;
+        *finish = [this, alive, eff, fills, checks, weak_finish, done]() mutable {
+            if (alive.expired())
+                return;
+            auto finish = weak_finish.lock();
+            auto fail = [this, done](db_error e) {
+                m_txn->abort_with(e);
+                done(e, {});
+            };
+            if (*fills < eff->fills.size())
+            {
+                const auto& f = eff->fills[(*fills)++];
+                return fill_index(f.table, f.index, [finish, fail](db_error e) mutable {
+                    if (!e.sqlstate.empty())
+                        return fail(e);
+                    (*finish)();
+                });
+            }
+            if (*checks < eff->validations.size())
+            {
+                const auto& v = eff->validations[(*checks)++];
+                return validate(v, [finish, fail](db_error e) mutable {
+                    if (!e.sqlstate.empty())
+                        return fail(e);
+                    (*finish)();
+                });
+            }
+            done({}, eff->tag);
+        };
+        (*finish)();
+    };
+    (*step)(0);
+}
+
+void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done)
+{
+    // The table as the change paths see it: its types, its key's columns, the index's shape.
+    auto cat = catalog_for_statement();
+    const relation_desc* r = table ? cat->relation(table->id) : nullptr;
+    if (!r)
+        return done({});
+    bind_context cx = binding(*cat);
+    target_table tt;
+    plan_error pe;
+    if (!target_of(*r, planning(cx), tt, pe))
+        return done(db_error{pe.sqlstate, pe.message});
+    const index_desc* desc = nullptr;
+    for (const index_desc& x : r->indexes)
+        if (x.id == index)
+            desc = &x;
+    if (!desc)
+        return done({});
+    if (std::any_of(desc->columns.begin(), desc->columns.end(), [](int16_t c) { return c == 0; }) || desc->where_sql)
+    {
+        // An expression or partial index needs its expressions run over each row: an empty table needs nothing.
+        auto cur = std::shared_ptr<txn_cursor>(m_txn->scan(r->tree, {}, false).release());
+        std::string_view k, row;
+        const step st = cur->next(k, row);
+        if (st == step::end)
+            return done({});
+        return done(db_error{"0A000", "building an index on an expression or a partial index over existing rows is "
+                                      "not supported yet"});
+    }
+    struct fill_state
+    {
+        target_table tt;
+        size_t ix{0};
+        std::vector<type_ref> types;
+        std::unique_ptr<txn_cursor> cur;
+        std::set<std::string> seen;
+        std::vector<uint16_t> all;
+        std::string name, relation;
+    };
+    auto fs = std::make_shared<fill_state>();
+    fs->tt = std::move(tt);
+    for (size_t i = 0; i < fs->tt.indexes.size(); ++i)
+        if (fs->tt.indexes[i].tree == desc->tree)
+            fs->ix = i;
+    fs->types = fs->tt.columns;
+    for (size_t i = 0; i < fs->types.size(); ++i)
+        fs->all.push_back(static_cast<uint16_t>(i));
+    fs->cur = m_txn->scan(r->tree, {}, false);
+    fs->name = desc->name;
+    fs->relation = r->name;
+    std::weak_ptr<bool> alive = m_alive;
+    auto loop = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_loop = loop;
+    *loop = [this, alive, fs, weak_loop, done]() mutable {
+        if (alive.expired())
+            return;
+        auto loop = weak_loop.lock();
+        arena a;
+        std::vector<datum> vals(fs->types.size());
+        auto nulls = std::make_unique<bool[]>(fs->types.size());
+        for (;;)
+        {
+            std::string_view key, row;
+            const step st = fs->cur->next(key, row);
+            if (st == step::wait)
+            {
+                fs->cur->when_ready([this, alive, loop] {
+                    m_engine.later([alive, loop] {
+                        if (!alive.expired())
+                            (*loop)();
+                    });
+                });
+                return;
+            }
+            if (st == step::error)
+                return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
+            if (st == step::end)
+                return done({});
+            a.clear();
+            std::span<bool> ns(nulls.get(), fs->types.size());
+            if (!decode_row(fs->types, row, fs->all, a, vals, ns))
+                return done(db_error{"XX001", "a row of \"" + fs->relation + "\" does not decode"});
+            const target_table::index& ix = fs->tt.indexes[fs->ix];
+            if (ix.unique)
+            {
+                bool has_null = false;
+                for (const uint16_t c : ix.columns)
+                    has_null |= ns[c];
+                if (!has_null || ix.nulls_not_distinct)
+                {
+                    std::string prefix = unique_prefix(ix, fs->types, vals, ns);
+                    if (!fs->seen.insert(std::move(prefix)).second)
+                        return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
+                                             "Key is duplicated."});
+                }
+            }
+            std::string k, entry;
+            index_entry(ix, fs->types, vals, ns, fs->tt.key, key, k, entry);
+            if (db_error e = m_txn->put(ix.tree, k, std::move(entry)); !e.sqlstate.empty())
+                return done(e);
+        }
+    };
+    (*loop)();
+}
+
+void db_session::validate(const ddl_effect::validation& v, std::function<void(db_error)> done)
+{
+    auto cat = catalog_for_statement();
+    const relation_desc* r = v.table ? cat->relation(v.table->id) : nullptr;
+    if (!r)
+        return done({});
+    const schema_desc* sc = cat->schema(r->schema);
+    const auto quote = [](const std::string& n) {
+        std::string q = "\"";
+        for (const char c : n)
+            q += c == '"' ? std::string("\"\"") : std::string(1, c);
+        return q + "\"";
+    };
+    const std::string table = (sc ? quote(sc->name) + "." : std::string()) + quote(r->name);
+    std::string sql, state, message;
+    switch (v.k)
+    {
+    case ddl_effect::validation::kind::not_null:
+        sql = "SELECT 1 FROM " + table + " WHERE " + quote(v.constraint) + " IS NULL LIMIT 1";
+        state = "23502";
+        message = "column \"" + v.constraint + "\" of relation \"" + r->name + "\" contains null values";
+        break;
+    case ddl_effect::validation::kind::check:
+    {
+        const constraint_desc* c = nullptr;
+        for (const constraint_desc& x : r->constraints)
+            if (x.name == v.constraint)
+                c = &x;
+        if (!c || !c->check_sql)
+            return done({});
+        sql = "SELECT 1 FROM " + table + " WHERE NOT (" + *c->check_sql + ") LIMIT 1";
+        state = "23514";
+        message = "check constraint \"" + v.constraint + "\" of relation \"" + r->name + "\" is violated by some row";
+        break;
+    }
+    case ddl_effect::validation::kind::foreign:
+    {
+        const constraint_desc* c = nullptr;
+        for (const constraint_desc& x : r->constraints)
+            if (x.name == v.constraint)
+                c = &x;
+        const relation_desc* ref = c ? cat->relation(c->ref_relation) : nullptr;
+        if (!c || !ref)
+            return done({});
+        const schema_desc* rs = cat->schema(ref->schema);
+        std::string cond, notnull;
+        for (size_t i = 0; i < c->columns.size(); ++i)
+        {
+            const std::string a = quote(r->columns[static_cast<size_t>(c->columns[i] - 1)].name);
+            const std::string b = quote(ref->columns[static_cast<size_t>(c->ref_columns[i] - 1)].name);
+            cond += (i ? " AND " : "") + std::string("p.") + b + " = c." + a;
+            notnull += (i ? (c->match_full ? " OR " : " AND ") : "") + std::string("c.") + a + " IS NOT NULL";
+        }
+        sql = "SELECT 1 FROM " + table + " c WHERE (" + notnull + ") AND NOT EXISTS (SELECT 1 FROM " +
+              (rs ? quote(rs->name) + "." : std::string()) + quote(ref->name) + " p WHERE " + cond + ") LIMIT 1";
+        state = "23503";
+        message = "insert or update on table \"" + r->name + "\" violates foreign key constraint \"" + v.constraint + "\"";
+        break;
+    }
+    }
+    run_internal(sql, [state, message, done](db_error e, bool found) {
+        if (!e.sqlstate.empty())
+            return done(e);
+        done(found ? db_error{state, message} : db_error{});
+    });
+}
+
+void db_session::run_internal(const std::string& sql, std::function<void(db_error, bool)> done)
+{
+    std::vector<ast::statement_ptr> stmts;
+    pg::sql_error perr;
+    if (!parse_one(sql, stmts, perr) || stmts.size() != 1)
+        return done(db_error{"XX000", "an internal statement does not parse: " + perr.message}, false);
+    auto cat = catalog_for_statement();
+    bind_context cx = binding(*cat);
+    cx.superuser = true;
+    auto p = std::make_shared<prepared>();
+    bind_error be;
+    if (!db::bind(*stmts[0], cx, p->q, be))
+        return done(db_error{be.sqlstate, be.message}, false);
+    p->p = std::make_shared<plan>();
+    plan_error pe;
+    if (!make_plan(*p->q, planning(cx), *p->p, pe))
+        return done(db_error{pe.sqlstate, pe.message}, false);
+    p->made_at = cat.get();
+    struct counting final : pg::result_sink
+    {
+        uint64_t rows{0};
+        void columns(std::span<const pg::column>) override {}
+        void row(std::span<const pg::text_value>) override { ++rows; }
+        void complete(std::string_view) override {}
+        void suspended() override {}
+        void empty() override {}
+        void notice(const pg::sql_error&) override {}
+        void error(const pg::sql_error&) override {}
+        void copy_in(uint16_t, bool) override {}
+        void copy_out(uint16_t, bool) override {}
+        void copy_data(std::string_view) override {}
+        void finished() override {}
+    };
+    auto c = std::make_shared<counting>();
+    // The DDL's own run is saved: the check runs as a statement of its own and the DDL goes on after it.
+    auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
+    run_query(p, {}, *c, false, 0, [this, c, saved, done, p](db_error e, std::string) {
+        m_work = std::move(*saved);
+        done(e, c->rows > 0);
+    });
+}
+
+// ── the extended protocol ───────────────────────────────────────────────────
+
+bool db_session::prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
+                         pg::statement_shape& out, pg::sql_error& err)
+{
+    if (!name.empty() && m_prepared.count(name))
+    {
+        err = pg::sql_error{"42P05", "prepared statement \"" + std::string(name) + "\" already exists", "", "", 0};
+        return false;
+    }
+    auto p = std::make_shared<prepared>();
+    p->sql = std::string(sql);
+    if (!parse_one(p->sql, p->ast, err))
+        return false;
+    if (p->ast.size() > 1)
+    {
+        err = pg::sql_error{"42601", "cannot insert multiple commands into a prepared statement", "", "", 0};
+        return false;
+    }
+    for (const uint32_t t : param_types)
+        p->client_types.push_back(t);
+    if (!p->ast.empty())
+    {
+        const ast::stmt_kind k = p->ast[0]->kind;
+        p->runs_plan = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
+                       k == ast::stmt_kind::delete_;
+    }
+    if (p->runs_plan && m_engine.ready())
+    {
+        auto cat = catalog_for_statement();
+        bind_context cx = binding(*cat, p->client_types);
+        bind_error be;
+        if (!db::bind(*p->ast[0], cx, p->q, be))
+        {
+            err = to_pg(be);
+            return false;
+        }
+        p->p = std::make_shared<plan>();
+        plan_error pe;
+        if (!make_plan(*p->q, planning(cx), *p->p, pe))
+        {
+            err = pg::sql_error{pe.sqlstate, pe.message, "", "", pe.position};
+            return false;
+        }
+        p->made_at = cat.get();
+        if (!shape_of(*p, err))
+            return false;
+    }
+    else
+        for (const uint32_t t : param_types)
+            p->shape.param_types.push_back(t);
+    out = p->shape;
+    m_prepared[std::string(name)] = std::move(p);
+    return true;
+}
+
+bool db_session::statement(std::string_view name, pg::statement_shape& out)
+{
+    const auto it = m_prepared.find(name);
+    if (it == m_prepared.end())
+        return false;
+    out = it->second->shape;
+    return true;
+}
+
+bool db_session::bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
+                      pg::sql_error& err)
+{
+    const auto it = m_prepared.find(statement);
+    if (it == m_prepared.end())
+    {
+        err = pg::sql_error{"26000", "prepared statement \"" + std::string(statement) + "\" does not exist", "", "", 0};
+        return false;
+    }
+    if (m_failed)
+    {
+        err = pg::sql_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block",
+                            "", "", 0};
+        return false;
+    }
+    auto ps = std::make_shared<portal_state>();
+    ps->st = it->second;
+    const auto& types = ps->st->shape.param_types;
+    if (params.size() != types.size())
+    {
+        err = pg::sql_error{"08P01", "bind message supplies " + std::to_string(params.size()) + " parameters, but "
+                                     "prepared statement \"" + std::string(statement) + "\" requires " +
+                                     std::to_string(types.size()), "", "", 0};
+        return false;
+    }
+    for (size_t i = 0; i < params.size(); ++i)
+    {
+        datum d{};
+        if (!params[i].null)
+        {
+            db_error e;
+            if (!from_text({types[i], -1}, params[i].text, ps->args, d, e, &m_zone))
+            {
+                err = to_pg(e);
+                return false;
+            }
+        }
+        ps->params.emplace_back(d, params[i].null);
+    }
+    m_portals[std::string(portal)] = std::move(ps);
+    return true;
+}
+
+bool db_session::portal(std::string_view name, std::vector<pg::column>& out)
+{
+    const auto it = m_portals.find(name);
+    if (it == m_portals.end())
+        return false;
+    out = it->second->st->shape.columns;
+    return true;
+}
+
+void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_sink& out)
+{
+    const auto it = m_portals.find(name);
+    if (it == m_portals.end())
+    {
+        out.error(pg::sql_error{"34000", "portal \"" + std::string(name) + "\" does not exist", "", "", 0});
+        out.finished();
+        return;
+    }
+    auto ps = it->second;
+    m_out = &out;
+    m_cancel = false;
+    std::weak_ptr<bool> alive = m_alive;
+    // An Execute ends: the implicit transaction is committed with it (the extended protocol's Sync then finds none).
+    auto finish = [this, alive, ps, &out](db_error e, std::string tag) {
+        if (alive.expired())
+            return;
+        ps->done = true;
+        ps->running.reset();
+        m_work.reset();
+        if (!e.sqlstate.empty())
+        {
+            out.error(to_pg(e));
+            if (m_explicit)
+                m_failed = true;
+            end_implicit(false, [&out](db_error) { out.finished(); });
+            return;
+        }
+        if (!tag.empty())
+            out.complete(tag);
+        end_implicit(true, [&out](db_error e2) {
+            if (!e2.sqlstate.empty())
+                out.error(to_pg(e2));
+            out.finished();
+        });
+    };
+    if (ps->running)
+    {
+        // A run its row limit stopped: the held rows, then the run again.
+        m_work = std::move(ps->running);
+        m_work->out.to = &out;
+        m_work->done = finish;
+        if (!m_work->out.more(max_rows))
+        {
+            ps->running = std::move(m_work);
+            out.suspended();
+            out.finished();
+            return;
+        }
+        m_work->out.parked = [this, alive, ps, &out] {
+            if (alive.expired())
+                return;
+            ps->running = std::move(m_work);
+            out.suspended();
+            out.finished();
+        };
+        auto resume = std::move(m_work->out.resume);
+        if (resume)
+            resume();
+        return;
+    }
+    if (ps->done)
+    {
+        out.complete("SELECT 0");
+        out.finished();
+        return;
+    }
+    if (!ps->st->runs_plan)
+    {
+        // A command through the extended protocol (BEGIN, SET, DDL ...): run as a statement of its own.
+        if (ps->st->ast.empty())
+        {
+            out.empty();
+            out.finished();
+            return;
+        }
+        run_statement(*ps->st->ast[0], finish);
+        return;
+    }
+    if (m_failed)
+        return finish(db_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block"},
+                      {});
+    auto params = ps->params;
+    run_query(ps->st, std::move(params), out, false, max_rows, finish, [this, alive, ps, &out] {
+        if (alive.expired())
+            return;
+        ps->running = std::move(m_work);
+        out.suspended();
+        out.finished();
+    });
+}
+
+void db_session::close(char kind, std::string_view name)
+{
+    if (kind == 'S')
+    {
+        if (const auto it = m_prepared.find(name); it != m_prepared.end())
+            m_prepared.erase(it);
+    }
+    else if (const auto it = m_portals.find(name); it != m_portals.end())
+        m_portals.erase(it);
+}
+
+void db_session::sync()
+{
+    // Each Execute outside a block commits as it ends; the unnamed portal goes with the Sync.
+    if (const auto it = m_portals.find(""); it != m_portals.end() && !it->second->running)
+        m_portals.erase(it);
+}
+
+void db_session::cancel()
+{
+    m_cancel = true;
+    if (m_work && m_work->run)
+        m_work->run->cancel();
+}
+
+}   // namespace socketley::sql::db

@@ -387,6 +387,8 @@ struct runtime_config
     std::string sql_users, sql_rules;
     uint32_t sql_query_timeout_s = 0;
     uint32_t sql_slow_ms = 1000;
+    std::string sql_dir, sql_fsync = "always";
+    uint64_t sql_cache = 0, sql_max_tx_bytes = 0;
     bool web_lua_pages = false;
 
     // Metrics

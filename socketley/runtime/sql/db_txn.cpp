@@ -577,18 +577,21 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
 void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
                       std::function<void(db_error)> done, bool probe)
 {
-    std::weak_ptr<txn> self = weak_from_this();
-    c->when_ready([self, c, s, index, prefix, done, probe]() mutable {
-        if (auto p = self.lock())
-            p->unique_scan(c, s, index, std::move(prefix), std::move(done), probe);
-    });
     for (;;)
     {
         std::string_view k;
         row_view r;
         const step st = c->next(k, r);
+        // Asked for only once the scan waits: a store without a ring answers at once, inside the call.
         if (st == step::wait)
+        {
+            std::weak_ptr<txn> self = weak_from_this();
+            c->when_ready([self, c, s, index, prefix, done, probe]() mutable {
+                if (auto p = self.lock())
+                    p->unique_scan(c, s, index, std::move(prefix), std::move(done), probe);
+            });
             return;
+        }
         if (st != step::row || !k.starts_with(prefix))
             return done({});
         // A committed entry this transaction deleted is no duplicate.

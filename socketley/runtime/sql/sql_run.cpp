@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 
 #include "sql_calls.h"
 #include "sql_instance.h"
@@ -312,6 +313,25 @@ bool sql_run::start(std::string& why)
         return false;
     if (!m_owner.get_listen_path().empty() && !listen_unix(port, why))
         return false;
+    // The database: its files under --dir, opened and recovered before the first client is taken.
+    db::engine_options eo;
+    eo.dir = m_owner.data_dir();
+    eo.sync_each_commit = m_owner.get_fsync() == "always";
+    if (m_owner.get_cache_bytes())
+        eo.cache_bytes = m_owner.get_cache_bytes();
+    if (m_owner.get_max_tx_bytes())
+        eo.max_tx_bytes = m_owner.get_max_tx_bytes();
+    eo.temp_dir = eo.dir + "/tmp";
+    std::error_code ec;
+    std::filesystem::create_directories(eo.temp_dir, ec);
+    if (ec)
+    {
+        why = "the database directory " + eo.dir + " could not be made: " + ec.message();
+        return false;
+    }
+    m_db = std::make_unique<db::db_engine>();
+    if (!m_db->open(eo, &m_fio, why))
+        return false;
     arm_tick();
     m_front.start_accepting();
     return true;
@@ -350,6 +370,9 @@ void sql_run::stop()
     m_front.stop();
     m_clients.clear();
     m_calls.clear();
+    // The sessions are gone; what is committed is on the disk, the rest of their transactions with them.
+    if (m_db)
+        m_db->close();
     if (!m_unix_path.empty() && ::unlink(m_unix_path.c_str()) < 0) {}
     if (m_tick_armed)
         m_loop.submit_timeout_remove(&m_tick_req);
@@ -362,6 +385,8 @@ bool sql_run::drained() const
 
 void sql_run::on_loop_turn()
 {
+    if (m_db)
+        m_db->run_later();
     m_front.on_loop_turn();
     std::vector<std::weak_ptr<client_link>> now;
     now.swap(m_resume);
@@ -641,6 +666,8 @@ void sql_run::refresh_files()
 
 void sql_run::tick()
 {
+    if (m_db)
+        m_db->tick();
     const auto now = clock::now();
     if (now >= m_next_refresh)
     {

@@ -1,0 +1,259 @@
+// runtime/sql/db_session over db_engine and a disk_store: statements as a client sends them -- DDL, INSERT, SELECT,
+// transactions with their status and their rollback, a failed block, prepared statements with parameters and a
+// portal read in parts, CREATE INDEX over rows already there, a constraint added over rows that break it, SET/SHOW,
+// EXPLAIN, and the database reopened from its files.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "runtime/sql/db_session.h"
+
+namespace db = socketley::sql::db;
+namespace pg = socketley::sql::pg;
+namespace fs = std::filesystem;
+
+namespace
+{
+
+// What a statement answered: its columns, rows (NULL as "<null>"), tags, notices, the error, and that it ended.
+struct answer final : pg::result_sink
+{
+    std::vector<std::string> cols;
+    std::vector<std::vector<std::string>> rows;
+    std::vector<std::string> tags, notices;
+    std::string state, detail;
+    bool done{false}, suspended_{false};
+    void columns(std::span<const pg::column> c) override
+    {
+        cols.clear();
+        for (const auto& x : c)
+            cols.push_back(x.name);
+    }
+    void row(std::span<const pg::text_value> v) override
+    {
+        std::vector<std::string> r;
+        for (const auto& x : v)
+            r.push_back(x.null ? "<null>" : std::string(x.text));
+        rows.push_back(std::move(r));
+    }
+    void complete(std::string_view t) override { tags.emplace_back(t); }
+    void suspended() override { suspended_ = true; }
+    void empty() override { tags.emplace_back("EMPTY"); }
+    void notice(const pg::sql_error& n) override { notices.push_back(n.message); }
+    void error(const pg::sql_error& e) override
+    {
+        state = e.sqlstate;
+        detail = e.message;
+    }
+    void copy_in(uint16_t, bool) override {}
+    void copy_out(uint16_t, bool) override {}
+    void copy_data(std::string_view) override {}
+    void finished() override { done = true; }
+};
+
+struct fixture
+{
+    std::string dir;
+    std::unique_ptr<db::db_engine> e;
+
+    fixture()
+    {
+        char t[] = "/tmp/sqldb-session-XXXXXX";
+        dir = ::mkdtemp(t);
+        open();
+    }
+    ~fixture()
+    {
+        e.reset();
+        fs::remove_all(dir);
+    }
+    void open()
+    {
+        e = std::make_unique<db::db_engine>();
+        db::engine_options o;
+        o.dir = dir + "/db";
+        o.temp_dir = dir;
+        std::string why;
+        REQUIRE_MESSAGE(e->open(o, nullptr, why), why);
+        pump([&] { return e->ready(); });
+        REQUIRE(e->ready());
+    }
+    // The loop's turns until `until` holds.
+    template <class F>
+    void pump(F until)
+    {
+        for (int i = 0; i < 100000 && !until(); ++i)
+            e->run_later();
+    }
+    answer run(db::db_session& s, const std::string& sql)
+    {
+        answer a;
+        s.run(sql, a);
+        pump([&] { return a.done; });
+        REQUIRE_MESSAGE(a.done, sql);
+        if (!a.state.empty())
+            MESSAGE(sql << " -> " << a.state << " " << a.detail);
+        return a;
+    }
+};
+
+}   // namespace
+
+TEST_CASE("CREATE TABLE, INSERT and SELECT through a session, with the tags and rows Postgres gives")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "CREATE TABLE t (id serial PRIMARY KEY, name text NOT NULL, n int DEFAULT 7)").tags ==
+          std::vector<std::string>{"CREATE TABLE"});
+    // serial's sequence gives the ids; currval is this session's last one.
+    auto ins = f.run(s, "INSERT INTO t (name) VALUES ('a'), ('b')");
+    CHECK(ins.state.empty());
+    CHECK(ins.tags == std::vector<std::string>{"INSERT 0 2"});
+    auto sel = f.run(s, "SELECT id, name, n FROM t ORDER BY id");
+    CHECK(sel.cols == std::vector<std::string>{"id", "name", "n"});
+    CHECK(sel.rows == std::vector<std::vector<std::string>>{{"1", "a", "7"}, {"2", "b", "7"}});
+    CHECK(sel.tags == std::vector<std::string>{"SELECT 2"});
+    auto dup = f.run(s, "INSERT INTO t (id, name) VALUES (1, 'c')");
+    CHECK(dup.state == "23505");
+    auto nn = f.run(s, "INSERT INTO t (id, name) VALUES (3, NULL)");
+    CHECK(nn.state == "23502");
+    // Several statements in one query are one transaction: the error rolls back the first too.
+    auto two = f.run(s, "INSERT INTO t (id, name) VALUES (10, 'x'); INSERT INTO t (id, name) VALUES (1, 'y')");
+    CHECK(two.state == "23505");
+    CHECK(f.run(s, "SELECT count(*) FROM t").rows == std::vector<std::vector<std::string>>{{"2"}});
+    CHECK(f.run(s, "UPDATE t SET n = n + 1 WHERE id = 2").tags == std::vector<std::string>{"UPDATE 1"});
+    CHECK(f.run(s, "DELETE FROM t WHERE id = 1").tags == std::vector<std::string>{"DELETE 1"});
+    CHECK(f.run(s, "SELECT id, n FROM t").rows == std::vector<std::vector<std::string>>{{"2", "8"}});
+    CHECK(f.run(s, "").tags == std::vector<std::string>{"EMPTY"});
+    CHECK(f.run(s, "SELECT currval('t_id_seq')").rows == std::vector<std::vector<std::string>>{{"2"}});
+    CHECK(f.run(s, "SELECT 't'::regclass").rows == std::vector<std::vector<std::string>>{{"t"}});
+    CHECK(f.run(s, "SELECT 'nope'::regclass").state == "42P01");
+    // A table without a primary key keeps its rows by row ids.
+    REQUIRE(f.run(s, "CREATE TABLE log (line text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO log VALUES ('x'), ('y'), ('x')").state.empty());
+    CHECK(f.run(s, "DELETE FROM log WHERE line = 'x'").tags == std::vector<std::string>{"DELETE 2"});
+    CHECK(f.run(s, "SELECT line FROM log").rows == std::vector<std::vector<std::string>>{{"y"}});
+}
+
+TEST_CASE("BEGIN, COMMIT, ROLLBACK, savepoints and a failed block, with the session's status")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    db::db_session other(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, v text)").state.empty());
+    CHECK(s.tx_status() == 'I');
+    REQUIRE(f.run(s, "BEGIN").tags == std::vector<std::string>{"BEGIN"});
+    CHECK(s.tx_status() == 'T');
+    REQUIRE(f.run(s, "INSERT INTO a VALUES (1, 'one')").state.empty());
+    // Not committed: the other session does not see it.
+    CHECK(f.run(other, "SELECT count(*) FROM a").rows == std::vector<std::vector<std::string>>{{"0"}});
+    REQUIRE(f.run(s, "SAVEPOINT p").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO a VALUES (2, 'two')").state.empty());
+    REQUIRE(f.run(s, "ROLLBACK TO SAVEPOINT p").state.empty());
+    REQUIRE(f.run(s, "COMMIT").tags == std::vector<std::string>{"COMMIT"});
+    CHECK(s.tx_status() == 'I');
+    CHECK(f.run(other, "SELECT id FROM a").rows == std::vector<std::vector<std::string>>{{"1"}});
+    // A failed block answers 25P02 until ROLLBACK, and COMMIT of it is a ROLLBACK.
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    CHECK(f.run(s, "INSERT INTO a VALUES (1, 'again')").state == "23505");
+    CHECK(s.tx_status() == 'E');
+    CHECK(f.run(s, "SELECT 1").state == "25P02");
+    CHECK(f.run(s, "COMMIT").tags == std::vector<std::string>{"ROLLBACK"});
+    CHECK(s.tx_status() == 'I');
+    // DDL rolls back with its transaction.
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE gone (x int PRIMARY KEY)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO gone VALUES (1)").state.empty());
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    CHECK(f.run(s, "SELECT * FROM gone").state == "42P01");
+    CHECK(f.run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE").state == "0A000");
+    CHECK(f.run(s, "COMMIT").notices == std::vector<std::string>{"there is no transaction in progress"});
+}
+
+TEST_CASE("prepared statements with parameters, a portal read in parts, and a plan made again after ALTER")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE p (id int PRIMARY KEY, v text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO p SELECT g, 'v' || g FROM generate_series(1, 10) g").state.empty());
+    pg::statement_shape shape;
+    pg::sql_error err;
+    const uint32_t none[1] = {0};
+    REQUIRE(s.prepare("q", "SELECT id, v FROM p WHERE id >= $1 ORDER BY id", none, shape, err));
+    REQUIRE(shape.param_types.size() == 1);
+    CHECK(shape.param_types[0] == db::types::int4);
+    CHECK(shape.columns.size() == 2);
+    const pg::text_value params[1] = {{false, "4"}};
+    REQUIRE(s.bind("", "q", params, err));
+    answer a;
+    s.execute("", 3, a);
+    f.pump([&] { return a.done; });
+    CHECK(a.suspended_);
+    CHECK(a.rows == std::vector<std::vector<std::string>>{{"4", "v4"}, {"5", "v5"}, {"6", "v6"}});
+    answer b;
+    s.execute("", 0, b);
+    f.pump([&] { return b.done; });
+    CHECK_FALSE(b.suspended_);
+    CHECK(b.rows.size() == 4);
+    CHECK(b.tags == std::vector<std::string>{"SELECT 4"});
+    s.sync();
+    // A parameter of the wrong form is refused at Bind.
+    const pg::text_value bad[1] = {{false, "four"}};
+    CHECK_FALSE(s.bind("", "q", bad, err));
+    CHECK(err.sqlstate == "22P02");
+    // The table changes: the statement's plan is made again against it.
+    REQUIRE(f.run(s, "ALTER TABLE p ADD COLUMN w int DEFAULT 5").state.empty());
+    REQUIRE(s.bind("", "q", params, err));
+    answer c;
+    s.execute("", 0, c);
+    f.pump([&] { return c.done; });
+    CHECK(c.state.empty());
+    CHECK(c.rows.size() == 7);
+}
+
+TEST_CASE("CREATE INDEX fills from the rows, a unique one refuses duplicates, a check over bad rows is refused")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE r (id int PRIMARY KEY, k int, v int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO r SELECT g, g % 3, g FROM generate_series(1, 30) g").state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX r_k ON r (k)").state.empty());
+    auto e = f.run(s, "EXPLAIN SELECT v FROM r WHERE k = 1");
+    REQUIRE_FALSE(e.rows.empty());
+    MESSAGE(e.rows[0][0]);
+    CHECK(f.run(s, "SELECT count(*) FROM r WHERE k = 1").rows == std::vector<std::vector<std::string>>{{"10"}});
+    CHECK(f.run(s, "CREATE UNIQUE INDEX r_k_u ON r (k)").state == "23505");
+    REQUIRE(f.run(s, "CREATE UNIQUE INDEX r_v_u ON r (v)").state.empty());
+    CHECK(f.run(s, "INSERT INTO r VALUES (31, 0, 5)").state == "23505");
+    CHECK(f.run(s, "ALTER TABLE r ADD CONSTRAINT small CHECK (v < 20)").state == "23514");
+    REQUIRE(f.run(s, "ALTER TABLE r ADD CONSTRAINT pos CHECK (v > 0)").state.empty());
+    CHECK(f.run(s, "INSERT INTO r VALUES (40, 1, -1)").state == "23514");
+    CHECK(f.run(s, "ALTER TABLE r ALTER COLUMN k SET NOT NULL").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE child (id int PRIMARY KEY, r int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO child VALUES (1, 99)").state.empty());
+    CHECK(f.run(s, "ALTER TABLE child ADD FOREIGN KEY (r) REFERENCES r").state == "23503");
+}
+
+TEST_CASE("SET and SHOW, and the database read back from its files")
+{
+    fixture f;
+    {
+        db::db_session s(*f.e, "app", "app", true);
+        CHECK(f.run(s, "SHOW server_version").rows == std::vector<std::vector<std::string>>{{"18.0"}});
+        REQUIRE(f.run(s, "SET statement_timeout = '5s'").state.empty());
+        CHECK(f.run(s, "SHOW statement_timeout").rows == std::vector<std::vector<std::string>>{{"5s"}});
+        CHECK(f.run(s, "SET server_version = '1'").state == "55P02");
+        CHECK(f.run(s, "SET TimeZone = 'Nowhere/Land'").state == "22023");
+        CHECK(f.run(s, "SHOW no_such_thing").state == "42704");
+        REQUIRE(f.run(s, "CREATE TABLE keep (id int PRIMARY KEY, v text)").state.empty());
+        REQUIRE(f.run(s, "INSERT INTO keep VALUES (1, 'kept')").state.empty());
+    }
+    f.e.reset();
+    f.open();
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT v FROM keep").rows == std::vector<std::vector<std::string>>{{"kept"}});
+}

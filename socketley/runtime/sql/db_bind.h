@@ -69,6 +69,7 @@ struct constant final : expr
 {
     bool null{false};
     std::string text;         // the value's text form, read by db_types::from_text when planned
+    bool explicit_cast{false};   // made its type by CAST or ::, so varchar(n) cuts it instead of refusing
     constant() : expr(kind::constant) {}
 };
 

@@ -4380,6 +4380,39 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
             sq->set_slow_ms(ms);
             return 0;
         }
+        case fnv1a("--dir"):
+            return path("--dir requires the absolute path of the directory the database's files are kept in\n",
+                        [&](std::string_view v) { sq->set_dir(v); });
+        case fnv1a("--fsync"):
+            if (socketley::persist::sync_mode m; !socketley::persist::parse_sync_mode(next, m))
+            {
+                flag_out() << "--fsync requires always, interval or never\n";
+                return 1;
+            }
+            sq->set_fsync(pa.args[++i]);
+            return 0;
+        case fnv1a("--cache"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(pa.args[++i], bytes) || bytes < (1u << 20))
+            {
+                flag_out() << "--cache requires a size of at least 1M, such as 256M\n";
+                return 1;
+            }
+            sq->set_cache_bytes(bytes);
+            return 0;
+        }
+        case fnv1a("--max-tx-bytes"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(pa.args[++i], bytes) || bytes < (1u << 20))
+            {
+                flag_out() << "--max-tx-bytes requires a size of at least 1M, such as 1G\n";
+                return 1;
+            }
+            sq->set_max_tx_bytes(bytes);
+            return 0;
+        }
     }
     return -1;
 }

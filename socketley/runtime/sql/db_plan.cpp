@@ -2098,10 +2098,19 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         m_defaults.clear();
         m_defaults.resize(r.columns.size());
         m->defaults.resize(r.columns.size());
+        // A column the rows give needs its default only for a DEFAULT among them.
+        std::vector<bool> given(r.columns.size(), false), defaulted(r.columns.size(), false);
+        for (const uint16_t c : q.insert_columns)
+            given[c] = true;
+        for (const uint16_t rte : q.from.items)
+            for (const auto& row : q.rtable[rte].values)
+                for (size_t i = 0; i < row.size() && i < q.insert_columns.size(); ++i)
+                    if (row[i]->k == bound::kind::default_)
+                        defaulted[q.insert_columns[i]] = true;
         for (size_t i = 0; i < r.columns.size(); ++i)
         {
             const column_desc& c = r.columns[i];
-            if (c.dropped || !c.default_sql)
+            if (c.dropped || !c.default_sql || (given[i] && !defaulted[i]))
                 continue;
             program p;
             if (!bind_text(*c.default_sql, r, c.type, m_defaults[i]) || !compile(*m_defaults[i], none, p))

@@ -11,14 +11,6 @@ namespace socketley::sql
 namespace
 {
 
-pg::sql_error not_yet()
-{
-    pg::sql_error e;
-    e.sqlstate = "0A000";
-    e.message = "this sql runtime holds no tables yet";
-    return e;
-}
-
 uint64_t us_since(clock::time_point t)
 {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(clock::now() - t).count());
@@ -29,6 +21,8 @@ uint64_t us_since(clock::time_point t)
 sql_session::sql_session(sql_run& run, session_who who) : m_run(run), m_who(std::move(who))
 {
     m_measure.s = this;
+    // An admin account of --users is the database's superuser, as the cluster's owner is in Postgres.
+    m_db = std::make_unique<db::db_session>(run.engine(), m_who.user, m_who.database, m_who.admin);
 }
 
 sql_session::~sql_session()
@@ -81,7 +75,7 @@ bool sql_session::judged(std::string_view text, pg::sql_error& why)
         q.application = m_who.application;
         q.client = m_who.client;
         q.hint = info.hint;
-        q.in_tx = m_tx != 'I';
+        q.in_tx = tx_status() != 'I';
         const verdict h = m_run.lua().query(q, m_run.current_rules().hook_error_refuses());
         if (h.refuse)
         {
@@ -165,51 +159,47 @@ void sql_session::run(std::string_view sql, pg::result_sink& sink)
         sink.finished();
         return;
     }
-    pg::result_sink& out = begin(sql, sink);
-    statement_info info;
-    analyze(sql, dialect::postgres, info);
-    if (info.first == kind::empty)
-        out.empty();
-    else
-        out.error(not_yet());
-    out.finished();
+    m_db->run(sql, begin(sql, sink));
 }
 
-bool sql_session::prepare(std::string_view, std::string_view sql, std::span<const uint32_t>, pg::statement_shape&,
-                          pg::sql_error& err)
+bool sql_session::prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> types,
+                          pg::statement_shape& out, pg::sql_error& err)
 {
     if (!judged(sql, err))
         return false;
-    err = not_yet();
-    return false;
+    return m_db->prepare(name, sql, types, out, err);
 }
 
-bool sql_session::statement(std::string_view, pg::statement_shape&)
+bool sql_session::statement(std::string_view name, pg::statement_shape& out)
 {
-    return false;
+    return m_db->statement(name, out);
 }
 
-bool sql_session::bind(std::string_view, std::string_view, std::span<const pg::text_value>, pg::sql_error& err)
+bool sql_session::bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
+                       pg::sql_error& err)
 {
-    err = not_yet();
-    return false;
+    return m_db->bind(portal, statement, params, err);
 }
 
-bool sql_session::portal(std::string_view, std::vector<pg::column>&)
+bool sql_session::portal(std::string_view name, std::vector<pg::column>& out)
 {
-    return false;
+    return m_db->portal(name, out);
 }
 
-void sql_session::execute(std::string_view, uint32_t, pg::result_sink& sink)
+void sql_session::execute(std::string_view portal, uint32_t max_rows, pg::result_sink& sink)
 {
-    pg::result_sink& out = begin({}, sink);
-    out.error(not_yet());
-    out.finished();
+    m_db->execute(portal, max_rows, begin({}, sink));
 }
 
-void sql_session::close(char, std::string_view) {}
+void sql_session::close(char kind, std::string_view name)
+{
+    m_db->close(kind, name);
+}
 
-void sql_session::sync() {}
+void sql_session::sync()
+{
+    m_db->sync();
+}
 
 void sql_session::copy_data(std::string_view) {}
 
@@ -221,7 +211,7 @@ void sql_session::copy_done(bool, std::string_view)
 
 void sql_session::cancel()
 {
-    // Nothing runs past its turn yet; the executor of S3 stops its plan here and answers 57014.
+    m_db->cancel();
 }
 
 }   // namespace socketley::sql

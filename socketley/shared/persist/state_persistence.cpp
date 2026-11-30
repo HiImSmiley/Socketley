@@ -1056,6 +1056,10 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.sql_rules = std::string(sq->get_rules_path());
             cfg.sql_query_timeout_s = sq->get_query_timeout();
             cfg.sql_slow_ms = sq->get_slow_ms();
+            cfg.sql_dir = std::string(sq->get_dir());
+            cfg.sql_fsync = std::string(sq->get_fsync());
+            cfg.sql_cache = sq->get_cache_bytes();
+            cfg.sql_max_tx_bytes = sq->get_max_tx_bytes();
             cfg.idp = std::string(sq->get_idp());
             cfg.idp_audience = std::string(sq->get_idp_audience());
             break;
@@ -1829,6 +1833,11 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("rules", cfg.sql_rules);
             append_int_field("query_timeout", cfg.sql_query_timeout_s);
             append_int_field("slow", cfg.sql_slow_ms);
+            if (!cfg.sql_dir.empty())
+                append_str_field("dir", cfg.sql_dir);
+            append_str_field("fsync", cfg.sql_fsync);
+            append_int_field("cache", cfg.sql_cache);
+            append_int_field("max_tx_bytes", cfg.sql_max_tx_bytes);
             if (!cfg.idp.empty())
                 append_str_field("idp", cfg.idp);
             if (!cfg.idp_audience.empty())
@@ -2485,6 +2494,12 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.sql_rules = json_get_string(d, "rules");
             cfg.sql_query_timeout_s = json_get_uint32(d, "query_timeout", 0, 86400);
             cfg.sql_slow_ms = json_get_uint32(d, "slow", 1000, 86400000u);
+            cfg.sql_dir = json_get_string(d, "dir");
+            cfg.sql_fsync = json_get_word(d, "fsync", {"always", "interval", "never"});
+            if (cfg.sql_fsync.empty())
+                cfg.sql_fsync = "always";
+            cfg.sql_cache = json_get_size(d, "cache", 0);
+            cfg.sql_max_tx_bytes = json_get_size(d, "max_tx_bytes", 0);
             cfg.idp = json_get_string(d, "idp");
             cfg.idp_audience = json_get_string(d, "idp_audience");
             break;

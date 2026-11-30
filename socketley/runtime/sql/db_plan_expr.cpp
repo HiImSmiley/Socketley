@@ -56,7 +56,7 @@ bool compiler::constant(const bound::constant& c, reg& out)
     if (!null)
     {
         db_error e;
-        if (!from_text(t, c.text, m_p.constant_values, d, e, m_tz))
+        if (!from_text(t, c.text, m_p.constant_values, d, e, m_tz, c.explicit_cast))
             return fail(e.sqlstate.empty() ? "22P02" : e.sqlstate, e.message, c.loc);
     }
     m_p.constants.emplace_back(d, null);

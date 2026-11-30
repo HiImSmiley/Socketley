@@ -1,0 +1,161 @@
+#include "db_engine.h"
+
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::sql::db
+{
+
+db_engine::db_engine() = default;
+
+db_engine::~db_engine()
+{
+    close();
+}
+
+bool db_engine::open(const engine_options& o, socketley::file_io* io, std::string& why)
+{
+    m_opt = o;
+    m_store = std::make_unique<disk_store>();
+    disk_store::options so;
+    so.dir = o.dir;
+    so.cache_bytes = o.cache_bytes;
+    so.sync_each_commit = o.sync_each_commit;
+    if (!m_store->open(so, io, why))
+    {
+        m_store.reset();
+        return false;
+    }
+    m_locks = std::make_unique<lock_manager>();
+    txn_manager::options to;
+    to.max_tx_bytes = o.max_tx_bytes;
+    to.now_ms = [] { return static_cast<uint64_t>(socketley::wall::now_ms()); };
+    m_txns = std::make_unique<txn_manager>(*m_store, *m_locks, to);
+    m_catalog = std::make_unique<catalog>(*m_store);
+    m_sequences = std::make_unique<block_allocator>(*m_store);
+    m_read_queued = true;
+    read_catalog();
+    return true;
+}
+
+void db_engine::close()
+{
+    m_txns.reset();
+    m_sequences.reset();
+    m_locks.reset();
+    m_catalog.reset();
+    m_view.reset();
+    m_reading = snapshot{};
+    if (m_store)
+        m_store->close();
+    m_store.reset();
+    m_ready = false;
+}
+
+void db_engine::when_ready(std::function<void()> f)
+{
+    if (m_ready)
+        f();
+    else
+        m_waiting.push_back(std::move(f));
+}
+
+void db_engine::read_catalog()
+{
+    if (!m_store)
+        return;
+    if (!m_reading.valid())
+        m_reading = m_store->latest();
+    std::shared_ptr<const catalog_view> v;
+    const step st = m_catalog->view_at(m_reading, v, [this] {
+        // The page came: the read goes on at the next loop turn, outside the store's completion.
+        later([this] { read_catalog(); });
+    });
+    if (st == step::wait)
+        return;
+    m_reading = snapshot{};
+    if (st == step::error)
+    {
+        m_failure = "the catalog does not read: the database's files are damaged";
+        return;
+    }
+    if (!v->schema(public_namespace) && !m_initializing)
+    {
+        // A new database: pg_catalog, public and information_schema written once.
+        m_initializing = true;
+        std::vector<catalog_change> ch;
+        catalog::initial(ch);
+        commit c;
+        for (auto& x : ch)
+            c.changes.push_back({catalog_tree, std::move(x.key), std::move(x.row)});
+        std::vector<commit> v1;
+        v1.push_back(std::move(c));
+        m_store->commit(std::move(v1), [this](bool ok, std::vector<uint64_t>) {
+            later([this, ok] {
+                if (!ok)
+                {
+                    m_failure = "the new database's catalog could not be written";
+                    return;
+                }
+                read_catalog();
+            });
+        });
+        return;
+    }
+    m_view = std::move(v);
+    const bool first = !m_ready;
+    m_ready = true;
+    if (first)
+    {
+        auto w = std::move(m_waiting);
+        m_waiting.clear();
+        for (auto& f : w)
+            f();
+    }
+    // A commit that changed the catalog while it was read: read once more, at a snapshot that holds it.
+    if (m_again)
+    {
+        m_again = false;
+        read_catalog();
+        return;
+    }
+    auto a = std::move(m_after_read);
+    m_after_read.clear();
+    m_read_queued = false;
+    for (auto& f : a)
+        f();
+}
+
+void db_engine::catalog_changed(std::function<void()> done)
+{
+    m_after_read.push_back(std::move(done));
+    if (m_read_queued)
+    {
+        m_again = true;
+        return;
+    }
+    m_read_queued = true;
+    read_catalog();
+}
+
+void db_engine::tick()
+{
+    if (!m_store)
+        return;
+    m_store->tick();
+    if (m_txns)
+    {
+        m_txns->tick();
+        m_txns->enforce_bound();
+    }
+}
+
+void db_engine::run_later()
+{
+    // What runs may ask for more; that waits for the next turn.
+    auto now = std::move(m_later);
+    m_later.clear();
+    for (auto& f : now)
+        f();
+}
+
+}   // namespace socketley::sql::db

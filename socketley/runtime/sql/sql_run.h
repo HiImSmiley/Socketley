@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "db_engine.h"
 #include "sql_lua.h"
 #include "sql_rules.h"
 #include "sql_session.h"
@@ -109,6 +110,8 @@ public:
     sql_lua& lua() { return m_lua; }
     stmt_stats& statements() { return m_stmts; }
     sql_instance& owner() { return m_owner; }
+    // The database the sessions run their statements on.
+    db::db_engine& engine() { return *m_db; }
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
@@ -169,6 +172,7 @@ private:
     clock::time_point m_next_refresh{};
     stmt_stats m_stmts;
     sql_lua m_lua;
+    std::unique_ptr<db::db_engine> m_db;
 
     io_request m_tick_req{};
     __kernel_timespec m_tick_ts{};

@@ -1,0 +1,87 @@
+#pragma once
+// One database of a sql runtime (plan sqldb_P61 8.13): its store on the disk, its locks and transactions and its
+// catalog, as every session of the process shares them, and the turns of the loop the sessions' parked work runs on.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "db_catalog.h"
+#include "db_locks.h"
+#include "db_sequence.h"
+#include "db_storage.h"
+#include "db_txn.h"
+
+namespace socketley
+{
+class file_io;
+}
+
+namespace socketley::sql::db
+{
+
+struct engine_options
+{
+    std::string dir;                        // --dir: the database's files
+    size_t cache_bytes{256u << 20};         // --cache
+    bool sync_each_commit{true};            // --fsync always (off: answers do not wait for the disk)
+    uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes
+    std::string temp_dir;                   // where sorts and hashes spill
+};
+
+class db_engine
+{
+public:
+    db_engine();
+    ~db_engine();
+    db_engine(const db_engine&) = delete;
+    db_engine& operator=(const db_engine&) = delete;
+
+    // The store opened and recovered; the catalog is read (and made, for a new database) on the turns after, and
+    // ready() says when it is there.
+    bool open(const engine_options& o, socketley::file_io* io, std::string& why);
+    void close();
+    bool ready() const { return m_ready; }
+    const std::string& failure() const { return m_failure; }
+    // `f` once the catalog is read (at once when it is).
+    void when_ready(std::function<void()> f);
+
+    // The runtime's timer: checkpoints, early writes, lock deadlines, the version store's bound.
+    void tick();
+    // The runtime's loop turn: what parked statements asked to run again.
+    void run_later();
+    void later(std::function<void()> f) { m_later.push_back(std::move(f)); }
+
+    // The catalog as last committed.
+    std::shared_ptr<const catalog_view> catalog_now() const { return m_view; }
+    // A commit changed the catalog: it is read again, `done` once it is.
+    void catalog_changed(std::function<void()> done);
+
+    disk_store& store() { return *m_store; }
+    lock_manager& locks() { return *m_locks; }
+    txn_manager& txns() { return *m_txns; }
+    catalog& cat() { return *m_catalog; }
+    // Sequences' and row ids' blocks, shared by every session of the process.
+    block_allocator& sequences() { return *m_sequences; }
+    const engine_options& options() const { return m_opt; }
+    uint64_t new_session() { return ++m_sessions; }
+
+private:
+    void read_catalog();
+
+    engine_options m_opt;
+    std::unique_ptr<disk_store> m_store;
+    std::unique_ptr<lock_manager> m_locks;
+    std::unique_ptr<txn_manager> m_txns;
+    std::unique_ptr<catalog> m_catalog;
+    std::unique_ptr<block_allocator> m_sequences;
+    std::shared_ptr<const catalog_view> m_view;
+    snapshot m_reading;                     // the snapshot the catalog is being read at
+    bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};
+    std::string m_failure;
+    std::vector<std::function<void()>> m_waiting, m_later, m_after_read;
+    uint64_t m_sessions{0};
+};
+
+}   // namespace socketley::sql::db

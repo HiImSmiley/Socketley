@@ -44,6 +44,20 @@ public:
     void set_slow_ms(uint32_t ms) { m_slow_ms = ms; }
     uint32_t get_slow_ms() const { return m_slow_ms; }
 
+    // The database's files (--dir), absolute; empty for the state directory's sql/<name>.
+    void set_dir(std::string_view d) { m_dir = std::string(d); }
+    std::string_view get_dir() const { return m_dir; }
+    std::string data_dir() const;
+    // --fsync always, interval or never: whether an answer waits for its commit on the disk.
+    void set_fsync(std::string_view m) { m_fsync = std::string(m); }
+    std::string_view get_fsync() const { return m_fsync; }
+    // --cache: the pages kept in memory, 0 for 256 MiB.
+    void set_cache_bytes(uint64_t b) { m_cache_bytes = b; }
+    uint64_t get_cache_bytes() const { return m_cache_bytes; }
+    // --max-tx-bytes: a transaction's write set past it ends with 54000, 0 for 1 GiB.
+    void set_max_tx_bytes(uint64_t b) { m_max_tx_bytes = b; }
+    uint64_t get_max_tx_bytes() const { return m_max_tx_bytes; }
+
     socketley::sql::sql_run* run() const { return m_run.get(); }
 
     // socketley.sql's calls and the shards' own (cancel, budgets, console), on the request channel.
@@ -70,6 +84,8 @@ private:
     std::string m_idp, m_idp_audience;
     uint32_t m_query_timeout_s{0};
     uint32_t m_slow_ms{1000};
+    std::string m_dir, m_fsync{"always"};
+    uint64_t m_cache_bytes{0}, m_max_tx_bytes{0};
 
     socketley::run_holder<socketley::sql::sql_run> m_run;
 };

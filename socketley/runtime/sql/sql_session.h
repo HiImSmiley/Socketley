@@ -1,7 +1,7 @@
 #pragma once
 // One signed-in session's engine side (plan sqldb_P61 8.13): what shared/sql/pg_server hands every statement to.  It
-// judges each by --rules and on_query, measures it for top and the slow log, and runs it; until the storage of S2
-// and the planner of S3 are in, a statement with any content is answered 0A000.
+// judges each by --rules and on_query, measures it for top and the slow log, and hands it to the database's
+// db_session.
 #include <sys/socket.h>
 
 #include <chrono>
@@ -10,6 +10,7 @@
 #include <string>
 #include <string_view>
 
+#include "db_session.h"
 #include "../../shared/sql/pg_server.h"
 
 namespace socketley::sql
@@ -47,7 +48,7 @@ public:
     void sync() override;
     void copy_data(std::string_view bytes) override;
     void copy_done(bool fail, std::string_view message) override;
-    char tx_status() const override { return m_tx; }
+    char tx_status() const override { return m_db ? m_db->tx_status() : 'I'; }
     void cancel() override;
 
     const session_who& who() const { return m_who; }
@@ -84,13 +85,13 @@ private:
 
     sql_run& m_run;
     session_who m_who;
-    char m_tx{'I'};
     uint32_t m_timeout_ms{0};
     uint8_t m_log{0};
     uint64_t m_fingerprint{0};
     std::string m_normalized;
     measure m_measure;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    std::unique_ptr<db::db_session> m_db;
 };
 
 }   // namespace socketley::sql

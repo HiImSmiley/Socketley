@@ -351,6 +351,14 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
         sq.set_query_timeout(cfg.sql_query_timeout_s);
     if (asked("slow", cfg.sql_slow_ms != 1000))
         sq.set_slow_ms(cfg.sql_slow_ms);
+    if (asked("dir", !cfg.sql_dir.empty()))
+        sq.set_dir(cfg.sql_dir);
+    if (asked("fsync", cfg.sql_fsync != "always"))
+        sq.set_fsync(cfg.sql_fsync);
+    if (asked("cache", cfg.sql_cache != 0))
+        sq.set_cache_bytes(cfg.sql_cache);
+    if (asked("max_tx_bytes", cfg.sql_max_tx_bytes != 0))
+        sq.set_max_tx_bytes(cfg.sql_max_tx_bytes);
     if (asked("idp", !cfg.idp.empty()))
         sq.set_idp(cfg.idp);
     if (asked("idp_audience", !cfg.idp_audience.empty()))

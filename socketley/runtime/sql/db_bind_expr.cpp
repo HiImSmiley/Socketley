@@ -159,6 +159,14 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
             if (p.number > 0 && static_cast<size_t>(p.number) <= m_params.size())
                 m_params[static_cast<size_t>(p.number) - 1] = to;
         }
+        if (e->k == bound::kind::constant)
+        {
+            auto& k = static_cast<bound::constant&>(*e);
+            k.explicit_cast = ctx == cast_context::explicit_;
+            // A relation's name as regclass is its OID, found now as Postgres' regclassin finds it.
+            if (to.oid == types::regclass && !k.null && !regclass_oid(k.text, loc))
+                return false;
+        }
         e->type = to;
         return true;
     }
@@ -191,6 +199,55 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
     c->explicit_ = ctx == cast_context::explicit_;
     c->arg = std::move(e);
     e = std::move(c);
+    return true;
+}
+
+void binder::note_param(const bound::expr& e)
+{
+    // A parameter typed by the call it is an argument of: that is the statement's parameter type too.
+    if (e.k != bound::kind::param)
+        return;
+    const int n = static_cast<const bound::param&>(e).number;
+    if (n > 0 && static_cast<size_t>(n) <= m_params.size() && m_params[static_cast<size_t>(n) - 1].oid == types::unknown)
+        m_params[static_cast<size_t>(n) - 1] = e.type;
+}
+
+bool binder::regclass_oid(std::string& text, ast::loc_t loc)
+{
+    if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return true;
+    // The name as an identifier list: dots apart outside quotes, unquoted parts folded to lower case.
+    std::vector<std::string> parts(1);
+    bool quoted = false;
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (c == '"')
+        {
+            if (quoted && i + 1 < text.size() && text[i + 1] == '"')
+            {
+                parts.back() += '"';
+                ++i;
+            }
+            else
+                quoted = !quoted;
+        }
+        else if (c == '.' && !quoted)
+            parts.emplace_back();
+        else
+            parts.back() += quoted ? c : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    const relation_desc* r = nullptr;
+    if (parts.size() == 1)
+        r = m_cx.catalog->resolve(parts[0], m_cx.search_path);
+    else if (parts.size() == 2)
+    {
+        if (const schema_desc* s = m_cx.catalog->schema(parts[0]))
+            r = m_cx.catalog->relation(s->id, parts[1]);
+    }
+    if (!r)
+        return fail("42P01", "relation \"" + text + "\" does not exist", loc);
+    text = std::to_string(r->id);
     return true;
 }
 
@@ -389,7 +446,14 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
         // The type resolution chose for it, polymorphic ones made concrete.
         const type_oid want = i < r.args.size() ? r.args[i] : i < r.func->args.size() ? r.func->args[i] : (*a)->type.oid;
         if (is_unknown(**a) && want != types::any && want != types::anyelement && want != types::anyarray)
+        {
             (*a)->type = {want, -1};
+            note_param(**a);
+            if (want == types::regclass && (*a)->k == bound::kind::constant &&
+                !static_cast<bound::constant&>(**a).null &&
+                !regclass_oid(static_cast<bound::constant&>(**a).text, (*a)->loc))
+                return false;
+        }
         else if (i < r.casts.size() && r.casts[i])
         {
             auto k = make<bound::cast>();
@@ -539,7 +603,15 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     {
         const type_oid want = i < r.args.size() ? r.args[i] : i < r.func->args.size() ? r.func->args[i] : args[i]->type.oid;
         if (is_unknown(*args[i]) && want != types::any && want != types::anyelement && want != types::anyarray)
+        {
             args[i]->type = {want, -1};
+            note_param(*args[i]);
+            // currval('s') reads its argument as regclass: the name is the sequence's OID from here on.
+            if (want == types::regclass && args[i]->k == bound::kind::constant &&
+                !static_cast<bound::constant&>(*args[i]).null &&
+                !regclass_oid(static_cast<bound::constant&>(*args[i]).text, args[i]->loc))
+                return false;
+        }
         else if (i < r.casts.size() && r.casts[i])
         {
             auto k = make<bound::cast>();
