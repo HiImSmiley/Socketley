@@ -1325,6 +1325,44 @@ project "test_sql_rules"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: the shard key a statement names, and Postgres' hash partitioning ───
+
+project "test_sql_shard_key"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_sql_shard_key.cpp",
+        "socketley/shared/sql/sql_shard_key.cpp",
+        "socketley/shared/sql/pg_hash.cpp",
+        "socketley/shared/sql/sql_lex.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Unit: pgoutput, the replication envelope, Postgres values as JSON, the change line ───
 
 project "test_sql_pg_logical"
