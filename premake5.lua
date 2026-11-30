@@ -3496,6 +3496,29 @@ project "fuzz_sql_lex_ops"
 
     fuzz_target_settings()
 
+project "fuzz_sql_my_binlog_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_sql_my_binlog_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/sql/my_binlog.cpp",
+        "socketley/shared/sql/my_wire.cpp",
+        "socketley/shared/sql/my_gtid.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/unicode.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_sql_my_wire_ops"
     kind "ConsoleApp"
     language "C++"
@@ -6005,6 +6028,40 @@ project "test_sql_my_adapter"
         "socketley/shared/util/deflate.cpp",
         "socketley/shared/util/inflate.cpp",
         "socketley/shared/util/crc.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+project "test_sql_my_binlog"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley",
+        "test/unit"
+    }
+
+    files {
+        "test/unit/test_sql_my_binlog.cpp",
+        "socketley/shared/sql/my_binlog.cpp",
+        "socketley/shared/sql/my_wire.cpp",
+        "socketley/shared/sql/my_gtid.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/inflate.cpp"
     }
 
     filter "configurations:Debug"

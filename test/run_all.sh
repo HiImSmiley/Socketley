@@ -367,6 +367,7 @@ fuzz_corpus_of() {
         fuzz_sql_lex_ops)     corpus=sqllex ;;
         fuzz_sql_my_wire_ops) corpus=sqlmywire ;;
         fuzz_sql_my_auth_ops) corpus=sqlmyauth ;;
+        fuzz_sql_my_binlog_ops) corpus=sqlmybinlog ;;
         # The drives' (share_P76) and the targets that came without a line here (mesh, search, cluster).
         fuzz_cluster_ops)    corpus=clusterops ;;
         fuzz_derp)           corpus=derp ;;
