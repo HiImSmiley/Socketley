@@ -57,7 +57,18 @@ bool compiler::constant(const bound::constant& c, reg& out)
     {
         db_error e;
         if (!from_text(t, c.text, m_p.constant_values, d, e, m_tz, c.explicit_cast))
-            return fail(e.sqlstate.empty() ? "22P02" : e.sqlstate, e.message, c.loc);
+        {
+            // Postgres reads the literal at its position without the typmod and applies the typmod later, where a
+            // refusal has no position (numeric(4,4) of 1.0).
+            db_error base;
+            datum scratch{};
+            const bool typmod_only = t.typmod >= 0 && t.oid != types::interval &&
+                                     from_text({t.oid, -1}, c.text, m_p.constant_values, scratch, base, m_tz, c.explicit_cast);
+            fail(e.sqlstate.empty() ? "22P02" : e.sqlstate, e.message, typmod_only ? 0 : c.loc);
+            m_err.detail = e.detail;
+            m_err.hint = e.hint;
+            return false;
+        }
     }
     m_p.constants.emplace_back(d, null);
     instruction i;

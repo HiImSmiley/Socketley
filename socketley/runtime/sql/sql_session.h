@@ -28,6 +28,8 @@ struct session_who
     bool local{false};
     bool admin{false};
     uint32_t id{0};       // the connection's number, 0 for a socketley.sql call
+    // The startup's settings (DateStyle, TimeZone, options' -c name=value), applied as SET applies them.
+    std::vector<std::pair<std::string, std::string>> settings;
 };
 
 class sql_session final : public pg::executor

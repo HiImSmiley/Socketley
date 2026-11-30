@@ -124,7 +124,7 @@ const char* const keywords[] = {
     "IYY", "IY", "I",
     "B.C.", "A.D.", "b.c.", "a.d.", "BC", "AD", "bc", "ad", "MONTH", "Month", "month", "MON", "Mon", "mon", "MM",
     "DAY", "Day", "day", "DY", "Dy", "dy", "DDD", "DD", "D", "WW", "W", "CC", "J", "Q", "RM", "rm",
-    "TZH", "TZM", "TZ", "tz", "OF"};
+    "TZH", "TZM", "tzh", "tzm", "TZ", "tz", "OF", "of"};
 
 // The keyword at the start of `f`: an exact one, else one whose case does not matter (hh24, yyyy, mi ...).
 const char* keyword_at(std::string_view f)
@@ -381,7 +381,20 @@ bool to_char_time(std::string_view fmt, const fields& f, std::string& out, db_er
         else if (k == "RM" || k == "rm")
         {
             numeric_field = false;
-            text = roman_months[(f.month - 1 + 12) % 12];
+            if (f.is_interval)
+            {
+                // DCH_RM of an interval: nothing for no months; whole years by their sign; negative months from
+                // December back.
+                if (f.month == 0 && f.year == 0)
+                {
+                    i = j;
+                    continue;
+                }
+                const int m = f.month == 0 ? (f.year >= 0 ? 12 : 1) : f.month < 0 ? 13 + f.month : f.month;
+                text = roman_months[m - 1];
+            }
+            else
+                text = roman_months[(f.month - 1 + 12) % 12];
             if (!fm)
                 text.resize(4, ' ');
             if (k == "rm")
@@ -394,14 +407,14 @@ bool to_char_time(std::string_view fmt, const fields& f, std::string& out, db_er
             if (k == "tz")
                 text = cased(text, 2);
         }
-        else if (k == "TZH" || k == "TZM" || k == "OF")
+        else if (k == "TZH" || k == "TZM" || k == "OF" || k == "tzh" || k == "tzm" || k == "of")
         {
             numeric_field = false;
             const int32_t a = f.offset < 0 ? -f.offset : f.offset;
             char buf[16];
-            if (k == "TZH")
+            if (k == "TZH" || k == "tzh")
                 std::snprintf(buf, sizeof buf, "%c%02d", f.offset < 0 ? '-' : '+', a / 3600);
-            else if (k == "TZM")
+            else if (k == "TZM" || k == "tzm")
                 std::snprintf(buf, sizeof buf, "%02d", a / 60 % 60);
             else if (a % 3600)
                 std::snprintf(buf, sizeof buf, "%c%02d:%02d", f.offset < 0 ? '-' : '+', a / 3600, a / 60 % 60);
@@ -819,21 +832,39 @@ ROW_FN(to_timestamp_epoch)
     return true;
 }
 
+// make_date's refusal: the year as given, month and day in two digits.
+std::string date_range_message(int64_t y, int64_t m, int64_t d)
+{
+    char buf[96];
+    std::snprintf(buf, sizeof buf, "date field value out of range: %lld-%02lld-%02lld", static_cast<long long>(y),
+                  static_cast<long long>(m), static_cast<long long>(d));
+    return buf;
+}
+
 bool make_date_of(int64_t y, int64_t m, int64_t d, int64_t& days, db_error& e)
 {
-    // A negative year is BC: -44 is 44 BC.
-    if (y == 0)
+    // A negative year is BC: -44 is 44 BC; -2147483648 has no positive and is refused, as make_date does.
+    if (y == 0 || y == INT32_MIN)
     {
-        e = err("22008", "date field value out of range: " + std::to_string(y) + "-" + std::to_string(m) + "-" + std::to_string(d));
+        e = err("22008", date_range_message(y, m, d));
         return false;
     }
     const int64_t ay = y < 0 ? y + 1 : y;
     if (m < 1 || m > 12 || !dt::valid_date(ay, static_cast<int>(m), static_cast<int>(d)))
     {
-        e = err("22008", "date field value out of range: " + std::to_string(y) + "-" + std::to_string(m) + "-" + std::to_string(d));
+        e = err("22008", date_range_message(y, m, d));
         return false;
     }
+    // The Julian range, then the date's own, as make_date checks them.
     days = dt::days_of(ay, static_cast<int>(m), static_cast<int>(d));
+    if (ay < -4713 || (ay == -4713 && m < 11) || ay >= 5874898 || days < -2451545 || days >= 2147483494LL - 2451545)
+    {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "date out of range: %lld-%02lld-%02lld", static_cast<long long>(y),
+                      static_cast<long long>(m), static_cast<long long>(d));
+        e = err("22008", buf);
+        return false;
+    }
     return true;
 }
 
@@ -878,18 +909,45 @@ ROW_FN(make_timestamp_fn)
     if (!TZ)
         return o.i64 = local, true;
     const zone* z = &session_zone(cx);
-    zone named;
     if (a.size() > 6)
     {
-        if (!dt::load_zone(sv(a[6]), named))
-        {
-            e = err("22023", "time zone \"" + std::string(sv(a[6])) + "\" not recognized");
+        // make_timestamptz_at_timezone: the zone read by parse_sane_timezone at this local time.
+        int west = 0;
+        if (!dt::sane_zone_offset(sv(a[6]), local, z, west, e))
             return false;
-        }
-        z = &named;
+        o.i64 = local + static_cast<int64_t>(west) * dt::usecs_per_sec;
+        return true;
     }
     const int64_t secs = fdiv(local, dt::usecs_per_sec);
     o.i64 = (dt::local_to_utc(*z, secs + 10957LL * 86400) - 10957LL * 86400) * dt::usecs_per_sec + (local - secs * dt::usecs_per_sec);
+    return true;
+}
+
+// CURRENT_DATE, LOCALTIME, LOCALTIMESTAMP and CURRENT_TIMESTAMP(p): the transaction's start in the session's zone,
+// a precision rounding the fraction.
+template <int W>   // 0 current_date, 1 localtime, 2 localtimestamp, 3 current_timestamp
+ROW_FN(sql_value_fn)
+{
+    UNUSED_ROW;
+    const int64_t now = cx.statement_ts;
+    const int32_t p = a.empty() ? -1 : a[0].i32;
+    if (p < 0 && !a.empty())
+    {
+        e = err("22023", "TIMESTAMP(" + std::to_string(p) + ") precision must not be negative");
+        return false;
+    }
+    if (W == 3)
+        return o.i64 = dt::round_precision(now, std::min(p, 6)), true;
+    const int64_t local = now + static_cast<int64_t>(dt::utc_offset(session_zone(cx), fdiv(now, dt::usecs_per_sec) +
+                                                                                      10957LL * 86400)) *
+                                    dt::usecs_per_sec;
+    const int64_t day = fdiv(local, dt::usecs_per_day);
+    if (W == 0)
+        o.i32 = static_cast<int32_t>(day);
+    else if (W == 1)
+        o.i64 = dt::round_precision(local - day * dt::usecs_per_day, std::min(p, 6)) % dt::usecs_per_day;
+    else
+        o.i64 = dt::round_precision(local, std::min(p, 6));
     return true;
 }
 
@@ -918,32 +976,41 @@ ROW_FN(make_interval_fn)
 
 // date_bin(stride, source, origin): the start of the stride the source falls in, counted from the origin.
 template <bool TZ>
+// timestamp_bin: its checks in Postgres' order, the bin rounded toward minus infinity.
 ROW_FN(date_bin_fn)
 {
     UNUSED_ROW;
     const interval_v st = a[0].iv;
+    const int64_t src = a[1].i64, origin = a[2].i64;
+    const auto out_of_range = [&](const char* what) {
+        e = err("22008", what);
+        return false;
+    };
+    if (src == dt::ts_pos_inf || src == dt::ts_neg_inf)
+        return o.i64 = src, true;
+    if (origin == dt::ts_pos_inf || origin == dt::ts_neg_inf)
+        return out_of_range("origin out of range");
+    if (dt::interval_infinite(st))
+        return out_of_range("timestamps cannot be binned into infinite intervals");
     if (st.months != 0)
     {
         e = err("0A000", "timestamps cannot be binned into intervals containing months or years");
         return false;
     }
-    const __int128 stride = static_cast<__int128>(st.days) * dt::usecs_per_day + st.micros;
+    int64_t stride = 0;
+    if (__builtin_mul_overflow(static_cast<int64_t>(st.days), dt::usecs_per_day, &stride) ||
+        __builtin_add_overflow(stride, st.micros, &stride))
+        return out_of_range("interval out of range");
     if (stride <= 0)
-    {
-        e = err("22008", "stride must be greater than zero");
-        return false;
-    }
-    const int64_t src = a[1].i64, origin = a[2].i64;
-    if (src == dt::ts_pos_inf || src == dt::ts_neg_inf || origin == dt::ts_pos_inf || origin == dt::ts_neg_inf)
-    {
-        e = err("22008", "timestamp out of range");
-        return false;
-    }
-    const __int128 diff = static_cast<__int128>(src) - origin;
-    __int128 q = diff / stride;
-    if (diff % stride != 0 && diff < 0)
-        --q;
-    o.i64 = static_cast<int64_t>(origin + q * stride);
+        return out_of_range("stride must be greater than zero");
+    int64_t diff = 0;
+    if (__builtin_sub_overflow(src, origin, &diff))
+        return out_of_range("interval out of range");
+    const int64_t modulo = diff % stride;
+    int64_t r = origin + (diff - modulo);
+    if (modulo < 0 && (__builtin_sub_overflow(r, stride, &r) || r < -211813488000000000LL || r >= 9223371331200000000LL))
+        return out_of_range("timestamp out of range");
+    o.i64 = r;
     return true;
 }
 
@@ -982,6 +1049,12 @@ void register_time(registry& g)
     add_fn(g, "make_date", {int4, int4, int4}, date, make_date_fn);
     add_fn(g, "make_time", {int4, int4, float8}, time, make_time_fn);
     add_fn(g, "make_timestamp", {int4, int4, int4, int4, int4, float8}, timestamp, make_timestamp_fn<false>);
+    add_fn(g, "current_date", {}, date, sql_value_fn<0>, true, volatility::stable);
+    add_fn(g, "localtime", {}, time, sql_value_fn<1>, true, volatility::stable);
+    add_fn(g, "localtime", {int4}, time, sql_value_fn<1>, true, volatility::stable);
+    add_fn(g, "localtimestamp", {}, timestamp, sql_value_fn<2>, true, volatility::stable);
+    add_fn(g, "localtimestamp", {int4}, timestamp, sql_value_fn<2>, true, volatility::stable);
+    add_fn(g, "current_timestamp", {int4}, timestamptz, sql_value_fn<3>, true, volatility::stable);
     add_fn(g, "make_timestamptz", {int4, int4, int4, int4, int4, float8}, timestamptz, make_timestamp_fn<true>, true,
            volatility::stable);
     add_fn(g, "make_timestamptz", {int4, int4, int4, int4, int4, float8, text}, timestamptz, make_timestamp_fn<true>,

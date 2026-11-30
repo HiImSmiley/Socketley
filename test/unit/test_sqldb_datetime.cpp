@@ -36,6 +36,27 @@ std::string answer(const datetime_case& c)
         return in(c.a, dt::what::timestamp, a) ? dt::timestamp_text(a) : error_of(e);
     if (op == "in_timestamptz")
         return in(c.a, dt::what::timestamptz, a) ? dt::timestamptz_text(a, z) : error_of(e);
+    if (op == "in_styled")
+    {
+        // DateStyle|IntervalStyle as the session holds them, then the type's input and output under them.
+        const std::string_view st = c.arg;
+        const std::string_view ds = st.substr(0, st.find('|')), is = st.substr(st.find('|') + 1);
+        z.dates = ds.starts_with("ISO") ? date_style::iso : ds.starts_with("SQL") ? date_style::sql
+                  : ds.starts_with("German") ? date_style::german : date_style::postgres;
+        z.order = ds.ends_with("DMY") ? date_order::dmy : ds.ends_with("YMD") ? date_order::ymd : date_order::mdy;
+        z.intervals = is == "postgres_verbose" ? interval_style::postgres_verbose
+                      : is == "sql_standard" ? interval_style::sql_standard
+                      : is == "iso_8601" ? interval_style::iso_8601 : interval_style::postgres;
+        const std::string_view t = c.b;
+        if (t == "interval")
+            return dt::parse_interval(c.a, -1, iv, e, &z) ? dt::interval_text(iv, &z) : error_of(e);
+        const dt::what w = t == "date" ? dt::what::date : t == "time" ? dt::what::time
+                           : t == "timestamp" ? dt::what::timestamp : dt::what::timestamptz;
+        if (!in(c.a, w, a))
+            return error_of(e);
+        return w == dt::what::date ? dt::date_text(static_cast<int32_t>(a), &z) : w == dt::what::time ? dt::time_text(a)
+               : w == dt::what::timestamp ? dt::timestamp_text(a, &z) : dt::timestamptz_text(a, z);
+    }
     if (op == "in_interval")
         return dt::parse_interval(c.a, -1, iv, e) ? dt::interval_text(iv) : error_of(e);
     if (op == "in_interval_mod")

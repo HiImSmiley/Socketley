@@ -39,6 +39,7 @@ struct plan_error
 {
     std::string sqlstate, message;
     uint32_t position{0};
+    std::string detail, hint;   // a constant's input error's own
 };
 
 // The plan of `q`; false with `err` (a constant that does not read, a feature not built).

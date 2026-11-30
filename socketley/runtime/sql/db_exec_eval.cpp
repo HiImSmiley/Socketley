@@ -77,7 +77,17 @@ bool hold(type_ref t, datum& d, arena& a, bool explicit_cast, db_error& e)
         if (d.i64 != dt::ts_pos_inf && d.i64 != dt::ts_neg_inf)
             d.i64 = dt::round_precision(d.i64, t.typmod);
         return true;
-    case types::interval: d.iv = dt::apply_interval_typmod(d.iv, t.typmod); return true;
+    case types::interval:
+    {
+        bool overflow = false;
+        d.iv = dt::apply_interval_typmod(d.iv, t.typmod, &overflow);
+        if (overflow)
+        {
+            e = db_error{"22008", "interval out of range"};
+            return false;
+        }
+        return true;
+    }
     default: return true;
     }
 }

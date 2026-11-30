@@ -277,6 +277,76 @@ std::string tag_of(const plan& p, uint64_t n)
     return p.tag + " " + std::to_string(n);
 }
 
+// check_datestyle: an output style and a field order, each named at most once, the rest as they were; the setting is
+// shown back as Postgres writes it ("Postgres, MDY").
+db_error datestyle_of(const std::string& value, zone& z, std::string& canonical)
+{
+    std::optional<date_style> style;
+    std::optional<date_order> order;
+    bool conflict = false;
+    std::string word;
+    const auto take = [&](const std::string& w) -> bool {
+        const std::string t = lower(w);
+        const auto set_style = [&](date_style s) {
+            conflict = conflict || (style && *style != s);
+            style = s;
+        };
+        const auto set_order = [&](date_order o) {
+            conflict = conflict || (order && *order != o);
+            order = o;
+        };
+        if (t == "iso")
+            set_style(date_style::iso);
+        else if (t == "sql")
+            set_style(date_style::sql);
+        else if (t.rfind("postgres", 0) == 0)
+            set_style(date_style::postgres);
+        else if (t == "german")
+        {
+            set_style(date_style::german);
+            if (!order)
+                order = date_order::dmy;
+        }
+        else if (t == "ymd")
+            set_order(date_order::ymd);
+        else if (t == "dmy" || t.rfind("euro", 0) == 0)
+            set_order(date_order::dmy);
+        else if (t == "mdy" || t == "us" || t.rfind("noneuro", 0) == 0)
+            set_order(date_order::mdy);
+        else if (t == "default")
+        {
+            set_style(date_style::iso);
+            set_order(date_order::mdy);
+        }
+        else
+            return false;
+        return true;
+    };
+    for (size_t i = 0; i <= value.size(); ++i)
+    {
+        if (i == value.size() || value[i] == ',' || std::isspace(static_cast<unsigned char>(value[i])))
+        {
+            if (!word.empty() && !take(word))
+                return db_error{"22023", "invalid value for parameter \"DateStyle\": \"" + value + "\"",
+                                "Unrecognized key word: \"" + word + "\"."};
+            word.clear();
+        }
+        else
+            word += value[i];
+    }
+    if (conflict)
+        return db_error{"22023", "invalid value for parameter \"DateStyle\": \"" + value + "\"",
+                        "Conflicting \"DateStyle\" specifications."};
+    if (style)
+        z.dates = *style;
+    if (order)
+        z.order = *order;
+    static const char* const styles[] = {"ISO", "SQL", "Postgres", "German"};
+    static const char* const orders[] = {"MDY", "DMY", "YMD"};
+    canonical = std::string(styles[static_cast<int>(z.dates)]) + ", " + orders[static_cast<int>(z.order)];
+    return {};
+}
+
 }   // namespace
 
 // A statement made ready to run: its text, its tree, the query bound and the plan made, for the catalog it was made
@@ -325,6 +395,7 @@ db_session::db_session(db_engine& e, std::string user, std::string database, boo
     m_gucs = default_gucs();
     m_gucs["is_superuser"] = superuser ? "on" : "off";
     zone_of("UTC", m_zone);
+    m_reset = m_gucs;
 }
 
 db_session::~db_session()
@@ -352,7 +423,8 @@ db_error failed(const bind_error& be)
 
 db_error failed(const plan_error& pe)
 {
-    db_error e{pe.sqlstate, pe.message};
+    db_error e{pe.sqlstate, pe.message, pe.detail};
+    e.hint = pe.hint;
     e.position = pe.position;
     return e;
 }
@@ -522,6 +594,7 @@ db_error db_session::ensure_txn()
     m_cat_written = false;
     m_savepoints.clear();
     m_gucs_at_begin = m_gucs;
+    m_local_saved.clear();
     return {};
 }
 
@@ -577,11 +650,19 @@ void db_session::commit_txn(std::function<void(db_error, bool)> done)
 
 void db_session::end_implicit(bool ok, std::function<void(db_error)> done)
 {
+    // SET LOCAL outside a block lasts to the end of its query string, with or without a transaction.
+    if (!m_explicit)
+    {
+        for (const auto& [k, v] : m_local_saved)
+            if (!set_guc(k, v).sqlstate.empty())
+                continue;
+        m_local_saved.clear();
+    }
     if (!m_txn || m_explicit)
         return done({});
     if (!ok)
     {
-        m_gucs = m_gucs_at_begin;
+        restore_gucs(m_gucs_at_begin);
         drop_txn();
         return done({});
     }
@@ -997,11 +1078,16 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         }
         if (m_failed)
         {
-            m_gucs = m_gucs_at_begin;
+            restore_gucs(m_gucs_at_begin);
             drop_txn();
             return done({}, "ROLLBACK");
         }
         m_explicit = false;
+        // SET LOCAL ends with the transaction, committed or not.
+        for (const auto& [k, v] : m_local_saved)
+            if (!set_guc(k, v).sqlstate.empty())
+                continue;
+        m_local_saved.clear();
         commit_txn([done = std::move(done)](db_error e, bool rolled) {
             if (!e.sqlstate.empty())
                 return done(e, {});
@@ -1013,7 +1099,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         if (!m_explicit)
             m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0});
         else
-            m_gucs = m_gucs_at_begin;
+            restore_gucs(m_gucs_at_begin);
         drop_txn();
         return done({}, "ROLLBACK");
     case T::savepoint:
@@ -1067,12 +1153,19 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
     if (st.kind == ast::stmt_kind::reset)
     {
         const auto& r = static_cast<const ast::reset_statement&>(st);
+        // RESET returns to the value the session began with, the startup's own included, as Postgres does.
         if (r.name.empty() || r.name == "all")
-            m_gucs = default_gucs();
-        else if (default_gucs().count(r.name))
-            m_gucs[r.name] = default_gucs().at(r.name);
-        if (r.name == "timezone" || r.name.empty() || r.name == "all")
-            zone_of("UTC", m_zone);
+        {
+            for (const auto& [k, v] : m_reset)
+                if (!read_only_guc(k) && set_guc(k, v).sqlstate.empty())
+                    continue;
+            m_gucs = m_reset;
+        }
+        else if (m_reset.count(r.name) && !read_only_guc(r.name))
+        {
+            if (db_error e = set_guc(r.name, m_reset.at(r.name)); !e.sqlstate.empty())
+                return done(e, {});
+        }
         return done({}, "RESET");
     }
     const auto& s = static_cast<const ast::set_statement&>(st);
@@ -1112,21 +1205,91 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         value += (i ? ", " : "") + one;
     }
     if (s.to_default)
-        value = default_gucs().count(name) ? default_gucs().at(name) : std::string();
+        value = m_reset.count(name) ? m_reset.at(name) : std::string();
+    if (s.s == ast::set_statement::scope::local)
+    {
+        // Outside any transaction SET LOCAL has nothing to last for, as Postgres warns; in the implicit one of a
+        // query string it lasts to that string's end.
+        const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
+        if (!m_explicit && !m_txn && !in_string)
+        {
+            m_out->notice(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0});
+            return done({}, "SET");
+        }
+        if (!m_local_saved.count(name))
+            m_local_saved[name] = m_gucs.count(name) ? m_gucs[name] : std::string();
+    }
+    if (db_error e = set_guc(name, value); !e.sqlstate.empty())
+        return done(e, {});
+    return done({}, "SET");
+}
+
+void db_session::restore_gucs(const std::map<std::string, std::string>& to)
+{
+    for (const auto& [k, v] : to)
+        if (const auto it = m_gucs.find(k); it == m_gucs.end() || it->second != v)
+            if (!read_only_guc(k) && !set_guc(k, v).sqlstate.empty())
+                continue;
+    m_gucs = to;
+    m_local_saved.clear();
+}
+
+db_error db_session::set_guc(const std::string& name, std::string value)
+{
     if (read_only_guc(name))
-        return done(db_error{"55P02", "parameter \"" + name + "\" cannot be changed"}, {});
+        return db_error{"55P02", "parameter \"" + name + "\" cannot be changed"};
     if (name == "timezone")
     {
         zone z;
         if (!zone_of(value, z))
-            return done(db_error{"22023", "invalid value for parameter \"TimeZone\": \"" + value + "\""}, {});
+            return db_error{"22023", "invalid value for parameter \"TimeZone\": \"" + value + "\""};
+        // The other settings the zone carries stay as they are.
+        z.dates = m_zone.dates;
+        z.order = m_zone.order;
+        z.intervals = m_zone.intervals;
+        z.extra_float_digits = m_zone.extra_float_digits;
         m_zone = z;
+    }
+    else if (name == "datestyle")
+    {
+        if (db_error e = datestyle_of(value, m_zone, value); !e.sqlstate.empty())
+            return e;
+    }
+    else if (name == "intervalstyle")
+    {
+        const std::string v = lower(value);
+        if (v == "postgres")
+            m_zone.intervals = interval_style::postgres;
+        else if (v == "postgres_verbose")
+            m_zone.intervals = interval_style::postgres_verbose;
+        else if (v == "sql_standard")
+            m_zone.intervals = interval_style::sql_standard;
+        else if (v == "iso_8601")
+            m_zone.intervals = interval_style::iso_8601;
+        else
+        {
+            db_error e{"22023", "invalid value for parameter \"IntervalStyle\": \"" + value + "\""};
+            e.hint = "Available values: postgres, postgres_verbose, sql_standard, iso_8601.";
+            return e;
+        }
+        value = v;
+    }
+    else if (name == "extra_float_digits")
+    {
+        char* end = nullptr;
+        const long v = std::strtol(value.c_str(), &end, 10);
+        if (value.empty() || *end)
+            return db_error{"22023", "invalid value for parameter \"extra_float_digits\": \"" + value + "\""};
+        if (v < -15 || v > 3)
+            return db_error{"22023", std::to_string(v) + " is outside the valid range for parameter \"extra_float_digits\" (-15 .. 3)"};
+        m_zone.extra_float_digits = static_cast<int>(v);
+        value = std::to_string(v);
     }
     else if (name == "statement_timeout" || name == "lock_timeout" || name == "idle_in_transaction_session_timeout")
     {
         uint64_t ms = 0;
         if (!duration_ms(value, ms))
-            return done(db_error{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""}, {});
+            return db_error{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""};
         if (name == "lock_timeout" && m_txn)
             m_txn->set_lock_timeout(ms);
     }
@@ -1134,26 +1297,26 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
     {
         uint64_t b = 0;
         if (!size_setting(value, b) || b < 64 * 1024)
-            return done(db_error{"22023", "invalid value for parameter \"work_mem\": \"" + value + "\""}, {});
+            return db_error{"22023", "invalid value for parameter \"work_mem\": \"" + value + "\""};
     }
     else if (name == "client_encoding" && lower(value) != "utf8" && lower(value) != "unicode")
-        return done(db_error{"0A000", "only the UTF8 client encoding is supported"}, {});
+        return db_error{"0A000", "only the UTF8 client encoding is supported"};
     else if (name == "standard_conforming_strings" && lower(value) != "on")
-        return done(db_error{"0A000", "standard_conforming_strings is always on"}, {});
+        return db_error{"0A000", "standard_conforming_strings is always on"};
     else if (name == "default_transaction_isolation")
     {
         const std::string v = lower(value);
         if (v == "serializable")
-            return done(db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and "
-                                          "REPEATABLE READ, never a weaker level silently"},
-                        {});
+            return db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and "
+                                          "REPEATABLE READ, never a weaker level silently"};
         m_default_txn.level = v == "repeatable read" ? isolation::repeatable_read : isolation::read_committed;
         if (!m_txn)
             m_next_txn.level = m_default_txn.level;
     }
     m_gucs[name] = value;
-    return done({}, "SET");
+    return {};
 }
+
 
 void db_session::run_show(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {

@@ -187,6 +187,67 @@ void client_link::open(std::string_view u, std::string_view db, std::string_view
                        done(std::move(e), why);
                    });
 }
+// The startup packet's settings: every parameter but the ones that name the connection, and options' -c name=value
+// and --name=value as pg_split_opts reads them (blanks split, a backslash keeps the next character).
+static std::vector<std::pair<std::string, std::string>> startup_settings(const std::unordered_map<std::string, std::string>& p)
+{
+    std::vector<std::pair<std::string, std::string>> out;
+    const auto lower = [](std::string v) {
+        for (char& c : v)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return v;
+    };
+    for (const auto& [k, v] : p)
+    {
+        const std::string n = lower(k);
+        if (n != "user" && n != "database" && n != "options" && n != "replication" && n.rfind("_pq_.", 0) != 0)
+            out.emplace_back(n, v);
+    }
+    if (const auto it = p.find("options"); it != p.end())
+    {
+        std::vector<std::string> words;
+        std::string w;
+        bool any = false;
+        const std::string& o = it->second;
+        for (size_t i = 0; i < o.size(); ++i)
+        {
+            if (std::isspace(static_cast<unsigned char>(o[i])))
+            {
+                if (any)
+                    words.push_back(w);
+                w.clear();
+                any = false;
+                continue;
+            }
+            if (o[i] == '\\' && i + 1 < o.size())
+                ++i;
+            w += o[i];
+            any = true;
+        }
+        if (any)
+            words.push_back(w);
+        for (size_t i = 0; i < words.size(); ++i)
+        {
+            std::string kv;
+            if (words[i] == "-c" && i + 1 < words.size())
+                kv = words[++i];
+            else if (words[i].rfind("-c", 0) == 0 && words[i].size() > 2)
+                kv = words[i].substr(2);
+            else if (words[i].rfind("--", 0) == 0)
+                kv = words[i].substr(2);
+            const size_t eq = kv.find('=');
+            if (eq == std::string::npos || eq == 0)
+                continue;
+            std::string name = lower(kv.substr(0, eq));
+            for (char& c : name)
+                if (c == '-')
+                    c = '_';
+            out.emplace_back(name, kv.substr(eq + 1));
+        }
+    }
+    return out;
+}
+
 
 std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std::string_view db,
                                                         pg::sql_error& why)
@@ -209,8 +270,11 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     w.user.assign(u);
     w.database.assign(db);
     if (s)
+    {
         if (const auto it = s->startup_params().find("application_name"); it != s->startup_params().end())
             w.application = it->second;
+        w.settings = startup_settings(s->startup_params());
+    }
     w.client = addr;
     w.peer = peer;
     w.local = local;

@@ -181,12 +181,22 @@ bool hold_string(type_ref t, std::string& s, db_error& err, bool explicit_cast);
 int compare(type_oid t, const datum& a, const datum& b);
 uint64_t hash(type_oid t, const datum& d);
 
-// A time zone: UTC, a fixed offset, or one of the system's tzdata, loaded once.
+// DateStyle's output style and field order, and IntervalStyle, as Postgres names them.
+enum class date_style : uint8_t { iso, sql, postgres, german };
+enum class date_order : uint8_t { mdy, dmy, ymd };
+enum class interval_style : uint8_t { postgres, postgres_verbose, sql_standard, iso_8601 };
+
+// A time zone: UTC, a fixed offset, or one of the system's tzdata, loaded once; with the session's other settings for
+// values' text, which travel with its TimeZone to every conversion (none given: ISO, MDY, postgres, shortest floats).
 struct zone
 {
     std::string name;
     int32_t fixed_offset{0};                      // seconds east of UTC, when `rules` is empty
     std::shared_ptr<const struct tz_rules> rules;   // tzdata transitions
+    date_style dates{date_style::iso};
+    date_order order{date_order::mdy};
+    interval_style intervals{interval_style::postgres};
+    int extra_float_digits{1};
 };
 // The zone a TimeZone setting names; false for one Postgres would refuse (22023).
 bool zone_of(std::string_view name, zone& out);
@@ -353,6 +363,13 @@ public:
     virtual bool notify(std::string_view channel, std::string_view payload, db_error& err);
     // pg_listening_channels(): the channels the session listens on.
     virtual std::vector<std::string> listening_channels() { return {}; }
+    // pg_sleep: `wait` until `seconds` have passed since the first ask (then `ready`), `ok` on the ask after; a host
+    // without a timer answers `ok` at once.
+    virtual answer sleep(double seconds, std::function<void()> ready)
+    {
+        (void)seconds, (void)ready;
+        return answer::ok;
+    }
     // A system catalog's rows (pg_class, information_schema.columns ...) as the statement's catalog makes them, each
     // value in its text form, NULL as none; 0A000 where the session keeps none.
     virtual bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
@@ -365,7 +382,8 @@ public:
 
 // float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the
 // same value, in fixed notation for a decimal exponent from -4 up to 15 (float4: 6) and in d.ddde+XX past it.
-std::string float8_text(double v);
-std::string float4_text(float v);
+// float8out and float4out: the shortest exact digits, or with extra_float_digits 0 or less %.*g of 15 (6) plus it.
+std::string float8_text(double v, int extra_float_digits = 1);
+std::string float4_text(float v, int extra_float_digits = 1);
 
 }   // namespace socketley::sql::db

@@ -591,14 +591,14 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::regproc: out += std::to_string(d.i32); return;
     case types::oid: out += std::to_string(static_cast<uint32_t>(d.i32)); return;
     case types::int8: out += std::to_string(d.i64); return;
-    case types::float4: out += float4_text(d.f32); return;
-    case types::float8: out += float8_text(d.f64); return;
+    case types::float4: out += float4_text(d.f32, tz ? tz->extra_float_digits : 1); return;
+    case types::float8: out += float8_text(d.f64, tz ? tz->extra_float_digits : 1); return;
     case types::numeric: out += d.num->text(); return;
-    case types::date: out += dt::date_text(d.i32); return;
+    case types::date: out += dt::date_text(d.i32, tz); return;
     case types::time: out += dt::time_text(d.i64); return;
-    case types::timestamp: out += dt::timestamp_text(d.i64); return;
+    case types::timestamp: out += dt::timestamp_text(d.i64, tz); return;
     case types::timestamptz: out += dt::timestamptz_text(d.i64, tz ? *tz : utc()); return;
-    case types::interval: out += dt::interval_text(d.iv); return;
+    case types::interval: out += dt::interval_text(d.iv, tz); return;
     case types::bytea:
     {
         static constexpr char hex[] = "0123456789abcdef";
@@ -769,7 +769,7 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
             out.i64 = v;
         return true;
     }
-    case types::interval: return dt::parse_interval(text, t.typmod, out.iv, e);
+    case types::interval: return dt::parse_interval(text, t.typmod, out.iv, e, tz);
     case types::bytea:
     {
         std::string b;
@@ -1564,12 +1564,18 @@ std::string shortest(const char* first, const char* last, int fixed_below)
 
 }   // namespace
 
-std::string float8_text(double v)
+std::string float8_text(double v, int extra_float_digits)
 {
     if (std::isnan(v))
         return "NaN";
     if (std::isinf(v))
         return v > 0 ? "Infinity" : "-Infinity";
+    if (extra_float_digits <= 0)
+    {
+        char g[64];
+        std::snprintf(g, sizeof g, "%.*g", std::max(1, 15 + extra_float_digits), static_cast<double>(v));
+        return g;
+    }
     if (v == 0)
         return std::signbit(v) ? "-0" : "0";
     char buf[64];
@@ -1577,12 +1583,18 @@ std::string float8_text(double v)
     return shortest(buf, r.ptr, 15);
 }
 
-std::string float4_text(float v)
+std::string float4_text(float v, int extra_float_digits)
 {
     if (std::isnan(v))
         return "NaN";
     if (std::isinf(v))
         return v > 0 ? "Infinity" : "-Infinity";
+    if (extra_float_digits <= 0)
+    {
+        char g[64];
+        std::snprintf(g, sizeof g, "%.*g", std::max(1, 6 + extra_float_digits), static_cast<double>(v));
+        return g;
+    }
     if (v == 0)
         return std::signbit(v) ? "-0" : "0";
     char buf[64];

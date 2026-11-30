@@ -5,6 +5,11 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
+#include <cstdlib>
+#include <climits>
+#include <cerrno>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <mutex>
@@ -12,6 +17,7 @@
 
 #include "../../shared/util/civil_time.h"
 #include "db_numeric.h"
+#include "db_tzabbrev.h"
 #include "db_txn.h"
 
 namespace socketley::sql::db::dt
@@ -297,8 +303,38 @@ std::shared_ptr<const tz_rules> system_zone(const std::string& name)
     std::ifstream f("/usr/share/zoneinfo/" + name, std::ios::binary);
     if (!f)
     {
-        g_zones[name] = nullptr;
-        return nullptr;
+        // pg_tzset finds a name in any case (america/new_york), one part of the path at a time.
+        std::string path = "/usr/share/zoneinfo";
+        size_t at = 0;
+        bool found = true;
+        while (found && at <= name.size())
+        {
+            const size_t slash = std::min(name.find('/', at), name.size());
+            const std::string part = name.substr(at, slash - at);
+            found = false;
+            std::error_code ec;
+            for (const auto& d : std::filesystem::directory_iterator(path, ec))
+            {
+                const std::string n = d.path().filename().string();
+                if (n.size() == part.size() &&
+                    std::equal(n.begin(), n.end(), part.begin(), [](char a, char b) {
+                        return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
+                    }))
+                {
+                    path += "/" + n;
+                    found = true;
+                    break;
+                }
+            }
+            at = slash + 1;
+        }
+        if (found)
+            f.open(path, std::ios::binary);
+        if (!found || !f)
+        {
+            g_zones[name] = nullptr;
+            return nullptr;
+        }
     }
     std::stringstream ss;
     ss << f.rdbuf();
@@ -468,10 +504,1397 @@ int64_t local_to_utc(const zone& z, int64_t local)
     return *std::max_element(found, found + n);   // a fall-back overlap: the later instant
 }
 
+bool abbrev_offset(const zone& z, std::string_view abbr, int64_t utc_secs, int32_t& east, bool* dst)
+{
+    if (!z.rules)
+        return false;
+    const tz_rules& r = *z.rules;
+    const std::string low = lower(abbr);
+    const auto same = [&](const std::string& a) { return a.size() == low.size() && lower_eq(a, low); };
+    // The latest transition at or before t into a type of this name, else the earliest after it.
+    const tz_rules::type* best = nullptr;
+    int64_t best_at = 0;
+    bool after = false;
+    for (size_t k = 0; k < r.at.size(); ++k)
+    {
+        const auto& ty = r.types[r.to[k]];
+        if (!same(ty.abbr))
+            continue;
+        if (r.at[k] <= utc_secs ? (!best || after || r.at[k] > best_at) : (!best || (after && r.at[k] < best_at)))
+        {
+            after = r.at[k] > utc_secs;
+            best = &ty;
+            best_at = r.at[k];
+        }
+    }
+    if (!best)
+        for (const auto& ty : r.types)
+            if (same(ty.abbr))
+                best = &ty;
+    if (!best)
+        return false;
+    east = best->offset;
+    if (dst)
+        *dst = best->dst;
+    return true;
+}
+
 // ── input ───────────────────────────────────────────────────────────────────
+// Postgres 18's datetime.c, ported: ParseDateTime cuts the text into fields, DecodeDateTime and DecodeTimeOnly read
+// them with the date order of DateStyle, the zone abbreviations of the session's zone and of the Default table, and
+// zone names of the tzdata; the input functions of date.c and timestamp.c then check the range.
 
 namespace
 {
+
+// datetime.h's token types and field kinds.
+enum : int
+{
+    RESERV = 0, MONTH = 1, YEAR = 2, DAY = 3, JULIAN = 4, TZ = 5, DTZ = 6, DYNTZ = 7, IGNORE_DTF = 8, AMPM = 9,
+    HOUR = 10, MINUTE = 11, SECOND = 12, MILLISECOND = 13, MICROSECOND = 14, DOY = 15, DOW = 16, UNITS = 17,
+    ADBC = 18, ISOTIME = 23, DTZMOD = 28, UNKNOWN_FIELD = 31
+};
+enum : int
+{
+    DTK_NUMBER = 0, DTK_STRING = 1, DTK_DATE = 2, DTK_TIME = 3, DTK_TZ = 4, DTK_SPECIAL = 6, DTK_EARLY = 9,
+    DTK_LATE = 10, DTK_EPOCH = 11, DTK_NOW = 12, DTK_YESTERDAY = 13, DTK_TODAY = 14, DTK_TOMORROW = 15,
+    DTK_ZULU = 16, DTK_SECOND = 18, DTK_MINUTE = 19, DTK_HOUR = 20, DTK_DAY = 21, DTK_MONTH = 23, DTK_YEAR = 25,
+    DTK_JULIAN = 31, DTK_DOW = 32, DTK_DOY = 33, DTK_ISOYEAR = 36, DTK_ISODOW = 37
+};
+enum : int { AM = 0, PM = 1, HR24 = 2, AD = 0, BC = 1 };
+enum : int
+{
+    DTERR_BAD_FORMAT = -1, DTERR_FIELD_OVERFLOW = -2, DTERR_MD_FIELD_OVERFLOW = -3, DTERR_TZDISP_OVERFLOW = -5,
+    DTERR_BAD_TIMEZONE = -6, DTERR_BAD_ZONE_ABBREV = -7
+};
+
+constexpr int dtk_m(int t) { return 1 << t; }
+constexpr int DATE_M = dtk_m(YEAR) | dtk_m(MONTH) | dtk_m(DAY);
+constexpr int TIME_M = dtk_m(HOUR) | dtk_m(MINUTE) | dtk_m(SECOND) | dtk_m(MILLISECOND) | dtk_m(MICROSECOND);
+constexpr size_t max_date_fields = 25, max_date_len = 128, tok_max_len = 10;
+constexpr int max_tzdisp_hour = 15;
+constexpr int64_t julian_epoch = 2451545;   // POSTGRES_EPOCH_JDATE
+
+struct token
+{
+    const char* name;
+    int type, value;
+};
+
+// datetktbl, as Postgres sorts it.
+constexpr token date_tokens[] = {
+    {"+infinity", RESERV, DTK_LATE}, {"-infinity", RESERV, DTK_EARLY}, {"ad", ADBC, AD}, {"allballs", RESERV, DTK_ZULU},
+    {"am", AMPM, AM}, {"apr", MONTH, 4}, {"april", MONTH, 4}, {"at", IGNORE_DTF, 0}, {"aug", MONTH, 8},
+    {"august", MONTH, 8}, {"bc", ADBC, BC}, {"d", UNITS, DTK_DAY}, {"dec", MONTH, 12}, {"december", MONTH, 12},
+    {"dow", UNITS, DTK_DOW}, {"doy", UNITS, DTK_DOY}, {"dst", DTZMOD, 3600}, {"epoch", RESERV, DTK_EPOCH},
+    {"feb", MONTH, 2}, {"february", MONTH, 2}, {"fri", DOW, 5}, {"friday", DOW, 5}, {"h", UNITS, DTK_HOUR},
+    {"infinity", RESERV, DTK_LATE}, {"isodow", UNITS, DTK_ISODOW}, {"isoyear", UNITS, DTK_ISOYEAR},
+    {"j", UNITS, DTK_JULIAN}, {"jan", MONTH, 1}, {"january", MONTH, 1}, {"jd", UNITS, DTK_JULIAN}, {"jul", MONTH, 7},
+    {"julian", UNITS, DTK_JULIAN}, {"july", MONTH, 7}, {"jun", MONTH, 6}, {"june", MONTH, 6}, {"m", UNITS, DTK_MONTH},
+    {"mar", MONTH, 3}, {"march", MONTH, 3}, {"may", MONTH, 5}, {"mm", UNITS, DTK_MINUTE}, {"mon", DOW, 1},
+    {"monday", DOW, 1}, {"nov", MONTH, 11}, {"november", MONTH, 11}, {"now", RESERV, DTK_NOW}, {"oct", MONTH, 10},
+    {"october", MONTH, 10}, {"on", IGNORE_DTF, 0}, {"pm", AMPM, PM}, {"s", UNITS, DTK_SECOND}, {"sat", DOW, 6},
+    {"saturday", DOW, 6}, {"sep", MONTH, 9}, {"sept", MONTH, 9}, {"september", MONTH, 9}, {"sun", DOW, 0},
+    {"sunday", DOW, 0}, {"t", ISOTIME, DTK_TIME}, {"thu", DOW, 4}, {"thur", DOW, 4}, {"thurs", DOW, 4},
+    {"thursday", DOW, 4}, {"today", RESERV, DTK_TODAY}, {"tomorrow", RESERV, DTK_TOMORROW}, {"tue", DOW, 2},
+    {"tues", DOW, 2}, {"tuesday", DOW, 2}, {"wed", DOW, 3}, {"wednesday", DOW, 3}, {"weds", DOW, 3},
+    {"y", UNITS, DTK_YEAR}, {"yesterday", RESERV, DTK_YESTERDAY},
+};
+
+// datebsearch: keys compared on their first TOKMAXLEN characters.
+const token* date_token(std::string_view key)
+{
+    const std::string_view k = key.substr(0, tok_max_len);
+    for (const token& t : date_tokens)
+        if (std::string_view(t.name).substr(0, tok_max_len) == k)
+            return &t;
+    return nullptr;
+}
+
+struct tm_fields
+{
+    int64_t year{0};
+    int mon{0}, mday{0}, hour{0}, min{0}, sec{0}, yday{0}, wday{0}, isdst{-1};
+};
+
+struct decode_context
+{
+    const zone* session{nullptr};   // TimeZone, DateStyle's order
+    int64_t now_us{0};
+    date_order order() const { return session ? session->order : date_order::mdy; }
+    std::string bad_zone;            // DTERR_BAD_TIMEZONE's name
+    std::string bad_abbrev;          // DTERR_BAD_ZONE_ABBREV's abbreviation
+    std::vector<zone> zones;         // the zones fields named, kept while decoding
+};
+
+bool is_digit(char c) { return std::isdigit(static_cast<unsigned char>(c)); }
+bool is_alpha(char c) { return std::isalpha(static_cast<unsigned char>(c)); }
+bool is_alnum(char c) { return std::isalnum(static_cast<unsigned char>(c)); }
+char to_lower(char c) { return static_cast<char>(std::tolower(static_cast<unsigned char>(c))); }
+
+// strtoint: a signed integer from `p`, `end` past it; false past int32 (ERANGE).
+bool str_to_int(const std::string& s, size_t p, int& out, size_t& end)
+{
+    const char* b = s.c_str() + p;
+    char* e = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(b, &e, 10);
+    end = p + static_cast<size_t>(e - b);
+    if (errno == ERANGE || v > INT32_MAX || v < INT32_MIN)
+        return false;
+    out = static_cast<int>(v);
+    return true;
+}
+
+int64_t date2j(int64_t y, int m, int d) { return days_of(y, m, d) + julian_epoch; }
+
+void j2date(int64_t jd, tm_fields& tm)
+{
+    const ymd v = ymd_of(jd - julian_epoch);
+    tm.year = v.y;
+    tm.mon = v.m;
+    tm.mday = v.d;
+}
+
+bool valid_julian(int64_t y, int m) { return (y > -4713 || (y == -4713 && m >= 11)) && y < 5874898; }
+
+bool time_overflows(int h, int m, int s, int64_t fsec)
+{
+    if (h < 0 || h > 24 || m < 0 || m >= 60 || s < 0 || s > 60 || fsec < 0 || fsec > usecs_per_sec)
+        return true;
+    return ((static_cast<int64_t>(h) * 60 + m) * 60 + s) * usecs_per_sec + fsec > usecs_per_day;
+}
+
+// ParseFraction and ParseFractionalSecond: ".ddd" to a fraction, digits only.
+int parse_fraction(const std::string& s, double& frac)
+{
+    if (s.size() == 1)
+        return frac = 0, 0;
+    if (s.find_first_not_of("0123456789", 1) != std::string::npos)
+        return DTERR_BAD_FORMAT;
+    frac = std::strtod(s.c_str(), nullptr);
+    return 0;
+}
+
+int parse_fractional_second(const std::string& s, int64_t& fsec)
+{
+    double f = 0;
+    if (const int r = parse_fraction(s, f))
+        return r;
+    fsec = static_cast<int64_t>(std::rint(f * 1000000));
+    return 0;
+}
+
+// The local time of the session's zone now, as GetCurrentDateTime and GetCurrentTimeUsec give it.
+void current_tm(const decode_context& cx, tm_fields& tm, int64_t* fsec, int* tzp)
+{
+    const int32_t off = cx.session ? utc_offset(*cx.session, floor_div(cx.now_us, usecs_per_sec) +
+                                                                  epoch_days_1970 * secs_per_day)
+                                   : 0;
+    const int64_t local = cx.now_us + static_cast<int64_t>(off) * usecs_per_sec;
+    const int64_t day = floor_div(local, usecs_per_day);
+    const int64_t t = local - day * usecs_per_day;
+    j2date(day + julian_epoch, tm);
+    tm.hour = static_cast<int>(t / 3600000000LL);
+    tm.min = static_cast<int>(t / 60000000LL % 60);
+    tm.sec = static_cast<int>(t / usecs_per_sec % 60);
+    if (fsec)
+        *fsec = t % usecs_per_sec;
+    if (tzp)
+        *tzp = -off;
+}
+
+// ParseDateTime: fields of digits and their separators (dates, times, numbers), words lower-cased (months, zones,
+// specials), signed offsets; false for text Postgres cannot cut.
+int parse_fields(std::string_view s, std::vector<std::string>& field, std::vector<int>& ftype)
+{
+    size_t used = 0, i = 0;
+    // The work buffer Postgres cuts into: every field and its terminator within MAXDATELEN + MAXDATEFIELDS.
+    const auto room = [&](const std::string& f) { return used + f.size() < max_date_len + max_date_fields; };
+    while (i < s.size())
+    {
+        if (std::isspace(static_cast<unsigned char>(s[i])))
+        {
+            ++i;
+            continue;
+        }
+        if (field.size() >= max_date_fields)
+            return DTERR_BAD_FORMAT;
+        std::string f;
+        int type = DTK_NUMBER;
+        const char c = s[i];
+        if (is_digit(c))
+        {
+            while (i < s.size() && is_digit(s[i]))
+                f += s[i++];
+            if (i < s.size() && s[i] == ':')
+            {
+                type = DTK_TIME;
+                f += s[i++];
+                while (i < s.size() && (is_digit(s[i]) || s[i] == ':' || s[i] == '.'))
+                    f += s[i++];
+            }
+            else if (i < s.size() && (s[i] == '-' || s[i] == '/' || s[i] == '.'))
+            {
+                const char delim = s[i];
+                f += s[i++];
+                if (i < s.size() && is_digit(s[i]))
+                {
+                    type = delim == '.' ? DTK_NUMBER : DTK_DATE;
+                    while (i < s.size() && is_digit(s[i]))
+                        f += s[i++];
+                    if (i < s.size() && s[i] == delim)
+                    {
+                        type = DTK_DATE;
+                        f += s[i++];
+                        while (i < s.size() && (is_digit(s[i]) || s[i] == delim))
+                            f += s[i++];
+                    }
+                }
+                else
+                {
+                    type = DTK_DATE;
+                    while (i < s.size() && (is_alnum(s[i]) || s[i] == delim))
+                        f += to_lower(s[i++]);
+                }
+            }
+        }
+        else if (c == '.')
+        {
+            f += s[i++];
+            while (i < s.size() && is_digit(s[i]))
+                f += s[i++];
+        }
+        else if (is_alpha(c))
+        {
+            type = DTK_STRING;
+            while (i < s.size() && is_alpha(s[i]))
+                f += to_lower(s[i++]);
+            // A date with embedded separators, or a zone name with '/', '+', '-', '_' or ':' in it.
+            bool is_date = false;
+            if (i < s.size() && (s[i] == '-' || s[i] == '/' || s[i] == '.'))
+                is_date = true;
+            else if (i < s.size() && (s[i] == '+' || is_digit(s[i])))
+                is_date = date_token(f) == nullptr;
+            if (is_date)
+            {
+                type = DTK_DATE;
+                do
+                    f += to_lower(s[i++]);
+                while (i < s.size() && (s[i] == '+' || s[i] == '-' || s[i] == '/' || s[i] == '_' || s[i] == '.' ||
+                                        s[i] == ':' || is_alnum(s[i])));
+            }
+        }
+        else if (c == '+' || c == '-')
+        {
+            f += s[i++];
+            while (i < s.size() && std::isspace(static_cast<unsigned char>(s[i])))
+                ++i;
+            if (i < s.size() && is_digit(s[i]))
+            {
+                type = DTK_TZ;
+                f += s[i++];
+                while (i < s.size() && (is_digit(s[i]) || s[i] == ':' || s[i] == '.' || s[i] == '-'))
+                    f += s[i++];
+            }
+            else if (i < s.size() && is_alpha(s[i]))
+            {
+                type = DTK_SPECIAL;
+                while (i < s.size() && is_alpha(s[i]))
+                    f += to_lower(s[i++]);
+            }
+            else
+                return DTERR_BAD_FORMAT;
+        }
+        else if (std::ispunct(static_cast<unsigned char>(c)))
+        {
+            ++i;
+            continue;
+        }
+        else
+            return DTERR_BAD_FORMAT;
+        if (!room(f))
+            return DTERR_BAD_FORMAT;
+        used += f.size() + 1;
+        field.push_back(std::move(f));
+        ftype.push_back(type);
+    }
+    return 0;
+}
+
+// DecodeTimezone: +hh, +hhmm, +hh:mm[:ss]; *tzp seconds west of UTC.
+int decode_timezone(std::string_view str, int& tzp)
+{
+    if (str.empty() || (str[0] != '+' && str[0] != '-'))
+        return DTERR_BAD_FORMAT;
+    const std::string s(str);
+    int hr = 0, min = 0, sec = 0;
+    size_t cp = 0;
+    if (!str_to_int(s, 1, hr, cp))
+        return DTERR_TZDISP_OVERFLOW;
+    if (cp < s.size() && s[cp] == ':')
+    {
+        if (!str_to_int(s, cp + 1, min, cp))
+            return DTERR_TZDISP_OVERFLOW;
+        if (cp < s.size() && s[cp] == ':' && !str_to_int(s, cp + 1, sec, cp))
+            return DTERR_TZDISP_OVERFLOW;
+    }
+    else if (cp == s.size() && s.size() > 3)
+    {
+        min = hr % 100;
+        hr = hr / 100;
+    }
+    if (hr < 0 || hr > max_tzdisp_hour || min < 0 || min >= 60 || sec < 0 || sec >= 60)
+        return DTERR_TZDISP_OVERFLOW;
+    int tz = (hr * 60 + min) * 60 + sec;
+    if (s[0] == '-')
+        tz = -tz;
+    tzp = -tz;
+    if (cp != s.size())
+        return DTERR_BAD_FORMAT;
+    return 0;
+}
+
+// The uses of an abbreviation in a zone's rules: whether one offset and DST flag answer every one.
+bool zone_abbrev(const zone& z, std::string_view lowtoken, bool& fixed, int32_t& offset, bool& dst)
+{
+    if (!z.rules)
+        return false;
+    bool found = false;
+    fixed = true;
+    for (const auto& ty : z.rules->types)
+        if (ty.abbr.size() == lowtoken.size() && lower_eq(ty.abbr, lowtoken))
+        {
+            if (found && (ty.offset != offset || ty.dst != dst))
+                fixed = false;
+            offset = ty.offset;
+            dst = ty.dst;
+            found = true;
+        }
+    return found;
+}
+
+// DecodeTimezoneAbbrev: the session zone's own abbreviations first, then the Default table; `offset` east of UTC.
+int decode_abbrev(decode_context& cx, const std::string& lowtoken, int& type, int32_t& offset, const zone*& tz)
+{
+    tz = nullptr;
+    offset = 0;
+    bool fixed = false, dst = false;
+    if (cx.session && zone_abbrev(*cx.session, lowtoken, fixed, offset, dst))
+    {
+        type = fixed ? (dst ? DTZ : TZ) : DYNTZ;
+        if (!fixed)
+            tz = cx.session;
+        return 0;
+    }
+    const std::string_view k = std::string_view(lowtoken).substr(0, tok_max_len);
+    for (const tz_abbrev& a : tz_abbrevs)
+        if (std::string_view(a.name).substr(0, tok_max_len) == k)
+        {
+            if (a.kind == abbrev_kind::dyntz)
+            {
+                zone z;
+                if (!load_zone(a.zone, z))
+                {
+                    cx.bad_zone = a.zone;
+                    cx.bad_abbrev = lowtoken;
+                    return DTERR_BAD_ZONE_ABBREV;
+                }
+                cx.zones.push_back(std::move(z));
+                type = DYNTZ;
+                tz = &cx.zones.back();
+                return 0;
+            }
+            type = a.kind == abbrev_kind::dtz ? DTZ : TZ;
+            offset = a.offset;
+            return 0;
+        }
+    type = UNKNOWN_FIELD;
+    return 0;
+}
+
+int decode_special(const std::string& lowtoken, int& val)
+{
+    const token* t = date_token(lowtoken);
+    if (!t)
+        return val = 0, UNKNOWN_FIELD;
+    val = t->value;
+    return t->type;
+}
+
+// pg_tzset: a zone of the tzdata by name, any case.
+const zone* named_zone(decode_context& cx, const std::string& name)
+{
+    zone z;
+    if (!load_zone(name, z))
+        return nullptr;
+    cx.zones.push_back(std::move(z));
+    return &cx.zones.back();
+}
+
+// DetermineTimeZoneOffset: the local time read in `z`, seconds west of UTC; isdst set.
+int determine_offset(tm_fields& tm, const zone& z, int64_t* t_out = nullptr)
+{
+    if (!valid_julian(tm.year, tm.mon))
+    {
+        tm.isdst = 0;
+        if (t_out)
+            *t_out = 0;
+        return 0;
+    }
+    const int64_t local = (date2j(tm.year, tm.mon, tm.mday) - 2440588) * secs_per_day +
+                          (static_cast<int64_t>(tm.hour) * 60 + tm.min) * 60 + tm.sec;
+    const int64_t t = local_to_utc(z, local);
+    bool dst = false;
+    utc_offset(z, t, nullptr, &dst);
+    tm.isdst = dst ? 1 : 0;
+    if (t_out)
+        *t_out = t;
+    return static_cast<int>(t - local);
+}
+
+// DetermineTimeZoneAbbrevOffset: what the abbreviation meant in `z` near that time, else the zone's offset.
+int determine_abbrev_offset(tm_fields& tm, const std::string& abbr, const zone& z)
+{
+    int64_t t = 0;
+    const int zone_offset = determine_offset(tm, z, &t);
+    int32_t east = 0;
+    bool dst = false;
+    if (!abbrev_offset(z, abbr, t, east, &dst))
+        return zone_offset;
+    tm.isdst = dst ? 1 : 0;
+    return -east;
+}
+
+int decode_number_field(std::string str, int fmask, int& tmask, tm_fields& tm, int64_t& fsec, bool& is2digits)
+{
+    if (str.find_first_not_of("0123456789.") != std::string::npos)
+        return DTERR_BAD_FORMAT;
+    if (const size_t dot = str.find('.'); dot != std::string::npos)
+    {
+        if (const int r = parse_fractional_second(str.substr(dot), fsec))
+            return r;
+        str.resize(dot);
+    }
+    else if ((fmask & DATE_M) != DATE_M)
+    {
+        if (str.size() >= 6)
+        {
+            tmask = DATE_M;
+            const size_t len = str.size();
+            tm.mday = std::atoi(str.c_str() + len - 2);
+            tm.mon = std::atoi(str.substr(len - 4, 2).c_str());
+            tm.year = std::atoll(str.substr(0, len - 4).c_str());
+            if (len - 4 == 2)
+                is2digits = true;
+            return DTK_DATE;
+        }
+    }
+    if ((fmask & TIME_M) != TIME_M)
+    {
+        if (str.size() == 6)
+        {
+            tmask = TIME_M;
+            tm.sec = std::atoi(str.c_str() + 4);
+            tm.min = std::atoi(str.substr(2, 2).c_str());
+            tm.hour = std::atoi(str.substr(0, 2).c_str());
+            return DTK_TIME;
+        }
+        if (str.size() == 4)
+        {
+            tmask = TIME_M;
+            tm.sec = 0;
+            tm.min = std::atoi(str.c_str() + 2);
+            tm.hour = std::atoi(str.substr(0, 2).c_str());
+            return DTK_TIME;
+        }
+    }
+    return DTERR_BAD_FORMAT;
+}
+
+int decode_number(const decode_context& cx, const std::string& str, bool have_text_month, int fmask, int& tmask,
+                  tm_fields& tm, int64_t& fsec, bool& is2digits)
+{
+    tmask = 0;
+    const size_t flen = str.size();
+    int val = 0;
+    size_t cp = 0;
+    if (!str_to_int(str, 0, val, cp))
+        return DTERR_FIELD_OVERFLOW;
+    if (cp == 0)
+        return DTERR_BAD_FORMAT;
+    if (cp < str.size() && str[cp] == '.')
+    {
+        // More than two digits before the point: a run of date or time digits (yyyymmdd.hhmmss would not do).
+        if (cp > 2)
+        {
+            const int r = decode_number_field(str, fmask | DATE_M, tmask, tm, fsec, is2digits);
+            return r < 0 ? r : 0;
+        }
+        if (const int r = parse_fractional_second(str.substr(cp), fsec))
+            return r;
+    }
+    else if (cp != str.size())
+        return DTERR_BAD_FORMAT;
+    // Three digits after a year alone: its day of the year.
+    if (flen == 3 && (fmask & DATE_M) == dtk_m(YEAR) && val >= 1 && val <= 366)
+    {
+        tmask = dtk_m(DOY) | dtk_m(MONTH) | dtk_m(DAY);
+        tm.yday = val;
+        return 0;
+    }
+    const date_order order = cx.order();
+    switch (fmask & DATE_M)
+    {
+    case 0:
+        if (flen >= 3 || order == date_order::ymd)
+            tmask = dtk_m(YEAR), tm.year = val;
+        else if (order == date_order::dmy)
+            tmask = dtk_m(DAY), tm.mday = val;
+        else
+            tmask = dtk_m(MONTH), tm.mon = val;
+        break;
+    case dtk_m(YEAR): tmask = dtk_m(MONTH), tm.mon = val; break;
+    case dtk_m(MONTH):
+        if (have_text_month && (flen >= 3 || order == date_order::ymd))
+            tmask = dtk_m(YEAR), tm.year = val;
+        else
+            tmask = dtk_m(DAY), tm.mday = val;
+        break;
+    case dtk_m(YEAR) | dtk_m(MONTH):
+        if (have_text_month && flen >= 3 && is2digits)
+        {
+            tmask = dtk_m(DAY);
+            tm.mday = static_cast<int>(tm.year);
+            tm.year = val;
+            is2digits = false;
+        }
+        else
+            tmask = dtk_m(DAY), tm.mday = val;
+        break;
+    case dtk_m(DAY): tmask = dtk_m(MONTH), tm.mon = val; break;
+    case dtk_m(MONTH) | dtk_m(DAY): tmask = dtk_m(YEAR), tm.year = val; break;
+    case DATE_M:
+    {
+        const int r = decode_number_field(str, fmask, tmask, tm, fsec, is2digits);
+        return r < 0 ? r : 0;
+    }
+    default: return DTERR_BAD_FORMAT;
+    }
+    if (tmask == dtk_m(YEAR))
+        is2digits = flen <= 2;
+    return 0;
+}
+
+// DecodeDate: a date of digits and month names between any separators.
+int decode_date(const decode_context& cx, const std::string& in, int fmask, int& tmask, bool& is2digits, tm_fields& tm)
+{
+    tmask = 0;
+    std::vector<std::string> fields;
+    size_t i = 0;
+    while (i < in.size() && fields.size() < max_date_fields)
+    {
+        while (i < in.size() && !is_alnum(in[i]))
+            ++i;
+        if (i == in.size())
+            return DTERR_BAD_FORMAT;
+        std::string f;
+        if (is_digit(in[i]))
+            while (i < in.size() && is_digit(in[i]))
+                f += in[i++];
+        else
+            while (i < in.size() && is_alpha(in[i]))
+                f += in[i++];
+        if (i < in.size())
+            ++i;
+        fields.push_back(std::move(f));
+    }
+    bool have_text_month = false;
+    std::vector<bool> done(fields.size());
+    for (size_t k = 0; k < fields.size(); ++k)
+        if (!fields[k].empty() && is_alpha(fields[k][0]))
+        {
+            int val = 0;
+            const int type = decode_special(fields[k], val);
+            if (type == IGNORE_DTF)
+                continue;
+            if (type != MONTH)
+                return DTERR_BAD_FORMAT;
+            tm.mon = val;
+            have_text_month = true;
+            if (fmask & dtk_m(MONTH))
+                return DTERR_BAD_FORMAT;
+            fmask |= dtk_m(MONTH);
+            tmask |= dtk_m(MONTH);
+            done[k] = true;
+        }
+    for (size_t k = 0; k < fields.size(); ++k)
+    {
+        if (done[k])
+            continue;
+        if (fields[k].empty())
+            return DTERR_BAD_FORMAT;
+        int dmask = 0;
+        int64_t fsec = 0;
+        if (const int r = decode_number(cx, fields[k], have_text_month, fmask, dmask, tm, fsec, is2digits))
+            return r;
+        if (fmask & dmask)
+            return DTERR_BAD_FORMAT;
+        fmask |= dmask;
+        tmask |= dmask;
+    }
+    if ((fmask & ~(dtk_m(DOY) | dtk_m(TZ))) != DATE_M)
+        return DTERR_BAD_FORMAT;
+    return 0;
+}
+
+int validate_date(int fmask, bool isjulian, bool is2digits, bool bc, tm_fields& tm)
+{
+    if (fmask & dtk_m(YEAR))
+    {
+        if (isjulian)
+        {
+        }
+        else if (bc)
+        {
+            if (tm.year <= 0)
+                return DTERR_FIELD_OVERFLOW;
+            tm.year = -(tm.year - 1);
+        }
+        else if (is2digits)
+        {
+            if (tm.year < 0)
+                return DTERR_FIELD_OVERFLOW;
+            if (tm.year < 70)
+                tm.year += 2000;
+            else if (tm.year < 100)
+                tm.year += 1900;
+        }
+        else if (tm.year <= 0)
+            return DTERR_FIELD_OVERFLOW;
+    }
+    if (fmask & dtk_m(DOY))
+        j2date(date2j(tm.year, 1, 1) + tm.yday - 1, tm);
+    if ((fmask & dtk_m(MONTH)) && (tm.mon < 1 || tm.mon > 12))
+        return DTERR_MD_FIELD_OVERFLOW;
+    if ((fmask & dtk_m(DAY)) && (tm.mday < 1 || tm.mday > 31))
+        return DTERR_MD_FIELD_OVERFLOW;
+    if ((fmask & DATE_M) == DATE_M && tm.mday > month_days(tm.year, tm.mon))
+        return DTERR_FIELD_OVERFLOW;
+    return 0;
+}
+
+// DecodeTimeCommon and DecodeTime: h:m, h:m:s, h:m:s.f, or m:s.f.
+int decode_time(const std::string& s, int& tmask, tm_fields& tm, int64_t& fsec)
+{
+    tmask = TIME_M;
+    fsec = 0;
+    const char* b = s.c_str();
+    char* e = nullptr;
+    errno = 0;
+    const long long h = std::strtoll(b, &e, 10);
+    if (errno == ERANGE)
+        return DTERR_FIELD_OVERFLOW;
+    size_t cp = static_cast<size_t>(e - b);
+    if (cp >= s.size() || s[cp] != ':')
+        return DTERR_BAD_FORMAT;
+    int64_t hour = h;
+    int min = 0, sec = 0;
+    if (!str_to_int(s, cp + 1, min, cp))
+        return DTERR_FIELD_OVERFLOW;
+    if (cp == s.size())
+        sec = 0;
+    else if (s[cp] == '.')
+    {
+        if (const int r = parse_fractional_second(s.substr(cp), fsec))
+            return r;
+        if (hour > INT32_MAX || hour < INT32_MIN)
+            return DTERR_FIELD_OVERFLOW;
+        sec = min;
+        min = static_cast<int>(hour);
+        hour = 0;
+    }
+    else if (s[cp] == ':')
+    {
+        if (!str_to_int(s, cp + 1, sec, cp))
+            return DTERR_FIELD_OVERFLOW;
+        if (cp < s.size() && s[cp] == '.')
+        {
+            if (const int r = parse_fractional_second(s.substr(cp), fsec))
+                return r;
+        }
+        else if (cp != s.size())
+            return DTERR_BAD_FORMAT;
+    }
+    else
+        return DTERR_BAD_FORMAT;
+    if (hour < 0 || min < 0 || min > 59 || sec < 0 || sec > 60 || fsec < 0 || fsec > usecs_per_sec)
+        return DTERR_FIELD_OVERFLOW;
+    if (hour > INT32_MAX)
+        return DTERR_FIELD_OVERFLOW;
+    tm.hour = static_cast<int>(hour);
+    tm.min = min;
+    tm.sec = sec;
+    return 0;
+}
+
+void dt2time(int64_t jd, tm_fields& tm, int64_t& fsec)
+{
+    tm.hour = static_cast<int>(jd / 3600000000LL);
+    jd -= static_cast<int64_t>(tm.hour) * 3600000000LL;
+    tm.min = static_cast<int>(jd / 60000000LL);
+    jd -= static_cast<int64_t>(tm.min) * 60000000LL;
+    tm.sec = static_cast<int>(jd / usecs_per_sec);
+    fsec = jd - static_cast<int64_t>(tm.sec) * usecs_per_sec;
+}
+
+// DecodeDateTime: 0 for a date with or without a time, 1 for a time alone, a DTERR code for anything else.
+int decode_datetime(decode_context& cx, std::vector<std::string>& field, std::vector<int>& ftype, int& dtype,
+                    tm_fields& tm, int64_t& fsec, int* tzp)
+{
+    int fmask = 0, tmask = 0, type = 0, ptype = 0, mer = HR24;
+    bool have_text_month = false, isjulian = false, is2digits = false, bc = false;
+    const zone* named = nullptr;
+    const zone* abbrev_zone = nullptr;
+    std::string abbrev;
+    dtype = DTK_DATE;
+    tm = tm_fields{};
+    fsec = 0;
+    if (tzp)
+        *tzp = 0;
+    const size_t nf = field.size();
+    for (size_t i = 0; i < nf; ++i)
+    {
+        std::string& f = field[i];
+        switch (ftype[i])
+        {
+        case DTK_DATE:
+            if (ptype == DTK_JULIAN)
+            {
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                int jday = 0;
+                size_t cp = 0;
+                if (!str_to_int(f, 0, jday, cp) || jday < 0)
+                    return DTERR_FIELD_OVERFLOW;
+                j2date(jday, tm);
+                isjulian = true;
+                if (const int r = decode_timezone(std::string_view(f).substr(cp), *tzp))
+                    return r;
+                tmask = DATE_M | TIME_M | dtk_m(TZ);
+                ptype = 0;
+                break;
+            }
+            if (ptype != 0 || (fmask & (dtk_m(MONTH) | dtk_m(DAY))) == (dtk_m(MONTH) | dtk_m(DAY)))
+            {
+                // After the date: a time with a zone (11:00-08), or a zone's name.
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                if (is_digit(f[0]) || ptype != 0)
+                {
+                    if (ptype != 0)
+                    {
+                        if (ptype != DTK_TIME)
+                            return DTERR_BAD_FORMAT;
+                        ptype = 0;
+                    }
+                    if ((fmask & TIME_M) == TIME_M)
+                        return DTERR_BAD_FORMAT;
+                    const size_t dash = f.find('-');
+                    if (dash == std::string::npos)
+                        return DTERR_BAD_FORMAT;
+                    if (const int r = decode_timezone(std::string_view(f).substr(dash), *tzp))
+                        return r;
+                    const int r = decode_number_field(f.substr(0, dash), fmask, tmask, tm, fsec, is2digits);
+                    if (r < 0)
+                        return r;
+                    tmask |= dtk_m(TZ);
+                }
+                else
+                {
+                    named = named_zone(cx, f);
+                    if (!named)
+                    {
+                        cx.bad_zone = f;
+                        return DTERR_BAD_TIMEZONE;
+                    }
+                    tmask = dtk_m(TZ);
+                }
+            }
+            else if (const int r = decode_date(cx, f, fmask, tmask, is2digits, tm))
+                return r;
+            break;
+        case DTK_TIME:
+            if (ptype != 0)
+            {
+                if (ptype != DTK_TIME)
+                    return DTERR_BAD_FORMAT;
+                ptype = 0;
+            }
+            if (const int r = decode_time(f, tmask, tm, fsec))
+                return r;
+            if (time_overflows(tm.hour, tm.min, tm.sec, fsec))
+                return DTERR_FIELD_OVERFLOW;
+            break;
+        case DTK_TZ:
+        {
+            if (!tzp)
+                return DTERR_BAD_FORMAT;
+            int tz = 0;
+            if (const int r = decode_timezone(f, tz))
+                return r;
+            *tzp = tz;
+            tmask = dtk_m(TZ);
+            break;
+        }
+        case DTK_NUMBER:
+            if (ptype != 0)
+            {
+                int value = 0;
+                size_t cp = 0;
+                if (!str_to_int(f, 0, value, cp))
+                    return DTERR_FIELD_OVERFLOW;
+                if (cp < f.size() && f[cp] != '.')
+                    return DTERR_BAD_FORMAT;
+                switch (ptype)
+                {
+                case DTK_JULIAN:
+                    if (value < 0)
+                        return DTERR_FIELD_OVERFLOW;
+                    tmask = DATE_M;
+                    j2date(value, tm);
+                    isjulian = true;
+                    if (cp < f.size())
+                    {
+                        double t = 0;
+                        if (const int r = parse_fraction(f.substr(cp), t))
+                            return r;
+                        dt2time(static_cast<int64_t>(t * static_cast<double>(usecs_per_day)), tm, fsec);
+                        tmask |= TIME_M;
+                    }
+                    break;
+                case DTK_TIME:
+                {
+                    const int r = decode_number_field(f, fmask | DATE_M, tmask, tm, fsec, is2digits);
+                    if (r < 0)
+                        return r;
+                    if (tmask != TIME_M)
+                        return DTERR_BAD_FORMAT;
+                    break;
+                }
+                default: return DTERR_BAD_FORMAT;
+                }
+                ptype = 0;
+            }
+            else
+            {
+                const size_t flen = f.size();
+                const size_t dot = f.find('.');
+                if (dot != std::string::npos && !(fmask & DATE_M))
+                {
+                    if (const int r = decode_date(cx, f, fmask, tmask, is2digits, tm))
+                        return r;
+                }
+                else if (dot != std::string::npos && dot > 2)
+                {
+                    const int r = decode_number_field(f, fmask, tmask, tm, fsec, is2digits);
+                    if (r < 0)
+                        return r;
+                }
+                else if (flen >= 6 && (!(fmask & DATE_M) || !(fmask & TIME_M)))
+                {
+                    const int r = decode_number_field(f, fmask, tmask, tm, fsec, is2digits);
+                    if (r < 0)
+                        return r;
+                }
+                else if (const int r = decode_number(cx, f, have_text_month, fmask, tmask, tm, fsec, is2digits))
+                    return r;
+            }
+            break;
+        case DTK_STRING:
+        case DTK_SPECIAL:
+        {
+            int val = 0;
+            int32_t offset = 0;
+            const zone* valtz = nullptr;
+            if (const int r = decode_abbrev(cx, f, type, offset, valtz))
+                return r;
+            val = offset;
+            if (type == UNKNOWN_FIELD)
+                type = decode_special(f, val);
+            if (type == IGNORE_DTF)
+                continue;
+            tmask = dtk_m(type);
+            switch (type)
+            {
+            case RESERV:
+                switch (val)
+                {
+                case DTK_NOW:
+                    tmask = DATE_M | TIME_M | dtk_m(TZ);
+                    dtype = DTK_DATE;
+                    current_tm(cx, tm, &fsec, tzp);
+                    break;
+                case DTK_YESTERDAY:
+                case DTK_TODAY:
+                case DTK_TOMORROW:
+                {
+                    tmask = DATE_M;
+                    dtype = DTK_DATE;
+                    tm_fields cur;
+                    current_tm(cx, cur, nullptr, nullptr);
+                    j2date(date2j(cur.year, cur.mon, cur.mday) + (val == DTK_YESTERDAY ? -1 : val == DTK_TOMORROW ? 1 : 0),
+                           tm);
+                    break;
+                }
+                case DTK_ZULU:
+                    tmask = TIME_M | dtk_m(TZ);
+                    dtype = DTK_DATE;
+                    tm.hour = tm.min = tm.sec = 0;
+                    if (tzp)
+                        *tzp = 0;
+                    break;
+                case DTK_EPOCH:
+                case DTK_LATE:
+                case DTK_EARLY:
+                    tmask = DATE_M | TIME_M | dtk_m(TZ);
+                    dtype = val;
+                    break;
+                default: return DTERR_BAD_FORMAT;
+                }
+                break;
+            case MONTH:
+                // A number read as the month before a month's name was the day (2 Feb).
+                if ((fmask & dtk_m(MONTH)) && !have_text_month && !(fmask & dtk_m(DAY)) && tm.mon >= 1 && tm.mon <= 31)
+                {
+                    tm.mday = tm.mon;
+                    tmask = dtk_m(DAY);
+                }
+                have_text_month = true;
+                tm.mon = val;
+                break;
+            case DTZMOD:
+                tmask |= dtk_m(DTZ);
+                tm.isdst = 1;
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                *tzp -= val;
+                break;
+            case DTZ:
+                tmask |= dtk_m(TZ);
+                tm.isdst = 1;
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                *tzp = -val;
+                break;
+            case TZ:
+                tm.isdst = 0;
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                *tzp = -val;
+                break;
+            case DYNTZ:
+                tmask |= dtk_m(TZ);
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                abbrev_zone = valtz;
+                abbrev = f;
+                break;
+            case AMPM: mer = val; break;
+            case ADBC: bc = val == BC; break;
+            case DOW: tm.wday = val; break;
+            case UNITS:
+                tmask = 0;
+                if (ptype != 0)
+                    return DTERR_BAD_FORMAT;
+                ptype = val;
+                break;
+            case ISOTIME:
+                tmask = 0;
+                if ((fmask & DATE_M) != DATE_M || ptype != 0)
+                    return DTERR_BAD_FORMAT;
+                ptype = val;
+                break;
+            case UNKNOWN_FIELD:
+                named = named_zone(cx, f);
+                if (!named)
+                    return DTERR_BAD_FORMAT;
+                tmask = dtk_m(TZ);
+                break;
+            default: return DTERR_BAD_FORMAT;
+            }
+            break;
+        }
+        default: return DTERR_BAD_FORMAT;
+        }
+        if (tmask & fmask)
+            return DTERR_BAD_FORMAT;
+        fmask |= tmask;
+    }
+    if (ptype != 0)
+        return DTERR_BAD_FORMAT;
+    if (dtype == DTK_DATE)
+    {
+        if (const int r = validate_date(fmask, isjulian, is2digits, bc, tm))
+            return r;
+        if (mer != HR24 && tm.hour > 12)
+            return DTERR_FIELD_OVERFLOW;
+        if (mer == AM && tm.hour == 12)
+            tm.hour = 0;
+        else if (mer == PM && tm.hour != 12)
+            tm.hour += 12;
+        if ((fmask & DATE_M) != DATE_M)
+            return (fmask & TIME_M) == TIME_M ? 1 : DTERR_BAD_FORMAT;
+        if (named)
+        {
+            if (fmask & dtk_m(DTZMOD))
+                return DTERR_BAD_FORMAT;
+            *tzp = determine_offset(tm, *named);
+        }
+        if (abbrev_zone)
+        {
+            if (fmask & dtk_m(DTZMOD))
+                return DTERR_BAD_FORMAT;
+            *tzp = determine_abbrev_offset(tm, abbrev, *abbrev_zone);
+        }
+        if (tzp && !(fmask & dtk_m(TZ)))
+        {
+            if (fmask & dtk_m(DTZMOD))
+                return DTERR_BAD_FORMAT;
+            *tzp = cx.session ? determine_offset(tm, *cx.session) : 0;
+        }
+    }
+    return 0;
+}
+
+// DecodeTimeOnly: a time with an optional date and zone, for time and timetz.
+int decode_time_only(decode_context& cx, std::vector<std::string>& field, std::vector<int>& ftype, int& dtype,
+                     tm_fields& tm, int64_t& fsec, int* tzp)
+{
+    int fmask = 0, tmask = 0, type = 0, ptype = 0, mer = HR24;
+    bool isjulian = false, is2digits = false, bc = false;
+    const zone* named = nullptr;
+    const zone* abbrev_zone = nullptr;
+    std::string abbrev;
+    dtype = DTK_TIME;
+    tm = tm_fields{};
+    fsec = 0;
+    if (tzp)
+        *tzp = 0;
+    const size_t nf = field.size();
+    for (size_t i = 0; i < nf; ++i)
+    {
+        std::string& f = field[i];
+        switch (ftype[i])
+        {
+        case DTK_DATE:
+            if (!tzp)
+                return DTERR_BAD_FORMAT;
+            if (i == 0 && nf >= 2 && (ftype[nf - 1] == DTK_DATE || ftype[1] == DTK_TIME))
+            {
+                if (const int r = decode_date(cx, f, fmask, tmask, is2digits, tm))
+                    return r;
+            }
+            else if (is_digit(f[0]))
+            {
+                if ((fmask & TIME_M) == TIME_M)
+                    return DTERR_BAD_FORMAT;
+                const size_t dash = f.find('-');
+                if (dash == std::string::npos)
+                    return DTERR_BAD_FORMAT;
+                if (const int r = decode_timezone(std::string_view(f).substr(dash), *tzp))
+                    return r;
+                const int r = decode_number_field(f.substr(0, dash), fmask | DATE_M, tmask, tm, fsec, is2digits);
+                if (r < 0)
+                    return r;
+                ftype[i] = r;
+                tmask |= dtk_m(TZ);
+            }
+            else
+            {
+                named = named_zone(cx, f);
+                if (!named)
+                {
+                    cx.bad_zone = f;
+                    return DTERR_BAD_TIMEZONE;
+                }
+                ftype[i] = DTK_TZ;
+                tmask = dtk_m(TZ);
+            }
+            break;
+        case DTK_TIME:
+            if (ptype != 0)
+            {
+                if (ptype != DTK_TIME)
+                    return DTERR_BAD_FORMAT;
+                ptype = 0;
+            }
+            if (const int r = decode_time(f, tmask, tm, fsec))
+                return r;
+            break;
+        case DTK_TZ:
+        {
+            if (!tzp)
+                return DTERR_BAD_FORMAT;
+            int tz = 0;
+            if (const int r = decode_timezone(f, tz))
+                return r;
+            *tzp = tz;
+            tmask = dtk_m(TZ);
+            break;
+        }
+        case DTK_NUMBER:
+            if (ptype != 0)
+            {
+                int value = 0;
+                size_t cp = 0;
+                if (!str_to_int(f, 0, value, cp))
+                    return DTERR_FIELD_OVERFLOW;
+                if (cp < f.size() && f[cp] != '.')
+                    return DTERR_BAD_FORMAT;
+                switch (ptype)
+                {
+                case DTK_JULIAN:
+                    if (!tzp)
+                        return DTERR_BAD_FORMAT;
+                    if (value < 0)
+                        return DTERR_FIELD_OVERFLOW;
+                    tmask = DATE_M;
+                    j2date(value, tm);
+                    isjulian = true;
+                    if (cp < f.size())
+                    {
+                        double t = 0;
+                        if (const int r = parse_fraction(f.substr(cp), t))
+                            return r;
+                        dt2time(static_cast<int64_t>(t * static_cast<double>(usecs_per_day)), tm, fsec);
+                        tmask |= TIME_M;
+                    }
+                    break;
+                case DTK_TIME:
+                {
+                    const int r = decode_number_field(f, fmask | DATE_M, tmask, tm, fsec, is2digits);
+                    if (r < 0)
+                        return r;
+                    ftype[i] = r;
+                    if (tmask != TIME_M)
+                        return DTERR_BAD_FORMAT;
+                    break;
+                }
+                default: return DTERR_BAD_FORMAT;
+                }
+                ptype = 0;
+                dtype = DTK_DATE;
+            }
+            else
+            {
+                const size_t flen = f.size();
+                const size_t dot = f.find('.');
+                if (dot != std::string::npos)
+                {
+                    if (i == 0 && nf >= 2 && ftype[nf - 1] == DTK_DATE)
+                    {
+                        if (const int r = decode_date(cx, f, fmask, tmask, is2digits, tm))
+                            return r;
+                    }
+                    else if (dot > 2)
+                    {
+                        const int r = decode_number_field(f, fmask | DATE_M, tmask, tm, fsec, is2digits);
+                        if (r < 0)
+                            return r;
+                        ftype[i] = r;
+                    }
+                    else
+                        return DTERR_BAD_FORMAT;
+                }
+                else if (flen > 4)
+                {
+                    const int r = decode_number_field(f, fmask | DATE_M, tmask, tm, fsec, is2digits);
+                    if (r < 0)
+                        return r;
+                    ftype[i] = r;
+                }
+                else if (const int r = decode_number(cx, f, false, fmask | DATE_M, tmask, tm, fsec, is2digits))
+                    return r;
+            }
+            break;
+        case DTK_STRING:
+        case DTK_SPECIAL:
+        {
+            int val = 0;
+            int32_t offset = 0;
+            const zone* valtz = nullptr;
+            if (const int r = decode_abbrev(cx, f, type, offset, valtz))
+                return r;
+            val = offset;
+            if (type == UNKNOWN_FIELD)
+                type = decode_special(f, val);
+            if (type == IGNORE_DTF)
+                continue;
+            tmask = dtk_m(type);
+            switch (type)
+            {
+            case RESERV:
+                switch (val)
+                {
+                case DTK_NOW:
+                    tmask = TIME_M;
+                    dtype = DTK_TIME;
+                    current_tm(cx, tm, &fsec, nullptr);
+                    break;
+                case DTK_ZULU:
+                    tmask = TIME_M | dtk_m(TZ);
+                    dtype = DTK_TIME;
+                    tm.hour = tm.min = tm.sec = 0;
+                    tm.isdst = 0;
+                    break;
+                default: return DTERR_BAD_FORMAT;
+                }
+                break;
+            case DTZMOD:
+                tmask |= dtk_m(DTZ);
+                tm.isdst = 1;
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                *tzp -= val;
+                break;
+            case DTZ:
+                tmask |= dtk_m(TZ);
+                tm.isdst = 1;
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                *tzp = -val;
+                ftype[i] = DTK_TZ;
+                break;
+            case TZ:
+                tm.isdst = 0;
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                *tzp = -val;
+                ftype[i] = DTK_TZ;
+                break;
+            case DYNTZ:
+                tmask |= dtk_m(TZ);
+                if (!tzp)
+                    return DTERR_BAD_FORMAT;
+                abbrev_zone = valtz;
+                abbrev = f;
+                ftype[i] = DTK_TZ;
+                break;
+            case AMPM: mer = val; break;
+            case ADBC: bc = val == BC; break;
+            case UNITS:
+            case ISOTIME:
+                tmask = 0;
+                if (ptype != 0)
+                    return DTERR_BAD_FORMAT;
+                ptype = val;
+                break;
+            case UNKNOWN_FIELD:
+                named = named_zone(cx, f);
+                if (!named)
+                    return DTERR_BAD_FORMAT;
+                tmask = dtk_m(TZ);
+                break;
+            default: return DTERR_BAD_FORMAT;
+            }
+            break;
+        }
+        default: return DTERR_BAD_FORMAT;
+        }
+        if (tmask & fmask)
+            return DTERR_BAD_FORMAT;
+        fmask |= tmask;
+    }
+    if (ptype != 0)
+        return DTERR_BAD_FORMAT;
+    if (const int r = validate_date(fmask, isjulian, is2digits, bc, tm))
+        return r;
+    if (mer != HR24 && tm.hour > 12)
+        return DTERR_FIELD_OVERFLOW;
+    if (mer == AM && tm.hour == 12)
+        tm.hour = 0;
+    else if (mer == PM && tm.hour != 12)
+        tm.hour += 12;
+    if (time_overflows(tm.hour, tm.min, tm.sec, fsec))
+        return DTERR_FIELD_OVERFLOW;
+    if ((fmask & TIME_M) != TIME_M)
+        return DTERR_BAD_FORMAT;
+    // A zone given by name: its offset when it has one only, else it needs the date to tell.
+    const auto with_date = [&](tm_fields& tt) -> int {
+        if ((fmask & DATE_M) == 0)
+            current_tm(cx, tt, nullptr, nullptr);
+        else if ((fmask & DATE_M) != DATE_M)
+            return DTERR_BAD_FORMAT;
+        else
+        {
+            tt.year = tm.year;
+            tt.mon = tm.mon;
+            tt.mday = tm.mday;
+        }
+        tt.hour = tm.hour;
+        tt.min = tm.min;
+        tt.sec = tm.sec;
+        return 0;
+    };
+    if (named)
+    {
+        if (fmask & dtk_m(DTZMOD))
+            return DTERR_BAD_FORMAT;
+        if (!named->rules)
+            *tzp = -named->fixed_offset;
+        else
+        {
+            if ((fmask & DATE_M) != DATE_M)
+                return DTERR_BAD_FORMAT;
+            *tzp = determine_offset(tm, *named);
+        }
+    }
+    if (abbrev_zone)
+    {
+        if (fmask & dtk_m(DTZMOD))
+            return DTERR_BAD_FORMAT;
+        tm_fields tt;
+        if (const int r = with_date(tt))
+            return r;
+        *tzp = determine_abbrev_offset(tt, abbrev, *abbrev_zone);
+        tm.isdst = tt.isdst;
+    }
+    if (tzp && !(fmask & dtk_m(TZ)))
+    {
+        if (fmask & dtk_m(DTZMOD))
+            return DTERR_BAD_FORMAT;
+        tm_fields tt;
+        if (const int r = with_date(tt))
+            return r;
+        *tzp = cx.session ? determine_offset(tt, *cx.session) : 0;
+        tm.isdst = tt.isdst;
+    }
+    return 0;
+}
+
+// DateTimeParseError's messages.
+db_error parse_error(int dterr, const decode_context& cx, std::string_view input, const char* type)
+{
+    const std::string q = "\"" + std::string(input) + "\"";
+    switch (dterr)
+    {
+    case DTERR_FIELD_OVERFLOW: return err("22008", "date/time field value out of range: " + q);
+    case DTERR_MD_FIELD_OVERFLOW:
+    {
+        db_error e = err("22008", "date/time field value out of range: " + q);
+        e.hint = "Perhaps you need a different \"DateStyle\" setting.";
+        return e;
+    }
+    case DTERR_TZDISP_OVERFLOW: return err("22009", "time zone displacement out of range: " + q);
+    case DTERR_BAD_TIMEZONE: return err("22023", "time zone \"" + cx.bad_zone + "\" not recognized");
+    case DTERR_BAD_ZONE_ABBREV:
+        return db_error{"F0000", "time zone \"" + cx.bad_zone + "\" not recognized",
+                        "This time zone name appears in the configuration file for time zone abbreviation \"" +
+                            cx.bad_abbrev + "\"."};
+    default: return err("22007", std::string("invalid input syntax for type ") + type + ": " + q);
+    }
+}
 
 const char* type_word(what w)
 {
@@ -482,162 +1905,7 @@ const char* type_word(what w)
     case what::timestamp: return "timestamp";
     case what::timestamptz: return "timestamp with time zone";
     }
-    return "date";
-}
-
-int month_of(std::string_view w)
-{
-    static constexpr std::string_view names[] = {"jan", "feb", "mar", "apr", "may", "jun",
-                                                  "jul", "aug", "sep", "oct", "nov", "dec"};
-    static constexpr std::string_view full[] = {"january", "february", "march", "april", "may", "june", "july",
-                                                "august", "september", "october", "november", "december"};
-    const std::string l = lower(w);
-    for (int i = 0; i < 12; ++i)
-        if (l == names[i] || l == full[i] || (i == 8 && l == "sept"))
-            return i + 1;
-    return 0;
-}
-
-bool is_weekday(std::string_view w)
-{
-    static constexpr std::string_view names[] = {"sun", "mon", "tue", "wed", "thu", "fri", "sat", "sunday", "monday",
-                                                 "tuesday", "wednesday", "thursday", "friday", "saturday", "tues",
-                                                 "wednes", "thur", "thurs"};
-    const std::string l = lower(w);
-    return std::find(std::begin(names), std::end(names), l) != std::end(names);
-}
-
-struct fields
-{
-    int64_t y = 0;
-    int m = 0, d = 0;
-    bool have_date = false, bc = false;
-    int64_t h = 0, mi = 0, s = 0, us = 0;
-    bool have_time = false;
-    int ampm = 0;   // 1 AM, 2 PM
-    bool have_zone = false;
-    zone tz;
-    std::string special;   // epoch, infinity, -infinity, now, today, tomorrow, yesterday, allballs
-};
-
-bool all_digits(std::string_view s)
-{
-    if (s.empty())
-        return false;
-    for (const char c : s)
-        if (!std::isdigit(static_cast<unsigned char>(c)))
-            return false;
-    return true;
-}
-
-// A time as h:m[:s[.f]], into `f`; false when it is no such text.
-bool read_time(std::string_view t, fields& f)
-{
-    int64_t part[3] = {0, 0, 0};
-    int k = 0;
-    size_t i = 0;
-    while (k < 3)
-    {
-        const size_t from = i;
-        while (i < t.size() && std::isdigit(static_cast<unsigned char>(t[i])))
-            part[k] = part[k] * 10 + (t[i++] - '0');
-        if (i == from || i - from > 9)
-            return false;
-        ++k;
-        if (i < t.size() && t[i] == ':')
-            ++i;
-        else
-            break;
-    }
-    if (k < 2)
-        return false;
-    int64_t us = 0;
-    if (i < t.size() && t[i] == '.')
-    {
-        ++i;
-        double frac = 0, scale = 0.1;
-        const size_t from = i;
-        while (i < t.size() && std::isdigit(static_cast<unsigned char>(t[i])))
-        {
-            frac += (t[i++] - '0') * scale;
-            scale /= 10;
-        }
-        if (i == from)
-            return false;
-        us = static_cast<int64_t>(std::rint(frac * 1e6));
-    }
-    if (i != t.size())
-        return false;
-    f.h = part[0];
-    f.mi = part[1];
-    f.s = part[2];
-    f.us = us;
-    f.have_time = true;
-    return true;
-}
-
-// A date of digits and separators: Y-M-D when the first part has four digits, else M-D-Y (DateStyle MDY).
-bool read_date(std::string_view t, fields& f, bool& bad_range)
-{
-    std::vector<std::string> parts;
-    std::string cur;
-    char sep = 0;
-    for (const char c : t)
-    {
-        if (c == '-' || c == '/' || c == '.')
-        {
-            if (sep && c != sep)
-                return false;
-            sep = c;
-            parts.push_back(cur);
-            cur.clear();
-        }
-        else
-            cur += c;
-    }
-    parts.push_back(cur);
-    if (parts.size() != 3)
-        return false;
-    int64_t v[3];
-    int month_word = -1;
-    for (int k = 0; k < 3; ++k)
-    {
-        if (all_digits(parts[k]))
-            v[k] = std::stoll(parts[k].substr(0, 10));
-        else if (int mo = month_of(parts[k]))
-        {
-            v[k] = mo;
-            month_word = k;
-        }
-        else
-            return false;
-    }
-    if (month_word == 1 || parts[0].size() >= 3)
-    {
-        // YYYY-MM-DD, or YYYY-Mon-DD
-        f.y = v[0];
-        f.m = static_cast<int>(v[1]);
-        f.d = static_cast<int>(v[2]);
-    }
-    else if (month_word == 0)
-    {
-        f.m = static_cast<int>(v[0]);
-        f.d = static_cast<int>(v[1]);
-        f.y = v[2];
-    }
-    else
-    {
-        f.m = static_cast<int>(v[0]);
-        f.d = static_cast<int>(v[1]);
-        f.y = v[2];
-    }
-    // Two digits of a year are this century's or the last, as Postgres reads them.
-    const std::string& ys = month_word == 1 || parts[0].size() >= 3 ? parts[0] : parts[2];
-    if (ys.size() <= 2)
-        f.y += f.y < 70 ? 2000 : 1900;
-    f.have_date = true;
-    bad_range = !valid_date(f.y, f.m, f.d);
-    return true;
+    return "timestamp";
 }
 
 }   // namespace
@@ -656,284 +1924,53 @@ int64_t round_precision(int64_t us, int32_t precision)
 
 bool parse(std::string_view input, what w, const zone* tz, int64_t now_us, int32_t precision, int64_t& out, db_error& e)
 {
+    decode_context cx;
+    cx.session = tz;
+    cx.now_us = now_us;
+    cx.zones.reserve(max_date_fields * 2);
+    std::vector<std::string> field;
+    std::vector<int> ftype;
+    tm_fields tm;
+    int64_t fsec = 0;
+    int zone_west = 0, dtype = 0;
+    int r = parse_fields(input, field, ftype);
+    if (r == 0)
+        r = w == what::time ? decode_time_only(cx, field, ftype, dtype, tm, fsec, &zone_west)
+                            : decode_datetime(cx, field, ftype, dtype, tm, fsec, &zone_west);
+    if (r != 0)
+    {
+        e = parse_error(r, cx, input, type_word(w));
+        return false;
+    }
     const std::string quoted = "\"" + std::string(input) + "\"";
-    const auto syntax = [&] {
-        e = err("22007", std::string("invalid input syntax for type ") + type_word(w) + ": " + quoted);
-        return false;
-    };
-    const auto range = [&] {
-        e = err("22008", "date/time field value out of range: " + quoted);
-        return false;
-    };
-    // Tokens: runs of digits and their separators, words, signed offsets after a time.
-    fields f;
-    std::vector<std::string> toks;
-    {
-        size_t i = 0;
-        const std::string_view s = input;
-        while (i < s.size())
-        {
-            const char c = s[i];
-            if (std::isspace(static_cast<unsigned char>(c)) || c == ',')
-            {
-                ++i;
-                continue;
-            }
-            size_t j = i;
-            if (std::isdigit(static_cast<unsigned char>(c)))
-            {
-                while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == '-' || s[j] == '/' ||
-                                        s[j] == '.' || s[j] == ':'))
-                {
-                    // Letters belong to a date's month name (2020-Jan-02), not after a time (10:00Z).
-                    if (std::isalpha(static_cast<unsigned char>(s[j])) &&
-                        !(s[j - 1] == '-' || s[j - 1] == '/' || std::isalpha(static_cast<unsigned char>(s[j - 1]))))
-                        break;
-                    // 2020-01-02T10:00: the T begins the time.
-                    if ((s[j] == 'T' || s[j] == 't') && j + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[j + 1])))
-                        break;
-                    // A '-' after a time begins its offset.
-                    if (s[j] == '-' && s.substr(i, j - i).find(':') != std::string_view::npos)
-                        break;
-                    ++j;
-                }
-            }
-            else if (c == '+' || c == '-')
-            {
-                ++j;
-                while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == ':' || s[j] == '.'))
-                    ++j;
-            }
-            else if (std::isalpha(static_cast<unsigned char>(c)))
-            {
-                while (j < s.size() && (std::isalnum(static_cast<unsigned char>(s[j])) || s[j] == '/' || s[j] == '_' ||
-                                        s[j] == '-' || s[j] == '+' || s[j] == '.'))
-                {
-                    if ((s[j] == '-' || s[j] == '+') && j + 1 < s.size() && std::isdigit(static_cast<unsigned char>(s[j + 1])) &&
-                        lower_eq(s.substr(i, j - i), "utc") == false && lower_eq(s.substr(i, j - i), "gmt") == false)
-                        break;
-                    ++j;
-                }
-                // "T10:00": the T alone.
-                if ((c == 'T' || c == 't') && j > i + 1 && std::isdigit(static_cast<unsigned char>(s[i + 1])))
-                    j = i + 1;
-            }
-            else
-                return syntax();
-            toks.emplace_back(s.substr(i, j - i));
-            i = j;
-        }
-    }
-    if (toks.empty())
-        return syntax();
-    std::vector<int64_t> numbers;
-    std::vector<size_t> number_digits;
-    bool bad_range = false;
-    for (size_t k = 0; k < toks.size(); ++k)
-    {
-        const std::string& t = toks[k];
-        const std::string l = lower(t);
-        if (std::isdigit(static_cast<unsigned char>(t[0])))
-        {
-            if (t.find(':') != std::string::npos)
-            {
-                if (f.have_time || !read_time(t, f))
-                    return syntax();
-            }
-            else if (t.find_first_of("-/") != std::string::npos ||
-                     (std::count(t.begin(), t.end(), '.') == 2 && !f.have_date))
-            {
-                if (f.have_date || !read_date(t, f, bad_range))
-                    return syntax();
-            }
-            else if (all_digits(t) && t.size() == 8 && !f.have_date)
-            {
-                f.y = std::stoll(t.substr(0, 4));
-                f.m = std::stoi(t.substr(4, 2));
-                f.d = std::stoi(t.substr(6, 2));
-                f.have_date = true;
-                bad_range = !valid_date(f.y, f.m, f.d);
-            }
-            else if (all_digits(t) && t.size() <= 10)
-            {
-                numbers.push_back(std::stoll(t));
-                number_digits.push_back(t.size());
-            }
-            else
-                return syntax();
-            continue;
-        }
-        if (t[0] == '+' || t[0] == '-')
-        {
-            if (l == "-infinity")
-            {
-                f.special = l;
-                continue;
-            }
-            if (!f.have_time && w != what::date)
-                return syntax();
-            zone z;
-            if (!load_zone(t, z, false))
-                return syntax();
-            f.tz = std::move(z);
-            f.have_zone = true;
-            continue;
-        }
-        if (l == "t")
-            continue;
-        if (l == "am" || l == "a.m." || l == "pm" || l == "p.m.")
-        {
-            f.ampm = l[0] == 'a' ? 1 : 2;
-            continue;
-        }
-        if (l == "bc" || l == "ad")
-        {
-            f.bc = l == "bc";
-            continue;
-        }
-        if (l == "epoch" || l == "infinity" || l == "now" || l == "today" || l == "tomorrow" || l == "yesterday" ||
-            l == "allballs")
-        {
-            f.special = l;
-            continue;
-        }
-        if (const int mo = month_of(t))
-        {
-            f.m = mo;
-            continue;
-        }
-        if (is_weekday(t))
-            continue;
-        zone z;
-        if (load_zone(t, z))
-        {
-            f.tz = std::move(z);
-            f.have_zone = true;
-            continue;
-        }
-        // A word with a slash names a zone the system has not: Postgres says so; any other word is no date.
-        if (t.find('/') != std::string::npos)
-        {
-            e = err("22023", "time zone \"" + t + "\" not recognized");
-            return false;
-        }
-        return syntax();
-    }
-    // A month word with numbers: Jan 2 2020, 2 Jan 2020.
-    if (!f.have_date && f.m && !numbers.empty())
-    {
-        if (numbers.size() < 2)
-            return syntax();
-        size_t yi = 1;
-        if (numbers[0] > 31)
-        {
-            f.y = numbers[0];
-            f.d = static_cast<int>(numbers[1]);
-            yi = 0;
-        }
-        else
-        {
-            f.d = static_cast<int>(numbers[0]);
-            f.y = numbers[1];
-        }
-        // A year of one or two digits is this century's or the last, as Postgres reads it.
-        if (number_digits[yi] <= 2)
-            f.y += f.y < 70 ? 2000 : 1900;
-        numbers.erase(numbers.begin(), numbers.begin() + 2);
-        f.have_date = true;
-        bad_range = !valid_date(f.y, f.m, f.d);
-    }
-    if (!numbers.empty())
-        return syntax();
-    if (f.bc)
-        f.y = 1 - f.y;
-    if (!f.special.empty())
-    {
-        const zone& z = tz ? *tz : f.tz;
-        if (f.special == "infinity" || f.special == "-infinity")
-        {
-            if (w == what::time)
-                return syntax();
-            const bool neg = f.special[0] == '-';
-            out = w == what::date ? (neg ? date_neg_inf : date_pos_inf) : (neg ? ts_neg_inf : ts_pos_inf);
-            return true;
-        }
-        if (f.special == "allballs")
-        {
-            if (w != what::time)
-                return syntax();
-            out = 0;
-            return true;
-        }
-        int64_t base_us = 0;
-        if (f.special == "epoch")
-            base_us = -epoch_days_1970 * usecs_per_day;
-        else
-        {
-            // now and the days around it, in the session's zone.
-            const int64_t local = now_us + static_cast<int64_t>(utc_offset(z, floor_div(now_us, usecs_per_sec) + epoch_days_1970 * secs_per_day)) * usecs_per_sec;
-            if (f.special == "now")
-            {
-                if (w == what::time)
-                    out = ((local % usecs_per_day) + usecs_per_day) % usecs_per_day;
-                else if (w == what::date)
-                    out = floor_div(local, usecs_per_day);
-                else
-                    out = w == what::timestamp ? local : now_us;
-                return true;
-            }
-            const int64_t day = floor_div(local, usecs_per_day) + (f.special == "tomorrow" ? 1 : f.special == "yesterday" ? -1 : 0);
-            if (w == what::time)
-                return syntax();
-            if (w == what::date)
-            {
-                out = day;
-                return true;
-            }
-            base_us = day * usecs_per_day;
-            if (w == what::timestamptz)
-                base_us = (local_to_utc(z, floor_div(base_us, usecs_per_sec) + epoch_days_1970 * secs_per_day) - epoch_days_1970 * secs_per_day) * usecs_per_sec;
-            out = base_us;
-            return true;
-        }
-        if (w == what::date)
-            out = floor_div(base_us, usecs_per_day);
-        else if (w == what::time)
-            return syntax();
-        else
-            out = base_us;
-        return true;
-    }
-    if (f.ampm)
-    {
-        if (f.h < 1 || f.h > 12)
-            return range();
-        if (f.ampm == 1 && f.h == 12)
-            f.h = 0;
-        else if (f.ampm == 2 && f.h != 12)
-            f.h += 12;
-    }
-    if (f.have_time && (f.h > 24 || f.mi > 59 || f.s > 60 || (f.h == 24 && (f.mi || f.s || f.us))))
-        return range();
-    int64_t time_us = f.have_time ? ((f.h * 60 + f.mi) * 60 + f.s) * usecs_per_sec + f.us : 0;
     if (w == what::time)
     {
-        if (!f.have_time)
-            return syntax();
-        time_us = round_precision(time_us, precision);
-        if (time_us > usecs_per_day)
-            return range();
-        out = time_us;
+        // tm2time, then AdjustTimeForTypmod.
+        out = round_precision(((static_cast<int64_t>(tm.hour) * 60 + tm.min) * 60 + tm.sec) * usecs_per_sec + fsec,
+                              precision);
         return true;
     }
-    if (!f.have_date)
-        return syntax();
-    if (bad_range)
-        return range();
-    const int64_t days = days_of(f.y, f.m, f.d);
+    if (dtype == DTK_LATE || dtype == DTK_EARLY)
+    {
+        out = w == what::date ? (dtype == DTK_LATE ? date_pos_inf : date_neg_inf)
+                              : (dtype == DTK_LATE ? ts_pos_inf : ts_neg_inf);
+        return true;
+    }
+    if (dtype == DTK_EPOCH)
+    {
+        out = w == what::date ? -epoch_days_1970 : -epoch_days_1970 * usecs_per_day;
+        return true;
+    }
     if (w == what::date)
     {
-        if (days < min_date_days || days > max_date_days)
+        // date_in: the Julian range, then the date's own.
+        if (!valid_julian(tm.year, tm.mon))
+        {
+            e = err("22008", "date out of range: " + quoted);
+            return false;
+        }
+        const int64_t days = date2j(tm.year, tm.mon, tm.mday) - julian_epoch;
+        if (days < min_date_days || days >= max_date_days - julian_epoch)
         {
             e = err("22008", "date out of range: " + quoted);
             return false;
@@ -941,24 +1978,123 @@ bool parse(std::string_view input, what w, const zone* tz, int64_t now_us, int32
         out = days;
         return true;
     }
-    int64_t us = days * usecs_per_day + round_precision(time_us, precision);
-    if (w == what::timestamptz)
-    {
-        const int64_t local_secs = floor_div(us, usecs_per_sec) + epoch_days_1970 * secs_per_day;
-        const int64_t frac = us - floor_div(us, usecs_per_sec) * usecs_per_sec;
-        int64_t utc = 0;
-        if (f.have_zone)
-            utc = f.tz.rules ? local_to_utc(f.tz, local_secs) : local_secs - f.tz.fixed_offset;
-        else
-            utc = tz ? local_to_utc(*tz, local_secs) : local_secs;
-        us = (utc - epoch_days_1970 * secs_per_day) * usecs_per_sec + frac;
-    }
-    if (us < min_ts_us || us > max_ts_us)
-    {
+    // tm2timestamp: the Julian range, the local time, the zone for timestamptz, the timestamp range.
+    const auto out_of_range = [&] {
         e = err("22008", "timestamp out of range: " + quoted);
         return false;
+    };
+    if (!valid_julian(tm.year, tm.mon))
+        return out_of_range();
+    const int64_t date = date2j(tm.year, tm.mon, tm.mday) - julian_epoch;
+    const int64_t time = ((static_cast<int64_t>(tm.hour) * 60 + tm.min) * 60 + tm.sec) * usecs_per_sec + fsec;
+    int64_t us = 0;
+    if (__builtin_mul_overflow(date, usecs_per_day, &us) || __builtin_add_overflow(us, time, &us))
+        return out_of_range();
+    if (w == what::timestamptz && __builtin_add_overflow(us, static_cast<int64_t>(zone_west) * usecs_per_sec, &us))
+        return out_of_range();
+    if (us < min_ts_us || us >= max_ts_us)
+        return out_of_range();
+    out = round_precision(us, precision);
+    return true;
+}
+
+bool zone_by_name(std::string_view name, const zone* session, zone& out, db_error& e, std::string* dyn_abbrev)
+{
+    // DecodeTimezoneName: the abbreviation first (lower-cased), a fixed one as its offset, a dynamic one as its zone.
+    decode_context cx;
+    cx.session = session;
+    cx.zones.reserve(2);
+    std::string low(name.substr(0, 63));
+    for (char& c : low)
+        c = to_lower(c);
+    int type = UNKNOWN_FIELD;
+    int32_t offset = 0;
+    const zone* tz = nullptr;
+    if (const int r = decode_abbrev(cx, low, type, offset, tz))
+    {
+        e = parse_error(r, cx, name, "time zone");
+        return false;
     }
-    out = us;
+    if (type == TZ || type == DTZ)
+    {
+        out = zone{};
+        out.name.assign(name);
+        out.fixed_offset = offset;
+        return true;
+    }
+    if (type == DYNTZ && tz)
+    {
+        out = *tz;
+        if (dyn_abbrev)
+            *dyn_abbrev = low;
+        return true;
+    }
+    if (!load_zone(name, out))
+    {
+        e = err("22023", "time zone \"" + std::string(name) + "\" not recognized");
+        return false;
+    }
+    return true;
+}
+
+bool sane_zone_offset(std::string_view name, int64_t local_us, const zone* session, int& west, db_error& e)
+{
+    const std::string n(name);
+    const std::string q = "\"" + n + "\"";
+    if (!n.empty() && is_digit(n[0]))
+    {
+        e = err("22023", "invalid input syntax for type numeric time zone: " + q);
+        e.hint = "Numeric time zones must have \"-\" or \"+\" as first character.";
+        return false;
+    }
+    const int r = decode_timezone(n, west);
+    if (r == 0)
+        return true;
+    if (r == DTERR_TZDISP_OVERFLOW)
+    {
+        e = err("22023", "numeric time zone " + q + " out of range");
+        return false;
+    }
+    if (r != DTERR_BAD_FORMAT)
+    {
+        e = err("22023", "time zone " + q + " not recognized");
+        return false;
+    }
+    const int64_t day = floor_div(local_us, usecs_per_day);
+    const int64_t t = local_us - day * usecs_per_day;
+    tm_fields tm;
+    j2date(day + julian_epoch, tm);
+    tm.hour = static_cast<int>(t / 3600000000LL);
+    tm.min = static_cast<int>(t / 60000000LL % 60);
+    tm.sec = static_cast<int>(t / usecs_per_sec % 60);
+    decode_context cx;
+    cx.session = session;
+    cx.zones.reserve(2);
+    std::string low = n.substr(0, 63);
+    for (char& c : low)
+        c = to_lower(c);
+    int type = UNKNOWN_FIELD;
+    int32_t offset = 0;
+    const zone* tz = nullptr;
+    if (const int r2 = decode_abbrev(cx, low, type, offset, tz))
+    {
+        e = parse_error(r2, cx, name, "time zone");
+        return false;
+    }
+    if (type == TZ || type == DTZ)
+        west = -offset;
+    else if (type == DYNTZ && tz)
+        west = determine_abbrev_offset(tm, n, *tz);
+    else
+    {
+        zone z;
+        if (!load_zone(n, z))
+        {
+            e = err("22023", "time zone " + q + " not recognized");
+            return false;
+        }
+        west = determine_offset(tm, z);
+    }
     return true;
 }
 
@@ -967,38 +2103,190 @@ bool parse(std::string_view input, what w, const zone* tz, int64_t now_us, int32
 namespace
 {
 
-void put_ymd(std::string& o, int64_t y, int m, int d)
+const char* const month_abbrs[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+const char* const day_abbrs[] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+
+void zeropad(std::string& o, int64_t v, int width)
 {
-    char buf[48];
-    const int64_t shown = y <= 0 ? 1 - y : y;
-    std::snprintf(buf, sizeof buf, "%04lld-%02d-%02d", static_cast<long long>(shown), m, d);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%0*lld", width, static_cast<long long>(v));
     o += buf;
 }
 
-void put_time(std::string& o, uint64_t us, bool hours_free = false)
+// AppendSeconds: the seconds, then the fraction to `precision` digits without its trailing zeros.
+void append_seconds(std::string& o, int64_t sec, int64_t fsec, int precision, bool fillzeros)
 {
-    char buf[48];
-    const auto secs = static_cast<int64_t>(us / usecs_per_sec), frac = static_cast<int64_t>(us % usecs_per_sec);
-    if (hours_free)
-        std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", static_cast<long long>(secs / 3600),
-                      static_cast<long long>(secs / 60 % 60), static_cast<long long>(secs % 60));
-    else
-        std::snprintf(buf, sizeof buf, "%02lld:%02lld:%02lld", static_cast<long long>(secs / 3600 % 25),
-                      static_cast<long long>(secs / 60 % 60), static_cast<long long>(secs % 60));
-    o += buf;
-    if (frac)
+    zeropad(o, sec < 0 ? -sec : sec, fillzeros ? 2 : 1);
+    if (fsec == 0)
+        return;
+    const int64_t v = fsec < 0 ? -fsec : fsec;
+    o += '.';
+    int64_t lim = 1;
+    for (int i = 0; i < precision; ++i)
+        lim *= 10;
+    if (v >= lim)
     {
-        std::snprintf(buf, sizeof buf, ".%06lld", static_cast<long long>(frac));
-        std::string f(buf);
-        while (f.back() == '0')
-            f.pop_back();
-        o += f;
+        o += std::to_string(v);
+        return;
     }
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%0*lld", precision, static_cast<long long>(v));
+    std::string f(buf);
+    while (!f.empty() && f.back() == '0')
+        f.pop_back();
+    o += f;
+}
+
+void shown_year(std::string& o, int64_t y) { zeropad(o, y > 0 ? y : -(y - 1), 4); }
+
+// EncodeDateOnly's day, month and year in the style's order and separators.
+void encode_date(std::string& o, int64_t y, int m, int d, const zone* z)
+{
+    const date_style s = z ? z->dates : date_style::iso;
+    const bool dmy = z && z->order == date_order::dmy;
+    switch (s)
+    {
+    case date_style::iso:
+        shown_year(o, y);
+        o += '-';
+        zeropad(o, m, 2);
+        o += '-';
+        zeropad(o, d, 2);
+        break;
+    case date_style::german:
+        zeropad(o, d, 2);
+        o += '.';
+        zeropad(o, m, 2);
+        o += '.';
+        shown_year(o, y);
+        break;
+    case date_style::sql:
+    case date_style::postgres:
+    {
+        const char sep = s == date_style::sql ? '/' : '-';
+        zeropad(o, dmy ? d : m, 2);
+        o += sep;
+        zeropad(o, dmy ? m : d, 2);
+        o += sep;
+        shown_year(o, y);
+        break;
+    }
+    }
+    if (y <= 0)
+        o += " BC";
+}
+
+// EncodeTimezone: an offset east of UTC as +hh, +hh:mm or +hh:mm:ss.
+void encode_offset(std::string& o, int32_t east)
+{
+    const int32_t a = east < 0 ? -east : east;
+    o += east >= 0 ? '+' : '-';
+    zeropad(o, a / 3600, 2);
+    if (a % 60)
+    {
+        o += ':';
+        zeropad(o, a / 60 % 60, 2);
+        o += ':';
+        zeropad(o, a % 60, 2);
+    }
+    else if (a / 60 % 60)
+    {
+        o += ':';
+        zeropad(o, a / 60 % 60, 2);
+    }
+}
+
+// EncodeDateTime: `local` microseconds of a local time; `tz` the offset and abbreviation to print, when given.
+void encode_datetime(std::string& o, int64_t local, const zone* z, const int32_t* east, const std::string* abbr)
+{
+    const date_style s = z ? z->dates : date_style::iso;
+    const bool dmy = z && z->order == date_order::dmy;
+    const int64_t day = floor_div(local, usecs_per_day);
+    const int64_t t = local - day * usecs_per_day;
+    const ymd v = ymd_of(day);
+    const int64_t secs = t / usecs_per_sec, fsec = t % usecs_per_sec;
+    const auto hms = [&] {
+        zeropad(o, secs / 3600, 2);
+        o += ':';
+        zeropad(o, secs / 60 % 60, 2);
+        o += ':';
+        append_seconds(o, secs % 60, fsec, 6, true);
+    };
+    const auto zone_part = [&](bool space_before_offset) {
+        if (!east)
+            return;
+        if (abbr && !abbr->empty())
+            o += ' ' + *abbr;
+        else
+        {
+            if (space_before_offset)
+                o += ' ';
+            encode_offset(o, *east);
+        }
+    };
+    switch (s)
+    {
+    case date_style::iso:
+        shown_year(o, v.y);
+        o += '-';
+        zeropad(o, v.m, 2);
+        o += '-';
+        zeropad(o, v.d, 2);
+        o += ' ';
+        hms();
+        if (east)
+            encode_offset(o, *east);
+        break;
+    case date_style::sql:
+    case date_style::german:
+        if (s == date_style::german)
+        {
+            zeropad(o, v.d, 2);
+            o += '.';
+            zeropad(o, v.m, 2);
+            o += '.';
+        }
+        else
+        {
+            zeropad(o, dmy ? v.d : v.m, 2);
+            o += '/';
+            zeropad(o, dmy ? v.m : v.d, 2);
+            o += '/';
+        }
+        shown_year(o, v.y);
+        o += ' ';
+        hms();
+        zone_part(false);
+        break;
+    case date_style::postgres:
+        o += day_abbrs[((day + 6) % 7 + 7) % 7];
+        o += ' ';
+        if (dmy)
+        {
+            zeropad(o, v.d, 2);
+            o += ' ';
+            o += month_abbrs[v.m - 1];
+        }
+        else
+        {
+            o += month_abbrs[v.m - 1];
+            o += ' ';
+            zeropad(o, v.d, 2);
+        }
+        o += ' ';
+        hms();
+        o += ' ';
+        shown_year(o, v.y);
+        zone_part(true);
+        break;
+    }
+    if (v.y <= 0)
+        o += " BC";
 }
 
 }   // namespace
 
-std::string date_text(int32_t days)
+std::string date_text(int32_t days, const zone* z)
 {
     if (days == date_pos_inf)
         return "infinity";
@@ -1006,243 +2294,813 @@ std::string date_text(int32_t days)
         return "-infinity";
     const ymd v = ymd_of(days);
     std::string o;
-    put_ymd(o, v.y, v.m, v.d);
-    if (v.y <= 0)
-        o += " BC";
+    encode_date(o, v.y, v.m, v.d, z);
     return o;
 }
 
 std::string time_text(int64_t us)
 {
+    // EncodeTimeOnly: the same in every DateStyle.
     std::string o;
-    put_time(o, static_cast<uint64_t>(us));
+    const int64_t secs = us / usecs_per_sec;
+    zeropad(o, secs / 3600, 2);
+    o += ':';
+    zeropad(o, secs / 60 % 60, 2);
+    o += ':';
+    append_seconds(o, secs % 60, us % usecs_per_sec, 6, true);
     return o;
 }
 
-std::string timestamp_text(int64_t us)
+std::string timestamp_text(int64_t us, const zone* z)
 {
     if (us == ts_pos_inf)
         return "infinity";
     if (us == ts_neg_inf)
         return "-infinity";
-    const int64_t day = floor_div(us, usecs_per_day);
-    const ymd v = ymd_of(day);
     std::string o;
-    put_ymd(o, v.y, v.m, v.d);
-    o += ' ';
-    put_time(o, static_cast<uint64_t>(us - day * usecs_per_day));
-    if (v.y <= 0)
-        o += " BC";
+    encode_datetime(o, us, z, nullptr, nullptr);
     return o;
 }
 
 std::string timestamptz_text(int64_t us, const zone& z)
 {
     if (us == ts_pos_inf || us == ts_neg_inf)
-        return timestamp_text(us);
-    const int32_t off = utc_offset(z, floor_div(us, usecs_per_sec) + epoch_days_1970 * secs_per_day);
-    const int64_t local = us + static_cast<int64_t>(off) * usecs_per_sec;
-    const int64_t day = floor_div(local, usecs_per_day);
-    const ymd v = ymd_of(day);
-    std::string o;
-    put_ymd(o, v.y, v.m, v.d);
-    o += ' ';
-    put_time(o, static_cast<uint64_t>(local - day * usecs_per_day));
-    const int32_t a = std::abs(off);
-    char buf[24];
-    std::snprintf(buf, sizeof buf, "%c%02d", off < 0 ? '-' : '+', a / 3600);
-    o += buf;
-    if (a % 3600)
+        return timestamp_text(us, nullptr);
+    std::string abbr;
+    const int32_t off = utc_offset(z, floor_div(us, usecs_per_sec) + epoch_days_1970 * secs_per_day, &abbr);
+    if (abbr.empty() && z.dates != date_style::iso)
     {
-        std::snprintf(buf, sizeof buf, ":%02d", a / 60 % 60);
-        o += buf;
-        if (a % 60)
-        {
-            std::snprintf(buf, sizeof buf, ":%02d", a % 60);
-            o += buf;
-        }
+        // A fixed offset's abbreviation, as pg_tzset_offset names it (-08, +05:30).
+        encode_offset(abbr, off);
     }
-    if (v.y <= 0)
-        o += " BC";
+    std::string o;
+    encode_datetime(o, us + static_cast<int64_t>(off) * usecs_per_sec, &z, &off, &abbr);
     return o;
 }
 
-std::string interval_text(const interval_v& iv)
+std::string interval_text(const interval_v& iv, const zone* z)
 {
     if (const int inf = interval_infinite(iv))
         return inf > 0 ? "infinity" : "-infinity";
+    // interval2itm: years and months from the months, the time cut into hours, minutes, seconds, microseconds.
+    int64_t year = iv.months / 12, mon = iv.months % 12, mday = iv.days;
+    int64_t t = iv.micros;
+    int64_t hour = t / 3600000000LL;
+    t -= hour * 3600000000LL;
+    int64_t min = t / 60000000LL;
+    t -= min * 60000000LL;
+    int64_t sec = t / usecs_per_sec;
+    int64_t fsec = t - sec * usecs_per_sec;
     std::string o;
     bool is_before = false, is_zero = true;
-    const auto field = [&](int64_t value, const char* unit, const char* units) {
-        if (value == 0)
-            return;
-        if (!o.empty())
-            o += ' ';
-        if (is_before && value > 0)
-            o += '+';
-        o += std::to_string(value) + ' ' + (value == 1 ? unit : units);
-        is_before = value < 0;
-        is_zero = false;
-    };
-    field(iv.months / 12, "year", "years");
-    field(iv.months % 12, "mon", "mons");
-    field(iv.days, "day", "days");
-    if (iv.micros != 0 || is_zero)
+    char buf[96];
+    const interval_style style = z ? z->intervals : interval_style::postgres;
+    switch (style)
     {
-        const bool minus = iv.micros < 0;
-        if (!o.empty())
-            o += ' ';
-        if (minus)
+    case interval_style::sql_standard:
+    {
+        const bool has_negative = year < 0 || mon < 0 || mday < 0 || hour < 0 || min < 0 || sec < 0 || fsec < 0;
+        const bool has_positive = year > 0 || mon > 0 || mday > 0 || hour > 0 || min > 0 || sec > 0 || fsec > 0;
+        const bool has_year_month = year != 0 || mon != 0;
+        const bool has_day_time = mday != 0 || hour != 0 || min != 0 || sec != 0 || fsec != 0;
+        const bool sql_standard_value = !(has_negative && has_positive) && !(has_year_month && has_day_time);
+        if (has_negative && sql_standard_value)
+        {
             o += '-';
-        else if (is_before)
-            o += '+';
-        const uint64_t a = minus ? static_cast<uint64_t>(-(iv.micros + 1)) + 1 : static_cast<uint64_t>(iv.micros);
-        put_time(o, a, true);
+            year = -year, mon = -mon, mday = -mday, hour = -hour, min = -min, sec = -sec, fsec = -fsec;
+        }
+        if (!has_negative && !has_positive)
+            o += '0';
+        else if (!sql_standard_value)
+        {
+            const char ys = year < 0 || mon < 0 ? '-' : '+', ds = mday < 0 ? '-' : '+',
+                       ss = hour < 0 || min < 0 || sec < 0 || fsec < 0 ? '-' : '+';
+            std::snprintf(buf, sizeof buf, "%c%lld-%lld %c%lld %c%lld:%02lld:", ys, std::llabs(year), std::llabs(mon), ds,
+                          std::llabs(mday), ss, std::llabs(hour), std::llabs(min));
+            o += buf;
+            append_seconds(o, sec, fsec, 6, true);
+        }
+        else if (has_year_month)
+        {
+            std::snprintf(buf, sizeof buf, "%lld-%lld", static_cast<long long>(year), static_cast<long long>(mon));
+            o += buf;
+        }
+        else
+        {
+            if (mday != 0)
+                std::snprintf(buf, sizeof buf, "%lld %lld:%02lld:", static_cast<long long>(mday), static_cast<long long>(hour),
+                              static_cast<long long>(min));
+            else
+                std::snprintf(buf, sizeof buf, "%lld:%02lld:", static_cast<long long>(hour), static_cast<long long>(min));
+            o += buf;
+            append_seconds(o, sec, fsec, 6, true);
+        }
+        break;
+    }
+    case interval_style::iso_8601:
+    {
+        if (year == 0 && mon == 0 && mday == 0 && hour == 0 && min == 0 && sec == 0 && fsec == 0)
+            return "PT0S";
+        const auto part = [&](int64_t v, char unit) {
+            if (v != 0)
+                o += std::to_string(v) + unit;
+        };
+        o += 'P';
+        part(year, 'Y');
+        part(mon, 'M');
+        part(mday, 'D');
+        if (hour != 0 || min != 0 || sec != 0 || fsec != 0)
+            o += 'T';
+        part(hour, 'H');
+        part(min, 'M');
+        if (sec != 0 || fsec != 0)
+        {
+            if (sec < 0 || fsec < 0)
+                o += '-';
+            append_seconds(o, sec, fsec, 6, false);
+            o += 'S';
+        }
+        break;
+    }
+    case interval_style::postgres:
+    {
+        const auto part = [&](int64_t v, const char* units) {
+            if (v == 0)
+                return;
+            std::snprintf(buf, sizeof buf, "%s%s%lld %s%s", !is_zero ? " " : "", is_before && v > 0 ? "+" : "",
+                          static_cast<long long>(v), units, v != 1 ? "s" : "");
+            o += buf;
+            is_before = v < 0;
+            is_zero = false;
+        };
+        part(year, "year");
+        part(mon, "mon");
+        part(mday, "day");
+        if (is_zero || hour != 0 || min != 0 || sec != 0 || fsec != 0)
+        {
+            const bool minus = hour < 0 || min < 0 || sec < 0 || fsec < 0;
+            std::snprintf(buf, sizeof buf, "%s%s%02lld:%02lld:", is_zero ? "" : " ", minus ? "-" : is_before ? "+" : "",
+                          std::llabs(hour), std::llabs(min));
+            o += buf;
+            append_seconds(o, sec, fsec, 6, true);
+        }
+        break;
+    }
+    case interval_style::postgres_verbose:
+    {
+        o += '@';
+        const auto part = [&](int64_t v, const char* units) {
+            if (v == 0)
+                return;
+            if (is_zero)
+            {
+                is_before = v < 0;
+                v = std::llabs(v);
+            }
+            else if (is_before)
+                v = -v;
+            std::snprintf(buf, sizeof buf, " %lld %s%s", static_cast<long long>(v), units, v == 1 ? "" : "s");
+            o += buf;
+            is_zero = false;
+        };
+        part(year, "year");
+        part(mon, "mon");
+        part(mday, "day");
+        part(hour, "hour");
+        part(min, "min");
+        if (sec != 0 || fsec != 0)
+        {
+            o += ' ';
+            if (sec < 0 || (sec == 0 && fsec < 0))
+            {
+                if (is_zero)
+                    is_before = true;
+                else if (!is_before)
+                    o += '-';
+            }
+            else if (is_before)
+                o += '-';
+            append_seconds(o, sec, fsec, 6, false);
+            o += std::llabs(sec) != 1 || fsec != 0 ? " secs" : " sec";
+            is_zero = false;
+        }
+        if (is_zero)
+            o += " 0";
+        if (is_before)
+            o += " ago";
+        break;
+    }
     }
     return o;
 }
 
 // ── interval input ──────────────────────────────────────────────────────────
+// interval_in of Postgres 18: ParseDateTime's fields read by DecodeInterval (units, h:m:s, y-m, "ago", the
+// sql_standard sign of IntervalStyle), else the text as ISO 8601 (P1Y2M, P0001-02-03T04:05:06), then the typmod.
 
 namespace
 {
 
 // Postgres' INTERVAL_MASK bits of the fields, as atttypmod carries them; the full range is 0x7fff.
 enum : int { f_month = 2, f_year = 4, f_day = 8, f_hour = 1024, f_minute = 2048, f_second = 4096 };
+constexpr int full_range = 0x7fff;
 
-// The fields an interval's units take, each at most once (Postgres' DecodeInterval keeps the same mask).
 enum : int
 {
-    m_year = 1, m_month = 2, m_day = 4, m_week = 8, m_hour = 16, m_minute = 32, m_second = 64, m_milli = 128,
-    m_micro = 256, m_decade = 512, m_century = 1024, m_millennium = 2048, m_all_secs = m_second | m_milli | m_micro,
+    AGO = 19, WEEK = 24, DECADE = 25, CENTURY = 26, MILLENNIUM = 27
+};
+enum : int
+{
+    DTK_DELTA = 17, DTK_WEEK = 22, DTK_QUARTER = 24, DTK_DECADE = 26, DTK_CENTURY = 27, DTK_MILLENNIUM = 28,
+    DTK_MILLISEC = 29, DTK_MICROSEC = 30, DTK_TZ_HOUR = 34, DTK_TZ_MINUTE = 35, DTERR_INTERVAL_OVERFLOW = -4
+};
+constexpr int ALL_SECS_M = dtk_m(SECOND) | dtk_m(MILLISECOND) | dtk_m(MICROSECOND);
+
+// deltatktbl.
+constexpr token delta_tokens[] = {
+    {"@", IGNORE_DTF, 0}, {"ago", AGO, 0}, {"c", UNITS, DTK_CENTURY}, {"cent", UNITS, DTK_CENTURY},
+    {"centuries", UNITS, DTK_CENTURY}, {"century", UNITS, DTK_CENTURY}, {"d", UNITS, DTK_DAY}, {"day", UNITS, DTK_DAY},
+    {"days", UNITS, DTK_DAY}, {"dec", UNITS, DTK_DECADE}, {"decade", UNITS, DTK_DECADE},
+    {"decades", UNITS, DTK_DECADE}, {"decs", UNITS, DTK_DECADE}, {"h", UNITS, DTK_HOUR}, {"hour", UNITS, DTK_HOUR},
+    {"hours", UNITS, DTK_HOUR}, {"hr", UNITS, DTK_HOUR}, {"hrs", UNITS, DTK_HOUR}, {"m", UNITS, DTK_MINUTE},
+    {"microsecon", UNITS, DTK_MICROSEC}, {"mil", UNITS, DTK_MILLENNIUM}, {"millennia", UNITS, DTK_MILLENNIUM},
+    {"millennium", UNITS, DTK_MILLENNIUM}, {"millisecon", UNITS, DTK_MILLISEC}, {"mils", UNITS, DTK_MILLENNIUM},
+    {"min", UNITS, DTK_MINUTE}, {"mins", UNITS, DTK_MINUTE}, {"minute", UNITS, DTK_MINUTE},
+    {"minutes", UNITS, DTK_MINUTE}, {"mon", UNITS, DTK_MONTH}, {"mons", UNITS, DTK_MONTH},
+    {"month", UNITS, DTK_MONTH}, {"months", UNITS, DTK_MONTH}, {"ms", UNITS, DTK_MILLISEC},
+    {"msec", UNITS, DTK_MILLISEC}, {"millisecond", UNITS, DTK_MILLISEC}, {"mseconds", UNITS, DTK_MILLISEC},
+    {"msecs", UNITS, DTK_MILLISEC}, {"qtr", UNITS, DTK_QUARTER}, {"quarter", UNITS, DTK_QUARTER},
+    {"s", UNITS, DTK_SECOND}, {"sec", UNITS, DTK_SECOND}, {"second", UNITS, DTK_SECOND},
+    {"seconds", UNITS, DTK_SECOND}, {"secs", UNITS, DTK_SECOND}, {"timezone", UNITS, DTK_TZ},
+    {"timezone_h", UNITS, DTK_TZ_HOUR}, {"timezone_m", UNITS, DTK_TZ_MINUTE}, {"us", UNITS, DTK_MICROSEC},
+    {"usec", UNITS, DTK_MICROSEC}, {"microsecond", UNITS, DTK_MICROSEC}, {"useconds", UNITS, DTK_MICROSEC},
+    {"usecs", UNITS, DTK_MICROSEC}, {"w", UNITS, DTK_WEEK}, {"week", UNITS, DTK_WEEK}, {"weeks", UNITS, DTK_WEEK},
+    {"y", UNITS, DTK_YEAR}, {"year", UNITS, DTK_YEAR}, {"years", UNITS, DTK_YEAR}, {"yr", UNITS, DTK_YEAR},
+    {"yrs", UNITS, DTK_YEAR},
 };
 
-// A unit's place: months, days or microseconds, how many of them one is, and its field in the mask.
-bool unit_of(std::string_view w, int& place, double& per, int& mask)
+int decode_units(const std::string& lowtoken, int& val)
 {
-    const std::string l = lower(w);
-    struct u
-    {
-        const char* name;
-        int place;   // 0 months, 1 days, 2 microseconds
-        double per;
-    };
-    static constexpr u units[] = {
-        {"microsecond", 2, 1},     {"microseconds", 2, 1},     {"usec", 2, 1},          {"usecs", 2, 1},
-        {"us", 2, 1},              {"microsecon", 2, 1},       {"millisecond", 2, 1e3}, {"milliseconds", 2, 1e3},
-        {"ms", 2, 1e3},            {"msec", 2, 1e3},           {"msecs", 2, 1e3},       {"millisecon", 2, 1e3},
-        {"second", 2, 1e6},        {"seconds", 2, 1e6},        {"s", 2, 1e6},           {"sec", 2, 1e6},
-        {"secs", 2, 1e6},          {"minute", 2, 6e7},         {"minutes", 2, 6e7},     {"m", 2, 6e7},
-        {"min", 2, 6e7},           {"mins", 2, 6e7},           {"hour", 2, 3.6e9},      {"hours", 2, 3.6e9},
-        {"h", 2, 3.6e9},           {"hr", 2, 3.6e9},           {"hrs", 2, 3.6e9},       {"day", 1, 1},
-        {"days", 1, 1},            {"d", 1, 1},                {"week", 1, 7},          {"weeks", 1, 7},
-        {"w", 1, 7},               {"month", 0, 1},            {"months", 0, 1},        {"mon", 0, 1},
-        {"mons", 0, 1},            {"year", 0, 12},            {"years", 0, 12},        {"y", 0, 12},
-        {"yr", 0, 12},             {"yrs", 0, 12},             {"decade", 0, 120},      {"decades", 0, 120},
-        {"dec", 0, 120},           {"decs", 0, 120},           {"century", 0, 1200},    {"centuries", 0, 1200},
-        {"c", 0, 1200},            {"cent", 0, 1200},          {"millennium", 0, 12000}, {"millennia", 0, 12000},
-        {"mil", 0, 12000},         {"mils", 0, 12000},
-    };
-    for (const u& x : units)
-        if (l == x.name)
-        {
-            place = x.place;
-            per = x.per;
-            mask = x.per == 1 && place == 2 ? m_micro : x.per == 1e3 ? m_milli : x.per == 1e6 ? m_second
-                 : x.per == 6e7 ? m_minute : x.per == 3.6e9 ? m_hour : place == 1 ? (x.per == 7 ? m_week : m_day)
-                 : x.per == 1 ? m_month : x.per == 12 ? m_year : x.per == 120 ? m_decade : x.per == 1200 ? m_century
-                                                                                                         : m_millennium;
-            return true;
-        }
-    return false;
+    const std::string_view k = std::string_view(lowtoken).substr(0, tok_max_len);
+    for (const token& t : delta_tokens)
+        if (std::string_view(t.name).substr(0, tok_max_len) == k)
+            return val = t.value, t.type;
+    return val = 0, UNKNOWN_FIELD;
 }
 
-// Adds `v` of a unit, its fraction cascading down as Postgres' AdjustFractMonths/Days do (a month is 30 days).
-bool add_unit(interval_v& iv, double v, int place, double per)
+// pg_itm_in: what the fields add up to before it becomes an interval.
+struct itm_in
 {
-    if (place == 0)
-    {
-        const double months = v * per;
-        const double whole = std::trunc(months);
-        if (std::fabs(whole) > 2147483647.0)
-            return false;
-        iv.months += static_cast<int32_t>(whole);
-        const double days = (months - whole) * 30;
-        const double wd = std::trunc(days);
-        iv.days += static_cast<int32_t>(wd);
-        iv.micros += static_cast<int64_t>(std::rint((days - wd) * 86400e6));
+    int64_t usec{0};
+    int32_t mday{0}, mon{0}, year{0};
+};
+
+bool adjust_fract_microseconds(double frac, int64_t scale, itm_in& r)
+{
+    if (frac == 0)
         return true;
-    }
-    if (place == 1)
-    {
-        const double days = v * per;
-        const double wd = std::trunc(days);
-        if (std::fabs(wd) > 2147483647.0)
-            return false;
-        iv.days += static_cast<int32_t>(wd);
-        iv.micros += static_cast<int64_t>(std::rint((days - wd) * 86400e6));
+    frac *= static_cast<double>(scale);
+    int64_t usec = static_cast<int64_t>(frac);
+    frac -= static_cast<double>(usec);
+    if (frac > 0.5)
+        ++usec;
+    else if (frac < -0.5)
+        --usec;
+    return !__builtin_add_overflow(r.usec, usec, &r.usec);
+}
+
+bool adjust_fract_days(double frac, int scale, itm_in& r)
+{
+    if (frac == 0)
         return true;
-    }
-    // Whole units exactly, the fraction rounded half to even on its own (Postgres' AdjustMicroseconds).
-    const double whole = std::trunc(v);
-    if (std::fabs(whole * per) > 9.2e18)
+    frac *= scale;
+    const int extra = static_cast<int>(frac);
+    if (__builtin_add_overflow(r.mday, extra, &r.mday))
         return false;
-    iv.micros += static_cast<int64_t>(whole) * static_cast<int64_t>(per) + static_cast<int64_t>(std::rint((v - whole) * per));
-    return true;
+    return adjust_fract_microseconds(frac - extra, usecs_per_day, r);
 }
 
-bool iso8601(std::string_view s, interval_v& iv)
+bool adjust_fract_years(double frac, int scale, itm_in& r)
 {
-    size_t i = 1;
-    bool time = false, any = false;
-    while (i < s.size())
+    const int extra = static_cast<int>(std::rint(frac * scale * 12));
+    return !__builtin_add_overflow(r.mon, extra, &r.mon);
+}
+
+bool adjust_microseconds(int64_t val, double fval, int64_t scale, itm_in& r)
+{
+    int64_t p = 0;
+    if (__builtin_mul_overflow(val, scale, &p) || __builtin_add_overflow(r.usec, p, &r.usec))
+        return false;
+    return adjust_fract_microseconds(fval, scale, r);
+}
+
+bool adjust_days(int64_t val, int scale, itm_in& r)
+{
+    int32_t d = 0;
+    return val >= INT32_MIN && val <= INT32_MAX && !__builtin_mul_overflow(static_cast<int32_t>(val), scale, &d) &&
+           !__builtin_add_overflow(r.mday, d, &r.mday);
+}
+
+bool adjust_months(int64_t val, itm_in& r)
+{
+    return val >= INT32_MIN && val <= INT32_MAX && !__builtin_add_overflow(r.mon, static_cast<int32_t>(val), &r.mon);
+}
+
+bool adjust_years(int64_t val, int scale, itm_in& r)
+{
+    int32_t y = 0;
+    return val >= INT32_MIN && val <= INT32_MAX && !__builtin_mul_overflow(static_cast<int32_t>(val), scale, &y) &&
+           !__builtin_add_overflow(r.year, y, &r.year);
+}
+
+// DecodeTimeForInterval: h:m[:s[.f]] (or m:s.f, or m:s in a MINUTE TO SECOND range) as microseconds.
+int decode_time_for_interval(const std::string& s, int range, int& tmask, itm_in& r)
+{
+    tmask = TIME_M;
+    const char* b = s.c_str();
+    char* e = nullptr;
+    errno = 0;
+    int64_t hour = std::strtoll(b, &e, 10);
+    if (errno == ERANGE)
+        return DTERR_FIELD_OVERFLOW;
+    size_t cp = static_cast<size_t>(e - b);
+    if (cp >= s.size() || s[cp] != ':')
+        return DTERR_BAD_FORMAT;
+    int min = 0, sec = 0;
+    int64_t fsec = 0;
+    if (!str_to_int(s, cp + 1, min, cp))
+        return DTERR_FIELD_OVERFLOW;
+    if (cp == s.size())
     {
-        if (s[i] == 'T' || s[i] == 't')
+        if (range == (f_minute | f_second))
         {
-            time = true;
-            ++i;
+            if (hour > INT32_MAX || hour < INT32_MIN)
+                return DTERR_FIELD_OVERFLOW;
+            sec = min;
+            min = static_cast<int>(hour);
+            hour = 0;
+        }
+    }
+    else if (s[cp] == '.')
+    {
+        if (const int r2 = parse_fractional_second(s.substr(cp), fsec))
+            return r2;
+        if (hour > INT32_MAX || hour < INT32_MIN)
+            return DTERR_FIELD_OVERFLOW;
+        sec = min;
+        min = static_cast<int>(hour);
+        hour = 0;
+    }
+    else if (s[cp] == ':')
+    {
+        if (!str_to_int(s, cp + 1, sec, cp))
+            return DTERR_FIELD_OVERFLOW;
+        if (cp < s.size() && s[cp] == '.')
+        {
+            if (const int r2 = parse_fractional_second(s.substr(cp), fsec))
+                return r2;
+        }
+        else if (cp != s.size())
+            return DTERR_BAD_FORMAT;
+    }
+    else
+        return DTERR_BAD_FORMAT;
+    if (hour < 0 || min < 0 || min > 59 || sec < 0 || sec > 60 || fsec < 0 || fsec > usecs_per_sec)
+        return DTERR_FIELD_OVERFLOW;
+    r.usec = fsec;
+    if (!adjust_microseconds(hour, 0, 3600000000LL, r) || !adjust_microseconds(min, 0, 60000000LL, r) ||
+        !adjust_microseconds(sec, 0, usecs_per_sec, r))
+        return DTERR_FIELD_OVERFLOW;
+    return 0;
+}
+
+int decode_interval(std::vector<std::string>& field, std::vector<int>& ftype, int range, bool sql_standard,
+                    int& dtype, itm_in& r)
+{
+    bool force_negative = false, is_before = false, parsing_unit_val = false;
+    int fmask = 0, tmask = 0, type = IGNORE_DTF, uval = 0;
+    dtype = DTK_DELTA;
+    r = itm_in{};
+    const int nf = static_cast<int>(field.size());
+    // sql_standard: a leading '-' with no other sign makes every field negative (-1 2:03:04).
+    if (sql_standard && nf > 0 && field[0][0] == '-')
+    {
+        force_negative = true;
+        for (int i = 1; i < nf; ++i)
+            if (field[static_cast<size_t>(i)][0] == '-' || field[static_cast<size_t>(i)][0] == '+')
+            {
+                force_negative = false;
+                break;
+            }
+    }
+    for (int i = nf - 1; i >= 0; --i)
+    {
+        const std::string& f = field[static_cast<size_t>(i)];
+        switch (ftype[static_cast<size_t>(i)])
+        {
+        case DTK_TIME:
+            if (const int e = decode_time_for_interval(f, range, tmask, r))
+                return e;
+            if (force_negative && r.usec > 0)
+                r.usec = -r.usec;
+            type = DTK_DAY;
+            parsing_unit_val = false;
+            break;
+        case DTK_TZ:
+            // A signed time (-02:03:04); otherwise a signed number, read below.
+            if (f.find(':', 1) != std::string::npos)
+            {
+                itm_in t = r;
+                if (decode_time_for_interval(f.substr(1), range, tmask, t) == 0)
+                {
+                    r = t;
+                    if (f[0] == '-')
+                    {
+                        if (r.usec == INT64_MIN)
+                            return DTERR_FIELD_OVERFLOW;
+                        r.usec = -r.usec;
+                    }
+                    if (force_negative && r.usec > 0)
+                        r.usec = -r.usec;
+                    type = DTK_DAY;
+                    parsing_unit_val = false;
+                    break;
+                }
+            }
+            [[fallthrough]];
+        case DTK_DATE:
+        case DTK_NUMBER:
+        {
+            if (type == IGNORE_DTF)
+            {
+                // A number without a unit takes the range's lowest field.
+                switch (range)
+                {
+                case f_year: type = DTK_YEAR; break;
+                case f_month:
+                case f_year | f_month: type = DTK_MONTH; break;
+                case f_day: type = DTK_DAY; break;
+                case f_hour:
+                case f_day | f_hour: type = DTK_HOUR; break;
+                case f_minute:
+                case f_hour | f_minute:
+                case f_day | f_hour | f_minute: type = DTK_MINUTE; break;
+                default: type = DTK_SECOND; break;
+                }
+            }
+            const char* b = f.c_str();
+            char* e = nullptr;
+            errno = 0;
+            int64_t val = std::strtoll(b, &e, 10);
+            if (errno == ERANGE)
+                return DTERR_FIELD_OVERFLOW;
+            size_t cp = static_cast<size_t>(e - b);
+            double fval = 0;
+            if (cp < f.size() && f[cp] == '-')
+            {
+                // y-m.
+                int val2 = 0;
+                if (!str_to_int(f, cp + 1, val2, cp) || val2 < 0 || val2 >= 12)
+                    return DTERR_FIELD_OVERFLOW;
+                if (cp != f.size())
+                    return DTERR_BAD_FORMAT;
+                type = DTK_MONTH;
+                if (f[0] == '-')
+                    val2 = -val2;
+                if (__builtin_mul_overflow(val, int64_t{12}, &val) || __builtin_add_overflow(val, int64_t{val2}, &val))
+                    return DTERR_FIELD_OVERFLOW;
+            }
+            else if (cp < f.size() && f[cp] == '.')
+            {
+                if (const int e2 = parse_fraction(f.substr(cp), fval))
+                    return e2;
+                if (f[0] == '-')
+                    fval = -fval;
+            }
+            else if (cp != f.size())
+                return DTERR_BAD_FORMAT;
+            tmask = 0;
+            if (force_negative)
+            {
+                if (val > 0)
+                    val = -val;
+                if (fval > 0)
+                    fval = -fval;
+            }
+            switch (type)
+            {
+            case DTK_MICROSEC:
+                if (!adjust_microseconds(val, fval, 1, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(MICROSECOND);
+                break;
+            case DTK_MILLISEC:
+                if (!adjust_microseconds(val, fval, 1000, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(MILLISECOND);
+                break;
+            case DTK_SECOND:
+                if (!adjust_microseconds(val, fval, usecs_per_sec, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = fval == 0 ? dtk_m(SECOND) : ALL_SECS_M;
+                break;
+            case DTK_MINUTE:
+                if (!adjust_microseconds(val, fval, 60000000LL, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(MINUTE);
+                break;
+            case DTK_HOUR:
+                if (!adjust_microseconds(val, fval, 3600000000LL, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(HOUR);
+                type = DTK_DAY;
+                break;
+            case DTK_DAY:
+                if (!adjust_days(val, 1, r) || !adjust_fract_microseconds(fval, usecs_per_day, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(DAY);
+                break;
+            case DTK_WEEK:
+                if (!adjust_days(val, 7, r) || !adjust_fract_days(fval, 7, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(WEEK);
+                break;
+            case DTK_MONTH:
+                if (!adjust_months(val, r) || !adjust_fract_days(fval, 30, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(MONTH);
+                break;
+            case DTK_YEAR:
+                if (!adjust_years(val, 1, r) || !adjust_fract_years(fval, 1, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(YEAR);
+                break;
+            case DTK_DECADE:
+                if (!adjust_years(val, 10, r) || !adjust_fract_years(fval, 10, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(DECADE);
+                break;
+            case DTK_CENTURY:
+                if (!adjust_years(val, 100, r) || !adjust_fract_years(fval, 100, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(CENTURY);
+                break;
+            case DTK_MILLENNIUM:
+                if (!adjust_years(val, 1000, r) || !adjust_fract_years(fval, 1000, r))
+                    return DTERR_FIELD_OVERFLOW;
+                tmask = dtk_m(MILLENNIUM);
+                break;
+            default: return DTERR_BAD_FORMAT;
+            }
+            parsing_unit_val = false;
+            break;
+        }
+        case DTK_STRING:
+        case DTK_SPECIAL:
+        {
+            if (parsing_unit_val)
+                return DTERR_BAD_FORMAT;
+            type = decode_units(f, uval);
+            if (type == UNKNOWN_FIELD)
+                type = decode_special(f, uval);
+            if (type == IGNORE_DTF)
+                continue;
+            tmask = 0;
+            switch (type)
+            {
+            case UNITS:
+                type = uval;
+                parsing_unit_val = true;
+                break;
+            case AGO:
+                if (i != nf - 1)
+                    return DTERR_BAD_FORMAT;
+                is_before = true;
+                type = uval;
+                break;
+            case RESERV:
+                tmask = DATE_M | TIME_M;
+                if ((uval != DTK_LATE && uval != DTK_EARLY) || i != nf - 1)
+                    return DTERR_BAD_FORMAT;
+                dtype = uval;
+                break;
+            default: return DTERR_BAD_FORMAT;
+            }
+            break;
+        }
+        default: return DTERR_BAD_FORMAT;
+        }
+        if (tmask & fmask)
+            return DTERR_BAD_FORMAT;
+        fmask |= tmask;
+    }
+    if (fmask == 0 || parsing_unit_val)
+        return DTERR_BAD_FORMAT;
+    if (is_before)
+    {
+        if (r.usec == INT64_MIN || r.mday == INT32_MIN || r.mon == INT32_MIN || r.year == INT32_MIN)
+            return DTERR_FIELD_OVERFLOW;
+        r.usec = -r.usec;
+        r.mday = -r.mday;
+        r.mon = -r.mon;
+        r.year = -r.year;
+    }
+    return 0;
+}
+
+// ParseISO8601Number: a number of up to 1e15, split into its whole and fractional parts.
+int parse_iso_number(const std::string& s, size_t& p, int64_t& ipart, double& fpart)
+{
+    if (p >= s.size() || !(is_digit(s[p]) || s[p] == '-' || s[p] == '.'))
+        return DTERR_BAD_FORMAT;
+    const char* b = s.c_str() + p;
+    char* e = nullptr;
+    errno = 0;
+    const double v = std::strtod(b, &e);
+    if (e == b || errno != 0)
+        return DTERR_BAD_FORMAT;
+    p += static_cast<size_t>(e - b);
+    if (std::isnan(v) || v < -1.0e15 || v > 1.0e15)
+        return DTERR_FIELD_OVERFLOW;
+    ipart = v >= 0 ? static_cast<int64_t>(std::floor(v)) : static_cast<int64_t>(-std::floor(-v));
+    fpart = v - static_cast<double>(ipart);
+    return 0;
+}
+
+size_t iso_integer_width(const std::string& s, size_t p)
+{
+    if (p < s.size() && s[p] == '-')
+        ++p;
+    size_t n = 0;
+    while (p + n < s.size() && is_digit(s[p + n]))
+        ++n;
+    return n;
+}
+
+// DecodeISO8601Interval: the designator form (P1Y2M3DT4H5M6S) and the alternative one (P0001-02-03T04:05:06).
+int decode_iso8601_interval(const std::string& str, itm_in& r)
+{
+    r = itm_in{};
+    if (str.size() < 2 || str[0] != 'P')
+        return DTERR_BAD_FORMAT;
+    bool datepart = true, havefield = false;
+    size_t p = 1;
+    while (p < str.size())
+    {
+        if (str[p] == 'T')
+        {
+            datepart = false;
+            havefield = false;
+            ++p;
             continue;
         }
-        const size_t from = i;
-        if (i < s.size() && (s[i] == '-' || s[i] == '+'))
-            ++i;
-        while (i < s.size() && (std::isdigit(static_cast<unsigned char>(s[i])) || s[i] == '.'))
-            ++i;
-        if (i == from || i >= s.size())
-            return false;
-        const double v = std::strtod(std::string(s.substr(from, i - from)).c_str(), nullptr);
-        const char u = static_cast<char>(std::toupper(static_cast<unsigned char>(s[i++])));
-        any = true;
-        if (!time)
+        const size_t fieldstart = p;
+        int64_t val = 0;
+        double fval = 0;
+        if (const int e = parse_iso_number(str, p, val, fval))
+            return e;
+        const char unit = p < str.size() ? str[p++] : '\0';
+        if (datepart)
         {
-            if (u == 'Y')
-                add_unit(iv, v, 0, 12);
-            else if (u == 'M')
-                add_unit(iv, v, 0, 1);
-            else if (u == 'W')
-                add_unit(iv, v, 1, 7);
-            else if (u == 'D')
-                add_unit(iv, v, 1, 1);
-            else
-                return false;
+            switch (unit)
+            {
+            case 'Y':
+                if (!adjust_years(val, 1, r) || !adjust_fract_years(fval, 1, r))
+                    return DTERR_FIELD_OVERFLOW;
+                break;
+            case 'M':
+                if (!adjust_months(val, r) || !adjust_fract_days(fval, 30, r))
+                    return DTERR_FIELD_OVERFLOW;
+                break;
+            case 'W':
+                if (!adjust_days(val, 7, r) || !adjust_fract_days(fval, 7, r))
+                    return DTERR_FIELD_OVERFLOW;
+                break;
+            case 'D':
+                if (!adjust_days(val, 1, r) || !adjust_fract_microseconds(fval, usecs_per_day, r))
+                    return DTERR_FIELD_OVERFLOW;
+                break;
+            case 'T':
+            case '\0':
+                if (iso_integer_width(str, fieldstart) == 8 && !havefield)
+                {
+                    if (!adjust_years(val / 10000, 1, r) || !adjust_months((val / 100) % 100, r) ||
+                        !adjust_days(val % 100, 1, r) || !adjust_fract_microseconds(fval, usecs_per_day, r))
+                        return DTERR_FIELD_OVERFLOW;
+                    if (unit == '\0')
+                        return 0;
+                    datepart = false;
+                    havefield = false;
+                    continue;
+                }
+                [[fallthrough]];
+            case '-':
+                if (havefield)
+                    return DTERR_BAD_FORMAT;
+                if (!adjust_years(val, 1, r) || !adjust_fract_years(fval, 1, r))
+                    return DTERR_FIELD_OVERFLOW;
+                if (unit == '\0')
+                    return 0;
+                if (unit == 'T')
+                {
+                    datepart = false;
+                    havefield = false;
+                    continue;
+                }
+                if (const int e = parse_iso_number(str, p, val, fval))
+                    return e;
+                if (!adjust_months(val, r) || !adjust_fract_days(fval, 30, r))
+                    return DTERR_FIELD_OVERFLOW;
+                if (p == str.size())
+                    return 0;
+                if (str[p] == 'T')
+                {
+                    datepart = false;
+                    havefield = false;
+                    continue;
+                }
+                if (str[p] != '-')
+                    return DTERR_BAD_FORMAT;
+                ++p;
+                if (const int e = parse_iso_number(str, p, val, fval))
+                    return e;
+                if (!adjust_days(val, 1, r) || !adjust_fract_microseconds(fval, usecs_per_day, r))
+                    return DTERR_FIELD_OVERFLOW;
+                if (p == str.size())
+                    return 0;
+                if (str[p] == 'T')
+                {
+                    datepart = false;
+                    havefield = false;
+                    continue;
+                }
+                return DTERR_BAD_FORMAT;
+            default: return DTERR_BAD_FORMAT;
+            }
         }
-        else if (u == 'H')
-            add_unit(iv, v, 2, 3.6e9);
-        else if (u == 'M')
-            add_unit(iv, v, 2, 6e7);
-        else if (u == 'S')
-            add_unit(iv, v, 2, 1e6);
         else
-            return false;
+        {
+            switch (unit)
+            {
+            case 'H':
+                if (!adjust_microseconds(val, fval, 3600000000LL, r))
+                    return DTERR_FIELD_OVERFLOW;
+                break;
+            case 'M':
+                if (!adjust_microseconds(val, fval, 60000000LL, r))
+                    return DTERR_FIELD_OVERFLOW;
+                break;
+            case 'S':
+                if (!adjust_microseconds(val, fval, usecs_per_sec, r))
+                    return DTERR_FIELD_OVERFLOW;
+                break;
+            case '\0':
+                if (iso_integer_width(str, fieldstart) == 6 && !havefield)
+                {
+                    if (!adjust_microseconds(val / 10000, 0, 3600000000LL, r) ||
+                        !adjust_microseconds((val / 100) % 100, 0, 60000000LL, r) ||
+                        !adjust_microseconds(val % 100, 0, usecs_per_sec, r) || !adjust_fract_microseconds(fval, 1, r))
+                        return DTERR_FIELD_OVERFLOW;
+                    return 0;
+                }
+                [[fallthrough]];
+            case ':':
+                if (havefield)
+                    return DTERR_BAD_FORMAT;
+                if (!adjust_microseconds(val, fval, 3600000000LL, r))
+                    return DTERR_FIELD_OVERFLOW;
+                if (unit == '\0')
+                    return 0;
+                if (const int e = parse_iso_number(str, p, val, fval))
+                    return e;
+                if (!adjust_microseconds(val, fval, 60000000LL, r))
+                    return DTERR_FIELD_OVERFLOW;
+                if (p == str.size())
+                    return 0;
+                if (str[p] != ':')
+                    return DTERR_BAD_FORMAT;
+                ++p;
+                if (const int e = parse_iso_number(str, p, val, fval))
+                    return e;
+                if (!adjust_microseconds(val, fval, usecs_per_sec, r))
+                    return DTERR_FIELD_OVERFLOW;
+                if (p == str.size())
+                    return 0;
+                return DTERR_BAD_FORMAT;
+            default: return DTERR_BAD_FORMAT;
+            }
+        }
+        havefield = true;
     }
-    return any;
+    return 0;
 }
 
 }   // namespace
 
-interval_v apply_interval_typmod(interval_v iv, int32_t typmod)
+interval_v apply_interval_typmod(interval_v iv, int32_t typmod, bool* overflow)
 {
-    if (typmod < 0)
+    // AdjustIntervalForTypmod: none for no typmod or an infinity.
+    if (typmod < 0 || interval_infinite(iv))
         return iv;
     const int range = (typmod >> 16) & 0x7fff;
     const int precision = typmod & 0xffff;
@@ -1268,14 +3126,26 @@ interval_v apply_interval_typmod(interval_v iv, int32_t typmod)
             iv.micros = iv.micros / 60000000LL * 60000000LL;
     }
     if (precision != 0xffff && precision < 6)
-        iv.micros = round_precision(iv.micros, precision);
+    {
+        // Half a unit added away from zero, then truncated, refused past int64.
+        static constexpr int64_t scales[] = {1000000, 100000, 10000, 1000, 100, 10};
+        const int64_t scale = scales[precision], half = scale / 2;
+        if (iv.micros >= 0 ? __builtin_add_overflow(iv.micros, half, &iv.micros)
+                           : __builtin_sub_overflow(iv.micros, half, &iv.micros))
+        {
+            if (overflow)
+                *overflow = true;
+            return iv;
+        }
+        iv.micros -= iv.micros % scale;
+    }
     return iv;
 }
 
 int32_t interval_typmod(std::string_view fields, int32_t precision)
 {
     const std::string f = lower(fields);
-    int range = 0x7fff;
+    int range = full_range;
     if (f == "year") range = f_year;
     else if (f == "month") range = f_month;
     else if (f == "day") range = f_day;
@@ -1292,159 +3162,50 @@ int32_t interval_typmod(std::string_view fields, int32_t precision)
     return (range << 16) | (precision < 0 ? 0xffff : precision);
 }
 
-bool parse_interval(std::string_view input, int32_t typmod, interval_v& out, db_error& e)
+bool parse_interval(std::string_view input, int32_t typmod, interval_v& out, db_error& e, const zone* z)
 {
-    const std::string quoted = "\"" + std::string(input) + "\"";
-    const auto syntax = [&] {
-        e = err("22007", "invalid input syntax for type interval: " + quoted);
+    const int range = typmod >= 0 ? (typmod >> 16) & 0x7fff : full_range;
+    std::vector<std::string> field;
+    std::vector<int> ftype;
+    itm_in r;
+    int dtype = DTK_DELTA;
+    int dterr = parse_fields(input, field, ftype);
+    if (dterr == 0)
+        dterr = decode_interval(field, ftype, range, z && z->intervals == interval_style::sql_standard, dtype, r);
+    if (dterr == DTERR_BAD_FORMAT)
+    {
+        dtype = DTK_DELTA;
+        dterr = decode_iso8601_interval(std::string(input), r);
+    }
+    if (dterr != 0)
+    {
+        const std::string q = "\"" + std::string(input) + "\"";
+        e = dterr == DTERR_FIELD_OVERFLOW ? err("22015", "interval field value out of range: " + q)
+                                          : err("22007", "invalid input syntax for type interval: " + q);
         return false;
-    };
-    interval_v iv{0, 0, 0};
-    std::string_view s = input;
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
-        s.remove_prefix(1);
-    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.back())))
-        s.remove_suffix(1);
-    if (const std::string l = lower(s); l == "infinity" || l == "+infinity" || l == "-infinity")
+    }
+    if (dtype == DTK_LATE || dtype == DTK_EARLY)
     {
-        out = l[0] == '-' ? interval_neg_inf : interval_pos_inf;
+        out = dtype == DTK_LATE ? interval_pos_inf : interval_neg_inf;
         return true;
     }
-    if (!s.empty() && (s[0] == 'P' || s[0] == 'p') && s.find(' ') == std::string_view::npos)
+    // itmin2interval.
+    int64_t months = 0;
+    if (__builtin_mul_overflow(static_cast<int64_t>(r.year), int64_t{12}, &months) ||
+        __builtin_add_overflow(months, static_cast<int64_t>(r.mon), &months) || months > INT32_MAX || months < INT32_MIN)
     {
-        if (!iso8601(s, iv))
-            return syntax();
-        out = apply_interval_typmod(iv, typmod);
-        return true;
+        e = err("22008", "interval out of range");
+        return false;
     }
-    std::vector<std::string> toks;
-    for (size_t i = 0; i < s.size();)
+    // Fields at the sentinels' values give the infinities, as itmin2interval lets them.
+    interval_v iv{r.usec, r.mday, static_cast<int32_t>(months)};
+    bool overflow = false;
+    out = apply_interval_typmod(iv, typmod, &overflow);
+    if (overflow)
     {
-        if (std::isspace(static_cast<unsigned char>(s[i])) || s[i] == ',')
-        {
-            ++i;
-            continue;
-        }
-        size_t j = i;
-        if (std::isalpha(static_cast<unsigned char>(s[i])) || s[i] == '@')
-        {
-            if (s[i] == '@')
-                ++j;
-            while (j < s.size() && std::isalpha(static_cast<unsigned char>(s[j])))
-                ++j;
-        }
-        else
-        {
-            if (s[j] == '+' || s[j] == '-')
-                ++j;
-            while (j < s.size() && (std::isdigit(static_cast<unsigned char>(s[j])) || s[j] == '.' || s[j] == ':' || s[j] == '-'))
-                ++j;
-        }
-        if (j == i)
-            return syntax();
-        toks.emplace_back(s.substr(i, j - i));
-        i = j;
+        e = err("22008", "interval out of range");
+        return false;
     }
-    if (toks.empty())
-        return syntax();
-    const int range = typmod >= 0 ? (typmod >> 16) & 0x7fff : 0;
-    bool ago = false, any = false;
-    int fmask = 0;
-    const auto take = [&](int m) {
-        if (fmask & m)
-            return false;
-        fmask |= m;
-        return true;
-    };
-    for (size_t k = 0; k < toks.size(); ++k)
-    {
-        const std::string& t = toks[k];
-        if (t == "@")
-            continue;
-        if (lower_eq(t, "ago"))
-        {
-            ago = true;
-            continue;
-        }
-        if (std::isalpha(static_cast<unsigned char>(t[0])))
-            return syntax();
-        any = true;
-        // h:m[:s]: a time, its sign for all of it.
-        if (t.find(':') != std::string::npos)
-        {
-            std::string_view b = t;
-            int sign = 1;
-            if (b[0] == '-' || b[0] == '+')
-            {
-                sign = b[0] == '-' ? -1 : 1;
-                b.remove_prefix(1);
-            }
-            fields f;
-            if (!read_time(b, f) || !take(m_hour | m_minute | m_all_secs))
-                return syntax();
-            int64_t us = ((f.h * 60 + f.mi) * 60 + f.s) * usecs_per_sec + f.us;
-            // MINUTE TO SECOND reads m:s.
-            if (range == (f_minute | f_second) && std::count(b.begin(), b.end(), ':') == 1)
-                us = (f.h * 60 + f.mi) * usecs_per_sec + f.us;
-            iv.micros += sign * us;
-            continue;
-        }
-        // y-m: SQL's year-month form.
-        if (t.find('-', 1) != std::string::npos)
-        {
-            std::string_view b = t;
-            int sign = 1;
-            if (b[0] == '-' || b[0] == '+')
-            {
-                sign = b[0] == '-' ? -1 : 1;
-                b.remove_prefix(1);
-            }
-            const size_t dash = b.find('-');
-            if (!all_digits(b.substr(0, dash)) || !all_digits(b.substr(dash + 1)) || !take(m_year | m_month))
-                return syntax();
-            iv.months += sign * (std::stoi(std::string(b.substr(0, dash))) * 12 + std::stoi(std::string(b.substr(dash + 1))));
-            continue;
-        }
-        char* end = nullptr;
-        const double v = std::strtod(t.c_str(), &end);
-        if (end != t.c_str() + t.size())
-            return syntax();
-        int place = 2, mask = m_second;
-        double per = 1e6;
-        if (k + 1 < toks.size() && std::isalpha(static_cast<unsigned char>(toks[k + 1][0])) && !lower_eq(toks[k + 1], "ago"))
-        {
-            if (!unit_of(toks[k + 1], place, per, mask))
-                return syntax();
-            ++k;
-        }
-        else if (k + 1 < toks.size() && toks[k + 1].find(':') != std::string::npos)
-            place = 1, per = 1, mask = m_day;   // "3 4:05:06": days, then a time
-        else if (range)
-        {
-            // A bare number is the range's lowest field: INTERVAL '1' DAY is a day.
-            if (range & f_second) place = 2, per = 1e6, mask = m_second;
-            else if (range & f_minute) place = 2, per = 6e7, mask = m_minute;
-            else if (range & f_hour) place = 2, per = 3.6e9, mask = m_hour;
-            else if (range & f_day) place = 1, per = 1, mask = m_day;
-            else if (range & f_month) place = 0, per = 1, mask = m_month;
-            else place = 0, per = 12, mask = m_year;
-        }
-        // Seconds with a fraction take the smaller second fields too.
-        if (mask == m_second && v != std::trunc(v))
-            mask = m_all_secs;
-        if (!take(mask))
-            return syntax();
-        if (!add_unit(iv, v, place, per))
-        {
-            e = err("22015", "interval field value out of range: " + quoted);
-            return false;
-        }
-    }
-    if (!any)
-        return syntax();
-    if (ago)
-        iv = interval_neg(iv);
-    out = apply_interval_typmod(iv, typmod);
     return true;
 }
 
@@ -1482,6 +3243,33 @@ bool interval_add(const interval_v& a, const interval_v& b, interval_v& out)
     return !interval_infinite(out);
 }
 
+bool interval_negate(const interval_v& a, interval_v& out)
+{
+    if (const int inf = interval_infinite(a))
+        return out = inf > 0 ? interval_neg_inf : interval_pos_inf, true;
+    if (a.micros == INT64_MIN || a.days == INT32_MIN || a.months == INT32_MIN)
+        return false;
+    out = interval_v{-a.micros, -a.days, -a.months};
+    return !interval_infinite(out);
+}
+
+bool interval_sub(const interval_v& a, const interval_v& b, interval_v& out)
+{
+    const int ia = interval_infinite(a), ib = interval_infinite(b);
+    if (ia)
+    {
+        if (ia == ib)
+            return false;
+        return out = a, true;
+    }
+    if (ib)
+        return out = ib > 0 ? interval_neg_inf : interval_pos_inf, true;
+    if (__builtin_sub_overflow(a.micros, b.micros, &out.micros) || __builtin_sub_overflow(a.days, b.days, &out.days) ||
+        __builtin_sub_overflow(a.months, b.months, &out.months))
+        return false;
+    return !interval_infinite(out);
+}
+
 int interval_compare(const interval_v& a, const interval_v& b)
 {
     const auto span = [](const interval_v& x) {
@@ -1513,33 +3301,38 @@ bool interval_mul(const interval_v& a, double f, interval_v& out)
     // Postgres' interval_mul step by step: each field truncated, the months' remainder as days, what is left as
     // seconds, each rounded to the microsecond.
     const auto tsround = [](double x) { return std::rint(x * 1e6) / 1e6; };
+    // FLOAT8_FITS_IN_INT32: from -2^31 up to but not including 2^31.
     const double months = a.months * f, days = a.days * f;
-    if (std::isnan(months) || std::fabs(months) > 2147483647.0 || std::fabs(days) > 2147483647.0)
+    const auto fits = [](double x) { return !std::isnan(x) && x >= -2147483648.0 && x < 2147483648.0; };
+    if (!fits(months) || !fits(days))
         return false;
     int32_t rm = static_cast<int32_t>(months), rd = static_cast<int32_t>(days);
     const double month_remainder_days = tsround((a.months * f - rm) * 30);
     double sec_remainder = tsround((a.days * f - rd + month_remainder_days - static_cast<int>(month_remainder_days)) * 86400);
     if (std::fabs(sec_remainder) >= 86400)
     {
-        rd += static_cast<int>(sec_remainder / 86400);
+        if (__builtin_add_overflow(rd, static_cast<int>(sec_remainder / 86400), &rd))
+            return false;
         sec_remainder -= static_cast<int>(sec_remainder / 86400) * 86400.0;
     }
-    rd += static_cast<int32_t>(month_remainder_days);
+    if (__builtin_add_overflow(rd, static_cast<int32_t>(month_remainder_days), &rd))
+        return false;
     const double us = std::rint(a.micros * f + sec_remainder * 1e6);
     // FLOAT8_FITS_IN_INT64: from -2^63 up to but not including 2^63.
     if (std::isnan(us) || us < -9223372036854775808.0 || us >= 9223372036854775808.0)
         return false;
     out = interval_v{static_cast<int64_t>(us), rd, rm};
-    return true;
+    return !interval_infinite(out);
 }
 
-interval_v justify_hours(interval_v iv)
+interval_v justify_hours(interval_v iv, bool* overflow)
 {
     if (interval_infinite(iv))
         return iv;
     int64_t whole = iv.micros / usecs_per_day;
     iv.micros -= whole * usecs_per_day;
-    iv.days += static_cast<int32_t>(whole);
+    if (__builtin_add_overflow(iv.days, static_cast<int32_t>(whole), &iv.days) && overflow)
+        *overflow = true;
     if (iv.days > 0 && iv.micros < 0)
     {
         iv.micros += usecs_per_day;
@@ -1553,23 +3346,27 @@ interval_v justify_hours(interval_v iv)
     return iv;
 }
 
-interval_v justify_interval(interval_v r)
+interval_v justify_interval(interval_v r, bool* overflow)
 {
     if (interval_infinite(r))
         return r;
+    const auto months_plus = [&](int32_t m) {
+        if (__builtin_add_overflow(r.months, m, &r.months) && overflow)
+            *overflow = true;
+    };
     // As Postgres: days into months first where both signs agree, then the time's whole days, then the signs evened.
     if ((r.days > 0 && r.micros > 0) || (r.days < 0 && r.micros < 0))
     {
         const int32_t wm = r.days / 30;
         r.days -= wm * 30;
-        r.months += wm;
+        months_plus(wm);
     }
     const int64_t wd = r.micros / usecs_per_day;
     r.micros -= wd * usecs_per_day;
     r.days += static_cast<int32_t>(wd);
     const int32_t wm = r.days / 30;
     r.days -= wm * 30;
-    r.months += wm;
+    months_plus(wm);
     if (r.months > 0 && (r.days < 0 || (r.days == 0 && r.micros < 0)))
     {
         r.days += 30;
@@ -1593,13 +3390,14 @@ interval_v justify_interval(interval_v r)
     return r;
 }
 
-interval_v justify_days(interval_v iv)
+interval_v justify_days(interval_v iv, bool* overflow)
 {
     if (interval_infinite(iv))
         return iv;
     const int32_t whole = iv.days / 30;
     iv.days -= whole * 30;
-    iv.months += whole;
+    if (__builtin_add_overflow(iv.months, whole, &iv.months) && overflow)
+        *overflow = true;
     if (iv.months > 0 && iv.days < 0)
     {
         iv.days += 30;
@@ -1800,12 +3598,25 @@ bool trunc_interval(std::string_view field, const interval_v& iv, interval_v& ou
 
 bool trunc(std::string_view field, int64_t ts, const zone* tz, int64_t& out, db_error& e)
 {
+    const std::string f = unit_of(field, false);
+    // An infinity stays one, for a unit that exists and that the type truncates to.
     if (ts == ts_pos_inf || ts == ts_neg_inf)
     {
+        static const char* const units[] = {"microseconds", "milliseconds", "second", "minute", "hour", "day", "week",
+                                            "month", "quarter", "year", "decade", "century", "millennium"};
+        bool known = false;
+        for (const char* u : units)
+            known = known || f == u;
+        if (!known)
+        {
+            const std::string type = tz ? "timestamp with time zone" : "timestamp without time zone";
+            e = f.empty() ? err("22023", "unit \"" + lower(field) + "\" not recognized for type " + type)
+                          : err("0A000", "unit \"" + lower(field) + "\" not supported for type " + type);
+            return false;
+        }
         out = ts;
         return true;
     }
-    const std::string f = unit_of(field, false);
     int64_t l = ts;
     if (tz)
         l += static_cast<int64_t>(utc_offset(*tz, floor_div(ts, usecs_per_sec) + epoch_days_1970 * secs_per_day)) * usecs_per_sec;
@@ -1866,10 +3677,16 @@ namespace
 {
 
 // A value with `scale` digits after the point, as numeric's text: 12.500000 from 12500000 at scale 6.
-std::string scaled(int64_t v, int scale)
+std::string scaled(__int128 v, int scale)
 {
     const bool neg = v < 0;
-    std::string d = neg ? std::to_string(static_cast<unsigned long long>(-(v + 1)) + 1) : std::to_string(v);
+    unsigned __int128 m = neg ? static_cast<unsigned __int128>(-(v + 1)) + 1 : static_cast<unsigned __int128>(v);
+    std::string d;
+    do
+    {
+        d.insert(d.begin(), static_cast<char>('0' + static_cast<int>(m % 10)));
+        m /= 10;
+    } while (m);
     if (scale > 0)
     {
         if (static_cast<int>(d.size()) <= scale)
@@ -1939,7 +3756,7 @@ bool extract(std::string_view field, what w, int64_t v, const zone* tz, std::str
         else if (w == what::time)
             out = scaled(time, 6);
         else
-            out = scaled(v + epoch_days_1970 * usecs_per_day, 6);
+            out = scaled(static_cast<__int128>(v) + epoch_days_1970 * usecs_per_day, 6);
         return true;
     }
     if (has_time && (f == "microseconds" || f == "milliseconds" || f == "second" || f == "minute" || f == "hour"))
@@ -1996,7 +3813,8 @@ bool extract(std::string_view field, what w, int64_t v, const zone* tz, std::str
         };
         int64_t year = 0;
         const int64_t week = iso(day, year);
-        out = std::to_string(f == "week" ? week : year);
+        // There is no ISO year 0: before 1 AD the year counts one further back, as Postgres' isoyear does.
+        out = std::to_string(f == "week" ? week : year <= 0 ? year - 1 : year);
     }
     else if (f == "julian")
     {
@@ -2054,7 +3872,7 @@ bool extract_interval(std::string_view field, const interval_v& iv, std::string&
         const __int128 secs = static_cast<__int128>(iv.months / 12) * 31557600LL * usecs_per_sec +
                               static_cast<__int128>(iv.months % 12) * 30 * usecs_per_day +
                               static_cast<__int128>(iv.days) * usecs_per_day + iv.micros;
-        out = scaled(static_cast<int64_t>(secs), 6);
+        out = scaled(secs, 6);
         return true;
     }
     const int64_t sec_us = iv.micros % 60000000LL;

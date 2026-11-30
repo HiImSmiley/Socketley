@@ -23,6 +23,11 @@ sql_session::sql_session(sql_run& run, session_who who) : m_run(run), m_who(std:
     m_measure.s = this;
     // An admin account of --users is the database's superuser, as the cluster's owner is in Postgres.
     m_db = std::make_unique<db::db_session>(run.engine(), m_who.user, m_who.database, m_who.admin);
+    // A setting the startup names that does not take is left at its default, as libpq's options often carry others'.
+    for (const auto& [k, v] : m_who.settings)
+        if (!m_db->set_guc(k, v).sqlstate.empty())
+            continue;
+    m_db->keep_as_reset();
 }
 
 sql_session::~sql_session()

@@ -46,6 +46,12 @@ public:
 
     // A setting as SHOW gives it; empty for one that does not exist.
     std::string setting(std::string_view name) const;
+    // A setting as SET gives it (the startup's parameters too): checked, applied, and shown by SHOW; empty for done.
+    db_error set_guc(const std::string& name, std::string value);
+    // The settings as they are now are what RESET goes back to (called once the startup's are applied).
+    void keep_as_reset() { m_reset = m_gucs; }
+    // The settings back to `to`, what they drive (the zone, the styles) with them.
+    void restore_gucs(const std::map<std::string, std::string>& to);
 
     // session_host: the sequences and settings the functions of a statement ask for.
     answer nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready) override;
@@ -131,7 +137,8 @@ private:
     txn_options m_default_txn;           // default_transaction_isolation and read_only
 
     // Settings by lower-case name; the session's, and those the open transaction changed (rolled back with it).
-    std::map<std::string, std::string> m_gucs, m_gucs_at_begin;
+    std::map<std::string, std::string> m_gucs, m_gucs_at_begin, m_reset;
+    std::map<std::string, std::string> m_local_saved;   // SET LOCAL: the values before, back at the end
     zone m_zone;
     std::vector<std::string> m_search_path{"public"};
 

@@ -84,18 +84,29 @@ enum class what : uint8_t { date, time, timestamp, timestamptz };
 // The input functions: days for a date, else microseconds (since midnight for time, since 2000-01-01 for the
 // timestamps, UTC for timestamptz).  `precision` -1 for none; `now_us` for now, today and the like.
 bool parse(std::string_view s, what w, const zone* tz, int64_t now_us, int32_t precision, int64_t& out, db_error& err);
-bool parse_interval(std::string_view s, int32_t typmod, interval_v& out, db_error& err);
+// DecodeTimezoneName, for timezone() and AT TIME ZONE: an abbreviation of the session's zone or of the Default
+// table (a fixed one as its offset, a dynamic one as its zone), else a tzdata zone by name; 22023 for none.
+bool zone_by_name(std::string_view name, const zone* session, zone& out, db_error& err, std::string* dyn_abbrev = nullptr);
+// pg_interpret_timezone_abbrev: the offset east of UTC an abbreviation has in `z` at an instant (its latest use at
+// or before it, else its first after); false when the zone never uses it.
+bool abbrev_offset(const zone& z, std::string_view abbr, int64_t utc_secs, int32_t& east, bool* dst = nullptr);
+// parse_sane_timezone, for make_timestamptz: +hh[:mm[:ss]] east of UTC, else an abbreviation or a zone name read
+// at the local time `local_us`; `west` seconds west of UTC.
+bool sane_zone_offset(std::string_view name, int64_t local_us, const zone* session, int& west, db_error& err);
+// interval_in: IntervalStyle sql_standard (in the zone) reads a leading minus for every field.
+bool parse_interval(std::string_view s, int32_t typmod, interval_v& out, db_error& err, const zone* z = nullptr);
 
-std::string date_text(int32_t days);
+// The output functions in the zone's DateStyle and IntervalStyle (none: ISO and postgres).
+std::string date_text(int32_t days, const zone* z = nullptr);
 std::string time_text(int64_t us);
-std::string timestamp_text(int64_t us);
+std::string timestamp_text(int64_t us, const zone* z = nullptr);
 std::string timestamptz_text(int64_t us, const zone& z);
-std::string interval_text(const interval_v& iv);
+std::string interval_text(const interval_v& iv, const zone* z = nullptr);
 
 // A time or timestamp rounded to `precision` fractional digits, half away from zero.
 int64_t round_precision(int64_t us, int32_t precision);
 // An interval held to its typmod: the fields below the range zeroed, the seconds rounded.
-interval_v apply_interval_typmod(interval_v iv, int32_t typmod);
+interval_v apply_interval_typmod(interval_v iv, int32_t typmod, bool* overflow = nullptr);
 
 // ── arithmetic ──────────────────────────────────────────────────────────────
 // timestamp + interval: months by the calendar (the day held to the month's end), days by the calendar in `tz`
@@ -111,9 +122,12 @@ bool interval_add(const interval_v& a, const interval_v& b, interval_v& out);
 interval_v interval_neg(const interval_v& a);
 bool interval_mul(const interval_v& a, double f, interval_v& out);
 // justify_hours, justify_days, justify_interval.
-interval_v justify_hours(interval_v iv);
-interval_v justify_days(interval_v iv);
-interval_v justify_interval(interval_v iv);
+interval_v justify_hours(interval_v iv, bool* overflow = nullptr);
+interval_v justify_days(interval_v iv, bool* overflow = nullptr);
+interval_v justify_interval(interval_v iv, bool* overflow = nullptr);
+// interval_um and interval_mi: false for a result past the fields or on an infinity's sentinel (22008).
+bool interval_negate(const interval_v& a, interval_v& out);
+bool interval_sub(const interval_v& a, const interval_v& b, interval_v& out);
 // INTERVAL's typmod from its fields as the parser writes them ("day to second") and a precision (-1 for none).
 int32_t interval_typmod(std::string_view fields, int32_t precision);
 // age(a, b): years, months and days apart by the calendar, then the time.

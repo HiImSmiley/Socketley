@@ -1148,7 +1148,12 @@ template <bool TZ, int SIGN>
 ROW_FN(ts_interval)
 {
     UNUSED_ROW;
-    const interval_v iv = SIGN > 0 ? a[1].iv : dt::interval_neg(a[1].iv);
+    interval_v iv = a[1].iv;
+    if (SIGN < 0 && !dt::interval_negate(a[1].iv, iv))
+    {
+        e = err("22008", "interval out of range");
+        return false;
+    }
     if (!dt::add_interval(a[0].i64, iv, TZ ? &session_zone(cx) : nullptr, o.i64))
     {
         e = err("22008", "timestamp out of range");
@@ -1160,7 +1165,11 @@ ROW_FN(ts_interval)
 ROW_FN(ts_minus_ts)
 {
     UNUSED_ROW;
-    if (a[0].i64 == a[1].i64 && (a[0].i64 == dt::ts_pos_inf || a[0].i64 == dt::ts_neg_inf))
+    // timestamp_mi: the same infinity twice, or a difference past int64, is out of range.
+    int64_t diff = 0;
+    const bool finite = a[0].i64 != dt::ts_pos_inf && a[0].i64 != dt::ts_neg_inf && a[1].i64 != dt::ts_pos_inf &&
+                        a[1].i64 != dt::ts_neg_inf;
+    if ((a[0].i64 == a[1].i64 && !finite) || (finite && __builtin_sub_overflow(a[0].i64, a[1].i64, &diff)))
     {
         e = err("22008", "interval out of range");
         return false;
@@ -1202,7 +1211,7 @@ template <int SIGN>
 ROW_FN(interval_addsub)
 {
     UNUSED_ROW;
-    if (!dt::interval_add(a[0].iv, SIGN > 0 ? a[1].iv : dt::interval_neg(a[1].iv), o.iv))
+    if (!(SIGN > 0 ? dt::interval_add(a[0].iv, a[1].iv, o.iv) : dt::interval_sub(a[0].iv, a[1].iv, o.iv)))
     {
         e = err("22008", "interval out of range");
         return false;
@@ -1213,7 +1222,11 @@ ROW_FN(interval_addsub)
 ROW_FN(interval_negate)
 {
     UNUSED_ROW;
-    o.iv = dt::interval_neg(a[0].iv);
+    if (!dt::interval_negate(a[0].iv, o.iv))
+    {
+        e = err("22008", "interval out of range");
+        return false;
+    }
     return true;
 }
 
@@ -1276,6 +1289,28 @@ ROW_FN(extract_interval_fn)
     return true;
 }
 
+// age(ts): from midnight of the session's today, as timestamp_age(date2timestamp(current_date), ts).
+template <bool TZ>
+ROW_FN(age1_fn)
+{
+    UNUSED_ROW;
+    const zone& z = session_zone(cx);
+    constexpr int64_t unix_shift = 10957LL * 86400;   // 1970 to 2000 in seconds
+    const auto fdiv = [](int64_t x, int64_t y) { return x / y - ((x % y != 0) && ((x < 0) != (y < 0))); };
+    const int64_t now_s = fdiv(cx.statement_ts, dt::usecs_per_sec);
+    const int64_t local_day = fdiv(now_s + dt::utc_offset(z, now_s + unix_shift), 86400);
+    int64_t midnight = local_day * dt::usecs_per_day;
+    if (TZ)
+        midnight = (dt::local_to_utc(z, local_day * 86400 + unix_shift) - unix_shift) * dt::usecs_per_sec;
+    if (midnight == a[0].i64 && (a[0].i64 == dt::ts_pos_inf || a[0].i64 == dt::ts_neg_inf))
+    {
+        e = err("22008", "interval out of range");
+        return false;
+    }
+    o.iv = dt::age(midnight, a[0].i64, TZ ? &z : nullptr);
+    return true;
+}
+
 template <bool TZ>
 ROW_FN(age_fn)
 {
@@ -1292,38 +1327,62 @@ ROW_FN(age_fn)
 ROW_FN(justify_interval_fn)
 {
     UNUSED_ROW;
-    o.iv = dt::justify_interval(a[0].iv);
+    bool overflow = false;
+    o.iv = dt::justify_interval(a[0].iv, &overflow);
+    if (overflow)
+    {
+        e = err("22008", "interval out of range");
+        return false;
+    }
     return true;
 }
 
 ROW_FN(justify_days_fn)
 {
     UNUSED_ROW;
-    o.iv = dt::justify_days(a[0].iv);
+    bool overflow = false;
+    o.iv = dt::justify_days(a[0].iv, &overflow);
+    if (overflow)
+    {
+        e = err("22008", "interval out of range");
+        return false;
+    }
     return true;
 }
 
 ROW_FN(justify_hours_fn)
 {
     UNUSED_ROW;
-    o.iv = dt::justify_hours(a[0].iv);
+    bool overflow = false;
+    o.iv = dt::justify_hours(a[0].iv, &overflow);
+    if (overflow)
+    {
+        e = err("22008", "interval out of range");
+        return false;
+    }
     return true;
 }
 
 // A zone by name for AT TIME ZONE, kept once loaded.
-const zone* zone_named(std::string_view name, db_error& e)
+// A zone by name as timezone() reads it, kept per session zone (its abbreviations come first), with the
+// abbreviation when it names a zone dynamically (MSK: Moscow's +03 whatever Moscow kept then).
+struct named_zone
 {
-    thread_local std::map<std::string, zone, std::less<>> zones;
-    const auto it = zones.find(name);
+    zone z;
+    std::string abbrev;
+};
+
+const named_zone* zone_named(std::string_view name, const zone& session, db_error& e)
+{
+    thread_local std::map<std::string, named_zone, std::less<>> zones;
+    const std::string key = session.name + '\x1f' + std::string(name);
+    const auto it = zones.find(key);
     if (it != zones.end())
         return &it->second;
-    zone z;
-    if (!dt::load_zone(name, z))
-    {
-        e = err("22023", "time zone \"" + std::string(name) + "\" not recognized");
+    named_zone n;
+    if (!dt::zone_by_name(name, &session, n.z, e, &n.abbrev))
         return nullptr;
-    }
-    return &zones.emplace(std::string(name), std::move(z)).first->second;
+    return &zones.emplace(key, std::move(n)).first->second;
 }
 
 // timezone(zone, timestamptz): the local time there; timezone(zone, timestamp): that local time's instant.
@@ -1334,15 +1393,27 @@ ROW_FN(timezone_fn)
     const int64_t us = a[1].i64;
     if (us == dt::ts_pos_inf || us == dt::ts_neg_inf)
         return o.i64 = us, true;
-    const zone* z = zone_named(sv(a[0]), e);
-    if (!z)
+    const named_zone* nz = zone_named(sv(a[0]), session_zone(cx), e);
+    if (!nz)
         return false;
+    const zone* z = &nz->z;
     const int64_t secs = us >= 0 ? us / dt::usecs_per_sec : (us - dt::usecs_per_sec + 1) / dt::usecs_per_sec;
+    constexpr int64_t unix_shift = 10957LL * 86400;
     if constexpr (FROM_TZ)
-        o.i64 = us + static_cast<int64_t>(dt::utc_offset(*z, secs + 10957LL * 86400)) * dt::usecs_per_sec;
+    {
+        int32_t east = dt::utc_offset(*z, secs + unix_shift);
+        if (!nz->abbrev.empty())
+            dt::abbrev_offset(*z, nz->abbrev, secs + unix_shift, east);
+        o.i64 = us + static_cast<int64_t>(east) * dt::usecs_per_sec;
+    }
     else
-        o.i64 = (dt::local_to_utc(*z, secs + 10957LL * 86400) - 10957LL * 86400) * dt::usecs_per_sec +
-                (us - secs * dt::usecs_per_sec);
+    {
+        int64_t utc = dt::local_to_utc(*z, secs + unix_shift);
+        // A dynamic abbreviation: its meaning at the instant the zone's own reading gives.
+        if (int32_t east = 0; !nz->abbrev.empty() && dt::abbrev_offset(*z, nz->abbrev, utc, east))
+            utc = secs + unix_shift - east;
+        o.i64 = (utc - unix_shift) * dt::usecs_per_sec + (us - secs * dt::usecs_per_sec);
+    }
     return true;
 }
 
@@ -2255,6 +2326,8 @@ registry& reg()
         add_fn(g, "date_trunc", {text, interval}, interval, date_trunc_interval_fn);
         add_fn(g, "age", {timestamp, timestamp}, interval, age_fn<false>);
         add_fn(g, "age", {timestamptz, timestamptz}, interval, age_fn<true>, true, volatility::stable);
+        add_fn(g, "age", {timestamp}, interval, age1_fn<false>, true, volatility::stable);
+        add_fn(g, "age", {timestamptz}, interval, age1_fn<true>, true, volatility::stable);
         add_fn(g, "justify_interval", {interval}, interval, justify_interval_fn);
         add_fn(g, "justify_days", {interval}, interval, justify_days_fn);
         add_fn(g, "justify_hours", {interval}, interval, justify_hours_fn);

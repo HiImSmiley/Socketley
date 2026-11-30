@@ -676,6 +676,21 @@ ROW_FN(pg_input_is_valid_fn)
     return true;
 }
 
+// pg_sleep: the statement waits on the session's timer, the loop runs on meanwhile.
+ROW_FN(pg_sleep_fn)
+{
+    UNUSED_ROW;
+    o = datum{};
+    if (!cx.host || std::isnan(a[0].f64) || a[0].f64 <= 0)
+        return true;
+    if (cx.host->sleep(a[0].f64, cx.ready) == session_host::answer::wait)
+    {
+        e = err("!wait", "");
+        return false;
+    }
+    return true;
+}
+
 ROW_FN(booleq_fn)
 {
     UNUSED_ROW;
@@ -731,6 +746,7 @@ void register_math(registry& g)
     add_srf(g, "pg_input_error_info", {text, text}, record);
     const_cast<func_info&>(*g.by_name["pg_input_error_info"].back()).out_columns = {
         {"message", text}, {"detail", text}, {"hint", text}, {"sql_error_code", text}};
+    add_fn(g, "pg_sleep", {float8}, void_, pg_sleep_fn, true, volatility::volatile_);
     add_fn(g, "booleq", {bool_, bool_}, bool_, booleq_fn);
     add_fn(g, "boolne", {bool_, bool_}, bool_, boolne_fn);
 

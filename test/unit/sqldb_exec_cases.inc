@@ -100,6 +100,8 @@ static const exec_case exec_cases[] = {
     {"SELECT int4 '0b_10_0101', int8 '0x_1F', int2 '0o_17'", "37|31|15"},
     {"SELECT ' 0X_30b1 '::numeric, '-0b_1010'::numeric", "12465|-10"},
     {"SELECT '123456'::numeric(3,-3), '0.000123'::numeric(3,6), '-555.5'::numeric(2,-2)", "123000|0.000123|-600"},
+    {"SELECT round(avg(x), 2), array_to_json(array_agg(x ORDER BY x)), coalesce(max(x), 0) + 1 FROM (VALUES (1), (2), (4)) v(x)", "2.33|[1,2,4]|5"},
+    {"SELECT * FROM generate_series(1, max(3))", "ERROR 42803"},
     {"SELECT oid(4294967296::int8)", "ERROR 22003"},
     {"SELECT oid(-1::int8)", "ERROR 22003"},
     {"SELECT * FROM (SELECT 1) AS s(a, b)", "ERROR 42P10"},

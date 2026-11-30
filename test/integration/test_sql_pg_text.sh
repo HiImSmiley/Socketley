@@ -1,0 +1,340 @@
+#!/bin/bash
+# What psql shows of the sql runtime's answers, as Postgres 18 shows them: column names, an error's position, hint and
+# detail, and values' text under the session's DateStyle, IntervalStyle, TimeZone and extra_float_digits, given at
+# startup (PGDATESTYLE, PGTZ, PGOPTIONS' -c) or by SET and RESET; date and time input read in that DateStyle with the
+# zone abbreviations and names Postgres reads.  The expected text is Postgres 18.7's for the same statements.
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+# psql of the server's install, else the client's on PATH; the checks need nothing else of Postgres.
+PSQL="$(pg_bin)/psql"
+[ -x "$PSQL" ] || PSQL=$(command -v psql)
+[ -n "$PSQL" ] || { echo "  SKIP: psql is required"; exit 0; }
+
+daemon_isolate sql_pg_text
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 1953))
+
+PASS=0; FAIL=0; TOTAL=0
+trap 'daemon_stop' EXIT
+
+echo "=== Integration: values and errors as psql shows them ==="
+sql_users "$T/users" app app-pw --admin || { echo "  FAIL: no users line written"; exit 1; }
+chmod 600 "$T/users"
+daemon_start "$BIN"
+"$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
+for _ in $(seq 100); do
+    PGPASSWORD=app-pw "$PSQL" -X -q -c 'SELECT 1' "host=127.0.0.1 port=$P user=app dbname=app sslmode=disable" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+
+# One statement list through psql: "iso" in UTC, "pg" with the session pg_regress uses (Postgres, MDY; PST8PDT;
+# postgres_verbose given as an option).
+check() {
+    local mode=$1 sql=$2 want=$3 got
+    local conn="host=127.0.0.1 port=$P user=app dbname=app sslmode=disable"
+    if [ "$mode" = pg ]; then
+        got=$(PGPASSWORD=app-pw PGDATESTYLE='Postgres, MDY' PGTZ=PST8PDT PGOPTIONS='-c intervalstyle=postgres_verbose' \
+              timeout 30 "$PSQL" -X -q -c "$sql" "$conn" 2>&1)
+    else
+        got=$(PGPASSWORD=app-pw PGTZ=UTC timeout 30 "$PSQL" -X -q -c "$sql" "$conn" 2>&1)
+    fi
+    TOTAL=$((TOTAL+1))
+    if [ "$got" = "$want" ]; then
+        PASS=$((PASS+1)); echo "  PASS: $sql"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL [$sql]"; diff <(echo "$want") <(echo "$got") | sed 's/^/    /'
+    fi
+}
+
+check iso 'SELECT '\''nan'\''::numeric::float8, (SELECT 1)::int4, CASE WHEN true THEN 1 END' "$(cat <<'WANT'
+ float8 | ?column? | case 
+--------+----------+------
+    NaN |        1 |    1
+(1 row)
+WANT
+)"
+check iso 'SELECT nosuchcol FROM (SELECT 1) s' "$(cat <<'WANT'
+ERROR:  column "nosuchcol" does not exist
+LINE 1: SELECT nosuchcol FROM (SELECT 1) s
+               ^
+WANT
+)"
+check iso 'SELECT nosuchfunc(1)' "$(cat <<'WANT'
+ERROR:  function nosuchfunc(integer) does not exist
+LINE 1: SELECT nosuchfunc(1)
+               ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+WANT
+)"
+check iso 'SELECT '\''1.0'\''::numeric(4,4)' "$(cat <<'WANT'
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 4, scale 4 must round to an absolute value less than 1.
+WANT
+)"
+check iso 'SELECT * FROM generate_series(0::numeric, '\''nan'\''::numeric, 1::numeric)' "$(cat <<'WANT'
+ERROR:  stop value cannot be NaN
+WANT
+)"
+check iso 'SELECT bool '\''yeah'\''' "$(cat <<'WANT'
+ERROR:  invalid input syntax for type boolean: "yeah"
+LINE 1: SELECT bool 'yeah'
+                    ^
+WANT
+)"
+check pg 'SELECT '\''1997-02-10 17:32:01'\''::timestamptz, '\''1997-02-10'\''::date, '\''1997-02-10 17:32:01.5'\''::timestamp, '\''1997-07-10 17:32:01'\''::timestamptz' "$(cat <<'WANT'
+         timestamptz          |    date    |         timestamp          |         timestamptz          
+------------------------------+------------+----------------------------+------------------------------
+ Mon Feb 10 17:32:01 1997 PST | 02-10-1997 | Mon Feb 10 17:32:01.5 1997 | Thu Jul 10 17:32:01 1997 PDT
+(1 row)
+WANT
+)"
+check pg 'SELECT interval '\''1 day 2 hours'\'', interval '\''-1 year 2 mons -3 days 04:05:06.7'\'', interval '\''0'\''' "$(cat <<'WANT'
+    interval     |                    interval                     | interval 
+-----------------+-------------------------------------------------+----------
+ @ 1 day 2 hours | @ 10 mons 3 days -4 hours -5 mins -6.7 secs ago | @ 0
+(1 row)
+WANT
+)"
+check pg 'SELECT timestamp '\''Mon Feb 10 17:32:01 1997 PST'\'', timestamptz '\''Mon Feb 10 17:32:01 1997 PST'\'', timestamptz '\''19970210 173201 -0800'\''' "$(cat <<'WANT'
+        timestamp         |         timestamptz          |         timestamptz          
+--------------------------+------------------------------+------------------------------
+ Mon Feb 10 17:32:01 1997 | Mon Feb 10 17:32:01 1997 PST | Mon Feb 10 17:32:01 1997 PST
+(1 row)
+WANT
+)"
+check pg 'SELECT timestamptz '\''1997-06-10 18:32:01 PDT'\'', timestamptz '\''Jan 01 17:32:01 2001 America/New_York'\''' "$(cat <<'WANT'
+         timestamptz          |         timestamptz          
+------------------------------+------------------------------
+ Tue Jun 10 18:32:01 1997 PDT | Mon Jan 01 14:32:01 2001 PST
+(1 row)
+WANT
+)"
+check pg 'SELECT timestamptz '\''Feb 16 17:32:01 -0097'\''' "$(cat <<'WANT'
+ERROR:  time zone displacement out of range: "Feb 16 17:32:01 -0097"
+LINE 1: SELECT timestamptz 'Feb 16 17:32:01 -0097'
+                           ^
+WANT
+)"
+check pg 'SELECT time '\''02:03 PST'\'', time '\''11:59 EDT'\''' "$(cat <<'WANT'
+   time   |   time   
+----------+----------
+ 02:03:00 | 11:59:00
+(1 row)
+WANT
+)"
+check pg 'SELECT time '\''15:36:39 America/New_York'\''' "$(cat <<'WANT'
+ERROR:  invalid input syntax for type time: "15:36:39 America/New_York"
+LINE 1: SELECT time '15:36:39 America/New_York'
+                    ^
+WANT
+)"
+check pg 'SELECT timestamptz '\''2000-03-15 13:14:02 GMT-1'\'', timestamptz '\''2000-03-15 02:14:05 MST+7:00'\'', timestamptz '\''1997.041 17:32:01 UTC'\''' "$(cat <<'WANT'
+         timestamptz          |         timestamptz          |         timestamptz          
+------------------------------+------------------------------+------------------------------
+ Wed Mar 15 04:14:02 2000 PST | Wed Mar 15 01:14:05 2000 PST | Mon Feb 10 09:32:01 1997 PST
+(1 row)
+WANT
+)"
+check pg 'SELECT date '\''J2451187'\'', timestamp '\''epoch'\'', date '\''1999-Jan-08'\'', date '\''08-Jan-99'\'', date '\''January 8, 99 BC'\''' "$(cat <<'WANT'
+    date    |        timestamp         |    date    |    date    |     date      
+------------+--------------------------+------------+------------+---------------
+ 01-08-1999 | Thu Jan 01 00:00:00 1970 | 01-08-1999 | 01-08-1999 | 01-08-0099 BC
+(1 row)
+WANT
+)"
+check pg 'SELECT date '\''99-01-08'\''' "$(cat <<'WANT'
+ERROR:  date/time field value out of range: "99-01-08"
+LINE 1: SELECT date '99-01-08'
+                    ^
+HINT:  Perhaps you need a different "DateStyle" setting.
+WANT
+)"
+check pg 'SET DateStyle = '\''YMD'\''; SELECT date '\''99-01-08'\'', date '\''1/8/1999'\''' "$(cat <<'WANT'
+ERROR:  date/time field value out of range: "1/8/1999"
+LINE 1: ...T DateStyle = 'YMD'; SELECT date '99-01-08', date '1/8/1999'
+                                                             ^
+HINT:  Perhaps you need a different "DateStyle" setting.
+WANT
+)"
+check pg 'SELECT timestamp '\''infinity'\'' = timestamp '\''+infinity'\'', date '\''tomorrow'\'' - date '\''today'\'', timestamptz '\''2001-09-22T18:19:20'\''' "$(cat <<'WANT'
+ ?column? | ?column? |         timestamptz          
+----------+----------+------------------------------
+ t        |        1 | Sat Sep 22 18:19:20 2001 PDT
+(1 row)
+WANT
+)"
+check pg 'SET DateStyle = '\''SQL, DMY'\''; SELECT '\''10/2/1997'\''::date, '\''1997-02-10 17:32:01'\''::timestamptz; SHOW DateStyle' "$(cat <<'WANT'
+    date    |       timestamptz       
+------------+-------------------------
+ 10/02/1997 | 10/02/1997 17:32:01 PST
+(1 row)
+
+ DateStyle 
+-----------
+ SQL, DMY
+(1 row)
+WANT
+)"
+check pg 'SET DateStyle = '\''German'\''; SHOW DateStyle; SELECT '\''1997-02-10 17:32:01'\''::timestamptz' "$(cat <<'WANT'
+  DateStyle  
+-------------
+ German, DMY
+(1 row)
+
+       timestamptz       
+-------------------------
+ 10.02.1997 17:32:01 PST
+(1 row)
+WANT
+)"
+check pg 'SET DateStyle = '\''foo'\''' "$(cat <<'WANT'
+ERROR:  invalid value for parameter "DateStyle": "foo"
+DETAIL:  Unrecognized key word: "foo".
+WANT
+)"
+check pg 'SET DateStyle = '\''ISO, Postgres'\''' "$(cat <<'WANT'
+ERROR:  invalid value for parameter "DateStyle": "ISO, Postgres"
+DETAIL:  Conflicting "DateStyle" specifications.
+WANT
+)"
+check pg 'SET IntervalStyle = sql_standard; SELECT interval '\''-1 day -02:03:04'\'', interval '\''1 year 2 mons'\''' "$(cat <<'WANT'
+  interval  | interval 
+------------+----------
+ -1 2:03:04 | 1-2
+(1 row)
+WANT
+)"
+check pg 'SET IntervalStyle = iso_8601; SELECT interval '\''1 year 2 mons 3 days 04:05:06.5'\'', interval '\''0'\''' "$(cat <<'WANT'
+     interval     | interval 
+------------------+----------
+ P1Y2M3DT4H5M6.5S | PT0S
+(1 row)
+WANT
+)"
+check pg 'SET IntervalStyle = foo' "$(cat <<'WANT'
+ERROR:  invalid value for parameter "IntervalStyle": "foo"
+HINT:  Available values: postgres, postgres_verbose, sql_standard, iso_8601.
+WANT
+)"
+check pg 'SET extra_float_digits = 0; SELECT sinh(1::float8), 0.1::float4, 1e100::float8' "$(cat <<'WANT'
+      sinh       | float4 | float8 
+-----------------+--------+--------
+ 1.1752011936438 |    0.1 | 1e+100
+(1 row)
+WANT
+)"
+check pg 'SET extra_float_digits = 4' "$(cat <<'WANT'
+ERROR:  4 is outside the valid range for parameter "extra_float_digits" (-15 .. 3)
+WANT
+)"
+check pg 'RESET DateStyle; SHOW DateStyle; SELECT '\''1997-02-10'\''::date' "$(cat <<'WANT'
+   DateStyle   
+---------------
+ Postgres, MDY
+(1 row)
+
+    date    
+------------
+ 02-10-1997
+(1 row)
+WANT
+)"
+
+check pg 'BEGIN; SET LOCAL TimeZone = '\''UTC'\''; SELECT '\''1997-02-10 17:32:01'\''::timestamptz; COMMIT; SHOW TimeZone' "$(cat <<'WANT'
+         timestamptz          
+------------------------------
+ Mon Feb 10 17:32:01 1997 UTC
+(1 row)
+
+ TimeZone 
+----------
+ PST8PDT
+(1 row)
+WANT
+)"
+check pg 'SET LOCAL DateStyle = '\''ISO'\''; SHOW DateStyle' "$(cat <<'WANT'
+ DateStyle 
+-----------
+ ISO, MDY
+(1 row)
+WANT
+)"
+check pg 'BEGIN; SET DateStyle = '\''German'\''; ROLLBACK; SELECT '\''1997-02-10'\''::date' "$(cat <<'WANT'
+    date    
+------------
+ 02-10-1997
+(1 row)
+WANT
+)"
+check pg 'SELECT timezone('\''PDT'\'', timestamptz '\''1997-06-10 18:32:01 UTC'\''), timestamptz '\''2005-04-02 12:00 UTC'\'' AT TIME ZONE '\''MSK'\''' "$(cat <<'WANT'
+         timezone         |         timezone         
+--------------------------+--------------------------
+ Tue Jun 10 11:32:01 1997 | Sat Apr 02 15:00:00 2005
+(1 row)
+WANT
+)"
+check pg 'SELECT make_timestamptz(2010, 2, 27, 3, 45, 0, '\''+1:'\''), make_timestamptz(2010, 2, 27, 3, 45, 0, '\''EST5EDT'\''), make_timestamptz(1973, 07, 15, 08, 15, 55.33, '\''+2'\'')' "$(cat <<'WANT'
+       make_timestamptz       |       make_timestamptz       |        make_timestamptz         
+------------------------------+------------------------------+---------------------------------
+ Fri Feb 26 18:45:00 2010 PST | Sat Feb 27 00:45:00 2010 PST | Sat Jul 14 23:15:55.33 1973 PDT
+(1 row)
+WANT
+)"
+check pg 'SELECT make_timestamptz(2010, 2, 27, 3, 45, 0, '\''2'\'')' "$(cat <<'WANT'
+ERROR:  invalid input syntax for type numeric time zone: "2"
+HINT:  Numeric time zones must have "-" or "+" as first character.
+WANT
+)"
+check pg 'SELECT make_timestamptz(2010, 2, 27, 3, 45, 0, '\''+16'\'')' "$(cat <<'WANT'
+ERROR:  numeric time zone "+16" out of range
+WANT
+)"
+check pg 'SELECT to_char(timestamptz '\''2010-02-27 03:45'\'', '\''tzh:tzm TZH TZ OF'\''), to_char(interval '\''-13 months'\'', '\''RM|rm'\'')' "$(cat <<'WANT'
+      to_char       |  to_char  
+--------------------+-----------
+ -08:00 -08 PST -08 | XII |xii 
+(1 row)
+WANT
+)"
+check pg 'SELECT EXTRACT(CENTURY FROM CURRENT_DATE) >= 21, LOCALTIMESTAMP(0) IS NOT NULL, pg_sleep(0.01)' "$(cat <<'WANT'
+ ?column? | ?column? | pg_sleep 
+----------+----------+----------
+ t        | t        | 
+(1 row)
+WANT
+)"
+check pg 'SELECT -('\''-2147483648 days'\''::interval)' "$(cat <<'WANT'
+ERROR:  interval out of range
+WANT
+)"
+check pg 'SELECT interval '\''2562047788:00:54.775807'\'' second(2)' "$(cat <<'WANT'
+ERROR:  interval out of range
+LINE 1: SELECT interval '2562047788:00:54.775807' second(2)
+                        ^
+WANT
+)"
+check pg 'SELECT '\''infinity'\''::interval::interval day to minute, '\''-infinity'\''::interval::interval year' "$(cat <<'WANT'
+ interval | interval  
+----------+-----------
+ infinity | -infinity
+(1 row)
+WANT
+)"
+check pg 'SELECT round(avg(x), 2), array_to_json(array_agg(x)) FROM (VALUES (1), (2), (4)) v(x)' "$(cat <<'WANT'
+ round | array_to_json 
+-------+---------------
+  2.33 | [1,2,4]
+(1 row)
+WANT
+)"
+
+echo ""
+echo "  $PASS/$TOTAL passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

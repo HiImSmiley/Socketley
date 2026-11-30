@@ -589,11 +589,13 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         out = std::move(l);
         return true;
     }
+    // The arguments are where the call is: round(avg(x), 2) in a select list takes the aggregate, a function in FROM
+    // does not.
     std::vector<bound::expr_ptr> args;
     for (const auto& a : f.args)
     {
         bound::expr_ptr b;
-        if (!expr(*a, sc, place::function_args, b))
+        if (!expr(*a, sc, p, b))
             return false;
         args.push_back(std::move(b));
     }
@@ -1221,6 +1223,7 @@ int figure_name(const ast::expr& e, std::string& name)
         }
         return 0;
     }
+    case K::at_time_zone: name = "timezone"; return 2;   // the grammar's timezone() call
     case K::array: name = "array"; return 2;
     case K::row: name = "row"; return 2;
     case K::collate: return figure_name(*static_cast<const ast::collate_expr&>(e).arg, name);
