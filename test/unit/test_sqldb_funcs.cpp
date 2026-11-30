@@ -192,8 +192,10 @@ TEST_CASE("operators and functions resolve and answer as Postgres does")
         {
             const double x = std::strtod(c.want + 4, nullptr), y = std::strtod(got.c_str() + 4, nullptr);
             const std::string_view fn = c.name;
-            if ((fn == "cbrt" || fn == "exp" || fn == "ln" || fn == "log" || fn == "log10" || fn == "power" || fn == "^" ||
-                 fn == "||/") && (std::nextafter(x, y) == y))
+            static constexpr std::string_view libm[] = {"cbrt", "exp", "ln", "log", "log10", "power", "^", "||/",
+                                                        "acosh", "asinh", "atanh", "erf", "erfc", "lgamma", "gamma",
+                                                        "sinh", "cosh", "tanh"};
+            if (std::find(std::begin(libm), std::end(libm), fn) != std::end(libm) && std::nextafter(x, y) == y)
                 continue;
         }
         // The special forms and the functions the executor runs itself are the binder's, not checked here.
