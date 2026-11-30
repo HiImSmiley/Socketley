@@ -4,6 +4,7 @@
 // driver resumes it where it stopped, and each yield hands the batch up to the operator that asked by symmetric
 // transfer.  An operator yields nullptr at the end of a round; a nested loop's inner side is resumed for the next
 // round after its outer row changed, so its coroutine and its buffers are made once.
+#include <array>
 #include <coroutine>
 #include <cstring>
 #include <functional>
@@ -231,8 +232,13 @@ private:
 struct evaluator
 {
     std::vector<column> regs;
-    std::vector<std::vector<uint64_t>> masks;   // the mask stack, 4 words a level
     arena scratch;                             // what the registers' bytes point into, cleared per batch
+    // Where a run that waited goes on: its program, the instruction and row, the mask stack then.  The registers
+    // and the scratch keep what the run computed before, so a wait costs no work done twice (and no sequence values).
+    const program* resume_prog{nullptr};
+    size_t resume_pc{SIZE_MAX};
+    uint16_t resume_row{0};
+    std::vector<std::array<uint64_t, 4>> resume_masks;
 };
 
 enum class eval_status : uint8_t { ok, wait, error };

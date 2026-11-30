@@ -167,7 +167,7 @@ struct fixture
     db::bind_context bcx;
     db::zone utc;
     test_host host{store};
-    db::oid seq_oid{0};
+    db::oid seq_oid{0}, seq2_oid{0};
     db::tree_id seq_tree{0};
 
     explicit fixture(double wait_chance)
@@ -243,6 +243,16 @@ struct fixture
         auto st = table("s", {sid, col("v", 2, txt)});
         st.indexes.push_back(index("s_pkey", next++, {1}, true, true));
         db::catalog::put_relation(st, ch);
+        // s2(id DEFAULT nextval(<s2_id_seq>), v), a sequence without a bound near.
+        seq2_oid = next++;
+        db::sequence_desc sd2;
+        sd2.type = i8;
+        host.seqs[static_cast<uint32_t>(seq2_oid)] = test_host::seq{db::catalog::tree_of(seq2_oid), sd2, "s2_id_seq"};
+        auto s2id = col("id", 1, i4, true);
+        s2id.default_sql = "nextval(" + std::to_string(seq2_oid) + ")";
+        auto s2 = table("s2", {s2id, col("v", 2, txt)});
+        s2.indexes.push_back(index("s2_pkey", next++, {1}, true, true));
+        db::catalog::put_relation(s2, ch);
         auto nk = table("nk", {col("a", 1, i4), col("b", 2, txt)});
         nk.hidden_key = true;
         nk.rowid_state = db::catalog::tree_of(next++);
@@ -666,6 +676,10 @@ TEST_CASE("sequences give each value once, from blocks reserved before they are 
         CHECK(f.run("DELETE FROM nk WHERE b IS NULL") == "DELETE 1");
         CHECK(f.run("SELECT * FROM nk") == "1|x\n2|z");
         CHECK(f.run("SELECT current_setting('work_mem'), current_setting('nope', true)") == "64MB|NULL");
+        // A batch needs more values than a block holds: the evaluation goes on at the row that waited, so every
+        // value is used once and the insert ends.
+        CHECK(f.run("INSERT INTO s2 (v) SELECT 'x' FROM generate_series(1, 600)") == "INSERT 0 600");
+        CHECK(f.run("SELECT count(*), min(id), max(id), count(DISTINCT id) FROM s2") == "600|1|600|600");
     }
 }
 

@@ -26,11 +26,11 @@ mask all_rows(uint16_t rows)
     return m;
 }
 
-// For each row of the top mask.
+// For each row of the top mask, from `from` on.
 template <typename F>
-void each(const mask& m, uint16_t rows, F&& f)
+void each(const mask& m, uint16_t rows, uint16_t from, F&& f)
 {
-    for (uint16_t i = 0; i < rows; ++i)
+    for (uint16_t i = from; i < rows; ++i)
         if (on(m, i))
             f(i);
 }
@@ -168,8 +168,23 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         ev.regs.resize(p.regs.size());
     for (size_t r = 0; r < p.regs.size(); ++r)
         ev.regs[r].type = p.regs[r];
-    ev.scratch.clear();
+    // A run that waited goes on where it stopped; any other starts afresh.
+    const bool resuming = ev.resume_prog == &p && ev.resume_pc != SIZE_MAX;
+    const size_t start = resuming ? ev.resume_pc : 0;
     std::vector<mask> masks{all_rows(rows)};
+    if (resuming)
+        masks = ev.resume_masks;
+    else
+        ev.scratch.clear();
+    ev.resume_prog = nullptr;
+    ev.resume_pc = SIZE_MAX;
+    // Waiting at instruction `pc`, row `row`: what to go on from.
+    const auto park = [&](size_t pc, uint16_t row) {
+        ev.resume_prog = &p;
+        ev.resume_pc = pc;
+        ev.resume_row = row;
+        ev.resume_masks = masks;
+    };
     eval_context cx = e.cx;
     cx.out = &ev.scratch;
     // A function that waits on the session calls this, which wakes the operator armed on it.
@@ -185,8 +200,10 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
     std::vector<datum> args;
     std::vector<bool> anulls;
     std::vector<type_oid> atypes;
-    for (const instruction& in : p.code)
+    for (size_t pc = start; pc < p.code.size(); ++pc)
     {
+        const instruction& in = p.code[pc];
+        const uint16_t first_row = resuming && pc == start ? ev.resume_row : 0;
         const mask& m = masks.back();
         column& dst = ev.regs[in.a];
         switch (in.op)
@@ -194,7 +211,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         case opcode::column:
         {
             const column& src = input->cols[in.b];
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 dst.values[i] = src.values[i];
                 dst.set_null(i, src.null(i));
             });
@@ -227,7 +244,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 v = p.constants[in.b].first;
                 null = p.constants[in.b].second;
             }
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 dst.values[i] = v;
                 dst.set_null(i, null);
             });
@@ -240,9 +257,11 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             for (const reg a : in.args)
                 atypes.push_back(p.regs[a].oid);
             bool failed = false;
-            each(m, rows, [&](uint16_t i) {
+            uint16_t at_row = 0;
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (failed)
                     return;
+                at_row = i;
                 args.clear();
                 anulls.clear();
                 for (const reg a : in.args)
@@ -268,6 +287,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 if (err.sqlstate == "!wait")
                 {
                     e.pending_host = true;
+                    park(pc, at_row);
                     return eval_status::wait;
                 }
                 e.fail(err);
@@ -280,7 +300,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             const column& src = ev.regs[in.b];
             const type_oid from = p.regs[in.b].oid;
             bool failed = false;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (failed)
                     return;
                 dst.set_null(i, src.null(i));
@@ -310,7 +330,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         {
             const column &x = ev.regs[in.b], &y = ev.regs[in.c];
             const type_oid t = in.type.oid;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (x.null(i) || y.null(i))
                     return put_bool(dst, i, -1);
                 const int c = compare(t, x.values[i], y.values[i]);
@@ -340,7 +360,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             }
             const type_oid tt[2] = {in.type.oid, in.type.oid};
             bool failed = false;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (failed)
                     return;
                 datum av[2] = {ev.regs[in.b].values[i], unary ? datum{} : ev.regs[in.c].values[i]};
@@ -369,7 +389,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         {
             const column &x = ev.regs[in.b], &y = ev.regs[in.c];
             const bool is_and = in.op == opcode::and_;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 const int a = truth(x, i), b = truth(y, i);
                 int r;
                 if (is_and)
@@ -383,7 +403,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         case opcode::not_:
         {
             const column& x = ev.regs[in.b];
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 const int a = truth(x, i);
                 put_bool(dst, i, a < 0 ? -1 : 1 - a);
             });
@@ -399,7 +419,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         case opcode::is_not_unknown:
         {
             const column& x = ev.regs[in.b];
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 bool r = false;
                 switch (in.op)
                 {
@@ -422,7 +442,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             const column &x = ev.regs[in.b], &y = ev.regs[in.c];
             const type_oid tt[2] = {p.regs[in.b].oid, p.regs[in.c].oid};
             bool failed = false;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (failed)
                     return;
                 bool distinct;
@@ -456,7 +476,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         {
             const column& x = ev.regs[in.a];
             mask n{};
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 const bool keep = in.op == opcode::mask_true ? truth(x, i) == 1
                                 : in.op == opcode::mask_not_true ? truth(x, i) != 1 : x.null(i);
                 if (keep)
@@ -473,7 +493,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         case opcode::copy:
         {
             const column& src = ev.regs[in.b];
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 dst.values[i] = src.values[i];
                 dst.set_null(i, src.null(i));
             });
@@ -485,7 +505,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             const column& x = ev.regs[in.b];
             const bool all = in.d == 1;
             bool failed = false;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (failed)
                     return;
                 if (x.null(i))
@@ -545,7 +565,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             const type_info* ai = type_of(p.regs[in.c].oid);
             const type_oid elem = ai ? ai->element : 0;
             bool failed = false;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (failed)
                     return;
                 if (x.null(i) || arr.null(i))
@@ -607,7 +627,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 sub_arrays = sub_arrays || (ri && ri->cat == category::array);
             }
             bool failed = false;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (failed)
                     return;
                 array_value v;
@@ -680,7 +700,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             const column &base = ev.regs[in.b], &lo = ev.regs[in.c];
             const bool slice = in.d != UINT32_MAX;
             const type_oid bt = p.regs[in.b].oid;
-            each(m, rows, [&](uint16_t i) {
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (base.null(i) || lo.null(i) || (slice && ev.regs[in.d].null(i)))
                     return dst.set_null(i, true);
                 if (bt == types::jsonb)
@@ -755,9 +775,11 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         case opcode::subplan_array:
         {
             bool waiting = false, failed = false;
-            each(m, rows, [&](uint16_t i) {
+            uint16_t wait_row = 0;
+            each(m, rows, first_row, [&](uint16_t i) {
                 if (waiting || failed)
                     return;
+                wait_row = i;
                 row_ref argrow;
                 for (const reg r : in.args)
                 {
@@ -902,7 +924,10 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 return eval_status::error;
             }
             if (waiting)
+            {
+                park(pc, wait_row);
                 return eval_status::wait;
+            }
             break;
         }
         case opcode::like:
