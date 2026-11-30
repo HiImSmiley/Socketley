@@ -121,6 +121,7 @@ struct account
     bool known{false};
     std::string scram_sha256;    // crypto/sasl's scram_text form, empty when the account has none
     bool password_hash{false};   // a cleartext password can be checked (scrypt line, idp token)
+    bool trust{false};           // signed in by the name alone (Postgres' trust method)
 };
 
 // The connection a session runs on and the runtime around it.

@@ -1240,6 +1240,12 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         p->p = std::move(np);
         p->made_at = cat.get();
     }
+    if (p->q && (p->q->cmd == query::command::insert || p->q->cmd == query::command::update))
+        if (db_error e = room_to_write(); !e.sqlstate.empty())
+        {
+            m_txn->abort_with(e);
+            return done(e, {});
+        }
     if (send_columns && !p->shape.columns.empty())
         out.columns(p->shape.columns);
     m_work = std::make_unique<work>();
@@ -1883,6 +1889,9 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
         return done(db_error{"0A000", "COPY to or from a file or a program is not supported: use STDIN or STDOUT, as "
                                       "psql's \\copy does"},
                     {});
+    if (s.from)
+        if (db_error e = room_to_write(); !e.sqlstate.empty())
+            return done(e, {});
     // The relation first, then the options, then the columns, as Postgres' DoCopy meets them.
     copy_options opts;
     db_error oe;
@@ -2076,6 +2085,13 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         return done(e, {});
     if (m_txn->read_only())
         return done(db_error{"25006", "cannot execute DDL in a read-only transaction"}, {});
+    // What frees room (DROP, TRUNCATE) and a comment run past --max-bytes; what makes or changes does not.
+    if (s.kind != ast::stmt_kind::drop && s.kind != ast::stmt_kind::truncate && s.kind != ast::stmt_kind::comment)
+        if (db_error e = room_to_write(); !e.sqlstate.empty())
+        {
+            m_txn->abort_with(e);
+            return done(e, {});
+        }
     if (m_temp_name.empty())
         m_temp_name = "pg_temp_" + std::to_string(m_engine.next_temp());
     auto before = catalog_for_statement();
@@ -2507,6 +2523,18 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
         m_work = std::move(*saved);
         done(e, c->rows, std::move(tag));
     });
+}
+
+db_error db_session::room_to_write() const
+{
+    const uint64_t cap = m_engine.options().max_bytes;
+    const disk_store* st = m_engine.store_if();
+    if (!cap || !st || st->bytes() <= cap)
+        return {};
+    db_error e{"53100", "could not write: the database holds " + std::to_string(st->bytes()) +
+                            " bytes on the disk, past --max-bytes " + std::to_string(cap)};
+    e.hint = "DELETE, TRUNCATE or DROP what is not needed; the room comes back with the next checkpoint.";
+    return e;
 }
 
 void db_session::run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done)

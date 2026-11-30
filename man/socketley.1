@@ -27945,6 +27945,23 @@ The most a transaction may write; past it the statement ends with SQLSTATE
 54000.
 1G unless given.
 .TP
+.BI \-\-max\-bytes " size"
+The disk the database may take, its page file and the log since the last
+checkpoint.
+Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with
+SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room
+comes back with the next checkpoint.
+No bound unless given.
+.TP
+.B \-\-anonymous
+A connection over the unix socket or loopback signs in by the user name it
+sends, with no password, as Postgres' trust method lets it in; remote
+connections still sign in with a password from
+.BR \-\-users .
+Without
+.B \-\-users
+the local sessions are all superusers.
+.TP
 .BI \-\-users " file"
 The accounts, as
 .B socketley sql passwd

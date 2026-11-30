@@ -125,6 +125,8 @@ pg::account client_link::account_of(std::string_view u)
     const std::string* scram = run.m_users.scram_of(u, false);
     a.known = hash || scram;
     a.password_hash = hash != nullptr;
+    // --anonymous: this machine's connections need no password, as Postgres' trust method lets them in.
+    a.trust = run.m_owner.get_anonymous() && local;
     if (scram)
         a.scram_sha256 = *scram;
     return a;
@@ -278,7 +280,8 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     w.client = addr;
     w.peer = peer;
     w.local = local;
-    w.admin = run.m_users.is_admin(u);
+    // Without --users an anonymous runtime has no accounts to tell admins by: its local sessions are all admins.
+    w.admin = run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && local && run.m_owner.get_users_path().empty());
     w.id = number;
     auto e = std::make_unique<sql_session>(run, std::move(w));
     // A notification reaches the protocol's session of this connection while it lives.
@@ -391,6 +394,7 @@ bool sql_run::start(std::string& why)
         eo.cache_bytes = m_owner.get_cache_bytes();
     if (m_owner.get_max_tx_bytes())
         eo.max_tx_bytes = m_owner.get_max_tx_bytes();
+    eo.max_bytes = m_owner.get_max_bytes();
     eo.temp_dir = eo.dir + "/tmp";
     std::error_code ec;
     std::filesystem::create_directories(eo.temp_dir, ec);
@@ -760,7 +764,10 @@ void sql_run::refresh_files()
 void sql_run::tick()
 {
     if (m_db)
+    {
+        m_db->set_max_bytes(m_owner.get_max_bytes());
         m_db->tick();
+    }
     const auto now = clock::now();
     if (now >= m_next_refresh)
     {

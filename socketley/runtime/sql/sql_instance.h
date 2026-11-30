@@ -57,6 +57,12 @@ public:
     // --max-tx-bytes: a transaction's write set past it ends with 54000, 0 for 1 GiB.
     void set_max_tx_bytes(uint64_t b) { m_max_tx_bytes = b; }
     uint64_t get_max_tx_bytes() const { return m_max_tx_bytes; }
+    // --max-bytes: past it the database's files take no more writes (53100) until deletes free room; 0 for no bound.
+    void set_max_bytes(uint64_t b) { m_max_bytes = b; }
+    uint64_t get_max_bytes() const { return m_max_bytes; }
+    // --anonymous: a connection over the Unix socket or loopback signs in by its name alone.
+    void set_anonymous(bool on) { m_anonymous = on; }
+    bool get_anonymous() const { return m_anonymous; }
 
     socketley::sql::sql_run* run() const { return m_run.get(); }
 
@@ -85,7 +91,8 @@ private:
     uint32_t m_query_timeout_s{0};
     uint32_t m_slow_ms{1000};
     std::string m_dir, m_fsync{"always"};
-    uint64_t m_cache_bytes{0}, m_max_tx_bytes{0};
+    uint64_t m_cache_bytes{0}, m_max_tx_bytes{0}, m_max_bytes{0};
+    bool m_anonymous{false};
 
     socketley::run_holder<socketley::sql::sql_run> m_run;
 };

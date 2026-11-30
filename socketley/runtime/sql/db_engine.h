@@ -29,6 +29,7 @@ struct engine_options
     bool sync_each_commit{true};            // --fsync always (off: answers do not wait for the disk)
     uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes
     std::string temp_dir;                   // where sorts and hashes spill
+    uint64_t max_bytes{0};                  // --max-bytes: past it writes are refused (53100), 0 for no bound
 };
 
 class db_engine
@@ -88,6 +89,8 @@ public:
     // LISTEN and NOTIFY between the sessions of the process.
     notify_hub& notifications() { return m_notify; }
     const engine_options& options() const { return m_opt; }
+    // --max-bytes as an edit changes it while the database runs.
+    void set_max_bytes(uint64_t b) { m_opt.max_bytes = b; }
     // The ring the store and the spill files use; null for plain calls (tests).
     socketley::file_io* io() const { return m_io; }
     uint64_t new_session() { return ++m_sessions; }

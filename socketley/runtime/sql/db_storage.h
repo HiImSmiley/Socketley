@@ -71,6 +71,8 @@ public:
     uint64_t commits() const { return m_commits; }
     uint64_t checkpoints() const { return m_checkpoints; }
     uint64_t wal_end() const { return m_wal.end(); }
+    // What the database takes on the disk: the page file and the log a recovery would read.
+    uint64_t bytes() const { return (m_pool ? uint64_t(m_pool->file_pages()) * page_size : 0) + (m_wal.end() - m_ckpt_lsn); }
     const buffer_pool& pool() const { return *m_pool; }
     const root& published() const { return m_versions->current(); }
 

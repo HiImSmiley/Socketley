@@ -366,6 +366,8 @@ void server_session::begin_auth()
             return signed_in_as("cert");
     }
     const account a = m_io.account_of(m_user);
+    if (a.trust)
+        return signed_in_as("trust");
     sasl::scram_credential scram;
     const bool has_scram = a.known && !a.scram_sha256.empty() && sasl::scram_parse(a.scram_sha256, scram);
     m_out.clear();

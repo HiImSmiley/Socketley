@@ -4413,6 +4413,22 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
             sq->set_max_tx_bytes(bytes);
             return 0;
         }
+        // The disk the database may take, as stream's and search's --max-bytes bound theirs.
+        case fnv1a("--max-bytes"):
+        {
+            size_t bytes = 0;
+            if (next.empty() || !parse_size_suffix(next, bytes) || bytes < (1u << 20))
+            {
+                flag_out() << "--max-bytes requires a size of 1M or more, such as 10G\n";
+                return 1;
+            }
+            ++i;
+            sq->set_max_bytes(bytes);
+            return 0;
+        }
+        case fnv1a("--anonymous"):
+            sq->set_anonymous(true);
+            return 0;
     }
     return -1;
 }

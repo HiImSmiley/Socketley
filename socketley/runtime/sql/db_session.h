@@ -108,6 +108,8 @@ private:
     void run_internal_tag(const std::string& sql, bool superuser, std::function<void(db_error, uint64_t, std::string)> done);
     // CREATE TABLE ... AS SELECT: the table made from the query's columns, then filled by it.
     void run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done);
+    // 53100 when the database's files are past --max-bytes, for a statement that would add to them.
+    db_error room_to_write() const;
 
     // The transaction a statement runs in: the open one, or one begun for it (implicit).
     db_error ensure_txn();

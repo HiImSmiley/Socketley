@@ -359,6 +359,10 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
         sq.set_cache_bytes(cfg.sql_cache);
     if (asked("max_tx_bytes", cfg.sql_max_tx_bytes != 0))
         sq.set_max_tx_bytes(cfg.sql_max_tx_bytes);
+    if (asked("max_bytes", cfg.sql_max_bytes > 0))
+        sq.set_max_bytes(cfg.sql_max_bytes);
+    if (asked("anonymous", cfg.sql_anonymous))
+        sq.set_anonymous(cfg.sql_anonymous);
     if (asked("idp", !cfg.idp.empty()))
         sq.set_idp(cfg.idp);
     if (asked("idp_audience", !cfg.idp_audience.empty()))
@@ -967,6 +971,10 @@ void apply_live_config(runtime_instance& rt, const runtime_config& cfg)
         stg.set_max_bytes(cfg.storage_max_bytes);
         stg.set_shares(cfg.storage_shares);
     }
+
+    // sql's disk bound is taken at the database's next tick, so an edit moves it under a serving runtime.
+    if (rt.get_type() == runtime_sql)
+        static_cast<sql_instance&>(rt).set_max_bytes(cfg.sql_max_bytes);
 
     // The setters above write fields the hot paths do not read; this is what
     // makes them true for a runtime that is already serving.
