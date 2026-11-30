@@ -1,0 +1,116 @@
+#pragma once
+// date, time, timestamp, timestamptz and interval as Postgres keeps, reads, writes and computes them (plan sqldb_P61
+// 8.8, 6.3): days and microseconds since 2000-01-01, time zones from the system's tzdata (with the POSIX rule of
+// its last line for the years after its transitions), DateStyle ISO with MDY and IntervalStyle postgres.
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "db_types.h"
+
+namespace socketley::sql::db
+{
+
+// A zone's offsets: its transitions, then the rule for the years after them.
+struct tz_rules
+{
+    struct type
+    {
+        int32_t offset;   // seconds east of UTC
+        bool dst;
+        std::string abbr;
+    };
+    std::vector<int64_t> at;       // transition instants, UTC seconds, ascending
+    std::vector<uint8_t> to;       // the type each one switches to
+    std::vector<type> types;
+    // The POSIX TZ rule after the last transition.
+    struct posix
+    {
+        bool present{false};
+        type std, dst;
+        bool has_dst{false};
+        struct rule
+        {
+            char kind;             // 'M' month.week.day, 'J' julian 1-365, 'D' day 0-365
+            int month, week, day;  // for 'M'; day alone for 'J' and 'D'
+            int32_t time;          // seconds after local midnight
+        } start{}, end{};
+    } tail;
+};
+
+namespace dt
+{
+
+inline constexpr int64_t usecs_per_day = 86400000000LL;
+inline constexpr int64_t usecs_per_sec = 1000000LL;
+inline constexpr int32_t date_neg_inf = INT32_MIN, date_pos_inf = INT32_MAX;
+inline constexpr int64_t ts_neg_inf = INT64_MIN, ts_pos_inf = INT64_MAX;
+
+struct ymd
+{
+    int64_t y;   // astronomical: 0 is 1 BC
+    int m, d;
+};
+// Days since 2000-01-01 of a date, and back.
+int64_t days_of(int64_t y, int m, int d);
+ymd ymd_of(int64_t days);
+bool valid_date(int64_t y, int m, int d);
+
+// UTC, a fixed offset, or a name of the system's tzdata; an offset as a TimeZone setting reads it (POSIX: west of UTC
+// positive), or with `posix_sign` false as a value's suffix does (east positive).
+bool load_zone(std::string_view name, zone& out);
+bool load_zone(std::string_view name, zone& out, bool posix_sign);
+// The offset in seconds east of UTC at a UTC instant (seconds since 1970), with its abbreviation.
+int32_t utc_offset(const zone& z, int64_t utc_secs, std::string* abbr = nullptr, bool* dst = nullptr);
+// The UTC instant of a local time in the zone: in a spring-forward gap as if before the jump, in a fall-back overlap
+// the later instant (Postgres' rules).
+int64_t local_to_utc(const zone& z, int64_t local_secs);
+
+// ── text ────────────────────────────────────────────────────────────────────
+enum class what : uint8_t { date, time, timestamp, timestamptz };
+// The input functions: days for a date, else microseconds (since midnight for time, since 2000-01-01 for the
+// timestamps, UTC for timestamptz).  `precision` -1 for none; `now_us` for now, today and the like.
+bool parse(std::string_view s, what w, const zone* tz, int64_t now_us, int32_t precision, int64_t& out, db_error& err);
+bool parse_interval(std::string_view s, int32_t typmod, interval_v& out, db_error& err);
+
+std::string date_text(int32_t days);
+std::string time_text(int64_t us);
+std::string timestamp_text(int64_t us);
+std::string timestamptz_text(int64_t us, const zone& z);
+std::string interval_text(const interval_v& iv);
+
+// A time or timestamp rounded to `precision` fractional digits, half away from zero.
+int64_t round_precision(int64_t us, int32_t precision);
+// An interval held to its typmod: the fields below the range zeroed, the seconds rounded.
+interval_v apply_interval_typmod(interval_v iv, int32_t typmod);
+
+// ── arithmetic ──────────────────────────────────────────────────────────────
+// timestamp + interval: months by the calendar (the day held to the month's end), days by the calendar in `tz`
+// (null: no zone, as for timestamp), then the microseconds; false past the range (22008).
+bool add_interval(int64_t ts, const interval_v& iv, const zone* tz, int64_t& out);
+// a - b as Postgres' timestamp_mi: days and time, the hours justified into days.
+interval_v subtract(int64_t a, int64_t b);
+// Interval comparison as Postgres: months as 30 days, days as 24 hours.
+int interval_compare(const interval_v& a, const interval_v& b);
+interval_v interval_add(const interval_v& a, const interval_v& b);
+interval_v interval_neg(const interval_v& a);
+bool interval_mul(const interval_v& a, double f, interval_v& out);
+// justify_hours, justify_days, justify_interval.
+interval_v justify_hours(interval_v iv);
+interval_v justify_days(interval_v iv);
+interval_v justify_interval(interval_v iv);
+// INTERVAL's typmod from its fields as the parser writes them ("day to second") and a precision (-1 for none).
+int32_t interval_typmod(std::string_view fields, int32_t precision);
+// age(a, b): years, months and days apart by the calendar, then the time.
+interval_v age(int64_t a, int64_t b, const zone* tz);
+// date_trunc(field, ts) in `tz` (null for timestamp); false for a field it does not know (22023).
+bool trunc(std::string_view field, int64_t ts, const zone* tz, int64_t& out, db_error& err);
+// extract(field from ts) as numeric's text; `w` says what the value is.
+bool extract(std::string_view field, what w, int64_t v, const zone* tz, std::string& out, db_error& err);
+bool extract_interval(std::string_view field, const interval_v& iv, std::string& out, db_error& err);
+
+}   // namespace dt
+
+}   // namespace socketley::sql::db
