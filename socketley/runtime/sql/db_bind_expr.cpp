@@ -238,7 +238,14 @@ bool binder::regclass_oid(std::string& text, ast::loc_t loc)
             parts.back() += quoted ? c : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     const relation_desc* r = nullptr;
-    if (parts.size() == 1)
+    std::shared_ptr<const relation_desc> sys;
+    if (parts.size() == 1 || (parts.size() == 2 && (parts[0] == "pg_catalog" || parts[0] == "information_schema")))
+        sys = system_relation(parts.size() == 2 && parts[0] == "information_schema" ? information_schema_namespace
+                                                                                    : pg_catalog_namespace,
+                              parts.back());
+    if (sys)
+        r = sys.get();
+    else if (parts.size() == 1)
         r = m_cx.catalog->resolve(parts[0], m_cx.search_path);
     else if (parts.size() == 2)
     {

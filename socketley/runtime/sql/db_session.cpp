@@ -2005,7 +2005,22 @@ bool db_session::bind(std::string_view portal, std::string_view statement, std::
         if (!params[i].null)
         {
             db_error e;
-            if (!from_text({types[i], -1}, params[i].text, ps->args, d, e, &m_zone))
+            // A relation's name as regclass is its OID, found by the search path as regclassin finds it.
+            std::string text(params[i].text);
+            if (types[i] == types::regclass && !text.empty() &&
+                !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            {
+                auto cat = catalog_for_statement();
+                bind_context cx = binding(*cat);
+                bind_error be;
+                detail::binder b(cx, be);
+                if (!b.regclass_oid(text, 0))
+                {
+                    err = to_pg(be);
+                    return false;
+                }
+            }
+            if (!from_text({types[i], -1}, text, ps->args, d, e, &m_zone))
             {
                 err = to_pg(e);
                 return false;

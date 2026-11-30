@@ -413,4 +413,19 @@ TEST_CASE("the system catalogs: pg_class, pg_attribute, pg_index, information_sc
     CHECK(f.run(s, "SELECT nspname FROM pg_namespace ORDER BY nspname").rows ==
           std::vector<std::vector<std::string>>{{"information_schema"}, {"pg_catalog"}, {"public"}});
     CHECK(f.run(s, "INSERT INTO pg_class (oid) VALUES (1)").state == "42809");
+    // pgbench's question before its COPY: a regclass parameter given as a name.
+    pg::statement_shape shape;
+    pg::sql_error err;
+    const uint32_t none[1] = {0};
+    REQUIRE(s.prepare("rk", "SELECT relkind FROM pg_catalog.pg_class WHERE oid=$1::pg_catalog.regclass", none, shape, err));
+    const pg::text_value name[1] = {{false, "acc"}};
+    REQUIRE_MESSAGE(s.bind("", "rk", name, err), err.message);
+    answer a;
+    s.execute("", 0, a);
+    f.pump([&] { return a.done; });
+    CHECK(a.rows == std::vector<std::vector<std::string>>{{"r"}});
+    const pg::text_value missing[1] = {{false, "nope"}};
+    CHECK_FALSE(s.bind("", "rk", missing, err));
+    CHECK(err.sqlstate == "42P01");
+    CHECK(f.run(s, "SELECT 'pg_class'::regclass::oid").rows == std::vector<std::vector<std::string>>{{"1259"}});
 }
