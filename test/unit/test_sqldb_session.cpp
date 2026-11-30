@@ -258,3 +258,36 @@ TEST_CASE("SET and SHOW, and the database read back from its files")
     db::db_session s(*f.e, "app", "app", true);
     CHECK(f.run(s, "SELECT v FROM keep").rows == std::vector<std::vector<std::string>>{{"kept"}});
 }
+
+TEST_CASE("ADD PRIMARY KEY moves the rows of a table without one; ANALYZE counts them; VACUUM has nothing to do")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    // As pgbench -i makes its tables: rows first, the keys after.
+    REQUIRE(f.run(s, "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO acc SELECT g, 1 + g / 100, 0 FROM generate_series(1, 1000) g").state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX acc_bid ON acc (bid)").state.empty());
+    CHECK(f.run(s, "VACUUM ANALYZE acc").tags == std::vector<std::string>{"VACUUM"});
+    REQUIRE(f.run(s, "ALTER TABLE acc ADD PRIMARY KEY (aid)").state.empty());
+    CHECK(f.run(s, "SELECT bid FROM acc WHERE aid = 777").rows == std::vector<std::vector<std::string>>{{"8"}});
+    CHECK(f.run(s, "SELECT count(*) FROM acc WHERE bid = 3").rows == std::vector<std::vector<std::string>>{{"100"}});
+    CHECK(f.run(s, "INSERT INTO acc VALUES (5, 1, 0)").state == "23505");
+    CHECK(f.run(s, "UPDATE acc SET abalance = abalance + 1 WHERE aid = 5").tags == std::vector<std::string>{"UPDATE 1"});
+    CHECK(f.run(s, "SELECT count(*) FROM acc").rows == std::vector<std::vector<std::string>>{{"1000"}});
+    // A duplicate or a NULL in the new key refuses it, and the table stays as it was.
+    REQUIRE(f.run(s, "CREATE TABLE d (k int, v int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO d VALUES (1, 1), (2, 2), (1, 3)").state.empty());
+    CHECK(f.run(s, "ALTER TABLE d ADD PRIMARY KEY (k)").state == "23505");
+    REQUIRE(f.run(s, "CREATE TABLE n (k int, v int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO n VALUES (1, 1), (NULL, 2)").state.empty());
+    CHECK(f.run(s, "ALTER TABLE n ADD PRIMARY KEY (k)").state == "23502");
+    CHECK(f.run(s, "SELECT count(*) FROM d").rows == std::vector<std::vector<std::string>>{{"3"}});
+    // ANALYZE leaves the figures the planner reads: the table's rows are counted.
+    CHECK(f.run(s, "ANALYZE").tags == std::vector<std::string>{"ANALYZE"});
+    const auto plan = f.run(s, "EXPLAIN SELECT * FROM acc");
+    REQUIRE_FALSE(plan.rows.empty());
+    CHECK(plan.rows[0][0].find("rows=1000") != std::string::npos);
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    CHECK(f.run(s, "VACUUM").state == "25001");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+}

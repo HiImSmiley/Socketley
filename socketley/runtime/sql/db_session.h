@@ -70,7 +70,9 @@ private:
     void run_set(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_show(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_explain(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done);
+    void rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, std::function<void(db_error)> done);
     void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);
     // A statement of ours over the transaction (a constraint's check): `found` when it gives a row.
     void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);

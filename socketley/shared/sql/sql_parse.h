@@ -420,7 +420,7 @@ enum class stmt_kind : uint8_t
     create_table, create_index, create_sequence, create_view, create_schema,
     alter_table, alter_sequence, alter_rename, drop, truncate,
     transaction, set, reset, show, explain, prepare, execute, deallocate,
-    comment, discard, listen, notify, set_constraints, create_extension, do_,
+    comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
 };
 
 struct statement
@@ -792,6 +792,15 @@ struct comment_statement final : statement
     std::string text;
     bool null_text{false};
     comment_statement() : statement(stmt_kind::comment) {}
+};
+
+// VACUUM and ANALYZE: what they are asked to do, and the tables (with their columns), none for all.
+struct vacuum_statement final : statement
+{
+    bool vacuum{false};            // VACUUM; false for ANALYZE alone
+    bool full{false}, freeze{false}, analyze{false}, verbose{false};
+    std::vector<std::pair<qname, std::vector<std::string>>> tables;
+    vacuum_statement() : statement(stmt_kind::vacuum) {}
 };
 
 struct discard_statement final : statement

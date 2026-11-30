@@ -4634,6 +4634,68 @@ private:
         return s;
     }
 
+    statement_ptr vacuum_()
+    {
+        auto s = mk<vacuum_statement>(here());
+        s->vacuum = accept("vacuum");
+        if (!s->vacuum)
+        {
+            advance();
+            s->analyze = true;
+        }
+        const auto flag = [&](std::string_view w) {
+            if (w == "full")
+                s->full = true;
+            else if (w == "freeze")
+                s->freeze = true;
+            else if (w == "verbose")
+                s->verbose = true;
+            else if (w == "analyze" || w == "analyse")
+                s->analyze = true;
+        };
+        if (accept(tk::lparen))
+        {
+            // VACUUM (FULL, ANALYZE true, ...): each option a word with an optional value.
+            do
+            {
+                const std::string w = v();
+                advance();
+                bool on = true;
+                if (!at(tk::comma) && !at(tk::rparen))
+                {
+                    const std::string val = v();
+                    on = !(val == "false" || val == "off" || val == "0");
+                    advance();
+                }
+                if (on)
+                    flag(w);
+            } while (accept(tk::comma));
+            expect(tk::rparen);
+        }
+        else
+            for (const char* w : {"full", "freeze", "verbose", "analyze", "analyse"})
+                if (accept(w))
+                    flag(w);
+        if (s->vacuum && (accept("analyze") || accept("analyse")))
+            s->analyze = true;
+        accept("verbose");
+        if (peek() && !at(tk::semicolon))
+            do
+            {
+                std::pair<qname, std::vector<std::string>> t;
+                t.first = qualified_name();
+                if (accept(tk::lparen))
+                {
+                    do
+                        t.second.push_back(col_id());
+                    while (accept(tk::comma));
+                    expect(tk::rparen);
+                }
+                s->tables.push_back(std::move(t));
+            } while (accept(tk::comma));
+        return s;
+    }
+
     statement_ptr truncate_()
     {
         auto s = mk<truncate_statement>(here());
@@ -5075,6 +5137,8 @@ private:
             return drop_();
         if (w == "truncate")
             return truncate_();
+        if (w == "vacuum" || w == "analyze" || w == "analyse")
+            return vacuum_();
         if (w == "begin" || w == "start" || w == "commit" || w == "end" || w == "rollback" || w == "abort" ||
             w == "savepoint" || w == "release")
             return transaction_();

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <set>
 
+#include "db_stats.h"
 #include "../../shared/util/wall_clock.h"
 
 namespace socketley::sql::db
@@ -654,6 +655,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::reset: return run_set(s, std::move(done));
     case K::show: return run_show(s, std::move(done));
     case K::explain: return run_explain(s, std::move(done));
+    case K::vacuum: return run_vacuum(s, std::move(done));
     case K::discard:
     {
         m_prepared.clear();
@@ -1111,6 +1113,95 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     run_query(p, {}, *sink_keep, false, 0, [send, sink_keep](db_error e, std::string) mutable { send(e); });
 }
 
+void db_session::run_vacuum(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::vacuum_statement&>(st);
+    const std::string tag = s.vacuum ? "VACUUM" : "ANALYZE";
+    if (s.vacuum && m_explicit)
+        return done(db_error{"25001", "VACUUM cannot run inside a transaction block"}, {});
+    // The trees are copy-on-write and old versions go with their last reader: VACUUM has nothing to reclaim.
+    if (!s.analyze)
+        return done({}, tag);
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    auto cat = catalog_for_statement();
+    auto tables = std::make_shared<std::vector<std::shared_ptr<const relation_desc>>>();
+    if (s.tables.empty())
+    {
+        for (const auto& r : cat->relations())
+            if (r->k == relation_desc::kind::table && r->schema != pg_catalog_namespace)
+                tables->push_back(r);
+    }
+    else
+        for (const auto& [n, cols] : s.tables)
+        {
+            const relation_desc* r = nullptr;
+            if (n.parts.size() == 1)
+                r = cat->resolve(n.parts[0], binding(*cat).search_path);
+            else if (const schema_desc* sc = n.parts.size() == 2 ? cat->schema(n.parts[0]) : nullptr)
+                r = cat->relation(sc->id, n.parts[1]);
+            if (!r)
+                return done(db_error{"42P01", "relation \"" + n.last() + "\" does not exist"}, {});
+            for (const auto& sp : cat->relations())
+                if (sp.get() == r)
+                    tables->push_back(sp);
+        }
+    // Each table read at the latest committed state, its figures and row count then written as the DDL writes.
+    struct reading
+    {
+        snapshot at;
+        std::unique_ptr<analyze_run> run;
+    };
+    auto cur = std::make_shared<reading>();
+    auto at = std::make_shared<size_t>(0);
+    std::weak_ptr<bool> alive = m_alive;
+    auto go = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_go = go;
+    *go = [this, alive, tables, cur, at, weak_go, tag, done]() {
+        if (alive.expired())
+            return;
+        auto go = weak_go.lock();
+        for (;;)
+        {
+            if (*at >= tables->size())
+                return done({}, tag);
+            const auto& r = (*tables)[*at];
+            if (!cur->run)
+            {
+                cur->at = m_engine.store().latest();
+                cur->run = std::make_unique<analyze_run>(m_engine.store(), cur->at, r);
+            }
+            const step got = cur->run->run([this, alive, go] {
+                m_engine.later([alive, go] {
+                    if (!alive.expired())
+                        (*go)();
+                });
+            });
+            if (got == step::wait)
+                return;
+            if (got == step::error)
+                return done(db_error{"XX001", "a row of \"" + r->name + "\" does not decode"}, {});
+            std::vector<catalog_change> ch;
+            catalog::put_statistics(r->id, cur->run->result(), ch);
+            relation_desc counted = *r;
+            counted.rows = cur->run->result().rows;
+            counted.pages = static_cast<uint64_t>(cur->run->result().pages);
+            catalog::put_relation(counted, ch);
+            for (const catalog_change& c : ch)
+                if (db_error e = c.row ? m_txn->put(catalog_tree, c.key, *c.row) : m_txn->erase(catalog_tree, c.key);
+                    !e.sqlstate.empty())
+                    return done(e, {});
+            m_cat_changes.insert(m_cat_changes.end(), ch.begin(), ch.end());
+            m_cat_written = true;
+            m_cat_view.reset();
+            cur->run.reset();
+            cur->at = snapshot{};
+            ++*at;
+        }
+    };
+    (*go)();
+}
+
 // ── DDL ─────────────────────────────────────────────────────────────────────
 
 void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, std::string)> done)
@@ -1174,9 +1265,6 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
             if (!e.sqlstate.empty())
                 return done(e, {});
         }
-        for (const tree_id t : eff->dropped)
-            if (db_error e = m_txn->drop_tree(t); !e.sqlstate.empty())
-                return done(e, {});
         for (const auto& [state, v] : eff->sequence_sets)
         {
             const std::string row = sequence_state(v);
@@ -1188,11 +1276,12 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         m_cat_written = m_cat_written || !eff->changes.empty();
         m_cat_view.reset();
         // The indexes to fill and the constraints to check, one after the other, over the rows the table has.
+        auto rewrites = std::make_shared<size_t>(0);
         auto fills = std::make_shared<size_t>(0);
         auto checks = std::make_shared<size_t>(0);
         auto finish = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weak_finish = finish;
-        *finish = [this, alive, eff, fills, checks, weak_finish, done]() mutable {
+        *finish = [this, alive, eff, rewrites, fills, checks, weak_finish, done]() mutable {
             if (alive.expired())
                 return;
             auto finish = weak_finish.lock();
@@ -1200,6 +1289,15 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
                 m_txn->abort_with(e);
                 done(e, {});
             };
+            if (*rewrites < eff->rewrites.size())
+            {
+                const auto& w = eff->rewrites[(*rewrites)++];
+                return rewrite_table(w.table, w.from, [finish, fail](db_error e) mutable {
+                    if (!e.sqlstate.empty())
+                        return fail(e);
+                    (*finish)();
+                });
+            }
             if (*fills < eff->fills.size())
             {
                 const auto& f = eff->fills[(*fills)++];
@@ -1218,11 +1316,108 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
                     (*finish)();
                 });
             }
+            // The trees that go, last: a rewrite and the fills read them until here.
+            for (const tree_id t : eff->dropped)
+                if (db_error e = m_txn->drop_tree(t); !e.sqlstate.empty())
+                    return fail(e);
             done({}, eff->tag);
         };
         (*finish)();
     };
     (*step)(0);
+}
+
+void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, std::function<void(db_error)> done)
+{
+    auto cat = catalog_for_statement();
+    const relation_desc* r = table ? cat->relation(table->id) : nullptr;
+    const index_desc* pk = r ? r->primary() : nullptr;
+    if (!r || !pk)
+        return done({});
+    struct state
+    {
+        std::vector<type_ref> types, key_types;
+        std::vector<uint16_t> all, key_cols;
+        std::vector<bool> key_desc;
+        std::unique_ptr<txn_cursor> cur;
+        tree_id to{0};
+        std::string relation, pk_name;
+        std::vector<std::string> names;
+    };
+    auto st = std::make_shared<state>();
+    for (size_t i = 0; i < r->columns.size(); ++i)
+    {
+        st->types.push_back(r->columns[i].type);
+        st->all.push_back(static_cast<uint16_t>(i));
+        st->names.push_back(r->columns[i].name);
+    }
+    for (size_t k = 0; k < pk->columns.size(); ++k)
+    {
+        st->key_cols.push_back(static_cast<uint16_t>(pk->columns[k] - 1));
+        st->key_types.push_back(r->columns[static_cast<size_t>(pk->columns[k] - 1)].type);
+        st->key_desc.push_back(k < pk->desc.size() && pk->desc[k]);
+    }
+    st->cur = m_txn->scan(from, {}, false);
+    st->to = r->tree;
+    st->relation = r->name;
+    st->pk_name = pk->name;
+    std::weak_ptr<bool> alive = m_alive;
+    auto loop = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_loop = loop;
+    *loop = [this, alive, st, weak_loop, done]() {
+        if (alive.expired())
+            return;
+        auto loop = weak_loop.lock();
+        arena a;
+        std::vector<datum> vals(st->types.size()), kv(st->key_cols.size());
+        auto nulls = std::make_unique<bool[]>(st->types.size());
+        auto knulls = std::make_unique<bool[]>(st->key_cols.size());
+        for (;;)
+        {
+            std::string_view key, row;
+            const step got = st->cur->next(key, row);
+            if (got == step::wait)
+            {
+                st->cur->when_ready([this, alive, loop] {
+                    m_engine.later([alive, loop] {
+                        if (!alive.expired())
+                            (*loop)();
+                    });
+                });
+                return;
+            }
+            if (got == step::error)
+                return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
+            if (got == step::end)
+                return done({});
+            a.clear();
+            std::span<bool> ns(nulls.get(), st->types.size());
+            if (!decode_row(st->types, row, st->all, a, vals, ns))
+                return done(db_error{"XX001", "a row of \"" + st->relation + "\" does not decode"});
+            for (size_t k = 0; k < st->key_cols.size(); ++k)
+            {
+                if (ns[st->key_cols[k]])
+                    return done(db_error{"23502", "column \"" + st->names[st->key_cols[k]] + "\" of relation \"" +
+                                                      st->relation + "\" contains null values"});
+                kv[k] = vals[st->key_cols[k]];
+                knulls[k] = false;
+            }
+            std::string k;
+            const auto descs = std::make_unique<bool[]>(st->key_desc.size());
+            for (size_t i = 0; i < st->key_desc.size(); ++i)
+                descs[i] = st->key_desc[i];
+            encode_key(st->key_types, kv, std::span<const bool>(knulls.get(), st->key_cols.size()),
+                       std::span<const bool>(descs.get(), st->key_desc.size()), k);
+            // The new tree is this transaction's own: a key it already holds is a duplicate.
+            std::string seen;
+            const step dup = m_txn->get(st->to, k, seen, [] {});
+            if (dup == step::row)
+                return done(db_error{"23505", "could not create unique index \"" + st->pk_name + "\"", "Key is duplicated."});
+            if (db_error e = m_txn->put(st->to, k, std::string(row)); !e.sqlstate.empty())
+                return done(e);
+        }
+    };
+    (*loop)();
 }
 
 void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done)

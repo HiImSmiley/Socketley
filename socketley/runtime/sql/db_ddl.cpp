@@ -504,9 +504,6 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         const bool pk = c.t == ast::constraint::type::primary_key;
         if (pk && r.primary())
             return fail("42P16", "multiple primary keys for table \"" + r.name + "\" are not allowed", c.loc);
-        if (pk && existing)
-            return fail("0A000", "ADD PRIMARY KEY to a table that exists needs a table rewrite, which is not supported "
-                                 "yet", c.loc);
         if (!c.using_index.empty())
             return fail("0A000", "USING INDEX is not supported yet", c.loc);
         index_desc x;
@@ -527,6 +524,22 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         if (name_taken(r.schema, x.name) ||
             std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.name == x.name; }))
             return fail("42P07", "relation \"" + x.name + "\" already exists", c.loc);
+        if (pk && existing)
+        {
+            // The rows are kept by the new key in a tree of their own; the indexes, whose entries end with the
+            // table's key, are made again over it.  The old trees go once the rows have moved.
+            m_out.rewrites.push_back({nullptr, r.tree});
+            m_out.dropped.push_back(r.tree);
+            if (r.rowid_state)
+                m_out.dropped.push_back(r.rowid_state);
+            r.tree = m_env.create_tree();
+            for (index_desc& ix : r.indexes)
+            {
+                m_out.dropped.push_back(ix.tree);
+                ix.tree = m_env.create_tree();
+                m_out.fills.push_back({nullptr, ix.id});
+            }
+        }
         if (pk)
         {
             // The table's rows are kept by their primary key: its tree is the table's own.
@@ -1596,6 +1609,9 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
     for (auto& f : m_out.fills)
         if (!f.table)
             f.table = now;
+    for (auto& w : m_out.rewrites)
+        if (!w.table)
+            w.table = now;
     m_out.view = m_cur;
     return true;
 }

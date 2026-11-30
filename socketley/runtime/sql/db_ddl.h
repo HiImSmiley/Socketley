@@ -34,6 +34,14 @@ struct ddl_effect
         oid index{0};
     };
     std::vector<fill> fills;
+    // A table whose rows move to a tree of another key (ADD PRIMARY KEY): each row of `from` written into the
+    // table's tree under its new key, before its indexes are filled.
+    struct rewrite
+    {
+        std::shared_ptr<const relation_desc> table;
+        tree_id from{0};
+    };
+    std::vector<rewrite> rewrites;
     // A constraint added to a table with rows: every row tested before the commit (23514, 23502, 23503).
     struct validation
     {

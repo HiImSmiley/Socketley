@@ -1328,6 +1328,35 @@ public:
                 q += (i ? ", " : "") + name(s.names[i]);
             return q + (s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "");
         }
+        case stmt_kind::vacuum:
+        {
+            const auto& s = static_cast<const vacuum_statement&>(st);
+            std::string q = s.vacuum ? "VACUUM" : "ANALYZE";
+            if (s.vacuum)
+            {
+                std::string opts;
+                for (const auto& [on, w] : {std::pair{s.full, "FULL"}, std::pair{s.freeze, "FREEZE"},
+                                            std::pair{s.verbose, "VERBOSE"}, std::pair{s.analyze, "ANALYZE"}})
+                    if (on)
+                        opts += (opts.empty() ? "" : ", ") + std::string(w);
+                if (!opts.empty())
+                    q += " (" + opts + ")";
+            }
+            else if (s.verbose)
+                q += " VERBOSE";
+            for (size_t i = 0; i < s.tables.size(); ++i)
+            {
+                q += (i ? ", " : " ") + name(s.tables[i].first);
+                if (!s.tables[i].second.empty())
+                {
+                    q += " (";
+                    for (size_t k = 0; k < s.tables[i].second.size(); ++k)
+                        q += (k ? ", " : "") + ident(s.tables[i].second[k]);
+                    q += ")";
+                }
+            }
+            return q;
+        }
         case stmt_kind::truncate:
         {
             const auto& s = static_cast<const truncate_statement&>(st);
