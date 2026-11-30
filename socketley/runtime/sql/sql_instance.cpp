@@ -1,16 +1,9 @@
 #include "sql_instance.h"
 
-#include "sql_adapter.h"
 #include "sql_run.h"
 #include "../../shared/ipc/worker_protocol.h"
-#include "../../shared/net/service_mesh_defaults.h"
 
-sql_instance::sql_instance(std::string_view name) : runtime_instance(runtime_sql, name)
-{
-    m_backend_timeout_s = socketley::service_mesh_defaults::backend_timeout;
-    m_health_interval_s = socketley::service_mesh_defaults::health_interval;
-    m_health_threshold = socketley::service_mesh_defaults::health_threshold;
-}
+sql_instance::sql_instance(std::string_view name) : runtime_instance(runtime_sql, name) {}
 
 sql_instance::~sql_instance() = default;
 
@@ -25,43 +18,15 @@ bool sql_instance::protocol_of(std::string_view s, protocol& out)
     return true;
 }
 
-const char* sql_instance::pool_name(pool_mode m)
-{
-    switch (m)
-    {
-        case pool_mode::session:     return "session";
-        case pool_mode::transaction: return "transaction";
-        case pool_mode::statement:   return "statement";
-    }
-    return "session";
-}
-
-bool sql_instance::pool_of(std::string_view s, pool_mode& out)
-{
-    if (s == "session")
-        out = pool_mode::session;
-    else if (s == "transaction")
-        out = pool_mode::transaction;
-    else if (s == "statement")
-        out = pool_mode::statement;
-    else
-        return false;
-    return true;
-}
-
 std::string sql_instance::config_refusal() const
 {
-    if (m_backends.empty())
-        return "sql: give --backend, the database servers it pools: host:port, unix:/path, a runtime or @group\n";
-    for (const std::string* p : {&m_users, &m_credentials, &m_databases, &m_rules})
+    if (m_protocol != protocol::postgres)
+        return "sql: --protocol mysql is not served yet\n";
+    for (const std::string* p : {&m_users, &m_rules})
         if (!p->empty() && p->front() != '/')
-            return "sql: --users, --credentials, --databases and --rules require absolute paths\n";
+            return "sql: --users and --rules require absolute paths\n";
     if (!m_idp.empty() && m_idp_audience.empty())
         return "sql: --idp requires --idp-audience, the idp's clients whose tokens it takes\n";
-    if (m_pool_size == 0)
-        return "sql: --pool-size requires at least 1\n";
-    if (!socketley::sql::make_adapter(protocol_name(m_protocol)))
-        return std::string("sql: --protocol ") + protocol_name(m_protocol) + " is not served by this build\n";
     return {};
 }
 
@@ -136,5 +101,5 @@ uint16_t sql_instance::effective_port() const
 {
     if (get_port())
         return get_port();
-    return m_protocol == protocol::mysql ? 6033 : 6432;
+    return 5432;
 }

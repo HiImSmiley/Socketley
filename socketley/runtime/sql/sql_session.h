@@ -1,0 +1,96 @@
+#pragma once
+// One signed-in session's engine side (plan sqldb_P61 8.13): what shared/sql/pg_server hands every statement to.  It
+// judges each by --rules and on_query, measures it for top and the slow log, and runs it; until the storage of S2
+// and the planner of S3 are in, a statement with any content is answered 0A000.
+#include <sys/socket.h>
+
+#include <chrono>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+
+#include "../../shared/sql/pg_server.h"
+
+namespace socketley::sql
+{
+
+class sql_run;
+using clock = std::chrono::steady_clock;
+
+// Who a session is, as the console, the rules and the slow log name it.
+struct session_who
+{
+    std::string user, database, application;
+    std::string client;   // the peer's address as text, "local" for the unix socket
+    sockaddr_storage peer{};
+    bool local{false};
+    bool admin{false};
+    uint32_t id{0};       // the connection's number, 0 for a socketley.sql call
+};
+
+class sql_session final : public pg::executor
+{
+public:
+    sql_session(sql_run& run, session_who who);
+    ~sql_session() override;
+
+    void run(std::string_view sql, pg::result_sink& sink) override;
+    bool prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
+                 pg::statement_shape& out, pg::sql_error& err) override;
+    bool statement(std::string_view name, pg::statement_shape& out) override;
+    bool bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
+              pg::sql_error& err) override;
+    bool portal(std::string_view name, std::vector<pg::column>& out) override;
+    void execute(std::string_view portal, uint32_t max_rows, pg::result_sink& sink) override;
+    void close(char kind, std::string_view name) override;
+    void sync() override;
+    void copy_data(std::string_view bytes) override;
+    void copy_done(bool fail, std::string_view message) override;
+    char tx_status() const override { return m_tx; }
+    void cancel() override;
+
+    const session_who& who() const { return m_who; }
+    // A statement is running: since when, and the deadline a rule gave it (0 for --query-timeout).
+    bool running() const { return m_measure.to != nullptr; }
+    clock::time_point running_since() const { return m_measure.since; }
+    uint32_t timeout_ms() const { return m_timeout_ms; }
+
+private:
+    // Between the engine and the session: counts the rows, notes an error, and records the statement once finished.
+    struct measure final : pg::result_sink
+    {
+        sql_session* s{nullptr};
+        pg::result_sink* to{nullptr};
+        clock::time_point since{};
+        uint64_t rows{0};
+        bool failed{false};
+        void columns(std::span<const pg::column> cols) override { to->columns(cols); }
+        void row(std::span<const pg::text_value> values) override;
+        void complete(std::string_view tag) override { to->complete(tag); }
+        void suspended() override { to->suspended(); }
+        void empty() override { to->empty(); }
+        void notice(const pg::sql_error& n) override { to->notice(n); }
+        void error(const pg::sql_error& e) override;
+        void copy_in(uint16_t columns, bool binary) override { to->copy_in(columns, binary); }
+        void copy_out(uint16_t columns, bool binary) override { to->copy_out(columns, binary); }
+        void copy_data(std::string_view bytes) override { to->copy_data(bytes); }
+        void finished() override;
+    };
+
+    // The rules' and on_query's word on `text`; false with the refusal (42501) for one refused.
+    bool judged(std::string_view text, pg::sql_error& refusal);
+    pg::result_sink& begin(std::string_view text, pg::result_sink& sink);
+
+    sql_run& m_run;
+    session_who m_who;
+    char m_tx{'I'};
+    uint32_t m_timeout_ms{0};
+    uint8_t m_log{0};
+    uint64_t m_fingerprint{0};
+    std::string m_normalized;
+    measure m_measure;
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+};
+
+}   // namespace socketley::sql

@@ -191,7 +191,9 @@ int cli_mqtt_passwd(int argc, char** argv)
     const bool make_admin = argc == 5 && std::string_view(argv[4]) == "--admin";
     if (argc != 4 && !remove && !make_admin)
     {
-        std::cerr << command_usage::line(std::string_view(argv[1]) == "stream-passwd" ? "stream-passwd" : "mqtt-passwd");
+        std::cerr << command_usage::line(std::string_view(argv[1]) == "stream-passwd" ? "stream-passwd"
+                                         : std::string_view(argv[1]) == "sql-passwd"  ? "sql-passwd"
+                                                                                      : "mqtt-passwd");
         return 1;
     }
     const std::string path = cli_caller_path("--users", argv[2]);

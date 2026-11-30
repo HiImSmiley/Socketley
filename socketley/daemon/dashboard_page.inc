@@ -194,7 +194,7 @@ const TYPES = {
   stream: ['stream', 'Stream', 'A durable event log in topics on disk that Kafka clients and tools write and read unchanged.'],
   search: ['search', 'Search', 'Full-text search with typos, filters and facets over the Meilisearch API, for the apps that use one.'],
   mesh: ['mesh', 'Mesh', 'A private WireGuard network of your machines and devices: a coordination they join, or a node that is one.'],
-  sql: ['sql', 'SQL', 'A pooler in front of your Postgres servers: many clients share a few server connections, by session or by transaction.']
+  sql: ['sql', 'SQL', 'A SQL database of its own that psql, the Postgres drivers and the ORMs on them speak to as to Postgres.']
 };
 const ARRAYS = new Set(['backends', 'upstreams']);
 const TUNNEL_AGENT = new Set(['--to', '--join', '--offer']);
@@ -542,7 +542,7 @@ function actions(r) {
     r.type === 'stream' && on ? { icon: 'users', label: 'Share groups', full: true, fn: () => streamText(r, ['share-groups'], 'Share groups of ' + r.name, 'No share group.') } : null,
     r.type === 'stream' && on ? { icon: 'stream', label: 'Nodes', full: true, fn: () => streamText(r, ['nodes'], 'Nodes of ' + r.name, 'One node: --nodes makes a cluster.') } : null,
     r.type === 'storage' && on ? { icon: 'users', label: 'Drives', full: true, fn: () => drivesDlg(r) } : null,
-    r.type === 'sql' && on ? { icon: 'sql', label: 'Pools', full: true, fn: () => sqlDlg(r) } : null,
+    r.type === 'sql' && on ? { icon: 'sql', label: 'Sessions', full: true, fn: () => sqlDlg(r) } : null,
     r.type === 'dns' && on && shown && shown.name === n && shown.conf && (shown.conf.recursion || shown.conf.forward)
       ? { icon: 'dns', label: 'Resolver', full: true, fn: () => resolverDlg(r) } : null,
     { icon: 'edit', label: 'Edit', full: true, fn: () => editDlg(r) },
@@ -1146,37 +1146,31 @@ async function streamText(r, verb, title, empty) {
   const D = modal(title, [pre], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => D.close())], true);
 }
 
-// ─── a sql runtime's pools ──────────────────────────────────────────────────
-// What socketley <sql> pools, clients, servers, top and slow say, a tab each; the first line of each is its header.
+// ─── a sql runtime's sessions ───────────────────────────────────────────────
+// What socketley <sql> sessions, top and slow say, a tab each; the first line of each is its header.
 async function sqlDlg(r) {
   const n = r.name, V = (...w) => run('verb', n, ...w);
   const body = el('div'), tabs = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px' });
-  const L = modal('Pools of ' + n, [tabs, body], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => L.close())], true);
-  const grid = (x, empty) => {
+  const L = modal('Sessions of ' + n, [tabs, body], [el('span', { style: 'flex:1' }), btn(null, 'Close', () => L.close())], true);
+  const grid = (x, empty, act) => {
     const lines = (x.out || '').split('\n').filter(Boolean).map(l => l.split('\t'));
     const T = el('table', { class: 'mtbl' });
     if (x.code || !lines.length) { T.append(el('tr', {}, el('td', { class: 'mut', text: x.code ? (x.out || 'Could not be read').trim() : empty }))); return T; }
-    T.append(el('tr', {}, ...lines[0].map(h => el('th', { text: h }))));
-    for (const c of lines.slice(1)) T.append(el('tr', {}, ...c.map(v => el('td', { text: v }))));
+    T.append(el('tr', {}, ...lines[0].map(h => el('th', { text: h })), ...(act ? [el('th')] : [])));
+    for (const c of lines.slice(1)) T.append(el('tr', {}, ...c.map(v => el('td', { text: v })), ...(act ? [el('td', {}, act(c))] : [])));
     if (lines.length === 1) T.append(el('tr', {}, el('td', { class: 'mut', colspan: String(lines[0].length), text: empty })));
     return T;
   };
   const views = {
-    async Pools() {
-      const x = await V('pools');
-      const act = el('div', { style: 'display:flex;gap:6px;margin-bottom:8px' },
-        btn('stop', 'Pause', async () => { await V('pause'); toast('New transactions wait'); views.Pools(); }, 'sm'),
-        btn('play', 'Resume', async () => { await V('resume'); toast('Resumed'); views.Pools(); }, 'sm'),
-        btn('restart', 'Reconnect', async () => { await V('reconnect'); toast('Server connections end when next free'); views.Pools(); }, 'sm'));
-      body.replaceChildren(act, grid(x, 'No pool yet: a pool is made when its first client signs in.'));
+    async Sessions() {
+      const end = c => btn('stop', 'End', async () => { await V('kill-session', c[0]); toast('Session ended'); views.Sessions(); }, 'sm');
+      body.replaceChildren(grid(await V('sessions'), 'No client is connected.', end));
     },
-    async Clients() { body.replaceChildren(grid(await V('clients'), 'No client is connected.')); },
-    async Servers() { body.replaceChildren(grid(await V('servers'), 'No server connection is open.')); },
     async Statements() { body.replaceChildren(grid(await V('top', '50'), 'No statement has run yet.')); },
     async Slow() { body.replaceChildren(grid(await V('slow'), 'No statement took longer than --slow.')); },
   };
   for (const k of Object.keys(views)) tabs.append(btn(null, k, () => views[k](), 'sm'));
-  views.Pools();
+  views.Sessions();
 }
 
 // ─── a storage runtime's network drives ─────────────────────────────────────

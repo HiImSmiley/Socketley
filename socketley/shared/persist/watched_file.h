@@ -23,17 +23,21 @@ public:
     // value then kept.
     template <class Parse>
     bool refresh(Parse&& parse, std::string& why);
+    // Whether the last refresh() read the file, so a refusal it said is told apart from a look that found no change.
+    bool just_read() const { return m_read; }
 
 private:
     std::string m_path;
     std::optional<socketley::file_stamp> m_stamp;
     T m_value;
+    bool m_read{false};
 };
 
 template <class T>
 template <class Parse>
 bool watched<T>::refresh(Parse&& parse, std::string& why)
 {
+    m_read = false;
     if (m_path.empty())
         return true;
     const auto stamp = socketley::file_stamp::of(m_path);
@@ -41,6 +45,7 @@ bool watched<T>::refresh(Parse&& parse, std::string& why)
         return true;
     // Looked at once per change, refused or not, so a broken file is said once and not at every tick.
     m_stamp = stamp;
+    m_read = true;
     std::string text;
     if (!socketley::read_file(m_path, text, {.missing_ok = false, .max_bytes = 16u << 20}, &why))
         return false;

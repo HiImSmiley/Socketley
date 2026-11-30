@@ -39,6 +39,9 @@
 #include "../runtime/search/search_instance.h"
 #include "../runtime/mesh/mesh_instance.h"
 #include "../runtime/sql/sql_instance.h"
+#include "../shared/ipc/call_markers.h"
+#include "../shared/json/json_doc.h"
+#include "../shared/json/json_escape.h"
 #include "../shared/ipc/stream_command.h"
 #include "../shared/util/duration_parse.h"
 #include "../shared/persist/replaced_file.h"
@@ -1825,6 +1828,7 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("tunnel"):        return cmd_tunnel(conn, pa);
         case fnv1a("stream"):        return cmd_stream(conn, pa);
         case fnv1a("mesh"):          return cmd_mesh(conn, pa);
+        case fnv1a("sql-query"):     return cmd_sql_query(conn, pa);
         case fnv1a("verb"):          return cmd_verb(conn, pa);
         case fnv1a("metrics"):       return cmd_metrics(conn, pa);
         case fnv1a("startup"):       return cmd_startup(conn, pa);
@@ -4522,6 +4526,110 @@ int daemon_handler::cmd_mesh(ipc_connection* conn, const parsed_args& pa)
     const bool ok = reply.starts_with("0\n");
     conn->write_buf = reply.size() >= 2 ? reply.substr(2) : std::string();
     return ok ? 0 : 1;
+}
+
+// One statement through a sql runtime's pool, as socketley.sql runs it, printed as a table or as its JSON.
+int daemon_handler::cmd_sql_query(ipc_connection* conn, const parsed_args& pa)
+{
+    namespace js = socketley::json;
+    if (pa.count < 3)
+    {
+        conn->write_buf = command_usage::line("sql-query");
+        return 1;
+    }
+    const std::string_view name = pa.args[1];
+    if (!running_of(conn, name, runtime_sql))
+        return 1;
+    std::string db, user;
+    bool as_json = false;
+    for (size_t i = 3; i < pa.count; ++i)
+    {
+        if (pa.args[i] == "--db" && i + 1 < pa.count)
+            db = std::string(pa.args[++i]);
+        else if (pa.args[i] == "--user" && i + 1 < pa.count)
+            user = std::string(pa.args[++i]);
+        else if (pa.args[i] == "--json")
+            as_json = true;
+        else
+        {
+            conn->write_buf = command_usage::line("sql-query");
+            return 1;
+        }
+    }
+    std::string payload(socketley::sql::call_marker);
+    payload += "{\"op\":\"query\",\"sql\":";
+    js::quote_into(payload, pa.args[2]);
+    payload += ",\"params\":[]";
+    if (!db.empty())
+    {
+        payload += ",\"db\":";
+        js::quote_into(payload, db);
+    }
+    if (!user.empty())
+    {
+        payload += ",\"user\":";
+        js::quote_into(payload, user);
+    }
+    payload += '}';
+    std::string reply;
+    if (!ask_worker(conn, name, payload, reply, std::chrono::seconds(35)))
+        return 2;
+    js::jvalue doc;
+    if (!js::json_reader(reply).document(doc))
+    {
+        conn->write_buf = "the sql runtime's answer could not be read\n";
+        return 2;
+    }
+    const auto field = [](const js::jvalue& o, std::string_view k) -> const js::jvalue* {
+        for (const auto& [n, v] : o.members)
+            if (n == k)
+                return &v;
+        return nullptr;
+    };
+    const js::jvalue* ok = field(doc, "ok");
+    if (!ok || !ok->b)
+    {
+        const js::jvalue* code = field(doc, "code");
+        const js::jvalue* message = field(doc, "message");
+        conn->write_buf = (code ? code->s : std::string("XX000")) + ": " + (message ? message->s : std::string()) + "\n";
+        return 1;
+    }
+    const js::jvalue* result = field(doc, "result");
+    if (as_json || !result)
+    {
+        const size_t at = reply.find("\"result\":");
+        conn->write_buf = (at == std::string::npos ? reply : reply.substr(at + 9, reply.size() - at - 10)) + "\n";
+        return 0;
+    }
+    // A table: the column names, then a line a row, tab-separated, NULL for a null.
+    std::string out;
+    std::vector<std::string> names;
+    if (const js::jvalue* cols = field(*result, "columns"))
+        for (const auto& c : cols->items)
+            if (const js::jvalue* n = field(c, "name"))
+                names.push_back(n->s);
+    for (size_t i = 0; i < names.size(); ++i)
+        out += (i ? "\t" : "") + names[i];
+    if (!names.empty())
+        out += "\n";
+    if (const js::jvalue* rows = field(*result, "rows"))
+        for (const auto& r : rows->items)
+        {
+            for (size_t i = 0; i < r.members.size(); ++i)
+            {
+                const js::jvalue& v = r.members[i].second;
+                out += i ? "\t" : "";
+                out += v.k == js::jvalue::kind::null ? std::string("NULL")
+                       : v.k == js::jvalue::kind::boolean ? std::string(v.b ? "t" : "f")
+                                                          : v.s;
+            }
+            out += "\n";
+        }
+    const js::jvalue* command = field(*result, "command");
+    const js::jvalue* count = field(*result, "count");
+    out += (command ? command->s : std::string()) + " " + (count ? count->s : std::string("0")) + "\n";
+    conn->write_buf = std::move(out);
+    return 0;
 }
 
 // What one `stream` command reads or copies before it answers with where it stopped, since the daemon's one thread serves nothing else meanwhile; the CLI asks again from there.

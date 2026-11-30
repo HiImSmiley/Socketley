@@ -4345,116 +4345,16 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
             sql_instance::protocol p{};
             if (!sql_instance::protocol_of(next, p))
             {
-                flag_out() << "--protocol on a sql runtime requires postgres or mysql\n";
+                flag_out() << "--protocol on a sql runtime requires postgres; mysql is not served yet\n";
                 return 1;
             }
             ++i;
             sq->set_protocol(p);
             return 0;
         }
-        // The same value form as the proxy's --backend: a comma list, a doubled comma no server.
-        case fnv1a("--backend"):
-        {
-            if (next.empty())
-            {
-                flag_out() << "--backend requires a value\n";
-                return 1;
-            }
-            std::string_view list = pa.args[++i];
-            sq->clear_backends();
-            while (!list.empty())
-                if (const std::string_view one = socketley::take_item(list); !one.empty())
-                    sq->add_backend(one);
-            return 0;
-        }
-        case fnv1a("--backend-timeout"):
-        {
-            if (next.empty())
-            {
-                flag_out() << "--backend-timeout requires a value\n";
-                return 1;
-            }
-            uint64_t secs;
-            if (!parse_duration_flag("backend-timeout", pa.args[++i], std::numeric_limits<int>::max(), secs))
-                return 1;
-            sq->set_backend_timeout(static_cast<int>(secs));
-            return 0;
-        }
-        case fnv1a("--health-check"):
-            if (next == "tcp")
-                sq->set_health_check(sql_instance::health::tcp);
-            else if (next == "query")
-                sq->set_health_check(sql_instance::health::query);
-            else
-            {
-                flag_out() << "--health-check on a sql runtime requires tcp or query\n";
-                return 1;
-            }
-            ++i;
-            return 0;
-        case fnv1a("--health-interval"):
-        {
-            if (next.empty())
-            {
-                flag_out() << "--health-interval requires a value\n";
-                return 1;
-            }
-            uint64_t secs;
-            if (!parse_duration_flag("health-interval", pa.args[++i], std::numeric_limits<int>::max(), secs))
-                return 1;
-            if (secs == 0)
-            {
-                flag_out() << "invalid health-interval value\n";
-                return 1;
-            }
-            sq->set_health_interval(static_cast<int>(secs));
-            return 0;
-        }
-        case fnv1a("--health-threshold"):
-        {
-            int n = 0;
-            if (next.empty() || !socketley::parse_whole(next, n) || n < 1)
-            {
-                flag_out() << "--health-threshold requires a positive number\n";
-                return 1;
-            }
-            ++i;
-            sq->set_health_threshold(n);
-            return 0;
-        }
-        case fnv1a("--pool"):
-        {
-            sql_instance::pool_mode m{};
-            if (!sql_instance::pool_of(next, m))
-            {
-                flag_out() << "--pool requires session, transaction or statement\n";
-                return 1;
-            }
-            ++i;
-            sq->set_pool(m);
-            return 0;
-        }
-        case fnv1a("--pool-size"):
-        {
-            uint32_t n = 0;
-            if (next.empty() || !socketley::parse_whole(next, n) || n < 1 || n > 10000)
-            {
-                flag_out() << "--pool-size requires the server connections of each database and user, 1 to 10000\n";
-                return 1;
-            }
-            ++i;
-            sq->set_pool_size(n);
-            return 0;
-        }
         case fnv1a("--users"):
             return path("--users requires the absolute path of a file socketley sql passwd writes\n",
                         [&](std::string_view v) { sq->set_users_path(v); });
-        case fnv1a("--credentials"):
-            return path("--credentials requires the absolute path of a file of user:password lines\n",
-                        [&](std::string_view v) { sq->set_credentials_path(v); });
-        case fnv1a("--databases"):
-            return path("--databases requires the absolute path of a file with one database a line: name key=value...\n",
-                        [&](std::string_view v) { sq->set_databases_path(v); });
         case fnv1a("--rules"):
             return path("--rules requires the absolute path of a file with one rule a line: selection actions\n",
                         [&](std::string_view v) { sq->set_rules_path(v); });

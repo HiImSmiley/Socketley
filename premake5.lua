@@ -1169,46 +1169,6 @@ project "test_managed_runtime"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
--- ─── Unit: the Postgres adapter against stand-ins of the pooler's core ───
-
-project "test_sql_pg_adapter"
-    kind "ConsoleApp"
-    language "C++"
-    cppdialect "C++latest"
-    targetdir ("bin/%{cfg.buildcfg}")
-    location("%{wks.location}")
-
-    includedirs {
-        ".",
-        "thirdparty/doctest",
-        "thirdparty/sol2",
-        "thirdparty/luajit",
-        "socketley",
-        "sdk/include/linux"
-    }
-
-    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
-    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
-
-    files { "test/unit/test_sql_pg_adapter.cpp" }
-
-    filter "configurations:Debug"
-        defines { "DEBUG" }
-        symbols "On"
-    filter {}
-
-    filter "configurations:Release"
-        defines { "NDEBUG" }
-        optimize "Full"
-    filter {}
-
-    filter "configurations:Sanitize"
-        defines { "DEBUG" }
-        symbols "On"
-        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
-        linkoptions { "-fsanitize=address,undefined" }
-    filter {}
-
 -- ─── Unit: sql_client against a scripted Postgres on a thread, on a real ring ───
 
 project "test_sql_client"
@@ -6131,43 +6091,6 @@ project "test_sql_lex"
     files {
         "test/unit/test_sql_lex.cpp",
         "socketley/shared/sql/sql_lex.cpp"
-    }
-
-    filter "configurations:Debug"
-        defines { "DEBUG" }
-        symbols "On"
-    filter {}
-
-    filter "configurations:Release"
-        defines { "NDEBUG" }
-        optimize "Full"
-    filter {}
-
-project "test_sql_my_adapter"
-    kind "ConsoleApp"
-    language "C++"
-    cppdialect "C++latest"
-    targetdir ("bin/%{cfg.buildcfg}")
-    location("%{wks.location}")
-
-    includedirs {
-        "thirdparty/doctest",
-        "socketley"
-    }
-
-    links { "crypto" }
-
-    files {
-        "test/unit/test_sql_my_adapter.cpp",
-        "socketley/runtime/sql/sql_my_adapter.cpp",
-        "socketley/shared/sql/my_wire.cpp",
-        "socketley/shared/sql/my_auth.cpp",
-        "socketley/shared/sql/my_types.cpp",
-        "socketley/shared/util/base64.cpp",
-        "socketley/shared/sql/sql_lex.cpp",
-        "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp",
-        "socketley/shared/util/crc.cpp"
     }
 
     filter "configurations:Debug"

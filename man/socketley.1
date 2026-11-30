@@ -27881,21 +27881,20 @@ in
 .SH SQL FLAGS
 A
 .B sql
-runtime is a pooler and proxy in front of Postgres servers that run
-elsewhere: their distribution, Patroni or a provider runs them, and the
-pooler follows their roles.
-Many client connections share a few server connections, held for a client's
-session, its transaction or its statement.
-Clients connect to it as to Postgres: psql, libpq, pgjdbc, psycopg, asyncpg,
-pgx and the others change their address and nothing else.
+runtime is a SQL database of its own that speaks Postgres' protocol: psql,
+libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them
+connect to it as to Postgres 18.
+It runs no Postgres; its tables, indexes and transactions are its own.
+Until the storage lands every statement with content is answered SQLSTATE
+0A000; sign-in, TLS, the rules, the hooks, the console and the statistics
+work as described here.
 .PP
 .nf
 .RS 4
-socketley create sql pg \-p 6432 \-\-protocol postgres \e
-    \-\-backend 10.0.0.5:5432,10.0.0.6:5432 \-\-pool transaction \e
-    \-\-pool\-size 20 \-\-users /etc/socketley/pg.users \e
-    \-\-credentials /etc/socketley/pg.credentials \-\-shards 4 \-s
-psql "host=127.0.0.1 port=6432 dbname=app user=alice"
+socketley sql passwd /etc/socketley/pg.users alice
+socketley create sql pg \-\-users /etc/socketley/pg.users \e
+    \-\-listen unix:/run/socketley \-s
+psql "host=127.0.0.1 port=5432 dbname=app user=alice"
 .RE
 .fi
 .PP
@@ -27906,166 +27905,71 @@ the clear;
 .B \-\-bind
 opens it to other machines.
 .TP
-.BI \-\-protocol " postgres" \fR|\fB mysql
-What the port and the servers behind it speak; postgres unless given.
-With
-.B mysql
-the servers are MySQL 8.4 or MariaDB 11.8 and clients connect as to them: the
-mysql and mariadb clients, Connector/J, PyMySQL, mysql2, PHP's mysqlnd and the
-others.
-The greeting repeats the server's version, so a client sees the variant it
-talks to.
-Clients sign in with caching_sha2_password: in clear over TLS or the unix
-socket, otherwise under the runtime's RSA key (the mysql client's
-.BR \-\-get\-server\-public\-key ),
-and from then on from its cache, as MySQL does; mysql_native_password only for
-an account whose line holds
-.BR mysql\-native= .
-In transaction pooling a client's session variables and schema are set again
-on whichever server connection it is given, which is reset first when another
-client changed it; a prepared statement, a user variable, a temporary table or
-a lock ties the client to its server connection for its session.
-.B KILL
-.RB [ QUERY ]
-.I n
-takes the pooler's connection numbers and only the same user's.
+.BI \-\-protocol " postgres"
+What the port speaks; postgres, the only one for now.
 .TP
 .BI \-p " port"
-The port clients connect to; 6432 for postgres and 6033 for mysql unless
-given.
+The port clients connect to; 5432 unless given.
 .TP
-.BI \-\-backend " servers"
-The database servers, comma-separated:
-.IR host : port ,
-.BI unix: path\fR,
-a runtime's name or
-.BI @ group\fR.
-Each is asked its role, and writes go to the one that is not in recovery.
-.TP
-.BI \-\-backend\-timeout " duration"
-How long connecting and signing in to a server may take; 2s unless given,
-0 waits for ever.
-.TP
-.BI \-\-health\-check " tcp" \fR|\fB query
-How a server is checked: by connecting, or by asking it
-.B pg_is_in_recovery()
-(the default).
-.TP
-.BI \-\-health\-interval " duration"
-Time between two checks of a server; 5s unless given.
-.TP
-.BI \-\-health\-threshold " n"
-Failed checks before a server is out; 3 unless given.
-.TP
-.BI \-\-pool " session" \fR|\fB transaction\fR|\fB statement
-How long a client keeps a server connection when
-.B \-\-databases
-names nothing else: its session (the default), its transaction or its
-statement.
-.TP
-.BI \-\-pool\-size " n"
-Server connections for each database and user, shared out over the shards;
-20 unless given.
+.BI \-\-listen " unix:dir"
+A Unix socket as well: a directory takes Postgres' own name in it,
+.IB dir /.s.PGSQL. port\fR,
+so
+.B psql \-h
+.I dir
+finds it; with shards, shard
+.I i
+binds that name followed by
+.BI # i\fR.
+A connection there, from 127.0.0.1 or from ::1 counts as local.
 .TP
 .BI \-\-users " file"
-The client accounts, as
+The accounts, as
 .B socketley sql passwd
 .I file user
-.RB [ \-\-native | \-\-admin | \-\-delete ]
+.RB [ \-\-admin | \-\-delete ]
 writes them, the password from stdin: a scrypt hash and the SCRAM fields after
-it, and with
-.B \-\-native
-the
-.B mysql\-native=
-field old MySQL clients sign in with.
-.TP
-.BI \-\-credentials " file"
-The passwords the pooler signs in to the servers with,
-.IB user : password
-a line, the password after the first colon.
+it.
+A client signs in with SCRAM-SHA-256, over TLS with SCRAM-SHA-256-PLUS too;
+an account without a SCRAM credential only with a cleartext password over TLS,
+the unix socket or loopback.
+Ten failed sign-ins from one address in fifteen minutes bar it for the rest of
+them; a local connection is never barred.
 .TP
 .BI \-\-idp " runtime" " \-\-idp\-audience " clients
 An idp runtime whose access tokens sign clients in, given as the password
 over TLS or the unix socket, and the clients whose tokens it takes.
 .TP
-.BI \-\-databases " file"
-The databases, their aliases and pool settings, a line each.
-.TP
 .BI \-\-rules " file"
 Rules by statement, a line each, the first that matches winning.
 .TP
 .BI \-\-query\-timeout " duration"
-The longest a statement may run, its wait for a server included; the client
-then gets SQLSTATE 57014.
+The longest a statement may run, its waits for locks and pages included; the
+client then gets SQLSTATE 57014.
 0, the default, sets no bound.
 .TP
 .BI \-\-slow " duration"
 A statement that takes longer is logged with its fingerprint; 1s unless given,
 as 250ms or 1s, and 0 for none.
 .PP
-.B The databases file
-.RB ( \-\-databases )
-names a database a line,
-.I name key=value ...
-:
-.B db=
-the server's database (an alias otherwise),
-.B pool=
-and
-.B pool_size=
-for its pool,
-.B max_client_conn=
-for its clients.
-A line
-.B *
-takes every name not listed; without it a name not listed is refused with
-SQLSTATE 3D000.
-The line
-.B console
-.I user ...
-names who may sign in to the admin console.
-.PP
-.nf
-.RS 4
-app      db=app pool=transaction pool_size=40
-app_ro   db=app role=replica
-*        db=*
-console  alice
-.RE
-.fi
-.PP
-.B The admin console
+.B The console
 is the database
 .B socketley
-(or
-.BR pgbouncer )
-on the same port: psql to it and
-.BR "SHOW POOLS" ,
+on the same port, for an account
+.B \-\-users
+marks admin or a local connection: psql to it and
+.BR "SHOW SESSIONS" ,
 .BR STATS ,
-.BR CLIENTS ,
-.BR SERVERS ,
-.BR DATABASES ,
-.BR LISTS ,
-.BR VERSION ,
-.BR CONFIG ,
-.B STATE
-answer with PgBouncer's columns, so pgbouncer_exporter reads it, and
-.BR "SHOW STATEMENTS" ,
-.B SLOW
+.BR STATEMENTS ,
+.BR SLOW ,
+.B VERSION
 and
-.B PINNED
-are this pooler's own;
-.BR PAUSE ,
-.BR RESUME ,
-.BR RECONNECT ,
-.BR KILL ,
-.B KILL_CLIENT
+.B CONFIG
+answer for the shard the connection reached;
+.BI "KILL_SESSION " id
 and
 .B RELOAD
 act as the verbs below do.
-Without
-.B \-\-databases
-only a connection from this machine may use it.
 .PP
 .B The rules file
 .RB ( \-\-rules )
@@ -28083,7 +27987,6 @@ statement deciding:
 .BI client " network" ;
 then
 .BR refuse [ =\(dqtext\(dq ],
-.BR route= primary | replica ,
 .BI timeout= duration
 and
 .BR log= slow | all | full | none .
@@ -28092,15 +27995,15 @@ A fingerprint rule takes only
 and
 .BR timeout= :
 a fingerprint is a hash anyone can make two statements share, so what is
-refused or where it goes is decided by the text.
+refused is decided by the text.
 .B profile strict
 refuses several statements in one query, COPY to or from a file or a program,
-pg_read_file, lo_import, lo_export, ALTER SYSTEM, CREATE EXTENSION, DO, LOAD,
-functions in untrusted languages, and MySQL's INTO OUTFILE, LOAD DATA and
-LOAD_FILE.
+pg_read_file, lo_import, lo_export, ALTER SYSTEM, CREATE EXTENSION, DO, LOAD
+and functions in untrusted languages.
 .B on_hook_error refuse
 refuses a statement the script's on_query gave no answer for.
-A refused statement gets SQLSTATE 42501 and the rule's text.
+A refused statement gets SQLSTATE 42501 and the rule's text, before the
+database sees it; a prepared statement is judged when it is parsed.
 The file is read again within a second of a change; one that cannot be read
 keeps the rules before it, and
 .B stats
@@ -28114,7 +28017,8 @@ shown
 .IR q .text,
 .IR q .normalized,
 .IR q .kind,
-.IR q .tables,
+.I q .tables
+(a list),
 .IR q .user,
 .IR q .db,
 .IR q .app,
@@ -28123,7 +28027,6 @@ and
 .IR q .in_tx,
 and answering nil (pass), false (refuse) or a table of
 .BR refuse ,
-.BR route ,
 .BR timeout_ms ,
 .B log
 and
@@ -28133,6 +28036,9 @@ database and the application, unless
 .B per_call
 is set.
 .BI on_connect( c )
+.RI ( c .address,
+.IR c .local,
+.IR c .tls)
 may turn a connection away and
 .BI on_auth( user ", " method ", " c )
 has the last word on a sign-in.
@@ -28141,7 +28047,7 @@ Each runs under the script's
 one that waits decides from when it answers, and a hook that raises takes
 .BR on_hook_error .
 .PP
-Any runtime's script runs statements through a sql runtime with
+Any runtime's script runs statements in a sql runtime with
 .BR "socketley.sql.query(" "rt, sql [, params] [, options]" ")" ,
 answering
 .B { rows = { ... }, columns = { ... }, count = n, command = "SELECT" }
@@ -28157,29 +28063,39 @@ The options are
 .B timeout_ms
 and
 .BR max_rows ;
-the user must have a
-.B \-\-credentials
-line, and an answer holds at most 10000 rows and 16 MiB.
+without a
+.B user
+a call runs as the runtime itself, which may do what an admin may, and an
+answer holds at most 10000 rows and 16 MiB.
 .PP
 Verbs, each answered by every shard together:
 .TP
-.BI "socketley " name " pools"
-The pools, one a database and user: clients active and waiting, server
-connections active, idle and open, this shard's budget, the longest wait, the
-pool mode, transactions and statements, as PgBouncer's SHOW POOLS counts them.
+.BI "socketley sql passwd " "file user" " [\-\-admin] [\-\-delete]"
+A
+.B \-\-users
+line written without a daemon, the password from stdin or a terminal: its
+scrypt hash, which a cleartext password is checked against, and its
+SCRAM\-SHA\-256 credential, which psql and the drivers sign in with; the line
+.B socketley mqtt passwd
+writes.
 .TP
-.BI "socketley " name " clients\fR | \fBservers"
-Every client connection (its id, user, database, application, state, address
-and why it is pinned) or server connection (state, server, the client it
-serves).
+.BI "socketley " name " query " "'statement'" " \fR[\fB\-\-db\fR \fIdatabase\fR] [\fB\-\-user\fR \fIuser\fR] [\fB\-\-json\fR]"
+One statement as socketley.sql runs it, printed as a table or as its JSON.
 .TP
-.BI "socketley " name " pause \fR[\fIdatabase\fR] | \fBresume \fR[\fIdatabase\fR]"
-Give no server connection to a new transaction until resumed; those running
-finish, and the clients that ask meanwhile wait.
+.BI "socketley " name " psql \fR[\fIdatabase\fR] [\fIuser\fR]"
+psql at the runtime's own address: its unix socket's directory when it has
+one, else its port on loopback.
 .TP
-.BI "socketley " name " reconnect \fR[\fIdatabase\fR]"
-End every server connection when it is next free, so the next transaction
-signs in anew (after a password or a server changed).
+.BI "socketley " name " sessions"
+Every connection: its id, user, database, application, state, address,
+whether it is TLS and its age.
+.TP
+.BI "socketley " name " kill\-session " id
+End the session
+.I id
+as
+.B sessions
+lists it, with SQLSTATE 57P01.
 .TP
 .BI "socketley " name " top \fR[\fB\-\-by\fR time|calls|p99|errors] [\fIn\fR]"
 The statements that took the most, by normalized text: calls, time, mean,
@@ -28188,13 +28104,6 @@ p99, rows and errors.
 .BI "socketley " name " slow"
 The last hundred statements over
 .BR \-\-slow .
-.TP
-.BI "socketley " name " kill\-client " id
-End the client connection
-.I id
-as
-.B clients
-lists it.
 .PP
 The common flags
 .BR \-\-bind ,
@@ -28215,6 +28124,14 @@ The common flags
 and
 .B \-\-domain
 mean what they mean everywhere.
+With
+.B \-\-tls
+and
+.B \-\-domain
+the entrance on 443 passes a ClientHello offering ALPN
+.B postgresql
+for that name to the runtime (libpq 17's
+.BR sslnegotiation=direct ).
 .SH REGISTERED TYPES
 A runtime type beyond the built-in nineteen is delivered as a manifest plus a
 worker binary.

@@ -63,6 +63,8 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "mqtt-retained") return "mqtt-retained <mqtt> [filter] | --clear <topic>";
     if (verb == "mqtt-passwd")   return "mqtt-passwd <file> <user> [--admin|--delete]";
     if (verb == "stream-passwd") return "stream passwd <file> <user> [--admin|--delete]";
+    if (verb == "sql-passwd") return "sql passwd <file> <user> [--delete]";
+    if (verb == "sql-query") return "<sql> query '<statement>' [--db <database>] [--user <user>] [--json]";
     if (verb == "dnssec")        return "dnssec <dns>";
     if (verb == "tunnel")
         return "tunnel <edge> invite|set <agent> [--http <name>[=<auth>],...] [--tcp <name>:<port>,...] "
@@ -114,7 +116,7 @@ inline constexpr std::string_view second_line(std::string_view verb)
 {
     if (verb == "send") return "       echo 'msg' | socketley send <name>";
     if (verb == "mqtt-pub") return "       echo 'msg' | socketley mqtt-pub <mqtt> <topic>";
-    if (verb == "mqtt-passwd" || verb == "stream-passwd") return "       the password is read from stdin, or asked for on a terminal";
+    if (verb == "mqtt-passwd" || verb == "stream-passwd" || verb == "sql-passwd") return "       the password is read from stdin, or asked for on a terminal";
     if (verb == "ls")
         return "       columns: --id --name --type --port --status --conn "
                "--owner --created --group";

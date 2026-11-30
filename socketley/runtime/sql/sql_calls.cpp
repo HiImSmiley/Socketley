@@ -1,12 +1,14 @@
-// socketley.sql's calls (plan 8.13): a statement or a batch of a script of any runtime, run on this runtime's pool
-// and answered as JSON on the request channel.
-#include "sql_run.h"
+// socketley.sql's calls (plan sqldb_P61 8.12): a statement or a batch of a script of any runtime, run in a session
+// of this runtime's own and answered as JSON on the request channel.
+#include "sql_calls.h"
 
 #include "sql_instance.h"
+#include "sql_run.h"
 #include "../../shared/ipc/call_markers.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/sql/pg_types.h"
 
 namespace socketley::sql
 {
@@ -14,9 +16,11 @@ namespace socketley::sql
 namespace
 {
 
-// Rows and bytes one answer may carry (plan 8.13).
+// Rows and bytes one answer may carry.
 constexpr size_t most_rows = 10000;
 constexpr size_t most_bytes = 16u << 20;
+// The account a call runs as when it names none: the runtime's own, which may do anything an admin may.
+constexpr std::string_view runtime_user = "socketley";
 
 const socketley::json::jvalue* field_of(const socketley::json::jvalue& o, std::string_view k)
 {
@@ -31,7 +35,9 @@ std::string text_of(const socketley::json::jvalue* v)
     return v && v->k == socketley::json::jvalue::kind::string ? v->s : std::string();
 }
 
-bool params_of(const socketley::json::jvalue* v, core_call::stmt& st)
+}   // namespace
+
+static bool params_of(const socketley::json::jvalue* v, core_call::stmt& st)
 {
     if (!v)
         return true;
@@ -48,15 +54,13 @@ bool params_of(const socketley::json::jvalue* v, core_call::stmt& st)
     return true;
 }
 
-}   // namespace
-
-void core_call::columns(const std::string_view* n, const uint32_t* t, size_t k)
+void core_call::copy_in(uint16_t, bool)
 {
-    names.assign(n, n + k);
-    types.assign(t, t + k);
+    error(pg::sql_error{"0A000", "COPY is not taken through socketley.sql", {}, {}, 0});
+    session->copy_done(true, "socketley.sql sends no COPY data");
 }
 
-void core_call::row(const std::string_view* values, const bool* nulls, size_t k)
+void core_call::row(std::span<const pg::text_value> values)
 {
     if (!rows_wanted || failed)
         return;
@@ -68,34 +72,39 @@ void core_call::row(const std::string_view* values, const bool* nulls, size_t k)
         return;
     }
     rows += row_count ? ",{" : "{";
-    for (size_t i = 0; i < k && i < names.size(); ++i)
+    for (size_t i = 0; i < values.size() && i < cols.size(); ++i)
     {
         if (i)
             rows += ',';
-        socketley::json::quote_into(rows, names[i]);
+        socketley::json::quote_into(rows, cols[i].name);
         rows += ':';
-        if (nulls[i])
+        if (values[i].null)
             rows += "null";
         else
-            run.m_adapter->value_json(types[i], values[i], rows);
+            pg::to_json(cols[i].type_oid, values[i].text, rows);
     }
     rows += '}';
     ++row_count;
 }
 
-void core_call::done(bool ok, std::string_view t, uint64_t n, std::string_view c, std::string_view m)
+void core_call::complete(std::string_view t)
 {
-    if (!ok && !failed)
-    {
-        failed = true;
-        code.assign(c.empty() ? std::string_view("XX000") : c);
-        message.assign(m);
-    }
-    if (ok && phase == 1)
-    {
-        tag.assign(t);
-        count += n;
-    }
+    if (phase != 1)
+        return;
+    tag.assign(t);
+    // A tag's last word is the rows it touched (INSERT 0 3, UPDATE 2), none for one without.
+    const size_t sp = t.rfind(' ');
+    if (sp != std::string_view::npos)
+        count += std::strtoull(std::string(t.substr(sp + 1)).c_str(), nullptr, 10);
+}
+
+void core_call::finished()
+{
+    // The next step runs on a later turn, so a session that answered inside the call is not entered again.
+    run.m_loop.after_batch([&r = run, self = this, alive = std::weak_ptr<bool>(run.m_alive)] {
+        if (alive.lock() && r.m_calls.contains(self))
+            r.next_call_step(*self);
+    });
 }
 
 bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
@@ -107,12 +116,9 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
     auto c = std::make_unique<core_call>(*this);
     c->ticket = ticket;
     const auto refuse = [&](std::string_view code, std::string_view why) {
-        answer_call(*c, std::string("{\"ok\":false,\"code\":\"") + std::string(code) + "\",\"message\":" +
-                            [&] {
-                                std::string q;
-                                js::quote_into(q, why);
-                                return q;
-                            }() + "}");
+        std::string q;
+        js::quote_into(q, why);
+        answer_call(*c, std::string("{\"ok\":false,\"code\":\"") + std::string(code) + "\",\"message\":" + q + "}");
         return true;
     };
     if (!js::json_reader(payload.substr(socketley::sql::call_marker.size())).document(doc))
@@ -145,11 +151,8 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
     }
     else if (op == "notify")
     {
-        const std::string_view sql = m_adapter->notify_sql();
-        if (sql.empty())
-            return refuse("0A000", std::string(m_adapter->name()) + " has no notifications");
         core_call::stmt st;
-        st.sql.assign(sql);
+        st.sql = "SELECT pg_notify($1, $2)";
         st.params = {text_of(field_of(doc, "channel")), text_of(field_of(doc, "payload"))};
         st.nulls = {0, 0};
         c->rows_wanted = false;
@@ -157,105 +160,85 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
     }
     else
         return refuse("08P01", "op is query, exec, batch or notify");
-    // Who runs it: the user the options name, else the first of --credentials; the database alike, else the user's.
-    std::string user = text_of(field_of(doc, "user"));
-    if (user.empty())
-        user = m_first_user;
-    if (user.empty() || password_for(user).empty())
-        return refuse("28000", "no --credentials line for the user socketley.sql runs as");
-    std::string db = text_of(field_of(doc, "db"));
-    if (db.empty())
-        db = user;
-    const database_entry* e = m_databases.configured() ? m_databases.value().find(db) : nullptr;
-    if (m_databases.configured() && !e)
-        return refuse("3D000", "no such database: " + db);
+    session_who who;
+    who.user = text_of(field_of(doc, "user"));
+    if (who.user.empty())
+        who.user = runtime_user;
+    else if (!m_users.hash_of(who.user) && !m_users.scram_of(who.user, false))
+        return refuse("28000", "role \"" + who.user + "\" does not exist");
+    who.admin = who.user == runtime_user || m_users.is_admin(who.user);
+    who.database = text_of(field_of(doc, "db"));
+    if (who.database.empty())
+        who.database = who.user == runtime_user ? std::string("postgres") : who.user;
+    who.application = "socketley.sql";
+    who.local = true;
+    who.client = "local";
     if (const js::jvalue* mr = field_of(doc, "max_rows"); mr && mr->k == js::jvalue::kind::number)
         c->max_rows = static_cast<uint32_t>(std::min<double>(most_rows, std::max(0.0, std::stod(mr->s))));
-    uint64_t timeout_ms = uint64_t(m_owner.get_query_timeout()) * 1000;
-    if (const js::jvalue* t = field_of(doc, "timeout_ms"); t && t->k == js::jvalue::kind::number)
-        timeout_ms = static_cast<uint64_t>(std::max(0.0, std::stod(t->s)));
-    c->since = clock::now();
-    c->deadline = timeout_ms ? c->since + std::chrono::milliseconds(timeout_ms) : clock::time_point::max();
-    pool& p = pool_of(db, user, {}, e);
-    c->p = &p;
+    c->session = std::make_unique<sql_session>(*this, std::move(who));
+    ++m_c.calls;
     core_call* raw = c.get();
     m_calls.emplace(raw, std::move(c));
-    p.calls.push_back(raw);
-    // A free connection now, else one more while the budget allows; server_free hands it on otherwise.
-    while (!paused(p) && !p.idle.empty())
+    if (raw->batch)
     {
-        server_link* s = p.idle.back();
-        p.idle.pop_back();
-        if (s->dead)
-            continue;
-        p.calls.pop_front();
-        start_call(*s, *raw);
+        raw->phase = 0;
+        raw->session->run("BEGIN", *raw);
         return true;
     }
-    if (!paused(p) && p.open < p.budget)
-        open_server(p);
+    // Without a batch the first statement is the step after "one before it": at wraps to 0.
+    raw->phase = 1;
+    raw->at = SIZE_MAX;
+    next_call_step(*raw);
     return true;
 }
 
-void sql_run::start_call(server_link& s, core_call& c)
-{
-    s.st = server_link::state::busy;
-    s.call = &c;
-    c.s = &s;
-    c.at = 0;
-    if (c.batch)
-    {
-        c.phase = 0;
-        s.core_query = true;
-        s.s->query("BEGIN", nullptr, 0, c);
-        return;
-    }
-    c.phase = 1;
-    run_stmt(c);
-}
-
-void sql_run::run_stmt(core_call& c)
-{
-    const core_call::stmt& st = c.stmts[c.at];
-    std::vector<query_param> ps(st.params.size());
-    for (size_t i = 0; i < ps.size(); ++i)
-        ps[i] = query_param{st.params[i], st.nulls[i] != 0};
-    c.s->core_query = true;
-    c.s->s->query(st.sql, ps.data(), ps.size(), c);
-}
-
-void sql_run::call_next(core_call& c)
-{
-    server_link* s = c.s;
-    if (!s || s->dead)
-        return finish_call(c);
-    if (c.phase == 0)
-    {
-        if (c.failed)
-            return finish_call(c);
-        c.phase = 1;
-        return run_stmt(c);
-    }
-    if (c.phase == 1)
-    {
-        if (!c.failed && c.at + 1 < c.stmts.size())
-        {
-            ++c.at;
-            return run_stmt(c);
-        }
-        if (c.batch)
-        {
-            c.phase = 2;
-            s->core_query = true;
-            return s->s->query(c.failed ? "ROLLBACK" : "COMMIT", nullptr, 0, c);
-        }
-    }
-    finish_call(c);
-}
-
-void sql_run::finish_call(core_call& c)
+// Where a call goes when its step has finished: the next statement, the batch's end, or the answer.
+void sql_run::next_call_step(core_call& c)
 {
     namespace js = socketley::json;
+    // A statement is parsed, bound and executed unnamed, its parameters as text; false when it failed before running.
+    const auto start = [&](const core_call::stmt& st) {
+        std::vector<uint32_t> types(st.params.size(), 0);
+        pg::statement_shape shape;
+        pg::sql_error err;
+        std::vector<pg::text_value> ps(st.params.size());
+        for (size_t i = 0; i < ps.size(); ++i)
+            ps[i] = {st.nulls[i] != 0, st.params[i]};
+        if (!c.session->prepare("", st.sql, types, shape, err) || !c.session->bind("", "", ps, err))
+        {
+            c.error(err);
+            return false;
+        }
+        c.cols = shape.columns;
+        c.session->execute("", 0, c);
+        return true;
+    };
+    for (;;)
+    {
+        if (c.phase == 0 && !c.failed)
+        {
+            c.phase = 1;
+            c.at = 0;
+            if (start(c.stmts[0]))
+                return;
+            continue;
+        }
+        if (c.phase == 1 && !c.failed && c.at + 1 < c.stmts.size())
+        {
+            ++c.at;
+            if (start(c.stmts[c.at]))
+                return;
+            continue;
+        }
+        if (c.phase == 1 && c.batch)
+        {
+            c.phase = 2;
+            c.session->sync();
+            c.session->run(c.failed ? "ROLLBACK" : "COMMIT", c);
+            return;
+        }
+        break;
+    }
     std::string reply;
     if (c.failed)
     {
@@ -272,12 +255,12 @@ void sql_run::finish_call(core_call& c)
         if (c.rows_wanted)
         {
             reply += ",\"columns\":[";
-            for (size_t i = 0; i < c.names.size(); ++i)
+            for (size_t i = 0; i < c.cols.size(); ++i)
             {
                 reply += i ? ",{\"name\":" : "{\"name\":";
-                js::quote_into(reply, c.names[i]);
+                js::quote_into(reply, c.cols[i].name);
                 reply += ",\"type\":";
-                js::quote_into(reply, m_adapter->type_name(c.types[i]));
+                js::quote_into(reply, pg::type_name(c.cols[i].type_oid));
                 reply += '}';
             }
             reply += "],\"rows\":[" + c.rows + "]";
@@ -285,23 +268,13 @@ void sql_run::finish_call(core_call& c)
         }
         reply += "}}";
     }
-    server_link* s = c.s;
     answer_call(c, std::move(reply));
-    if (s && !s->dead)
-    {
-        s->call = nullptr;
-        s->core_query = false;
-        s->st = server_link::state::busy;
-        server_free(*s);
-    }
 }
 
 void sql_run::answer_call(core_call& c, std::string reply)
 {
     if (auto* mgr = m_owner.get_runtime_manager())
         mgr->requests().complete_deferred(c.ticket, request_status::ok, reply);
-    if (c.p)
-        std::erase(c.p->calls, &c);
     m_calls.erase(&c);
 }
 

@@ -343,30 +343,8 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
     };
     if (sql_instance::protocol p{}; asked("protocol", cfg.sql_protocol != "postgres") && sql_instance::protocol_of(cfg.sql_protocol, p))
         sq.set_protocol(p);
-    if (asked("backends", !cfg.backends.empty()))
-    {
-        sq.clear_backends();
-        for (const auto& b : cfg.backends)
-            sq.add_backend(b);
-    }
-    if (asked("backend_timeout", cfg.backend_timeout != socketley::service_mesh_defaults::backend_timeout))
-        sq.set_backend_timeout(cfg.backend_timeout);
-    if (asked("health_check", cfg.sql_health_check != "query"))
-        sq.set_health_check(cfg.sql_health_check == "tcp" ? sql_instance::health::tcp : sql_instance::health::query);
-    if (asked("health_interval", cfg.health_interval != socketley::service_mesh_defaults::health_interval))
-        sq.set_health_interval(cfg.health_interval);
-    if (asked("health_threshold", cfg.health_threshold != socketley::service_mesh_defaults::health_threshold))
-        sq.set_health_threshold(cfg.health_threshold);
-    if (sql_instance::pool_mode m{}; asked("pool", cfg.sql_pool != "session") && sql_instance::pool_of(cfg.sql_pool, m))
-        sq.set_pool(m);
-    if (asked("pool_size", cfg.sql_pool_size != 20))
-        sq.set_pool_size(cfg.sql_pool_size);
     if (asked("users", !cfg.sql_users.empty()))
         sq.set_users_path(cfg.sql_users);
-    if (asked("credentials", !cfg.sql_credentials.empty()))
-        sq.set_credentials_path(cfg.sql_credentials);
-    if (asked("databases", !cfg.sql_databases.empty()))
-        sq.set_databases_path(cfg.sql_databases);
     if (asked("rules", !cfg.sql_rules.empty()))
         sq.set_rules_path(cfg.sql_rules);
     if (asked("query_timeout", cfg.sql_query_timeout_s != 0))

@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
-# suite: isolated -- its own daemon, socket, Postgres cluster and port window, so it runs beside the others
+# suite: isolated -- its own daemon, socket and port window, so it runs beside the others
 # Integration test: the user a SCRAM exchange proves is the session's user, for every pair of --users (plan 9.2, the
 # class PgBouncer 1.26.1 fixed: "a SCRAM password signs in as another SCRAM user").  A SCRAM client written out here
 # names user A in the startup packet and user B in the client-first message, with A's password and with B's: the
 # exchange must be checked against A's verifier alone and the session must be A's, as Postgres does (it ignores n=).
-# Skipped without a Postgres server.
+# Runs with python3 alone.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * the verifier looked up by the client-first message's n= instead of the startup user: B's password signs in as A
 #     or as B through A's startup packet
-#   * the session's user taken from n= after a proof made with A's verifier: current_user B
+#   * the session's user taken from n= after a proof made with A's verifier: session_authorization B
 #   * a proof against one user's verifier accepted for another (a cached verifier or ServerKey of the wrong user)
 #   * the honest case broken: each user with its own password and n= empty or its own name signs in as itself
 set -uo pipefail
@@ -22,11 +22,10 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: a Postgres server (postgresql-NN) is required"; exit 0; }
+
 
 daemon_isolate sql_scram_user_binding
 T="$SOCKETLEY_TMPD"
-PGP=$((SL_PORT_BASE + 1999))
 P=$((SL_PORT_BASE + 1979))
 USERS="alice bob carol"
 
@@ -34,27 +33,18 @@ PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1))
         if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
         else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
-trap 'pg_stop; daemon_stop' EXIT
+trap 'daemon_stop' EXIT
 
 echo "=== Integration: a SCRAM exchange signs in the user it proves ==="
-pg_start "$PGP" || { echo "  FAIL: Postgres did not start"; tail -5 "$T/pg.log" 2>/dev/null; exit 1; }
-pg_role app app-pw >/dev/null || { echo "  FAIL: role app"; exit 1; }
 for u in $USERS; do
-    pg_sql "CREATE ROLE $u LOGIN PASSWORD '$u-secret'; GRANT CONNECT ON DATABASE app TO $u" >/dev/null
     sql_users "$T/users" "$u" "$u-secret" || { echo "  FAIL: no users line for $u"; exit 1; }
-    sql_creds "$T/creds" "$u" "$u-secret"
 done
 chmod 600 "$T/users"
 
-if ! sql_direct; then
-    daemon_start "$BIN"
-    "$BIN" create sql pt -p "$P" --backend "127.0.0.1:$PGP" --pool transaction \
-          --users "$T/users" --credentials "$T/creds" -s >/dev/null 2>&1
-    ok "$?" 0 "a runtime with three users starts"
-    sql_ready "$P" || { echo "  FAIL: the pooler never answered"; exit 1; }
-else
-    P=$PGP
-fi
+daemon_start "$BIN"
+"$BIN" create sql pt -p "$P" --users "$T/users" -s >/dev/null 2>&1
+ok "$?" 0 "a runtime with three users starts"
+for _ in $(seq 1 100); do python3 -c "import socket,sys; socket.create_connection(('127.0.0.1', $P), 0.2)" 2>/dev/null && break; sleep 0.1; done
 
 python3 - "$P" $USERS <<'PY' > "$T/bind.out" 2>&1
 import base64, hashlib, hmac, os, socket, struct, sys
@@ -73,7 +63,7 @@ def read(s):
         body += b
     return h[:1], body
 def signin(startup_user, n_user, password):
-    """Answers the session's current_user, or 'refused <SQLSTATE>'."""
+    """Answers the session_authorization the session reports, or 'refused <SQLSTATE>'."""
     s = socket.create_connection(("127.0.0.1", port)); s.settimeout(10)
     body = struct.pack("!I", 196608) + b"user\0" + startup_user.encode() + b"\0database\0app\0\0"
     s.sendall(struct.pack("!I", len(body) + 4) + body)
@@ -97,17 +87,13 @@ def signin(startup_user, n_user, password):
     sig = hmac.new(stored, auth, "sha256").digest()
     proof = base64.b64encode(bytes(a ^ b for a, b in zip(ck, sig))).decode()
     s.sendall(msg(b"p", f"{final_bare},p={proof}".encode()))
-    while True:
-        t, b = read(s)
-        if t == b"E": return "refused " + err(b)
-        if t == b"Z": break
-    s.sendall(msg(b"Q", b"SELECT current_user\0"))
     who = None
     while True:
         t, b = read(s)
-        if t == b"D":
-            n = struct.unpack("!I", b[2:6])[0]; who = b[6:6 + n].decode()
         if t == b"E": return "refused " + err(b)
+        if t == b"S":
+            name, value = b.split(b"\0")[:2]
+            if name == b"session_authorization": who = value.decode()
         if t == b"Z": break
     s.sendall(msg(b"X", b"")); s.close()
     return who

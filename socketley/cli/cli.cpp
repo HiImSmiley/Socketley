@@ -660,6 +660,17 @@ int cli_dispatch(int argc, char** argv)
         return cli_mqtt_passwd(static_cast<int>(av.size()) - 1, av.data());
     }
 
+    // `socketley sql passwd <file> <user>`: the same line again, whose SCRAM-SHA-256 field a sql runtime's clients sign
+    // in with.
+    if ((cmd == "sql" && argc >= 3 && std::string_view(argv[2]) == "passwd") || cmd == "sql-passwd")
+    {
+        std::vector<char*> av = {argv[0], const_cast<char*>("sql-passwd")};
+        for (int i = cmd == "sql-passwd" ? 2 : 3; i < argc; ++i)
+            av.push_back(argv[i]);
+        av.push_back(nullptr);
+        return cli_mqtt_passwd(static_cast<int>(av.size()) - 1, av.data());
+    }
+
     // All other commands need the daemon — auto-start if not running
     if (!ensure_daemon())
         return 2;

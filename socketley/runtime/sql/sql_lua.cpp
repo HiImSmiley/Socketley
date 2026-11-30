@@ -90,7 +90,15 @@ verdict sql_lua::query(const query_ask& q, bool on_error_refuse)
     t["text"] = q.text;
     t["normalized"] = q.normalized;
     t["kind"] = q.kind;
-    t["tables"] = q.tables;
+    // The tables as a list, schema.name where the statement names a schema.
+    sol::table tables = L.create_table();
+    for (std::string_view rest = q.tables; !rest.empty();)
+    {
+        const size_t comma = rest.find(',');
+        tables.add(rest.substr(0, comma));
+        rest = comma == std::string_view::npos ? std::string_view{} : rest.substr(comma + 1);
+    }
+    t["tables"] = tables;
     t["user"] = q.user;
     t["db"] = q.database;
     t["app"] = q.application;

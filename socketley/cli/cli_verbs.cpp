@@ -16,6 +16,8 @@
 #include <vector>
 
 #include <unistd.h>
+#include <cerrno>
+#include <cstring>
 
 #include "../daemon/ipc_client.h"
 #include "../shared/ipc/ipc_framing.h"
@@ -55,13 +57,10 @@ constexpr verb verbs[] = {
     {"idp", "ssh-cert", "ssh-cert", shape::name_rest, {}, "ssh-cert [--key <file.pub>]"},
     {"idp", "kerberos", "verb", shape::name_verb_rest, {}, "kerberos"},
     {"dns", "dnssec", "dnssec", shape::name_rest, {}, "dnssec"},
-    {"sql", "pools", "verb", shape::name_verb_rest, {}, "pools"},
-    {"sql", "clients", "verb", shape::name_verb_rest, {}, "clients"},
-    {"sql", "servers", "verb", shape::name_verb_rest, {}, "servers"},
-    {"sql", "pause", "verb", shape::name_verb_rest, {}, "pause [database]"},
-    {"sql", "resume", "verb", shape::name_verb_rest, {}, "resume [database]"},
-    {"sql", "reconnect", "verb", shape::name_verb_rest, {}, "reconnect [database]"},
-    {"sql", "kill-client", "verb", shape::name_verb_rest, {}, "kill-client <id>"},
+    {"sql", "query", "sql-query", shape::name_rest, {}, "query '<statement>' [--db <database>] [--user <user>] [--json]"},
+    {"sql", "psql", "psql", shape::name_rest, {}, "psql [database] [user]"},
+    {"sql", "sessions", "verb", shape::name_verb_rest, {}, "sessions"},
+    {"sql", "kill-session", "verb", shape::name_verb_rest, {}, "kill-session <id>"},
     {"sql", "top", "verb", shape::name_verb_rest, {}, "top [--by time|calls|p99|errors] [n]"},
     {"sql", "slow", "verb", shape::name_verb_rest, {}, "slow"},
     {"storage", "shares", "verb", shape::name_verb_rest, {}, "shares"},
@@ -581,6 +580,34 @@ int cli_runtime_verb(int argc, char** argv)
     }
     if (type == "stream" && (word == "replay" || word == "dlq"))
         return stream_rounds(name, argc, argv, 2);
+    // psql at the runtime's own address: its unix socket's directory when it has one, else its port on loopback.
+    if (type == "sql" && word == "psql")
+    {
+        std::string shown;
+        if (const int rc = ipc_send("show " + name, shown); rc != 0)
+            return rc < 0 ? ipc_report_failure(rc) : rc;
+        socketley::json::jvalue doc;
+        if (!socketley::json::json_reader(shown).document(doc))
+        {
+            std::cout << "the runtime's settings could not be read\n";
+            return 2;
+        }
+        std::string port(socketley::json::string_of(doc, "port"));
+        for (const auto& [k, v] : doc.members)
+            if (k == "port")
+                port = v.s;
+        const std::string listen(socketley::json::string_of(doc, "listen"));
+        std::string conninfo = "host=" + (listen.empty() ? std::string("127.0.0.1") : listen) + " port=" +
+                               (port.empty() || port == "0" ? std::string("5432") : port);
+        if (argc >= 4)
+            conninfo += " dbname=" + std::string(argv[3]);
+        if (argc >= 5)
+            conninfo += " user=" + std::string(argv[4]);
+        std::vector<char*> av = {const_cast<char*>("psql"), conninfo.data(), nullptr};
+        ::execvp("psql", av.data());
+        std::cout << "psql could not be run: " << std::strerror(errno) << " (install postgresql-client)\n";
+        return 2;
+    }
     if (type == "dns" && word == "log")
         for (int i = 3; i < argc; ++i)
             if (std::string_view(argv[i]) == "--follow")

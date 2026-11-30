@@ -1052,16 +1052,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
         {
             auto* sq = static_cast<const sql_instance*>(instance);
             cfg.sql_protocol = sql_instance::protocol_name(sq->get_protocol());
-            cfg.backends = sq->get_backends();
-            cfg.backend_timeout = sq->get_backend_timeout();
-            cfg.sql_health_check = sql_instance::health_name(sq->get_health_check());
-            cfg.health_interval = sq->get_health_interval();
-            cfg.health_threshold = sq->get_health_threshold();
-            cfg.sql_pool = sql_instance::pool_name(sq->get_pool());
-            cfg.sql_pool_size = sq->get_pool_size();
             cfg.sql_users = std::string(sq->get_users_path());
-            cfg.sql_credentials = std::string(sq->get_credentials_path());
-            cfg.sql_databases = std::string(sq->get_databases_path());
             cfg.sql_rules = std::string(sq->get_rules_path());
             cfg.sql_query_timeout_s = sq->get_query_timeout();
             cfg.sql_slow_ms = sq->get_slow_ms();
@@ -1832,30 +1823,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
             break;
         case runtime_sql:
             append_str_field("protocol", cfg.sql_protocol);
-            if (!cfg.backends.empty())
-            {
-                j += "    \"backends\": [";
-                for (size_t i = 0; i < cfg.backends.size(); ++i)
-                {
-                    if (i > 0) j += ", ";
-                    j += "\"";
-                    socketley::json::escape_into(j, cfg.backends[i]);
-                    j += "\"";
-                }
-                j += "],\n";
-            }
-            append_int_field("backend_timeout", cfg.backend_timeout);
-            append_str_field("health_check", cfg.sql_health_check);
-            append_int_field("health_interval", cfg.health_interval);
-            append_int_field("health_threshold", cfg.health_threshold);
-            append_str_field("pool", cfg.sql_pool);
-            append_int_field("pool_size", cfg.sql_pool_size);
             if (!cfg.sql_users.empty())
                 append_str_field("users", cfg.sql_users);
-            if (!cfg.sql_credentials.empty())
-                append_str_field("credentials", cfg.sql_credentials);
-            if (!cfg.sql_databases.empty())
-                append_str_field("databases", cfg.sql_databases);
             if (!cfg.sql_rules.empty())
                 append_str_field("rules", cfg.sql_rules);
             append_int_field("query_timeout", cfg.sql_query_timeout_s);
@@ -2512,22 +2481,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.sql_protocol = json_get_word(d, "protocol", {"postgres", "mysql"});
             if (cfg.sql_protocol.empty())
                 cfg.sql_protocol = "postgres";
-            cfg.backends = json_get_array(d, "backends");
-            cfg.backend_timeout = json_get_int(d, "backend_timeout", 2);
-            cfg.sql_health_check = json_get_word(d, "health_check", {"query", "tcp"});
-            if (cfg.sql_health_check.empty())
-                cfg.sql_health_check = "query";
-            { auto v = json_get_uint32(d, "health_interval", 0, INT_MAX); if (v > 0) cfg.health_interval = static_cast<int>(v); }
-            { auto v = json_get_uint32(d, "health_threshold", 0, INT_MAX); if (v > 0) cfg.health_threshold = static_cast<int>(v); }
-            cfg.sql_pool = json_get_word(d, "pool", {"session", "transaction", "statement"});
-            if (cfg.sql_pool.empty())
-                cfg.sql_pool = "session";
-            cfg.sql_pool_size = json_get_uint32(d, "pool_size", 20, 10000);
-            if (cfg.sql_pool_size == 0)
-                cfg.sql_pool_size = 20;
             cfg.sql_users = json_get_string(d, "users");
-            cfg.sql_credentials = json_get_string(d, "credentials");
-            cfg.sql_databases = json_get_string(d, "databases");
             cfg.sql_rules = json_get_string(d, "rules");
             cfg.sql_query_timeout_s = json_get_uint32(d, "query_timeout", 0, 86400);
             cfg.sql_slow_ms = json_get_uint32(d, "slow", 1000, 86400000u);

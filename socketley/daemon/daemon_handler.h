@@ -258,6 +258,7 @@ private:
     int cmd_tunnel(ipc_connection* conn, const parsed_args& pa);
     int cmd_stream(ipc_connection* conn, const parsed_args& pa);
     int cmd_mesh(ipc_connection* conn, const parsed_args& pa);
+    int cmd_sql_query(ipc_connection* conn, const parsed_args& pa);
     // verb <name> <verb> ...: a runtime's own verb, carried to its worker whole (worker_proto::verb_call).
     int cmd_verb(ipc_connection* conn, const parsed_args& pa);
     int cmd_metrics(ipc_connection* conn, const parsed_args& pa);

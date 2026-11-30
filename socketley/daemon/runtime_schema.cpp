@@ -342,21 +342,12 @@ constexpr row rows[] = {
     {"--archive-credentials", "R", "path", "Archive keys", "A file with the bucket's access_key and secret_key, in the form sync reads.", "Archive", {}, "/etc/socketley/metrics.s3"},
 
     // ── sql ─────────────────────────────────────────────────────────────────
-    {"--protocol", "Q", "choice", "Protocol", "What the port and the servers behind it speak.", "SQL", "postgres,mysql"},
-    {"--backend", "Q", "list", "Servers", "The database servers: host:port, unix:/path, a runtime or @group; the pooler finds the primary itself.", "SQL", {}, "10.0.0.5:5432, 10.0.0.6:5432"},
-    {"--backend-timeout", "Q", "duration", "Server timeout", "How long connecting and signing in to a server may take; 2s unless given.", "SQL", {}, "2s"},
-    {"--health-check", "Q", "choice", "Health check", "Check the servers by connecting, or by asking each its role (pg_is_in_recovery, @@read_only).", "SQL", "tcp,query"},
-    {"--health-interval", "Q", "duration", "Every", "Time between two checks of a server.", "SQL", {}, "5s"},
-    {"--health-threshold", "Q", "int", "Failures", "Failed checks before a server is out.", "SQL", {}, "3"},
-    {"--pool", "Q", "choice", "Pooling", "How long a client keeps a server connection: its session, its transaction or its statement.", "SQL", "session,transaction,statement"},
-    {"--pool-size", "Q", "int", "Pool size", "Server connections for each database and user, shared by every shard; 20 unless given.", "SQL", {}, "20"},
+    {"--protocol", "Q", "choice", "Protocol", "What the port speaks; postgres alone for now.", "SQL", "postgres"},
     {"--users", "Q", "path", "Users", "The client accounts, as `socketley sql passwd` writes them: a scrypt hash and the SCRAM fields.", "SQL", {}, "/etc/socketley/pg.users"},
-    {"--credentials", "Q", "path", "Credentials", "The passwords the pooler signs in to the servers with, user:password a line, read again when it changes.", "SQL", {}, "/etc/socketley/pg.credentials"},
     {"--idp", "Q", "text", "Identity provider", "The idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket.", "SQL", {}, "auth"},
     {"--idp-audience", "Q", "list", "Token clients", "The idp's clients whose access tokens it takes.", "SQL", {}, "psql"},
-    {"--databases", "Q", "path", "Databases", "Databases, aliases and per-database pool settings, a line each, read again when it changes.", "SQL", {}, "/etc/socketley/pg.databases"},
     {"--rules", "Q", "path", "Rules", "Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes.", "SQL", {}, "/etc/socketley/pg.rules"},
-    {"--query-timeout", "Q", "duration", "Query timeout", "The longest a statement may run, its wait for a server included; 0 for no bound.", "SQL", {}, "30s"},
+    {"--query-timeout", "Q", "duration", "Query timeout", "The longest a statement may run, its waits for locks and pages included; 0 for no bound.", "SQL", {}, "30s"},
     {"--slow", "Q", "duration", "Slow log", "Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none.", "SQL", {}, "1s"},
 
     // ── mqtt ────────────────────────────────────────────────────────────────
@@ -607,9 +598,6 @@ constexpr state_key_row state_keys[] = {
     {"--every", "every"},
     {"--repositories", "repositories"},
     {"--users", "users"},
-    {"--pool", "pool"},
-    {"--pool-size", "pool_size"},
-    {"--databases", "databases"},
     {"--slow", "slow"},
     {"--acl", "acl"},
     {"--routes", "routes"},

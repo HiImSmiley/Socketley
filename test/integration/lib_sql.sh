@@ -1,4 +1,4 @@
-# A real Postgres server for the sql runtime's tests, one cluster per test -- only ever sourced.
+# Helpers for the sql runtime's tests, and a real Postgres to compare its answers with -- only ever sourced.
 #
 #   pg_bin                 the newest installed server's bin directory (SQL_PG_VERSION picks one, PG_BIN names one)
 #   pg_start <port>        initdb under $SOCKETLEY_TMPD/pg, SCRAM for every user, listening on 127.0.0.1:<port> and a
@@ -7,9 +7,9 @@
 #   pg_sql <sql> [db]      a statement as the superuser over the server's own socket, -XAt output
 #   pg_role <name> <pw>    a login role and a database of the same name it owns
 #   sql_users <file> <user> <pw>    a --users line (scrypt and SCRAM fields) written by socketley's own writer
-#   sql_creds <file> <user> <pw>    a --credentials line, the file 0600
-#   sql_psql <port> <user> <pw> <db> <sql...>   psql through the pooler, -XAt, stops at the first error
-#   sql_ready <port>       the pooler answers a startup packet (pg_isready), 10 s at most
+#   sql_psql <port> <user> <pw> <db> <sql...>   psql to the runtime, -XAt, stops at the first error
+#   sql_ready <port>       the runtime answers a startup packet (pg_isready), 10 s at most
+#   sql_in <output>        "in" for psql output that shows a signed-in session's statement reached the engine
 #
 # The system's own Postgres, if there is one, is never touched: the port, data and socket are this test's.
 PG_PID=""
@@ -81,12 +81,6 @@ sql_users() {
     printf '%s\n' "$pw" | "$BIN" stream passwd "$f" "$u" >/dev/null 2>&1 && grep -q "^$u:" "$f"
 }
 
-sql_creds() {
-    local f=$1
-    touch "$f"; chmod 600 "$f"
-    printf '%s:%s\n' "$2" "$3" >> "$f"
-}
-
 sql_psql() {
     local port=$1 user=$2 pw=$3 db=$4; shift 4
     local a=()
@@ -104,6 +98,7 @@ sql_ready() {
     return 1
 }
 
-# SQL_DIRECT=1 points a test's clients at Postgres itself, which checks the fixture: what a test asserts of
-# Postgres's answers must be green there, and only the pooler's own assertions (bounds, reuse) may be red.
-sql_direct() { [ "${SQL_DIRECT:-}" = 1 ]; }
+# Until the storage lands every statement with content is answered 0A000 by the engine, which only a signed-in
+# session's statement reaches.
+SQL_NO_TABLES="holds no tables yet"
+sql_in() { case "$1" in *"$SQL_NO_TABLES"*) echo in;; *) echo "$1";; esac; }

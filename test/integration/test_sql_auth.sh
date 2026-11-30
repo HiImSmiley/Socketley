@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# suite: isolated -- its own daemon, socket, Postgres cluster and port window, so it runs beside the others
-# Integration test: signing in to the sql runtime (plan 6.1, 6.2, 9.2, 14.5) with libpq and raw packets -- SCRAM, and
+# suite: isolated -- its own daemon, socket and port window, so it runs beside the others
+# Integration test: signing in to the sql runtime (sqldb_P61 6.1, 9.2) with libpq and raw packets -- SCRAM, and
 # SCRAM-SHA-256-PLUS over TLS; md5 never offered; ten wrong passwords from one address bar it, the right one included;
 # bytes sent behind an SSLRequest end the connection (CVE-2021-23214); GSSENCRequest answered N; an oversized startup
-# packet refused; protocol 3.2.  Skipped without a Postgres server.
+# packet refused; protocol 3.2.  Skipped without psql.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * the right SCRAM password refused, or a wrong one taken (28P01 expected)
-#   * a pooler that offers md5 or a cleartext password over plain TCP (libpq's require_auth refuses either)
+#   * a runtime that offers md5 or a cleartext password over plain TCP (libpq's require_auth refuses either)
 #   * SCRAM-SHA-256-PLUS not offered over TLS, so libpq's channel_binding=require fails, or offered with a binding the
 #     client cannot verify
 #   * an address that guessed ten times let in with the right password (no bar), or 127.0.0.1 barred (the entrance's
@@ -26,56 +26,43 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: a Postgres server (postgresql-NN) is required"; exit 0; }
+[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
 
 daemon_isolate sql_auth
 T="$SOCKETLEY_TMPD"
-PGP=$((SL_PORT_BASE + 1996))
 P=$((SL_PORT_BASE + 1997))
 PTLS=$((SL_PORT_BASE + 1998))
-# The bar does not count 127.0.0.1, so the barred runtime listens on 127.0.0.2, whose clients come from 127.0.0.2.
+# The bar does not count 127.0.0.1, so the barred runtime listens on 127.0.0.2 and the barred client binds 127.0.0.2.
 H=127.0.0.2
 
 PASS=0; FAIL=0; TOTAL=0
 ok()  { TOTAL=$((TOTAL+1))
         if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
         else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
-trap 'pg_stop; daemon_stop' EXIT
+trap 'daemon_stop' EXIT
 
 echo "=== Integration: signing in to sql ==="
-pg_start "$PGP" || { echo "  FAIL: Postgres did not start"; tail -5 "$T/pg.log" 2>/dev/null; exit 1; }
-pg_role app app-pw >/dev/null || { echo "  FAIL: role app"; exit 1; }
 sql_users "$T/users" app app-pw || { echo "  FAIL: no users line written"; exit 1; }
 sql_users "$T/users" bob bob-pw
 chmod 600 "$T/users"
-sql_creds "$T/creds" app app-pw
 
 openssl req -x509 -newkey rsa:2048 -nodes -keyout "$T/key.pem" -out "$T/cert.pem" -days 2 -subj "/CN=localhost" \
     -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
 chmod 600 "$T/key.pem"
-if sql_direct; then
-    pg_sql "ALTER SYSTEM SET ssl = on" >/dev/null; pg_sql "ALTER SYSTEM SET ssl_cert_file = '$T/cert.pem'" >/dev/null
-    pg_sql "ALTER SYSTEM SET ssl_key_file = '$T/key.pem'" >/dev/null; pg_sql "SELECT pg_reload_conf()" >/dev/null
-fi
+daemon_start "$BIN"
+"$BIN" create sql pa -p "$P" --bind "$H" --users "$T/users" -s >/dev/null 2>&1
+ok "$?" 0 "a runtime on $H starts"
+"$BIN" create sql pt -p "$PTLS" --tls --cert "$T/cert.pem" --key "$T/key.pem" --bind 127.0.0.1 --users "$T/users" \
+      -s >/dev/null 2>&1
+ok "$?" 0 "a runtime with --tls starts"
+for _ in $(seq 1 100); do "$(pg_bin)/pg_isready" -q -h "$H" -p "$P"; [ $? -le 1 ] && break; sleep 0.1; done
+sql_ready "$PTLS" || { echo "  FAIL: the TLS runtime never answered"; exit 1; }
 
-if ! sql_direct; then
-    daemon_start "$BIN"
-    "$BIN" create sql pa -p "$P" --bind "$H" --backend "127.0.0.1:$PGP" --pool transaction \
-          --users "$T/users" --credentials "$T/creds" -s >/dev/null 2>&1
-    ok "$?" 0 "a runtime on $H starts"
-    "$BIN" create sql pt -p "$PTLS" --tls --cert "$T/cert.pem" --key "$T/key.pem" --bind 127.0.0.1 \
-          --backend "127.0.0.1:$PGP" --pool transaction --users "$T/users" --credentials "$T/creds" -s >/dev/null 2>&1
-    ok "$?" 0 "a runtime with --tls starts"
-    for _ in $(seq 1 100); do "$(pg_bin)/pg_isready" -q -h "$H" -p "$P"; [ $? -le 1 ] && break; sleep 0.1; done
-    sql_ready "$PTLS" || { echo "  FAIL: the TLS pooler never answered"; exit 1; }
-else
-    P=$PGP; PTLS=$PGP; H=127.0.0.1
-fi
-
-c() { PGCONNECT_TIMEOUT=5 timeout 20 "$(pg_bin)/psql" -XAtq "$1" -c "${2:-SELECT current_user}" 2>&1; }
+# A statement's answer, "in" when it reached the engine of a signed-in session.
+c() { sql_in "$(PGCONNECT_TIMEOUT=5 timeout 20 "$(pg_bin)/psql" -XAtq "$1" -c "${2:-SELECT current_user}" 2>&1)"; }
 
 # ── SCRAM ──────────────────────────────────────────────────────────────────
-ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=app sslmode=disable require_auth=scram-sha-256")" "app" \
+ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=app sslmode=disable require_auth=scram-sha-256")" "in" \
    "SCRAM-SHA-256 with the right password"
 R=$(PGPASSWORD=nope c "host=$H port=$P user=app dbname=app sslmode=disable")
 case "$R" in *"password authentication failed"*) ok refused refused "a wrong password is refused";;
@@ -89,12 +76,12 @@ case "$R" in *"server requested SASL authentication"*|*"authentication method re
 
 # ── TLS and channel binding ────────────────────────────────────────────────
 ok "$(PGPASSWORD=app-pw c "host=127.0.0.1 port=$PTLS user=app dbname=app sslmode=require channel_binding=require" \
-      "SELECT 'bound'")" "bound" "SCRAM-SHA-256-PLUS over TLS (channel_binding=require)"
+      "SELECT 'bound'")" "in" "SCRAM-SHA-256-PLUS over TLS (channel_binding=require)"
 ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=app sslmode=verify-full sslrootcert=$T/cert.pem" \
-      "SELECT 'verified'")" "verified" "the certificate verifies with sslmode=verify-full"
+      "SELECT 'verified'")" "in" "the certificate verifies with sslmode=verify-full"
 if [ "$("$(pg_bin)/pg_config" --version 2>/dev/null | grep -oE '[0-9]+' | head -1)" -ge 17 ] 2>/dev/null; then
     ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=app sslmode=verify-full sslrootcert=$T/cert.pem sslnegotiation=direct" \
-          "SELECT 'direct'")" "direct" "direct TLS with ALPN postgresql (sslnegotiation=direct)"
+          "SELECT 'direct'")" "in" "direct TLS with ALPN postgresql (sslnegotiation=direct)"
 fi
 
 # ── raw packets: SSLRequest with bytes behind it, GSSENCRequest, an oversized startup ──
@@ -147,18 +134,61 @@ grep -q Traceback "$T/raw.out" && tail -4 "$T/raw.out" | sed 's/^/    /'
 # ── protocol 3.2 ───────────────────────────────────────────────────────────
 if [ "$(python3 -c 'import psycopg; print(psycopg.pq.version())')" -ge 180000 ] 2>/dev/null; then
     ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=app sslmode=disable max_protocol_version=3.2" "SELECT 'v32'")" \
-       "v32" "protocol 3.2 (max_protocol_version=3.2) is served"
+       "in" "protocol 3.2 (max_protocol_version=3.2) is served"
 fi
 
 # ── the bar: ten wrong passwords from 127.0.0.2, then the right one ────────
-if ! sql_direct; then
-    for _ in $(seq 1 10); do PGPASSWORD=wrong c "host=$H port=$P user=bob dbname=app sslmode=disable" >/dev/null; done
-    R=$(PGPASSWORD=bob-pw c "host=$H port=$P user=bob dbname=app sslmode=disable" "SELECT 'in'")
-    case "$R" in in) ok "let in" "barred" "after ten wrong passwords the address is barred, the right password included";;
-                 *) ok barred barred "after ten wrong passwords the address is barred, the right password included";; esac
-    ok "$(PGPASSWORD=app-pw c "host=127.0.0.1 port=$PTLS user=app dbname=app sslmode=require" "SELECT 'in'")" "in" \
-       "127.0.0.1 is not barred by another address's guesses"
-fi
+# psql's connections to 127.0.0.2 leave from 127.0.0.1, so a SCRAM client written out here binds its source.
+python3 - "$P" "$H" <<'PY' > "$T/bar.out" 2>&1
+import base64, hashlib, hmac, os, socket, struct, sys
+port, host = int(sys.argv[1]), sys.argv[2]
+def msg(t, body): return t + struct.pack("!I", len(body) + 4) + body
+def read(s):
+    h = b""
+    while len(h) < 5:
+        b = s.recv(5 - len(h))
+        if not b: raise EOFError
+        h += b
+    n = struct.unpack("!I", h[1:5])[0] - 4; body = b""
+    while len(body) < n:
+        b = s.recv(n - len(body))
+        if not b: raise EOFError
+        body += b
+    return h[:1], body
+def err(b):
+    for part in b.split(b"\0"):
+        if part[:1] == b"C": return part[1:].decode()
+    return "?"
+def signin(src, user, password):
+    s = socket.socket(); s.settimeout(10); s.bind((src, 0)); s.connect((host, port))
+    body = struct.pack("!I", 196608) + b"user\0" + user.encode() + b"\0database\0app\0\0"
+    s.sendall(struct.pack("!I", len(body) + 4) + body)
+    t, b = read(s)
+    if t == b"E": return "refused " + err(b)
+    nonce = base64.b64encode(os.urandom(18)).decode()
+    bare = f"n=,r={nonce}"; first = ("n,," + bare).encode()
+    s.sendall(msg(b"p", b"SCRAM-SHA-256\0" + struct.pack("!I", len(first)) + first))
+    t, b = read(s)
+    if t == b"E": return "refused " + err(b)
+    sf = b[4:].decode(); f = dict(kv.split("=", 1) for kv in sf.split(","))
+    salted = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(f["s"]), int(f["i"]))
+    ck = hmac.new(salted, b"Client Key", "sha256").digest()
+    fb = f"c=biws,r={f['r']}"
+    sig = hmac.new(hashlib.sha256(ck).digest(), f"{bare},{sf},{fb}".encode(), "sha256").digest()
+    s.sendall(msg(b"p", f"{fb},p={base64.b64encode(bytes(a ^ b for a, b in zip(ck, sig))).decode()}".encode()))
+    while True:
+        t, b = read(s)
+        if t == b"E": return "refused " + err(b)
+        if t == b"Z": return "in"
+print("wrong", " ".join(sorted({signin(host, "bob", "wrong") for _ in range(10)})), flush=True)
+print("barred", signin(host, "bob", "bob-pw"), flush=True)
+print("other", signin("127.0.0.1", "bob", "bob-pw"), flush=True)
+PY
+b() { sed -n "s/^$1 //p" "$T/bar.out" | head -1; }
+ok "$(b wrong)" "refused 28P01" "ten wrong passwords from 127.0.0.2 are refused"
+ok "$(b barred)" "refused 28000" "after them the address is barred, the right password included"
+ok "$(b other)" "in" "127.0.0.1 is not barred by another address's guesses"
+grep -q Traceback "$T/bar.out" && tail -4 "$T/bar.out" | sed 's/^/    /'
 
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ]
