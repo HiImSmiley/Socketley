@@ -116,11 +116,12 @@ void lock_manager::grant(target& t, uint64_t owner, uint8_t mode, bool session, 
             h.level = std::min(h.level, level);
             return;
         }
+    // The owner's list names each target once: only a target it held in no mode before is new to it (the target's
+    // few holders say so, where searching the list made a load of n rows take n squared steps).
+    const bool held_before = std::any_of(t.holders.begin(), t.holders.end(), [&](const holder& h) { return h.owner == owner; });
     t.holders.push_back({owner, mode, session, level, 1});
-    std::vector<std::string>& owned = m_owned[owner];
-    const std::string name = name_of(t.kind, t.tree, t.key);
-    if (std::find(owned.begin(), owned.end(), name) == owned.end())
-        owned.push_back(name);
+    if (!held_before)
+        m_owned[owner].push_back(name_of(t.kind, t.tree, t.key));
 }
 
 lock_status lock_manager::acquire(const lock_request& r, done_fn done)

@@ -5,6 +5,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -428,4 +429,44 @@ TEST_CASE("the system catalogs: pg_class, pg_attribute, pg_index, information_sc
     CHECK_FALSE(s.bind("", "rk", missing, err));
     CHECK(err.sqlstate == "42P01");
     CHECK(f.run(s, "SELECT 'pg_class'::regclass::oid").rows == std::vector<std::vector<std::string>>{{"1259"}});
+}
+
+TEST_CASE("a COPY of ten times the rows takes about ten times as long, with and without a primary key")
+{
+    for (const bool pk : {false, true})
+    {
+        fixture f;
+        db::db_session s(*f.e, "app", "app", true);
+        REQUIRE(f.run(s, pk ? "CREATE TABLE acc (aid int PRIMARY KEY, bid int, abalance int, filler char(84))"
+                            : "CREATE TABLE acc (aid int NOT NULL, bid int, abalance int, filler char(84))").state.empty());
+        int base = 0;
+        std::vector<double> took;
+        for (const int n : {10000, 100000})
+        {
+            answer a;
+            const auto t0 = std::chrono::steady_clock::now();
+            s.run("COPY acc FROM STDIN", a);
+            f.pump([&] { return a.copying; });
+            std::string chunk;
+            for (int i = 1; i <= n; ++i)
+            {
+                chunk += std::to_string(base + i) + "\t1\t0\t\n";
+                if (chunk.size() > 65536)
+                {
+                    s.copy_data(chunk);
+                    chunk.clear();
+                    f.e->run_later();
+                }
+            }
+            s.copy_data(chunk);
+            s.copy_done(false, "");
+            f.pump([&] { return a.done; });
+            REQUIRE(a.state.empty());
+            base += n;
+            took.push_back(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+        }
+        MESSAGE(std::string(pk ? "with" : "without") << " a key: 10000 rows " << took[0] << " s, 100000 rows " << took[1] << " s");
+        // Each row's lock was searched for among all the transaction's before: a hundred times as long.
+        CHECK(took[1] < took[0] * 30);
+    }
 }
