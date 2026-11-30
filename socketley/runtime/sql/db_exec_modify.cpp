@@ -1,0 +1,1263 @@
+// db_exec's changes (plan sqldb_P61 8.7.3, 6.4): INSERT with its defaults, NOT NULL, CHECK, unique indexes and ON
+// CONFLICT, UPDATE and DELETE by their rows' keys with READ COMMITTED's recheck of a newer row, the index entries that
+// follow each row, foreign keys (checked at the statement's end or at commit when deferred, their actions on the
+// referencing rows), RETURNING, and SELECT ... FOR UPDATE's row locks.
+#include <algorithm>
+#include <memory>
+#include <unordered_set>
+
+#include "db_exec_internal.h"
+#include "db_keys.h"
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+// A vector<bool>'s values as an array, for the spans the row and key encoders read.
+std::unique_ptr<bool[]> flags(const std::vector<bool>& v)
+{
+    std::unique_ptr<bool[]> b(new bool[v.size() + 1]);
+    std::copy(v.begin(), v.end(), b.get());
+    return b;
+}
+
+}   // namespace
+
+std::string unique_prefix(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
+                          std::span<const bool> nulls)
+{
+    std::vector<type_ref> it;
+    std::vector<datum> iv;
+    const std::unique_ptr<bool[]> nb(new bool[ix.columns.size() + 1]);
+    const std::unique_ptr<bool[]> db(new bool[ix.columns.size() + 1]);
+    for (size_t i = 0; i < ix.columns.size(); ++i)
+    {
+        it.push_back(table_types[ix.columns[i]]);
+        iv.push_back(row[ix.columns[i]]);
+        nb[i] = nulls[ix.columns[i]];
+        db[i] = i < ix.desc.size() && ix.desc[i];
+    }
+    std::string k;
+    encode_key(it, iv, std::span<const bool>(nb.get(), it.size()), std::span<const bool>(db.get(), it.size()), k);
+    return k;
+}
+
+void index_entry(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
+                 std::span<const bool> nulls, std::span<const uint16_t> key_columns, std::string_view table_key,
+                 std::string& key, std::string& entry)
+{
+    // The key: the index's columns in its directions, then the table's key, so equal values stay apart.
+    key = unique_prefix(ix, table_types, row, nulls);
+    key.append(table_key);
+    // The entry's row: the table key's length and bytes, then the index's columns and the key's as a stored row.
+    entry.clear();
+    uint64_t n = table_key.size();
+    while (n >= 0x80)
+    {
+        entry += static_cast<char>((n & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    entry += static_cast<char>(n);
+    entry.append(table_key);
+    std::vector<type_ref> et;
+    std::vector<datum> ev;
+    std::vector<bool> en;
+    for (const uint16_t c : ix.columns)
+    {
+        et.push_back(table_types[c]);
+        ev.push_back(row[c]);
+        en.push_back(nulls[c]);
+    }
+    if (key_columns.empty())
+    {
+        // No primary key: the row id, which the table key is.
+        keys::reader rd(table_key);
+        int64_t id = 0;
+        rd.take_int(id);
+        datum d{};
+        d.i64 = id;
+        et.push_back(type_ref{types::int8, -1});
+        ev.push_back(d);
+        en.push_back(false);
+    }
+    for (const uint16_t c : key_columns)
+    {
+        et.push_back(table_types[c]);
+        ev.push_back(row[c]);
+        en.push_back(nulls[c]);
+    }
+    const std::unique_ptr<bool[]> enb(new bool[en.size() + 1]);
+    for (size_t i = 0; i < en.size(); ++i)
+        enb[i] = en[i];
+    std::string values;
+    encode_row(et, ev, std::span<const bool>(enb.get(), en.size()), values);
+    entry += values;
+}
+
+}   // namespace socketley::sql::db
+
+namespace socketley::sql::db::exec
+{
+
+namespace
+{
+
+#define SQL_FAIL()                                                                                                     \
+    for (;;)                                                                                                           \
+    co_yield nullptr
+
+#define SQL_AWAIT_SUBLINK()                                                                                            \
+    {                                                                                                                  \
+        sublink_run* const pending_ = std::exchange(e.pending_sublink, nullptr);                                       \
+        co_await hand_awaiter{&pending_->s};                                                                           \
+    }
+
+// In an operator: evaluate, waiting on a sublink as often as it takes; an error ends the operator.
+#define SQL_TRY_EVAL(expr)                                                                                             \
+    for (;;)                                                                                                           \
+    {                                                                                                                  \
+        const eval_status s_ = (expr);                                                                                 \
+        if (s_ == eval_status::ok)                                                                                     \
+            break;                                                                                                     \
+        if (s_ == eval_status::error)                                                                                  \
+            SQL_FAIL();                                                                                                \
+        SQL_AWAIT_SUBLINK()                                                                                            \
+    }
+
+// In a task: the same, an error answering false.
+#define TASK_TRY_EVAL(expr)                                                                                            \
+    for (;;)                                                                                                           \
+    {                                                                                                                  \
+        const eval_status s_ = (expr);                                                                                 \
+        if (s_ == eval_status::ok)                                                                                     \
+            break;                                                                                                     \
+        if (s_ == eval_status::error)                                                                                  \
+            co_return false;                                                                                           \
+        SQL_AWAIT_SUBLINK()                                                                                            \
+    }
+
+// The answer of a txn call that comes through a callback, now or later.
+template <typename T>
+struct reply
+{
+    std::shared_ptr<std::optional<T>> v = std::make_shared<std::optional<T>>();
+    std::shared_ptr<std::function<void()>> ready = std::make_shared<std::function<void()>>();
+    std::function<void(T)> sink() const
+    {
+        return [v = v, ready = ready](T x) {
+            *v = std::move(x);
+            if (*ready)
+                (*ready)();
+        };
+    }
+    std::function<void(std::function<void()>)> arm() const
+    {
+        return [ready = ready](std::function<void()> cb) { *ready = std::move(cb); };
+    }
+};
+
+#define SQL_AWAIT_REPLY(rp)                                                                                            \
+    if (!*(rp).v)                                                                                                      \
+    co_await wait_awaiter{e, (rp).arm()}
+
+// A table row as values in table order, its bytes and numerics in `a`.
+struct table_row
+{
+    std::vector<datum> v;
+    std::vector<bool> null;
+    arena a;
+    std::string key;
+    void copy_from(const target_table& t, const table_row& o)
+    {
+        v.assign(o.v.size(), datum{});
+        null = o.null;
+        for (size_t c = 0; c < o.v.size(); ++c)
+            if (!null[c])
+                copy_value(t.columns[c], o.v[c], a, v[c]);
+        key = o.key;
+    }
+};
+
+bool decode_all(const target_table& t, std::string_view bytes, table_row& r)
+{
+    std::vector<uint16_t> all(t.columns.size());
+    for (size_t i = 0; i < all.size(); ++i)
+        all[i] = static_cast<uint16_t>(i);
+    r.v.assign(t.columns.size(), datum{});
+    const std::unique_ptr<bool[]> nb(new bool[t.columns.size() + 1]);
+    if (!decode_row(t.columns, bytes, all, r.a, r.v, std::span<bool>(nb.get(), t.columns.size())))
+        return false;
+    r.null.assign(t.columns.size(), false);
+    for (size_t i = 0; i < t.columns.size(); ++i)
+        r.null[i] = nb[i];
+    return true;
+}
+
+std::string encode_table_row(const target_table& t, const table_row& r)
+{
+    std::vector<bool> n(r.null.begin(), r.null.end());
+    const std::unique_ptr<bool[]> nb(new bool[n.size() + 1]);
+    for (size_t i = 0; i < n.size(); ++i)
+        nb[i] = n[i];
+    std::string s;
+    encode_row(t.columns, r.v, std::span<const bool>(nb.get(), n.size()), s);
+    return s;
+}
+
+std::string key_of(std::span<const type_ref> types, std::span<const datum> v, std::span<const bool> desc)
+{
+    const std::unique_ptr<bool[]> nb(new bool[types.size() + 1]);
+    const std::unique_ptr<bool[]> db(new bool[types.size() + 1]);
+    for (size_t i = 0; i < types.size(); ++i)
+    {
+        nb[i] = false;
+        db[i] = i < desc.size() && desc[i];
+    }
+    std::string k;
+    encode_key(types, v, std::span<const bool>(nb.get(), types.size()), std::span<const bool>(db.get(), types.size()), k);
+    return k;
+}
+
+std::string table_key_of(const target_table& t, const table_row& r)
+{
+    std::vector<type_ref> kt;
+    std::vector<datum> kv;
+    std::vector<char> kd;
+    for (size_t i = 0; i < t.key.size(); ++i)
+    {
+        kt.push_back(t.columns[t.key[i]]);
+        kv.push_back(r.v[t.key[i]]);
+    }
+    const std::unique_ptr<bool[]> db(new bool[t.key.size() + 1]);
+    for (size_t i = 0; i < t.key.size(); ++i)
+        db[i] = i < t.key_desc.size() && t.key_desc[i];
+    return key_of(kt, kv, std::span<const bool>(db.get(), t.key.size()));
+}
+
+std::span<const bool> nulls_of(const table_row& r, std::unique_ptr<bool[]>& keep)
+{
+    keep.reset(new bool[r.null.size() + 1]);
+    for (size_t i = 0; i < r.null.size(); ++i)
+        keep[i] = r.null[i];
+    return std::span<const bool>(keep.get(), r.null.size());
+}
+
+// A one-row batch of a table row, which CHECK, an index's WHERE, RETURNING and the recheck read in table order.
+void row_batch(const target_table& t, const table_row& r, batch& b)
+{
+    b.reset(t.columns.size());
+    for (size_t c = 0; c < t.columns.size(); ++c)
+    {
+        b.cols[c].type = t.columns[c];
+        b.cols[c].values[0] = r.v[c];
+        b.cols[c].set_null(0, r.null[c]);
+    }
+    b.rows = 1;
+}
+
+std::string value_text(type_ref t, const datum& d, bool null, const zone* tz)
+{
+    if (null)
+        return "null";
+    std::string s;
+    to_text(type_ref{t.oid, -1}, d, s, tz);
+    return s;
+}
+
+// Postgres' DETAIL of a key: "Key (a, b)=(1, x) already exists."
+std::string key_detail(const target_table& t, std::span<const uint16_t> cols, const table_row& r, const zone* tz,
+                       const std::string& tail)
+{
+    std::string names, values;
+    for (size_t i = 0; i < cols.size(); ++i)
+    {
+        if (i)
+        {
+            names += ", ";
+            values += ", ";
+        }
+        names += cols[i] < t.names.size() ? t.names[cols[i]] : "?";
+        values += value_text(t.columns[cols[i]], r.v[cols[i]], r.null[cols[i]], tz);
+    }
+    return "Key (" + names + ")=(" + values + ") " + tail;
+}
+
+// The primary key's constraint, as Postgres names it by default.
+std::string pkey_name(const target_table& t) { return t.relation + "_pkey"; }
+
+// Whether a partial index takes the row (no WHERE: always).
+eval_status index_takes(const target_table::index& ix, const target_table& t, const table_row& r, env& e, evaluator& ev,
+                        bool& takes)
+{
+    takes = true;
+    if (!ix.where)
+        return eval_status::ok;
+    batch b;
+    row_batch(t, r, b);
+    const eval_status s = run_program(*ix.where, &b, 1, nullptr, e, ev);
+    if (s != eval_status::ok)
+        return s;
+    const column& c = ev.regs[ix.where->result];
+    takes = !c.null(0) && c.values[0].b;
+    return eval_status::ok;
+}
+
+bool unique_applies(const target_table::index& ix, const table_row& r)
+{
+    if (!ix.unique)
+        return false;
+    if (ix.nulls_not_distinct)
+        return true;
+    for (const uint16_t c : ix.columns)
+        if (r.null[c])
+            return false;
+    return true;
+}
+
+// The checks a new or changed row passes before it is written: NOT NULL, then each CHECK (NULL passes).
+eval_status check_row(const target_table& t, const table_row& r, env& e, std::vector<evaluator>& cev)
+{
+    for (size_t c = 0; c < t.columns.size(); ++c)
+        if (c < t.not_null.size() && t.not_null[c] && r.null[c])
+        {
+            db_error err{"23502", "null value in column \"" + (c < t.names.size() ? t.names[c] : std::string("?")) +
+                                      "\" of relation \"" + t.relation + "\" violates not-null constraint", {}};
+            e.fail(err);
+            return eval_status::error;
+        }
+    if (t.checks.empty())
+        return eval_status::ok;
+    batch b;
+    row_batch(t, r, b);
+    cev.resize(t.checks.size());
+    for (size_t k = 0; k < t.checks.size(); ++k)
+    {
+        const eval_status s = run_program(t.checks[k].expr, &b, 1, nullptr, e, cev[k]);
+        if (s != eval_status::ok)
+            return s;
+        const column& c = cev[k].regs[t.checks[k].expr.result];
+        if (!c.null(0) && !c.values[0].b)
+        {
+            e.fail(db_error{"23514", "new row for relation \"" + t.relation + "\" violates check constraint \"" +
+                                         t.checks[k].name + "\"", {}});
+            return eval_status::error;
+        }
+    }
+    return eval_status::ok;
+}
+
+// ── existence probes, for the foreign keys ──────────────────────────────────
+
+// Whether a key with `prefix` (that `pred` takes, when given) is in `tree` as the transaction sees it; done(1) found,
+// done(0) none, done(-1) with the error.
+void probe(std::shared_ptr<txn> t, tree_id tree, std::string prefix,
+           std::function<bool(std::string_view, std::string_view)> pred, std::function<void(int, db_error)> done)
+{
+    auto cur = std::shared_ptr<txn_cursor>(t->scan(tree, prefix, false));
+    auto step_fn = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak = step_fn;
+    *step_fn = [t, cur, prefix, pred, done, weak]() {
+        for (;;)
+        {
+            std::string_view k, row;
+            const step st = cur->next(k, row);
+            if (st == step::wait)
+            {
+                auto self = weak.lock();
+                cur->when_ready([self] {
+                    if (self)
+                        (*self)();
+                });
+                return;
+            }
+            if (st == step::error)
+                return done(-1, t->read_error());
+            if (st == step::end || !k.starts_with(prefix))
+                return done(0, {});
+            if (!pred || pred(k, row))
+                return done(1, {});
+        }
+    };
+    // The probe keeps itself alive until it answers.
+    auto keep = step_fn;
+    (*keep)();
+}
+
+// A row's foreign key to check: the referenced key must be found (23503 otherwise).
+txn::deferred_check child_check(std::weak_ptr<txn> wt, const target_table::foreign_key& fk, std::string key,
+                                std::string relation, std::string detail)
+{
+    const bool primary = fk.ref_primary;
+    const tree_id tree = fk.ref_tree;
+    std::string msg = "insert or update on table \"" + relation + "\" violates foreign key constraint \"" + fk.name + "\"";
+    std::string det = detail + " is not present in table \"" + fk.ref_relation + "\".";
+    return [wt, primary, tree, key, msg, det](std::function<void(db_error)> done) {
+        auto t = wt.lock();
+        if (!t)
+            return done({});
+        if (primary)
+        {
+            // Locked FOR KEY SHARE, so a concurrent delete of the referenced row waits on this transaction.
+            t->lock_row(tree, key, row_mode::key_share, lock_wait::block, [done, msg, det](txn::lock_outcome o) {
+                if (o.k == txn::lock_outcome::kind::error)
+                    return done(o.err);
+                if (o.k == txn::lock_outcome::kind::gone || o.k == txn::lock_outcome::kind::skipped)
+                    return done(db_error{"23503", msg, det});
+                done({});
+            });
+            return;
+        }
+        probe(t, tree, key, nullptr, [done, msg, det](int r, db_error e) {
+            if (r < 0)
+                return done(e);
+            done(r == 0 ? db_error{"23503", msg, det} : db_error{});
+        });
+    };
+}
+
+// The referencing rows of a key of this table: their child's index (by prefix) or a scan of the child comparing.
+struct referencing_rows
+{
+    tree_id tree{0};
+    std::string prefix;
+    std::function<bool(std::string_view, std::string_view)> pred;
+};
+
+referencing_rows referencing_of(const target_table::referencing& rf, const target_table& t, const table_row& r)
+{
+    referencing_rows out;
+    std::vector<type_ref> kt;
+    std::vector<datum> kv;
+    for (const uint16_t c : rf.key)
+    {
+        kt.push_back(t.columns[c]);
+        kv.push_back(r.v[c]);
+    }
+    if (rf.child_index)
+    {
+        out.tree = rf.child_index;
+        out.prefix = key_of(kt, kv, {});
+        return out;
+    }
+    // No index over the child's columns: every child row is read and compared.
+    out.tree = rf.child->tree;
+    auto child = rf.child;
+    auto cols = rf.child_columns;
+    auto vals = std::make_shared<std::vector<datum>>();
+    auto keep = std::make_shared<arena>();
+    for (size_t i = 0; i < kv.size(); ++i)
+    {
+        datum d{};
+        copy_value(kt[i], kv[i], *keep, d);
+        vals->push_back(d);
+    }
+    out.pred = [child, cols, vals, keep](std::string_view, std::string_view row) {
+        table_row cr;
+        if (!decode_all(*child, row, cr))
+            return false;
+        for (size_t i = 0; i < cols.size(); ++i)
+            if (cr.null[cols[i]] || compare(child->columns[cols[i]].oid, cr.v[cols[i]], (*vals)[i]) != 0)
+                return false;
+        return true;
+    };
+    return out;
+}
+
+txn::deferred_check parent_check(std::weak_ptr<txn> wt, const target_table::referencing& rf, referencing_rows rr,
+                                 std::string relation, std::string detail)
+{
+    std::string msg = "update or delete on table \"" + relation + "\" violates foreign key constraint \"" + rf.name +
+                      "\" on table \"" + rf.child->relation + "\"";
+    std::string det = detail + " is still referenced from table \"" + rf.child->relation + "\".";
+    return [wt, rr, msg, det](std::function<void(db_error)> done) {
+        auto t = wt.lock();
+        if (!t)
+            return done({});
+        probe(t, rr.tree, rr.prefix, rr.pred, [done, msg, det](int r, db_error e) {
+            if (r < 0)
+                return done(e);
+            done(r == 1 ? db_error{"23503", msg, det} : db_error{});
+        });
+    };
+}
+
+// What one change of a statement keeps across its rows: the checks for its end, the rows it touched.
+struct change_state
+{
+    std::vector<txn::deferred_check> at_end;
+    std::unordered_set<std::string> touched;
+    std::vector<evaluator> cev, wev;
+};
+
+task<bool> run_check(env& e, txn::deferred_check c)
+{
+    reply<db_error> rp;
+    c(rp.sink());
+    SQL_AWAIT_REPLY(rp);
+    if (**rp.v)
+    {
+        e.fail(**rp.v);
+        co_return false;
+    }
+    co_return true;
+}
+
+task<bool> lock_row(env& e, tree_id tree, const std::string& key, row_mode m, lock_wait w, txn::lock_outcome& out)
+{
+    reply<txn::lock_outcome> rp;
+    e.t->lock_row(tree, key, m, w, rp.sink());
+    SQL_AWAIT_REPLY(rp);
+    out = **rp.v;
+    if (out.k == txn::lock_outcome::kind::error)
+    {
+        e.fail(out.err);
+        co_return false;
+    }
+    co_return true;
+}
+
+task<bool> write_change(env& e, const target_table& t, const table_row* old, table_row* nw, change_state& cs,
+                        bool row_written);
+
+// The keys of the child rows referencing a key, as the transaction sees them.
+task<bool> child_keys(env& e, const target_table::referencing& rf, const referencing_rows& rr, std::vector<std::string>& out)
+{
+    auto cur = e.t->scan(rr.tree, rr.prefix, false);
+    for (;;)
+    {
+        std::string_view k, row;
+        const step st = cur->next(k, row);
+        if (st == step::wait)
+        {
+            co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+            continue;
+        }
+        if (st == step::error)
+        {
+            e.fail(e.t->read_error());
+            co_return false;
+        }
+        if (st == step::end || !k.starts_with(rr.prefix))
+            break;
+        // The child's own rows (a scan, or a prefix of its primary key): the key is the row's.
+        if (rr.pred || rr.tree == rf.child->tree)
+        {
+            if (!rr.pred || rr.pred(k, row))
+                out.emplace_back(k);
+            continue;
+        }
+        // An index entry: the child's key is in its row.
+        uint64_t len = 0;
+        size_t at = 0;
+        for (int sh = 0; sh < 64 && at < row.size(); sh += 7)
+        {
+            const auto b = static_cast<uint8_t>(row[at++]);
+            len |= uint64_t{static_cast<uint8_t>(b & 0x7f)} << sh;
+            if (!(b & 0x80))
+                break;
+        }
+        out.emplace_back(row.substr(at, len));
+    }
+    co_return true;
+}
+
+// ON DELETE / ON UPDATE of a referenced key: the child rows deleted, set NULL, or given the new key.
+task<bool> act_on_children(env& e, const target_table::referencing& rf, const target_table& t, const table_row& old,
+                           const table_row* nw, change_state& cs)
+{
+    std::vector<std::string> keys_;
+    if (!co_await child_keys(e, rf, referencing_of(rf, t, old), keys_))
+        co_return false;
+    const fk_action act = nw ? rf.on_update : rf.on_delete;
+    const target_table& ct = *rf.child;
+    for (const std::string& k : keys_)
+    {
+        txn::lock_outcome lo;
+        if (!co_await lock_row(e, ct.tree, k, row_mode::update, lock_wait::block, lo))
+            co_return false;
+        if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
+            continue;
+        table_row cold;
+        decode_all(ct, lo.row, cold);
+        cold.key = k;
+        if (act == fk_action::cascade && !nw)
+        {
+            if (!co_await write_change(e, ct, &cold, nullptr, cs, false))
+                co_return false;
+            continue;
+        }
+        table_row cnew;
+        cnew.copy_from(ct, cold);
+        if (act == fk_action::cascade)
+            for (size_t i = 0; i < rf.child_columns.size(); ++i)
+            {
+                const uint16_t pc = rf.key[i], cc = rf.child_columns[i];
+                cnew.null[cc] = nw->null[pc];
+                if (!cnew.null[cc])
+                    copy_value(ct.columns[cc], nw->v[pc], cnew.a, cnew.v[cc]);
+            }
+        else if (act == fk_action::set_null)
+        {
+            const auto& cols = rf.set_columns.empty() ? rf.child_columns : rf.set_columns;
+            for (const uint16_t cc : cols)
+                cnew.null[cc] = true;
+        }
+        else
+        {
+            e.fail("0A000", "ON DELETE/UPDATE SET DEFAULT is not supported yet");
+            co_return false;
+        }
+        cs.cev.resize(std::max<size_t>(cs.cev.size(), ct.checks.size()));
+        TASK_TRY_EVAL(check_row(ct, cnew, e, cs.cev));
+        cnew.key = table_key_of(ct, cnew);
+        if (!co_await write_change(e, ct, &cold, &cnew, cs, false))
+            co_return false;
+    }
+    co_return true;
+}
+
+// A change of one row: the foreign keys both ways, the unique indexes, the row, its index entries.  `old` null for
+// an insert, `nw` null for a delete; `row_written` when an ON CONFLICT probe already inserted the row.
+task<bool> write_change(env& e, const target_table& t, const table_row* old, table_row* nw, change_state& cs,
+                        bool row_written)
+{
+    std::unique_ptr<bool[]> on_, nn_;
+    const auto changed = [&](std::span<const uint16_t> cols) {
+        if (!old || !nw)
+            return true;
+        for (const uint16_t c : cols)
+        {
+            if (old->null[c] != nw->null[c])
+                return true;
+            if (!old->null[c] && compare(t.columns[c].oid, old->v[c], nw->v[c]) != 0)
+                return true;
+        }
+        return false;
+    };
+    const std::weak_ptr<txn> wt = e.t;
+    // This row's foreign keys: the referenced key must exist, at the statement's end or at commit.
+    if (nw)
+        for (const auto& fk : t.foreign_keys)
+        {
+            if (!changed(fk.columns))
+                continue;
+            size_t nulls = 0;
+            for (const uint16_t c : fk.columns)
+                nulls += nw->null[c];
+            if (nulls == fk.columns.size())
+                continue;
+            if (nulls)
+            {
+                if (!fk.match_full)
+                    continue;
+                e.fail(db_error{"23503", "insert or update on table \"" + t.relation + "\" violates foreign key constraint \"" +
+                                             fk.name + "\"", "MATCH FULL does not allow mixing of null and nonnull key values."});
+                co_return false;
+            }
+            std::vector<datum> kv;
+            for (const uint16_t c : fk.columns)
+                kv.push_back(nw->v[c]);
+            const std::unique_ptr<bool[]> rd = flags(fk.ref_desc);
+            std::string key = key_of(fk.ref_types, kv, std::span<const bool>(rd.get(), fk.ref_desc.size()));
+            std::string kd = key_detail(t, fk.columns, *nw, e.cx.tz, "");
+            kd.pop_back();
+            auto check = child_check(wt, fk, std::move(key), t.relation, std::move(kd));
+            if (fk.deferrable && fk.initially_deferred)
+                e.t->defer(std::move(check));
+            else
+                cs.at_end.push_back(std::move(check));
+        }
+    // The rows that reference this one: RESTRICT now, NO ACTION at the end, the actions on them.
+    if (old)
+        for (const auto& rf : t.referenced_by)
+        {
+            if (nw && !changed(rf.key))
+                continue;
+            const fk_action act = nw ? rf.on_update : rf.on_delete;
+            if (act == fk_action::restrict || act == fk_action::no_action)
+            {
+                const std::string kd = key_detail(t, rf.key, *old, e.cx.tz, "");
+                auto check = parent_check(wt, rf, referencing_of(rf, t, *old), t.relation, kd.substr(0, kd.size() - 1));
+                if (act == fk_action::restrict)
+                {
+                    if (!co_await run_check(e, std::move(check)))
+                        co_return false;
+                }
+                else if (rf.deferrable && rf.initially_deferred)
+                    e.t->defer(std::move(check));
+                else
+                    cs.at_end.push_back(std::move(check));
+                continue;
+            }
+            if (!co_await act_on_children(e, rf, t, *old, nw, cs))
+                co_return false;
+        }
+    // The unique indexes whose value is new, before anything of this row is written.
+    cs.wev.resize(std::max(cs.wev.size(), t.indexes.size()));
+    std::vector<char> old_takes(t.indexes.size(), 0), new_takes(t.indexes.size(), 0);
+    for (size_t x = 0; x < t.indexes.size(); ++x)
+    {
+        bool tk = false;
+        if (old)
+        {
+            TASK_TRY_EVAL(index_takes(t.indexes[x], t, *old, e, cs.wev[x], tk));
+            old_takes[x] = tk;
+        }
+        if (nw)
+        {
+            TASK_TRY_EVAL(index_takes(t.indexes[x], t, *nw, e, cs.wev[x], tk));
+            new_takes[x] = tk;
+        }
+    }
+    if (nw)
+        for (size_t x = 0; x < t.indexes.size(); ++x)
+        {
+            const auto& ix = t.indexes[x];
+            if (!new_takes[x] || !unique_applies(ix, *nw) || (old && old_takes[x] && !changed(ix.columns)))
+                continue;
+            reply<db_error> rp;
+            e.t->check_unique(ix.tree, unique_prefix(ix, t.columns, nw->v, nulls_of(*nw, nn_)), rp.sink());
+            SQL_AWAIT_REPLY(rp);
+            db_error err = **rp.v;
+            if (err)
+            {
+                if (err.sqlstate == "23505")
+                {
+                    err.message = "duplicate key value violates unique constraint \"" + ix.name + "\"";
+                    err.detail = key_detail(t, ix.columns, *nw, e.cx.tz, "already exists.");
+                }
+                e.fail(err);
+                co_return false;
+            }
+        }
+    // The row.
+    if (!nw)
+    {
+        if (db_error err = e.t->erase(t.tree, old->key))
+        {
+            e.fail(err);
+            co_return false;
+        }
+    }
+    else if (old && old->key == nw->key)
+    {
+        if (db_error err = e.t->put(t.tree, nw->key, encode_table_row(t, *nw)))
+        {
+            e.fail(err);
+            co_return false;
+        }
+    }
+    else if (!row_written)
+    {
+        if (old)
+            if (db_error err = e.t->erase(t.tree, old->key))
+            {
+                e.fail(err);
+                co_return false;
+            }
+        reply<db_error> rp;
+        e.t->insert(t.tree, nw->key, encode_table_row(t, *nw), rp.sink());
+        SQL_AWAIT_REPLY(rp);
+        db_error err = **rp.v;
+        if (err)
+        {
+            if (err.sqlstate == "23505")
+            {
+                err.message = "duplicate key value violates unique constraint \"" + pkey_name(t) + "\"";
+                err.detail = key_detail(t, t.key, *nw, e.cx.tz, "already exists.");
+            }
+            e.fail(err);
+            co_return false;
+        }
+    }
+    // The index entries that come and go with it.
+    for (size_t x = 0; x < t.indexes.size(); ++x)
+    {
+        const auto& ix = t.indexes[x];
+        std::string ok, oe, nk, ne;
+        if (old && old_takes[x])
+            index_entry(ix, t.columns, old->v, nulls_of(*old, on_), t.key, old->key, ok, oe);
+        if (nw && new_takes[x])
+            index_entry(ix, t.columns, nw->v, nulls_of(*nw, nn_), t.key, nw->key, nk, ne);
+        if (!ok.empty() && ok != nk)
+            if (db_error err = e.t->erase(ix.tree, ok))
+            {
+                e.fail(err);
+                co_return false;
+            }
+        if (!nk.empty() && (ok != nk || oe != ne))
+            if (db_error err = e.t->put(ix.tree, nk, ne))
+            {
+                e.fail(err);
+                co_return false;
+            }
+    }
+    co_return true;
+}
+
+}   // namespace
+
+stream build_modify(const modify_node& n, env& e, const row_ref* outer)
+{
+    stream child = build(*n.children[0], e, outer);
+    const target_table& t = n.table;
+    std::vector<evaluator> dev(t.columns.size()), sev(n.set.size()), rev(n.returning.size()), cset;
+    evaluator rcev, cwhere;
+    change_state cs;
+    batch out;
+    const auto fresh = [&] {
+        out.reset(n.returning.size());
+        for (size_t k = 0; k < n.returning.size(); ++k)
+            out.cols[k].type = n.returning[k].type;
+    };
+    fresh();
+    const bool is_insert = n.kind == node_kind::insert, is_update = n.kind == node_kind::update;
+    if (t.key.empty())
+    {
+        e.fail("0A000", "changing a table without a primary key is not supported yet");
+        SQL_FAIL();
+    }
+    std::vector<type_ref> key_types;
+    for (const uint16_t c : t.key)
+        key_types.push_back(t.columns[c]);
+    const std::unique_ptr<bool[]> key_desc = flags(t.key_desc);
+    // RETURNING over a table row into `out`.
+    const auto give = [&](const table_row& r, batch& b) {
+        row_batch(t, r, b);
+        return eval_status::ok;
+    };
+    for (;;)
+    {
+        const batch* in = co_await child.next();
+        if (e.failed())
+            SQL_FAIL();
+        if (!in)
+            break;
+        // The defaults of the columns INSERT does not give, and UPDATE's new values, over the child's rows.
+        std::vector<bool> given(t.columns.size(), false);
+        if (is_insert)
+        {
+            for (const uint16_t c : n.columns)
+                given[c] = true;
+            for (size_t c = 0; c < t.columns.size(); ++c)
+                if (!given[c] && c < n.defaults.size() && n.defaults[c])
+                    SQL_TRY_EVAL(run_program(*n.defaults[c], in, in->rows, outer, e, dev[c]));
+        }
+        if (is_update)
+            for (size_t k = 0; k < n.set.size(); ++k)
+                SQL_TRY_EVAL(run_program(n.set[k].second, in, in->rows, outer, e, sev[k]));
+        for (uint16_t r = 0; r < in->rows; ++r)
+        {
+            table_row result;   // the row RETURNING reads
+            bool gave = false;
+            if (is_insert)
+            {
+                table_row nr;
+                nr.v.assign(t.columns.size(), datum{});
+                nr.null.assign(t.columns.size(), true);
+                for (size_t i = 0; i < n.columns.size(); ++i)
+                {
+                    const uint16_t c = n.columns[i];
+                    nr.null[c] = in->cols[i].null(r);
+                    if (!nr.null[c])
+                        copy_value(t.columns[c], in->cols[i].values[r], nr.a, nr.v[c]);
+                }
+                for (size_t c = 0; c < t.columns.size(); ++c)
+                    if (!given[c] && c < n.defaults.size() && n.defaults[c])
+                    {
+                        const column& d = dev[c].regs[n.defaults[c]->result];
+                        nr.null[c] = d.null(r);
+                        if (!nr.null[c])
+                            copy_value(t.columns[c], d.values[r], nr.a, nr.v[c]);
+                    }
+                SQL_TRY_EVAL(check_row(t, nr, e, cs.cev));
+                for (const uint16_t c : t.key)
+                    if (nr.null[c])
+                    {
+                        e.fail(db_error{"23502", "null value in column \"" + t.names[c] + "\" of relation \"" + t.relation +
+                                                     "\" violates not-null constraint", {}});
+                        SQL_FAIL();
+                    }
+                nr.key = table_key_of(t, nr);
+                bool row_written = false;
+                std::string existing;   // ON CONFLICT: the key of the row in the way
+                if (n.on_conflict)
+                {
+                    const int arbiter = n.on_conflict->index;
+                    if (arbiter >= static_cast<int>(t.indexes.size()))
+                    {
+                        e.fail("XX000", "ON CONFLICT's arbiter is not an index of the table");
+                        SQL_FAIL();
+                    }
+                    if (arbiter >= 0)
+                    {
+                        const auto& ix = t.indexes[static_cast<size_t>(arbiter)];
+                        bool takes = true;
+                        cs.wev.resize(std::max(cs.wev.size(), t.indexes.size()));
+                        SQL_TRY_EVAL(index_takes(ix, t, nr, e, cs.wev[static_cast<size_t>(arbiter)], takes));
+                        if (takes && unique_applies(ix, nr))
+                        {
+                            std::unique_ptr<bool[]> nb;
+                            const std::string prefix = unique_prefix(ix, t.columns, nr.v, nulls_of(nr, nb));
+                            reply<db_error> rp;
+                            e.t->check_unique(ix.tree, prefix, rp.sink(), true);
+                            SQL_AWAIT_REPLY(rp);
+                            const db_error err = **rp.v;
+                            if (err && err.sqlstate != "23505")
+                            {
+                                e.fail(err);
+                                SQL_FAIL();
+                            }
+                            if (err)
+                            {
+                                // The conflicting row's key from the first entry under the prefix.
+                                auto cur = e.t->scan(ix.tree, prefix, false);
+                                for (;;)
+                                {
+                                    std::string_view k, row;
+                                    const step st = cur->next(k, row);
+                                    if (st == step::wait)
+                                    {
+                                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                                        continue;
+                                    }
+                                    if (st == step::row && k.starts_with(prefix))
+                                    {
+                                        uint64_t len = 0;
+                                        size_t at = 0;
+                                        for (int sh = 0; sh < 64 && at < row.size(); sh += 7)
+                                        {
+                                            const auto b = static_cast<uint8_t>(row[at++]);
+                                            len |= uint64_t{static_cast<uint8_t>(b & 0x7f)} << sh;
+                                            if (!(b & 0x80))
+                                                break;
+                                        }
+                                        existing.assign(row.substr(at, len));
+                                    }
+                                    break;
+                                }
+                                if (existing.empty())
+                                {
+                                    // Committed by another transaction after our snapshot: not visible to update.
+                                    e.fail("40001", "could not serialize access due to concurrent update");
+                                    SQL_FAIL();
+                                }
+                            }
+                        }
+                    }
+                    else
+                    {
+                        reply<db_error> rp;
+                        e.t->insert(t.tree, nr.key, encode_table_row(t, nr), rp.sink(), true);
+                        SQL_AWAIT_REPLY(rp);
+                        const db_error err = **rp.v;
+                        if (err && err.sqlstate != "23505")
+                        {
+                            e.fail(err);
+                            SQL_FAIL();
+                        }
+                        if (err)
+                            existing = nr.key;
+                        else
+                            row_written = true;
+                    }
+                }
+                if (existing.empty())
+                {
+                    if (!co_await write_change(e, t, nullptr, &nr, cs, row_written))
+                        SQL_FAIL();
+                    cs.touched.insert(nr.key);
+                    ++e.affected;
+                    result.copy_from(t, nr);
+                    gave = true;
+                }
+                else if (n.on_conflict->do_update)
+                {
+                    if (!cs.touched.insert(existing).second)
+                    {
+                        e.fail(db_error{"21000", "ON CONFLICT DO UPDATE command cannot affect row a second time",
+                                        "Ensure that no rows proposed for insertion within the same command have duplicate constrained values."});
+                        SQL_FAIL();
+                    }
+                    txn::lock_outcome lo;
+                    if (!co_await lock_row(e, t.tree, existing, row_mode::update, lock_wait::block, lo))
+                        SQL_FAIL();
+                    if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
+                    {
+                        e.fail("40001", "could not serialize access due to concurrent delete");
+                        SQL_FAIL();
+                    }
+                    table_row old;
+                    decode_all(t, lo.row, old);
+                    old.key = existing;
+                    // SET and WHERE read the existing row, then EXCLUDED's columns.
+                    batch both;
+                    both.reset(t.columns.size() * 2);
+                    for (size_t c = 0; c < t.columns.size(); ++c)
+                    {
+                        both.cols[c].type = t.columns[c];
+                        both.cols[c].values[0] = old.v[c];
+                        both.cols[c].set_null(0, old.null[c]);
+                        both.cols[t.columns.size() + c].type = t.columns[c];
+                        both.cols[t.columns.size() + c].values[0] = nr.v[c];
+                        both.cols[t.columns.size() + c].set_null(0, nr.null[c]);
+                    }
+                    both.rows = 1;
+                    bool skip = false;
+                    if (n.on_conflict->where)
+                    {
+                        SQL_TRY_EVAL(run_program(*n.on_conflict->where, &both, 1, outer, e, cwhere));
+                        const column& w = cwhere.regs[n.on_conflict->where->result];
+                        skip = w.null(0) || !w.values[0].b;
+                    }
+                    if (!skip)
+                    {
+                        table_row nw;
+                        nw.copy_from(t, old);
+                        cset.resize(n.on_conflict->set.size());
+                        for (size_t k = 0; k < n.on_conflict->set.size(); ++k)
+                        {
+                            const auto& [col, prog] = n.on_conflict->set[k];
+                            SQL_TRY_EVAL(run_program(prog, &both, 1, outer, e, cset[k]));
+                            const column& v = cset[k].regs[prog.result];
+                            nw.null[col] = v.null(0);
+                            if (!v.null(0))
+                                copy_value(t.columns[col], v.values[0], nw.a, nw.v[col]);
+                        }
+                        SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
+                        nw.key = table_key_of(t, nw);
+                        if (!co_await write_change(e, t, &old, &nw, cs, false))
+                            SQL_FAIL();
+                        ++e.affected;
+                        result.copy_from(t, nw);
+                        gave = true;
+                    }
+                }
+            }
+            else
+            {
+                // UPDATE and DELETE: the row by its key, locked; under READ COMMITTED a newer row is tested again.
+                std::vector<datum> kv;
+                for (const uint16_t c : n.key_from)
+                    kv.push_back(in->cols[c].values[r]);
+                bool key_null = false;
+                for (const uint16_t c : n.key_from)
+                    key_null = key_null || in->cols[c].null(r);
+                if (key_null)
+                    continue;
+                const std::string key = key_of(key_types, kv, std::span<const bool>(key_desc.get(), t.key.size()));
+                if (cs.touched.contains(key))
+                    continue;
+                txn::lock_outcome lo;
+                if (!co_await lock_row(e, t.tree, key, row_mode::update, lock_wait::block, lo))
+                    SQL_FAIL();
+                if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
+                    continue;
+                table_row old;
+                if (!decode_all(t, lo.row, old))
+                {
+                    e.fail("XX001", "a stored row that does not decode");
+                    SQL_FAIL();
+                }
+                old.key = key;
+                const bool newer = lo.k == txn::lock_outcome::kind::changed;
+                if (newer && n.recheck)
+                {
+                    batch b;
+                    row_batch(t, old, b);
+                    SQL_TRY_EVAL(run_program(*n.recheck, &b, 1, outer, e, rcev));
+                    const column& c = rcev.regs[n.recheck->result];
+                    if (c.null(0) || !c.values[0].b)
+                        continue;
+                }
+                cs.touched.insert(key);
+                if (is_update)
+                {
+                    table_row nw;
+                    nw.copy_from(t, old);
+                    if (newer)
+                    {
+                        // The new values again, over the child's row with the newer row in its place.
+                        batch b;
+                        b.reset(in->cols.size());
+                        for (size_t c = 0; c < in->cols.size(); ++c)
+                        {
+                            b.cols[c].type = in->cols[c].type;
+                            b.cols[c].values[0] = in->cols[c].values[r];
+                            b.cols[c].set_null(0, in->cols[c].null(r));
+                        }
+                        for (size_t c = 0; c < n.row_from.size() && c < t.columns.size(); ++c)
+                        {
+                            b.cols[n.row_from[c]].values[0] = old.v[c];
+                            b.cols[n.row_from[c]].set_null(0, old.null[c]);
+                        }
+                        b.rows = 1;
+                        std::vector<evaluator> again(n.set.size());
+                        for (size_t k = 0; k < n.set.size(); ++k)
+                        {
+                            SQL_TRY_EVAL(run_program(n.set[k].second, &b, 1, outer, e, again[k]));
+                            const column& v = again[k].regs[n.set[k].second.result];
+                            const uint16_t col = n.set[k].first;
+                            nw.null[col] = v.null(0);
+                            if (!v.null(0))
+                                copy_value(t.columns[col], v.values[0], nw.a, nw.v[col]);
+                        }
+                    }
+                    else
+                        for (size_t k = 0; k < n.set.size(); ++k)
+                        {
+                            const column& v = sev[k].regs[n.set[k].second.result];
+                            const uint16_t col = n.set[k].first;
+                            nw.null[col] = v.null(r);
+                            if (!v.null(r))
+                                copy_value(t.columns[col], v.values[r], nw.a, nw.v[col]);
+                        }
+                    SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
+                    nw.key = table_key_of(t, nw);
+                    if (nw.key != old.key)
+                        cs.touched.insert(nw.key);
+                    if (!co_await write_change(e, t, &old, &nw, cs, false))
+                        SQL_FAIL();
+                    result.copy_from(t, nw);
+                }
+                else
+                {
+                    if (!co_await write_change(e, t, &old, nullptr, cs, false))
+                        SQL_FAIL();
+                    result.copy_from(t, old);
+                }
+                ++e.affected;
+                gave = true;
+            }
+            if (gave && !n.returning.empty())
+            {
+                batch b;
+                give(result, b);
+                const uint16_t o = out.rows;
+                for (size_t k = 0; k < n.returning.size(); ++k)
+                {
+                    SQL_TRY_EVAL(run_program(n.returning[k], &b, 1, outer, e, rev[k]));
+                    const column& c = rev[k].regs[n.returning[k].result];
+                    out.cols[k].set_null(o, c.null(0));
+                    if (!c.null(0))
+                        copy_value(out.cols[k].type, c.values[0], out.values, out.cols[k].values[o]);
+                }
+                ++out.rows;
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    fresh();
+                }
+            }
+        }
+    }
+    // The foreign keys not deferred, at the statement's end.
+    for (auto& c : cs.at_end)
+        if (!co_await run_check(e, std::move(c)))
+            SQL_FAIL();
+    cs.at_end.clear();
+    if (out.rows)
+        co_yield &out;
+    for (;;)
+        co_yield nullptr;
+}
+
+// SELECT ... FOR UPDATE/SHARE: each row of the child locked by its targets' keys; a newer row under READ COMMITTED
+// takes its place in the output and is tested against the WHERE again; a row gone or skipped is left out.
+stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer)
+{
+    stream child = build(*n.children[0], e, outer);
+    evaluator rev;
+    batch out;
+    for (;;)
+    {
+        for (;;)
+        {
+            const batch* in = co_await child.next();
+            if (e.failed())
+                SQL_FAIL();
+            if (!in)
+                break;
+            out.reset(in->cols.size());
+            for (size_t c = 0; c < in->cols.size(); ++c)
+                out.cols[c].type = in->cols[c].type;
+            for (uint16_t r = 0; r < in->rows; ++r)
+            {
+                // The row as the child gave it, then the newer rows of its targets put in.
+                const uint16_t o = out.rows;
+                for (size_t c = 0; c < in->cols.size(); ++c)
+                {
+                    out.cols[c].values[o] = in->cols[c].values[r];
+                    out.cols[c].set_null(o, in->cols[c].null(r));
+                }
+                bool keep = true, newer = false;
+                for (const auto& tg : n.targets)
+                {
+                    std::vector<datum> kv;
+                    bool null = false;
+                    for (const uint16_t c : tg.key_columns)
+                    {
+                        kv.push_back(in->cols[c].values[r]);
+                        null = null || in->cols[c].null(r);
+                    }
+                    if (null)
+                        continue;   // the outer join's missing side locks nothing
+                    const std::string key = key_of(tg.key_types, kv, {});
+                    txn::lock_outcome lo;
+                    if (!co_await lock_row(e, tg.tree, key, n.mode, n.wait, lo))
+                        SQL_FAIL();
+                    if (lo.k == txn::lock_outcome::kind::gone || lo.k == txn::lock_outcome::kind::skipped)
+                    {
+                        keep = false;
+                        break;
+                    }
+                    if (lo.k == txn::lock_outcome::kind::changed)
+                    {
+                        newer = true;
+                        std::vector<uint16_t> all(tg.table_columns.size());
+                        for (size_t i = 0; i < all.size(); ++i)
+                            all[i] = static_cast<uint16_t>(i);
+                        std::vector<datum> vals(all.size());
+                        const std::unique_ptr<bool[]> nb(new bool[all.size() + 1]);
+                        if (!decode_row(tg.table_columns, lo.row, all, out.values, vals, std::span<bool>(nb.get(), all.size())))
+                        {
+                            e.fail("XX001", "a stored row that does not decode");
+                            SQL_FAIL();
+                        }
+                        for (size_t i = 0; i < tg.row_columns.size() && i < vals.size(); ++i)
+                        {
+                            out.cols[tg.row_columns[i]].values[o] = vals[i];
+                            out.cols[tg.row_columns[i]].set_null(o, nb[i]);
+                        }
+                    }
+                }
+                if (!keep)
+                    continue;
+                out.rows = o + 1;
+                if (newer && n.recheck)
+                {
+                    batch one;
+                    one.reset(out.cols.size());
+                    for (size_t c = 0; c < out.cols.size(); ++c)
+                    {
+                        one.cols[c].type = out.cols[c].type;
+                        one.cols[c].values[0] = out.cols[c].values[o];
+                        one.cols[c].set_null(0, out.cols[c].null(o));
+                    }
+                    one.rows = 1;
+                    SQL_TRY_EVAL(run_program(*n.recheck, &one, 1, outer, e, rev));
+                    const column& c = rev.regs[n.recheck->result];
+                    if (c.null(0) || !c.values[0].b)
+                        out.rows = o;
+                }
+            }
+            if (out.rows)
+                co_yield &out;
+        }
+        co_yield nullptr;
+    }
+}
+
+}   // namespace socketley::sql::db::exec

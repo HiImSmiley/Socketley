@@ -1,0 +1,289 @@
+#pragma once
+// What db_exec's files share: an operator as a coroutine that yields batches, the statement's environment, and the
+// program interpreter.  A wait (a page, a lock, the turn's budget) suspends the innermost coroutine alone; the
+// driver resumes it where it stopped, and each yield hands the batch up to the operator that asked by symmetric
+// transfer.  An operator yields nullptr at the end of a round; a nested loop's inner side is resumed for the next
+// round after its outer row changed, so its coroutine and its buffers are made once.
+#include <coroutine>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "db_exec.h"
+
+namespace socketley::sql::db::exec
+{
+
+struct env;
+
+// A row of values a program reads with `outer` or `param`.
+struct row_ref
+{
+    std::vector<datum> values;
+    std::vector<bool> nulls;
+    void clear()
+    {
+        values.clear();
+        nulls.clear();
+    }
+};
+
+class stream
+{
+public:
+    struct promise_type
+    {
+        const batch* value{nullptr};
+        bool has_value{false};
+        std::coroutine_handle<> consumer;
+
+        stream get_return_object() { return stream(std::coroutine_handle<promise_type>::from_promise(*this)); }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        struct hand_up
+        {
+            bool await_ready() noexcept { return false; }
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept
+            {
+                auto c = h.promise().consumer;
+                h.promise().consumer = nullptr;
+                return c ? c : std::noop_coroutine();
+            }
+            void await_resume() noexcept {}
+        };
+        hand_up final_suspend() noexcept
+        {
+            has_value = true;
+            value = nullptr;
+            return {};
+        }
+        hand_up yield_value(const batch* b) noexcept
+        {
+            value = b;
+            has_value = true;
+            return {};
+        }
+        void return_void() {}
+        void unhandled_exception() { std::terminate(); }
+    };
+
+    stream() = default;
+    explicit stream(std::coroutine_handle<promise_type> h) : m_h(h) {}
+    stream(stream&& o) noexcept : m_h(std::exchange(o.m_h, nullptr)) {}
+    stream& operator=(stream&& o) noexcept
+    {
+        if (this != &o)
+        {
+            if (m_h)
+                m_h.destroy();
+            m_h = std::exchange(o.m_h, nullptr);
+        }
+        return *this;
+    }
+    ~stream()
+    {
+        if (m_h)
+            m_h.destroy();
+    }
+    explicit operator bool() const { return static_cast<bool>(m_h); }
+
+    // co_await s.next(): the next batch, or nullptr at the end of the round (or an error, which env holds).
+    struct next_awaiter
+    {
+        stream& s;
+        bool await_ready() const noexcept { return s.m_h.promise().has_value || s.m_h.done(); }
+        std::coroutine_handle<> await_suspend(std::coroutine_handle<> parent) noexcept
+        {
+            s.m_h.promise().consumer = parent;
+            return s.m_h;
+        }
+        const batch* await_resume() noexcept { return s.take(); }
+    };
+    next_awaiter next() { return next_awaiter{*this}; }
+
+    // For a caller that is no coroutine (the driver, a sublink): resume until a value or a suspension.
+    bool pull(const batch*& out)
+    {
+        if (!m_h.promise().has_value && !m_h.done())
+            m_h.resume();
+        if (!m_h.promise().has_value && !m_h.done())
+            return false;
+        out = take();
+        return true;
+    }
+    // Goes on from where it yielded last (the driver alone, at the root).
+    void resume() { m_h.resume(); }
+    // The coroutine to hand the next value to, for a caller that waits on a pull that suspended.
+    void hand_to(std::coroutine_handle<> h) { m_h.promise().consumer = h; }
+    bool ready() const { return m_h.promise().has_value || m_h.done(); }
+
+private:
+    const batch* take()
+    {
+        auto& p = m_h.promise();
+        const batch* b = p.value;
+        p.has_value = false;
+        p.value = nullptr;
+        return b;
+    }
+    std::coroutine_handle<promise_type> m_h;
+};
+
+// A step of an operator that may wait itself (a row's change, a foreign key's check): co_await runs it, its waits
+// suspend it alone, and its end hands back to the awaiting coroutine.
+template <typename T>
+class task
+{
+public:
+    struct promise_type
+    {
+        T value{};
+        std::coroutine_handle<> continuation;
+        task get_return_object() { return task(std::coroutine_handle<promise_type>::from_promise(*this)); }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        struct back
+        {
+            bool await_ready() noexcept { return false; }
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<promise_type> h) noexcept
+            {
+                auto c = h.promise().continuation;
+                return c ? c : std::noop_coroutine();
+            }
+            void await_resume() noexcept {}
+        };
+        back final_suspend() noexcept { return {}; }
+        void return_value(T v) { value = std::move(v); }
+        void unhandled_exception() { std::terminate(); }
+    };
+    explicit task(std::coroutine_handle<promise_type> h) : m_h(h) {}
+    task(task&& o) noexcept : m_h(std::exchange(o.m_h, nullptr)) {}
+    task& operator=(task&&) = delete;
+    ~task()
+    {
+        if (m_h)
+            m_h.destroy();
+    }
+    bool await_ready() const noexcept { return false; }
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<> parent) noexcept
+    {
+        m_h.promise().continuation = parent;
+        return m_h;
+    }
+    T await_resume() { return std::move(m_h.promise().value); }
+
+private:
+    std::coroutine_handle<promise_type> m_h;
+};
+
+// Suspends until `arm` has registered its callback and the callback ran; the env resumes the coroutine then.
+struct wait_awaiter
+{
+    env& e;
+    std::function<void(std::function<void()>)> arm;
+    bool await_ready() const noexcept { return false; }
+    // false (go on at once) when the callback ran while it was armed.
+    bool await_suspend(std::coroutine_handle<> h);
+    void await_resume() const noexcept {}
+};
+
+// Suspends after handing the coroutine to a sublink stream that is to give its value to it.
+struct hand_awaiter
+{
+    stream* s;
+    bool await_ready() const noexcept { return s->ready(); }
+    void await_suspend(std::coroutine_handle<> h) noexcept { s->hand_to(h); }
+    void await_resume() const noexcept {}
+};
+
+// The budget's check between batches of a scan: past it, the statement parks until a later loop turn.
+struct checkpoint_awaiter
+{
+    env& e;
+    bool await_ready() const noexcept;
+    void await_suspend(std::coroutine_handle<> h);
+    void await_resume() const noexcept {}
+};
+
+// Program evaluation: the registers of one program, kept between batches.
+struct evaluator
+{
+    std::vector<column> regs;
+    std::vector<std::vector<uint64_t>> masks;   // the mask stack, 4 words a level
+    arena scratch;                             // what the registers' bytes point into, cleared per batch
+};
+
+enum class eval_status : uint8_t { ok, wait, error };
+
+// A sublink's state across a wait: its stream and what it gave so far.
+struct sublink_run
+{
+    stream s;
+    row_ref outer;
+    std::vector<std::pair<std::string, bool>> first_col;   // encoded values of the first column so far, NULL flags
+    std::vector<datum> values;
+    std::vector<bool> nulls;
+    arena a;
+    bool done{false};
+};
+
+struct env
+{
+    const plan* p{nullptr};
+    std::shared_ptr<txn> t;
+    eval_context cx{};
+    exec_options opt;
+    row_ref params;
+    std::vector<type_ref> param_types;
+    db_error err;
+    bool failed() const { return !err.sqlstate.empty(); }
+    void fail(db_error e)
+    {
+        if (err.sqlstate.empty())
+            err = std::move(e);
+    }
+    void fail(std::string state, std::string msg) { fail(db_error{std::move(state), std::move(msg)}); }
+
+    // Where a resume continues, and the driver's way back into the loop after a wait.
+    std::coroutine_handle<> resume_at;
+    std::function<void()> wake;
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
+    uint64_t turn_start_us{0};
+    bool parked{false};
+    bool cancelled{false};
+
+    // The sublinks run so far, by their instruction and their encoded arguments (none for an uncorrelated one).
+    std::map<std::pair<const void*, std::string>, std::unique_ptr<sublink_run>> sublinks;
+    // A sublink that suspended, which the operator waits on before it evaluates again.
+    sublink_run* pending_sublink{nullptr};
+    // The materialized CTEs, by their subplan, computed at the first read.
+    std::map<uint32_t, std::shared_ptr<void>> ctes;
+
+    // The rows a change wrote, deleted or changed, for the command tag.
+    uint64_t affected{0};
+    // EXPLAIN ANALYZE's figures are kept when asked.
+    bool analyze{false};
+    uint64_t now_us() const { return opt.now_us ? opt.now_us() : 0; }
+};
+
+// The program over `in`'s first `rows` rows, with `outer` (may be null) as its outer row; the result in
+// `ev.regs[p.result]`.  wait: a sublink suspended (env::pending_sublink), the batch is to be evaluated again.
+eval_status run_program(const program& p, const batch* in, uint16_t rows, const row_ref* outer, env& e, evaluator& ev);
+// A program of no input (a key bound, LIMIT's count, VALUES): one row.
+eval_status run_scalar(const program& p, const row_ref* outer, env& e, evaluator& ev, datum& out, bool& null);
+
+// The operator of a plan node, its outer row read from `outer` (null at the top).
+stream build(const node& n, env& e, const row_ref* outer);
+// The modify and lock nodes (db_exec_modify.cpp).
+stream build_modify(const modify_node& n, env& e, const row_ref* outer);
+stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer);
+
+// A batch's row as values (copied into `a`), for an outer row or a buffered one.
+void row_of(const batch& b, uint16_t row, row_ref& out);
+// Copies `src`'s row into `dst`'s next row, bytes and numerics into dst's arena.
+void copy_row(const batch& src, uint16_t row, batch& dst);
+void copy_value(const type_ref& t, const datum& d, arena& a, datum& out);
+
+}   // namespace socketley::sql::db::exec

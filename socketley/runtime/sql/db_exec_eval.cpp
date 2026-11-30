@@ -1,0 +1,916 @@
+// db_exec's program interpreter: a program's instructions over a batch, column at a time, each writing only the rows
+// of the mask on top of the stack (plan sqldb_P61 8.7.3).
+#include <algorithm>
+#include <array>
+
+#include "db_datetime.h"
+#include "db_exec_internal.h"
+#include "db_json.h"
+
+namespace socketley::sql::db::exec
+{
+
+namespace
+{
+
+using mask = std::array<uint64_t, 4>;
+
+bool on(const mask& m, uint16_t i) { return (m[i >> 6] >> (i & 63)) & 1; }
+void set(mask& m, uint16_t i) { m[i >> 6] |= uint64_t{1} << (i & 63); }
+
+mask all_rows(uint16_t rows)
+{
+    mask m{};
+    for (uint16_t i = 0; i < rows; ++i)
+        set(m, i);
+    return m;
+}
+
+// For each row of the top mask.
+template <typename F>
+void each(const mask& m, uint16_t rows, F&& f)
+{
+    for (uint16_t i = 0; i < rows; ++i)
+        if (on(m, i))
+            f(i);
+}
+
+// A value held to its column's typmod: varchar(n) and char(n) cut (explicit) or refused (22001), numeric(p, s)
+// rounded and checked, time and timestamp(p) rounded, interval's fields and precision.
+bool hold(type_ref t, datum& d, arena& a, bool explicit_cast, db_error& e)
+{
+    if (t.typmod < 0)
+        return true;
+    switch (t.oid)
+    {
+    case types::varchar:
+    case types::bpchar:
+    {
+        std::string s(d.s.view());
+        if (!hold_string(t, s, e, explicit_cast))
+            return false;
+        d.s = a.own(std::move(s));
+        return true;
+    }
+    case types::numeric:
+    {
+        if (!d.num->finite())
+            return true;
+        const int32_t m = t.typmod - 4;
+        const int p = (m >> 16) & 0xffff;
+        int s = m & 0x7ff;
+        if (s & 0x400)
+            s -= 0x800;
+        numeric n = *d.num;
+        std::string why;
+        if (!n.apply_typmod(p, s, why))
+        {
+            e = db_error{"22003", "numeric field overflow"};
+            return false;
+        }
+        d.num = a.own(std::move(n));
+        return true;
+    }
+    case types::time:
+    case types::timestamp:
+    case types::timestamptz:
+        if (d.i64 != dt::ts_pos_inf && d.i64 != dt::ts_neg_inf)
+            d.i64 = dt::round_precision(d.i64, t.typmod);
+        return true;
+    case types::interval: d.iv = dt::apply_interval_typmod(d.iv, t.typmod); return true;
+    default: return true;
+    }
+}
+
+bool cast_value(const instruction& in, type_oid from, datum& d, eval_context& cx, db_error& e)
+{
+    const cast_info* c = in.cast;
+    if (c && c->how == cast_info::method::function)
+    {
+        const bool nulls[1] = {false};
+        datum out{};
+        bool out_null = false;
+        const type_oid types1[1] = {from};
+        cx.types = types1;
+        if (!c->fn(cx, std::span<const datum>(&d, 1), std::span<const bool>(nulls, 1), out, out_null, e))
+            return false;
+        d = out;
+    }
+    else if (c && c->how == cast_info::method::io)
+    {
+        std::string s;
+        to_text(type_ref{from, -1}, d, s, cx.tz);
+        // An explicit cast to a string type cuts it to its length; the typmod comes after.
+        if (!from_text(type_ref{in.type.oid, -1}, s, *cx.out, d, e, cx.tz, true))
+            return false;
+    }
+    return hold(in.type, d, *cx.out, in.d == 1, e);
+}
+
+// The truth of a boolean register row: 1 true, 0 false, -1 NULL.
+int truth(const column& c, uint16_t i) { return c.null(i) ? -1 : c.values[i].b ? 1 : 0; }
+
+void put_bool(column& c, uint16_t i, int v)
+{
+    c.set_null(i, v < 0);
+    if (v >= 0)
+        c.values[i].b = v == 1;
+}
+
+bool call_fn(const resolved* r, std::span<const datum> args, std::span<const bool> nulls, std::span<const type_oid> types,
+             eval_context& cx, datum& out, bool& null, db_error& e)
+{
+    const func_info* f = r->func;
+    if (f->strict && std::any_of(nulls.begin(), nulls.end(), [](bool b) { return b; }))
+        return null = true, true;
+    if (!f->fn)
+    {
+        e = db_error{"0A000", "function " + std::string(f->name) + " is not supported here"};
+        return false;
+    }
+    cx.types = types;
+    null = false;
+    out = datum{};
+    return f->fn(cx, args, nulls, out, null, e);
+}
+
+// The text of a sublink's arguments, to find its earlier result.
+std::string key_of(const row_ref& r, const program& p, const instruction& in)
+{
+    std::string k;
+    std::vector<type_ref> t;
+    for (const reg a : in.args)
+        t.push_back(p.regs[a]);
+    const std::unique_ptr<bool[]> nb(new bool[r.nulls.size() + 1]);
+    for (size_t i = 0; i < r.nulls.size(); ++i)
+        nb[i] = r.nulls[i];
+    encode_row(t, r.values, std::span<const bool>(nb.get(), r.nulls.size()), k);
+    return k;
+}
+
+}   // namespace
+
+void copy_value(const type_ref& t, const datum& d, arena& a, datum& out)
+{
+    const type_info* i = type_of(t.oid);
+    out = d;
+    if (!i)
+        return;
+    if (i->rep == phys::bytes)
+        out.s = a.copy(d.s.view());
+    else if (i->rep == phys::numeric && d.num)
+        out.num = a.own(numeric(*d.num));
+}
+
+eval_status run_program(const program& p, const batch* input, uint16_t rows, const row_ref* outer, env& e, evaluator& ev)
+{
+    if (ev.regs.size() < p.regs.size())
+        ev.regs.resize(p.regs.size());
+    for (size_t r = 0; r < p.regs.size(); ++r)
+        ev.regs[r].type = p.regs[r];
+    ev.scratch.clear();
+    std::vector<mask> masks{all_rows(rows)};
+    eval_context cx = e.cx;
+    cx.out = &ev.scratch;
+    db_error err;
+    std::vector<datum> args;
+    std::vector<bool> anulls;
+    std::vector<type_oid> atypes;
+    for (const instruction& in : p.code)
+    {
+        const mask& m = masks.back();
+        column& dst = ev.regs[in.a];
+        switch (in.op)
+        {
+        case opcode::column:
+        {
+            const column& src = input->cols[in.b];
+            each(m, rows, [&](uint16_t i) {
+                dst.values[i] = src.values[i];
+                dst.set_null(i, src.null(i));
+            });
+            break;
+        }
+        case opcode::outer:
+        case opcode::param:
+        case opcode::constant:
+        {
+            datum v{};
+            bool null = true;
+            if (in.op == opcode::outer)
+            {
+                if (outer && in.b < outer->values.size())
+                {
+                    v = outer->values[in.b];
+                    null = outer->nulls[in.b];
+                }
+            }
+            else if (in.op == opcode::param)
+            {
+                if (in.b < e.params.values.size())
+                {
+                    v = e.params.values[in.b];
+                    null = e.params.nulls[in.b];
+                }
+            }
+            else
+            {
+                v = p.constants[in.b].first;
+                null = p.constants[in.b].second;
+            }
+            each(m, rows, [&](uint16_t i) {
+                dst.values[i] = v;
+                dst.set_null(i, null);
+            });
+            break;
+        }
+        case opcode::call:
+        {
+            atypes.clear();
+            for (const reg a : in.args)
+                atypes.push_back(p.regs[a].oid);
+            bool failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (failed)
+                    return;
+                args.clear();
+                anulls.clear();
+                for (const reg a : in.args)
+                {
+                    args.push_back(ev.regs[a].values[i]);
+                    anulls.push_back(ev.regs[a].null(i));
+                }
+                bool nb[32];
+                for (size_t k = 0; k < anulls.size() && k < 32; ++k)
+                    nb[k] = anulls[k];
+                datum out{};
+                bool null = false;
+                if (!call_fn(in.func, args, std::span<const bool>(nb, anulls.size()), atypes, cx, out, null, err))
+                {
+                    failed = true;
+                    return;
+                }
+                dst.values[i] = out;
+                dst.set_null(i, null);
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::cast:
+        {
+            const column& src = ev.regs[in.b];
+            const type_oid from = p.regs[in.b].oid;
+            bool failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (failed)
+                    return;
+                dst.set_null(i, src.null(i));
+                if (src.null(i))
+                    return;
+                datum d = src.values[i];
+                if (!cast_value(in, from, d, cx, err))
+                {
+                    failed = true;
+                    return;
+                }
+                dst.values[i] = d;
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::eq:
+        case opcode::ne:
+        case opcode::lt:
+        case opcode::le:
+        case opcode::gt:
+        case opcode::ge:
+        {
+            const column &x = ev.regs[in.b], &y = ev.regs[in.c];
+            const type_oid t = in.type.oid;
+            each(m, rows, [&](uint16_t i) {
+                if (x.null(i) || y.null(i))
+                    return put_bool(dst, i, -1);
+                const int c = compare(t, x.values[i], y.values[i]);
+                const bool r = in.op == opcode::eq ? c == 0 : in.op == opcode::ne ? c != 0 : in.op == opcode::lt ? c < 0
+                             : in.op == opcode::le ? c <= 0 : in.op == opcode::gt ? c > 0 : c >= 0;
+                put_bool(dst, i, r ? 1 : 0);
+            });
+            break;
+        }
+        case opcode::add:
+        case opcode::sub:
+        case opcode::mul:
+        case opcode::div:
+        case opcode::mod:
+        case opcode::neg:
+        {
+            // The planner's typed arithmetic: the operator of the type, found once.
+            const char* name = in.op == opcode::add ? "+" : in.op == opcode::sub || in.op == opcode::neg ? "-"
+                             : in.op == opcode::mul ? "*" : in.op == opcode::div ? "/" : "%";
+            resolved r;
+            db_error re;
+            const bool unary = in.op == opcode::neg;
+            if (!resolve_operator(name, unary ? 0 : in.type.oid, in.type.oid, r, re))
+            {
+                e.fail(re);
+                return eval_status::error;
+            }
+            const type_oid tt[2] = {in.type.oid, in.type.oid};
+            bool failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (failed)
+                    return;
+                datum av[2] = {ev.regs[in.b].values[i], unary ? datum{} : ev.regs[in.c].values[i]};
+                const bool an[2] = {ev.regs[in.b].null(i), unary ? false : ev.regs[in.c].null(i)};
+                datum out{};
+                bool null = false;
+                const resolved* rp = &r;
+                if (!call_fn(rp, std::span<const datum>(av, unary ? 1 : 2), std::span<const bool>(an, unary ? 1 : 2),
+                             std::span<const type_oid>(tt, unary ? 1 : 2), cx, out, null, err))
+                {
+                    failed = true;
+                    return;
+                }
+                dst.values[i] = out;
+                dst.set_null(i, null);
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::and_:
+        case opcode::or_:
+        {
+            const column &x = ev.regs[in.b], &y = ev.regs[in.c];
+            const bool is_and = in.op == opcode::and_;
+            each(m, rows, [&](uint16_t i) {
+                const int a = truth(x, i), b = truth(y, i);
+                int r;
+                if (is_and)
+                    r = (a == 0 || b == 0) ? 0 : (a < 0 || b < 0) ? -1 : 1;
+                else
+                    r = (a == 1 || b == 1) ? 1 : (a < 0 || b < 0) ? -1 : 0;
+                put_bool(dst, i, r);
+            });
+            break;
+        }
+        case opcode::not_:
+        {
+            const column& x = ev.regs[in.b];
+            each(m, rows, [&](uint16_t i) {
+                const int a = truth(x, i);
+                put_bool(dst, i, a < 0 ? -1 : 1 - a);
+            });
+            break;
+        }
+        case opcode::is_null:
+        case opcode::is_not_null:
+        case opcode::is_true:
+        case opcode::is_not_true:
+        case opcode::is_false:
+        case opcode::is_not_false:
+        case opcode::is_unknown:
+        case opcode::is_not_unknown:
+        {
+            const column& x = ev.regs[in.b];
+            each(m, rows, [&](uint16_t i) {
+                bool r = false;
+                switch (in.op)
+                {
+                case opcode::is_null: r = x.null(i); break;
+                case opcode::is_not_null: r = !x.null(i); break;
+                case opcode::is_true: r = truth(x, i) == 1; break;
+                case opcode::is_not_true: r = truth(x, i) != 1; break;
+                case opcode::is_false: r = truth(x, i) == 0; break;
+                case opcode::is_not_false: r = truth(x, i) != 0; break;
+                case opcode::is_unknown: r = x.null(i); break;
+                default: r = !x.null(i); break;
+                }
+                put_bool(dst, i, r ? 1 : 0);
+            });
+            break;
+        }
+        case opcode::is_distinct:
+        case opcode::is_not_distinct:
+        {
+            const column &x = ev.regs[in.b], &y = ev.regs[in.c];
+            const type_oid tt[2] = {p.regs[in.b].oid, p.regs[in.c].oid};
+            bool failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (failed)
+                    return;
+                bool distinct;
+                if (x.null(i) || y.null(i))
+                    distinct = x.null(i) != y.null(i);
+                else
+                {
+                    const datum av[2] = {x.values[i], y.values[i]};
+                    const bool an[2] = {false, false};
+                    datum out{};
+                    bool null = false;
+                    if (!call_fn(in.func, av, an, tt, cx, out, null, err))
+                    {
+                        failed = true;
+                        return;
+                    }
+                    distinct = null || !out.b;
+                }
+                put_bool(dst, i, (in.op == opcode::is_distinct) == distinct ? 1 : 0);
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::mask_true:
+        case opcode::mask_not_true:
+        case opcode::mask_null:
+        {
+            const column& x = ev.regs[in.a];
+            mask n{};
+            each(m, rows, [&](uint16_t i) {
+                const bool keep = in.op == opcode::mask_true ? truth(x, i) == 1
+                                : in.op == opcode::mask_not_true ? truth(x, i) != 1 : x.null(i);
+                if (keep)
+                    set(n, i);
+            });
+            masks.push_back(n);
+            break;
+        }
+        case opcode::mask_pop:
+            if (masks.size() > 1)
+                masks.pop_back();
+            break;
+        case opcode::choose:
+        case opcode::copy:
+        {
+            const column& src = ev.regs[in.b];
+            each(m, rows, [&](uint16_t i) {
+                dst.values[i] = src.values[i];
+                dst.set_null(i, src.null(i));
+            });
+            break;
+        }
+        case opcode::in_list:
+        {
+            // = ANY (list), or <> ALL (list) with d 1: NULL where no item decides and one was NULL.
+            const column& x = ev.regs[in.b];
+            const bool all = in.d == 1;
+            bool failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (failed)
+                    return;
+                if (x.null(i))
+                    return put_bool(dst, i, -1);
+                bool saw_null = false;
+                int result = all ? 1 : 0;
+                for (const reg r : in.args)
+                {
+                    const column& y = ev.regs[r];
+                    if (y.null(i))
+                    {
+                        saw_null = true;
+                        continue;
+                    }
+                    const datum av[2] = {x.values[i], y.values[i]};
+                    const bool an[2] = {false, false};
+                    const type_oid tt[2] = {p.regs[in.b].oid, p.regs[r].oid};
+                    datum out{};
+                    bool null = false;
+                    if (!call_fn(in.func, av, an, tt, cx, out, null, err))
+                    {
+                        failed = true;
+                        return;
+                    }
+                    if (null)
+                    {
+                        saw_null = true;
+                        continue;
+                    }
+                    if (all && !out.b)
+                    {
+                        result = 0;
+                        break;
+                    }
+                    if (!all && out.b)
+                    {
+                        result = 1;
+                        break;
+                    }
+                }
+                if (result == (all ? 1 : 0) && saw_null)
+                    result = -1;
+                put_bool(dst, i, result);
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::any_op:
+        case opcode::all_op:
+        {
+            const column &x = ev.regs[in.b], &arr = ev.regs[in.c];
+            const bool all = in.op == opcode::all_op;
+            const type_info* ai = type_of(p.regs[in.c].oid);
+            const type_oid elem = ai ? ai->element : 0;
+            bool failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (failed)
+                    return;
+                if (x.null(i) || arr.null(i))
+                    return put_bool(dst, i, -1);
+                arena a;
+                array_value v;
+                array_read(arr.values[i].s, a, v);
+                bool saw_null = false;
+                int result = all ? 1 : 0;
+                for (size_t k = 0; k < v.items.size(); ++k)
+                {
+                    if (v.nulls[k])
+                    {
+                        saw_null = true;
+                        continue;
+                    }
+                    const datum av[2] = {x.values[i], v.items[k]};
+                    const bool an[2] = {false, false};
+                    const type_oid tt[2] = {p.regs[in.b].oid, elem};
+                    datum out{};
+                    bool null = false;
+                    if (!call_fn(in.func, av, an, tt, cx, out, null, err))
+                    {
+                        failed = true;
+                        return;
+                    }
+                    if (null)
+                        saw_null = true;
+                    else if (all && !out.b)
+                    {
+                        result = 0;
+                        break;
+                    }
+                    else if (!all && out.b)
+                    {
+                        result = 1;
+                        break;
+                    }
+                }
+                if (result == (all ? 1 : 0) && saw_null)
+                    result = -1;
+                put_bool(dst, i, result);
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::array_build:
+        {
+            const type_info* ti = type_of(in.type.oid);
+            const type_oid elem = ti ? ti->element : types::text;
+            bool sub_arrays = false;
+            for (const reg r : in.args)
+            {
+                const type_info* ri = type_of(p.regs[r].oid);
+                sub_arrays = sub_arrays || (ri && ri->cat == category::array);
+            }
+            bool failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (failed)
+                    return;
+                array_value v;
+                v.elem = elem;
+                if (!sub_arrays)
+                {
+                    for (const reg r : in.args)
+                    {
+                        v.items.push_back(ev.regs[r].values[i]);
+                        v.nulls.push_back(ev.regs[r].null(i));
+                    }
+                    if (!v.items.empty())
+                    {
+                        v.dims = {static_cast<int32_t>(v.items.size())};
+                        v.lbounds = {1};
+                    }
+                }
+                else
+                {
+                    // ARRAY[ARRAY[..], ..]: one dimension more, every part of the same shape (empty ones left out).
+                    arena a;
+                    std::vector<int32_t> shape;
+                    int32_t parts = 0;
+                    for (const reg r : in.args)
+                    {
+                        if (ev.regs[r].null(i))
+                            continue;
+                        array_value s;
+                        array_read(ev.regs[r].values[i].s, a, s);
+                        if (s.dims.empty())
+                            continue;
+                        if (parts && s.dims != shape)
+                        {
+                            err = db_error{"2202E", "multidimensional arrays must have array expressions with matching dimensions"};
+                            failed = true;
+                            return;
+                        }
+                        shape = s.dims;
+                        ++parts;
+                        for (size_t k = 0; k < s.items.size(); ++k)
+                        {
+                            datum c{};
+                            if (!s.nulls[k])
+                                copy_value(type_ref{elem, -1}, s.items[k], ev.scratch, c);
+                            v.items.push_back(c);
+                            v.nulls.push_back(s.nulls[k]);
+                        }
+                    }
+                    if (parts)
+                    {
+                        v.dims.push_back(parts);
+                        v.dims.insert(v.dims.end(), shape.begin(), shape.end());
+                        v.lbounds.assign(v.dims.size(), 1);
+                    }
+                }
+                datum d{};
+                d.s = array_write(v, ev.scratch);
+                dst.values[i] = d;
+                dst.set_null(i, false);
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::subscript:
+        {
+            const column &base = ev.regs[in.b], &lo = ev.regs[in.c];
+            const bool slice = in.d != UINT32_MAX;
+            const type_oid bt = p.regs[in.b].oid;
+            each(m, rows, [&](uint16_t i) {
+                if (base.null(i) || lo.null(i) || (slice && ev.regs[in.d].null(i)))
+                    return dst.set_null(i, true);
+                if (bt == types::jsonb)
+                {
+                    // jsonb[k]: a member by text, an element by number.
+                    json::jvalue v;
+                    jsonb::read(base.values[i].s.view(), v);
+                    const json::jvalue* r = nullptr;
+                    const type_oid it = p.regs[in.c].oid;
+                    if (it == types::text || it == types::varchar || it == types::unknown)
+                    {
+                        if (v.k == json::jvalue::kind::object)
+                            for (const auto& [k, x] : v.members)
+                                if (k == lo.values[i].s.view())
+                                    r = &x;
+                    }
+                    else if (v.k == json::jvalue::kind::array)
+                    {
+                        int64_t k = it == types::int8 ? lo.values[i].i64 : lo.values[i].i32;
+                        if (k < 0)
+                            k += static_cast<int64_t>(v.items.size());
+                        if (k >= 0 && k < static_cast<int64_t>(v.items.size()))
+                            r = &v.items[static_cast<size_t>(k)];
+                    }
+                    if (!r)
+                        return dst.set_null(i, true);
+                    std::string s;
+                    jsonb::write(*r, s);
+                    dst.values[i].s = ev.scratch.own(std::move(s));
+                    dst.set_null(i, false);
+                    return;
+                }
+                arena a;
+                array_value v;
+                array_read(base.values[i].s, a, v);
+                const int32_t lb = v.lbounds.empty() ? 1 : v.lbounds[0];
+                const int32_t n = v.dims.empty() ? 0 : v.dims[0];
+                const int64_t at = p.regs[in.c].oid == types::int8 ? lo.values[i].i64 : lo.values[i].i32;
+                const type_oid elem = type_of(bt) ? type_of(bt)->element : 0;
+                if (!slice)
+                {
+                    // One dimension: the element, NULL out of range.
+                    if (v.dims.size() != 1 || at < lb || at >= lb + n || v.nulls[static_cast<size_t>(at - lb)])
+                        return dst.set_null(i, true);
+                    copy_value(type_ref{elem, -1}, v.items[static_cast<size_t>(at - lb)], ev.scratch, dst.values[i]);
+                    dst.set_null(i, false);
+                    return;
+                }
+                const int64_t hi = p.regs[in.d].oid == types::int8 ? ev.regs[in.d].values[i].i64 : ev.regs[in.d].values[i].i32;
+                array_value r;
+                r.elem = v.elem;
+                const int64_t from = std::max<int64_t>(at, lb), to = std::min<int64_t>(hi, int64_t{lb} + n - 1);
+                if (v.dims.size() == 1)
+                    for (int64_t k = from; k <= to; ++k)
+                    {
+                        r.items.push_back(v.items[static_cast<size_t>(k - lb)]);
+                        r.nulls.push_back(v.nulls[static_cast<size_t>(k - lb)]);
+                    }
+                if (!r.items.empty())
+                {
+                    r.dims = {static_cast<int32_t>(r.items.size())};
+                    r.lbounds = {1};
+                }
+                dst.values[i].s = array_write(r, ev.scratch);
+                dst.set_null(i, false);
+            });
+            break;
+        }
+        case opcode::subplan_exists:
+        case opcode::subplan_scalar:
+        case opcode::subplan_any:
+        case opcode::subplan_array:
+        {
+            bool waiting = false, failed = false;
+            each(m, rows, [&](uint16_t i) {
+                if (waiting || failed)
+                    return;
+                row_ref argrow;
+                for (const reg r : in.args)
+                {
+                    argrow.values.push_back(ev.regs[r].values[i]);
+                    argrow.nulls.push_back(ev.regs[r].null(i));
+                }
+                const std::string key = in.args.empty() ? std::string() : key_of(argrow, p, in);
+                auto& slot = e.sublinks[{&in, key}];
+                if (!slot)
+                {
+                    slot = std::make_unique<sublink_run>();
+                    for (size_t k = 0; k < argrow.values.size(); ++k)
+                    {
+                        datum c{};
+                        if (!argrow.nulls[k])
+                            copy_value(p.regs[in.args[k]], argrow.values[k], slot->a, c);
+                        slot->outer.values.push_back(c);
+                        slot->outer.nulls.push_back(argrow.nulls[k]);
+                    }
+                    slot->s = build(*e.p->subplans[in.b], e, &slot->outer);
+                }
+                sublink_run& s = *slot;
+                // Rows enough to answer: one for EXISTS, two to see a scalar's second, all for ANY and ARRAY.
+                const size_t enough = in.op == opcode::subplan_exists ? 1 : in.op == opcode::subplan_scalar ? 2 : SIZE_MAX;
+                while (!s.done && s.values.size() < enough)
+                {
+                    const batch* b = nullptr;
+                    if (!s.s.pull(b))
+                    {
+                        e.pending_sublink = &s;
+                        waiting = true;
+                        return;
+                    }
+                    if (e.failed())
+                    {
+                        failed = true;
+                        return;
+                    }
+                    if (!b)
+                    {
+                        s.done = true;
+                        break;
+                    }
+                    for (uint16_t r = 0; r < b->rows && s.values.size() < enough; ++r)
+                    {
+                        datum c{};
+                        const bool null = b->cols.empty() || b->cols[0].null(r);
+                        if (!null)
+                            copy_value(b->cols[0].type, b->cols[0].values[r], s.a, c);
+                        s.values.push_back(c);
+                        s.nulls.push_back(null);
+                    }
+                }
+                switch (in.op)
+                {
+                case opcode::subplan_exists: put_bool(dst, i, s.values.empty() ? 0 : 1); break;
+                case opcode::subplan_scalar:
+                    if (s.values.size() > 1)
+                    {
+                        err = db_error{"21000", "more than one row returned by a subquery used as an expression"};
+                        failed = true;
+                        return;
+                    }
+                    if (s.values.empty() || s.nulls[0])
+                        dst.set_null(i, true);
+                    else
+                    {
+                        dst.values[i] = s.values[0];
+                        dst.set_null(i, false);
+                    }
+                    break;
+                case opcode::subplan_array:
+                {
+                    array_value v;
+                    const type_info* ti = type_of(in.type.oid);
+                    v.elem = ti ? ti->element : types::text;
+                    v.items = s.values;
+                    v.nulls = s.nulls;
+                    if (!v.items.empty())
+                    {
+                        v.dims = {static_cast<int32_t>(v.items.size())};
+                        v.lbounds = {1};
+                    }
+                    dst.values[i].s = array_write(v, ev.scratch);
+                    dst.set_null(i, false);
+                    break;
+                }
+                default:
+                {
+                    // x op ANY (sub), or ALL with d 1.
+                    const column& x = ev.regs[in.c];
+                    const bool all = in.d == 1;
+                    if (x.null(i))
+                    {
+                        put_bool(dst, i, s.values.empty() ? (all ? 1 : 0) : -1);
+                        break;
+                    }
+                    bool saw_null = false;
+                    int result = all ? 1 : 0;
+                    const type_oid tt[2] = {p.regs[in.c].oid, e.p->subplans[in.b]->out.empty() ? types::text
+                                                                                                : e.p->subplans[in.b]->out[0].oid};
+                    for (size_t k = 0; k < s.values.size(); ++k)
+                    {
+                        if (s.nulls[k])
+                        {
+                            saw_null = true;
+                            continue;
+                        }
+                        const datum av[2] = {x.values[i], s.values[k]};
+                        const bool an[2] = {false, false};
+                        datum out{};
+                        bool null = false;
+                        if (!call_fn(in.func, av, an, tt, cx, out, null, err))
+                        {
+                            failed = true;
+                            return;
+                        }
+                        if (null)
+                            saw_null = true;
+                        else if (all && !out.b)
+                        {
+                            result = 0;
+                            break;
+                        }
+                        else if (!all && out.b)
+                        {
+                            result = 1;
+                            break;
+                        }
+                    }
+                    if (result == (all ? 1 : 0) && saw_null)
+                        result = -1;
+                    put_bool(dst, i, result);
+                    break;
+                }
+                }
+            });
+            if (failed)
+            {
+                if (!err.sqlstate.empty())
+                    e.fail(err);
+                return eval_status::error;
+            }
+            if (waiting)
+                return eval_status::wait;
+            break;
+        }
+        case opcode::like:
+        case opcode::ilike:
+        case opcode::similar:
+        case opcode::row_compare:
+        case opcode::current_setting:
+            e.fail("0A000", "this expression is not supported by the executor yet");
+            return eval_status::error;
+        }
+    }
+    return eval_status::ok;
+}
+
+eval_status run_scalar(const program& p, const row_ref* outer, env& e, evaluator& ev, datum& out, bool& null)
+{
+    const eval_status s = run_program(p, nullptr, 1, outer, e, ev);
+    if (s != eval_status::ok)
+        return s;
+    const column& c = ev.regs[p.result];
+    null = c.null(0);
+    out = c.values[0];
+    return eval_status::ok;
+}
+
+}   // namespace socketley::sql::db::exec

@@ -2073,7 +2073,12 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         {
             const conflict_clause& cc = *q.on_conflict;
             modify_node::conflict c;
-            c.index = cc.arbiter;
+            // The binder names the arbiter among the relation's indexes; the target's leave the primary key out.
+            c.index = -1;
+            if (cc.arbiter >= 0 && static_cast<size_t>(cc.arbiter) < r.indexes.size())
+                for (size_t x = 0; x < m->table.indexes.size(); ++x)
+                    if (m->table.indexes[x].tree == r.indexes[static_cast<size_t>(cc.arbiter)].tree)
+                        c.index = static_cast<int>(x);
             c.do_update = cc.do_update;
             // The existing row, then EXCLUDED's: the row the insert proposed.
             layout both = row;

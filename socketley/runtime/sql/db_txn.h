@@ -24,8 +24,14 @@ enum class isolation : uint8_t { read_committed, repeatable_read };
 // An error as the client sees it: a SQLSTATE and its message; empty for none.
 struct db_error
 {
+    db_error() = default;
+    db_error(std::string state, std::string msg, std::string det = {})
+        : sqlstate(std::move(state)), message(std::move(msg)), detail(std::move(det))
+    {
+    }
     std::string sqlstate;
     std::string message;
+    std::string detail;   // the protocol's D field ("Key (id)=(1) already exists.")
     explicit operator bool() const { return !sqlstate.empty(); }
 };
 
@@ -126,6 +132,8 @@ public:
     bool read_only() const { return m_opt.read_only; }
     // An error ended what the transaction may do until ROLLBACK (or ROLLBACK TO a savepoint before it).
     bool aborted() const { return m_state == state::aborted; }
+    // A statement's error ends the transaction as one of its own would (the executor's 22012, 23502 ...).
+    void abort_with(const db_error& e) { (void)fail(e.sqlstate, e.message); }
     bool finished() const { return m_state == state::committed || m_state == state::rolled_back; }
     bool rolled_back() const { return m_state == state::rolled_back; }
     uint64_t bytes() const { return m_bytes; }
@@ -149,10 +157,15 @@ public:
     void lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wait, std::function<void(lock_outcome)> done);
     // A table lock in one of Postgres' modes, held to the transaction's end.
     void lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<void(db_error)> done);
-    // Inserts a row under a key that must be free: locks the key, 23505 when a committed or own row holds it.
-    void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done);
+    // Inserts a row under a key that must be free: locks the key, 23505 when a committed or own row holds it.  A
+    // `probe` (ON CONFLICT's arbiter) answers 23505 without ending the transaction and writes nothing then.
+    void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe = false);
     // A unique index's check before its entry goes in: no entry with `prefix` (its key columns) is committed or own.
-    void check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done);
+    void check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done, bool probe = false);
+    // A check that runs at commit (a deferred foreign key): its error ends the commit, which rolls back then.  One
+    // made after a savepoint goes with a rollback to it.
+    using deferred_check = std::function<void(std::function<void(db_error)>)>;
+    void defer(deferred_check check);
     // The new row of a locked key, or its deletion; an index entry follows its row's lock.
     db_error put(tree_id t, std::string_view key, std::string row);
     db_error erase(tree_id t, std::string_view key);
@@ -180,6 +193,7 @@ private:
         std::map<tree_id, std::map<std::string, std::optional<std::string>, std::less<>>> rows;
         std::vector<tree_id> created, dropped;
         uint64_t bytes{0};
+        std::vector<deferred_check> deferred;
     };
 
     // An error that ends what the transaction may do; returned to the step that met it.
@@ -200,7 +214,9 @@ private:
     void check_row(tree_id t, std::string key, std::function<void(lock_outcome)> done);
     void read_at(snapshot& s, tree_id t, std::string key, std::function<void(step, std::string)> done);
     void unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
-                     std::function<void(db_error)> done);
+                     std::function<void(db_error)> done, bool probe);
+    void run_deferred(std::vector<deferred_check> checks, size_t at, std::function<void(db_error, uint64_t)> done);
+    void commit_now(std::function<void(db_error, uint64_t)> done);
     db_error lock_error(lock_status st, bool row);
     // Ends the transaction from outside (72000): its snapshot goes at once, it cannot come back.
     void end_snapshot();

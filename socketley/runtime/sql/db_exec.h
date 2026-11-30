@@ -105,6 +105,13 @@ struct instruction
 // A compiled expression: its constants, its registers' types, its steps, and the register that holds the result.
 struct program
 {
+    program() = default;
+    // A copy takes its constants' bytes into its own arena, so it outlives the original.
+    program(const program& o);
+    program& operator=(const program& o);
+    program(program&&) = default;
+    program& operator=(program&&) = default;
+
     std::vector<type_ref> regs;
     std::vector<std::pair<datum, bool>> constants;   // value, is NULL
     arena constant_values;
@@ -457,6 +464,18 @@ struct plan
     std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
 };
 
+// ── index entries ───────────────────────────────────────────────────────────
+
+// A secondary index's entry for a table row, as db_exec writes and reads it and as CREATE INDEX builds it: the key is
+// the index's columns (in their directions) then the table's key; the row is the table key's length (a varint) and
+// bytes, then the index's columns and the primary key's columns (the int8 row id without one) as a stored row.
+void index_entry(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
+                 std::span<const bool> nulls, std::span<const uint16_t> key_columns, std::string_view table_key,
+                 std::string& key, std::string& entry);
+// The index's columns alone, as a unique index checks them (txn::check_unique's prefix).
+std::string unique_prefix(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
+                          std::span<const bool> nulls);
+
 // ── running ─────────────────────────────────────────────────────────────────
 
 // Where a statement's rows go: the columns once, then each batch, then the end with the row count for the tag.
@@ -465,7 +484,8 @@ class sink
 public:
     virtual ~sink() = default;
     virtual void columns(const std::vector<std::string>& names, const std::vector<type_ref>& types) = 0;
-    // false: the client does not read now; the statement parks until `resume` is called.
+    // The batch is taken either way; false: the client does not read now, so the statement parks until the
+    // function given to when_writable is called.
     virtual bool rows(const batch& b) = 0;
     virtual void when_writable(std::function<void()> resume) = 0;
 };

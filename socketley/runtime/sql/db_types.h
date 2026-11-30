@@ -137,6 +137,12 @@ static_assert(sizeof(datum) == 16);
 class arena
 {
 public:
+    // Not copied: what points into one would point into the original still.  Moved, its values stay where they are.
+    arena() = default;
+    arena(const arena&) = delete;
+    arena& operator=(const arena&) = delete;
+    arena(arena&&) = default;
+    arena& operator=(arena&&) = default;
     bytes_view copy(std::string_view s);
     bytes_view own(std::string&& s);
     const numeric* own(numeric&& n);
@@ -265,6 +271,8 @@ struct func_info
     row_fn fn;                         // a scalar function
     const agg_info* agg;               // an aggregate's steps, null for a scalar function
     bool window;                       // a window function (row_number, rank, lag ...)
+    // A set-returning function of a record (json_each: key, value): its columns' names and types, as FROM names them.
+    std::vector<std::pair<std::string_view, type_oid>> out_columns;
 };
 
 struct operator_info

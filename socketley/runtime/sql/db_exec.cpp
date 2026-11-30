@@ -1,0 +1,248 @@
+// db_exec's statement driver (plan sqldb_P61 8.7.4): a plan's operators run in the loop until the statement ends,
+// waits for a page or a lock, spends its turn's budget, or meets a client that does not read, then go on from there.
+#include "db_exec.h"
+
+#include "db_exec_internal.h"
+
+namespace socketley::sql::db
+{
+
+program::program(const program& o)
+    : regs(o.regs), constants(o.constants), code(o.code), result(o.result), type(o.type), volatile_(o.volatile_)
+{
+    // Each constant by the type of the instruction that loads it.
+    for (const instruction& in : code)
+        if (in.op == opcode::constant && in.b < constants.size() && !constants[in.b].second)
+            exec::copy_value(in.type, o.constants[in.b].first, constant_values, constants[in.b].first);
+}
+
+program& program::operator=(const program& o)
+{
+    if (this != &o)
+    {
+        program copy(o);
+        *this = std::move(copy);
+    }
+    return *this;
+}
+
+void batch::reset(size_t ncols)
+{
+    rows = 0;
+    cols.resize(ncols);
+    for (column& c : cols)
+        std::fill(std::begin(c.nulls), std::end(c.nulls), 0);
+    values.clear();
+}
+
+namespace exec
+{
+
+bool wait_awaiter::await_suspend(std::coroutine_handle<> h)
+{
+    auto fired = std::make_shared<bool>(false);
+    auto armed = std::make_shared<bool>(false);
+    e.resume_at = h;
+    std::weak_ptr<bool> alive = e.alive;
+    env* ep = &e;
+    arm([fired, armed, alive, ep] {
+        *fired = true;
+        if (*armed && !alive.expired())
+            ep->wake();
+    });
+    *armed = true;
+    if (*fired)
+    {
+        // Answered while it was armed: no suspension, and no resume to come.
+        e.resume_at = nullptr;
+        return false;
+    }
+    return true;
+}
+
+bool checkpoint_awaiter::await_ready() const noexcept
+{
+    if (e.cancelled || (e.opt.deadline_us && e.now_us() >= e.opt.deadline_us))
+        return true;
+    return !e.opt.now_us || e.now_us() - e.turn_start_us < e.opt.budget_us;
+}
+
+void checkpoint_awaiter::await_suspend(std::coroutine_handle<> h)
+{
+    e.resume_at = h;
+    e.parked = true;
+}
+
+}   // namespace exec
+
+struct statement_run::state
+{
+    exec::env e;
+    exec::stream root;
+    sink& out;
+    std::function<void(db_error, uint64_t)> done;
+    uint64_t rows_sent{0};
+    bool sent_columns{false}, finished{false}, running{false};
+
+    state(sink& s) : out(s) {}
+
+    void finish(db_error err)
+    {
+        if (finished)
+            return;
+        finished = true;
+        if (err)
+            e.t->abort_with(err);
+        e.t->statement_end();
+        const bool change = e.p->tag != "SELECT" && !e.p->tag.empty();
+        auto d = std::move(done);
+        const uint64_t n = change ? e.affected : rows_sent;
+        // The env goes with the statement; nothing of it may be called once `done` ran.
+        *e.alive = false;
+        if (d)
+            d(std::move(err), n);
+    }
+
+    // Runs until a wait, a park, a full client, or the end.
+    void run()
+    {
+        if (finished || running)
+            return;
+        running = true;
+        e.turn_start_us = e.now_us();
+        for (;;)
+        {
+            if (e.cancelled)
+                e.fail("57014", "canceling statement due to user request");
+            else if (e.opt.deadline_us && e.now_us() >= e.opt.deadline_us)
+                e.fail("57014", "canceling statement due to statement timeout");
+            if (e.failed())
+                break;
+            if (e.resume_at)
+                std::exchange(e.resume_at, nullptr).resume();
+            else if (!root.ready())
+                root.resume();
+            if (!root.ready())
+            {
+                // A wait (its callback wakes it) or the budget spent (a later turn goes on).
+                running = false;
+                if (e.parked)
+                {
+                    e.parked = false;
+                    std::weak_ptr<bool> alive = e.alive;
+                    const auto go = [this, alive] {
+                        if (!alive.expired())
+                            run();
+                    };
+                    if (e.opt.later)
+                        e.opt.later(go);
+                    else
+                        go();
+                }
+                return;
+            }
+            const batch* b = nullptr;
+            root.pull(b);
+            if (e.failed())
+                break;
+            if (!b)
+            {
+                running = false;
+                return finish({});
+            }
+            if (!sent_columns)
+            {
+                sent_columns = true;
+                out.columns(e.p->names, e.p->types);
+            }
+            rows_sent += b->rows;
+            if (!out.rows(*b))
+            {
+                running = false;
+                std::weak_ptr<bool> alive = e.alive;
+                out.when_writable([this, alive] {
+                    if (!alive.expired())
+                        run();
+                });
+                return;
+            }
+            if (e.opt.now_us && e.now_us() - e.turn_start_us >= e.opt.budget_us)
+            {
+                running = false;
+                std::weak_ptr<bool> alive = e.alive;
+                const auto go = [this, alive] {
+                    if (!alive.expired())
+                        run();
+                };
+                if (e.opt.later)
+                    e.opt.later(go);
+                else
+                    go();
+                return;
+            }
+        }
+        running = false;
+        finish(e.err);
+    }
+};
+
+statement_run::statement_run(const plan& p, txn& t, std::vector<std::pair<datum, bool>> params, eval_context cx,
+                             exec_options o, sink& out)
+    : m(std::make_unique<state>(out))
+{
+    m->e.p = &p;
+    m->e.t = t.shared_from_this();
+    m->e.cx = cx;
+    m->e.opt = std::move(o);
+    for (auto& [d, null] : params)
+    {
+        m->e.params.values.push_back(d);
+        m->e.params.nulls.push_back(null);
+    }
+    m->e.param_types = p.params;
+    state* sp = m.get();
+    std::weak_ptr<bool> alive = m->e.alive;
+    m->e.wake = [sp, alive] {
+        if (alive.expired())
+            return;
+        // On a later turn of the loop: the callback may come from deep inside another transaction's step.
+        if (sp->e.opt.later)
+            sp->e.opt.later([sp, alive] {
+                if (!alive.expired())
+                    sp->run();
+            });
+        else
+            sp->run();
+    };
+}
+
+statement_run::~statement_run()
+{
+    if (m)
+        *m->e.alive = false;
+}
+
+void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
+{
+    m->done = std::move(done);
+    if (db_error err = m->e.t->statement_begin())
+    {
+        m->finished = true;
+        auto d = std::move(m->done);
+        *m->e.alive = false;
+        if (d)
+            d(std::move(err), 0);
+        return;
+    }
+    if (!m->e.p->root)
+        return m->finish(db_error{"XX000", "a plan without a root"});
+    m->root = exec::build(*m->e.p->root, m->e, nullptr);
+    m->run();
+}
+
+void statement_run::cancel()
+{
+    m->e.cancelled = true;
+}
+
+}   // namespace socketley::sql::db

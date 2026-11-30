@@ -493,18 +493,22 @@ void txn::lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<v
         (*shared)(st == lock_status::granted ? db_error{} : lock_error(st, false));
 }
 
-void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done)
+void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe)
 {
     if (db_error e = writable())
         return done(std::move(e));
+    const auto duplicate = [](txn& x, bool soft) {
+        return soft ? db_error{"23505", "duplicate key value violates unique constraint", {}}
+                    : x.fail("23505", "duplicate key value violates unique constraint");
+    };
     if (const auto* o = own(t, key))
     {
         if (*o)
-            return done(fail("23505", "duplicate key value violates unique constraint"));
+            return done(duplicate(*this, probe));
         return done(write(t, key, std::move(row)));
     }
     std::weak_ptr<txn> self = weak_from_this();
-    auto finish = [self, t, key, row = std::move(row), done](lock_status st) mutable {
+    auto finish = [self, t, key, row = std::move(row), done, probe, duplicate](lock_status st) mutable {
         auto p = self.lock();
         if (!p)
             return;
@@ -514,12 +518,12 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
             return done(p->m_state == state::active ? p->lock_error(st, true) : p->usable());
         // A committed row under the key, at the newest state, makes it a duplicate.
         auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
-        p->read_at(*latest, t, key, [self, latest, t, key, row = std::move(row), done](step s, std::string) mutable {
+        p->read_at(*latest, t, key, [self, latest, t, key, row = std::move(row), done, probe, duplicate](step s, std::string) mutable {
             auto q = self.lock();
             if (!q)
                 return;
             if (s == step::row)
-                return done(q->fail("23505", "duplicate key value violates unique constraint"));
+                return done(duplicate(*q, probe));
             done(q->write(t, key, std::move(row)));
         });
     };
@@ -531,7 +535,7 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
         (*shared)(st);
 }
 
-void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done)
+void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done, bool probe)
 {
     if (db_error e = writable())
         return done(std::move(e));
@@ -547,9 +551,10 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
     }
     for (const auto& [k, v] : mine)
         if (v)
-            return done(fail("23505", "duplicate key value violates unique constraint"));
+            return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
+                              : fail("23505", "duplicate key value violates unique constraint"));
     std::weak_ptr<txn> self = weak_from_this();
-    auto after = [self, index, prefix, done](lock_status st) mutable {
+    auto after = [self, index, prefix, done, probe](lock_status st) mutable {
         auto p = self.lock();
         if (!p)
             return;
@@ -559,7 +564,7 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
             return done(p->m_state == state::active ? p->lock_error(st, true) : p->usable());
         auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
         std::shared_ptr<cursor> c = p->m_mgr.m_store.scan(*latest, index, prefix, false);
-        p->unique_scan(c, latest, index, prefix, std::move(done));
+        p->unique_scan(c, latest, index, prefix, std::move(done), probe);
     };
     auto shared = std::make_shared<decltype(after)>(std::move(after));
     const lock_status st = m_mgr.m_locks.acquire(request(lock_kind::row, index, prefix,
@@ -570,12 +575,12 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
 }
 
 void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
-                      std::function<void(db_error)> done)
+                      std::function<void(db_error)> done, bool probe)
 {
     std::weak_ptr<txn> self = weak_from_this();
-    c->when_ready([self, c, s, index, prefix, done]() mutable {
+    c->when_ready([self, c, s, index, prefix, done, probe]() mutable {
         if (auto p = self.lock())
-            p->unique_scan(c, s, index, std::move(prefix), std::move(done));
+            p->unique_scan(c, s, index, std::move(prefix), std::move(done), probe);
     });
     for (;;)
     {
@@ -590,7 +595,8 @@ void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tr
         const auto* o = own(index, k);
         if (o && !*o)
             continue;
-        return done(fail("23505", "duplicate key value violates unique constraint"));
+        return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
+                          : fail("23505", "duplicate key value violates unique constraint"));
     }
 }
 
@@ -645,7 +651,7 @@ db_error txn::savepoint(std::string name)
 {
     if (db_error e = usable())
         return e;
-    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0});
+    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0, {}});
     return {};
 }
 
@@ -669,6 +675,8 @@ db_error txn::release(std::string_view name)
         below.created.insert(below.created.end(), m_layers[k].created.begin(), m_layers[k].created.end());
         below.dropped.insert(below.dropped.end(), m_layers[k].dropped.begin(), m_layers[k].dropped.end());
         below.bytes += m_layers[k].bytes;
+        for (deferred_check& c : m_layers[k].deferred)
+            below.deferred.push_back(std::move(c));
     }
     m_layers.resize(i);
     m_mgr.m_locks.relevel(m_session, static_cast<uint32_t>(i), static_cast<uint32_t>(i - 1));
@@ -700,6 +708,8 @@ db_error txn::rollback_to(std::string_view name)
     return {};
 }
 
+void txn::defer(deferred_check check) { m_layers.back().deferred.push_back(std::move(check)); }
+
 void txn::commit(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state == state::aborted)
@@ -707,6 +717,41 @@ void txn::commit(std::function<void(db_error, uint64_t)> done)
         rollback();
         return done({}, 0);
     }
+    if (m_state != state::active)
+        return done(usable(), 0);
+    // The deferred checks first, each in turn; the first error rolls the transaction back.
+    std::vector<deferred_check> checks;
+    for (layer& l : m_layers)
+        for (deferred_check& c : l.deferred)
+            checks.push_back(std::move(c));
+    for (layer& l : m_layers)
+        l.deferred.clear();
+    if (!checks.empty())
+        return run_deferred(std::move(checks), 0, std::move(done));
+    commit_now(std::move(done));
+}
+
+void txn::run_deferred(std::vector<deferred_check> checks, size_t at, std::function<void(db_error, uint64_t)> done)
+{
+    if (at == checks.size())
+        return commit_now(std::move(done));
+    std::weak_ptr<txn> self = weak_from_this();
+    auto shared = std::make_shared<std::vector<deferred_check>>(std::move(checks));
+    (*shared)[at]([self, shared, at, done = std::move(done)](db_error e) mutable {
+        auto p = self.lock();
+        if (!p)
+            return;
+        if (e)
+        {
+            p->rollback();
+            return done(std::move(e), 0);
+        }
+        p->run_deferred(std::move(*shared), at + 1, std::move(done));
+    });
+}
+
+void txn::commit_now(std::function<void(db_error, uint64_t)> done)
+{
     if (m_state != state::active)
         return done(usable(), 0);
     db::commit c;

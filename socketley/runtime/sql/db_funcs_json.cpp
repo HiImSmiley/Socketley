@@ -1052,10 +1052,20 @@ void register_json(registry& g)
             true, false);
     for (const char* f : {"jsonb_object_keys", "json_object_keys"})
         add_srf(g, f, {std::string_view(f).starts_with("jsonb") ? jsonb : json}, text);
-    for (const char* f : {"jsonb_array_elements", "jsonb_each", "jsonb_each_text", "jsonb_array_elements_text"})
-        add_srf(g, f, {jsonb}, std::string_view(f).ends_with("text") ? text : jsonb);
-    for (const char* f : {"json_array_elements", "json_each", "json_each_text", "json_array_elements_text"})
-        add_srf(g, f, {json}, std::string_view(f).ends_with("text") ? text : json);
+    // The record ones name their columns as Postgres' pg_proc does (proargnames of their OUT arguments).
+    for (const type_oid j : {jsonb, json})
+    {
+        const bool b = j == jsonb;
+        add_srf(g, b ? "jsonb_array_elements" : "json_array_elements", {j}, j);
+        add_srf(g, b ? "jsonb_array_elements_text" : "json_array_elements_text", {j}, text);
+        for (const bool as_text : {false, true})
+        {
+            const char* name = b ? (as_text ? "jsonb_each_text" : "jsonb_each") : (as_text ? "json_each_text" : "json_each");
+            add_srf(g, name, {j}, record);
+            auto& f = const_cast<func_info&>(*g.by_name[name].back());
+            f.out_columns = {{"key", text}, {"value", as_text ? text : j}};
+        }
+    }
 }
 
 }   // namespace socketley::sql::db::fn
