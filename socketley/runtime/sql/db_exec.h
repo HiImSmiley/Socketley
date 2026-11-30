@@ -127,6 +127,12 @@ struct program
     bool volatile_{false};                // random(), nextval() ...: not folded, not cached
 };
 
+// A program that reads no row, parameter, subplan or setting and calls only immutable functions (no cast through a
+// date or time type, which reads TimeZone and DateStyle), run once: its value, its bytes in `a`. False for any other
+// program, and for one that fails, whose error is left to the run (Postgres' eval_const_expressions).  True: `p` is
+// now the one constant.
+bool fold_constant(program& p, const zone* tz);
+
 // ── plans ───────────────────────────────────────────────────────────────────
 
 enum class node_kind : uint8_t

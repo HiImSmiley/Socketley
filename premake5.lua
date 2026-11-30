@@ -1794,11 +1794,29 @@ project "test_sqldb_plan"
 
     files {
         "test/unit/test_sqldb_plan.cpp",
+        "socketley/runtime/sql/db_exec.cpp",
+        "socketley/runtime/sql/db_exec_eval.cpp",
+        "socketley/runtime/sql/db_exec_ops.cpp",
+        "socketley/runtime/sql/db_exec_modify.cpp",
+        "socketley/runtime/sql/db_copy.cpp",
+        "socketley/runtime/sql/db_exec_spill.cpp",
+        "socketley/runtime/sql/db_sequence.cpp",
+        "socketley/runtime/sql/db_txn.cpp",
+        "socketley/runtime/sql/db_locks.cpp",
+        "socketley/runtime/sql/db_json.cpp",
+        "socketley/runtime/sql/db_funcs_json.cpp",
+        "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_time.cpp",
+        "socketley/runtime/sql/db_funcs_catalog.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
+        "socketley/runtime/sql/db_funcs_text.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_bind.cpp",
         "socketley/runtime/sql/db_bind_expr.cpp",
         "socketley/runtime/sql/db_plan.cpp",
         "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_stats.cpp",
         "socketley/runtime/sql/db_catalog.cpp",
         "socketley/runtime/sql/db_storage.cpp",
         "socketley/runtime/sql/db_store.cpp",
@@ -1814,11 +1832,90 @@ project "test_sqldb_plan"
         "socketley/runtime/sql/db_types.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/regex.cpp",
         "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp"
+        "socketley/shared/sql/sql_deparse.cpp",
+        "socketley/runtime/sql/db_stats.cpp"
+    }
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+
+project "test_sqldb_rewrite"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        ".",
+        "thirdparty/doctest",
+        "thirdparty/sol2",
+        "thirdparty/luajit",
+        "socketley",
+        "sdk/include/linux"
+    }
+
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
+
+    files {
+        "test/unit/test_sqldb_rewrite.cpp",
+        "socketley/runtime/sql/db_exec.cpp",
+        "socketley/runtime/sql/db_exec_eval.cpp",
+        "socketley/runtime/sql/db_exec_ops.cpp",
+        "socketley/runtime/sql/db_exec_modify.cpp",
+        "socketley/runtime/sql/db_copy.cpp",
+        "socketley/runtime/sql/db_exec_spill.cpp",
+        "socketley/runtime/sql/db_sequence.cpp",
+        "socketley/runtime/sql/db_txn.cpp",
+        "socketley/runtime/sql/db_locks.cpp",
+        "socketley/runtime/sql/db_json.cpp",
+        "socketley/runtime/sql/db_funcs_json.cpp",
+        "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_time.cpp",
+        "socketley/runtime/sql/db_funcs_catalog.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
+        "socketley/runtime/sql/db_funcs_text.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/runtime/sql/db_bind.cpp",
+        "socketley/runtime/sql/db_bind_expr.cpp",
+        "socketley/runtime/sql/db_plan.cpp",
+        "socketley/runtime/sql/db_plan_expr.cpp",
+        "socketley/runtime/sql/db_catalog.cpp",
+        "socketley/runtime/sql/db_storage.cpp",
+        "socketley/runtime/sql/db_store.cpp",
+        "socketley/runtime/sql/db_buffer.cpp",
+        "socketley/runtime/sql/db_btree.cpp",
+        "socketley/runtime/sql/db_pages.cpp",
+        "socketley/runtime/sql/db_versions.cpp",
+        "socketley/runtime/sql/db_wal.cpp",
+        "socketley/runtime/sql/db_checkpoint.cpp",
+        "socketley/runtime/sql/db_keys.cpp",
+        "socketley/runtime/sql/db_numeric.cpp",
+        "socketley/runtime/sql/db_numeric_math.cpp",
+        "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_datetime.cpp",
+        "socketley/runtime/sql/db_funcs.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/regex.cpp",
+        "socketley/shared/sql/sql_parse.cpp",
+        "socketley/shared/sql/sql_deparse.cpp",
+        "socketley/runtime/sql/db_stats.cpp"
     }
 
     filter "configurations:Release"
@@ -1856,11 +1953,29 @@ project "test_sqldb_stats"
 
     files {
         "test/unit/test_sqldb_stats.cpp",
+        "socketley/runtime/sql/db_exec.cpp",
+        "socketley/runtime/sql/db_exec_eval.cpp",
+        "socketley/runtime/sql/db_exec_ops.cpp",
+        "socketley/runtime/sql/db_exec_modify.cpp",
+        "socketley/runtime/sql/db_copy.cpp",
+        "socketley/runtime/sql/db_exec_spill.cpp",
+        "socketley/runtime/sql/db_sequence.cpp",
+        "socketley/runtime/sql/db_txn.cpp",
+        "socketley/runtime/sql/db_locks.cpp",
+        "socketley/runtime/sql/db_json.cpp",
+        "socketley/runtime/sql/db_funcs_json.cpp",
+        "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_time.cpp",
+        "socketley/runtime/sql/db_funcs_catalog.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
+        "socketley/runtime/sql/db_funcs_text.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_bind.cpp",
         "socketley/runtime/sql/db_bind_expr.cpp",
         "socketley/runtime/sql/db_plan.cpp",
         "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_stats.cpp",
         "socketley/runtime/sql/db_catalog.cpp",
         "socketley/runtime/sql/db_storage.cpp",
         "socketley/runtime/sql/db_store.cpp",
@@ -1876,11 +1991,11 @@ project "test_sqldb_stats"
         "socketley/runtime/sql/db_types.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/regex.cpp",
         "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp"
+        "socketley/shared/sql/sql_deparse.cpp",
+        "socketley/runtime/sql/db_stats.cpp"
     }
 
     filter "configurations:Release"
@@ -1918,12 +2033,29 @@ project "test_sqldb_ddl"
 
     files {
         "test/unit/test_sqldb_ddl.cpp",
+        "socketley/runtime/sql/db_exec.cpp",
+        "socketley/runtime/sql/db_exec_eval.cpp",
+        "socketley/runtime/sql/db_exec_ops.cpp",
+        "socketley/runtime/sql/db_exec_modify.cpp",
+        "socketley/runtime/sql/db_copy.cpp",
+        "socketley/runtime/sql/db_exec_spill.cpp",
+        "socketley/runtime/sql/db_sequence.cpp",
+        "socketley/runtime/sql/db_txn.cpp",
+        "socketley/runtime/sql/db_locks.cpp",
+        "socketley/runtime/sql/db_json.cpp",
+        "socketley/runtime/sql/db_funcs_json.cpp",
+        "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_time.cpp",
+        "socketley/runtime/sql/db_funcs_catalog.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
+        "socketley/runtime/sql/db_funcs_text.cpp",
+        "socketley/shared/util/crc.cpp",
+        "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_bind.cpp",
         "socketley/runtime/sql/db_bind_expr.cpp",
         "socketley/runtime/sql/db_plan.cpp",
         "socketley/runtime/sql/db_plan_expr.cpp",
-        "socketley/runtime/sql/db_stats.cpp",
-        "socketley/runtime/sql/db_ddl.cpp",
         "socketley/runtime/sql/db_catalog.cpp",
         "socketley/runtime/sql/db_storage.cpp",
         "socketley/runtime/sql/db_store.cpp",
@@ -1939,11 +2071,11 @@ project "test_sqldb_ddl"
         "socketley/runtime/sql/db_types.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
-        "socketley/runtime/sql/db_funcs_catalog.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/shared/util/regex.cpp",
         "socketley/shared/sql/sql_parse.cpp",
-        "socketley/shared/sql/sql_deparse.cpp"
+        "socketley/shared/sql/sql_deparse.cpp",
+        "socketley/runtime/sql/db_stats.cpp"
     }
 
     filter "configurations:Release"

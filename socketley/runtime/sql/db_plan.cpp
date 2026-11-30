@@ -646,7 +646,11 @@ private:
 
 bool planner::compile(const bound::expr& e, const layout& l, program& out)
 {
-    return detail::compile(e, l, m_o, m_err, out, sublinks());
+    if (!detail::compile(e, l, m_o, m_err, out, sublinks()))
+        return false;
+    // Constant folding: what reads nothing but constants and immutable functions is computed once, here.
+    fold_constant(out, m_o.time_zone);
+    return true;
 }
 
 bool planner::compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out)

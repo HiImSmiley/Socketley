@@ -1035,3 +1035,69 @@ eval_status run_scalar(const program& p, const row_ref* outer, env& e, evaluator
 }
 
 }   // namespace socketley::sql::db::exec
+
+namespace socketley::sql::db
+{
+
+bool fold_constant(program& p, const zone* tz)
+{
+    if (p.volatile_ || p.code.size() < 2)
+        return false;
+    const auto timely = [](type_oid t) {
+        const type_info* i = type_of(t);
+        return i && (i->cat == category::datetime || i->cat == category::timespan);
+    };
+    for (const instruction& i : p.code)
+        switch (i.op)
+        {
+        case opcode::column:
+        case opcode::outer:
+        case opcode::param:
+        case opcode::subplan_exists:
+        case opcode::subplan_scalar:
+        case opcode::subplan_any:
+        case opcode::subplan_array:
+        case opcode::current_setting:
+            return false;
+        case opcode::call:
+        case opcode::any_op:
+        case opcode::all_op:
+        case opcode::in_list:
+            if (i.func && i.func->func &&
+                (i.func->func->vol != volatility::immutable || i.func->func->agg || i.func->func->window ||
+                 i.func->func->set_returning))
+                return false;
+            break;
+        case opcode::cast:
+            if (!i.cast || timely(i.cast->from) || timely(i.cast->to))
+                return false;
+            break;
+        default:
+            break;
+        }
+    arena a;
+    exec::env e;
+    e.cx.out = &a;
+    e.cx.tz = tz;
+    e.cx.statement_ts = 0;
+    e.cx.session = 0;
+    exec::evaluator ev;
+    datum d{};
+    bool n = false;
+    if (exec::run_scalar(p, nullptr, e, ev, d, n) != exec::eval_status::ok || e.failed())
+        return false;
+    program c;
+    c.regs.push_back(p.type);
+    c.constants.emplace_back(datum{}, n);
+    if (!n)
+        exec::copy_value(p.type, d, c.constant_values, c.constants[0].first);
+    instruction i;
+    i.op = opcode::constant;
+    i.type = p.type;
+    c.code.push_back(std::move(i));
+    c.type = p.type;
+    p = std::move(c);
+    return true;
+}
+
+}   // namespace socketley::sql::db
