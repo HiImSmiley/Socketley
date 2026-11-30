@@ -481,6 +481,12 @@ int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view in
     }
 }
 
+bool session_host::notify(std::string_view, std::string_view, db_error& err)
+{
+    err = db_error{"0A000", "NOTIFY is not supported by this session"};
+    return false;
+}
+
 void register_type(const type_info& t, std::vector<std::string> enum_labels)
 {
     user_types& u = users();

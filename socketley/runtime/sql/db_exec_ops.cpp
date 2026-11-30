@@ -3168,6 +3168,21 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 }
             }
         }
+        else if (f == "pg_listening_channels")
+        {
+            if (e.cx.host)
+                for (const std::string& ch : e.cx.host->listening_channels())
+                {
+                    datum d{};
+                    d.s = out.values.copy(ch);
+                    emit({{d, false}});
+                    if (out.rows == batch_rows)
+                    {
+                        co_yield &out;
+                        shape(out, n.out);
+                    }
+                }
+        }
         else if (f == "regexp_matches" || f == "regexp_split_to_table")
         {
             // Through the scalar functions: regexp_match with the global flag repeated, regexp_split_to_array.

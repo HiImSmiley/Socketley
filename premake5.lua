@@ -1312,6 +1312,39 @@ project "test_sqldb_datetime"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: db_notify, LISTEN and NOTIFY held to the commit ───
+
+project "test_sqldb_notify"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs { "thirdparty/doctest", "socketley", "test/unit" }
+
+    files {
+        "test/unit/test_sqldb_notify.cpp",
+        "socketley/runtime/sql/db_notify.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Unit: db_types, text in and out of every type ───
 
 project "test_sqldb_types"

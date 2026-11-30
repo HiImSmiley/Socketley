@@ -943,6 +943,25 @@ ROW_FN(sequence_fn)
     return r == session_host::answer::ok;
 }
 
+ROW_FN(pg_notify_fn)
+{
+    UNUSED_ROW;
+    if (!cx.host)
+    {
+        e = err("0A000", "NOTIFY needs a session");
+        return false;
+    }
+    // NULL channel is refused, a NULL payload is the empty one, as Postgres' pg_notify reads them.
+    if (n[0])
+    {
+        e = err("22023", "channel name cannot be empty");
+        return false;
+    }
+    on = true;   // pg_notify returns void
+    o = datum{};
+    return cx.host->notify(sv(a[0]), n[1] ? std::string_view() : sv(a[1]), e);
+}
+
 ROW_FN(current_setting_fn)
 {
     UNUSED_ROW;
@@ -2194,6 +2213,8 @@ registry& reg()
         add_fn(g, "currval", {regclass}, int8, sequence_fn<3>, true, volatility::volatile_);
         add_fn(g, "lastval", {}, int8, sequence_fn<4>, true, volatility::volatile_);
         add_fn(g, "current_setting", {text}, text, current_setting_fn, true, volatility::stable);
+        add_fn(g, "pg_notify", {text, text}, void_, pg_notify_fn, false, volatility::volatile_);
+        add_srf(g, "pg_listening_channels", {}, text);
         add_fn(g, "current_setting", {text, bool_}, text, current_setting_fn, true, volatility::stable);
         add_fn(g, "similar_to_escape", {text, text}, text, similar_to_escape_fn);
         add_fn(g, "similar_to_escape", {text}, text, similar_to_escape_fn);

@@ -342,6 +342,11 @@ public:
     virtual answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) = 0;
     // current_setting(name): false (42704) for one that does not exist.
     virtual bool setting(std::string_view name, std::string& out) = 0;
+    // pg_notify(channel, payload): held by the session's transaction until it commits (db_notify); 0A000 where the
+    // session has none.
+    virtual bool notify(std::string_view channel, std::string_view payload, db_error& err);
+    // pg_listening_channels(): the channels the session listens on.
+    virtual std::vector<std::string> listening_channels() { return {}; }
 };
 
 // float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the
