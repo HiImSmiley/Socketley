@@ -1,0 +1,456 @@
+#pragma once
+// The execution side of a sql database (plan sqldb_P61 8.7.3, 8.7.4): the physical plan the planner hands over, the
+// bytecode its expressions are written in, the batches of up to 256 rows its operators pass up, and the statement
+// driver that runs a plan in the loop -- until it ends, waits for a page or a lock, or spends its 2 ms budget, then
+// parks and goes on when called back.  The planner builds these structures (db_plan); this file and db_exec.cpp run
+// them.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "db_locks.h"
+#include "db_store.h"
+#include "db_txn.h"
+#include "db_types.h"
+
+namespace socketley::sql::db
+{
+
+inline constexpr uint16_t batch_rows = 256;
+
+// ── batches ─────────────────────────────────────────────────────────────────
+
+// One column of a batch: its values, and which of them are NULL.
+struct column
+{
+    type_ref type;
+    datum values[batch_rows];
+    uint64_t nulls[batch_rows / 64]{};   // bit i set: row i is NULL
+    bool null(uint16_t i) const { return (nulls[i >> 6] >> (i & 63)) & 1; }
+    void set_null(uint16_t i, bool n)
+    {
+        if (n)
+            nulls[i >> 6] |= uint64_t{1} << (i & 63);
+        else
+            nulls[i >> 6] &= ~(uint64_t{1} << (i & 63));
+    }
+};
+
+// Up to 256 rows of an operator's output, column by column; bytes and numerics point into `values`.
+struct batch
+{
+    uint16_t rows{0};
+    std::vector<column> cols;
+    arena values;
+    void reset(size_t ncols);
+};
+
+// ── expressions ─────────────────────────────────────────────────────────────
+
+// A register of a program: a column of the batch it runs over.
+using reg = uint16_t;
+
+enum class opcode : uint8_t
+{
+    // loading
+    column,        // r[a] = input column b
+    outer,         // r[a] = the outer row's column b (the inner side of a nested loop, a correlated subplan)
+    param,         // r[a] = parameter b ($n, 0-based)
+    constant,      // r[a] = constant b of the program
+    // the call of a resolved function or cast, over `args`; a strict one gives NULL for any NULL argument
+    call,          // r[a] = func(args...)
+    cast,          // r[a] = cast(r[b]) to `type`, then held to its typmod
+    // typed fast paths the binder may pick instead of `call` (both operands of `type`)
+    eq, ne, lt, le, gt, ge,
+    add, sub, mul, div, mod, neg,
+    // logic with SQL's three values
+    and_, or_, not_,
+    is_null, is_not_null, is_true, is_not_true, is_false, is_not_false, is_unknown, is_not_unknown,
+    is_distinct, is_not_distinct,
+    // rows a later step may not see: the mask stack (CASE, AND, OR, COALESCE evaluate a branch only where it counts,
+    // so 1/x under WHEN x <> 0 never divides by zero)
+    mask_true,     // push: rows where r[a] is true
+    mask_not_true, // push: rows where r[a] is false or NULL
+    mask_null,     // push: rows where r[a] is NULL
+    mask_pop,
+    choose,        // r[a] = rows of the top mask take r[b], others keep r[a] (CASE's branches merged)
+    copy,          // r[a] = r[b]
+    // the rest Postgres' expression nodes need
+    like, ilike, similar,                 // r[a] = r[b] LIKE r[c] (escape in d, or none)
+    in_list,                              // r[a] = r[b] IN (args...), NULL as Postgres
+    any_op, all_op,                       // r[a] = r[b] op ANY/ALL (array r[c]), op in `func`
+    array_build,                          // r[a] = ARRAY[args...] of `type`
+    subscript,                            // r[a] = r[b][r[c]] (slices: r[d] upper)
+    subplan_exists, subplan_scalar, subplan_any, subplan_array,   // subplan b of the root, args as its parameters
+    row_compare,                          // (args) op (args), for row constructors
+    current_setting,                      // a GUC by name, for current_setting() and SHOW
+};
+
+struct instruction
+{
+    opcode op;
+    reg a{0};
+    uint32_t b{0}, c{0}, d{0};
+    const resolved* func{nullptr};        // call, any_op, all_op
+    const cast_info* cast{nullptr};       // cast
+    type_ref type;                        // the result's type
+    std::vector<reg> args;                // call, in_list, array_build, row_compare, subplans
+};
+
+// A compiled expression: its constants, its registers' types, its steps, and the register that holds the result.
+struct program
+{
+    std::vector<type_ref> regs;
+    std::vector<std::pair<datum, bool>> constants;   // value, is NULL
+    arena constant_values;
+    std::vector<instruction> code;
+    reg result{0};
+    type_ref type;
+    bool volatile_{false};                // random(), nextval() ...: not folded, not cached
+};
+
+// ── plans ───────────────────────────────────────────────────────────────────
+
+enum class node_kind : uint8_t
+{
+    scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
+    sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
+    cte_scan, result,
+};
+
+struct node
+{
+    node_kind kind;
+    std::vector<type_ref> out;            // the columns it gives
+    double rows{0};                       // the planner's estimate, for EXPLAIN
+    double cost{0};
+    std::vector<std::unique_ptr<node>> children;
+    explicit node(node_kind k) : kind(k) {}
+    virtual ~node() = default;
+};
+using node_ptr = std::unique_ptr<node>;
+
+// A range of a tree's keys: each bound a key built at open from programs over the parameters and the outer row.
+struct key_bound
+{
+    std::vector<program> columns;         // the first columns of the key, encoded with db_keys
+    bool inclusive{true};
+};
+struct key_range
+{
+    std::optional<key_bound> lower, upper;   // none: from the start / to the end
+};
+
+// A table read by its primary key: the range, the columns decoded (indexes into the table's columns), the filter
+// applied to each batch, and (FOR UPDATE ...) the lock each row takes.
+struct scan_node final : node
+{
+    tree_id tree{0};
+    std::vector<type_ref> table_columns;  // the stored row's columns, to decode it
+    std::vector<uint16_t> columns;        // which of them it gives, in this order
+    key_range range;
+    bool reverse{false};
+    std::optional<program> filter;
+    scan_node() : node(node_kind::scan) {}
+};
+
+// A secondary index read, then (unless the index holds every column asked for) the table row by its primary key.
+struct index_scan_node final : node
+{
+    tree_id index{0}, table{0};
+    std::vector<type_ref> index_columns;  // the entry's columns, then the primary key's
+    std::vector<type_ref> table_columns;
+    std::vector<uint16_t> columns;        // of the table row, or of the entry when index_only
+    bool index_only{false};
+    key_range range;
+    bool reverse{false};
+    std::optional<program> filter;
+    index_scan_node() : node(node_kind::index_scan) {}
+};
+
+// A set-returning function in FROM (generate_series, unnest, json_each ...), WITH ORDINALITY as a last column.
+struct function_scan_node final : node
+{
+    const func_info* func{nullptr};
+    std::vector<program> args;
+    bool ordinality{false};
+    function_scan_node() : node(node_kind::function_scan) {}
+};
+
+struct values_node final : node
+{
+    std::vector<std::vector<program>> rows;
+    values_node() : node(node_kind::values) {}
+};
+
+struct project_node final : node
+{
+    std::vector<program> exprs;           // over the child's columns
+    project_node() : node(node_kind::project) {}
+};
+
+struct filter_node final : node
+{
+    program predicate;
+    filter_node() : node(node_kind::filter) {}
+};
+
+enum class join_type : uint8_t { inner, left, right, full, semi, anti };
+
+// For each outer row the inner child runs again with the outer row as `outer` (an index lookup on the inner side).
+struct nested_loop_node final : node
+{
+    join_type type{join_type::inner};
+    std::optional<program> on;            // over the outer and inner columns: outer first, then inner
+    nested_loop_node() : node(node_kind::nested_loop) {}
+};
+
+// The right child built into a table by its keys, the left probing it; `extra` the rest of the ON clause.
+struct hash_join_node final : node
+{
+    join_type type{join_type::inner};
+    std::vector<program> left_keys, right_keys;
+    std::optional<program> extra;
+    bool null_aware{false};               // NOT IN's anti join: a NULL key on the right means no row
+    hash_join_node() : node(node_kind::hash_join) {}
+};
+
+// Both children come sorted on their keys.
+struct merge_join_node final : node
+{
+    join_type type{join_type::inner};
+    std::vector<program> left_keys, right_keys;
+    std::vector<bool> desc;
+    std::optional<program> extra;
+    merge_join_node() : node(node_kind::merge_join) {}
+};
+
+struct agg_call
+{
+    const func_info* func{nullptr};
+    std::vector<program> args;            // over the child's columns
+    bool distinct{false};
+    std::optional<program> filter;        // FILTER (WHERE ...)
+    std::vector<program> order;           // ORDER BY inside the call (string_agg, array_agg)
+    std::vector<bool> order_desc;
+    type_ref result;
+};
+
+// The groups' keys, then the aggregates' results; no keys is one group (and one row even of no input).
+struct aggregate_node final : node
+{
+    std::vector<program> keys;
+    std::vector<agg_call> aggs;
+    std::vector<std::vector<uint16_t>> grouping_sets;   // empty: the keys are one set
+    explicit aggregate_node(node_kind k) : node(k) {}    // hash_agg or sort_agg (input sorted on the keys)
+};
+
+struct sort_key
+{
+    program expr;
+    bool desc{false};
+    bool nulls_first{false};
+};
+
+// sort; top_n keeps the first `count` rows of the order only (ORDER BY ... LIMIT n).
+struct sort_node final : node
+{
+    std::vector<sort_key> keys;
+    std::optional<program> count;         // top_n
+    explicit sort_node(node_kind k) : node(k) {}
+};
+
+struct limit_node final : node
+{
+    std::optional<program> count, offset;   // count NULL means all
+    bool with_ties{false};
+    std::vector<sort_key> ties_on;
+    limit_node() : node(node_kind::limit) {}
+};
+
+// A window's frame, as OVER (... ROWS|RANGE|GROUPS BETWEEN ... EXCLUDE ...) gives it.
+struct frame_edge
+{
+    enum class kind : uint8_t { unbounded_preceding, preceding, current_row, following, unbounded_following } k{
+        kind::current_row};
+    std::optional<program> offset;        // preceding and following: rows, groups, or the range's distance
+};
+struct window_spec
+{
+    std::vector<program> partition;
+    std::vector<sort_key> order;
+    enum class mode : uint8_t { range, rows, groups } frame_mode{mode::range};
+    frame_edge start{frame_edge::kind::unbounded_preceding, std::nullopt}, end{frame_edge::kind::current_row, std::nullopt};
+    enum class exclude : uint8_t { none, current_row, group, ties } excl{exclude::none};
+};
+// A window function (row_number, rank, lag, first_value ...) or an aggregate over a window.
+struct window_call
+{
+    const func_info* func{nullptr};
+    std::vector<program> args;
+    std::optional<program> filter;
+    uint16_t window{0};                   // index into window_node::windows
+    type_ref result;
+};
+// The child's rows, sorted by the planner on each window's partition and order, then one column per call.
+struct window_node final : node
+{
+    std::vector<window_spec> windows;
+    std::vector<window_call> calls;
+    window_node() : node(node_kind::window) {}
+};
+
+// A child computed once into batches that spill to temp_dir past work_mem, then read as often as asked: a CTE used
+// more than once, MATERIALIZED, or holding DML.
+struct materialize_node final : node
+{
+    materialize_node() : node(node_kind::materialize) {}
+};
+// The rows of a materialize_node of plan.subplans, read from the start.
+struct cte_scan_node final : node
+{
+    uint32_t subplan{0};
+    cte_scan_node() : node(node_kind::cte_scan) {}
+};
+
+// UNION ALL of its children; set_op the rest of the set operations.
+struct append_node final : node
+{
+    append_node() : node(node_kind::append) {}
+};
+struct set_op_node final : node
+{
+    enum class op_kind : uint8_t { union_, intersect, except } op{op_kind::union_};
+    bool all{false};
+    set_op_node() : node(node_kind::set_op) {}
+};
+
+// SELECT ... FOR UPDATE/SHARE: each row of the child locked by its table and key columns; READ COMMITTED's newer row
+// is tested against `recheck` again, and a row gone or skipped leaves the output.
+struct lock_rows_node final : node
+{
+    struct target
+    {
+        tree_id tree;
+        std::vector<uint16_t> key_columns;   // of the child's output
+        std::vector<type_ref> key_types;
+        std::vector<uint16_t> row_columns;   // where the table's columns sit in the output, to put the newer row
+        std::vector<type_ref> table_columns;
+    };
+    std::vector<target> targets;
+    row_mode mode{row_mode::update};
+    lock_wait wait{lock_wait::block};
+    std::optional<program> recheck;
+    lock_rows_node() : node(node_kind::lock_rows) {}
+};
+
+// The table a change goes to: its trees, columns, defaults, constraints and indexes, as the binder found them in
+// db_catalog.
+struct target_table
+{
+    tree_id tree{0};
+    std::vector<type_ref> columns;
+    std::vector<uint16_t> key;                        // the primary key's columns
+    std::vector<bool> key_desc;
+    struct index
+    {
+        tree_id tree;
+        std::vector<uint16_t> columns;
+        std::vector<bool> desc;
+        bool unique;
+        bool nulls_not_distinct;
+        std::optional<program> where;               // a partial index
+        std::string name;
+    };
+    std::vector<index> indexes;
+    struct check
+    {
+        program expr;
+        std::string name;
+    };
+    std::vector<check> checks;
+    std::vector<bool> not_null;
+    std::vector<std::string> names;                   // the columns', for the messages
+    std::string relation;
+};
+
+// insert: the child's rows (VALUES or a query) are the new rows' `columns`, the rest take `defaults`.  update: the
+// child gives the old rows (their key columns at `key_from`) and `set` computes the new values.  delete: the child
+// gives the rows' keys.  RETURNING over the new (old for delete) row.
+struct modify_node final : node
+{
+    target_table table;
+    std::vector<uint16_t> columns;        // insert: which table column each child column fills
+    std::vector<std::optional<program>> defaults;   // per table column, for those not given
+    std::vector<std::pair<uint16_t, program>> set;  // update: a table column and its new value over the old row
+    std::vector<uint16_t> key_from;       // update, delete: the child columns of the primary key
+    std::vector<uint16_t> row_from;       // update: the child columns of the whole old row, in table order
+    std::optional<program> recheck;       // update, delete under READ COMMITTED: the WHERE on a newer row
+    struct conflict
+    {
+        int index{-1};                    // the arbiter: an index of `table`, -1 for the primary key
+        bool do_update{false};
+        std::vector<std::pair<uint16_t, program>> set;   // over the existing row, then EXCLUDED's columns
+        std::optional<program> where;
+    };
+    std::optional<conflict> on_conflict;
+    std::vector<program> returning;
+    explicit modify_node(node_kind k) : node(k) {}   // insert, update or delete_
+};
+
+// The root: the statement's result columns, its subplans (sublinks the programs call by index), and its parameters'
+// types.
+struct plan
+{
+    node_ptr root;
+    std::vector<std::string> names;
+    std::vector<type_ref> types;
+    std::vector<node_ptr> subplans;
+    std::vector<type_ref> params;
+    std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
+};
+
+// ── running ─────────────────────────────────────────────────────────────────
+
+// Where a statement's rows go: the columns once, then each batch, then the end with the row count for the tag.
+class sink
+{
+public:
+    virtual ~sink() = default;
+    virtual void columns(const std::vector<std::string>& names, const std::vector<type_ref>& types) = 0;
+    // false: the client does not read now; the statement parks until `resume` is called.
+    virtual bool rows(const batch& b) = 0;
+    virtual void when_writable(std::function<void()> resume) = 0;
+};
+
+struct exec_options
+{
+    uint64_t budget_us{2000};             // the turn's share before a statement parks
+    uint64_t work_mem{64u << 20};         // a sort, hash or aggregate past it spills, or ends with 53200
+    std::string temp_dir;                 // where it spills
+    std::function<uint64_t()> now_us;     // the clock of the budget and of statement_timeout
+    uint64_t deadline_us{0};              // statement_timeout: 57014 past it, 0 for none
+    std::function<void(std::function<void()>)> later;   // runs a parked statement again on a later loop turn
+};
+
+// A statement being run: start() runs it as far as it goes in this turn; `done` runs once, with the row count or the
+// error, after the transaction's state for it is set (an error aborts it as db_txn says).
+class statement_run
+{
+public:
+    statement_run(const plan& p, txn& t, std::vector<std::pair<datum, bool>> params, eval_context cx,
+                  exec_options o, sink& out);
+    ~statement_run();
+    void start(std::function<void(db_error, uint64_t rows)> done);
+    // Ends it at its next step with 57014 (a cancel request).
+    void cancel();
+
+private:
+    struct state;
+    std::unique_ptr<state> m;
+};
+
+}   // namespace socketley::sql::db

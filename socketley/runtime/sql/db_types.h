@@ -1,0 +1,280 @@
+#pragma once
+// The types of a sql database as the engine computes with them (plan sqldb_P61 8.8): type ids are Postgres' OIDs, a
+// value in a batch is a 16-byte datum, and casts, operators and functions come from one table each, with Postgres'
+// rules for which one a name and argument types resolve to.  The binder resolves through this file; the executor
+// runs what it resolved.  numeric's arithmetic lives in db_numeric.h.
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "db_numeric.h"
+
+namespace socketley::sql::db
+{
+
+struct db_error;
+
+// ── types ───────────────────────────────────────────────────────────────────
+
+// A type id is its Postgres OID: the built-in ones below as pg_type numbers them, a user type (an enum, its array)
+// from 16384 on, as db_catalog hands them out.
+using type_oid = uint32_t;
+
+namespace types
+{
+inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 20, int2 = 21, int4 = 23,
+                          regproc = 24, text = 25, oid = 26, json = 114, xml = 142, float4 = 700, float8 = 701,
+                          unknown = 705, bpchar = 1042, varchar = 1043, date = 1082, time = 1083, timestamp = 1114,
+                          timestamptz = 1184, interval = 1186, timetz = 1266, numeric = 1700, regclass = 2205,
+                          regtype = 2206, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
+                          anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776;
+// The array types of the built-in ones.
+inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
+                          text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
+                          float8_array = 1022, oid_array = 1028, bpchar_array = 1014, date_array = 1182,
+                          time_array = 1183, timestamp_array = 1115, timestamptz_array = 1185,
+                          interval_array = 1187, numeric_array = 1231, uuid_array = 2951, json_array = 199,
+                          jsonb_array = 3807, name_array = 1003;
+}   // namespace types
+
+// A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.
+// varchar(n) and bpchar(n) hold n + 4, numeric(p,s) ((p << 16) | s) + 4, time/timestamp(p) p, interval
+// (fields << 16) | p, as Postgres keeps them.
+struct type_ref
+{
+    type_oid oid{types::unknown};
+    int32_t typmod{-1};
+    bool operator==(const type_ref&) const = default;
+};
+
+// How a type's values sit in a datum.
+enum class phys : uint8_t
+{
+    boolean,     // b
+    int16,       // i16: int2
+    int32,       // i32: int4, oid and the reg types, date (days since 2000-01-01), an enum's label index
+    int64,       // i64: int8, time (µs), timestamp and timestamptz (µs since 2000-01-01 00:00 UTC), timetz is P2
+    float32,     // f32
+    float64,     // f64
+    bytes,       // s: text, varchar, bpchar, name, bytea, json, and the encoded forms of jsonb and arrays
+    numeric,     // num
+    interval,    // iv
+    uuid,        // uuid
+};
+
+// Postgres' type categories (pg_type.typcategory), which the resolution of overloaded names goes by.
+enum class category : char
+{
+    array = 'A', boolean = 'B', composite = 'C', datetime = 'D', enumeration = 'E', geometric = 'G', network = 'I',
+    numeric = 'N', pseudo = 'P', string = 'S', timespan = 'T', user = 'U', bitstring = 'V', unknown = 'X',
+};
+
+struct type_info
+{
+    type_oid oid;
+    std::string_view name;      // as pg_type.typname
+    category cat;
+    bool preferred;             // typispreferred: text, float8, timestamptz, interval, bool, oid ...
+    phys rep;
+    type_oid element{0};        // of an array type
+    type_oid array{0};          // the array type of this one
+    int16_t length;             // typlen: -1 for variable, else bytes on the wire
+};
+
+// The type of an OID: a built-in one, or (for enums and their arrays) one db_catalog registered; null for none.
+const type_info* type_of(type_oid t);
+// Registers a user type (an enum and its array) for this process; db_catalog calls it when it loads or makes one.
+void register_type(const type_info& t, std::vector<std::string> enum_labels = {});
+// An enum's labels in their order.
+const std::vector<std::string>* enum_labels(type_oid t);
+
+// ── values ──────────────────────────────────────────────────────────────────
+
+struct bytes_view
+{
+    const char* p;
+    uint32_t n;
+    std::string_view view() const { return {p, n}; }
+};
+
+struct interval_v
+{
+    int64_t micros;
+    int32_t days;
+    int32_t months;
+};
+
+// One value of a batch column; which member holds it is the column type's phys.  NULL is the column's null bitmap,
+// never the datum.  A bytes or numeric datum points into the batch's arena or into a constant of its program.
+union datum
+{
+    bool b;
+    int16_t i16;
+    int32_t i32;
+    int64_t i64;
+    float f32;
+    double f64;
+    bytes_view s;
+    const numeric* num;
+    interval_v iv;
+    uint8_t uuid[16];
+};
+static_assert(sizeof(datum) == 16);
+
+// What a batch's values point at while it lives: copied strings and the numerics computed for it.
+class arena
+{
+public:
+    bytes_view copy(std::string_view s);
+    bytes_view own(std::string&& s);
+    const numeric* own(numeric&& n);
+    void clear();
+    size_t bytes() const { return m_bytes; }
+
+private:
+    std::deque<std::string> m_strings;
+    std::deque<numeric> m_numerics;
+    size_t m_bytes{0};
+};
+
+// The text form of a value as Postgres writes it (DateStyle ISO, IntervalStyle postgres, bytea hex, extra_float_digits
+// 1); `zone` is the session's TimeZone, for timestamptz.
+struct zone;
+void to_text(type_ref t, const datum& d, std::string& out, const zone* tz = nullptr);
+// A value from its text form, as the type's input function reads it, then held to the typmod: 22P02, 22003, 22007,
+// 22008, 22001 (a varchar too long) as Postgres refuses it.
+bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& err, const zone* tz = nullptr);
+
+// Sorting and hashing as Postgres' btree and hash opclasses do: -1, 0, 1 (text in byte order, the C collation;
+// numeric 12.5 equal to 12.50 and hashed alike; NaN after everything).
+int compare(type_oid t, const datum& a, const datum& b);
+uint64_t hash(type_oid t, const datum& d);
+
+// A time zone: UTC, a fixed offset, or one of the system's tzdata, loaded once.
+struct zone
+{
+    std::string name;
+    int32_t fixed_offset{0};                      // seconds east of UTC, when `rules` is empty
+    std::shared_ptr<const struct tz_rules> rules;   // tzdata transitions
+};
+// The zone a TimeZone setting names; false for one Postgres would refuse (22023).
+bool zone_of(std::string_view name, zone& out);
+
+// ── stored rows ─────────────────────────────────────────────────────────────
+
+// A table's row as the store keeps it: a null bitmap, then each column in table order, fixed widths as they are and
+// variable ones behind a varint length.  The trees' keys are db_keys' encoding of the key columns, apart from this.
+void encode_row(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
+                std::string& out);
+// The columns `want` (indexes into `types`) of a stored row into `values`/`nulls`, bytes copied into `a`; false for
+// bytes that are no such row.
+bool decode_row(std::span<const type_ref> types, std::string_view row, std::span<const uint16_t> want, arena& a,
+                std::span<datum> values, std::span<bool> nulls);
+// A key's columns as db_keys writes them, for a primary key or an index entry.
+void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
+                std::span<const bool> desc, std::string& out);
+
+// ── casts ───────────────────────────────────────────────────────────────────
+
+// pg_cast's contexts: where a cast may be applied without being asked for.
+enum class cast_context : uint8_t { implicit, assignment, explicit_ };
+
+struct eval_context;
+// A cast or a function over one row's arguments: false with `err` set to refuse; `null` in and out where the
+// function is not strict.
+using row_fn = bool (*)(eval_context& cx, std::span<const datum> args, std::span<const bool> nulls, datum& out,
+                        bool& out_null, db_error& err);
+
+struct cast_info
+{
+    type_oid from, to;
+    cast_context context;
+    enum class method : uint8_t { binary, function, io } how;   // binary-coercible, a function, through the text form
+    row_fn fn;                                                    // for function
+};
+
+// The cast from one type to another, as pg_cast and Postgres' I/O-conversion rules give it; null for none.  A typmod
+// alone (varchar(10) from varchar) is applied by the cast's target typmod, not looked up here.
+const cast_info* find_cast(type_oid from, type_oid to);
+// Whether `from` may become `to` in `context` (find_cast's context reaching it, or the same type).
+bool can_coerce(type_oid from, type_oid to, cast_context context);
+
+// ── operators and functions ─────────────────────────────────────────────────
+
+enum class volatility : uint8_t { immutable, stable, volatile_ };
+
+// An aggregate's steps over its state, which the plan's aggregate node keeps per group.
+struct agg_info
+{
+    type_ref state;     // the transition state's type (internal states are bytes the functions own)
+    row_fn step;        // state, args -> state
+    row_fn final;       // state -> result; null where the state is the result
+    row_fn combine;     // state, state -> state, for parallel and two-phase aggregation; may be null
+    bool init_null;     // the state starts NULL (and takes the first value, as min and max)
+};
+
+struct func_info
+{
+    uint32_t oid;                      // pg_proc's OID for a built-in one
+    std::string_view name;
+    std::vector<type_oid> args;        // may name polymorphic types (anyelement, anyarray, anyenum, any)
+    type_oid result;
+    bool strict;                       // NULL in gives NULL out without calling it
+    bool variadic;                     // the last argument is an array taken as many
+    bool set_returning;                // generate_series, unnest, json_each ... in FROM
+    volatility vol;
+    row_fn fn;                         // a scalar function
+    const agg_info* agg;               // an aggregate's steps, null for a scalar function
+    bool window;                       // a window function (row_number, rank, lag ...)
+};
+
+struct operator_info
+{
+    std::string_view name;             // "+", "=", "~~", "@>" ...
+    type_oid left;                     // 0 for a prefix operator
+    type_oid right;
+    type_oid result;
+    uint32_t func;                     // the function it calls (pg_operator.oprcode)
+    std::string_view commutator, negator;
+};
+
+// What the resolution chose: the function, the casts its arguments need (null where none), the result type with
+// polymorphic types made concrete.
+struct resolved
+{
+    const func_info* func{nullptr};
+    std::vector<const cast_info*> casts;
+    type_ref result;
+};
+
+// A function call by name and argument types, by Postgres' rules (exact match, then implicit casts, preferred types
+// of the category, unknown literals as the other arguments' category): false with 42883 (no such function) or 42725
+// (not unique), `err.message` as Postgres words it.
+bool resolve_function(std::string_view name, std::span<const type_oid> args, resolved& out, db_error& err);
+// The same for an operator; `left` 0 for a prefix one.
+bool resolve_operator(std::string_view name, type_oid left, type_oid right, resolved& out, db_error& err);
+// A function by its OID (for a plan that stored it).
+const func_info* function_of(uint32_t oid);
+// Every built-in function and operator, for pg_proc and pg_operator.
+std::span<const func_info> functions();
+std::span<const operator_info> operators();
+
+// What a function sees while it runs: the session's settings it may read and the arena its results go in.
+struct eval_context
+{
+    arena* out;                // where a bytes or numeric result is put
+    const zone* tz;            // TimeZone
+    int64_t statement_ts;      // now() and CURRENT_TIMESTAMP of this transaction, µs since 2000-01-01 UTC
+    uint64_t session;          // for pg_backend_pid and the advisory locks' owner
+};
+
+// float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the
+// same value, in fixed notation for a decimal exponent from -4 up to 15 (float4: 6) and in d.ddde+XX past it.
+std::string float8_text(double v);
+std::string float4_text(float v);
+
+}   // namespace socketley::sql::db
