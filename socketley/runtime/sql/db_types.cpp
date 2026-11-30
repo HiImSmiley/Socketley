@@ -481,6 +481,19 @@ int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view in
     }
 }
 
+bool session_host::system_rows(uint32_t, std::vector<std::vector<std::optional<std::string>>>&, db_error& err)
+{
+    err = db_error{"0A000", "the system catalogs are not kept by this session"};
+    return false;
+}
+
+bool session_host::catalog_call(std::string_view name, std::span<const std::optional<std::string>>,
+                                std::optional<std::string>&, db_error& err)
+{
+    err = db_error{"0A000", std::string(name) + "() needs a session"};
+    return false;
+}
+
 bool session_host::notify(std::string_view, std::string_view, db_error& err)
 {
     err = db_error{"0A000", "NOTIFY is not supported by this session"};

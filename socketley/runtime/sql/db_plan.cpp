@@ -933,7 +933,21 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
     switch (e.t)
     {
     case range_entry::type::relation:
-        return relation_access(q, rte, preds, outer, out);
+        if (e.rel->k != relation_desc::kind::system)
+            return relation_access(q, rte, preds, outer, out);
+        {
+            // A system catalog is made whole when read; its conditions filter it.
+            auto sc = make<system_scan_node>();
+            sc->relation = e.rel->id;
+            for (const column_desc& c : e.rel->columns)
+                sc->out.push_back(c.type);
+            sc->rows = 100;
+            sc->label = " on " + e.rel->name;
+            out.rows = 100;
+            add_columns(out, rte, sc->out);
+            out.n = std::move(sc);
+        }
+        break;
     case range_entry::type::values:
     {
         auto v = make<values_node>();
@@ -2465,6 +2479,7 @@ std::string name_of(const node& n)
     case node_kind::cte_scan: return "CTE Scan";
     case node_kind::recursive_union: return "Recursive Union";
     case node_kind::worktable_scan: return "WorkTable Scan";
+    case node_kind::system_scan: return "Seq Scan";
     case node_kind::copy_source: return "Copy From";
     }
     return "?";

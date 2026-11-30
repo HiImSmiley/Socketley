@@ -49,6 +49,7 @@ void register_json(registry& r);
 void register_arrays(registry& r);
 void register_text(registry& r);
 void register_time(registry& r);
+void register_catalog(registry& r);
 
 inline std::string_view sv(const datum& d) { return d.s.view(); }
 

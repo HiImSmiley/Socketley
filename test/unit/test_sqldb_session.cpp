@@ -376,3 +376,41 @@ TEST_CASE("LISTEN and NOTIFY between two sessions: at commit, once per channel a
     CHECK(f.run(b, "NOTIFY \"\"").state == "42601");
     CHECK(f.run(b, "SELECT pg_notify('', 'x')").state == "22023");
 }
+
+TEST_CASE("the system catalogs: pg_class, pg_attribute, pg_index, information_schema, and pgbench's partition query")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE acc (aid int PRIMARY KEY, bid int NOT NULL, name varchar(20) DEFAULT 'x')").state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX acc_bid ON acc (bid DESC)").state.empty());
+    CHECK(f.run(s, "SELECT relname, relkind FROM pg_class WHERE relnamespace = 2200 ORDER BY relname").rows ==
+          std::vector<std::vector<std::string>>{{"acc", "r"}, {"acc_bid", "i"}, {"acc_pkey", "i"}});
+    CHECK(f.run(s, "SELECT a.attname, a.attnotnull, a.atthasdef FROM pg_catalog.pg_attribute a "
+                   "JOIN pg_catalog.pg_class c ON c.oid = a.attrelid WHERE c.relname = 'acc' AND a.attnum > 0 "
+                   "ORDER BY a.attnum").rows ==
+          std::vector<std::vector<std::string>>{{"aid", "t", "f"}, {"bid", "t", "f"}, {"name", "f", "t"}});
+    CHECK(f.run(s, "SELECT i.indisprimary, i.indisunique FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                   "WHERE c.relname = 'acc_pkey'").rows == std::vector<std::vector<std::string>>{{"t", "t"}});
+    CHECK(f.run(s, "SELECT column_name, data_type, character_maximum_length, is_nullable FROM information_schema.columns "
+                   "WHERE table_name = 'acc' ORDER BY ordinal_position").rows ==
+          std::vector<std::vector<std::string>>{{"aid", "integer", "<null>", "NO"},
+                                                {"bid", "integer", "<null>", "NO"},
+                                                {"name", "character varying", "20", "YES"}});
+    CHECK(f.run(s, "SELECT indexdef FROM pg_indexes WHERE indexname = 'acc_bid'").rows ==
+          std::vector<std::vector<std::string>>{{"CREATE INDEX acc_bid ON public.acc USING btree (bid DESC)"}});
+    // pgbench asks whether pgbench_accounts is partitioned before every run.
+    const auto part = f.run(s,
+        "SELECT o.n, p.partstrat, pg_catalog.count(i.inhparent) FROM pg_catalog.pg_class AS c "
+        "JOIN pg_catalog.pg_namespace AS n ON (n.oid = c.relnamespace) "
+        "CROSS JOIN LATERAL (SELECT pg_catalog.array_position(pg_catalog.current_schemas(true), n.nspname)) AS o(n) "
+        "LEFT JOIN pg_catalog.pg_partitioned_table AS p ON (p.partrelid = c.oid) "
+        "LEFT JOIN pg_catalog.pg_inherits AS i ON (c.oid = i.inhparent) "
+        "WHERE c.relname = 'acc' AND c.relkind IN ('r', 'p') GROUP BY 1, 2 ORDER BY 1 ASC LIMIT 1");
+    CHECK(part.state.empty());
+    MESSAGE(part.detail);
+    CHECK(part.rows.size() == 1);
+    CHECK(f.run(s, "SELECT count(*) > 50 FROM pg_type").rows == std::vector<std::vector<std::string>>{{"t"}});
+    CHECK(f.run(s, "SELECT nspname FROM pg_namespace ORDER BY nspname").rows ==
+          std::vector<std::vector<std::string>>{{"information_schema"}, {"pg_catalog"}, {"public"}});
+    CHECK(f.run(s, "INSERT INTO pg_class (oid) VALUES (1)").state == "42809");
+}

@@ -56,6 +56,10 @@ public:
     bool setting(std::string_view name, std::string& out) override;
     bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
     std::vector<std::string> listening_channels() override;
+    bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
+                     db_error& err) override;
+    bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,
+                      std::optional<std::string>& out, db_error& err) override;
 
     // Where this session's notifications go (the protocol's NotificationResponse), as backend `pid`.
     void listen_through(uint32_t pid, notify_hub::deliver d);
@@ -115,6 +119,7 @@ private:
     session_sequences m_seqs;
     notify_pending m_notes;               // the transaction's LISTEN, UNLISTEN and NOTIFY until its commit
     uint64_t m_hub{0};
+    uint32_t m_pid{0};                    // the backend pid clients see (the connection's number)
     struct savepoint_mark
     {
         std::string name;

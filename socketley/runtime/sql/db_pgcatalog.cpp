@@ -1,0 +1,773 @@
+#include "db_pgcatalog.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <set>
+
+#include "db_types.h"
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+using cell = std::optional<std::string>;
+
+cell t(std::string s) { return cell(std::move(s)); }
+cell n(int64_t v) { return cell(std::to_string(v)); }
+cell b(bool v) { return cell(v ? "t" : "f"); }
+cell ch(char c) { return c ? cell(std::string(1, c)) : cell(std::string()); }
+const cell null{};
+
+template <class T>
+cell array(const std::vector<T>& v)
+{
+    std::string s = "{";
+    for (size_t i = 0; i < v.size(); ++i)
+        s += (i ? "," : "") + std::to_string(v[i]);
+    return t(s + "}");
+}
+
+const type_info* info(type_oid o) { return type_of(o); }
+
+int16_t type_len(type_oid o)
+{
+    const type_info* i = info(o);
+    return i ? i->length : -1;
+}
+
+char type_align(type_oid o)
+{
+    const int16_t l = type_len(o);
+    return l == 1 ? 'c' : l == 2 ? 's' : l == 8 ? 'd' : 'i';
+}
+
+bool texty(type_oid o)
+{
+    return o == types::text || o == types::varchar || o == types::bpchar || o == types::name;
+}
+
+std::string type_name(type_oid o)
+{
+    const type_info* i = info(o);
+    return i ? std::string(i->name) : std::to_string(o);
+}
+
+// information_schema's data_type: the SQL standard's name of the type.
+std::string sql_type_name(type_ref ty)
+{
+    switch (ty.oid)
+    {
+    case types::int2: return "smallint";
+    case types::int4: return "integer";
+    case types::int8: return "bigint";
+    case types::float4: return "real";
+    case types::float8: return "double precision";
+    case types::numeric: return "numeric";
+    case types::bool_: return "boolean";
+    case types::text: return "text";
+    case types::varchar: return "character varying";
+    case types::bpchar: return "character";
+    case types::bytea: return "bytea";
+    case types::date: return "date";
+    case types::time: return "time without time zone";
+    case types::timetz: return "time with time zone";
+    case types::timestamp: return "timestamp without time zone";
+    case types::timestamptz: return "timestamp with time zone";
+    case types::interval: return "interval";
+    case types::json: return "json";
+    case types::jsonb: return "jsonb";
+    case types::uuid: return "uuid";
+    case types::oid: return "oid";
+    case types::name: return "name";
+    default: break;
+    }
+    const type_info* i = info(ty.oid);
+    if (i && i->element)
+        return "ARRAY";
+    return enum_labels(ty.oid) ? "USER-DEFINED" : type_name(ty.oid);
+}
+
+const char* relkind(const relation_desc& r)
+{
+    switch (r.k)
+    {
+    case relation_desc::kind::table: return "r";
+    case relation_desc::kind::view: return "v";
+    case relation_desc::kind::materialized_view: return "m";
+    case relation_desc::kind::sequence: return "S";
+    case relation_desc::kind::system: return r.schema == information_schema_namespace || r.id >= 12000 ? "v" : "r";
+    }
+    return "r";
+}
+
+char fk_char(fk_action a)
+{
+    switch (a)
+    {
+    case fk_action::no_action: return 'a';
+    case fk_action::restrict: return 'r';
+    case fk_action::cascade: return 'c';
+    case fk_action::set_null: return 'n';
+    case fk_action::set_default: return 'd';
+    }
+    return 'a';
+}
+
+std::string schema_name(const catalog_view& cat, oid s)
+{
+    if (const schema_desc* d = cat.schema(s))
+        return d->name;
+    return s == pg_catalog_namespace ? "pg_catalog" : s == information_schema_namespace ? "information_schema" : "";
+}
+
+// Every relation a catalog row describes: the database's own, then the system ones.
+std::vector<std::shared_ptr<const relation_desc>> all_relations(const catalog_view& cat)
+{
+    std::vector<std::shared_ptr<const relation_desc>> out(cat.relations().begin(), cat.relations().end());
+    for (oid id = 1; id < 14000; ++id)
+        if (auto s = system_relation(id))
+            out.push_back(std::move(s));
+    return out;
+}
+
+std::string quote_ident(const std::string& s)
+{
+    const bool plain = !s.empty() && std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
+    }) && !(s[0] >= '0' && s[0] <= '9');
+    if (plain)
+        return s;
+    std::string q = "\"";
+    for (const char c : s)
+        q += c == '"' ? std::string("\"\"") : std::string(1, c);
+    return q + "\"";
+}
+
+std::string index_def(const catalog_view& cat, const relation_desc& r, const index_desc& x)
+{
+    std::string s = std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + quote_ident(x.name) + " ON " +
+                    quote_ident(schema_name(cat, r.schema)) + "." + quote_ident(r.name) + " USING btree (";
+    for (size_t i = 0; i < x.columns.size(); ++i)
+    {
+        s += i ? ", " : "";
+        if (x.columns[i] > 0)
+            s += quote_ident(r.columns[static_cast<size_t>(x.columns[i] - 1)].name);
+        else
+            s += i < x.exprs.size() ? "(" + x.exprs[i] + ")" : "?";
+        if (i < x.desc.size() && x.desc[i])
+            s += " DESC";
+    }
+    s += ")";
+    if (!x.include.empty())
+    {
+        s += " INCLUDE (";
+        for (size_t i = 0; i < x.include.size(); ++i)
+            s += (i ? ", " : "") + quote_ident(r.columns[static_cast<size_t>(x.include[i] - 1)].name);
+        s += ")";
+    }
+    if (x.where_sql)
+        s += " WHERE " + *x.where_sql;
+    return s;
+}
+
+}   // namespace
+
+
+std::string format_type(type_oid ty, int32_t tm)
+{
+    const type_info* i = info(ty);
+    if (i && i->element)
+        return format_type(i->element, tm) + "[]";
+    const auto with = [&](const char* base, bool chars) {
+        if (tm < 0)
+            return std::string(base);
+        return std::string(base) + "(" + std::to_string(chars ? tm - 4 : tm) + ")";
+    };
+    switch (ty)
+    {
+    case types::int2: return "smallint";
+    case types::int4: return "integer";
+    case types::int8: return "bigint";
+    case types::float4: return "real";
+    case types::float8: return "double precision";
+    case types::bool_: return "boolean";
+    case types::varchar: return with("character varying", true);
+    case types::bpchar: return tm < 0 ? "bpchar" : with("character", true);
+    case types::numeric:
+        if (tm < 4)
+            return "numeric";
+        return "numeric(" + std::to_string(((tm - 4) >> 16) & 0xffff) + "," + std::to_string((tm - 4) & 0xffff) + ")";
+    case types::timestamp: return tm < 0 ? "timestamp without time zone" : "timestamp(" + std::to_string(tm) + ") without time zone";
+    case types::timestamptz: return tm < 0 ? "timestamp with time zone" : "timestamp(" + std::to_string(tm) + ") with time zone";
+    case types::time: return tm < 0 ? "time without time zone" : "time(" + std::to_string(tm) + ") without time zone";
+    case types::timetz: return tm < 0 ? "time with time zone" : "time(" + std::to_string(tm) + ") with time zone";
+    case types::interval: return "interval";
+    default: break;
+    }
+    return type_name(ty);
+}
+
+namespace
+{
+
+std::string constraint_def(const catalog_view& cat, const relation_desc& r, const constraint_desc& c)
+{
+    const auto cols = [&](const relation_desc& rel, const std::vector<int16_t>& at) {
+        std::string s = "(";
+        for (size_t i = 0; i < at.size(); ++i)
+            s += (i ? ", " : "") + quote_ident(rel.columns[static_cast<size_t>(at[i] - 1)].name);
+        return s + ")";
+    };
+    std::string s;
+    switch (c.k)
+    {
+    case constraint_desc::kind::primary: s = "PRIMARY KEY " + cols(r, c.columns); break;
+    case constraint_desc::kind::unique: s = "UNIQUE " + cols(r, c.columns); break;
+    case constraint_desc::kind::check: s = "CHECK (" + c.check_sql.value_or("") + ")"; break;
+    case constraint_desc::kind::not_null: s = "NOT NULL " + cols(r, c.columns); break;
+    case constraint_desc::kind::foreign:
+    {
+        const relation_desc* ref = cat.relation(c.ref_relation);
+        s = "FOREIGN KEY " + cols(r, c.columns) + " REFERENCES " +
+            (ref ? quote_ident(ref->name) + cols(*ref, c.ref_columns) : std::string("?"));
+        if (c.match_full)
+            s += " MATCH FULL";
+        const auto act = [](fk_action a) {
+            return a == fk_action::cascade     ? "CASCADE"
+                   : a == fk_action::restrict  ? "RESTRICT"
+                   : a == fk_action::set_null  ? "SET NULL"
+                   : a == fk_action::set_default ? "SET DEFAULT"
+                                                 : "";
+        };
+        if (c.on_update != fk_action::no_action)
+            s += std::string(" ON UPDATE ") + act(c.on_update);
+        if (c.on_delete != fk_action::no_action)
+            s += std::string(" ON DELETE ") + act(c.on_delete);
+        break;
+    }
+    }
+    if (c.deferrable)
+        s += c.initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE";
+    if (!c.validated)
+        s += " NOT VALID";
+    return s;
+}
+
+}   // namespace
+
+bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
+                  const system_context& cx, std::optional<std::string>& out, db_error& err)
+{
+    const auto arg = [&](size_t i) -> std::string { return i < args.size() && args[i] ? *args[i] : std::string(); };
+    const auto num = [&](size_t i) -> int64_t { return std::strtoll(arg(i).c_str(), nullptr, 10); };
+    const auto relation_of = [&](size_t i) -> const relation_desc* {
+        const oid id = static_cast<oid>(num(i));
+        if (const relation_desc* r = cat.relation(id))
+            return r;
+        static thread_local std::shared_ptr<const relation_desc> sys;
+        sys = system_relation(id);
+        return sys.get();
+    };
+    const std::string db = cx.database.empty() ? "postgres" : cx.database;
+    out.reset();
+    if (name == "current_schemas")
+    {
+        std::string s = "{";
+        bool first = true;
+        const auto add = [&](const std::string& n) {
+            s += (first ? "" : ",") + n;
+            first = false;
+        };
+        if (arg(0) == "t" || arg(0) == "true")
+            add("pg_catalog");
+        for (const std::string& p : cx.search_path)
+            if (cat.schema(p) && p != "pg_catalog")
+                add(p);
+        out = s + "}";
+    }
+    else if (name == "current_schema")
+    {
+        for (const std::string& p : cx.search_path)
+            if (cat.schema(p))
+                return out = p, true;
+    }
+    else if (name == "current_database")
+        out = db;
+    else if (name == "current_user" || name == "session_user")
+        out = cx.user;
+    else if (name == "version")
+        out = "PostgreSQL 18.0 (socketley sql) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit";
+    else if (name == "pg_backend_pid")
+        out = std::to_string(cx.pid);
+    else if (name == "pg_table_is_visible")
+    {
+        const relation_desc* r = relation_of(0);
+        bool v = r && (r->schema == pg_catalog_namespace);
+        for (const std::string& p : cx.search_path)
+            if (const schema_desc* sc = cat.schema(p); r && sc && sc->id == r->schema)
+                v = true;
+        out = v ? "t" : "f";
+    }
+    else if (name == "pg_type_is_visible" || name == "has_privilege")
+        out = "t";
+    else if (name == "format_type")
+    {
+        if (!args.empty() && args[0])
+            out = format_type(static_cast<type_oid>(num(0)), args.size() > 1 && args[1] ? static_cast<int32_t>(num(1)) : -1);
+    }
+    else if (name == "pg_get_expr")
+        out = args.empty() ? std::nullopt : args[0];
+    else if (name == "pg_get_indexdef")
+    {
+        const oid id = static_cast<oid>(num(0));
+        for (const auto& r : cat.relations())
+            for (const index_desc& x : r->indexes)
+                if (x.id == id)
+                {
+                    const int64_t col = args.size() > 1 ? num(1) : 0;
+                    if (col > 0 && static_cast<size_t>(col) <= x.columns.size())
+                    {
+                        const int16_t a = x.columns[static_cast<size_t>(col - 1)];
+                        out = a > 0 ? quote_ident(r->columns[static_cast<size_t>(a - 1)].name)
+                                    : x.exprs[static_cast<size_t>(col - 1)];
+                    }
+                    else
+                        out = index_def(cat, *r, x);
+                }
+    }
+    else if (name == "pg_get_constraintdef")
+    {
+        const oid id = static_cast<oid>(num(0));
+        for (const auto& r : cat.relations())
+            for (const constraint_desc& c : r->constraints)
+                if (c.id == id)
+                    out = constraint_def(cat, *r, c);
+    }
+    else if (name == "pg_get_userbyid")
+    {
+        const oid id = static_cast<oid>(num(0));
+        std::set<std::string> roles{cx.user, "socketley"};
+        for (const auto& r : cat.relations())
+            roles.insert(r->owner);
+        for (const schema_desc& sc : cat.schemas())
+            roles.insert(sc.owner);
+        out = "unknown (OID=" + std::to_string(id) + ")";
+        for (const std::string& role : roles)
+            if (role_oid(role) == id)
+                out = role;
+    }
+    else if (name == "obj_description" || name == "col_description")
+    {
+        const oid id = static_cast<oid>(num(0));
+        const int64_t sub = name == "col_description" ? num(1) : 0;
+        for (const comment_desc* c : cat.comments(id))
+            if (c->sub == sub)
+                out = c->text;
+    }
+    else if (name == "pg_get_viewdef")
+    {
+        if (const relation_desc* r = relation_of(0); r && r->k == relation_desc::kind::view)
+            out = r->view_sql;
+    }
+    else if (name == "pg_encoding_to_char")
+        out = num(0) == 6 ? "UTF8" : num(0) == 0 ? "SQL_ASCII" : "";
+    else if (name == "pg_get_serial_sequence")
+    {
+        // The table as text, maybe qualified, and the column.
+        std::string tn = arg(0), sch;
+        if (const size_t dot = tn.find('.'); dot != std::string::npos)
+        {
+            sch = tn.substr(0, dot);
+            tn = tn.substr(dot + 1);
+        }
+        const relation_desc* t = sch.empty() ? cat.resolve(tn, cx.search_path)
+                                             : cat.schema(sch) ? cat.relation(cat.schema(sch)->id, tn) : nullptr;
+        if (!t)
+        {
+            err = db_error{"42P01", "relation \"" + arg(0) + "\" does not exist"};
+            return false;
+        }
+        const column_desc* c = t->column(arg(1));
+        if (!c)
+        {
+            err = db_error{"42703", "column \"" + arg(1) + "\" of relation \"" + t->name + "\" does not exist"};
+            return false;
+        }
+        for (const auto& r : cat.relations())
+            if (r->sequence && r->sequence->owned_by_relation == t->id && r->sequence->owned_by_column == c->attnum)
+                out = schema_name(cat, r->schema) + "." + r->name;
+    }
+    else if (name == "pg_relation_size")
+    {
+        const relation_desc* r = relation_of(0);
+        out = std::to_string(r ? r->pages * 8192 : 0);
+    }
+    else
+    {
+        err = db_error{"42883", "function " + std::string(name) + " is not kept by the catalog"};
+        return false;
+    }
+    return true;
+}
+
+oid role_oid(std::string_view name)
+{
+    if (name == "socketley" || name == "postgres")
+        return 10;
+    // FNV-1a into the range Postgres gives roles a user makes.
+    uint32_t h = 2166136261u;
+    for (const char c : name)
+        h = (h ^ static_cast<uint8_t>(c)) * 16777619u;
+    return 16384 + h % 1000000;
+}
+
+bool system_rows(uint32_t relation, const catalog_view& cat, const system_context& cx, std::vector<system_row>& out)
+{
+    const auto sys = system_relation(relation);
+    if (!sys)
+        return false;
+    out.clear();
+    const std::string& name = sys->name;
+    const std::string db = cx.database.empty() ? "postgres" : cx.database;
+    if (name == "pg_namespace")
+    {
+        for (const schema_desc& s : cat.schemas())
+            out.push_back({n(s.id), t(s.name), n(role_oid(s.owner)), null});
+    }
+    else if (name == "pg_class")
+    {
+        for (const auto& r : all_relations(cat))
+        {
+            int16_t checks = 0;
+            for (const constraint_desc& c : r->constraints)
+                checks += c.k == constraint_desc::kind::check;
+            const char* kind = relkind(*r);
+            out.push_back({n(r->id), t(r->name), n(r->schema), n(0), n(0), n(role_oid(r->owner)),
+                           n(r->k == relation_desc::kind::table ? 2 : 0), n(r->id), n(0),
+                           n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0),
+                           b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
+                           n(static_cast<int64_t>(r->columns.size())), n(checks), b(false), b(false), b(false),
+                           b(false), b(false), b(true), t("d"), b(false), n(0), n(0), n(0), null, null, null});
+            for (const index_desc& x : r->indexes)
+                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(r->owner)), n(403), n(x.id),
+                               n(0), n(0), t("-1"), n(0), n(0), b(false), b(false), t("p"), t("i"),
+                               n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
+                               b(false), b(false), b(false), b(true), t("n"), b(false), n(0), n(0), n(0), null, null,
+                               null});
+        }
+    }
+    else if (name == "pg_attribute")
+    {
+        for (const auto& r : all_relations(cat))
+        {
+            for (const column_desc& c : r->columns)
+            {
+                const type_oid ty = c.type.oid;
+                const int16_t len = type_len(ty);
+                const type_info* i = info(ty);
+                const char ident = c.ident == column_desc::identity::always      ? 'a'
+                                   : c.ident == column_desc::identity::by_default ? 'd'
+                                                                                  : 0;
+                out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : ty), n(len), n(c.attnum), n(c.type.typmod),
+                               n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
+                               t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(c.default_sql.has_value()),
+                               b(c.missing_text.has_value()), ch(ident), ch(c.generated_sql ? 's' : 0), b(c.dropped),
+                               b(true), n(0), n(texty(ty) ? 100 : 0), null, null, null, null, null});
+            }
+            for (const index_desc& x : r->indexes)
+                for (size_t k = 0; k < x.columns.size(); ++k)
+                {
+                    const column_desc* c = x.columns[k] > 0 ? &r->columns[static_cast<size_t>(x.columns[k] - 1)] : nullptr;
+                    const type_oid ty = c ? c->type.oid : types::text;
+                    out.push_back({n(x.id), t(c ? c->name : "expr"), n(ty), n(type_len(ty)),
+                                   n(static_cast<int64_t>(k + 1)), n(c ? c->type.typmod : -1), n(0),
+                                   b(type_len(ty) > 0 && type_len(ty) <= 8), ch(type_align(ty)), t("p"), ch(0), b(false),
+                                   b(false), b(false), ch(0), ch(0), b(false), b(true), n(0), n(texty(ty) ? 100 : 0),
+                                   null, null, null, null, null});
+                }
+        }
+    }
+    else if (name == "pg_type")
+    {
+        for (type_oid o = 1; o < 16384; ++o)
+        {
+            const type_info* i = info(o);
+            if (!i)
+                continue;
+            const bool pseudo = i->cat == category::pseudo;
+            out.push_back({n(o), t(std::string(i->name)), n(pg_catalog_namespace), n(10), n(i->length),
+                           b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"), ch(static_cast<char>(i->cat)),
+                           b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(0), n(0), n(0),
+                           n(0), n(0), n(0), n(0), ch(type_align(o)), t(i->length > 0 ? "p" : "x"), b(false), n(0),
+                           n(-1), n(0), n(texty(o) ? 100 : 0), null, null, null});
+        }
+        for (const enum_desc& e : cat.enums())
+        {
+            out.push_back({n(e.id), t(e.name), n(e.schema), n(10), n(4), b(true), t("e"), t("E"), b(false), b(true),
+                           t(","), n(0), n(0), n(0), n(e.array_id), n(0), n(0), n(0), n(0), n(0), n(0), n(0), t("i"),
+                           t("p"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
+            out.push_back({n(e.array_id), t("_" + e.name), n(e.schema), n(10), n(-1), b(false), t("b"), t("A"),
+                           b(false), b(true), t(","), n(0), n(0), n(e.id), n(0), n(0), n(0), n(0), n(0), n(0), n(0),
+                           n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
+        }
+    }
+    else if (name == "pg_index")
+    {
+        for (const auto& r : cat.relations())
+            for (const index_desc& x : r->indexes)
+            {
+                std::vector<int16_t> key = x.columns;
+                key.insert(key.end(), x.include.begin(), x.include.end());
+                std::vector<int64_t> coll, cls, opt;
+                for (size_t k = 0; k < key.size(); ++k)
+                {
+                    const column_desc* c = key[k] > 0 ? &r->columns[static_cast<size_t>(key[k] - 1)] : nullptr;
+                    coll.push_back(c && texty(c->type.oid) ? 100 : 0);
+                    cls.push_back(0);
+                    opt.push_back(k < x.desc.size() && x.desc[k] ? 3 : 0);
+                }
+                bool deferrable = false;
+                for (const constraint_desc& c : r->constraints)
+                    if (c.index == x.id)
+                        deferrable = c.deferrable;
+                std::string exprs;
+                for (const std::string& e : x.exprs)
+                    if (!e.empty())
+                        exprs += (exprs.empty() ? "" : ", ") + e;
+                out.push_back({n(x.id), n(r->id), n(static_cast<int64_t>(key.size())),
+                               n(static_cast<int64_t>(x.columns.size())), b(x.unique), b(x.nulls_not_distinct),
+                               b(x.primary), b(false), b(!deferrable), b(false), b(x.valid), b(false), b(true), b(true),
+                               b(false), array(key), array(coll), array(cls), array(opt),
+                               exprs.empty() ? null : t(exprs), x.where_sql ? t(*x.where_sql) : null});
+            }
+    }
+    else if (name == "pg_constraint")
+    {
+        for (const auto& r : cat.relations())
+            for (const constraint_desc& c : r->constraints)
+            {
+                const char type = c.k == constraint_desc::kind::primary   ? 'p'
+                                  : c.k == constraint_desc::kind::unique  ? 'u'
+                                  : c.k == constraint_desc::kind::check   ? 'c'
+                                  : c.k == constraint_desc::kind::foreign ? 'f'
+                                                                          : 'n';
+                const bool fk = c.k == constraint_desc::kind::foreign;
+                out.push_back({n(c.id), t(c.name), n(r->schema), ch(type), b(c.deferrable), b(c.initially_deferred),
+                               b(true), b(c.validated), n(r->id), n(0), n(c.index), n(0), n(fk ? c.ref_relation : 0),
+                               fk ? ch(fk_char(c.on_update)) : t(" "), fk ? ch(fk_char(c.on_delete)) : t(" "),
+                               fk ? t(c.match_full ? "f" : "s") : t(" "), b(true), n(0), b(false), b(false),
+                               array(c.columns), fk ? array(c.ref_columns) : null, null, null, null, null, null,
+                               c.check_sql ? t(*c.check_sql) : null});
+            }
+    }
+    else if (name == "pg_attrdef")
+    {
+        for (const auto& r : cat.relations())
+            for (const column_desc& c : r->columns)
+                if (c.default_sql && !c.dropped)
+                    out.push_back({n(static_cast<int64_t>(r->id) * 1000 + c.attnum), n(r->id), n(c.attnum),
+                                   t(*c.default_sql)});
+    }
+    else if (name == "pg_description")
+    {
+        for (const auto& r : cat.relations())
+            for (const comment_desc* c : cat.comments(r->id))
+                out.push_back({n(c->object), n(1259), n(c->sub), t(c->text)});
+    }
+    else if (name == "pg_am")
+    {
+        out.push_back({n(2), t("heap"), n(3), t("t")});
+        out.push_back({n(403), t("btree"), n(330), t("i")});
+    }
+    else if (name == "pg_tablespace")
+    {
+        out.push_back({n(1663), t("pg_default"), n(10), null, null});
+        out.push_back({n(1664), t("pg_global"), n(10), null, null});
+    }
+    else if (name == "pg_collation")
+    {
+        out.push_back({n(100), t("default"), n(pg_catalog_namespace), n(10), t("d"), b(true), n(-1), null, null});
+        out.push_back({n(950), t("C"), n(pg_catalog_namespace), n(10), t("c"), b(true), n(-1), t("C"), t("C")});
+        out.push_back({n(951), t("POSIX"), n(pg_catalog_namespace), n(10), t("c"), b(true), n(-1), t("POSIX"),
+                       t("POSIX")});
+    }
+    else if (name == "pg_sequence")
+    {
+        for (const auto& r : cat.relations())
+            if (r->sequence)
+            {
+                const sequence_desc& s = *r->sequence;
+                out.push_back({n(r->id), n(s.type.oid), n(s.start), n(s.increment), n(s.max), n(s.min), n(s.cache),
+                               b(s.cycle)});
+            }
+    }
+    else if (name == "pg_database")
+    {
+        out.push_back({n(16384), t(db), n(10), n(6), t("c"), b(false), b(true), n(-1), n(0), n(0), n(1663), t("C"),
+                       t("C"), null, null, null, null});
+    }
+    else if (name == "pg_roles" || name == "pg_user")
+    {
+        std::set<std::string> roles{cx.user};
+        for (const auto& r : cat.relations())
+            roles.insert(r->owner);
+        for (const schema_desc& s : cat.schemas())
+            roles.insert(s.owner);
+        for (const std::string& role : roles)
+        {
+            if (role.empty())
+                continue;
+            const bool super = role == "socketley" || (role == cx.user && cx.superuser);
+            if (name == "pg_roles")
+                out.push_back({t(role), b(super), b(true), b(super), b(super), b(true), b(false), n(-1), t("********"),
+                               null, b(super), null, n(role_oid(role))});
+            else
+                out.push_back({t(role), n(role_oid(role)), b(super), b(super), b(false), b(super), t("********"), null,
+                               null});
+        }
+    }
+    else if (name == "pg_settings")
+    {
+        if (cx.settings)
+            for (const auto& [k, v] : *cx.settings)
+                out.push_back({t(k), t(v), null, t("Client Connection Defaults"), t(""), null, t("user"), t("string"),
+                               t("default"), null, null, null, t(v), t(v), null, null, b(false)});
+    }
+    else if (name == "pg_tables")
+    {
+        for (const auto& r : cat.relations())
+            if (r->k == relation_desc::kind::table)
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(r->owner), null, b(!r->indexes.empty()),
+                               b(false), b(false), b(false)});
+    }
+    else if (name == "pg_indexes")
+    {
+        for (const auto& r : cat.relations())
+            for (const index_desc& x : r->indexes)
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(x.name), null, t(index_def(cat, *r, x))});
+    }
+    else if (name == "pg_views")
+    {
+        for (const auto& r : cat.relations())
+            if (r->k == relation_desc::kind::view)
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(r->owner), t(r->view_sql)});
+    }
+    else if (name == "schemata")
+    {
+        for (const schema_desc& s : cat.schemas())
+            out.push_back({t(db), t(s.name), t(s.owner), null, null, null, null});
+    }
+    else if (name == "tables")
+    {
+        for (const auto& r : cat.relations())
+            if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::view)
+                out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name),
+                               t(r->k == relation_desc::kind::view ? "VIEW" : r->temporary ? "LOCAL TEMPORARY" : "BASE TABLE"),
+                               null, null, null, null, null, t(r->k == relation_desc::kind::table ? "YES" : "NO"), t("NO"),
+                               null});
+    }
+    else if (name == "columns")
+    {
+        for (const auto& r : cat.relations())
+        {
+            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::view)
+                continue;
+            int64_t pos = 0;
+            for (const column_desc& c : r->columns)
+            {
+                if (c.dropped)
+                    continue;
+                ++pos;
+                const type_oid ty = c.type.oid;
+                const bool chars = ty == types::varchar || ty == types::bpchar;
+                const int32_t tm = c.type.typmod;
+                cell len = chars && tm >= 4 ? n(tm - 4) : null;
+                cell octets = texty(ty) ? n(chars && tm >= 4 ? (tm - 4) * 4 : 1073741824) : null;
+                cell prec = null, radix = null, scale = null, dtprec = null;
+                if (ty == types::int2 || ty == types::int4 || ty == types::int8)
+                {
+                    prec = n(ty == types::int2 ? 16 : ty == types::int4 ? 32 : 64);
+                    radix = n(2);
+                    scale = n(0);
+                }
+                else if (ty == types::float4 || ty == types::float8)
+                {
+                    prec = n(ty == types::float4 ? 24 : 53);
+                    radix = n(2);
+                }
+                else if (ty == types::numeric)
+                {
+                    radix = n(10);
+                    if (tm >= 4)
+                    {
+                        prec = n(((tm - 4) >> 16) & 0xffff);
+                        scale = n((tm - 4) & 0xffff);
+                    }
+                }
+                else if (ty == types::timestamp || ty == types::timestamptz || ty == types::time ||
+                         ty == types::timetz || ty == types::date || ty == types::interval)
+                    dtprec = n(ty == types::date ? 0 : tm >= 0 ? tm & 0xffff : 6);
+                const bool identity = c.ident != column_desc::identity::none;
+                out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name), t(c.name), n(pos),
+                               c.default_sql && !identity ? t(*c.default_sql) : null, t(c.not_null ? "NO" : "YES"),
+                               t(sql_type_name(c.type)), len, octets, prec, radix, scale, dtprec, null, null, t(db),
+                               t("pg_catalog"), t(type_name(ty)), t(identity ? "YES" : "NO"),
+                               identity ? t(c.ident == column_desc::identity::always ? "ALWAYS" : "BY DEFAULT") : null,
+                               t(c.generated_sql ? "ALWAYS" : "NEVER"), c.generated_sql ? t(*c.generated_sql) : null,
+                               t(r->k == relation_desc::kind::table ? "YES" : "NO")});
+            }
+        }
+    }
+    else if (name == "table_constraints" || name == "key_column_usage")
+    {
+        for (const auto& r : cat.relations())
+            for (const constraint_desc& c : r->constraints)
+            {
+                const std::string sch = schema_name(cat, r->schema);
+                if (name == "table_constraints")
+                {
+                    const char* type = c.k == constraint_desc::kind::primary   ? "PRIMARY KEY"
+                                       : c.k == constraint_desc::kind::unique  ? "UNIQUE"
+                                       : c.k == constraint_desc::kind::foreign ? "FOREIGN KEY"
+                                                                               : "CHECK";
+                    out.push_back({t(db), t(sch), t(c.name), t(db), t(sch), t(r->name), t(type),
+                                   t(c.deferrable ? "YES" : "NO"), t(c.initially_deferred ? "YES" : "NO"), t("YES"),
+                                   c.k == constraint_desc::kind::unique ? t("YES") : null});
+                    continue;
+                }
+                if (c.k == constraint_desc::kind::check || c.k == constraint_desc::kind::not_null)
+                    continue;
+                for (size_t k = 0; k < c.columns.size(); ++k)
+                    out.push_back({t(db), t(sch), t(c.name), t(db), t(sch), t(r->name),
+                                   t(r->columns[static_cast<size_t>(c.columns[k] - 1)].name),
+                                   n(static_cast<int64_t>(k + 1)),
+                                   c.k == constraint_desc::kind::foreign ? n(static_cast<int64_t>(k + 1)) : null});
+            }
+    }
+    else if (name == "views")
+    {
+        for (const auto& r : cat.relations())
+            if (r->k == relation_desc::kind::view)
+                out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name), t(r->view_sql), t("NONE"), t("NO"),
+                               t("NO"), t("NO"), t("NO"), t("NO")});
+    }
+    else if (name == "sequences")
+    {
+        for (const auto& r : cat.relations())
+            if (r->sequence)
+            {
+                const sequence_desc& s = *r->sequence;
+                out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name), t(sql_type_name(s.type)),
+                               n(s.type.oid == types::int2 ? 16 : s.type.oid == types::int4 ? 32 : 64), n(2), n(0),
+                               t(std::to_string(s.start)), t(std::to_string(s.min)), t(std::to_string(s.max)),
+                               t(std::to_string(s.increment)), t(s.cycle ? "YES" : "NO")});
+            }
+    }
+    // pg_inherits, pg_partitioned_table, pg_range and pg_proc are empty: there is no inheritance, partitioning, range
+    // type or function of a user's.
+    return true;
+}
+
+}   // namespace socketley::sql::db

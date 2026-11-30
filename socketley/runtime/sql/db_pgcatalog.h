@@ -1,0 +1,41 @@
+#pragma once
+// The system catalogs and information_schema (plan sqldb_P61 6.5): what psql's \d family, pg_dump, the drivers'
+// type lookups and the ORMs read, made from one catalog view when a statement reads them, in Postgres' text forms.
+#include <map>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "db_catalog.h"
+#include "db_txn.h"
+
+namespace socketley::sql::db
+{
+
+struct system_context
+{
+    std::string user, database;
+    bool superuser{false};
+    const std::map<std::string, std::string>* settings{nullptr};
+    std::vector<std::string> search_path;
+    uint32_t pid{0};
+};
+
+using system_row = std::vector<std::optional<std::string>>;
+
+// The rows of system relation `relation` (db_catalog's system_relation), its columns in order; false for one that
+// is none.
+bool system_rows(uint32_t relation, const catalog_view& cat, const system_context& cx, std::vector<system_row>& out);
+
+// A function that reads the catalog or the session (db_funcs_catalog's): false with `err`.
+bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
+                  const system_context& cx, std::optional<std::string>& out, db_error& err);
+
+// A type as format_type writes it: Postgres' SQL names, its typmod, [] for an array.
+std::string format_type(type_oid t, int32_t typmod);
+
+// A role's OID as the system catalogs show it: 10 for the bootstrap superuser, a stable number for the others.
+oid role_oid(std::string_view name);
+
+}   // namespace socketley::sql::db

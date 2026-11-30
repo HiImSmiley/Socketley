@@ -5,6 +5,7 @@
 #include <set>
 
 #include "db_bind_internal.h"
+#include "db_pgcatalog.h"
 #include "db_stats.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -434,10 +435,32 @@ session_host::answer db_session::next_row_id(uint32_t rowid_state, int64_t& out,
     return static_cast<answer>(m_engine.sequences().next_row_id(rowid_state, out, err, std::move(ready)));
 }
 
+bool db_session::catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,
+                              std::optional<std::string>& out, db_error& err)
+{
+    auto cat = catalog_for_statement();
+    system_context cx{m_user, m_database, m_superuser, &m_gucs, binding(*cat).search_path, m_pid};
+    return db::catalog_call(name, args, *cat, cx, out, err);
+}
+
+bool db_session::system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
+                             db_error& err)
+{
+    auto cat0 = catalog_for_statement();
+    const system_context cx{m_user, m_database, m_superuser, &m_gucs, binding(*cat0).search_path, m_pid};
+    if (!db::system_rows(relation, *catalog_for_statement(), cx, out))
+    {
+        err = db_error{"42P01", "relation " + std::to_string(relation) + " is not a system catalog"};
+        return false;
+    }
+    return true;
+}
+
 void db_session::listen_through(uint32_t pid, notify_hub::deliver d)
 {
     if (m_hub)
         m_engine.notifications().detach(m_hub);
+    m_pid = pid;
     m_hub = m_engine.notifications().attach(pid, std::move(d));
 }
 

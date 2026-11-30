@@ -133,7 +133,7 @@ enum class node_kind : uint8_t
 {
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
-    cte_scan, result, recursive_union, worktable_scan, copy_source,
+    cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source,
 };
 
 struct node
@@ -361,6 +361,14 @@ struct copy_source_node final : node
     std::string relation;
     std::optional<program> where;                 // COPY FROM ... WHERE, over the row
     copy_source_node() : node(node_kind::copy_source) {}
+};
+
+// A system catalog's rows, as the session makes them from the statement's catalog (session_host::system_rows), each
+// read by its column's input function.
+struct system_scan_node final : node
+{
+    uint32_t relation{0};
+    system_scan_node() : node(node_kind::system_scan) {}
 };
 
 // The rows the last round of recursive_union `id` gave.

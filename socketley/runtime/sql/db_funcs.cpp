@@ -2365,6 +2365,7 @@ registry& reg()
         register_arrays(g);
         register_text(g);
         register_time(g);
+        register_catalog(g);
         return x;
     }();
     return *r;

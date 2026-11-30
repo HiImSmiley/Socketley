@@ -183,7 +183,17 @@ struct from_binder
             else
             {
                 const relation_desc* r = nullptr;
+                // pg_catalog first, as Postgres searches it before the path unless the path names it.
+                std::shared_ptr<const relation_desc> sys;
                 if (t.name.parts.size() == 1)
+                    sys = system_relation(pg_catalog_namespace, name);
+                else if (t.name.parts.size() == 2 && t.name.parts[0] == "pg_catalog")
+                    sys = system_relation(pg_catalog_namespace, name);
+                else if (t.name.parts.size() == 2 && t.name.parts[0] == "information_schema")
+                    sys = system_relation(information_schema_namespace, name);
+                if (sys)
+                    r = sys.get();
+                else if (t.name.parts.size() == 1)
                     r = b.cx().catalog->resolve(name, b.cx().search_path);
                 else if (t.name.parts.size() == 2)
                 {
@@ -217,8 +227,9 @@ struct from_binder
                 else
                 {
                     e.t = range_entry::type::relation;
+                    e.rel = sys;
                     for (const auto& sp : b.cx().catalog->relations())
-                        if (sp.get() == r)
+                        if (!sys && sp.get() == r)
                             e.rel = sp;
                     e.alias = t.alias.present() ? t.alias.name : name;
                     relation_columns(*r, e);
@@ -1005,6 +1016,16 @@ namespace
 const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared_ptr<const relation_desc>& keep)
 {
     const relation_desc* r = nullptr;
+    // The system catalogs are made from the descriptors and not changed by statements.
+    const bool catalog_schema = n.parts.size() == 2 && (n.parts[0] == "pg_catalog" || n.parts[0] == "information_schema");
+    if ((n.parts.size() == 1 || catalog_schema) &&
+        system_relation(n.parts.size() == 2 && n.parts[0] == "information_schema" ? information_schema_namespace
+                                                                                 : pg_catalog_namespace,
+                        n.last()))
+    {
+        b.fail("42809", "cannot change system catalog \"" + n.last() + "\"", n.loc);
+        return nullptr;
+    }
     if (n.parts.size() == 1)
         r = b.cx().catalog->resolve(n.last(), b.cx().search_path);
     else if (n.parts.size() == 2)
@@ -1424,7 +1445,9 @@ bool binder::check_rights(const query& q)
         return true;
     for (const range_entry& e : q.rtable)
     {
-        if (e.t == range_entry::type::relation && e.rel && e.required_rights && e.rel->owner != m_cx.user)
+        // The system catalogs are readable by everyone, as Postgres grants them to PUBLIC.
+        if (e.t == range_entry::type::relation && e.rel && e.required_rights && e.rel->owner != m_cx.user &&
+            e.rel->k != relation_desc::kind::system)
         {
             uint32_t have = 0;
             for (const privilege_desc* p : m_cx.catalog->privileges(e.rel->id))

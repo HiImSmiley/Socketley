@@ -8,6 +8,7 @@
 #include <functional>
 #include <memory>
 #include <span>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -347,6 +348,14 @@ public:
     virtual bool notify(std::string_view channel, std::string_view payload, db_error& err);
     // pg_listening_channels(): the channels the session listens on.
     virtual std::vector<std::string> listening_channels() { return {}; }
+    // A system catalog's rows (pg_class, information_schema.columns ...) as the statement's catalog makes them, each
+    // value in its text form, NULL as none; 0A000 where the session keeps none.
+    virtual bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
+                             db_error& err);
+    // A function that reads the catalog or the session (format_type, pg_get_indexdef, current_schemas ...): its
+    // arguments and its answer in text form, NULL as none.
+    virtual bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,
+                              std::optional<std::string>& out, db_error& err);
 };
 
 // float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the

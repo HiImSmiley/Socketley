@@ -22,6 +22,7 @@ using oid = uint32_t;
 inline constexpr oid first_user_oid = 16384;
 inline constexpr oid pg_catalog_namespace = 11;
 inline constexpr oid public_namespace = 2200;
+inline constexpr oid information_schema_namespace = 13000;
 
 // What ANALYZE found of a table (pg_statistic's figures): its rows, and per column the NULL share, the distinct
 // values, the most common values with their shares and a histogram's bounds over the rest, values in text form.
@@ -113,7 +114,8 @@ struct relation_desc
     oid id{0};
     oid schema{public_namespace};
     std::string name;
-    enum class kind : uint8_t { table, view, materialized_view, sequence } k{kind::table};
+    // system: a catalog of Postgres' made from the descriptors when read (db_pgcatalog), never stored.
+    enum class kind : uint8_t { table, view, materialized_view, sequence, system } k{kind::table};
     std::string owner;
     tree_id tree{0};                        // a table's rows by its primary key, or by its hidden row id without one
     bool hidden_key{false};                 // no PRIMARY KEY: the rows' key is a 64-bit row id ctid is made from
@@ -196,6 +198,11 @@ private:
     std::unordered_map<tree_id, size_t> m_by_tree;
     oid m_next_oid{first_user_oid};
 };
+
+// Postgres' system catalogs and information_schema's views a client reads (pg_class, pg_attribute, columns ...),
+// with Postgres' OIDs and columns; null for a name that is none.
+std::shared_ptr<const relation_desc> system_relation(oid schema, std::string_view name);
+std::shared_ptr<const relation_desc> system_relation(oid id);
 
 // A change of the catalog as rows of the catalog tree, for a transaction's write set (db_txn).
 struct catalog_change

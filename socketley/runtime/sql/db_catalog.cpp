@@ -744,4 +744,187 @@ std::shared_ptr<const catalog_view> catalog::with(const catalog_view& base, cons
     return v;
 }
 
+
+// ── the system catalogs ─────────────────────────────────────────────────────
+
+namespace
+{
+
+struct system_table
+{
+    oid id;
+    oid schema;
+    const char* name;
+    std::vector<std::pair<const char*, type_oid>> columns;
+};
+
+const std::vector<system_table>& system_tables()
+{
+    constexpr type_oid O = types::oid, N = types::name, C = types::char_, B = types::bool_, I2 = types::int2,
+                       I4 = types::int4, I8 = types::int8, F4 = types::float4, T = types::text, I2A = types::int2_array,
+                       OA = types::oid_array, TA = types::text_array;
+    constexpr oid pc = pg_catalog_namespace, is = information_schema_namespace;
+    static const std::vector<system_table> t{
+        {2615, pc, "pg_namespace", {{"oid", O}, {"nspname", N}, {"nspowner", O}, {"nspacl", T}}},
+        {1259, pc, "pg_class",
+         {{"oid", O}, {"relname", N}, {"relnamespace", O}, {"reltype", O}, {"reloftype", O}, {"relowner", O},
+          {"relam", O}, {"relfilenode", O}, {"reltablespace", O}, {"relpages", I4}, {"reltuples", F4},
+          {"relallvisible", I4}, {"reltoastrelid", O}, {"relhasindex", B}, {"relisshared", B}, {"relpersistence", C},
+          {"relkind", C}, {"relnatts", I2}, {"relchecks", I2}, {"relhasrules", B}, {"relhastriggers", B},
+          {"relhassubclass", B}, {"relrowsecurity", B}, {"relforcerowsecurity", B}, {"relispopulated", B},
+          {"relreplident", C}, {"relispartition", B}, {"relrewrite", O}, {"relfrozenxid", O}, {"relminmxid", O},
+          {"relacl", T}, {"reloptions", TA}, {"relpartbound", T}}},
+        {1249, pc, "pg_attribute",
+         {{"attrelid", O}, {"attname", N}, {"atttypid", O}, {"attlen", I2}, {"attnum", I2}, {"atttypmod", I4},
+          {"attndims", I2}, {"attbyval", B}, {"attalign", C}, {"attstorage", C}, {"attcompression", C},
+          {"attnotnull", B}, {"atthasdef", B}, {"atthasmissing", B}, {"attidentity", C}, {"attgenerated", C},
+          {"attisdropped", B}, {"attislocal", B}, {"attinhcount", I2}, {"attcollation", O}, {"attstattarget", I2},
+          {"attacl", T}, {"attoptions", TA}, {"attfdwoptions", TA}, {"attmissingval", T}}},
+        {1247, pc, "pg_type",
+         {{"oid", O}, {"typname", N}, {"typnamespace", O}, {"typowner", O}, {"typlen", I2}, {"typbyval", B},
+          {"typtype", C}, {"typcategory", C}, {"typispreferred", B}, {"typisdefined", B}, {"typdelim", C},
+          {"typrelid", O}, {"typsubscript", O}, {"typelem", O}, {"typarray", O}, {"typinput", O}, {"typoutput", O},
+          {"typreceive", O}, {"typsend", O}, {"typmodin", O}, {"typmodout", O}, {"typanalyze", O}, {"typalign", C},
+          {"typstorage", C}, {"typnotnull", B}, {"typbasetype", O}, {"typtypmod", I4}, {"typndims", I4},
+          {"typcollation", O}, {"typdefaultbin", T}, {"typdefault", T}, {"typacl", T}}},
+        {2610, pc, "pg_index",
+         {{"indexrelid", O}, {"indrelid", O}, {"indnatts", I2}, {"indnkeyatts", I2}, {"indisunique", B},
+          {"indnullsnotdistinct", B}, {"indisprimary", B}, {"indisexclusion", B}, {"indimmediate", B},
+          {"indisclustered", B}, {"indisvalid", B}, {"indcheckxmin", B}, {"indisready", B}, {"indislive", B},
+          {"indisreplident", B}, {"indkey", I2A}, {"indcollation", OA}, {"indclass", OA}, {"indoption", I2A},
+          {"indexprs", T}, {"indpred", T}}},
+        {2606, pc, "pg_constraint",
+         {{"oid", O}, {"conname", N}, {"connamespace", O}, {"contype", C}, {"condeferrable", B}, {"condeferred", B},
+          {"conenforced", B}, {"convalidated", B}, {"conrelid", O}, {"contypid", O}, {"conindid", O},
+          {"conparentid", O}, {"confrelid", O}, {"confupdtype", C}, {"confdeltype", C}, {"confmatchtype", C},
+          {"conislocal", B}, {"coninhcount", I2}, {"connoinherit", B}, {"conperiod", B}, {"conkey", I2A},
+          {"confkey", I2A}, {"conpfeqop", OA}, {"conppeqop", OA}, {"conffeqop", OA}, {"confdelsetcols", I2A},
+          {"conexclop", OA}, {"conbin", T}}},
+        {2604, pc, "pg_attrdef", {{"oid", O}, {"adrelid", O}, {"adnum", I2}, {"adbin", T}}},
+        {2609, pc, "pg_description", {{"objoid", O}, {"classoid", O}, {"objsubid", I4}, {"description", T}}},
+        {2611, pc, "pg_inherits", {{"inhrelid", O}, {"inhparent", O}, {"inhseqno", I4}, {"inhdetachpending", B}}},
+        {3350, pc, "pg_partitioned_table",
+         {{"partrelid", O}, {"partstrat", C}, {"partnatts", I2}, {"partdefid", O}, {"partattrs", I2A},
+          {"partclass", OA}, {"partcollation", OA}, {"partexprs", T}}},
+        {2601, pc, "pg_am", {{"oid", O}, {"amname", N}, {"amhandler", O}, {"amtype", C}}},
+        {1213, pc, "pg_tablespace", {{"oid", O}, {"spcname", N}, {"spcowner", O}, {"spcacl", T}, {"spcoptions", TA}}},
+        {3541, pc, "pg_range",
+         {{"rngtypid", O}, {"rngsubtype", O}, {"rngmultitypid", O}, {"rngcollation", O}, {"rngsubopc", O},
+          {"rngcanonical", O}, {"rngsubdiff", O}}},
+        {3456, pc, "pg_collation",
+         {{"oid", O}, {"collname", N}, {"collnamespace", O}, {"collowner", O}, {"collprovider", C},
+          {"collisdeterministic", B}, {"collencoding", I4}, {"collcollate", T}, {"collctype", T}}},
+        {2224, pc, "pg_sequence",
+         {{"seqrelid", O}, {"seqtypid", O}, {"seqstart", I8}, {"seqincrement", I8}, {"seqmax", I8}, {"seqmin", I8},
+          {"seqcache", I8}, {"seqcycle", B}}},
+        {1262, pc, "pg_database",
+         {{"oid", O}, {"datname", N}, {"datdba", O}, {"encoding", I4}, {"datlocprovider", C}, {"datistemplate", B},
+          {"datallowconn", B}, {"datconnlimit", I4}, {"datfrozenxid", O}, {"datminmxid", O}, {"dattablespace", O},
+          {"datcollate", T}, {"datctype", T}, {"datlocale", T}, {"daticurules", T}, {"datcollversion", T},
+          {"datacl", T}}},
+        {1255, pc, "pg_proc",
+         {{"oid", O}, {"proname", N}, {"pronamespace", O}, {"proowner", O}, {"prolang", O}, {"procost", F4},
+          {"prorows", F4}, {"provariadic", O}, {"prosupport", O}, {"prokind", C}, {"prosecdef", B},
+          {"proleakproof", B}, {"proisstrict", B}, {"proretset", B}, {"provolatile", C}, {"proparallel", C},
+          {"pronargs", I2}, {"pronargdefaults", I2}, {"prorettype", O}, {"proargtypes", OA}, {"proallargtypes", OA},
+          {"proargmodes", T}, {"proargnames", TA}, {"proargdefaults", T}, {"protrftypes", OA}, {"prosrc", T},
+          {"probin", T}, {"prosqlbody", T}, {"proconfig", TA}, {"proacl", T}}},
+        {12001, pc, "pg_roles",
+         {{"rolname", N}, {"rolsuper", B}, {"rolinherit", B}, {"rolcreaterole", B}, {"rolcreatedb", B},
+          {"rolcanlogin", B}, {"rolreplication", B}, {"rolconnlimit", I4}, {"rolpassword", T}, {"rolvaliduntil", T},
+          {"rolbypassrls", B}, {"rolconfig", TA}, {"oid", O}}},
+        {12002, pc, "pg_settings",
+         {{"name", T}, {"setting", T}, {"unit", T}, {"category", T}, {"short_desc", T}, {"extra_desc", T},
+          {"context", T}, {"vartype", T}, {"source", T}, {"min_val", T}, {"max_val", T}, {"enumvals", TA},
+          {"boot_val", T}, {"reset_val", T}, {"sourcefile", T}, {"sourceline", I4}, {"pending_restart", B}}},
+        {12003, pc, "pg_tables",
+         {{"schemaname", N}, {"tablename", N}, {"tableowner", N}, {"tablespace", N}, {"hasindexes", B},
+          {"hasrules", B}, {"hastriggers", B}, {"rowsecurity", B}}},
+        {12004, pc, "pg_indexes",
+         {{"schemaname", N}, {"tablename", N}, {"indexname", N}, {"tablespace", N}, {"indexdef", T}}},
+        {12005, pc, "pg_views", {{"schemaname", N}, {"viewname", N}, {"viewowner", N}, {"definition", T}}},
+        {12006, pc, "pg_user",
+         {{"usename", N}, {"usesysid", O}, {"usecreatedb", B}, {"usesuper", B}, {"userepl", B}, {"usebypassrls", B},
+          {"passwd", T}, {"valuntil", T}, {"useconfig", TA}}},
+        {13101, is, "schemata",
+         {{"catalog_name", N}, {"schema_name", N}, {"schema_owner", N}, {"default_character_set_catalog", N},
+          {"default_character_set_schema", N}, {"default_character_set_name", N}, {"sql_path", T}}},
+        {13102, is, "tables",
+         {{"table_catalog", N}, {"table_schema", N}, {"table_name", N}, {"table_type", T},
+          {"self_referencing_column_name", N}, {"reference_generation", T}, {"user_defined_type_catalog", N},
+          {"user_defined_type_schema", N}, {"user_defined_type_name", N}, {"is_insertable_into", T},
+          {"is_typed", T}, {"commit_action", T}}},
+        {13103, is, "columns",
+         {{"table_catalog", N}, {"table_schema", N}, {"table_name", N}, {"column_name", N}, {"ordinal_position", I4},
+          {"column_default", T}, {"is_nullable", T}, {"data_type", T}, {"character_maximum_length", I4},
+          {"character_octet_length", I4}, {"numeric_precision", I4}, {"numeric_precision_radix", I4},
+          {"numeric_scale", I4}, {"datetime_precision", I4}, {"interval_type", T}, {"interval_precision", I4},
+          {"udt_catalog", N}, {"udt_schema", N}, {"udt_name", N}, {"is_identity", T}, {"identity_generation", T},
+          {"is_generated", T}, {"generation_expression", T}, {"is_updatable", T}}},
+        {13104, is, "table_constraints",
+         {{"constraint_catalog", N}, {"constraint_schema", N}, {"constraint_name", N}, {"table_catalog", N},
+          {"table_schema", N}, {"table_name", N}, {"constraint_type", T}, {"is_deferrable", T},
+          {"initially_deferred", T}, {"enforced", T}, {"nulls_distinct", T}}},
+        {13105, is, "key_column_usage",
+         {{"constraint_catalog", N}, {"constraint_schema", N}, {"constraint_name", N}, {"table_catalog", N},
+          {"table_schema", N}, {"table_name", N}, {"column_name", N}, {"ordinal_position", I4},
+          {"position_in_unique_constraint", I4}}},
+        {13106, is, "views",
+         {{"table_catalog", N}, {"table_schema", N}, {"table_name", N}, {"view_definition", T}, {"check_option", T},
+          {"is_updatable", T}, {"is_insertable_into", T}, {"is_trigger_updatable", T},
+          {"is_trigger_deletable", T}, {"is_trigger_insertable_into", T}}},
+        {13107, is, "sequences",
+         {{"sequence_catalog", N}, {"sequence_schema", N}, {"sequence_name", N}, {"data_type", T},
+          {"numeric_precision", I4}, {"numeric_precision_radix", I4}, {"numeric_scale", I4}, {"start_value", T},
+          {"minimum_value", T}, {"maximum_value", T}, {"increment", T}, {"cycle_option", T}}},
+    };
+    return t;
+}
+
+const std::vector<std::shared_ptr<const relation_desc>>& system_descs()
+{
+    static const std::vector<std::shared_ptr<const relation_desc>> d = [] {
+        std::vector<std::shared_ptr<const relation_desc>> out;
+        for (const system_table& t : system_tables())
+        {
+            auto r = std::make_shared<relation_desc>();
+            r->id = t.id;
+            r->schema = t.schema;
+            r->name = t.name;
+            r->k = relation_desc::kind::system;
+            r->owner = "socketley";
+            int16_t at = 1;
+            for (const auto& [n, ty] : t.columns)
+            {
+                column_desc c;
+                c.name = n;
+                c.attnum = at++;
+                c.type = {ty, -1};
+                r->columns.push_back(std::move(c));
+            }
+            out.push_back(std::move(r));
+        }
+        return out;
+    }();
+    return d;
+}
+
+}   // namespace
+
+std::shared_ptr<const relation_desc> system_relation(oid schema, std::string_view name)
+{
+    for (const auto& r : system_descs())
+        if (r->schema == schema && r->name == name)
+            return r;
+    return nullptr;
+}
+
+std::shared_ptr<const relation_desc> system_relation(oid id)
+{
+    for (const auto& r : system_descs())
+        if (r->id == id)
+            return r;
+    return nullptr;
+}
+
 }   // namespace socketley::sql::db

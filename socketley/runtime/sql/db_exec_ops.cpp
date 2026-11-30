@@ -439,6 +439,45 @@ stream values_op(const values_node& n, env& e, const row_ref* outer)
     }
 }
 
+stream system_scan_op(const system_scan_node& n, env& e, const row_ref*)
+{
+    batch out;
+    for (;;)
+    {
+        std::vector<std::vector<std::optional<std::string>>> rows;
+        db_error err;
+        if (!e.cx.host || !e.cx.host->system_rows(n.relation, rows, err))
+        {
+            e.fail(err.sqlstate.empty() ? db_error{"0A000", "the system catalogs are not kept here"} : err);
+            SQL_FAIL();
+        }
+        shape(out, n.out);
+        for (const auto& row : rows)
+        {
+            const uint16_t r = out.rows;
+            for (size_t c = 0; c < n.out.size(); ++c)
+            {
+                const bool null = c >= row.size() || !row[c];
+                out.cols[c].set_null(r, null);
+                if (!null && !from_text(n.out[c], *row[c], out.values, out.cols[c].values[r], err, e.cx.tz))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+            }
+            ++out.rows;
+            if (out.rows == batch_rows)
+            {
+                co_yield &out;
+                shape(out, n.out);
+            }
+        }
+        if (out.rows)
+            co_yield &out;
+        co_yield nullptr;
+    }
+}
+
 stream project_op(const project_node& n, env& e, const row_ref* outer)
 {
     stream child = build(*n.children[0], e, outer);
@@ -3313,6 +3352,7 @@ stream build(const node& n, env& e, const row_ref* outer)
     case node_kind::window: return window_op(static_cast<const window_node&>(n), e, outer);
     case node_kind::materialize: return materialize_op(n, e, outer);
     case node_kind::cte_scan: return cte_scan_op(static_cast<const cte_scan_node&>(n), e, outer);
+    case node_kind::system_scan: return system_scan_op(static_cast<const system_scan_node&>(n), e, outer);
     case node_kind::result: break;
     case node_kind::recursive_union: return recursive_union_op(static_cast<const recursive_union_node&>(n), e, outer);
     case node_kind::worktable_scan: return worktable_scan_op(static_cast<const worktable_scan_node&>(n), e, outer);
