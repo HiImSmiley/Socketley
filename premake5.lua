@@ -4626,6 +4626,28 @@ project "fuzz_sql_parse_ops"
 
     fuzz_target_settings()
 
+project "fuzz_sqldb_copy_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_sqldb_copy_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/sql/db_copy.cpp",
+        "socketley/runtime/sql/db_numeric.cpp",
+        "socketley/runtime/sql/db_numeric_math.cpp",
+        "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_json.cpp",
+        "socketley/runtime/sql/db_datetime.cpp",
+        "socketley/runtime/sql/db_keys.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_sqldb_expr_ops"
     kind "ConsoleApp"
     language "C++"
