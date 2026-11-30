@@ -864,6 +864,20 @@ std::string sql_run::stats() const
     line(o, "lua_calls", m_lua.calls());
     line(o, "lua_cached", m_lua.cached());
     line(o, "lua_errors", m_lua.errors());
+    // The database's own state: what the cache holds and what is on its way, so a wait shows what it waits on.
+    if (const db::disk_store* st = m_db ? m_db->store_if() : nullptr)
+    {
+        line(o, "db_pages_cached", st->pool().resident());
+        line(o, "db_pages_dirty", st->pool().dirty_count());
+        line(o, "db_page_reads", st->pool().reads());
+        line(o, "db_page_reads_waiting", st->pool().loading());
+        line(o, "db_io_in_flight", m_fio.inflight());
+        line(o, "db_parked", m_db->later_count());
+        line(o, "db_parked_armed", m_later_armed);
+        line(o, "db_timers", m_timers.size());
+        if (!st->broken().empty())
+            o += "db_broken:" + st->broken() + "\n";
+    }
     return o;
 }
 

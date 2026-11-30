@@ -61,6 +61,8 @@ public:
     // How the owner's loop is made to turn again soon when work waits for it (a no-op on the ring).
     void set_waker(std::function<void()> w) { m_waker = std::move(w); }
     bool has_later() const { return !m_later.empty(); }
+    size_t later_count() const { return m_later.size(); }
+    const disk_store* store_if() const { return m_store.get(); }
     // `f` after `ms` on the owner's loop (a timeout on the ring); false where the owner gives no timer.
     using timer_fn = std::function<void(uint64_t ms, std::function<void()> f)>;
     void set_timer(timer_fn t) { m_timer = std::move(t); }

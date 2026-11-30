@@ -73,6 +73,8 @@ public:
     size_t dirty_count() const { return m_dirty; }
     size_t frames_bound() const { return m_bound; }
     uint64_t reads() const { return m_reads; }
+    // Pages whose read is on its way, each with what waits for it.
+    size_t loading() const { return m_loading.size(); }
     uint64_t evictions() const { return m_evictions; }
 
 private:
