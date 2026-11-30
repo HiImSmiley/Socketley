@@ -897,8 +897,8 @@ WANT
 )"
 drop_ptx
 
-# A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes, tid and ctid, and the
-# transaction warnings.
+# A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes, tid and ctid, named
+# not-null constraints and the transaction warnings.
 check_in iso $'' "$(cat <<'WANT'
 ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
 DETAIL:  Failing row contains (1, null, z).
@@ -1086,6 +1086,86 @@ LINE 1: SELECT ctid FROM ptx_t1 t, ptx_t1 u
                ^
 WANT
 )" 'CREATE TABLE ptx_t1 (a int, b text)' 'INSERT INTO ptx_t1 VALUES (1, '\''x'\''), (2, '\''y'\''), (3, '\''z'\'')' 'SELECT ctid, a FROM ptx_t1 ORDER BY a' 'SELECT a FROM ptx_t1 WHERE ctid = '\''(0,2)'\''' 'DELETE FROM ptx_t1 WHERE ctid = '\''(0,1)'\''' 'SELECT a, b FROM ptx_t1 WHERE ctid > '\''(0,1)'\'' ORDER BY 1' 'SELECT tableoid = '\''ptx_t1'\''::regclass, count(*) FROM ptx_t1 GROUP BY 1' 'SELECT t.ctid IS NOT NULL FROM ptx_t1 t, ptx_t1 u WHERE t.a = u.a ORDER BY 1 LIMIT 1' 'SELECT ctid FROM ptx_t1 t, ptx_t1 u'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+      conname      | contype | conkey | convalidated | connoinherit | pg_get_constraintdef 
+-------------------+---------+--------+--------------+--------------+----------------------
+ ptx_cc            | n       | {3}    | t            | f            | NOT NULL c
+ ptx_n1_a_not_null | n       | {1}    | t            | f            | NOT NULL a
+ ptx_n1_b_not_null | n       | {2}    | t            | f            | NOT NULL b
+ ptx_n1_d_not_null | n       | {4}    | t            | f            | NOT NULL d
+ ptx_n1_e_not_null | n       | {5}    | t            | f            | NOT NULL e
+ ptx_n1_pkey       | p       | {1}    | t            | t            | PRIMARY KEY (a)
+(6 rows)
+
+      conname      | contype | conkey 
+-------------------+---------+--------
+ ptx_n1_a_not_null | n       | {1}
+ ptx_n1_d_not_null | n       | {4}
+ ptx_n1_e_not_null | n       | {5}
+ ptx_n1_f_not_null | n       | {6}
+ ptx_n1_pkey       | p       | {1}
+(5 rows)
+
+ERROR:  column "a" is in a primary key
+ERROR:  null value in column "f" of relation "ptx_n1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, null, 1, 1, null).
+ attname | attnotnull 
+---------+------------
+ a       | t
+ b       | f
+ c       | f
+ d       | t
+ e       | t
+ f       | t
+(6 rows)
+WANT
+)" 'CREATE TABLE ptx_n1 (a int PRIMARY KEY, b int NOT NULL, c int CONSTRAINT ptx_cc NOT NULL, d serial, e int GENERATED ALWAYS AS IDENTITY, f int)' 'SELECT conname, contype, conkey, convalidated, connoinherit, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '\''ptx_n1'\''::regclass ORDER BY conname' 'ALTER TABLE ptx_n1 ALTER COLUMN f SET NOT NULL' 'ALTER TABLE ptx_n1 ALTER COLUMN b DROP NOT NULL' 'ALTER TABLE ptx_n1 DROP CONSTRAINT ptx_cc' 'SELECT conname, contype, conkey FROM pg_constraint WHERE conrelid = '\''ptx_n1'\''::regclass ORDER BY conname' 'ALTER TABLE ptx_n1 DROP CONSTRAINT ptx_n1_a_not_null' 'INSERT INTO ptx_n1 (a, c) VALUES (1, NULL)' 'SELECT attname, attnotnull FROM pg_attribute WHERE attrelid = '\''ptx_n1'\''::regclass AND attnum > 0 ORDER BY attnum'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  conflicting not-null constraint names "x" and "y"
+ conname 
+---------
+ x
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_n2 (a int CONSTRAINT x NOT NULL, CONSTRAINT y NOT NULL a)' 'CREATE TABLE ptx_n2 (a int CONSTRAINT x NOT NULL, CONSTRAINT x NOT NULL a)' 'SELECT conname FROM pg_constraint WHERE conrelid = '\''ptx_n2'\''::regclass'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  null value in column "a" of relation "ptx_n3" violates not-null constraint
+DETAIL:  Failing row contains (null, 2).
+ conname | convalidated 
+---------+--------------
+ ptx_n3a | f
+(1 row)
+
+ERROR:  column "a" of relation "ptx_n3" contains null values
+ conname | convalidated 
+---------+--------------
+ ptx_n3a | t
+(1 row)
+
+ERROR:  cannot create not-null constraint "ptx_n3a2" on column "a" of table "ptx_n3"
+DETAIL:  A not-null constraint named "ptx_n3a" already exists for this column.
+      conname      | pg_get_constraintdef 
+-------------------+----------------------
+ ptx_n3_b_not_null | NOT NULL bb
+ ptx_n3a           | NOT NULL a
+(2 rows)
+
+  constraint_name  | constraint_type 
+-------------------+-----------------
+ ptx_n3_b_not_null | CHECK
+ ptx_n3a           | CHECK
+(2 rows)
+
+      conname      
+-------------------
+ ptx_n3_b_not_null
+ ptx_n3a
+(2 rows)
+WANT
+)" 'CREATE TABLE ptx_n3 (a int, b int)' 'INSERT INTO ptx_n3 VALUES (NULL, 1)' 'ALTER TABLE ptx_n3 ADD CONSTRAINT ptx_n3a NOT NULL a NOT VALID' 'INSERT INTO ptx_n3 VALUES (NULL, 2)' 'SELECT conname, convalidated FROM pg_constraint WHERE conrelid = '\''ptx_n3'\''::regclass' 'ALTER TABLE ptx_n3 VALIDATE CONSTRAINT ptx_n3a' 'UPDATE ptx_n3 SET a = 0' 'ALTER TABLE ptx_n3 VALIDATE CONSTRAINT ptx_n3a' 'SELECT conname, convalidated FROM pg_constraint WHERE conrelid = '\''ptx_n3'\''::regclass' 'ALTER TABLE ptx_n3 ADD CONSTRAINT ptx_n3a2 NOT NULL a' 'ALTER TABLE ptx_n3 ADD NOT NULL b' 'ALTER TABLE ptx_n3 RENAME COLUMN b TO bb' 'SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '\''ptx_n3'\''::regclass ORDER BY 1' 'SELECT constraint_name, constraint_type FROM information_schema.table_constraints WHERE table_name = '\''ptx_n3'\'' ORDER BY 1' 'CREATE TABLE ptx_n4 (LIKE ptx_n3)' 'SELECT conname FROM pg_constraint WHERE conrelid = '\''ptx_n4'\''::regclass ORDER BY 1'
 drop_ptx
 check_in iso $'' "$(cat <<'WANT'
 WARNING:  there is no transaction in progress

@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <set>
 
 #include "db_bind_internal.h"
@@ -48,9 +49,27 @@ private:
     void put(const relation_desc& r)
     {
         std::vector<catalog_change> ch;
-        catalog::put_relation(r, ch);
+        if (r.k == relation_desc::kind::table)
+        {
+            relation_desc named = r;
+            sync_not_null(named);
+            catalog::put_relation(named, ch);
+        }
+        else
+            catalog::put_relation(r, ch);
         apply(std::move(ch));
     }
+    // Postgres 18's not-null constraints: one per NOT NULL column, by the name asked for or <table>_<column>_not_null,
+    // made and dropped with the column's flag, which stays what enforces it.
+    void sync_not_null(relation_desc& r);
+    // A NOT NULL that names its constraint, or adds it NOT VALID: kept until the table is put.  42601 for two names.
+    bool wish_not_null(const relation_desc& r, int16_t attnum, const std::string& name, bool not_valid);
+    struct nn_wish
+    {
+        std::string name;
+        bool not_valid{false};
+    };
+    std::map<std::pair<oid, int16_t>, nn_wish> m_nn_wishes;
 
     // ── names ───────────────────────────────────────────────────────────────
     // Where a new object goes: its schema's name, or the first schema of the search path that exists.
@@ -500,7 +519,11 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
     {
         switch (k.t)
         {
-        case ast::constraint::type::not_null: c.not_null = true; break;
+        case ast::constraint::type::not_null:
+            c.not_null = true;
+            if (!k.name.empty() && !wish_not_null(r, c.attnum, k.name, false))
+                return false;
+            break;
         case ast::constraint::type::null:
             if (c.not_null)
                 return fail("42601", "conflicting NULL/NOT NULL declarations for column \"" + c.name + "\" of table \"" +
@@ -807,14 +830,87 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         if (!found)
             return false;
         for (const int16_t a : at)
-            r.columns[static_cast<size_t>(a - 1)].not_null = true;
-        if (existing)
-            for (const std::string& n : c.columns)
-                m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null, n});
+        {
+            column_desc& col = r.columns[static_cast<size_t>(a - 1)];
+            // A column that has its constraint already keeps it; another name for it is refused.
+            const auto has = std::find_if(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& k) {
+                return k.k == constraint_desc::kind::not_null && !k.columns.empty() && k.columns[0] == a;
+            });
+            if (has != r.constraints.end())
+            {
+                if (!c.name.empty() && c.name != has->name)
+                {
+                    fail("55000", "cannot create not-null constraint \"" + c.name + "\" on column \"" + col.name +
+                                      "\" of table \"" + r.name + "\"");
+                    m_err.detail = "A not-null constraint named \"" + has->name + "\" already exists for this column.";
+                    return false;
+                }
+                continue;
+            }
+            if (!c.name.empty() &&
+                std::any_of(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& k) { return k.name == c.name; }))
+                return fail("42710", "constraint \"" + c.name + "\" for relation \"" + r.name + "\" already exists");
+            if (!wish_not_null(r, a, c.name, existing && c.not_valid))
+                return false;
+            if (existing && !col.not_null && !c.not_valid)
+                m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null, col.name});
+            col.not_null = true;
+        }
         return true;
     }
     default:
         return fail("42601", "this constraint cannot be a table constraint", c.loc);
+    }
+}
+
+bool ddl::wish_not_null(const relation_desc& r, int16_t attnum, const std::string& name, bool not_valid)
+{
+    nn_wish& w = m_nn_wishes[{r.id, attnum}];
+    if (!name.empty())
+    {
+        if (!w.name.empty() && w.name != name)
+            return fail("42601", "conflicting not-null constraint names \"" + w.name + "\" and \"" + name + "\"");
+        w.name = name;
+    }
+    w.not_valid = w.not_valid || not_valid;
+    return true;
+}
+
+void ddl::sync_not_null(relation_desc& r)
+{
+    std::erase_if(r.constraints, [&](const constraint_desc& k) {
+        if (k.k != constraint_desc::kind::not_null)
+            return false;
+        const int16_t a = k.columns.empty() ? 0 : k.columns[0];
+        return a < 1 || static_cast<size_t>(a) > r.columns.size() || r.columns[static_cast<size_t>(a - 1)].dropped ||
+               !r.columns[static_cast<size_t>(a - 1)].not_null;
+    });
+    for (const column_desc& c : r.columns)
+    {
+        if (c.dropped || !c.not_null ||
+            std::any_of(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& k) {
+                return k.k == constraint_desc::kind::not_null && !k.columns.empty() && k.columns[0] == c.attnum;
+            }))
+            continue;
+        constraint_desc d;
+        d.id = m_env.new_oid();
+        d.k = constraint_desc::kind::not_null;
+        d.columns = {c.attnum};
+        const auto w = m_nn_wishes.find({r.id, c.attnum});
+        if (w != m_nn_wishes.end() && !w->second.name.empty())
+            d.name = w->second.name;
+        else
+        {
+            // ChooseConstraintName: <table>_<column>_not_null, cut to fit, numbered past the table's names.
+            const std::string base = r.name + "_" + c.name;
+            d.name = base.substr(0, name_max - 9) + "_not_null";
+            for (int n = 1; std::any_of(r.constraints.begin(), r.constraints.end(),
+                                        [&](const constraint_desc& x) { return x.name == d.name; });
+                 ++n)
+                d.name = base.substr(0, name_max - 9 - std::to_string(n).size()) + "_not_null" + std::to_string(n);
+        }
+        d.validated = !(w != m_nn_wishes.end() && w->second.not_valid);
+        r.constraints.push_back(std::move(d));
     }
 }
 
@@ -886,6 +982,12 @@ bool ddl::like_table(relation_desc& r, const ast::qname& src, const std::string&
                 return false;
         }
         at[static_cast<size_t>(sc.attnum)] = c.attnum;
+        // The not-null constraint comes with its name, as LIKE copies it.
+        if (c.not_null)
+            for (const constraint_desc& k : t->constraints)
+                if (k.k == constraint_desc::kind::not_null && !k.columns.empty() && k.columns[0] == sc.attnum &&
+                    !wish_not_null(r, c.attnum, k.name, false))
+                    return false;
         r.columns.push_back(std::move(c));
         if (comments)
             for (const comment_desc* cd : m_cur->comments(t->id))
@@ -1828,6 +1930,17 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             }
             if (it->k == constraint_desc::kind::primary)
                 return fail("0A000", "dropping a primary key needs a table rewrite, which is not supported yet");
+            if (it->k == constraint_desc::kind::not_null && !it->columns.empty())
+            {
+                // Dropping it is ALTER COLUMN DROP NOT NULL, refused for a key's or an identity's column.
+                column_desc& nc = r.columns[static_cast<size_t>(it->columns[0] - 1)];
+                if (const index_desc* pk = r.primary();
+                    pk && std::find(pk->columns.begin(), pk->columns.end(), nc.attnum) != pk->columns.end())
+                    return fail("42P16", "column \"" + nc.name + "\" is in a primary key");
+                if (nc.ident != column_desc::identity::none)
+                    return fail("42P16", "column \"" + nc.name + "\" of relation \"" + r.name + "\" is an identity column");
+                nc.not_null = false;
+            }
             if (it->k == constraint_desc::kind::unique)
             {
                 // A unique key another table's foreign key references needs CASCADE, which drops that key too.
@@ -1860,7 +1973,10 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                                          [&](const constraint_desc& k) { return k.name == c.name; });
             if (it == r.constraints.end())
                 return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
-            if (!it->validated)
+            if (!it->validated && it->k == constraint_desc::kind::not_null && !it->columns.empty())
+                m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null,
+                                             r.columns[static_cast<size_t>(it->columns[0] - 1)].name});
+            else if (!it->validated)
                 m_out.validations.push_back({nullptr,
                                              it->k == constraint_desc::kind::foreign ? ddl_effect::validation::kind::foreign
                                                                                      : ddl_effect::validation::kind::check,

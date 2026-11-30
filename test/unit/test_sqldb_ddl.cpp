@@ -171,7 +171,10 @@ TEST_CASE("DROP refuses what others depend on unless CASCADE, which takes them a
     CHECK_FALSE(f.rel("parent"));
     CHECK_FALSE(f.rel("pv"));
     REQUIRE(f.rel("child"));
-    CHECK(f.rel("child")->constraints.size() == 1);   // its primary key; the foreign key went
+    // Its primary key and the key column's not-null constraint; the foreign key went.
+    CHECK(f.rel("child")->constraints.size() == 2);
+    CHECK(std::none_of(f.rel("child")->constraints.begin(), f.rel("child")->constraints.end(),
+                       [](const db::constraint_desc& c) { return c.k == db::constraint_desc::kind::foreign; }));
     CHECK(f.last.notices.size() == 2);
     CHECK(f.last.tag == "DROP TABLE");
     // A dropped table's trees and its owned sequence go with it.

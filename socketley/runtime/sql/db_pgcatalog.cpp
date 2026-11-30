@@ -218,7 +218,9 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
     case constraint_desc::kind::primary: s = "PRIMARY KEY " + cols(r, c.columns); break;
     case constraint_desc::kind::unique: s = "UNIQUE " + cols(r, c.columns); break;
     case constraint_desc::kind::check: s = "CHECK (" + c.check_sql.value_or("") + ")"; break;
-    case constraint_desc::kind::not_null: s = "NOT NULL " + cols(r, c.columns); break;
+    case constraint_desc::kind::not_null:
+        s = "NOT NULL " + (c.columns.empty() ? std::string() : quote_ident(r.columns[static_cast<size_t>(c.columns[0] - 1)].name));
+        break;
     case constraint_desc::kind::foreign:
     {
         const relation_desc* ref = cat.relation(c.ref_relation);
@@ -566,7 +568,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({n(c.id), t(c.name), n(r->schema), ch(type), b(c.deferrable), b(c.initially_deferred),
                                b(true), b(c.validated), n(r->id), n(0), n(c.index), n(0), n(fk ? c.ref_relation : 0),
                                fk ? ch(fk_char(c.on_update)) : t(" "), fk ? ch(fk_char(c.on_delete)) : t(" "),
-                               fk ? t(c.match_full ? "f" : "s") : t(" "), b(true), n(0), b(false), b(false),
+                               fk ? t(c.match_full ? "f" : "s") : t(" "), b(true), n(0),
+                               b(c.k != constraint_desc::kind::check && c.k != constraint_desc::kind::not_null), b(false),
                                array(c.columns), fk ? array(c.ref_columns) : null, null, null, null, null, null,
                                c.check_sql ? t(*c.check_sql) : null});
             }
