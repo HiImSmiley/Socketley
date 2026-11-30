@@ -1,0 +1,1 @@
+alter view my_locks reset (security_barrier)

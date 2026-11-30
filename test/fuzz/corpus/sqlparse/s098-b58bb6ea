@@ -1,0 +1,1 @@
+INSERT INTO "django_migrations" ("app", "name", "applied") VALUES ('auth', '0004_alter_user_username_opts', '2026-11-30 02:45:18.077350+00:00'::timestamptz) RETURNING "django_migrations"."id"

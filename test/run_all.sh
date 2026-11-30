@@ -368,6 +368,7 @@ fuzz_corpus_of() {
         fuzz_sql_pg_logical_ops) corpus=sqlpglogical ;;
         fuzz_sql_change_event_ops) corpus=sqlchange ;;
         fuzz_sql_lex_ops)     corpus=sqllex ;;
+        fuzz_sql_parse_ops)   corpus=sqlparse ;;
         fuzz_sql_my_wire_ops) corpus=sqlmywire ;;
         fuzz_sql_my_auth_ops) corpus=sqlmyauth ;;
         fuzz_sql_my_binlog_ops) corpus=sqlmybinlog ;;

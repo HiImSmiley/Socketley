@@ -1,0 +1,857 @@
+#pragma once
+// SQL in Postgres' dialect parsed into a tree the sql database plans from: DDL (tables, indexes, sequences, views,
+// schemas), DML (INSERT with ON CONFLICT, UPDATE ... FROM, DELETE ... USING, RETURNING, COPY), SELECT in full (joins,
+// subqueries, recursive CTEs, grouping, windows, set operations, DISTINCT ON, locking), and the transaction, session
+// and prepared-statement commands.  A recursive-descent parser over sql_token's lexer, with Postgres' operator
+// precedence and keyword classes; an error is SQLSTATE 42601 at a character position, as Postgres reports it.
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace socketley::sql::ast
+{
+
+// A byte offset into the statement's text.
+using loc_t = uint32_t;
+
+// A possibly qualified name, its parts folded to lower case unless they were quoted.
+struct qname
+{
+    std::vector<std::string> parts;
+    loc_t loc{0};
+    std::string last() const { return parts.empty() ? std::string() : parts.back(); }
+};
+
+struct expr;
+using expr_ptr = std::unique_ptr<expr>;
+struct select_stmt;
+using select_ptr = std::unique_ptr<select_stmt>;
+struct statement;
+using statement_ptr = std::unique_ptr<statement>;
+
+// A type as written: its name (int4 for INTEGER, varchar for CHARACTER VARYING, ...), its modifiers, array bounds.
+struct type_name
+{
+    qname name;
+    std::vector<expr_ptr> mods;
+    int array_dims{0};
+    bool setof{false};
+    // INTERVAL's fields as written (YEAR TO MONTH ...), empty for none.
+    std::string interval_fields;
+    loc_t loc{0};
+};
+
+// ── expressions ──────────────────────────────────────────────────────────────
+
+enum class expr_kind : uint8_t
+{
+    column,      // a.b.c, a.*
+    constant,
+    param,       // $n
+    op,          // an operator, binary or prefix
+    and_,
+    or_,
+    not_,
+    func,
+    cast,        // x::t, CAST(x AS t), t 'literal'
+    case_,
+    sublink,     // EXISTS, IN (SELECT), op ANY/ALL (SELECT), (SELECT), ARRAY(SELECT)
+    in_list,
+    between,
+    null_test,   // IS [NOT] NULL, ISNULL, NOTNULL
+    bool_test,   // IS [NOT] TRUE/FALSE/UNKNOWN
+    distinct,    // IS [NOT] DISTINCT FROM
+    like,        // [NOT] LIKE / ILIKE / SIMILAR TO ... [ESCAPE]
+    any_all,     // op ANY/ALL (array)
+    array,       // ARRAY[...]
+    row,         // ROW(...), (a, b)
+    subscript,   // x[i], x[i:j]
+    field,       // (x).f, (x).*
+    collate,
+    default_,    // DEFAULT in VALUES or SET
+    at_time_zone,
+    star,        // * in a target list or count(*)
+};
+
+struct expr
+{
+    expr_kind kind;
+    loc_t loc{0};
+    explicit expr(expr_kind k, loc_t l = 0) : kind(k), loc(l) {}
+    virtual ~expr() = default;
+};
+
+struct column_ref final : expr
+{
+    std::vector<std::string> fields;   // folded; the last "*" for a.*
+    column_ref() : expr(expr_kind::column) {}
+};
+
+struct constant final : expr
+{
+    enum class type : uint8_t { integer, numeric, string, bit_string, boolean, null };
+    type t{type::null};
+    std::string value;   // the digits, the string decoded, "t"/"f"
+    constant() : expr(expr_kind::constant) {}
+};
+
+struct param_ref final : expr
+{
+    int number{0};
+    param_ref() : expr(expr_kind::param) {}
+};
+
+struct op_expr final : expr
+{
+    std::string op;            // "+", "=", "||", "~~"..., or OPERATOR(schema.op)'s name
+    qname op_schema;           // OPERATOR(pg_catalog.+)
+    expr_ptr left, right;      // left null for a prefix operator
+    op_expr() : expr(expr_kind::op) {}
+};
+
+struct bool_expr final : expr
+{
+    std::vector<expr_ptr> args;   // AND and OR flattened; NOT one
+    explicit bool_expr(expr_kind k) : expr(k) {}
+};
+
+struct sort_by;
+struct window_def;
+
+struct func_call final : expr
+{
+    qname name;
+    std::vector<expr_ptr> args;
+    std::vector<std::string> arg_names;   // name => value / name := value, "" for a positional one
+    bool agg_star{false};                 // count(*)
+    bool agg_distinct{false};
+    bool variadic{false};
+    std::vector<sort_by> agg_order;       // inside the parentheses, or WITHIN GROUP's
+    bool within_group{false};
+    expr_ptr filter;
+    std::unique_ptr<window_def> over;
+    func_call();
+    ~func_call() override;
+};
+
+struct cast_expr final : expr
+{
+    expr_ptr arg;
+    type_name type;
+    cast_expr() : expr(expr_kind::cast) {}
+};
+
+struct case_expr final : expr
+{
+    expr_ptr arg;
+    std::vector<std::pair<expr_ptr, expr_ptr>> whens;
+    expr_ptr otherwise;
+    case_expr() : expr(expr_kind::case_) {}
+};
+
+struct sublink_expr final : expr
+{
+    enum class type : uint8_t { exists, any, all, scalar, array };
+    type t{type::scalar};
+    std::string op;      // = for IN, the operator of ANY/ALL
+    expr_ptr test;       // the left side of IN / ANY / ALL
+    bool negated{false}; // NOT IN
+    select_ptr sub;
+    sublink_expr();
+    ~sublink_expr() override;
+};
+
+struct in_expr final : expr
+{
+    expr_ptr arg;
+    std::vector<expr_ptr> list;
+    bool negated{false};
+    in_expr() : expr(expr_kind::in_list) {}
+};
+
+struct between_expr final : expr
+{
+    expr_ptr arg, low, high;
+    bool negated{false}, symmetric{false};
+    between_expr() : expr(expr_kind::between) {}
+};
+
+struct test_expr final : expr
+{
+    expr_ptr arg;
+    bool negated{false};
+    enum class what : uint8_t { null, true_, false_, unknown } w{what::null};
+    explicit test_expr(expr_kind k) : expr(k) {}
+};
+
+struct distinct_expr final : expr
+{
+    expr_ptr left, right;
+    bool negated{false};   // IS NOT DISTINCT FROM
+    distinct_expr() : expr(expr_kind::distinct) {}
+};
+
+struct like_expr final : expr
+{
+    enum class type : uint8_t { like, ilike, similar };
+    type t{type::like};
+    bool negated{false};
+    expr_ptr arg, pattern, escape;
+    like_expr() : expr(expr_kind::like) {}
+};
+
+struct any_all_expr final : expr
+{
+    std::string op;
+    bool all{false};
+    expr_ptr left, right;
+    any_all_expr() : expr(expr_kind::any_all) {}
+};
+
+struct list_expr final : expr
+{
+    std::vector<expr_ptr> items;
+    bool explicit_row{false};   // ROW(...) rather than (a, b)
+    explicit list_expr(expr_kind k) : expr(k) {}
+};
+
+struct subscript_expr final : expr
+{
+    expr_ptr arg, lower, upper;
+    bool slice{false};
+    subscript_expr() : expr(expr_kind::subscript) {}
+};
+
+struct field_expr final : expr
+{
+    expr_ptr arg;
+    std::string field;   // "*" for (x).*
+    field_expr() : expr(expr_kind::field) {}
+};
+
+struct collate_expr final : expr
+{
+    expr_ptr arg;
+    qname collation;
+    collate_expr() : expr(expr_kind::collate) {}
+};
+
+struct zone_expr final : expr
+{
+    expr_ptr arg, zone;   // zone null for AT LOCAL
+    zone_expr() : expr(expr_kind::at_time_zone) {}
+};
+
+struct leaf_expr final : expr
+{
+    explicit leaf_expr(expr_kind k) : expr(k) {}
+};
+
+// ── SELECT and its parts ─────────────────────────────────────────────────────
+
+struct sort_by
+{
+    expr_ptr e;
+    enum class dir : uint8_t { none, asc, desc, using_ } d{dir::none};
+    std::string using_op;
+    enum class nulls : uint8_t { none, first, last } n{nulls::none};
+};
+
+struct frame_bound
+{
+    enum class type : uint8_t { unbounded_preceding, preceding, current_row, following, unbounded_following };
+    type t{type::current_row};
+    expr_ptr offset;
+};
+
+struct window_def
+{
+    std::string name;   // WINDOW w AS (...)'s name
+    std::string ref;    // OVER (w ...) or OVER w
+    std::vector<expr_ptr> partition;
+    std::vector<sort_by> order;
+    enum class frame : uint8_t { none, rows, range, groups } mode{frame::none};
+    frame_bound start, end;
+    bool has_end{false};
+    enum class exclude : uint8_t { none, current_row, group, ties, no_others } excl{exclude::none};
+};
+
+struct target
+{
+    expr_ptr value;
+    std::string alias;
+    loc_t loc{0};
+};
+
+struct alias_clause
+{
+    std::string name;
+    std::vector<std::string> columns;
+    bool present() const { return !name.empty(); }
+};
+
+enum class from_kind : uint8_t { table, subselect, function, join };
+
+struct from_item
+{
+    from_kind kind;
+    loc_t loc{0};
+    alias_clause alias;
+    bool lateral{false};
+    explicit from_item(from_kind k) : kind(k) {}
+    virtual ~from_item() = default;
+};
+using from_ptr = std::unique_ptr<from_item>;
+
+struct table_ref final : from_item
+{
+    qname name;
+    bool only{false};   // ONLY t, or t without its descendants
+    // TABLESAMPLE method(args) [REPEATABLE (seed)]
+    qname sample_method;
+    std::vector<expr_ptr> sample_args;
+    expr_ptr sample_seed;
+    table_ref() : from_item(from_kind::table) {}
+};
+
+struct subselect_ref final : from_item
+{
+    select_ptr sub;
+    subselect_ref();
+    ~subselect_ref() override;
+};
+
+struct column_def;
+
+struct function_ref final : from_item
+{
+    std::vector<expr_ptr> funcs;   // ROWS FROM (f(), g()) or the one function
+    bool rows_from{false};
+    bool ordinality{false};
+    std::vector<std::pair<std::string, type_name>> column_types;   // AS t(a int, b text)
+    // ROWS FROM (f() AS (a int), g()): each function's own column definitions, empty where none
+    std::vector<std::vector<std::pair<std::string, type_name>>> func_column_types;
+    function_ref() : from_item(from_kind::function) {}
+};
+
+struct join_ref final : from_item
+{
+    enum class type : uint8_t { inner, left, right, full, cross };
+    type t{type::inner};
+    bool natural{false};
+    from_ptr left, right;
+    expr_ptr on;
+    std::vector<std::string> using_cols;
+    std::string using_alias;   // USING (a) AS j
+    join_ref() : from_item(from_kind::join) {}
+};
+
+struct cte
+{
+    std::string name;
+    std::vector<std::string> columns;
+    enum class mat : uint8_t { none, yes, no } materialized{mat::none};
+    statement_ptr query;   // SELECT, or INSERT/UPDATE/DELETE with RETURNING
+    loc_t loc{0};
+};
+
+struct with_clause
+{
+    bool recursive{false};
+    std::vector<cte> ctes;
+};
+
+struct grouping
+{
+    enum class type : uint8_t { expr, rollup, cube, sets, empty } t{type::expr};
+    expr_ptr e;                   // for expr
+    std::vector<grouping> items;  // for rollup, cube and sets
+};
+
+struct locking
+{
+    enum class strength : uint8_t { update, no_key_update, share, key_share } s{strength::update};
+    std::vector<qname> of;
+    enum class wait : uint8_t { block, nowait, skip_locked } w{wait::block};
+};
+
+struct select_stmt
+{
+    enum class type : uint8_t { simple, values, set_op } t{type::simple};
+    loc_t loc{0};
+    std::unique_ptr<with_clause> with;
+
+    // simple
+    enum class distinct : uint8_t { none, all, distinct, on } dist{distinct::none};
+    std::vector<expr_ptr> distinct_on;
+    std::vector<target> targets;
+    std::unique_ptr<qname> into;   // SELECT ... INTO t
+    bool into_temp{false}, into_unlogged{false};
+    std::vector<from_ptr> from;
+    expr_ptr where;
+    bool group_distinct{false};
+    std::vector<grouping> group_by;
+    expr_ptr having;
+    std::vector<window_def> windows;
+
+    // values
+    std::vector<std::vector<expr_ptr>> values;
+
+    // set_op
+    enum class set_op : uint8_t { union_, intersect, except } op{set_op::union_};
+    bool set_all{false};
+    select_ptr left, right;
+
+    // all
+    std::vector<sort_by> order_by;
+    expr_ptr limit;     // null for none; a null constant for LIMIT ALL
+    expr_ptr offset;
+    bool fetch_with_ties{false};
+    std::vector<locking> locks;
+};
+
+// ── statements ───────────────────────────────────────────────────────────────
+
+enum class stmt_kind : uint8_t
+{
+    select, insert, update, delete_, copy,
+    create_table, create_index, create_sequence, create_view, create_schema,
+    alter_table, alter_sequence, alter_rename, drop, truncate,
+    transaction, set, reset, show, explain, prepare, execute, deallocate,
+    comment, discard, listen, notify, set_constraints, create_extension, do_,
+};
+
+struct statement
+{
+    stmt_kind kind;
+    loc_t loc{0};
+    uint32_t len{0};   // the statement's bytes in the text
+    explicit statement(stmt_kind k) : kind(k) {}
+    virtual ~statement() = default;
+};
+
+struct select_statement final : statement
+{
+    select_ptr select;
+    select_statement() : statement(stmt_kind::select) {}
+};
+
+struct set_clause
+{
+    std::vector<std::string> columns;   // one, or (a, b) = ...
+    std::vector<std::vector<expr_ptr>> indirection;   // a[1], a.b per column
+    expr_ptr value;                     // a value, a ROW or a sub-select for several columns
+    loc_t loc{0};
+};
+
+// A generic option: a name and its value as text (COPY's, a sequence's, WITH (...) of a table or an index).
+struct option
+{
+    std::string name;    // folded; dotted for a namespaced one (toast.fillfactor)
+    enum class kind : uint8_t { none, string, number, word, list, star } k{kind::none};
+    std::string value;   // the string decoded, the number's digits, the word folded
+    std::vector<std::string> list;   // FORCE_QUOTE (a, b)
+};
+
+// A column or an expression of an index, of ON CONFLICT's target, of PARTITION BY.
+struct index_elem
+{
+    std::string column;   // or empty for an expression
+    expr_ptr e;
+    qname collation;
+    qname opclass;
+    std::vector<option> opclass_options;
+    sort_by::dir d{sort_by::dir::none};
+    sort_by::nulls n{sort_by::nulls::none};
+};
+
+struct returning_list
+{
+    std::vector<target> targets;
+    std::string old_alias, new_alias;   // RETURNING WITH (OLD AS o, NEW AS n)
+};
+
+struct on_conflict
+{
+    // ON CONFLICT (a, b) WHERE ... / ON CONSTRAINT name, or no target at all
+    std::vector<index_elem> target;   // index elements: columns or (expressions)
+    expr_ptr target_where;
+    std::string constraint;
+    bool do_update{false};
+    std::vector<set_clause> set;
+    expr_ptr where;
+};
+
+struct insert_statement final : statement
+{
+    std::unique_ptr<with_clause> with;
+    qname table;
+    std::string alias;
+    std::vector<std::string> columns;
+    std::vector<std::vector<expr_ptr>> column_indirection;
+    enum class overriding : uint8_t { none, system, user } over{overriding::none};
+    bool default_values{false};
+    select_ptr source;   // VALUES or a SELECT
+    std::unique_ptr<on_conflict> conflict;
+    returning_list returning;
+    insert_statement() : statement(stmt_kind::insert) {}
+};
+
+struct update_statement final : statement
+{
+    std::unique_ptr<with_clause> with;
+    qname table;
+    bool only{false};
+    std::string alias;
+    std::vector<set_clause> set;
+    std::vector<from_ptr> from;
+    expr_ptr where;
+    std::string current_of;   // WHERE CURRENT OF cursor
+    returning_list returning;
+    update_statement() : statement(stmt_kind::update) {}
+};
+
+struct delete_statement final : statement
+{
+    std::unique_ptr<with_clause> with;
+    qname table;
+    bool only{false};
+    std::string alias;
+    std::vector<from_ptr> using_;
+    expr_ptr where;
+    std::string current_of;
+    returning_list returning;
+    delete_statement() : statement(stmt_kind::delete_) {}
+};
+
+struct copy_statement final : statement
+{
+    qname table;
+    std::vector<std::string> columns;
+    select_ptr query;   // COPY (SELECT ...) TO
+    statement_ptr dml;  // COPY (INSERT ... RETURNING) TO
+    bool from{true};    // FROM; false for TO
+    enum class where_ : uint8_t { file, stdio, program } w{where_::stdio};
+    std::string file;
+    std::vector<option> options;
+    expr_ptr where;     // COPY ... FROM ... WHERE
+    copy_statement() : statement(stmt_kind::copy) {}
+};
+
+struct sequence_options
+{
+    std::vector<option> items;   // as type, increment by, minvalue / no minvalue, maxvalue, start with, restart, cache,
+                                 // cycle / no cycle, owned by
+};
+
+struct constraint
+{
+    enum class type : uint8_t { null, not_null, default_, check, unique, primary_key, foreign_key, generated,
+                                identity, exclude, collate } t{type::null};
+    std::string name;
+    loc_t loc{0};
+    expr_ptr e;                       // DEFAULT's value, CHECK's condition, GENERATED's expression
+    bool no_inherit{false};
+    std::vector<std::string> columns; // of a table constraint (UNIQUE (a, b), PRIMARY KEY (...), FOREIGN KEY (...))
+    std::vector<std::string> include;
+    bool nulls_not_distinct{false};
+    // REFERENCES
+    qname ref_table;
+    std::vector<std::string> ref_columns;
+    enum class match : uint8_t { simple, full, partial } m{match::simple};
+    enum class action : uint8_t { none, no_action, restrict, cascade, set_null, set_default } on_delete{action::none},
+        on_update{action::none};
+    std::vector<std::string> on_delete_columns;   // ON DELETE SET NULL (a)
+    // GENERATED ALWAYS AS (e) STORED; GENERATED {ALWAYS | BY DEFAULT} AS IDENTITY (options)
+    bool always{true};
+    bool stored{true};
+    sequence_options identity;
+    qname collation;
+    bool deferrable{false}, initially_deferred{false}, not_valid{false}, not_enforced{false};
+    std::vector<option> with;     // WITH (fillfactor = 70) of an index constraint
+    std::string tablespace;
+    std::string using_index;      // PRIMARY KEY / UNIQUE USING INDEX name
+};
+
+struct column_def
+{
+    std::string name;
+    type_name type;
+    std::vector<constraint> constraints;
+    loc_t loc{0};
+};
+
+struct create_table_statement final : statement
+{
+    qname name;
+    bool if_not_exists{false};
+    enum class persistence : uint8_t { permanent, temp, unlogged } p{persistence::permanent};
+    std::vector<column_def> columns;
+    std::vector<constraint> constraints;
+    std::vector<qname> inherits;
+    std::vector<std::pair<qname, std::string>> like;   // LIKE t INCLUDING ALL / EXCLUDING ...
+    // PARTITION BY RANGE (a) / PARTITION OF parent FOR VALUES ...
+    std::string partition_by;   // as written after PARTITION BY, kept as text
+    qname partition_of;
+    std::string partition_bound;   // FOR VALUES ... or DEFAULT, as written
+    std::string access_method;
+    std::vector<option> with;
+    enum class on_commit : uint8_t { none, preserve_rows, delete_rows, drop } commit{on_commit::none};
+    std::string tablespace;
+    select_ptr as_query;          // CREATE TABLE ... AS SELECT
+    statement_ptr as_execute;     // CREATE TABLE ... AS EXECUTE
+    bool with_no_data{false};
+    create_table_statement() : statement(stmt_kind::create_table) {}
+};
+
+struct create_index_statement final : statement
+{
+    std::string name;   // empty for one the server names
+    bool unique{false}, concurrently{false}, if_not_exists{false}, only{false};
+    qname table;
+    std::string method;   // btree, hash, gist, gin, ... empty for the default
+    std::vector<index_elem> elems;
+    std::vector<std::string> include;
+    bool nulls_not_distinct{false};
+    std::vector<option> with;
+    std::string tablespace;
+    expr_ptr where;
+    create_index_statement() : statement(stmt_kind::create_index) {}
+};
+
+struct create_sequence_statement final : statement
+{
+    qname name;
+    bool if_not_exists{false}, temp{false}, unlogged{false};
+    sequence_options options;
+    create_sequence_statement() : statement(stmt_kind::create_sequence) {}
+};
+
+struct alter_sequence_statement final : statement
+{
+    qname name;
+    bool if_exists{false};
+    sequence_options options;
+    alter_sequence_statement() : statement(stmt_kind::alter_sequence) {}
+};
+
+struct create_view_statement final : statement
+{
+    qname name;
+    bool or_replace{false}, temp{false}, recursive{false}, materialized{false}, if_not_exists{false};
+    std::vector<std::string> columns;
+    std::vector<option> with;
+    select_ptr query;
+    enum class check : uint8_t { none, local, cascaded } check_option{check::none};
+    bool with_no_data{false};
+    create_view_statement() : statement(stmt_kind::create_view) {}
+};
+
+struct create_schema_statement final : statement
+{
+    std::string name;
+    std::string authorization;
+    bool if_not_exists{false};
+    std::vector<statement_ptr> elements;   // CREATE TABLE / VIEW / INDEX / SEQUENCE inside it
+    create_schema_statement() : statement(stmt_kind::create_schema) {}
+};
+
+struct alter_table_cmd
+{
+    enum class type : uint8_t
+    {
+        add_column, drop_column, alter_type, set_default, drop_default, set_not_null, drop_not_null,
+        add_identity, set_identity, drop_identity, drop_expression, set_statistics,
+        add_constraint, drop_constraint, validate_constraint,
+        rename_column, rename_constraint, rename_table, set_schema, owner_to,
+        set_options, reset_options, replica_identity, set_logged, set_unlogged, cluster_on, set_tablespace,
+        enable_trigger, disable_trigger, attach_partition, detach_partition, inherit, no_inherit,
+        set_without_cluster, set_without_oids, alter_constraint, row_security, set_storage, set_compression,
+    } t{type::add_column};
+    std::string name;          // the column, constraint or new name
+    std::string new_name;
+    bool if_exists{false}, if_not_exists{false}, cascade{false};
+    column_def column;         // ADD COLUMN
+    constraint con;            // ADD constraint
+    type_name new_type;        // ALTER COLUMN TYPE
+    qname collation;
+    expr_ptr e;                // SET DEFAULT, USING, SET STATISTICS
+    sequence_options identity;
+    bool always{true};
+    std::vector<option> options;
+    qname target;              // ATTACH PARTITION, INHERIT, SET SCHEMA, OWNER TO
+    std::string text;          // what a command keeps as written (a partition bound, a replica identity)
+};
+
+struct alter_table_statement final : statement
+{
+    enum class object : uint8_t { table, index, view, materialized_view, sequence, foreign_table } obj{object::table};
+    qname name;
+    bool if_exists{false}, only{false};
+    std::vector<alter_table_cmd> cmds;
+    alter_table_statement() : statement(stmt_kind::alter_table) {}
+};
+
+// ALTER SCHEMA / INDEX / SEQUENCE / VIEW ... RENAME TO, which take no other command here.
+struct alter_rename_statement final : statement
+{
+    std::string object;   // "schema", "index", "sequence", "view"
+    qname name;
+    std::string new_name;
+    bool if_exists{false};
+    alter_rename_statement() : statement(stmt_kind::alter_rename) {}
+};
+
+struct drop_statement final : statement
+{
+    std::string object;   // "table", "index", "sequence", "view", "materialized view", "schema", "type", ...
+    std::vector<qname> names;
+    bool if_exists{false}, cascade{false}, restrict{false}, concurrently{false};
+    drop_statement() : statement(stmt_kind::drop) {}
+};
+
+struct truncate_statement final : statement
+{
+    std::vector<qname> tables;
+    bool only{false}, restart_identity{false}, cascade{false};
+    truncate_statement() : statement(stmt_kind::truncate) {}
+};
+
+struct transaction_statement final : statement
+{
+    enum class type : uint8_t { begin, start, commit, rollback, savepoint, release, rollback_to, prepare,
+                                commit_prepared, rollback_prepared } t{type::begin};
+    std::string isolation;   // "serializable", "repeatable read", "read committed", "read uncommitted"
+    enum class rw : uint8_t { none, read_only, read_write } access{rw::none};
+    enum class deferrable_ : uint8_t { none, yes, no } deferrable{deferrable_::none};
+    std::string savepoint;   // or the global id of PREPARE TRANSACTION
+    bool chain{false};
+    transaction_statement() : statement(stmt_kind::transaction) {}
+};
+
+struct set_statement final : statement
+{
+    enum class scope : uint8_t { session, local } s{scope::session};
+    std::string name;         // folded, dotted for a custom one; "timezone" for TIME ZONE, ...
+    std::vector<expr_ptr> values;
+    bool to_default{false};
+    bool from_current{false};
+    // SET TRANSACTION / SET SESSION CHARACTERISTICS AS TRANSACTION
+    std::unique_ptr<transaction_statement> transaction;
+    bool characteristics{false};
+    set_statement() : statement(stmt_kind::set) {}
+};
+
+struct reset_statement final : statement
+{
+    std::string name;   // empty for ALL
+    reset_statement() : statement(stmt_kind::reset) {}
+};
+
+struct show_statement final : statement
+{
+    std::string name;   // "all" for ALL
+    show_statement() : statement(stmt_kind::show) {}
+};
+
+struct explain_statement final : statement
+{
+    std::vector<option> options;   // ANALYZE, VERBOSE and the parenthesised list, folded
+    statement_ptr stmt;
+    explain_statement() : statement(stmt_kind::explain) {}
+};
+
+struct prepare_statement final : statement
+{
+    std::string name;
+    std::vector<type_name> types;
+    statement_ptr stmt;
+    prepare_statement() : statement(stmt_kind::prepare) {}
+};
+
+struct execute_statement final : statement
+{
+    std::string name;
+    std::vector<expr_ptr> params;
+    execute_statement() : statement(stmt_kind::execute) {}
+};
+
+struct deallocate_statement final : statement
+{
+    std::string name;   // empty for ALL
+    deallocate_statement() : statement(stmt_kind::deallocate) {}
+};
+
+struct comment_statement final : statement
+{
+    std::string object;   // "table", "column", "index", ...
+    qname name;
+    std::string constraint;   // COMMENT ON CONSTRAINT c ON t
+    std::string text;
+    bool null_text{false};
+    comment_statement() : statement(stmt_kind::comment) {}
+};
+
+struct discard_statement final : statement
+{
+    std::string what;   // "all", "plans", "sequences", "temp"
+    discard_statement() : statement(stmt_kind::discard) {}
+};
+
+struct listen_statement final : statement
+{
+    bool unlisten{false};
+    std::string channel;   // "*" for UNLISTEN *
+    listen_statement() : statement(stmt_kind::listen) {}
+};
+
+struct notify_statement final : statement
+{
+    std::string channel;
+    std::string payload;
+    bool has_payload{false};
+    notify_statement() : statement(stmt_kind::notify) {}
+};
+
+struct set_constraints_statement final : statement
+{
+    std::vector<qname> names;   // empty for ALL
+    bool deferred{false};
+    set_constraints_statement() : statement(stmt_kind::set_constraints) {}
+};
+
+struct create_extension_statement final : statement
+{
+    std::string name, schema, version;
+    bool if_not_exists{false}, cascade{false};
+    create_extension_statement() : statement(stmt_kind::create_extension) {}
+};
+
+// DO [LANGUAGE l] 'code': the code kept as a string, which the language's own parser reads.
+struct do_statement final : statement
+{
+    std::string language;   // empty for the default, plpgsql
+    std::string code;
+    do_statement() : statement(stmt_kind::do_) {}
+};
+
+// ── parsing ──────────────────────────────────────────────────────────────────
+
+struct parse_error
+{
+    std::string sqlstate{"42601"};
+    std::string message;   // "syntax error at or near \"FROM\"", "syntax error at end of input", ...
+    uint32_t position{0};  // the character (not byte) where it was found, from 1, as Postgres' error position
+};
+
+// Every statement of `text`, separated by semicolons; false with `err` at the first that is not SQL.
+bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& err);
+
+// The statement written back as SQL, in one canonical spelling: what it parses back to is the same tree.
+std::string to_sql(const statement& s);
+std::string to_sql(const expr& e);
+std::string to_sql(const type_name& t);
+
+}   // namespace socketley::sql::ast

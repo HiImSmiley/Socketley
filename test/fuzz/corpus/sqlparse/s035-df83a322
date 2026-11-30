@@ -1,0 +1,1 @@
+create index j2_id1_idx on j2 (id1) where id1 % 1000 = 1

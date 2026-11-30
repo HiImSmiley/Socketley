@@ -1,0 +1,1 @@
+COPY check_ign_err2 FROM STDIN WITH (on_error ignore, log_verbosity verbose)

@@ -1,0 +1,1 @@
+ALTER TABLE "shop_product" ADD CONSTRAINT "uniq_title_cat" UNIQUE ("title", "category_id")

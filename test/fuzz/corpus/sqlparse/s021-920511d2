@@ -1,0 +1,1 @@
+alter view my_locks reset (autovacuum_enabled)

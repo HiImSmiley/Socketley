@@ -1,0 +1,1 @@
+SELECT $tag$x$tag$, 0x1F, 1_000, .5e-3, B'01'

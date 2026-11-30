@@ -1,0 +1,1 @@
+CREATE INDEX "shop_category_parent_id_901626c9" ON "shop_category" ("parent_id")

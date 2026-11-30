@@ -3844,6 +3844,23 @@ project "fuzz_sql_lex_ops"
 
     fuzz_target_settings()
 
+project "fuzz_sql_parse_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_sql_parse_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/sql/sql_parse.cpp",
+        "socketley/shared/sql/sql_deparse.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_sql_my_binlog_ops"
     kind "ConsoleApp"
     language "C++"
@@ -6400,6 +6417,34 @@ project "test_sql_lex"
     files {
         "test/unit/test_sql_lex.cpp",
         "socketley/shared/sql/sql_lex.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+project "test_sql_parse"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_sql_parse.cpp",
+        "socketley/shared/sql/sql_parse.cpp",
+        "socketley/shared/sql/sql_deparse.cpp"
     }
 
     filter "configurations:Debug"

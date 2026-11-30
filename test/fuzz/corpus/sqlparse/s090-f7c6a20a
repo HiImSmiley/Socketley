@@ -1,0 +1,1 @@
+INSERT INTO "auth_group" ("name") VALUES ('g') RETURNING "auth_group"."id"

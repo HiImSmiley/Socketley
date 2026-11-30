@@ -1,0 +1,1 @@
+ALTER TABLE "shop_product_related" ADD CONSTRAINT "shop_product_related_from_product_id_to_produ_f2ed32da_uniq" UNIQUE ("from_product_id", "to_product_id")

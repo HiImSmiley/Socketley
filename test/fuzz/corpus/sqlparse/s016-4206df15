@@ -1,0 +1,1 @@
+ALTER SEQUENCE identity_dump_logged_a_seq SET UNLOGGED

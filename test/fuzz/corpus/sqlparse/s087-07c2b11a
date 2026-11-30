@@ -1,0 +1,1 @@
+DROP MATERIALIZED VIEW mv_unspecified_types
