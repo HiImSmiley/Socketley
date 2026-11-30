@@ -1,0 +1,152 @@
+#pragma once
+// The lock table of a sql database (plan sqldb_P61 8.4): row locks (FOR KEY SHARE .. FOR UPDATE, and every write),
+// table locks in Postgres' eight modes (DDL, LOCK TABLE, every statement's own), and advisory locks.  A request that
+// conflicts waits in the target's queue as a parked statement, until it is granted, its deadline passes (55P03) or
+// it would close a cycle of waits, which is refused at once (40P01).  All of it runs in the owner shard's loop; a
+// lock is held by a session, for its transaction or (advisory) for the session.
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+namespace socketley::sql::db
+{
+
+enum class lock_kind : uint8_t { row, table, advisory };
+
+// Row modes, weakest first, as SELECT ... FOR <mode> names them; UPDATE and DELETE take no_key_update or update.
+enum class row_mode : uint8_t { key_share, share, no_key_update, update };
+
+// Table modes, weakest first, as LOCK TABLE names them.
+enum class table_mode : uint8_t
+{
+    access_share, row_share, row_exclusive, share_update_exclusive, share, share_row_exclusive, exclusive,
+    access_exclusive,
+};
+
+enum class advisory_mode : uint8_t { share, exclusive };
+
+// What a request does when the lock is taken: wait, refuse at once (NOWAIT), or give up on it (SKIP LOCKED).
+enum class lock_wait : uint8_t { block, nowait, skip };
+
+enum class lock_status : uint8_t
+{
+    granted,
+    waiting,    // parked; the callback says how it ends
+    busy,       // NOWAIT or SKIP LOCKED found it taken
+    deadlock,   // waiting would close a cycle
+    timeout,    // the deadline passed while waiting
+    canceled,   // the wait was ended from outside (cancel, a session gone, its transaction ended)
+};
+
+struct lock_request
+{
+    uint64_t owner{0};          // the session
+    lock_kind kind{lock_kind::row};
+    uint32_t tree{0};           // a row's or a table's tree; for advisory locks, which of the two key forms
+    std::string_view key;       // a row's key; empty for a table; an advisory lock's key bytes
+    uint8_t mode{0};            // row_mode, table_mode or advisory_mode
+    bool session{false};        // held past the transaction (advisory locks only)
+    uint32_t level{0};          // the savepoint depth it was taken at; ROLLBACK TO releases what is above
+    lock_wait wait{lock_wait::block};
+    uint64_t deadline_ms{0};    // 0 for none
+};
+
+// Whether two modes of a kind conflict, as Postgres' tables of lock conflicts say.
+bool lock_conflicts(lock_kind kind, uint8_t a, uint8_t b);
+
+class lock_manager
+{
+public:
+    using done_fn = std::function<void(lock_status)>;
+
+    // Granted, busy or deadlock at once, or waiting: then `done` runs once, later, with granted, timeout, deadlock or
+    // canceled.  A session waits for one lock at a time.
+    lock_status acquire(const lock_request& r, done_fn done);
+
+    // Whether `owner` holds the lock in a mode at least as strong as `mode` (row and table modes are ordered).
+    bool holds(uint64_t owner, lock_kind kind, uint32_t tree, std::string_view key, uint8_t mode) const;
+
+    // The end of a transaction: every lock it took goes, the session's advisory locks stay.
+    void release_transaction(uint64_t owner);
+    // ROLLBACK TO: what the transaction took at a savepoint depth of `level` or deeper goes.
+    void release_from_level(uint64_t owner, uint32_t level);
+    // RELEASE SAVEPOINT: what was taken at `level` or deeper now belongs to `to`.
+    void relevel(uint64_t owner, uint32_t level, uint32_t to);
+    // pg_advisory_unlock and its shared form: one count of a session lock; false when none was held.
+    bool unlock_advisory(uint64_t owner, uint32_t form, std::string_view key, advisory_mode mode);
+    // pg_advisory_unlock_all, and the session's end.
+    void release_session(uint64_t owner);
+
+    // Waits whose deadline is at or before `now_ms` end with timeout.
+    void expire(uint64_t now_ms);
+    // Ends `owner`'s wait, if it waits, with `status`.
+    void cancel(uint64_t owner, lock_status status = lock_status::canceled);
+
+    bool waiting(uint64_t owner) const { return m_waiting.contains(owner); }
+    size_t waiters() const { return m_waiting.size(); }
+    size_t targets() const { return m_targets.size(); }
+    // The earliest deadline of any wait, 0 for none (for the owner's timer).
+    uint64_t next_deadline() const;
+
+    struct held_lock
+    {
+        lock_kind kind;
+        uint32_t tree;
+        std::string key;
+        uint8_t mode;
+        uint64_t owner;
+        bool granted;
+        bool session;
+    };
+    // Every lock held and waited for, for pg_locks.
+    std::vector<held_lock> list() const;
+
+private:
+    struct holder
+    {
+        uint64_t owner;
+        uint8_t mode;
+        bool session;
+        uint32_t level;
+        uint32_t count;
+    };
+    struct waiter
+    {
+        uint64_t owner;
+        uint8_t mode;
+        bool session;
+        uint32_t level;
+        uint64_t deadline;
+        done_fn done;
+    };
+    struct target
+    {
+        lock_kind kind;
+        uint32_t tree;
+        std::string key;
+        std::vector<holder> holders;
+        std::deque<waiter> waiters;
+    };
+
+    static std::string name_of(lock_kind kind, uint32_t tree, std::string_view key);
+    bool grantable(const target& t, uint64_t owner, uint8_t mode, size_t ahead) const;
+    void grant(target& t, uint64_t owner, uint8_t mode, bool session, uint32_t level);
+    // Whether `from` waits, directly or through others, for `to`.
+    bool reaches(uint64_t from, uint64_t to, std::vector<uint64_t>& seen) const;
+    void blockers(const target& t, size_t index, uint64_t owner, uint8_t mode, std::vector<uint64_t>& out) const;
+    // Grants what the queue of `name` can now have; their callbacks go into `wake`.
+    void advance(const std::string& name, std::vector<std::pair<done_fn, lock_status>>& wake);
+    void drop_if_empty(const std::string& name);
+    template <class Keep>
+    void release_where(uint64_t owner, Keep keep);
+
+    std::unordered_map<std::string, target> m_targets;
+    std::unordered_map<uint64_t, std::vector<std::string>> m_owned;   // the targets an owner holds a lock on
+    std::unordered_map<uint64_t, std::string> m_waiting;              // the target an owner waits for
+};
+
+}   // namespace socketley::sql::db

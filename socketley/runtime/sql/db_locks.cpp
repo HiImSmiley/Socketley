@@ -1,0 +1,366 @@
+#include "db_locks.h"
+
+#include <algorithm>
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+// For each mode, the modes it conflicts with, as one bit per mode (Postgres' tables 13.2, 13.3; advisory: share and
+// exclusive).
+constexpr uint8_t table_conflicts[8] = {0x80, 0xc0, 0xf0, 0xf8, 0xec, 0xfc, 0xfe, 0xff};
+constexpr uint8_t row_conflicts[4] = {0x8, 0xc, 0xe, 0xf};
+constexpr uint8_t advisory_conflicts[2] = {0x2, 0x3};
+
+uint8_t conflict_mask(lock_kind kind, uint8_t mode)
+{
+    switch (kind)
+    {
+    case lock_kind::table: return mode < 8 ? table_conflicts[mode] : 0xff;
+    case lock_kind::row: return mode < 4 ? row_conflicts[mode] : 0xff;
+    case lock_kind::advisory: return mode < 2 ? advisory_conflicts[mode] : 0xff;
+    }
+    return 0xff;
+}
+
+// Whether holding `held` keeps out everything `want` keeps out, so asking for `want` adds nothing.
+bool covers(lock_kind kind, uint8_t held, uint8_t want)
+{
+    const uint8_t w = conflict_mask(kind, want);
+    return held == want || (conflict_mask(kind, held) & w) == w;
+}
+
+}   // namespace
+
+bool lock_conflicts(lock_kind kind, uint8_t a, uint8_t b) { return (conflict_mask(kind, a) >> b) & 1; }
+
+std::string lock_manager::name_of(lock_kind kind, uint32_t tree, std::string_view key)
+{
+    std::string n;
+    n.reserve(5 + key.size());
+    n += static_cast<char>(kind);
+    for (int s = 24; s >= 0; s -= 8)
+        n += static_cast<char>((tree >> s) & 0xff);
+    n.append(key);
+    return n;
+}
+
+bool lock_manager::grantable(const target& t, uint64_t owner, uint8_t mode, size_t ahead) const
+{
+    bool holds_some = false;
+    for (const holder& h : t.holders)
+    {
+        if (h.owner == owner)
+            holds_some = true;
+        else if (lock_conflicts(t.kind, mode, h.mode))
+            return false;
+    }
+    // A table or advisory request queues behind an earlier conflicting one, unless its session already holds the lock;
+    // a row lock compatible with its holders is taken past waiters, as Postgres' tuple locks let it.
+    if (!holds_some && t.kind != lock_kind::row)
+        for (size_t i = 0; i < ahead && i < t.waiters.size(); ++i)
+            if (t.waiters[i].owner != owner && lock_conflicts(t.kind, mode, t.waiters[i].mode))
+                return false;
+    return true;
+}
+
+void lock_manager::blockers(const target& t, size_t index, uint64_t owner, uint8_t mode, std::vector<uint64_t>& out) const
+{
+    bool holds_some = false;
+    for (const holder& h : t.holders)
+    {
+        if (h.owner == owner)
+            holds_some = true;
+        else if (lock_conflicts(t.kind, mode, h.mode))
+            out.push_back(h.owner);
+    }
+    if (!holds_some && t.kind != lock_kind::row)
+        for (size_t i = 0; i < index && i < t.waiters.size(); ++i)
+            if (t.waiters[i].owner != owner && lock_conflicts(t.kind, mode, t.waiters[i].mode))
+                out.push_back(t.waiters[i].owner);
+}
+
+bool lock_manager::reaches(uint64_t from, uint64_t to, std::vector<uint64_t>& seen) const
+{
+    if (from == to)
+        return true;
+    if (std::find(seen.begin(), seen.end(), from) != seen.end())
+        return false;
+    seen.push_back(from);
+    const auto w = m_waiting.find(from);
+    if (w == m_waiting.end())
+        return false;
+    const target& t = m_targets.at(w->second);
+    size_t index = 0;
+    while (index < t.waiters.size() && t.waiters[index].owner != from)
+        ++index;
+    if (index == t.waiters.size())
+        return false;
+    std::vector<uint64_t> next;
+    blockers(t, index, from, t.waiters[index].mode, next);
+    for (const uint64_t n : next)
+        if (reaches(n, to, seen))
+            return true;
+    return false;
+}
+
+void lock_manager::grant(target& t, uint64_t owner, uint8_t mode, bool session, uint32_t level)
+{
+    for (holder& h : t.holders)
+        if (h.owner == owner && h.mode == mode && h.session == session)
+        {
+            if (t.kind == lock_kind::advisory)
+                ++h.count;
+            h.level = std::min(h.level, level);
+            return;
+        }
+    t.holders.push_back({owner, mode, session, level, 1});
+    std::vector<std::string>& owned = m_owned[owner];
+    const std::string name = name_of(t.kind, t.tree, t.key);
+    if (std::find(owned.begin(), owned.end(), name) == owned.end())
+        owned.push_back(name);
+}
+
+lock_status lock_manager::acquire(const lock_request& r, done_fn done)
+{
+    const std::string name = name_of(r.kind, r.tree, r.key);
+    auto [it, fresh] = m_targets.try_emplace(name);
+    target& t = it->second;
+    if (fresh)
+    {
+        t.kind = r.kind;
+        t.tree = r.tree;
+        t.key.assign(r.key);
+    }
+    // A row or table lock already held as strongly needs nothing more.
+    if (r.kind != lock_kind::advisory)
+        for (holder& h : t.holders)
+            if (h.owner == r.owner && covers(r.kind, h.mode, r.mode))
+            {
+                h.level = std::min(h.level, r.level);
+                return lock_status::granted;
+            }
+    if (grantable(t, r.owner, r.mode, t.waiters.size()))
+    {
+        grant(t, r.owner, r.mode, r.session, r.level);
+        return lock_status::granted;
+    }
+    if (r.wait != lock_wait::block)
+    {
+        drop_if_empty(name);
+        return lock_status::busy;
+    }
+    std::vector<uint64_t> by;
+    blockers(t, t.waiters.size(), r.owner, r.mode, by);
+    for (const uint64_t b : by)
+    {
+        std::vector<uint64_t> seen;
+        if (reaches(b, r.owner, seen))
+        {
+            drop_if_empty(name);
+            return lock_status::deadlock;
+        }
+    }
+    t.waiters.push_back({r.owner, r.mode, r.session, r.level, r.deadline_ms, std::move(done)});
+    m_waiting[r.owner] = name;
+    return lock_status::waiting;
+}
+
+bool lock_manager::holds(uint64_t owner, lock_kind kind, uint32_t tree, std::string_view key, uint8_t mode) const
+{
+    const auto it = m_targets.find(name_of(kind, tree, key));
+    if (it == m_targets.end())
+        return false;
+    for (const holder& h : it->second.holders)
+        if (h.owner == owner && covers(kind, h.mode, mode))
+            return true;
+    return false;
+}
+
+void lock_manager::advance(const std::string& name, std::vector<std::pair<done_fn, lock_status>>& wake)
+{
+    const auto it = m_targets.find(name);
+    if (it == m_targets.end())
+        return;
+    target& t = it->second;
+    for (size_t i = 0; i < t.waiters.size();)
+    {
+        waiter& w = t.waiters[i];
+        if (!grantable(t, w.owner, w.mode, i))
+        {
+            ++i;
+            continue;
+        }
+        grant(t, w.owner, w.mode, w.session, w.level);
+        m_waiting.erase(w.owner);
+        wake.emplace_back(std::move(w.done), lock_status::granted);
+        t.waiters.erase(t.waiters.begin() + static_cast<std::ptrdiff_t>(i));
+    }
+}
+
+void lock_manager::drop_if_empty(const std::string& name)
+{
+    const auto it = m_targets.find(name);
+    if (it != m_targets.end() && it->second.holders.empty() && it->second.waiters.empty())
+        m_targets.erase(it);
+}
+
+template <class Keep>
+void lock_manager::release_where(uint64_t owner, Keep keep)
+{
+    const auto o = m_owned.find(owner);
+    if (o == m_owned.end())
+        return;
+    std::vector<std::string> names = std::move(o->second);
+    m_owned.erase(o);
+    std::vector<std::string> still;
+    std::vector<std::pair<done_fn, lock_status>> wake;
+    for (const std::string& n : names)
+    {
+        const auto it = m_targets.find(n);
+        if (it == m_targets.end())
+            continue;
+        auto& hs = it->second.holders;
+        hs.erase(std::remove_if(hs.begin(), hs.end(), [&](const holder& h) { return h.owner == owner && !keep(h); }),
+                 hs.end());
+        if (std::any_of(hs.begin(), hs.end(), [&](const holder& h) { return h.owner == owner; }))
+            still.push_back(n);
+    }
+    if (!still.empty())
+        m_owned[owner] = std::move(still);
+    for (const std::string& n : names)
+    {
+        advance(n, wake);
+        drop_if_empty(n);
+    }
+    for (auto& [fn, st] : wake)
+        if (fn)
+            fn(st);
+}
+
+void lock_manager::release_transaction(uint64_t owner)
+{
+    release_where(owner, [](const holder& h) { return h.session; });
+}
+
+void lock_manager::release_from_level(uint64_t owner, uint32_t level)
+{
+    release_where(owner, [level](const holder& h) { return h.session || h.level < level; });
+}
+
+void lock_manager::relevel(uint64_t owner, uint32_t level, uint32_t to)
+{
+    const auto o = m_owned.find(owner);
+    if (o == m_owned.end())
+        return;
+    for (const std::string& n : o->second)
+    {
+        const auto it = m_targets.find(n);
+        if (it == m_targets.end())
+            continue;
+        for (holder& h : it->second.holders)
+            if (h.owner == owner && !h.session && h.level >= level)
+                h.level = to;
+    }
+}
+
+bool lock_manager::unlock_advisory(uint64_t owner, uint32_t form, std::string_view key, advisory_mode mode)
+{
+    const std::string name = name_of(lock_kind::advisory, form, key);
+    const auto it = m_targets.find(name);
+    if (it == m_targets.end())
+        return false;
+    auto& hs = it->second.holders;
+    const auto h = std::find_if(hs.begin(), hs.end(), [&](const holder& x) {
+        return x.owner == owner && x.session && x.mode == static_cast<uint8_t>(mode);
+    });
+    if (h == hs.end())
+        return false;
+    if (--h->count > 0)
+        return true;
+    hs.erase(h);
+    if (std::none_of(hs.begin(), hs.end(), [&](const holder& x) { return x.owner == owner; }))
+    {
+        auto& owned = m_owned[owner];
+        owned.erase(std::remove(owned.begin(), owned.end(), name), owned.end());
+        if (owned.empty())
+            m_owned.erase(owner);
+    }
+    std::vector<std::pair<done_fn, lock_status>> wake;
+    advance(name, wake);
+    drop_if_empty(name);
+    for (auto& [fn, st] : wake)
+        if (fn)
+            fn(st);
+    return true;
+}
+
+void lock_manager::release_session(uint64_t owner)
+{
+    cancel(owner);
+    release_where(owner, [](const holder&) { return false; });
+}
+
+void lock_manager::cancel(uint64_t owner, lock_status status)
+{
+    const auto w = m_waiting.find(owner);
+    if (w == m_waiting.end())
+        return;
+    const std::string name = w->second;
+    m_waiting.erase(w);
+    target& t = m_targets.at(name);
+    done_fn fn;
+    for (auto i = t.waiters.begin(); i != t.waiters.end(); ++i)
+        if (i->owner == owner)
+        {
+            fn = std::move(i->done);
+            t.waiters.erase(i);
+            break;
+        }
+    std::vector<std::pair<done_fn, lock_status>> wake;
+    wake.emplace_back(std::move(fn), status);
+    // Those queued behind it may go now.
+    advance(name, wake);
+    drop_if_empty(name);
+    for (auto& [f, st] : wake)
+        if (f)
+            f(st);
+}
+
+void lock_manager::expire(uint64_t now_ms)
+{
+    std::vector<uint64_t> late;
+    for (const auto& [owner, name] : m_waiting)
+        for (const waiter& w : m_targets.at(name).waiters)
+            if (w.owner == owner && w.deadline != 0 && w.deadline <= now_ms)
+                late.push_back(owner);
+    for (const uint64_t o : late)
+        cancel(o, lock_status::timeout);
+}
+
+uint64_t lock_manager::next_deadline() const
+{
+    uint64_t next = 0;
+    for (const auto& [owner, name] : m_waiting)
+        for (const waiter& w : m_targets.at(name).waiters)
+            if (w.owner == owner && w.deadline != 0 && (next == 0 || w.deadline < next))
+                next = w.deadline;
+    return next;
+}
+
+std::vector<lock_manager::held_lock> lock_manager::list() const
+{
+    std::vector<held_lock> out;
+    for (const auto& [name, t] : m_targets)
+    {
+        for (const holder& h : t.holders)
+            out.push_back({t.kind, t.tree, t.key, h.mode, h.owner, true, h.session});
+        for (const waiter& w : t.waiters)
+            out.push_back({t.kind, t.tree, t.key, w.mode, w.owner, false, w.session});
+    }
+    return out;
+}
+
+}   // namespace socketley::sql::db

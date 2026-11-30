@@ -36684,6 +36684,23 @@ Use it for legacy services, third-party processes, and fleet visibility for exte
 .B "Mixed"
 Use it for an embedded engine with daemon monitoring: maximum performance with fleet management.
 .SH LIMITATIONS
+.SS sql: no SERIALIZABLE yet
+A
+.B sql
+database runs READ COMMITTED, its default, and REPEATABLE READ (snapshot
+isolation) as Postgres runs them.
+SERIALIZABLE is refused with SQLSTATE 0A000, "SERIALIZABLE is not supported
+yet; use REPEATABLE READ or READ COMMITTED", in each form a client can ask for
+it: BEGIN or START TRANSACTION ISOLATION LEVEL SERIALIZABLE, SET TRANSACTION,
+SET default_transaction_isolation and the startup parameter of that name.
+It is never run as REPEATABLE READ instead, since that lets write skew through
+that a client choosing SERIALIZABLE relies on not happening.
+.PP
+Older versions of the rows are kept for the snapshots that still read them, up
+to a bound; past it the transaction holding the oldest snapshot ends with
+SQLSTATE 72000 ("snapshot too old"), and its next statement says so.
+A transaction's own changes are held in memory until its commit, up to 1 GiB;
+past it the statement ends with SQLSTATE 54000.
 .SS WebSocket and other protocol upgrades
 A proxy in
 .B http

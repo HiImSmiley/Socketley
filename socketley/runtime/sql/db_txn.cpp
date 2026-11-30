@@ -1,0 +1,796 @@
+#include "db_txn.h"
+
+#include <algorithm>
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+db_error err_of(std::string state, std::string message) { return db_error{std::move(state), std::move(message)}; }
+
+bool lower_equals(std::string_view a, std::string_view b)
+{
+    if (a.size() != b.size())
+        return false;
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        const char c = a[i] >= 'A' && a[i] <= 'Z' ? static_cast<char>(a[i] | 0x20) : a[i];
+        if (c != b[i])
+            return false;
+    }
+    return true;
+}
+
+}   // namespace
+
+bool isolation_of(std::string_view name, isolation& out, db_error& err)
+{
+    // Postgres takes the names with blanks or underscores between their words, in any case.
+    std::string n;
+    for (const char c : name)
+        n += c == '_' || c == '-' ? ' ' : c;
+    if (lower_equals(n, "read committed") || lower_equals(n, "read uncommitted") || lower_equals(n, "default"))
+    {
+        out = isolation::read_committed;
+        return true;
+    }
+    if (lower_equals(n, "repeatable read"))
+    {
+        out = isolation::repeatable_read;
+        return true;
+    }
+    if (lower_equals(n, "serializable"))
+    {
+        // Run as REPEATABLE READ, it would let write skew through that the client chose SERIALIZABLE to prevent.
+        err = err_of("0A000", "SERIALIZABLE is not supported yet; use REPEATABLE READ or READ COMMITTED");
+        return false;
+    }
+    err = err_of("22023", "invalid value for parameter \"transaction_isolation\": \"" + std::string(name) + "\"");
+    return false;
+}
+
+// ── manager ─────────────────────────────────────────────────────────────────
+
+txn_manager::txn_manager(store& s, lock_manager& l, options o) : m_store(s), m_locks(l), m_opt(std::move(o)) {}
+
+std::shared_ptr<txn> txn_manager::begin(uint64_t session, const txn_options& o)
+{
+    auto t = std::make_shared<txn>(*this, m_next++, session, o);
+    m_live[t->id()] = t.get();
+    return t;
+}
+
+void txn_manager::tick()
+{
+    m_locks.expire(now());
+    enforce_bound();
+}
+
+void txn_manager::enforce_bound()
+{
+    while (m_store.retained_bytes() > m_store.retained_bound())
+    {
+        txn* oldest = nullptr;
+        for (const auto& [id, t] : m_live)
+            if (t->m_snap.valid() && (!oldest || t->m_snap.at().commit_ts < oldest->m_snap.at().commit_ts))
+                oldest = t;
+        if (!oldest)
+            return;
+        oldest->end_snapshot();
+        ++m_ended;
+    }
+}
+
+// ── cursor ──────────────────────────────────────────────────────────────────
+
+step txn_cursor::next(std::string_view& key, std::string_view& row)
+{
+    for (;;)
+    {
+        if (!m_have && !m_store_end && m_store)
+        {
+            std::string_view k;
+            row_view r;
+            const step st = m_store->next(k, r);
+            if (st == step::wait || st == step::error)
+                return st;
+            if (st == step::end)
+                m_store_end = true;
+            else
+            {
+                m_key.assign(k);
+                m_row.assign(r.bytes);
+                m_have = true;
+            }
+        }
+        const bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
+        if (!own && !m_have)
+            return step::end;
+        const auto& entry = m_reverse ? *m_rev : *m_fwd;
+        // Which comes first in the scan's direction: our own change, or the store's row.
+        const bool own_first = own && (!m_have || (m_reverse ? entry.first > m_key : entry.first < m_key));
+        const bool same = own && m_have && entry.first == m_key;
+        if (own_first || same)
+        {
+            if (same)
+                m_have = false;
+            if (m_reverse)
+                ++m_rev;
+            else
+                ++m_fwd;
+            if (!entry.second)
+                continue;
+            key = entry.first;
+            row = *entry.second;
+            return step::row;
+        }
+        m_have = false;
+        key = m_key;
+        row = m_row;
+        return step::row;
+    }
+}
+
+void txn_cursor::when_ready(std::function<void()> ready)
+{
+    if (m_store)
+        m_store->when_ready(std::move(ready));
+}
+
+// ── transaction ─────────────────────────────────────────────────────────────
+
+txn::txn(txn_manager& m, uint64_t id, uint64_t session, const txn_options& o)
+    : m_mgr(m), m_id(id), m_session(session), m_opt(o)
+{
+    m_layers.emplace_back();
+}
+
+txn::~txn()
+{
+    if (m_state == state::active || m_state == state::aborted)
+        rollback();
+    m_mgr.m_live.erase(m_id);
+}
+
+db_error txn::fail(std::string sqlstate, std::string message)
+{
+    if (m_state == state::active)
+    {
+        m_state = state::aborted;
+        abort_level();
+    }
+    return err_of(std::move(sqlstate), std::move(message));
+}
+
+// Postgres undoes the failed (sub)transaction at the error, not at ROLLBACK: its changes and locks go at once.
+void txn::abort_level()
+{
+    layer& top = m_layers.back();
+    m_bytes -= top.bytes;
+    top.rows.clear();
+    top.created.clear();
+    top.dropped.clear();
+    top.bytes = 0;
+    if (depth() == 0)
+    {
+        drop_snapshot();
+        m_mgr.m_locks.release_transaction(m_session);
+    }
+    else
+        m_mgr.m_locks.release_from_level(m_session, depth());
+}
+
+db_error txn::usable()
+{
+    if (m_state == state::active)
+        return {};
+    if (m_unreported)
+    {
+        db_error e = std::move(m_unreported);
+        m_unreported = {};
+        return e;
+    }
+    if (m_state == state::aborted)
+        return err_of("25P02", "current transaction is aborted, commands ignored until end of transaction block");
+    return err_of("25000", "the transaction has ended");
+}
+
+db_error txn::writable()
+{
+    if (db_error e = usable())
+        return e;
+    if (m_opt.read_only)
+        return fail("25006", "cannot execute a write in a read-only transaction");
+    return {};
+}
+
+void txn::take_snapshot() { m_snap = m_mgr.m_store.latest(); }
+
+void txn::drop_snapshot() { m_snap = snapshot(); }
+
+db_error txn::statement_begin()
+{
+    if (db_error e = usable())
+        return e;
+    if (m_opt.level == isolation::read_committed || !m_snap.valid())
+        take_snapshot();
+    return {};
+}
+
+void txn::statement_end()
+{
+    if (m_opt.level == isolation::read_committed)
+        drop_snapshot();
+}
+
+const std::optional<std::string>* txn::own(tree_id t, std::string_view key) const
+{
+    for (auto l = m_layers.rbegin(); l != m_layers.rend(); ++l)
+    {
+        const auto tr = l->rows.find(t);
+        if (tr == l->rows.end())
+            continue;
+        const auto k = tr->second.find(key);
+        if (k != tr->second.end())
+            return &k->second;
+    }
+    return nullptr;
+}
+
+bool txn::dropped(tree_id t) const
+{
+    for (const layer& l : m_layers)
+        if (std::find(l.dropped.begin(), l.dropped.end(), t) != l.dropped.end())
+            return true;
+    return false;
+}
+
+step txn::get(tree_id t, std::string_view key, std::string& row, std::function<void()> ready)
+{
+    if (db_error e = usable())
+    {
+        m_read_error = std::move(e);
+        return step::error;
+    }
+    if (dropped(t))
+        return step::end;
+    if (const auto* o = own(t, key))
+    {
+        if (!*o)
+            return step::end;
+        row = **o;
+        return step::row;
+    }
+    if (!m_snap.valid())
+        take_snapshot();
+    row_view rv;
+    const step st = m_mgr.m_store.get(m_snap, t, key, rv, std::move(ready));
+    if (st == step::row)
+        row.assign(rv.bytes);
+    return st;
+}
+
+std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool reverse)
+{
+    auto c = std::make_unique<txn_cursor>();
+    c->m_reverse = reverse;
+    if (!dropped(t))
+    {
+        // The own changes flattened, the newest layer winning.
+        for (const layer& l : m_layers)
+        {
+            const auto tr = l.rows.find(t);
+            if (tr == l.rows.end())
+                continue;
+            for (const auto& [k, v] : tr->second)
+                c->m_own[k] = v;
+        }
+        if (!m_snap.valid())
+            take_snapshot();
+        c->m_store = m_mgr.m_store.scan(m_snap, t, from, reverse);
+    }
+    const std::string f(from);
+    if (!reverse)
+        c->m_fwd = c->m_own.lower_bound(f);
+    else
+    {
+        c->m_fwd = c->m_own.cend();
+        c->m_rev = f.empty() ? c->m_own.crbegin() : std::make_reverse_iterator(c->m_own.upper_bound(f));
+    }
+    if (!reverse)
+        c->m_rev = c->m_own.crend();
+    return c;
+}
+
+uint64_t txn::deadline() const { return m_opt.lock_timeout_ms ? m_mgr.now() + m_opt.lock_timeout_ms : 0; }
+
+lock_request txn::request(lock_kind kind, tree_id t, std::string_view key, uint8_t mode, lock_wait wait) const
+{
+    lock_request r;
+    r.owner = m_session;
+    r.kind = kind;
+    r.tree = t;
+    r.key = key;
+    r.mode = mode;
+    r.level = depth();
+    r.wait = wait;
+    r.deadline_ms = deadline();
+    return r;
+}
+
+db_error txn::lock_error(lock_status st, bool row)
+{
+    switch (st)
+    {
+    case lock_status::busy:
+        return fail("55P03", row ? "could not obtain lock on row in relation" : "could not obtain lock on relation");
+    case lock_status::deadlock: return fail("40P01", "deadlock detected");
+    case lock_status::timeout: return fail("55P03", "canceling statement due to lock timeout");
+    case lock_status::canceled: return fail("57014", "canceling statement due to user request");
+    default: return {};
+    }
+}
+
+void txn::read_at(snapshot& s, tree_id t, std::string key, std::function<void(step, std::string)> done)
+{
+    row_view rv;
+    std::weak_ptr<txn> self = weak_from_this();
+    snapshot* sp = &s;
+    const step st = m_mgr.m_store.get(s, t, key, rv, [self, sp, t, key, done]() mutable {
+        if (auto p = self.lock())
+            p->read_at(*sp, t, std::move(key), std::move(done));
+    });
+    if (st == step::wait)
+        return;
+    done(st, st == step::row ? std::string(rv.bytes) : std::string());
+}
+
+void txn::lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wait, std::function<void(lock_outcome)> done)
+{
+    lock_outcome out;
+    if (db_error e = usable())
+    {
+        out.k = lock_outcome::kind::error;
+        out.err = std::move(e);
+        return done(std::move(out));
+    }
+    if (mode >= row_mode::no_key_update && m_opt.read_only)
+    {
+        out.k = lock_outcome::kind::error;
+        out.err = fail("25006", "cannot execute SELECT FOR UPDATE in a read-only transaction");
+        return done(std::move(out));
+    }
+    // A row this transaction wrote is locked already, and its own version is the one to go on with.
+    if (const auto* o = own(t, key))
+    {
+        out.k = *o ? lock_outcome::kind::ok : lock_outcome::kind::gone;
+        if (*o)
+            out.row = **o;
+        return done(std::move(out));
+    }
+    std::weak_ptr<txn> self = weak_from_this();
+    std::string k(key);
+    auto shared = std::make_shared<std::function<void(lock_outcome)>>(std::move(done));
+    const lock_status st = m_mgr.m_locks.acquire(
+        request(lock_kind::row, t, k, static_cast<uint8_t>(mode), wait), [self, t, k, wait, shared](lock_status s) {
+            if (auto p = self.lock())
+                p->after_row_lock(t, k, wait, s, std::move(*shared));
+        });
+    if (st != lock_status::waiting)
+        after_row_lock(t, std::move(k), wait, st, std::move(*shared));
+}
+
+void txn::after_row_lock(tree_id t, std::string key, lock_wait wait, lock_status st, std::function<void(lock_outcome)> done)
+{
+    lock_outcome out;
+    if (st == lock_status::granted && m_state != state::active)
+        st = lock_status::canceled;
+    if (st != lock_status::granted)
+    {
+        if (st == lock_status::busy && wait == lock_wait::skip)
+        {
+            out.k = lock_outcome::kind::skipped;
+            return done(std::move(out));
+        }
+        out.k = lock_outcome::kind::error;
+        out.err = m_state == state::active ? lock_error(st, true) : usable();
+        return done(std::move(out));
+    }
+    check_row(t, std::move(key), std::move(done));
+}
+
+// The first-updater check: the newest commit of the row against the snapshot.
+void txn::check_row(tree_id t, std::string key, std::function<void(lock_outcome)> done)
+{
+    std::weak_ptr<txn> self = weak_from_this();
+    uint64_t ts = 0;
+    const step st = m_mgr.m_store.newest_ts(t, key, ts, [self, t, key, done]() mutable {
+        if (auto p = self.lock())
+            p->check_row(t, std::move(key), std::move(done));
+    });
+    if (st == step::wait)
+        return;
+    if (db_error e = usable())
+    {
+        lock_outcome out;
+        out.k = lock_outcome::kind::error;
+        out.err = std::move(e);
+        return done(std::move(out));
+    }
+    if (!m_snap.valid())
+        take_snapshot();
+    // No committed row now (the store keeps no tombstones): a row the snapshot still has was deleted since.
+    if (ts == 0)
+    {
+        read_at(m_snap, t, key, [self, done](step s, std::string) mutable {
+            auto p = self.lock();
+            if (!p)
+                return;
+            lock_outcome out;
+            if (s == step::row && p->m_opt.level == isolation::repeatable_read)
+            {
+                out.k = lock_outcome::kind::error;
+                out.err = p->fail("40001", "could not serialize access due to concurrent delete");
+            }
+            else
+                out.k = lock_outcome::kind::gone;
+            done(std::move(out));
+        });
+        return;
+    }
+    const bool newer = ts > m_snap.at().commit_ts;
+    if (newer && m_opt.level == isolation::repeatable_read)
+    {
+        // Whether the newer commit changed or deleted it decides the message, as in Postgres.
+        auto latest = std::make_shared<snapshot>(m_mgr.m_store.latest());
+        read_at(*latest, t, key, [self, latest, done](step s, std::string) mutable {
+            auto p = self.lock();
+            if (!p)
+                return;
+            lock_outcome out;
+            out.k = lock_outcome::kind::error;
+            out.err = p->fail("40001", s == step::row ? "could not serialize access due to concurrent update"
+                                                      : "could not serialize access due to concurrent delete");
+            done(std::move(out));
+        });
+        return;
+    }
+    auto at = newer ? std::make_shared<snapshot>(m_mgr.m_store.latest()) : nullptr;
+    snapshot& s = at ? *at : m_snap;
+    read_at(s, t, key, [newer, at, done](step st2, std::string row) mutable {
+        lock_outcome out;
+        if (st2 == step::row)
+        {
+            out.k = newer ? lock_outcome::kind::changed : lock_outcome::kind::ok;
+            out.row = std::move(row);
+        }
+        else
+            out.k = lock_outcome::kind::gone;
+        done(std::move(out));
+    });
+}
+
+void txn::lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<void(db_error)> done)
+{
+    if (db_error e = usable())
+        return done(std::move(e));
+    std::weak_ptr<txn> self = weak_from_this();
+    auto shared = std::make_shared<std::function<void(db_error)>>(std::move(done));
+    const lock_status st = m_mgr.m_locks.acquire(request(lock_kind::table, t, {}, static_cast<uint8_t>(mode), wait),
+                                                 [self, shared](lock_status s) {
+                                                     if (auto p = self.lock())
+                                                     {
+                                                         if (s == lock_status::granted && p->m_state != state::active)
+                                                             s = lock_status::canceled;
+                                                         (*shared)(s == lock_status::granted ? db_error{}
+                                                                   : p->m_state == state::active ? p->lock_error(s, false)
+                                                                                                 : p->usable());
+                                                     }
+                                                 });
+    if (st != lock_status::waiting)
+        (*shared)(st == lock_status::granted ? db_error{} : lock_error(st, false));
+}
+
+void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done)
+{
+    if (db_error e = writable())
+        return done(std::move(e));
+    if (const auto* o = own(t, key))
+    {
+        if (*o)
+            return done(fail("23505", "duplicate key value violates unique constraint"));
+        return done(write(t, key, std::move(row)));
+    }
+    std::weak_ptr<txn> self = weak_from_this();
+    auto finish = [self, t, key, row = std::move(row), done](lock_status st) mutable {
+        auto p = self.lock();
+        if (!p)
+            return;
+        if (st == lock_status::granted && p->m_state != state::active)
+            st = lock_status::canceled;
+        if (st != lock_status::granted)
+            return done(p->m_state == state::active ? p->lock_error(st, true) : p->usable());
+        // A committed row under the key, at the newest state, makes it a duplicate.
+        auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
+        p->read_at(*latest, t, key, [self, latest, t, key, row = std::move(row), done](step s, std::string) mutable {
+            auto q = self.lock();
+            if (!q)
+                return;
+            if (s == step::row)
+                return done(q->fail("23505", "duplicate key value violates unique constraint"));
+            done(q->write(t, key, std::move(row)));
+        });
+    };
+    auto shared = std::make_shared<decltype(finish)>(std::move(finish));
+    const lock_status st = m_mgr.m_locks.acquire(request(lock_kind::row, t, key, static_cast<uint8_t>(row_mode::update),
+                                                         lock_wait::block),
+                                                 [shared](lock_status s) { (*shared)(s); });
+    if (st != lock_status::waiting)
+        (*shared)(st);
+}
+
+void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done)
+{
+    if (db_error e = writable())
+        return done(std::move(e));
+    // An own entry under the prefix that is not deleted is a duplicate already.
+    std::map<std::string, std::optional<std::string>> mine;
+    for (const layer& l : m_layers)
+    {
+        const auto tr = l.rows.find(index);
+        if (tr == l.rows.end())
+            continue;
+        for (auto it = tr->second.lower_bound(prefix); it != tr->second.end() && it->first.starts_with(prefix); ++it)
+            mine[it->first] = it->second;
+    }
+    for (const auto& [k, v] : mine)
+        if (v)
+            return done(fail("23505", "duplicate key value violates unique constraint"));
+    std::weak_ptr<txn> self = weak_from_this();
+    auto after = [self, index, prefix, done](lock_status st) mutable {
+        auto p = self.lock();
+        if (!p)
+            return;
+        if (st == lock_status::granted && p->m_state != state::active)
+            st = lock_status::canceled;
+        if (st != lock_status::granted)
+            return done(p->m_state == state::active ? p->lock_error(st, true) : p->usable());
+        auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
+        std::shared_ptr<cursor> c = p->m_mgr.m_store.scan(*latest, index, prefix, false);
+        p->unique_scan(c, latest, index, prefix, std::move(done));
+    };
+    auto shared = std::make_shared<decltype(after)>(std::move(after));
+    const lock_status st = m_mgr.m_locks.acquire(request(lock_kind::row, index, prefix,
+                                                         static_cast<uint8_t>(row_mode::update), lock_wait::block),
+                                                 [shared](lock_status s) { (*shared)(s); });
+    if (st != lock_status::waiting)
+        (*shared)(st);
+}
+
+void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
+                      std::function<void(db_error)> done)
+{
+    std::weak_ptr<txn> self = weak_from_this();
+    c->when_ready([self, c, s, index, prefix, done]() mutable {
+        if (auto p = self.lock())
+            p->unique_scan(c, s, index, std::move(prefix), std::move(done));
+    });
+    for (;;)
+    {
+        std::string_view k;
+        row_view r;
+        const step st = c->next(k, r);
+        if (st == step::wait)
+            return;
+        if (st != step::row || !k.starts_with(prefix))
+            return done({});
+        // A committed entry this transaction deleted is no duplicate.
+        const auto* o = own(index, k);
+        if (o && !*o)
+            continue;
+        return done(fail("23505", "duplicate key value violates unique constraint"));
+    }
+}
+
+db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> row)
+{
+    const uint64_t add = key.size() + (row ? row->size() : 0) + 16;
+    if (m_bytes + add > m_mgr.m_opt.max_tx_bytes)
+        return fail("54000", "the transaction's changes exceed --max-tx-bytes (" +
+                                 std::to_string(m_mgr.m_opt.max_tx_bytes) + " bytes)");
+    m_bytes += add;
+    layer& top = m_layers.back();
+    top.bytes += add;
+    auto& rows = top.rows[t];
+    const auto it = rows.find(key);
+    if (it != rows.end())
+        it->second = std::move(row);
+    else
+        rows.emplace(std::string(key), std::move(row));
+    return {};
+}
+
+db_error txn::put(tree_id t, std::string_view key, std::string row)
+{
+    if (db_error e = writable())
+        return e;
+    return write(t, key, std::move(row));
+}
+
+db_error txn::erase(tree_id t, std::string_view key)
+{
+    if (db_error e = writable())
+        return e;
+    return write(t, key, std::nullopt);
+}
+
+tree_id txn::create_tree()
+{
+    const tree_id t = m_mgr.m_store.new_tree();
+    m_layers.back().created.push_back(t);
+    return t;
+}
+
+db_error txn::drop_tree(tree_id t)
+{
+    if (db_error e = writable())
+        return e;
+    m_layers.back().dropped.push_back(t);
+    return {};
+}
+
+db_error txn::savepoint(std::string name)
+{
+    if (db_error e = usable())
+        return e;
+    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0});
+    return {};
+}
+
+db_error txn::release(std::string_view name)
+{
+    if (db_error e = usable())
+        return e;
+    size_t i = m_layers.size();
+    while (--i > 0 && m_layers[i].name != name)
+    {
+    }
+    if (i == 0)
+        return fail("3B001", "savepoint \"" + std::string(name) + "\" does not exist");
+    // What the released savepoints wrote now belongs to the layer below them.
+    layer& below = m_layers[i - 1];
+    for (size_t k = i; k < m_layers.size(); ++k)
+    {
+        for (auto& [t, rows] : m_layers[k].rows)
+            for (auto& [key, row] : rows)
+                below.rows[t][key] = std::move(row);
+        below.created.insert(below.created.end(), m_layers[k].created.begin(), m_layers[k].created.end());
+        below.dropped.insert(below.dropped.end(), m_layers[k].dropped.begin(), m_layers[k].dropped.end());
+        below.bytes += m_layers[k].bytes;
+    }
+    m_layers.resize(i);
+    m_mgr.m_locks.relevel(m_session, static_cast<uint32_t>(i), static_cast<uint32_t>(i - 1));
+    return {};
+}
+
+db_error txn::rollback_to(std::string_view name)
+{
+    if (m_state != state::active && m_state != state::aborted)
+        return usable();
+    size_t i = m_layers.size();
+    while (--i > 0 && m_layers[i].name != name)
+    {
+    }
+    if (i == 0)
+        return fail("3B001", "savepoint \"" + std::string(name) + "\" does not exist");
+    if (m_fatal)
+        return usable();
+    for (size_t k = i; k < m_layers.size(); ++k)
+        m_bytes -= m_layers[k].bytes;
+    m_layers.resize(i + 1);
+    m_layers[i].rows.clear();
+    m_layers[i].created.clear();
+    m_layers[i].dropped.clear();
+    m_layers[i].bytes = 0;
+    m_mgr.m_locks.release_from_level(m_session, static_cast<uint32_t>(i));
+    m_state = state::active;
+    m_unreported = {};
+    return {};
+}
+
+void txn::commit(std::function<void(db_error, uint64_t)> done)
+{
+    if (m_state == state::aborted)
+    {
+        rollback();
+        return done({}, 0);
+    }
+    if (m_state != state::active)
+        return done(usable(), 0);
+    db::commit c;
+    c.txid = m_id;
+    std::map<tree_id, std::map<std::string, std::optional<std::string>>> flat;
+    std::vector<tree_id> created, dropped_trees;
+    for (layer& l : m_layers)
+    {
+        for (auto& [t, rows] : l.rows)
+            for (auto& [k, v] : rows)
+                flat[t][k] = std::move(v);
+        created.insert(created.end(), l.created.begin(), l.created.end());
+        dropped_trees.insert(dropped_trees.end(), l.dropped.begin(), l.dropped.end());
+    }
+    const auto in = [](const std::vector<tree_id>& v, tree_id t) { return std::find(v.begin(), v.end(), t) != v.end(); };
+    for (const tree_id t : created)
+        if (!in(dropped_trees, t))
+            c.created.push_back(t);
+    for (const tree_id t : dropped_trees)
+        if (!in(created, t))
+            c.dropped.push_back(t);
+    for (auto& [t, rows] : flat)
+    {
+        if (in(dropped_trees, t))
+            continue;
+        for (auto& [k, v] : rows)
+            c.changes.push_back(change{t, k, std::move(v)});
+    }
+    m_layers.clear();
+    m_layers.emplace_back();
+    drop_snapshot();
+    lock_manager& locks = m_mgr.m_locks;
+    const uint64_t session = m_session;
+    if (c.changes.empty() && c.created.empty() && c.dropped.empty())
+    {
+        m_state = state::committed;
+        locks.release_transaction(session);
+        return done({}, 0);
+    }
+    m_state = state::committing;
+    std::weak_ptr<txn> self = weak_from_this();
+    txn_manager& mgr = m_mgr;
+    std::vector<db::commit> one;
+    one.push_back(std::move(c));
+    m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done](bool ok, std::vector<uint64_t> ts) {
+        // The locks go once the changes are applied, so a waiter sees them committed; also when the session left.
+        if (auto p = self.lock())
+            p->m_state = ok ? state::committed : state::rolled_back;
+        locks.release_transaction(session);
+        if (ok)
+            done({}, ts.empty() ? 0 : ts[0]);
+        else
+            done(err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space"), 0);
+        mgr.enforce_bound();
+    });
+}
+
+void txn::rollback()
+{
+    if (finished() || m_state == state::committing)
+        return;
+    m_layers.clear();
+    m_layers.emplace_back();
+    m_bytes = 0;
+    drop_snapshot();
+    m_state = state::rolled_back;
+    m_mgr.m_locks.cancel(m_session);
+    m_mgr.m_locks.release_transaction(m_session);
+}
+
+void txn::end_snapshot()
+{
+    drop_snapshot();
+    m_fatal = true;
+    if (m_state == state::active)
+        m_unreported = err_of("72000", "snapshot too old: the version store reached its bound");
+    // A statement waiting for a lock hears it now; then, as at any error, the changes and locks go.
+    m_mgr.m_locks.cancel(m_session);
+    m_state = state::aborted;
+    while (m_layers.size() > 1)
+        m_layers.pop_back();
+    m_layers[0] = layer{};
+    m_bytes = 0;
+    m_mgr.m_locks.release_transaction(m_session);
+}
+
+}   // namespace socketley::sql::db

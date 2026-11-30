@@ -1,0 +1,221 @@
+#pragma once
+// Transactions of a sql database (plan sqldb_P61 8.4): a transaction reads a snapshot (one published root) and keeps
+// its changes in a write set of savepoint layers above it; a writer locks the row first, then checks it against the
+// newest committed state (READ COMMITTED reads the newer row again, REPEATABLE READ ends with 40001); commit hands the
+// store one change list and releases the locks once it is applied.  The version store is bounded: past
+// store::retained_bound() the transaction holding the oldest snapshot is ended (72000).
+#include <cstdint>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "db_locks.h"
+#include "db_store.h"
+
+namespace socketley::sql::db
+{
+
+enum class isolation : uint8_t { read_committed, repeatable_read };
+
+// An error as the client sees it: a SQLSTATE and its message; empty for none.
+struct db_error
+{
+    std::string sqlstate;
+    std::string message;
+    explicit operator bool() const { return !sqlstate.empty(); }
+};
+
+// The isolation level a name gives ("read committed", "repeatable read", ...), as BEGIN, SET TRANSACTION,
+// default_transaction_isolation and a startup parameter name it; SERIALIZABLE is refused here, for all of them.
+bool isolation_of(std::string_view name, isolation& out, db_error& err);
+
+struct txn_options
+{
+    isolation level{isolation::read_committed};
+    bool read_only{false};
+    uint64_t lock_timeout_ms{0};   // 0 waits as long as it takes
+};
+
+class txn;
+
+class txn_manager
+{
+public:
+    struct options
+    {
+        uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes: a write set past it ends with 54000
+        std::function<uint64_t()> now_ms;           // the clock lock deadlines are set and checked against
+    };
+
+    txn_manager(store& s, lock_manager& l, options o);
+    txn_manager(const txn_manager&) = delete;
+    txn_manager& operator=(const txn_manager&) = delete;
+
+    // A transaction of `session`; it ends with commit() or rollback(), or as it goes.
+    std::shared_ptr<txn> begin(uint64_t session, const txn_options& o);
+
+    // Lock waits past their deadline end, and the version store's bound is kept; the owner calls it from its timer.
+    void tick();
+    // The oldest snapshot past the bound ends with 72000, then the next, until the store is within it.
+    void enforce_bound();
+
+    store& storage() { return m_store; }
+    lock_manager& locks() { return m_locks; }
+    uint64_t now() const { return m_opt.now_ms ? m_opt.now_ms() : 0; }
+    size_t live() const { return m_live.size(); }
+    uint64_t snapshots_ended() const { return m_ended; }
+
+private:
+    friend class txn;
+    store& m_store;
+    lock_manager& m_locks;
+    options m_opt;
+    uint64_t m_next{1};
+    uint64_t m_ended{0};
+    std::map<uint64_t, txn*> m_live;
+};
+
+// A merged scan: the transaction's own changes over its snapshot, in key order.
+class txn_cursor
+{
+public:
+    // The next key and row (valid until the next call); `wait` like the store's cursor.
+    step next(std::string_view& key, std::string_view& row);
+    void when_ready(std::function<void()> ready);
+
+private:
+    friend class txn;
+    std::map<std::string, std::optional<std::string>> m_own;
+    std::map<std::string, std::optional<std::string>>::const_iterator m_fwd;
+    std::map<std::string, std::optional<std::string>>::const_reverse_iterator m_rev;
+    std::unique_ptr<cursor> m_store;
+    bool m_reverse{false};
+    bool m_have{false}, m_store_end{false};
+    std::string m_key, m_row;
+};
+
+class txn : public std::enable_shared_from_this<txn>
+{
+public:
+    struct lock_outcome
+    {
+        enum class kind : uint8_t
+        {
+            ok,        // locked; `row` as the snapshot sees it
+            changed,   // READ COMMITTED: a newer commit changed it; `row` is the newest, to test the WHERE against again
+            gone,      // there is no such row (deleted by a newer commit under READ COMMITTED)
+            skipped,   // SKIP LOCKED found it locked
+            error,
+        } k{kind::ok};
+        std::string row;
+        db_error err;
+    };
+
+    txn(txn_manager& m, uint64_t id, uint64_t session, const txn_options& o);
+    ~txn();
+    txn(const txn&) = delete;
+    txn& operator=(const txn&) = delete;
+
+    uint64_t id() const { return m_id; }
+    uint64_t session() const { return m_session; }
+    isolation level() const { return m_opt.level; }
+    bool read_only() const { return m_opt.read_only; }
+    // An error ended what the transaction may do until ROLLBACK (or ROLLBACK TO a savepoint before it).
+    bool aborted() const { return m_state == state::aborted; }
+    bool finished() const { return m_state == state::committed || m_state == state::rolled_back; }
+    bool rolled_back() const { return m_state == state::rolled_back; }
+    uint64_t bytes() const { return m_bytes; }
+    uint64_t snapshot_ts() const { return m_snap.valid() ? m_snap.at().commit_ts : 0; }
+    void set_lock_timeout(uint64_t ms) { m_opt.lock_timeout_ms = ms; }
+
+    // A statement begins: READ COMMITTED takes a new snapshot, the first statement of REPEATABLE READ its only one.
+    db_error statement_begin();
+    // READ COMMITTED lets its snapshot go between statements, so it holds no versions while idle.
+    void statement_end();
+
+    // ── reading ──────────────────────────────────────────────────────────────
+    // The row under `key` as this transaction sees it: step::row with `row`, end, wait (then `ready`), or error, which
+    // read_error() then names.
+    step get(tree_id t, std::string_view key, std::string& row, std::function<void()> ready);
+    const db_error& read_error() const { return m_read_error; }
+    std::unique_ptr<txn_cursor> scan(tree_id t, std::string_view from, bool reverse);
+
+    // ── locking and writing ──────────────────────────────────────────────────
+    // Locks a row the statement found, for FOR UPDATE/SHARE or before it changes or deletes it.
+    void lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wait, std::function<void(lock_outcome)> done);
+    // A table lock in one of Postgres' modes, held to the transaction's end.
+    void lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<void(db_error)> done);
+    // Inserts a row under a key that must be free: locks the key, 23505 when a committed or own row holds it.
+    void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done);
+    // A unique index's check before its entry goes in: no entry with `prefix` (its key columns) is committed or own.
+    void check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done);
+    // The new row of a locked key, or its deletion; an index entry follows its row's lock.
+    db_error put(tree_id t, std::string_view key, std::string row);
+    db_error erase(tree_id t, std::string_view key);
+
+    // ── DDL ──────────────────────────────────────────────────────────────────
+    // A tree the transaction makes (a table, an index); it exists for others once the commit is applied.
+    tree_id create_tree();
+    db_error drop_tree(tree_id t);
+
+    // ── savepoints and the end ───────────────────────────────────────────────
+    db_error savepoint(std::string name);
+    db_error release(std::string_view name);
+    db_error rollback_to(std::string_view name);
+    // Commits; an aborted transaction rolls back instead (rolled_back() says so).  `commit_ts` is 0 when nothing was
+    // written.
+    void commit(std::function<void(db_error, uint64_t commit_ts)> done);
+    void rollback();
+
+private:
+    friend class txn_manager;
+    enum class state : uint8_t { active, aborted, committing, committed, rolled_back };
+    struct layer
+    {
+        std::string name;
+        std::map<tree_id, std::map<std::string, std::optional<std::string>, std::less<>>> rows;
+        std::vector<tree_id> created, dropped;
+        uint64_t bytes{0};
+    };
+
+    // An error that ends what the transaction may do; returned to the step that met it.
+    db_error fail(std::string sqlstate, std::string message);
+    void abort_level();
+    // 25P02 (or what ended it from outside, once) when the transaction cannot go on.
+    db_error usable();
+    db_error writable();
+    void take_snapshot();
+    void drop_snapshot();
+    uint32_t depth() const { return static_cast<uint32_t>(m_layers.size() - 1); }
+    const std::optional<std::string>* own(tree_id t, std::string_view key) const;
+    bool dropped(tree_id t) const;
+    db_error write(tree_id t, std::string_view key, std::optional<std::string> row);
+    uint64_t deadline() const;
+    lock_request request(lock_kind kind, tree_id t, std::string_view key, uint8_t mode, lock_wait wait) const;
+    void after_row_lock(tree_id t, std::string key, lock_wait wait, lock_status st, std::function<void(lock_outcome)> done);
+    void check_row(tree_id t, std::string key, std::function<void(lock_outcome)> done);
+    void read_at(snapshot& s, tree_id t, std::string key, std::function<void(step, std::string)> done);
+    void unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
+                     std::function<void(db_error)> done);
+    db_error lock_error(lock_status st, bool row);
+    // Ends the transaction from outside (72000): its snapshot goes at once, it cannot come back.
+    void end_snapshot();
+
+    txn_manager& m_mgr;
+    uint64_t m_id;
+    uint64_t m_session;
+    txn_options m_opt;
+    state m_state{state::active};
+    bool m_fatal{false};
+    db_error m_unreported;
+    db_error m_read_error;
+    snapshot m_snap;
+    std::vector<layer> m_layers;
+    uint64_t m_bytes{0};
+};
+
+}   // namespace socketley::sql::db
