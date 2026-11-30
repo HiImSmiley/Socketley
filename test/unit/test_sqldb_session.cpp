@@ -591,3 +591,22 @@ TEST_CASE("set-returning functions in the select list run in step per row as Pos
     CHECK(f.run(s, "SELECT lag(generate_series(1, 2)) OVER ()").state == "0A000");
     CHECK(f.run(s, "SELECT 1 FROM t GROUP BY 1 HAVING generate_series(1, 2) > 0").state == "0A000");
 }
+
+TEST_CASE("named arguments in the places pg_proc's names give them, skipped ones taking their defaults")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT make_interval(days => 3)").rows == rows{{"3 days"}});
+    CHECK(f.run(s, "SELECT make_interval(hours := 2, mins => 30)").rows == rows{{"02:30:00"}});
+    CHECK(f.run(s, "SELECT make_interval(1, days => 2)").rows == rows{{"1 year 2 days"}});
+    CHECK(f.run(s, "SELECT make_date(day => 29, month => 2, year => 2024)").rows == rows{{"2024-02-29"}});
+    CHECK(f.run(s, "SELECT jsonb_set('{\"a\": 1}', '{b}', '2', create_if_missing => false)").rows == rows{{"{\"a\": 1}"}});
+    CHECK(f.run(s, "SELECT regexp_replace('aaa', 'a', 'b', flags => 'g')").rows == rows{{"bbb"}});
+    CHECK(f.run(s, "SELECT regexp_replace(string => 'abc', pattern => 'b', replacement => 'X')").rows == rows{{"aXc"}});
+    auto bad = f.run(s, "SELECT make_interval(dayz => 3)");
+    CHECK(bad.state == "42883");
+    CHECK(bad.detail == "function make_interval(dayz => integer) does not exist");
+    CHECK(f.run(s, "SELECT make_interval(days => 1, days => 2)").state == "42601");
+    CHECK(f.run(s, "SELECT make_date(month => 2, day => 1)").state == "42883");
+}

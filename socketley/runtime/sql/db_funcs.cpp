@@ -2906,6 +2906,11 @@ std::vector<candidate> coercible(const std::vector<candidate>& cs, std::span<con
 
 }   // namespace
 
+const char* message_type_name(type_oid t)
+{
+    return type_name_of(t);
+}
+
 bool resolve_function(std::string_view name, std::span<const type_oid> args, resolved& out, db_error& e)
 {
     registry& r = reg();

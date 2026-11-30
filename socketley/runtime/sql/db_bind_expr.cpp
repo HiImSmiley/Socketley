@@ -577,6 +577,104 @@ bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr
     return true;
 }
 
+namespace
+{
+
+// pg_proc's proargnames and proargdefaults of the built-in functions that have them, one entry per signature whose
+// names differ (regexp_replace's flags and start); a default as its text and type.
+struct named_signature
+{
+    std::string_view name;
+    std::vector<std::string_view> params;
+    std::vector<std::pair<std::string_view, type_oid>> defaults;   // of the last parameters, in order
+};
+
+const std::vector<named_signature>& named_signatures()
+{
+    using namespace types;
+    static const std::vector<named_signature> v = {
+        {"make_interval", {"years", "months", "weeks", "days", "hours", "mins", "secs"},
+         {{"0", int4}, {"0", int4}, {"0", int4}, {"0", int4}, {"0", int4}, {"0", int4}, {"0.0", float8}}},
+        {"make_date", {"year", "month", "day"}, {}},
+        {"make_time", {"hour", "min", "sec"}, {}},
+        {"make_timestamp", {"year", "month", "mday", "hour", "min", "sec"}, {}},
+        {"make_timestamptz", {"year", "month", "mday", "hour", "min", "sec", "timezone"}, {}},
+        {"jsonb_set", {"jsonb_in", "path", "replacement", "create_if_missing"}, {{"true", bool_}}},
+        {"jsonb_insert", {"jsonb_in", "path", "replacement", "insert_after"}, {{"false", bool_}}},
+        {"regexp_count", {"string", "pattern", "start", "flags"}, {}},
+        {"regexp_instr", {"string", "pattern", "start", "N", "endoption", "flags", "subexpr"}, {}},
+        {"regexp_like", {"string", "pattern", "flags"}, {}},
+        {"regexp_match", {"string", "pattern", "flags"}, {}},
+        {"regexp_matches", {"string", "pattern", "flags"}, {}},
+        {"regexp_replace", {"string", "pattern", "replacement", "flags"}, {}},
+        {"regexp_replace", {"string", "pattern", "replacement", "start", "N", "flags"}, {}},
+        {"regexp_split_to_array", {"string", "pattern", "flags"}, {}},
+        {"regexp_split_to_table", {"string", "pattern", "flags"}, {}},
+        {"regexp_substr", {"string", "pattern", "start", "N", "flags", "subexpr"}, {}},
+    };
+    return v;
+}
+
+}   // namespace
+
+bool binder::named_args(const ast::func_call& f, std::vector<bound::expr_ptr>& args)
+{
+    const std::string name = f.name.last();
+    for (size_t i = 0; i < f.arg_names.size(); ++i)
+        for (size_t j = 0; j < i; ++j)
+            if (!f.arg_names[i].empty() && f.arg_names[i] == f.arg_names[j])
+                return fail("42601", "argument name \"" + f.arg_names[i] + "\" used more than once", f.args[i]->loc);
+    for (const named_signature& s : named_signatures())
+    {
+        if (s.name != name || f.args.size() > s.params.size())
+            continue;
+        std::vector<int> slot(s.params.size(), -1);
+        bool fits = true;
+        int last = -1;
+        for (size_t i = 0; i < f.args.size() && fits; ++i)
+        {
+            size_t at = i;
+            if (!f.arg_names[i].empty())
+            {
+                const auto it = std::find(s.params.begin(), s.params.end(), f.arg_names[i]);
+                fits = it != s.params.end() && slot[static_cast<size_t>(it - s.params.begin())] < 0;
+                at = fits ? static_cast<size_t>(it - s.params.begin()) : 0;
+            }
+            if (fits)
+            {
+                slot[at] = static_cast<int>(i);
+                last = std::max(last, static_cast<int>(at));
+            }
+        }
+        // The parameters before the last one given take their defaults; one without a default does not fit.
+        const size_t first_default = s.params.size() - s.defaults.size();
+        for (int i = 0; i <= last && fits; ++i)
+            fits = slot[static_cast<size_t>(i)] >= 0 || static_cast<size_t>(i) >= first_default;
+        if (!fits)
+            continue;
+        std::vector<bound::expr_ptr> in_order;
+        for (int i = 0; i <= last; ++i)
+        {
+            const auto k = static_cast<size_t>(i);
+            if (slot[k] >= 0)
+                in_order.push_back(std::move(args[static_cast<size_t>(slot[k])]));
+            else
+            {
+                const auto& [text, type] = s.defaults[k - first_default];
+                in_order.push_back(typed_constant(std::string(text), {type, -1}, f.loc));
+            }
+        }
+        args = std::move(in_order);
+        return true;
+    }
+    std::string sig;
+    for (size_t i = 0; i < args.size(); ++i)
+        sig += (i ? ", " : "") + (f.arg_names[i].empty() ? "" : f.arg_names[i] + " => ") +
+               std::string(message_type_name(args[i]->type.oid));
+    return fail("42883", "function " + name + "(" + sig + ") does not exist", f.loc,
+                "No function matches the given name and argument types. You might need to add explicit type casts.");
+}
+
 bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out)
 {
     const std::string name = f.name.last();
@@ -623,6 +721,10 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         args.push_back(std::move(b));
     }
     const bool srf_in_args = m_srfs != srfs_before;
+    // Named arguments in the places pg_proc's names give them, the parameters skipped taking their defaults.
+    if (std::any_of(f.arg_names.begin(), f.arg_names.end(), [](const std::string& n) { return !n.empty(); }) &&
+        !named_args(f, args))
+        return false;
     std::vector<type_oid> types_in;
     for (const auto& a : args)
         types_in.push_back(a->type.oid);
