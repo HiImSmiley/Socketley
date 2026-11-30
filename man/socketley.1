@@ -34114,6 +34114,16 @@ Default: 1, the indexes on.
 .IP
 Inherited by worker processes, which have no command line of their own.
 .TP
+.B SOCKETLEY_SQL_STATEMENT_HASH
+A test hook: a number other than 0 is the hash of every prepared statement's
+name on a server, so two statements of different text get the same name
+.BI sk_ hash
+and the pooler must tell them apart by their text
+.RB ( sk_\fIhash\fB_1 ...).
+Unset or 0 by default.
+.IP
+Inherited by worker processes, which have no command line of their own.
+.TP
 .B SOCKETLEY_STORAGE_DOC_FAULT
 A test hook that makes a sharded storage runtime drop one phase of a bucket
 document change.

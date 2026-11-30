@@ -230,6 +230,8 @@ inline constexpr setting table[] = {
      "producer.id.expiration.ms for a test: a producer silent this long is forgotten"},
     {"SOCKETLEY_STREAM_OFFSETS_RETENTION_MS", kind::number, audience::test, 1000, 604800000, "604800000",
      "offsets.retention.minutes for a test: the offsets of a group empty this long are dropped"},
+    {"SOCKETLEY_SQL_STATEMENT_HASH", kind::number, audience::test, 0, no_max, "0",
+     "a fixed hash for every prepared statement's server name, so a test makes two statements' names collide"},
     {"SOCKETLEY_STORAGE_DOC_FAULT", kind::text, audience::test, 0, 0, "none",
      "a directory of files that stop a shard at a phase of a document change"},
     {"SOCKETLEY_STORAGE_SEARCH_INDEX", kind::number, audience::test, 0, 1, "1",

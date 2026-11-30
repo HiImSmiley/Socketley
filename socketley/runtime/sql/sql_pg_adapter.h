@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <list>
 #include <map>
 #include <memory>
@@ -25,26 +26,26 @@ inline constexpr size_t pg_max_prepared = 500;            // statements kept per
 inline constexpr size_t pg_max_client_statements = 5000;  // named statements one client may hold
 inline constexpr size_t pg_max_params = 200;              // session parameters one client may carry
 
-// Messages from bytes that arrive in pieces: a whole message is handed over as one view, assembled only when it
-// crosses a buffer's end; a DataRow or CopyData that crosses one is handed over piece by piece instead.
+// Messages from the bytes a connection holds: a whole message is handed over as one view and consumed, one not
+// whole yet is left for the core to hand in again with more; a DataRow or CopyData that is not whole yet is handed
+// over and consumed piece by piece instead, so no row is ever held whole.
 class pg_framer
 {
 public:
     struct sink
     {
         virtual ~sink() = default;
-        // A whole message, head included; false stops the feed.
+        // A whole message, head included; false stops the feed after it.
         virtual bool message(char type, std::string_view whole) = 0;
         // A piece of a streamed message, the head in the first; `last` with its end.
         virtual bool piece(char type, std::string_view bytes, bool first, bool last) = 0;
     };
-    // False for a broken head or a message over pg_max_message that cannot be streamed.
-    bool feed(std::string_view in, sink& s);
-    bool idle() const { return m_partial.empty() && m_stream_left == 0; }
+    // The bytes of `in` consumed; `bad` for a broken head or a message over pg_max_message that cannot be streamed.
+    size_t feed(std::string_view in, sink& s, bool& bad);
+    bool idle() const { return m_stream_left == 0; }
     void clear();
 
 private:
-    std::string m_partial;
     size_t m_stream_left{0};
     char m_stream_type{0};
 };
@@ -59,7 +60,7 @@ public:
     pg_client_session(pg_adapter& a, client_core& core);
     ~pg_client_session() override;
 
-    void client_bytes(std::string_view bytes) override;
+    size_t client_bytes(std::string_view bytes) override;
     void accepted(std::string_view cancel_key) override;
     void bound(server_session& server) override;
     void unbound() override;
@@ -87,8 +88,7 @@ private:
     };
     struct statement
     {
-        std::string server_name;   // sk_<hash of text and types>
-        std::string query, types;
+        std::string query, types, normalized;
         uint16_t type_count{0};
         noted info;
         statement_facts facts() const
@@ -98,15 +98,16 @@ private:
             f.kind = info.kind;
             f.read_only = info.read_only;
             f.begins_tx = info.begins_tx;
+            f.normalized = normalized;
             return f;
         }
     };
-    enum class note : uint8_t { want, forward };
+
 
     bool message(char type, std::string_view whole) override;
     bool piece(char type, std::string_view bytes, bool first, bool last) override;
 
-    void startup_bytes(std::string_view bytes);
+    size_t startup_bytes(std::string_view bytes);
     bool startup_packet(std::string_view packet);
     void begin_auth();
     void auth_message(std::string_view body);
@@ -117,11 +118,15 @@ private:
     // A message once signed in: kept until a server is bound, or forwarded.
     bool statement_message(char type, std::string_view whole);
     void forward(char type, std::string_view whole);
-    noted note_statement(std::string_view text, note how);
+    // The lexer's facts of `text`, its views valid until the next statement.
+    noted facts_of(std::string_view text, statement_facts& f, statement_info& info);
+    // A statement forwarded while bound, judged and told the core; false when it was refused instead.
+    bool judged_forward(std::string_view text, bool drop_to_sync, noted& n, statement_info& info);
+    void refuse_unbound(char type, std::string_view text);
+    void refuse_bound(std::string_view text, bool drop_to_sync);
     void hold(std::string_view whole);
     void answer_locally(char type);
 
-    std::string server_name_of(std::string_view query, std::string_view types) const;
     void apply_sets(const statement_info& info);
     void send_error(failure f, std::string_view detail, bool fatal);
 
@@ -130,7 +135,6 @@ private:
     pg_server_session* m_server{nullptr};
     phase m_phase{phase::startup};
     tx_state m_tx{tx_state::idle};
-    std::string m_in;            // a startup packet not whole yet
     pg_framer m_framer;
     uint32_t m_version{pg::version_3_0};
     std::string m_user, m_database, m_application;
@@ -142,6 +146,8 @@ private:
     std::string m_held;
     bool m_waiting{false};
     bool m_skip_to_sync{false};
+    bool m_drop_to_sync{false};
+    std::string m_normalized;
     bool m_held_tx_end{false};
     // Session parameters as SET would set them (name lower-cased, value as SQL), their values at the last idle
     // ReadyForQuery, and the startup's, which RESET returns to.
@@ -162,8 +168,9 @@ public:
     pg_server_session(pg_adapter& a, server_core& core);
     ~pg_server_session() override;
 
-    void start(std::string_view user, std::string_view database, std::string_view password) override;
-    void server_bytes(std::string_view bytes) override;
+    void start(std::string_view user, std::string_view database, std::string_view password,
+               std::string_view variant) override;
+    size_t server_bytes(std::string_view bytes) override;
     void reset() override;
     void abort_tx() override;
     std::string cancel_request(std::string_view key) const override;
@@ -176,11 +183,12 @@ public:
     enum class what : uint8_t { parse, bind, describe_s, describe_p, execute, close, sync, query, function, flush };
     enum class purpose : uint8_t { client, catch_up, prepend, evict, discard, rollback, sync_after_abort, core };
     // An answer the client's message (or the pooler's own) is owed; `synth` for one made here when its turn comes.
-    void expect(what w, purpose p, std::string name = {}, bool synth = false);
-    // Whether the server holds the prepared statement, marking it used; and that it now does (or does not).
-    bool has_prepared(const std::string& name);
+    // `rewrite` replaces the text of the error the answer is with the pooler's own (a refused statement's).
+    void expect(what w, purpose p, std::string name = {}, bool synth = false, std::string rewrite = {});
+    // The server's name for a statement of `query` and `types` with `hash`, and whether the server holds it.
+    std::string name_for(uint64_t hash, std::string_view query, std::string_view types, bool& present);
     // The statement to close first, when keeping one more would pass pg_max_prepared; empty otherwise.
-    std::string add_prepared(const std::string& name);
+    std::string add_prepared(const std::string& name, std::string_view query, std::string_view types);
     void forget_prepared(const std::string& name);
     std::map<std::string, std::string>& params() { return m_set; }
     bool idle_queue() const { return m_expect.empty(); }
@@ -195,6 +203,12 @@ private:
         bool synth{false};
         uint8_t stage{0};
         std::string name;
+        std::string rewrite;
+    };
+    struct prepared
+    {
+        std::list<std::string>::iterator at;
+        std::string query, types;
     };
 
     bool message(char type, std::string_view whole) override;
@@ -230,7 +244,7 @@ private:
     // The session parameters this connection holds as clients set them, and its prepared statements, newest first.
     std::map<std::string, std::string> m_set;
     std::list<std::string> m_lru;
-    std::unordered_map<std::string, std::list<std::string>::iterator> m_prepared;
+    std::unordered_map<std::string, prepared> m_prepared;
     bool m_streaming_pass{false};
 };
 
@@ -252,6 +266,9 @@ public:
     // The ParameterStatus messages the last server sent at its sign-in, for a client signing in before it is bound.
     void remember_parameters(std::string_view bytes) { m_server_params.assign(bytes); }
     std::string_view server_parameters() const { return m_server_params; }
+    // The hash a prepared statement's server name is made of; tests force collisions with the override.
+    uint64_t statement_hash(std::string_view query, std::string_view types) const;
+    std::function<uint64_t(std::string_view, std::string_view)> m_hash_override;
     // The process's secret an unknown user's stand-in SCRAM credential is made from.
     std::string_view stand_in_secret() const { return m_stand_in; }
     struct call

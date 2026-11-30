@@ -8,6 +8,7 @@
 #include "../../shared/sql/sql_lex.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/random_id.h"
+#include "../../shared/util/settings.h"
 #include "../../shared/util/xxhash.h"
 
 namespace socketley::sql
@@ -152,96 +153,56 @@ bool statement_kind(char k) { return k == 'S'; }
 
 void pg_framer::clear()
 {
-    m_partial.clear();
-    m_partial.shrink_to_fit();
     m_stream_left = 0;
 }
 
-bool pg_framer::feed(std::string_view in, sink& s)
+size_t pg_framer::feed(std::string_view in, sink& s, bool& bad)
 {
     // DataRow and CopyData may be large and are never looked into whole.
     const auto streamed = [](char t) { return t == 'D' || t == 'd'; };
-    while (!in.empty())
+    bad = false;
+    size_t used = 0;
+    while (used < in.size())
     {
+        const std::string_view rest = in.substr(used);
         if (m_stream_left)
         {
-            const size_t take = in.size() < m_stream_left ? in.size() : m_stream_left;
+            const size_t take = rest.size() < m_stream_left ? rest.size() : m_stream_left;
             m_stream_left -= take;
-            const bool go = s.piece(m_stream_type, in.substr(0, take), false, m_stream_left == 0);
-            in.remove_prefix(take);
-            if (!go)
-                return true;
+            used += take;
+            if (!s.piece(m_stream_type, rest.substr(0, take), false, m_stream_left == 0))
+                return used;
             continue;
         }
-        if (!m_partial.empty())
-        {
-            if (m_partial.size() < pg::head_size)
-            {
-                const size_t take = std::min(pg::head_size - m_partial.size(), in.size());
-                m_partial.append(in.substr(0, take));
-                in.remove_prefix(take);
-                if (m_partial.size() < pg::head_size)
-                    return true;
-            }
-            const auto h = pg::peek(m_partial);
-            if (!h || h->len < 4)
-                return false;
-            if (streamed(h->type) && h->total() > m_partial.size())
-            {
-                m_stream_type = h->type;
-                m_stream_left = h->total() - m_partial.size();
-                std::string head = std::move(m_partial);
-                m_partial.clear();
-                if (!s.piece(h->type, head, true, false))
-                    return true;
-                continue;
-            }
-            if (h->total() > pg_max_message)
-                return false;
-            const size_t need = h->total() - m_partial.size();
-            const size_t take = std::min(need, in.size());
-            m_partial.append(in.substr(0, take));
-            in.remove_prefix(take);
-            if (m_partial.size() < h->total())
-                return true;
-            std::string whole = std::move(m_partial);
-            m_partial.clear();
-            if (!s.message(h->type, whole))
-                return true;
-            continue;
-        }
-        if (in.size() < pg::head_size)
-        {
-            m_partial.assign(in);
-            return true;
-        }
-        const auto h = pg::peek(in);
+        if (rest.size() < pg::head_size)
+            return used;
+        const auto h = pg::peek(rest);
         if (!h || h->len < 4)
-            return false;
-        if (in.size() >= h->total())
         {
-            const std::string_view whole = in.substr(0, h->total());
-            in.remove_prefix(h->total());
-            if (!s.message(h->type, whole))
-                return true;
+            bad = true;
+            return used;
+        }
+        if (rest.size() >= h->total())
+        {
+            used += h->total();
+            if (!s.message(h->type, rest.substr(0, h->total())))
+                return used;
             continue;
         }
         if (streamed(h->type))
         {
             m_stream_type = h->type;
-            m_stream_left = h->total() - in.size();
-            const std::string_view first = in;
-            in = {};
-            s.piece(h->type, first, true, false);
-            return true;
+            m_stream_left = h->total() - rest.size();
+            used += rest.size();
+            s.piece(h->type, rest, true, false);
+            return used;
         }
+        // The rest of the message is the core's to keep until more arrives.
         if (h->total() > pg_max_message)
-            return false;
-        m_partial.reserve(h->total());
-        m_partial.assign(in);
-        return true;
+            bad = true;
+        return used;
     }
-    return true;
+    return used;
 }
 
 // ── the client's side ───────────────────────────────────────────────────────
@@ -255,96 +216,86 @@ pg_client_session::~pg_client_session()
         m_server->detach();
 }
 
-void pg_client_session::client_bytes(std::string_view bytes)
+size_t pg_client_session::client_bytes(std::string_view bytes)
 {
     pg_adapter::call guard(m_adapter);
+    size_t used = 0;
+    while (m_phase == phase::startup && used < bytes.size())
+    {
+        const size_t n = startup_bytes(bytes.substr(used));
+        if (n == 0)
+            return used;
+        used += n;
+    }
     if (m_phase == phase::closed)
-        return;
-    if (m_phase == phase::startup)
-        return startup_bytes(bytes);
-    if (!m_framer.feed(bytes, *this))
+        return bytes.size();
+    if (used == bytes.size() || m_phase == phase::startup)
+        return used;
+    bool bad = false;
+    used += m_framer.feed(bytes.substr(used), *this, bad);
+    if (bad && m_phase != phase::closed)
     {
         send_error(failure::protocol_violation, "a message with a broken length", true);
+        m_phase = phase::closed;
         m_core.violation("a message with a broken length");
     }
+    return m_phase == phase::closed ? bytes.size() : used;
 }
 
-void pg_client_session::startup_bytes(std::string_view bytes)
+size_t pg_client_session::startup_bytes(std::string_view in)
 {
-    std::string_view in = bytes;
-    if (!m_in.empty())
-    {
-        m_in.append(bytes);
-        in = m_in;
-    }
-    uint32_t len = 0;
     const pg::first_packet kind = pg::classify(in);
     if (kind == pg::first_packet::direct_tls)
     {
-        // Postgres 17's sslnegotiation=direct: the ClientHello is these bytes, the startup comes in TLS after it.
-        const std::string hello(in);
-        m_in.clear();
+        // Postgres 17's sslnegotiation=direct: the ClientHello stays where it is and becomes the handshake.
         m_direct_tls = true;
-        if (m_core.is_tls() || !m_core.tls_available() || !m_core.start_tls(hello))
+        if (m_core.is_tls() || !m_core.tls_available() || !m_core.start_tls({}))
         {
             m_phase = phase::closed;
             m_core.violation("direct TLS on a runtime without TLS");
+            return in.size();
         }
-        return;
+        return 0;
     }
     if (kind == pg::first_packet::need_more)
-    {
-        if (m_in.empty())
-            m_in.assign(bytes);
-        return;
-    }
+        return 0;
     if (kind == pg::first_packet::bad)
     {
         m_phase = phase::closed;
-        m_in.clear();
-        return m_core.violation("not a Postgres startup packet");
+        m_core.violation("not a Postgres startup packet");
+        return in.size();
     }
-    len = pg::startup_length(in);
+    const uint32_t len = pg::startup_length(in);
     if (in.size() < len)
-    {
-        if (m_in.empty())
-            m_in.assign(bytes);
-        return;
-    }
+        return 0;
     const std::string_view packet = in.substr(0, len);
     const std::string_view after = in.substr(len);
     switch (kind)
     {
     case pg::first_packet::ssl_request:
-    {
         // CVE-2021-23214: bytes behind an SSLRequest were sent before the handshake and are no one's to trust.
         if (!after.empty())
         {
             m_phase = phase::closed;
-            m_in.clear();
-            return m_core.violation("bytes after an SSLRequest");
+            m_core.violation("bytes after an SSLRequest");
+            return in.size();
         }
-        m_in.clear();
         if (m_core.is_tls() || !m_core.tls_available())
         {
             m_core.to_client("N");
-            return;
+            return len;
         }
-        m_core.to_client("S");
-        if (!m_core.start_tls({}))
+        if (!m_core.start_tls("S"))
         {
             m_phase = phase::closed;
             m_core.violation("TLS could not begin");
+            return in.size();
         }
-        return;
-    }
+        return len;
     case pg::first_packet::gssenc_request:
         // No GSSAPI encryption here: the client falls back to TLS or the clear.
-        m_in.clear();
         m_core.to_client("N");
-        if (!after.empty())
-            startup_bytes(std::string(after));
-        return;
+        return len;
     case pg::first_packet::cancel:
     {
         pg::cancel_view c;
@@ -355,22 +306,17 @@ void pg_client_session::startup_bytes(std::string_view bytes)
             key.append(c.secret);
             m_core.cancel(key);
         }
-        m_in.clear();
         m_phase = phase::closed;
-        return m_core.quit();
+        m_core.quit();
+        return in.size();
     }
     case pg::first_packet::startup:
-    {
-        const std::string rest(after);
-        const bool ok = startup_packet(packet);
-        m_in.clear();
-        if (ok && !rest.empty())
-            client_bytes(rest);
-        return;
-    }
+        startup_packet(packet);
+        return m_phase == phase::closed ? in.size() : len;
     default:
         break;
     }
+    return in.size();
 }
 
 bool pg_client_session::startup_packet(std::string_view packet)
@@ -719,6 +665,13 @@ bool pg_client_session::statement_message(char type, std::string_view whole)
         m_core.quit();
         return false;
     }
+    // A refused statement's server answers the Sync already: up to it and with it, nothing goes on.
+    if (m_drop_to_sync)
+    {
+        if (type == 'S')
+            m_drop_to_sync = false;
+        return true;
+    }
     if (m_skip_to_sync)
     {
         if (type == 'S' || type == 'Q')
@@ -767,39 +720,58 @@ bool pg_client_session::statement_message(char type, std::string_view whole)
             return true;
         }
     }
-    hold(whole);
-    if (type == 'Q')
-        m_held_tx_end = true;
     std::string_view text;
     pg::parse_view p;
     pg::bind_view b;
-    m_noted_held = true;
+    statement_facts f;
+    statement_info info;
+    bool judged = false;
     if (type == 'Q' && pg::read_query(body, text))
-        note_statement(text, note::want);
-    else if (type == 'P' && pg::read_parse(body, p))
-        note_statement(p.query, note::want);
-    else
     {
-        statement_facts f;
-        if (type == 'B' && pg::read_bind(body, b))
-            if (const auto it = m_statements.find(std::string(b.statement)); it != m_statements.end())
-                f = it->second.facts();
-        m_waiting = true;
-        m_core.want_server(f);
+        facts_of(text, f, info);
+        judged = true;
     }
+    else if (type == 'P' && pg::read_parse(body, p))
+    {
+        facts_of(p.query, f, info);
+        judged = true;
+    }
+    else if (type == 'B' && pg::read_bind(body, b))
+    {
+        if (const auto it = m_statements.find(std::string(b.statement)); it != m_statements.end())
+        {
+            f = it->second.facts();
+            judged = true;
+        }
+    }
+    if (judged)
+    {
+        const judgement j = m_core.judge(f);
+        if (j.refuse)
+        {
+            refuse_unbound(type, j.text);
+            return m_phase != phase::closed;
+        }
+    }
+    hold(whole);
+    if (type == 'Q')
+        m_held_tx_end = true;
+    // The first kept statement is told the core by want_server, and not again when it is forwarded.
+    m_noted_held = true;
+    m_waiting = true;
+    m_core.want_server(f);
     return m_phase != phase::closed;
 }
 
-pg_client_session::noted pg_client_session::note_statement(std::string_view text, note how)
+pg_client_session::noted pg_client_session::facts_of(std::string_view text, statement_facts& f, statement_info& info)
 {
-    statement_info info;
     analyze(text, dialect::postgres, info);
     noted n;
     n.fingerprint = info.fingerprint;
     n.kind = static_cast<uint8_t>(info.first);
     n.read_only = (info.read_only_candidate && !info.has_volatile_call) || info.begin_read_only;
     n.begins_tx = info.first == kind::begin;
-    statement_facts f;
+    f = statement_facts{};
     f.fingerprint = n.fingerprint;
     f.text = text;
     f.kind = n.kind;
@@ -821,31 +793,54 @@ pg_client_session::noted pg_client_session::note_statement(std::string_view text
     }
     f.tables = m_tables;
     f.hint = info.hint;
-    if (how == note::want)
-    {
-        m_waiting = true;
-        m_core.want_server(f);
-        return n;
-    }
-    apply_sets(info);
-    // The first kept statement was told the core with want_server already.
-    if (how == note::forward && !m_noted_held)
-        m_core.statement(f);
-    m_noted_held = false;
+    m_normalized = info.unanalysed ? std::string() : normalize(text, dialect::postgres);
+    f.normalized = m_normalized;
     return n;
 }
 
-std::string pg_client_session::server_name_of(std::string_view query, std::string_view types) const
+bool pg_client_session::judged_forward(std::string_view text, bool drop_to_sync, noted& n, statement_info& info)
 {
-    // The exact text and types, never the normalised fingerprint: SELECT 1 and SELECT 2 are two statements.
-    const uint64_t h = socketley::xxhash::xxh64(query.data(), query.size(), types.size()) ^
-                       socketley::xxhash::xxh64(types.data(), types.size(), 0x736b);
-    char name[3 + 16 + 1];
-    std::memcpy(name, "sk_", 3);
-    for (int i = 0; i < 16; ++i)
-        name[3 + i] = "0123456789abcdef"[(h >> (60 - 4 * i)) & 0xf];
-    name[19] = 0;
-    return name;
+    statement_facts f;
+    n = facts_of(text, f, info);
+    // The first kept statement was judged and told the core with want_server already.
+    if (m_noted_held)
+    {
+        m_noted_held = false;
+        apply_sets(info);
+        return true;
+    }
+    const judgement j = m_core.judge(f);
+    if (j.refuse)
+    {
+        refuse_bound(j.text, drop_to_sync);
+        return false;
+    }
+    apply_sets(info);
+    m_core.statement(f);
+    return true;
+}
+
+void pg_client_session::refuse_unbound(char type, std::string_view text)
+{
+    // No server is bound and nothing is owed: the pooler answers, and for an extended message at the next Sync.
+    m_out.clear();
+    pg::build_error(m_out, "ERROR", pg::sqlstate::insufficient_privilege, text.empty() ? "refused by the pooler's rules" : text);
+    if (type == 'Q')
+        pg::build_ready(m_out, m_tx == tx_state::failed ? 'E' : m_tx == tx_state::in_tx ? 'T' : 'I');
+    else
+        m_skip_to_sync = true;
+    m_core.to_client(m_out);
+}
+
+void pg_client_session::refuse_bound(std::string_view text, bool drop_to_sync)
+{
+    // The server must stand where the client does after the error: it runs a statement that surely fails, whose
+    // error the pooler rewords as the rule's.
+    m_server->expect(pg_server_session::what::query, pg_server_session::purpose::client, {}, false,
+                     text.empty() ? std::string("refused by the pooler's rules") : std::string(text));
+    m_core.to_server(pg::build_query(m_adapter.scratch(),
+                                     "DO $$BEGIN RAISE EXCEPTION 'socketley refused' USING ERRCODE = '42501'; END$$"));
+    m_drop_to_sync = drop_to_sync;
 }
 
 void pg_client_session::apply_sets(const statement_info& info)
@@ -893,26 +888,32 @@ void pg_client_session::forward(char type, std::string_view whole)
     const std::string_view body = whole.substr(pg::head_size);
     using w = pg_server_session::what;
     using p = pg_server_session::purpose;
-    // A prepared statement the server lacks is parsed there first, its ParseComplete swallowed.
+    // The server's name of a client's statement; one the server lacks is parsed there first, its ParseComplete
+    // swallowed.
     const auto ensure = [&](const statement& st) {
-        if (srv.has_prepared(st.server_name))
-            return;
-        const std::string evict = srv.add_prepared(st.server_name);
+        bool present = false;
+        const std::string name = srv.name_for(m_adapter.statement_hash(st.query, st.types), st.query, st.types, present);
+        if (present)
+            return name;
+        const std::string evict = srv.add_prepared(name, st.query, st.types);
         if (!evict.empty())
         {
             srv.expect(w::close, p::evict, evict);
             m_core.to_server(pg::build_close(a, 'S', evict));
         }
-        srv.expect(w::parse, p::prepend, st.server_name);
-        m_core.to_server(pg::build_parse(a, st.server_name, st.query, st.types, st.type_count));
+        srv.expect(w::parse, p::prepend, name);
+        m_core.to_server(pg::build_parse(a, name, st.query, st.types, st.type_count));
+        return name;
     };
     switch (type)
     {
     case 'Q':
     {
         std::string_view text;
-        if (pg::read_query(body, text))
-            note_statement(text, note::forward);
+        noted n;
+        statement_info info;
+        if (pg::read_query(body, text) && !judged_forward(text, false, n, info))
+            return;
         srv.expect(w::query, p::client);
         m_core.to_server(whole);
         return;
@@ -922,7 +923,10 @@ void pg_client_session::forward(char type, std::string_view whole)
         pg::parse_view pv;
         if (!pg::read_parse(body, pv))
             break;
-        const noted n = note_statement(pv.query, note::forward);
+        noted n;
+        statement_info info;
+        if (!judged_forward(pv.query, true, n, info))
+            return;
         if (pv.name.empty())
         {
             srv.expect(w::parse, p::client);
@@ -937,20 +941,22 @@ void pg_client_session::forward(char type, std::string_view whole)
             return;
         }
         statement st;
-        st.server_name = server_name_of(pv.query, pv.param_types);
         st.query = std::string(pv.query);
         st.types = std::string(pv.param_types);
         st.type_count = pv.param_count;
         st.info = n;
-        const std::string sk = st.server_name;
+        st.normalized = m_normalized;
         m_statements[std::string(pv.name)] = std::move(st);
-        if (srv.has_prepared(sk))
+        bool present = false;
+        const std::string sk =
+            srv.name_for(m_adapter.statement_hash(pv.query, pv.param_types), pv.query, pv.param_types, present);
+        if (present)
         {
             // The server has it from this or another client: the ParseComplete is made here, in its turn.
             srv.expect(w::parse, p::client, {}, true);
             return;
         }
-        const std::string evict = srv.add_prepared(sk);
+        const std::string evict = srv.add_prepared(sk, pv.query, pv.param_types);
         if (!evict.empty())
         {
             srv.expect(w::close, p::evict, evict);
@@ -972,15 +978,19 @@ void pg_client_session::forward(char type, std::string_view whole)
             return;
         }
         const auto it = m_statements.find(std::string(bv.statement));
-        // A name this client never prepared is sent as one no server holds, never as another client's.
-        const std::string sk = it == m_statements.end() ? std::string("sk_unknown") : it->second.server_name;
         if (it != m_statements.end())
         {
-            ensure(it->second);
             if (!m_noted_held)
+            {
+                const judgement j = m_core.judge(it->second.facts());
+                if (j.refuse)
+                    return refuse_bound(j.text, true);
                 m_core.statement(it->second.facts());
+            }
             m_noted_held = false;
         }
+        // A name this client never prepared is sent as one no server holds, never as another client's.
+        const std::string sk = it == m_statements.end() ? std::string("sk_unknown") : ensure(it->second);
         srv.expect(w::bind, p::client);
         const std::string_view rest = body.substr(bv.rest_at);
         m_core.to_server(pg::build_bind_head(a, bv.portal, sk, rest.size()));
@@ -1008,9 +1018,7 @@ void pg_client_session::forward(char type, std::string_view whole)
             srv.expect(w::close, p::client, {}, true);
             return;
         }
-        const std::string sk = it == m_statements.end() ? std::string("sk_unknown") : it->second.server_name;
-        if (it != m_statements.end())
-            ensure(it->second);
+        const std::string sk = it == m_statements.end() ? std::string("sk_unknown") : ensure(it->second);
         srv.expect(w::describe_s, p::client);
         m_core.to_server(pg::build_describe(a, 'S', sk));
         return;
@@ -1073,7 +1081,9 @@ void pg_client_session::bound(server_session& server)
     m_held_tx_end = false;
     // The kept messages are whole, so the framer takes them as they are.
     pg_framer replay;
-    if (!replay.feed(held, *this))
+    bool bad = false;
+    replay.feed(held, *this, bad);
+    if (bad)
         m_core.violation("kept bytes did not frame");
 }
 
@@ -1109,12 +1119,23 @@ pg_server_session::~pg_server_session()
         m_client->server_gone();
 }
 
-void pg_server_session::start(std::string_view user, std::string_view database, std::string_view password)
+void pg_server_session::start(std::string_view user, std::string_view database, std::string_view password,
+                              std::string_view variant)
 {
     pg_adapter::call guard(m_adapter);
+    (void)variant;
     m_user = std::string(user);
     m_database = std::string(database);
     m_password = std::string(password);
+    // TLS to a server comes with --databases' sslmode (P2); until then tls_wanted() says no.
+    if (m_core.tls_wanted())
+    {
+        m_phase = phase::ssl;
+        std::string out;
+        pg::build_ssl_request(out);
+        m_core.to_server(out);
+        return;
+    }
     send_startup();
 }
 
@@ -1133,30 +1154,36 @@ void pg_server_session::fail(failure f, std::string_view why)
     m_core.failed(f, why);
 }
 
-void pg_server_session::server_bytes(std::string_view bytes)
+size_t pg_server_session::server_bytes(std::string_view bytes)
 {
     pg_adapter::call guard(m_adapter);
     if (m_phase == phase::failed)
-        return;
+        return bytes.size();
+    size_t used = 0;
     if (m_phase == phase::ssl)
     {
         if (bytes.empty())
-            return;
-        const char answer = bytes[0];
-        // d9f6ee321's rule: a server that will not speak TLS gets nothing in the clear when TLS is required.
-        if (bytes.size() > 1)
-            return fail(failure::protocol_violation, "bytes after the server's answer to SSLRequest");
-        if (answer == 'S')
+            return 0;
+        used = 1;
+        if (bytes[0] != 'S')
         {
-            if (!m_core.start_tls())
-                return fail(failure::no_server, "TLS to the server could not begin");
-            return send_startup();
+            fail(failure::no_server, "the server does not speak TLS, which this pooler requires of it");
+            return bytes.size();
         }
-
-        return fail(failure::no_server, "the server does not speak TLS, which this pooler requires of it");
+        if (!m_core.start_tls())
+        {
+            fail(failure::no_server, "TLS to the server could not begin");
+            return bytes.size();
+        }
+        send_startup();
+        // What follows the 'S' is the handshake, the core's.
+        return used;
     }
-    if (!m_framer.feed(bytes, *this))
+    bool bad = false;
+    used += m_framer.feed(bytes, *this, bad);
+    if (bad)
         fail(failure::protocol_violation, "the server sent a message with a broken length");
+    return m_phase == phase::failed ? bytes.size() : used;
 }
 
 bool pg_server_session::auth_message(char type, std::string_view body)
@@ -1278,23 +1305,40 @@ bool pg_server_session::auth_message(char type, std::string_view body)
     return true;
 }
 
-void pg_server_session::expect(what w, purpose p, std::string name, bool synth)
+void pg_server_session::expect(what w, purpose p, std::string name, bool synth, std::string rewrite)
 {
-    m_expect.push_back({w, p, synth, 0, std::move(name)});
+    m_expect.push_back({w, p, synth, 0, std::move(name), std::move(rewrite)});
     if (synth && m_expect.size() == 1)
         drain_synth();
 }
 
-bool pg_server_session::has_prepared(const std::string& name)
+std::string pg_server_session::name_for(uint64_t hash, std::string_view query, std::string_view types, bool& present)
 {
-    const auto it = m_prepared.find(name);
-    if (it == m_prepared.end())
-        return false;
-    m_lru.splice(m_lru.begin(), m_lru, it->second);
-    return true;
+    // sk_<hash>, and sk_<hash>_<n> for another text with the same hash: the hash groups, the text decides.
+    char base[3 + 16 + 1];
+    std::memcpy(base, "sk_", 3);
+    for (int i = 0; i < 16; ++i)
+        base[3 + i] = "0123456789abcdef"[(hash >> (60 - 4 * i)) & 0xf];
+    base[19] = 0;
+    for (unsigned n = 0;; ++n)
+    {
+        std::string name = n == 0 ? std::string(base) : std::string(base) + "_" + std::to_string(n);
+        const auto it = m_prepared.find(name);
+        if (it == m_prepared.end())
+        {
+            present = false;
+            return name;
+        }
+        if (it->second.query == query && it->second.types == types)
+        {
+            m_lru.splice(m_lru.begin(), m_lru, it->second.at);
+            present = true;
+            return name;
+        }
+    }
 }
 
-std::string pg_server_session::add_prepared(const std::string& name)
+std::string pg_server_session::add_prepared(const std::string& name, std::string_view query, std::string_view types)
 {
     std::string evict;
     if (m_prepared.size() >= pg_max_prepared && !m_lru.empty())
@@ -1304,7 +1348,7 @@ std::string pg_server_session::add_prepared(const std::string& name)
         m_lru.pop_back();
     }
     m_lru.push_front(name);
-    m_prepared[name] = m_lru.begin();
+    m_prepared[name] = prepared{m_lru.begin(), std::string(query), std::string(types)};
     return evict;
 }
 
@@ -1313,7 +1357,7 @@ void pg_server_session::forget_prepared(const std::string& name)
     const auto it = m_prepared.find(name);
     if (it == m_prepared.end())
         return;
-    m_lru.erase(it->second);
+    m_lru.erase(it->second.at);
     m_prepared.erase(it);
 }
 
@@ -1438,7 +1482,15 @@ bool pg_server_session::answer(char type, std::string_view whole)
         // The pooler's own statement failing for the client's sake (a catch-up SET, a prepended Parse) is the
         // client's error to read; a reset's or a rollback's is no one's.
         const bool for_client = e.p == purpose::client || e.p == purpose::catch_up || e.p == purpose::prepend;
-        pass(whole, !for_client);
+        if (!e.rewrite.empty() && for_client && m_client)
+        {
+            // The statement the pooler sent for a refused one failed as meant: the client reads the rule's words.
+            std::string out;
+            pg::build_error(out, "ERROR", pg::sqlstate::insufficient_privilege, e.rewrite);
+            m_core.to_client(out);
+        }
+        else
+            pass(whole, !for_client);
         if (m_client && for_client)
             m_client->group_error();
         if (e.w == what::query || e.w == what::function || e.w == what::sync)
@@ -1736,6 +1788,14 @@ std::string pg_server_session::cancel_request(std::string_view key) const
 
 // ── the adapter ─────────────────────────────────────────────────────────────
 
+uint64_t pg_adapter::statement_hash(std::string_view query, std::string_view types) const
+{
+    if (m_hash_override)
+        return m_hash_override(query, types);
+    return socketley::xxhash::xxh64(query.data(), query.size(), types.size()) ^
+           socketley::xxhash::xxh64(types.data(), types.size(), 0x736b);
+}
+
 std::string pg_adapter::unix_name(uint16_t port) const
 {
     return ".s.PGSQL." + std::to_string(port);
@@ -1756,7 +1816,11 @@ std::unique_ptr<server_session> pg_adapter::open_server(server_core& core)
     return std::make_unique<pg_server_session>(*this, core);
 }
 
-pg_adapter::pg_adapter() : m_stand_in(socketley::random_b64url(32)) {}
+pg_adapter::pg_adapter() : m_stand_in(socketley::random_b64url(32))
+{
+    if (const auto h = socketley::settings::number<int64_t>("SOCKETLEY_SQL_STATEMENT_HASH"); h && *h)
+        m_hash_override = [v = uint64_t(*h)](std::string_view, std::string_view) { return v; };
+}
 
 std::unique_ptr<adapter> make_postgres_adapter()
 {
