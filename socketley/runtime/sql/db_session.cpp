@@ -95,6 +95,27 @@ bool duration_ms(std::string_view v, uint64_t& out)
     return true;
 }
 
+// A memory setting's bytes ("4MB", "64kB", "1GB", or kB alone as Postgres reads a bare number).
+bool size_setting(std::string_view v, uint64_t& out)
+{
+    std::string s = lower(v);
+    char* end = nullptr;
+    const double n = std::strtod(s.c_str(), &end);
+    if (end == s.c_str() || n < 0)
+        return false;
+    std::string unit(end);
+    while (!unit.empty() && unit.front() == ' ')
+        unit.erase(unit.begin());
+    const double mul = unit.empty() || unit == "kb" ? 1024.0 : unit == "mb" ? 1048576.0 : unit == "gb" ? 1073741824.0
+                       : unit == "b"                ? 1.0
+                       : unit == "tb"               ? 1099511627776.0
+                                                    : -1;
+    if (mul < 0)
+        return false;
+    out = static_cast<uint64_t>(n * mul);
+    return true;
+}
+
 std::vector<std::string> split_path(std::string_view v)
 {
     std::vector<std::string> out;
@@ -753,6 +774,9 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         }
         exec_options o;
         o.temp_dir = m_engine.options().temp_dir;
+        o.io = m_engine.io();
+        if (uint64_t wm = 0; size_setting(setting("work_mem"), wm) && wm)
+            o.work_mem = wm;
         o.now_us = mono_us;
         uint64_t timeout = 0;
         if (duration_ms(setting("statement_timeout"), timeout) && timeout)
@@ -962,6 +986,12 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             return done(db_error{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""}, {});
         if (name == "lock_timeout" && m_txn)
             m_txn->set_lock_timeout(ms);
+    }
+    else if (name == "work_mem")
+    {
+        uint64_t b = 0;
+        if (!size_setting(value, b) || b < 64 * 1024)
+            return done(db_error{"22023", "invalid value for parameter \"work_mem\": \"" + value + "\""}, {});
     }
     else if (name == "client_encoding" && lower(value) != "utf8" && lower(value) != "unicode")
         return done(db_error{"0A000", "only the UTF8 client encoding is supported"}, {});

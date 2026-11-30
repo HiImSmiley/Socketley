@@ -76,7 +76,8 @@ struct fixture
         e = std::make_unique<db::db_engine>();
         db::engine_options o;
         o.dir = dir + "/db";
-        o.temp_dir = dir;
+        o.temp_dir = dir + "/tmp";
+        fs::create_directories(o.temp_dir);
         std::string why;
         REQUIRE_MESSAGE(e->open(o, nullptr, why), why);
         pump([&] { return e->ready(); });

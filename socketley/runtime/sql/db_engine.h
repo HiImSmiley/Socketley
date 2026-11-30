@@ -65,12 +65,15 @@ public:
     // Sequences' and row ids' blocks, shared by every session of the process.
     block_allocator& sequences() { return *m_sequences; }
     const engine_options& options() const { return m_opt; }
+    // The ring the store and the spill files use; null for plain calls (tests).
+    socketley::file_io* io() const { return m_io; }
     uint64_t new_session() { return ++m_sessions; }
 
 private:
     void read_catalog();
 
     engine_options m_opt;
+    socketley::file_io* m_io{nullptr};
     std::unique_ptr<disk_store> m_store;
     std::unique_ptr<lock_manager> m_locks;
     std::unique_ptr<txn_manager> m_txns;

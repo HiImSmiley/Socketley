@@ -1,5 +1,7 @@
 #include "db_engine.h"
 
+#include <filesystem>
+
 #include "../../shared/util/wall_clock.h"
 
 namespace socketley::sql::db
@@ -15,6 +17,14 @@ db_engine::~db_engine()
 bool db_engine::open(const engine_options& o, socketley::file_io* io, std::string& why)
 {
     m_opt = o;
+    m_io = io;
+    // What a sort or hash spilled before a crash or a stop is no one's: the directory starts empty.
+    if (!o.temp_dir.empty())
+    {
+        std::error_code ec;
+        for (const auto& f : std::filesystem::directory_iterator(o.temp_dir, ec))
+            std::filesystem::remove_all(f.path(), ec);
+    }
     m_store = std::make_unique<disk_store>();
     disk_store::options so;
     so.dir = o.dir;
