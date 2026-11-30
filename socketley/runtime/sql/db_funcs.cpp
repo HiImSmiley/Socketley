@@ -2343,6 +2343,7 @@ registry& reg()
         register_json(g);
         register_arrays(g);
         register_text(g);
+        register_time(g);
         return x;
     }();
     return *r;

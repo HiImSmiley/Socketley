@@ -1375,6 +1375,7 @@ project "test_sqldb_funcs"
         "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_text.cpp"
     }
     links { "crypto" }
@@ -1598,6 +1599,7 @@ project "test_sqldb_exec"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_text.cpp",
         "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_bind.cpp",

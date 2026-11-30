@@ -48,6 +48,7 @@ void add_cast(registry& r, type_oid from, type_oid to, cast_context ctx, row_fn 
 void register_json(registry& r);
 void register_arrays(registry& r);
 void register_text(registry& r);
+void register_time(registry& r);
 
 inline std::string_view sv(const datum& d) { return d.s.view(); }
 

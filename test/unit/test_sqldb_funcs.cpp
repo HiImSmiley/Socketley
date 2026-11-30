@@ -138,7 +138,7 @@ std::string answer(const funcs_case& c, const zone& tz)
     arena a;
     eval_context cx{&a, &tz, 0, 0, r.args};
     std::vector<datum> args(at.size());
-    bool nulls[4] = {false, false, false, false};
+    bool nulls[8] = {};
     bool any_null = false;
     for (size_t i = 0; i < at.size(); ++i)
     {
