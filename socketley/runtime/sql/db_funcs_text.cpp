@@ -1393,3 +1393,13 @@ void register_text(registry& g)
 }
 
 }   // namespace socketley::sql::db::fn
+
+namespace socketley::sql::db
+{
+
+std::string quote_identifier(std::string_view s)
+{
+    return fn::quote_ident(s);
+}
+
+}   // namespace socketley::sql::db

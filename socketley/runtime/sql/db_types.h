@@ -316,6 +316,8 @@ struct resolved
 // A function call by name and argument types, by Postgres' rules (exact match, then implicit casts, preferred types
 // of the category, unknown literals as the other arguments' category): false with 42883 (no such function) or 42725
 // (not unique), `err.message` as Postgres words it.
+// An identifier as quote_ident writes it: bare when Postgres reads it back so, else in double quotes.
+std::string quote_identifier(std::string_view s);
 // A type as Postgres' messages name it: integer, double precision, text[] ...
 const char* message_type_name(type_oid t);
 bool resolve_function(std::string_view name, std::span<const type_oid> args, resolved& out, db_error& err);

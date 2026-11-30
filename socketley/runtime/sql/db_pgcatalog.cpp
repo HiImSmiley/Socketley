@@ -134,15 +134,7 @@ std::vector<std::shared_ptr<const relation_desc>> all_relations(const catalog_vi
 
 std::string quote_ident(const std::string& s)
 {
-    const bool plain = !s.empty() && std::all_of(s.begin(), s.end(), [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
-    }) && !(s[0] >= '0' && s[0] <= '9');
-    if (plain)
-        return s;
-    std::string q = "\"";
-    for (const char c : s)
-        q += c == '"' ? std::string("\"\"") : std::string(1, c);
-    return q + "\"";
+    return quote_identifier(s);
 }
 
 std::string index_def(const catalog_view& cat, const relation_desc& r, const index_desc& x)

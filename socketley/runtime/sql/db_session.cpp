@@ -15,16 +15,47 @@ namespace socketley::sql::db
 namespace
 {
 
-// regclassout: the name of the relation or index the OID is, else the number.
-std::string relation_name(const catalog_view& cat, oid id, std::string number)
+// regclassout: the relation's or index's name, quoted as an identifier and qualified by its schema when the search
+// path would not find it by the bare name (RelationIsVisible); the number for an OID that is neither.
+std::string relation_name(const catalog_view& cat, oid id, std::string number, const std::vector<std::string>& path)
 {
+    std::string name;
+    oid schema = 0;
+    bool index = false;
     if (const relation_desc* rel = cat.relation(id))
-        return rel->name;
-    for (const auto& r : cat.relations())
-        for (const index_desc& x : r->indexes)
-            if (x.id == id)
-                return x.name;
-    return number;
+        name = rel->name, schema = rel->schema;
+    else if (const auto sys = system_relation(id))
+        name = sys->name, schema = sys->schema;
+    else
+        for (const auto& r : cat.relations())
+            for (const index_desc& x : r->indexes)
+                if (x.id == id)
+                    name = x.name, schema = r->schema, index = true;
+    if (name.empty())
+        return number;
+    bool visible = schema == pg_catalog_namespace;
+    if (!visible && !index)
+    {
+        const relation_desc* found = cat.resolve(name, path);
+        visible = found && found->id == id;
+    }
+    else if (!visible)
+        for (const std::string& p : path)
+            if (const schema_desc* s = cat.schema(p))
+            {
+                // An index is found in the first schema of the path that holds a relation of its name.
+                bool here = cat.relation(s->id, name) != nullptr;
+                for (const auto& r : cat.relations())
+                    for (const index_desc& x : r->indexes)
+                        here = here || (r->schema == s->id && x.name == name);
+                if (here)
+                {
+                    visible = s->id == schema;
+                    break;
+                }
+            }
+    const schema_desc* sc = visible ? nullptr : cat.schema(schema);
+    return (sc ? quote_identifier(sc->name) + "." : std::string()) + quote_identifier(name);
 }
 
 // The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
@@ -160,6 +191,7 @@ struct row_out final : sink
     pg::result_sink* to{nullptr};
     const zone* tz{nullptr};
     const catalog_view* cat{nullptr};    // regclass values are sent as their relation's name
+    std::vector<std::string> path;       // the search path that name is visible by
     uint32_t limit{0};                 // an Execute's row limit, 0 for all
     uint64_t sent{0};
     std::vector<std::vector<std::optional<std::string>>> held;   // rows past the limit, for the next Execute
@@ -220,7 +252,7 @@ struct row_out final : sink
                     if (b.cols[c].type.oid == types::regclass && cat)
                     {
                         const oid id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
-                        s = relation_name(*cat, id, std::move(s));
+                        s = relation_name(*cat, id, std::move(s), path);
                     }
                     row[c] = std::move(s);
                 }
@@ -1213,6 +1245,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
     w.out.to = &out;
     w.out.tz = &m_zone;
     w.out.cat = cat.get();
+    w.out.path = binding(*cat).search_path;
     w.out.limit = max_rows;
     w.out.parked = std::move(parked);
     w.done = std::move(done);

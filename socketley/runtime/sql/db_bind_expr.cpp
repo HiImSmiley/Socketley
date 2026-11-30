@@ -271,10 +271,32 @@ bool binder::regclass_oid(std::string& text, ast::loc_t loc)
         if (const schema_desc* s = find_schema(m_cx, parts[0]))
             r = m_cx.catalog->relation(s->id, parts[1]);
     }
-    if (!r)
-        return fail("42P01", "relation \"" + text + "\" does not exist", loc);
-    text = std::to_string(r->id);
-    return true;
+    if (r)
+    {
+        text = std::to_string(r->id);
+        return true;
+    }
+    // An index is a pg_class entry too: found in the first schema of the path that holds its name, or the one named.
+    std::vector<oid> schemas;
+    if (parts.size() == 2)
+    {
+        if (const schema_desc* s = find_schema(m_cx, parts[0]))
+            schemas.push_back(s->id);
+    }
+    else if (parts.size() == 1)
+        for (const std::string& p : m_cx.search_path)
+            if (const schema_desc* s = m_cx.catalog->schema(p))
+                schemas.push_back(s->id);
+    for (const oid s : schemas)
+        for (const auto& rel : m_cx.catalog->relations())
+            if (rel->schema == s)
+                for (const index_desc& x : rel->indexes)
+                    if (x.name == parts.back())
+                    {
+                        text = std::to_string(x.id);
+                        return true;
+                    }
+    return fail("42P01", "relation \"" + text + "\" does not exist", loc);
 }
 
 bool binder::boolean(bound::expr_ptr& e, const char* what, ast::loc_t loc)

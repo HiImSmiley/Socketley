@@ -610,3 +610,22 @@ TEST_CASE("named arguments in the places pg_proc's names give them, skipped ones
     CHECK(f.run(s, "SELECT make_interval(days => 1, days => 2)").state == "42601");
     CHECK(f.run(s, "SELECT make_date(month => 2, day => 1)").state == "42883");
 }
+
+TEST_CASE("regclass prints as regclassout: system relations by name, quoted, qualified when the search path misses it")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT 'pg_class'::regclass, 'pg_catalog.pg_type'::regclass").rows == rows{{"pg_class", "pg_type"}});
+    REQUIRE(f.run(s, "CREATE SCHEMA s2").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE s2.hidden (a int)").state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX hidden_a ON s2.hidden (a)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE \"Mixed\" (a int)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE \"user\" (a int)").state.empty());
+    CHECK(f.run(s, "SELECT 's2.hidden'::regclass").rows == rows{{"s2.hidden"}});
+    CHECK(f.run(s, "SELECT oid::regclass FROM pg_class WHERE relname = 'hidden_a'").rows == rows{{"s2.hidden_a"}});
+    CHECK(f.run(s, "SELECT '\"Mixed\"'::regclass, '\"user\"'::regclass").rows == rows{{"\"Mixed\"", "\"user\""}});
+    REQUIRE(f.run(s, "SET search_path = s2, public").state.empty());
+    CHECK(f.run(s, "SELECT 's2.hidden'::regclass, 'hidden_a'::regclass").rows == rows{{"hidden", "hidden_a"}});
+    CHECK(f.run(s, "SELECT 12345678::oid::regclass").rows == rows{{"12345678"}});
+}
