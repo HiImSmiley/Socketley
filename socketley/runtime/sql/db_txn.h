@@ -186,6 +186,10 @@ public:
     // written.
     void commit(std::function<void(db_error, uint64_t commit_ts)> done);
     void rollback();
+    // This transaction's own write under the key: null for none, an empty optional for a delete.
+    const std::optional<std::string>* own(tree_id t, std::string_view key) const;
+    // A tree this transaction made: nobody else sees it until the commit.
+    bool created_here(tree_id t) const;
 
 private:
     friend class txn_manager;
@@ -208,10 +212,7 @@ private:
     void take_snapshot();
     void drop_snapshot();
     uint32_t depth() const { return static_cast<uint32_t>(m_layers.size() - 1); }
-    const std::optional<std::string>* own(tree_id t, std::string_view key) const;
     bool dropped(tree_id t) const;
-    // A tree this transaction made: nobody else sees it until the commit.
-    bool created_here(tree_id t) const;
     db_error write(tree_id t, std::string_view key, std::optional<std::string> row);
     uint64_t deadline() const;
     lock_request request(lock_kind kind, tree_id t, std::string_view key, uint8_t mode, lock_wait wait) const;

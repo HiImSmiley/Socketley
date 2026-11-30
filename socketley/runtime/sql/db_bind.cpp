@@ -1138,8 +1138,15 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
             range_entry e;
             e.t = range_entry::type::values;
             e.alias = "*VALUES*";
+            // Without a column list, fewer values fill the first columns and the rest take their defaults.
+            if (s.columns.empty() && !s.source->values.empty() && s.source->values.front().size() < q->insert_columns.size())
+                q->insert_columns.resize(s.source->values.front().size());
             for (const auto& row : s.source->values)
             {
+                // At the row's opening parenthesis, as Postgres points at the list that differs.
+                if (row.size() != s.source->values.front().size())
+                    return fail("42601", "VALUES lists must all be the same length",
+                                row.empty() || row[0]->loc == 0 ? s.loc : row[0]->loc - 1);
                 if (row.size() > q->insert_columns.size())
                     return fail("42601", "INSERT has more expressions than target columns", s.loc);
                 if (row.size() < q->insert_columns.size())
@@ -1198,6 +1205,8 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
                     ts.push_back(&t);
             if (ts.size() > q->insert_columns.size())
                 return fail("42601", "INSERT has more expressions than target columns", s.loc);
+            if (s.columns.empty() && ts.size() < q->insert_columns.size())
+                q->insert_columns.resize(ts.size());
             if (ts.size() < q->insert_columns.size())
                 return fail("42601", "INSERT has more target columns than expressions", s.loc);
             for (size_t i = 0; i < ts.size(); ++i)

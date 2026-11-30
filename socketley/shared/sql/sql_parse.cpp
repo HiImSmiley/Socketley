@@ -3532,7 +3532,9 @@ private:
             {
                 type_name t;
                 simple_type(t);
-                o.items.push_back(opt("as", option::kind::word, to_sql(t)));
+                option as = opt("as", option::kind::word, to_sql(t));
+                as.loc = t.loc;
+                o.items.push_back(std::move(as));
             }
             else if (accept("cache"))
                 o.items.push_back(opt("cache", option::kind::number, numeric_only()));

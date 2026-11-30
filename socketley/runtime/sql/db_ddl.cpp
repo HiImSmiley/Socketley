@@ -1,6 +1,7 @@
 // DDL into catalog descriptors, as Postgres' tablecmds.c, indexcmds.c, sequence.c and dependency.c decide it.
 #include "db_ddl.h"
 
+#include <cerrno>
 #include <algorithm>
 #include <cstdlib>
 #include <set>
@@ -239,112 +240,137 @@ bool ddl::check_default(const relation_desc& r, const column_desc& c, const std:
 
 bool ddl::sequence_from(const ast::sequence_options& o, sequence_desc& d, bool alter, std::optional<int64_t>* restart)
 {
-    bool min_given = false, max_given = false, start_given = false;
+    // init_params of Postgres' sequence.c: the options read, then each value set or defaulted in its order and checked.
+    const ast::option *as_type = nullptr, *increment = nullptr, *start = nullptr, *restart_opt = nullptr,
+                      *max_value = nullptr, *min_value = nullptr, *cache = nullptr, *cycle = nullptr;
     for (const ast::option& x : o.items)
     {
-        const auto num = [&](int64_t& v) {
-            char* end = nullptr;
-            v = std::strtoll(x.value.c_str(), &end, 10);
-            return end && *end == 0;
-        };
-        if (x.name == "as")
+        const ast::option** slot = x.name == "as" ? &as_type : x.name == "increment" ? &increment
+                                 : x.name == "start" ? &start : x.name == "restart" ? &restart_opt
+                                 : x.name == "maxvalue" || x.name == "no maxvalue" ? &max_value
+                                 : x.name == "minvalue" || x.name == "no minvalue" ? &min_value
+                                 : x.name == "cache" ? &cache : x.name == "cycle" || x.name == "no cycle" ? &cycle : nullptr;
+        if (slot)
         {
-            ast::type_name t;
-            t.name.parts = {x.value};
-            type_ref r;
-            if (x.value == "smallint" || x.value == "int2")
-                r = {types::int2, -1};
-            else if (x.value == "integer" || x.value == "int" || x.value == "int4")
-                r = {types::int4, -1};
-            else if (x.value == "bigint" || x.value == "int8")
-                r = {types::int8, -1};
-            else
-                return fail("22023", "sequence type must be smallint, integer, or bigint");
-            d.type = r;
-            if (!max_given)
-                d.max = r.oid == types::int2 ? INT16_MAX : r.oid == types::int4 ? INT32_MAX : INT64_MAX;
+            if (*slot)
+                return fail("42601", "conflicting or redundant options");
+            *slot = &x;
         }
-        else if (x.name == "increment")
-        {
-            if (!num(d.increment))
-                return fail("22023", "invalid INCREMENT value");
-            if (d.increment == 0)
-                return fail("22023", "INCREMENT must not be zero");
-        }
-        else if (x.name == "minvalue")
-        {
-            if (!num(d.min))
-                return fail("22023", "invalid MINVALUE value");
-            min_given = true;
-        }
-        else if (x.name == "maxvalue")
-        {
-            if (!num(d.max))
-                return fail("22023", "invalid MAXVALUE value");
-            max_given = true;
-        }
-        else if (x.name == "no minvalue" || x.name == "no maxvalue")
-            ;
-        else if (x.name == "start")
-        {
-            if (!num(d.start))
-                return fail("22023", "invalid START value");
-            start_given = true;
-        }
-        else if (x.name == "cache")
-        {
-            if (!num(d.cache) || d.cache < 1)
-                return fail("22023", "CACHE (" + x.value + ") must be greater than zero");
-        }
-        else if (x.name == "cycle")
-            d.cycle = true;
-        else if (x.name == "no cycle")
-            d.cycle = false;
-        else if (x.name == "restart" && restart)
-        {
-            int64_t v = d.start;
-            if (x.k == ast::option::kind::number && !num(v))
-                return fail("22023", "invalid RESTART value");
-            *restart = v;
-        }
-        else if (x.name == "owned by" || x.name == "sequence name")
-            ;   // taken by the caller
-        else
+        else if (x.name == "sequence name")
+            return fail("42601", "invalid sequence option SEQUENCE NAME");
+        else if (x.name != "owned by")
             return fail("42601", "option \"" + x.name + "\" not recognized");
     }
-    // A descending sequence counts from -1 down, as Postgres' defaults for a negative increment.
-    if (!alter)
+    const auto num = [&](const ast::option& x, const char* what, int64_t& v) {
+        char* end = nullptr;
+        errno = 0;
+        v = std::strtoll(x.value.c_str(), &end, 10);
+        if (!end || *end != 0 || x.value.empty() || errno == ERANGE)
+            return fail("22023", std::string(what) + " requires a numeric value");
+        return true;
+    };
+    const auto type_min = [&] {
+        return d.type.oid == types::int2 ? INT16_MIN : d.type.oid == types::int4 ? INT32_MIN : INT64_MIN;
+    };
+    const auto type_max = [&] {
+        return d.type.oid == types::int2 ? INT16_MAX : d.type.oid == types::int4 ? INT32_MAX : INT64_MAX;
+    };
+    const auto type_name = [&] {
+        return std::string(d.type.oid == types::int2 ? "smallint" : d.type.oid == types::int4 ? "integer" : "bigint");
+    };
+    bool reset_max = false, reset_min = false;
+    if (as_type)
     {
-        const int64_t type_max = d.type.oid == types::int2 ? INT16_MAX : d.type.oid == types::int4 ? INT32_MAX : INT64_MAX;
-        if (d.increment < 0)
+        std::string n = as_type->value;
+        if (n.rfind("pg_catalog.", 0) == 0)
+            n = n.substr(11);
+        const type_info* ti = type_by_name(n == "integer" || n == "int" ? "int4" : n == "smallint" ? "int2"
+                                           : n == "bigint" ? "int8" : n);
+        if (!ti)
+            return fail("42704", "type \"" + n + "\" does not exist", as_type->loc);
+        if (ti->oid != types::int2 && ti->oid != types::int4 && ti->oid != types::int8)
+            return fail("22023", "sequence type must be smallint, integer, or bigint");
+        // A bound at the old type's limit moves to the new type's.
+        if (alter)
         {
-            if (!max_given)
-                d.max = -1;
-            if (!min_given)
-                d.min = -type_max - 1;
+            reset_max = d.max == type_max();
+            reset_min = d.min == type_min();
         }
-        else
-        {
-            if (!min_given)
-                d.min = 1;
-            if (!max_given)
-                d.max = type_max;
-        }
-        if (!start_given)
-            d.start = d.increment > 0 ? d.min : d.max;
+        d.type = {ti->oid, -1};
     }
+    else if (!alter && d.type.oid != types::int2 && d.type.oid != types::int4)
+        d.type = {types::int8, -1};
+    if (increment)
+    {
+        if (!num(*increment, "INCREMENT", d.increment))
+            return false;
+        if (d.increment == 0)
+            return fail("22023", "INCREMENT must not be zero");
+    }
+    else if (!alter)
+        d.increment = 1;
+    if (cycle)
+        d.cycle = cycle->name == "cycle";
+    else if (!alter)
+        d.cycle = false;
+    if (max_value && max_value->name == "maxvalue")
+    {
+        if (!num(*max_value, "MAXVALUE", d.max))
+            return false;
+    }
+    else if (!alter || max_value || reset_max)
+        d.max = d.increment > 0 || reset_max ? type_max() : -1;
+    if (d.max < type_min() || d.max > type_max())
+        return fail("22023", "MAXVALUE (" + std::to_string(d.max) + ") is out of range for sequence data type " + type_name());
+    if (min_value && min_value->name == "minvalue")
+    {
+        if (!num(*min_value, "MINVALUE", d.min))
+            return false;
+    }
+    else if (!alter || min_value || reset_min)
+        d.min = d.increment < 0 || reset_min ? type_min() : 1;
+    if (d.min < type_min() || d.min > type_max())
+        return fail("22023", "MINVALUE (" + std::to_string(d.min) + ") is out of range for sequence data type " + type_name());
     if (d.min >= d.max)
         return fail("22023", "MINVALUE (" + std::to_string(d.min) + ") must be less than MAXVALUE (" +
                                  std::to_string(d.max) + ")");
+    if (start)
+    {
+        if (!num(*start, "START", d.start))
+            return false;
+    }
+    else if (!alter)
+        d.start = d.increment > 0 ? d.min : d.max;
     if (d.start < d.min)
         return fail("22023", "START value (" + std::to_string(d.start) + ") cannot be less than MINVALUE (" +
                                  std::to_string(d.min) + ")");
     if (d.start > d.max)
         return fail("22023", "START value (" + std::to_string(d.start) + ") cannot be greater than MAXVALUE (" +
                                  std::to_string(d.max) + ")");
+    if (restart_opt && restart)
+    {
+        int64_t v = d.start;
+        if (restart_opt->k == ast::option::kind::number && !num(*restart_opt, "RESTART", v))
+            return false;
+        if (v < d.min)
+            return fail("22023", "RESTART value (" + std::to_string(v) + ") cannot be less than MINVALUE (" +
+                                     std::to_string(d.min) + ")");
+        if (v > d.max)
+            return fail("22023", "RESTART value (" + std::to_string(v) + ") cannot be greater than MAXVALUE (" +
+                                     std::to_string(d.max) + ")");
+        *restart = v;
+    }
+    if (cache)
+    {
+        if (!num(*cache, "CACHE", d.cache))
+            return false;
+        if (d.cache <= 0)
+            return fail("22023", "CACHE (" + std::to_string(d.cache) + ") must be greater than zero");
+    }
+    else if (!alter)
+        d.cache = 1;
     return true;
 }
-
 bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o)
 {
     relation_desc s;
@@ -887,15 +913,30 @@ bool ddl::create_sequence(const ast::create_sequence_statement& s)
     d.type = {types::int8, -1};
     if (!sequence_from(s.options, d, false, nullptr))
         return false;
+    // process_owned_by: NONE, or table.column of a table in the sequence's schema.
     for (const ast::option& x : s.options.items)
         if (x.name == "owned by" && x.k == ast::option::kind::list)
         {
+            if (x.list.size() == 1)
+            {
+                if (x.list[0] != "none")
+                {
+                    fail("42601", "invalid OWNED BY option");
+                    m_err.hint = "Specify OWNED BY table.column or OWNED BY NONE.";
+                    return false;
+                }
+                continue;
+            }
             ast::qname tn;
             tn.parts.assign(x.list.begin(), x.list.end() - 1);
-            const relation_desc* t = tn.parts.empty() ? nullptr : lookup(tn, false, "relation");
-            const column_desc* c = t ? t->column(x.list.back()) : nullptr;
+            const relation_desc* t = lookup(tn, false, "relation");
+            if (!t)
+                return false;
+            if (t->schema != r.schema)
+                return fail("55000", "sequence must be in same schema as table it is linked to");
+            const column_desc* c = t->column(x.list.back());
             if (!c)
-                return fail("42703", "column \"" + x.list.back() + "\" of relation does not exist");
+                return fail("42703", "column \"" + x.list.back() + "\" of relation \"" + t->name + "\" does not exist");
             d.owned_by_relation = t->id;
             d.owned_by_column = c->attnum;
         }

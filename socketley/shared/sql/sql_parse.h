@@ -453,6 +453,7 @@ struct option
     enum class kind : uint8_t { none, string, number, word, list, star } k{kind::none};
     std::string value;   // the string decoded, the number's digits, the word folded
     std::vector<std::string> list;   // FORCE_QUOTE (a, b)
+    loc_t loc{0};                    // where its value was written, where an error about it points
 };
 
 // A column or an expression of an index, of ON CONFLICT's target, of PARTITION BY.

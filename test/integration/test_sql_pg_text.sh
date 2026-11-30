@@ -414,6 +414,94 @@ LINE 1: SELECT E'\\xDeAdBeEx'::bytea
 WANT
 )"
 
+check iso 'BEGIN; CREATE SEQUENCE ptx_s1; SELECT nextval('\''ptx_s1'\''), nextval('\''ptx_s1'\''); SELECT setval('\''ptx_s1'\'', 10); SELECT nextval('\''ptx_s1'\''); COMMIT; SELECT nextval('\''ptx_s1'\''); DROP SEQUENCE ptx_s1' "$(cat <<'WANT'
+ nextval | nextval 
+---------+---------
+       1 |       2
+(1 row)
+
+ setval 
+--------
+     10
+(1 row)
+
+ nextval 
+---------
+      11
+(1 row)
+
+ nextval 
+---------
+      12
+(1 row)
+WANT
+)"
+check iso 'BEGIN; CREATE TABLE ptx_t1 (a int); INSERT INTO ptx_t1 VALUES (1), (2); SELECT count(*) FROM ptx_t1; COMMIT; INSERT INTO ptx_t1 VALUES (3); SELECT count(*) FROM ptx_t1; DROP TABLE ptx_t1' "$(cat <<'WANT'
+ count 
+-------
+     2
+(1 row)
+
+ count 
+-------
+     3
+(1 row)
+WANT
+)"
+check iso 'BEGIN; CREATE SEQUENCE ptx_s2; SELECT nextval('\''ptx_s2'\''); ROLLBACK; SELECT nextval('\''ptx_s2'\'')' "$(cat <<'WANT'
+ nextval 
+---------
+       1
+(1 row)
+
+ERROR:  relation "ptx_s2" does not exist
+LINE 1: ...SELECT nextval('ptx_s2'); ROLLBACK; SELECT nextval('ptx_s2')
+                                                              ^
+WANT
+)"
+check iso 'CREATE SEQUENCE ptx_s4 AS smallint MAXVALUE 100000' "$(cat <<'WANT'
+ERROR:  MAXVALUE (100000) is out of range for sequence data type smallint
+WANT
+)"
+check iso 'CREATE SEQUENCE ptx_s5 AS nosuchtype' "$(cat <<'WANT'
+ERROR:  type "nosuchtype" does not exist
+LINE 1: CREATE SEQUENCE ptx_s5 AS nosuchtype
+                                  ^
+WANT
+)"
+check iso 'CREATE SEQUENCE ptx_s6 AS smallint INCREMENT -1; SELECT nextval('\''ptx_s6'\''); ALTER SEQUENCE ptx_s6 AS integer MAXVALUE -5; SELECT nextval('\''ptx_s6'\''); DROP SEQUENCE ptx_s6' "$(cat <<'WANT'
+ nextval 
+---------
+      -1
+(1 row)
+
+ERROR:  START value (-1) cannot be greater than MAXVALUE (-5)
+WANT
+)"
+check iso 'CREATE SEQUENCE ptx_s7 OWNED BY nobody' "$(cat <<'WANT'
+ERROR:  invalid OWNED BY option
+HINT:  Specify OWNED BY table.column or OWNED BY NONE.
+WANT
+)"
+check iso 'CREATE TABLE ptx_t2 (f1 text, f2 serial, f3 int DEFAULT 7); INSERT INTO ptx_t2 VALUES ('\''foo'\''); INSERT INTO ptx_t2 VALUES ('\''bar'\'', DEFAULT); SELECT * FROM ptx_t2 ORDER BY f2; DROP TABLE ptx_t2' "$(cat <<'WANT'
+ f1  | f2 | f3 
+-----+----+----
+ foo |  1 |  7
+ bar |  2 |  7
+(2 rows)
+WANT
+)"
+check iso 'CREATE TABLE ptx_t3 (a int); CREATE SEQUENCE ptx_s8 OWNED BY ptx_t3.b' "$(cat <<'WANT'
+ERROR:  column "b" of relation "ptx_t3" does not exist
+WANT
+)"
+check iso 'CREATE TABLE ptx_t4 (a int, b int); INSERT INTO ptx_t4 VALUES (1), (2, 3)' "$(cat <<'WANT'
+ERROR:  VALUES lists must all be the same length
+LINE 1: ...ptx_t4 (a int, b int); INSERT INTO ptx_t4 VALUES (1), (2, 3)
+                                                                  ^
+WANT
+)"
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

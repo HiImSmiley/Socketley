@@ -192,6 +192,58 @@ block_allocator::answer block_allocator::set(tree_id state, const sequence_desc&
     return answer::ok;
 }
 
+sequence_desc block_allocator::row_ids() { return rowid_sequence(); }
+
+bool block_allocator::next_in(txn& t, tree_id state, const sequence_desc& d, std::string_view name, int64_t& out,
+                              db_error& err)
+{
+    int64_t first = d.start;
+    if (const auto* own = t.own(state, ""); own && *own && !read_sequence_state(**own, first))
+    {
+        err = db_error{"XX001", "the state of sequence \"" + std::string(name) + "\" does not decode"};
+        return false;
+    }
+    const int64_t inc = d.increment ? d.increment : 1;
+    if ((inc > 0 && first > d.max) || (inc < 0 && first < d.min))
+    {
+        if (!d.cycle)
+        {
+            err = db_error{"2200H", std::string("nextval: reached ") + (inc > 0 ? "maximum" : "minimum") +
+                                        " value of sequence \"" + std::string(name) + "\" (" +
+                                        std::to_string(inc > 0 ? d.max : d.min) + ")"};
+            return false;
+        }
+        first = inc > 0 ? d.min : d.max;
+    }
+    const __int128 after = static_cast<__int128>(first) + inc;
+    const int64_t next = after > INT64_MAX ? INT64_MAX : after < INT64_MIN ? INT64_MIN : static_cast<int64_t>(after);
+    if (db_error e = t.put(state, "", sequence_state(next)))
+    {
+        err = std::move(e);
+        return false;
+    }
+    out = first;
+    return true;
+}
+
+bool block_allocator::set_in(txn& t, tree_id state, const sequence_desc& d, std::string_view name, int64_t v,
+                             bool is_called, db_error& err)
+{
+    if (v < d.min || v > d.max)
+    {
+        err = db_error{"22003", "setval: value " + std::to_string(v) + " is out of bounds for sequence \"" +
+                                    std::string(name) + "\" (" + std::to_string(d.min) + ".." + std::to_string(d.max) + ")"};
+        return false;
+    }
+    const int64_t next = is_called ? (d.increment > 0 && v > INT64_MAX - d.increment ? INT64_MAX : v + d.increment) : v;
+    if (db_error e = t.put(state, "", sequence_state(next)))
+    {
+        err = std::move(e);
+        return false;
+    }
+    return true;
+}
+
 void block_allocator::forget(tree_id state)
 {
     auto it = m_slots.find(state);

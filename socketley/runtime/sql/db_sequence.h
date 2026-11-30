@@ -39,6 +39,13 @@ public:
                std::function<void()> ready);
     // A state written by a transaction (RESTART, TRUNCATE): the block in memory is dropped, the next value read anew.
     void forget(tree_id state);
+    // A sequence (or a table's row ids) whose state tree `t` created and has not committed: the values are handed
+    // from the state in `t`'s own writes, which commit with the tree or go with it.
+    static bool next_in(txn& t, tree_id state, const sequence_desc& d, std::string_view name, int64_t& out,
+                        db_error& err);
+    static bool set_in(txn& t, tree_id state, const sequence_desc& d, std::string_view name, int64_t v, bool is_called,
+                       db_error& err);
+    static sequence_desc row_ids();
 
 private:
     struct slot

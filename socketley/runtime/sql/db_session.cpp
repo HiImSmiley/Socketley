@@ -477,6 +477,14 @@ session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& e
         err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
         return answer::error;
     }
+    // A sequence this transaction made counts in the transaction until the tree it keeps its state in is committed.
+    if (m_txn && m_txn->created_here(r->sequence->state))
+    {
+        if (!block_allocator::next_in(*m_txn, r->sequence->state, *r->sequence, r->name, out, err))
+            return answer::error;
+        m_seqs.used(seq, out);
+        return answer::ok;
+    }
     const auto a = static_cast<answer>(m_engine.sequences().next(r->sequence->state, *r->sequence, r->name, out, err,
                                                                  std::move(ready)));
     if (a == answer::ok)
@@ -492,6 +500,14 @@ session_host::answer db_session::setval(uint32_t seq, int64_t v, bool is_called,
     {
         err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
         return answer::error;
+    }
+    if (m_txn && m_txn->created_here(r->sequence->state))
+    {
+        if (!block_allocator::set_in(*m_txn, r->sequence->state, *r->sequence, r->name, v, is_called, err))
+            return answer::error;
+        if (is_called)
+            m_seqs.used(seq, v);
+        return answer::ok;
     }
     const auto a = static_cast<answer>(
         m_engine.sequences().set(r->sequence->state, *r->sequence, r->name, v, is_called, err, std::move(ready)));
@@ -528,6 +544,10 @@ bool db_session::lastval(int64_t& out, db_error& err)
 session_host::answer db_session::next_row_id(uint32_t rowid_state, int64_t& out, db_error& err,
                                              std::function<void()> ready)
 {
+    if (m_txn && m_txn->created_here(rowid_state))
+        return block_allocator::next_in(*m_txn, rowid_state, block_allocator::row_ids(), "row ids", out, err)
+                   ? answer::ok
+                   : answer::error;
     return static_cast<answer>(m_engine.sequences().next_row_id(rowid_state, out, err, std::move(ready)));
 }
 
@@ -1693,7 +1713,7 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
     bind_error be;
     if (!execute_ddl(s, cx, env, *eff, be))
     {
-        db_error e{be.sqlstate, be.message, be.detail};
+        db_error e = failed(be);
         m_txn->abort_with(e);
         return done(e, {});
     }
