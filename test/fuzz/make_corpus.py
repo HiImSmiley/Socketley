@@ -4865,6 +4865,51 @@ def sqlmybinlog_seeds():
     }
 
 
+def sqlpgserver_seeds():
+    # fuzz_sql_pg_server_ops: byte 0 & 3 the mode (0 before sign-in, 1 signed in, 2 binary to text, 3 text to binary),
+    # byte 1 & 63 the piece size less one; for 2 and 3 byte 2 picks the type.
+    import struct
+    def m(t, body): return t + struct.pack(">I", len(body) + 4) + body
+    def startup(user, extra=b""):
+        body = struct.pack(">I", 196608) + b"user\0" + user + b"\0database\0app\0" + extra + b"\0"
+        return struct.pack(">I", len(body) + 4) + body
+    q = lambda s: m(b"Q", s + b"\0")
+    sync = m(b"S", b"")
+    parse = m(b"P", b"\0select $1\0" + struct.pack(">HI", 1, 23))
+    bind = m(b"B", b"p\0\0" + struct.pack(">HHH", 1, 1, 1) + struct.pack(">I", 4) + struct.pack(">i", 42) + struct.pack(">HH", 1, 1))
+    gs_parse = m(b"P", b"g\0select generate_series(1, 5)\0" + struct.pack(">H", 0))
+    gs_bind = m(b"B", b"q\0g\0" + struct.pack(">HHH", 0, 0, 0))
+    execute = lambda portal, n: m(b"E", portal + b"\0" + struct.pack(">I", n))
+    return {
+        "pre_startup_cleartext": b"\x00\x07" + startup(b"app") + m(b"p", b"app-pw\0") + q(b"select 1"),
+        "pre_wrong_password": b"\x00\x00" + startup(b"app") + m(b"p", b"nope\0"),
+        "pre_unknown_user": b"\x00\x03" + startup(b"ghost") + m(b"p", b"n,,n=,r=abc\0"),
+        "pre_ssl_then_startup": b"\x00\x00" + struct.pack(">II", 8, 80877103) + startup(b"app"),
+        "pre_gssenc": b"\x00\x00" + struct.pack(">II", 8, 80877104) + startup(b"app"),
+        "pre_cancel": b"\x00\x00" + struct.pack(">IIII", 16, 80877102, 1, 2),
+        "pre_v32": b"\x00\x0f" + startup(b"app", b"_pq_.x\0y\0").replace(struct.pack(">I", 196608), struct.pack(">I", 196611)),
+        "in_simple": b"\x01\x05" + q(b"select 1; select 2") + q(b"") + q(b"select * from nope"),
+        "in_tx": b"\x01\x3f" + q(b"begin") + q(b"select * from nope") + q(b"select 1") + q(b"rollback"),
+        "in_extended_binary": b"\x01\x02" + parse + bind + m(b"D", b"Pp\0") + execute(b"p", 0) + sync,
+        "in_portal_limit": b"\x01\x3f" + gs_parse + gs_bind + execute(b"q", 2) + execute(b"q", 2) + execute(b"q", 2) + sync,
+        "in_copy_in": b"\x01\x3f" + q(b"copy t from stdin") + m(b"d", b"1\tone\n") + m(b"c", b""),
+        "in_copy_fail": b"\x01\x3f" + q(b"copy t from stdin") + m(b"f", b"no\0") + q(b"select 1"),
+        "in_copy_out": b"\x01\x3f" + q(b"copy t to stdout"),
+        "in_slow": b"\x01\x03" + q(b"slow") + q(b"select 1"),
+        "in_close": b"\x01\x3f" + parse.replace(b"\0select", b"s\0select") + m(b"C", b"Ss\0") + sync,
+        "in_bad_length": b"\x01\x3f" + b"Q\x00\x00\x00\x02",
+        "in_terminate": b"\x01\x3f" + m(b"X", b""),
+        "fmt_int4": b"\x02\x00\x04" + struct.pack(">i", -5),
+        "fmt_numeric": b"\x02\x00\x13" + bytes.fromhex("0002000000000002000c1388"),
+        "fmt_array": b"\x02\x00\x0a" + bytes.fromhex("0000000100000001000000170000000300000001000000040000000100000004" "00000002ffffffff"),
+        "fmt_interval": b"\x02\x00\x11" + bytes.fromhex("000000036c9361a0000000030000000e"),
+        "txt_timestamptz": b"\x03\x00\x10" + b"2026-11-30 12:45:07.5+00",
+        "txt_text_array": b"\x03\x00\x0b" + b'{"a b",c,"",NULL}',
+        "txt_numeric": b"\x03\x00\x13" + b"-123456789012345678901234567890.000001",
+        "txt_date_bc": b"\x03\x00\x0d" + b"0044-03-15 BC",
+    }
+
+
 def sqlpgauth_seeds():
     # fuzz_sql_pg_auth_ops: byte 0 & 3 = 0 raw SASL bodies, 1 a valid exchange with one byte of the final changed
     # (byte 1 how, bytes 2-3 where; the first byte of the rest odd to change), 2 the pooler as a client, 3 cleartext.
@@ -4975,6 +5020,7 @@ def main(argv):
                         ("streamcluster", streamcluster_seeds()),
                         ("nats", nats_seeds()),
                         ("sqlpgauth", sqlpgauth_seeds()),
+                        ("sqlpgserver", sqlpgserver_seeds()),
                         ("sqlpgwire", sqlpgwire_seeds()),
                         ("sqlpglogical", sqlpglogical_seeds()),
                         ("sqlchange", sqlchange_seeds()),

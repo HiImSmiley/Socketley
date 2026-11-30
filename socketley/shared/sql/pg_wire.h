@@ -144,7 +144,7 @@ void build_notice(std::string& out, std::string_view severity, std::string_view 
 void build_ready(std::string& out, char status);
 void build_param_status(std::string& out, std::string_view name, std::string_view value);
 void build_backend_key(std::string& out, uint32_t pid, std::string_view secret);
-void build_negotiate_version(std::string& out, uint32_t newest_minor, std::string_view unknown_options_nul_list,
+void build_negotiate_version(std::string& out, uint32_t newest_version, std::string_view unknown_options_nul_list,
                              uint32_t unknown_count);
 void build_auth_ok(std::string& out);
 void build_auth_cleartext(std::string& out);

@@ -477,12 +477,12 @@ void build_backend_key(std::string& out, uint32_t pid, std::string_view secret)
     end(out, at);
 }
 
-void build_negotiate_version(std::string& out, uint32_t newest_minor, std::string_view unknown_options_nul_list,
+void build_negotiate_version(std::string& out, uint32_t newest_version, std::string_view unknown_options_nul_list,
                              uint32_t unknown_count)
 {
     size_t at;
     begin(out, 'v', at);
-    u32(out, newest_minor);
+    u32(out, newest_version);
     u32(out, unknown_count);
     out.append(unknown_options_nul_list);
     end(out, at);

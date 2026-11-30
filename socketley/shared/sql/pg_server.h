@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "pg_auth.h"
+#include "pg_wire.h"
 
 namespace socketley::sql::pg
 {
@@ -180,6 +181,8 @@ public:
     // A statement runs or a sign-in is being checked: nothing more is consumed until server_io::wake.
     bool busy() const { return m_phase == phase::running || m_phase == phase::checking; }
     bool closed() const { return m_phase == phase::closed; }
+    // How much of server_io::secret() the client was handed: four bytes under 3.0, all of it under 3.2.
+    size_t key_bytes(size_t secret_size) const { return m_version >= version_3_2 ? secret_size : 4; }
     bool signed_in() const { return m_phase == phase::ready || m_phase == phase::running || m_phase == phase::copy; }
     const std::string& user() const { return m_user; }
     const std::string& database() const { return m_database; }

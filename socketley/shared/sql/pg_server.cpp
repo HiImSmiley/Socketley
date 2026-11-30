@@ -335,7 +335,8 @@ bool server_session::startup_packet(std::string_view packet)
     m_version = minor >= 2 ? version_3_2 : version_3_0;
     m_out.clear();
     if (minor > 2 || unknown_count)
-        build_negotiate_version(m_out, minor > 2 ? 2 : minor, unknown, unknown_count);
+        // The whole version goes in it, 3 << 16 | minor, as Postgres sends it and libpq reads it.
+        build_negotiate_version(m_out, version_3_0 | (minor > 2 ? 2 : minor), unknown, unknown_count);
     if (!m_out.empty())
         m_io.send(m_out);
     m_phase = phase::auth;

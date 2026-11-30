@@ -225,12 +225,12 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
 void client_link::cancel(uint32_t pid, std::string_view sec)
 {
     ++run.m_c.cancels;
-    // A 3.0 client holds the secret's first four bytes, a 3.2 client all of it.
+    // A key is whole only at the length its session handed out, so a 3.2 session's is never guessed in four bytes.
     const auto it = run.m_clients.find(pid);
     if (it == run.m_clients.end() || !it->second->signed_in_ok || !it->second->s)
         return;
     const std::string& want = it->second->key_secret;
-    if ((sec.size() != 4 && sec.size() != want.size()) ||
+    if (sec.size() != it->second->s->key_bytes(want.size()) ||
         !socketley::crypto::secure_equal(want.data(), sec.data(), sec.size()))
         return;
     it->second->s->cancel();
