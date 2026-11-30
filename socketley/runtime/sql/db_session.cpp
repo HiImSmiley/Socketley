@@ -1840,14 +1840,18 @@ void db_session::run_set_constraints(const ast::statement& st, std::function<voi
         const std::string want = q.last();
         const std::string qualifier = q.parts.size() >= 2 ? q.parts[q.parts.size() - 2] : std::string();
         bool found = false, deferrable = true;
+        // find_schema reads pg_temp as this session's own temporary schema.
+        const schema_desc* named = qualifier.empty() ? nullptr : find_schema(cx, qualifier);
+        const schema_desc* own_temp = find_schema(cx, "pg_temp");
         for (const auto& r : cat->relations())
         {
             const schema_desc* sc = cat->schema(r->schema);
             const std::string sname = sc ? sc->name : std::string();
             const bool visible =
                 qualifier.empty()
-                    ? r->temporary || std::find(cx.search_path.begin(), cx.search_path.end(), sname) != cx.search_path.end()
-                    : sname == qualifier || (qualifier == "pg_temp" && r->temporary);
+                    ? (own_temp && r->schema == own_temp->id) ||
+                          std::find(cx.search_path.begin(), cx.search_path.end(), sname) != cx.search_path.end()
+                    : named && r->schema == named->id;
             if (!visible)
                 continue;
             for (const constraint_desc& c : r->constraints)
