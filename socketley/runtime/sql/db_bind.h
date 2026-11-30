@@ -84,6 +84,7 @@ struct call final : expr
     const func_info* func{nullptr};
     std::vector<expr_ptr> args;   // casts already wrapped around the arguments that needed them
     std::string op;               // the operator's name when it was one, for EXPLAIN and deparse
+    bool variadic_array{false};   // the last argument is VARIADIC arr: its elements are the variadic arguments
     call() : expr(kind::call) {}
 };
 

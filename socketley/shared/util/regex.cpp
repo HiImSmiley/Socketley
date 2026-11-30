@@ -1039,7 +1039,15 @@ bool regex::matches(std::string_view s, std::vector<int>& groups, int most) cons
     return run(s, groups.data(), static_cast<int>(groups.size()));
 }
 
-bool regex::run(std::string_view s, int* out, int ncap) const
+bool regex::matches_from(std::string_view s, size_t from, std::vector<int>& groups, int most) const
+{
+    groups.assign(static_cast<size_t>(most < 0 ? m_groups : std::min(m_groups, most)) * 2, -1);
+    if (m_prog.empty() || from > s.size())
+        return false;
+    return run(s, groups.data(), static_cast<int>(groups.size()), from);
+}
+
+bool regex::run(std::string_view s, int* out, int ncap, size_t from) const
 {
     const auto np = static_cast<uint32_t>(m_prog.size());
     const auto nc = static_cast<size_t>(ncap);
@@ -1117,8 +1125,8 @@ bool regex::run(std::string_view s, int* out, int ncap) const
         }
     };
 
-    follow(clist, 0, 0);
-    size_t pos = 0;
+    follow(clist, 0, from);
+    size_t pos = from;
     // A search's match so far, which only a thread of higher priority -- an earlier start -- may still replace.
     bool found = false;
     while (true)

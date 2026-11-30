@@ -20,6 +20,7 @@ const std::map<std::string, std::string>& default_gucs()
 {
     static const std::map<std::string, std::string> d{
         {"application_name", ""},
+        {"bytea_output", "hex"},
         {"client_encoding", "UTF8"},
         {"datestyle", "ISO, MDY"},
         {"default_transaction_isolation", "read committed"},
@@ -712,6 +713,7 @@ bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>
         err = pg::sql_error{};
         err.sqlstate = pe.sqlstate.empty() ? "42601" : pe.sqlstate;
         err.message = pe.message;
+        err.hint = pe.hint;
         err.position = pe.position;
         return false;
     }
@@ -1248,6 +1250,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         z.order = m_zone.order;
         z.intervals = m_zone.intervals;
         z.extra_float_digits = m_zone.extra_float_digits;
+        z.bytea_escape = m_zone.bytea_escape;
         m_zone = z;
     }
     else if (name == "datestyle")
@@ -1272,6 +1275,18 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             e.hint = "Available values: postgres, postgres_verbose, sql_standard, iso_8601.";
             return e;
         }
+        value = v;
+    }
+    else if (name == "bytea_output")
+    {
+        const std::string v = lower(value);
+        if (v != "hex" && v != "escape")
+        {
+            db_error e{"22023", "invalid value for parameter \"bytea_output\": \"" + value + "\""};
+            e.hint = "Available values: escape, hex.";
+            return e;
+        }
+        m_zone.bytea_escape = v == "escape";
         value = v;
     }
     else if (name == "extra_float_digits")
@@ -2136,7 +2151,7 @@ bool db_session::prepare(std::string_view name, std::string_view sql, std::span<
         plan_error pe;
         if (!make_plan(*p->q, planning(cx), *p->p, pe))
         {
-            err = pg::sql_error{pe.sqlstate, pe.message, "", "", pe.position};
+            err = pg::sql_error{pe.sqlstate, pe.message, pe.detail, pe.hint, pe.position};
             return false;
         }
         p->made_at = cat.get();

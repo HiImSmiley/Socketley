@@ -197,6 +197,7 @@ struct zone
     date_order order{date_order::mdy};
     interval_style intervals{interval_style::postgres};
     int extra_float_digits{1};
+    bool bytea_escape{false};   // bytea_output escape, else hex
 };
 // The zone a TimeZone setting names; false for one Postgres would refuse (22023).
 bool zone_of(std::string_view name, zone& out);

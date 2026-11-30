@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cerrno>
 #include <cstring>
+#include <sys/random.h>
 #include <ctime>
 #include <deque>
 #include <limits>
@@ -1121,15 +1123,19 @@ ROW_FN(random_fn)
 ROW_FN(gen_uuid_fn)
 {
     UNUSED_ROW;
-    std::FILE* f = std::fopen("/dev/urandom", "rb");
-    if (!f || std::fread(o.uuid, 1, 16, f) != 16)
+    // getrandom: no file opened per row.
+    for (size_t got = 0; got < 16;)
     {
-        if (f)
-            std::fclose(f);
-        e = err("58000", "could not read random bytes");
-        return false;
+        const ssize_t r = getrandom(o.uuid + got, 16 - got, 0);
+        if (r <= 0)
+        {
+            if (r < 0 && errno == EINTR)
+                continue;
+            e = err("58000", "could not read random bytes");
+            return false;
+        }
+        got += static_cast<size_t>(r);
     }
-    std::fclose(f);
     o.uuid[6] = static_cast<uint8_t>((o.uuid[6] & 0x0f) | 0x40);
     o.uuid[8] = static_cast<uint8_t>((o.uuid[8] & 0x3f) | 0x80);
     return true;

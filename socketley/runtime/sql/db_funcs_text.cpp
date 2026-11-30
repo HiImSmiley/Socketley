@@ -5,11 +5,13 @@
 #include <cstdio>
 #include <climits>
 #include <cstdlib>
+#include <cstring>
 #include <optional>
 
 #include "../../shared/crypto/mac.h"
 #include "../../shared/sql/sql_keywords.h"
 #include "../../shared/util/base64.h"
+#include "../../shared/util/crc.h"
 #include "../../shared/util/regex.h"
 #include "../../shared/util/unicode.h"
 #include "db_funcs_registry.h"
@@ -142,6 +144,7 @@ ROW_FN(format_fn)
         if (++i >= f.size())
         {
             e = err("22023", "unterminated format() type specifier");
+            e.hint = "For a single \"%\" use \"%%\".";
             return false;
         }
         if (f[i] == '%')
@@ -187,7 +190,14 @@ ROW_FN(format_fn)
             int64_t v = 0;
             if (number(at, v) && at < f.size() && f[at] == '$')
             {
+                if (v == 0)
+                {
+                    e = err("22023", "format specifies argument 0, but arguments are numbered from 1");
+                    return false;
+                }
+                // The value then comes from the argument after the width's, as text_format counts them.
                 wa = static_cast<size_t>(v);
+                next = wa + 1;
                 i = at + 1;
             }
             else
@@ -222,12 +232,14 @@ ROW_FN(format_fn)
         if (i >= f.size())
         {
             e = err("22023", "unterminated format() type specifier");
+            e.hint = "For a single \"%\" use \"%%\".";
             return false;
         }
         const char type = f[i];
         if (type != 's' && type != 'I' && type != 'L')
         {
             e = err("22023", std::string("unrecognized format() type specifier \"") + type + "\"");
+            e.hint = "For a single \"%\" use \"%%\".";
             return false;
         }
         if (!arg)
@@ -569,9 +581,11 @@ ROW_FN(overlay_fn)
 
 // ── the regexp family ───────────────────────────────────────────────────────
 
+// parse_re_flags: g, i/c, the newline modes n (m), p, w and s, x for expanded syntax, q for a literal pattern.
 struct re_flags
 {
-    bool global = false, fold = false;
+    bool global = false, fold = false, expanded = false, quote = false;
+    bool dot_nl = true, line_anchors = false;
 };
 
 bool read_flags(std::string_view f, re_flags& out, db_error& e)
@@ -582,7 +596,15 @@ bool read_flags(std::string_view f, re_flags& out, db_error& e)
         case 'g': out.global = true; break;
         case 'i': out.fold = true; break;
         case 'c': out.fold = false; break;
-        case 'n': case 'm': case 'p': case 'w': case 's': case 't': case 'x': case 'b': case 'e': case 'q': break;
+        case 'n':
+        case 'm': out.dot_nl = false, out.line_anchors = true; break;
+        case 'p': out.dot_nl = false, out.line_anchors = false; break;
+        case 'w': out.dot_nl = true, out.line_anchors = true; break;
+        case 's': out.dot_nl = true, out.line_anchors = false; break;
+        case 'x': out.expanded = true; break;
+        case 't': out.expanded = false; break;
+        case 'q': out.quote = true; break;
+        case 'b': case 'e': break;
         default:
             e = err("22023", std::string("invalid regular expression option: \"") + c + "\"");
             return false;
@@ -590,10 +612,62 @@ bool read_flags(std::string_view f, re_flags& out, db_error& e)
     return true;
 }
 
-bool compile(std::string_view pat, bool fold, regex& re, db_error& e)
+// The pattern as the engine reads it: quoted whole for q, without blanks and #-comments outside brackets for x,
+// the newline mode as inline flags.
+std::string effective_pattern(std::string_view pat, const re_flags& fl)
+{
+    std::string p;
+    if (fl.quote)
+    {
+        for (const char c : pat)
+        {
+            if (std::strchr("\\.^$|?*+()[]{}", c))
+                p += '\\';
+            p += c;
+        }
+    }
+    else if (fl.expanded)
+    {
+        bool in_class = false;
+        for (size_t i = 0; i < pat.size(); ++i)
+        {
+            const char c = pat[i];
+            if (c == '\\' && i + 1 < pat.size())
+            {
+                p += c;
+                p += pat[++i];
+                continue;
+            }
+            if (in_class)
+            {
+                p += c;
+                in_class = c != ']';
+                continue;
+            }
+            if (c == '[')
+                in_class = true;
+            else if (std::isspace(static_cast<unsigned char>(c)))
+                continue;
+            else if (c == '#')
+            {
+                while (i < pat.size() && pat[i] != '\n')
+                    ++i;
+                continue;
+            }
+            p += c;
+        }
+    }
+    else
+        p.assign(pat);
+    if (!fl.dot_nl || fl.line_anchors)
+        p = std::string("(?") + (fl.line_anchors ? "m" : "") + (fl.dot_nl ? "" : "-s") + ")" + p;
+    return p;
+}
+
+bool compile(std::string_view pat, const re_flags& fl, regex& re, db_error& e)
 {
     std::string why;
-    if (!re.compile(pat, why, regex::syntax::re2, true, fold))
+    if (!re.compile(effective_pattern(pat, fl), why, regex::syntax::re2, true, fl.fold))
     {
         e = err("2201B", "invalid regular expression: " + why);
         return false;
@@ -601,19 +675,17 @@ bool compile(std::string_view pat, bool fold, regex& re, db_error& e)
     return true;
 }
 
-// Every match of `re` in `s` from `from` on, each as its groups' byte offsets in `s`.
-std::vector<std::vector<int>> all_matches(const regex& re, std::string_view s, bool global)
+// Every match of `re` in `s` from byte `from` on, each as its groups' byte offsets in `s`; an anchor reads the whole
+// of `s`, so ^ matches at its start only.
+std::vector<std::vector<int>> all_matches(const regex& re, std::string_view s, bool global, size_t from = 0)
 {
     std::vector<std::vector<int>> out;
-    size_t at = 0;
+    size_t at = from;
     while (at <= s.size())
     {
         std::vector<int> g;
-        if (!re.matches(s.substr(at), g, re.group_count()))
+        if (!re.matches_from(s, at, g, re.group_count()))
             break;
-        for (int& x : g)
-            if (x >= 0)
-                x += static_cast<int>(at);
         const size_t end = static_cast<size_t>(g[1]);
         out.push_back(std::move(g));
         if (!global)
@@ -629,9 +701,16 @@ ROW_FN(regexp_replace_fn)
     UNUSED_ROW;
     re_flags fl;
     if (a.size() > 3 && !read_flags(sv(a[3]), fl, e))
+    {
+        // textregexreplace: digits where the flags go were most likely a start.
+        const std::string_view f = sv(a[3]);
+        if (!f.empty() && std::all_of(f.begin(), f.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }))
+            e.hint = "If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer "
+                     "explicitly.";
         return false;
+    }
     regex re;
-    if (!compile(sv(a[1]), fl.fold, re, e))
+    if (!compile(sv(a[1]), fl, re, e))
         return false;
     const std::string_view s = sv(a[0]), rep = sv(a[2]);
     std::string out;
@@ -718,7 +797,7 @@ ROW_FN(regexp_match_fn)
         return false;
     }
     regex re;
-    if (!compile(sv(a[1]), fl.fold, re, e))
+    if (!compile(sv(a[1]), fl, re, e))
         return false;
     const auto m = all_matches(re, sv(a[0]), false);
     if (m.empty())
@@ -739,7 +818,7 @@ ROW_FN(regexp_split_fn)
         return false;
     }
     regex re;
-    if (!compile(sv(a[1]), fl.fold, re, e))
+    if (!compile(sv(a[1]), fl, re, e))
         return false;
     const std::string_view s = sv(a[0]);
     std::vector<std::optional<std::string>> parts;
@@ -769,7 +848,7 @@ ROW_FN(regexp_like_fn)
         return false;
     }
     regex re;
-    if (!compile(sv(a[1]), fl.fold, re, e))
+    if (!compile(sv(a[1]), fl, re, e))
         return false;
     o.b = re.matches(sv(a[0]));
     return true;
@@ -779,9 +858,454 @@ ROW_FN(regexp_count_fn)
 {
     UNUSED_ROW;
     regex re;
-    if (!compile(sv(a[1]), false, re, e))
+    if (!compile(sv(a[1]), re_flags{}, re, e))
         return false;
     o.i32 = static_cast<int32_t>(all_matches(re, sv(a[0]), true).size());
+    return true;
+}
+
+// ── the regexp family's long forms (Postgres 15) ────────────────────────────
+
+bool positive(const char* what, int64_t v, int64_t floor, db_error& e)
+{
+    if (v >= floor)
+        return true;
+    e = err("22023", std::string("invalid value for parameter \"") + what + "\": " + std::to_string(v));
+    return false;
+}
+
+// The matches of the pattern from character `start` on, groups at byte offsets of the whole string.
+bool matches_from(eval_context& cx, A a, size_t pat, int64_t start, std::string_view flags, const char* fn,
+                  std::vector<std::vector<int>>& out, regex& re, db_error& e)
+{
+    (void)cx;
+    re_flags fl;
+    if (!read_flags(flags, fl, e))
+        return false;
+    if (fl.global)
+    {
+        e = err("22023", std::string(fn) + " does not support the \"global\" option");
+        return false;
+    }
+    if (!compile(sv(a[pat]), fl, re, e))
+        return false;
+    // A start past the text's end finds nothing, at its end an empty match still can.
+    const std::string_view s = sv(a[0]);
+    if (static_cast<size_t>(start - 1) > chars(s))
+        return out.clear(), true;
+    out = all_matches(re, s, true, offset_of(s, start - 1));
+    return true;
+}
+
+ROW_FN(regexp_count_long_fn)
+{
+    UNUSED_ROW;
+    const int64_t start = a.size() > 2 ? a[2].i32 : 1;
+    if (!positive("start", start, 1, e))
+        return false;
+    std::vector<std::vector<int>> m;
+    regex re;
+    if (!matches_from(cx, a, 1, start, a.size() > 3 ? sv(a[3]) : "", "regexp_count()", m, re, e))
+        return false;
+    o.i32 = static_cast<int32_t>(m.size());
+    return true;
+}
+
+// regexp_instr(string, pattern [, start [, N [, endoption [, flags [, subexpr]]]]]): a position in characters, 0
+// for none.
+ROW_FN(regexp_instr_fn)
+{
+    UNUSED_ROW;
+    const int64_t start = a.size() > 2 ? a[2].i32 : 1, nth = a.size() > 3 ? a[3].i32 : 1,
+                  endopt = a.size() > 4 ? a[4].i32 : 0;
+    int64_t sub = a.size() > 6 ? a[6].i32 : 0;
+    if (!positive("start", start, 1, e) || !positive("n", nth, 1, e))
+        return false;
+    if (endopt != 0 && endopt != 1)
+    {
+        e = err("22023", "invalid value for parameter \"endoption\": " + std::to_string(endopt));
+        return false;
+    }
+    if (!positive("subexpr", sub, 0, e))
+        return false;
+    std::vector<std::vector<int>> m;
+    regex re;
+    if (!matches_from(cx, a, 1, start, a.size() > 5 ? sv(a[5]) : "", "regexp_instr()", m, re, e))
+        return false;
+    o.i32 = 0;
+    // Without groups the whole match is the one subexpression, as setup_regexp_matches keeps it.
+    const int groups = re.group_count() - 1;
+    if (static_cast<size_t>(nth) > m.size() || sub > std::max(groups, 1))
+        return true;
+    if (groups == 0)
+        sub = 0;
+    const auto& g = m[static_cast<size_t>(nth - 1)];
+    const int at = g[static_cast<size_t>(2 * sub + endopt)];
+    if (at < 0)
+        return true;
+    o.i32 = static_cast<int32_t>(chars(sv(a[0]).substr(0, static_cast<size_t>(at)))) + 1;
+    return true;
+}
+
+// regexp_substr(string, pattern [, start [, N [, flags [, subexpr]]]]): the text, NULL for none.
+ROW_FN(regexp_substr_fn)
+{
+    UNUSED_ROW;
+    const int64_t start = a.size() > 2 ? a[2].i32 : 1, nth = a.size() > 3 ? a[3].i32 : 1;
+    int64_t sub = a.size() > 5 ? a[5].i32 : 0;
+    if (!positive("start", start, 1, e) || !positive("n", nth, 1, e) || !positive("subexpr", sub, 0, e))
+        return false;
+    std::vector<std::vector<int>> m;
+    regex re;
+    if (!matches_from(cx, a, 1, start, a.size() > 4 ? sv(a[4]) : "", "regexp_substr()", m, re, e))
+        return false;
+    // Without groups the whole match is the one subexpression, as setup_regexp_matches keeps it.
+    const int groups = re.group_count() - 1;
+    if (static_cast<size_t>(nth) > m.size() || sub > std::max(groups, 1))
+        return on = true, true;
+    if (groups == 0)
+        sub = 0;
+    const auto& g = m[static_cast<size_t>(nth - 1)];
+    const int b = g[static_cast<size_t>(2 * sub)], en = g[static_cast<size_t>(2 * sub + 1)];
+    if (b < 0)
+        return on = true, true;
+    o = bytes_out(cx, std::string(sv(a[0]).substr(static_cast<size_t>(b), static_cast<size_t>(en - b))));
+    return true;
+}
+
+// regexp_replace(string, pattern, replacement, start [, N [, flags]]): N 0 replaces every match, else the Nth.
+ROW_FN(regexp_replace_long_fn)
+{
+    UNUSED_ROW;
+    const int64_t start = a[3].i32;
+    if (!positive("start", start, 1, e))
+        return false;
+    re_flags fl;
+    if (a.size() > 5 && !read_flags(sv(a[5]), fl, e))
+        return false;
+    int64_t nth = a.size() > 4 ? a[4].i32 : (fl.global ? 0 : 1);
+    if (!positive("n", nth, 0, e))
+        return false;
+    regex re;
+    if (!compile(sv(a[1]), fl, re, e))
+        return false;
+    const std::string_view s = sv(a[0]), rep = sv(a[2]);
+    const size_t from = offset_of(s, start - 1);
+    std::string out(s.substr(0, from));
+    size_t last = from;
+    int64_t k = 0;
+    for (const auto& g : all_matches(re, s, true, from))
+    {
+        ++k;
+        if (nth != 0 && k != nth)
+            continue;
+        out.append(s.substr(last, static_cast<size_t>(g[0]) - last));
+        for (size_t i = 0; i < rep.size(); ++i)
+        {
+            if (rep[i] != '\\' || i + 1 >= rep.size())
+            {
+                out += rep[i];
+                continue;
+            }
+            const char c = rep[++i];
+            const int grp = c == '&' ? 0 : (c >= '1' && c <= '9') ? c - '0' : -1;
+            if (grp >= 0)
+            {
+                if (2 * grp + 1 < static_cast<int>(g.size()) && g[static_cast<size_t>(2 * grp)] >= 0)
+                    out.append(s.substr(static_cast<size_t>(g[static_cast<size_t>(2 * grp)]),
+                                        static_cast<size_t>(g[static_cast<size_t>(2 * grp + 1)] - g[static_cast<size_t>(2 * grp)])));
+            }
+            else if (c == '\\')
+                out += '\\';
+            else
+            {
+                out += '\\';
+                out += c;
+            }
+        }
+        last = static_cast<size_t>(g[1]);
+        if (nth != 0)
+            break;
+    }
+    out.append(s.substr(last));
+    o = bytes_out(cx, std::move(out));
+    return true;
+}
+
+// ── bytea ───────────────────────────────────────────────────────────────────
+
+ROW_FN(bytea_position_fn)
+{
+    UNUSED_ROW;
+    const std::string_view h = sv(a[0]), needle = sv(a[1]);
+    const size_t at = h.find(needle);
+    o.i32 = at == std::string_view::npos ? 0 : static_cast<int32_t>(at) + 1;
+    return true;
+}
+
+// substring(bytea from s [for l]): bytes, as bytea_substring_with_len counts them.
+ROW_FN(bytea_substr_fn)
+{
+    UNUSED_ROW;
+    const std::string_view b = sv(a[0]);
+    const int64_t st = a[1].i32;
+    int64_t from = st, to = static_cast<int64_t>(b.size()) + 1;
+    if (a.size() > 2)
+    {
+        if (a[2].i32 < 0)
+        {
+            e = err("22011", "negative substring length not allowed");
+            return false;
+        }
+        to = st + a[2].i32;
+    }
+    from = std::max<int64_t>(from, 1);
+    to = std::min<int64_t>(to, static_cast<int64_t>(b.size()) + 1);
+    o = bytes_out(cx, from < to ? std::string(b.substr(static_cast<size_t>(from - 1), static_cast<size_t>(to - from)))
+                                : std::string());
+    return true;
+}
+
+template <int SIDE>   // 0 both, 1 leading, 2 trailing
+ROW_FN(bytea_trim_fn)
+{
+    UNUSED_ROW;
+    std::string_view b = sv(a[0]);
+    const std::string_view set = sv(a[1]);
+    if (SIDE != 2)
+        while (!b.empty() && set.find(b.front()) != std::string_view::npos)
+            b.remove_prefix(1);
+    if (SIDE != 1)
+        while (!b.empty() && set.find(b.back()) != std::string_view::npos)
+            b.remove_suffix(1);
+    o = bytes_out(cx, std::string(b));
+    return true;
+}
+
+ROW_FN(bytea_reverse_fn)
+{
+    UNUSED_ROW;
+    std::string b(sv(a[0]));
+    std::reverse(b.begin(), b.end());
+    o = bytes_out(cx, std::move(b));
+    return true;
+}
+
+// overlay(bytea placing bytea from s [for l]).
+ROW_FN(bytea_overlay_fn)
+{
+    UNUSED_ROW;
+    const std::string_view b = sv(a[0]), r = sv(a[1]);
+    const int64_t from = a[2].i32, len = a.size() > 3 ? a[3].i32 : static_cast<int64_t>(r.size());
+    if (from < 1)
+    {
+        e = err("22011", "negative substring length not allowed");
+        return false;
+    }
+    if (len < 0)
+    {
+        e = err("22011", "negative substring length not allowed");
+        return false;
+    }
+    const size_t head = static_cast<size_t>(std::min<int64_t>(from - 1, static_cast<int64_t>(b.size())));
+    const size_t tail = static_cast<size_t>(std::min<int64_t>(from - 1 + len, static_cast<int64_t>(b.size())));
+    std::string out(b.substr(0, head));
+    out.append(r);
+    out.append(b.substr(tail));
+    o = bytes_out(cx, std::move(out));
+    return true;
+}
+
+bool byte_index(int64_t n, int64_t limit, db_error& e)
+{
+    if (n >= 0 && n < limit)
+        return true;
+    e = err("2202E", "index " + std::to_string(n) + " out of valid range, 0.." + std::to_string(limit - 1));
+    return false;
+}
+
+ROW_FN(get_byte_fn)
+{
+    UNUSED_ROW;
+    const std::string_view b = sv(a[0]);
+    if (!byte_index(a[1].i32, static_cast<int64_t>(b.size()), e))
+        return false;
+    o.i32 = static_cast<unsigned char>(b[static_cast<size_t>(a[1].i32)]);
+    return true;
+}
+
+ROW_FN(set_byte_fn)
+{
+    UNUSED_ROW;
+    std::string b(sv(a[0]));
+    if (!byte_index(a[1].i32, static_cast<int64_t>(b.size()), e))
+        return false;
+    b[static_cast<size_t>(a[1].i32)] = static_cast<char>(a[2].i32);
+    o = bytes_out(cx, std::move(b));
+    return true;
+}
+
+ROW_FN(get_bit_fn)
+{
+    UNUSED_ROW;
+    const std::string_view b = sv(a[0]);
+    const int64_t bit = a[1].i64;
+    if (!byte_index(bit, static_cast<int64_t>(b.size()) * 8, e))
+        return false;
+    o.i32 = (static_cast<unsigned char>(b[static_cast<size_t>(bit / 8)]) >> (bit % 8)) & 1;
+    return true;
+}
+
+ROW_FN(set_bit_fn)
+{
+    UNUSED_ROW;
+    std::string b(sv(a[0]));
+    const int64_t bit = a[1].i64;
+    if (!byte_index(bit, static_cast<int64_t>(b.size()) * 8, e))
+        return false;
+    if (a[2].i32 != 0 && a[2].i32 != 1)
+    {
+        e = err("22023", "new bit must be 0 or 1");
+        return false;
+    }
+    const auto mask = static_cast<unsigned char>(1u << (bit % 8));
+    auto& c = reinterpret_cast<unsigned char&>(b[static_cast<size_t>(bit / 8)]);
+    c = a[2].i32 ? static_cast<unsigned char>(c | mask) : static_cast<unsigned char>(c & ~mask);
+    o = bytes_out(cx, std::move(b));
+    return true;
+}
+
+ROW_FN(bit_count_fn)
+{
+    UNUSED_ROW;
+    int64_t bits = 0;
+    for (const char c : sv(a[0]))
+        bits += __builtin_popcount(static_cast<unsigned char>(c));
+    o.i64 = bits;
+    return true;
+}
+
+template <bool C>
+ROW_FN(crc_fn)
+{
+    UNUSED_ROW;
+    o.i64 = C ? socketley::crc::crc32c(sv(a[0])) : socketley::crc::crc32(sv(a[0]));
+    return true;
+}
+
+// unistr: \XXXX, \+XXXXXX, \uXXXX, \UXXXXXXXX and \\ in a text, as Postgres' unistr reads them.
+ROW_FN(unistr_fn)
+{
+    UNUSED_ROW;
+    const std::string_view s = sv(a[0]);
+    std::string out;
+    const auto hex = [&](size_t at, size_t len, uint32_t& v) {
+        if (at + len > s.size())
+            return false;
+        v = 0;
+        for (size_t k = 0; k < len; ++k)
+        {
+            const char c = s[at + k];
+            const int d = std::isdigit(static_cast<unsigned char>(c)) ? c - '0'
+                        : std::isxdigit(static_cast<unsigned char>(c)) ? (std::tolower(static_cast<unsigned char>(c)) - 'a' + 10) : -1;
+            if (d < 0)
+                return false;
+            v = v * 16 + static_cast<uint32_t>(d);
+        }
+        return true;
+    };
+    const auto bad = [&] {
+        e = err("42601", "invalid Unicode escape");
+        e.hint = "Unicode escapes must be \\XXXX, \\+XXXXXX, \\uXXXX, or \\UXXXXXXXX.";
+        return false;
+    };
+    uint32_t pending_high = 0;
+    for (size_t i = 0; i < s.size();)
+    {
+        if (s[i] != '\\')
+        {
+            if (pending_high)
+            {
+                e = err("42601", "invalid Unicode surrogate pair");
+                return false;
+            }
+            out += s[i++];
+            continue;
+        }
+        if (i + 1 < s.size() && s[i + 1] == '\\')
+        {
+            if (pending_high)
+            {
+                e = err("42601", "invalid Unicode surrogate pair");
+                return false;
+            }
+            out += '\\';
+            i += 2;
+            continue;
+        }
+        uint32_t cp = 0;
+        size_t len = 0;
+        if (i + 1 < s.size() && s[i + 1] == '+' && hex(i + 2, 6, cp))
+            len = 8;
+        else if (i + 1 < s.size() && s[i + 1] == 'u' && hex(i + 2, 4, cp))
+            len = 6;
+        else if (i + 1 < s.size() && s[i + 1] == 'U' && hex(i + 2, 8, cp))
+            len = 10;
+        else if (hex(i + 1, 4, cp))
+            len = 5;
+        else
+            return bad();
+        i += len;
+        // is_valid_unicode_codepoint: 1 to 0x10FFFF.
+        if (cp > 0x10ffff || cp == 0)
+        {
+            char buf[48];
+            std::snprintf(buf, sizeof buf, "invalid Unicode code point: %04X", cp);
+            e = err("22023", buf);
+            return false;
+        }
+        if (cp >= 0xd800 && cp <= 0xdbff)
+        {
+            if (pending_high)
+            {
+                e = err("42601", "invalid Unicode surrogate pair");
+                return false;
+            }
+            pending_high = cp;
+            continue;
+        }
+        if (cp >= 0xdc00 && cp <= 0xdfff)
+        {
+            if (!pending_high)
+            {
+                e = err("42601", "invalid Unicode surrogate pair");
+                return false;
+            }
+            cp = 0x10000 + ((pending_high - 0xd800) << 10) + (cp - 0xdc00);
+            pending_high = 0;
+        }
+        else if (pending_high)
+        {
+            e = err("42601", "invalid Unicode surrogate pair");
+            return false;
+        }
+        if (cp < 0x80)
+            out += static_cast<char>(cp);
+        else if (cp < 0x800)
+            out += {static_cast<char>(0xc0 | (cp >> 6)), static_cast<char>(0x80 | (cp & 0x3f))};
+        else if (cp < 0x10000)
+            out += {static_cast<char>(0xe0 | (cp >> 12)), static_cast<char>(0x80 | ((cp >> 6) & 0x3f)),
+                    static_cast<char>(0x80 | (cp & 0x3f))};
+        else
+            out += {static_cast<char>(0xf0 | (cp >> 18)), static_cast<char>(0x80 | ((cp >> 12) & 0x3f)),
+                    static_cast<char>(0x80 | ((cp >> 6) & 0x3f)), static_cast<char>(0x80 | (cp & 0x3f))};
+    }
+    if (pending_high)
+    {
+        e = err("42601", "invalid Unicode surrogate pair");
+        return false;
+    }
+    o = bytes_out(cx, std::move(out));
     return true;
 }
 
@@ -826,6 +1350,42 @@ void register_text(registry& g)
     add_fn(g, "regexp_like", {text, text}, bool_, regexp_like_fn);
     add_fn(g, "regexp_like", {text, text, text}, bool_, regexp_like_fn);
     add_fn(g, "regexp_count", {text, text}, int4, regexp_count_fn);
+    add_fn(g, "regexp_count", {text, text, int4}, int4, regexp_count_long_fn);
+    add_fn(g, "regexp_count", {text, text, int4, text}, int4, regexp_count_long_fn);
+    add_fn(g, "regexp_instr", {text, text}, int4, regexp_instr_fn);
+    add_fn(g, "regexp_instr", {text, text, int4}, int4, regexp_instr_fn);
+    add_fn(g, "regexp_instr", {text, text, int4, int4}, int4, regexp_instr_fn);
+    add_fn(g, "regexp_instr", {text, text, int4, int4, int4}, int4, regexp_instr_fn);
+    add_fn(g, "regexp_instr", {text, text, int4, int4, int4, text}, int4, regexp_instr_fn);
+    add_fn(g, "regexp_instr", {text, text, int4, int4, int4, text, int4}, int4, regexp_instr_fn);
+    add_fn(g, "regexp_substr", {text, text}, text, regexp_substr_fn);
+    add_fn(g, "regexp_substr", {text, text, int4}, text, regexp_substr_fn);
+    add_fn(g, "regexp_substr", {text, text, int4, int4}, text, regexp_substr_fn);
+    add_fn(g, "regexp_substr", {text, text, int4, int4, text}, text, regexp_substr_fn);
+    add_fn(g, "regexp_substr", {text, text, int4, int4, text, int4}, text, regexp_substr_fn);
+    add_fn(g, "regexp_replace", {text, text, text, int4}, text, regexp_replace_long_fn);
+    add_fn(g, "regexp_replace", {text, text, text, int4, int4}, text, regexp_replace_long_fn);
+    add_fn(g, "regexp_replace", {text, text, text, int4, int4, text}, text, regexp_replace_long_fn);
+    add_fn(g, "position", {bytea, bytea}, int4, bytea_position_fn);
+    for (const char* n : {"substring", "substr"})
+    {
+        add_fn(g, n, {bytea, int4}, bytea, bytea_substr_fn);
+        add_fn(g, n, {bytea, int4, int4}, bytea, bytea_substr_fn);
+    }
+    add_fn(g, "btrim", {bytea, bytea}, bytea, bytea_trim_fn<0>);
+    add_fn(g, "ltrim", {bytea, bytea}, bytea, bytea_trim_fn<1>);
+    add_fn(g, "rtrim", {bytea, bytea}, bytea, bytea_trim_fn<2>);
+    add_fn(g, "reverse", {bytea}, bytea, bytea_reverse_fn);
+    add_fn(g, "overlay", {bytea, bytea, int4}, bytea, bytea_overlay_fn);
+    add_fn(g, "overlay", {bytea, bytea, int4, int4}, bytea, bytea_overlay_fn);
+    add_fn(g, "get_byte", {bytea, int4}, int4, get_byte_fn);
+    add_fn(g, "set_byte", {bytea, int4, int4}, bytea, set_byte_fn);
+    add_fn(g, "get_bit", {bytea, int8}, int4, get_bit_fn);
+    add_fn(g, "set_bit", {bytea, int8, int4}, bytea, set_bit_fn);
+    add_fn(g, "bit_count", {bytea}, int8, bit_count_fn);
+    add_fn(g, "crc32", {bytea}, int8, crc_fn<false>);
+    add_fn(g, "crc32c", {bytea}, int8, crc_fn<true>);
+    add_fn(g, "unistr", {text}, text, unistr_fn);
     add_srf(g, "regexp_matches", {text, text}, text_array);
     add_srf(g, "regexp_matches", {text, text, text}, text_array);
     add_srf(g, "regexp_split_to_table", {text, text}, text);

@@ -602,11 +602,26 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     std::vector<type_oid> types_in;
     for (const auto& a : args)
         types_in.push_back(a->type.oid);
+    // VARIADIC arr: the array stands for the variadic parameter's arguments, the function found by its element type.
+    const bool variadic_array = f.variadic && !args.empty();
+    if (variadic_array)
+    {
+        bound::expr& last = *args.back();
+        if (is_unknown(last))
+            last.type = {types::text_array, -1};
+        const type_info* ti = type_of(last.type.oid);
+        if (!ti || ti->cat != category::array)
+            return fail("42804", "VARIADIC argument must be an array", last.loc);
+        types_in.back() = ti->element;
+    }
     resolved r;
     db_error e;
     const std::string lookup = f.agg_star ? name : name;
-    if (!resolve_function(lookup, types_in, r, e))
+    if (!resolve_function(lookup, types_in, r, e) ||
+        (variadic_array && (!r.func->variadic || args.size() != r.func->args.size())))
     {
+        if (variadic_array && e.message.empty())
+            e = db_error{"42883", "function " + name + " with a VARIADIC array argument does not exist"};
         // A type's name applied to one value is a cast to it when no function fits, as func_get_detail finds.
         const type_info* ti = args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star ? type_by_name(name) : nullptr;
         if (ti && (is_unknown(*args[0]) || can_coerce(args[0]->type.oid, ti->oid, cast_context::explicit_)))
@@ -620,6 +635,15 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     for (size_t i = 0; i < args.size(); ++i)
     {
         const type_oid want = i < r.args.size() ? r.args[i] : i < r.func->args.size() ? r.func->args[i] : args[i]->type.oid;
+        if (variadic_array && i + 1 == args.size())
+        {
+            // The array becomes an array of the parameter's element type, when that is a type of its own.
+            const type_info* wt = type_of(want);
+            if (want != types::any && want != types::anyelement && wt && wt->array &&
+                !coerce(args[i], {wt->array, -1}, cast_context::implicit, args[i]->loc))
+                return false;
+            continue;
+        }
         if (is_unknown(*args[i]) && want != types::any && want != types::anyelement && want != types::anyarray)
         {
             args[i]->type = {want, -1};
@@ -698,6 +722,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     auto c = make<bound::call>();
     c->func = r.func;
     c->args = std::move(args);
+    c->variadic_array = variadic_array;
     c->type = r.result;
     c->loc = f.loc;
     out = std::move(c);

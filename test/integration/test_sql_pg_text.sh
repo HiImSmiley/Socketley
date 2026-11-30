@@ -335,6 +335,85 @@ check pg 'SELECT round(avg(x), 2), array_to_json(array_agg(x)) FROM (VALUES (1),
 WANT
 )"
 
+check iso 'SELECT E'\''wrong: \u061'\''' "$(cat <<'WANT'
+ERROR:  invalid Unicode escape
+LINE 1: SELECT E'wrong: \u061'
+                        ^
+HINT:  Unicode escapes must be \uXXXX or \UXXXXXXXX.
+WANT
+)"
+check iso 'SELECT E'\''wrong: \udb99xy'\''' "$(cat <<'WANT'
+ERROR:  invalid Unicode surrogate pair at or near "x"
+LINE 1: SELECT E'wrong: \udb99xy'
+                              ^
+WANT
+)"
+check iso 'SELECT E'\''wrong: \udb99'\''' "$(cat <<'WANT'
+ERROR:  invalid Unicode surrogate pair at or near "'"
+LINE 1: SELECT E'wrong: \udb99'
+                              ^
+WANT
+)"
+check iso 'SELECT E'\''wrong: \udb99a'\''' "$(cat <<'WANT'
+ERROR:  invalid Unicode surrogate pair at or near "a"
+LINE 1: SELECT E'wrong: \udb99a'
+                              ^
+WANT
+)"
+check iso 'SELECT E'\''wrong: \U002FFFFF'\''' "$(cat <<'WANT'
+ERROR:  invalid Unicode escape value at or near "\U002FFFFF"
+LINE 1: SELECT E'wrong: \U002FFFFF'
+                        ^
+WANT
+)"
+check iso 'SELECT U&'\''wrong: \061'\''' "$(cat <<'WANT'
+ERROR:  invalid Unicode escape
+LINE 1: SELECT U&'wrong: \061'
+                         ^
+HINT:  Unicode escapes must be \XXXX or \+XXXXXX.
+WANT
+)"
+check iso 'SELECT U&'\''wrong: +0061'\'' UESCAPE +' "$(cat <<'WANT'
+ERROR:  UESCAPE must be followed by a simple string literal at or near "+"
+LINE 1: SELECT U&'wrong: +0061' UESCAPE +
+                                        ^
+WANT
+)"
+check iso 'SET bytea_output TO escape; SELECT E'\''\\xDe00BeEf'\''::bytea, E'\''a\\134b'\''::bytea; RESET bytea_output; SELECT '\''ab'\''::bytea' "$(cat <<'WANT'
+      bytea       | bytea 
+------------------+-------
+ \336\000\276\357 | a\\b
+(1 row)
+
+ bytea  
+--------
+ \x6162
+(1 row)
+WANT
+)"
+check iso 'SELECT regexp_replace('\''A PostgreSQL function'\'', '\''a|e|i|o|u'\'', '\''X'\'', '\''1'\'')' "$(cat <<'WANT'
+ERROR:  invalid regular expression option: "1"
+HINT:  If you meant to use regexp_replace() with a start parameter, cast the fourth argument to integer explicitly.
+WANT
+)"
+check iso 'SELECT format('\''Hello %x'\'', 20)' "$(cat <<'WANT'
+ERROR:  unrecognized format() type specifier "x"
+HINT:  For a single "%" use "%%".
+WANT
+)"
+check iso 'SELECT unistr('\''\061'\'')' "$(cat <<'WANT'
+ERROR:  invalid Unicode escape
+HINT:  Unicode escapes must be \XXXX, \+XXXXXX, \uXXXX, or \UXXXXXXXX.
+WANT
+)"
+
+check iso 'SELECT E'\''\\xDeAdBeEx'\''::bytea' "$(cat <<'WANT'
+ERROR:  invalid hexadecimal digit: "x"
+LINE 1: SELECT E'\\xDeAdBeEx'::bytea
+               ^
+WANT
+)"
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

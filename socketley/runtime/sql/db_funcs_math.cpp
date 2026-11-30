@@ -4,6 +4,8 @@
 #include <cerrno>
 #include <cmath>
 #include <cstring>
+#include <ctime>
+#include <sys/random.h>
 #include <limits>
 
 #include "../../shared/sql/sql_parse.h"
@@ -691,6 +693,191 @@ ROW_FN(pg_sleep_fn)
     return true;
 }
 
+// num_nulls and num_nonnulls over their arguments (VARIADIC arrays expanded by the caller).
+template <bool NULLS>
+ROW_FN(num_nulls_fn)
+{
+    UNUSED_ROW;
+    int32_t k = 0;
+    for (size_t i = 0; i < a.size(); ++i)
+        k += n[i] == NULLS ? 1 : 0;
+    o.i32 = k;
+    return true;
+}
+
+// to_bin and to_oct: the two's complement of a negative value, as to_hex writes it.
+template <int BASE, bool WIDE>
+ROW_FN(to_base_fn)
+{
+    UNUSED_ROW;
+    uint64_t v = WIDE ? static_cast<uint64_t>(a[0].i64) : static_cast<uint32_t>(a[0].i32);
+    std::string s;
+    do
+    {
+        s.insert(s.begin(), static_cast<char>('0' + v % BASE));
+        v /= BASE;
+    } while (v);
+    o = bytes_out(cx, std::move(s));
+    return true;
+}
+
+// bytea to int2/4/8 (big-endian, refused past the width) and back (int2send's bytes), as Postgres 18 casts them.
+template <int W>
+ROW_FN(bytea_to_int_fn)
+{
+    UNUSED_ROW;
+    const std::string_view b = sv(a[0]);
+    if (b.size() > static_cast<size_t>(W))
+        return out_of_range(e, W == 2 ? "smallint out of range" : W == 4 ? "integer out of range" : "bigint out of range");
+    uint64_t v = 0;
+    for (const char c : b)
+        v = (v << 8) | static_cast<unsigned char>(c);
+    if (W == 2)
+        o.i16 = static_cast<int16_t>(static_cast<uint16_t>(v));
+    else if (W == 4)
+        o.i32 = static_cast<int32_t>(static_cast<uint32_t>(v));
+    else
+        o.i64 = static_cast<int64_t>(v);
+    return true;
+}
+
+template <int W>
+ROW_FN(int_to_bytea_fn)
+{
+    UNUSED_ROW;
+    const uint64_t v = W == 2 ? static_cast<uint16_t>(a[0].i16) : W == 4 ? static_cast<uint32_t>(a[0].i32)
+                                                                     : static_cast<uint64_t>(a[0].i64);
+    std::string s(static_cast<size_t>(W), '\0');
+    for (int k = 0; k < W; ++k)
+        s[static_cast<size_t>(k)] = static_cast<char>(v >> (8 * (W - 1 - k)));
+    o = bytes_out(cx, std::move(s));
+    return true;
+}
+
+// ── uuid ────────────────────────────────────────────────────────────────────
+
+bool random_bytes(uint8_t* p, size_t n, db_error& e)
+{
+    while (n)
+    {
+        const ssize_t r = getrandom(p, n, 0);
+        if (r <= 0)
+        {
+            if (r < 0 && errno == EINTR)
+                continue;
+            e = err("58000", "could not generate random values");
+            return false;
+        }
+        p += r;
+        n -= static_cast<size_t>(r);
+    }
+    return true;
+}
+
+ROW_FN(uuidv4_fn)
+{
+    UNUSED_ROW;
+    if (!random_bytes(o.uuid, 16, e))
+        return false;
+    o.uuid[6] = static_cast<uint8_t>((o.uuid[6] & 0x0f) | 0x40);
+    o.uuid[8] = static_cast<uint8_t>((o.uuid[8] & 0x3f) | 0x80);
+    return true;
+}
+
+// get_real_time_ns_ascending: the clock in nanoseconds, each call past the one before by the 12 sub-millisecond bits'
+// step, so a session's version 7 ids sort in the order they were made.
+int64_t real_time_ns_ascending()
+{
+    thread_local int64_t previous = 0;
+    timespec ts{};
+    clock_gettime(CLOCK_REALTIME, &ts);
+    int64_t ns = static_cast<int64_t>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+    constexpr int64_t step = 1000000 / (1 << 12) + 1;
+    if (previous + step >= ns)
+        ns = previous + step;
+    previous = ns;
+    return ns;
+}
+
+// generate_uuidv7: 48 bits of Unix milliseconds, 12 of the millisecond's fraction, random bits, version 7.
+bool make_uuidv7(uint64_t unix_ms, uint32_t sub_ns, uint8_t* u, db_error& e)
+{
+    for (int k = 0; k < 6; ++k)
+        u[k] = static_cast<uint8_t>(unix_ms >> (40 - 8 * k));
+    const uint32_t frac = static_cast<uint32_t>((static_cast<uint64_t>(sub_ns) << 12) / 1000000);
+    u[6] = static_cast<uint8_t>(frac >> 8);
+    u[7] = static_cast<uint8_t>(frac);
+    if (!random_bytes(u + 8, 8, e))
+        return false;
+    u[6] = static_cast<uint8_t>((u[6] & 0x0f) | 0x70);
+    u[8] = static_cast<uint8_t>((u[8] & 0x3f) | 0x80);
+    return true;
+}
+
+ROW_FN(uuidv7_fn)
+{
+    UNUSED_ROW;
+    const int64_t ns = real_time_ns_ascending();
+    if (a.empty())
+        return make_uuidv7(static_cast<uint64_t>(ns / 1000000), static_cast<uint32_t>(ns % 1000000), o.uuid, e);
+    // uuidv7(shift): the clock moved by an interval, within what 48 bits of milliseconds hold.
+    const interval_v shift = a[0].iv;
+    if (dt::interval_infinite(shift))
+    {
+        e = db_error{"22008", "interval out of range for UUID version 7",
+                     "UUID version 7 does not support infinite intervals."};
+        return false;
+    }
+    constexpr int64_t unix_offset_us = 946684800LL * 1000000;
+    int64_t ts = ns / 1000 - unix_offset_us;
+    if (!dt::add_interval(ts, shift, &session_zone(cx), ts) || ts < -unix_offset_us ||
+        ts > static_cast<int64_t>(0xffffffffffffULL) * 1000 - unix_offset_us)
+    {
+        e = db_error{"22008", "timestamp out of range for UUID version 7",
+                     "UUID version 7 supports timestamps from 1970-01-01 to approximately year 10889."};
+        return false;
+    }
+    const int64_t us = ts + unix_offset_us;
+    return make_uuidv7(static_cast<uint64_t>(us / 1000), static_cast<uint32_t>((us % 1000) * 1000 + ns % 1000), o.uuid, e);
+}
+
+ROW_FN(uuid_extract_timestamp_fn)
+{
+    UNUSED_ROW;
+    const uint8_t* u = a[0].uuid;
+    if ((u[8] & 0xc0) != 0x80)
+        return on = true, true;
+    const int version = u[6] >> 4;
+    if (version == 1)
+    {
+        const uint64_t tms = (static_cast<uint64_t>(u[0]) << 24) + (static_cast<uint64_t>(u[1]) << 16) +
+                             (static_cast<uint64_t>(u[2]) << 8) + u[3] + (static_cast<uint64_t>(u[4]) << 40) +
+                             (static_cast<uint64_t>(u[5]) << 32) + (static_cast<uint64_t>(u[6] & 0xf) << 56) +
+                             (static_cast<uint64_t>(u[7]) << 48);
+        // 100 ns ticks since 1582-10-15, to microseconds since 2000-01-01.
+        o.i64 = static_cast<int64_t>(tms / 10) - (2451545LL - 2299161LL) * 86400LL * 1000000LL;
+        return true;
+    }
+    if (version == 7)
+    {
+        uint64_t tms = 0;
+        for (int k = 0; k < 6; ++k)
+            tms = (tms << 8) | u[k];
+        o.i64 = static_cast<int64_t>(tms * 1000) - 946684800LL * 1000000;
+        return true;
+    }
+    return on = true, true;
+}
+
+ROW_FN(uuid_extract_version_fn)
+{
+    UNUSED_ROW;
+    if ((a[0].uuid[8] & 0xc0) != 0x80)
+        return on = true, true;
+    o.i16 = static_cast<int16_t>(a[0].uuid[6] >> 4);
+    return true;
+}
+
 ROW_FN(booleq_fn)
 {
     UNUSED_ROW;
@@ -747,6 +934,23 @@ void register_math(registry& g)
     const_cast<func_info&>(*g.by_name["pg_input_error_info"].back()).out_columns = {
         {"message", text}, {"detail", text}, {"hint", text}, {"sql_error_code", text}};
     add_fn(g, "pg_sleep", {float8}, void_, pg_sleep_fn, true, volatility::volatile_);
+    add_fn(g, "num_nulls", {any}, int4, num_nulls_fn<true>, false, volatility::immutable, true);
+    add_fn(g, "num_nonnulls", {any}, int4, num_nulls_fn<false>, false, volatility::immutable, true);
+    add_fn(g, "to_bin", {int4}, text, to_base_fn<2, false>);
+    add_fn(g, "to_bin", {int8}, text, to_base_fn<2, true>);
+    add_fn(g, "to_oct", {int4}, text, to_base_fn<8, false>);
+    add_fn(g, "to_oct", {int8}, text, to_base_fn<8, true>);
+    add_cast(g, bytea, int2, cast_context::explicit_, bytea_to_int_fn<2>);
+    add_cast(g, bytea, int4, cast_context::explicit_, bytea_to_int_fn<4>);
+    add_cast(g, bytea, int8, cast_context::explicit_, bytea_to_int_fn<8>);
+    add_cast(g, int2, bytea, cast_context::explicit_, int_to_bytea_fn<2>);
+    add_cast(g, int4, bytea, cast_context::explicit_, int_to_bytea_fn<4>);
+    add_cast(g, int8, bytea, cast_context::explicit_, int_to_bytea_fn<8>);
+    add_fn(g, "uuidv4", {}, uuid, uuidv4_fn, true, volatility::volatile_);
+    add_fn(g, "uuidv7", {}, uuid, uuidv7_fn, true, volatility::volatile_);
+    add_fn(g, "uuidv7", {interval}, uuid, uuidv7_fn, true, volatility::volatile_);
+    add_fn(g, "uuid_extract_timestamp", {uuid}, timestamptz, uuid_extract_timestamp_fn);
+    add_fn(g, "uuid_extract_version", {uuid}, int2, uuid_extract_version_fn);
     add_fn(g, "booleq", {bool_, bool_}, bool_, booleq_fn);
     add_fn(g, "boolne", {bool_, bool_}, bool_, boolne_fn);
 

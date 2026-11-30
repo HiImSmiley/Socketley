@@ -35,6 +35,7 @@ struct failure
     size_t off;
     std::string message;
     const char* sqlstate;
+    std::string hint{};
 };
 
 // A token as the parser reads it: adjacent string pieces and a UESCAPE joined into one, its text decoded.
@@ -161,9 +162,17 @@ bool hex_run(std::string_view s, size_t at, size_t n, uint32_t& v)
 }
 
 // E'...': backslash escapes as Postgres reads them; `at` is where in the body a refused escape begins.
-bool decode_escapes(std::string_view body, std::string& out, std::string& why, size_t& at)
+// E'...': backslash escapes as Postgres reads them; `at` is where in the body a refused escape begins and `near` how
+// much of it the scanner's message quotes (none for a malformed escape, the escape or the one character after a
+// lone high surrogate otherwise).
+bool decode_escapes(std::string_view body, std::string& out, std::string& why, size_t& at, size_t& near)
 {
     uint32_t pending = 0;
+    near = 0;
+    const auto lone_surrogate = [&](size_t len) {
+        near = len;
+        return why = "invalid Unicode surrogate pair", false;
+    };
     for (size_t i = 0; i < body.size(); ++i)
     {
         const char c = body[i];
@@ -171,7 +180,7 @@ bool decode_escapes(std::string_view body, std::string& out, std::string& why, s
         if (c == '\'' && i + 1 < body.size() && body[i + 1] == '\'')
         {
             if (pending)
-                return why = "invalid Unicode surrogate pair", false;
+                return lone_surrogate(1);
             out += '\'';
             ++i;
             continue;
@@ -179,7 +188,7 @@ bool decode_escapes(std::string_view body, std::string& out, std::string& why, s
         if (c != '\\' || i + 1 >= body.size())
         {
             if (pending)
-                return why = "invalid Unicode surrogate pair", false;
+                return lone_surrogate(1);
             out += c;
             continue;
         }
@@ -193,13 +202,16 @@ bool decode_escapes(std::string_view body, std::string& out, std::string& why, s
             i += len;
             const bool was = pending != 0;
             if (!code_point(cp, pending, out))
-                return why = was || (cp >= 0xdc00 && cp <= 0xdfff) ? "invalid Unicode surrogate pair"
-                                                                  : "invalid Unicode escape value",
-                       false;
+            {
+                if (was || (cp >= 0xdc00 && cp <= 0xdfff))
+                    return lone_surrogate(2 + len);
+                near = 2 + len;
+                return why = "invalid Unicode escape value", false;
+            }
             continue;
         }
         if (pending)
-            return why = "invalid Unicode surrogate pair", false;
+            return lone_surrogate(1);
         switch (n)
         {
         case 'b': out += '\b'; break;
@@ -231,8 +243,9 @@ bool decode_escapes(std::string_view body, std::string& out, std::string& why, s
         }
     }
     at = body.size();
+    // A high surrogate at the end: the scanner quotes the closing quote.
     if (pending)
-        return why = "invalid Unicode surrogate pair", false;
+        return lone_surrogate(1);
     return true;
 }
 
@@ -530,6 +543,7 @@ private:
                 m_bad = m_k.size() - 1;
                 m_bad_msg = std::move(why);
                 m_bad_state = state;
+                m_bad_hint = std::move(m_pending_hint);
                 return;
             }
         }
@@ -561,11 +575,16 @@ private:
     {
         if (i + 1 < raw.size() && lex::is(m_t, raw[i + 1], "uescape"))
         {
-            if (i + 2 >= raw.size() || raw[i + 2].k != tk::string || raw[i + 2].len != 3 ||
-                m_t[raw[i + 2].off] != '\'' || m_t[raw[i + 2].off + 2] != '\'')
+            if (i + 2 >= raw.size() || raw[i + 2].k != tk::string)
             {
                 p.err = i + 2 < raw.size() ? raw[i + 2].off : raw[i + 1].off;
                 p.err_len = i + 2 < raw.size() ? raw[i + 2].len : raw[i + 1].len;
+                return why = "UESCAPE must be followed by a simple string literal", 0;
+            }
+            if (raw[i + 2].len != 3 || m_t[raw[i + 2].off] != '\'' || m_t[raw[i + 2].off + 2] != '\'')
+            {
+                p.err = raw[i + 2].off;
+                p.err_len = raw[i + 2].len;
                 return why = "invalid Unicode escape character", 0;
             }
             const char c = m_t[raw[i + 2].off + 1];
@@ -672,12 +691,16 @@ private:
         {
         case 'e':
         {
-            size_t at = 0;
-            if (!decode_escapes(body, v, why, at))
+            size_t at = 0, near = 0;
+            if (!decode_escapes(body, v, why, at, near))
             {
                 if (why == "invalid Unicode escape")
+                {
                     state = "22025";
+                    m_pending_hint = "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.";
+                }
                 p.err = r.off + 2 + static_cast<uint32_t>(at);
+                p.err_len = static_cast<uint32_t>(near);
                 return false;
             }
         }
@@ -689,7 +712,11 @@ private:
             if (!e)
                 return false;
             if (!decode_unicode(undouble(body, '\''), e, v, why, at))
+            {
+                if (why == "invalid Unicode escape")
+                    m_pending_hint = "Unicode escapes must be \\XXXX or \\+XXXXXX.";
                 return p.err = r.off + 3 + static_cast<uint32_t>(at), false;
+            }
             break;
         }
         case 'b':
@@ -721,9 +748,10 @@ private:
                 throw failure{npos, m_bad_msg, m_bad_state};
             // Escapes inside a string are reported at the escape, with no token quoted, as Postgres reports them.
             if (b.err && !b.err_len)
-                throw failure{b.err, m_bad_msg, m_bad_state};
+                throw failure{b.err, m_bad_msg, m_bad_state, m_bad_hint};
             const uint32_t off = b.err ? b.err : b.off, len = b.err ? b.err_len : b.len;
-            throw failure{off, m_bad_msg + " at or near \"" + std::string(m_t.substr(off, len)) + "\"", m_bad_state};
+            throw failure{off, m_bad_msg + " at or near \"" + std::string(m_t.substr(off, len)) + "\"", m_bad_state,
+                          m_bad_hint};
         }
         if (i >= m_k.size())
         {
@@ -5247,6 +5275,7 @@ private:
     size_t m_bad = npos;
     std::string m_bad_msg;
     const char* m_bad_state = "42601";
+    std::string m_bad_hint, m_pending_hint;   // a lexer error's hint, and the one its token is being read with
     size_t m_open = npos;
     int m_depth = 0;
     int m_nest = 0;
@@ -5288,6 +5317,7 @@ bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& 
         out.clear();
         err.sqlstate = f.sqlstate;
         err.message = f.message;
+        err.hint = f.hint;
         err.position = f.off == npos ? 0 : char_position(text, f.off);
         return false;
     }

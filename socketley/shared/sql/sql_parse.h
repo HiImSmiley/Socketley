@@ -853,6 +853,7 @@ struct parse_error
     std::string sqlstate{"42601"};
     std::string message;   // "syntax error at or near \"FROM\"", "syntax error at end of input", ...
     uint32_t position{0};  // the character (not byte) where it was found, from 1, as Postgres' error position
+    std::string hint;      // the HINT Postgres gives with it, if any
 };
 
 // Every statement of `text`, separated by semicolons; false with `err` at the first that is not SQL.

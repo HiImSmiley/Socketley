@@ -149,6 +149,7 @@ bool compiler::expr(const bound::expr& e, reg& out)
         i.func = intern(c.func, e.type);
         i.a = new_reg(e.type);
         i.type = e.type;
+        i.c = c.variadic_array ? 1 : 0;   // the last argument's elements are the variadic arguments
         if (c.func->vol == volatility::volatile_)
             m_p.volatile_ = true;
         out = emit(std::move(i));

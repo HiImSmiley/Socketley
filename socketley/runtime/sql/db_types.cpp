@@ -259,11 +259,22 @@ bool parse_bytea(std::string_view s, std::string& out, db_error& e)
                 ++i;
                 continue;
             }
-            const int a = hexval(s[i]), b = i + 1 < s.size() ? hexval(s[i + 1]) : -1;
-            if (a < 0 || b < 0)
+            // hex_decode: each digit checked as read, a missing second one is an odd count.
+            const int a = hexval(s[i]);
+            if (a < 0)
             {
-                e = err("22023", b < 0 && a >= 0 ? "invalid hexadecimal data: odd number of digits"
-                                                 : "invalid hexadecimal digit: \"" + std::string(1, s[i]) + "\"");
+                e = err("22023", "invalid hexadecimal digit: \"" + std::string(1, s[i]) + "\"");
+                return false;
+            }
+            if (i + 1 >= s.size())
+            {
+                e = err("22023", "invalid hexadecimal data: odd number of digits");
+                return false;
+            }
+            const int b = hexval(s[i + 1]);
+            if (b < 0)
+            {
+                e = err("22023", "invalid hexadecimal digit: \"" + std::string(1, s[i + 1]) + "\"");
                 return false;
             }
             out += static_cast<char>(a * 16 + b);
@@ -601,6 +612,26 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::interval: out += dt::interval_text(d.iv, tz); return;
     case types::bytea:
     {
+        if (tz && tz->bytea_escape)
+        {
+            // byteaout's escape form: printable ASCII as itself, the backslash doubled, the rest as \ooo.
+            for (size_t i = 0; i < d.s.n; ++i)
+            {
+                const auto c = static_cast<uint8_t>(d.s.p[i]);
+                if (c == '\\')
+                    out += "\\\\";
+                else if (c < 0x20 || c > 0x7e)
+                {
+                    out += '\\';
+                    out += static_cast<char>('0' + (c >> 6));
+                    out += static_cast<char>('0' + ((c >> 3) & 7));
+                    out += static_cast<char>('0' + (c & 7));
+                }
+                else
+                    out += static_cast<char>(c);
+            }
+            return;
+        }
         static constexpr char hex[] = "0123456789abcdef";
         out += "\\x";
         for (size_t i = 0; i < d.s.n; ++i)
@@ -778,7 +809,7 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         out.s = a.own(std::move(b));
         return true;
     }
-    case types::uuid: return parse_uuid(strip(text), out.uuid, e);
+    case types::uuid: return parse_uuid(text, out.uuid, e);   // string_to_uuid takes no blanks around it
     case types::json:
     case types::jsonb:
     {

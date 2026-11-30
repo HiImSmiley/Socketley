@@ -106,6 +106,41 @@ bool cast_value(const instruction& in, type_oid from, datum& d, eval_context& cx
             return false;
         d = out;
     }
+    else if (const type_info *tf = type_of(from), *tt = type_of(in.type.oid);
+             c && c->how == cast_info::method::io && tf && tt && tf->cat == category::array && tt->cat == category::array)
+    {
+        // array_map: each element through the element's own cast (bool to text is true, numeric to int rounds).
+        const cast_info* el = find_cast(tf->element, tt->element);
+        array_value v;
+        array_read(d.s, *cx.out, v);
+        for (size_t k = 0; k < v.items.size(); ++k)
+        {
+            if (v.nulls[k] || !el)
+                continue;
+            datum x = v.items[k];
+            if (el->how == cast_info::method::function)
+            {
+                const bool nulls[1] = {false};
+                const type_oid types1[1] = {tf->element};
+                cx.types = types1;
+                bool out_null = false;
+                datum out{};
+                if (!el->fn(cx, std::span<const datum>(&x, 1), std::span<const bool>(nulls, 1), out, out_null, e))
+                    return false;
+                x = out;
+            }
+            else if (el->how == cast_info::method::io)
+            {
+                std::string s;
+                to_text(type_ref{tf->element, -1}, x, s, cx.tz);
+                if (!from_text(type_ref{tt->element, -1}, s, *cx.out, x, e, cx.tz, in.d == 1))
+                    return false;
+            }
+            v.items[k] = x;
+        }
+        v.elem = tt->element;
+        d.s = array_write(v, *cx.out);
+    }
     else if (c && c->how == cast_info::method::io)
     {
         std::string s;
@@ -266,6 +301,9 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             atypes.clear();
             for (const reg a : in.args)
                 atypes.push_back(p.regs[a].oid);
+            const bool variadic = in.c == 1 && !in.args.empty();
+            const type_info* vt = variadic ? type_of(atypes.back()) : nullptr;
+            const size_t fixed = variadic ? in.args.size() - 1 : in.args.size();
             bool failed = false;
             uint16_t at_row = 0;
             each(m, rows, first_row, [&](uint16_t i) {
@@ -274,17 +312,50 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 at_row = i;
                 args.clear();
                 anulls.clear();
-                for (const reg a : in.args)
+                for (size_t k = 0; k < fixed; ++k)
                 {
-                    args.push_back(ev.regs[a].values[i]);
-                    anulls.push_back(ev.regs[a].null(i));
+                    args.push_back(ev.regs[in.args[k]].values[i]);
+                    anulls.push_back(ev.regs[in.args[k]].null(i));
                 }
-                bool nb[32];
-                for (size_t k = 0; k < anulls.size() && k < 32; ++k)
+                // VARIADIC arr: its elements in order (a NULL array gives NULL, but format() reads no arguments),
+                // their bytes in the batch's output arena, since a function may answer one of them as it is.
+                std::vector<type_oid> vtypes;
+                if (variadic)
+                {
+                    const column& arr = ev.regs[in.args.back()];
+                    if (arr.null(i) && in.func->func->name != "format")
+                    {
+                        dst.set_null(i, true);
+                        return;
+                    }
+                    vtypes.assign(atypes.begin(), atypes.begin() + static_cast<std::ptrdiff_t>(fixed));
+                    if (!arr.null(i))
+                    {
+                        array_value v;
+                        array_read(arr.values[i].s, *cx.out, v);
+                        for (size_t k = 0; k < v.items.size(); ++k)
+                        {
+                            args.push_back(v.items[k]);
+                            anulls.push_back(v.nulls[k]);
+                            vtypes.push_back(vt ? vt->element : types::text);
+                        }
+                    }
+                }
+                bool small[32];
+                std::unique_ptr<bool[]> large;
+                bool* nb = small;
+                if (anulls.size() > 32)
+                {
+                    large.reset(new bool[anulls.size()]);
+                    nb = large.get();
+                }
+                for (size_t k = 0; k < anulls.size(); ++k)
                     nb[k] = anulls[k];
                 datum out{};
                 bool null = false;
-                if (!call_fn(in.func, args, std::span<const bool>(nb, anulls.size()), atypes, cx, out, null, err))
+                if (!call_fn(in.func, args, std::span<const bool>(nb, anulls.size()),
+                             variadic ? std::span<const type_oid>(vtypes) : std::span<const type_oid>(atypes), cx, out,
+                             null, err))
                 {
                     failed = true;
                     return;

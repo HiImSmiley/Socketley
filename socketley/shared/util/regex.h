@@ -38,6 +38,9 @@ public:
     // The byte offsets of each group of a match, begin and end per group, -1 for a group that took no part; `most`
     // bounds how many groups are tracked, which is what a match's cost grows with.
     bool matches(std::string_view s, std::vector<int>& groups, int most = -1) const;
+    // The same search begun at byte `from` of `s`, its anchors and word boundaries still reading the whole of `s`
+    // (a search compiled with `search`).
+    bool matches_from(std::string_view s, size_t from, std::vector<int>& groups, int most = -1) const;
 
     // What one byte of a string can cost at most, in instructions, which with the groups tracked bounds a match.
     size_t program_size() const { return m_prog.size(); }
@@ -62,7 +65,7 @@ public:
 private:
     enum class shape : uint8_t { program, literal, anything, nonempty, prefix, suffix, contains, literals };
 
-    bool run(std::string_view s, int* groups, int ngroups) const;
+    bool run(std::string_view s, int* groups, int ngroups, size_t from = 0) const;
     bool fast(std::string_view s) const;
 
     shape m_shape{shape::program};
