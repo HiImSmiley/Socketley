@@ -89,6 +89,12 @@ public:
 
     // Runs the callback of the operation `cqe` completes.
     void on_cqe(struct io_uring_cqe* cqe);
+    // Whether `req` is one of this object's operations, for an owner whose other parts submit the same kinds
+    // (a conn_server's op_connect).
+    bool owns(const io_request* req) const
+    {
+        return owns_type(req->type) && m_live.contains(reinterpret_cast<op*>(req->buffer));
+    }
 
     size_t inflight() const { return m_live.size(); }
 

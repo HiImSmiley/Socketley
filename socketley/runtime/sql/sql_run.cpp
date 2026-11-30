@@ -1641,7 +1641,8 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
         }
         return;
     }
-    if (file_io::owns_type(req->type))
+    // file_io's own operations only: the server connections' op_connect is conn_server's.
+    if (m_fio.owns(req))
     {
         m_fio.on_cqe(cqe);
         return;
