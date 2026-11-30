@@ -27908,10 +27908,31 @@ opens it to other machines.
 .TP
 .BI \-\-protocol " postgres" \fR|\fB mysql
 What the port and the servers behind it speak; postgres unless given.
-MySQL is not served by this build.
+With
+.B mysql
+the servers are MySQL 8.4 or MariaDB 11.8 and clients connect as to them: the
+mysql and mariadb clients, Connector/J, PyMySQL, mysql2, PHP's mysqlnd and the
+others.
+The greeting repeats the server's version, so a client sees the variant it
+talks to.
+Clients sign in with caching_sha2_password: in clear over TLS or the unix
+socket, otherwise under the runtime's RSA key (the mysql client's
+.BR \-\-get\-server\-public\-key ),
+and from then on from its cache, as MySQL does; mysql_native_password only for
+an account whose line holds
+.BR mysql\-native= .
+In transaction pooling a client's session variables and schema are set again
+on whichever server connection it is given, which is reset first when another
+client changed it; a prepared statement, a user variable, a temporary table or
+a lock ties the client to its server connection for its session.
+.B KILL
+.RB [ QUERY ]
+.I n
+takes the pooler's connection numbers and only the same user's.
 .TP
 .BI \-p " port"
-The port clients connect to; 6432 for postgres unless given.
+The port clients connect to; 6432 for postgres and 6033 for mysql unless
+given.
 .TP
 .BI \-\-backend " servers"
 The database servers, comma-separated:
@@ -27949,7 +27970,14 @@ Server connections for each database and user, shared out over the shards;
 .BI \-\-users " file"
 The client accounts, as
 .B socketley sql passwd
-writes them: a scrypt hash and the SCRAM fields after it.
+.I file user
+.RB [ \-\-native | \-\-admin | \-\-delete ]
+writes them, the password from stdin: a scrypt hash and the SCRAM fields after
+it, and with
+.B \-\-native
+the
+.B mysql\-native=
+field old MySQL clients sign in with.
 .TP
 .BI \-\-credentials " file"
 The passwords the pooler signs in to the servers with,

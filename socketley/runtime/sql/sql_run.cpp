@@ -170,6 +170,8 @@ client_credential client_link::credential_of(std::string_view user)
     c.password_hash = hash != nullptr;
     if (scram)
         c.scram_sha256 = *scram;
+    if (const std::string* native = run.m_users.mysql_native_of(user))
+        c.mysql_native = *native;
     return c;
 }
 
