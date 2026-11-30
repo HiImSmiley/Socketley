@@ -175,6 +175,9 @@ private:
     std::unique_ptr<db::db_engine> m_db;
 
     io_request m_tick_req{};
+    // A no-op on the ring, so the database's parked work runs on the next turn rather than at the next tick.
+    io_request m_later_req{};
+    bool m_later_armed{false};
     __kernel_timespec m_tick_ts{};
     bool m_tick_armed{false};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};

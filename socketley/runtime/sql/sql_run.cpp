@@ -336,6 +336,14 @@ bool sql_run::start(std::string& why)
         return false;
     }
     m_db = std::make_unique<db::db_engine>();
+    m_db->set_waker([this] {
+        if (m_later_armed || m_stopped)
+            return;
+        m_later_req = io_request{};
+        m_later_req.owner = this;
+        m_later_req.type = op_nop;
+        m_later_armed = m_loop.submit_nop(&m_later_req);
+    });
     if (!m_db->open(eo, &m_fio, why))
         return false;
     arm_tick();
@@ -711,6 +719,23 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
         {
             tick();
             arm_tick();
+        }
+        return;
+    }
+    if (req == &m_later_req)
+    {
+        m_later_armed = false;
+        if (m_db && !m_stopped)
+        {
+            m_db->run_later();
+            // What ran asked for more: another turn soon.
+            if (m_db->has_later() && !m_later_armed)
+            {
+                m_later_req = io_request{};
+                m_later_req.owner = this;
+                m_later_req.type = op_nop;
+                m_later_armed = m_loop.submit_nop(&m_later_req);
+            }
         }
         return;
     }

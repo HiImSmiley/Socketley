@@ -52,7 +52,15 @@ public:
     void tick();
     // The runtime's loop turn: what parked statements asked to run again.
     void run_later();
-    void later(std::function<void()> f) { m_later.push_back(std::move(f)); }
+    void later(std::function<void()> f)
+    {
+        m_later.push_back(std::move(f));
+        if (m_later.size() == 1 && m_waker)
+            m_waker();
+    }
+    // How the owner's loop is made to turn again soon when work waits for it (a no-op on the ring).
+    void set_waker(std::function<void()> w) { m_waker = std::move(w); }
+    bool has_later() const { return !m_later.empty(); }
 
     // The catalog as last committed.
     std::shared_ptr<const catalog_view> catalog_now() const { return m_view; }
@@ -89,6 +97,7 @@ private:
     std::string m_failure;
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;
     bool m_told_broken{false};
+    std::function<void()> m_waker;
     uint64_t m_sessions{0};
 };
 
