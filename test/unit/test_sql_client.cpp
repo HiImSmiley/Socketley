@@ -1,7 +1,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -462,4 +465,83 @@ TEST_CASE("a server that cannot be reached ends the query with 08006")
     REQUIRE(r.until([&] { return got.done; }));
     CHECK(got.res.sqlstate == "08006");
     CHECK_FALSE(got.res.message.empty());
+}
+
+// A real Postgres with wal_level=logical when SQL_TEST_PG names one ("port user password database"); skipped otherwise.
+TEST_CASE("against a real Postgres: a query, a cancel, and a logical replication stream that carries an insert")
+{
+    const char* env = std::getenv("SQL_TEST_PG");
+    if (!env)
+        return;
+    char user[64] = {}, pw[64] = {}, db[64] = {};
+    int port = 0;
+    REQUIRE(std::sscanf(env, "%d %63s %63s %63s", &port, user, pw, db) == 4);
+    rig r;
+    sql::target t = to(static_cast<uint16_t>(port), user, pw);
+    t.db = db;
+    sql::sql_client c(r.loop, t);
+    collected ver, made, pub, slept;
+    ask(c, "SELECT current_setting('server_version_num')::int >= 140000", ver);
+    ask(c, "DROP TABLE IF EXISTS h1_live; CREATE TABLE h1_live (id int PRIMARY KEY, v text)", made);
+    ask(c, "DROP PUBLICATION IF EXISTS h1_pub; CREATE PUBLICATION h1_pub FOR TABLE h1_live", pub);
+    ask(c, "SELECT pg_sleep(30)", slept, {}, 300);
+    REQUIRE(r.until([&] { return slept.done; }, 15000));
+    CHECK(ver.res.ok);
+    REQUIRE(ver.rows.size() == 1);
+    CHECK(ver.rows[0][0] == "t");
+    CHECK(made.res.ok);
+    CHECK(pub.res.ok);
+    CHECK(slept.res.sqlstate == "57014");
+
+    sql::target rt = t;
+    rt.replication = true;
+    sql::sql_client rep(r.loop, rt);
+    collected ident, slot;
+    ask(rep, "IDENTIFY_SYSTEM", ident);
+    pg::slot_spec spec;
+    spec.slot = "h1_slot";
+    spec.publications = {"h1_pub"};
+    spec.proto_version = 1;
+    spec.streaming = "off";
+    ask(rep, pg::create_slot_command(spec, false), slot);
+    REQUIRE(r.until([&] { return slot.done; }, 15000));
+    CHECK(ident.res.ok);
+    INFO(slot.res.message);
+    REQUIRE(slot.res.ok);
+    REQUIRE(ident.rows.size() == 1);
+    std::vector<std::string_view> row(ident.rows[0].begin(), ident.rows[0].end());
+    pg::system_id sid;
+    REQUIRE(pg::read_identify_system(row, sid));
+    std::vector<std::string> kinds;
+    bool ended = false;
+    sql::result end;
+    rep.start_replication(spec, 0, [&](uint64_t, uint64_t, std::string_view data) {
+        if (!data.empty())
+            kinds.emplace_back(1, data[0]);
+    }, [&](const sql::result& res) {
+        end = res;
+        ended = true;
+    });
+    collected ins;
+    ask(c, "INSERT INTO h1_live VALUES (1, 'one')", ins);
+    REQUIRE(r.until([&] { return std::find(kinds.begin(), kinds.end(), "C") != kinds.end() || ended; }, 15000));
+    INFO(end.message);
+    CHECK_FALSE(ended);
+    CHECK(std::find(kinds.begin(), kinds.end(), "B") != kinds.end());
+    CHECK(std::find(kinds.begin(), kinds.end(), "R") != kinds.end());
+    CHECK(std::find(kinds.begin(), kinds.end(), "I") != kinds.end());
+    rep.close();
+    collected drop;
+    ask(c, "SELECT pg_drop_replication_slot('h1_slot') FROM pg_replication_slots WHERE slot_name = 'h1_slot' AND NOT active", drop);
+    r.until([&] { return drop.done; }, 3000);
+    // The walsender lets go of the slot a moment after the connection ends.
+    for (int i = 0; i < 20 && !(drop.res.ok && drop.rows.size() == 1); ++i)
+    {
+        drop = collected{};
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        ask(c, "SELECT pg_drop_replication_slot('h1_slot') FROM pg_replication_slots WHERE slot_name = 'h1_slot' AND NOT active", drop);
+        r.until([&] { return drop.done; }, 3000);
+    }
+    CHECK(drop.rows.size() == 1);
+    c.close();
 }
