@@ -1304,6 +1304,31 @@ project "test_sqldb_btree"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: db_versions, published roots and the pages older ones hold ───
+
+project "test_sqldb_versions"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs { "thirdparty/doctest", "socketley" }
+
+    files { "test/unit/test_sqldb_versions.cpp", "socketley/runtime/sql/db_versions.cpp" }
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── A Postgres server of pg_server and the test engine, for test_sql_pg_clients.sh ───
 
 project "test_sql_pg_live"

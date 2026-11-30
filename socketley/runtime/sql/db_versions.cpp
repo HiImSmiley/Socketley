@@ -1,0 +1,73 @@
+#include "db_versions.h"
+
+namespace socketley::sql::db
+{
+
+versions::versions(root start) : m_current(start) {}
+
+uint64_t versions::publish(root r, std::vector<page_no> replaced)
+{
+    m_current = r;
+    ++m_version;
+    if (!replaced.empty())
+    {
+        m_retained += replaced.size();
+        m_held.push_back({m_version, std::move(replaced)});
+    }
+    return m_version;
+}
+
+uint64_t versions::pin()
+{
+    ++m_pinned[m_version];
+    m_ts[m_version] = m_current.commit_ts;
+    ++m_pin_count;
+    return m_version;
+}
+
+void versions::unpin(uint64_t version)
+{
+    const auto it = m_pinned.find(version);
+    if (it == m_pinned.end())
+        return;
+    --m_pin_count;
+    if (--it->second == 0)
+    {
+        m_pinned.erase(it);
+        m_ts.erase(version);
+    }
+}
+
+void versions::checkpointed(uint64_t version)
+{
+    if (version > m_durable)
+        m_durable = version;
+}
+
+uint64_t versions::oldest_pinned_version() const
+{
+    return m_pinned.empty() ? 0 : m_pinned.begin()->first;
+}
+
+uint64_t versions::oldest_pinned_ts() const
+{
+    return m_ts.empty() ? 0 : m_ts.begin()->second;
+}
+
+void versions::collect(std::vector<page_no>& out)
+{
+    // A page replaced at version V is read by versions before V alone: free once none of them is pinned and the
+    // durable checkpoint is at V or later.
+    const uint64_t oldest = m_pinned.empty() ? UINT64_MAX : m_pinned.begin()->first;
+    while (!m_held.empty())
+    {
+        const batch& b = m_held.front();
+        if (b.version > oldest || b.version > m_durable)
+            break;
+        out.insert(out.end(), b.pages.begin(), b.pages.end());
+        m_retained -= b.pages.size();
+        m_held.pop_front();
+    }
+}
+
+}   // namespace socketley::sql::db

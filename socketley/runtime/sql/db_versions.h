@@ -1,0 +1,61 @@
+#pragma once
+// The published states of a database and the pages older ones still hold (plan sqldb_P61 8.3a, 8.4): each applied
+// bundle publishes a new root as a new version; a reader pins the version it reads; a page a version replaced is
+// freed once no pinned version is older than that one and the last durable checkpoint no longer reaches it.  The
+// pages so held are the version store; past the bound the oldest snapshot is ended (72000).
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <vector>
+
+#include "db_pages.h"
+#include "db_store.h"
+
+namespace socketley::sql::db
+{
+
+class versions
+{
+public:
+    // The state the database starts from (the checkpoint's, after recovery's bundles), version 1.
+    explicit versions(root start);
+
+    const root& current() const { return m_current; }
+    uint64_t current_version() const { return m_version; }
+
+    // A new state; `replaced` are the pages the bundle took out of the tree (they stay readable for older versions).
+    uint64_t publish(root r, std::vector<page_no> replaced);
+
+    // A reader of the current state; unpin with the version pin() answered.
+    uint64_t pin();
+    void unpin(uint64_t version);
+
+    // The checkpoint of `version` is durable: pages replaced at or before it are no longer on the disk's path.
+    void checkpointed(uint64_t version);
+
+    // Pages free to reuse now, appended to `out`.
+    void collect(std::vector<page_no>& out);
+
+    // Pages held for pinned versions or the checkpoint, and the oldest pinned version's commit_ts (0 when none).
+    uint64_t retained_pages() const { return m_retained; }
+    uint64_t oldest_pinned_ts() const;
+    uint64_t oldest_pinned_version() const;
+    size_t pins() const { return m_pin_count; }
+
+private:
+    struct batch
+    {
+        uint64_t version;              // the version that replaced them
+        std::vector<page_no> pages;
+    };
+    root m_current;
+    uint64_t m_version{1};
+    uint64_t m_durable{0};             // the last version whose checkpoint is durable
+    std::map<uint64_t, uint32_t> m_pinned;   // version -> readers
+    std::map<uint64_t, uint64_t> m_ts;       // version -> its commit_ts, while pinned
+    size_t m_pin_count{0};
+    std::deque<batch> m_held;
+    uint64_t m_retained{0};
+};
+
+}   // namespace socketley::sql::db
