@@ -2,6 +2,7 @@
 // DISTINCT, ORDER BY with LIMIT, set operations, CTEs, sublinks as subplans, and the changes with their target tables.
 #include <algorithm>
 #include <bit>
+#include <cctype>
 #include <functional>
 #include <cmath>
 #include <cstdio>
@@ -611,6 +612,8 @@ private:
     double estimate(const query& q, uint16_t rte) const;
     const table_stats* stats_of(const relation_desc& r) const;
     bool make_target(const relation_desc& r, target_table& out);
+    // The table's secondary indexes into `t`: their shapes, partial predicates and expressions.
+    bool index_targets(const relation_desc& r, target_table& t);
     bool bind_text(const std::string& sql, const relation_desc& r, std::optional<type_ref> want, bound::expr_ptr& out);
     std::string deparse(const bound::expr& e, const query& q) const;
     void filter_detail(node& n, const char* what, const std::vector<const bound::expr*>& v, const query& q) const;
@@ -2300,6 +2303,29 @@ void table_shape(const relation_desc& r, target_table& t)
         }
 }
 
+// pg_get_indexdef's text of an index expression: a function call as it is, anything else in parentheses.
+std::string index_expression_text(const std::string& sql)
+{
+    size_t i = 0;
+    while (i < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '_' || sql[i] == '.'))
+        ++i;
+    // A call, or the expression already in its own parentheses.
+    if (i < sql.size() && sql[i] == '(')
+    {
+        int depth = 0;
+        size_t j = i;
+        for (; j < sql.size(); ++j)
+        {
+            depth += sql[j] == '(' ? 1 : sql[j] == ')' ? -1 : 0;
+            if (depth == 0)
+                break;
+        }
+        if (j + 1 == sql.size())
+            return sql;
+    }
+    return "(" + sql + ")";
+}
+
 bool expression_index(const index_desc& x)
 {
     return std::any_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; });
@@ -2322,23 +2348,34 @@ target_table::index index_shape(const index_desc& x)
 
 }   // namespace
 
-bool planner::make_target(const relation_desc& r, target_table& t)
+bool planner::index_targets(const relation_desc& r, target_table& t)
 {
     // A row of the table as range entry 0 sees it: each column at its place.
     layout row;
     for (size_t i = 0; i < r.columns.size(); ++i)
         row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
-    table_shape(r, t);
-    for (const column_desc& c : r.columns)
-        if (c.generated_sql && !c.dropped)
-            return fail("0A000", "generated columns are not supported yet");
+    t.slot_types = t.columns;
+    t.slot_names = t.names;
     for (const index_desc& x : r.indexes)
     {
         if (x.primary)
             continue;
-        if (expression_index(x))
-            return fail("0A000", "changes to a table with an index on an expression are not supported yet");
         target_table::index ix = index_shape(x);
+        // An expression's value is the row's slot past its columns, computed when the row is written.
+        for (size_t k = 0; k < x.columns.size(); ++k)
+            if (x.columns[k] == 0)
+            {
+                const std::string& sql = k < x.exprs.size() ? x.exprs[k] : std::string();
+                bound::expr_ptr b;
+                target_table::expression ex;
+                if (!bind_text(sql, r, std::nullopt, b) || !compile(*b, row, ex.p))
+                    return false;
+                ex.type = ex.p.type;
+                ix.columns[k] = static_cast<uint16_t>(t.slot_types.size());
+                t.slot_types.push_back(ex.type);
+                t.slot_names.push_back(index_expression_text(sql));
+                t.exprs.push_back(std::move(ex));
+            }
         for (const constraint_desc& c : r.constraints)
             if (c.index == x.id)
             {
@@ -2355,6 +2392,21 @@ bool planner::make_target(const relation_desc& r, target_table& t)
         }
         t.indexes.push_back(std::move(ix));
     }
+    return true;
+}
+
+bool planner::make_target(const relation_desc& r, target_table& t)
+{
+    // A row of the table as range entry 0 sees it: each column at its place.
+    layout row;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    table_shape(r, t);
+    for (const column_desc& c : r.columns)
+        if (c.generated_sql && !c.dropped)
+            return fail("0A000", "generated columns are not supported yet");
+    if (!index_targets(r, t))
+        return false;
     const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
     for (const constraint_desc& c : r.constraints)
     {
@@ -2447,9 +2499,8 @@ bool planner::make_target(const relation_desc& r, target_table& t)
             }
             auto ct = std::make_shared<target_table>();
             table_shape(*child, *ct);
-            for (const index_desc& x : child->indexes)
-                if (!x.primary && !expression_index(x))
-                    ct->indexes.push_back(index_shape(x));
+            if (!index_targets(*child, *ct))
+                return false;
             rf.child = std::move(ct);
             t.referenced_by.push_back(std::move(rf));
         }

@@ -281,8 +281,9 @@ std::string key_detail(const target_table& t, std::span<const uint16_t> cols, co
             names += ", ";
             values += ", ";
         }
-        names += cols[i] < t.names.size() ? t.names[cols[i]] : "?";
-        values += value_text(t.columns[cols[i]], r.v[cols[i]], r.null[cols[i]], tz);
+        const bool slot = cols[i] < t.slot_types.size();
+        names += slot ? t.slot_names[cols[i]] : cols[i] < t.names.size() ? t.names[cols[i]] : "?";
+        values += value_text(slot ? t.slot_types[cols[i]] : t.columns[cols[i]], r.v[cols[i]], r.null[cols[i]], tz);
     }
     return "Key (" + names + ")=(" + values + ") " + tail;
 }
@@ -527,6 +528,37 @@ struct change_state
     std::vector<evaluator> cev, wev;
 };
 
+// The row with its index expressions' values after its columns, as the index entries read it; `r` itself when the
+// table has none.
+eval_status slot_row(const target_table& t, const table_row& r, env& e, std::vector<evaluator>& ev, table_row& out,
+                     const table_row*& use)
+{
+    use = &r;
+    if (t.exprs.empty())
+        return eval_status::ok;
+    batch b;
+    row_batch(t, r, b);
+    out.v = r.v;
+    out.null = r.null;
+    out.key = r.key;
+    out.a.clear();
+    ev.resize(t.exprs.size());
+    for (size_t k = 0; k < t.exprs.size(); ++k)
+    {
+        const eval_status s = run_program(t.exprs[k].p, &b, 1, nullptr, e, ev[k]);
+        if (s != eval_status::ok)
+            return s;
+        const column& c = ev[k].regs[t.exprs[k].p.result];
+        datum d{};
+        if (!c.null(0))
+            copy_value(t.exprs[k].type, c.values[0], out.a, d);
+        out.v.push_back(d);
+        out.null.push_back(c.null(0));
+    }
+    use = &out;
+    return eval_status::ok;
+}
+
 task<bool> run_check(env& e, txn::deferred_check c)
 {
     reply<db_error> rp;
@@ -747,13 +779,36 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             new_takes[x] = tk;
         }
     }
+    // The rows as the indexes read them, their expressions' values after the columns.
+    table_row ox, nx;
+    const table_row* os = old;
+    const table_row* ns = nw;
+    std::vector<evaluator> oxev, nxev;
+    if (old)
+        TASK_TRY_EVAL(slot_row(t, *old, e, oxev, ox, os));
+    if (nw)
+        TASK_TRY_EVAL(slot_row(t, *nw, e, nxev, nx, ns));
+    const std::span<const type_ref> slot_types = t.exprs.empty() ? std::span<const type_ref>(t.columns)
+                                                                  : std::span<const type_ref>(t.slot_types);
+    const auto slot_changed = [&](std::span<const uint16_t> cols) {
+        if (!os || !ns)
+            return true;
+        for (const uint16_t c : cols)
+        {
+            if (os->null[c] != ns->null[c])
+                return true;
+            if (!os->null[c] && compare(slot_types[c].oid, os->v[c], ns->v[c]) != 0)
+                return true;
+        }
+        return false;
+    };
     if (nw)
         for (size_t x = 0; x < t.indexes.size(); ++x)
         {
             const auto& ix = t.indexes[x];
-            if (!new_takes[x] || !unique_applies(ix, *nw) || (old && old_takes[x] && !changed(ix.columns)))
+            if (!new_takes[x] || !unique_applies(ix, *ns) || (old && old_takes[x] && !slot_changed(ix.columns)))
                 continue;
-            std::string prefix = unique_prefix(ix, t.columns, nw->v, nulls_of(*nw, nn_));
+            std::string prefix = unique_prefix(ix, slot_types, ns->v, nulls_of(*ns, nn_));
             reply<db_error> rp;
             // A deferrable one only notes a conflict now and checks again at the statement's end or the commit.
             e.t->check_unique(ix.tree, prefix, rp.sink(), ix.deferrable);
@@ -762,7 +817,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             if (err && ix.deferrable && err.sqlstate == "23505")
             {
                 std::string msg = "duplicate key value violates unique constraint \"" + ix.name + "\"";
-                std::string det = key_detail(t, ix.columns, *nw, e.cx.tz, "already exists.");
+                std::string det = key_detail(t, ix.columns, *ns, e.cx.tz, "already exists.");
                 txn::deferred_check check = [wt, tree = ix.tree, prefix, msg, det](std::function<void(db_error)> done) {
                     auto tx = wt.lock();
                     if (!tx)
@@ -784,7 +839,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 if (err.sqlstate == "23505")
                 {
                     err.message = "duplicate key value violates unique constraint \"" + ix.name + "\"";
-                    err.detail = key_detail(t, ix.columns, *nw, e.cx.tz, "already exists.");
+                    err.detail = key_detail(t, ix.columns, *ns, e.cx.tz, "already exists.");
                 }
                 e.fail(err);
                 co_return false;
@@ -837,9 +892,9 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
         const auto& ix = t.indexes[x];
         std::string ok, oe, nk, ne;
         if (old && old_takes[x])
-            index_entry(ix, t.columns, old->v, nulls_of(*old, on_), t.key, old->key, ok, oe);
+            index_entry(ix, slot_types, os->v, nulls_of(*os, on_), t.key, old->key, ok, oe);
         if (nw && new_takes[x])
-            index_entry(ix, t.columns, nw->v, nulls_of(*nw, nn_), t.key, nw->key, nk, ne);
+            index_entry(ix, slot_types, ns->v, nulls_of(*ns, nn_), t.key, nw->key, nk, ne);
         if (!ok.empty() && ok != nk)
             if (db_error err = e.t->erase(ix.tree, ok))
             {
@@ -857,6 +912,68 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
 }
 
 }   // namespace
+
+bool stored_entry(const target_table& t, size_t x, std::string_view table_key, std::string_view row, eval_context cx,
+                  std::shared_ptr<txn> tx, bool& takes, bool& unique, std::string& prefix, std::string& key,
+                  std::string& entry, db_error& err)
+{
+    table_row r;
+    if (!decode_all(t, row, r))
+    {
+        err = db_error{"XX001", "a row of \"" + t.relation + "\" does not decode"};
+        return false;
+    }
+    r.key.assign(table_key);
+    arena scratch;
+    env e;
+    e.t = std::move(tx);
+    e.cx = cx;
+    e.cx.out = &scratch;
+    // Index expressions and predicates are immutable and hold no subquery: they never wait.
+    const auto ran = [&](eval_status s) {
+        if (s == eval_status::ok)
+            return true;
+        err = e.failed() ? e.err : db_error{"XX000", "an index expression waited"};
+        return false;
+    };
+    const target_table::index& ix = t.indexes[x];
+    evaluator wev;
+    if (!ran(index_takes(ix, t, r, e, wev, takes)) || !takes)
+        return !e.failed();
+    table_row rx;
+    const table_row* rs = &r;
+    std::vector<evaluator> xev;
+    if (!ran(slot_row(t, r, e, xev, rx, rs)))
+        return false;
+    const std::span<const type_ref> types =
+        t.exprs.empty() ? std::span<const type_ref>(t.columns) : std::span<const type_ref>(t.slot_types);
+    std::unique_ptr<bool[]> nb;
+    const std::span<const bool> nulls = nulls_of(*rs, nb);
+    unique = unique_applies(ix, *rs);
+    prefix = unique_prefix(ix, types, rs->v, nulls);
+    index_entry(ix, types, rs->v, nulls, t.key, table_key, key, entry);
+    return true;
+}
+
+std::string stored_detail(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
+                          eval_context cx, std::shared_ptr<txn> tx, const std::string& tail)
+{
+    table_row r;
+    if (!decode_all(t, row, r))
+        return {};
+    r.key.assign(table_key);
+    arena scratch;
+    env e;
+    e.t = std::move(tx);
+    e.cx = cx;
+    e.cx.out = &scratch;
+    table_row rx;
+    const table_row* rs = &r;
+    std::vector<evaluator> xev;
+    if (slot_row(t, r, e, xev, rx, rs) != eval_status::ok)
+        return {};
+    return key_detail(t, t.indexes[x].columns, *rs, cx.tz, tail);
+}
 
 stream build_modify(const modify_node& n, env& e, const row_ref* outer)
 {
@@ -991,10 +1108,16 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         bool takes = true;
                         cs.wev.resize(std::max(cs.wev.size(), t.indexes.size()));
                         SQL_TRY_EVAL(index_takes(ix, t, nr, e, cs.wev[static_cast<size_t>(arbiter)], takes));
-                        if (takes && unique_applies(ix, nr))
+                        table_row nx;
+                        const table_row* ns = &nr;
+                        std::vector<evaluator> xev;
+                        SQL_TRY_EVAL(slot_row(t, nr, e, xev, nx, ns));
+                        if (takes && unique_applies(ix, *ns))
                         {
                             std::unique_ptr<bool[]> nb;
-                            const std::string prefix = unique_prefix(ix, t.columns, nr.v, nulls_of(nr, nb));
+                            const std::string prefix = unique_prefix(
+                                ix, t.exprs.empty() ? std::span<const type_ref>(t.columns) : std::span<const type_ref>(t.slot_types),
+                                ns->v, nulls_of(*ns, nb));
                             reply<db_error> rp;
                             e.t->check_unique(ix.tree, prefix, rp.sink(), true);
                             SQL_AWAIT_REPLY(rp);
@@ -1355,3 +1478,21 @@ stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer)
 }
 
 }   // namespace socketley::sql::db::exec
+
+namespace socketley::sql::db
+{
+
+bool stored_index_entry(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
+                        eval_context cx, std::shared_ptr<txn> tx, bool& takes, bool& unique, std::string& prefix,
+                        std::string& key, std::string& entry, db_error& err)
+{
+    return exec::stored_entry(t, x, table_key, row, std::move(cx), std::move(tx), takes, unique, prefix, key, entry, err);
+}
+
+std::string stored_key_detail(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
+                              eval_context cx, std::shared_ptr<txn> tx, const std::string& tail)
+{
+    return exec::stored_detail(t, x, table_key, row, std::move(cx), std::move(tx), tail);
+}
+
+}   // namespace socketley::sql::db

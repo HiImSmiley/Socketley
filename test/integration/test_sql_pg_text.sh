@@ -897,7 +897,7 @@ WANT
 )"
 drop_ptx
 
-# A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS and the transaction warnings.
+# A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes and the transaction warnings.
 check_in iso $'' "$(cat <<'WANT'
 ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
 DETAIL:  Failing row contains (1, null, z).
@@ -990,6 +990,44 @@ DETAIL:  Key (p)=(9) is not present in table "ptx_p1".
 (1 row)
 WANT
 )" 'CREATE TABLE ptx_p1 (id int PRIMARY KEY)' 'CREATE TABLE ptx_c1 (p int REFERENCES ptx_p1 DEFERRABLE)' 'BEGIN' 'SET CONSTRAINTS ptx_c1_p_fkey DEFERRED' 'INSERT INTO ptx_c1 VALUES (7)' 'INSERT INTO ptx_p1 VALUES (7)' 'COMMIT' 'BEGIN' 'INSERT INTO ptx_c1 VALUES (8)' 'ROLLBACK' 'BEGIN' 'SET CONSTRAINTS ALL DEFERRED' 'INSERT INTO ptx_c1 VALUES (9)' 'SET CONSTRAINTS ALL IMMEDIATE' 'COMMIT' 'SELECT * FROM ptx_c1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  duplicate key value violates unique constraint "ptx_x1_email"
+DETAIL:  Key (lower(email))=(a@x.org) already exists.
+ERROR:  duplicate key value violates unique constraint "ptx_x1_email"
+DETAIL:  Key (lower(email))=(b@x.org) already exists.
+ id |  email  
+----+---------
+  1 | c@x.org
+  3 | A@x.org
+  4 | B@x.org
+(3 rows)
+WANT
+)" 'CREATE TABLE ptx_x1 (id int PRIMARY KEY, email text)' 'CREATE UNIQUE INDEX ptx_x1_email ON ptx_x1 (lower(email))' 'INSERT INTO ptx_x1 VALUES (1, '\''A@x.org'\''), (2, '\''b@x.org'\'')' 'INSERT INTO ptx_x1 VALUES (3, '\''a@X.org'\'')' 'UPDATE ptx_x1 SET email = '\''B@X.ORG'\'' WHERE id = 1' 'UPDATE ptx_x1 SET email = '\''c@x.org'\'' WHERE id = 1' 'INSERT INTO ptx_x1 VALUES (3, '\''A@x.org'\'') ON CONFLICT (id) DO NOTHING' 'DELETE FROM ptx_x1 WHERE id = 2' 'INSERT INTO ptx_x1 VALUES (4, '\''B@x.org'\'')' 'SELECT * FROM ptx_x1 ORDER BY id'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  could not create unique index "ptx_x1_expr_idx"
+DETAIL:  Key ((a + b))=(3) is duplicated.
+ERROR:  duplicate key value violates unique constraint "ptx_x1_pa"
+DETAIL:  Key (a)=(1) already exists.
+ count 
+-------
+     4
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_x1 (a int, b int)' 'INSERT INTO ptx_x1 VALUES (1, 2), (2, 1), (3, 3)' 'CREATE UNIQUE INDEX ON ptx_x1 ((a + b))' 'CREATE UNIQUE INDEX ptx_x1_pa ON ptx_x1 (a) WHERE b > 1' 'INSERT INTO ptx_x1 VALUES (1, 0)' 'INSERT INTO ptx_x1 VALUES (1, 5)' 'SELECT count(*) FROM ptx_x1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  could not create unique index "ptx_x1_s"
+DETAIL:  Key ((a * b))=(2) is duplicated.
+WANT
+)" 'CREATE TABLE ptx_x1 (a int, b int)' 'INSERT INTO ptx_x1 VALUES (1, 2), (2, 1)' 'CREATE UNIQUE INDEX ptx_x1_s ON ptx_x1 ((a * b))'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  duplicate key value violates unique constraint "ptx_x1_upper_idx"
+DETAIL:  Key (upper(a))=(Q) already exists.
+WANT
+)" 'CREATE TABLE ptx_x1 (a text)' 'CREATE UNIQUE INDEX ON ptx_x1 (upper(a)) WHERE a <> '\'''\''' 'INSERT INTO ptx_x1 VALUES ('\'''\''), ('\'''\''), ('\''q'\'')' 'INSERT INTO ptx_x1 VALUES ('\''Q'\'')'
 drop_ptx
 check_in iso $'' "$(cat <<'WANT'
 WARNING:  there is no transaction in progress

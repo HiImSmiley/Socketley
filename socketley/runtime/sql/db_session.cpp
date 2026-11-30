@@ -2358,17 +2358,9 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             desc = &x;
     if (!desc)
         return done({});
-    if (std::any_of(desc->columns.begin(), desc->columns.end(), [](int16_t c) { return c == 0; }) || desc->where_sql)
-    {
-        // An expression or partial index needs its expressions run over each row: an empty table needs nothing.
-        auto cur = std::shared_ptr<txn_cursor>(m_txn->scan(r->tree, {}, false).release());
-        std::string_view k, row;
-        const step st = cur->next(k, row);
-        if (st == step::end)
-            return done({});
-        return done(db_error{"0A000", "building an index on an expression or a partial index over existing rows is "
-                                      "not supported yet"});
-    }
+    // An expression or partial index runs them over each row, as a change does.
+    const bool computed =
+        std::any_of(desc->columns.begin(), desc->columns.end(), [](int16_t c) { return c == 0; }) || desc->where_sql;
     struct fill_state
     {
         target_table tt;
@@ -2393,7 +2385,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
     std::weak_ptr<bool> alive = m_alive;
     auto loop = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_loop = loop;
-    *loop = [this, alive, fs, weak_loop, done]() mutable {
+    *loop = [this, alive, fs, weak_loop, done, computed]() mutable {
         if (alive.expired())
             return;
         auto loop = weak_loop.lock();
@@ -2418,6 +2410,24 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                 return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
             if (st == step::end)
                 return done({});
+            if (computed)
+            {
+                bool takes = false, unique = false;
+                std::string prefix, k, entry;
+                db_error err;
+                eval_context cx{nullptr, &m_zone, pg_now_us(), m_id};
+                cx.host = this;
+                if (!stored_index_entry(fs->tt, fs->ix, key, row, cx, m_txn, takes, unique, prefix, k, entry, err))
+                    return done(err);
+                if (!takes)
+                    continue;
+                if (fs->tt.indexes[fs->ix].unique && unique && !fs->seen.insert(prefix).second)
+                    return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
+                                         stored_key_detail(fs->tt, fs->ix, key, row, cx, m_txn, "is duplicated.")});
+                if (db_error e = m_txn->put(fs->tt.indexes[fs->ix].tree, k, std::move(entry)); !e.sqlstate.empty())
+                    return done(e);
+                continue;
+            }
             a.clear();
             std::span<bool> ns(nulls.get(), fs->types.size());
             if (!decode_row(fs->types, row, fs->all, a, vals, ns))
@@ -2432,8 +2442,11 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                 {
                     std::string prefix = unique_prefix(ix, fs->types, vals, ns);
                     if (!fs->seen.insert(std::move(prefix)).second)
+                    {
+                        eval_context cx{nullptr, &m_zone, pg_now_us(), m_id};
                         return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
-                                             "Key is duplicated."});
+                                             stored_key_detail(fs->tt, fs->ix, key, row, cx, m_txn, "is duplicated.")});
+                    }
                 }
             }
             std::string k, entry;

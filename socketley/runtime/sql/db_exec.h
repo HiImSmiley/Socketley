@@ -440,6 +440,15 @@ struct target_table
         bool deferrable{false}, initially_deferred{false};   // its UNIQUE constraint's
     };
     std::vector<index> indexes;
+    // An index's expression (lower(email)): its value is the row's slot columns.size() + its place here.
+    struct expression
+    {
+        program p;
+        type_ref type;
+    };
+    std::vector<expression> exprs;
+    std::vector<type_ref> slot_types;                 // the columns', then the expressions'
+    std::vector<std::string> slot_names;              // likewise, an expression's text for the messages
     struct check
     {
         program expr;
@@ -533,6 +542,16 @@ void index_entry(const target_table::index& ix, std::span<const type_ref> table_
 // The index's columns alone, as a unique index checks them (txn::check_unique's prefix).
 std::string unique_prefix(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
                           std::span<const bool> nulls);
+
+// A stored row's entry in index `x` of `t`, its expressions and partial predicate run as a change runs them (CREATE
+// INDEX over existing rows): `takes` false when the predicate leaves the row out, `unique` whether a unique index
+// checks it (no NULL, or NULLS NOT DISTINCT), `prefix` what it checks.  False with `err` when an expression fails.
+bool stored_index_entry(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
+                        eval_context cx, std::shared_ptr<txn> tx, bool& takes, bool& unique, std::string& prefix,
+                        std::string& key, std::string& entry, db_error& err);
+// "Key (cols)=(values) <tail>" of index `x` over a stored row, for CREATE UNIQUE INDEX's duplicate.
+std::string stored_key_detail(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
+                              eval_context cx, std::shared_ptr<txn> tx, const std::string& tail);
 
 // ── running ─────────────────────────────────────────────────────────────────
 
