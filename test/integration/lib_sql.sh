@@ -74,10 +74,10 @@ pg_role() {
     pg_sql "CREATE ROLE \"$1\" LOGIN PASSWORD '$2'" && pg_sql "CREATE DATABASE \"$1\" OWNER \"$1\""
 }
 
-# socketley's users-file writer: `sql passwd` once it exists, else stream's, which writes the same line.
+# socketley's users-file writer: stream's, which writes the line `sql passwd` will; an unknown `sql passwd` would be
+# read as a runtime's verb and start a daemon on the test's socket.
 sql_users() {
     local f=$1 u=$2 pw=$3
-    printf '%s\n' "$pw" | "$BIN" sql passwd "$f" "$u" >/dev/null 2>&1 && grep -q "^$u:" "$f" 2>/dev/null && return 0
     printf '%s\n' "$pw" | "$BIN" stream passwd "$f" "$u" >/dev/null 2>&1 && grep -q "^$u:" "$f"
 }
 

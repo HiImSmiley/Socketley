@@ -87,7 +87,14 @@ void write_side(std::string_view in)
     }
     for (size_t i = 0; i < after.size(); ++i)
         after[i].text = values[i];
-    const std::string pos = take(12);
+    // A position is ASCII (an LSN, a GTID set and file:offset), so the fuzz bytes become one in hex.
+    std::string pos;
+    for (const unsigned char ch : take(12))
+    {
+        static constexpr char hex[] = "0123456789ABCDEF";
+        pos += hex[ch >> 4];
+        pos += hex[ch & 15];
+    }
     sql::change c{.o = sql::change::op::update, .pos = pos, .xid = 7, .ts_us = -3, .rel = &rel, .after = after,
                   .with_columns = true};
     std::string line;
