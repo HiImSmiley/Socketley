@@ -105,6 +105,14 @@ inline constexpr std::string_view shard_marker = "\x02skl-search-shard\n";
 
 }   // namespace socketley::search
 
+namespace socketley::sql
+{
+
+// socketley.sql's calls to a sql runtime: the marker, then a JSON object (op, sql, params, options).
+inline constexpr std::string_view call_marker = "\x02skl-sql\n";
+
+}   // namespace socketley::sql
+
 namespace socketley::storage
 {
 

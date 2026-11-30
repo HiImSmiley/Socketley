@@ -298,6 +298,14 @@ public:
     // first column: true for a primary.
     virtual std::string_view role_query() const = 0;
     virtual bool is_primary(std::string_view first_column) const = 0;
+    // One column's text value as JSON for socketley.sql: a number, a boolean, an object for json, else a string (the
+    // protocol's types know which); appended to `out`.
+    virtual void value_json(uint32_t type, std::string_view text, std::string& out) const = 0;
+    // The type's name for socketley.sql's columns ("int8", "text"), empty for one the adapter does not name.
+    virtual std::string_view type_name(uint32_t type) const = 0;
+    // The statement that sends a notification with $1 the channel and $2 the payload, empty where the protocol has
+    // none (MySQL).
+    virtual std::string_view notify_sql() const = 0;
     // Whether `database` names the admin console (Postgres: socketley, pgbouncer), whose statements the core answers
     // through answer_rows and never sends to a server.
     virtual bool is_console(std::string_view database) const = 0;

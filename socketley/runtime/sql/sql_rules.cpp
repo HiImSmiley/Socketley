@@ -150,6 +150,7 @@ bool rules::parse(std::string_view text, std::string& why)
 {
     m_rules.clear();
     m_strict = false;
+    m_hook_refuse = false;
     int line_no = 0;
     while (!text.empty())
     {
@@ -166,6 +167,14 @@ bool rules::parse(std::string_view text, std::string& why)
             why = "line " + std::to_string(line_no) + ": " + w;
             return false;
         };
+        if (sel == "on_hook_error")
+        {
+            const std::string_view w = next_word(line);
+            if (w != "pass" && w != "refuse")
+                return bad("on_hook_error takes pass or refuse");
+            m_hook_refuse = w == "refuse";
+            continue;
+        }
         if (sel == "profile")
         {
             const std::string_view p = next_word(line);

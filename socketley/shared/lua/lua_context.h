@@ -62,6 +62,7 @@ class runtime_instance;
 class lua_suspender;
 class lua_storage_client;
 class lua_db_client;
+class lua_sql_client;
 class lua_search_client;
 class lua_mesh_client;
 class lua_idp_client;
@@ -578,6 +579,7 @@ private:
     std::unique_ptr<lua_storage_client> m_storage_client;
     // And what socketley.db waits on, alike.
     std::unique_ptr<lua_db_client> m_db_client;
+    std::unique_ptr<lua_sql_client> m_sql_client;
     std::unique_ptr<lua_search_client> m_search_client;
     std::unique_ptr<lua_mesh_client> m_mesh_client;
     std::unique_ptr<lua_idp_client> m_idp_client;

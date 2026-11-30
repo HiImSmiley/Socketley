@@ -62,6 +62,8 @@ constexpr verb verbs[] = {
     {"sql", "resume", "verb", shape::name_verb_rest, {}, "resume [database]"},
     {"sql", "reconnect", "verb", shape::name_verb_rest, {}, "reconnect [database]"},
     {"sql", "kill-client", "verb", shape::name_verb_rest, {}, "kill-client <id>"},
+    {"sql", "top", "verb", shape::name_verb_rest, {}, "top [--by time|calls|p99|errors] [n]"},
+    {"sql", "slow", "verb", shape::name_verb_rest, {}, "slow"},
     {"storage", "shares", "verb", shape::name_verb_rest, {}, "shares"},
     {"storage", "sessions", "verb", shape::name_verb_rest, {}, "sessions"},
     {"storage", "opens", "verb", shape::name_verb_rest, {}, "opens"},

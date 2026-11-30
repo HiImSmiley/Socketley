@@ -14,6 +14,7 @@
 #include <sstream>
 
 #include "sql_instance.h"
+#include "../../shared/sql/sql_lex.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/net/address_key.h"
@@ -203,10 +204,63 @@ void client_link::sign_in_failed(std::string_view user, std::string_view method)
 
 void client_link::signed_in(sign_in w)
 {
+    // on_auth has the last word, now or when it answers; the connection may be gone by then.
+    if (!run.m_lua.wants_auth())
+    {
+        admit(std::move(w));
+        return;
+    }
+    auto me = std::weak_ptr<http::server_conn>(run.shared_of(*this, true));
+    const std::string user = w.user, method = w.method;
+    run.m_lua.auth(user, method, net.empty() ? std::string_view("local") : std::string_view(net), true,
+                   [me, w = std::move(w)](bool ok) mutable {
+                       auto c = std::static_pointer_cast<client_link>(me.lock());
+                       if (!c || c->dead || !c->s)
+                           return;
+                       if (!ok)
+                       {
+                           c->sign_in_failed(w.user, "on_auth");
+                           c->s->fail(failure::auth_failed, "refused by on_auth", true);
+                           return;
+                       }
+                       c->admit(std::move(w));
+                   });
+}
+
+void client_link::admit(sign_in w)
+{
     who = std::move(w);
     if (who.database.empty())
         who.database = who.user;
-    p = &run.pool_of(who.database, who.user, who.variant);
+    // The console is for the users its line names, or with no --databases for this machine's connections.
+    if (run.m_adapter->is_console(who.database))
+    {
+        const databases& d = run.m_databases.value();
+        if (d.configured() ? !d.console_user(who.user) : !local)
+        {
+            s->fail(failure::not_authorized, "not allowed to use the admin console", true);
+            return;
+        }
+        console = true;
+        signed_in_ok = true;
+        ++run.m_c.signed_in;
+        s->accepted(run.cancel_key(*this));
+        return;
+    }
+    // An alias of --databases names the server's database and the pool's settings; one it does not name is refused.
+    const database_entry* e = run.m_databases.configured() ? run.m_databases.value().find(who.database) : nullptr;
+    if (run.m_databases.configured() && !e)
+    {
+        s->fail(failure::no_database, "no such database: " + who.database, true);
+        return;
+    }
+    p = &run.pool_of(who.database, who.user, who.variant, e);
+    if (e && e->max_client_conn && p->active_clients >= e->max_client_conn)
+    {
+        p = nullptr;
+        s->fail(failure::too_many_connections, "too many clients for database " + who.database, true);
+        return;
+    }
     ++p->active_clients;
     signed_in_ok = true;
     ++run.m_c.signed_in;
@@ -233,7 +287,35 @@ judgement client_link::judge(const statement_facts& facts)
     in.statements = facts.statements;
     in.client = peer.ss_family == AF_INET || peer.ss_family == AF_INET6 ? reinterpret_cast<const sockaddr*>(&peer)
                                                                         : nullptr;
-    const verdict v = run.m_rules.value().judge(in);
+    verdict v = run.m_rules.value().judge(in);
+    // The script's on_query decides what no rule refused; a field it leaves unset keeps the rule's.
+    if (!v.refuse && run.m_lua.wants_query())
+    {
+        query_ask q;
+        q.fingerprint = facts.fingerprint;
+        q.text = facts.text;
+        q.normalized = facts.normalized;
+        q.kind = kind_name(static_cast<kind>(facts.kind));
+        q.tables = facts.tables;
+        q.user = who.user;
+        q.database = who.database;
+        q.application = who.application;
+        q.client = net.empty() ? std::string_view("local") : std::string_view(net);
+        q.hint = facts.hint;
+        q.in_tx = srv != nullptr;
+        const verdict h = run.m_lua.query(q, run.m_rules.value().hook_error_refuses());
+        if (h.refuse)
+        {
+            v.refuse = true;
+            v.text = h.text.empty() ? std::string("refused by on_query") : h.text;
+        }
+        if (h.to != route::any)
+            v.to = h.to;
+        if (h.timeout_ms)
+            v.timeout_ms = h.timeout_ms;
+        if (h.log != log_level::slow)
+            v.log = h.log;
+    }
     timeout_ms = v.timeout_ms;
     log = static_cast<uint8_t>(v.log);
     judgement j;
@@ -248,6 +330,11 @@ judgement client_link::judge(const statement_facts& facts)
 
 void client_link::want_server(const statement_facts& facts)
 {
+    if (console && !dead)
+    {
+        run.console(*this, facts.text);
+        return;
+    }
     if (dead || !p)
         return;
     statement(facts);
@@ -414,7 +501,10 @@ void server_link::tx_end(tx_state t)
     {
         core_query = false;
         st = state::busy;
-        run.server_free(*this);
+        if (call)
+            run.call_next(*call);
+        else
+            run.server_free(*this);
         return;
     }
     client_link* c = client;
@@ -426,26 +516,45 @@ void server_link::tx_end(tx_state t)
         ++run.m_c.transactions;
         if (p)
             ++p->transactions;
-        const uint64_t took = us_since(c->stmt_since, clock::now());
-        const uint32_t slow = run.m_owner.get_slow_ms();
-        const auto lvl = static_cast<log_level>(c->log);
-        if (lvl != log_level::none &&
-            (lvl == log_level::all || lvl == log_level::full || (slow && took >= uint64_t(slow) * 1000)))
-        {
-            ++run.m_c.slow;
-            char fp[17];
-            std::snprintf(fp, sizeof fp, "%016llx", static_cast<unsigned long long>(c->fingerprint));
-            LOG_INFO(("sql " + std::string(run.m_owner.get_name()) + " slow: " + std::to_string(took / 1000) +
-                      "ms user=" + c->who.user + " db=" + c->who.database + " app=" + c->who.application +
-                      " fingerprint=" + fp + " " + c->last_text).c_str());
-        }
     }
     const auto mode = p ? static_cast<sql_instance::pool_mode>(p->mode) : sql_instance::pool_mode::session;
     if (t == tx_state::idle && !c->pinned && mode != sql_instance::pool_mode::session)
         run.release(*c);
 }
 
-void server_link::statement_done(uint64_t, std::string_view) {}
+void server_link::statement_done(uint64_t rows, std::string_view error_class)
+{
+    client_link* c = client;
+    if (!c)
+        return;
+    const auto now = clock::now();
+    const uint64_t took = us_since(c->stmt_since, now);
+    run.m_stmts.record(c->last_text, c->fingerprint, took, rows, !error_class.empty());
+    const uint32_t slow = run.m_owner.get_slow_ms();
+    const auto lvl = static_cast<log_level>(c->log);
+    if (lvl == log_level::none ||
+        !(lvl == log_level::all || lvl == log_level::full || (slow && took >= uint64_t(slow) * 1000)))
+        return;
+    ++run.m_c.slow;
+    char fp[17];
+    std::snprintf(fp, sizeof fp, "%016llx", static_cast<unsigned long long>(c->fingerprint));
+    // The normalized text only: a statement's literals are its users' data (plan 9.5).
+    LOG_INFO(("sql " + std::string(run.m_owner.get_name()) + " slow: " + std::to_string(took / 1000) + "ms rows=" +
+              std::to_string(rows) + " user=" + c->who.user + " db=" + c->who.database + " app=" +
+              c->who.application + " client=" + (c->net.empty() ? std::string("local") : c->net) + " server=" +
+              run.m_backends[backend].spec + " fingerprint=" + fp + " " + c->last_text).c_str());
+    slow_entry e;
+    e.at_ms = wall::now_ms_coarse();
+    e.took_us = took;
+    e.rows = rows;
+    e.fingerprint = c->fingerprint;
+    e.text = c->last_text;
+    e.user = c->who.user;
+    e.database = c->who.database;
+    e.application = c->who.application;
+    e.client = c->net;
+    run.m_stmts.slow(std::move(e));
+}
 
 void server_link::session_changed(session_change c)
 {
@@ -469,7 +578,7 @@ void server_link::reset_done()
 sql_run::sql_run(sql_instance& owner, event_loop& loop)
     : m_owner(owner), m_loop(loop), m_fio(loop, this),
       m_front(loop, this, owner, m_front_hooks, owner.get_max_connections() ? owner.get_max_connections() : 100000),
-      m_back(loop, this, owner, m_back_hooks, 100000), m_bar(bar_failures, bar_window)
+      m_back(loop, this, owner, m_back_hooks, 100000), m_bar(bar_failures, bar_window), m_lua(owner)
 {
 }
 
@@ -550,6 +659,13 @@ bool sql_run::start(std::string& why)
     {
         m_rules.set_path(std::string(m_owner.get_rules_path()));
         if (!m_rules.refresh([](rules& r, std::string_view text, std::string& w) { return r.parse(text, w); }, why))
+            return false;
+    }
+    if (!m_owner.get_databases_path().empty())
+    {
+        m_databases.set_path(std::string(m_owner.get_databases_path()));
+        if (!m_databases.refresh([](databases& d, std::string_view text, std::string& w) { return d.parse(text, w); },
+                                 why))
             return false;
     }
     if (m_owner.get_tls())
@@ -727,6 +843,12 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
     if (!socketley::random_bytes(&l->secret, sizeof l->secret))
         l->secret = static_cast<uint32_t>(socketley::random_u64());
     run.m_clients[l->number] = l;
+    // on_connect may turn it away before a byte is read.
+    if (!run.m_lua.connect(l->net.empty() ? std::string_view("local") : std::string_view(l->net), l->local, false))
+    {
+        run.close_client(*l);
+        return;
+    }
     l->s = run.m_adapter->open_client(*l);
 }
 
@@ -851,6 +973,15 @@ void sql_run::back_hooks::closing(const std::shared_ptr<http::server_conn>& c)
 
 void sql_run::server_gone(server_link& s)
 {
+    if (core_call* c = s.call)
+    {
+        s.call = nullptr;
+        c->s = nullptr;
+        c->failed = true;
+        c->code = "08006";
+        c->message = "the server connection was lost";
+        finish_call(*c);
+    }
     if (s.p)
     {
         if (s.p->open)
@@ -873,7 +1004,8 @@ void sql_run::server_gone(server_link& s)
 
 // ── pools ────────────────────────────────────────────────────────────────────
 
-pool& sql_run::pool_of(const std::string& db, const std::string& user, const std::string& variant)
+pool& sql_run::pool_of(const std::string& db, const std::string& user, const std::string& variant,
+                       const database_entry* e)
 {
     std::string key = db;
     key.push_back('\0');
@@ -884,11 +1016,14 @@ pool& sql_run::pool_of(const std::string& db, const std::string& user, const std
     if (!slot)
     {
         slot = std::make_unique<pool>();
-        slot->database = db;
+        slot->alias = db;
+        slot->database = e && !e->db.empty() && e->db != "*" ? e->db : db;
         slot->user = user;
         slot->variant = variant;
-        slot->mode = static_cast<uint8_t>(m_owner.get_pool());
-        slot->budget = shard_budget(m_owner.get_pool_size(), m_owner.get_shards(), m_owner.get_shard_index());
+        slot->mode = static_cast<uint8_t>(e && e->pool >= 0 ? static_cast<sql_instance::pool_mode>(e->pool)
+                                                            : m_owner.get_pool());
+        slot->budget = shard_budget(e && e->pool_size ? e->pool_size : m_owner.get_pool_size(), m_owner.get_shards(),
+                                    m_owner.get_shard_index());
     }
     return *slot;
 }
@@ -982,6 +1117,14 @@ void sql_run::server_free(server_link& s)
         c->s->bound(*s.s);
         // What it sent while it waited is read now.
         later_resume(*c, true);
+        return;
+    }
+    // socketley.sql's calls after the clients waiting.
+    if (!paused(p) && !p.calls.empty())
+    {
+        core_call* c = p.calls.front();
+        p.calls.pop_front();
+        start_call(s, *c);
         return;
     }
     s.st = server_link::state::idle;
@@ -1190,7 +1333,7 @@ void sql_run::checked(size_t bi, bool ok, bool primary)
 bool sql_run::is_verb(std::string_view v)
 {
     return v == "pools" || v == "clients" || v == "servers" || v == "pause" || v == "resume" || v == "reconnect" ||
-           v == "kill-client";
+           v == "kill-client" || v == "top" || v == "slow";
 }
 
 std::string sql_run::verb_header(std::string_view v)
@@ -1202,13 +1345,17 @@ std::string sql_run::verb_header(std::string_view v)
         return "id\tuser\tdatabase\tapplication\tstate\taddress\tpinned\tage_s\n";
     if (v == "servers")
         return "id\tuser\tdatabase\tstate\tbackend\tclient\tage_s\n";
+    if (v == "top")
+        return "fingerprint\tcalls\ttotal_ms\tmean_us\tp99_us\tmax_us\trows\terrors\tstatement\n";
+    if (v == "slow")
+        return "at\ttook_ms\trows\tuser\tdatabase\tapplication\tclient\tfingerprint\tstatement\n";
     return {};
 }
 
 bool sql_run::paused(const pool& p) const
 {
     for (const auto& d : m_paused)
-        if (d.empty() || d == p.database)
+        if (d.empty() || d == p.alias)
             return true;
     return false;
 }
@@ -1236,7 +1383,7 @@ std::string sql_run::verb(const std::vector<std::string>& words)
             for (const auto& [id, s] : m_servers)
                 if (s->p == p.get() && s->client)
                     ++sv_active;
-            o += p->database + "\t" + p->user + "\t" + std::to_string(active) + "\t" +
+            o += p->alias + "\t" + p->user + "\t" + std::to_string(active) + "\t" +
                  std::to_string(p->waiters.size()) + "\t" + std::to_string(sv_active) + "\t" +
                  std::to_string(p->idle.size()) + "\t" + std::to_string(p->open) + "\t" + std::to_string(p->budget) +
                  "\t" + std::to_string(p->max_wait_us) + "\t" +
@@ -1266,6 +1413,59 @@ std::string sql_run::verb(const std::vector<std::string>& words)
                  m_backends[s->backend].spec + "\t" +
                  (s->client ? std::to_string(s->client->number) : std::string("-")) + "\t" + secs(s->born) +
                  "\n";
+        }
+        return o;
+    }
+    if (v == "top")
+    {
+        // top [--by time|calls|p99|errors] [n]; each shard its own, the join under one header.
+        stmt_stats::order by = stmt_stats::order::time;
+        size_t n = 20;
+        for (size_t i = 1; i < words.size(); ++i)
+        {
+            if (words[i] == "--by" && i + 1 < words.size())
+            {
+                const std::string& b = words[++i];
+                if (b == "time")
+                    by = stmt_stats::order::time;
+                else if (b == "calls")
+                    by = stmt_stats::order::calls;
+                else if (b == "p99")
+                    by = stmt_stats::order::p99;
+                else if (b == "errors")
+                    by = stmt_stats::order::errors;
+                else
+                    return "error: top --by takes time, calls, p99 or errors\n";
+            }
+            else
+            {
+                char* end = nullptr;
+                const unsigned long k = std::strtoul(words[i].c_str(), &end, 10);
+                if (words[i].empty() || *end || k == 0 || k > stmt_stats::capacity)
+                    return "error: top takes [--by time|calls|p99|errors] [n]\n";
+                n = k;
+            }
+        }
+        for (const auto& [text, f] : m_stmts.top(by, n))
+        {
+            char fp[17];
+            std::snprintf(fp, sizeof fp, "%016llx", static_cast<unsigned long long>(f->fingerprint));
+            o += std::string(fp) + "\t" + std::to_string(f->calls) + "\t" + std::to_string(f->total_us / 1000) + "\t" +
+                 std::to_string(f->calls ? f->total_us / f->calls : 0) + "\t" + std::to_string(f->p99_us()) + "\t" +
+                 std::to_string(f->max_us) + "\t" + std::to_string(f->rows) + "\t" + std::to_string(f->errors) +
+                 "\t" + *text + "\n";
+        }
+        return o;
+    }
+    if (v == "slow")
+    {
+        for (const slow_entry& e : m_stmts.slow_log())
+        {
+            char fp[17];
+            std::snprintf(fp, sizeof fp, "%016llx", static_cast<unsigned long long>(e.fingerprint));
+            o += std::to_string(e.at_ms) + "\t" + std::to_string(e.took_us / 1000) + "\t" + std::to_string(e.rows) +
+                 "\t" + e.user + "\t" + e.database + "\t" + e.application + "\t" +
+                 (e.client.empty() ? std::string("local") : e.client) + "\t" + fp + "\t" + e.text + "\n";
         }
         return o;
     }
@@ -1299,7 +1499,7 @@ std::string sql_run::verb(const std::vector<std::string>& words)
         // Each server connection ends when it is next free, the idle ones now.
         std::vector<server_link*> idle;
         for (auto& [ptr, s] : m_servers)
-            if (!s->p || arg.empty() || s->p->database == arg)
+            if (!s->p || arg.empty() || s->p->alias == arg)
             {
                 s->lifetime = clock::duration::zero();
                 if (s->st == server_link::state::idle)
@@ -1349,6 +1549,13 @@ void sql_run::refresh_files()
     }
     else
         m_rules_error.clear();
+    if (!m_databases.refresh([](databases& d, std::string_view text, std::string& w) { return d.parse(text, w); }, why))
+    {
+        m_databases_error = why;
+        LOG_WARN(("sql " + std::string(m_owner.get_name()) + ": --databases kept as it was: " + why).c_str());
+    }
+    else
+        m_databases_error.clear();
 }
 
 void sql_run::tick()
@@ -1383,6 +1590,21 @@ void sql_run::tick()
             }
         }
     }
+    // socketley.sql's calls past their deadline: those waiting answered, those running cancelled once.
+    std::vector<core_call*> overdue;
+    for (auto& [ptr, c] : m_calls)
+        if (now > c->deadline)
+        {
+            if (!c->s)
+                overdue.push_back(c.get());
+            else if (!c->cancel_asked)
+            {
+                c->cancel_asked = true;
+                send_cancel(*c->s);
+            }
+        }
+    for (core_call* c : overdue)
+        answer_call(*c, "{\"ok\":false,\"code\":\"57014\",\"message\":\"no server connection within the call's timeout\"}");
     for (client_link* c : late)
     {
         dequeue(*c);
@@ -1477,12 +1699,14 @@ std::string sql_run::stats() const
     line(o, "rules", m_rules.value().size());
     if (!m_rules_error.empty())
         o += "rules_error:" + m_rules_error + "\n";
+    line(o, "databases", m_databases.value().size());
+    if (!m_databases_error.empty())
+        o += "databases_error:" + m_databases_error + "\n";
+    line(o, "statements", m_stmts.size());
+    line(o, "lua_calls", m_lua.calls());
+    line(o, "lua_cached", m_lua.cached());
+    line(o, "lua_errors", m_lua.errors());
     return o;
-}
-
-bool sql_run::serve_deferred(uint64_t, std::string_view, std::string_view)
-{
-    return false;
 }
 
 }   // namespace socketley::sql

@@ -46,6 +46,8 @@ public:
     verdict judge(const rule_input& in) const;
     size_t size() const { return m_rules.size(); }
     bool strict() const { return m_strict; }
+    // `on_hook_error refuse`: a statement on_query gave no answer for is refused rather than let pass.
+    bool hook_error_refuses() const { return m_hook_refuse; }
 
 private:
     enum class select : uint8_t { fingerprint, statement, regex, table, kind, user, db, app, client };
@@ -63,6 +65,7 @@ private:
     bool matches(const rule& r, const rule_input& in) const;
     std::vector<rule> m_rules;
     bool m_strict{false};
+    bool m_hook_refuse{false};
 };
 
 // The strict profile's refusals (plan 6.10): stacked statements and the functions that reach the server's files.

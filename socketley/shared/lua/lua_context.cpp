@@ -4,6 +4,7 @@
 #include "lua_suspend.h"
 #include "lua_storage_api.h"
 #include "lua_db_api.h"
+#include "lua_sql_api.h"
 #include "lua_search_api.h"
 #include "lua_mesh_api.h"
 #include "lua_idp_api.h"
@@ -1259,6 +1260,8 @@ void lua_context::cancel_timers()
         m_storage_client->cancel();
     if (m_db_client)
         m_db_client->cancel();
+    if (m_sql_client)
+        m_sql_client->cancel();
     if (m_search_client)
         m_search_client->cancel();
     if (m_mesh_client)
@@ -3261,6 +3264,9 @@ void lua_context::register_bindings(runtime_instance* owner)
     if (!m_db_client)
         m_db_client = std::make_unique<lua_db_client>(*this, *owner);
     m_db_client->install(m_lua, sk);
+    if (!m_sql_client)
+        m_sql_client = std::make_unique<lua_sql_client>(*this, *owner);
+    m_sql_client->install(m_lua, sk);
     if (!m_search_client)
         m_search_client = std::make_unique<lua_search_client>(*this, *owner);
     m_search_client->install(m_lua, sk);

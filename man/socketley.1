@@ -27975,6 +27975,164 @@ then gets SQLSTATE 57014.
 A statement that takes longer is logged with its fingerprint; 1s unless given,
 as 250ms or 1s, and 0 for none.
 .PP
+.B The databases file
+.RB ( \-\-databases )
+names a database a line,
+.I name key=value ...
+:
+.B db=
+the server's database (an alias otherwise),
+.B pool=
+and
+.B pool_size=
+for its pool,
+.B max_client_conn=
+for its clients.
+A line
+.B *
+takes every name not listed; without it a name not listed is refused with
+SQLSTATE 3D000.
+The line
+.B console
+.I user ...
+names who may sign in to the admin console.
+.PP
+.nf
+.RS 4
+app      db=app pool=transaction pool_size=40
+app_ro   db=app role=replica
+*        db=*
+console  alice
+.RE
+.fi
+.PP
+.B The admin console
+is the database
+.B socketley
+(or
+.BR pgbouncer )
+on the same port: psql to it and
+.BR "SHOW POOLS" ,
+.BR STATS ,
+.BR CLIENTS ,
+.BR SERVERS ,
+.BR DATABASES ,
+.BR LISTS ,
+.BR VERSION ,
+.BR CONFIG ,
+.B STATE
+answer with PgBouncer's columns, so pgbouncer_exporter reads it, and
+.BR "SHOW STATEMENTS" ,
+.B SLOW
+and
+.B PINNED
+are this pooler's own;
+.BR PAUSE ,
+.BR RESUME ,
+.BR RECONNECT ,
+.BR KILL ,
+.B KILL_CLIENT
+and
+.B RELOAD
+act as the verbs below do.
+Without
+.B \-\-databases
+only a connection from this machine may use it.
+.PP
+.B The rules file
+.RB ( \-\-rules )
+holds a rule a line, a selection and its actions, the first that matches a
+statement deciding:
+.BI fingerprint " hex" ,
+.BI statement " \(dqnormalized text\(dq" ,
+.BI regex " re" ,
+.BI table " name" ,
+.B kind
+.BR select | insert | update | delete | ddl | copy | other ,
+.BI user " name" ,
+.BI db " name" ,
+.BI app " name" ,
+.BI client " network" ;
+then
+.BR refuse [ =\(dqtext\(dq ],
+.BR route= primary | replica ,
+.BI timeout= duration
+and
+.BR log= slow | all | full | none .
+A fingerprint rule takes only
+.B log=
+and
+.BR timeout= :
+a fingerprint is a hash anyone can make two statements share, so what is
+refused or where it goes is decided by the text.
+.B profile strict
+refuses several statements in one query, COPY to or from a file or a program,
+pg_read_file, lo_import, lo_export, ALTER SYSTEM, CREATE EXTENSION, DO, LOAD,
+functions in untrusted languages, and MySQL's INTO OUTFILE, LOAD DATA and
+LOAD_FILE.
+.B on_hook_error refuse
+refuses a statement the script's on_query gave no answer for.
+A refused statement gets SQLSTATE 42501 and the rule's text.
+The file is read again within a second of a change; one that cannot be read
+keeps the rules before it, and
+.B stats
+says why.
+.PP
+.B Lua.
+The script of a sql runtime may define
+.BI on_query( q )\fR,
+shown
+.IR q .fingerprint,
+.IR q .text,
+.IR q .normalized,
+.IR q .kind,
+.IR q .tables,
+.IR q .user,
+.IR q .db,
+.IR q .app,
+.I q .client
+and
+.IR q .in_tx,
+and answering nil (pass), false (refuse) or a table of
+.BR refuse ,
+.BR route ,
+.BR timeout_ms ,
+.B log
+and
+.BR per_call ;
+its answer is kept for the statement's normalized text with the user, the
+database and the application, unless
+.B per_call
+is set.
+.BI on_connect( c )
+may turn a connection away and
+.BI on_auth( user ", " method ", " c )
+has the last word on a sign-in.
+Each runs under the script's
+.BR callback_timeout_ms ;
+one that waits decides from when it answers, and a hook that raises takes
+.BR on_hook_error .
+.PP
+Any runtime's script runs statements through a sql runtime with
+.BR "socketley.sql.query(" "rt, sql [, params] [, options]" ")" ,
+answering
+.B { rows = { ... }, columns = { ... }, count = n, command = "SELECT" }
+or nil, a SQLSTATE and a sentence;
+.BR socketley.sql.exec ,
+.BR socketley.sql.batch(rt ", { {sql, params}, ... })"
+(one transaction) and
+.B socketley.sql.notify(rt, channel, payload)
+alike.
+The options are
+.BR db ,
+.BR user ,
+.B timeout_ms
+and
+.BR max_rows ;
+the user must have a
+.B \-\-credentials
+line, and an answer holds at most 10000 rows and 16 MiB.
+.PP
 Verbs, each answered by every shard together:
 .TP
 .BI "socketley " name " pools"
@@ -27994,6 +28152,14 @@ finish, and the clients that ask meanwhile wait.
 .BI "socketley " name " reconnect \fR[\fIdatabase\fR]"
 End every server connection when it is next free, so the next transaction
 signs in anew (after a password or a server changed).
+.TP
+.BI "socketley " name " top \fR[\fB\-\-by\fR time|calls|p99|errors] [\fIn\fR]"
+The statements that took the most, by normalized text: calls, time, mean,
+p99, rows and errors.
+.TP
+.BI "socketley " name " slow"
+The last hundred statements over
+.BR \-\-slow .
 .TP
 .BI "socketley " name " kill\-client " id
 End the client connection

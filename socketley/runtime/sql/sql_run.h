@@ -14,7 +14,10 @@
 #include <vector>
 
 #include "sql_adapter.h"
+#include "sql_databases.h"
+#include "sql_lua.h"
 #include "sql_rules.h"
+#include "sql_stmt_stats.h"
 #include "../../shared/crypto/password_file.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
@@ -34,6 +37,7 @@ namespace socketley::sql
 class sql_run;
 struct pool;
 struct server_link;
+struct core_call;
 
 using clock = std::chrono::steady_clock;
 
@@ -51,6 +55,7 @@ struct client_link final : socketley::http::server_conn, client_core
     pool* p{nullptr};
     server_link* srv{nullptr};
     bool queued{false};           // in its pool's queue for a server
+    bool console{false};          // signed in to the admin console, answered by the core
     bool pinned{false};
     session_change pin_reason{session_change::other};
     uint32_t secret{0};           // the cancel key's secret half
@@ -79,6 +84,7 @@ struct client_link final : socketley::http::server_conn, client_core
     bool may_sign_in() override;
     void sign_in_failed(std::string_view user, std::string_view method) override;
     void signed_in(sign_in w) override;
+    void admit(sign_in w);
     judgement judge(const statement_facts& facts) override;
     void want_server(const statement_facts& facts) override;
     void statement(const statement_facts& facts) override;
@@ -107,6 +113,7 @@ struct server_link final : socketley::http::server_conn, server_core
     clock::duration lifetime{};
     bool reset_after{false};      // once the abort is done, a reset too (session mode, a pinned client)
     bool core_query{false};       // running a statement of the core's own (a role check, socketley.sql)
+    core_call* call{nullptr};     // the socketley.sql call it serves
     tx_state last_tx{tx_state::idle};
     uint64_t sid{0};              // its number in `servers`
 
@@ -128,12 +135,14 @@ struct server_link final : socketley::http::server_conn, server_core
 // The server connections of one (database, user, variant) on this shard, and the clients waiting for one.
 struct pool
 {
-    std::string database, user, variant;
+    std::string alias;                        // the name the clients asked for
+    std::string database, user, variant;      // what the server connections sign in to
     uint8_t mode{0};                          // sql_instance::pool_mode
     uint32_t budget{1};                       // this shard's share of --pool-size
     uint32_t open{0};                         // connections counted against the budget, connecting ones too
     std::vector<server_link*> idle;           // most recently used last, taken first (LIFO)
     std::deque<client_link*> waiters;
+    std::deque<core_call*> calls;             // socketley.sql's, served after the clients waiting
     uint32_t active_clients{0};
     bool probe{false};                        // a server's check connection, never a client's
     uint64_t transactions{0}, queries{0}, waits{0}, wait_us{0}, max_wait_us{0};
@@ -154,6 +163,40 @@ struct backend
     bool checking{false};
     clock::time_point next_check{};
     pool* probe{nullptr};         // the pool of its one check connection
+};
+
+// One socketley.sql call: its statements run on one server connection, a batch inside BEGIN and COMMIT.
+struct core_call final : query_sink
+{
+    explicit core_call(sql_run& r) : run(r) {}
+    sql_run& run;
+    uint64_t ticket{0};
+    struct stmt
+    {
+        std::string sql;
+        std::vector<std::string> params;
+        std::vector<char> nulls;
+    };
+    std::vector<stmt> stmts;
+    bool batch{false}, rows_wanted{true};
+    uint8_t phase{0};             // 0 BEGIN, 1 the statements, 2 COMMIT or ROLLBACK
+    size_t at{0};
+    uint32_t max_rows{10000};
+    clock::time_point since{}, deadline{};
+    bool cancel_asked{false};
+    pool* p{nullptr};
+    server_link* s{nullptr};
+    // What came back.
+    bool failed{false};
+    std::string code, message, tag;
+    uint64_t count{0};
+    std::vector<std::string> names;
+    std::vector<uint32_t> types;
+    std::string rows;
+    size_t row_count{0};
+    void columns(const std::string_view* n, const uint32_t* t, size_t k) override;
+    void row(const std::string_view* values, const bool* nulls, size_t k) override;
+    void done(bool ok, std::string_view tag, uint64_t rows, std::string_view code, std::string_view message) override;
 };
 
 class sql_run : public io_handler
@@ -221,7 +264,8 @@ private:
     void flush_later(socketley::http::server_conn& c, bool front);
     std::shared_ptr<socketley::http::server_conn> shared_of(socketley::http::server_conn& c, bool front);
 
-    pool& pool_of(const std::string& db, const std::string& user, const std::string& variant);
+    pool& pool_of(const std::string& db, const std::string& user, const std::string& variant,
+                  const database_entry* e = nullptr);
     void give_server(client_link& c);
     void open_server(pool& p, size_t backend_index = SIZE_MAX);
     void server_free(server_link& s);
@@ -237,6 +281,15 @@ private:
     void arm_tick();
     void refresh_files();
     std::string cancel_key(const client_link& c) const;
+    friend struct core_call;
+    void start_call(server_link& s, core_call& c);
+    void call_next(core_call& c);
+    void run_stmt(core_call& c);
+    void finish_call(core_call& c);
+    void answer_call(core_call& c, std::string reply);
+    std::unordered_map<core_call*, std::unique_ptr<core_call>> m_calls;
+    // A statement of the admin console answered (sql_console.cpp); false when it is no console statement.
+    bool console(client_link& c, std::string_view text);
 
     bool load_files(std::string& why);
     std::string_view password_for(std::string_view user) const;
@@ -271,8 +324,12 @@ private:
     std::unordered_map<std::string, std::string> m_credentials;
     socketley::failure_bar m_bar;
     watched<rules> m_rules;
+    watched<databases> m_databases;
+    std::string m_databases_error;
     std::string m_rules_error;
     clock::time_point m_next_refresh{};
+    stmt_stats m_stmts;
+    sql_lua m_lua;
     // Pools of these databases (all when it holds "") give no server until resumed.
     std::vector<std::string> m_paused;
 
