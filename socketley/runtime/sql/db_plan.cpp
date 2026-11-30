@@ -589,6 +589,12 @@ private:
     // trees too): a subset's rows are its items' rows times the selectivity of the conditions within it, a split's
     // cost what join() weighs (a hash over the smaller side, a loop probing one relation by its key, a product).
     using take_fn = std::function<std::vector<const bound::expr*>(const std::set<uint16_t>&)>;
+    // `p`, a conjunct of WHERE, as a semi join (EXISTS, IN) or an anti join (NOT EXISTS, NOT IN with Postgres' NULL
+    // rule) of `cur` with its subquery, when the subquery is a plain SELECT whose only reads of this level are
+    // equalities with its columns (they become the keys) and a hash of it costs less than the probe per row the
+    // subplan would make; `done` says whether it became one.
+    bool semi_join(const bound::expr& p, rel_plan& cur, const layout& outer, bool& done);
+    std::set<const bound::expr*> m_skip;   // conjuncts a semi join took as its keys, for the subquery's plan_from
     // The distinct values of a column in a join's condition: ANALYZE's figure, else a key's rows or a tenth of them.
     double distinct_of(const query& q, const bound::column& c) const;
     bool join_order(const query& q, std::vector<rel_plan>& items, const std::vector<const bound::expr*>& pending,
@@ -1533,6 +1539,137 @@ std::vector<const bound::expr*> planner::push_into(const query& sub, uint16_t rt
     return pushed;
 }
 
+bool planner::semi_join(const bound::expr& p, rel_plan& cur, const layout& outer, bool& done)
+{
+    done = false;
+    const bound::expr* e = &p;
+    bool negated = false;
+    if (e->k == bound::kind::not_)
+    {
+        const auto& l = static_cast<const bound::list&>(*e);
+        if (l.args.size() != 1)
+            return true;
+        e = l.args[0].get();
+        negated = true;
+    }
+    if (e->k != bound::kind::sublink || !m_o.enable_hashjoin)
+        return true;
+    const auto& s = static_cast<const bound::sublink&>(*e);
+    const bool in = s.t == bound::sublink::form::any;
+    if (!(s.t == bound::sublink::form::exists || (in && s.op == "=")))
+        return true;
+    const query& sq = *s.sub;
+    if (sq.cmd != query::command::select || sq.has_aggregates || !sq.group_by.empty() || sq.having ||
+        sq.has_windows || sq.distinct || !sq.distinct_on.empty() || sq.limit || sq.offset || sq.set_op ||
+        !sq.ctes.empty() || !sq.locks.empty() || sq.from.items.empty())
+        return true;
+    // Its conditions: those reading this level only as `inner = outer column` are the keys; any other read of a
+    // level out keeps the subplan.
+    std::vector<const bound::expr*> conds;
+    conjuncts(sq.from.where.get(), conds);
+    std::vector<std::pair<const bound::expr*, bound::column>> corr;   // (inner side, the outer column at level 0)
+    std::set<const bound::expr*> taken;
+    for (const bound::expr* c : conds)
+    {
+        std::map<outer_key, type_ref> refs;
+        outer_refs(*c, 1, refs);
+        if (refs.empty())
+            continue;
+        if (c->k != bound::kind::call)
+            return true;
+        const auto& call = static_cast<const bound::call&>(*c);
+        if (call.op != "=" || call.args.size() != 2)
+            return true;
+        bool found = false;
+        for (int side = 0; side < 2 && !found; ++side)
+        {
+            const bound::expr& o = *call.args[static_cast<size_t>(side)];
+            const bound::expr& i = *call.args[static_cast<size_t>(1 - side)];
+            std::map<outer_key, type_ref> irefs;
+            outer_refs(i, 1, irefs);
+            if (o.k != bound::kind::column || !irefs.empty())
+                continue;
+            const auto& oc = static_cast<const bound::column&>(o);
+            if (oc.levels_up != 1 || !cur.rtes.count(oc.rte) || o.type.oid != i.type.oid)
+                continue;
+            bound::column here = oc;
+            here.levels_up = 0;
+            corr.emplace_back(&i, here);
+            taken.insert(c);
+            found = true;
+        }
+        if (!found)
+            return true;
+    }
+    // Nothing else in it may read a level out: its FROM's subqueries, functions and joins, and its target.
+    std::map<outer_key, type_ref> all;
+    outer_refs(sq, 1, all);
+    std::map<outer_key, type_ref> by_keys;
+    for (const bound::expr* c : taken)
+        outer_refs(*c, 1, by_keys);
+    for (const auto& [k, t] : all)
+        if (!by_keys.count(k))
+            return true;
+    if (in)
+    {
+        size_t visible = 0;
+        for (const target_entry& t : sq.targets)
+            visible += !t.junk;
+        if (visible != 1 || !s.test || !reads_only(*s.test, cur.rtes))
+            return true;
+    }
+    if (corr.empty() && !in)
+        return true;   // an EXISTS of nothing it reads here is one value, computed once as it is
+    // The subquery's FROM, its own conditions on it.
+    rel_plan inner;
+    for (const bound::expr* c : taken)
+        m_skip.insert(c);
+    const bool planned = plan_from(sq, layout{}, inner);
+    for (const bound::expr* c : taken)
+        m_skip.erase(c);
+    if (!planned)
+        return false;
+    // A probe per outer row by the subquery's key costs about three reads; a hash reads it whole once.
+    if (cur.rows * 4 < cur.rows + inner.rows * 1.5 + 10)
+        return true;
+    auto h = make<hash_join_node>();
+    h->type = negated ? join_type::anti : join_type::semi;
+    h->null_aware = negated && in;
+    const layout left_l = with_outer(cur.l, outer);
+    const layout right_l = with_outer(inner.l, layout{});
+    if (in)
+    {
+        program pl, pr;
+        const target_entry* t = nullptr;
+        for (const target_entry& x : sq.targets)
+            if (!x.junk)
+                t = &x;
+        if (!compile(*s.test, left_l, pl) || !compile(*t->e, right_l, pr))
+            return false;
+        if (pl.type.oid != pr.type.oid)
+            return true;
+        h->left_keys.push_back(std::move(pl));
+        h->right_keys.push_back(std::move(pr));
+    }
+    for (const auto& [i, o] : corr)
+    {
+        program pl, pr;
+        if (!compile(o, left_l, pl) || !compile(*i, right_l, pr))
+            return false;
+        h->left_keys.push_back(std::move(pl));
+        h->right_keys.push_back(std::move(pr));
+    }
+    h->out = cur.n->out;
+    h->rows = std::max(1.0, cur.rows * other_selectivity);
+    h->width = cur.n->width;
+    h->children.push_back(std::move(cur.n));
+    h->children.push_back(std::move(inner.n));
+    cur.rows = h->rows;
+    cur.n = std::move(h);
+    done = true;
+    return true;
+}
+
 double planner::distinct_of(const query& q, const bound::column& c) const
 {
     const range_entry& e = q.rtable[c.rte];
@@ -1666,6 +1803,8 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
 {
     std::vector<const bound::expr*> pending;
     conjuncts(q.from.where.get(), pending);
+    // A semi join's correlations are its keys, not conditions of the subquery's own FROM.
+    std::erase_if(pending, [&](const bound::expr* p) { return m_skip.count(p) > 0; });
     pending.insert(pending.end(), extra.begin(), extra.end());
     if (q.from.items.empty())
     {
@@ -1757,6 +1896,14 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
                 return false;
             cur = std::move(j);
         }
+    }
+    // [NOT] EXISTS and [NOT] IN over a plain subquery: a semi or anti join where hashing it beats a probe per row.
+    for (auto it = pending.begin(); it != pending.end();)
+    {
+        bool joined = false;
+        if (!semi_join(**it, cur, outer, joined))
+            return false;
+        it = joined ? pending.erase(it) : std::next(it);
     }
     // What no item took (constant conditions, sublinks) filters the joined rows.
     if (!pending.empty())
@@ -2899,7 +3046,11 @@ std::string name_of(const node& n)
     case node_kind::hash_join:
     {
         const auto t = static_cast<const hash_join_node&>(n).type;
-        return t == join_type::left ? "Hash Left Join" : t == join_type::full ? "Hash Full Join" : "Hash Join";
+        return t == join_type::left   ? "Hash Left Join"
+               : t == join_type::full ? "Hash Full Join"
+               : t == join_type::semi ? "Hash Semi Join"
+               : t == join_type::anti ? "Hash Anti Join"
+                                      : "Hash Join";
     }
     case node_kind::merge_join: return "Merge Join";
     case node_kind::hash_agg:

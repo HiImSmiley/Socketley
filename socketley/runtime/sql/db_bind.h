@@ -133,6 +133,7 @@ struct sublink final : expr
     enum class form : uint8_t { exists, any, all, scalar, array } t{form::exists};
     expr_ptr test;                 // any/all: the left side
     const func_info* cmp{nullptr}; // any/all: the operator
+    std::string op;                // any/all: its name (=, <, ...)
     std::unique_ptr<query> sub;
     sublink();
     ~sublink() override;

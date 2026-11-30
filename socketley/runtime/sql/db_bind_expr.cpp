@@ -582,6 +582,7 @@ bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr
             return fail("42809", "op ANY/ALL (array) requires operator to yield boolean", s.loc);
         l->t = s.t == ast::sublink_expr::type::any ? bound::sublink::form::any : bound::sublink::form::all;
         l->cmp = call.func;
+        l->op = s.op.empty() ? "=" : s.op;
         l->test = std::move(call.args[0]);
         l->type = {types::bool_, -1};
         break;

@@ -800,3 +800,26 @@ TEST_CASE("ADD COLUMN with a default: the rows already there read it, a constant
     db::db_session s2(*f.e, "app", "app", true);
     CHECK(f.run(s2, "SELECT id, a, b FROM t WHERE id <= 2 ORDER BY id").rows == rows{{"1", "7", "0"}, {"2", "7", "0"}});
 }
+
+TEST_CASE("semi and anti joins answer as the subqueries do, NULLs and NOT IN's rule included")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE t (id int PRIMARY KEY, v int)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE u (k int PRIMARY KEY, v int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (1, 1), (2, 2), (3, NULL), (4, 4)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO u VALUES (10, 2), (11, 3), (12, 4), (13, 4)").state.empty());
+    CHECK(f.run(s, "EXPLAIN SELECT id FROM t WHERE v IN (SELECT v FROM u)").rows[0][0].find("Semi") != std::string::npos);
+    CHECK(f.run(s, "SELECT id FROM t WHERE v IN (SELECT v FROM u) ORDER BY id").rows == rows{{"2"}, {"4"}});
+    CHECK(f.run(s, "SELECT id FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.v = t.v) ORDER BY id").rows == rows{{"2"}, {"4"}});
+    CHECK(f.run(s, "SELECT id FROM t WHERE NOT EXISTS (SELECT 1 FROM u WHERE u.v = t.v) ORDER BY id").rows ==
+          rows{{"1"}, {"3"}});
+    // NOT IN: a NULL on the left is unknown, so its row goes; a NULL on the right leaves no row at all.
+    CHECK(f.run(s, "SELECT id FROM t WHERE v NOT IN (SELECT v FROM u) ORDER BY id").rows == rows{{"1"}});
+    REQUIRE(f.run(s, "INSERT INTO u VALUES (14, NULL)").state.empty());
+    CHECK(f.run(s, "SELECT id FROM t WHERE v NOT IN (SELECT v FROM u) ORDER BY id").rows.empty());
+    CHECK(f.run(s, "SELECT id FROM t WHERE v IN (SELECT v FROM u WHERE k > 11) ORDER BY id").rows == rows{{"4"}});
+    CHECK(f.run(s, "SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.v = t.v AND u.k = 13)").rows ==
+          rows{{"1"}});
+}

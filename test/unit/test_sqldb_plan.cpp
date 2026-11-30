@@ -490,3 +490,29 @@ TEST_CASE("two scans in the order of their join key are merged; three or more re
     CHECK(inner->range.lower);
     CHECK(inner->label.find("big_b") != std::string::npos);
 }
+
+TEST_CASE("EXISTS and IN over a plain subquery become semi joins, NOT EXISTS and NOT IN anti joins; a probe per row stays")
+{
+    fixture f;
+    const std::string ex = f.explain("SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM customers c WHERE c.id = o.cust "
+                                     "AND c.name = 'x')");
+    CHECK(has(ex, "Hash Semi Join"));
+    CHECK(has(f.explain("SELECT o.id FROM orders o WHERE o.cust IN (SELECT id FROM customers WHERE name = 'x')"),
+              "Hash Semi Join"));
+    CHECK(has(f.explain("SELECT o.id FROM orders o WHERE NOT EXISTS (SELECT 1 FROM customers c WHERE c.id = o.cust)"),
+              "Hash Anti Join"));
+    db::plan p;
+    std::string state;
+    REQUIRE(f.plan("SELECT o.id FROM orders o WHERE o.cust NOT IN (SELECT id FROM customers)", p, state));
+    const auto* h = static_cast<const db::hash_join_node*>(find(*p.root, db::node_kind::hash_join));
+    REQUIRE(h);
+    CHECK(h->type == db::join_type::anti);
+    CHECK(h->null_aware);
+    // One outer row: the subquery is probed by its key once rather than hashed whole.
+    CHECK_FALSE(has(f.explain("SELECT o.id FROM orders o WHERE o.id = 5 AND EXISTS (SELECT 1 FROM customers c "
+                              "WHERE c.id = o.cust)"),
+                    "Semi Join"));
+    // A subquery that reads this level other than by an equality of its column stays a subplan.
+    CHECK_FALSE(has(f.explain("SELECT o.id FROM orders o WHERE EXISTS (SELECT 1 FROM customers c WHERE c.id > o.cust)"),
+                    "Semi Join"));
+}
