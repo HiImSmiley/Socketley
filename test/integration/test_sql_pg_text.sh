@@ -897,6 +897,108 @@ WANT
 )"
 drop_ptx
 
+# A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS and the transaction warnings.
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
+DETAIL:  Failing row contains (1, null, z).
+WANT
+)" 'CREATE TABLE ptx_k1 (a int, b text NOT NULL, c text)' 'INSERT INTO ptx_k1 VALUES (1, NULL, '\''z'\'')'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  new row for relation "ptx_k1" violates check constraint "ptx_k1_b_check"
+DETAIL:  Failing row contains (1, -1, xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...).
+ERROR:  null value in column "a" of relation "ptx_k1" violates not-null constraint
+DETAIL:  Failing row contains (null, 2, null).
+WANT
+)" 'CREATE TABLE ptx_k1 (a int PRIMARY KEY, b int CHECK (b > 0), c text)' 'INSERT INTO ptx_k1 VALUES (1, -1, '\''xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'\'')' 'INSERT INTO ptx_k1 (b) VALUES (2)'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  new row for relation "ptx_k1" violates check constraint "ptx_k1_b_check"
+DETAIL:  Failing row contains (1, 0).
+WANT
+)" 'CREATE TABLE ptx_k1 (a int, d int, b int CHECK (b > 0))' 'ALTER TABLE ptx_k1 DROP COLUMN d' 'INSERT INTO ptx_k1 VALUES (1, 0)' 'UPDATE ptx_k1 SET b = 0'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
+DETAIL:  Failing row contains (1, null).
+WANT
+)" 'CREATE TABLE ptx_k1 (a int, b int NOT NULL)' 'INSERT INTO ptx_k1 VALUES (1, 1)' 'UPDATE ptx_k1 SET b = NULL'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ i | t 
+---+---
+ 1 | a
+ 2 | b
+ 3 | c
+(3 rows)
+
+ERROR:  duplicate key value violates unique constraint "ptx_k1_i_key"
+DETAIL:  Key (i)=(2) already exists.
+WANT
+)" 'CREATE TABLE ptx_k1 (i int UNIQUE DEFERRABLE, t text)' 'INSERT INTO ptx_k1 VALUES (0, '\''a'\''), (1, '\''b'\''), (2, '\''c'\'')' 'UPDATE ptx_k1 SET i = i + 1' 'SELECT * FROM ptx_k1 ORDER BY i' 'UPDATE ptx_k1 SET i = 2 WHERE i = 1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ i | t 
+---+---
+ 1 | c
+ 2 | b
+ 3 | a
+(3 rows)
+WANT
+)" 'CREATE TABLE ptx_k1 (i int UNIQUE DEFERRABLE INITIALLY DEFERRED, t text)' 'INSERT INTO ptx_k1 VALUES (1, '\''a'\''), (2, '\''b'\'')' 'BEGIN' 'INSERT INTO ptx_k1 VALUES (1, '\''c'\'')' 'UPDATE ptx_k1 SET i = 3 WHERE t = '\''a'\''' 'COMMIT' 'SELECT * FROM ptx_k1 ORDER BY i'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  duplicate key value violates unique constraint "ptx_k1_i_key"
+DETAIL:  Key (i)=(1) already exists.
+ count 
+-------
+     1
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_k1 (i int UNIQUE DEFERRABLE INITIALLY DEFERRED)' 'INSERT INTO ptx_k1 VALUES (1)' 'BEGIN' 'INSERT INTO ptx_k1 VALUES (1)' 'COMMIT' 'SELECT count(*) FROM ptx_k1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  duplicate key value violates unique constraint "ptx_k1_i_key"
+DETAIL:  Key (i)=(1) already exists.
+WANT
+)" 'CREATE TABLE ptx_k1 (i int UNIQUE DEFERRABLE INITIALLY DEFERRED)' 'INSERT INTO ptx_k1 VALUES (1)' 'BEGIN' 'SET CONSTRAINTS ALL IMMEDIATE' 'INSERT INTO ptx_k1 VALUES (1)' 'COMMIT'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  duplicate key value violates unique constraint "ptx_k1_i_key"
+DETAIL:  Key (i)=(1) already exists.
+WANT
+)" 'CREATE TABLE ptx_k1 (i int UNIQUE DEFERRABLE)' 'INSERT INTO ptx_k1 VALUES (1)' 'BEGIN' 'SET CONSTRAINTS ptx_k1_i_key DEFERRED' 'INSERT INTO ptx_k1 VALUES (1)' 'SET CONSTRAINTS ptx_k1_i_key IMMEDIATE' 'COMMIT'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+WARNING:  SET CONSTRAINTS can only be used in transaction blocks
+ERROR:  constraint "ptx_k1_i_key" is not deferrable
+ERROR:  constraint "ptx_nosuch" does not exist
+ERROR:  syntax error at or near "ALL"
+LINE 1: SET CONSTRAINTS public.ptx_nosuch, ALL DEFERRED
+                                           ^
+WANT
+)" 'CREATE TABLE ptx_k1 (i int UNIQUE)' 'SET CONSTRAINTS ALL DEFERRED' 'BEGIN' 'SET CONSTRAINTS ptx_k1_i_key DEFERRED' 'ROLLBACK' 'BEGIN' 'SET CONSTRAINTS ptx_nosuch IMMEDIATE' 'ROLLBACK' 'BEGIN' 'SET CONSTRAINTS public.ptx_nosuch, ALL DEFERRED'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  insert or update on table "ptx_c1" violates foreign key constraint "ptx_c1_p_fkey"
+DETAIL:  Key (p)=(8) is not present in table "ptx_p1".
+ERROR:  insert or update on table "ptx_c1" violates foreign key constraint "ptx_c1_p_fkey"
+DETAIL:  Key (p)=(9) is not present in table "ptx_p1".
+ p 
+---
+ 7
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_p1 (id int PRIMARY KEY)' 'CREATE TABLE ptx_c1 (p int REFERENCES ptx_p1 DEFERRABLE)' 'BEGIN' 'SET CONSTRAINTS ptx_c1_p_fkey DEFERRED' 'INSERT INTO ptx_c1 VALUES (7)' 'INSERT INTO ptx_p1 VALUES (7)' 'COMMIT' 'BEGIN' 'INSERT INTO ptx_c1 VALUES (8)' 'ROLLBACK' 'BEGIN' 'SET CONSTRAINTS ALL DEFERRED' 'INSERT INTO ptx_c1 VALUES (9)' 'SET CONSTRAINTS ALL IMMEDIATE' 'COMMIT' 'SELECT * FROM ptx_c1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+WARNING:  there is no transaction in progress
+WARNING:  there is no transaction in progress
+WARNING:  there is already a transaction in progress
+WARNING:  SET LOCAL can only be used in transaction blocks
+WANT
+)" 'COMMIT' 'ROLLBACK' 'BEGIN' 'BEGIN' 'COMMIT' 'SET LOCAL timezone = '\''UTC'\'''
+drop_ptx
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

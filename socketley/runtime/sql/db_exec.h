@@ -437,6 +437,7 @@ struct target_table
         bool nulls_not_distinct;
         std::optional<program> where;               // a partial index
         std::string name;
+        bool deferrable{false}, initially_deferred{false};   // its UNIQUE constraint's
     };
     std::vector<index> indexes;
     struct check
@@ -446,6 +447,7 @@ struct target_table
     };
     std::vector<check> checks;
     std::vector<bool> not_null;
+    std::vector<bool> dropped;                        // a dropped column, left out of a failing row's text
     std::vector<std::string> names;                   // the columns', for the messages
     std::string relation;
 

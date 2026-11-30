@@ -1119,6 +1119,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::explain: return run_explain(s, std::move(done));
     case K::vacuum: return run_vacuum(s, std::move(done));
     case K::copy: return run_copy(s, std::move(done));
+    case K::set_constraints: return run_set_constraints(s, std::move(done));
     case K::listen:
     case K::notify:
     {
@@ -1357,7 +1358,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
     {
         if (m_explicit)
         {
-            m_out->notice(pg::sql_error{"25001", "there is already a transaction in progress", "", "", 0});
+            m_out->notice(pg::sql_error{"25001", "there is already a transaction in progress", "", "", 0, {}, true});
             return done({}, "BEGIN");
         }
         txn_options o = m_default_txn;
@@ -1374,7 +1375,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
     {
         if (!m_explicit)
         {
-            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0});
+            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
             return done({}, "COMMIT");
         }
         if (m_failed)
@@ -1398,7 +1399,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
     }
     case T::rollback:
         if (!m_explicit)
-            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0});
+            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
         else
             restore_gucs(m_gucs_at_begin);
         drop_txn();
@@ -1514,7 +1515,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
         if (!m_explicit && !m_txn && !in_string)
         {
-            m_out->notice(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0});
+            m_out->notice(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0, {}, true});
             return done({}, "SET");
         }
         if (!m_local_saved.count(name))
@@ -1818,6 +1819,57 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
         }
     };
     (*go)();
+}
+
+void db_session::run_set_constraints(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::set_constraints_statement&>(st);
+    // Postgres warns and does nothing outside a transaction block, the implicit one of a query string included.
+    const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
+    if (!m_explicit && !in_string)
+    {
+        m_out->notice(pg::sql_error{"25P01", "SET CONSTRAINTS can only be used in transaction blocks", "", "", 0, {}, true});
+        return done({}, "SET CONSTRAINTS");
+    }
+    // Each name is every deferrable constraint of that name in the schemas the search path (or its qualifier) gives.
+    auto cat = catalog_for_statement();
+    const bind_context cx = binding(*cat);
+    std::vector<std::string> names;
+    for (const ast::qname& q : s.names)
+    {
+        const std::string want = q.last();
+        const std::string qualifier = q.parts.size() >= 2 ? q.parts[q.parts.size() - 2] : std::string();
+        bool found = false, deferrable = true;
+        for (const auto& r : cat->relations())
+        {
+            const schema_desc* sc = cat->schema(r->schema);
+            const std::string sname = sc ? sc->name : std::string();
+            const bool visible =
+                qualifier.empty()
+                    ? r->temporary || std::find(cx.search_path.begin(), cx.search_path.end(), sname) != cx.search_path.end()
+                    : sname == qualifier || (qualifier == "pg_temp" && r->temporary);
+            if (!visible)
+                continue;
+            for (const constraint_desc& c : r->constraints)
+                if (c.name == want)
+                {
+                    found = true;
+                    deferrable = deferrable && c.deferrable;
+                }
+        }
+        if (!found)
+            return done(db_error{"42704", "constraint \"" + want + "\" does not exist"}, {});
+        if (!deferrable)
+            return done(db_error{"42809", "constraint \"" + want + "\" is not deferrable"}, {});
+        names.push_back(want);
+    }
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    m_txn->set_constraints(std::move(names), s.deferred, [done](db_error e) {
+        if (e)
+            return done(std::move(e), {});
+        done({}, "SET CONSTRAINTS");
+    });
 }
 
 void db_session::run_copy(const ast::statement& st, std::function<void(db_error, std::string)> done)

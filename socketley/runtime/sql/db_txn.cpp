@@ -697,7 +697,7 @@ db_error txn::release(std::string_view name)
         below.created.insert(below.created.end(), m_layers[k].created.begin(), m_layers[k].created.end());
         below.dropped.insert(below.dropped.end(), m_layers[k].dropped.begin(), m_layers[k].dropped.end());
         below.bytes += m_layers[k].bytes;
-        for (deferred_check& c : m_layers[k].deferred)
+        for (auto& c : m_layers[k].deferred)
             below.deferred.push_back(std::move(c));
     }
     m_layers.resize(i);
@@ -730,7 +730,121 @@ db_error txn::rollback_to(std::string_view name)
     return {};
 }
 
-void txn::defer(deferred_check check) { m_layers.back().deferred.push_back(std::move(check)); }
+void txn::defer(deferred_check check, std::string constraint)
+{
+    m_layers.back().deferred.emplace_back(std::move(constraint), std::move(check));
+}
+
+bool txn::deferred(std::string_view constraint, bool deferrable, bool initially_deferred) const
+{
+    if (!deferrable)
+        return false;
+    if (const auto it = m_named_deferred.find(constraint); it != m_named_deferred.end())
+        return it->second;
+    return m_all_deferred.value_or(initially_deferred);
+}
+
+void txn::set_constraints(std::vector<std::string> names, bool deferred, std::function<void(db_error)> done)
+{
+    if (names.empty())
+    {
+        m_all_deferred = deferred;
+        m_named_deferred.clear();
+    }
+    else
+        for (const std::string& n : names)
+            m_named_deferred[n] = deferred;
+    if (deferred)
+        return done({});
+    // Postgres' AfterTriggerSetState: the checks pending for constraints now IMMEDIATE run at once.
+    std::vector<deferred_check> now;
+    for (layer& l : m_layers)
+    {
+        auto keep = l.deferred.begin();
+        for (auto it = l.deferred.begin(); it != l.deferred.end(); ++it)
+        {
+            if (names.empty() || std::find(names.begin(), names.end(), it->first) != names.end())
+                now.push_back(std::move(it->second));
+            else
+                *keep++ = std::move(*it);
+        }
+        l.deferred.erase(keep, l.deferred.end());
+    }
+    run_checks(std::move(now), 0, std::move(done));
+}
+
+void txn::run_checks(std::vector<deferred_check> checks, size_t at, std::function<void(db_error)> done)
+{
+    if (at == checks.size())
+        return done({});
+    std::weak_ptr<txn> self = weak_from_this();
+    auto shared = std::make_shared<std::vector<deferred_check>>(std::move(checks));
+    (*shared)[at]([self, shared, at, done = std::move(done)](db_error e) mutable {
+        auto p = self.lock();
+        if (!p)
+            return;
+        if (e)
+        {
+            db_error f = p->fail(e.sqlstate, e.message);
+            f.detail = std::move(e.detail);
+            return done(std::move(f));
+        }
+        p->run_checks(std::move(*shared), at + 1, std::move(done));
+    });
+}
+
+void txn::recheck_unique(tree_id index, std::string prefix, std::function<void(db_error)> done)
+{
+    if (db_error e = usable())
+        return done(std::move(e));
+    // The own entries under the prefix that stand, then the committed ones this transaction did not touch.
+    std::map<std::string, std::optional<std::string>> mine;
+    for (const layer& l : m_layers)
+    {
+        const auto tr = l.rows.find(index);
+        if (tr == l.rows.end())
+            continue;
+        for (auto it = tr->second.lower_bound(prefix); it != tr->second.end() && it->first.starts_with(prefix); ++it)
+            mine[it->first] = it->second;
+    }
+    size_t n = 0;
+    for (const auto& [k, v] : mine)
+        n += v.has_value();
+    if (n > 1)
+        return done(db_error{"23505", "duplicate key value violates unique constraint"});
+    if (created_here(index))
+        return done({});
+    auto latest = std::make_shared<snapshot>(m_mgr.m_store.latest());
+    std::shared_ptr<cursor> c = m_mgr.m_store.scan(*latest, index, prefix, false);
+    recheck_scan(c, latest, index, std::move(prefix), n, std::move(done));
+}
+
+void txn::recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
+                       size_t count, std::function<void(db_error)> done)
+{
+    for (;;)
+    {
+        std::string_view k;
+        row_view r;
+        const step st = c->next(k, r);
+        if (st == step::wait)
+        {
+            std::weak_ptr<txn> self = weak_from_this();
+            c->when_ready([self, c, s, index, prefix, count, done]() mutable {
+                if (auto p = self.lock())
+                    p->recheck_scan(c, s, index, std::move(prefix), count, std::move(done));
+            });
+            return;
+        }
+        if (st != step::row || !k.starts_with(prefix))
+            return done({});
+        // An entry this transaction wrote or deleted was counted with its own.
+        if (own(index, k))
+            continue;
+        if (++count > 1)
+            return done(db_error{"23505", "duplicate key value violates unique constraint"});
+    }
+}
 
 void txn::commit(std::function<void(db_error, uint64_t)> done)
 {
@@ -744,8 +858,8 @@ void txn::commit(std::function<void(db_error, uint64_t)> done)
     // The deferred checks first, each in turn; the first error rolls the transaction back.
     std::vector<deferred_check> checks;
     for (layer& l : m_layers)
-        for (deferred_check& c : l.deferred)
-            checks.push_back(std::move(c));
+        for (auto& c : l.deferred)
+            checks.push_back(std::move(c.second));
     for (layer& l : m_layers)
         l.deferred.clear();
     if (!checks.empty())

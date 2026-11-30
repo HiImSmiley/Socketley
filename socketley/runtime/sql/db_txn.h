@@ -170,7 +170,14 @@ public:
     // A check that runs at commit (a deferred foreign key): its error ends the commit, which rolls back then.  One
     // made after a savepoint goes with a rollback to it.
     using deferred_check = std::function<void(std::function<void(db_error)>)>;
-    void defer(deferred_check check);
+    void defer(deferred_check check, std::string constraint = {});
+    // Whether a deferrable constraint waits for the commit now: SET CONSTRAINTS by its name, then ALL, then its own.
+    bool deferred(std::string_view constraint, bool deferrable, bool initially_deferred) const;
+    // SET CONSTRAINTS (`names` empty for ALL): IMMEDIATE runs the checks waiting for those constraints at once, the
+    // first error ending the transaction as a statement's would.
+    void set_constraints(std::vector<std::string> names, bool deferred, std::function<void(db_error)> done);
+    // A deferrable unique constraint's recheck: at most one entry with `prefix` is committed or own.
+    void recheck_unique(tree_id index, std::string prefix, std::function<void(db_error)> done);
     // The new row of a locked key, or its deletion; an index entry follows its row's lock.
     db_error put(tree_id t, std::string_view key, std::string row);
     db_error erase(tree_id t, std::string_view key);
@@ -208,8 +215,13 @@ private:
         std::map<tree_id, std::map<std::string, std::optional<std::string>, std::less<>>> rows;
         std::vector<tree_id> created, dropped;
         uint64_t bytes{0};
-        std::vector<deferred_check> deferred;
+        std::vector<std::pair<std::string, deferred_check>> deferred;   // by the constraint's name
     };
+    std::optional<bool> m_all_deferred;              // SET CONSTRAINTS ALL
+    std::map<std::string, bool, std::less<>> m_named_deferred;
+    void run_checks(std::vector<deferred_check> checks, size_t at, std::function<void(db_error)> done);
+    void recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
+                      size_t count, std::function<void(db_error)> done);
 
     // An error that ends what the transaction may do; returned to the step that met it.
     db_error fail(std::string sqlstate, std::string message);

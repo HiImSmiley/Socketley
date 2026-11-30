@@ -319,17 +319,50 @@ bool unique_applies(const target_table::index& ix, const table_row& r)
     return true;
 }
 
+// Postgres' ExecBuildSlotValueDescription: "(v1, null, ...)", each value cut at 64 bytes and "..." past that.
+std::string failing_row(const target_table& t, const table_row& r, const zone* tz)
+{
+    std::string out = "Failing row contains (";
+    bool first = true;
+    for (size_t c = 0; c < t.columns.size(); ++c)
+    {
+        if (c < t.dropped.size() && t.dropped[c])
+            continue;
+        out += first ? "" : ", ";
+        first = false;
+        if (r.null[c])
+        {
+            out += "null";
+            continue;
+        }
+        std::string v;
+        to_text(t.columns[c], r.v[c], v, tz);
+        if (v.size() > 64)
+        {
+            size_t n = 64;
+            while (n > 0 && (static_cast<unsigned char>(v[n]) & 0xC0) == 0x80)
+                --n;
+            v = v.substr(0, n) + "...";
+        }
+        out += v;
+    }
+    return out + ").";
+}
+
+eval_status not_null_violation(const target_table& t, const table_row& r, size_t c, env& e)
+{
+    e.fail(db_error{"23502", "null value in column \"" + (c < t.names.size() ? t.names[c] : std::string("?")) +
+                                 "\" of relation \"" + t.relation + "\" violates not-null constraint",
+                    failing_row(t, r, e.cx.tz)});
+    return eval_status::error;
+}
+
 // The checks a new or changed row passes before it is written: NOT NULL, then each CHECK (NULL passes).
 eval_status check_row(const target_table& t, const table_row& r, env& e, std::vector<evaluator>& cev)
 {
     for (size_t c = 0; c < t.columns.size(); ++c)
         if (c < t.not_null.size() && t.not_null[c] && r.null[c])
-        {
-            db_error err{"23502", "null value in column \"" + (c < t.names.size() ? t.names[c] : std::string("?")) +
-                                      "\" of relation \"" + t.relation + "\" violates not-null constraint", {}};
-            e.fail(err);
-            return eval_status::error;
-        }
+            return not_null_violation(t, r, c, e);
     if (t.checks.empty())
         return eval_status::ok;
     batch b;
@@ -344,7 +377,7 @@ eval_status check_row(const target_table& t, const table_row& r, env& e, std::ve
         if (!c.null(0) && !c.values[0].b)
         {
             e.fail(db_error{"23514", "new row for relation \"" + t.relation + "\" violates check constraint \"" +
-                                         t.checks[k].name + "\"", {}});
+                                         t.checks[k].name + "\"", failing_row(t, r, e.cx.tz)});
             return eval_status::error;
         }
     }
@@ -667,8 +700,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             std::string kd = key_detail(t, fk.columns, *nw, e.cx.tz, "");
             kd.pop_back();
             auto check = child_check(wt, fk, std::move(key), t.relation, std::move(kd));
-            if (fk.deferrable && fk.initially_deferred)
-                e.t->defer(std::move(check));
+            if (e.t->deferred(fk.name, fk.deferrable, fk.initially_deferred))
+                e.t->defer(std::move(check), fk.name);
             else
                 cs.at_end.push_back(std::move(check));
         }
@@ -688,8 +721,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                     if (!co_await run_check(e, std::move(check)))
                         co_return false;
                 }
-                else if (rf.deferrable && rf.initially_deferred)
-                    e.t->defer(std::move(check));
+                else if (e.t->deferred(rf.name, rf.deferrable, rf.initially_deferred))
+                    e.t->defer(std::move(check), rf.name);
                 else
                     cs.at_end.push_back(std::move(check));
                 continue;
@@ -720,10 +753,32 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             const auto& ix = t.indexes[x];
             if (!new_takes[x] || !unique_applies(ix, *nw) || (old && old_takes[x] && !changed(ix.columns)))
                 continue;
+            std::string prefix = unique_prefix(ix, t.columns, nw->v, nulls_of(*nw, nn_));
             reply<db_error> rp;
-            e.t->check_unique(ix.tree, unique_prefix(ix, t.columns, nw->v, nulls_of(*nw, nn_)), rp.sink());
+            // A deferrable one only notes a conflict now and checks again at the statement's end or the commit.
+            e.t->check_unique(ix.tree, prefix, rp.sink(), ix.deferrable);
             SQL_AWAIT_REPLY(rp);
             db_error err = **rp.v;
+            if (err && ix.deferrable && err.sqlstate == "23505")
+            {
+                std::string msg = "duplicate key value violates unique constraint \"" + ix.name + "\"";
+                std::string det = key_detail(t, ix.columns, *nw, e.cx.tz, "already exists.");
+                txn::deferred_check check = [wt, tree = ix.tree, prefix, msg, det](std::function<void(db_error)> done) {
+                    auto tx = wt.lock();
+                    if (!tx)
+                        return done({});
+                    tx->recheck_unique(tree, prefix, [done, msg, det](db_error r) {
+                        if (r && r.sqlstate == "23505")
+                            return done(db_error{"23505", msg, det});
+                        done(std::move(r));
+                    });
+                };
+                if (e.t->deferred(ix.name, true, ix.initially_deferred))
+                    e.t->defer(std::move(check), ix.name);
+                else
+                    cs.at_end.push_back(std::move(check));
+                continue;
+            }
             if (err)
             {
                 if (err.sqlstate == "23505")
@@ -884,8 +939,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 for (const uint16_t c : t.key)
                     if (nr.null[c])
                     {
-                        e.fail(db_error{"23502", "null value in column \"" + t.names[c] + "\" of relation \"" + t.relation +
-                                                     "\" violates not-null constraint", {}});
+                        not_null_violation(t, nr, c, e);
                         SQL_FAIL();
                     }
                 if (hidden)

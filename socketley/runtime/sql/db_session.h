@@ -98,6 +98,7 @@ private:
     void run_explain(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_copy(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_set_constraints(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done);
     void rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, std::function<void(db_error)> done);
     void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);

@@ -2067,6 +2067,7 @@ void table_shape(const relation_desc& r, target_table& t)
     {
         t.columns.push_back(c.type);
         t.not_null.push_back(c.not_null && !c.dropped);
+        t.dropped.push_back(c.dropped);
         t.names.push_back(c.name);
     }
     if (const index_desc* pk = r.primary())
@@ -2116,6 +2117,12 @@ bool planner::make_target(const relation_desc& r, target_table& t)
         if (expression_index(x))
             return fail("0A000", "changes to a table with an index on an expression are not supported yet");
         target_table::index ix = index_shape(x);
+        for (const constraint_desc& c : r.constraints)
+            if (c.index == x.id)
+            {
+                ix.deferrable = c.deferrable;
+                ix.initially_deferred = c.initially_deferred;
+            }
         if (x.where_sql)
         {
             bound::expr_ptr w;

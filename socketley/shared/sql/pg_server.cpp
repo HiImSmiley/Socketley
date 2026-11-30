@@ -953,7 +953,7 @@ void server_session::empty()
 void server_session::notice(const sql_error& n)
 {
     std::string out;
-    error_message(out, 'N', "NOTICE", n);
+    error_message(out, 'N', n.warning ? "WARNING" : "NOTICE", n);
     m_io.send(out);
 }
 
