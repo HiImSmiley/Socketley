@@ -4,6 +4,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -422,4 +423,39 @@ TEST_CASE("a view is its query; conditions on it and on a subquery go inside unl
     db::plan p;
     std::string state;
     CHECK_FALSE(f.plan("DELETE FROM big_view", p, state));
+}
+
+TEST_CASE("WITH RECURSIVE is a recursive union over its worktable; a function's alias names its column; CAST cuts")
+{
+    fixture f;
+    db::plan p;
+    std::string state;
+    REQUIRE(f.plan("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 10) SELECT n FROM r", p,
+                   state));
+    REQUIRE(p.subplans.size() == 1);
+    const auto* ru = static_cast<const db::recursive_union_node*>(find(*p.subplans[0], db::node_kind::recursive_union));
+    REQUIRE(ru);
+    CHECK(ru->all);
+    REQUIRE(ru->children.size() == 2);
+    const auto* w = static_cast<const db::worktable_scan_node*>(find(*ru->children[1], db::node_kind::worktable_scan));
+    REQUIRE(w);
+    CHECK(w->id == ru->id);
+    CHECK_FALSE(find(*ru->children[0], db::node_kind::worktable_scan));
+    CHECK(p.names == std::vector<std::string>{"n"});
+    CHECK_FALSE(f.plan("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1.5 FROM r) SELECT n FROM r", p, state));
+    CHECK(state == "42804");
+
+    REQUIRE(f.plan("SELECT g FROM generate_series(1, 3) g", p, state));
+    CHECK(p.names == std::vector<std::string>{"g"});
+
+    REQUIRE(f.plan("SELECT CAST(c AS varchar(3)), c::varchar(2) FROM sbtest", p, state));
+    const auto* pr = static_cast<const db::project_node*>(find(*p.root, db::node_kind::project));
+    REQUIRE(pr);
+    for (const db::program& e : pr->exprs)
+    {
+        const auto it = std::find_if(e.code.begin(), e.code.end(),
+                                     [](const db::instruction& i) { return i.op == db::opcode::cast; });
+        REQUIRE(it != e.code.end());
+        CHECK(it->d == 1);
+    }
 }

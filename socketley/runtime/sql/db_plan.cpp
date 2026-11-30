@@ -531,6 +531,7 @@ public:
     bool plan_query(const query& q, const layout& outer, node_ptr& out, double& rows,
                     const std::vector<const bound::expr*>& extra = {});
     bool plan_dml(const query& q, node_ptr& out);
+    bool target(const relation_desc& r, target_table& out) { return make_target(r, out); }
 
 private:
     bool fail(std::string_view sqlstate, std::string message)
@@ -580,6 +581,8 @@ private:
     std::vector<bound::expr_ptr> m_defaults;                   // its columns' defaults, per table column
     int m_rowid_rte{-1};                                       // the change's target without a primary key
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
+    std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
+    uint32_t m_next_worktable{0};
 };
 
 bool planner::compile(const bound::expr& e, const layout& l, program& out)
@@ -1001,6 +1004,22 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
     }
     case range_entry::type::cte:
     {
+        if (e.worktable)
+        {
+            // The recursive term's reference to its own query: the rows of the round before.
+            const auto it = m_worktables.find(e.cte_name);
+            if (it == m_worktables.end())
+                return fail("XX000", "a WITH RECURSIVE reference outside its recursive term");
+            auto w = make<worktable_scan_node>();
+            w->id = it->second;
+            w->out = e.types;
+            w->rows = default_rows / 10;
+            w->label = " " + e.cte_name;
+            out.rows = w->rows;
+            out.n = std::move(w);
+            add_columns(out, rte, e.types);
+            break;
+        }
         const cte_entry& ce = q.ctes[static_cast<size_t>(e.cte_index)];
         if (ce.q->cmd != query::command::select && ce.q->cmd != query::command::values)
             return fail("0A000", "WITH holding INSERT, UPDATE or DELETE is not supported yet");
@@ -1022,7 +1041,37 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
             if (it == m_ctes.end())
             {
                 node_ptr n;
-                if (!plan_query(*ce.q, deeper(outer), n, rows))
+                if (ce.recursive)
+                {
+                    // The non-recursive term, then the recursive one with its reference as the worktable.
+                    node_ptr l, r;
+                    double lr = 0, rr = 0;
+                    if (!plan_query(*ce.q->set_left, deeper(outer), l, lr))
+                        return false;
+                    const uint32_t id = ++m_next_worktable;
+                    const auto saved = m_worktables.find(ce.name) != m_worktables.end()
+                                           ? std::optional<uint32_t>(m_worktables[ce.name])
+                                           : std::nullopt;
+                    m_worktables[ce.name] = id;
+                    const bool ok = plan_query(*ce.q->set_right, deeper(outer), r, rr);
+                    if (saved)
+                        m_worktables[ce.name] = *saved;
+                    else
+                        m_worktables.erase(ce.name);
+                    if (!ok)
+                        return false;
+                    auto ru = make<recursive_union_node>();
+                    ru->all = ce.q->set_all;
+                    ru->id = id;
+                    ru->out = l->out;
+                    ru->rows = std::max(1.0, lr * 10);
+                    ru->width = l->width;
+                    ru->children.push_back(std::move(l));
+                    ru->children.push_back(std::move(r));
+                    rows = ru->rows;
+                    n = std::move(ru);
+                }
+                else if (!plan_query(*ce.q, deeper(outer), n, rows))
                     return false;
                 auto m = make<materialize_node>();
                 m->out = n->out;
@@ -2336,6 +2385,8 @@ std::string name_of(const node& n)
     case node_kind::window: return "WindowAgg";
     case node_kind::materialize: return "Materialize";
     case node_kind::cte_scan: return "CTE Scan";
+    case node_kind::recursive_union: return "Recursive Union";
+    case node_kind::worktable_scan: return "WorkTable Scan";
     }
     return "?";
 }
@@ -2377,6 +2428,13 @@ void explain_node(const node& n, int depth, bool costs, bool analyze, std::strin
 }   // namespace
 
 }   // namespace detail
+
+bool target_of(const relation_desc& r, const plan_options& o, target_table& out, plan_error& err)
+{
+    plan scratch;
+    detail::planner p(o, err, scratch);
+    return p.target(r, out);
+}
 
 bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err)
 {

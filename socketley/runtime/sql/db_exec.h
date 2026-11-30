@@ -127,7 +127,7 @@ enum class node_kind : uint8_t
 {
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
-    cte_scan, result,
+    cte_scan, result, recursive_union, worktable_scan,
 };
 
 struct node
@@ -334,6 +334,21 @@ struct cte_scan_node final : node
 {
     uint32_t subplan{0};
     cte_scan_node() : node(node_kind::cte_scan) {}
+};
+
+// WITH RECURSIVE: the first child's rows, then the second child run again over the rows the last round gave (its
+// worktable_scan of the same id), until a round gives none; without `all` a row seen before is not given again.
+struct recursive_union_node final : node
+{
+    bool all{false};
+    uint32_t id{0};
+    recursive_union_node() : node(node_kind::recursive_union) {}
+};
+// The rows the last round of recursive_union `id` gave.
+struct worktable_scan_node final : node
+{
+    uint32_t id{0};
+    worktable_scan_node() : node(node_kind::worktable_scan) {}
 };
 
 // UNION ALL of its children; set_op the rest of the set operations.

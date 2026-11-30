@@ -153,6 +153,8 @@ bool compiler::expr(const bound::expr& e, reg& out)
         i.op = opcode::cast;
         i.b = r;
         i.cast = c.how;
+        // CAST and :: cut varchar(n) and char(n) to fit; an implicit or assignment one refuses (22001).
+        i.d = c.explicit_ ? 1 : 0;
         i.a = new_reg(e.type);
         i.type = e.type;
         out = emit(std::move(i));

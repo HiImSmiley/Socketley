@@ -172,9 +172,13 @@ struct from_binder
                         e.types.push_back(te.e->type);
                     }
                 const_cast<cte_entry*>(cte)->references++;
-                e.cte_index = static_cast<int>(cte - sc.ctes->data());
-                if (levels > 0)
+                e.cte_name = cte->name;
+                if (levels > 0 && cte->recursive)
+                    e.worktable = true;
+                else if (levels > 0)
                     return b.fail("0A000", "a WITH query of an outer level is not supported yet", f.loc);
+                else
+                    e.cte_index = static_cast<int>(cte - sc.ctes->data());
             }
             else
             {
@@ -281,8 +285,19 @@ struct from_binder
                 bound::expr_ptr x;
                 if (!b.expr(*call, sc, place::function_args, x))
                     return false;
-                e.names.push_back(binder::column_name(*call));
-                e.types.push_back(x->type);
+                // A function of several output columns (json_each's key and value) gives each as a column.
+                const func_info* fi = x->k == bound::kind::call ? static_cast<const bound::call&>(*x).func : nullptr;
+                if (fi && !fi->out_columns.empty())
+                    for (const auto& [n, t] : fi->out_columns)
+                    {
+                        e.names.emplace_back(n);
+                        e.types.push_back({t, -1});
+                    }
+                else
+                {
+                    e.names.push_back(binder::column_name(*call));
+                    e.types.push_back(x->type);
+                }
                 e.functions.push_back(std::move(x));
             }
             if (fn.ordinality)
@@ -291,6 +306,9 @@ struct from_binder
                 e.types.push_back({types::int8, -1});
             }
             e.alias = fn.alias.present() ? fn.alias.name : (e.names.empty() ? "function" : e.names.front());
+            // A function of one column takes the table alias as its column's name, as Postgres names it.
+            if (fn.alias.present() && fn.funcs.size() == 1 && e.names.size() == 1u + (fn.ordinality ? 1u : 0u))
+                e.names[0] = fn.alias.name;
             for (size_t i = 0; i < fn.alias.columns.size() && i < e.names.size(); ++i)
                 e.names[i] = fn.alias.columns[i];
             out = add(std::move(e));
@@ -480,8 +498,15 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     // WITH: each query bound in order, later ones seeing earlier ones.
     if (s.with)
     {
-        if (s.with->recursive)
-            return fail("0A000", "WITH RECURSIVE is not supported yet", s.loc);
+        const auto rename = [&](const ast::cte& c, query& cq) {
+            for (size_t i = 0; i < c.columns.size(); ++i)
+            {
+                size_t seen = 0;
+                for (target_entry& t : cq.targets)
+                    if (!t.junk && seen++ == i)
+                        t.name = c.columns[i];
+            }
+        };
         for (const ast::cte& c : s.with->ctes)
         {
             cte_entry ce;
@@ -490,15 +515,39 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             sc.ctes = &q->ctes;
             if (c.query->kind != ast::stmt_kind::select)
                 return fail("0A000", "data-modifying statements in WITH are not supported yet", c.loc);
-            if (!select(*static_cast<const ast::select_statement&>(*c.query).select, &sc, ce.q))
-                return false;
-            for (size_t i = 0; i < c.columns.size(); ++i)
+            const ast::select_stmt& cs = *static_cast<const ast::select_statement&>(*c.query).select;
+            if (s.with->recursive && cs.t == ast::select_stmt::type::set_op && cs.op == ast::select_stmt::set_op::union_ &&
+                cs.left && cs.order_by.empty() && !cs.limit)
             {
-                size_t seen = 0;
-                for (target_entry& t : ce.q->targets)
-                    if (!t.junk && seen++ == i)
-                        t.name = c.columns[i];
+                // The non-recursive term first: its columns are what the recursive term reads of the CTE.
+                if (!select(*cs.left, &sc, ce.q))
+                    return false;
+                rename(c, *ce.q);
+                ce.recursive = true;
+                ce.materialize = true;
+                q->ctes.push_back(std::move(ce));
+                sc.ctes = &q->ctes;
+                std::unique_ptr<query> whole;
+                if (!select(cs, &sc, whole))
+                    return false;
+                rename(c, *whole);
+                const query& first = *q->ctes.back().q;
+                for (size_t i = 0, j = 0; i < whole->targets.size() && j < first.targets.size(); ++i, ++j)
+                {
+                    const type_ref a = first.targets[j].e->type, b = whole->targets[i].e->type;
+                    if (a.oid != b.oid)
+                        return fail("42804", "recursive query \"" + c.name + "\" column " + std::to_string(i + 1) +
+                                                 " has type " + std::string(type_of(a.oid) ? type_of(a.oid)->name : "?") +
+                                                 " in non-recursive term but type " +
+                                                 std::string(type_of(b.oid) ? type_of(b.oid)->name : "?") + " overall",
+                                    c.loc, "Cast the output of the non-recursive term to the correct type.");
+                }
+                q->ctes.back().q = std::move(whole);
+                continue;
             }
+            if (!select(cs, &sc, ce.q))
+                return false;
+            rename(c, *ce.q);
             q->ctes.push_back(std::move(ce));
         }
         sc.ctes = &q->ctes;

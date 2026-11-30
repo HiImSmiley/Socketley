@@ -44,6 +44,9 @@ struct plan_error
 // The plan of `q`; false with `err` (a constant that does not read, a feature not built).
 bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err);
 
+// The table a change to `r` goes to, as a plan's modify node holds it (CREATE INDEX fills its index entries so).
+bool target_of(const relation_desc& r, const plan_options& o, target_table& out, plan_error& err);
+
 // The plan as EXPLAIN prints it, Postgres' text format (costs and rows; with `analyze` the actual figures the run
 // left in the nodes).
 std::string explain(const plan& p, bool costs, bool analyze);

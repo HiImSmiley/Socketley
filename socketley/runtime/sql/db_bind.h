@@ -197,6 +197,9 @@ struct range_entry
     std::shared_ptr<const relation_desc> rel;   // relation
     std::unique_ptr<query> sub;              // subquery, cte (a copy is planned per reference when inlined)
     int cte_index{-1};                       // cte: which of the query's ctes
+    // cte: the recursive term's reference to its own WITH RECURSIVE query, which reads the last round's rows
+    bool worktable{false};
+    std::string cte_name;
     std::vector<std::vector<bound::expr_ptr>> values;   // values: its rows
     std::vector<bound::expr_ptr> functions;  // function: ROWS FROM's calls
     bool ordinality{false};
@@ -244,6 +247,7 @@ struct cte_entry
     std::string name;
     std::unique_ptr<query> q;
     bool materialize{false};                 // MATERIALIZED, several references, or DML: computed once
+    bool recursive{false};                   // WITH RECURSIVE's non-recursive UNION [ALL] recursive term
     uint16_t references{0};
 };
 

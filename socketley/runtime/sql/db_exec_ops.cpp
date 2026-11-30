@@ -2656,6 +2656,11 @@ stream build(const node& n, env& e, const row_ref* outer)
     case node_kind::materialize: return materialize_op(n, e, outer);
     case node_kind::cte_scan: return cte_scan_op(static_cast<const cte_scan_node&>(n), e, outer);
     case node_kind::result: break;
+    case node_kind::recursive_union:
+    case node_kind::worktable_scan:
+        // The planner's form is there; the operator follows (sql-h2).
+        e.fail("0A000", "WITH RECURSIVE is not supported yet");
+        break;
     }
     // A node with no input of its own: one row of no columns.
     static const values_node* one_row = [] {
