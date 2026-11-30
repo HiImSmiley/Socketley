@@ -280,8 +280,14 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
             s += (first ? "" : ",") + n;
             first = false;
         };
+        // The implicit schemas lead, as fetch_search_path(true) gives them: the temporary one, then pg_catalog.
         if (arg(0) == "t" || arg(0) == "true")
+        {
+            if (!cx.temp_schema.empty() && cat.schema(cx.temp_schema) &&
+                std::find(cx.search_path.begin(), cx.search_path.end(), cx.temp_schema) == cx.search_path.end())
+                add(cx.temp_schema);
             add("pg_catalog");
+        }
         for (const std::string& p : cx.search_path)
             if (cat.schema(p) && p != "pg_catalog")
                 add(p);
@@ -292,6 +298,16 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         for (const std::string& p : cx.search_path)
             if (cat.schema(p))
                 return out = p, true;
+    }
+    else if (name == "pg_my_temp_schema")
+    {
+        const schema_desc* t = cx.temp_schema.empty() ? nullptr : cat.schema(cx.temp_schema);
+        out = std::to_string(t ? t->id : 0);
+    }
+    else if (name == "pg_is_other_temp_schema")
+    {
+        const schema_desc* t = cat.schema(static_cast<oid>(std::strtoul(arg(0).c_str(), nullptr, 10)));
+        out = t && t->name.starts_with("pg_temp_") && t->name != cx.temp_schema ? "t" : "f";
     }
     else if (name == "current_database")
         out = db;

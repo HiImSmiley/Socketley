@@ -91,6 +91,14 @@ public:
     // The ring the store and the spill files use; null for plain calls (tests).
     socketley::file_io* io() const { return m_io; }
     uint64_t new_session() { return ++m_sessions; }
+    // A number for a session's temporary schema, above every pg_temp_N the catalog held when it was first read.
+    uint64_t next_temp() { return ++m_temps; }
+    // What the engine keeps alive until it lets it go or closes (a session of its own dropping temporary schemas).
+    void hold(std::shared_ptr<void> p) { m_held.push_back(std::move(p)); }
+    void let_go(const void* p)
+    {
+        std::erase_if(m_held, [p](const std::shared_ptr<void>& h) { return h.get() == p; });
+    }
 
 private:
     void read_catalog();
@@ -111,7 +119,8 @@ private:
     bool m_told_broken{false};
     std::function<void()> m_waker;
     timer_fn m_timer;
-    uint64_t m_sessions{0};
+    uint64_t m_sessions{0}, m_temps{0};
+    std::vector<std::shared_ptr<void>> m_held;
 };
 
 }   // namespace socketley::sql::db

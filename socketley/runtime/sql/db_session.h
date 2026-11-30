@@ -13,11 +13,17 @@
 #include "db_ddl.h"
 #include "db_engine.h"
 #include "db_exec.h"
+#include "db_pgcatalog.h"
 #include "db_plan.h"
 #include "../../shared/sql/pg_server.h"
 
 namespace socketley::sql::db
 {
+
+// The temporary schemas `names` dropped with everything in them, by a session of the engine's own that goes when done.
+void drop_temp_schemas(db_engine& e, std::vector<std::string> names);
+// Those left by the sessions of an earlier run (a crash, a kill), once the catalog is read.
+void drop_leftover_temp_schemas(db_engine& e);
 
 class db_session final : public session_host
 {
@@ -103,10 +109,19 @@ private:
     // The end of the implicit transaction: committed when it went well, rolled back when not.
     void end_implicit(bool ok, std::function<void(db_error)> done);
     void commit_txn(std::function<void(db_error, bool rolled_back)> done);
+    // The commit itself, the ON COMMIT actions done.
+    void commit_now(std::function<void(db_error, bool rolled_back)> done);
     void drop_txn();
     // The catalog this statement sees: the last committed one with the transaction's own DDL on it.
     std::shared_ptr<const catalog_view> catalog_for_statement();
     bind_context binding(const catalog_view& cat, std::vector<type_oid> params = {}) const;
+    // search_path as set: $user and pg_temp named, schemas that do not exist kept (they are skipped when searched).
+    std::vector<std::string> path_as_set() const;
+    system_context system() const;
+    // ON COMMIT DROP and DELETE ROWS of the session's temporary tables, run in the transaction before it commits.
+    void on_commit_actions(std::function<void(db_error)> done);
+    // DDL given as text, run in the transaction as a statement of the session's own.
+    void run_ddl_text(const std::string& sql, std::function<void(db_error)> done);
     plan_options planning(const bind_context& cx) const;
     bool parse_one(std::string_view sql, std::vector<ast::statement_ptr>& out, pg::sql_error& err);
     bool shape_of(prepared& p, pg::sql_error& err);
@@ -128,6 +143,10 @@ private:
     notify_pending m_notes;               // the transaction's LISTEN, UNLISTEN and NOTIFY until its commit
     uint64_t m_hub{0};
     uint32_t m_pid{0};                    // the backend pid clients see (the connection's number)
+    // The temporary schema, named at the session's first DDL and dropped with all in it when the session ends.
+    std::string m_temp_name;
+    std::vector<ddl_effect::on_commit> m_on_commit;
+    std::shared_ptr<std::vector<ddl_effect::on_commit>> m_on_commit_running;
     // pg_sleep's timer: armed by the first ask, fired when its time is up.
     bool m_sleeping{false};
     std::shared_ptr<bool> m_slept;

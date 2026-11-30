@@ -121,7 +121,7 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out)
         const enum_desc* e = nullptr;
         if (t.name.parts.size() == 2)
         {
-            if (const schema_desc* sd = m_cx.catalog->schema(t.name.parts[0]))
+            if (const schema_desc* sd = find_schema(m_cx, t.name.parts[0]))
                 e = m_cx.catalog->enum_type(sd->id, name);
         }
         else
@@ -268,7 +268,7 @@ bool binder::regclass_oid(std::string& text, ast::loc_t loc)
         r = m_cx.catalog->resolve(parts[0], m_cx.search_path);
     else if (parts.size() == 2)
     {
-        if (const schema_desc* s = m_cx.catalog->schema(parts[0]))
+        if (const schema_desc* s = find_schema(m_cx, parts[0]))
             r = m_cx.catalog->relation(s->id, parts[1]);
     }
     if (!r)

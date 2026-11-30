@@ -99,6 +99,19 @@ if phase == "first":
     out("explain", "Index Scan using items_name" in "\n".join(r[0] for r in c.execute(
         "EXPLAIN SELECT qty FROM items WHERE name = 'pear'")))
     out("tz", c.execute("SHOW TimeZone").fetchone()[0])
+    # A temporary table: this connection's alone, ahead of the permanent one, and gone when it closes.
+    t1 = connect()
+    t1.execute("CREATE TEMP TABLE items (note text) ON COMMIT PRESERVE ROWS")
+    t1.execute("INSERT INTO items VALUES ('mine')")
+    out("temp_own", t1.execute("SELECT note FROM items").fetchone()[0])
+    out("temp_other", c.execute("SELECT count(*) FROM items WHERE name = 'apple'").fetchone()[0])
+    out("temp_schema", c.execute("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").fetchone()[0])
+    t1.close()
+    for _ in range(100):
+        if c.execute("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").fetchone()[0] == 0:
+            break
+        time.sleep(0.02)
+    out("temp_gone", c.execute("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").fetchone()[0])
     t0 = time.time()
     c.execute("SELECT pg_sleep(0.3)")
     out("sleep", 0.29 <= time.time() - t0 < 2)
@@ -141,6 +154,10 @@ ok "${got[prepared]:-}" "$(( (3 + 5 + 12) * 6 + 3 + 5 ))" "a prepared statement 
 ok "${got[explain]:-}" True "CREATE INDEX on rows already there is used by the plan"
 ok "${got[tz]:-}" UTC "SHOW TimeZone"
 ok "${got[sleep]:-}" True "pg_sleep(0.3) sleeps on the loop's timer, a third of a second"
+ok "${got[temp_own]:-}" mine "CREATE TEMP TABLE: the connection reads its own table ahead of the permanent one"
+ok "${got[temp_other]:-}" 1 "another connection reads the permanent one"
+ok "${got[temp_schema]:-}" 1 "the temporary schema is in pg_namespace while its connection lives"
+ok "${got[temp_gone]:-}" 0 "and gone once the connection closed"
 
 "$BIN" stop db >/dev/null 2>&1
 "$BIN" start db >/dev/null 2>&1

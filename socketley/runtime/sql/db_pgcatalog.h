@@ -18,8 +18,9 @@ struct system_context
     std::string user, database;
     bool superuser{false};
     const std::map<std::string, std::string>* settings{nullptr};
-    std::vector<std::string> search_path;
+    std::vector<std::string> search_path;   // as set, the session's temporary schema left out unless named in it
     uint32_t pid{0};
+    std::string temp_schema;                // pg_temp_N, empty while the session has made none
 };
 
 using system_row = std::vector<std::optional<std::string>>;

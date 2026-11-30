@@ -470,3 +470,88 @@ TEST_CASE("a COPY of ten times the rows takes about ten times as long, with and 
         CHECK(took[1] < took[0] * 30);
     }
 }
+
+TEST_CASE("temporary tables: the session's own pg_temp searched first, ON COMMIT, DISCARD, gone with the session and after a crash")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    auto a = std::make_unique<db::db_session>(*f.e, "app", "app", true);
+    db::db_session b(*f.e, "app", "app", true);
+    REQUIRE(f.run(*a, "CREATE TABLE t (v text)").state.empty());
+    REQUIRE(f.run(*a, "INSERT INTO t VALUES ('public')").state.empty());
+    CHECK(f.run(*a, "CREATE TEMP TABLE t (v text)").tags == std::vector<std::string>{"CREATE TABLE"});
+    REQUIRE(f.run(*a, "INSERT INTO t VALUES ('temp')").state.empty());
+    // The temporary schema leads the search path of its own session only.
+    CHECK(f.run(*a, "SELECT v FROM t").rows == rows{{"temp"}});
+    CHECK(f.run(*a, "SELECT v FROM public.t").rows == rows{{"public"}});
+    CHECK(f.run(*a, "SELECT v FROM pg_temp.t").rows == rows{{"temp"}});
+    CHECK(f.run(b, "SELECT v FROM t").rows == rows{{"public"}});
+    auto ns = f.run(*a, "SELECT n.nspname, c.relpersistence FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                        "WHERE c.relname = 't' ORDER BY 2");
+    REQUIRE(ns.rows.size() == 2);
+    CHECK(ns.rows[0] == std::vector<std::string>{"public", "p"});
+    const std::string tmp = ns.rows[1][0];
+    CHECK(tmp.starts_with("pg_temp_"));
+    CHECK(ns.rows[1][1] == "t");
+    CHECK(f.run(b, "SELECT v FROM " + tmp + ".t").state == "0A000");
+    CHECK(f.run(b, "INSERT INTO " + tmp + ".t VALUES ('x')").state == "0A000");
+    CHECK(f.run(*a, "SELECT current_schemas(true)").rows == rows{{"{" + tmp + ",pg_catalog,public}"}});
+    CHECK(f.run(*a, "SELECT current_schemas(false), current_schema()").rows == rows{{"{public}", "public"}});
+    CHECK(f.run(*a, "SELECT pg_my_temp_schema() = (SELECT oid FROM pg_namespace WHERE nspname = '" + tmp + "')")
+              .rows == rows{{"t"}});
+    CHECK(f.run(b, "SELECT pg_is_other_temp_schema((SELECT oid FROM pg_namespace WHERE nspname = '" + tmp + "'))")
+              .rows == rows{{"t"}});
+    CHECK(f.run(b, "SELECT pg_my_temp_schema()").rows == rows{{"0"}});
+    // Where a temporary relation may go, and what pg_temp makes temporary without the word.
+    CHECK(f.run(*a, "CREATE TEMP TABLE public.x (n int)").state == "42P16");
+    REQUIRE(f.run(*a, "CREATE TABLE pg_temp.y (n int)").state.empty());
+    CHECK(f.run(*a, "SELECT relpersistence FROM pg_class WHERE relname = 'y'").rows == rows{{"t"}});
+    CHECK(f.run(*a, "CREATE TABLE p (n int) ON COMMIT DELETE ROWS").state == "42P16");
+    // A plain CREATE TABLE never lands in the temporary schema, though it leads the path.
+    REQUIRE(f.run(*a, "CREATE TABLE plain (n int)").state.empty());
+    CHECK(f.run(*a, "SELECT relpersistence FROM pg_class WHERE relname = 'plain'").rows == rows{{"p"}});
+    // A view over a temporary table is temporary itself.
+    auto v = f.run(*a, "CREATE VIEW tv AS SELECT v FROM t");
+    CHECK(v.notices == std::vector<std::string>{"view \"tv\" will be a temporary view"});
+    CHECK(f.run(*a, "SELECT relpersistence FROM pg_class WHERE relname = 'tv'").rows == rows{{"t"}});
+    // ON COMMIT DELETE ROWS empties at every commit; ON COMMIT DROP drops at the commit of its transaction.
+    REQUIRE(f.run(*a, "CREATE TEMP TABLE d (n int) ON COMMIT DELETE ROWS").state.empty());
+    REQUIRE(f.run(*a, "BEGIN").state.empty());
+    REQUIRE(f.run(*a, "INSERT INTO d VALUES (1), (2)").state.empty());
+    CHECK(f.run(*a, "SELECT count(*) FROM d").rows == rows{{"2"}});
+    REQUIRE(f.run(*a, "COMMIT").state.empty());
+    CHECK(f.run(*a, "SELECT count(*) FROM d").rows == rows{{"0"}});
+    REQUIRE(f.run(*a, "INSERT INTO d VALUES (3)").state.empty());
+    CHECK(f.run(*a, "SELECT count(*) FROM d").rows == rows{{"0"}});
+    REQUIRE(f.run(*a, "BEGIN").state.empty());
+    REQUIRE(f.run(*a, "CREATE TEMP TABLE gone (n int) ON COMMIT DROP").state.empty());
+    REQUIRE(f.run(*a, "INSERT INTO gone VALUES (1)").state.empty());
+    CHECK(f.run(*a, "SELECT count(*) FROM gone").rows == rows{{"1"}});
+    REQUIRE(f.run(*a, "COMMIT").state.empty());
+    CHECK(f.run(*a, "SELECT count(*) FROM gone").state == "42P01");
+    // DISCARD TEMP drops them all; the public table is found again.
+    CHECK(f.run(*a, "DISCARD TEMP").tags == std::vector<std::string>{"DISCARD TEMP"});
+    CHECK(f.run(*a, "SELECT v FROM t").rows == rows{{"public"}});
+    CHECK(f.run(b, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").rows == rows{{"0"}});
+    CHECK(f.run(*a, "BEGIN; DISCARD ALL").state == "25001");
+    REQUIRE(f.run(*a, "ROLLBACK").state.empty());
+    // A session's temporary schema goes with it.
+    REQUIRE(f.run(*a, "CREATE TEMP TABLE again (n int)").state.empty());
+    CHECK(f.run(b, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").rows == rows{{"1"}});
+    a.reset();
+    f.pump([&] { return f.run(b, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").rows == rows{{"0"}}; });
+    CHECK(f.run(b, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").rows == rows{{"0"}});
+    CHECK(f.run(b, "SELECT count(*) FROM pg_class WHERE relname = 'again'").rows == rows{{"0"}});
+    // One a killed run left is dropped once the next run has read its catalog.
+    auto c = std::make_unique<db::db_session>(*f.e, "app", "app", true);
+    REQUIRE(f.run(*c, "CREATE TEMP TABLE left_over (n int)").state.empty());
+    f.e->close();
+    c.reset();
+    f.open();
+    db::db_session d(*f.e, "app", "app", true);
+    CHECK(f.run(d, "SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").rows == rows{{"1"}});
+    db::drop_leftover_temp_schemas(*f.e);
+    f.pump([&] { return f.run(d, "SELECT count(*) FROM pg_class WHERE relname = 'left_over'").rows == rows{{"0"}}; });
+    CHECK(f.run(d, "SELECT count(*) FROM pg_class WHERE relname = 'left_over'").rows == rows{{"0"}});
+    CHECK(f.run(d, "SELECT v FROM t").rows == rows{{"public"}});
+}

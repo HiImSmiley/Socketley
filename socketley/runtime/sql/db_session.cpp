@@ -5,8 +5,8 @@
 #include <set>
 
 #include "db_bind_internal.h"
-#include "db_pgcatalog.h"
 #include "db_stats.h"
+#include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
 
 namespace socketley::sql::db
@@ -422,6 +422,72 @@ db_session::~db_session()
     m_portals.clear();
     if (m_txn && !m_txn->finished())
         m_txn->rollback();
+    // The temporary schema goes with the session, on a later turn and by a session of the engine's own.
+    if (const auto v = m_engine.ready() ? m_engine.catalog_now() : nullptr; v && !m_temp_name.empty() && v->schema(m_temp_name))
+    {
+        db_engine& e = m_engine;
+        e.later([&e, name = m_temp_name] { drop_temp_schemas(e, {name}); });
+    }
+}
+
+namespace
+{
+
+// A session of the engine's own that runs one statement and then goes.
+struct engine_statement final : pg::result_sink
+{
+    db_engine& e;
+    db_session s;
+    explicit engine_statement(db_engine& en) : e(en), s(en, "postgres", "", true) {}
+    void columns(std::span<const pg::column>) override {}
+    void row(std::span<const pg::text_value>) override {}
+    void complete(std::string_view) override {}
+    void suspended() override {}
+    void empty() override {}
+    void notice(const pg::sql_error&) override {}
+    void error(const pg::sql_error& x) override
+    {
+        LOG_WARN(("sql: temporary schemas could not be dropped: " + x.message).c_str());
+    }
+    void copy_in(uint16_t, bool) override {}
+    void copy_out(uint16_t, bool) override {}
+    void copy_data(std::string_view) override {}
+    void finished() override
+    {
+        db_engine& en = e;
+        const void* self = this;
+        en.later([&en, self] { en.let_go(self); });
+    }
+};
+
+}   // namespace
+
+void drop_temp_schemas(db_engine& e, std::vector<std::string> names)
+{
+    if (names.empty() || !e.ready())
+        return;
+    std::string sql = "DROP SCHEMA IF EXISTS ";
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        sql += i ? ", \"" : "\"";
+        for (const char c : names[i])
+            sql += c == '"' ? std::string("\"\"") : std::string(1, c);
+        sql += "\"";
+    }
+    sql += " CASCADE";
+    auto st = std::make_shared<engine_statement>(e);
+    e.hold(st);
+    st->s.run(sql, *st);
+}
+
+void drop_leftover_temp_schemas(db_engine& e)
+{
+    std::vector<std::string> names;
+    if (const auto v = e.catalog_now())
+        for (const schema_desc& s : v->schemas())
+            if (s.name.starts_with("pg_temp_"))
+                names.push_back(s.name);
+    drop_temp_schemas(e, std::move(names));
 }
 
 namespace
@@ -576,15 +642,14 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
                               std::optional<std::string>& out, db_error& err)
 {
     auto cat = catalog_for_statement();
-    system_context cx{m_user, m_database, m_superuser, &m_gucs, binding(*cat).search_path, m_pid};
-    return db::catalog_call(name, args, *cat, cx, out, err);
+    return db::catalog_call(name, args, *cat, system(), out, err);
 }
 
 bool db_session::system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
                              db_error& err)
 {
     auto cat0 = catalog_for_statement();
-    const system_context cx{m_user, m_database, m_superuser, &m_gucs, binding(*cat0).search_path, m_pid};
+    const system_context cx = system();
     if (!db::system_rows(relation, *catalog_for_statement(), cx, out))
     {
         err = db_error{"42P01", "relation " + std::to_string(relation) + " is not a system catalog"};
@@ -683,6 +748,37 @@ void db_session::commit_txn(std::function<void(db_error, bool)> done)
 {
     if (!m_txn)
         return done({}, false);
+    if (!m_on_commit.empty() && !m_failed && !m_txn->aborted() && !m_txn->finished())
+    {
+        auto actions = std::move(m_on_commit);
+        m_on_commit.clear();
+        // Run once: the actions' own statements see an empty list, and DELETE ROWS goes back on it after.
+        std::weak_ptr<bool> alive = m_alive;
+        auto keep = std::make_shared<std::vector<ddl_effect::on_commit>>(std::move(actions));
+        m_on_commit_running = keep;
+        return on_commit_actions([this, alive, done = std::move(done)](db_error e) mutable {
+            if (alive.expired())
+                return;
+            auto kept = std::move(m_on_commit_running);
+            for (const auto& a : *kept)
+                if (!a.drop)
+                    m_on_commit.push_back(a);
+            if (!e.sqlstate.empty())
+            {
+                m_txn->abort_with(e);
+                drop_txn();
+                return done(e, true);
+            }
+            commit_now(std::move(done));
+        });
+    }
+    commit_now(std::move(done));
+}
+
+void db_session::commit_now(std::function<void(db_error, bool)> done)
+{
+    if (!m_txn)
+        return done({}, false);
     auto t = m_txn;
     const bool catalog = m_cat_written;
     auto seqs = std::move(m_seq_written);
@@ -713,6 +809,63 @@ void db_session::commit_txn(std::function<void(db_error, bool)> done)
         else
             done(e, rolled);
     });
+}
+
+namespace
+{
+
+std::string dq(std::string_view s)
+{
+    std::string o = "\"";
+    for (const char c : s)
+        o += c == '"' ? std::string("\"\"") : std::string(1, c);
+    return o + "\"";
+}
+
+}   // namespace
+
+void db_session::on_commit_actions(std::function<void(db_error)> done)
+{
+    auto list = m_on_commit_running;
+    auto at = std::make_shared<size_t>(0);
+    std::weak_ptr<bool> alive = m_alive;
+    auto next = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_next = next;
+    *next = [this, alive, list, at, weak_next, done]() {
+        if (alive.expired())
+            return;
+        auto next = weak_next.lock();
+        auto cat = catalog_for_statement();
+        while (*at < list->size())
+        {
+            auto& a = (*list)[(*at)++];
+            const relation_desc* r = cat->relation(a.relation);
+            const schema_desc* sc = r ? cat->schema(r->schema) : nullptr;
+            if (!r || !sc)
+            {
+                // Gone (dropped, or made by a transaction that rolled back): nothing to do now or later.
+                a.drop = true;
+                continue;
+            }
+            const std::string sql = (a.drop ? "DROP TABLE " : "TRUNCATE ") + dq(sc->name) + "." + dq(r->name);
+            return run_ddl_text(sql, [next, done](db_error e) {
+                if (!e.sqlstate.empty())
+                    return done(e);
+                (*next)();
+            });
+        }
+        done({});
+    };
+    (*next)();
+}
+
+void db_session::run_ddl_text(const std::string& sql, std::function<void(db_error)> done)
+{
+    auto stmts = std::make_shared<std::vector<ast::statement_ptr>>();
+    pg::sql_error perr;
+    if (!parse_one(sql, *stmts, perr) || stmts->size() != 1)
+        return done(db_error{"XX000", "an internal statement does not parse: " + perr.message});
+    run_ddl(*(*stmts)[0], [stmts, done](db_error e, std::string) { done(e); });
 }
 
 void db_session::end_implicit(bool ok, std::function<void(db_error)> done)
@@ -749,13 +902,35 @@ std::shared_ptr<const catalog_view> db_session::catalog_for_statement()
     return m_cat_view;
 }
 
+std::vector<std::string> db_session::path_as_set() const
+{
+    std::vector<std::string> out;
+    for (const std::string& s : split_path(setting("search_path")))
+        if (s == "pg_temp")
+        {
+            if (!m_temp_name.empty())
+                out.push_back(m_temp_name);
+        }
+        else
+            out.push_back(s == "$user" ? m_user : s);
+    return out;
+}
+
+system_context db_session::system() const
+{
+    return system_context{m_user, m_database, m_superuser, &m_gucs, path_as_set(), m_pid, m_temp_name};
+}
+
 bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> params) const
 {
     bind_context cx;
     cx.catalog = &cat;
-    cx.search_path.clear();
-    for (const std::string& s : split_path(setting("search_path")))
-        cx.search_path.push_back(s == "$user" ? m_user : s);
+    cx.search_path = path_as_set();
+    // The temporary schema is searched first for relations unless search_path places it, as Postgres does.
+    if (!m_temp_name.empty() &&
+        std::find(cx.search_path.begin(), cx.search_path.end(), m_temp_name) == cx.search_path.end())
+        cx.search_path.insert(cx.search_path.begin(), m_temp_name);
+    cx.temp_schema = m_temp_name;
     cx.user = m_user;
     cx.superuser = m_superuser;
     cx.param_types = std::move(params);
@@ -934,11 +1109,33 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     }
     case K::discard:
     {
-        m_prepared.clear();
-        m_portals.clear();
-        if (static_cast<const ast::discard_statement&>(s).what == "all")
-            m_gucs = default_gucs();
-        return done({}, "DISCARD " + lower(static_cast<const ast::discard_statement&>(s).what == "all" ? "ALL" : "PLANS"));
+        // DiscardCommand: ALL is PLANS, SEQUENCES and TEMP with the settings reset and the listening ended.
+        const std::string what = static_cast<const ast::discard_statement&>(s).what;
+        std::string tag = what;
+        for (char& c : tag)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        tag = "DISCARD " + tag;
+        if (what == "all" && m_explicit)
+            return done(db_error{"25001", "DISCARD ALL cannot run inside a transaction block"}, {});
+        if (what == "all" || what == "plans")
+        {
+            m_prepared.clear();
+            m_portals.clear();
+        }
+        if (what == "all" || what == "sequences")
+            m_seqs = session_sequences{};
+        if (what == "all")
+        {
+            restore_gucs(m_reset);
+            m_notes.unlisten("*");
+        }
+        if ((what == "all" || what == "temp") && !m_temp_name.empty())
+        {
+            m_on_commit.clear();
+            return run_ddl_text("DROP SCHEMA IF EXISTS " + dq(m_temp_name) + " CASCADE",
+                                [done, tag](db_error e) { done(e, e.sqlstate.empty() ? tag : std::string()); });
+        }
+        return done({}, tag);
     }
     case K::deallocate:
     {
@@ -1523,7 +1720,7 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             const relation_desc* r = nullptr;
             if (n.parts.size() == 1)
                 r = cat->resolve(n.parts[0], binding(*cat).search_path);
-            else if (const schema_desc* sc = n.parts.size() == 2 ? cat->schema(n.parts[0]) : nullptr)
+            else if (const schema_desc* sc = n.parts.size() == 2 ? find_schema(binding(*cat), n.parts[0]) : nullptr)
                 r = cat->relation(sc->id, n.parts[1]);
             if (!r)
                 return done(db_error{"42P01", "relation \"" + n.last() + "\" does not exist"}, {});
@@ -1609,7 +1806,7 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
         const relation_desc* r = nullptr;
         if (s.table.parts.size() == 1)
             r = cat->resolve(s.table.parts[0], cx.search_path);
-        else if (const schema_desc* sc = s.table.parts.size() == 2 ? cat->schema(s.table.parts[0]) : nullptr)
+        else if (const schema_desc* sc = s.table.parts.size() == 2 ? find_schema(cx, s.table.parts[0]) : nullptr)
             r = cat->relation(sc->id, s.table.parts[1]);
         if (!r)
         {
@@ -1787,6 +1984,8 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         return done(e, {});
     if (m_txn->read_only())
         return done(db_error{"25006", "cannot execute DDL in a read-only transaction"}, {});
+    if (m_temp_name.empty())
+        m_temp_name = "pg_temp_" + std::to_string(m_engine.next_temp());
     auto before = catalog_for_statement();
     bind_context cx = binding(*before);
     txn_env env(*m_txn, m_engine.cat());
@@ -1800,6 +1999,7 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
     }
     for (const std::string& n : eff->notices)
         m_out->notice(pg::sql_error{"00000", n, "", "", 0});
+    m_on_commit.insert(m_on_commit.end(), eff->on_commits.begin(), eff->on_commits.end());
     // The relations it changes or drops are locked AccessExclusive first, as Postgres' DDL takes them.
     std::vector<tree_id> trees;
     for (const auto& r : before->relations())

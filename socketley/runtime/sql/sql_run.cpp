@@ -423,6 +423,8 @@ bool sql_run::start(std::string& why)
     });
     if (!m_db->open(eo, &m_fio, why))
         return false;
+    // Temporary schemas a killed run left go first, before any client's session asks for its own.
+    m_db->when_ready([this] { db::drop_leftover_temp_schemas(*m_db); });
     arm_tick();
     m_front.start_accepting();
     return true;

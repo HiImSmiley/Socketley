@@ -58,6 +58,8 @@ CATALOG_FN(f_has_privilege, "has_privilege", bool_)
 CATALOG_FN(f_encoding_to_char, "pg_encoding_to_char", name)
 CATALOG_FN(f_get_serial_sequence, "pg_get_serial_sequence", text)
 CATALOG_FN(f_relation_size, "pg_relation_size", int8)
+CATALOG_FN(f_my_temp_schema, "pg_my_temp_schema", oid)
+CATALOG_FN(f_other_temp_schema, "pg_is_other_temp_schema", bool_)
 
 }   // namespace
 
@@ -74,6 +76,8 @@ void register_catalog(registry& g)
         add_fn(g, f, {}, name, f_session_user, true, S);
     add_fn(g, "version", {}, text, f_version, true, S);
     add_fn(g, "pg_backend_pid", {}, int4, f_backend_pid, true, S);
+    add_fn(g, "pg_my_temp_schema", {}, oid, f_my_temp_schema, true, S);
+    add_fn(g, "pg_is_other_temp_schema", {oid}, bool_, f_other_temp_schema, true, S);
     add_fn(g, "pg_table_is_visible", {oid}, bool_, f_table_visible, true, S);
     add_fn(g, "pg_type_is_visible", {oid}, bool_, f_type_visible, true, S);
     add_fn(g, "format_type", {oid, int4}, text, f_format_type, false, S);

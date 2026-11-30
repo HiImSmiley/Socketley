@@ -310,7 +310,14 @@ struct bind_context
     bool superuser{false};
     std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
     const zone* time_zone{nullptr};
+    // The session's temporary schema (pg_temp_N), whether made yet or not; empty for a session that has none.
+    std::string temp_schema;
 };
+
+// A schema by the name a statement wrote: pg_temp is the session's temporary schema; null for none.
+const schema_desc* find_schema(const bind_context& cx, std::string_view name);
+// Whether `name` is the temporary schema of another session, whose relations this one may not touch (0A000).
+bool other_temp_schema(const bind_context& cx, std::string_view name);
 
 struct bind_error
 {

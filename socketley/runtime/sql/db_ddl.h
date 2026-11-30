@@ -52,6 +52,13 @@ struct ddl_effect
     std::vector<validation> validations;
     // A sequence set to a value (RESTART, TRUNCATE ... RESTART IDENTITY): its state tree and the next value.
     std::vector<std::pair<tree_id, int64_t>> sequence_sets;
+    // A temporary table made with ON COMMIT DELETE ROWS or DROP: what the session does to it at each commit.
+    struct on_commit
+    {
+        oid relation{0};
+        bool drop{false};                              // DROP, else DELETE ROWS
+    };
+    std::vector<on_commit> on_commits;
     std::string tag;                                   // the command tag: CREATE TABLE, DROP INDEX ...
     std::vector<std::string> notices;                  // "relation \"t\" already exists, skipping"
     // The catalog with this statement's changes, for the transaction's later statements.

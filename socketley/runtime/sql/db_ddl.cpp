@@ -54,7 +54,9 @@ private:
 
     // ── names ───────────────────────────────────────────────────────────────
     // Where a new object goes: its schema's name, or the first schema of the search path that exists.
-    bool creation_schema(const ast::qname& n, oid& schema, std::string& name);
+    // `temp` asks for the session's temporary schema (made with this statement when it is not yet) and comes back
+    // true also for a name written in pg_temp.
+    bool creation_schema(const ast::qname& n, oid& schema, std::string& name, bool& temp);
     const relation_desc* lookup(const ast::qname& n, bool missing_ok, const char* what);
     bool name_taken(oid schema, std::string_view name) const;
     // Postgres' ChooseRelationName: base_suffix, cut to fit, numbered until free, also of the indexes `r` is given.
@@ -116,28 +118,67 @@ private:
     oid m_schema_override{0};   // CREATE SCHEMA's elements go into it
 };
 
-bool ddl::creation_schema(const ast::qname& n, oid& schema, std::string& name)
+// Whether `q` reads a temporary relation, in its FROM, its subqueries, its CTEs or its set operation's sides.
+static bool reads_temporary(const query& q)
+{
+    for (const range_entry& e : q.rtable)
+        if ((e.rel && e.rel->temporary) || (e.sub && reads_temporary(*e.sub)))
+            return true;
+    for (const cte_entry& c : q.ctes)
+        if (c.q && reads_temporary(*c.q))
+            return true;
+    return (q.set_left && reads_temporary(*q.set_left)) || (q.set_right && reads_temporary(*q.set_right));
+}
+
+bool ddl::creation_schema(const ast::qname& n, oid& schema, std::string& name, bool& temp)
 {
     name = n.last();
     if (name.size() > name_max)
         name.resize(name_max);
-    if (n.parts.size() == 2)
+    if (n.parts.size() > 2)
+        return fail("0A000", "cross-database references are not implemented: " + n.parts[0], n.loc);
+    const bool in_temp = n.parts.size() == 2 && (n.parts[0] == "pg_temp" || n.parts[0] == m_cx.temp_schema);
+    if (n.parts.size() == 2 && !in_temp)
     {
+        if (temp)
+            return fail("42P16", "cannot create temporary relation in non-temporary schema", n.loc);
+        if (other_temp_schema(m_cx, n.parts[0]))
+            return fail("0A000", "cannot create relations in temporary schemas of other sessions", n.loc);
         const schema_desc* s = m_cur->schema(n.parts[0]);
         if (!s)
             return fail("3F000", "schema \"" + n.parts[0] + "\" does not exist", n.loc);
         schema = s->id;
         return true;
     }
-    if (n.parts.size() > 2)
-        return fail("0A000", "cross-database references are not implemented: " + n.parts[0], n.loc);
+    if (temp || in_temp)
+    {
+        temp = true;
+        if (m_cx.temp_schema.empty())
+            return fail("0A000", "this session cannot make temporary relations", n.loc);
+        if (const schema_desc* s = m_cur->schema(m_cx.temp_schema))
+        {
+            schema = s->id;
+            return true;
+        }
+        // The session's first: its schema comes with it, as InitTempTableNamespace makes it.
+        schema_desc d;
+        d.id = m_env.new_oid();
+        d.name = m_cx.temp_schema;
+        d.owner = m_cx.user;
+        std::vector<catalog_change> ch;
+        catalog::put_schema(d, ch);
+        apply(std::move(ch));
+        schema = d.id;
+        return true;
+    }
     if (m_schema_override)
     {
         schema = m_schema_override;
         return true;
     }
+    // The temporary schema leads the search path for finding, never for making what is not temporary.
     for (const std::string& p : m_cx.search_path)
-        if (const schema_desc* s = m_cur->schema(p == "$user" ? m_cx.user : p))
+        if (const schema_desc* s = p == m_cx.temp_schema ? nullptr : m_cur->schema(p == "$user" ? m_cx.user : p))
         {
             schema = s->id;
             return true;
@@ -152,7 +193,12 @@ const relation_desc* ddl::lookup(const ast::qname& n, bool missing_ok, const cha
         r = m_cur->resolve(n.parts[0], m_cx.search_path);
     else if (n.parts.size() == 2)
     {
-        if (const schema_desc* s = m_cur->schema(n.parts[0]))
+        if (other_temp_schema(m_cx, n.parts[0]) && m_cur->schema(n.parts[0]) && !m_cx.superuser)
+        {
+            fail("0A000", "cannot access temporary tables of other sessions", n.loc);
+            return nullptr;
+        }
+        if (const schema_desc* s = n.parts[0] == "pg_temp" ? m_cur->schema(m_cx.temp_schema) : m_cur->schema(n.parts[0]))
             r = m_cur->relation(s->id, n.parts[1]);
         else if (!missing_ok)
         {
@@ -903,8 +949,12 @@ bool ddl::create_table(const ast::create_table_statement& s)
     if (!s.inherits.empty())
         return fail("0A000", "INHERITS is not supported", s.loc);
     relation_desc r;
-    if (!creation_schema(s.name, r.schema, r.name))
+    bool temp = s.p == ast::create_table_statement::persistence::temp;
+    if (!creation_schema(s.name, r.schema, r.name, temp))
         return false;
+    using oc = ast::create_table_statement::on_commit;
+    if (s.commit != oc::none && !temp)
+        return fail("42P16", "ON COMMIT can only be used on temporary tables", s.loc);
     if (name_taken(r.schema, r.name))
     {
         if (s.if_not_exists)
@@ -917,11 +967,13 @@ bool ddl::create_table(const ast::create_table_statement& s)
     }
     r.k = relation_desc::kind::table;
     r.owner = m_cx.user;
-    r.temporary = s.p == ast::create_table_statement::persistence::temp;
+    r.temporary = temp;
     r.tree = m_env.create_tree();
     r.id = first_user_oid + r.tree;
     // Never analyzed, as Postgres 14 marks reltuples: the planner's defaults, not "no rows".
     r.rows = -1;
+    if (s.commit == oc::drop || s.commit == oc::delete_rows)
+        m_out.on_commits.push_back({r.id, s.commit == oc::drop});
     std::vector<ast::constraint> table_constraints;
     like_rest rest;
     // A column's own constraints borrow its expressions; they are given back, not freed, below.
@@ -1115,7 +1167,8 @@ bool ddl::create_sequence(const ast::create_sequence_statement& s)
 {
     m_out.tag = "CREATE SEQUENCE";
     relation_desc r;
-    if (!creation_schema(s.name, r.schema, r.name))
+    bool temp = s.temp;
+    if (!creation_schema(s.name, r.schema, r.name, temp))
         return false;
     if (name_taken(r.schema, r.name))
     {
@@ -1129,7 +1182,7 @@ bool ddl::create_sequence(const ast::create_sequence_statement& s)
     }
     r.k = relation_desc::kind::sequence;
     r.owner = m_cx.user;
-    r.temporary = s.temp;
+    r.temporary = temp;
     r.tree = m_env.create_tree();
     r.id = first_user_oid + r.tree;
     sequence_desc d;
@@ -1177,8 +1230,18 @@ bool ddl::create_view(const ast::create_view_statement& s)
         return fail("0A000", "materialized views are not supported yet", s.loc);
     if (s.recursive)
         return fail("0A000", "CREATE RECURSIVE VIEW is not supported yet", s.loc);
+    // The query bound first: a view over a temporary relation is temporary itself, as Postgres makes it.
+    std::unique_ptr<query> q;
+    if (!m_binder.select(*s.query, nullptr, q))
+        return false;
     relation_desc r;
-    if (!creation_schema(s.name, r.schema, r.name))
+    bool temp = s.temp;
+    if (!temp && reads_temporary(*q))
+    {
+        temp = true;
+        notice("view \"" + s.name.last() + "\" will be a temporary view");
+    }
+    if (!creation_schema(s.name, r.schema, r.name, temp))
         return false;
     const relation_desc* old = m_cur->relation(r.schema, r.name);
     if (old && !(s.or_replace && old->k == relation_desc::kind::view))
@@ -1188,14 +1251,10 @@ bool ddl::create_view(const ast::create_view_statement& s)
                     s.name.loc);
     if (!old && name_taken(r.schema, r.name))
         return fail("42P07", "relation \"" + r.name + "\" already exists", s.name.loc);
-    // The query bound now: its columns are the view's, and a query that does not bind is refused here.
-    std::unique_ptr<query> q;
-    if (!m_binder.select(*s.query, nullptr, q))
-        return false;
     r.k = relation_desc::kind::view;
     r.owner = old ? old->owner : m_cx.user;
     r.id = old ? old->id : m_env.new_oid();
-    r.temporary = s.temp;
+    r.temporary = temp;
     r.view_sql = ast::to_sql(*s.query);
     size_t i = 0;
     for (const target_entry& t : q->targets)

@@ -50,6 +50,10 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
 
 void db_engine::close()
 {
+    // What it holds goes first: a session of its own still uses the transactions and the store.
+    auto held = std::move(m_held);
+    m_held.clear();
+    held.clear();
     m_txns.reset();
     m_sequences.reset();
     m_locks.reset();
@@ -117,6 +121,10 @@ void db_engine::read_catalog()
     m_ready = true;
     if (first)
     {
+        // Temporary schemas left by sessions of an earlier run keep their numbers until they are dropped.
+        for (const auto& s : m_view->schemas())
+            if (s.name.starts_with("pg_temp_"))
+                m_temps = std::max<uint64_t>(m_temps, std::strtoull(s.name.c_str() + 8, nullptr, 10));
         auto w = std::move(m_waiting);
         m_waiting.clear();
         for (auto& f : w)

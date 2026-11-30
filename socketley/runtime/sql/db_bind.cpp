@@ -197,7 +197,9 @@ struct from_binder
                     r = b.cx().catalog->resolve(name, b.cx().search_path);
                 else if (t.name.parts.size() == 2)
                 {
-                    const schema_desc* s = b.cx().catalog->schema(t.name.parts[0]);
+                    if (other_temp_schema(b.cx(), t.name.parts[0]))
+                        return b.fail("0A000", "cannot access temporary tables of other sessions", f.loc);
+                    const schema_desc* s = find_schema(b.cx(), t.name.parts[0]);
                     if (!s)
                         return b.fail("3F000", "schema \"" + t.name.parts[0] + "\" does not exist", f.loc);
                     r = b.cx().catalog->relation(s->id, name);
@@ -1034,7 +1036,12 @@ const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared
         r = b.cx().catalog->resolve(n.last(), b.cx().search_path);
     else if (n.parts.size() == 2)
     {
-        if (const schema_desc* s = b.cx().catalog->schema(n.parts[0]))
+        if (other_temp_schema(b.cx(), n.parts[0]))
+        {
+            b.fail("0A000", "cannot access temporary tables of other sessions", n.loc);
+            return nullptr;
+        }
+        if (const schema_desc* s = find_schema(b.cx(), n.parts[0]))
             r = b.cx().catalog->relation(s->id, n.last());
     }
     if (!r)
@@ -1539,6 +1546,18 @@ bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> re
     if (out->type.oid == types::unknown)
         return b.coerce(out, {types::text, -1}, cast_context::implicit, 0);
     return true;
+}
+
+const schema_desc* find_schema(const bind_context& cx, std::string_view name)
+{
+    if (name == "pg_temp")
+        return cx.temp_schema.empty() ? nullptr : cx.catalog->schema(cx.temp_schema);
+    return cx.catalog->schema(name);
+}
+
+bool other_temp_schema(const bind_context& cx, std::string_view name)
+{
+    return name.starts_with("pg_temp_") && name != cx.temp_schema;
 }
 
 bool bind(const ast::statement& s, const bind_context& cx, std::unique_ptr<query>& out, bind_error& err)
