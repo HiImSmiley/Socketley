@@ -871,6 +871,10 @@ std::string sql_run::stats() const
         line(o, "db_pages_dirty", st->pool().dirty_count());
         line(o, "db_page_reads", st->pool().reads());
         line(o, "db_page_reads_waiting", st->pool().loading());
+        line(o, "db_commits", st->commits());
+        line(o, "db_syncs", m_fio.syncs());
+        line(o, "db_checkpoints", st->checkpoints());
+        line(o, "db_wal_bytes", st->wal_end());
         line(o, "db_io_in_flight", m_fio.inflight());
         line(o, "db_page_writes", st->pool().writes_out());
         line(o, "db_page_writes_waiting", st->pool().writes_waiting());

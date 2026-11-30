@@ -70,6 +70,7 @@ public:
     const std::string& broken() const { return m_broken; }
     uint64_t commits() const { return m_commits; }
     uint64_t checkpoints() const { return m_checkpoints; }
+    uint64_t wal_end() const { return m_wal.end(); }
     const buffer_pool& pool() const { return *m_pool; }
     const root& published() const { return m_versions->current(); }
 
