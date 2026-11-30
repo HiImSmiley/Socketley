@@ -1,0 +1,109 @@
+#pragma once
+// A database's buffer pool (plan sqldb_P61 8.3): frames of 8 KiB over its page file, as many as --cache gives it,
+// the pages the trees read and the fresh ones a bundle builds.  A page not in memory is read through the ring and
+// checked (CRC and structure) before anyone sees it; a fresh page is dirty until a checkpoint writes it at its own
+// number, which no published root on the disk reaches yet (8.3a), so it may be written early without harm.
+// Nothing is evicted inside page() or fresh(), since a bundle being applied holds views into old pages; trim() does
+// it between operations, clean pages first by a clock.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "db_btree.h"
+#include "db_pages.h"
+
+namespace socketley
+{
+class file_io;
+}
+
+namespace socketley::sql::db
+{
+
+class buffer_pool final : public page_source
+{
+public:
+    explicit buffer_pool(size_t cache_bytes);
+    ~buffer_pool() override;
+    buffer_pool(const buffer_pool&) = delete;
+    buffer_pool& operator=(const buffer_pool&) = delete;
+
+    // The page file at `path`, its first `pages` pages in use (the checkpoint's count), `free` the free ones among
+    // them; with `io` reads and writes go through the ring, else they are done at once.
+    bool open(const std::string& path, uint32_t pages, std::vector<page_no> free, socketley::file_io* io,
+              std::string& why);
+    void close();
+    // The ring from here on (recovery reads before it).
+    void set_io(socketley::file_io* io) { m_io = io; }
+
+    // ── page_source ──────────────────────────────────────────────────────────
+    const char* page(page_no p) override;
+    char* fresh(page_no& p) override;
+    void replaced(page_no p) override;
+
+    // A page brought in: `done(ok)` once it is in memory and checked, false with the reason for a page that does not
+    // read or check (a disk error, which refuses the database).  Several asks for one page share one read.
+    void fetch(page_no p, std::function<void(bool ok, const std::string& why)> done);
+
+    // The pages the last bundle replaced, for versions::publish, and the ones it made.
+    std::vector<page_no> take_replaced();
+    std::vector<page_no> take_fresh();
+    // Pages free to reuse (versions::collect's); their frames, if any, go too.
+    void release(const std::vector<page_no>& pages);
+
+    // ── the checkpoint's side ────────────────────────────────────────────────
+    // The fresh pages not yet on the disk, sorted.
+    std::vector<page_no> dirty() const;
+    // `p` written at its place; `done(ok)` then.  A page gone meanwhile (released) is no error.
+    void write(page_no p, std::function<void(bool ok)> done);
+    // The file synced: `done(ok)`.
+    void sync(std::function<void(bool ok)> done);
+    // The free pages and the file's length in pages, as the checkpoint records them.
+    std::vector<page_no> free_pages() const { return m_free; }
+    uint32_t file_pages() const { return m_file_pages; }
+
+    // Clean pages evicted until the frames are within the bound; answers how many dirty ones stand over it (the
+    // checkpoint's to write).
+    size_t trim();
+
+    size_t resident() const { return m_map.size(); }
+    size_t dirty_count() const { return m_dirty; }
+    size_t frames_bound() const { return m_bound; }
+    uint64_t reads() const { return m_reads; }
+    uint64_t evictions() const { return m_evictions; }
+
+private:
+    struct frame
+    {
+        alignas(64) char bytes[page_size];
+    };
+    struct slot
+    {
+        std::unique_ptr<frame> f;
+        bool dirty{false};
+        bool referenced{false};
+    };
+    slot* find(page_no p);
+    bool read_now(page_no p, std::string& why);
+    bool write_now(page_no p);
+
+    size_t m_bound;
+    int m_fd{-1};
+    std::string m_path;
+    socketley::file_io* m_io{nullptr};
+    std::unordered_map<page_no, slot> m_map;
+    std::vector<page_no> m_clock;      // the resident pages in the order the hand walks them
+    size_t m_hand{0};
+    std::vector<page_no> m_free;       // free page numbers, the lowest taken last (a stack)
+    std::vector<page_no> m_replaced, m_fresh;
+    uint32_t m_file_pages{0};          // pages the file may hold; a fresh page past them extends it
+    size_t m_dirty{0};
+    std::unordered_map<page_no, std::vector<std::function<void(bool, const std::string&)>>> m_loading;
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    uint64_t m_reads{0}, m_evictions{0};
+};
+
+}   // namespace socketley::sql::db

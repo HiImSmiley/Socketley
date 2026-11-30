@@ -120,6 +120,20 @@ public:
     virtual uint64_t retained_bytes() const = 0;
     virtual uint64_t retained_bound() const = 0;
     virtual uint64_t oldest_snapshot_ts() const = 0;
+
+protected:
+    friend class snapshot;
+    // A snapshot of `r` that holds `epoch` until it goes, for latest().
+    snapshot make_snapshot(root r, uint64_t epoch)
+    {
+        snapshot s;
+        s.m_store = this;
+        s.m_root = r;
+        s.m_epoch = epoch;
+        return s;
+    }
+    // A snapshot's epoch given back.
+    virtual void release(uint64_t epoch) = 0;
 };
 
 }   // namespace socketley::sql::db

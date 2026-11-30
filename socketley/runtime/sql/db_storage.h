@@ -1,0 +1,127 @@
+#pragma once
+// One database on the disk (plan sqldb_P61 8.2-8.5): the store of db_store.h over the page file, the log and
+// `control`.  A commit goes into the log as one bundle with the others of its turn, its pages are brought in while the
+// log syncs, it is applied copy-on-write in log order, and it is published -- readable by new snapshots and answered
+// -- once the log has it on the disk.  A checkpoint writes the new pages at their places, syncs, writes `control` and
+// drops the log before it; recovery reads `control` and applies the log's bundles after it.
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "db_btree.h"
+#include "db_buffer.h"
+#include "db_checkpoint.h"
+#include "db_store.h"
+#include "db_versions.h"
+#include "db_wal.h"
+
+namespace socketley
+{
+class file_io;
+}
+
+namespace socketley::sql::db
+{
+
+class disk_store final : public store
+{
+public:
+    struct options
+    {
+        std::string dir;                        // db/<oid>: data, wal/, control
+        size_t cache_bytes{256u << 20};
+        bool sync_each_commit{true};            // --fsync always; else the answers do not wait for the disk
+        uint64_t checkpoint_bytes{64u << 20};   // log written since the last checkpoint that begins the next
+        size_t checkpoint_dirty_share{2};       // or dirty pages over 1/share of the frames; 0 for the log alone
+    };
+
+    disk_store();
+    ~disk_store() override;
+
+    // Opened and recovered: `control`'s state with the log after it applied.  With `io` the reads, writes and syncs go
+    // through the ring; recovery itself reads and applies before the ring is used.
+    bool open(const options& o, socketley::file_io* io, std::string& why);
+    void close();
+
+    // ── store ────────────────────────────────────────────────────────────────
+    snapshot latest() override;
+    step get(const snapshot& s, tree_id t, std::string_view key, row_view& out, std::function<void()> ready) override;
+    std::unique_ptr<cursor> scan(const snapshot& s, tree_id t, std::string_view from, bool reverse) override;
+    step newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready) override;
+    tree_id new_tree() override;
+    void commit(std::vector<db::commit> commits, std::function<void(bool, std::vector<uint64_t>)> done) override;
+    uint64_t retained_bytes() const override { return m_versions ? m_versions->retained_pages() * page_size : 0; }
+    uint64_t retained_bound() const override { return m_opts.cache_bytes / 4; }
+    uint64_t oldest_snapshot_ts() const override { return m_versions ? m_versions->oldest_pinned_ts() : 0; }
+
+    // ── upkeep, on the owner's loop turns ────────────────────────────────────
+    // Frames trimmed, freed pages taken back, a checkpoint begun when the log or the dirty pages ask for one.
+    void tick();
+    // A checkpoint now; `done(ok)` once `control` holds it.  One at a time.
+    void checkpoint(std::function<void(bool ok)> done);
+    bool checkpointing() const { return m_ckpt_running; }
+
+    // Why the database takes no more writes (the disk refused one, a page did not read), empty while it does.
+    const std::string& broken() const { return m_broken; }
+    uint64_t commits() const { return m_commits; }
+    uint64_t checkpoints() const { return m_checkpoints; }
+    const buffer_pool& pool() const { return *m_pool; }
+    const root& published() const { return m_versions->current(); }
+
+private:
+    friend class disk_cursor;
+    void release(uint64_t epoch) override;
+
+    // One bundle on its way: in the log, then applied, then durable and published.
+    struct job
+    {
+        std::vector<db::commit> commits;
+        std::vector<uint64_t> ts;
+        uint64_t lsn{0};
+        bool applied{false}, durable{false}, failed{false};
+        root after{};
+        uint64_t version{0};
+        std::vector<page_no> replaced;
+        std::function<void(bool, std::vector<uint64_t>)> done;
+    };
+
+    // The root of tree `t` in the state of catalog root `catalog`; `wait` with `missing` while a catalog page is out.
+    step root_of(page_no catalog, tree_id t, page_no& out, page_no& missing);
+    // Applies `commits` with their commit_ts to `base`; false with the pages to bring in first (nothing changed
+    // then), or false with `why` for a failure.
+    bool apply_bundle(const root& base, const std::vector<db::commit>& commits, const std::vector<uint64_t>& ts,
+                      uint64_t lsn, root& out, std::vector<page_no>& missing, std::string& why);
+    void pump();
+    void fail_all(const std::string& why);
+    // `p` brought in, then `then`; a page that does not read breaks the database.
+    void bring(page_no p, std::function<void()> then);
+    void note_born(page_no p, uint64_t version);
+
+    options m_opts;
+    socketley::file_io* m_io{nullptr};
+    std::unique_ptr<buffer_pool> m_pool;
+    std::unique_ptr<versions> m_versions;
+    wal m_wal;
+    std::string m_control_path;
+    tree_id m_next_tree{catalog_tree + 1};
+    uint64_t m_next_ts{1};
+    std::deque<std::shared_ptr<job>> m_jobs;
+    root m_working{};              // the newest applied state, published or not
+    uint64_t m_next_version{2};    // the version the next applied bundle will publish as
+    // For newest_ts: the commit_ts of keys whose commits are on their way, by tree and key.
+    std::unordered_map<std::string, uint64_t> m_inflight;
+    // Pages made since the last checkpoint and the version that made them, for the free list `control` records.
+    std::unordered_map<page_no, uint64_t> m_born;
+    uint64_t m_ckpt_lsn{0};
+    bool m_ckpt_running{false};
+    std::string m_broken;
+    std::string m_row;             // the bytes a get() answered, valid until the next call
+    uint64_t m_commits{0}, m_checkpoints{0};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+};
+
+}   // namespace socketley::sql::db

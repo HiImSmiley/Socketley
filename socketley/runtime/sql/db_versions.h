@@ -35,6 +35,8 @@ public:
 
     // Pages free to reuse now, appended to `out`.
     void collect(std::vector<page_no>& out);
+    // Pages still held that versions up to `version` replaced: not on the disk's path of a checkpoint at `version`.
+    void held_upto(uint64_t version, std::vector<page_no>& out) const;
 
     // Pages held for pinned versions or the checkpoint, and the oldest pinned version's commit_ts (0 when none).
     uint64_t retained_pages() const { return m_retained; }

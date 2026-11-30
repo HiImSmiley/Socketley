@@ -70,4 +70,14 @@ void versions::collect(std::vector<page_no>& out)
     }
 }
 
+void versions::held_upto(uint64_t version, std::vector<page_no>& out) const
+{
+    for (const batch& b : m_held)
+    {
+        if (b.version > version)
+            break;
+        out.insert(out.end(), b.pages.begin(), b.pages.end());
+    }
+}
+
 }   // namespace socketley::sql::db

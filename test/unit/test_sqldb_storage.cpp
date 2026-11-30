@@ -1,0 +1,306 @@
+// runtime/sql/db_storage: one database on the disk, without a ring -- commits read back by new snapshots and not by
+// older ones, a crash at any point recovered from `control` and the log, checkpoints, freed pages reused so churn does
+// not grow the file, the version store a held snapshot keeps, and a damaged page refusing what reads it.
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include "doctest.h"
+
+#include <filesystem>
+#include <map>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include "runtime/sql/db_keys.h"
+#include "runtime/sql/db_storage.h"
+
+namespace db = socketley::sql::db;
+namespace fs = std::filesystem;
+
+namespace
+{
+
+struct tmpdir
+{
+    std::string path;
+    tmpdir()
+    {
+        char t[] = "/tmp/sqldb-store-XXXXXX";
+        path = ::mkdtemp(t);
+        path += "/db";
+    }
+    ~tmpdir() { fs::remove_all(fs::path(path).parent_path()); }
+};
+
+std::unique_ptr<db::disk_store> open_store(const std::string& dir, uint64_t ckpt = 64u << 20, size_t cache = 4u << 20,
+                                           bool lazy = false)
+{
+    auto s = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = dir;
+    o.cache_bytes = cache;
+    o.checkpoint_bytes = ckpt;
+    // A test of lost bundles syncs; one of the trees' and the pages' recovery need not wait for the disk, since a
+    // process that dies keeps what it wrote in the page cache.
+    o.sync_each_commit = !lazy;
+    o.checkpoint_dirty_share = lazy ? 0 : 2;
+    std::string why;
+    REQUIRE_MESSAGE(s->open(o, nullptr, why), why);
+    return s;
+}
+
+std::string key(int64_t i)
+{
+    std::string k;
+    db::keys::put_int(k, i);
+    return k;
+}
+
+bool commit(db::disk_store& s, db::commit c)
+{
+    bool ok = false, called = false;
+    std::vector<db::commit> v;
+    v.push_back(std::move(c));
+    s.commit(std::move(v), [&](bool r, std::vector<uint64_t>) {
+        ok = r;
+        called = true;
+    });
+    REQUIRE(called);   // without a ring every commit is answered inside the call
+    return ok;
+}
+
+std::map<std::string, std::string> scan(db::disk_store& s, const db::snapshot& at, db::tree_id t)
+{
+    std::map<std::string, std::string> out;
+    auto c = s.scan(at, t, {}, false);
+    std::string_view k;
+    db::row_view r;
+    for (;;)
+    {
+        const db::step st = c->next(k, r);
+        if (st == db::step::end)
+            break;
+        if (st == db::step::wait)
+        {
+            // Without a ring the page is read inside when_ready.
+            c->when_ready([] {});
+            continue;
+        }
+        REQUIRE(st == db::step::row);
+        out[std::string(k)] = std::string(r.bytes);
+    }
+    return out;
+}
+
+}   // namespace
+
+TEST_CASE("a commit is read by snapshots taken after it and not by one taken before")
+{
+    tmpdir d;
+    auto s = open_store(d.path);
+    const db::tree_id t = s->new_tree();
+    db::commit c;
+    c.txid = 1;
+    c.created = {t};
+    c.changes.push_back({t, key(1), std::string("one")});
+    c.changes.push_back({t, key(2), std::string("two")});
+    db::snapshot before = s->latest();
+    REQUIRE(commit(*s, std::move(c)));
+    db::snapshot after = s->latest();
+    db::row_view r;
+    CHECK(s->get(before, t, key(1), r, nullptr) == db::step::end);
+    REQUIRE(s->get(after, t, key(1), r, nullptr) == db::step::row);
+    CHECK(r.bytes == "one");
+    CHECK(r.commit_ts == after.at().commit_ts);
+    uint64_t ts = 0;
+    REQUIRE(s->newest_ts(t, key(2), ts, nullptr) == db::step::row);
+    CHECK(ts == after.at().commit_ts);
+    REQUIRE(s->newest_ts(t, key(3), ts, nullptr) == db::step::row);
+    CHECK(ts == 0);
+    // A delete and a replace in one commit.
+    db::commit c2;
+    c2.changes.push_back({t, key(1), std::nullopt});
+    c2.changes.push_back({t, key(2), std::string("deux")});
+    REQUIRE(commit(*s, std::move(c2)));
+    db::snapshot third = s->latest();
+    CHECK(scan(*s, third, t) == std::map<std::string, std::string>{{key(2), "deux"}});
+    CHECK(scan(*s, after, t).size() == 2);   // the older snapshot still reads both
+}
+
+TEST_CASE("a crash at any point comes back as the last answered commit left it, through checkpoints and the log")
+{
+    tmpdir d;
+    std::map<std::string, std::string> want;
+    db::tree_id t = 0;
+    std::mt19937 rng(5);
+    for (int life = 0; life < 6; ++life)
+    {
+        // Small checkpoints, so some lives end between one and the next and some right after one.
+        // A cache of 64 frames, so dirty pages are written early between checkpoints too, and a checkpoint every
+        // megabyte of log, so a life ends between two of them with early writes on the disk.
+        auto s = open_store(d.path, 1u << 20, 512u << 10, true);
+        if (life == 0)
+        {
+            t = s->new_tree();
+            db::commit c;
+            c.created = {t};
+            REQUIRE(commit(*s, std::move(c)));
+        }
+        else
+        {
+            db::snapshot now = s->latest();
+            REQUIRE(scan(*s, now, t) == want);
+        }
+        for (int i = 0; i < 300; ++i)
+        {
+            db::commit c;
+            for (int j = 0; j < 1 + static_cast<int>(rng() % 40); ++j)
+            {
+                const int64_t k = static_cast<int64_t>(rng() % 30000);
+                if (rng() % 5 == 0)
+                {
+                    c.changes.push_back({t, key(k), std::nullopt});
+                    want.erase(key(k));
+                }
+                else
+                {
+                    const std::string v(rng() % 200, static_cast<char>('a' + rng() % 26));
+                    c.changes.push_back({t, key(k), v});
+                    want[key(k)] = v;
+                }
+            }
+            REQUIRE(commit(*s, std::move(c)));
+            if (i % 5 == 0)
+                s->tick();
+        }
+        MESSAGE("life ", life, ": checkpoints ", s->checkpoints(), " evictions ", s->pool().evictions(), " dirty ",
+                s->pool().dirty_count(), " resident ", s->pool().resident(), " file pages ", s->pool().file_pages());
+        // The process dies: the store goes without a checkpoint, and nothing of it reaches the disk after this.
+        s.reset();
+    }
+    auto s = open_store(d.path);
+    db::snapshot now = s->latest();
+    CHECK(scan(*s, now, t) == want);
+}
+
+TEST_CASE("pages freed by later commits are reused: churn over one set of keys does not grow the file")
+{
+    tmpdir d;
+    auto s = open_store(d.path, 256u << 10);
+    const db::tree_id t = s->new_tree();
+    {
+        db::commit c;
+        c.created = {t};
+        REQUIRE(commit(*s, std::move(c)));
+    }
+    uint32_t after_first = 0;
+    for (int round = 0; round < 40; ++round)
+    {
+        for (int i = 0; i < 2000; i += 100)
+        {
+            db::commit c;
+            for (int j = i; j < i + 100; ++j)
+                c.changes.push_back({t, key(j), std::string(100, static_cast<char>('a' + round % 26))});
+            REQUIRE(commit(*s, std::move(c)));
+        }
+        s->tick();
+        bool ok = false;
+        s->checkpoint([&](bool r) { ok = r; });
+        REQUIRE(ok);
+        if (round == 2)
+            after_first = s->pool().file_pages();
+    }
+    MESSAGE("file pages after 3 rounds ", after_first, ", after 40 ", s->pool().file_pages());
+    CHECK(s->pool().file_pages() <= after_first * 2);
+}
+
+TEST_CASE("a held snapshot keeps the pages it reads; letting it go frees them")
+{
+    tmpdir d;
+    auto s = open_store(d.path);
+    const db::tree_id t = s->new_tree();
+    db::commit c;
+    c.created = {t};
+    for (int i = 0; i < 1000; ++i)
+        c.changes.push_back({t, key(i), std::string(100, 'x')});
+    REQUIRE(commit(*s, std::move(c)));
+    bool ok = false;
+    s->checkpoint([&](bool r) { ok = r; });
+    REQUIRE(ok);
+    auto held = std::make_unique<db::snapshot>(s->latest());
+    const uint64_t ts = held->at().commit_ts;
+    for (int round = 0; round < 5; ++round)
+    {
+        db::commit u;
+        for (int i = 0; i < 1000; ++i)
+            u.changes.push_back({t, key(i), std::string(100, static_cast<char>('a' + round))});
+        REQUIRE(commit(*s, std::move(u)));
+        s->checkpoint([&](bool r) { ok = r; });
+    }
+    CHECK(s->retained_bytes() > 0);
+    CHECK(s->oldest_snapshot_ts() == ts);
+    CHECK(scan(*s, *held, t).begin()->second == std::string(100, 'x'));
+    held.reset();
+    CHECK(s->retained_bytes() == 0);
+    CHECK(s->oldest_snapshot_ts() == 0);
+}
+
+TEST_CASE("dropping a tree takes its root out of the catalog; later snapshots do not see it")
+{
+    tmpdir d;
+    auto s = open_store(d.path);
+    const db::tree_id t = s->new_tree();
+    db::commit c;
+    c.created = {t};
+    for (int i = 0; i < 500; ++i)
+        c.changes.push_back({t, key(i), std::string(50, 'y')});
+    REQUIRE(commit(*s, std::move(c)));
+    db::snapshot with = s->latest();
+    db::commit d2;
+    d2.dropped = {t};
+    REQUIRE(commit(*s, std::move(d2)));
+    db::snapshot without = s->latest();
+    db::row_view r;
+    CHECK(s->get(without, t, key(1), r, nullptr) == db::step::end);
+    CHECK(s->get(with, t, key(1), r, nullptr) == db::step::row);
+}
+
+TEST_CASE("a damaged page reached from control breaks the database with its number instead of reading it")
+{
+    tmpdir d;
+    db::tree_id t = 0;
+    {
+        auto s = open_store(d.path, 64u << 20, 1u << 20);
+        t = s->new_tree();
+        db::commit c;
+        c.created = {t};
+        for (int i = 0; i < 3000; ++i)
+            c.changes.push_back({t, key(i), std::string(100, 'z')});
+        REQUIRE(commit(*s, std::move(c)));
+        bool ok = false;
+        s->checkpoint([&](bool r) { ok = r; });
+        REQUIRE(ok);
+        s->close();
+    }
+    // Every page of the file damaged in its middle: whatever the next read takes is refused.
+    {
+        const std::string data = d.path + "/data";
+        std::FILE* f = std::fopen(data.c_str(), "r+b");
+        REQUIRE(f);
+        const auto size = fs::file_size(data);
+        for (size_t p = 0; p * db::page_size < size; ++p)
+        {
+            std::fseek(f, static_cast<long>(p * db::page_size + 4000), SEEK_SET);
+            std::fputc('!', f);
+        }
+        std::fclose(f);
+    }
+    auto s = open_store(d.path, 64u << 20, 1u << 20);
+    db::snapshot now = s->latest();
+    db::row_view r;
+    db::step st = s->get(now, t, key(5), r, [] {});
+    if (st == db::step::wait)
+        st = s->get(now, t, key(5), r, [] {});
+    CHECK(st == db::step::error);
+    CHECK(s->broken().find("damaged") != std::string::npos);
+}

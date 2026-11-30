@@ -1,0 +1,746 @@
+#include "db_storage.h"
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <map>
+#include <optional>
+#include <set>
+
+#include "../../shared/util/byte_codec.h"
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+// The catalog tree maps each other tree to its root under a key no encoded column can begin with (keys start 0x01
+// or 0x02), so db_catalog's own rows in that tree never meet these.
+std::string root_key(tree_id t)
+{
+    std::string k(1, '\0');
+    socketley::bytes::append_be32(k, t);
+    return k;
+}
+
+std::string root_row(page_no p)
+{
+    std::string r(4, '\0');
+    std::memcpy(r.data(), &p, 4);
+    return r;
+}
+
+// A bundle as the log holds it: the first commit_ts, then each commit's txid, changes, created and dropped trees.
+std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first_ts)
+{
+    std::string out;
+    socketley::bytes::append_uvarint(out, first_ts);
+    socketley::bytes::append_uvarint(out, commits.size());
+    for (const db::commit& c : commits)
+    {
+        socketley::bytes::append_uvarint(out, c.txid);
+        socketley::bytes::append_uvarint(out, c.changes.size());
+        for (const change& x : c.changes)
+        {
+            socketley::bytes::append_uvarint(out, x.tree);
+            socketley::bytes::append_uvarint(out, x.key.size());
+            out += x.key;
+            if (x.row)
+            {
+                socketley::bytes::append_uvarint(out, x.row->size() + 1);
+                out += *x.row;
+            }
+            else
+                socketley::bytes::append_uvarint(out, 0);
+        }
+        socketley::bytes::append_uvarint(out, c.created.size());
+        for (const tree_id t : c.created)
+            socketley::bytes::append_uvarint(out, t);
+        socketley::bytes::append_uvarint(out, c.dropped.size());
+        for (const tree_id t : c.dropped)
+            socketley::bytes::append_uvarint(out, t);
+    }
+    return out;
+}
+
+bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& first_ts)
+{
+    size_t at = 0;
+    const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(b.data(), b.size(), at, v); };
+    const auto bytes = [&](uint64_t n, std::string& s) {
+        if (n > b.size() - at)
+            return false;
+        s.assign(b.substr(at, n));
+        at += n;
+        return true;
+    };
+    uint64_t n = 0;
+    if (!num(first_ts) || !num(n) || n > b.size())
+        return false;
+    out.resize(n);
+    for (db::commit& c : out)
+    {
+        uint64_t k = 0;
+        if (!num(c.txid) || !num(k) || k > b.size())
+            return false;
+        c.changes.resize(k);
+        for (change& x : c.changes)
+        {
+            uint64_t t = 0, kl = 0, rl = 0;
+            if (!num(t) || t > UINT32_MAX || !num(kl) || !bytes(kl, x.key) || !num(rl))
+                return false;
+            x.tree = static_cast<tree_id>(t);
+            if (rl)
+            {
+                std::string r;
+                if (!bytes(rl - 1, r))
+                    return false;
+                x.row = std::move(r);
+            }
+        }
+        for (std::vector<tree_id>* list : {&c.created, &c.dropped})
+        {
+            uint64_t m = 0;
+            if (!num(m) || m > b.size())
+                return false;
+            list->resize(m);
+            for (tree_id& t : *list)
+            {
+                uint64_t v = 0;
+                if (!num(v) || v > UINT32_MAX)
+                    return false;
+                t = static_cast<tree_id>(v);
+            }
+        }
+    }
+    return at == b.size();
+}
+
+std::string inflight_key(tree_id t, std::string_view key)
+{
+    std::string k;
+    socketley::bytes::append_be32(k, t);
+    k += key;
+    return k;
+}
+
+}   // namespace
+
+// A scan of one tree at one snapshot: its root found in the catalog first, then btree's cursor.
+class disk_cursor final : public cursor
+{
+public:
+    disk_cursor(disk_store& s, root at, tree_id t, std::string from, bool reverse)
+        : m_s(s), m_at(at), m_tree(t), m_from(std::move(from)), m_reverse(reverse) {}
+
+    step next(std::string_view& key, row_view& row) override
+    {
+        if (!m_s.m_broken.empty())
+            return step::error;
+        if (!m_inner)
+        {
+            page_no rt = m_at.catalog_page;
+            if (m_tree != catalog_tree)
+            {
+                const step st = m_s.root_of(m_at.catalog_page, m_tree, rt, m_missing);
+                if (st != step::row)
+                    return st;
+            }
+            m_inner = std::make_unique<btree::cursor>(*m_s.m_pool, rt, m_from, m_reverse);
+        }
+        uint64_t ts = 0;
+        const step st = m_inner->next(m_key, m_row, ts, m_missing);
+        if (st == step::row)
+        {
+            key = m_key;
+            row = {m_row, ts};
+        }
+        return st;
+    }
+
+    void when_ready(std::function<void()> ready) override { m_s.bring(m_missing, std::move(ready)); }
+
+private:
+    disk_store& m_s;
+    root m_at;
+    tree_id m_tree;
+    std::string m_from;
+    bool m_reverse;
+    std::unique_ptr<btree::cursor> m_inner;
+    std::string m_key, m_row;
+    page_no m_missing{0};
+};
+
+disk_store::disk_store() = default;
+
+disk_store::~disk_store()
+{
+    *m_alive = false;
+    close();
+}
+
+bool disk_store::open(const options& o, socketley::file_io* io, std::string& why)
+{
+    m_opts = o;
+    if (::mkdir(o.dir.c_str(), 0700) != 0 && errno != EEXIST)
+        return why = o.dir + ": " + std::strerror(errno), false;
+    m_control_path = o.dir + "/control";
+    control c;
+    bool exists = false;
+    if (!read_control(m_control_path, c, exists, why))
+        return false;
+    m_pool = std::make_unique<buffer_pool>(o.cache_bytes);
+    if (!m_pool->open(o.dir + "/data", c.file_pages, c.free, nullptr, why))
+        return false;
+    if (!exists)
+    {
+        // A new database: an empty catalog tree, made durable by the first checkpoint below.
+        c.at = root{btree::create(*m_pool, 0), 0, 0};
+        m_pool->take_fresh();
+    }
+    m_versions = std::make_unique<versions>(c.at);
+    m_versions->checkpointed(1);
+    m_next_tree = c.next_tree;
+    m_next_ts = c.at.commit_ts + 1;
+    m_working = c.at;
+    m_ckpt_lsn = c.at.lsn;
+    // Recovery: every bundle after the checkpoint applied in order, the pages read at once (the ring comes after).
+    uint64_t end = 0;
+    std::string fail;
+    const bool replayed = wal::replay(
+        o.dir + "/wal", c.at.lsn,
+        [&](uint64_t lsn, std::string_view bundle) {
+            if (!fail.empty())
+                return;
+            std::vector<db::commit> commits;
+            uint64_t first = 0;
+            if (!decode_bundle(bundle, commits, first))
+            {
+                fail = "the bundle before log position " + std::to_string(lsn) + " does not decode";
+                return;
+            }
+            std::vector<uint64_t> ts(commits.size());
+            for (size_t i = 0; i < ts.size(); ++i)
+                ts[i] = first + i;
+            for (int tries = 0;; ++tries)
+            {
+                root out;
+                std::vector<page_no> missing;
+                std::string w;
+                if (apply_bundle(m_working, commits, ts, lsn, out, missing, w))
+                {
+                    m_working = out;
+                    break;
+                }
+                if (!w.empty() || tries > 1000000)
+                {
+                    fail = w.empty() ? std::string("recovery found no end of pages to read") : w;
+                    return;
+                }
+                for (const page_no p : missing)
+                    m_pool->fetch(p, [&](bool ok, const std::string& e) {
+                        if (!ok)
+                            fail = e;
+                    });
+                if (!fail.empty())
+                    return;
+            }
+            m_versions->publish(m_working, m_pool->take_replaced());
+            for (const page_no p : m_pool->take_fresh())
+                note_born(p, m_versions->current_version());
+            m_next_version = m_versions->current_version() + 1;
+            m_next_ts = std::max(m_next_ts, ts.empty() ? m_next_ts : ts.back() + 1);
+            for (const db::commit& cm : commits)
+                for (const tree_id t : cm.created)
+                    m_next_tree = std::max<tree_id>(m_next_tree, t + 1);
+        },
+        end, why);
+    if (!replayed)
+        return false;
+    if (!fail.empty())
+        return why = "recovery of " + o.dir + ": " + fail, false;
+    m_next_version = m_versions->current_version() + 1;
+    if (!m_wal.open(o.dir + "/wal", end, nullptr, why))
+        return false;
+    // The state recovered goes into `control` before anything new comes, so a second crash starts from it.
+    if (!exists || m_versions->current_version() > 1)
+    {
+        bool ok = false;
+        checkpoint([&](bool r) { ok = r; });
+        if (!ok)
+            return why = "the first checkpoint of " + o.dir + " failed" + (m_broken.empty() ? "" : ": " + m_broken), false;
+    }
+    m_io = io;
+    m_pool->set_io(io);
+    if (io && !m_wal.open(o.dir + "/wal", m_wal.end(), io, why))
+        return false;
+    m_wal.set_lazy(!o.sync_each_commit);
+    return true;
+}
+
+void disk_store::close()
+{
+    for (auto& j : m_jobs)
+        if (j->done)
+            j->done(false, {});
+    m_jobs.clear();
+    m_wal.close();
+    if (m_pool)
+        m_pool->close();
+}
+
+void disk_store::release(uint64_t epoch)
+{
+    if (!m_versions)
+        return;
+    m_versions->unpin(epoch);
+    std::vector<page_no> freed;
+    m_versions->collect(freed);
+    if (!freed.empty())
+        m_pool->release(freed);
+}
+
+snapshot disk_store::latest()
+{
+    return make_snapshot(m_versions->current(), m_versions->pin());
+}
+
+void disk_store::bring(page_no p, std::function<void()> then)
+{
+    m_pool->fetch(p, [this, then = std::move(then), alive = std::weak_ptr<bool>(m_alive)](bool ok, const std::string& why) {
+        if (!alive.lock())
+            return;
+        if (!ok && m_broken.empty())
+            m_broken = why;
+        if (then)
+            then();
+    });
+}
+
+step disk_store::root_of(page_no catalog, tree_id t, page_no& out, page_no& missing)
+{
+    std::string row;
+    uint64_t ts = 0;
+    const step st = btree::get(*m_pool, catalog, root_key(t), row, ts, missing);
+    if (st != step::row)
+        return st;
+    if (row.size() != 4)
+        return step::error;
+    std::memcpy(&out, row.data(), 4);
+    return step::row;
+}
+
+step disk_store::get(const snapshot& s, tree_id t, std::string_view key, row_view& out, std::function<void()> ready)
+{
+    if (!m_broken.empty())
+        return step::error;
+    page_no rt = s.at().catalog_page, missing = 0;
+    if (t != catalog_tree)
+    {
+        const step st = root_of(s.at().catalog_page, t, rt, missing);
+        if (st == step::wait)
+            bring(missing, std::move(ready));
+        if (st != step::row)
+            return st;
+    }
+    uint64_t ts = 0;
+    const step st = btree::get(*m_pool, rt, key, m_row, ts, missing);
+    if (st == step::wait)
+        bring(missing, std::move(ready));
+    if (st == step::row)
+        out = {m_row, ts};
+    return st;
+}
+
+std::unique_ptr<cursor> disk_store::scan(const snapshot& s, tree_id t, std::string_view from, bool reverse)
+{
+    return std::make_unique<disk_cursor>(*this, s.at(), t, std::string(from), reverse);
+}
+
+step disk_store::newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready)
+{
+    if (const auto it = m_inflight.find(inflight_key(t, key)); it != m_inflight.end())
+    {
+        commit_ts = it->second;
+        return step::row;
+    }
+    const root& at = m_versions->current();
+    page_no rt = at.catalog_page, missing = 0;
+    if (t != catalog_tree)
+    {
+        const step st = root_of(at.catalog_page, t, rt, missing);
+        if (st == step::wait)
+            bring(missing, std::move(ready));
+        if (st == step::end)
+            commit_ts = 0;
+        if (st != step::row)
+            return st == step::end ? step::row : st;
+    }
+    std::string row;
+    const step st = btree::get(*m_pool, rt, key, row, commit_ts, missing);
+    if (st == step::wait)
+        bring(missing, std::move(ready));
+    if (st == step::end)
+    {
+        commit_ts = 0;
+        return step::row;
+    }
+    return st;
+}
+
+tree_id disk_store::new_tree()
+{
+    return m_next_tree++;
+}
+
+void disk_store::note_born(page_no p, uint64_t version)
+{
+    m_born[p] = version;
+}
+
+bool disk_store::apply_bundle(const root& base, const std::vector<db::commit>& commits, const std::vector<uint64_t>& ts,
+                              uint64_t lsn, root& out, std::vector<page_no>& missing, std::string& why)
+{
+    // Every tree's changes in key order, a later commit's change of a key winning over an earlier one's.
+    struct one
+    {
+        std::optional<std::string> row;
+        uint64_t ts;
+    };
+    std::map<tree_id, std::map<std::string, one>> by_tree;
+    std::set<tree_id> created, dropped;
+    for (size_t i = 0; i < commits.size(); ++i)
+    {
+        for (const change& x : commits[i].changes)
+            by_tree[x.tree][x.key] = one{x.row, ts[i]};
+        created.insert(commits[i].created.begin(), commits[i].created.end());
+        dropped.insert(commits[i].dropped.begin(), commits[i].dropped.end());
+    }
+    for (const tree_id t : dropped)
+        if (t != catalog_tree)
+            by_tree.erase(t);
+    const page_no catalog = base.catalog_page;
+    // First every page the bundle reads, so nothing changes until all of them are in memory.
+    std::map<tree_id, page_no> roots;
+    std::map<tree_id, std::vector<tree_change>> changes;
+    for (auto& [t, m] : by_tree)
+    {
+        auto& v = changes[t];
+        for (auto& [k, o] : m)
+            v.push_back({k, o.row ? &*o.row : nullptr, o.ts});
+    }
+    for (auto& [t, v] : changes)
+    {
+        if (t == catalog_tree || created.count(t))
+            continue;
+        page_no rt = 0, miss = 0;
+        const step st = root_of(catalog, t, rt, miss);
+        if (st == step::wait)
+        {
+            missing.push_back(miss);
+            continue;
+        }
+        if (st != step::row)
+            return why = "a change of tree " + std::to_string(t) + ", which does not exist", false;
+        roots[t] = rt;
+        btree::missing(*m_pool, rt, v, missing);
+    }
+    for (const tree_id t : dropped)
+    {
+        page_no rt = 0, miss = 0;
+        const step st = root_of(catalog, t, rt, miss);
+        if (st == step::wait)
+        {
+            missing.push_back(miss);
+            continue;
+        }
+        if (st != step::row)
+            continue;   // dropped before it was ever made durable: nothing to free
+        roots[t] = rt;
+        btree::shape sh;
+        if (!btree::measure(*m_pool, rt, sh, miss))
+            missing.push_back(miss);
+    }
+    // The catalog's changes: each tree's root row, the catalog tree's own rows.
+    std::vector<std::string> root_keys;
+    std::set<tree_id> mapped;
+    for (const auto& [t, v] : changes)
+        if (t != catalog_tree)
+            mapped.insert(t);
+    mapped.insert(created.begin(), created.end());
+    mapped.insert(dropped.begin(), dropped.end());
+    std::vector<tree_change> probe;
+    for (const tree_id t : mapped)
+        root_keys.push_back(root_key(t));
+    for (const auto& k : root_keys)
+        probe.push_back({k, nullptr, 0});
+    btree::missing(*m_pool, catalog, probe, missing);
+    if (const auto it = changes.find(catalog_tree); it != changes.end())
+        btree::missing(*m_pool, catalog, it->second, missing);
+    if (!missing.empty())
+    {
+        std::sort(missing.begin(), missing.end());
+        missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
+        return false;
+    }
+    // Now applied.
+    std::map<std::string, std::optional<std::string>> cat;
+    const uint64_t last_ts = ts.empty() ? base.commit_ts : ts.back();
+    for (const tree_id t : created)
+        if (!dropped.count(t))
+        {
+            roots[t] = btree::create(*m_pool, lsn);
+            cat[root_key(t)] = root_row(roots[t]);
+        }
+    for (auto& [t, v] : changes)
+    {
+        if (t == catalog_tree)
+            continue;
+        page_no nr = 0;
+        if (!btree::apply(*m_pool, roots[t], v, lsn, nr, why))
+            return false;
+        cat[root_key(t)] = root_row(nr);
+    }
+    for (const tree_id t : dropped)
+    {
+        if (const auto it = roots.find(t); it != roots.end() && !created.count(t))
+        {
+            page_no miss = 0;
+            btree::drop(*m_pool, it->second, miss);
+        }
+        cat[root_key(t)] = std::nullopt;
+    }
+    // The catalog tree's own rows go with the root rows, all sorted together.
+    std::map<std::string, std::pair<std::optional<std::string>, uint64_t>> merged;
+    for (auto& [k, r] : cat)
+        merged[k] = {r, last_ts};
+    if (const auto it = by_tree.find(catalog_tree); it != by_tree.end())
+        for (auto& [k, o] : it->second)
+            merged[k] = {o.row, o.ts};
+    std::vector<tree_change> cv;
+    for (auto& [k, p] : merged)
+        cv.push_back({k, p.first ? &*p.first : nullptr, p.second});
+    page_no new_catalog = catalog;
+    if (!btree::apply(*m_pool, catalog, cv, lsn, new_catalog, why))
+        return false;
+    out = root{new_catalog, last_ts, lsn};
+    return true;
+}
+
+void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool, std::vector<uint64_t>)> done)
+{
+    if (!m_broken.empty() || commits.empty())
+    {
+        done(m_broken.empty(), {});
+        return;
+    }
+    auto j = std::make_shared<job>();
+    j->ts.resize(commits.size());
+    for (uint64_t& t : j->ts)
+        t = m_next_ts++;
+    std::string why;
+    j->lsn = m_wal.append(encode_bundle(commits, j->ts.front()), why);
+    if (!j->lsn)
+    {
+        m_broken = why;
+        done(false, {});
+        return;
+    }
+    for (size_t i = 0; i < commits.size(); ++i)
+        for (const change& x : commits[i].changes)
+            m_inflight[inflight_key(x.tree, x.key)] = j->ts[i];
+    j->commits = std::move(commits);
+    j->done = std::move(done);
+    m_jobs.push_back(j);
+    if (!m_opts.sync_each_commit)
+        j->durable = true;
+    else
+        m_wal.when_durable([this, j, alive = std::weak_ptr<bool>(m_alive)](bool ok) {
+            if (!alive.lock())
+                return;
+            if (!ok)
+            {
+                fail_all("the log could not be synced");
+                return;
+            }
+            j->durable = true;
+            pump();
+        });
+    pump();
+}
+
+void disk_store::fail_all(const std::string& why)
+{
+    if (m_broken.empty())
+        m_broken = why;
+    auto jobs = std::move(m_jobs);
+    m_jobs.clear();
+    for (auto& j : jobs)
+        if (j->done)
+            j->done(false, {});
+}
+
+void disk_store::pump()
+{
+    // Applied in log order, each on the one before it; brought in first where pages are missing.
+    for (size_t i = 0; i < m_jobs.size(); ++i)
+    {
+        auto& j = m_jobs[i];
+        if (j->applied)
+            continue;
+        root out;
+        std::vector<page_no> missing;
+        std::string why;
+        if (!apply_bundle(m_working, j->commits, j->ts, j->lsn, out, missing, why))
+        {
+            if (!why.empty())
+            {
+                fail_all(why);
+                return;
+            }
+            auto left = std::make_shared<size_t>(missing.size());
+            for (const page_no p : missing)
+                bring(p, [this, left] {
+                    if (--*left == 0)
+                        pump();
+                });
+            break;
+        }
+        j->applied = true;
+        j->after = out;
+        m_working = out;
+        j->replaced = m_pool->take_replaced();
+        j->version = m_next_version++;
+        for (const page_no p : m_pool->take_fresh())
+            note_born(p, j->version);
+    }
+    // Published from the front, each once it is applied and on the disk; answered after, as an answer may commit.
+    std::vector<std::shared_ptr<job>> answered;
+    while (!m_jobs.empty() && m_jobs.front()->applied && m_jobs.front()->durable)
+    {
+        auto j = m_jobs.front();
+        m_jobs.pop_front();
+        m_versions->publish(j->after, std::move(j->replaced));
+        for (size_t i = 0; i < j->commits.size(); ++i)
+            for (const change& x : j->commits[i].changes)
+                if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
+                    it != m_inflight.end() && it->second == j->ts[i])
+                    m_inflight.erase(it);
+        m_commits += j->commits.size();
+        answered.push_back(std::move(j));
+    }
+    std::vector<page_no> freed;
+    m_versions->collect(freed);
+    if (!freed.empty())
+        m_pool->release(freed);
+    for (auto& j : answered)
+        if (j->done)
+            j->done(true, j->ts);
+}
+
+void disk_store::tick()
+{
+    if (!m_pool)
+        return;
+    // Dirty pages over the bound are written early, then evicted: their numbers are free in every durable control
+    // (8.3a), so a page on the disk before its checkpoint harms nothing.
+    if (const size_t over = m_pool->trim())
+    {
+        const std::vector<page_no> d = m_pool->dirty();
+        auto left = std::make_shared<size_t>(std::min(over, d.size()) + 1);
+        const auto one = [this, left, alive = std::weak_ptr<bool>(m_alive)](bool) {
+            if (alive.lock() && --*left == 0)
+                m_pool->trim();
+        };
+        for (size_t i = 0; i < over && i < d.size(); ++i)
+            m_pool->write(d[i], one);
+        one(true);
+    }
+    if (!m_opts.sync_each_commit)
+        m_wal.sync_soon();
+    if (!m_ckpt_running && m_broken.empty() &&
+        (m_wal.end() - m_ckpt_lsn > m_opts.checkpoint_bytes ||
+         (m_opts.checkpoint_dirty_share &&
+          m_pool->dirty_count() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share)))
+        checkpoint([](bool) {});
+}
+
+void disk_store::checkpoint(std::function<void(bool)> done)
+{
+    if (m_ckpt_running || !m_broken.empty())
+    {
+        done(false);
+        return;
+    }
+    m_ckpt_running = true;
+    std::string why;
+    if (!m_wal.rotate(why))
+    {
+        m_ckpt_running = false;
+        m_broken = why;
+        done(false);
+        return;
+    }
+    // The published state now; what bundles add meanwhile is written too, harmlessly, at places it does not reach.
+    const uint64_t version = m_versions->current_version();
+    const root at = m_versions->current();
+    auto pages = std::make_shared<std::vector<page_no>>(m_pool->dirty());
+    auto left = std::make_shared<size_t>(pages->size() + 1);
+    auto ok = std::make_shared<bool>(true);
+    auto finish = [this, version, at, done, ok, alive = std::weak_ptr<bool>(m_alive)]() {
+        if (!alive.lock())
+            return;
+        m_pool->sync([this, version, at, done, ok, alive](bool synced) {
+            if (!alive.lock())
+                return;
+            std::string w;
+            bool good = *ok && synced;
+            if (good)
+            {
+                // Free in `control`: what is free now, what newer versions made, what versions up to it replaced
+                // and readers still hold -- none of it reached from the root it records.
+                control c;
+                c.at = at;
+                c.file_pages = m_pool->file_pages();
+                c.next_tree = m_next_tree;
+                c.free = m_pool->free_pages();
+                for (const auto& [p, born] : m_born)
+                    if (born > version)
+                        c.free.push_back(p);
+                m_versions->held_upto(version, c.free);
+                good = write_control(m_control_path, c, w);
+            }
+            if (good)
+            {
+                m_versions->checkpointed(version);
+                m_wal.drop_before(at.lsn);
+                m_ckpt_lsn = at.lsn;
+                for (auto it = m_born.begin(); it != m_born.end();)
+                    it = it->second <= version ? m_born.erase(it) : std::next(it);
+                std::vector<page_no> freed;
+                m_versions->collect(freed);
+                if (!freed.empty())
+                    m_pool->release(freed);
+                ++m_checkpoints;
+            }
+            else if (m_broken.empty())
+                m_broken = "a checkpoint failed" + (w.empty() ? std::string() : ": " + w);
+            m_ckpt_running = false;
+            done(good);
+        });
+    };
+    const auto one_done = [left, ok, finish](bool written) {
+        if (!written)
+            *ok = false;
+        if (--*left == 0)
+            finish();
+    };
+    for (const page_no p : *pages)
+        m_pool->write(p, one_done);
+    one_done(true);
+}
+
+}   // namespace socketley::sql::db

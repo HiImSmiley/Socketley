@@ -172,7 +172,7 @@ uint64_t wal::append(std::string_view bundle, std::string& why)
     m_end += persist::frame_head + bundle.size();
     m_flushed = m_end;
     m_sync.changed();
-    if (!m_io)
+    if (!m_io && !m_lazy)
     {
         const bool ok = ::fdatasync(m_journal.fd()) == 0;
         if (ok)
@@ -195,6 +195,17 @@ void wal::start_sync(std::function<void(bool)> done)
 {
     const uint64_t upto = m_flushed;
     const uint64_t gen = m_gen;
+    if (!m_io)
+    {
+        // No ring (recovery, tests): the sync is done here.
+        const bool ok = ::fdatasync(m_journal.fd()) == 0;
+        if (ok)
+            m_durable = std::max(m_durable, upto);
+        else
+            m_broken = true;
+        done(ok);
+        return;
+    }
     if (!m_io->sync(m_journal.fd(), true, [this, upto, gen, done](int64_t res) {
             if (gen != m_gen)
                 return;

@@ -1,0 +1,320 @@
+#include "db_buffer.h"
+
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+
+#include "../../shared/loop/file_io.h"
+
+namespace socketley::sql::db
+{
+
+buffer_pool::buffer_pool(size_t cache_bytes) : m_bound(std::max<size_t>(64, cache_bytes / page_size)) {}
+
+buffer_pool::~buffer_pool()
+{
+    *m_alive = false;
+    close();
+}
+
+bool buffer_pool::open(const std::string& path, uint32_t pages, std::vector<page_no> free, socketley::file_io* io,
+                       std::string& why)
+{
+    close();
+    m_fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+    if (m_fd < 0)
+    {
+        why = path + ": " + std::strerror(errno);
+        return false;
+    }
+    m_path = path;
+    m_io = io;
+    m_file_pages = pages;
+    // Taken from the back: the lowest numbers first, so the file stays short.
+    std::sort(free.begin(), free.end(), std::greater<>());
+    m_free = std::move(free);
+    return true;
+}
+
+void buffer_pool::close()
+{
+    m_map.clear();
+    m_clock.clear();
+    m_loading.clear();
+    m_dirty = 0;
+    if (m_fd >= 0)
+        ::close(m_fd);
+    m_fd = -1;
+}
+
+buffer_pool::slot* buffer_pool::find(page_no p)
+{
+    const auto it = m_map.find(p);
+    return it == m_map.end() ? nullptr : &it->second;
+}
+
+const char* buffer_pool::page(page_no p)
+{
+    slot* s = find(p);
+    if (!s)
+        return nullptr;
+    s->referenced = true;
+    return s->f->bytes;
+}
+
+char* buffer_pool::fresh(page_no& p)
+{
+    if (!m_free.empty())
+    {
+        p = m_free.back();
+        m_free.pop_back();
+    }
+    else
+        p = m_file_pages++;
+    slot& s = m_map[p];
+    if (!s.f)
+        s.f = std::make_unique<frame>();
+    if (!s.dirty)
+        ++m_dirty;
+    s.dirty = true;
+    s.referenced = true;
+    m_clock.push_back(p);
+    m_fresh.push_back(p);
+    return s.f->bytes;
+}
+
+void buffer_pool::replaced(page_no p)
+{
+    m_replaced.push_back(p);
+}
+
+std::vector<page_no> buffer_pool::take_replaced()
+{
+    std::vector<page_no> out;
+    out.swap(m_replaced);
+    return out;
+}
+
+std::vector<page_no> buffer_pool::take_fresh()
+{
+    std::vector<page_no> out;
+    out.swap(m_fresh);
+    return out;
+}
+
+void buffer_pool::release(const std::vector<page_no>& pages)
+{
+    for (const page_no p : pages)
+    {
+        if (const auto it = m_map.find(p); it != m_map.end())
+        {
+            if (it->second.dirty)
+                --m_dirty;
+            m_map.erase(it);
+        }
+        m_free.push_back(p);
+    }
+    std::sort(m_free.begin(), m_free.end(), std::greater<>());
+}
+
+bool buffer_pool::read_now(page_no p, std::string& why)
+{
+    auto f = std::make_unique<frame>();
+    size_t got = 0;
+    while (got < page_size)
+    {
+        const ssize_t n = ::pread(m_fd, f->bytes + got, page_size - got, static_cast<off_t>(uint64_t(p) * page_size + got));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+        {
+            why = "page " + std::to_string(p) + " could not be read: " + (n < 0 ? std::strerror(errno) : "short file");
+            return false;
+        }
+        got += static_cast<size_t>(n);
+    }
+    std::string bad;
+    if (!page_view(f->bytes).check(bad))
+    {
+        why = "page " + std::to_string(p) + " of " + m_path + " is damaged: " + bad;
+        return false;
+    }
+    slot& s = m_map[p];
+    s.f = std::move(f);
+    s.referenced = true;
+    m_clock.push_back(p);
+    ++m_reads;
+    return true;
+}
+
+void buffer_pool::fetch(page_no p, std::function<void(bool, const std::string&)> done)
+{
+    if (find(p))
+    {
+        done(true, {});
+        return;
+    }
+    if (!m_io)
+    {
+        std::string why;
+        const bool ok = read_now(p, why);
+        done(ok, why);
+        return;
+    }
+    auto& waiters = m_loading[p];
+    waiters.push_back(std::move(done));
+    if (waiters.size() > 1)
+        return;
+    auto f = std::shared_ptr<frame>(new frame);
+    const auto finish = [this, p, alive = std::weak_ptr<bool>(m_alive), f](int64_t res) {
+        if (!alive.lock())
+            return;
+        std::string why;
+        bool ok = res == static_cast<int64_t>(page_size);
+        if (!ok)
+            why = "page " + std::to_string(p) + " could not be read: " + (res < 0 ? std::strerror(int(-res)) : "short file");
+        else if (std::string bad; !page_view(f->bytes).check(bad))
+        {
+            ok = false;
+            why = "page " + std::to_string(p) + " of " + m_path + " is damaged: " + bad;
+        }
+        if (ok && !find(p))
+        {
+            slot& s = m_map[p];
+            s.f = std::make_unique<frame>();
+            std::memcpy(s.f->bytes, f->bytes, page_size);
+            s.referenced = true;
+            m_clock.push_back(p);
+            ++m_reads;
+        }
+        auto ws = std::move(m_loading[p]);
+        m_loading.erase(p);
+        for (auto& w : ws)
+            w(ok, why);
+    };
+    if (!m_io->pread(m_fd, f->bytes, static_cast<uint32_t>(page_size), uint64_t(p) * page_size, finish))
+        finish(-EIO);
+}
+
+std::vector<page_no> buffer_pool::dirty() const
+{
+    std::vector<page_no> out;
+    out.reserve(m_dirty);
+    for (const auto& [p, s] : m_map)
+        if (s.dirty)
+            out.push_back(p);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool buffer_pool::write_now(page_no p)
+{
+    slot* s = find(p);
+    if (!s)
+        return true;
+    size_t done = 0;
+    while (done < page_size)
+    {
+        const ssize_t n = ::pwrite(m_fd, s->f->bytes + done, page_size - done,
+                                   static_cast<off_t>(uint64_t(p) * page_size + done));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            return false;
+        done += static_cast<size_t>(n);
+    }
+    if (s->dirty)
+        --m_dirty;
+    s->dirty = false;
+    return true;
+}
+
+void buffer_pool::write(page_no p, std::function<void(bool)> done)
+{
+    if (!m_io)
+    {
+        done(write_now(p));
+        return;
+    }
+    slot* s = find(p);
+    if (!s || !s->dirty)
+    {
+        done(true);
+        return;
+    }
+    // The bytes go from a copy, so a release while the write is in flight frees nothing the ring still reads.
+    auto copy = std::shared_ptr<frame>(new frame);
+    std::memcpy(copy->bytes, s->f->bytes, page_size);
+    const auto finish = [this, p, copy, alive = std::weak_ptr<bool>(m_alive), done](int64_t res) {
+        if (!alive.lock())
+            return;
+        const bool ok = res == static_cast<int64_t>(page_size);
+        if (ok)
+            if (slot* x = find(p); x && x->dirty && std::memcmp(x->f->bytes, copy->bytes, page_size) == 0)
+            {
+                x->dirty = false;
+                --m_dirty;
+            }
+        done(ok);
+    };
+    if (!m_io->pwrite(m_fd, copy->bytes, static_cast<uint32_t>(page_size), uint64_t(p) * page_size, finish))
+        finish(-EIO);
+}
+
+void buffer_pool::sync(std::function<void(bool)> done)
+{
+    if (!m_io)
+    {
+        done(::fdatasync(m_fd) == 0);
+        return;
+    }
+    if (!m_io->sync(m_fd, true, [done, alive = std::weak_ptr<bool>(m_alive)](int64_t res) {
+            if (alive.lock())
+                done(res >= 0);
+        }))
+        done(false);
+}
+
+size_t buffer_pool::trim()
+{
+    // Entries of pages gone (released, evicted) are dropped from the clock as the hand passes them.
+    size_t passes = 0;
+    while (m_map.size() > m_bound && !m_clock.empty() && passes < 2 * m_clock.size() + 2)
+    {
+        if (m_hand >= m_clock.size())
+            m_hand = 0;
+        const page_no p = m_clock[m_hand];
+        slot* s = find(p);
+        if (!s)
+        {
+            m_clock[m_hand] = m_clock.back();
+            m_clock.pop_back();
+            continue;
+        }
+        ++passes;
+        if (s->dirty || s->referenced)
+        {
+            s->referenced = false;
+            ++m_hand;
+            continue;
+        }
+        m_map.erase(p);
+        ++m_evictions;
+        m_clock[m_hand] = m_clock.back();
+        m_clock.pop_back();
+    }
+    // The clock is kept no larger than twice what is resident, so released pages do not pile up in it.
+    if (m_clock.size() > 2 * m_map.size() + 64)
+    {
+        m_clock.clear();
+        for (const auto& [p, s] : m_map)
+            m_clock.push_back(p);
+        m_hand = 0;
+    }
+    return m_map.size() > m_bound ? std::min(m_dirty, m_map.size() - m_bound) : 0;
+}
+
+}   // namespace socketley::sql::db
