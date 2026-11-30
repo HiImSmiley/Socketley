@@ -218,7 +218,10 @@ struct row_out final : sink
                     std::string s;
                     to_text(b.cols[c].type, b.cols[c].values[r], s, tz);
                     if (b.cols[c].type.oid == types::regclass && cat)
-                        s = relation_name(*cat, static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10)), std::move(s));
+                    {
+                        const oid id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
+                        s = relation_name(*cat, id, std::move(s));
+                    }
                     row[c] = std::move(s);
                 }
             if (full())
