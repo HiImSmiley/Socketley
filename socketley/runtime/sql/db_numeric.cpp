@@ -236,7 +236,8 @@ bool numeric::parse(std::string_view s, numeric& out, bool* overflow)
         for (size_t k = 2; k < body.size(); ++k)
         {
             const char c = body[k];
-            if (c == '_' && any && k + 1 < body.size() && body[k + 1] != '_')
+            // An underscore between digits or right after the prefix, a digit after it.
+            if (c == '_' && k + 1 < body.size() && body[k + 1] != '_')
                 continue;
             const int d = std::isdigit(static_cast<unsigned char>(c)) ? c - '0'
                         : (std::tolower(static_cast<unsigned char>(c)) >= 'a' && std::tolower(static_cast<unsigned char>(c)) <= 'f')
@@ -598,9 +599,18 @@ numeric numeric::rescale(int32_t scale, bool round) const
 }
 
 // The scale held to NUMERIC_MAX_RESULT_SCALE either way, as Postgres' numeric_round and numeric_trunc hold it.
-numeric numeric::round(int32_t scale) const { return rescale(std::clamp(scale, -2000, 2000), true); }
+// numeric_round's bounds: one digit past the largest weight, and the largest display scale.
+numeric numeric::round(int32_t scale) const { return rescale(std::clamp(scale, -max_weight_digits - 1, max_dscale), true); }
 
-numeric numeric::trunc(int32_t scale) const { return rescale(std::clamp(scale, -2000, 2000), false); }
+bool numeric::overflows() const
+{
+    if (!finite() || zero() || static_cast<int64_t>(m_mag.size()) * 9 - m_scale <= max_weight_digits)
+        return false;
+    const std::string d = to_digits(m_mag);
+    return static_cast<int64_t>(d.size()) - m_scale > max_weight_digits;
+}
+
+numeric numeric::trunc(int32_t scale) const { return rescale(std::clamp(scale, -max_weight_digits - 1, max_dscale), false); }
 
 numeric numeric::ceil() const
 {

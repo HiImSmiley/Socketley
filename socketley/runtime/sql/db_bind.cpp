@@ -278,6 +278,10 @@ struct from_binder
                     e.names.push_back(te.name);
                     e.types.push_back(te.e->type);
                 }
+            if (s.alias.columns.size() > e.names.size())
+                return b.fail("42P10", "table \"" + (s.alias.present() ? s.alias.name : std::string("unnamed_subquery")) +
+                                           "\" has " + std::to_string(e.names.size()) + " columns available but " +
+                                           std::to_string(s.alias.columns.size()) + " columns specified", f.loc);
             for (size_t i = 0; i < s.alias.columns.size() && i < e.names.size(); ++i)
                 e.names[i] = s.alias.columns[i];
             out = add(std::move(e));

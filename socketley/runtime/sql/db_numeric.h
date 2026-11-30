@@ -54,6 +54,8 @@ public:
     // round(n, s) and trunc(n, s); a negative scale rounds left of the point.
     numeric round(int32_t scale) const;
     numeric trunc(int32_t scale) const;
+    // More digits before the point than Postgres' numeric holds (a round up can make one).
+    bool overflows() const;
     numeric ceil() const;
     numeric floor() const;
     int sign() const;
@@ -65,6 +67,10 @@ public:
     static bool exp(const numeric& x, numeric& out, std::string& state, std::string& msg);
     static bool ln(const numeric& x, numeric& out, std::string& state, std::string& msg);
     static bool log(const numeric& base, const numeric& x, numeric& out, std::string& state, std::string& msg);
+
+    // numeric_stddev_internal over N, sum(x) and sum(x*x): the variance (or with `root` its square root), the
+    // sample's when `sample`, zero where rounding leaves the numerator at or below it.
+    static numeric variance(const numeric& n, const numeric& sum_x, const numeric& sum_x2, bool sample, bool root);
 
     // numeric(p, s): rounded to s, then refused past p digits (22003 with Postgres' detail in `why`).
     bool apply_typmod(int precision, int scale, std::string& why);

@@ -1,0 +1,828 @@
+// Mathematics past the core operators (plan sqldb_P61 6.3), as Postgres 18's int.c, int8.c, float.c and numeric.c
+// answer them: gcd, lcm, factorial, div, the scale functions, width_bucket, the hyperbolic, gamma, error and degree
+// functions, and the variance and standard deviation aggregates.
+#include <cerrno>
+#include <cmath>
+#include <cstring>
+#include <limits>
+
+#include "../../shared/sql/sql_parse.h"
+#include "db_funcs_registry.h"
+
+namespace socketley::sql::db::fn
+{
+
+namespace
+{
+
+bool out_of_range(db_error& e, const char* msg = "integer out of range")
+{
+    e = err("22003", msg);
+    return false;
+}
+
+bool overflow(db_error& e) { return out_of_range(e, "value out of range: overflow"); }
+bool underflow(db_error& e) { return out_of_range(e, "value out of range: underflow"); }
+bool input_range(db_error& e) { return out_of_range(e, "input is out of range"); }
+
+// int4gcd_internal and int8gcd_internal: Euclid over negative values, so the minimum survives until it cannot.
+template <class I>
+bool gcd_of(I a1, I a2, I& out, db_error& e)
+{
+    const char* const msg = sizeof(I) == 4 ? "integer out of range" : "bigint out of range";
+    constexpr I lo = std::numeric_limits<I>::min();
+    const I n1 = a1 < 0 ? a1 : static_cast<I>(-a1);
+    const I n2 = a2 < 0 ? a2 : static_cast<I>(-a2);
+    if (n1 > n2)
+        std::swap(a1, a2);
+    if (a1 == lo)
+    {
+        if (a2 == 0 || a2 == lo)
+            return out_of_range(e, msg);
+        if (a2 == -1)
+            return out = 1, true;
+    }
+    while (a2 != 0)
+    {
+        const I t = a2;
+        a2 = static_cast<I>(a1 % a2);
+        a1 = t;
+    }
+    out = a1 < 0 ? static_cast<I>(-a1) : a1;
+    return true;
+}
+
+template <class I>
+I arg_of(const datum& d)
+{
+    if constexpr (sizeof(I) == 4)
+        return d.i32;
+    else
+        return d.i64;
+}
+
+template <class I>
+void put(datum& o, I v)
+{
+    if constexpr (sizeof(I) == 4)
+        o.i32 = v;
+    else
+        o.i64 = v;
+}
+
+template <class I>
+ROW_FN(gcd_int)
+{
+    UNUSED_ROW;
+    I r = 0;
+    if (!gcd_of<I>(arg_of<I>(a[0]), arg_of<I>(a[1]), r, e))
+        return false;
+    put<I>(o, r);
+    return true;
+}
+
+template <class I>
+ROW_FN(lcm_int)
+{
+    UNUSED_ROW;
+    const char* const msg = sizeof(I) == 4 ? "integer out of range" : "bigint out of range";
+    I a1 = arg_of<I>(a[0]);
+    const I a2 = arg_of<I>(a[1]);
+    if (a1 == 0 || a2 == 0)
+        return put<I>(o, 0), true;
+    I g = 0;
+    if (!gcd_of<I>(a1, a2, g, e))
+        return false;
+    a1 = static_cast<I>(a1 / g);
+    I r = 0;
+    if (__builtin_mul_overflow(a1, a2, &r) || r == std::numeric_limits<I>::min())
+        return out_of_range(e, msg);
+    put<I>(o, r < 0 ? static_cast<I>(-r) : r);
+    return true;
+}
+
+// gcd_var: Euclid by mod, the result positive at the larger display scale.
+numeric gcd_num(const numeric& x, const numeric& y)
+{
+    const int32_t sc = std::max(x.scale(), y.scale());
+    numeric a = x.abs(), b = y.abs();
+    if (a.compare(b) < 0)
+        std::swap(a, b);
+    while (!b.zero())
+    {
+        numeric m;
+        numeric::mod(a, b, m);
+        a = std::move(b);
+        b = std::move(m);
+    }
+    return a.abs().round(sc);
+}
+
+ROW_FN(gcd_numeric)
+{
+    UNUSED_ROW;
+    const numeric& x = *a[0].num;
+    const numeric& y = *a[1].num;
+    numeric nan;
+    numeric::parse("NaN", nan);
+    o.num = cx.out->own(!x.finite() || !y.finite() ? nan : gcd_num(x, y));
+    return true;
+}
+
+ROW_FN(lcm_numeric)
+{
+    UNUSED_ROW;
+    const numeric& x = *a[0].num;
+    const numeric& y = *a[1].num;
+    if (!x.finite() || !y.finite())
+    {
+        numeric nan;
+        numeric::parse("NaN", nan);
+        o.num = cx.out->own(std::move(nan));
+        return true;
+    }
+    const int32_t sc = std::max(x.scale(), y.scale());
+    if (x.zero() || y.zero())
+    {
+        o.num = cx.out->own(numeric::from_int(0).round(sc));
+        return true;
+    }
+    numeric q;
+    numeric::div_trunc(x, gcd_num(x, y), 0, q);
+    o.num = cx.out->own(numeric::mul(y, q).round(y.scale()).abs().round(sc));
+    return true;
+}
+
+ROW_FN(numeric_inc_fn)
+{
+    UNUSED_ROW;
+    o.num = cx.out->own(numeric::add(*a[0].num, numeric::from_int(1)));
+    return true;
+}
+
+ROW_FN(factorial_fn)
+{
+    UNUSED_ROW;
+    int64_t v = a[0].i64;
+    if (v < 0)
+        return out_of_range(e, "factorial of a negative number is undefined");
+    if (v > 32177)
+        return out_of_range(e, "value overflows numeric format");
+    numeric r = numeric::from_int(v <= 1 ? 1 : v);
+    for (--v; v > 1; --v)
+        r = numeric::mul(r, numeric::from_int(v));
+    o.num = cx.out->own(std::move(r));
+    return true;
+}
+
+// numeric_div_trunc: the quotient truncated to an integer, the infinities as their signs say.
+ROW_FN(div_numeric)
+{
+    UNUSED_ROW;
+    const numeric& x = *a[0].num;
+    const numeric& y = *a[1].num;
+    numeric r;
+    if (x.what() == numeric::kind::nan || y.what() == numeric::kind::nan || (!x.finite() && !y.finite()))
+        numeric::parse("NaN", r);
+    else if (!x.finite())
+    {
+        if (y.zero())
+        {
+            e = err("22012", "division by zero");
+            return false;
+        }
+        numeric::parse(x.negative() != y.negative() ? "-Infinity" : "Infinity", r);
+    }
+    else if (!y.finite())
+        r = numeric::from_int(0);
+    else if (!numeric::div_trunc(x, y, 0, r))
+    {
+        e = err("22012", "division by zero");
+        return false;
+    }
+    o.num = cx.out->own(std::move(r));
+    return true;
+}
+
+// The fewest digits after the point that keep the value.
+int32_t min_scale_of(const numeric& v)
+{
+    const std::string t = v.text();
+    const size_t dot = t.find('.');
+    if (dot == std::string::npos)
+        return 0;
+    size_t end = t.size();
+    while (end > dot + 1 && t[end - 1] == '0')
+        --end;
+    return static_cast<int32_t>(end - dot - 1);
+}
+
+ROW_FN(scale_fn)
+{
+    UNUSED_ROW;
+    if (!a[0].num->finite())
+        return on = true, true;
+    o.i32 = a[0].num->scale();
+    return true;
+}
+
+ROW_FN(min_scale_fn)
+{
+    UNUSED_ROW;
+    if (!a[0].num->finite())
+        return on = true, true;
+    o.i32 = min_scale_of(*a[0].num);
+    return true;
+}
+
+ROW_FN(trim_scale_fn)
+{
+    UNUSED_ROW;
+    const numeric& v = *a[0].num;
+    o.num = cx.out->own(v.finite() ? v.round(min_scale_of(v)) : numeric(v));
+    return true;
+}
+
+bool bucket_error(db_error& e, const char* msg)
+{
+    e = err("2201G", msg);
+    return false;
+}
+
+ROW_FN(width_bucket_float8)
+{
+    UNUSED_ROW;
+    const double op = a[0].f64, b1 = a[1].f64, b2 = a[2].f64;
+    const int32_t count = a[3].i32;
+    if (count <= 0)
+        return bucket_error(e, "count must be greater than zero");
+    if (std::isnan(op) || std::isnan(b1) || std::isnan(b2))
+        return bucket_error(e, "operand, lower bound, and upper bound cannot be NaN");
+    if (std::isinf(b1) || std::isinf(b2))
+        return bucket_error(e, "lower and upper bounds must be finite");
+    if (b1 == b2)
+        return bucket_error(e, "lower bound cannot equal upper bound");
+    const bool up = b1 < b2;
+    int32_t r = 0;
+    if (up ? op < b1 : op > b1)
+        r = 0;
+    else if (up ? op >= b2 : op <= b2)
+    {
+        if (__builtin_add_overflow(count, 1, &r))
+            return out_of_range(e);
+    }
+    else
+    {
+        double f = up ? (op - b1) / (b2 - b1) : (b1 - op) / (b1 - b2);
+        if (std::isinf(up ? b2 - b1 : b1 - b2))
+            f = up ? (op / 2 - b1 / 2) / (b2 / 2 - b1 / 2) : (b1 / 2 - op / 2) / (b1 / 2 - b2 / 2);
+        r = static_cast<int32_t>(count * f);
+        if (r >= count)
+            r = count - 1;
+        ++r;
+    }
+    o.i32 = r;
+    return true;
+}
+
+ROW_FN(width_bucket_numeric)
+{
+    UNUSED_ROW;
+    const numeric& op = *a[0].num;
+    const numeric& b1 = *a[1].num;
+    const numeric& b2 = *a[2].num;
+    const int32_t count = a[3].i32;
+    if (count <= 0)
+        return bucket_error(e, "count must be greater than zero");
+    const auto nan = [](const numeric& v) { return v.what() == numeric::kind::nan; };
+    if (nan(op) || nan(b1) || nan(b2))
+        return bucket_error(e, "operand, lower bound, and upper bound cannot be NaN");
+    if (!b1.finite() || !b2.finite())
+        return bucket_error(e, "lower and upper bounds must be finite");
+    const int c = b1.compare(b2);
+    if (c == 0)
+        return bucket_error(e, "lower bound cannot equal upper bound");
+    int64_t r = 0;
+    if (c < 0 ? op.compare(b1) < 0 : op.compare(b1) > 0)
+        r = 0;
+    else if (c < 0 ? op.compare(b2) >= 0 : op.compare(b2) <= 0)
+        r = static_cast<int64_t>(count) + 1;
+    else
+    {
+        // compute_bucket: (operand - bound1) * count / (bound2 - bound1), truncated, plus one.
+        numeric q;
+        numeric::div_trunc(numeric::mul(numeric::sub(op, b1), numeric::from_int(count)), numeric::sub(b2, b1), 0, q);
+        q.to_int64(r);
+        ++r;
+    }
+    if (r > INT32_MAX)
+        return out_of_range(e);
+    o.i32 = static_cast<int32_t>(r);
+    return true;
+}
+
+// ── floats ──────────────────────────────────────────────────────────────────
+
+template <int K>   // 0 sinh, 1 cosh, 2 tanh, 3 asinh, 4 acosh, 5 atanh, 6 erf, 7 erfc, 8 lgamma, 9 gamma
+ROW_FN(float_fn)
+{
+    UNUSED_ROW;
+    const double x = a[0].f64;
+    double r = 0;
+    errno = 0;
+    switch (K)
+    {
+    case 0:
+        r = std::sinh(x);
+        if (errno == ERANGE)
+            r = x < 0 ? -HUGE_VAL : HUGE_VAL;
+        break;
+    case 1:
+        r = std::cosh(x);
+        if (errno == ERANGE)
+            r = HUGE_VAL;
+        if (r == 0.0)
+            return underflow(e);
+        break;
+    case 2:
+        r = std::tanh(x);
+        if (std::isinf(r))
+            return overflow(e);
+        break;
+    case 3: r = std::asinh(x); break;
+    case 4:
+        if (x < 1.0)
+            return input_range(e);
+        r = std::acosh(x);
+        break;
+    case 5:
+        if (x < -1.0 || x > 1.0)
+            return input_range(e);
+        r = x == -1.0 ? -HUGE_VAL : x == 1.0 ? HUGE_VAL : std::atanh(x);
+        break;
+    case 6:
+    case 7:
+        r = K == 6 ? std::erf(x) : std::erfc(x);
+        if (std::isinf(r))
+            return overflow(e);
+        break;
+    case 8:
+        r = std::lgamma(x);
+        if (errno == ERANGE || (std::isinf(r) && !std::isinf(x)))
+            return overflow(e);
+        break;
+    case 9:
+        if (std::isnan(x))
+            r = x;
+        else if (std::isinf(x))
+        {
+            if (x < 0)
+                return overflow(e);
+            r = x;
+        }
+        else
+        {
+            r = std::tgamma(x);
+            if (errno != 0 || std::isinf(r) || std::isnan(r))
+                return r != 0.0 ? overflow(e) : underflow(e);
+            if (r == 0.0)
+                return underflow(e);
+        }
+        break;
+    }
+    o.f64 = r;
+    return true;
+}
+
+// The degree functions, exact at the multiples of 30 and 45 degrees as Postgres' sind_q1 and cosd_q1 make them.
+constexpr double radians_per_degree = 0.0174532925199432957692;
+
+struct degree_constants
+{
+    double sin_30, one_minus_cos_60, asin_0_5, acos_0_5, atan_1_0, tan_45, cot_45;
+};
+
+double sind_0_to_30(const degree_constants& k, double x)
+{
+    const volatile double s = std::sin(x * radians_per_degree);
+    return (s / k.sin_30) / 2.0;
+}
+
+double cosd_0_to_60(const degree_constants& k, double x)
+{
+    const volatile double c = 1.0 - std::cos(x * radians_per_degree);
+    return 1.0 - (c / k.one_minus_cos_60) / 2.0;
+}
+
+double sind_q1(const degree_constants& k, double x) { return x <= 30.0 ? sind_0_to_30(k, x) : cosd_0_to_60(k, 90.0 - x); }
+double cosd_q1(const degree_constants& k, double x) { return x <= 60.0 ? cosd_0_to_60(k, x) : sind_0_to_30(k, 90.0 - x); }
+
+const degree_constants& degrees()
+{
+    static const degree_constants k = [] {
+        // Through volatile, so the compiler folds none of them differently from the run-time values.
+        volatile double thirty = 30.0, sixty = 60.0, half = 0.5, one = 1.0, forty_five = 45.0;
+        degree_constants c{};
+        c.sin_30 = std::sin(thirty * radians_per_degree);
+        c.one_minus_cos_60 = 1.0 - std::cos(sixty * radians_per_degree);
+        c.asin_0_5 = std::asin(half);
+        c.acos_0_5 = std::acos(half);
+        c.atan_1_0 = std::atan(one);
+        c.tan_45 = sind_q1(c, forty_five) / cosd_q1(c, forty_five);
+        c.cot_45 = cosd_q1(c, forty_five) / sind_q1(c, forty_five);
+        return c;
+    }();
+    return k;
+}
+
+double asind_q1(const degree_constants& k, double x)
+{
+    if (x <= 0.5)
+    {
+        const volatile double s = std::asin(x);
+        return (s / k.asin_0_5) * 30.0;
+    }
+    const volatile double c = std::acos(x);
+    return 90.0 - (c / k.acos_0_5) * 60.0;
+}
+
+double acosd_q1(const degree_constants& k, double x)
+{
+    if (x <= 0.5)
+    {
+        const volatile double s = std::asin(x);
+        return 90.0 - (s / k.asin_0_5) * 30.0;
+    }
+    const volatile double c = std::acos(x);
+    return (c / k.acos_0_5) * 60.0;
+}
+
+template <int K>   // 0 sind, 1 cosd, 2 tand, 3 cotd
+ROW_FN(degree_fn)
+{
+    UNUSED_ROW;
+    double x = a[0].f64;
+    if (std::isnan(x))
+        return o.f64 = x, true;
+    if (std::isinf(x))
+        return input_range(e);
+    const degree_constants& k = degrees();
+    int sign = 1;
+    x = std::fmod(x, 360.0);
+    if (x < 0.0)
+    {
+        x = -x;
+        if (K != 1)
+            sign = -sign;
+    }
+    if (x > 180.0)
+    {
+        x = 360.0 - x;
+        if (K != 1)
+            sign = -sign;
+    }
+    if (x > 90.0)
+    {
+        x = 180.0 - x;
+        if (K != 0)
+            sign = -sign;
+    }
+    double r = 0;
+    if (K == 0)
+        r = sign * sind_q1(k, x);
+    else if (K == 1)
+        r = sign * cosd_q1(k, x);
+    else
+    {
+        const volatile double t = K == 2 ? sind_q1(k, x) / cosd_q1(k, x) : cosd_q1(k, x) / sind_q1(k, x);
+        r = sign * (t / (K == 2 ? k.tan_45 : k.cot_45));
+        if (r == 0.0)
+            r = 0.0;
+    }
+    if (K < 2 && std::isinf(r))
+        return overflow(e);
+    o.f64 = r;
+    return true;
+}
+
+template <int K>   // 0 asind, 1 acosd, 2 atand
+ROW_FN(arc_degree_fn)
+{
+    UNUSED_ROW;
+    const double x = a[0].f64;
+    if (std::isnan(x))
+        return o.f64 = x, true;
+    const degree_constants& k = degrees();
+    double r = 0;
+    if (K == 2)
+    {
+        const volatile double t = std::atan(x);
+        r = (t / k.atan_1_0) * 45.0;
+    }
+    else
+    {
+        if (x < -1.0 || x > 1.0)
+            return input_range(e);
+        if (K == 0)
+            r = x >= 0.0 ? asind_q1(k, x) : -asind_q1(k, -x);
+        else
+            r = x >= 0.0 ? acosd_q1(k, x) : 90.0 + asind_q1(k, -x);
+    }
+    if (std::isinf(r))
+        return overflow(e);
+    o.f64 = r;
+    return true;
+}
+
+ROW_FN(atan2d_fn)
+{
+    UNUSED_ROW;
+    const double y = a[0].f64, x = a[1].f64;
+    if (std::isnan(y) || std::isnan(x))
+        return o.f64 = std::nan(""), true;
+    const volatile double t = std::atan2(y, x);
+    const double r = (t / degrees().atan_1_0) * 45.0;
+    if (std::isinf(r))
+        return overflow(e);
+    o.f64 = r;
+    return true;
+}
+
+// ── variance and standard deviation ─────────────────────────────────────────
+
+// float8_accum: N, Sx and Sxx by Youngs and Cramer, Sxx NaN once an infinity or NaN came in.
+template <type_oid T>
+ROW_FN(float_var_step)
+{
+    UNUSED_ROW;
+    double t[3] = {0, 0, 0};
+    if (!n[0])
+        std::memcpy(t, a[0].s.p, sizeof t);
+    const double v = T == types::float4 ? a[1].f32 : a[1].f64;
+    const double prev_n = t[0], prev_sx = t[1];
+    double N = t[0] + 1.0, Sx = t[1] + v, Sxx = t[2];
+    if (prev_n > 0.0)
+    {
+        const double tmp = v * N - Sx;
+        Sxx += tmp * tmp / (N * prev_n);
+        if (std::isinf(Sx) || std::isinf(Sxx))
+        {
+            if (!std::isinf(prev_sx) && !std::isinf(v))
+                return overflow(e);
+            Sxx = std::nan("");
+        }
+    }
+    else if (std::isnan(v) || std::isinf(v))
+        Sxx = std::nan("");
+    const double r[3] = {N, Sx, Sxx};
+    o.s = cx.out->own(std::string(reinterpret_cast<const char*>(r), sizeof r));
+    return true;
+}
+
+template <bool SAMPLE, bool ROOT>
+ROW_FN(float_var_final)
+{
+    UNUSED_ROW;
+    double t[3];
+    std::memcpy(t, a[0].s.p, sizeof t);
+    if (SAMPLE ? t[0] <= 1.0 : t[0] == 0.0)
+        return on = true, true;
+    const double v = t[2] / (SAMPLE ? t[0] - 1.0 : t[0]);
+    o.f64 = ROOT ? std::sqrt(v) : v;
+    return true;
+}
+
+// do_numeric_accum's state: N, the NaN and infinity counts, then sum(x) and sum(x*x) as numeric text.
+struct num_var_state
+{
+    int64_t n{0}, nan{0}, pinf{0}, ninf{0};
+    numeric sx, sx2;
+};
+
+num_var_state read_state(const datum& d)
+{
+    num_var_state s;
+    std::memcpy(&s.n, d.s.p, 8);
+    std::memcpy(&s.nan, d.s.p + 8, 8);
+    std::memcpy(&s.pinf, d.s.p + 16, 8);
+    std::memcpy(&s.ninf, d.s.p + 24, 8);
+    uint32_t l = 0;
+    std::memcpy(&l, d.s.p + 32, 4);
+    numeric::parse(std::string_view(d.s.p + 36, l), s.sx);
+    numeric::parse(std::string_view(d.s.p + 36 + l, d.s.n - 36 - l), s.sx2);
+    return s;
+}
+
+template <type_oid T>
+ROW_FN(num_var_step)
+{
+    UNUSED_ROW;
+    num_var_state s;
+    if (!n[0])
+        s = read_state(a[0]);
+    const numeric x = T == types::numeric ? *a[1].num
+                      : T == types::int2  ? numeric::from_int(a[1].i16)
+                      : T == types::int4  ? numeric::from_int(a[1].i32)
+                                          : numeric::from_int(a[1].i64);
+    switch (x.what())
+    {
+    case numeric::kind::nan: ++s.nan; break;
+    case numeric::kind::pos_inf: ++s.pinf; break;
+    case numeric::kind::neg_inf: ++s.ninf; break;
+    case numeric::kind::finite:
+        ++s.n;
+        s.sx = numeric::add(s.sx, x);
+        s.sx2 = numeric::add(s.sx2, numeric::mul(x, x));
+        break;
+    }
+    std::string out(36, '\0');
+    std::memcpy(out.data(), &s.n, 8);
+    std::memcpy(out.data() + 8, &s.nan, 8);
+    std::memcpy(out.data() + 16, &s.pinf, 8);
+    std::memcpy(out.data() + 24, &s.ninf, 8);
+    const std::string a1 = s.sx.text();
+    const auto l = static_cast<uint32_t>(a1.size());
+    std::memcpy(out.data() + 32, &l, 4);
+    out += a1;
+    out += s.sx2.text();
+    o.s = cx.out->own(std::move(out));
+    return true;
+}
+
+template <bool SAMPLE, bool ROOT>
+ROW_FN(num_var_final)
+{
+    UNUSED_ROW;
+    const num_var_state s = read_state(a[0]);
+    const int64_t total = s.n + s.nan + s.pinf + s.ninf;
+    if (total == 0 || (SAMPLE && total <= 1))
+        return on = true, true;
+    numeric r;
+    if (s.nan || s.pinf || s.ninf)
+        numeric::parse("NaN", r);
+    else
+        r = numeric::variance(numeric::from_int(s.n), s.sx, s.sx2, SAMPLE, ROOT);
+    o.num = cx.out->own(std::move(r));
+    return true;
+}
+
+ROW_FN(pg_input_is_valid_fn)
+{
+    UNUSED_ROW;
+    db_error input_err;
+    if (!input_check(sv(a[0]), sv(a[1]), &session_zone(cx), input_err, e))
+        return false;
+    o.b = !input_err;
+    return true;
+}
+
+ROW_FN(booleq_fn)
+{
+    UNUSED_ROW;
+    o.b = a[0].b == a[1].b;
+    return true;
+}
+
+ROW_FN(boolne_fn)
+{
+    UNUSED_ROW;
+    o.b = a[0].b != a[1].b;
+    return true;
+}
+
+}   // namespace
+
+void register_math(registry& g)
+{
+    using namespace types;
+    add_fn(g, "gcd", {int4, int4}, int4, gcd_int<int32_t>);
+    add_fn(g, "gcd", {int8, int8}, int8, gcd_int<int64_t>);
+    add_fn(g, "gcd", {types::numeric, types::numeric}, types::numeric, gcd_numeric);
+    add_fn(g, "lcm", {int4, int4}, int4, lcm_int<int32_t>);
+    add_fn(g, "lcm", {int8, int8}, int8, lcm_int<int64_t>);
+    add_fn(g, "lcm", {types::numeric, types::numeric}, types::numeric, lcm_numeric);
+    add_fn(g, "factorial", {int8}, types::numeric, factorial_fn);
+    add_fn(g, "numeric_inc", {types::numeric}, types::numeric, numeric_inc_fn);
+    add_fn(g, "div", {types::numeric, types::numeric}, types::numeric, div_numeric);
+    add_fn(g, "scale", {types::numeric}, int4, scale_fn);
+    add_fn(g, "min_scale", {types::numeric}, int4, min_scale_fn);
+    add_fn(g, "trim_scale", {types::numeric}, types::numeric, trim_scale_fn);
+    add_fn(g, "width_bucket", {float8, float8, float8, int4}, int4, width_bucket_float8);
+    add_fn(g, "width_bucket", {types::numeric, types::numeric, types::numeric, int4}, int4, width_bucket_numeric);
+    add_fn(g, "sinh", {float8}, float8, float_fn<0>);
+    add_fn(g, "cosh", {float8}, float8, float_fn<1>);
+    add_fn(g, "tanh", {float8}, float8, float_fn<2>);
+    add_fn(g, "asinh", {float8}, float8, float_fn<3>);
+    add_fn(g, "acosh", {float8}, float8, float_fn<4>);
+    add_fn(g, "atanh", {float8}, float8, float_fn<5>);
+    add_fn(g, "erf", {float8}, float8, float_fn<6>);
+    add_fn(g, "erfc", {float8}, float8, float_fn<7>);
+    add_fn(g, "lgamma", {float8}, float8, float_fn<8>);
+    add_fn(g, "gamma", {float8}, float8, float_fn<9>);
+    add_fn(g, "sind", {float8}, float8, degree_fn<0>);
+    add_fn(g, "cosd", {float8}, float8, degree_fn<1>);
+    add_fn(g, "tand", {float8}, float8, degree_fn<2>);
+    add_fn(g, "cotd", {float8}, float8, degree_fn<3>);
+    add_fn(g, "asind", {float8}, float8, arc_degree_fn<0>);
+    add_fn(g, "acosd", {float8}, float8, arc_degree_fn<1>);
+    add_fn(g, "atand", {float8}, float8, arc_degree_fn<2>);
+    add_fn(g, "atan2d", {float8, float8}, float8, atan2d_fn);
+    add_fn(g, "pg_input_is_valid", {text, text}, bool_, pg_input_is_valid_fn, true, volatility::stable);
+    add_srf(g, "pg_input_error_info", {text, text}, record);
+    const_cast<func_info&>(*g.by_name["pg_input_error_info"].back()).out_columns = {
+        {"message", text}, {"detail", text}, {"hint", text}, {"sql_error_code", text}};
+    add_fn(g, "booleq", {bool_, bool_}, bool_, booleq_fn);
+    add_fn(g, "boolne", {bool_, bool_}, bool_, boolne_fn);
+
+    const type_ref state{bytea, -1};
+    const auto floats = [&](const char* name, auto step4, auto step8, auto fin) {
+        add_agg(g, name, {float4}, float8, state, step4, fin, true);
+        add_agg(g, name, {float8}, float8, state, step8, fin, true);
+    };
+    const auto nums = [&](const char* name, auto fin) {
+        add_agg(g, name, {int2}, types::numeric, state, num_var_step<int2>, fin, true);
+        add_agg(g, name, {int4}, types::numeric, state, num_var_step<int4>, fin, true);
+        add_agg(g, name, {int8}, types::numeric, state, num_var_step<int8>, fin, true);
+        add_agg(g, name, {types::numeric}, types::numeric, state, num_var_step<types::numeric>, fin, true);
+    };
+    for (const char* name : {"var_samp", "variance"})
+    {
+        floats(name, float_var_step<float4>, float_var_step<float8>, float_var_final<true, false>);
+        nums(name, num_var_final<true, false>);
+    }
+    floats("var_pop", float_var_step<float4>, float_var_step<float8>, float_var_final<false, false>);
+    nums("var_pop", num_var_final<false, false>);
+    for (const char* name : {"stddev_samp", "stddev"})
+    {
+        floats(name, float_var_step<float4>, float_var_step<float8>, float_var_final<true, true>);
+        nums(name, num_var_final<true, true>);
+    }
+    floats("stddev_pop", float_var_step<float4>, float_var_step<float8>, float_var_final<false, true>);
+    nums("stddev_pop", num_var_final<false, true>);
+}
+
+}   // namespace socketley::sql::db::fn
+
+namespace socketley::sql::db
+{
+
+bool input_check(std::string_view text, std::string_view type_text, const zone* tz, db_error& input_err, db_error& err)
+{
+    // The name through the grammar of a cast, so every spelling a column type takes is read the same way.
+    std::vector<ast::statement_ptr> st;
+    ast::parse_error pe;
+    const ast::type_name* tn = nullptr;
+    if (ast::parse("SELECT NULL::" + std::string(type_text), st, pe) && st.size() == 1 &&
+        st[0]->kind == ast::stmt_kind::select)
+    {
+        const auto& sel = *static_cast<const ast::select_statement&>(*st[0]).select;
+        if (sel.t == ast::select_stmt::type::simple && sel.targets.size() == 1 && sel.from.empty() &&
+            sel.targets[0].value->kind == ast::expr_kind::cast)
+            tn = &static_cast<const ast::cast_expr&>(*sel.targets[0].value).type;
+    }
+    if (!tn || tn->setof)
+    {
+        err = fn::err("42601", "invalid type name \"" + std::string(type_text) + "\"");
+        return false;
+    }
+    const type_info* ti = type_by_name(tn->name.last());
+    if (!ti || tn->name.parts.size() > 2 || (tn->name.parts.size() == 2 && tn->name.parts[0] != "pg_catalog"))
+    {
+        err = fn::err("42704", "type \"" + tn->name.last() + "\" does not exist");
+        return false;
+    }
+    type_ref t{ti->oid, -1};
+    if (!tn->mods.empty() || !tn->interval_fields.empty())
+    {
+        std::vector<int64_t> mods;
+        for (const auto& m : tn->mods)
+        {
+            if (m->kind != ast::expr_kind::constant ||
+                static_cast<const ast::constant&>(*m).t != ast::constant::type::integer)
+            {
+                err = fn::err("42601", "type modifiers must be simple constants or identifiers");
+                return false;
+            }
+            mods.push_back(std::stoll(static_cast<const ast::constant&>(*m).value));
+        }
+        t.typmod = typmod_of(t.oid, mods, tn->interval_fields, err);
+        if (err)
+            return false;
+    }
+    if (tn->array_dims > 0)
+    {
+        if (!ti->array)
+        {
+            err = fn::err("42704", "could not find array type for data type " + std::string(ti->name));
+            return false;
+        }
+        t.oid = ti->array;
+    }
+    arena a;
+    datum d{};
+    input_err = {};
+    from_text(t, text, a, d, input_err, tz);
+    return true;
+}
+
+}   // namespace socketley::sql::db

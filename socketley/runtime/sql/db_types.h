@@ -167,6 +167,11 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
 // The same as an explicit cast to `t` reads a literal: varchar(n) and char(n) cut past n instead of refusing.
 bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& err, const zone* tz, bool explicit_cast);
 
+// pg_input_is_valid and pg_input_error_info: `text` read by the input of the type `type_text` names, typmod and array
+// bounds included, as parseTypeString reads it; false with `err` for a name that is no type, else true with the
+// input's refusal, if any, in `input_err`.
+bool input_check(std::string_view text, std::string_view type_text, const zone* tz, db_error& input_err, db_error& err);
+
 // varchar(n) and bpchar(n) holding a value: past n characters 22001, unless the rest is blanks or the cast is explicit
 // (then cut); bpchar padded to n.
 bool hold_string(type_ref t, std::string& s, db_error& err, bool explicit_cast);

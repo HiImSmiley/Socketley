@@ -32,6 +32,8 @@ struct db_error
     std::string sqlstate;
     std::string message;
     std::string detail;   // the protocol's D field ("Key (id)=(1) already exists.")
+    std::string hint;     // the H field
+    uint32_t position{0}; // the P field, 1-based in the statement's text, 0 for none
     explicit operator bool() const { return !sqlstate.empty(); }
 };
 

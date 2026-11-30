@@ -374,6 +374,18 @@ bool numeric::power(const numeric& b, const numeric& e, numeric& out, std::strin
     return true;
 }
 
+numeric numeric::variance(const numeric& n, const numeric& sum_x, const numeric& sum_x2, bool sample, bool root)
+{
+    const int32_t rscale = sum_x.m_scale * 2;
+    const numeric num = sub(mul(n, sum_x2).round(rscale), mul(sum_x, sum_x).round(rscale));
+    if (num.compare(from_int(0)) <= 0)
+        return from_int(0);
+    const numeric den = sample ? mul(n, sub(n, from_int(1))) : mul(n, n);
+    numeric q;
+    div(num, den, q);
+    return root ? sqrt_at(q, q.m_scale) : q;
+}
+
 bool numeric::sqrt(const numeric& x, numeric& out, std::string& state, std::string& msg)
 {
     if (!x.finite())

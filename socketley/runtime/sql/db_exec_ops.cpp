@@ -3037,14 +3037,21 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             {
                 const numeric a0 = *args[0].num, a1 = *args[1].num;
                 const numeric stepv = n.args.size() > 2 ? *args[2].num : numeric::from_int(1);
+                // generate_series_numeric's checks, in its order: start, stop, then the step.
+                const char* bad = nullptr;
+                for (const auto& [v, what] : {std::pair{&a0, "start value"}, {&a1, "stop value"}, {&stepv, "step size"}})
+                    if (!bad && !v->finite())
+                        bad = what;
+                if (bad)
+                {
+                    const numeric& v = !a0.finite() ? a0 : !a1.finite() ? a1 : stepv;
+                    e.fail("22023", std::string(bad) +
+                                        (v.what() == numeric::kind::nan ? " cannot be NaN" : " cannot be infinity"));
+                    SQL_FAIL();
+                }
                 if (stepv.zero())
                 {
                     e.fail("22023", "step size cannot equal zero");
-                    SQL_FAIL();
-                }
-                if (!a0.finite() || !a1.finite() || !stepv.finite())
-                {
-                    e.fail("22023", "start value cannot be NaN");
                     SQL_FAIL();
                 }
                 // The values carry the larger scale of start and step, as Postgres' generate_series_numeric.
@@ -3206,6 +3213,24 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                     }
                 }
             }
+        }
+        else if (f == "pg_input_error_info")
+        {
+            db_error input_err, err;
+            if (!input_check(args[0].s.view(), args[1].s.view(), e.cx.tz, input_err, err))
+            {
+                e.fail(err);
+                SQL_FAIL();
+            }
+            const auto text_or_null = [&](const std::string& v) -> std::pair<datum, bool> {
+                datum d{};
+                if (v.empty())
+                    return {d, true};
+                d.s = out.values.copy(v);
+                return {d, false};
+            };
+            emit({text_or_null(input_err.message), text_or_null(input_err.detail), text_or_null({}),
+                  text_or_null(input_err.sqlstate)});
         }
         else if (f == "pg_listening_channels")
         {

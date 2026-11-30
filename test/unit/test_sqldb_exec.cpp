@@ -358,7 +358,9 @@ void run_all(double wait_chance)
         if (std::getenv("SQLDB_EXEC_TRACE"))
             std::fprintf(stderr, "> %s\n", c.sql);
         const std::string got = f.run(c.sql);
-        if (got == c.want)
+        // A refusal at binding or planning carries its message after the SQLSTATE, which is all the case names.
+        const std::string_view want = c.want;
+        if (got == want || (want.starts_with("ERROR ") && got.starts_with(std::string(want) + " (")))
             continue;
         ++wrong;
         std::printf("%s\n  want: %s\n  got:  %s\n", c.sql, c.want, got.c_str());

@@ -1410,7 +1410,11 @@ project "test_sqldb_funcs"
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
-        "socketley/runtime/sql/db_funcs_text.cpp"
+        "socketley/runtime/sql/db_funcs_text.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
+        "socketley/shared/sql/sql_parse.cpp",
+        "socketley/shared/sql/sql_deparse.cpp"
     }
     links { "crypto" }
 
@@ -1637,6 +1641,8 @@ project "test_sqldb_exec"
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
         "socketley/runtime/sql/db_funcs_text.cpp",
         "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_bind.cpp",
@@ -1715,6 +1721,8 @@ project "test_sqldb_session"
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
         "socketley/runtime/sql/db_funcs_text.cpp",
         "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_bind.cpp",
@@ -4642,6 +4650,8 @@ project "fuzz_sqldb_expr_ops"
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
+        "socketley/runtime/sql/db_funcs_numfmt.cpp",
+        "socketley/runtime/sql/db_funcs_math.cpp",
         "socketley/runtime/sql/db_funcs_text.cpp",
         "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_bind.cpp",

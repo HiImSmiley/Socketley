@@ -163,7 +163,8 @@ bool parse_int(std::string_view in, type_oid t, int64_t& out, db_error& e)
             d = c - '0';
         else if (base == 16 && (c | 0x20) >= 'a' && (c | 0x20) <= 'f')
             d = (c | 0x20) - 'a' + 10;
-        if (c == '_' && digit && i + 1 < s.size() && s[i + 1] != '_')
+        // An underscore between digits, or right after a base prefix (0b_101), as pg_strtoint reads them.
+        if (c == '_' && (digit || base != 10) && i + 1 < s.size() && s[i + 1] != '_')
             continue;
         if (d < 0 || d >= base)
             return syntax();
@@ -742,10 +743,10 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         {
             const int32_t m = t.typmod - 4;
             std::string why;
-            if (!n.apply_typmod(m >> 16, static_cast<int16_t>(m & 0xffff), why))
+            // The scale in eleven bits with its sign, as make_numeric_typmod packs it (numeric(3,-6)).
+            if (!n.apply_typmod(m >> 16, ((m & 0x7ff) ^ 1024) - 1024, why))
             {
-                e = err("22003", "numeric field overflow");
-                e.message += "\n" + why;
+                e = db_error{"22003", "numeric field overflow", why};
                 return false;
             }
         }

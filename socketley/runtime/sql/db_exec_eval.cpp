@@ -65,7 +65,7 @@ bool hold(type_ref t, datum& d, arena& a, bool explicit_cast, db_error& e)
         std::string why;
         if (!n.apply_typmod(p, s, why))
         {
-            e = db_error{"22003", "numeric field overflow"};
+            e = db_error{"22003", "numeric field overflow", why};
             return false;
         }
         d.num = a.own(std::move(n));

@@ -160,7 +160,8 @@ ROW_FN(float_op2)
     double r = 0;
     if constexpr (OP == '/')
     {
-        if (y == 0)
+        // NaN over zero is NaN, as float8div lets it through.
+        if (y == 0 && !std::isnan(x))
         {
             e = err("22012", "division by zero");
             return false;
@@ -816,10 +817,29 @@ ROW_FN(regex_match_fn)
 
 // ── numbers ─────────────────────────────────────────────────────────────────
 
+// i8tooid: an unsigned 32-bit value, kept in the int32's bits.
+ROW_FN(int8_to_oid)
+{
+    UNUSED_ROW;
+    if (a[0].i64 < 0 || a[0].i64 > 4294967295LL)
+    {
+        e = err("22003", "OID out of range");
+        return false;
+    }
+    o.i32 = static_cast<int32_t>(static_cast<uint32_t>(a[0].i64));
+    return true;
+}
+
 ROW_FN(numeric_round)
 {
     UNUSED_ROW;
-    o.num = cx.out->own(a[0].num->round(a.size() > 1 ? a[1].i32 : 0));
+    numeric r = a[0].num->round(a.size() > 1 ? a[1].i32 : 0);
+    if (r.overflows())
+    {
+        e = err("22003", "value overflows numeric format");
+        return false;
+    }
+    o.num = cx.out->own(std::move(r));
     return true;
 }
 
@@ -2320,7 +2340,7 @@ registry& reg()
         add_cast(g, int4, bool_, E, int4_to_bool);
         add_cast(g, bool_, int4, E, bool_to_int4);
         add_cast(g, int4, oid, I, nullptr);
-        add_cast(g, int8, oid, I, int_to_int<int8, int4>);
+        add_cast(g, int8, oid, I, int8_to_oid);
         add_cast(g, oid, int4, S, nullptr);
         add_cast(g, oid, int8, S, nullptr);
         for (const type_oid r : {regclass, regtype, regproc})
@@ -2366,6 +2386,8 @@ registry& reg()
         register_text(g);
         register_time(g);
         register_catalog(g);
+        register_numfmt(g);
+        register_math(g);
         return x;
     }();
     return *r;

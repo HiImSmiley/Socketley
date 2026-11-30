@@ -604,8 +604,17 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     db_error e;
     const std::string lookup = f.agg_star ? name : name;
     if (!resolve_function(lookup, types_in, r, e))
+    {
+        // A type's name applied to one value is a cast to it when no function fits, as func_get_detail finds.
+        const type_info* ti = args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star ? type_by_name(name) : nullptr;
+        if (ti && (is_unknown(*args[0]) || can_coerce(args[0]->type.oid, ti->oid, cast_context::explicit_)))
+        {
+            out = std::move(args[0]);
+            return coerce(out, {ti->oid, -1}, cast_context::explicit_, f.loc);
+        }
         return fail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, f.loc,
                     "No function matches the given name and argument types. You might need to add explicit type casts.");
+    }
     for (size_t i = 0; i < args.size(); ++i)
     {
         const type_oid want = i < r.args.size() ? r.args[i] : i < r.func->args.size() ? r.func->args[i] : args[i]->type.oid;
@@ -1155,7 +1164,12 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
     return fail("XX000", "an expression the binder does not know", e.loc);
 }
 
-std::string binder::column_name(const ast::expr& e)
+namespace
+{
+
+// FigureColnameInternal: a name with its strength, 2 for a column's or a function's, 1 for a cast's type or "case",
+// so an outer cast or CASE names only what nothing stronger named.
+int figure_name(const ast::expr& e, std::string& name)
 {
     using K = ast::expr_kind;
     switch (e.kind)
@@ -1163,43 +1177,63 @@ std::string binder::column_name(const ast::expr& e)
     case K::column:
     {
         const auto& c = static_cast<const ast::column_ref&>(e);
-        return c.fields.empty() ? "?column?" : c.fields.back();
+        if (c.fields.empty() || c.fields.back() == "*")
+            return 0;
+        name = c.fields.back();
+        return 2;
     }
-    case K::func:
-        return static_cast<const ast::func_call&>(e).name.last();
+    case K::func: name = static_cast<const ast::func_call&>(e).name.last(); return 2;
     case K::cast:
     {
         const auto& c = static_cast<const ast::cast_expr&>(e);
-        const std::string inner = column_name(*c.arg);
-        if (inner != "?column?")
-            return inner;
-        // A cast of a literal is named by its type: '1'::int4 is int4.
+        const int strength = figure_name(*c.arg, name);
+        if (strength > 1)
+            return strength;
         const type_info* t = type_by_name(c.type.name.last());
-        return t ? std::string(t->name) : c.type.name.last();
+        name = t ? std::string(t->name) : c.type.name.last();
+        return 1;
     }
     case K::case_:
-        return "case";
+    {
+        const auto& c = static_cast<const ast::case_expr&>(e);
+        const int strength = c.otherwise ? figure_name(*c.otherwise, name) : 0;
+        if (strength > 1)
+            return strength;
+        name = "case";
+        return 1;
+    }
     case K::sublink:
     {
         const auto& s = static_cast<const ast::sublink_expr&>(e);
         if (s.t == ast::sublink_expr::type::exists)
-            return "exists";
+            return name = "exists", 2;
         if (s.t == ast::sublink_expr::type::array)
-            return "array";
+            return name = "array", 2;
         if (s.t == ast::sublink_expr::type::scalar && s.sub && !s.sub->targets.empty())
-            return s.sub->targets.front().alias.empty() ? column_name(*s.sub->targets.front().value)
-                                                        : s.sub->targets.front().alias;
-        return "?column?";
+        {
+            const auto& t = s.sub->targets.front();
+            if (!t.alias.empty())
+                return name = t.alias, 2;
+            // The subquery's target always has a name, ?column? among them, and it is strong.
+            std::string inner;
+            name = figure_name(*t.value, inner) > 0 ? inner : "?column?";
+            return 2;
+        }
+        return 0;
     }
-    case K::array:
-        return "array";
-    case K::row:
-        return "row";
-    case K::collate:
-        return column_name(*static_cast<const ast::collate_expr&>(e).arg);
-    default:
-        return "?column?";
+    case K::array: name = "array"; return 2;
+    case K::row: name = "row"; return 2;
+    case K::collate: return figure_name(*static_cast<const ast::collate_expr&>(e).arg, name);
+    default: return 0;
     }
+}
+
+}   // namespace
+
+std::string binder::column_name(const ast::expr& e)
+{
+    std::string name;
+    return figure_name(e, name) > 0 ? name : "?column?";
 }
 
 bool same(const bound::expr& a, const bound::expr& b)

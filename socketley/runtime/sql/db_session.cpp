@@ -338,12 +338,35 @@ db_session::~db_session()
         m_txn->rollback();
 }
 
+namespace
+{
+
+// A binding's or a plan's failure as the statement's, its hint and position kept for the client.
+db_error failed(const bind_error& be)
+{
+    db_error e{be.sqlstate, be.message, be.detail};
+    e.hint = be.hint;
+    e.position = be.position;
+    return e;
+}
+
+db_error failed(const plan_error& pe)
+{
+    db_error e{pe.sqlstate, pe.message};
+    e.position = pe.position;
+    return e;
+}
+
+}   // namespace
+
 pg::sql_error db_session::to_pg(const db_error& e)
 {
     pg::sql_error out;
     out.sqlstate = e.sqlstate.empty() ? "XX000" : e.sqlstate;
     out.message = e.message;
     out.detail = e.detail;
+    out.hint = e.hint;
+    out.position = e.position;
     return out;
 }
 
@@ -723,11 +746,11 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         bind_context cx = binding(*cat);
         bind_error be;
         if (!db::bind(s, cx, p->q, be))
-            return done(db_error{be.sqlstate, be.message, be.detail}, {});
+            return done(failed(be), {});
         p->p = std::make_shared<plan>();
         plan_error pe;
         if (!make_plan(*p->q, planning(cx), *p->p, pe))
-            return done(db_error{pe.sqlstate, pe.message}, {});
+            return done(failed(pe), {});
         p->made_at = cat.get();
         if (!shape_of(*p, err))
             return done(db_error{err.sqlstate, err.message}, {});
@@ -826,11 +849,11 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         bind_error be;
         std::unique_ptr<query> q;
         if (!db::bind(*p->ast[0], cx, q, be))
-            return done(db_error{be.sqlstate, be.message, be.detail}, {});
+            return done(failed(be), {});
         auto np = std::make_shared<plan>();
         plan_error pe;
         if (!make_plan(*q, planning(cx), *np, pe))
-            return done(db_error{pe.sqlstate, pe.message}, {});
+            return done(failed(pe), {});
         p->q = std::move(q);
         p->p = std::move(np);
         p->made_at = cat.get();
@@ -1184,11 +1207,11 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     p->runs_plan = true;
     bind_error be;
     if (!db::bind(inner, cx, p->q, be))
-        return done(db_error{be.sqlstate, be.message, be.detail}, {});
+        return done(failed(be), {});
     p->p = std::make_shared<plan>();
     plan_error pe;
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
-        return done(db_error{pe.sqlstate, pe.message}, {});
+        return done(failed(pe), {});
     p->made_at = cat.get();
     auto send = [this, p, costs, analyze, done](db_error e) {
         if (!e.sqlstate.empty())
@@ -1706,7 +1729,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
     target_table tt;
     plan_error pe;
     if (!target_of(*r, planning(cx), tt, pe))
-        return done(db_error{pe.sqlstate, pe.message});
+        return done(failed(pe));
     const index_desc* desc = nullptr;
     for (const index_desc& x : r->indexes)
         if (x.id == index)
@@ -1879,11 +1902,11 @@ void db_session::run_internal(const std::string& sql, std::function<void(db_erro
     auto p = std::make_shared<prepared>();
     bind_error be;
     if (!db::bind(*stmts[0], cx, p->q, be))
-        return done(db_error{be.sqlstate, be.message}, false);
+        return done(failed(be), false);
     p->p = std::make_shared<plan>();
     plan_error pe;
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
-        return done(db_error{pe.sqlstate, pe.message}, false);
+        return done(failed(pe), false);
     p->made_at = cat.get();
     struct counting final : pg::result_sink
     {
