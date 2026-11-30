@@ -2,6 +2,7 @@
 
 #include "sql_adapter.h"
 #include "sql_run.h"
+#include "../../shared/ipc/worker_protocol.h"
 #include "../../shared/net/service_mesh_defaults.h"
 
 sql_instance::sql_instance(std::string_view name) : runtime_instance(runtime_sql, name)
@@ -69,6 +70,26 @@ bool sql_instance::serve_deferred(uint64_t ticket, std::string_view target, std:
     return m_run && m_run->serve_deferred(ticket, target, payload);
 }
 
+bool sql_instance::run_verb(uint64_t ticket, const worker_proto::verb_call& call)
+{
+    if (call.words.empty() || !socketley::sql::sql_run::is_verb(call.words.front()))
+        return false;
+    const std::string_view verb = call.words.front();
+    const std::string head = socketley::sql::sql_run::verb_header(verb);
+    if (call.pass == worker_proto::verb_pass::join)
+    {
+        // A refusal is the same on every shard and said by the first; the rows are each shard's, under one header.
+        const std::string rows = worker_proto::join_parts(call);
+        answer_verb(ticket, rows.starts_with("error") ? rows : head + rows);
+        return true;
+    }
+    std::string text = m_run ? m_run->verb(call.words) : std::string("error: the runtime is not running\n");
+    if (call.pass == worker_proto::verb_pass::whole && !text.starts_with("error"))
+        text = head + text;
+    answer_verb(ticket, text);
+    return true;
+}
+
 void sql_instance::on_cqe(struct io_uring_cqe*)
 {
     // Every completion belongs to the run, which is its own owner; nothing lands here.
@@ -107,6 +128,8 @@ std::string sql_instance::stats_lines() const
 void sql_instance::listen_addresses(std::vector<std::string>& out) const
 {
     out.push_back("tcp:" + std::to_string(effective_port()));
+    if (!get_listen_path().empty())
+        out.push_back("unix:" + std::string(get_listen_path()));
 }
 
 uint16_t sql_instance::effective_port() const

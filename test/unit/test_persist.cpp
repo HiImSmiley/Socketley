@@ -18,6 +18,7 @@
 #include "shared/crypto/key_file.h"
 #include "shared/persist/file_stamp.h"
 #include "shared/persist/private_dir.h"
+#include "shared/persist/secret_file.h"
 #include "shared/persist/replaced_file.h"
 #include "shared/persist/tar_archive.h"
 #include "shared/util/deflate.h"
@@ -572,4 +573,34 @@ TEST_CASE("group_sync: without again_after_failure a failed sync begins no next;
     g.changed();
     g.ran(true);
     CHECK_FALSE(g.pending());
+}
+
+TEST_CASE("read_secret_file: a file only its owner reads is read whole; one its group or others read, or no file, is not")
+{
+    const std::filesystem::path dir = std::filesystem::temp_directory_path() / ("secret-file-" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const std::string path = (dir / "creds").string();
+    {
+        FILE* f = std::fopen(path.c_str(), "w");
+        REQUIRE(f);
+        std::string big(10000, 'k');
+        std::fputs(("app:pw\n" + big).c_str(), f);
+        std::fclose(f);
+    }
+    std::string out, why;
+    ::chmod(path.c_str(), 0600);
+    CHECK(socketley::persist::read_secret_file(path, out, why));
+    CHECK(out.size() == 7 + 10000);
+    CHECK(out.rfind("app:pw\n", 0) == 0);
+    ::chmod(path.c_str(), 0640);
+    CHECK_FALSE(socketley::persist::read_secret_file(path, out, why));
+    CHECK(why == path + " may be read by other users; chmod 600 it");
+    CHECK(out.empty());
+    ::chmod(path.c_str(), 0604);
+    CHECK_FALSE(socketley::persist::read_secret_file(path, out, why));
+    why.clear();
+    CHECK_FALSE(socketley::persist::read_secret_file(dir.string(), out, why));
+    CHECK(why == dir.string() + " is not a regular file");
+    CHECK_FALSE(socketley::persist::read_secret_file((dir / "none").string(), out, why));
+    std::filesystem::remove_all(dir);
 }

@@ -81,6 +81,9 @@ public:
     request_sink* as_request_sink() override { return sink_or(this); }
     bool serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload) override;
 
+    // pools, clients, servers, pause, resume, reconnect and kill-client, each shard answering its share.
+    bool run_verb(uint64_t ticket, const worker_proto::verb_call& call) override;
+
     std::string config_refusal() const override;
     void on_cqe(struct io_uring_cqe* cqe) override;
     bool setup(event_loop& loop) override;

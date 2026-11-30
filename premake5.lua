@@ -1004,6 +1004,7 @@ project "test_flag_parsers"
     files { "test/unit/test_flag_parsers.cpp",
             -- S18's --storage parser and credentials file, with what it calls: a URL's parse.
             "socketley/shared/storage/storage_target.cpp",
+            "socketley/shared/persist/secret_file.cpp",
             "socketley/shared/http/http_url.cpp" }
 
     filter "configurations:Debug"
@@ -7003,7 +7004,7 @@ project "test_persist"
 
     files { "test/unit/test_persist.cpp", "socketley/shared/persist/tar_archive.cpp", "socketley/shared/util/deflate.cpp",
             "socketley/shared/util/inflate.cpp", "socketley/shared/util/gzip.cpp", "socketley/shared/util/crc.cpp",
-            "socketley/shared/crypto/key_file.cpp" }
+            "socketley/shared/crypto/key_file.cpp", "socketley/shared/persist/secret_file.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

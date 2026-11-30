@@ -1,4 +1,5 @@
 #include "storage_target.h"
+#include "../persist/secret_file.h"
 
 #include <cerrno>
 #include <cstring>
@@ -147,45 +148,9 @@ bool parse_storage_credentials(std::string_view text, storage_credentials& out)
 
 bool read_storage_credentials(const std::string& path, storage_credentials& out, std::string& why)
 {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
-    {
-        why = path + ": " + std::strerror(errno);
-        return false;
-    }
-    // Asked of the descriptor read, so the file judged is the file whose secret is used.
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
-    {
-        ::close(fd);
-        why = path + " is not a regular file";
-        return false;
-    }
-    if ((st.st_mode & 0077) != 0)
-    {
-        ::close(fd);
-        why = path + " may be read by other users; chmod 600 it";
-        return false;
-    }
     std::string text;
-    char buf[4096];
-    for (;;)
-    {
-        const ssize_t n = ::read(fd, buf, sizeof buf);
-        if (n < 0 && errno == EINTR)
-            continue;
-        // Half a credentials file is a wrong secret, so a read that breaks off is no read.
-        if (n < 0)
-        {
-            why = path + ": " + std::strerror(errno);
-            ::close(fd);
-            return false;
-        }
-        if (n == 0)
-            break;
-        text.append(buf, static_cast<size_t>(n));
-    }
-    ::close(fd);
+    if (!socketley::persist::read_secret_file(path, text, why))
+        return false;
     if (!parse_storage_credentials(text, out))
     {
         why = path + " holds no access_key and secret_key (nor an ACCESS_KEY:SECRET line)";

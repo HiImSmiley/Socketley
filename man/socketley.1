@@ -27975,6 +27975,33 @@ then gets SQLSTATE 57014.
 A statement that takes longer is logged with its fingerprint; 1s unless given,
 as 250ms or 1s, and 0 for none.
 .PP
+Verbs, each answered by every shard together:
+.TP
+.BI "socketley " name " pools"
+The pools, one a database and user: clients active and waiting, server
+connections active, idle and open, this shard's budget, the longest wait, the
+pool mode, transactions and statements, as PgBouncer's SHOW POOLS counts them.
+.TP
+.BI "socketley " name " clients\fR | \fBservers"
+Every client connection (its id, user, database, application, state, address
+and why it is pinned) or server connection (state, server, the client it
+serves).
+.TP
+.BI "socketley " name " pause \fR[\fIdatabase\fR] | \fBresume \fR[\fIdatabase\fR]"
+Give no server connection to a new transaction until resumed; those running
+finish, and the clients that ask meanwhile wait.
+.TP
+.BI "socketley " name " reconnect \fR[\fIdatabase\fR]"
+End every server connection when it is next free, so the next transaction
+signs in anew (after a password or a server changed).
+.TP
+.BI "socketley " name " kill\-client " id
+End the client connection
+.I id
+as
+.B clients
+lists it.
+.PP
 The common flags
 .BR \-\-bind ,
 .BR \-\-shards ,

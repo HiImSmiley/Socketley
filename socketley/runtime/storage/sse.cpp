@@ -1,4 +1,5 @@
 #include "sse.h"
+#include "../../shared/persist/secret_file.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -518,40 +519,14 @@ md5_t sse_opaque_etag(const sse_key& data, const md5_t& md5)
 
 bool load_sse_master(const std::string& path, sse_key& out, std::string& err)
 {
-    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0)
+    std::string whole, why;
+    if (!socketley::persist::read_secret_file(path, whole, why))
     {
-        err = "cannot read the SSE key file " + path + ": " + std::strerror(errno);
+        err = "the SSE key file " + why;
         return false;
     }
-    struct stat st{};
-    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
-    {
-        ::close(fd);
-        err = "the SSE key file " + path + " is not a regular file";
-        return false;
-    }
-    if ((st.st_mode & 0077) != 0)
-    {
-        ::close(fd);
-        err = "the SSE key file " + path + " may be read by other users; chmod 600 it";
-        return false;
-    }
-    char buf[80];
-    ssize_t got = 0;
-    for (;;)
-    {
-        const ssize_t n = ::read(fd, buf + got, sizeof buf - static_cast<size_t>(got));
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            break;
-        got += n;
-        if (got == static_cast<ssize_t>(sizeof buf))
-            break;
-    }
-    ::close(fd);
-    std::string_view text(buf, static_cast<size_t>(std::max<ssize_t>(got, 0)));
+    // At most what a key and its newline take, so a file much larger than a key is refused by its size below.
+    std::string_view text(whole.data(), std::min<size_t>(whole.size(), 80));
     if (text.size() == sse_key_bytes)
     {
         std::memcpy(out.data(), text.data(), sse_key_bytes);

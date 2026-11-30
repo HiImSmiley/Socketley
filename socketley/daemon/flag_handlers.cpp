@@ -127,9 +127,9 @@ static int apply_bind_address(runtime_instance* instance, std::string_view addre
         flag_out() << "invalid listen address \"" << text << "\": an IPv4 address such as 127.0.0.1, or mesh:<node>\n";
         return 1;
     }
-    // A metrics runtime keeps 0.0.0.0 as given, since its API unset is loopback alone.
-    instance->set_bind_address(a.s_addr == htonl(INADDR_ANY) && instance->get_type() != runtime_metrics ? std::string()
-                                                                                                         : text);
+    // A metrics or sql runtime keeps 0.0.0.0 as given, since its port unset is loopback alone.
+    const bool loopback_default = instance->get_type() == runtime_metrics || instance->get_type() == runtime_sql;
+    instance->set_bind_address(a.s_addr == htonl(INADDR_ANY) && !loopback_default ? std::string() : text);
     return 0;
 }
 
