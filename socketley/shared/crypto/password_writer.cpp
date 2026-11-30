@@ -6,7 +6,9 @@
 #include "sasl.h"
 #include "../persist/read_file.h"
 #include "../persist/replaced_file.h"
+#include "../util/hex.h"
 #include "../util/random_id.h"
+#include "mac.h"
 
 namespace socketley
 {
@@ -18,7 +20,7 @@ std::string user_name_refusal(std::string_view user)
     return {};
 }
 
-std::string user_line(std::string_view user, std::string_view password, std::string& why)
+std::string user_line(std::string_view user, std::string_view password, std::string& why, bool mysql_native)
 {
     const std::string hash = socketley::crypto::password_hash(std::string(password));
     std::string salt256(16, '\0'), salt512(16, '\0');
@@ -31,7 +33,9 @@ std::string user_line(std::string_view user, std::string_view password, std::str
     const std::string pw(password);
     return std::string(user) + ":" + hash + " scram-sha-256=" +
            sasl::scram_text(sasl::scram_make(sasl::scram_hash::sha256, pw, salt256)) + " scram-sha-512=" +
-           sasl::scram_text(sasl::scram_make(sasl::scram_hash::sha512, pw, salt512));
+           sasl::scram_text(sasl::scram_make(sasl::scram_hash::sha512, pw, salt512)) +
+           (mysql_native ? " mysql-native=" + hex_encode(crypto::digest(EVP_sha1(), crypto::digest(EVP_sha1(), pw)), true)
+                         : std::string());
 }
 
 bool set_user_line(const std::string& path, std::string_view user, std::string_view line, bool make_admin,

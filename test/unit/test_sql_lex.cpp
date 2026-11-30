@@ -3,6 +3,7 @@
 
 #include <string>
 
+#include "shared/sql/sql_fingerprint.h"
 #include "shared/sql/sql_lex.h"
 
 namespace sql = socketley::sql;
@@ -348,4 +349,35 @@ TEST_CASE("MySQL's executable comments are read as code")
     CHECK(i.sets[0].name == "names");
     CHECK(i.sets[0].value == "utf8");
     CHECK(my("SELECT /*+ MAX_EXECUTION_TIME(1000) */ * FROM t").read_only_candidate);
+}
+
+TEST_CASE("the analysis cache keys on the whole text, keeps its own copy, and stays within its bounds")
+{
+    sql::analysis_cache c(dialect::postgres, 3, 1 << 20);
+    std::string q = "SELECT * FROM orders WHERE id = 1";
+    const sql::analysis& a = c.of(q);
+    CHECK(a.info.fingerprint == sql::fingerprint(q, dialect::postgres));
+    CHECK(a.normalized == "select * from orders where id = $1");
+    REQUIRE(a.info.table_count == 1);
+    // The caller's buffer changes; what the cache gave keeps pointing at its own copy.
+    const std::string_view table = a.info.tables[0].name;
+    q.assign(q.size(), 'x');
+    CHECK(table == "orders");
+    CHECK(c.of("SELECT * FROM orders WHERE id = 1").info.fingerprint == a.info.fingerprint);
+    CHECK(c.hits() == 1);
+    // Two texts of one fingerprint are two entries: a decision never rests on the hash alone.
+    c.of("SELECT * FROM orders WHERE id = 2");
+    CHECK(c.size() == 2);
+    c.of("SELECT 3");
+    c.of("SELECT 4");
+    CHECK(c.size() == 3);
+    // A text over 16 KiB is analysed and never kept.
+    const std::string big = "SELECT '" + std::string(20000, 'a') + "'";
+    CHECK(c.of(big).info.first == kind::select);
+    CHECK(c.size() == 3);
+    sql::analysis_cache tiny(dialect::mysql, 100, 64);
+    tiny.of("SELECT 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'");
+    tiny.of("SELECT 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'");
+    tiny.of("SELECT 'cccccccccccccccccccccccccccccc'");
+    CHECK(tiny.size() == 1);
 }

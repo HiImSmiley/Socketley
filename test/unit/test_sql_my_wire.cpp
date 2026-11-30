@@ -3,10 +3,15 @@
 
 #include <openssl/evp.h>
 
+#include <cmath>
+#include <cstring>
 #include <string>
 #include <vector>
 
 #include "shared/sql/my_auth.h"
+#include "shared/crypto/ed25519.h"
+#include "shared/sql/my_gtid.h"
+#include "shared/sql/my_types.h"
 #include "shared/sql/my_wire.h"
 #include "shared/util/zlib.h"
 
@@ -594,4 +599,136 @@ TEST_CASE("the client refuses to send a password in clear over a connection that
     CHECK(auth::from_clear_text(data, pw));
     CHECK(pw == "pencil");
     CHECK_FALSE(auth::from_clear_text(std::string("pen\0cil", 7), pw));
+}
+
+TEST_CASE("values as JSON: numbers bare, DECIMAL quoted, bytes in base64, JSON as it is, dates and times from binary")
+{
+    namespace mt = socketley::sql::my;
+    std::string o;
+    mt::column_type bigint{my::field_type::longlong, 0, 63, 20, 0};
+    REQUIRE(mt::text_to_json(bigint, "-42", false, o));
+    CHECK(o == "-42");
+    o.clear();
+    CHECK_FALSE(mt::text_to_json(bigint, "4x", false, o));
+    o.clear();
+    REQUIRE(mt::text_to_json(bigint, "", true, o));
+    CHECK(o == "null");
+    o.clear();
+    REQUIRE(mt::text_to_json({my::field_type::newdecimal, 0, 63, 12, 2}, "12345678901234567890.12", false, o));
+    CHECK(o == "\"12345678901234567890.12\"");
+    o.clear();
+    REQUIRE(mt::text_to_json({my::field_type::blob, mt::column_flag::binary, mt::binary_charset, 0, 0},
+                             std::string("\x00\xff", 2), false, o));
+    CHECK(o == "\"AP8=\"");
+    o.clear();
+    REQUIRE(mt::text_to_json({my::field_type::var_string, 0, 255, 80, 0}, "say \"hi\"\n", false, o));
+    CHECK(o == "\"say \\\"hi\\\"\\n\"");
+    o.clear();
+    REQUIRE(mt::text_to_json({my::field_type::json, mt::column_flag::binary, 63, 0, 0}, "{\"a\": 1}", false, o));
+    CHECK(o == "{\"a\": 1}");
+
+    // Binary: DATETIME(6) 2026-11-30 01:02:03.456789, as the server sends it in a binary row.
+    const std::string dt("\x0b\xea\x07\x0b\x1e\x01\x02\x03\x55\xf8\x06\x00", 12);
+    std::string text;
+    REQUIRE(mt::binary_to_text({my::field_type::datetime, 0, 63, 26, 6}, dt, text));
+    CHECK(text == "2026-11-30 01:02:03.456789");
+    text.clear();
+    REQUIRE(mt::binary_to_text({my::field_type::date, 0, 63, 10, 0}, std::string("\x04\xea\x07\x0b\x1e", 5), text));
+    CHECK(text == "2026-11-30");
+    // TIME -1 day 02:03:04 is -26:03:04.
+    text.clear();
+    REQUIRE(mt::binary_to_text({my::field_type::time, 0, 63, 10, 0},
+                               std::string("\x08\x01\x01\x00\x00\x00\x02\x03\x04", 9), text));
+    CHECK(text == "-26:03:04");
+    text.clear();
+    REQUIRE(mt::binary_to_text({my::field_type::long_, mt::column_flag::unsigned_, 63, 10, 0},
+                               std::string("\xff\xff\xff\xff", 4), text));
+    CHECK(text == "4294967295");
+    text.clear();
+    REQUIRE(mt::binary_to_text({my::field_type::long_, 0, 63, 10, 0}, std::string("\xff\xff\xff\xff", 4), text));
+    CHECK(text == "-1");
+    text.clear();
+    CHECK_FALSE(mt::binary_to_text({my::field_type::long_, 0, 63, 10, 0}, std::string("\xff\xff", 2), text));
+    o.clear();
+    const double nan = std::nan("");
+    std::string nb(8, '\0');
+    std::memcpy(nb.data(), &nan, 8);
+    REQUIRE(mt::binary_to_json({my::field_type::double_, 0, 63, 22, 31}, nb, false, o));
+    CHECK(o == "null");
+    o.clear();
+    REQUIRE(mt::binary_to_json({my::field_type::var_string, 0, 255, 80, 0}, std::string("\x02ok", 3), false, o));
+    CHECK(o == "\"ok\"");
+
+    CHECK(mt::connect_schema({my::field_type::long_, mt::column_flag::unsigned_, 63, 10, 0}).type == "int64");
+    CHECK(mt::connect_schema({my::field_type::newdecimal, 0, 63, 12, 2}).name == "org.apache.kafka.connect.data.Decimal");
+    CHECK(mt::connect_schema({my::field_type::datetime, 0, 63, 26, 6}).name == "io.debezium.time.MicroTimestamp");
+    CHECK(mt::connect_schema({my::field_type::datetime, 0, 63, 19, 0}).name == "io.debezium.time.Timestamp");
+    CHECK(mt::connect_schema({my::field_type::string, mt::column_flag::enum_, 255, 4, 0}).name == "io.debezium.data.Enum");
+    CHECK(mt::connect_schema({my::field_type::blob, mt::column_flag::binary, 63, 0, 0}).type == "bytes");
+    CHECK(mt::connect_schema({my::field_type::blob, 0, 255, 0, 0}).type == "string");
+}
+
+TEST_CASE("GTIDs: MySQL's sets by source and interval, MariaDB's positions by domain")
+{
+    namespace mg = socketley::sql::my;
+    mg::mysql_gtid_set s;
+    REQUIRE(s.parse("3E11FA47-71CA-11E1-9E33-C80AA9429562:1-5:7,\n4f11fa47-71ca-11e1-9e33-c80aa9429562:1-3"));
+    mg::mysql_gtid g;
+    REQUIRE(mg::parse_mysql_gtid("3e11fa47-71ca-11e1-9e33-c80aa9429562:5", g));
+    CHECK(s.contains(g));
+    g.seq = 6;
+    CHECK_FALSE(s.contains(g));
+    s.add(g);
+    CHECK(s.contains(g));
+    CHECK(s.text() == "3e11fa47-71ca-11e1-9e33-c80aa9429562:1-7,4f11fa47-71ca-11e1-9e33-c80aa9429562:1-3");
+    mg::mysql_gtid_set sub;
+    REQUIRE(sub.parse("3e11fa47-71ca-11e1-9e33-c80aa9429562:2-4"));
+    CHECK(s.contains(sub));
+    REQUIRE(sub.parse("5e11fa47-71ca-11e1-9e33-c80aa9429562:1"));
+    CHECK_FALSE(s.contains(sub));
+    CHECK_FALSE(s.parse("not-a-uuid:1"));
+    CHECK(s.empty());
+    CHECK_FALSE(s.parse("3e11fa47-71ca-11e1-9e33-c80aa9429562:5-3"));
+    CHECK_FALSE(mg::parse_mysql_gtid("3e11fa47-71ca-11e1-9e33-c80aa9429562:0", g));
+
+    mg::mariadb_gtid_pos p;
+    REQUIRE(p.parse("0-1-100,1-2-50"));
+    mg::mariadb_gtid m;
+    REQUIRE(mg::parse_mariadb_gtid("0-3-100", m));
+    CHECK(p.reached(m));
+    m.seq = 101;
+    CHECK_FALSE(p.reached(m));
+    m.domain = 2;
+    m.seq = 1;
+    CHECK_FALSE(p.reached(m));
+    p.add({0, 1, 101});
+    CHECK(p.text() == "0-1-101,1-2-50");
+    CHECK_FALSE(p.parse("0-1"));
+    CHECK_FALSE(mg::parse_mariadb_gtid("0-99999999999-1", m));
+}
+
+TEST_CASE("client_ed25519: MariaDB's key from SHA512(password), signatures OpenSSL's Ed25519 verifies")
+{
+    const std::string nonce(32, '\x5a');
+    for (const std::string pw : {"pencil", "a much longer password than thirty-two bytes, as people choose them"})
+    {
+        const std::string pub = auth::ed25519_public(pw);
+        const std::string sig = auth::ed25519_signature(pw, nonce);
+        REQUIRE(pub.size() == 32);
+        REQUIRE(sig.size() == 64);
+        CHECK(socketley::ed25519::verify(pub, nonce, sig));
+        CHECK_FALSE(socketley::ed25519::verify(pub, std::string(32, '\x5b'), sig));
+        CHECK_FALSE(socketley::ed25519::verify(auth::ed25519_public(pw + "x"), nonce, sig));
+    }
+    // A password of exactly 32 bytes is an RFC 8032 seed: the signature is OpenSSL's, byte for byte.
+    const std::string seed = "0123456789abcdef0123456789abcdef";
+    EVP_PKEY* k = socketley::ed25519::from_seed(seed);
+    REQUIRE(k);
+    CHECK(auth::ed25519_public(seed) == socketley::ed25519::public_raw(k));
+    CHECK(auth::ed25519_signature(seed, nonce) == socketley::ed25519::sign(k, nonce));
+    EVP_PKEY_free(k);
+    auth::client c("pencil", false);
+    std::string data, why;
+    REQUIRE(c.start(auth::client_ed25519, nonce, data, why));
+    CHECK(data == auth::ed25519_signature("pencil", nonce));
 }

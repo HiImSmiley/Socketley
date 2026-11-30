@@ -1,5 +1,6 @@
 #include "password_file.h"
 
+#include "../util/hex.h"
 #include "../util/text_list.h"
 
 namespace socketley
@@ -24,6 +25,7 @@ bool user_table::parse(std::string_view text, std::string& why)
     m_hashes.clear();
     m_scram256.clear();
     m_scram512.clear();
+    m_native.clear();
     m_admins.clear();
     size_t n = 0;
     while (!text.empty())
@@ -57,12 +59,26 @@ bool user_table::parse(std::string_view text, std::string& why)
                 m_scram256.insert_or_assign(name, std::string(f.substr(14)));
             else if (f.starts_with("scram-sha-512="))
                 m_scram512.insert_or_assign(name, std::string(f.substr(14)));
+            else if (f.starts_with("mysql-native="))
+            {
+                // Forty hex digits, with the * MySQL writes before them or without.
+                std::string_view h = f.substr(13);
+                if (h.starts_with('*'))
+                    h.remove_prefix(1);
+                std::string bin;
+                if (h.size() != 40 || !hex_decode(h, bin))
+                {
+                    why = "line " + std::to_string(n) + ": mysql-native= of " + name + " is not forty hex digits";
+                    return false;
+                }
+                m_native.insert_or_assign(name, std::move(bin));
+            }
             else if (f == "admin")
                 m_admins.insert(name);
             else
             {
                 why = "line " + std::to_string(n) + ": " + std::string(f.substr(0, f.find('='))) + " is no field of a "
-                      "user's line; scram-sha-256=, scram-sha-512= and admin are";
+                      "user's line; scram-sha-256=, scram-sha-512=, mysql-native= and admin are";
                 return false;
             }
             rest = sp == std::string_view::npos ? std::string_view() : trim(rest.substr(sp));
@@ -82,6 +98,12 @@ const std::string* user_table::scram_of(std::string_view user, bool sha512) cons
     const auto& m = sha512 ? m_scram512 : m_scram256;
     const auto it = m.find(std::string(user));
     return it == m.end() ? nullptr : &it->second;
+}
+
+const std::string* user_table::mysql_native_of(std::string_view user) const
+{
+    const auto it = m_native.find(std::string(user));
+    return it == m_native.end() ? nullptr : &it->second;
 }
 
 const std::string* user_table::hash_of(std::string_view user) const

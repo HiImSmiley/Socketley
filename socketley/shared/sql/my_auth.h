@@ -39,6 +39,12 @@ std::string sha2_scramble(std::string_view password, std::string_view nonce);
 std::string sha2_verifier(std::string_view password);
 bool sha2_check(std::string_view verifier, std::string_view nonce, std::string_view scramble);
 
+// MariaDB's client_ed25519: the 64-byte Ed25519 signature of `nonce` under the key MariaDB derives from the password
+// (SHA512 of the password itself where RFC 8032 hashes a 32-byte seed), and that key's 32-byte public half, which the
+// server keeps as the account's authentication string.
+std::string ed25519_signature(std::string_view password, std::string_view nonce);
+std::string ed25519_public(std::string_view password);
+
 // A password as a client sends it in clear (TLS, a Unix socket), with its NUL.
 std::string clear_text(std::string_view password);
 // The password from what a client sent in clear, its NUL taken off; false where a NUL stands inside it.
@@ -123,7 +129,8 @@ public:
     client(std::string_view password, bool secure, std::string_view server_key = {});
     ~client();
 
-    // The answer for `plugin` and `nonce`, for the handshake response or an auth switch.
+    // The answer for `plugin` and `nonce`, for the handshake response or an auth switch (client_ed25519 signs the
+    // whole nonce, as MariaDB's auth switch gives it).
     bool start(std::string_view plugin, std::string_view nonce, std::string& data, std::string& why);
     // After AuthMoreData `data`.
     next more(std::string_view data, std::string& reply, std::string& why);

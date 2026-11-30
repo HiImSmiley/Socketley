@@ -150,6 +150,25 @@ TEST_CASE("a users line takes SCRAM fields after its hash, and a reader that wan
     CHECK(why.find("frobnicate") != std::string::npos);
 }
 
+TEST_CASE("a users line takes mysql-native= with MySQL's * or without, forty hex digits and nothing else")
+{
+    socketley::user_table t;
+    std::string why;
+    REQUIRE(t.parse("alice:$scrypt$ln=14,r=8,p=1$c2FsdA$aGFzaA mysql-native=*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19\n"
+                    "bob:$scrypt$ln=14,r=8,p=1$c2FsdA$aGFzaA mysql-native=2470c0c06dee42fd1618bb99005adca2ec9d1e19 admin\n",
+                    why));
+    REQUIRE(t.mysql_native_of("alice"));
+    CHECK(*t.mysql_native_of("alice") == std::string("\x24\x70\xc0\xc0\x6d\xee\x42\xfd\x16\x18\xbb\x99\x00\x5a"
+                                                     "\xdc\xa2\xec\x9d\x1e\x19", 20));
+    CHECK(*t.mysql_native_of("bob") == *t.mysql_native_of("alice"));
+    CHECK(t.is_admin("bob"));
+    CHECK_FALSE(t.parse("carol:$scrypt$x mysql-native=*2470\n", why));
+    CHECK(why.find("mysql-native") != std::string::npos);
+    CHECK_FALSE(t.parse("carol:$scrypt$x mysql-native=zz70C0C06DEE42FD1618BB99005ADCA2EC9D1E19\n", why));
+    REQUIRE(t.parse("dave:$scrypt$x\n", why));
+    CHECK_FALSE(t.mysql_native_of("dave"));
+}
+
 TEST_CASE("a credential from a salted password is the one the password makes, and the API's file keeps it whole")
 {
     namespace sa = socketley::sasl;

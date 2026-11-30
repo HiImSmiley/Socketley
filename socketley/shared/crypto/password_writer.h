@@ -13,7 +13,8 @@ std::string user_name_refusal(std::string_view user);
 
 // The line for `user` with `password`: its scrypt hash and the SCRAM-SHA-256 and -512 credentials of the same
 // password beside it. Empty with `why` when no random salt could be drawn.
-std::string user_line(std::string_view user, std::string_view password, std::string& why);
+// With `mysql_native`, also the mysql-native= field (SHA1(SHA1(password))) old MySQL clients sign in with.
+std::string user_line(std::string_view user, std::string_view password, std::string& why, bool mysql_native = false);
 
 // `path` with `user`'s line set to `line` where it stood (or added at the end), an admin's kept an admin's and
 // `make_admin` making it one; with `line` empty the user's line taken out, false when there was none. The file

@@ -3509,7 +3509,8 @@ project "fuzz_sql_my_wire_ops"
         "test/fuzz/fuzz_common.h",
         "socketley/shared/sql/my_wire.cpp",
         "socketley/shared/util/deflate.cpp",
-        "socketley/shared/util/inflate.cpp"
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/crc.cpp"
     }
 
     fuzz_target_settings()
@@ -5979,6 +5980,43 @@ project "test_sql_lex"
         optimize "Full"
     filter {}
 
+project "test_sql_my_adapter"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    links { "crypto" }
+
+    files {
+        "test/unit/test_sql_my_adapter.cpp",
+        "socketley/runtime/sql/sql_my_adapter.cpp",
+        "socketley/shared/sql/my_wire.cpp",
+        "socketley/shared/sql/my_auth.cpp",
+        "socketley/shared/sql/my_types.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/shared/sql/sql_lex.cpp",
+        "socketley/shared/util/deflate.cpp",
+        "socketley/shared/util/inflate.cpp",
+        "socketley/shared/util/crc.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
 project "test_sql_my_wire"
     kind "ConsoleApp"
     language "C++"
@@ -5997,6 +6035,12 @@ project "test_sql_my_wire"
         "test/unit/test_sql_my_wire.cpp",
         "socketley/shared/sql/my_wire.cpp",
         "socketley/shared/sql/my_auth.cpp",
+        "socketley/shared/sql/my_types.cpp",
+        "socketley/shared/sql/my_gtid.cpp",
+        "socketley/shared/crypto/ed25519.cpp",
+        "socketley/shared/crypto/key_file.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/shared/util/crc.cpp",
         "socketley/shared/util/deflate.cpp",
         "socketley/shared/util/inflate.cpp"
     }

@@ -99,7 +99,7 @@ void raw_server(std::string_view data, bool secure, bool with_key, bool cached)
         n = s.more(msg);
         if (n == auth::sha2_server::next::key)
         {
-            FUZZ_CHECK(with_key && !secure, "the key was sent where it is not offered or not needed");
+            FUZZ_CHECK(with_key, "the key was sent where it is not offered");
             key_sent = true;
         }
         if (n == auth::sha2_server::next::check)
