@@ -86,6 +86,7 @@ public:
     // The OVER clauses of the query being bound, which select() turns into its window clauses.
     std::vector<const ast::window_def*> m_pending_windows;
     bool m_in_aggregate{false};
+    uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments
 };
 
 // Structural equality of two bound expressions (GROUP BY's and ORDER BY's matching of a target).

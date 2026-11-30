@@ -152,6 +152,41 @@ bool reads_only(const bound::expr& e, const std::set<uint16_t>& in)
     return !opaque && !used.empty() && std::all_of(used.begin(), used.end(), [&](uint16_t u) { return in.count(u) > 0; });
 }
 
+// The set-returning calls of a select list, outermost first; one inside another's arguments is set in `nested`.
+void srfs_in(const bound::expr& e, std::vector<const bound::call*>& out, bool& nested, bool inside = false)
+{
+    if (e.k == bound::kind::sublink || e.k == bound::kind::aggregate || e.k == bound::kind::window)
+        return;
+    if (e.k == bound::kind::call)
+    {
+        const auto& c = static_cast<const bound::call&>(e);
+        if (c.func && c.func->set_returning)
+        {
+            if (inside)
+                nested = true;
+            else
+                out.push_back(&c);
+            each_child(e, [&](const bound::expr& x) { srfs_in(x, out, nested, true); });
+            return;
+        }
+    }
+    each_child(e, [&](const bound::expr& x) { srfs_in(x, out, nested, inside); });
+}
+
+// A program that reads column `i` of the outer row (a nested loop's inner side reading its outer one).
+program outer_program(uint16_t i, type_ref t)
+{
+    program p;
+    p.regs.push_back(t);
+    instruction ins;
+    ins.op = opcode::outer;
+    ins.b = i;
+    ins.type = t;
+    p.code.push_back(std::move(ins));
+    p.type = t;
+    return p;
+}
+
 void windows_in(const bound::expr& e, std::vector<const bound::window*>& out)
 {
     if (e.k == bound::kind::window)
@@ -559,6 +594,9 @@ private:
     bool from_item(const query& q, uint16_t rte, std::vector<const bound::expr*>& pending, const layout& outer,
                    const rel_plan* left, rel_plan& out);
     bool finish(const query& q, rel_plan cur, const layout& outer, node_ptr& out, double& rows);
+    // Postgres' ProjectSet: below, the input's columns as they are and every function's arguments; a nested loop runs
+    // the functions in step for each of its rows; above, `l` finds each call as a column.
+    bool project_set(const std::vector<const bound::call*>& srfs, rel_plan& cur, layout& l);
     bool limit(const query& q, const layout& outer, node_ptr& n);
     double estimate(const query& q, uint16_t rte) const;
     const table_stats* stats_of(const relation_desc& r) const;
@@ -998,8 +1036,42 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
     }
     case range_entry::type::function:
     {
-        if (e.functions.size() != 1 || e.functions[0]->k != bound::kind::call)
-            return fail("0A000", "ROWS FROM of several functions is not supported yet");
+        for (const auto& fx : e.functions)
+            if (fx->k != bound::kind::call)
+                return fail("0A000", "ROWS FROM of something other than a function call is not supported");
+        if (e.functions.size() > 1)
+        {
+            // Several functions read in step, the shorter ones NULL past their end, the ordinality after them all.
+            auto z = make<zip_node>();
+            size_t at = 0;
+            for (const auto& fx : e.functions)
+            {
+                const auto& c = static_cast<const bound::call&>(*fx);
+                auto f = make<function_scan_node>();
+                f->func = c.func;
+                for (const auto& a : c.args)
+                {
+                    program p;
+                    if (!compile(*a, outer, p))
+                        return false;
+                    f->args.push_back(std::move(p));
+                }
+                const size_t w = c.func && c.func->out_columns.size() > 1 ? c.func->out_columns.size() : 1;
+                f->out.assign(e.types.begin() + static_cast<std::ptrdiff_t>(at),
+                              e.types.begin() + static_cast<std::ptrdiff_t>(at + w));
+                at += w;
+                f->rows = default_rows;
+                f->label = " on " + std::string(c.func ? c.func->name : "function");
+                z->children.push_back(std::move(f));
+            }
+            z->ordinality = e.ordinality;
+            z->out = e.types;
+            z->rows = default_rows;
+            z->label = " on " + e.alias;
+            out.n = std::move(z);
+            add_columns(out, rte, e.types);
+            break;
+        }
         const auto& c = static_cast<const bound::call&>(*e.functions[0]);
         auto f = make<function_scan_node>();
         f->func = c.func;
@@ -1624,6 +1696,60 @@ bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, dou
     return finish(q, std::move(cur), outer, out, rows);
 }
 
+bool planner::project_set(const std::vector<const bound::call*>& srfs, rel_plan& cur, layout& l)
+{
+    auto pr = make<project_node>();
+    const auto in = static_cast<uint16_t>(cur.n->out.size());
+    for (uint16_t i = 0; i < in; ++i)
+    {
+        pr->exprs.push_back(column_program(i, cur.n->out[i]));
+        pr->out.push_back(cur.n->out[i]);
+    }
+    auto z = make<zip_node>();
+    z->project_set = true;
+    for (const bound::call* c : srfs)
+    {
+        if (c->func->out_columns.size() > 1)
+            return fail("0A000", std::string("set-returning function ") + std::string(c->func->name) +
+                                     " gives several columns: in a select list it is not supported yet, put it in FROM");
+        auto f = make<function_scan_node>();
+        f->func = c->func;
+        for (const auto& a : c->args)
+        {
+            program p;
+            if (!compile(*a, l, p))
+                return false;
+            const auto col = static_cast<uint16_t>(pr->out.size());
+            f->args.push_back(outer_program(col, p.type));
+            pr->out.push_back(p.type);
+            pr->exprs.push_back(std::move(p));
+        }
+        f->out = {c->type};
+        f->rows = default_rows;
+        f->label = " on " + std::string(c->func->name);
+        z->out.push_back(c->type);
+        z->children.push_back(std::move(f));
+    }
+    pr->rows = cur.rows;
+    pr->width = width_of(pr->out);
+    pr->children.push_back(std::move(cur.n));
+    z->rows = default_rows / 100;
+    z->width = width_of(z->out);
+    auto nl = make<nested_loop_node>();
+    nl->out = pr->out;
+    const auto first = static_cast<uint16_t>(nl->out.size());
+    nl->out.insert(nl->out.end(), z->out.begin(), z->out.end());
+    nl->rows = cur.rows * z->rows;
+    nl->width = width_of(nl->out);
+    nl->children.push_back(std::move(pr));
+    nl->children.push_back(std::move(z));
+    cur.rows = nl->rows;
+    cur.n = std::move(nl);
+    for (size_t k = 0; k < srfs.size(); ++k)
+        l.computed.emplace_back(srfs[k], static_cast<uint16_t>(first + k));
+    return true;
+}
+
 bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr& out, double& rows)
 {
     layout l = with_outer(cur.l, outer);
@@ -1817,6 +1943,17 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             cur.n = std::move(wn);
             l = std::move(above);
         }
+    }
+    // Set-returning functions in the select list: each input row once for every row of the longest of them.
+    {
+        std::vector<const bound::call*> srfs;
+        bool nested = false;
+        for (const target_entry& t : q.targets)
+            srfs_in(*t.e, srfs, nested);
+        if (nested)
+            return fail("0A000", "a set-returning function in the arguments of another is not supported yet");
+        if (!srfs.empty() && !project_set(srfs, cur, l))
+            return false;
     }
     // The target list, junk targets included (ORDER BY's), as one projection.
     auto pr = make<project_node>();
@@ -2465,6 +2602,7 @@ std::string name_of(const node& n)
     }
     case node_kind::index_scan: return static_cast<const index_scan_node&>(n).reverse ? "Index Scan Backward" : "Index Scan";
     case node_kind::function_scan: return "Function Scan";
+    case node_kind::zip: return static_cast<const zip_node&>(n).project_set ? "ProjectSet" : "Function Scan";
     case node_kind::values: return "Values Scan";
     case node_kind::project:
     case node_kind::filter:

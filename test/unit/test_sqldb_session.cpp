@@ -555,3 +555,39 @@ TEST_CASE("temporary tables: the session's own pg_temp searched first, ON COMMIT
     CHECK(f.run(d, "SELECT count(*) FROM pg_class WHERE relname = 'left_over'").rows == rows{{"0"}});
     CHECK(f.run(d, "SELECT v FROM t").rows == rows{{"public"}});
 }
+
+TEST_CASE("set-returning functions in the select list run in step per row as Postgres' ProjectSet; ROWS FROM of several")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT generate_series(1, 3)").rows == rows{{"1"}, {"2"}, {"3"}});
+    CHECK(f.run(s, "SELECT generate_series(1, 3) + 10 AS g").rows == rows{{"11"}, {"12"}, {"13"}});
+    CHECK(f.run(s, "SELECT generate_series(1, 3), generate_series(1, 2)").rows ==
+          rows{{"1", "1"}, {"2", "2"}, {"3", "<null>"}});
+    REQUIRE(f.run(s, "CREATE TABLE t (id int PRIMARY KEY, n int, tags text[])").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (1, 2, '{a,b}'), (2, 0, '{}'), (3, 1, '{c}')").state.empty());
+    CHECK(f.run(s, "SELECT id, unnest(tags) FROM t ORDER BY 1, 2").rows == rows{{"1", "a"}, {"1", "b"}, {"3", "c"}});
+    CHECK(f.run(s, "SELECT id, generate_series(1, n) AS g FROM t ORDER BY g DESC, id LIMIT 2").rows ==
+          rows{{"1", "2"}, {"1", "1"}});
+    CHECK(f.run(s, "SELECT count(*), generate_series(1, count(*)::int) FROM t").rows ==
+          rows{{"3", "1"}, {"3", "2"}, {"3", "3"}});
+    CHECK(f.run(s, "SELECT DISTINCT unnest(tags) FROM t ORDER BY 1").rows == rows{{"a"}, {"b"}, {"c"}});
+    CHECK(f.run(s, "SELECT jsonb_array_elements('[1, \"x\"]')").rows == rows{{"1"}, {"\"x\""}});
+    CHECK(f.run(s, "SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(10, 11)) WITH ORDINALITY AS x(a, b, n)")
+              .rows == rows{{"1", "10", "1"}, {"2", "11", "2"}, {"3", "<null>", "3"}});
+    REQUIRE(f.run(s, "CREATE TABLE u (v int)").state.empty());
+    CHECK(f.run(s, "INSERT INTO u SELECT generate_series(1, 5)").tags == std::vector<std::string>{"INSERT 0 5"});
+    auto ex = f.run(s, "EXPLAIN SELECT id, generate_series(1, n) FROM t");
+    std::string plan;
+    for (const auto& r : ex.rows)
+        plan += r[0] + "\n";
+    CHECK(plan.find("ProjectSet") != std::string::npos);
+    // Where Postgres refuses them.
+    CHECK(f.run(s, "SELECT 1 FROM t WHERE generate_series(1, 2) > 1").state == "0A000");
+    auto agg = f.run(s, "SELECT sum(generate_series(1, 3))");
+    CHECK(agg.state == "0A000");
+    CHECK(agg.detail == "aggregate function calls cannot contain set-returning function calls");
+    CHECK(f.run(s, "SELECT lag(generate_series(1, 2)) OVER ()").state == "0A000");
+    CHECK(f.run(s, "SELECT 1 FROM t GROUP BY 1 HAVING generate_series(1, 2) > 0").state == "0A000");
+}

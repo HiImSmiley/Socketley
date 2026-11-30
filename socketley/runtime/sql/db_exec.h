@@ -133,7 +133,7 @@ enum class node_kind : uint8_t
 {
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
-    cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source,
+    cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source, zip,
 };
 
 struct node
@@ -204,6 +204,15 @@ struct function_scan_node final : node
     std::vector<program> args;
     bool ordinality{false};
     function_scan_node() : node(node_kind::function_scan) {}
+};
+
+// Its children read in step, one row of each per row out, a child past its end giving NULLs, until all have ended:
+// ROWS FROM of several functions, and the set-returning functions of a select list (Postgres' ProjectSet).
+struct zip_node final : node
+{
+    bool ordinality{false};
+    bool project_set{false};              // EXPLAIN's name: ProjectSet, else Function Scan
+    zip_node() : node(node_kind::zip) {}
 };
 
 struct values_node final : node

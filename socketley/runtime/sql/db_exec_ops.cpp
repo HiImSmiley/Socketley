@@ -3013,6 +3013,70 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
 
 // ── set-returning functions ─────────────────────────────────────────────────
 
+stream zip_op(const zip_node& n, env& e, const row_ref* outer)
+{
+    std::vector<stream> kids;
+    for (const auto& c : n.children)
+        kids.push_back(build(*c, e, outer));
+    const size_t k = kids.size();
+    batch out;
+    for (;;)
+    {
+        std::vector<const batch*> cur(k, nullptr);
+        std::vector<uint16_t> pos(k, 0);
+        std::vector<bool> ended(k, false);
+        int64_t ordinal = 0;
+        shape(out, n.out);
+        for (;;)
+        {
+            bool any = false;
+            for (size_t i = 0; i < k; ++i)
+            {
+                while (!ended[i] && (!cur[i] || pos[i] >= cur[i]->rows))
+                {
+                    const batch* b = co_await kids[i].next();
+                    if (e.failed())
+                        SQL_FAIL();
+                    if (!b)
+                        ended[i] = true, cur[i] = nullptr;
+                    else
+                        cur[i] = b, pos[i] = 0;
+                }
+                any = any || !ended[i];
+            }
+            if (!any)
+                break;
+            const uint16_t r = out.rows++;
+            size_t c = 0;
+            for (size_t i = 0; i < k; ++i)
+            {
+                for (size_t j = 0; j < n.children[i]->out.size(); ++j, ++c)
+                {
+                    const bool null = ended[i] || cur[i]->cols[j].null(pos[i]);
+                    out.cols[c].set_null(r, null);
+                    if (!null)
+                        copy_value(out.cols[c].type, cur[i]->cols[j].values[pos[i]], out.values, out.cols[c].values[r]);
+                }
+                if (!ended[i])
+                    ++pos[i];
+            }
+            if (n.ordinality)
+            {
+                out.cols[c].values[r].i64 = ++ordinal;
+                out.cols[c].set_null(r, false);
+            }
+            if (out.rows == batch_rows)
+            {
+                co_yield &out;
+                shape(out, n.out);
+            }
+        }
+        if (out.rows)
+            co_yield &out;
+        co_yield nullptr;
+    }
+}
+
 stream function_scan_op(const function_scan_node& n, env& e, const row_ref* outer)
 {
     evaluator ev;
@@ -3436,6 +3500,7 @@ stream build(const node& n, env& e, const row_ref* outer)
     case node_kind::recursive_union: return recursive_union_op(static_cast<const recursive_union_node&>(n), e, outer);
     case node_kind::worktable_scan: return worktable_scan_op(static_cast<const worktable_scan_node&>(n), e, outer);
     case node_kind::copy_source: return copy_source_op(static_cast<const copy_source_node&>(n), e, outer);
+    case node_kind::zip: return zip_op(static_cast<const zip_node&>(n), e, outer);
     }
     // A node with no input of its own: one row of no columns.
     static const values_node* one_row = [] {

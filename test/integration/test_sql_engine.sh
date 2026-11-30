@@ -112,6 +112,8 @@ if phase == "first":
             break
         time.sleep(0.02)
     out("temp_gone", c.execute("SELECT count(*) FROM pg_namespace WHERE nspname LIKE 'pg_temp%'").fetchone()[0])
+    out("srf", ",".join(f"{r[0]}:{r[1]}" for r in c.execute(
+        "SELECT name, generate_series(1, 2) FROM items WHERE name IN ('apple', 'pear') ORDER BY 1, 2")))
     t0 = time.time()
     c.execute("SELECT pg_sleep(0.3)")
     out("sleep", 0.29 <= time.time() - t0 < 2)
@@ -154,6 +156,7 @@ ok "${got[prepared]:-}" "$(( (3 + 5 + 12) * 6 + 3 + 5 ))" "a prepared statement 
 ok "${got[explain]:-}" True "CREATE INDEX on rows already there is used by the plan"
 ok "${got[tz]:-}" UTC "SHOW TimeZone"
 ok "${got[sleep]:-}" True "pg_sleep(0.3) sleeps on the loop's timer, a third of a second"
+ok "${got[srf]:-}" "apple:1,apple:2,pear:1,pear:2" "a set-returning function in the select list gives each row once per value"
 ok "${got[temp_own]:-}" mine "CREATE TEMP TABLE: the connection reads its own table ahead of the permanent one"
 ok "${got[temp_other]:-}" 1 "another connection reads the permanent one"
 ok "${got[temp_schema]:-}" 1 "the temporary schema is in pg_namespace while its connection lives"

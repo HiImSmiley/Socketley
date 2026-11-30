@@ -614,6 +614,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     // The arguments are where the call is: round(avg(x), 2) in a select list takes the aggregate, a function in FROM
     // does not.
     std::vector<bound::expr_ptr> args;
+    const uint32_t srfs_before = m_srfs;
     for (const auto& a : f.args)
     {
         bound::expr_ptr b;
@@ -621,6 +622,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             return false;
         args.push_back(std::move(b));
     }
+    const bool srf_in_args = m_srfs != srfs_before;
     std::vector<type_oid> types_in;
     for (const auto& a : args)
         types_in.push_back(a->type.oid);
@@ -693,6 +695,8 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
                         f.loc);
         if (p != place::target && p != place::order_by)
             return fail("42P20", std::string("window functions are not allowed in ") + place_name(p), f.loc);
+        if (srf_in_args)
+            return fail("0A000", "window function calls cannot contain set-returning function calls", f.loc);
         auto w = make<bound::window>();
         w->func = r.func;
         w->args = std::move(args);
@@ -715,6 +719,8 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             return fail("42803", std::string("aggregate functions are not allowed in ") + place_name(p), f.loc);
         if (m_in_aggregate)
             return fail("42803", "aggregate function calls cannot be nested", f.loc);
+        if (srf_in_args)
+            return fail("0A000", "aggregate function calls cannot contain set-returning function calls", f.loc);
         auto a = make<bound::aggregate>();
         a->func = r.func;
         a->args = std::move(args);
@@ -743,6 +749,28 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         return fail("42809", name + " is not an aggregate function", f.loc);
     if (r.func->set_returning && catalog_place(p))
         return fail("0A000", std::string("set-returning functions are not allowed in ") + place_name(p), f.loc);
+    // check_srf_call_placement: a select list (ORDER BY's targets with it) and FROM take them, the rest refuses.
+    if (r.func->set_returning)
+    {
+        ++m_srfs;
+        if (m_in_aggregate)
+            return fail("0A000", "aggregate function calls cannot contain set-returning function calls", f.loc);
+        switch (p)
+        {
+        case place::where:
+        case place::join_on:
+        case place::having:
+        case place::limit:
+        case place::values:
+        case place::set:
+        case place::conflict:
+        case place::group_by:
+        case place::returning:
+            return fail("0A000", std::string("set-returning functions are not allowed in ") + place_name(p), f.loc);
+        default:
+            break;
+        }
+    }
     // An index's and a generated column's expressions give the same value for the same row, ever.
     if (r.func->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
         return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
