@@ -47,6 +47,11 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
 // The table a change to `r` goes to, as a plan's modify node holds it (CREATE INDEX fills its index entries so).
 bool target_of(const relation_desc& r, const plan_options& o, target_table& out, plan_error& err);
 
+// COPY r (columns) FROM STDIN: an insert over the rows the client sends, `where` (bound over r as range entry 0)
+// filtering them; columns 0-based, the table's order.
+bool make_copy_plan(const relation_desc& r, const std::vector<uint16_t>& columns, const copy_options& opts,
+                    const bound::expr* where, const plan_options& o, plan& out, plan_error& err);
+
 // The plan as EXPLAIN prints it, Postgres' text format (costs and rows; with `analyze` the actual figures the run
 // left in the nodes).
 std::string explain(const plan& p, bool costs, bool analyze);

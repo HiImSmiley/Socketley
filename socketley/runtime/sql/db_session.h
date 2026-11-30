@@ -38,6 +38,9 @@ public:
     void execute(std::string_view portal, uint32_t max_rows, pg::result_sink& out);
     void close(char kind, std::string_view name);
     void sync();
+    // COPY FROM STDIN's data as the client sends it, then its end (`fail` for CopyFail).
+    void copy_data(std::string_view bytes);
+    void copy_done(bool fail, std::string_view message);
     char tx_status() const;
     void cancel();
 
@@ -64,13 +67,14 @@ private:
     void run_statement(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                    bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
-                   std::function<void()> parked = {});
+                   std::function<void()> parked = {}, std::function<void(work&)> prepare = {});
     void run_ddl(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_transaction(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_set(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_show(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_explain(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_copy(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done);
     void rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, std::function<void(db_error)> done);
     void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);

@@ -532,6 +532,8 @@ public:
                     const std::vector<const bound::expr*>& extra = {});
     bool plan_dml(const query& q, node_ptr& out);
     bool target(const relation_desc& r, target_table& out) { return make_target(r, out); }
+    bool copy_from(const relation_desc& r, const std::vector<uint16_t>& cols, const copy_options& opts,
+                   const bound::expr* where, node_ptr& out);
 
 private:
     bool fail(std::string_view sqlstate, std::string message)
@@ -2231,6 +2233,72 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     return true;
 }
 
+bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& cols, const copy_options& opts,
+                        const bound::expr* where, node_ptr& out)
+{
+    if (r.k != relation_desc::kind::table)
+        return fail("42809", "cannot copy to relation \"" + r.name + "\"");
+    auto m = make<modify_node>(node_kind::insert);
+    if (!make_target(r, m->table))
+        return false;
+    m->label = " on " + r.name;
+    // The columns the data leaves out take their defaults, as an INSERT naming the others does.
+    std::vector<bool> given(r.columns.size(), false);
+    for (const uint16_t c : cols)
+        given[c] = true;
+    m->defaults.resize(r.columns.size());
+    const layout none;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+    {
+        const column_desc& c = r.columns[i];
+        if (given[i] || c.dropped || !c.default_sql)
+            continue;
+        bound::expr_ptr d;
+        program p;
+        if (!bind_text(*c.default_sql, r, c.type, d) || !compile(*d, none, p))
+            return false;
+        m->defaults[i] = std::move(p);
+    }
+    auto src = make<copy_source_node>();
+    src->options = opts;
+    src->relation = r.name;
+    layout row;
+    for (size_t i = 0; i < cols.size(); ++i)
+    {
+        const column_desc& c = r.columns[cols[i]];
+        src->out.push_back(c.type);
+        src->names.push_back(c.name);
+        row.cols[{0, static_cast<uint16_t>(cols[i] + 1)}] = static_cast<uint16_t>(i);
+    }
+    // FORCE_NOT_NULL and FORCE_NULL name columns of the data, as Postgres checks them.
+    const auto per_column = [&](const std::vector<std::string>& names, std::vector<bool>& into, const char* what) {
+        into.assign(cols.size(), false);
+        for (const std::string& n : names)
+        {
+            const auto it = std::find(src->names.begin(), src->names.end(), n);
+            if (it == src->names.end())
+                return fail("42P10", std::string(what) + " column \"" + n + "\" not referenced by COPY");
+            into[static_cast<size_t>(it - src->names.begin())] = true;
+        }
+        return true;
+    };
+    if (!per_column(opts.force_not_null, src->force_not_null, "FORCE_NOT_NULL") ||
+        !per_column(opts.force_null, src->force_null, "FORCE_NULL"))
+        return false;
+    if (where)
+    {
+        program p;
+        if (!compile(*where, row, p))
+            return false;
+        src->where = std::move(p);
+    }
+    src->width = width_of(src->out);
+    m->columns = cols;
+    m->children.push_back(std::move(src));
+    out = std::move(m);
+    return true;
+}
+
 // ── EXPLAIN ─────────────────────────────────────────────────────────────────
 
 std::string planner::deparse(const bound::expr& e, const query& q) const
@@ -2439,6 +2507,18 @@ void explain_node(const node& n, int depth, bool costs, bool analyze, std::strin
 }   // namespace
 
 }   // namespace detail
+
+bool make_copy_plan(const relation_desc& r, const std::vector<uint16_t>& columns, const copy_options& opts,
+                    const bound::expr* where, const plan_options& o, plan& out, plan_error& err)
+{
+    out = plan{};
+    detail::planner p(o, err, out);
+    if (!p.copy_from(r, columns, opts, where, out.root))
+        return false;
+    out.tag = "COPY";
+    detail::cost_of(*out.root);
+    return true;
+}
 
 bool target_of(const relation_desc& r, const plan_options& o, target_table& out, plan_error& err)
 {

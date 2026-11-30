@@ -207,15 +207,30 @@ void wal::start_sync(std::function<void(bool)> done)
         return;
     }
     if (!m_io->sync(m_journal.fd(), true, [this, upto, gen, done](int64_t res) {
+            // A segment since rotated was synced whole before the next one began: what this sync covers is durable.
             if (gen != m_gen)
-                return;
+                return done(true);
             if (res >= 0)
                 m_durable = std::max(m_durable, upto);
             else
+            {
                 m_broken = true;
+                m_error = std::string("the log could not be synced: ") + std::strerror(static_cast<int>(-res));
+            }
             done(res >= 0);
         }))
-        done(false);
+    {
+        // The ring has no room for it now: synced here, as without a ring, rather than given up.
+        const bool ok = ::fdatasync(m_journal.fd()) == 0;
+        if (ok)
+            m_durable = std::max(m_durable, upto);
+        else
+        {
+            m_broken = true;
+            m_error = std::string("the log could not be synced: ") + std::strerror(errno);
+        }
+        done(ok);
+    }
 }
 
 void wal::when_durable(std::function<void(bool)> then)
@@ -242,7 +257,8 @@ bool wal::rotate(std::string& why)
     m_durable = m_end;
     m_journal.close();
     ++m_gen;
-    m_sync.reset();
+    // Every change so far is on the disk now: its waiters are answered so, not failed.
+    m_sync.ran(true);
     return open_segment(m_end, why);
 }
 

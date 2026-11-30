@@ -2,6 +2,7 @@
 
 #include <filesystem>
 
+#include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
 
 namespace socketley::sql::db
@@ -152,6 +153,12 @@ void db_engine::tick()
     if (!m_store)
         return;
     m_store->tick();
+    if (!m_told_broken && !m_store->broken().empty())
+    {
+        // Once: the store refuses every commit from here on, and the log says why.
+        m_told_broken = true;
+        LOG_ERROR(("sql: the database at " + m_opt.dir + " takes no more commits: " + m_store->broken()).c_str());
+    }
     if (m_txns)
     {
         m_txns->tick();

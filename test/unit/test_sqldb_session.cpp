@@ -49,10 +49,12 @@ struct answer final : pg::result_sink
         state = e.sqlstate;
         detail = e.message;
     }
-    void copy_in(uint16_t, bool) override {}
+    void copy_in(uint16_t, bool) override { copying = true; }
     void copy_out(uint16_t, bool) override {}
-    void copy_data(std::string_view) override {}
+    void copy_data(std::string_view d) override { data += d; }
     void finished() override { done = true; }
+    bool copying{false};
+    std::string data;
 };
 
 struct fixture
@@ -290,4 +292,56 @@ TEST_CASE("ADD PRIMARY KEY moves the rows of a table without one; ANALYZE counts
     REQUIRE(f.run(s, "BEGIN").state.empty());
     CHECK(f.run(s, "VACUUM").state == "25001");
     REQUIRE(f.run(s, "ROLLBACK").state.empty());
+}
+
+TEST_CASE("COPY FROM STDIN in parts with defaults and a bad line, COPY TO STDOUT of a table and of a query")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE c (id int PRIMARY KEY, name text, n int DEFAULT 9)").state.empty());
+    answer a;
+    s.run("COPY c (id, name) FROM STDIN", a);
+    f.pump([&] { return a.copying; });
+    REQUIRE(a.copying);
+    // A row split across two CopyData messages.
+    s.copy_data("1\tone\n2\ttw");
+    s.copy_data("o\n3\t\\N\n");
+    s.copy_done(false, "");
+    f.pump([&] { return a.done; });
+    CHECK(a.state.empty());
+    CHECK(a.tags == std::vector<std::string>{"COPY 3"});
+    CHECK(f.run(s, "SELECT id, name, n FROM c ORDER BY id").rows ==
+          std::vector<std::vector<std::string>>{{"1", "one", "9"}, {"2", "two", "9"}, {"3", "<null>", "9"}});
+    answer bad;
+    s.run("COPY c FROM STDIN", bad);
+    f.pump([&] { return bad.copying; });
+    s.copy_data("4\tfour\tnotanumber\n");
+    s.copy_done(false, "");
+    f.pump([&] { return bad.done; });
+    CHECK(bad.state == "22P02");
+    CHECK(f.run(s, "SELECT count(*) FROM c").rows == std::vector<std::vector<std::string>>{{"3"}});
+    answer out;
+    s.run("COPY c TO STDOUT", out);
+    f.pump([&] { return out.done; });
+    CHECK(out.data == "1\tone\t9\n2\ttwo\t9\n3\t\\N\t9\n");
+    CHECK(out.tags == std::vector<std::string>{"COPY 3"});
+    answer csv;
+    s.run("COPY (SELECT id, name FROM c WHERE id < 3 ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER)", csv);
+    f.pump([&] { return csv.done; });
+    CHECK(csv.data == "id,name\n1,one\n2,two\n");
+    CHECK(f.run(s, "COPY c FROM '/etc/passwd'").state == "0A000");
+    // Many rows whose ids a sequence gives, block after block.
+    REQUIRE(f.run(s, "CREATE TABLE many (id serial PRIMARY KEY, v int)").state.empty());
+    answer m;
+    s.run("COPY many (v) FROM STDIN", m);
+    f.pump([&] { return m.copying; });
+    std::string data;
+    for (int i = 0; i < 2000; ++i)
+        data += std::to_string(i) + "\n";
+    s.copy_data(data);
+    s.copy_done(false, "");
+    f.pump([&] { return m.done; });
+    CHECK(m.state == "");
+    MESSAGE(m.detail);
+    CHECK(f.run(s, "SELECT count(*), max(id) FROM many").rows == std::vector<std::vector<std::string>>{{"2000", "2000"}});
 }

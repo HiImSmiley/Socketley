@@ -56,6 +56,8 @@ public:
     uint64_t end() const { return m_end; }
     uint64_t durable() const { return m_durable; }
     bool broken() const { return m_broken; }
+    // What broke it, for the log.
+    const std::string& error() const { return m_error; }
     static std::string segment_name(uint64_t start);
 
 private:
@@ -71,6 +73,7 @@ private:
     uint64_t m_durable{0};
     uint64_t m_gen{0};
     bool m_lazy{false}, m_broken{false};
+    std::string m_error;
     persist::group_sync m_sync{[this](std::function<void(bool)> done) { start_sync(std::move(done)); }};
 };
 

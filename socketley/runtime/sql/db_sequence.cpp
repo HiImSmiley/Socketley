@@ -66,9 +66,28 @@ block_allocator::answer block_allocator::next(tree_id state, const sequence_desc
         --s.left;
         return answer::ok;
     }
-    s.waiters.push_back(std::move(ready));
     if (!s.reserving)
+    {
+        // A store without a ring reserves inside the call: the block is there now, and no one is to be woken.
         reserve(state, d, std::string(name));
+        slot& now = m_slots[state];
+        if (!now.reserving)
+        {
+            if (now.failed)
+            {
+                err = std::exchange(now.failed, db_error{});
+                return answer::error;
+            }
+            if (now.left > 0)
+            {
+                out = now.next;
+                now.next += d.increment;
+                --now.left;
+                return answer::ok;
+            }
+        }
+    }
+    m_slots[state].waiters.push_back(std::move(ready));
     return answer::wait;
 }
 

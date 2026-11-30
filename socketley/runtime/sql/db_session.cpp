@@ -4,6 +4,7 @@
 #include <chrono>
 #include <set>
 
+#include "db_bind_internal.h"
 #include "db_stats.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -151,6 +152,9 @@ struct row_out final : sink
     std::function<void()> resume;      // the parked run, when the limit stopped it
     std::function<void()> parked;      // told when the limit stopped it
     std::vector<type_ref> types;
+    // COPY TO: the rows as its lines, in CopyData.
+    const copy_options* copy{nullptr};
+    std::vector<bool> force_quote;
 
     void columns(const std::vector<std::string>&, const std::vector<type_ref>& t) override { types = t; }
     void emit(const std::vector<std::optional<std::string>>& r)
@@ -165,6 +169,32 @@ struct row_out final : sink
     bool full() const { return limit && sent >= limit; }
     bool rows(const batch& b) override
     {
+        if (copy)
+        {
+            std::vector<type_ref> ts;
+            for (const column& c : b.cols)
+                ts.push_back(c.type);
+            std::vector<datum> vals(b.cols.size());
+            auto ns = std::make_unique<bool[]>(b.cols.size());
+            auto fq = std::make_unique<bool[]>(b.cols.size());
+            for (size_t c = 0; c < b.cols.size(); ++c)
+                fq[c] = copy->force_quote_all || (c < force_quote.size() && force_quote[c]);
+            std::string line;
+            for (uint16_t r = 0; r < b.rows; ++r)
+            {
+                for (size_t c = 0; c < b.cols.size(); ++c)
+                {
+                    vals[c] = b.cols[c].values[r];
+                    ns[c] = b.cols[c].null(r);
+                }
+                line.clear();
+                copy_row_text(ts, vals, std::span<const bool>(ns.get(), b.cols.size()), *copy,
+                              std::span<const bool>(fq.get(), b.cols.size()), tz, line);
+                to->copy_data(line);
+                ++sent;
+            }
+            return true;
+        }
         for (uint16_t r = 0; r < b.rows; ++r)
         {
             std::vector<std::optional<std::string>> row(b.cols.size());
@@ -273,6 +303,11 @@ struct db_session::portal_state
 
 struct db_session::work
 {
+    // COPY FROM's data that came before the run was made (its table lock waited), handed over once it is.
+    std::string copy_pending;
+    bool copy_ended{false};
+    std::optional<std::string> copy_failed;
+    copy_options copy_opts;
     arena eval;
     arena args;
     std::shared_ptr<prepared> p;
@@ -656,6 +691,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::show: return run_show(s, std::move(done));
     case K::explain: return run_explain(s, std::move(done));
     case K::vacuum: return run_vacuum(s, std::move(done));
+    case K::copy: return run_copy(s, std::move(done));
     case K::discard:
     {
         m_prepared.clear();
@@ -710,7 +746,7 @@ bool db_session::shape_of(prepared& p, pg::sql_error&)
 
 void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                            bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
-                           std::function<void()> parked)
+                           std::function<void()> parked, std::function<void(work&)> prepare)
 {
     if (db_error e = ensure_txn(); !e.sqlstate.empty())
         return done(e, {});
@@ -743,6 +779,8 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
     w.out.limit = max_rows;
     w.out.parked = std::move(parked);
     w.done = std::move(done);
+    if (prepare)
+        prepare(w);
     // The tables first, in the modes Postgres takes for them, so a concurrent DROP or ALTER waits for this one.
     std::map<tree_id, table_mode> locks;
     tables_of(*w.keep->root, locks);
@@ -794,6 +832,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         w.run = std::make_unique<statement_run>(*w.keep, *m_txn, std::move(*params_held), cx, o, w.out);
         if (m_cancel)
             w.run->cancel();
+        statement_run* run = w.run.get();
         w.run->start([this, alive](db_error e, uint64_t n) {
             if (alive.expired() || !m_work)
                 return;
@@ -803,6 +842,17 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
                 return d(e, {});
             d({}, tag_of(*w.keep, w.keep->tag == "SELECT" ? w.out.sent : n));
         });
+        // COPY's data that came while the locks were taken.
+        if (m_work && m_work->run.get() == run)
+        {
+            work& now = *m_work;
+            if (!now.copy_pending.empty())
+                run->copy_data(std::exchange(now.copy_pending, {}));
+            if (now.copy_failed)
+                run->copy_fail(*now.copy_failed);
+            else if (now.copy_ended)
+                run->copy_done();
+        }
     };
     (*step)(0);
 }
@@ -1200,6 +1250,163 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
         }
     };
     (*go)();
+}
+
+void db_session::run_copy(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::copy_statement&>(st);
+    if (s.w != ast::copy_statement::where_::stdio)
+        return done(db_error{"0A000", "COPY to or from a file or a program is not supported: use STDIN or STDOUT, as "
+                                      "psql's \\copy does"},
+                    {});
+    copy_options opts;
+    db_error oe;
+    if (!copy_options_of(s.options, s.from, opts, oe))
+        return done(oe, {});
+    auto cat = catalog_for_statement();
+    bind_context cx = binding(*cat);
+    auto p = std::make_shared<prepared>();
+    p->runs_plan = true;
+    p->p = std::make_shared<plan>();
+    plan_error pe;
+    std::vector<std::string> names;
+    if (s.from || !s.query)
+    {
+        const relation_desc* r = nullptr;
+        if (s.table.parts.size() == 1)
+            r = cat->resolve(s.table.parts[0], cx.search_path);
+        else if (const schema_desc* sc = s.table.parts.size() == 2 ? cat->schema(s.table.parts[0]) : nullptr)
+            r = cat->relation(sc->id, s.table.parts[1]);
+        if (!r)
+            return done(db_error{"42P01", "relation \"" + s.table.last() + "\" does not exist"}, {});
+        std::vector<uint16_t> cols;
+        if (s.columns.empty())
+        {
+            for (size_t i = 0; i < r->columns.size(); ++i)
+                if (!r->columns[i].dropped && !r->columns[i].generated_sql)
+                    cols.push_back(static_cast<uint16_t>(i));
+        }
+        else
+            for (const std::string& n : s.columns)
+            {
+                const column_desc* c = r->column(n);
+                if (!c)
+                    return done(db_error{"42703", "column \"" + n + "\" of relation \"" + r->name + "\" does not exist"},
+                                {});
+                cols.push_back(static_cast<uint16_t>(c->attnum - 1));
+            }
+        for (const uint16_t c : cols)
+            names.push_back(r->columns[c].name);
+        if (s.from)
+        {
+            std::shared_ptr<const relation_desc> rel;
+            for (const auto& sp : cat->relations())
+                if (sp.get() == r)
+                    rel = sp;
+            bound::expr_ptr where;
+            if (s.where)
+            {
+                bind_error be;
+                if (!bind_expression(ast::to_sql(*s.where), rel, cx, type_ref{types::bool_, -1}, where, be))
+                    return done(db_error{be.sqlstate, be.message}, {});
+            }
+            if (!make_copy_plan(*r, cols, opts, where.get(), planning(cx), *p->p, pe))
+                return done(db_error{pe.sqlstate, pe.message}, {});
+            p->made_at = cat.get();
+            m_out->copy_in(static_cast<uint16_t>(cols.size()), false);
+            return run_query(p, {}, *m_out, false, 0, std::move(done));
+        }
+        // COPY t TO: the table's rows as SELECT gives them, in its key order.
+        std::string sql = "SELECT ";
+        const auto quote = [](const std::string& n) {
+            std::string q = "\"";
+            for (const char ch : n)
+                q += ch == '"' ? std::string("\"\"") : std::string(1, ch);
+            return q + "\"";
+        };
+        for (size_t i = 0; i < names.size(); ++i)
+            sql += (i ? ", " : "") + quote(names[i]);
+        const schema_desc* sc = cat->schema(r->schema);
+        sql += " FROM " + (sc ? quote(sc->name) + "." : std::string()) + quote(r->name);
+        std::vector<ast::statement_ptr> stmts;
+        pg::sql_error perr;
+        if (!parse_one(sql, stmts, perr))
+            return done(db_error{perr.sqlstate, perr.message}, {});
+        bind_error be;
+        if (!db::bind(*stmts[0], cx, p->q, be))
+            return done(db_error{be.sqlstate, be.message}, {});
+    }
+    else
+    {
+        bind_error be;
+        detail::binder b(cx, be);
+        if (!b.select(*s.query, nullptr, p->q))
+            return done(db_error{be.sqlstate, be.message, be.detail}, {});
+        for (const target_entry& t : p->q->targets)
+            if (!t.junk)
+                names.push_back(t.name);
+    }
+    if (!make_plan(*p->q, planning(cx), *p->p, pe))
+        return done(db_error{pe.sqlstate, pe.message}, {});
+    p->made_at = cat.get();
+    m_out->copy_out(static_cast<uint16_t>(p->p->types.size()), false);
+    auto held = std::make_shared<copy_options>(opts);
+    if (opts.header)
+    {
+        std::string line;
+        copy_header(names, opts, line);
+        m_out->copy_data(line);
+    }
+    std::vector<bool> fq(names.size(), false);
+    for (const std::string& n : opts.force_quote)
+    {
+        const auto it = std::find(names.begin(), names.end(), n);
+        if (it == names.end())
+            return done(db_error{"42P10", "FORCE_QUOTE column \"" + n + "\" not referenced by COPY"}, {});
+        fq[static_cast<size_t>(it - names.begin())] = true;
+    }
+    run_query(
+        p, {}, *m_out, false, 0,
+        [done](db_error e, std::string tag) {
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            // SELECT's count is COPY's.
+            done({}, "COPY" + tag.substr(tag.find(' ')));
+        },
+        {},
+        [held, fq](work& w) {
+            w.copy_opts = *held;
+            w.out.copy = &w.copy_opts;
+            w.out.force_quote = fq;
+        });
+}
+
+void db_session::copy_data(std::string_view bytes)
+{
+    if (!m_work)
+        return;
+    if (m_work->run)
+        m_work->run->copy_data(bytes);
+    else
+        m_work->copy_pending.append(bytes);
+}
+
+void db_session::copy_done(bool fail, std::string_view message)
+{
+    if (!m_work)
+        return;
+    if (!m_work->run)
+    {
+        if (fail)
+            m_work->copy_failed = std::string(message);
+        else
+            m_work->copy_ended = true;
+        return;
+    }
+    if (fail)
+        m_work->run->copy_fail(std::string(message));
+    else
+        m_work->run->copy_done();
 }
 
 // ── DDL ─────────────────────────────────────────────────────────────────────

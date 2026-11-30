@@ -563,7 +563,7 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
                 return;
             if (!ok)
             {
-                fail_all("the log could not be synced");
+                fail_all(m_wal.error().empty() ? std::string("the log could not be synced") : m_wal.error());
                 return;
             }
             j->durable = true;

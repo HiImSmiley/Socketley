@@ -712,11 +712,12 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             te.name = t.alias.empty() ? column_name(*t.value) : t.alias;
             if (te.e->k == bound::kind::column)
             {
+                // Only a column of this level names its table: an outer one's range entry is the outer query's.
                 const auto& col = static_cast<const bound::column&>(*te.e);
-                const range_entry& re = q->rtable[col.rte];
-                if (col.levels_up == 0 && re.t == range_entry::type::relation)
+                if (col.levels_up == 0 && col.rte < q->rtable.size() &&
+                    q->rtable[col.rte].t == range_entry::type::relation)
                 {
-                    te.source_table = re.rel->id;
+                    te.source_table = q->rtable[col.rte].rel->id;
                     te.source_column = static_cast<int16_t>(col.attno);
                 }
             }

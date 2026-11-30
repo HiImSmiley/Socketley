@@ -201,12 +201,14 @@ void sql_session::sync()
     m_db->sync();
 }
 
-void sql_session::copy_data(std::string_view) {}
-
-void sql_session::copy_done(bool, std::string_view)
+void sql_session::copy_data(std::string_view bytes)
 {
-    if (m_measure.to)
-        m_measure.finished();
+    m_db->copy_data(bytes);
+}
+
+void sql_session::copy_done(bool fail, std::string_view message)
+{
+    m_db->copy_done(fail, message);
 }
 
 void sql_session::cancel()

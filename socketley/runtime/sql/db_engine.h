@@ -84,6 +84,7 @@ private:
     bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};
     std::string m_failure;
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;
+    bool m_told_broken{false};
     uint64_t m_sessions{0};
 };
 
