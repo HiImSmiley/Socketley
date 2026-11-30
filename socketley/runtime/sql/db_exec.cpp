@@ -240,6 +240,39 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     m->run();
 }
 
+namespace
+{
+
+void copy_wake(exec::env& e)
+{
+    auto& slot = *e.copy.slot;
+    if (slot.wake)
+        std::exchange(slot.wake, nullptr)();
+    else
+        slot.fired = true;
+}
+
+}   // namespace
+
+void statement_run::copy_data(std::string_view bytes)
+{
+    m->e.copy.bytes.append(bytes);
+    copy_wake(m->e);
+}
+
+void statement_run::copy_done()
+{
+    m->e.copy.done = true;
+    copy_wake(m->e);
+}
+
+void statement_run::copy_fail(std::string message)
+{
+    m->e.copy.failed = true;
+    m->e.copy.message = std::move(message);
+    copy_wake(m->e);
+}
+
 void statement_run::cancel()
 {
     m->e.cancelled = true;

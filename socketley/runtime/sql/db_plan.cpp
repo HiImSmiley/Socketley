@@ -2397,6 +2397,7 @@ std::string name_of(const node& n)
     case node_kind::cte_scan: return "CTE Scan";
     case node_kind::recursive_union: return "Recursive Union";
     case node_kind::worktable_scan: return "WorkTable Scan";
+    case node_kind::copy_source: return "Copy From";
     }
     return "?";
 }

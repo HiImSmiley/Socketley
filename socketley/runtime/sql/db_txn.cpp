@@ -239,6 +239,14 @@ const std::optional<std::string>* txn::own(tree_id t, std::string_view key) cons
     return nullptr;
 }
 
+bool txn::created_here(tree_id t) const
+{
+    for (const layer& l : m_layers)
+        if (std::find(l.created.begin(), l.created.end(), t) != l.created.end())
+            return true;
+    return false;
+}
+
 bool txn::dropped(tree_id t) const
 {
     for (const layer& l : m_layers)
@@ -507,6 +515,10 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
             return done(duplicate(*this, probe));
         return done(write(t, key, std::move(row)));
     }
+    // A tree made by this transaction holds its own rows alone: no lock, nothing committed to look for (COPY into a
+    // table created or truncated in the same transaction loads at the write set's pace).
+    if (created_here(t))
+        return done(write(t, key, std::move(row)));
     std::weak_ptr<txn> self = weak_from_this();
     auto finish = [self, t, key, row = std::move(row), done, probe, duplicate](lock_status st) mutable {
         auto p = self.lock();
@@ -553,6 +565,8 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
         if (v)
             return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
                               : fail("23505", "duplicate key value violates unique constraint"));
+    if (created_here(index))
+        return done({});
     std::weak_ptr<txn> self = weak_from_this();
     auto after = [self, index, prefix, done, probe](lock_status st) mutable {
         auto p = self.lock();

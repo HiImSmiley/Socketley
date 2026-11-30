@@ -300,6 +300,14 @@ struct env
     }
     // The materialized CTEs, by their subplan, computed at the first read.
     std::map<uint32_t, std::shared_ptr<void>> ctes;
+    // COPY FROM STDIN: what the session handed over so far, and the operator's wake for more.
+    struct copy_feed
+    {
+        std::string bytes;
+        bool done{false}, failed{false};
+        std::string message;
+        std::shared_ptr<host_slot> slot = std::make_shared<host_slot>();
+    } copy;
     // WITH RECURSIVE: each recursive union's worktable, the rows its last round gave, by its id.
     std::map<uint32_t, std::shared_ptr<void>> ctes_work;
 

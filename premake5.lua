@@ -1593,6 +1593,7 @@ project "test_sqldb_exec"
         "socketley/runtime/sql/db_exec_eval.cpp",
         "socketley/runtime/sql/db_exec_ops.cpp",
         "socketley/runtime/sql/db_exec_modify.cpp",
+        "socketley/runtime/sql/db_copy.cpp",
         "socketley/runtime/sql/db_exec_spill.cpp",
         "socketley/runtime/sql/db_sequence.cpp",
         "socketley/runtime/sql/db_txn.cpp",

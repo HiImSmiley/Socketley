@@ -207,6 +207,8 @@ private:
     uint32_t depth() const { return static_cast<uint32_t>(m_layers.size() - 1); }
     const std::optional<std::string>* own(tree_id t, std::string_view key) const;
     bool dropped(tree_id t) const;
+    // A tree this transaction made: nobody else sees it until the commit.
+    bool created_here(tree_id t) const;
     db_error write(tree_id t, std::string_view key, std::optional<std::string> row);
     uint64_t deadline() const;
     lock_request request(lock_kind kind, tree_id t, std::string_view key, uint8_t mode, lock_wait wait) const;

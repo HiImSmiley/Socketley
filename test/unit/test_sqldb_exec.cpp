@@ -24,6 +24,7 @@ namespace db = socketley::sql::db;
 namespace ast = socketley::sql::ast;
 
 #include "sqldb_exec_cases.inc"
+#include "sqldb_copy_cases.inc"
 
 namespace
 {
@@ -246,6 +247,11 @@ struct fixture
         nk.hidden_key = true;
         nk.rowid_state = db::catalog::tree_of(next++);
         db::catalog::put_relation(nk, ch);
+        auto cp = table("cp", {col("id", 1, i4), col("a", 2, txt), col("b", 3, db::type_ref{db::types::numeric, ((8 << 16) | 2) + 4}),
+                               col("c", 4, db::type_ref{db::types::date, -1})});
+        cp.hidden_key = true;
+        cp.rowid_state = db::catalog::tree_of(next++);
+        db::catalog::put_relation(cp, ch);
         db::catalog_view empty;
         view = db::catalog::with(empty, ch);
         bcx.catalog = view.get();
@@ -419,6 +425,183 @@ TEST_CASE("a statement waiting on a row lock ends with 57014 when it is cancelle
     CHECK(result.sqlstate == "57014");
     t->rollback();
     holder->rollback();
+}
+
+// A sink that writes COPY TO's lines.
+class copy_out final : public db::sink
+{
+public:
+    copy_out(const db::copy_options& o, std::vector<bool> fq, const db::zone* tz) : m_o(o), m_fq(std::move(fq)), m_tz(tz) {}
+    std::string bytes;
+    void columns(const std::vector<std::string>& names, const std::vector<db::type_ref>&) override
+    {
+        if (m_o.header)
+            db::copy_header(names, m_o, bytes);
+    }
+    bool rows(const db::batch& b) override
+    {
+        std::vector<db::type_ref> t;
+        for (const auto& c : b.cols)
+            t.push_back(c.type);
+        for (uint16_t r = 0; r < b.rows; ++r)
+        {
+            std::vector<db::datum> v;
+            std::unique_ptr<bool[]> n(new bool[b.cols.size() + 1]);
+            for (size_t c = 0; c < b.cols.size(); ++c)
+            {
+                v.push_back(b.cols[c].values[r]);
+                n[c] = b.cols[c].null(r);
+            }
+            const std::unique_ptr<bool[]> fq(new bool[m_fq.size() + 1]);
+            for (size_t c = 0; c < m_fq.size(); ++c)
+                fq[c] = m_fq[c];
+            db::copy_row_text(t, v, std::span<const bool>(n.get(), b.cols.size()), m_o,
+                              std::span<const bool>(fq.get(), m_fq.size()), m_tz, bytes);
+        }
+        return true;
+    }
+    void when_writable(std::function<void()> resume) override { resume(); }
+
+private:
+    db::copy_options m_o;
+    std::vector<bool> m_fq;
+    const db::zone* m_tz;
+};
+
+bool copy_options_for(const std::string& sql, bool from, db::copy_options& o, std::string& state)
+{
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    if (!ast::parse(sql, stmts, pe))
+    {
+        state = pe.sqlstate;
+        return false;
+    }
+    const auto& cs = static_cast<const ast::copy_statement&>(*stmts[0]);
+    db::db_error err;
+    if (!db::copy_options_of(cs.options, from, o, err))
+    {
+        state = err.sqlstate;
+        return false;
+    }
+    return true;
+}
+
+TEST_CASE("COPY FROM STDIN and COPY TO STDOUT read and write as Postgres does")
+{
+    for (const double w : {0.0, 0.3})
+    {
+        fixture f(w);
+        const db::relation_desc* rel = f.view->relation(db::public_namespace, "cp");
+        REQUIRE(rel);
+        int wrong = 0;
+        for (const copy_case& c : copy_cases)
+        {
+            const bool from = std::string_view(c.dir) == "from";
+            std::string got;
+            db::copy_options o;
+            std::string state;
+            const std::string sql = from ? std::string("COPY cp FROM STDIN") + (*c.options ? std::string(" WITH ") + c.options : "")
+                                         : std::string("COPY (") + c.data + ") TO STDOUT" + (*c.options ? std::string(" WITH ") + c.options : "");
+            if (!copy_options_for(sql, from, o, state))
+                got = "ERROR " + state;
+            else if (from)
+            {
+                REQUIRE(f.run("DELETE FROM cp").starts_with("DELETE"));
+                // INSERT INTO cp over a copy_source, as the planner makes it.
+                db::plan pl;
+                auto m = std::make_unique<db::modify_node>(db::node_kind::insert);
+                db::plan_options po;
+                po.bind = &f.bcx;
+                db::plan_error perr;
+                REQUIRE(db::target_of(*rel, po, m->table, perr));
+                auto src = std::make_unique<db::copy_source_node>();
+                src->options = o;
+                src->relation = "cp";
+                for (size_t k = 0; k < rel->columns.size(); ++k)
+                {
+                    src->out.push_back(rel->columns[k].type);
+                    src->names.push_back(rel->columns[k].name);
+                    m->columns.push_back(static_cast<uint16_t>(k));
+                    const auto has = [&](const std::vector<std::string>& v) {
+                        return std::find(v.begin(), v.end(), rel->columns[k].name) != v.end();
+                    };
+                    src->force_not_null.push_back(has(o.force_not_null));
+                    src->force_null.push_back(has(o.force_null));
+                }
+                m->defaults.resize(rel->columns.size());
+                m->children.push_back(std::move(src));
+                pl.root = std::move(m);
+                pl.tag = "COPY";
+                auto t = f.mgr.begin(1, {});
+                collect out(&f.utc);
+                db::eval_context cx{nullptr, &f.utc, 1000, 1};
+                cx.host = &f.host;
+                db::statement_run sr(pl, *t, {}, cx, db::exec_options{}, out);
+                bool done = false;
+                db::db_error result;
+                sr.start([&](db::db_error e, uint64_t) {
+                    done = true;
+                    result = std::move(e);
+                });
+                // The data in two CopyData messages, cut in the middle of a line.
+                const std::string_view data = c.data;
+                sr.copy_data(data.substr(0, data.size() / 2));
+                f.settle();
+                sr.copy_data(data.substr(data.size() / 2));
+                f.settle();
+                sr.copy_done();
+                f.settle();
+                REQUIRE(done);
+                if (result)
+                {
+                    t->rollback();
+                    got = "ERROR " + result.sqlstate;
+                }
+                else
+                {
+                    bool committed = false;
+                    t->commit([&](db::db_error, uint64_t) { committed = true; });
+                    f.settle();
+                    REQUIRE(committed);
+                    got = f.run("SELECT * FROM cp ORDER BY id");
+                }
+            }
+            else
+            {
+                std::vector<ast::statement_ptr> stmts;
+                ast::parse_error pe;
+                REQUIRE(ast::parse(c.data, stmts, pe));
+                std::unique_ptr<db::query> q;
+                db::bind_error be;
+                REQUIRE_MESSAGE(db::bind(*stmts[0], f.bcx, q, be), be.message);
+                db::plan_options po;
+                po.bind = &f.bcx;
+                db::plan pl;
+                db::plan_error perr;
+                REQUIRE(db::make_plan(*q, po, pl, perr));
+                std::vector<bool> fq;
+                for (const std::string& name : pl.names)
+                    fq.push_back(std::find(o.force_quote.begin(), o.force_quote.end(), name) != o.force_quote.end());
+                copy_out out(o, fq, &f.utc);
+                auto t = f.mgr.begin(1, {});
+                db::eval_context cx{nullptr, &f.utc, 1000, 1};
+                db::statement_run sr(pl, *t, {}, cx, db::exec_options{}, out);
+                bool done = false;
+                sr.start([&](db::db_error, uint64_t) { done = true; });
+                f.settle();
+                REQUIRE(done);
+                t->rollback();
+                got = out.bytes;
+            }
+            if (got != c.want)
+            {
+                ++wrong;
+                std::printf("%s %s\n  data: %s\n  want: %s\n  got:  %s\n", c.dir, c.options, c.data, c.want, got.c_str());
+            }
+        }
+        CHECK(wrong == 0);
+    }
 }
 
 TEST_CASE("a sort past work_mem spills sorted runs and merges them into the same order")

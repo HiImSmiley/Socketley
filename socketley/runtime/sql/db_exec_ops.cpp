@@ -2391,6 +2391,135 @@ stream worktable_scan_op(const worktable_scan_node& n, env& e, const row_ref* ou
     }
 }
 
+// ── COPY FROM STDIN ─────────────────────────────────────────────────────────
+
+stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
+{
+    copy_reader rd(n.options, n.out.size());
+    evaluator wev;
+    batch out;
+    std::vector<std::optional<std::string>> fields;
+    std::vector<bool> quoted;
+    if (n.options.default_string)
+    {
+        e.fail("0A000", "COPY's DEFAULT option is not supported yet");
+        SQL_FAIL();
+    }
+    bool header_checked = !n.options.header_match;
+    for (;;)
+    {
+        shape(out, n.out);
+        for (;;)
+        {
+            // What came in so far goes to the reader; it gives the rows that are whole.
+            if (!e.copy.bytes.empty())
+            {
+                rd.feed(e.copy.bytes);
+                e.copy.bytes.clear();
+            }
+            if (e.copy.failed)
+            {
+                e.fail("57014", "COPY from stdin failed: " + e.copy.message);
+                SQL_FAIL();
+            }
+            db_error err;
+            const auto r = rd.next(fields, quoted, e.copy.done, err);
+            if (r == copy_reader::result::error)
+            {
+                e.fail(db_error{err.sqlstate, err.message, "COPY " + n.relation + ", line " + std::to_string(rd.line())});
+                SQL_FAIL();
+            }
+            if (r == copy_reader::result::end)
+                break;
+            if (r == copy_reader::result::more)
+            {
+                if (out.rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+                // Until the session hands over more (or the end).
+                co_await wait_awaiter{e, [slot = e.copy.slot](std::function<void()> cb) {
+                                          if (slot->fired)
+                                          {
+                                              slot->fired = false;
+                                              return cb();
+                                          }
+                                          slot->wake = std::move(cb);
+                                      }};
+                continue;
+            }
+            const auto where = [&] { return "COPY " + n.relation + ", line " + std::to_string(rd.line()); };
+            if (!header_checked)
+            {
+                header_checked = true;
+                (void)where;
+            }
+            if (fields.size() < n.out.size())
+            {
+                e.fail(db_error{"22P04", "missing data for column \"" + n.names[fields.size()] + "\"", where()});
+                SQL_FAIL();
+            }
+            if (fields.size() > n.out.size())
+            {
+                e.fail(db_error{"22P04", "extra data after last expected column", where()});
+                SQL_FAIL();
+            }
+            const uint16_t o = out.rows;
+            for (size_t c = 0; c < n.out.size(); ++c)
+            {
+                // CSV: FORCE_NOT_NULL reads an unquoted NULL string as itself, FORCE_NULL a quoted one as NULL.
+                std::optional<std::string>& f = fields[c];
+                const bool q = c < quoted.size() && quoted[c];
+                if (!f && c < n.force_not_null.size() && n.force_not_null[c])
+                    f = n.options.null_string;
+                else if (f && q && c < n.force_null.size() && n.force_null[c] && *f == n.options.null_string)
+                    f.reset();
+                if (!f)
+                {
+                    out.cols[c].set_null(o, true);
+                    continue;
+                }
+                datum d{};
+                if (!from_text(n.out[c], *f, out.values, d, err, e.cx.tz))
+                {
+                    e.fail(db_error{err.sqlstate, err.message, where() + ", column " + n.names[c] + ": \"" + *f + "\""});
+                    SQL_FAIL();
+                }
+                out.cols[c].values[o] = d;
+                out.cols[c].set_null(o, false);
+            }
+            ++out.rows;
+            if (n.where)
+            {
+                // COPY FROM ... WHERE: a row it does not take leaves.
+                batch one;
+                one.reset(n.out.size());
+                for (size_t c = 0; c < n.out.size(); ++c)
+                {
+                    one.cols[c].type = n.out[c];
+                    one.cols[c].values[0] = out.cols[c].values[o];
+                    one.cols[c].set_null(0, out.cols[c].null(o));
+                }
+                one.rows = 1;
+                SQL_TRY_EVAL(run_program(*n.where, &one, 1, outer, e, wev));
+                const column& w = wev.regs[n.where->result];
+                if (w.null(0) || !w.values[0].b)
+                    --out.rows;
+            }
+            if (out.rows == batch_rows)
+            {
+                co_yield &out;
+                shape(out, n.out);
+                co_await checkpoint_awaiter{e};
+            }
+        }
+        if (out.rows)
+            co_yield &out;
+        co_yield nullptr;
+    }
+}
+
 // ── window functions ────────────────────────────────────────────────────────
 
 stream window_op(const window_node& n, env& e, const row_ref* outer)
@@ -3172,6 +3301,7 @@ stream build(const node& n, env& e, const row_ref* outer)
     case node_kind::result: break;
     case node_kind::recursive_union: return recursive_union_op(static_cast<const recursive_union_node&>(n), e, outer);
     case node_kind::worktable_scan: return worktable_scan_op(static_cast<const worktable_scan_node&>(n), e, outer);
+    case node_kind::copy_source: return copy_source_op(static_cast<const copy_source_node&>(n), e, outer);
     }
     // A node with no input of its own: one row of no columns.
     static const values_node* one_row = [] {

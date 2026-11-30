@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "db_catalog.h"
+#include "db_copy.h"
 #include "db_locks.h"
 #include "db_store.h"
 #include "db_txn.h"
@@ -132,7 +133,7 @@ enum class node_kind : uint8_t
 {
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
-    cte_scan, result, recursive_union, worktable_scan,
+    cte_scan, result, recursive_union, worktable_scan, copy_source,
 };
 
 struct node
@@ -349,6 +350,19 @@ struct recursive_union_node final : node
     uint32_t id{0};
     recursive_union_node() : node(node_kind::recursive_union) {}
 };
+// COPY ... FROM STDIN's rows for the insert above it: read from the CopyData the session hands the statement
+// (statement_run::copy_data), each field by its column's input function and typmod (`out`).  Without `columns`
+// given every column of the table in order; the insert's `columns` say where they go.
+struct copy_source_node final : node
+{
+    copy_options options;
+    std::vector<bool> force_not_null, force_null;   // per column of `out`
+    std::vector<std::string> names;               // the columns, for HEADER MATCH and the messages
+    std::string relation;
+    std::optional<program> where;                 // COPY FROM ... WHERE, over the row
+    copy_source_node() : node(node_kind::copy_source) {}
+};
+
 // The rows the last round of recursive_union `id` gave.
 struct worktable_scan_node final : node
 {
@@ -536,6 +550,11 @@ public:
     void start(std::function<void(db_error, uint64_t rows)> done);
     // Ends it at its next step with 57014 (a cancel request).
     void cancel();
+    // COPY FROM STDIN: the bytes of a CopyData, the end of the data (CopyDone), or the client's failure (CopyFail,
+    // which ends the statement with 57014 "COPY from stdin failed: <message>").
+    void copy_data(std::string_view bytes);
+    void copy_done();
+    void copy_fail(std::string message);
 
 private:
     struct state;

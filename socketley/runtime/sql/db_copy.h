@@ -1,0 +1,68 @@
+#pragma once
+// COPY's formats (plan sqldb_P61 8.10, W9): the options as Postgres checks them, the reader of COPY FROM STDIN's
+// text and CSV (fed the CopyData bytes as they come, giving whole rows of fields), and the writer of COPY TO's rows.
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../shared/sql/sql_parse.h"
+#include "db_txn.h"
+#include "db_types.h"
+
+namespace socketley::sql::db
+{
+
+struct copy_options
+{
+    enum class format : uint8_t { text, csv, binary } fmt{format::text};
+    char delimiter{'\t'};
+    std::string null_string{"\\N"};
+    bool header{false};
+    bool header_match{false};             // HEADER MATCH: the first line must name the columns
+    char quote{'"'}, escape{'"'};
+    bool force_quote_all{false};          // FORCE_QUOTE *
+    std::vector<std::string> force_quote, force_not_null, force_null;   // by column name, as given
+    std::optional<std::string> default_string;   // DEFAULT 'x': a field equal to it takes the column's default
+    bool freeze{false};
+};
+
+// A COPY statement's options (WITH (...) and the old words) checked as Postgres does: 42601 for one named twice or
+// unknown, 22023 for a value that cannot be one, 0A000 for one the format or direction does not take.
+bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options& out, db_error& err);
+
+// COPY FROM's text read as it comes: feed() the bytes of each CopyData, next() the rows whole so far.
+class copy_reader
+{
+public:
+    enum class result : uint8_t { row, more, end, error };
+
+    copy_reader(const copy_options& o, size_t columns) : m_o(o), m_columns(columns) {}
+    void feed(std::string_view bytes) { m_buf.append(bytes); }
+    // The next row's fields (nullopt for NULL) and, per field, whether it was quoted (CSV); `more` when no whole row
+    // is buffered yet, `end` at the end of the data (`final`: no more bytes will come; or a \. line).
+    result next(std::vector<std::optional<std::string>>& fields, std::vector<bool>& quoted, bool final, db_error& err);
+    // The line of the row just read, from 1, for the CONTEXT of an error.
+    uint64_t line() const { return m_line; }
+
+private:
+    result text_row(std::vector<std::optional<std::string>>& fields, bool final, db_error& err);
+    result csv_row(std::vector<std::optional<std::string>>& fields, std::vector<bool>& quoted, bool final, db_error& err);
+    copy_options m_o;
+    size_t m_columns;
+    std::string m_buf;
+    size_t m_at{0};
+    uint64_t m_line{0};
+    bool m_header_done{false};
+    bool m_ended{false};
+};
+
+// COPY TO's line of one row (its newline included): each value by its type's output, NULL as the NULL string,
+// escaped (text) or quoted (CSV) as Postgres writes them.  `force_quote` per column (CSV).
+void copy_row_text(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
+                   const copy_options& o, std::span<const bool> force_quote, const zone* tz, std::string& out);
+// The header line of COPY TO ... HEADER.
+void copy_header(std::span<const std::string> names, const copy_options& o, std::string& out);
+
+}   // namespace socketley::sql::db
