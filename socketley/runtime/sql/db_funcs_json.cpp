@@ -1,0 +1,1061 @@
+// json's and jsonb's operators, functions and aggregates (plan sqldb_P61 6.3), as Postgres' jsonfuncs.c, jsonb.c and
+// json.c answer them.
+#include <algorithm>
+#include <cctype>
+#include <charconv>
+#include <climits>
+#include <optional>
+
+#include "../../shared/json/json_escape.h"
+#include "db_funcs_registry.h"
+#include "db_json.h"
+
+namespace socketley::sql::db::fn
+{
+
+namespace
+{
+
+using jv = json::jvalue;
+using jkind = json::jvalue::kind;
+
+bool read_arg(const datum& d, jv& v) { return jsonb::read(d.s.view(), v); }
+
+datum jsonb_out(eval_context& cx, const jv& v)
+{
+    std::string s;
+    jsonb::write(v, s);
+    return bytes_out(cx, std::move(s));
+}
+
+// The text ->> and #>> give: a string's characters, NULL for a JSON null, any other value's jsonb text.
+bool text_of(eval_context& cx, const jv& v, datum& o, bool& on)
+{
+    if (v.k == jkind::null)
+        return on = true, true;
+    if (v.k == jkind::string)
+    {
+        o = bytes_out(cx, v.s);
+        return true;
+    }
+    std::string s;
+    jsonb::write(v, s);
+    o = bytes_out(cx, std::move(s));
+    return true;
+}
+
+const jv* member_of(const jv& v, std::string_view key)
+{
+    if (v.k != jkind::object)
+        return nullptr;
+    // The last of a duplicate wins, as jsonb kept it.
+    const jv* found = nullptr;
+    for (const auto& [k, x] : v.members)
+        if (k == key)
+            found = &x;
+    return found;
+}
+
+const jv* element(const jv& v, int64_t i)
+{
+    // A top-level scalar is kept as an array of one, so -> 0 and -> -1 give it.
+    if (v.k != jkind::array && v.k != jkind::object)
+        return i == 0 || i == -1 ? &v : nullptr;
+    if (v.k != jkind::array)
+        return nullptr;
+    const auto n = static_cast<int64_t>(v.items.size());
+    if (i < 0)
+        i += n;
+    return i >= 0 && i < n ? &v.items[static_cast<size_t>(i)] : nullptr;
+}
+
+// A path element as an array index, as Postgres reads it with strtoint: an optional sign and digits, nothing else.
+bool index_of(std::string_view s, int64_t& out)
+{
+    while (!s.empty() && std::isspace(static_cast<unsigned char>(s.front())))
+        s.remove_prefix(1);
+    if (s.empty())
+        return false;
+    const char* b = s.data();
+    if (*b == '+')
+        ++b;
+    const auto r = std::from_chars(b, s.data() + s.size(), out);
+    return r.ec == std::errc() && r.ptr == s.data() + s.size() && out >= INT32_MIN && out <= INT32_MAX;
+}
+
+// A text[] argument's elements, NULLs as absent strings.
+std::vector<std::optional<std::string>> text_items(const datum& d)
+{
+    arena a;
+    array_value v;
+    std::vector<std::optional<std::string>> out;
+    if (!array_read(d.s, a, v))
+        return out;
+    for (size_t i = 0; i < v.items.size(); ++i)
+        out.push_back(v.nulls[i] ? std::nullopt : std::optional<std::string>(std::string(v.items[i].s.view())));
+    return out;
+}
+
+const jv* walk(const jv& root, const std::vector<std::optional<std::string>>& path)
+{
+    const jv* at = &root;
+    for (const auto& p : path)
+    {
+        if (!p)
+            return nullptr;
+        if (at->k == jkind::object)
+            at = member_of(*at, *p);
+        else if (at->k == jkind::array)
+        {
+            int64_t i = 0;
+            at = index_of(*p, i) ? element(*at, i) : nullptr;
+        }
+        else
+            return nullptr;
+        if (!at)
+            return nullptr;
+    }
+    return at;
+}
+
+void set_member(jv& obj, const std::string& key, jv v)
+{
+    for (auto& [k, x] : obj.members)
+        if (k == key)
+        {
+            x = std::move(v);
+            return;
+        }
+    obj.members.emplace_back(key, std::move(v));
+}
+
+void erase_member(jv& obj, std::string_view key)
+{
+    std::erase_if(obj.members, [&](const auto& m) { return m.first == key; });
+}
+
+// ── json (not jsonb): spans of the text as written ──────────────────────────
+
+void skip_ws(std::string_view s, size_t& i)
+{
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r'))
+        ++i;
+}
+
+// The end of the value starting at i (after blanks); valid JSON is assumed, as json's input checked it.
+size_t value_end(std::string_view s, size_t i)
+{
+    if (i >= s.size())
+        return i;
+    if (s[i] == '"')
+    {
+        for (++i; i < s.size() && s[i] != '"'; ++i)
+            if (s[i] == '\\')
+                ++i;
+        return i + 1;
+    }
+    if (s[i] == '{' || s[i] == '[')
+    {
+        int depth = 0;
+        for (; i < s.size(); ++i)
+        {
+            const char c = s[i];
+            if (c == '"')
+            {
+                i = value_end(s, i) - 1;
+                continue;
+            }
+            if (c == '{' || c == '[')
+                ++depth;
+            else if ((c == '}' || c == ']') && --depth == 0)
+                return i + 1;
+        }
+        return i;
+    }
+    while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ']' && s[i] != ' ' && s[i] != '\t' && s[i] != '\n' &&
+           s[i] != '\r')
+        ++i;
+    return i;
+}
+
+std::string unescape(std::string_view quoted)
+{
+    jv v;
+    if (jsonb::read(quoted, v) && v.k == jkind::string)
+        return v.s;
+    return std::string(quoted);
+}
+
+// The text of an object's member (the last of a duplicate) or an array's element, as written.
+std::optional<std::string_view> json_step(std::string_view s, const std::string* key, int64_t index)
+{
+    size_t i = 0;
+    skip_ws(s, i);
+    if (i >= s.size())
+        return std::nullopt;
+    if (key && s[i] == '{')
+    {
+        std::optional<std::string_view> found;
+        ++i;
+        for (;;)
+        {
+            skip_ws(s, i);
+            if (i >= s.size() || s[i] == '}')
+                break;
+            const size_t ke = value_end(s, i);
+            const std::string k = unescape(s.substr(i, ke - i));
+            i = ke;
+            skip_ws(s, i);
+            ++i;   // the colon
+            skip_ws(s, i);
+            const size_t ve = value_end(s, i);
+            if (k == *key)
+                found = s.substr(i, ve - i);
+            i = ve;
+            skip_ws(s, i);
+            if (i < s.size() && s[i] == ',')
+                ++i;
+        }
+        return found;
+    }
+    if (!key && s[i] == '[')
+    {
+        std::vector<std::string_view> items;
+        ++i;
+        for (;;)
+        {
+            skip_ws(s, i);
+            if (i >= s.size() || s[i] == ']')
+                break;
+            const size_t ve = value_end(s, i);
+            items.push_back(s.substr(i, ve - i));
+            i = ve;
+            skip_ws(s, i);
+            if (i < s.size() && s[i] == ',')
+                ++i;
+        }
+        const auto n = static_cast<int64_t>(items.size());
+        if (index < 0)
+            index += n;
+        if (index < 0 || index >= n)
+            return std::nullopt;
+        return items[static_cast<size_t>(index)];
+    }
+    return std::nullopt;
+}
+
+bool json_text_of(eval_context& cx, std::string_view v, datum& o, bool& on)
+{
+    if (v == "null")
+        return on = true, true;
+    o = bytes_out(cx, v.starts_with('"') ? unescape(v) : std::string(v));
+    return true;
+}
+
+// ── operators ───────────────────────────────────────────────────────────────
+
+template <bool TEXT, bool INDEX>
+ROW_FN(arrow)
+{
+    UNUSED_ROW;
+    jv v;
+    if (!read_arg(a[0], v))
+        return on = true, true;
+    const jv* r = INDEX ? element(v, a[1].i32) : member_of(v, sv(a[1]));
+    if (!r)
+        return on = true, true;
+    if (TEXT)
+        return text_of(cx, *r, o, on);
+    o = jsonb_out(cx, *r);
+    return true;
+}
+
+template <bool TEXT>
+ROW_FN(path_arrow)
+{
+    UNUSED_ROW;
+    jv v;
+    if (!read_arg(a[0], v))
+        return on = true, true;
+    const jv* r = walk(v, text_items(a[1]));
+    if (!r)
+        return on = true, true;
+    if (TEXT)
+        return text_of(cx, *r, o, on);
+    o = jsonb_out(cx, *r);
+    return true;
+}
+
+template <bool TEXT, bool INDEX>
+ROW_FN(json_arrow)
+{
+    UNUSED_ROW;
+    const std::string key = INDEX ? std::string() : std::string(sv(a[1]));
+    const auto r = json_step(sv(a[0]), INDEX ? nullptr : &key, INDEX ? a[1].i32 : 0);
+    if (!r)
+        return on = true, true;
+    if (TEXT)
+        return json_text_of(cx, *r, o, on);
+    o = bytes_out(cx, std::string(*r));
+    return true;
+}
+
+template <bool TEXT>
+ROW_FN(json_path_arrow)
+{
+    UNUSED_ROW;
+    std::string_view at = sv(a[0]);
+    std::string keep;
+    for (const auto& p : text_items(a[1]))
+    {
+        if (!p)
+            return on = true, true;
+        size_t i = 0;
+        skip_ws(at, i);
+        std::optional<std::string_view> r;
+        if (i < at.size() && at[i] == '[')
+        {
+            int64_t k = 0;
+            if (!index_of(*p, k))
+                return on = true, true;
+            r = json_step(at, nullptr, k);
+        }
+        else
+            r = json_step(at, &*p, 0);
+        if (!r)
+            return on = true, true;
+        keep.assign(*r);
+        at = keep;
+    }
+    if (TEXT)
+        return json_text_of(cx, at, o, on);
+    o = bytes_out(cx, std::string(at));
+    return true;
+}
+
+template <bool LEFT>
+ROW_FN(contains_fn)
+{
+    UNUSED_ROW;
+    jv x, y;
+    read_arg(a[0], x);
+    read_arg(a[1], y);
+    o.b = LEFT ? jsonb::contains(x, y) : jsonb::contains(y, x);
+    return true;
+}
+
+bool has_key(const jv& v, std::string_view k)
+{
+    if (v.k == jkind::object)
+        return member_of(v, k) != nullptr;
+    if (v.k == jkind::array)
+        return std::any_of(v.items.begin(), v.items.end(), [&](const jv& x) { return x.k == jkind::string && x.s == k; });
+    return v.k == jkind::string && v.s == k;
+}
+
+ROW_FN(exists_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    o.b = has_key(v, sv(a[1]));
+    return true;
+}
+
+template <bool ALL>
+ROW_FN(exists_many_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    bool r = ALL;
+    for (const auto& k : text_items(a[1]))
+    {
+        if (!k)
+            continue;
+        const bool h = has_key(v, *k);
+        if (ALL && !h)
+            r = false;
+        if (!ALL && h)
+            r = true;
+    }
+    o.b = r;
+    return true;
+}
+
+ROW_FN(concat_fn)
+{
+    UNUSED_ROW;
+    jv x, y;
+    read_arg(a[0], x);
+    read_arg(a[1], y);
+    jv r;
+    if (x.k == jkind::object && y.k == jkind::object)
+    {
+        r = x;
+        for (const auto& [k, v] : y.members)
+            set_member(r, k, v);
+    }
+    else
+    {
+        // Anything that is not an array is taken as an array of itself.
+        r.k = jkind::array;
+        for (const jv* p : {&x, &y})
+        {
+            if (p->k == jkind::array)
+                r.items.insert(r.items.end(), p->items.begin(), p->items.end());
+            else
+                r.items.push_back(*p);
+        }
+    }
+    o = jsonb_out(cx, r);
+    return true;
+}
+
+ROW_FN(delete_key_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    if (v.k == jkind::object)
+        erase_member(v, sv(a[1]));
+    else if (v.k == jkind::array)
+        std::erase_if(v.items, [&](const jv& x) { return x.k == jkind::string && x.s == sv(a[1]); });
+    else
+    {
+        e = err("22023", "cannot delete from scalar");
+        return false;
+    }
+    o = jsonb_out(cx, v);
+    return true;
+}
+
+ROW_FN(delete_index_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    if (v.k == jkind::object)
+    {
+        e = err("22023", "cannot delete from object using integer index");
+        return false;
+    }
+    if (v.k != jkind::array)
+    {
+        e = err("22023", "cannot delete from scalar");
+        return false;
+    }
+    int64_t i = a[1].i32;
+    const auto count = static_cast<int64_t>(v.items.size());
+    if (i < 0)
+        i += count;
+    if (i >= 0 && i < count)
+        v.items.erase(v.items.begin() + i);
+    o = jsonb_out(cx, v);
+    return true;
+}
+
+ROW_FN(delete_keys_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    const auto keys = text_items(a[1]);
+    if (v.k != jkind::object && v.k != jkind::array)
+    {
+        e = err("22023", "cannot delete from scalar");
+        return false;
+    }
+    if (keys.empty())
+    {
+        o = a[0];
+        return true;
+    }
+    for (const auto& k : keys)
+    {
+        if (!k)
+            continue;
+        if (v.k == jkind::object)
+            erase_member(v, *k);
+        else
+            std::erase_if(v.items, [&](const jv& x) { return x.k == jkind::string && x.s == *k; });
+    }
+    o = jsonb_out(cx, v);
+    return true;
+}
+
+bool path_index(const std::string& p, size_t level, int64_t& i, db_error& e)
+{
+    if (!index_of(p, i))
+    {
+        e = err("22P02", "path element at position " + std::to_string(level + 1) + " is not an integer: \"" + p + "\"");
+        return false;
+    }
+    return true;
+}
+
+bool delete_path(jv& v, const std::vector<std::optional<std::string>>& path, size_t level, db_error& e)
+{
+    if (!path[level])
+    {
+        e = err("22004", "path element at position " + std::to_string(level + 1) + " is null");
+        return false;
+    }
+    const std::string& p = *path[level];
+    const bool last = level + 1 == path.size();
+    if (v.k == jkind::object)
+    {
+        if (last)
+        {
+            erase_member(v, p);
+            return true;
+        }
+        for (auto& [k, x] : v.members)
+            if (k == p && (x.k == jkind::object || x.k == jkind::array))
+                return delete_path(x, path, level + 1, e);
+        return true;
+    }
+    if (v.k == jkind::array)
+    {
+        int64_t i = 0;
+        if (!path_index(p, level, i, e))
+            return false;
+        const auto n = static_cast<int64_t>(v.items.size());
+        if (i < 0)
+            i += n;
+        if (i < 0 || i >= n)
+            return true;
+        if (last)
+            v.items.erase(v.items.begin() + i);
+        else if (v.items[static_cast<size_t>(i)].k == jkind::object || v.items[static_cast<size_t>(i)].k == jkind::array)
+            return delete_path(v.items[static_cast<size_t>(i)], path, level + 1, e);
+    }
+    return true;
+}
+
+ROW_FN(delete_path_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    const auto path = text_items(a[1]);
+    if (v.k != jkind::object && v.k != jkind::array)
+    {
+        e = err("22023", "cannot delete path in scalar");
+        return false;
+    }
+    const bool empty = v.k == jkind::object ? v.members.empty() : v.items.empty();
+    if (!path.empty() && !empty && !delete_path(v, path, 0, e))
+        return false;
+    o = jsonb_out(cx, v);
+    return true;
+}
+
+// Postgres' setPath for jsonb_set (replace, create when asked) and jsonb_insert (before or after).
+enum class set_op { replace, create, insert_before, insert_after };
+
+bool set_path(jv& v, const std::vector<std::optional<std::string>>& path, size_t level, const jv& nv, set_op op,
+              db_error& e)
+{
+    if (!path[level])
+    {
+        e = err("22004", "path element at position " + std::to_string(level + 1) + " is null");
+        return false;
+    }
+    const std::string& p = *path[level];
+    const bool last = level + 1 == path.size();
+    if (v.k == jkind::object)
+    {
+        for (auto& [k, x] : v.members)
+            if (k == p)
+            {
+                if (!last)
+                    return (x.k == jkind::object || x.k == jkind::array) ? set_path(x, path, level + 1, nv, op, e) : true;
+                if (op == set_op::insert_before || op == set_op::insert_after)
+                {
+                    e = err("22023", "cannot replace existing key");
+                    return false;
+                }
+                x = nv;
+                return true;
+            }
+        if (last && op != set_op::replace)
+            v.members.emplace_back(p, nv);
+        return true;
+    }
+    if (v.k == jkind::array)
+    {
+        int64_t i = 0;
+        if (!path_index(p, level, i, e))
+            return false;
+        const auto n = static_cast<int64_t>(v.items.size());
+        bool before_all = false;
+        if (i < 0)
+        {
+            if (-i > n)
+                before_all = true;
+            else
+                i += n;
+        }
+        if (last)
+        {
+            if (before_all)
+            {
+                if (op != set_op::replace)
+                    v.items.insert(v.items.begin(), nv);
+                return true;
+            }
+            if (i >= n)
+            {
+                if (op != set_op::replace)
+                    v.items.push_back(nv);
+                return true;
+            }
+            const auto at = v.items.begin() + i;
+            if (op == set_op::replace || op == set_op::create)
+                *at = nv;
+            else
+                v.items.insert(op == set_op::insert_after ? at + 1 : at, nv);
+            return true;
+        }
+        if (before_all || i >= n)
+            return true;
+        jv& x = v.items[static_cast<size_t>(i)];
+        return (x.k == jkind::object || x.k == jkind::array) ? set_path(x, path, level + 1, nv, op, e) : true;
+    }
+    return true;
+}
+
+template <bool INSERT>
+ROW_FN(set_fn)
+{
+    UNUSED_ROW;
+    // Strict in its first three arguments; the flag defaults when it is NULL or absent.
+    if (n[0] || n[1] || n[2])
+        return on = true, true;
+    jv v, nv;
+    read_arg(a[0], v);
+    read_arg(a[2], nv);
+    const auto path = text_items(a[1]);
+    if (v.k != jkind::object && v.k != jkind::array)
+    {
+        e = err("22023", "cannot set path in scalar");
+        return false;
+    }
+    const bool flag = a.size() > 3 && !n[3] ? a[3].b : !INSERT;
+    if (a.size() > 3 && n[3])
+        return on = true, true;
+    const set_op op = INSERT ? (flag ? set_op::insert_after : set_op::insert_before) : (flag ? set_op::create : set_op::replace);
+    // Every path element is checked before the walk, as Postgres refuses a NULL one wherever it stands.
+    for (size_t i = 0; i < path.size(); ++i)
+        if (!path[i])
+        {
+            e = err("22004", "path element at position " + std::to_string(i + 1) + " is null");
+            return false;
+        }
+    if (!path.empty() && !set_path(v, path, 0, nv, op, e))
+        return false;
+    o = jsonb_out(cx, v);
+    return true;
+}
+
+void strip_nulls(jv& v)
+{
+    if (v.k == jkind::object)
+    {
+        std::erase_if(v.members, [](const auto& m) { return m.second.k == jkind::null; });
+        for (auto& [k, x] : v.members)
+            strip_nulls(x);
+    }
+    else if (v.k == jkind::array)
+        for (jv& x : v.items)
+            strip_nulls(x);
+}
+
+ROW_FN(strip_nulls_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    strip_nulls(v);
+    o = jsonb_out(cx, v);
+    return true;
+}
+
+void pretty(const jv& v, int depth, std::string& out)
+{
+    const std::string pad(static_cast<size_t>(depth + 1) * 4, ' '), end(static_cast<size_t>(depth) * 4, ' ');
+    if (v.k == jkind::array)
+    {
+        if (v.items.empty())
+            return void(out += "[\n" + end + "]");
+        out += "[\n";
+        for (size_t i = 0; i < v.items.size(); ++i)
+        {
+            out += pad;
+            pretty(v.items[i], depth + 1, out);
+            out += i + 1 < v.items.size() ? ",\n" : "\n";
+        }
+        out += end + "]";
+        return;
+    }
+    if (v.k == jkind::object)
+    {
+        // jsonb's own member order: written canonical first, then read back.
+        std::string canon;
+        jsonb::write(v, canon);
+        jv c;
+        jsonb::read(canon, c);
+        if (c.members.empty())
+            return void(out += "{\n" + end + "}");
+        out += "{\n";
+        for (size_t i = 0; i < c.members.size(); ++i)
+        {
+            out += pad + '"';
+            json::escape_into(out, c.members[i].first);
+            out += "\": ";
+            pretty(c.members[i].second, depth + 1, out);
+            out += i + 1 < c.members.size() ? ",\n" : "\n";
+        }
+        out += end + "}";
+        return;
+    }
+    jsonb::write(v, out);
+}
+
+ROW_FN(pretty_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    std::string s;
+    pretty(v, 0, s);
+    o = bytes_out(cx, std::move(s));
+    return true;
+}
+
+const char* typeof_name(const jv& v)
+{
+    switch (v.k)
+    {
+    case jkind::null: return "null";
+    case jkind::boolean: return "boolean";
+    case jkind::number: return "number";
+    case jkind::string: return "string";
+    case jkind::array: return "array";
+    case jkind::object: return "object";
+    }
+    return "null";
+}
+
+ROW_FN(typeof_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    o = bytes_out(cx, typeof_name(v));
+    return true;
+}
+
+ROW_FN(array_length_fn)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    if (v.k != jkind::array)
+    {
+        e = err("22023", v.k == jkind::object ? "cannot get array length of a non-array" : "cannot get array length of a scalar");
+        return false;
+    }
+    o.i32 = static_cast<int32_t>(v.items.size());
+    return true;
+}
+
+// jsonb_extract_path(v, VARIADIC path) and its kin: the path as separate text arguments.
+template <bool TEXT, bool JSON>
+ROW_FN(extract_path_fn)
+{
+    UNUSED_ROW;
+    if (n[0])
+        return on = true, true;
+    std::vector<std::optional<std::string>> path;
+    for (size_t i = 1; i < a.size(); ++i)
+        path.push_back(n[i] ? std::nullopt : std::optional<std::string>(std::string(sv(a[i]))));
+    if (JSON)
+    {
+        std::string keep(sv(a[0]));
+        for (const auto& p : path)
+        {
+            if (!p)
+                return on = true, true;
+            size_t i = 0;
+            skip_ws(keep, i);
+            std::optional<std::string_view> r;
+            int64_t k = 0;
+            if (i < keep.size() && keep[i] == '[')
+                r = index_of(*p, k) ? json_step(keep, nullptr, k) : std::nullopt;
+            else
+                r = json_step(keep, &*p, 0);
+            if (!r)
+                return on = true, true;
+            keep = std::string(*r);
+        }
+        if (TEXT)
+            return json_text_of(cx, keep, o, on);
+        o = bytes_out(cx, std::move(keep));
+        return true;
+    }
+    jv v;
+    read_arg(a[0], v);
+    const jv* r = walk(v, path);
+    if (!r)
+        return on = true, true;
+    if (TEXT)
+        return text_of(cx, *r, o, on);
+    o = jsonb_out(cx, *r);
+    return true;
+}
+
+// ── builders ────────────────────────────────────────────────────────────────
+
+type_oid arg_type(eval_context& cx, size_t i) { return i < cx.types.size() ? cx.types[i] : types::text; }
+
+// A SQL value's JSON as to_json writes it (`json` true) or as to_jsonb keeps it.
+std::string json_text(eval_context& cx, size_t i, const datum& d, bool null, bool as_json)
+{
+    if (null)
+        return "null";
+    const type_oid t = arg_type(cx, i);
+    // json keeps its text; jsonb inside json is its own output.
+    if (as_json && (t == types::json || t == types::jsonb))
+        return std::string(d.s.view());
+    jv v;
+    jsonb::from_datum(t, d, &session_zone(cx), v, as_json);
+    std::string s;
+    if (as_json)
+        jsonb::write_json(v, s);
+    else
+        jsonb::write(v, s);
+    return s;
+}
+
+// A builder's key: the value's text; NULL, arrays, json and composites refused as Postgres does.
+bool key_text(eval_context& cx, size_t i, const datum& d, bool null, std::string& out, db_error& e)
+{
+    const type_oid t = arg_type(cx, i);
+    const type_info* info = type_of(t);
+    if ((info && info->cat == category::array) || t == types::json || t == types::jsonb || t == types::record)
+    {
+        e = err("22023", "key value must be scalar, not array, composite, or json");
+        return false;
+    }
+    if (null)
+    {
+        e = err("22023", "argument " + std::to_string(i + 1) + ": key must not be null");
+        return false;
+    }
+    out.clear();
+    to_text(type_ref{t, -1}, d, out, &session_zone(cx));
+    return true;
+}
+
+template <bool JSON>
+ROW_FN(build_object_fn)
+{
+    UNUSED_ROW;
+    if (a.size() % 2)
+    {
+        e = err("22023", "argument list must have even number of elements");
+        return false;
+    }
+    if (JSON)
+    {
+        std::string s = "{";
+        for (size_t i = 0; i < a.size(); i += 2)
+        {
+            std::string k;
+            if (!key_text(cx, i, a[i], n[i], k, e))
+                return false;
+            if (i)
+                s += ", ";
+            s += '"';
+            json::escape_into(s, k);
+            s += "\" : " + json_text(cx, i + 1, a[i + 1], n[i + 1], true);
+        }
+        o = bytes_out(cx, s + "}");
+        return true;
+    }
+    jv r;
+    r.k = jkind::object;
+    for (size_t i = 0; i < a.size(); i += 2)
+    {
+        std::string k;
+        if (!key_text(cx, i, a[i], n[i], k, e))
+            return false;
+        jv v;
+        if (!n[i + 1])
+            jsonb::from_datum(arg_type(cx, i + 1), a[i + 1], &session_zone(cx), v);
+        r.members.emplace_back(std::move(k), std::move(v));
+    }
+    o = jsonb_out(cx, r);
+    return true;
+}
+
+template <bool JSON>
+ROW_FN(build_array_fn)
+{
+    UNUSED_ROW;
+    std::string s = "[";
+    for (size_t i = 0; i < a.size(); ++i)
+    {
+        if (i)
+            s += ", ";
+        s += json_text(cx, i, a[i], n[i], JSON);
+    }
+    o = bytes_out(cx, s + "]");
+    return true;
+}
+
+template <bool JSON>
+ROW_FN(to_json_fn)
+{
+    UNUSED_ROW;
+    o = bytes_out(cx, json_text(cx, 0, a[0], false, JSON));
+    return true;
+}
+
+// ── aggregates: the state is the text so far, the final step closes it ─────
+
+// json_agg: "[" a ", " b ... ; arrays and composites after the first on a line of their own.
+template <bool JSON>
+ROW_FN(agg_step)
+{
+    UNUSED_ROW;
+    std::string s = n[0] ? std::string("[") : std::string(sv(a[0]));
+    if (s.size() > 1)
+    {
+        s += ", ";
+        const type_info* info = type_of(arg_type(cx, 0));
+        if (JSON && !n[1] && info && (info->cat == category::array || arg_type(cx, 0) == types::record))
+            s += "\n ";
+    }
+    s += json_text(cx, 0, a[1], n[1], JSON);
+    o = bytes_out(cx, std::move(s));
+    return true;
+}
+
+ROW_FN(agg_final)
+{
+    UNUSED_ROW;
+    o = bytes_out(cx, std::string(sv(a[0])) + "]");
+    return true;
+}
+
+template <bool JSON>
+ROW_FN(object_agg_step)
+{
+    UNUSED_ROW;
+    std::string k;
+    if (n[1])
+    {
+        e = err("22023", "field name must not be null");
+        return false;
+    }
+    if (!key_text(cx, 0, a[1], false, k, e))
+        return false;
+    std::string s = n[0] ? std::string(JSON ? "{ " : "{") : std::string(sv(a[0]));
+    if (s.size() > (JSON ? 2u : 1u))
+        s += ", ";
+    s += '"';
+    json::escape_into(s, k);
+    s += JSON ? "\" : " : "\": ";
+    s += json_text(cx, 1, a[2], n[2], JSON);
+    o = bytes_out(cx, std::move(s));
+    return true;
+}
+
+template <bool JSON>
+ROW_FN(object_agg_final)
+{
+    UNUSED_ROW;
+    if (JSON)
+    {
+        o = bytes_out(cx, std::string(sv(a[0])) + " }");
+        return true;
+    }
+    // jsonb's member order and duplicates by the canonical text.
+    jv v;
+    jsonb::read(std::string(sv(a[0])) + "}", v);
+    o = jsonb_out(cx, v);
+    return true;
+}
+
+}   // namespace
+
+void register_json(registry& g)
+{
+    using namespace types;
+    // The type, not the namespace of jsonb's helpers.
+    constexpr type_oid jsonb = types::jsonb;
+    add_op(g, "->", jsonb, text, jsonb, arrow<false, false>);
+    add_op(g, "->", jsonb, int4, jsonb, arrow<false, true>);
+    add_op(g, "->>", jsonb, text, text, arrow<true, false>);
+    add_op(g, "->>", jsonb, int4, text, arrow<true, true>);
+    add_op(g, "#>", jsonb, text_array, jsonb, path_arrow<false>);
+    add_op(g, "#>>", jsonb, text_array, text, path_arrow<true>);
+    add_op(g, "->", json, text, json, json_arrow<false, false>);
+    add_op(g, "->", json, int4, json, json_arrow<false, true>);
+    add_op(g, "->>", json, text, text, json_arrow<true, false>);
+    add_op(g, "->>", json, int4, text, json_arrow<true, true>);
+    add_op(g, "#>", json, text_array, json, json_path_arrow<false>);
+    add_op(g, "#>>", json, text_array, text, json_path_arrow<true>);
+    add_op(g, "@>", jsonb, jsonb, bool_, contains_fn<true>, "<@");
+    add_op(g, "<@", jsonb, jsonb, bool_, contains_fn<false>, "@>");
+    add_op(g, "?", jsonb, text, bool_, exists_fn);
+    add_op(g, "?|", jsonb, text_array, bool_, exists_many_fn<false>);
+    add_op(g, "?&", jsonb, text_array, bool_, exists_many_fn<true>);
+    add_op(g, "||", jsonb, jsonb, jsonb, concat_fn);
+    add_op(g, "-", jsonb, text, jsonb, delete_key_fn);
+    add_op(g, "-", jsonb, int4, jsonb, delete_index_fn);
+    add_op(g, "-", jsonb, text_array, jsonb, delete_keys_fn);
+    add_op(g, "#-", jsonb, text_array, jsonb, delete_path_fn);
+    add_fn(g, "jsonb_extract_path", {jsonb, text}, jsonb, extract_path_fn<false, false>, false, volatility::immutable, true);
+    add_fn(g, "jsonb_extract_path_text", {jsonb, text}, text, extract_path_fn<true, false>, false, volatility::immutable, true);
+    add_fn(g, "json_extract_path", {json, text}, json, extract_path_fn<false, true>, false, volatility::immutable, true);
+    add_fn(g, "json_extract_path_text", {json, text}, text, extract_path_fn<true, true>, false, volatility::immutable, true);
+    add_fn(g, "jsonb_set", {jsonb, text_array, jsonb}, jsonb, set_fn<false>, false);
+    add_fn(g, "jsonb_set", {jsonb, text_array, jsonb, bool_}, jsonb, set_fn<false>, false);
+    add_fn(g, "jsonb_insert", {jsonb, text_array, jsonb}, jsonb, set_fn<true>, false);
+    add_fn(g, "jsonb_insert", {jsonb, text_array, jsonb, bool_}, jsonb, set_fn<true>, false);
+    add_fn(g, "jsonb_strip_nulls", {jsonb}, jsonb, strip_nulls_fn);
+    add_fn(g, "jsonb_pretty", {jsonb}, text, pretty_fn);
+    add_fn(g, "jsonb_typeof", {jsonb}, text, typeof_fn);
+    add_fn(g, "json_typeof", {json}, text, typeof_fn);
+    add_fn(g, "jsonb_array_length", {jsonb}, int4, array_length_fn);
+    add_fn(g, "json_array_length", {json}, int4, array_length_fn);
+    add_fn(g, "jsonb_build_object", {}, jsonb, build_object_fn<false>, false);
+    add_fn(g, "jsonb_build_object", {any}, jsonb, build_object_fn<false>, false, volatility::stable, true);
+    add_fn(g, "json_build_object", {}, json, build_object_fn<true>, false);
+    add_fn(g, "json_build_object", {any}, json, build_object_fn<true>, false, volatility::stable, true);
+    add_fn(g, "jsonb_build_array", {}, jsonb, build_array_fn<false>, false);
+    add_fn(g, "jsonb_build_array", {any}, jsonb, build_array_fn<false>, false, volatility::stable, true);
+    add_fn(g, "json_build_array", {}, json, build_array_fn<true>, false);
+    add_fn(g, "json_build_array", {any}, json, build_array_fn<true>, false, volatility::stable, true);
+    add_fn(g, "to_jsonb", {anyelement}, jsonb, to_json_fn<false>, true, volatility::stable);
+    add_fn(g, "to_json", {anyelement}, json, to_json_fn<true>, true, volatility::stable);
+    add_fn(g, "array_to_json", {anyarray}, json, to_json_fn<true>, true, volatility::stable);
+    add_agg(g, "jsonb_agg", {anyelement}, jsonb, type_ref{text, -1}, agg_step<false>, agg_final, true, false);
+    add_agg(g, "json_agg", {anyelement}, json, type_ref{text, -1}, agg_step<true>, agg_final, true, false);
+    add_agg(g, "jsonb_object_agg", {any, any}, jsonb, type_ref{text, -1}, object_agg_step<false>, object_agg_final<false>,
+            true, false);
+    add_agg(g, "json_object_agg", {any, any}, json, type_ref{text, -1}, object_agg_step<true>, object_agg_final<true>,
+            true, false);
+    for (const char* f : {"jsonb_object_keys", "json_object_keys"})
+        add_srf(g, f, {std::string_view(f).starts_with("jsonb") ? jsonb : json}, text);
+    for (const char* f : {"jsonb_array_elements", "jsonb_each", "jsonb_each_text", "jsonb_array_elements_text"})
+        add_srf(g, f, {jsonb}, std::string_view(f).ends_with("text") ? text : jsonb);
+    for (const char* f : {"json_array_elements", "json_each", "json_each_text", "json_array_elements_text"})
+        add_srf(g, f, {json}, std::string_view(f).ends_with("text") ? text : json);
+}
+
+}   // namespace socketley::sql::db::fn

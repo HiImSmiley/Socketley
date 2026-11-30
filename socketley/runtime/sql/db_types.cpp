@@ -16,6 +16,7 @@
 #include "../../shared/json/json_escape.h"
 #include "../../shared/util/utf8.h"
 #include "db_datetime.h"
+#include "db_json.h"
 #include "db_keys.h"
 #include "db_txn.h"
 
@@ -66,6 +67,9 @@ const type_info builtin[] = {
     {types::anyelement, "anyelement", C::pseudo, false, phys::bytes, 0, 0, 4},
     {types::anyenum, "anyenum", C::pseudo, false, phys::int32, 0, 0, 4},
     {types::anynonarray, "anynonarray", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {types::anycompatible, "anycompatible", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {types::anycompatiblearray, "anycompatiblearray", C::pseudo, false, phys::bytes, 0, 0, -1},
+    {types::anycompatiblenonarray, "anycompatiblenonarray", C::pseudo, false, phys::bytes, 0, 0, 4},
     // their arrays
     {types::bool_array, "_bool", C::array, false, phys::bytes, types::bool_, 0, -1},
     {types::bytea_array, "_bytea", C::array, false, phys::bytes, types::bytea, 0, -1},
@@ -333,82 +337,10 @@ bad:
 
 // ── jsonb: kept as Postgres writes it ───────────────────────────────────────
 
-void jsonb_write(const json::jvalue& v, std::string& out);
-
-void jsonb_string(std::string_view s, std::string& out)
-{
-    out += '"';
-    json::escape_into(out, s);
-    out += '"';
-}
-
-// Postgres' jsonb keeps an object's keys shorter first, then in byte order, the last of a duplicate winning.
-void jsonb_object(const json::jvalue& v, std::string& out)
-{
-    std::vector<const std::pair<std::string, json::jvalue>*> m;
-    for (const auto& p : v.members)
-    {
-        auto it = std::find_if(m.begin(), m.end(), [&](const auto* x) { return x->first == p.first; });
-        if (it != m.end())
-            *it = &p;
-        else
-            m.push_back(&p);
-    }
-    std::sort(m.begin(), m.end(), [](const auto* a, const auto* b) {
-        return a->first.size() != b->first.size() ? a->first.size() < b->first.size() : a->first < b->first;
-    });
-    out += '{';
-    for (size_t i = 0; i < m.size(); ++i)
-    {
-        if (i)
-            out += ", ";
-        jsonb_string(m[i]->first, out);
-        out += ": ";
-        jsonb_write(m[i]->second, out);
-    }
-    out += '}';
-}
-
-void jsonb_write(const json::jvalue& v, std::string& out)
-{
-    switch (v.k)
-    {
-    case json::jvalue::kind::null: out += "null"; break;
-    case json::jvalue::kind::boolean: out += v.b ? "true" : "false"; break;
-    case json::jvalue::kind::number:
-    {
-        // A number as numeric writes it: 1.0 stays 1.0, 1e2 becomes 100.
-        numeric n;
-        if (numeric::parse(v.s, n))
-            out += n.text();
-        else
-            out += v.s;
-        break;
-    }
-    case json::jvalue::kind::string: jsonb_string(v.s, out); break;
-    case json::jvalue::kind::array:
-        out += '[';
-        for (size_t i = 0; i < v.items.size(); ++i)
-        {
-            if (i)
-                out += ", ";
-            jsonb_write(v.items[i], out);
-        }
-        out += ']';
-        break;
-    case json::jvalue::kind::object: jsonb_object(v, out); break;
-    }
-}
-
 bool parse_json(std::string_view s, bool binary, std::string& out, db_error& e)
 {
-    json::json_policy p;
-    p.object_root = false;
-    p.unique_names = false;
-    p.max_depth = 6400;
     json::jvalue v;
-    json::json_reader r(s, p);
-    if (!r.document(v))
+    if (!jsonb::read(s, v))
     {
         e = err("22P02", std::string("invalid input syntax for type ") + (binary ? "jsonb" : "json"));
         return false;
@@ -416,7 +348,7 @@ bool parse_json(std::string_view s, bool binary, std::string& out, db_error& e)
     if (!binary)
         out.assign(s);
     else
-        jsonb_write(v, out);
+        jsonb::write(v, out);
     return true;
 }
 
@@ -1254,6 +1186,45 @@ bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
     return false;
 }
 
+}   // namespace
+
+bool array_read(bytes_view bytes, arena& a, array_value& out)
+{
+    array_head h;
+    size_t at = 0;
+    out = array_value{};
+    if (!read_head(bytes.view(), h, at))
+        return false;
+    out.elem = h.elem;
+    out.dims = h.dims;
+    out.lbounds = h.lbounds;
+    out.nulls = h.nulls;
+    out.items.assign(h.count(), datum{});
+    for (size_t i = 0; i < out.items.size(); ++i)
+        if (!h.nulls[i] && !get_value(h.elem, bytes.view(), at, a, out.items[i]))
+            return false;
+    return true;
+}
+
+bytes_view array_write(const array_value& v, arena& a)
+{
+    array_head h;
+    h.elem = v.elem;
+    h.dims = v.dims;
+    h.lbounds = v.lbounds;
+    h.nulls = v.nulls;
+    h.nulls.resize(v.items.size(), false);
+    std::string out;
+    write_head(h, out);
+    for (size_t i = 0; i < v.items.size(); ++i)
+        if (!h.nulls[i])
+            put_value(v.elem, v.items[i], out);
+    return a.own(std::move(out));
+}
+
+namespace
+{
+
 // Skips one stored value without decoding it.
 bool skip_value(type_oid t, std::string_view s, size_t& at)
 {
@@ -1427,6 +1398,13 @@ std::string_view unpad(bytes_view v)
 
 int compare(type_oid t, const datum& a, const datum& b)
 {
+    if (t == types::jsonb)
+    {
+        json::jvalue x, y;
+        jsonb::read(a.s.view(), x);
+        jsonb::read(b.s.view(), y);
+        return jsonb::compare(x, y);
+    }
     if (t == types::bpchar)
     {
         const int c = unpad(a.s).compare(unpad(b.s));
@@ -1482,6 +1460,15 @@ int compare(type_oid t, const datum& a, const datum& b)
 
 uint64_t hash(type_oid t, const datum& d)
 {
+    if (t == types::jsonb)
+    {
+        // Equal jsonb values may differ in a number's trailing zeros: the hash is of the text without them.
+        json::jvalue v;
+        jsonb::read(d.s.view(), v);
+        std::string n;
+        jsonb::write_normal(v, n);
+        return hash_bytes(n);
+    }
     if (t == types::bpchar)
         return hash_bytes(unpad(d.s));
     switch (phys_of(t))

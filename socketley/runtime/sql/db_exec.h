@@ -64,7 +64,8 @@ enum class opcode : uint8_t
     // the call of a resolved function or cast, over `args`; a strict one gives NULL for any NULL argument
     call,          // r[a] = func(args...)
     cast,          // r[a] = cast(r[b]) to `type`, then held to its typmod
-    // typed fast paths the binder may pick instead of `call` (both operands of `type`)
+    // typed fast paths the binder may pick instead of `call`: the comparisons' `type` is their operands' (the result is
+    // bool), the arithmetic's both the operands' and the result's
     eq, ne, lt, le, gt, ge,
     add, sub, mul, div, mod, neg,
     // logic with SQL's three values
@@ -81,7 +82,7 @@ enum class opcode : uint8_t
     copy,          // r[a] = r[b]
     // the rest Postgres' expression nodes need
     like, ilike, similar,                 // r[a] = r[b] LIKE r[c] (escape in d, or none)
-    in_list,                              // r[a] = r[b] IN (args...), NULL as Postgres
+    in_list,                              // r[a] = r[b] = ANY (args...) by `func`, or with d 1 <> ALL (NOT IN)
     any_op, all_op,                       // r[a] = r[b] op ANY/ALL (array r[c]), op in `func`
     array_build,                          // r[a] = ARRAY[args...] of `type`
     subscript,                            // r[a] = r[b][r[c]] (slices: r[d] upper)

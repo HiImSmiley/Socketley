@@ -1255,6 +1255,7 @@ project "test_sqldb_numeric"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_keys.cpp"
     }
@@ -1327,6 +1328,7 @@ project "test_sqldb_types"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_keys.cpp"
     }
@@ -1364,12 +1366,18 @@ project "test_sqldb_funcs"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_keys.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",
-        "socketley/shared/util/regex.cpp"
+        "socketley/shared/util/regex.cpp",
+        "socketley/shared/util/base64.cpp",
+        "socketley/runtime/sql/db_funcs_json.cpp",
+        "socketley/runtime/sql/db_funcs_array.cpp",
+        "socketley/runtime/sql/db_funcs_text.cpp"
     }
+    links { "crypto" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

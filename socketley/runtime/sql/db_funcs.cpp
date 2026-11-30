@@ -14,6 +14,7 @@
 #include "../../shared/util/regex.h"
 #include "../../shared/util/unicode.h"
 #include "db_datetime.h"
+#include "db_funcs_registry.h"
 #include "db_txn.h"
 #include "db_types.h"
 
@@ -23,23 +24,7 @@ namespace socketley::sql::db
 namespace
 {
 
-db_error err(std::string state, std::string msg) { return db_error{std::move(state), std::move(msg)}; }
-
-using A = std::span<const datum>;
-using N = std::span<const bool>;
-#define ROW_FN(name) bool name(eval_context& cx, A a, N n, datum& o, bool& on, db_error& e)
-#define UNUSED_ROW (void)cx, (void)a, (void)n, (void)on, (void)e
-
-struct registry
-{
-    std::deque<func_info> funcs;
-    std::deque<agg_info> aggs;
-    std::vector<operator_info> ops;
-    std::vector<cast_info> casts;
-    std::map<std::string, std::vector<const func_info*>, std::less<>> by_name;
-    std::map<uint32_t, const func_info*> by_oid;
-    uint32_t next_oid = 8000;
-};
+using namespace fn;
 
 registry& reg();
 
@@ -285,36 +270,6 @@ ROW_FN(cross_cmp)
 }
 
 // ── text ────────────────────────────────────────────────────────────────────
-
-std::string_view sv(const datum& d) { return d.s.view(); }
-
-datum bytes_out(eval_context& cx, std::string s)
-{
-    datum d{};
-    d.s = cx.out->own(std::move(s));
-    return d;
-}
-
-size_t chars(std::string_view s)
-{
-    size_t n = 0;
-    for (const char c : s)
-        if ((static_cast<unsigned char>(c) & 0xc0) != 0x80)
-            ++n;
-    return n;
-}
-
-// The byte offset of character `n` (0-based), or the end.
-size_t offset_of(std::string_view s, int64_t n)
-{
-    if (n <= 0)
-        return 0;
-    int64_t c = 0;
-    for (size_t i = 0; i < s.size(); ++i)
-        if ((static_cast<unsigned char>(s[i]) & 0xc0) != 0x80 && c++ == n)
-            return i;
-    return s.size();
-}
 
 ROW_FN(text_cat)
 {
@@ -1097,16 +1052,6 @@ ROW_FN(gen_uuid_fn)
 
 // ── time ────────────────────────────────────────────────────────────────────
 
-const zone& session_zone(eval_context& cx)
-{
-    static const zone utc = [] {
-        zone z;
-        dt::load_zone("UTC", z);
-        return z;
-    }();
-    return cx.tz ? *cx.tz : utc;
-}
-
 ROW_FN(now_fn)
 {
     UNUSED_ROW;
@@ -1859,8 +1804,13 @@ ROW_FN(string_agg_step)
 
 // ── the registry ────────────────────────────────────────────────────────────
 
+}   // namespace
+
+namespace fn
+{
+
 const func_info* add_fn(registry& r, std::string_view name, std::vector<type_oid> args, type_oid result, row_fn fn,
-                        bool strict = true, volatility vol = volatility::immutable, bool variadic = false)
+                        bool strict, volatility vol, bool variadic)
 {
     func_info f{};
     f.oid = r.next_oid++;
@@ -1879,7 +1829,7 @@ const func_info* add_fn(registry& r, std::string_view name, std::vector<type_oid
 }
 
 void add_agg(registry& r, std::string_view name, std::vector<type_oid> args, type_oid result, type_ref state, row_fn step,
-             row_fn final, bool init_null, bool strict = true)
+             row_fn final, bool init_null, bool strict)
 {
     r.aggs.push_back(agg_info{state, step, final, nullptr, init_null});
     const func_info* f = add_fn(r, name, std::move(args), result, nullptr, strict, volatility::immutable);
@@ -1899,7 +1849,7 @@ void add_srf(registry& r, std::string_view name, std::vector<type_oid> args, typ
 }
 
 void add_op(registry& r, std::string_view op, type_oid l, type_oid rt, type_oid result, row_fn fn,
-            std::string_view commutator = {}, std::string_view negator = {})
+            std::string_view commutator, std::string_view negator)
 {
     const func_info* f = add_fn(r, op, l ? std::vector<type_oid>{l, rt} : std::vector<type_oid>{rt}, result, fn);
     r.ops.push_back(operator_info{op, l, rt, result, f->oid, commutator, negator});
@@ -1909,6 +1859,12 @@ void add_cast(registry& r, type_oid from, type_oid to, cast_context ctx, row_fn 
 {
     r.casts.push_back(cast_info{from, to, ctx, fn ? cast_info::method::function : cast_info::method::binary, fn});
 }
+
+}   // namespace fn
+
+namespace
+{
+
 
 template <type_oid T>
 void comparisons(registry& r)
@@ -2021,6 +1977,7 @@ registry& reg()
         add_op(g, "%", types::numeric, types::numeric, types::numeric, numeric_op<'%'>);
         add_op(g, "-", 0, types::numeric, types::numeric, numeric_neg);
         comparisons<types::numeric>(g);
+        comparisons<types::jsonb>(g);
         add_op(g, "^", float8, float8, float8, float_pow);
         add_op(g, "^", types::numeric, types::numeric, types::numeric, numeric_math<0>);
         add_op(g, "||/", 0, float8, float8, float_cbrt);
@@ -2228,9 +2185,6 @@ registry& reg()
         add_agg(g, "every", {bool_}, bool_, type_ref{bool_, -1}, bool_agg_step<true>, nullptr, true);
         add_agg(g, "bool_or", {bool_}, bool_, type_ref{bool_, -1}, bool_agg_step<false>, nullptr, true);
         add_agg(g, "string_agg", {text, text}, text, type_ref{text, -1}, string_agg_step, nullptr, true, false);
-        add_agg(g, "array_agg", {anynonarray}, anyarray, type_ref{bytea, -1}, nullptr, nullptr, true, false);
-        add_agg(g, "json_agg", {anyelement}, json, type_ref{bytea, -1}, nullptr, nullptr, true, false);
-        add_agg(g, "jsonb_agg", {anyelement}, jsonb, type_ref{bytea, -1}, nullptr, nullptr, true, false);
         // window functions: the window node computes them
         for (const char* w : {"row_number", "rank", "dense_rank"})
             add_window(g, w, {}, int8);
@@ -2333,6 +2287,9 @@ registry& reg()
         add_cast(g, interval, time, S, interval_to_time);
         add_cast(g, json, jsonb, E, json_to_jsonb);
         add_cast(g, jsonb, json, E, nullptr);
+        register_json(g);
+        register_arrays(g);
+        register_text(g);
         return x;
     }();
     return *r;
@@ -2346,7 +2303,13 @@ bool is_string(type_oid t)
 bool polymorphic(type_oid t)
 {
     return t == types::anyelement || t == types::anyarray || t == types::anynonarray || t == types::anyenum ||
-           t == types::any;
+           t == types::any || t == types::anycompatible || t == types::anycompatiblearray ||
+           t == types::anycompatiblenonarray;
+}
+
+bool compatible_family(type_oid t)
+{
+    return t == types::anycompatible || t == types::anycompatiblearray || t == types::anycompatiblenonarray;
 }
 
 }   // namespace
@@ -2481,7 +2444,7 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
         const type_oid p = f.variadic && i >= f.args.size() - 1 ? f.args.back() : f.args[i];
         want.push_back(p);
         decl.push_back(p);
-        if (!polymorphic(p) || p == types::any || args[i] == types::unknown)
+        if (!polymorphic(p) || p == types::any || compatible_family(p) || args[i] == types::unknown)
             continue;
         type_oid e = args[i];
         if (p == types::anyarray)
@@ -2507,6 +2470,50 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
             return false;
         elem = e;
     }
+    // The anycompatible family: one common type of its arguments (array ones by their element), as select_common_type
+    // picks it, which each then is cast to.
+    type_oid compat = 0;
+    {
+        std::vector<type_oid> ins;
+        bool any_compat = false;
+        for (size_t i = 0; i < args.size(); ++i)
+        {
+            if (!compatible_family(decl[i]))
+                continue;
+            any_compat = true;
+            if (args[i] == types::unknown)
+                continue;
+            const type_info* ti = type_of(args[i]);
+            const bool is_array = ti && ti->cat == category::array;
+            if (decl[i] == types::anycompatiblearray)
+            {
+                if (!is_array)
+                    return false;
+                ins.push_back(ti->element);
+            }
+            else
+            {
+                if (decl[i] == types::anycompatiblenonarray && is_array)
+                    return false;
+                ins.push_back(args[i]);
+            }
+        }
+        if (any_compat)
+        {
+            db_error ignored;
+            if (ins.empty())
+                compat = types::text;
+            else if (!common_type(ins, "", compat, ignored))
+                return false;
+        }
+    }
+    for (size_t i = 0; i < want.size(); ++i)
+        if (compatible_family(want[i]))
+        {
+            want[i] = want[i] == types::anycompatiblearray ? (type_of(compat) ? type_of(compat)->array : 0) : compat;
+            if (!want[i])
+                return false;
+        }
     // Unknown literals among the polymorphic arguments become text, as Postgres resolves them when nothing else fixes
     // the type.
     if (!elem)
@@ -2516,12 +2523,19 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
         if (want[i] == types::anyelement || want[i] == types::anynonarray || want[i] == types::anyenum)
             want[i] = elem;
         else if (want[i] == types::anyarray)
+        {
+            // An element with no array type (an array itself) has no anyarray.
             want[i] = type_of(elem) ? type_of(elem)->array : 0;
+            if (!want[i])
+                return false;
+        }
         else if (want[i] == types::any)
             want[i] = args[i] == types::unknown ? types::text : args[i];
     }
-    result = f.result == types::anyelement || f.result == types::anynonarray ? elem
-           : f.result == types::anyarray ? (type_of(elem) ? type_of(elem)->array : 0) : f.result;
+    result = f.result == types::anyelement || f.result == types::anynonarray || f.result == types::anyenum ? elem
+           : f.result == types::anyarray ? (type_of(elem) ? type_of(elem)->array : 0)
+           : f.result == types::anycompatible || f.result == types::anycompatiblenonarray ? compat
+           : f.result == types::anycompatiblearray ? (type_of(compat) ? type_of(compat)->array : 0) : f.result;
     return true;
 }
 

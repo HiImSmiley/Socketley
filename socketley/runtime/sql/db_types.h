@@ -31,7 +31,8 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           unknown = 705, bpchar = 1042, varchar = 1043, date = 1082, time = 1083, timestamp = 1114,
                           timestamptz = 1184, interval = 1186, timetz = 1266, numeric = 1700, regclass = 2205,
                           regtype = 2206, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
-                          anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776;
+                          anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776,
+                          anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079;
 // The array types of the built-in ones.
 inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
                           text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
@@ -191,6 +192,22 @@ bool decode_row(std::span<const type_ref> types, std::string_view row, std::span
 void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
                 std::span<const bool> desc, std::string& out);
 
+// ── arrays ──────────────────────────────────────────────────────────────────
+
+// An array value taken apart: its element type, each dimension's length and lower bound, the elements in row-major
+// order with their NULLs.  No dimensions is the empty array.
+struct array_value
+{
+    type_oid elem{0};
+    std::vector<int32_t> dims, lbounds;
+    std::vector<datum> items;
+    std::vector<bool> nulls;
+};
+// An array datum's parts; strings and numerics land in `a`.  False for bytes that are not an array.
+bool array_read(bytes_view bytes, arena& a, array_value& out);
+// An array datum from its parts, put in `a`.
+bytes_view array_write(const array_value& v, arena& a);
+
 // ── casts ───────────────────────────────────────────────────────────────────
 
 // pg_cast's contexts: where a cast may be applied without being asked for.
@@ -289,6 +306,9 @@ struct eval_context
     const zone* tz;            // TimeZone
     int64_t statement_ts;      // now() and CURRENT_TIMESTAMP of this transaction, µs since 2000-01-01 UTC
     uint64_t session;          // for pg_backend_pid and the advisory locks' owner
+    // The argument types of the call running (its resolved.args; an aggregate's arguments, not its state), which a
+    // polymorphic or "any" function reads its values by.
+    std::span<const type_oid> types{};
 };
 
 // float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the

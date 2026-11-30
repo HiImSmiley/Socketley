@@ -27,7 +27,9 @@ type_oid type_named(std::string_view s)
         {"float8", types::float8}, {"numeric", types::numeric}, {"text", types::text}, {"varchar", types::varchar},
         {"bpchar", types::bpchar}, {"bool", types::bool_}, {"date", types::date}, {"time", types::time},
         {"timestamp", types::timestamp}, {"timestamptz", types::timestamptz}, {"interval", types::interval},
-        {"bytea", types::bytea}, {"uuid", types::uuid}, {"unknown", types::unknown}};
+        {"bytea", types::bytea}, {"uuid", types::uuid}, {"unknown", types::unknown}, {"json", types::json},
+        {"jsonb", types::jsonb}, {"int4[]", types::int4_array}, {"text[]", types::text_array},
+        {"int8[]", types::int8_array}, {"numeric[]", types::numeric_array}};
     return names.at(s);
 }
 
@@ -134,9 +136,9 @@ std::string answer(const funcs_case& c, const zone& tz)
         return "ERROR " + e.sqlstate;
     REQUIRE(r.args.size() == at.size());
     arena a;
-    eval_context cx{&a, &tz, 0, 0};
+    eval_context cx{&a, &tz, 0, 0, r.args};
     std::vector<datum> args(at.size());
-    bool nulls[3] = {false, false, false};
+    bool nulls[4] = {false, false, false, false};
     bool any_null = false;
     for (size_t i = 0; i < at.size(); ++i)
     {
