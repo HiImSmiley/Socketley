@@ -96,7 +96,7 @@ struct fake_client : sql::client_core
         }
         return j;
     }
-    void kill(uint32_t, bool) override {}
+    bool kill(uint32_t, bool) override { return false; }
     // As the core: the plain answer goes out first, and every byte the session did not consume is the handshake's.
     bool start_tls(std::string_view plain_answer) override
     {
@@ -1117,4 +1117,18 @@ TEST_CASE("SOCKETLEY_SQL_STATEMENT_HASH fixes the hash for a test that makes nam
     CHECK(fixed.statement_hash("SELECT 1", {}) == 4660);
     CHECK(fixed.statement_hash("SELECT 2", {}) == 4660);
     CHECK(free.statement_hash("SELECT 1", {}) != free.statement_hash("SELECT 2", {}));
+}
+
+TEST_CASE("socketley.sql's values and type names come from pg_types, and NOTIFY is pg_notify")
+{
+    sql::pg_adapter a;
+    std::string out;
+    a.value_json(20, "42", out);
+    a.value_json(16, "t", out);
+    a.value_json(25, "x\"y", out);
+    CHECK(out == "42true\"x\\\"y\"");
+    CHECK(a.type_name(20) == "int8");
+    const std::string_view n = a.type_name(999999);
+    CHECK(a.type_name(999999).data() == n.data());
+    CHECK(a.notify_sql() == "SELECT pg_notify($1, $2)");
 }

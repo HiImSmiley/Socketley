@@ -259,6 +259,9 @@ public:
     std::string_view role_query() const override { return "SELECT pg_is_in_recovery()"; }
     bool is_primary(std::string_view first_column) const override { return first_column == "f"; }
     std::string unix_name(uint16_t port) const override;
+    void value_json(uint32_t type, std::string_view text, std::string& out) const override;
+    std::string_view type_name(uint32_t type) const override;
+    std::string_view notify_sql() const override { return "SELECT pg_notify($1, $2)"; }
     bool is_console(std::string_view database) const override;
 
     // Messages the sessions build for one call; let go when the outermost call returns.
@@ -285,6 +288,8 @@ public:
 private:
     socketley::arena m_scratch{4096};
     std::string m_stand_in;
+    // The names type_name() handed out, kept so the views it returns stay valid.
+    mutable std::unordered_map<uint32_t, std::string> m_type_names;
     std::string m_server_params;
     int m_depth{0};
 };

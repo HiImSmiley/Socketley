@@ -4,6 +4,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../../shared/sql/pg_types.h"
 #include "../../shared/sql/pg_wire.h"
 #include "../../shared/sql/sql_lex.h"
 #include "../../shared/util/byte_codec.h"
@@ -1794,6 +1795,19 @@ uint64_t pg_adapter::statement_hash(std::string_view query, std::string_view typ
         return m_hash_override(query, types);
     return socketley::xxhash::xxh64(query.data(), query.size(), types.size()) ^
            socketley::xxhash::xxh64(types.data(), types.size(), 0x736b);
+}
+
+void pg_adapter::value_json(uint32_t type, std::string_view text, std::string& out) const
+{
+    pg::to_json(type, text, out);
+}
+
+std::string_view pg_adapter::type_name(uint32_t type) const
+{
+    auto it = m_type_names.find(type);
+    if (it == m_type_names.end())
+        it = m_type_names.emplace(type, pg::type_name(type)).first;
+    return it->second;
 }
 
 std::string pg_adapter::unix_name(uint16_t port) const
