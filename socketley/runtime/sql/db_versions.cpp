@@ -70,6 +70,22 @@ void versions::collect(std::vector<page_no>& out)
     }
 }
 
+uint64_t versions::snapshot_pages() const
+{
+    if (m_pinned.empty())
+        return 0;
+    const uint64_t oldest = m_pinned.begin()->first;
+    uint64_t n = 0;
+    for (const batch& b : m_held)
+    {
+        if (b.version > m_durable)
+            break;
+        if (b.version > oldest)
+            n += b.pages.size();
+    }
+    return n;
+}
+
 void versions::held_upto(uint64_t version, std::vector<page_no>& out) const
 {
     for (const batch& b : m_held)

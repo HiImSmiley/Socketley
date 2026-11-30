@@ -245,6 +245,38 @@ TEST_CASE("a held snapshot keeps the pages it reads; letting it go frees them")
     CHECK(s->oldest_snapshot_ts() == 0);
 }
 
+TEST_CASE("pages waiting only for the checkpoint are no snapshot's: a reader of the newest state holds none")
+{
+    tmpdir d;
+    auto s = open_store(d.path);
+    const db::tree_id t = s->new_tree();
+    db::commit c;
+    c.created = {t};
+    for (int i = 0; i < 1000; ++i)
+        c.changes.push_back({t, key(i), std::string(100, 'x')});
+    REQUIRE(commit(*s, std::move(c)));
+    bool ok = false;
+    s->checkpoint([&](bool r) { ok = r; });
+    REQUIRE(ok);
+    // A rewrite of every row replaces the pages; no checkpoint has passed it yet.
+    db::commit u;
+    for (int i = 0; i < 1000; ++i)
+        u.changes.push_back({t, key(i), std::string(100, 'y')});
+    REQUIRE(commit(*s, std::move(u)));
+    auto now = std::make_unique<db::snapshot>(s->latest());
+    CHECK(s->retained_bytes() == 0);
+    // The same rewrite again, now past a checkpoint: what `now` reads is held for it alone.
+    db::commit v;
+    for (int i = 0; i < 1000; ++i)
+        v.changes.push_back({t, key(i), std::string(100, 'z')});
+    REQUIRE(commit(*s, std::move(v)));
+    s->checkpoint([&](bool r) { ok = r; });
+    REQUIRE(ok);
+    CHECK(s->retained_bytes() > 0);
+    now.reset();
+    CHECK(s->retained_bytes() == 0);
+}
+
 TEST_CASE("dropping a tree takes its root out of the catalog; later snapshots do not see it")
 {
     tmpdir d;

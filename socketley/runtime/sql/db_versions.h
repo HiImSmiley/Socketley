@@ -40,6 +40,8 @@ public:
 
     // Pages held for pinned versions or the checkpoint, and the oldest pinned version's commit_ts (0 when none).
     uint64_t retained_pages() const { return m_retained; }
+    // Of those, the pages open snapshots alone keep (the checkpoint has passed them): what ending a snapshot frees.
+    uint64_t snapshot_pages() const;
     uint64_t oldest_pinned_ts() const;
     uint64_t oldest_pinned_version() const;
     size_t pins() const { return m_pin_count; }

@@ -54,7 +54,8 @@ public:
     step newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready) override;
     tree_id new_tree() override;
     void commit(std::vector<db::commit> commits, std::function<void(bool, std::vector<uint64_t>)> done) override;
-    uint64_t retained_bytes() const override { return m_versions ? m_versions->retained_pages() * page_size : 0; }
+    // Pages waiting only for the next checkpoint are not the version store: no snapshot ended would free them.
+    uint64_t retained_bytes() const override { return m_versions ? m_versions->snapshot_pages() * page_size : 0; }
     uint64_t retained_bound() const override { return m_opts.cache_bytes / 4; }
     uint64_t oldest_snapshot_ts() const override { return m_versions ? m_versions->oldest_pinned_ts() : 0; }
 
