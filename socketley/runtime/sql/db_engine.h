@@ -61,6 +61,16 @@ public:
     // How the owner's loop is made to turn again soon when work waits for it (a no-op on the ring).
     void set_waker(std::function<void()> w) { m_waker = std::move(w); }
     bool has_later() const { return !m_later.empty(); }
+    // `f` after `ms` on the owner's loop (a timeout on the ring); false where the owner gives no timer.
+    using timer_fn = std::function<void(uint64_t ms, std::function<void()> f)>;
+    void set_timer(timer_fn t) { m_timer = std::move(t); }
+    bool after(uint64_t ms, std::function<void()> f)
+    {
+        if (!m_timer)
+            return false;
+        m_timer(ms, std::move(f));
+        return true;
+    }
 
     // The catalog as last committed.
     std::shared_ptr<const catalog_view> catalog_now() const { return m_view; }
@@ -98,6 +108,7 @@ private:
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;
     bool m_told_broken{false};
     std::function<void()> m_waker;
+    timer_fn m_timer;
     uint64_t m_sessions{0};
 };
 

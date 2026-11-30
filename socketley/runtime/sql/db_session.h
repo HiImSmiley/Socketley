@@ -61,6 +61,7 @@ public:
     answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) override;
     bool setting(std::string_view name, std::string& out) override;
     bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
+    answer sleep(double seconds, std::function<void()> ready) override;
     std::vector<std::string> listening_channels() override;
     bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
                      db_error& err) override;
@@ -126,6 +127,9 @@ private:
     notify_pending m_notes;               // the transaction's LISTEN, UNLISTEN and NOTIFY until its commit
     uint64_t m_hub{0};
     uint32_t m_pid{0};                    // the backend pid clients see (the connection's number)
+    // pg_sleep's timer: armed by the first ask, fired when its time is up.
+    bool m_sleeping{false};
+    std::shared_ptr<bool> m_slept;
     struct savepoint_mark
     {
         std::string name;

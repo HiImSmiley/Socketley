@@ -99,6 +99,9 @@ if phase == "first":
     out("explain", "Index Scan using items_name" in "\n".join(r[0] for r in c.execute(
         "EXPLAIN SELECT qty FROM items WHERE name = 'pear'")))
     out("tz", c.execute("SHOW TimeZone").fetchone()[0])
+    t0 = time.time()
+    c.execute("SELECT pg_sleep(0.3)")
+    out("sleep", 0.29 <= time.time() - t0 < 2)
 else:
     out("after_restart", ",".join(f"{r[0]}:{r[1]}" for r in c.execute("SELECT name, qty FROM items ORDER BY id")))
     c.execute("INSERT INTO items (name) VALUES ('fig')")
@@ -137,6 +140,7 @@ ok "${got[after_rollback]:-}" 1 "and works again after ROLLBACK"
 ok "${got[prepared]:-}" "$(( (3 + 5 + 12) * 6 + 3 + 5 ))" "a prepared statement run 20 times"
 ok "${got[explain]:-}" True "CREATE INDEX on rows already there is used by the plan"
 ok "${got[tz]:-}" UTC "SHOW TimeZone"
+ok "${got[sleep]:-}" True "pg_sleep(0.3) sleeps on the loop's timer, a third of a second"
 
 "$BIN" stop db >/dev/null 2>&1
 "$BIN" start db >/dev/null 2>&1

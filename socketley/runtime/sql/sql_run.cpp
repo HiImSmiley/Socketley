@@ -408,6 +408,19 @@ bool sql_run::start(std::string& why)
         m_later_req.type = op_nop;
         m_later_armed = m_loop.submit_nop(&m_later_req);
     });
+    m_db->set_timer([this](uint64_t ms, std::function<void()> f) {
+        auto t = std::make_unique<timer>();
+        t->req.owner = this;
+        t->req.type = op_timeout;
+        t->ts.tv_sec = static_cast<long long>(ms / 1000);
+        t->ts.tv_nsec = static_cast<long long>((ms % 1000) * 1000000);
+        t->f = std::move(f);
+        io_request* key = &t->req;
+        if (m_loop.submit_timeout(&t->ts, key))
+            m_timers.emplace(key, std::move(t));
+        else
+            t->f();
+    });
     if (!m_db->open(eo, &m_fio, why))
         return false;
     arm_tick();
@@ -784,6 +797,14 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
             tick();
             arm_tick();
         }
+        return;
+    }
+    if (const auto t = m_timers.find(req); t != m_timers.end())
+    {
+        auto f = std::move(t->second->f);
+        m_timers.erase(t);
+        if (!m_stopped && f)
+            f();
         return;
     }
     if (req == &m_later_req)

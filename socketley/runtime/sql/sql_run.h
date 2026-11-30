@@ -175,6 +175,14 @@ private:
     std::unique_ptr<db::db_engine> m_db;
 
     io_request m_tick_req{};
+    // The database's timers (pg_sleep): each a timeout on the ring with what runs when it ends.
+    struct timer
+    {
+        io_request req{};
+        __kernel_timespec ts{};
+        std::function<void()> f;
+    };
+    std::unordered_map<io_request*, std::unique_ptr<timer>> m_timers;
     // A no-op on the ring, so the database's parked work runs on the next turn rather than at the next tick.
     io_request m_later_req{};
     bool m_later_armed{false};

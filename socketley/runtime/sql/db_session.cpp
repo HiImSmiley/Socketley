@@ -580,6 +580,31 @@ void db_session::listen_through(uint32_t pid, notify_hub::deliver d)
     m_hub = m_engine.notifications().attach(pid, std::move(d));
 }
 
+session_host::answer db_session::sleep(double seconds, std::function<void()> ready)
+{
+    if (m_sleeping)
+    {
+        if (!*m_slept)
+            return answer::wait;
+        m_sleeping = false;
+        return answer::ok;
+    }
+    if (!(seconds > 0))
+        return answer::ok;
+    auto slept = std::make_shared<bool>(false);
+    const uint64_t ms = static_cast<uint64_t>(std::min(seconds, 86400.0 * 365) * 1000.0);
+    std::weak_ptr<bool> alive = m_alive;
+    if (!m_engine.after(ms, [alive, slept, ready = std::move(ready)] {
+            *slept = true;
+            if (!alive.expired() && ready)
+                ready();
+        }))
+        return answer::ok;
+    m_sleeping = true;
+    m_slept = std::move(slept);
+    return answer::wait;
+}
+
 bool db_session::notify(std::string_view channel, std::string_view payload, db_error& err)
 {
     return m_notes.notify(channel, payload, err);
