@@ -1,0 +1,324 @@
+#pragma once
+// The binder (plan sqldb_P61 8.7.1): sql_parse's tree against a catalog view into a bound query, every name resolved
+// to a relation and a column, every expression typed with its functions, operators and casts chosen by Postgres'
+// rules (db_types' resolve_*), aggregates and windows found, permissions checked.  The planner (db_plan) builds
+// db_exec's nodes from it.  Errors carry Postgres' SQLSTATE, message and position.
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "db_catalog.h"
+#include "db_types.h"
+#include "../../shared/sql/sql_parse.h"
+
+namespace socketley::sql::db
+{
+
+struct query;
+
+namespace bound
+{
+
+enum class kind : uint8_t
+{
+    column,       // a column of a range entry, at some query level
+    constant,     // a typed value in its text form, or NULL
+    param,        // $n
+    call,         // a function or an operator, resolved
+    cast,         // a cast chosen by find_cast, or a typmod coercion
+    and_, or_, not_,
+    case_,        // CASE [arg] WHEN ... THEN ... ELSE ... END (a simple CASE bound to its comparisons)
+    coalesce, nullif, greatest, least,
+    null_test,    // IS [NOT] NULL
+    bool_test,    // IS [NOT] TRUE/FALSE/UNKNOWN
+    distinct,     // IS [NOT] DISTINCT FROM
+    in_list,      // x IN (a, b, c) as an = ANY over the list
+    any_all,      // x op ANY/ALL (array)
+    sublink,      // EXISTS, IN/op ANY/ALL (SELECT), scalar (SELECT), ARRAY(SELECT)
+    array,        // ARRAY[...]
+    row,          // ROW(...)
+    subscript,    // x[i], x[i:j]
+    field,        // (x).f
+    aggregate,    // an aggregate call of this query level
+    window,       // a window function call of this query level
+    default_,     // DEFAULT in VALUES or SET, filled by the column's default when planned
+};
+
+struct expr
+{
+    kind k;
+    type_ref type;
+    ast::loc_t loc{0};
+    explicit expr(kind kk) : k(kk) {}
+    virtual ~expr() = default;
+};
+using expr_ptr = std::unique_ptr<expr>;
+
+struct column final : expr
+{
+    uint16_t rte{0};          // the range entry's index in its query's range table
+    uint16_t attno{0};        // 1-based, among the entry's columns
+    uint16_t levels_up{0};    // 0 for this query, 1 for the one around it (a correlated subquery)
+    column() : expr(kind::column) {}
+};
+
+struct constant final : expr
+{
+    bool null{false};
+    std::string text;         // the value's text form, read by db_types::from_text when planned
+    constant() : expr(kind::constant) {}
+};
+
+struct param final : expr
+{
+    int number{0};
+    param() : expr(kind::param) {}
+};
+
+struct call final : expr
+{
+    const func_info* func{nullptr};
+    std::vector<expr_ptr> args;   // casts already wrapped around the arguments that needed them
+    std::string op;               // the operator's name when it was one, for EXPLAIN and deparse
+    call() : expr(kind::call) {}
+};
+
+struct cast final : expr
+{
+    const cast_info* how{nullptr};   // null for a typmod alone or a binary-coercible relabel
+    expr_ptr arg;
+    bool explicit_{false};
+    cast() : expr(kind::cast) {}
+};
+
+struct list final : expr   // and_, or_, not_, coalesce, nullif, greatest, least, array, row
+{
+    std::vector<expr_ptr> args;
+    explicit list(kind kk) : expr(kk) {}
+};
+
+struct case_ final : expr
+{
+    std::vector<std::pair<expr_ptr, expr_ptr>> whens;   // (condition, result), the condition boolean
+    expr_ptr otherwise;                                  // null for ELSE NULL
+    case_() : expr(kind::case_) {}
+};
+
+struct test final : expr   // null_test, bool_test, distinct
+{
+    expr_ptr arg, other;      // other: distinct's right side
+    const func_info* cmp{nullptr};   // distinct: the = it is decided by
+    bool negated{false};
+    enum class what : uint8_t { null, true_, false_, unknown } w{what::null};
+    explicit test(kind kk) : expr(kk) {}
+};
+
+struct quantified final : expr   // in_list, any_all
+{
+    expr_ptr left;
+    std::vector<expr_ptr> items;   // in_list's
+    expr_ptr array;                // any_all's
+    const func_info* cmp{nullptr}; // the comparison each item is tested with
+    bool all{false};               // ALL (and NOT IN as <> ALL)
+    explicit quantified(kind kk) : expr(kk) {}
+};
+
+struct sublink final : expr
+{
+    enum class form : uint8_t { exists, any, all, scalar, array } t{form::exists};
+    expr_ptr test;                 // any/all: the left side
+    const func_info* cmp{nullptr}; // any/all: the operator
+    std::unique_ptr<query> sub;
+    sublink();
+    ~sublink() override;
+};
+
+struct subscript final : expr
+{
+    expr_ptr base;
+    std::vector<std::pair<expr_ptr, expr_ptr>> ranges;   // [lower] or [lower:upper], second null for a single index
+    subscript() : expr(kind::subscript) {}
+};
+
+struct field final : expr
+{
+    expr_ptr base;
+    uint16_t attno{0};
+    field() : expr(kind::field) {}
+};
+
+struct aggregate final : expr
+{
+    const func_info* func{nullptr};
+    std::vector<expr_ptr> args;
+    bool star{false}, distinct{false};
+    expr_ptr filter;
+    std::vector<std::pair<expr_ptr, bool>> order;   // ORDER BY inside the call, desc
+    uint16_t index{0};             // its place in the query's aggregates
+    aggregate() : expr(kind::aggregate) {}
+};
+
+struct window final : expr
+{
+    const func_info* func{nullptr};
+    std::vector<expr_ptr> args;
+    bool star{false};
+    expr_ptr filter;
+    uint16_t clause{0};            // its window in the query's windows
+    window() : expr(kind::window) {}
+};
+
+struct default_ final : expr
+{
+    default_() : expr(kind::default_) {}
+};
+
+}   // namespace bound
+
+// A sort or distinct key: an expression of the target list, its direction and where its NULLs go.
+struct order_key
+{
+    uint16_t target{0};            // index into query::targets
+    bool desc{false};
+    bool nulls_first{false};
+    const func_info* cmp{nullptr}; // the ordering (the type's btree order, or USING op)
+};
+
+// One item of a query's FROM: a relation, a subquery, VALUES, a function, a join of two others, or a CTE.
+struct range_entry
+{
+    enum class type : uint8_t { relation, subquery, values, function, join, cte } t{type::relation};
+    std::string alias;                       // the name it is referred to by
+    std::vector<std::string> names;          // its columns' names as the query sees them
+    std::vector<type_ref> types;
+    std::shared_ptr<const relation_desc> rel;   // relation
+    std::unique_ptr<query> sub;              // subquery, cte (a copy is planned per reference when inlined)
+    int cte_index{-1};                       // cte: which of the query's ctes
+    std::vector<std::vector<bound::expr_ptr>> values;   // values: its rows
+    std::vector<bound::expr_ptr> functions;  // function: ROWS FROM's calls
+    bool ordinality{false};
+    bool lateral{false};
+    bool in_from{true};                      // false for the target of UPDATE/DELETE when not also in FROM
+    // join: its two sides, type and condition; USING's and NATURAL's merged columns are its own columns
+    enum class join_type : uint8_t { inner, left, right, full, cross } jt{join_type::inner};
+    uint16_t left{0}, right{0};
+    bound::expr_ptr quals;
+    // the columns a join's merged column comes from, per its column: (left attno, right attno), 0 for none
+    std::vector<std::pair<uint16_t, uint16_t>> join_from;
+    uint32_t required_rights{0};             // the ACL bits the query needs on it, checked at bind
+};
+
+// The join tree: the FROM list's top-level items (cross-joined) and WHERE.
+struct from_tree
+{
+    std::vector<uint16_t> items;             // range entries (a join entry stands for its whole subtree)
+    bound::expr_ptr where;
+};
+
+struct target_entry
+{
+    bound::expr_ptr e;
+    std::string name;                        // the output column's name ("?column?" where Postgres says so)
+    bool junk{false};                        // only for ORDER BY / GROUP BY, not returned
+    // where it came from, for RowDescription's table OID and column number
+    oid source_table{0};
+    int16_t source_column{0};
+};
+
+struct window_clause
+{
+    std::vector<uint16_t> partition;         // targets
+    std::vector<order_key> order;
+    ast::window_def::frame mode{ast::window_def::frame::none};
+    ast::frame_bound::type start{ast::frame_bound::type::unbounded_preceding};
+    ast::frame_bound::type end{ast::frame_bound::type::current_row};
+    bound::expr_ptr start_offset, end_offset;
+    ast::window_def::exclude excl{ast::window_def::exclude::none};
+};
+
+struct cte_entry
+{
+    std::string name;
+    std::unique_ptr<query> q;
+    bool materialize{false};                 // MATERIALIZED, several references, or DML: computed once
+    uint16_t references{0};
+};
+
+struct conflict_clause
+{
+    int arbiter{-1};                         // an index of the target relation, -1 for the primary key
+    bool do_update{false};
+    std::vector<std::pair<uint16_t, bound::expr_ptr>> set;   // column (0-based) and value; EXCLUDED is range entry `excluded`
+    bound::expr_ptr where;
+    uint16_t excluded{0};
+};
+
+struct query
+{
+    enum class command : uint8_t { select, insert, update, delete_, values } cmd{command::select};
+    std::vector<range_entry> rtable;
+    from_tree from;
+    std::vector<target_entry> targets;
+    // set operations: this query is `left op right` of two others when op is set
+    std::optional<ast::select_stmt::set_op> set_op;
+    bool set_all{false};
+    std::unique_ptr<query> set_left, set_right;
+    std::vector<uint16_t> group_by;          // targets
+    std::vector<std::vector<uint16_t>> grouping_sets;   // empty for a plain GROUP BY
+    bound::expr_ptr having;
+    std::vector<bound::aggregate*> aggregates;   // into the expressions, in order of their index
+    std::vector<window_clause> windows;
+    std::vector<order_key> order_by;
+    bool distinct{false};
+    std::vector<order_key> distinct_on;
+    bound::expr_ptr limit, offset;
+    bool with_ties{false};
+    std::vector<cte_entry> ctes;
+    // DML: the target, its columns' values, RETURNING
+    uint16_t result_rte{0};
+    std::vector<uint16_t> insert_columns;    // 0-based table columns the targets fill, in target order
+    std::vector<std::pair<uint16_t, bound::expr_ptr>> set;   // update: column (0-based) and value
+    std::optional<conflict_clause> on_conflict;
+    std::vector<target_entry> returning;
+    // FOR UPDATE/SHARE: the range entries locked and how
+    struct lock
+    {
+        uint16_t rte;
+        ast::locking::strength strength;
+        ast::locking::wait wait;
+    };
+    std::vector<lock> locks;
+    bool has_aggregates{false}, has_windows{false}, has_sublinks{false};
+    std::vector<type_ref> param_types;       // $n's types, as given or as inferred
+};
+
+// What the binder needs of the session.
+struct bind_context
+{
+    const catalog_view* catalog{nullptr};
+    std::vector<std::string> search_path{"public"};
+    std::string user;
+    bool superuser{false};
+    std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
+    const zone* time_zone{nullptr};
+};
+
+struct bind_error
+{
+    std::string sqlstate, message, detail, hint;
+    uint32_t position{0};                    // 1-based in the statement's text
+};
+
+// An expression kept as text in the catalog (a column's DEFAULT, a CHECK, an index's WHERE) bound over `rel`'s columns
+// as range entry 0, made `want` by an assignment cast when `want` is given.
+bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
+                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err);
+
+// SELECT, INSERT, UPDATE, DELETE and VALUES; false with `err`.  Other statements are executed by the session (DDL,
+// utility statements) and never bound here.
+bool bind(const ast::statement& s, const bind_context& cx, std::unique_ptr<query>& out, bind_error& err);
+
+}   // namespace socketley::sql::db

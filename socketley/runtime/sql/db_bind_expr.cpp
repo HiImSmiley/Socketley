@@ -1,0 +1,1188 @@
+// The binder's expressions: names to columns, literals typed by their context, operators and functions resolved by
+// Postgres' rules, casts, CASE and its kin, IN, BETWEEN, LIKE, quantified comparisons, sublinks, aggregates, windows.
+#include <algorithm>
+#include <cstring>
+
+#include "db_bind_internal.h"
+#include "db_txn.h"
+
+namespace socketley::sql::db
+{
+
+namespace bound
+{
+sublink::sublink() : expr(kind::sublink) {}
+sublink::~sublink() = default;
+}   // namespace bound
+
+namespace detail
+{
+
+const char* place_name(place p)
+{
+    switch (p)
+    {
+    case place::target: return "SELECT list";
+    case place::where: return "WHERE";
+    case place::join_on: return "JOIN conditions";
+    case place::group_by: return "GROUP BY";
+    case place::having: return "HAVING";
+    case place::order_by: return "ORDER BY";
+    case place::limit: return "LIMIT";
+    case place::values: return "VALUES";
+    case place::set: return "UPDATE";
+    case place::returning: return "RETURNING";
+    case place::conflict: return "ON CONFLICT";
+    case place::function_args: return "function arguments";
+    case place::check: return "check constraints";
+    }
+    return "this place";
+}
+
+bool binder::fail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string hint)
+{
+    m_err.sqlstate = std::string(sqlstate);
+    m_err.message = std::move(message);
+    m_err.hint = std::move(hint);
+    m_err.position = loc ? loc + 1 : 0;
+    return false;
+}
+
+namespace
+{
+
+template <class T, class... A>
+std::unique_ptr<T> make(A&&... a)
+{
+    return std::make_unique<T>(std::forward<A>(a)...);
+}
+
+bound::expr_ptr typed_constant(std::string text, type_ref t, ast::loc_t loc, bool null = false)
+{
+    auto c = make<bound::constant>();
+    c->text = std::move(text);
+    c->null = null;
+    c->type = t;
+    c->loc = loc;
+    return c;
+}
+
+bool is_unknown(const bound::expr& e)
+{
+    return e.type.oid == types::unknown && (e.k == bound::kind::constant || e.k == bound::kind::param);
+}
+
+// An integer literal's type, as Postgres gives it: int4 if it fits, int8 if that does, numeric otherwise.
+type_oid integer_type(std::string_view digits)
+{
+    bool neg = !digits.empty() && digits[0] == '-';
+    std::string_view d = neg ? digits.substr(1) : digits;
+    while (d.size() > 1 && d[0] == '0')
+        d.remove_prefix(1);
+    const auto fits = [&](std::string_view max) {
+        return d.size() < max.size() || (d.size() == max.size() && d <= max);
+    };
+    if (fits(neg ? "2147483648" : "2147483647"))
+        return types::int4;
+    if (fits(neg ? "9223372036854775808" : "9223372036854775807"))
+        return types::int8;
+    return types::numeric;
+}
+
+}   // namespace
+
+bool binder::type_of_name(const ast::type_name& t, type_ref& out)
+{
+    std::string name = t.name.last();
+    // An enum of the catalog, by its schema or the search path.
+    const type_info* ti = nullptr;
+    type_oid oid = 0;
+    if (t.name.parts.size() <= 2)
+    {
+        const enum_desc* e = nullptr;
+        if (t.name.parts.size() == 2)
+        {
+            if (const schema_desc* sd = m_cx.catalog->schema(t.name.parts[0]))
+                e = m_cx.catalog->enum_type(sd->id, name);
+        }
+        else
+            for (const std::string& s : m_cx.search_path)
+                if (const schema_desc* sd = m_cx.catalog->schema(s); sd && (e = m_cx.catalog->enum_type(sd->id, name)))
+                    break;
+        if (e)
+            oid = e->id;
+    }
+    if (!oid)
+    {
+        ti = type_by_name(name);
+        if (!ti)
+            return fail("42704", "type \"" + name + "\" does not exist", t.loc);
+        oid = ti->oid;
+    }
+    out.oid = oid;
+    out.typmod = -1;
+    if (!t.mods.empty() || !t.interval_fields.empty())
+    {
+        std::vector<int64_t> mods;
+        for (const auto& m : t.mods)
+        {
+            if (m->kind != ast::expr_kind::constant ||
+                static_cast<const ast::constant&>(*m).t != ast::constant::type::integer)
+                return fail("42601", "type modifiers must be simple constants or identifiers", m->loc);
+            mods.push_back(std::stoll(static_cast<const ast::constant&>(*m).value));
+        }
+        db_error e;
+        out.typmod = typmod_of(oid, mods, t.interval_fields, e);
+        if (e)
+            return fail(e.sqlstate, e.message, t.loc);
+    }
+    for (int i = 0; i < t.array_dims; ++i)
+    {
+        const type_info* el = type_of(out.oid);
+        if (!el || !el->array)
+            return fail("42704", "could not find array type for data type " + name, t.loc);
+        out.oid = el->array;
+    }
+    return true;
+}
+
+bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_t loc)
+{
+    if (e->type.oid == to.oid && (to.typmod < 0 || e->type.typmod == to.typmod))
+        return true;
+    // An unknown literal or parameter takes the type it is wanted as.
+    if (is_unknown(*e))
+    {
+        if (e->k == bound::kind::param)
+        {
+            auto& p = static_cast<bound::param&>(*e);
+            if (p.number > 0 && static_cast<size_t>(p.number) <= m_params.size())
+                m_params[static_cast<size_t>(p.number) - 1] = to;
+        }
+        e->type = to;
+        return true;
+    }
+    if (e->type.oid == to.oid)
+    {
+        // Only the typmod differs: a length coercion (varchar(10) from varchar(20), numeric(5,2) from numeric).
+        auto c = make<bound::cast>();
+        c->type = to;
+        c->loc = loc;
+        c->explicit_ = ctx == cast_context::explicit_;
+        c->arg = std::move(e);
+        e = std::move(c);
+        return true;
+    }
+    if (!can_coerce(e->type.oid, to.oid, ctx))
+    {
+        const type_info* f = type_of(e->type.oid);
+        const type_info* t = type_of(to.oid);
+        const std::string fn = f ? std::string(f->name) : std::to_string(e->type.oid);
+        const std::string tn = t ? std::string(t->name) : std::to_string(to.oid);
+        if (ctx == cast_context::explicit_)
+            return fail("42846", "cannot cast type " + fn + " to " + tn, loc);
+        return fail("42804", "column or expression is of type " + fn + " but expression is of type " + tn, loc,
+                    "You will need to rewrite or cast the expression.");
+    }
+    auto c = make<bound::cast>();
+    c->how = find_cast(e->type.oid, to.oid);
+    c->type = to;
+    c->loc = loc;
+    c->explicit_ = ctx == cast_context::explicit_;
+    c->arg = std::move(e);
+    e = std::move(c);
+    return true;
+}
+
+bool binder::boolean(bound::expr_ptr& e, const char* what, ast::loc_t loc)
+{
+    if (e->type.oid == types::bool_)
+        return true;
+    if (is_unknown(*e))
+        return coerce(e, {types::bool_, -1}, cast_context::implicit, loc);
+    const type_info* t = type_of(e->type.oid);
+    return fail("42804", std::string("argument of ") + what + " must be type boolean, not type " +
+                             (t ? std::string(t->name) : std::to_string(e->type.oid)), loc);
+}
+
+bool binder::unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> slots, type_ref& out, const char* what,
+                   ast::loc_t loc)
+{
+    // Postgres' select_common_type: the first known type, then any later one the others go to implicitly; all unknown
+    // is text.
+    type_ref pick{types::unknown, -1};
+    for (const bound::expr* e : es)
+    {
+        if (!e || is_unknown(*e))
+            continue;
+        if (pick.oid == types::unknown)
+        {
+            pick = e->type;
+            continue;
+        }
+        if (e->type.oid == pick.oid)
+        {
+            if (e->type.typmod != pick.typmod)
+                pick.typmod = -1;
+            continue;
+        }
+        const type_info* a = type_of(pick.oid);
+        const type_info* b = type_of(e->type.oid);
+        if (a && b && a->cat != b->cat)
+            return fail("42804", std::string(what) + " types " + std::string(a->name) + " and " +
+                                     std::string(b->name) + " cannot be matched", e->loc ? e->loc : loc);
+        if (can_coerce(pick.oid, e->type.oid, cast_context::implicit) &&
+            !(a && a->preferred && !can_coerce(e->type.oid, pick.oid, cast_context::implicit)))
+        {
+            if (!can_coerce(e->type.oid, pick.oid, cast_context::implicit) || (b && b->preferred))
+                pick = e->type;
+        }
+        else if (!can_coerce(e->type.oid, pick.oid, cast_context::implicit))
+            return fail("42804", std::string(what) + " types " + (a ? std::string(a->name) : "?") + " and " +
+                                     (b ? std::string(b->name) : "?") + " cannot be matched", e->loc ? e->loc : loc);
+    }
+    if (pick.oid == types::unknown)
+        pick = {types::text, -1};
+    for (bound::expr_ptr* s : slots)
+        if (s && *s && !coerce(*s, pick, cast_context::implicit, (*s)->loc))
+            return false;
+    out = pick;
+    return true;
+}
+
+const func_info* binder::ordering(type_oid t, std::string_view op_name, ast::loc_t loc)
+{
+    resolved r;
+    db_error e;
+    if (!resolve_operator(op_name.empty() ? "<" : op_name, t, t, r, e))
+    {
+        const type_info* ti = type_of(t);
+        fail("42883", "could not identify an ordering operator for type " + (ti ? std::string(ti->name) : "?"), loc,
+             "Use an explicit ordering operator or modify the query.");
+        return nullptr;
+    }
+    return r.func;
+}
+
+const func_info* binder::equality(type_oid t, ast::loc_t loc)
+{
+    resolved r;
+    db_error e;
+    if (!resolve_operator("=", t, t, r, e))
+    {
+        const type_info* ti = type_of(t);
+        fail("42883", "could not identify an equality operator for type " + (ti ? std::string(ti->name) : "?"), loc);
+        return nullptr;
+    }
+    return r.func;
+}
+
+bound::expr_ptr binder::column_of(const query& q, uint16_t rte, uint16_t attno, uint16_t levels_up, ast::loc_t loc)
+{
+    const range_entry& r = q.rtable[rte];
+    if (r.t == range_entry::type::join)
+    {
+        // A join's column is one of its sides', or for a merged column of a FULL join the first of them not NULL.
+        const auto [la, ra] = r.join_from[attno - 1];
+        if (la && ra && r.jt == range_entry::join_type::full)
+        {
+            auto c = make<bound::list>(bound::kind::coalesce);
+            c->args.push_back(column_of(q, r.left, la, levels_up, loc));
+            c->args.push_back(column_of(q, r.right, ra, levels_up, loc));
+            c->type = r.types[attno - 1];
+            c->loc = loc;
+            return c;
+        }
+        if (la && r.jt != range_entry::join_type::right)
+            return column_of(q, r.left, la, levels_up, loc);
+        if (ra)
+            return column_of(q, r.right, ra, levels_up, loc);
+        return column_of(q, r.left, la, levels_up, loc);
+    }
+    auto c = make<bound::column>();
+    c->rte = rte;
+    c->attno = attno;
+    c->levels_up = levels_up;
+    c->type = r.types[attno - 1];
+    c->loc = loc;
+    return c;
+}
+
+bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::expr_ptr& out)
+{
+    const std::vector<std::string>& f = c.fields;
+    if (f.empty() || f.back() == "*")
+        return fail("42601", "\"*\" is not allowed here", c.loc);
+    if (f.size() > 3)
+        return fail("42601", "improper qualified name (too many dotted names)", c.loc);
+    const std::string col = f.back();
+    const std::string rel = f.size() >= 2 ? f[f.size() - 2] : std::string();
+    uint16_t level = 0;
+    for (scope* s = &sc; s; s = s->outer, ++level)
+    {
+        int found_rte = -1, found_att = -1;
+        for (const visible& v : s->names)
+        {
+            const range_entry& r = s->q->rtable[v.rte];
+            if (!rel.empty())
+            {
+                if (!v.by_alias || r.alias != rel)
+                    continue;
+            }
+            else if (!v.by_columns)
+                continue;
+            for (size_t i = 0; i < r.names.size(); ++i)
+                if (r.names[i] == col)
+                {
+                    if (found_rte >= 0 && !(found_rte == v.rte && found_att == static_cast<int>(i)))
+                        return fail("42702", "column reference \"" + col + "\" is ambiguous", c.loc);
+                    found_rte = v.rte;
+                    found_att = static_cast<int>(i);
+                }
+            if (!rel.empty() && found_rte < 0)
+                return fail("42703", "column " + rel + "." + col + " does not exist", c.loc);
+        }
+        if (found_rte >= 0)
+        {
+            out = column_of(*s->q, static_cast<uint16_t>(found_rte), static_cast<uint16_t>(found_att + 1), level, c.loc);
+            if (level > 0)
+                sc.q->has_sublinks = true;
+            (void)p;
+            return true;
+        }
+        if (!rel.empty())
+        {
+            // The relation may be a level out; one named nowhere is an error at the innermost level.
+            bool any = false;
+            for (const visible& v : s->names)
+                any |= v.by_alias && s->q->rtable[v.rte].alias == rel;
+            if (any)
+                return fail("42703", "column " + rel + "." + col + " does not exist", c.loc);
+        }
+    }
+    if (!rel.empty())
+        return fail("42P01", "missing FROM-clause entry for table \"" + rel + "\"", c.loc);
+    return fail("42703", "column \"" + col + "\" does not exist", c.loc);
+}
+
+bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
+                bound::expr_ptr& out)
+{
+    resolved r;
+    db_error e;
+    const type_oid lt = left ? left->type.oid : 0;
+    if (!resolve_operator(name, lt, right->type.oid, r, e))
+        return fail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, loc,
+                    e.sqlstate == "42725" ? "Could not choose a best candidate operator. You might need to add explicit type casts."
+                                          : "No operator matches the given name and argument types. You might need to add explicit type casts.");
+    auto c = make<bound::call>();
+    c->func = r.func;
+    c->op = std::string(name);
+    c->type = r.result;
+    c->loc = loc;
+    // The arguments made the types the operator takes, an unknown literal taking it as it is.
+    size_t i = 0;
+    for (bound::expr_ptr* a : {&left, &right})
+    {
+        if (!*a)
+            continue;
+        const type_oid want = i < r.func->args.size() ? r.func->args[i] : (*a)->type.oid;
+        if (is_unknown(**a) && want != types::any && want != types::anyelement && want != types::anyarray)
+            (*a)->type = {want, -1};
+        else if (i < r.casts.size() && r.casts[i])
+        {
+            auto k = make<bound::cast>();
+            k->how = r.casts[i];
+            k->type = {r.casts[i]->to, -1};
+            k->loc = (*a)->loc;
+            k->arg = std::move(*a);
+            *a = std::move(k);
+        }
+        c->args.push_back(std::move(*a));
+        ++i;
+    }
+    out = std::move(c);
+    return true;
+}
+
+bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr_ptr& out)
+{
+    (void)p;
+    auto l = make<bound::sublink>();
+    l->loc = s.loc;
+    if (!select(*s.sub, &sc, l->sub))
+        return false;
+    sc.q->has_sublinks = true;
+    const auto visible_targets = [&] {
+        size_t n = 0;
+        for (const target_entry& t : l->sub->targets)
+            n += !t.junk;
+        return n;
+    };
+    switch (s.t)
+    {
+    case ast::sublink_expr::type::exists:
+        l->t = bound::sublink::form::exists;
+        l->type = {types::bool_, -1};
+        break;
+    case ast::sublink_expr::type::scalar:
+    case ast::sublink_expr::type::array:
+    {
+        if (visible_targets() != 1)
+            return fail("42601", "subquery must return only one column", s.loc);
+        const type_ref t = l->sub->targets.front().e->type;
+        if (s.t == ast::sublink_expr::type::scalar)
+        {
+            l->t = bound::sublink::form::scalar;
+            l->type = t.oid == types::unknown ? type_ref{types::text, -1} : t;
+        }
+        else
+        {
+            l->t = bound::sublink::form::array;
+            const type_info* ti = type_of(t.oid == types::unknown ? types::text : t.oid);
+            if (!ti || !ti->array)
+                return fail("42704", "could not find array type for data type", s.loc);
+            l->type = {ti->array, -1};
+        }
+        break;
+    }
+    case ast::sublink_expr::type::any:
+    case ast::sublink_expr::type::all:
+    {
+        if (visible_targets() != 1)
+            return fail("42601", "subquery has too many columns", s.loc);
+        bound::expr_ptr left;
+        if (!expr(*s.test, sc, p, left))
+            return false;
+        // The comparison is resolved against the subquery's column, which the sublink compares each row with.
+        auto probe = make<bound::param>();
+        probe->type = l->sub->targets.front().e->type;
+        bound::expr_ptr cmp;
+        bound::expr_ptr probe_e = std::move(probe);
+        if (!op(s.op.empty() ? "=" : s.op, std::move(left), std::move(probe_e), s.loc, cmp))
+            return false;
+        auto& call = static_cast<bound::call&>(*cmp);
+        if (call.type.oid != types::bool_)
+            return fail("42809", "op ANY/ALL (array) requires operator to yield boolean", s.loc);
+        l->t = s.t == ast::sublink_expr::type::any ? bound::sublink::form::any : bound::sublink::form::all;
+        l->cmp = call.func;
+        l->test = std::move(call.args[0]);
+        l->type = {types::bool_, -1};
+        break;
+    }
+    }
+    out = std::move(l);
+    if (s.negated)
+    {
+        auto n = make<bound::list>(bound::kind::not_);
+        n->type = {types::bool_, -1};
+        n->loc = s.loc;
+        n->args.push_back(std::move(out));
+        out = std::move(n);
+    }
+    return true;
+}
+
+bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out)
+{
+    const std::string name = f.name.last();
+    // The expressions Postgres writes as functions but are their own nodes.
+    if (f.name.parts.size() == 1 && (name == "coalesce" || name == "nullif" || name == "greatest" || name == "least"))
+    {
+        const bound::kind k = name == "coalesce" ? bound::kind::coalesce
+                              : name == "nullif" ? bound::kind::nullif
+                              : name == "greatest" ? bound::kind::greatest
+                                                   : bound::kind::least;
+        auto l = make<bound::list>(k);
+        l->loc = f.loc;
+        for (const auto& a : f.args)
+        {
+            bound::expr_ptr b;
+            if (!expr(*a, sc, p, b))
+                return false;
+            l->args.push_back(std::move(b));
+        }
+        if (k == bound::kind::nullif && l->args.size() != 2)
+            return fail("42883", "function nullif must have two arguments", f.loc);
+        std::vector<bound::expr*> es;
+        std::vector<bound::expr_ptr*> slots;
+        for (auto& a : l->args)
+        {
+            es.push_back(a.get());
+            slots.push_back(&a);
+        }
+        if (!unify(es, slots, l->type, name == "coalesce" ? "COALESCE" : name == "nullif" ? "NULLIF" : "GREATEST/LEAST",
+                   f.loc))
+            return false;
+        out = std::move(l);
+        return true;
+    }
+    std::vector<bound::expr_ptr> args;
+    for (const auto& a : f.args)
+    {
+        bound::expr_ptr b;
+        if (!expr(*a, sc, place::function_args, b))
+            return false;
+        args.push_back(std::move(b));
+    }
+    std::vector<type_oid> types_in;
+    for (const auto& a : args)
+        types_in.push_back(a->type.oid);
+    resolved r;
+    db_error e;
+    const std::string lookup = f.agg_star ? name : name;
+    if (!resolve_function(lookup, types_in, r, e))
+        return fail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, f.loc,
+                    "No function matches the given name and argument types. You might need to add explicit type casts.");
+    for (size_t i = 0; i < args.size(); ++i)
+    {
+        const type_oid want = i < r.func->args.size() ? r.func->args[i] : args[i]->type.oid;
+        if (is_unknown(*args[i]) && want != types::any && want != types::anyelement && want != types::anyarray)
+            args[i]->type = {want, -1};
+        else if (i < r.casts.size() && r.casts[i])
+        {
+            auto k = make<bound::cast>();
+            k->how = r.casts[i];
+            k->type = {r.casts[i]->to, -1};
+            k->loc = args[i]->loc;
+            k->arg = std::move(args[i]);
+            args[i] = std::move(k);
+        }
+    }
+    if (f.over)
+    {
+        if (!r.func->window && !r.func->agg)
+            return fail("42809", "OVER specified, but " + name + " is not a window function nor an aggregate function",
+                        f.loc);
+        if (p != place::target && p != place::order_by)
+            return fail("42P20", std::string("window functions are not allowed in ") + place_name(p), f.loc);
+        auto w = make<bound::window>();
+        w->func = r.func;
+        w->args = std::move(args);
+        w->star = f.agg_star;
+        w->type = r.result;
+        w->loc = f.loc;
+        if (f.filter && !expr(*f.filter, sc, p, w->filter))
+            return false;
+        // The window clause is added by the query's binding (db_bind.cpp), which owns the clause list.
+        w->clause = static_cast<uint16_t>(m_pending_windows.size());
+        m_pending_windows.push_back(f.over.get());
+        sc.q->has_windows = true;
+        out = std::move(w);
+        return true;
+    }
+    if (r.func->agg)
+    {
+        if (p == place::where || p == place::join_on || p == place::group_by || p == place::function_args ||
+            p == place::values || p == place::set || p == place::check || p == place::limit)
+            return fail("42803", std::string("aggregate functions are not allowed in ") + place_name(p), f.loc);
+        if (m_in_aggregate)
+            return fail("42803", "aggregate function calls cannot be nested", f.loc);
+        auto a = make<bound::aggregate>();
+        a->func = r.func;
+        a->args = std::move(args);
+        a->star = f.agg_star;
+        a->distinct = f.agg_distinct;
+        a->type = r.result;
+        a->loc = f.loc;
+        m_in_aggregate = true;
+        if (f.filter && (!expr(*f.filter, sc, place::having, a->filter) || !boolean(a->filter, "FILTER", f.loc)))
+            return m_in_aggregate = false, false;
+        for (const ast::sort_by& o : f.agg_order)
+        {
+            bound::expr_ptr k;
+            if (!expr(*o.e, sc, place::having, k))
+                return m_in_aggregate = false, false;
+            a->order.emplace_back(std::move(k), o.d == ast::sort_by::dir::desc);
+        }
+        m_in_aggregate = false;
+        a->index = static_cast<uint16_t>(sc.q->aggregates.size());
+        sc.q->aggregates.push_back(a.get());
+        sc.q->has_aggregates = true;
+        out = std::move(a);
+        return true;
+    }
+    if (f.agg_star || f.agg_distinct || !f.agg_order.empty() || f.filter)
+        return fail("42809", name + " is not an aggregate function", f.loc);
+    auto c = make<bound::call>();
+    c->func = r.func;
+    c->args = std::move(args);
+    c->type = r.result;
+    c->loc = f.loc;
+    out = std::move(c);
+    return true;
+}
+
+bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
+{
+    using K = ast::expr_kind;
+    switch (e.kind)
+    {
+    case K::column:
+        return column_ref(static_cast<const ast::column_ref&>(e), sc, p, out);
+    case K::constant:
+    {
+        const auto& c = static_cast<const ast::constant&>(e);
+        switch (c.t)
+        {
+        case ast::constant::type::integer:
+            out = typed_constant(c.value, {integer_type(c.value), -1}, e.loc);
+            return true;
+        case ast::constant::type::numeric:
+            out = typed_constant(c.value, {types::numeric, -1}, e.loc);
+            return true;
+        case ast::constant::type::string:
+            out = typed_constant(c.value, {types::unknown, -1}, e.loc);
+            return true;
+        case ast::constant::type::boolean:
+            out = typed_constant(c.value, {types::bool_, -1}, e.loc);
+            return true;
+        case ast::constant::type::null:
+            out = typed_constant({}, {types::unknown, -1}, e.loc, true);
+            return true;
+        case ast::constant::type::bit_string:
+            return fail("0A000", "bit strings are not supported", e.loc);
+        }
+        return false;
+    }
+    case K::param:
+    {
+        const auto& pr = static_cast<const ast::param_ref&>(e);
+        if (pr.number < 1 || pr.number > 65535)
+            return fail("42P02", "there is no parameter $" + std::to_string(pr.number), e.loc);
+        if (static_cast<size_t>(pr.number) > m_params.size())
+            m_params.resize(static_cast<size_t>(pr.number), {types::unknown, -1});
+        auto b = make<bound::param>();
+        b->number = pr.number;
+        b->loc = e.loc;
+        const size_t i = static_cast<size_t>(pr.number) - 1;
+        if (i < m_cx.param_types.size() && m_cx.param_types[i] && m_params[i].oid == types::unknown)
+            m_params[i] = {m_cx.param_types[i], -1};
+        b->type = m_params[i];
+        out = std::move(b);
+        return true;
+    }
+    case K::op:
+    {
+        const auto& o = static_cast<const ast::op_expr&>(e);
+        bound::expr_ptr l, r;
+        if (o.left && !expr(*o.left, sc, p, l))
+            return false;
+        if (!expr(*o.right, sc, p, r))
+            return false;
+        return op(o.op, std::move(l), std::move(r), e.loc, out);
+    }
+    case K::and_:
+    case K::or_:
+    case K::not_:
+    {
+        const auto& b = static_cast<const ast::bool_expr&>(e);
+        auto l = make<bound::list>(e.kind == K::and_ ? bound::kind::and_ : e.kind == K::or_ ? bound::kind::or_
+                                                                                             : bound::kind::not_);
+        l->type = {types::bool_, -1};
+        l->loc = e.loc;
+        const char* what = e.kind == K::and_ ? "AND" : e.kind == K::or_ ? "OR" : "NOT";
+        for (const auto& a : b.args)
+        {
+            bound::expr_ptr x;
+            if (!expr(*a, sc, p, x) || !boolean(x, what, a->loc))
+                return false;
+            l->args.push_back(std::move(x));
+        }
+        out = std::move(l);
+        return true;
+    }
+    case K::func:
+        return func(static_cast<const ast::func_call&>(e), sc, p, out);
+    case K::cast:
+    {
+        const auto& c = static_cast<const ast::cast_expr&>(e);
+        type_ref t;
+        if (!type_of_name(c.type, t) || !expr(*c.arg, sc, p, out))
+            return false;
+        return coerce(out, t, cast_context::explicit_, e.loc);
+    }
+    case K::case_:
+    {
+        const auto& c = static_cast<const ast::case_expr&>(e);
+        auto k = make<bound::case_>();
+        k->loc = e.loc;
+        bound::expr_ptr arg;
+        if (c.arg && !expr(*c.arg, sc, p, arg))
+            return false;
+        for (const auto& [w, t] : c.whens)
+        {
+            bound::expr_ptr cond, res;
+            if (!expr(*w, sc, p, cond))
+                return false;
+            // A simple CASE compares its argument with each WHEN, the argument evaluated once by the planner.
+            if (arg)
+            {
+                bound::expr_ptr copy;
+                if (!expr(*c.arg, sc, p, copy) || !op("=", std::move(copy), std::move(cond), w->loc, cond))
+                    return false;
+            }
+            if (!boolean(cond, "CASE/WHEN", w->loc) || !expr(*t, sc, p, res))
+                return false;
+            k->whens.emplace_back(std::move(cond), std::move(res));
+        }
+        if (c.otherwise && !expr(*c.otherwise, sc, p, k->otherwise))
+            return false;
+        std::vector<bound::expr*> es;
+        std::vector<bound::expr_ptr*> slots;
+        for (auto& [w, r] : k->whens)
+        {
+            es.push_back(r.get());
+            slots.push_back(&r);
+        }
+        if (k->otherwise)
+        {
+            es.push_back(k->otherwise.get());
+            slots.push_back(&k->otherwise);
+        }
+        if (!unify(es, slots, k->type, "CASE", e.loc))
+            return false;
+        out = std::move(k);
+        return true;
+    }
+    case K::sublink:
+        return sublink(static_cast<const ast::sublink_expr&>(e), sc, p, out);
+    case K::in_list:
+    {
+        const auto& in = static_cast<const ast::in_expr&>(e);
+        auto q = make<bound::quantified>(bound::kind::in_list);
+        q->loc = e.loc;
+        q->all = in.negated;
+        if (!expr(*in.arg, sc, p, q->left))
+            return false;
+        for (const auto& x : in.list)
+        {
+            bound::expr_ptr b;
+            if (!expr(*x, sc, p, b))
+                return false;
+            q->items.push_back(std::move(b));
+        }
+        std::vector<bound::expr*> es{q->left.get()};
+        std::vector<bound::expr_ptr*> slots{&q->left};
+        for (auto& x : q->items)
+        {
+            es.push_back(x.get());
+            slots.push_back(&x);
+        }
+        type_ref t;
+        if (!unify(es, slots, t, "IN", e.loc))
+            return false;
+        resolved r;
+        db_error err;
+        if (!resolve_operator(in.negated ? "<>" : "=", t.oid, t.oid, r, err))
+            return fail("42883", err.message, e.loc);
+        q->cmp = r.func;
+        q->type = {types::bool_, -1};
+        out = std::move(q);
+        return true;
+    }
+    case K::between:
+    {
+        const auto& b = static_cast<const ast::between_expr&>(e);
+        // a BETWEEN x AND y is a >= x AND a <= y; SYMMETRIC tries both orders; NOT negates the whole.
+        const auto range = [&](const ast::expr& lo, const ast::expr& hi, bound::expr_ptr& r) {
+            bound::expr_ptr a1, a2, l, h, ge, le;
+            if (!expr(*b.arg, sc, p, a1) || !expr(*b.arg, sc, p, a2) || !expr(lo, sc, p, l) || !expr(hi, sc, p, h))
+                return false;
+            if (!op(">=", std::move(a1), std::move(l), e.loc, ge) || !op("<=", std::move(a2), std::move(h), e.loc, le))
+                return false;
+            auto a = make<bound::list>(bound::kind::and_);
+            a->type = {types::bool_, -1};
+            a->loc = e.loc;
+            a->args.push_back(std::move(ge));
+            a->args.push_back(std::move(le));
+            r = std::move(a);
+            return true;
+        };
+        bound::expr_ptr r;
+        if (!range(*b.low, *b.high, r))
+            return false;
+        if (b.symmetric)
+        {
+            bound::expr_ptr r2;
+            if (!range(*b.high, *b.low, r2))
+                return false;
+            auto o = make<bound::list>(bound::kind::or_);
+            o->type = {types::bool_, -1};
+            o->loc = e.loc;
+            o->args.push_back(std::move(r));
+            o->args.push_back(std::move(r2));
+            r = std::move(o);
+        }
+        if (b.negated)
+        {
+            auto n = make<bound::list>(bound::kind::not_);
+            n->type = {types::bool_, -1};
+            n->loc = e.loc;
+            n->args.push_back(std::move(r));
+            r = std::move(n);
+        }
+        out = std::move(r);
+        return true;
+    }
+    case K::null_test:
+    case K::bool_test:
+    {
+        const auto& t = static_cast<const ast::test_expr&>(e);
+        auto x = make<bound::test>(e.kind == K::null_test ? bound::kind::null_test : bound::kind::bool_test);
+        x->loc = e.loc;
+        x->negated = t.negated;
+        x->w = static_cast<bound::test::what>(t.w);
+        x->type = {types::bool_, -1};
+        if (!expr(*t.arg, sc, p, x->arg))
+            return false;
+        if (e.kind == K::bool_test && !boolean(x->arg, "IS TRUE", e.loc))
+            return false;
+        out = std::move(x);
+        return true;
+    }
+    case K::distinct:
+    {
+        const auto& d = static_cast<const ast::distinct_expr&>(e);
+        bound::expr_ptr l, r, eq;
+        if (!expr(*d.left, sc, p, l) || !expr(*d.right, sc, p, r))
+            return false;
+        // The = it is decided by, resolved like a comparison; the node keeps the sides and the function.
+        if (!op("=", std::move(l), std::move(r), e.loc, eq))
+            return false;
+        auto& call = static_cast<bound::call&>(*eq);
+        auto x = make<bound::test>(bound::kind::distinct);
+        x->loc = e.loc;
+        x->negated = d.negated;
+        x->type = {types::bool_, -1};
+        x->arg = std::move(call.args[0]);
+        x->other = std::move(call.args[1]);
+        x->cmp = call.func;
+        out = std::move(x);
+        return true;
+    }
+    case K::like:
+    {
+        const auto& l = static_cast<const ast::like_expr&>(e);
+        bound::expr_ptr a, pat;
+        if (!expr(*l.arg, sc, p, a) || !expr(*l.pattern, sc, p, pat))
+            return false;
+        if (l.escape)
+        {
+            // LIKE ... ESCAPE x is like(a, like_escape(pattern, x)).
+            bound::expr_ptr esc;
+            if (!expr(*l.escape, sc, p, esc))
+                return false;
+            std::vector<bound::expr_ptr> args;
+            args.push_back(std::move(pat));
+            args.push_back(std::move(esc));
+            resolved r;
+            db_error err;
+            std::vector<type_oid> ts{args[0]->type.oid, args[1]->type.oid};
+            if (!resolve_function(l.t == ast::like_expr::type::similar ? "similar_to_escape" : "like_escape", ts, r, err))
+                return fail("42883", err.message, e.loc);
+            auto c = make<bound::call>();
+            c->func = r.func;
+            for (auto& x : args)
+            {
+                if (is_unknown(*x))
+                    x->type = {types::text, -1};
+                c->args.push_back(std::move(x));
+            }
+            c->type = r.result;
+            c->loc = e.loc;
+            pat = std::move(c);
+        }
+        else if (l.t == ast::like_expr::type::similar)
+        {
+            std::vector<type_oid> ts{is_unknown(*pat) ? types::text : pat->type.oid};
+            resolved r;
+            db_error err;
+            if (!resolve_function("similar_to_escape", ts, r, err))
+                return fail("42883", err.message, e.loc);
+            auto c = make<bound::call>();
+            c->func = r.func;
+            if (is_unknown(*pat))
+                pat->type = {types::text, -1};
+            c->args.push_back(std::move(pat));
+            c->type = r.result;
+            c->loc = e.loc;
+            pat = std::move(c);
+        }
+        const char* name = l.t == ast::like_expr::type::like    ? (l.negated ? "!~~" : "~~")
+                           : l.t == ast::like_expr::type::ilike ? (l.negated ? "!~~*" : "~~*")
+                                                                : (l.negated ? "!~" : "~");
+        return op(name, std::move(a), std::move(pat), e.loc, out);
+    }
+    case K::any_all:
+    {
+        const auto& q = static_cast<const ast::any_all_expr&>(e);
+        auto x = make<bound::quantified>(bound::kind::any_all);
+        x->loc = e.loc;
+        x->all = q.all;
+        if (!expr(*q.left, sc, p, x->left) || !expr(*q.right, sc, p, x->array))
+            return false;
+        type_oid elem = types::unknown;
+        if (is_unknown(*x->array))
+        {
+            // An unknown literal on the right is an array of the left's type ('{1,2}').
+            const type_info* lt = type_of(x->left->type.oid);
+            if (!lt || !lt->array)
+                return fail("42809", "op ANY/ALL (array) requires array on right side", e.loc);
+            x->array->type = {lt->array, -1};
+        }
+        const type_info* at = type_of(x->array->type.oid);
+        if (!at || !at->element)
+            return fail("42809", "op ANY/ALL (array) requires array on right side", e.loc);
+        elem = at->element;
+        resolved r;
+        db_error err;
+        if (!resolve_operator(q.op, is_unknown(*x->left) ? elem : x->left->type.oid, elem, r, err))
+            return fail("42883", err.message, e.loc);
+        if (is_unknown(*x->left))
+            x->left->type = {r.func->args.empty() ? elem : r.func->args[0], -1};
+        if (r.result.oid != types::bool_)
+            return fail("42809", "op ANY/ALL (array) requires operator to yield boolean", e.loc);
+        x->cmp = r.func;
+        x->type = {types::bool_, -1};
+        out = std::move(x);
+        return true;
+    }
+    case K::array:
+    {
+        const auto& l = static_cast<const ast::list_expr&>(e);
+        auto a = make<bound::list>(bound::kind::array);
+        a->loc = e.loc;
+        for (const auto& x : l.items)
+        {
+            bound::expr_ptr b;
+            if (!expr(*x, sc, p, b))
+                return false;
+            a->args.push_back(std::move(b));
+        }
+        std::vector<bound::expr*> es;
+        std::vector<bound::expr_ptr*> slots;
+        for (auto& x : a->args)
+        {
+            es.push_back(x.get());
+            slots.push_back(&x);
+        }
+        type_ref elem;
+        if (a->args.empty())
+            return fail("42P18", "cannot determine type of empty array", e.loc,
+                        "Explicitly cast to the desired type, for example ARRAY[]::integer[].");
+        if (!unify(es, slots, elem, "ARRAY", e.loc))
+            return false;
+        // ARRAY[ARRAY[..], ..] is a deeper array of the same type.
+        const type_info* et = type_of(elem.oid);
+        if (et && et->element)
+            a->type = elem;
+        else if (!et || !et->array)
+            return fail("42704", "could not find array type for data type " + (et ? std::string(et->name) : "?"), e.loc);
+        else
+            a->type = {et->array, -1};
+        out = std::move(a);
+        return true;
+    }
+    case K::row:
+    {
+        const auto& l = static_cast<const ast::list_expr&>(e);
+        auto r = make<bound::list>(bound::kind::row);
+        r->loc = e.loc;
+        for (const auto& x : l.items)
+        {
+            bound::expr_ptr b;
+            if (!expr(*x, sc, p, b))
+                return false;
+            if (is_unknown(*b))
+                b->type = {types::text, -1};
+            r->args.push_back(std::move(b));
+        }
+        r->type = {types::record, -1};
+        out = std::move(r);
+        return true;
+    }
+    case K::subscript:
+    {
+        const auto& s = static_cast<const ast::subscript_expr&>(e);
+        auto x = make<bound::subscript>();
+        x->loc = e.loc;
+        if (!expr(*s.arg, sc, p, x->base))
+            return false;
+        const type_info* at = type_of(x->base->type.oid);
+        if (!at || !at->element)
+            return fail("42804", "cannot subscript type " + (at ? std::string(at->name) : "?") +
+                                     " because it does not support subscripting", e.loc);
+        bound::expr_ptr lo, hi;
+        if (s.lower && (!expr(*s.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc)))
+            return false;
+        if (s.upper && (!expr(*s.upper, sc, p, hi) || !coerce(hi, {types::int4, -1}, cast_context::assignment, e.loc)))
+            return false;
+        x->ranges.emplace_back(std::move(lo), std::move(hi));
+        x->type = s.slice ? x->base->type : type_ref{at->element, -1};
+        out = std::move(x);
+        return true;
+    }
+    case K::collate:
+    {
+        const auto& c = static_cast<const ast::collate_expr&>(e);
+        const std::string n = c.collation.last();
+        if (n != "C" && n != "default" && n != "POSIX" && n != "c" && n != "posix")
+            return fail("42704", "collation \"" + n + "\" for encoding \"UTF8\" does not exist", e.loc);
+        return expr(*c.arg, sc, p, out);
+    }
+    case K::at_time_zone:
+    {
+        const auto& z = static_cast<const ast::zone_expr&>(e);
+        bound::expr_ptr v, zone;
+        if (!expr(*z.arg, sc, p, v))
+            return false;
+        if (z.zone)
+        {
+            if (!expr(*z.zone, sc, p, zone))
+                return false;
+        }
+        else
+            zone = typed_constant("", {types::text, -1}, e.loc);   // AT LOCAL: the session's zone, the planner fills it
+        std::vector<type_oid> ts{is_unknown(*zone) ? types::text : zone->type.oid, v->type.oid};
+        resolved r;
+        db_error err;
+        if (!resolve_function("timezone", ts, r, err))
+            return fail("42883", err.message, e.loc);
+        auto c = make<bound::call>();
+        c->func = r.func;
+        if (is_unknown(*zone))
+            zone->type = {types::text, -1};
+        c->args.push_back(std::move(zone));
+        c->args.push_back(std::move(v));
+        c->type = r.result;
+        c->loc = e.loc;
+        out = std::move(c);
+        return true;
+    }
+    case K::default_:
+        if (p != place::values && p != place::set)
+            return fail("42601", "DEFAULT is not allowed in this context", e.loc);
+        out = make<bound::default_>();
+        out->loc = e.loc;
+        out->type = {types::unknown, -1};
+        return true;
+    case K::field:
+        return fail("0A000", "field selection from a composite value is not supported", e.loc);
+    case K::star:
+        return fail("42601", "\"*\" is not allowed here", e.loc);
+    }
+    return fail("XX000", "an expression the binder does not know", e.loc);
+}
+
+std::string binder::column_name(const ast::expr& e)
+{
+    using K = ast::expr_kind;
+    switch (e.kind)
+    {
+    case K::column:
+    {
+        const auto& c = static_cast<const ast::column_ref&>(e);
+        return c.fields.empty() ? "?column?" : c.fields.back();
+    }
+    case K::func:
+        return static_cast<const ast::func_call&>(e).name.last();
+    case K::cast:
+    {
+        const auto& c = static_cast<const ast::cast_expr&>(e);
+        const std::string inner = column_name(*c.arg);
+        if (inner != "?column?")
+            return inner;
+        // A cast of a literal is named by its type: '1'::int4 is int4.
+        const type_info* t = type_by_name(c.type.name.last());
+        return t ? std::string(t->name) : c.type.name.last();
+    }
+    case K::case_:
+        return "case";
+    case K::sublink:
+    {
+        const auto& s = static_cast<const ast::sublink_expr&>(e);
+        if (s.t == ast::sublink_expr::type::exists)
+            return "exists";
+        if (s.t == ast::sublink_expr::type::array)
+            return "array";
+        if (s.t == ast::sublink_expr::type::scalar && s.sub && !s.sub->targets.empty())
+            return s.sub->targets.front().alias.empty() ? column_name(*s.sub->targets.front().value)
+                                                        : s.sub->targets.front().alias;
+        return "?column?";
+    }
+    case K::array:
+        return "array";
+    case K::row:
+        return "row";
+    case K::collate:
+        return column_name(*static_cast<const ast::collate_expr&>(e).arg);
+    default:
+        return "?column?";
+    }
+}
+
+bool same(const bound::expr& a, const bound::expr& b)
+{
+    if (a.k != b.k || a.type.oid != b.type.oid)
+        return false;
+    switch (a.k)
+    {
+    case bound::kind::column:
+    {
+        const auto& x = static_cast<const bound::column&>(a);
+        const auto& y = static_cast<const bound::column&>(b);
+        return x.rte == y.rte && x.attno == y.attno && x.levels_up == y.levels_up;
+    }
+    case bound::kind::constant:
+    {
+        const auto& x = static_cast<const bound::constant&>(a);
+        const auto& y = static_cast<const bound::constant&>(b);
+        return x.null == y.null && x.text == y.text;
+    }
+    case bound::kind::param:
+        return static_cast<const bound::param&>(a).number == static_cast<const bound::param&>(b).number;
+    case bound::kind::call:
+    {
+        const auto& x = static_cast<const bound::call&>(a);
+        const auto& y = static_cast<const bound::call&>(b);
+        if (x.func != y.func || x.args.size() != y.args.size())
+            return false;
+        for (size_t i = 0; i < x.args.size(); ++i)
+            if (!same(*x.args[i], *y.args[i]))
+                return false;
+        return true;
+    }
+    case bound::kind::cast:
+    {
+        const auto& x = static_cast<const bound::cast&>(a);
+        const auto& y = static_cast<const bound::cast&>(b);
+        return x.type.typmod == y.type.typmod && same(*x.arg, *y.arg);
+    }
+    case bound::kind::and_:
+    case bound::kind::or_:
+    case bound::kind::not_:
+    case bound::kind::coalesce:
+    case bound::kind::nullif:
+    case bound::kind::greatest:
+    case bound::kind::least:
+    case bound::kind::array:
+    case bound::kind::row:
+    {
+        const auto& x = static_cast<const bound::list&>(a);
+        const auto& y = static_cast<const bound::list&>(b);
+        if (x.args.size() != y.args.size())
+            return false;
+        for (size_t i = 0; i < x.args.size(); ++i)
+            if (!same(*x.args[i], *y.args[i]))
+                return false;
+        return true;
+    }
+    default:
+        // The rest (CASE, sublinks, aggregates ...) match only as the same node.
+        return &a == &b;
+    }
+}
+
+}   // namespace detail
+}   // namespace socketley::sql::db

@@ -1,0 +1,2217 @@
+// The planner: access paths from WHERE's conjuncts, joins by index lookup, hash or loop, aggregation, windows,
+// DISTINCT, ORDER BY with LIMIT, set operations, CTEs, sublinks as subplans, and the changes with their target tables.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <set>
+
+#include "db_plan_internal.h"
+
+namespace socketley::sql::db
+{
+
+namespace detail
+{
+
+namespace
+{
+
+template <class T, class... A>
+std::unique_ptr<T> make(A&&... a)
+{
+    return std::make_unique<T>(std::forward<A>(a)...);
+}
+
+// Postgres' default selectivities, before ANALYZE has given better ones.
+constexpr double default_rows = 1000;
+constexpr double eq_selectivity = 0.005;
+constexpr double range_selectivity = 1.0 / 3;
+constexpr double other_selectivity = 0.5;
+
+double times_other(double rows, size_t n)
+{
+    return std::max(1.0, rows * std::pow(other_selectivity, static_cast<double>(n)));
+}
+
+// Each direct subexpression of `e` (not into a sublink's query).
+template <class F>
+void each_child(const bound::expr& e, F&& f)
+{
+    const auto all = [&](const std::vector<bound::expr_ptr>& v) {
+        for (const auto& x : v)
+            if (x)
+                f(*x);
+    };
+    switch (e.k)
+    {
+    case bound::kind::call: all(static_cast<const bound::call&>(e).args); break;
+    case bound::kind::cast: f(*static_cast<const bound::cast&>(e).arg); break;
+    case bound::kind::and_:
+    case bound::kind::or_:
+    case bound::kind::not_:
+    case bound::kind::coalesce:
+    case bound::kind::nullif:
+    case bound::kind::greatest:
+    case bound::kind::least:
+    case bound::kind::array:
+    case bound::kind::row: all(static_cast<const bound::list&>(e).args); break;
+    case bound::kind::case_:
+    {
+        const auto& c = static_cast<const bound::case_&>(e);
+        for (const auto& [w, r] : c.whens)
+        {
+            f(*w);
+            f(*r);
+        }
+        if (c.otherwise)
+            f(*c.otherwise);
+        break;
+    }
+    case bound::kind::null_test:
+    case bound::kind::bool_test:
+    case bound::kind::distinct:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        f(*t.arg);
+        if (t.other)
+            f(*t.other);
+        break;
+    }
+    case bound::kind::in_list:
+    case bound::kind::any_all:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        f(*q.left);
+        all(q.items);
+        if (q.array)
+            f(*q.array);
+        break;
+    }
+    case bound::kind::sublink:
+        if (const auto& s = static_cast<const bound::sublink&>(e); s.test)
+            f(*s.test);
+        break;
+    case bound::kind::subscript:
+    {
+        const auto& s = static_cast<const bound::subscript&>(e);
+        f(*s.base);
+        for (const auto& [lo, hi] : s.ranges)
+        {
+            if (lo)
+                f(*lo);
+            if (hi)
+                f(*hi);
+        }
+        break;
+    }
+    case bound::kind::field: f(*static_cast<const bound::field&>(e).base); break;
+    case bound::kind::aggregate:
+    {
+        const auto& a = static_cast<const bound::aggregate&>(e);
+        all(a.args);
+        if (a.filter)
+            f(*a.filter);
+        for (const auto& [x, d] : a.order)
+            f(*x);
+        break;
+    }
+    case bound::kind::window:
+    {
+        const auto& w = static_cast<const bound::window&>(e);
+        all(w.args);
+        if (w.filter)
+            f(*w.filter);
+        break;
+    }
+    default: break;
+    }
+}
+
+// The range entries of this level an expression reads; `opaque` when a sublink in it may read more.
+void rtes_of(const bound::expr& e, std::set<uint16_t>& out, bool& opaque)
+{
+    if (e.k == bound::kind::column)
+    {
+        if (const auto& c = static_cast<const bound::column&>(e); c.levels_up == 0)
+            out.insert(c.rte);
+        return;
+    }
+    if (e.k == bound::kind::sublink)
+        opaque = true;
+    each_child(e, [&](const bound::expr& x) { rtes_of(x, out, opaque); });
+}
+
+// The predicate reads only range entries of `in` (and at least one), and no sublink.
+bool reads_only(const bound::expr& e, const std::set<uint16_t>& in)
+{
+    std::set<uint16_t> used;
+    bool opaque = false;
+    rtes_of(e, used, opaque);
+    return !opaque && !used.empty() && std::all_of(used.begin(), used.end(), [&](uint16_t u) { return in.count(u) > 0; });
+}
+
+void windows_in(const bound::expr& e, std::vector<const bound::window*>& out)
+{
+    if (e.k == bound::kind::window)
+    {
+        out.push_back(static_cast<const bound::window*>(&e));
+        return;
+    }
+    each_child(e, [&](const bound::expr& x) { windows_in(x, out); });
+}
+
+// The columns a query and its nested ones read from the levels around it: `depth` levels below the caller, a
+// column `levels_up` L reads the caller's level L - depth.
+using outer_key = std::tuple<uint16_t, uint16_t, uint16_t>;
+void outer_refs(const query& q, uint16_t depth, std::map<outer_key, type_ref>& out);
+
+void outer_refs(const bound::expr& e, uint16_t depth, std::map<outer_key, type_ref>& out)
+{
+    if (e.k == bound::kind::column)
+    {
+        const auto& c = static_cast<const bound::column&>(e);
+        if (c.levels_up >= depth)
+            out.emplace(outer_key{static_cast<uint16_t>(c.levels_up - depth), c.rte, c.attno}, c.type);
+        return;
+    }
+    if (e.k == bound::kind::sublink)
+        outer_refs(*static_cast<const bound::sublink&>(e).sub, static_cast<uint16_t>(depth + 1), out);
+    each_child(e, [&](const bound::expr& x) { outer_refs(x, depth, out); });
+}
+
+void outer_refs(const query& q, uint16_t depth, std::map<outer_key, type_ref>& out)
+{
+    const auto one = [&](const bound::expr_ptr& e) {
+        if (e)
+            outer_refs(*e, depth, out);
+    };
+    if (q.set_left)
+    {
+        outer_refs(*q.set_left, depth, out);
+        outer_refs(*q.set_right, depth, out);
+    }
+    for (const auto& t : q.targets)
+        one(t.e);
+    for (const auto& t : q.returning)
+        one(t.e);
+    one(q.from.where);
+    one(q.having);
+    one(q.limit);
+    one(q.offset);
+    for (const auto& w : q.windows)
+    {
+        one(w.start_offset);
+        one(w.end_offset);
+    }
+    for (const auto& [c, v] : q.set)
+        one(v);
+    for (const auto& r : q.rtable)
+    {
+        one(r.quals);
+        for (const auto& row : r.values)
+            for (const auto& v : row)
+                one(v);
+        for (const auto& f : r.functions)
+            one(f);
+        // A lateral subquery sees this level; any other in FROM sees the level around it, as this one does.
+        if (r.sub && r.t == range_entry::type::subquery)
+            outer_refs(*r.sub, static_cast<uint16_t>(r.lateral ? depth + 1 : depth), out);
+    }
+    for (const auto& c : q.ctes)
+        outer_refs(*c.q, static_cast<uint16_t>(depth + 1), out);
+}
+
+// WHERE's AND split into its conjuncts.
+void conjuncts(const bound::expr* e, std::vector<const bound::expr*>& out)
+{
+    if (!e)
+        return;
+    if (e->k == bound::kind::and_)
+    {
+        for (const auto& a : static_cast<const bound::list&>(*e).args)
+            conjuncts(a.get(), out);
+        return;
+    }
+    out.push_back(e);
+}
+
+bool integer_family(type_oid t)
+{
+    return t == types::int2 || t == types::int4 || t == types::int8 || t == types::oid;
+}
+
+// `col op value` with a bare column of `rte` on one side and nothing of `rte` on the other: the column, the operator
+// as seen from the column, the other side.
+struct key_pred
+{
+    size_t pred{0};
+    uint16_t attno{0};
+    std::string op;
+    const bound::expr* value{nullptr};
+};
+
+bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out)
+{
+    if (e.k != bound::kind::call)
+        return false;
+    const auto& c = static_cast<const bound::call&>(e);
+    if (c.args.size() != 2 || (c.op != "=" && c.op != "<" && c.op != "<=" && c.op != ">" && c.op != ">="))
+        return false;
+    for (size_t side = 0; side < 2; ++side)
+    {
+        const bound::expr& col = *c.args[side];
+        const bound::expr& other = *c.args[1 - side];
+        if (col.k != bound::kind::column)
+            continue;
+        const auto& cc = static_cast<const bound::column&>(col);
+        if (cc.levels_up != 0 || cc.rte != rte)
+            continue;
+        std::set<uint16_t> used;
+        bool opaque = false;
+        rtes_of(other, used, opaque);
+        if (used.count(rte) || opaque)
+            continue;
+        // The value's key must order as the column's: the same type, or two integers (db_keys writes them alike).
+        if (other.type.oid != col.type.oid && !(integer_family(other.type.oid) && integer_family(col.type.oid)))
+            continue;
+        out.attno = cc.attno;
+        out.value = &other;
+        out.op = c.op;
+        if (side == 1)
+            out.op = c.op == "<" ? ">" : c.op == "<=" ? ">=" : c.op == ">" ? "<" : c.op == ">=" ? "<=" : c.op;
+        return true;
+    }
+    return false;
+}
+
+std::string type_name(type_ref t)
+{
+    if (const type_info* i = type_of(t.oid))
+        return std::string(i->name);
+    return std::to_string(t.oid);
+}
+
+uint16_t width_of(const std::vector<type_ref>& v)
+{
+    uint32_t w = 0;
+    for (const type_ref t : v)
+    {
+        const type_info* i = type_of(t.oid);
+        w += i && i->length > 0 ? static_cast<uint32_t>(i->length) : 32;
+    }
+    return static_cast<uint16_t>(std::min<uint32_t>(w, UINT16_MAX));
+}
+
+}   // namespace
+
+// One relation or join planned: its node, where its columns are, what it is estimated to give.
+struct rel_plan
+{
+    node_ptr n;
+    layout l;
+    double rows{default_rows};
+    std::set<uint16_t> rtes;
+    uint16_t width{0};
+    int base_rte{-1};                          // a relation alone, which a nested loop can read again by its key
+    bool reads_left{false};                    // a lateral item: it reads the loop's outer row
+    std::vector<const bound::expr*> own;       // the predicates it took
+    // The order its rows come in, (rte, attno, desc), and the scan that would give it reversed.
+    std::vector<std::tuple<uint16_t, uint16_t, bool>> order;
+    bool* reverse{nullptr};
+};
+
+namespace
+{
+
+layout with_outer(layout l, const layout& outer)
+{
+    l.outer = outer.outer;
+    return l;
+}
+
+// The outer row a nested loop's inner side sees: the outer side's columns, then the loop's own outer row.
+layout loop_outer(const rel_plan& left, const layout& outer)
+{
+    layout o;
+    for (const auto& [k, col] : left.l.cols)
+        o.outer[{0, k.first, k.second}] = col;
+    for (const auto& [k, col] : outer.outer)
+        o.outer[k] = static_cast<uint16_t>(left.width + col);
+    return o;
+}
+
+// The same outer row as a query one level further in sees it.
+layout deeper(const layout& outer)
+{
+    layout o;
+    for (const auto& [k, col] : outer.outer)
+        o.outer[{static_cast<uint16_t>(std::get<0>(k) + 1), std::get<1>(k), std::get<2>(k)}] = col;
+    return o;
+}
+
+// The outer row has range entry `rte` of this level (a loop's outer side).
+bool outer_has(const layout& outer, uint16_t rte)
+{
+    const auto it = outer.outer.lower_bound({0, rte, 0});
+    return it != outer.outer.end() && std::get<0>(it->first) == 0 && std::get<1>(it->first) == rte;
+}
+
+// A program that reads input column `i`.
+program column_program(uint16_t i, type_ref t)
+{
+    program p;
+    p.regs.push_back(t);
+    instruction ins;
+    ins.op = opcode::column;
+    ins.b = i;
+    ins.type = t;
+    p.code.push_back(std::move(ins));
+    p.type = t;
+    return p;
+}
+
+}   // namespace
+
+class planner
+{
+public:
+    planner(const plan_options& o, plan_error& err, plan& root) : m_o(o), m_err(err), m_root(root) {}
+
+    // A query into a node whose output is its non-junk targets in order.
+    bool plan_query(const query& q, const layout& outer, node_ptr& out, double& rows);
+    bool plan_dml(const query& q, node_ptr& out);
+
+private:
+    bool fail(std::string_view sqlstate, std::string message)
+    {
+        m_err.sqlstate = std::string(sqlstate);
+        m_err.message = std::move(message);
+        m_err.position = 0;
+        return false;
+    }
+    bool compile(const bound::expr& e, const layout& l, program& out);
+    bool compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out);
+    compiler::sublink_fn sublinks();
+    bool plan_from(const query& q, const layout& outer, rel_plan& out);
+    bool base(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds, const layout& outer,
+              rel_plan& out);
+    bool relation_access(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds,
+                         const layout& outer, rel_plan& out);
+    bool join(const query& q, rel_plan left, rel_plan right, range_entry::join_type t,
+              const std::vector<const bound::expr*>& preds, const layout& outer, rel_plan& out);
+    bool from_item(const query& q, uint16_t rte, std::vector<const bound::expr*>& pending, const layout& outer,
+                   const rel_plan* left, rel_plan& out);
+    bool finish(const query& q, rel_plan cur, const layout& outer, node_ptr& out, double& rows);
+    bool limit(const query& q, const layout& outer, node_ptr& n);
+    double estimate(const query& q, uint16_t rte) const;
+    bool make_target(const relation_desc& r, target_table& out);
+    bool bind_text(const std::string& sql, const relation_desc& r, std::optional<type_ref> want, bound::expr_ptr& out);
+    std::string deparse(const bound::expr& e, const query& q) const;
+    void filter_detail(node& n, const char* what, const std::vector<const bound::expr*>& v, const query& q) const;
+
+    void add_columns(rel_plan& p, uint16_t rte, const std::vector<type_ref>& types)
+    {
+        for (uint16_t a = 1; a <= types.size(); ++a)
+            p.l.cols[{rte, a}] = static_cast<uint16_t>(p.width + a - 1);
+        p.width = static_cast<uint16_t>(p.width + types.size());
+        p.rtes.insert(rte);
+    }
+
+    const plan_options& m_o;
+    plan_error& m_err;
+    plan& m_root;
+    std::map<std::pair<const query*, int>, uint32_t> m_ctes;   // a materialized CTE's subplan
+    const query* m_dml{nullptr};                               // the INSERT whose DEFAULTs VALUES fills
+    std::vector<bound::expr_ptr> m_defaults;                   // its columns' defaults, per table column
+    int m_rowid_rte{-1};                                       // the change's target without a primary key
+};
+
+bool planner::compile(const bound::expr& e, const layout& l, program& out)
+{
+    return detail::compile(e, l, m_o, m_err, out, sublinks());
+}
+
+bool planner::compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out)
+{
+    if (v.size() == 1)
+        return compile(*v[0], l, out);
+    // The conjuncts are borrowed into one AND for the compiler and given back after it.
+    bound::list all(bound::kind::and_);
+    all.type = {types::bool_, -1};
+    for (const bound::expr* e : v)
+        all.args.emplace_back(const_cast<bound::expr*>(e));
+    const bool ok = compile(all, l, out);
+    for (auto& a : all.args)
+    {
+        bound::expr* given_back = a.release();
+        (void)given_back;
+    }
+    return ok;
+}
+
+compiler::sublink_fn planner::sublinks()
+{
+    // A sublink is a subplan of the root; what it reads of the levels around it the calling program hands over as
+    // arguments, which the subplan reads as its outer row.
+    return [this](const bound::sublink& s, compiler& c, reg& out) {
+        std::map<outer_key, type_ref> refs;
+        outer_refs(*s.sub, 1, refs);
+        layout inner;
+        std::vector<reg> args;
+        for (const auto& [k, t] : refs)
+        {
+            bound::column col;
+            col.levels_up = std::get<0>(k);
+            col.rte = std::get<1>(k);
+            col.attno = std::get<2>(k);
+            col.type = t;
+            reg r;
+            if (!c.expr(col, r))
+                return false;
+            args.push_back(r);
+            inner.outer[{static_cast<uint16_t>(std::get<0>(k) + 1), std::get<1>(k), std::get<2>(k)}] =
+                static_cast<uint16_t>(args.size() - 1);
+        }
+        reg test{0};
+        if (s.test && !c.expr(*s.test, test))
+            return false;
+        node_ptr sub;
+        double rows = 0;
+        if (!plan_query(*s.sub, inner, sub, rows))
+            return false;
+        m_root.subplans.push_back(std::move(sub));
+        instruction i;
+        switch (s.t)
+        {
+        case bound::sublink::form::exists: i.op = opcode::subplan_exists; break;
+        case bound::sublink::form::scalar: i.op = opcode::subplan_scalar; break;
+        case bound::sublink::form::array: i.op = opcode::subplan_array; break;
+        case bound::sublink::form::any:
+        case bound::sublink::form::all: i.op = opcode::subplan_any; break;
+        }
+        i.b = static_cast<uint32_t>(m_root.subplans.size() - 1);
+        i.args = std::move(args);
+        if (s.test)
+        {
+            i.c = test;
+            i.func = intern(s.cmp, {types::bool_, -1});
+            i.d = s.t == bound::sublink::form::all ? 1 : 0;
+        }
+        i.type = s.type;
+        i.a = c.new_reg(s.type);
+        out = c.emit(std::move(i));
+        return true;
+    };
+}
+
+double planner::estimate(const query& q, uint16_t rte) const
+{
+    const range_entry& e = q.rtable[rte];
+    if (e.t == range_entry::type::relation && e.rel)
+    {
+        if (m_o.stats)
+            if (const table_stats* s = m_o.stats->stats(e.rel->id); s && s->rows >= 0)
+                return std::max(1.0, s->rows);
+        if (e.rel->rows >= 0)
+            return std::max(1.0, e.rel->rows);
+    }
+    if (e.t == range_entry::type::values)
+        return std::max<double>(1, static_cast<double>(e.values.size()));
+    return default_rows;
+}
+
+bool planner::relation_access(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds,
+                              const layout& outer, rel_plan& out)
+{
+    const range_entry& e = q.rtable[rte];
+    const relation_desc& r = *e.rel;
+    const double total = estimate(q, rte);
+    // A key's value may read only what the scan has when it opens: parameters and the outer row.
+    std::vector<key_pred> kp;
+    for (size_t i = 0; i < preds.size(); ++i)
+    {
+        key_pred p;
+        if (!as_key_pred(*preds[i], rte, p))
+            continue;
+        std::set<uint16_t> used;
+        bool opaque = false;
+        rtes_of(*p.value, used, opaque);
+        if (!std::all_of(used.begin(), used.end(), [&](uint16_t u) { return outer_has(outer, u); }))
+            continue;
+        p.pred = i;
+        kp.push_back(p);
+    }
+    // Every key the table can be read by: its own (the primary key, or the hidden row id) and each index.
+    struct path
+    {
+        const index_desc* idx{nullptr};   // null: the table's own tree
+        std::vector<int16_t> key;
+        std::vector<bool> desc;
+        double rows{0};
+        std::vector<const key_pred*> eqs;
+        const key_pred* lo{nullptr};      // in the column's order, not the key's
+        const key_pred* hi{nullptr};
+    };
+    std::vector<path> paths;
+    const index_desc* pk = r.primary();
+    {
+        path own;
+        if (pk)
+        {
+            own.key = pk->columns;
+            own.desc = pk->desc;
+        }
+        paths.push_back(std::move(own));
+    }
+    if (m_o.enable_indexscan)
+        for (const index_desc& x : r.indexes)
+            if (!x.primary && x.valid && !x.where_sql &&
+                std::none_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; }))
+            {
+                path p;
+                p.idx = &x;
+                p.key = x.columns;
+                p.desc = x.desc;
+                paths.push_back(std::move(p));
+            }
+    for (path& p : paths)
+    {
+        p.desc.resize(p.key.size(), false);
+        p.rows = total;
+        for (size_t k = 0; k < p.key.size(); ++k)
+        {
+            const auto col = static_cast<uint16_t>(p.key[k]);
+            const key_pred* eq = nullptr;
+            for (const key_pred& x : kp)
+                if (x.attno == col && x.op == "=")
+                    eq = &x;
+            if (eq)
+            {
+                p.eqs.push_back(eq);
+                continue;
+            }
+            for (const key_pred& x : kp)
+                if (x.attno == col)
+                {
+                    if ((x.op == ">" || x.op == ">=") && !p.lo)
+                        p.lo = &x;
+                    if ((x.op == "<" || x.op == "<=") && !p.hi)
+                        p.hi = &x;
+                }
+            break;
+        }
+        const bool unique_hit = p.eqs.size() == p.key.size() && !p.key.empty() && (!p.idx || p.idx->unique);
+        if (unique_hit)
+            p.rows = 1;
+        else
+        {
+            for (size_t k = 0; k < p.eqs.size(); ++k)
+                p.rows *= eq_selectivity;
+            if (p.lo && p.hi)
+                p.rows *= range_selectivity * range_selectivity * 2;
+            else if (p.lo || p.hi)
+                p.rows *= range_selectivity;
+        }
+        p.rows = std::max(1.0, p.rows);
+    }
+    // The cheapest: an index read costs its rows about twice (the entry, then the row), the own tree's once.
+    const auto cost = [](const path& p) { return p.idx ? p.rows * 2.2 + 2 : p.rows; };
+    const path* best = &paths[0];
+    for (const path& p : paths)
+        if ((!p.eqs.empty() || p.lo || p.hi) && cost(p) < cost(*best))
+            best = &p;
+    // The range's bounds; on a descending column the column's lower bound is the key's upper one.
+    key_range range;
+    std::set<size_t> used;
+    const bool flip = best->eqs.size() < best->desc.size() && best->desc[best->eqs.size()];
+    const key_pred* key_lo = flip ? best->hi : best->lo;
+    const key_pred* key_hi = flip ? best->lo : best->hi;
+    const auto bound_of = [&](const key_pred* last, std::optional<key_bound>& into) {
+        key_bound kb;
+        for (const key_pred* eq : best->eqs)
+        {
+            program pr;
+            if (!compile(*eq->value, outer, pr))
+                return false;
+            kb.columns.push_back(std::move(pr));
+            used.insert(eq->pred);
+        }
+        if (last)
+        {
+            program pr;
+            if (!compile(*last->value, outer, pr))
+                return false;
+            kb.columns.push_back(std::move(pr));
+            kb.inclusive = last->op == ">=" || last->op == "<=";
+            // A range on a column that can be NULL is tested again: NULLs sort after every value.
+            if (r.columns[static_cast<size_t>(last->attno - 1)].not_null || (!best->idx && pk))
+                used.insert(last->pred);
+        }
+        into = std::move(kb);
+        return true;
+    };
+    if (!best->eqs.empty() || key_lo)
+        if (!bound_of(key_lo, range.lower))
+            return false;
+    if (!best->eqs.empty() || key_hi)
+        if (!bound_of(key_hi, range.upper))
+            return false;
+    for (size_t k = 0; k < best->eqs.size() + (key_lo || key_hi ? 1 : 0) && k < best->desc.size(); ++k)
+        range.desc.push_back(best->desc[k]);
+    // The order the rows come in: the key's columns after the equality prefix.
+    for (size_t k = best->eqs.size(); k < best->key.size(); ++k)
+        out.order.emplace_back(rte, static_cast<uint16_t>(best->key[k]), best->desc[k]);
+    std::vector<const bound::expr*> rest, key_conds;
+    for (size_t i = 0; i < preds.size(); ++i)
+        (used.count(i) ? key_conds : rest).push_back(preds[i]);
+    // The scan gives every column of the stored row, and the row id when a change needs it as its key.
+    std::vector<type_ref> table_columns;
+    std::vector<uint16_t> columns;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+    {
+        table_columns.push_back(r.columns[i].type);
+        columns.push_back(static_cast<uint16_t>(i));
+    }
+    std::vector<type_ref> given = table_columns;
+    out.base_rte = rte;
+    add_columns(out, rte, table_columns);
+    if (r.hidden_key && m_rowid_rte == rte)
+    {
+        columns.push_back(hidden_row_id);
+        given.push_back({types::int8, -1});
+        out.l.cols[{rte, 0}] = out.width;
+        out.width = static_cast<uint16_t>(out.width + 1);
+    }
+    std::optional<program> filter;
+    if (!rest.empty())
+    {
+        program pr;
+        if (!compile_all(rest, with_outer(out.l, outer), pr))
+            return false;
+        filter = std::move(pr);
+    }
+    const std::string on = " on " + r.name + (e.alias != r.name ? " " + e.alias : "");
+    if (!best->idx)
+    {
+        auto s = make<scan_node>();
+        s->tree = r.tree;
+        s->table_columns = table_columns;
+        s->columns = columns;
+        const bool keyed = range.lower || range.upper;
+        s->range = std::move(range);
+        s->filter = std::move(filter);
+        s->label = keyed && pk ? " using " + pk->name + on : on;
+        filter_detail(*s, "Index Cond", key_conds, q);
+        out.reverse = &s->reverse;
+        out.n = std::move(s);
+    }
+    else
+    {
+        auto s = make<index_scan_node>();
+        s->index = best->idx->tree;
+        s->table = r.tree;
+        for (const int16_t a : best->idx->columns)
+            s->index_columns.push_back(r.columns[static_cast<size_t>(a - 1)].type);
+        if (pk)
+            for (const int16_t a : pk->columns)
+                s->index_columns.push_back(r.columns[static_cast<size_t>(a - 1)].type);
+        else
+            s->index_columns.push_back({types::int8, -1});
+        s->table_columns = table_columns;
+        s->columns = columns;
+        s->range = std::move(range);
+        s->filter = std::move(filter);
+        s->label = " using " + best->idx->name + on;
+        filter_detail(*s, "Index Cond", key_conds, q);
+        out.reverse = &s->reverse;
+        out.n = std::move(s);
+    }
+    filter_detail(*out.n, "Filter", rest, q);
+    out.n->out = given;
+    out.n->rows = best->rows;
+    out.n->width = width_of(given);
+    out.rows = times_other(best->rows, rest.size());
+    out.own = preds;
+    return true;
+}
+
+bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds, const layout& outer,
+                   rel_plan& out)
+{
+    const range_entry& e = q.rtable[rte];
+    switch (e.t)
+    {
+    case range_entry::type::relation:
+        return relation_access(q, rte, preds, outer, out);
+    case range_entry::type::values:
+    {
+        auto v = make<values_node>();
+        for (const auto& row : e.values)
+        {
+            std::vector<program> ps;
+            for (size_t i = 0; i < row.size(); ++i)
+            {
+                program p;
+                const bound::expr* x = row[i].get();
+                if (x->k == bound::kind::default_)
+                {
+                    // DEFAULT in an INSERT's VALUES is the column's default, NULL without one.
+                    bound::constant null;
+                    null.null = true;
+                    null.type = x->type;
+                    const bound::expr* d = &null;
+                    if (m_dml && i < m_dml->insert_columns.size() && m_defaults[m_dml->insert_columns[i]])
+                        d = m_defaults[m_dml->insert_columns[i]].get();
+                    if (!compile(*d, outer, p))
+                        return false;
+                }
+                else if (!compile(*x, outer, p))
+                    return false;
+                ps.push_back(std::move(p));
+            }
+            v->rows.push_back(std::move(ps));
+        }
+        v->out = e.types;
+        v->node::rows = static_cast<double>(e.values.size());
+        out.rows = static_cast<double>(e.values.size());
+        out.n = std::move(v);
+        add_columns(out, rte, e.types);
+        break;
+    }
+    case range_entry::type::subquery:
+    {
+        // A lateral subquery reads this level's earlier items as its outer level; any other the level around this.
+        node_ptr n;
+        double rows = 0;
+        if (!plan_query(*e.sub, e.lateral ? deeper(outer) : outer, n, rows))
+            return false;
+        out.n = std::move(n);
+        out.rows = rows;
+        add_columns(out, rte, e.types);
+        break;
+    }
+    case range_entry::type::function:
+    {
+        if (e.functions.size() != 1 || e.functions[0]->k != bound::kind::call)
+            return fail("0A000", "ROWS FROM of several functions is not supported yet");
+        const auto& c = static_cast<const bound::call&>(*e.functions[0]);
+        auto f = make<function_scan_node>();
+        f->func = c.func;
+        for (const auto& a : c.args)
+        {
+            program p;
+            if (!compile(*a, outer, p))
+                return false;
+            f->args.push_back(std::move(p));
+        }
+        f->ordinality = e.ordinality;
+        f->out = e.types;
+        f->rows = default_rows;
+        f->label = " on " + std::string(c.func ? c.func->name : "function") + " " + e.alias;
+        out.n = std::move(f);
+        add_columns(out, rte, e.types);
+        break;
+    }
+    case range_entry::type::cte:
+    {
+        const cte_entry& ce = q.ctes[static_cast<size_t>(e.cte_index)];
+        if (ce.q->cmd != query::command::select && ce.q->cmd != query::command::values)
+            return fail("0A000", "WITH holding INSERT, UPDATE or DELETE is not supported yet");
+        double rows = 0;
+        if (!ce.materialize && ce.references <= 1)
+        {
+            // Used once: planned in place, as Postgres 12 inlines it.
+            node_ptr n;
+            if (!plan_query(*ce.q, deeper(outer), n, rows))
+                return false;
+            out.n = std::move(n);
+        }
+        else
+        {
+            // Computed once into a materialize subplan, which every reference reads from the start.
+            const auto key = std::make_pair(&q, e.cte_index);
+            auto it = m_ctes.find(key);
+            if (it == m_ctes.end())
+            {
+                node_ptr n;
+                if (!plan_query(*ce.q, deeper(outer), n, rows))
+                    return false;
+                auto m = make<materialize_node>();
+                m->out = n->out;
+                m->rows = rows;
+                m->width = n->width;
+                m->label = " " + ce.name;
+                m->children.push_back(std::move(n));
+                m_root.subplans.push_back(std::move(m));
+                it = m_ctes.emplace(key, static_cast<uint32_t>(m_root.subplans.size() - 1)).first;
+            }
+            rows = m_root.subplans[it->second]->rows;
+            auto s = make<cte_scan_node>();
+            s->subplan = it->second;
+            s->out = e.types;
+            s->rows = rows;
+            s->label = " on " + ce.name + (e.alias != ce.name ? " " + e.alias : "");
+            out.n = std::move(s);
+        }
+        out.rows = rows;
+        add_columns(out, rte, e.types);
+        break;
+    }
+    case range_entry::type::join:
+        return fail("XX000", "a join where a base relation was expected");
+    }
+    out.own = preds;
+    if (!preds.empty())
+    {
+        auto f = make<filter_node>();
+        if (!compile_all(preds, with_outer(out.l, outer), f->predicate))
+            return false;
+        filter_detail(*f, "Filter", preds, q);
+        f->out = out.n->out;
+        out.rows = times_other(out.rows, preds.size());
+        f->rows = out.rows;
+        f->children.push_back(std::move(out.n));
+        out.n = std::move(f);
+    }
+    if (!out.n->width)
+        out.n->width = width_of(out.n->out);
+    return true;
+}
+
+bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::join_type t,
+                   const std::vector<const bound::expr*>& preds, const layout& outer, rel_plan& out)
+{
+    if (t == range_entry::join_type::right)
+    {
+        std::swap(left, right);
+        t = range_entry::join_type::left;
+    }
+    const join_type jt = t == range_entry::join_type::left   ? join_type::left
+                         : t == range_entry::join_type::full ? join_type::full
+                                                             : join_type::inner;
+    const auto joined_layout = [](const rel_plan& l, const rel_plan& r) {
+        rel_plan j;
+        j.l = l.l;
+        for (const auto& [k, col] : r.l.cols)
+            j.l.cols[k] = static_cast<uint16_t>(l.width + col);
+        j.width = static_cast<uint16_t>(l.width + r.width);
+        j.rtes = l.rtes;
+        j.rtes.insert(r.rtes.begin(), r.rtes.end());
+        return j;
+    };
+    const auto loop = [&](rel_plan l, rel_plan r, const std::vector<const bound::expr*>& on, double rows) {
+        rel_plan j = joined_layout(l, r);
+        auto nl = make<nested_loop_node>();
+        nl->type = jt;
+        if (!on.empty())
+        {
+            program p;
+            if (!compile_all(on, with_outer(j.l, outer), p))
+                return false;
+            nl->on = std::move(p);
+            filter_detail(*nl, "Join Filter", on, q);
+        }
+        nl->out = l.n->out;
+        nl->out.insert(nl->out.end(), r.n->out.begin(), r.n->out.end());
+        j.rows = std::max(1.0, rows);
+        nl->rows = j.rows;
+        nl->width = width_of(nl->out);
+        nl->children.push_back(std::move(l.n));
+        nl->children.push_back(std::move(r.n));
+        j.n = std::move(nl);
+        out = std::move(j);
+        return true;
+    };
+    // A lateral item reads the outer side's row: it can only be a loop's inner side.
+    if (right.reads_left)
+        return loop(std::move(left), std::move(right), preds, left.rows * right.rows);
+    // A relation on the inner side read again for each outer row by its key, when that is cheaper than hashing it.
+    std::vector<std::pair<const bound::expr*, const bound::expr*>> keys;
+    std::vector<const bound::expr*> extra;
+    const auto split_keys = [&] {
+        keys.clear();
+        extra.clear();
+        for (const bound::expr* p : preds)
+        {
+            if (p->k == bound::kind::call)
+            {
+                const auto& c = static_cast<const bound::call&>(*p);
+                if (c.op == "=" && c.args.size() == 2 && c.args[0]->type.oid == c.args[1]->type.oid)
+                {
+                    if (reads_only(*c.args[0], left.rtes) && reads_only(*c.args[1], right.rtes))
+                    {
+                        keys.emplace_back(c.args[0].get(), c.args[1].get());
+                        continue;
+                    }
+                    if (reads_only(*c.args[1], left.rtes) && reads_only(*c.args[0], right.rtes))
+                    {
+                        keys.emplace_back(c.args[1].get(), c.args[0].get());
+                        continue;
+                    }
+                }
+            }
+            extra.push_back(p);
+        }
+    };
+    split_keys();
+    const bool hashable = !keys.empty() && m_o.enable_hashjoin;
+    if (right.base_rte >= 0 && (jt == join_type::inner || jt == join_type::left) && m_o.enable_nestloop &&
+        !preds.empty())
+    {
+        const layout inner_outer = loop_outer(left, outer);
+        std::vector<const bound::expr*> inner_preds = right.own;
+        inner_preds.insert(inner_preds.end(), preds.begin(), preds.end());
+        rel_plan probe;
+        if (!relation_access(q, static_cast<uint16_t>(right.base_rte), inner_preds, inner_outer, probe))
+            return false;
+        const double loop_cost = left.rows * (probe.rows + 3);
+        const double hash_cost = hashable ? left.rows + right.rows * 1.5 + 10 : INFINITY;
+        if (loop_cost < hash_cost && probe.n->rows < right.n->rows)
+        {
+            // Every condition is the probe's: its key or its filter, over its row and the outer one.
+            const double rows = left.rows * probe.rows;
+            return loop(std::move(left), std::move(probe), {}, rows);
+        }
+    }
+    // An inner join builds its hash table from the smaller side.
+    if (jt == join_type::inner && right.rows > left.rows)
+    {
+        std::swap(left, right);
+        split_keys();
+    }
+    if (!hashable)
+    {
+        // The inner side runs once per outer row; anything but a scan is computed once and read again.
+        if (right.n->kind != node_kind::scan && right.n->kind != node_kind::index_scan &&
+            right.n->kind != node_kind::values && right.n->kind != node_kind::materialize)
+        {
+            auto m = make<materialize_node>();
+            m->out = right.n->out;
+            m->rows = right.rows;
+            m->width = right.n->width;
+            m->children.push_back(std::move(right.n));
+            right.n = std::move(m);
+        }
+        const double rows = left.rows * right.rows * (preds.empty() ? 1.0 : eq_selectivity);
+        return loop(std::move(left), std::move(right), preds, rows);
+    }
+    rel_plan j = joined_layout(left, right);
+    auto h = make<hash_join_node>();
+    h->type = jt;
+    std::vector<const bound::expr*> conds;
+    for (const auto& [l, r] : keys)
+    {
+        program pl, pr;
+        if (!compile(*l, with_outer(left.l, outer), pl) || !compile(*r, with_outer(right.l, outer), pr))
+            return false;
+        h->left_keys.push_back(std::move(pl));
+        h->right_keys.push_back(std::move(pr));
+    }
+    for (const bound::expr* p : preds)
+        if (std::find(extra.begin(), extra.end(), p) == extra.end())
+            conds.push_back(p);
+    filter_detail(*h, "Hash Cond", conds, q);
+    if (!extra.empty())
+    {
+        program p;
+        if (!compile_all(extra, with_outer(j.l, outer), p))
+            return false;
+        h->extra = std::move(p);
+        filter_detail(*h, "Join Filter", extra, q);
+    }
+    j.rows = times_other(std::max(left.rows, right.rows), extra.size());
+    h->out = left.n->out;
+    h->out.insert(h->out.end(), right.n->out.begin(), right.n->out.end());
+    h->rows = j.rows;
+    h->width = width_of(h->out);
+    h->children.push_back(std::move(left.n));
+    h->children.push_back(std::move(right.n));
+    j.n = std::move(h);
+    out = std::move(j);
+    return true;
+}
+
+bool planner::from_item(const query& q, uint16_t rte, std::vector<const bound::expr*>& pending, const layout& outer,
+                        const rel_plan* left, rel_plan& out)
+{
+    const range_entry& e = q.rtable[rte];
+    if (e.t != range_entry::type::join)
+    {
+        // The predicates over this item alone go down to it.
+        std::vector<const bound::expr*> mine, rest;
+        const std::set<uint16_t> self{rte};
+        for (const bound::expr* p : pending)
+            (reads_only(*p, self) ? mine : rest).push_back(p);
+        pending.swap(rest);
+        // A lateral item reads the items before it through the loop's outer row.
+        if (e.lateral && left)
+        {
+            out.reads_left = true;
+            return base(q, rte, mine, loop_outer(*left, outer), out);
+        }
+        return base(q, rte, mine, outer, out);
+    }
+    // Which predicates may go below an outer join: WHERE's only to the preserved side, ON's only to the other one.
+    std::vector<const bound::expr*> on;
+    conjuncts(e.quals.get(), on);
+    uint16_t lr = e.left, rr = e.right;
+    range_entry::join_type t = e.jt;
+    if (t == range_entry::join_type::right)
+    {
+        std::swap(lr, rr);
+        t = range_entry::join_type::left;
+    }
+    rel_plan l, r;
+    std::vector<const bound::expr*> at_join, still;
+    if (t == range_entry::join_type::inner || t == range_entry::join_type::cross)
+    {
+        std::vector<const bound::expr*> cand = pending;
+        cand.insert(cand.end(), on.begin(), on.end());
+        if (!from_item(q, lr, cand, outer, left, l) || !from_item(q, rr, cand, outer, &l, r))
+            return false;
+        // ON's conditions stay at this join; WHERE's that read only its two sides join here too.
+        const std::set<const bound::expr*> ons(on.begin(), on.end());
+        std::set<uint16_t> here = l.rtes;
+        here.insert(r.rtes.begin(), r.rtes.end());
+        for (const bound::expr* p : cand)
+            (ons.count(p) || reads_only(*p, here) ? at_join : still).push_back(p);
+        t = range_entry::join_type::inner;
+    }
+    else if (t == range_entry::join_type::left)
+    {
+        std::vector<const bound::expr*> where = pending, below = on;
+        if (!from_item(q, lr, where, outer, left, l) || !from_item(q, rr, below, outer, &l, r))
+            return false;
+        at_join = below;
+        still = where;
+    }
+    else
+    {
+        std::vector<const bound::expr*> none_l, none_r;
+        if (!from_item(q, lr, none_l, outer, left, l) || !from_item(q, rr, none_r, outer, &l, r))
+            return false;
+        at_join = on;
+        still = pending;
+    }
+    pending.swap(still);
+    return join(q, std::move(l), std::move(r), t, at_join, outer, out);
+}
+
+bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur)
+{
+    std::vector<const bound::expr*> pending;
+    conjuncts(q.from.where.get(), pending);
+    if (q.from.items.empty())
+    {
+        // No FROM: one row of no columns.
+        auto v = make<values_node>();
+        v->rows.emplace_back();
+        v->node::rows = 1;
+        cur.n = std::move(v);
+        cur.rows = 1;
+    }
+    else
+    {
+        // A lateral item after the first reads the ones before it, so FROM's order is kept then.
+        bool any_lateral = false;
+        for (size_t i = 1; i < q.from.items.size(); ++i)
+            any_lateral |= q.rtable[q.from.items[i]].lateral;
+        std::vector<rel_plan> items;
+        std::vector<uint16_t> lateral;
+        for (size_t i = 0; i < q.from.items.size(); ++i)
+        {
+            const uint16_t rte = q.from.items[i];
+            if (i > 0 && q.rtable[rte].lateral)
+            {
+                lateral.push_back(rte);
+                continue;
+            }
+            rel_plan p;
+            if (!from_item(q, rte, pending, outer, nullptr, p))
+                return false;
+            items.push_back(std::move(p));
+        }
+        // Greedy order: the smallest first, then each one a predicate links to what is joined.
+        if (!any_lateral)
+            std::stable_sort(items.begin(), items.end(),
+                             [](const rel_plan& a, const rel_plan& b) { return a.rows < b.rows; });
+        cur = std::move(items.front());
+        items.erase(items.begin());
+        const auto take_preds = [&](const std::set<uint16_t>& joined) {
+            std::vector<const bound::expr*> here, later;
+            for (const bound::expr* p : pending)
+                (reads_only(*p, joined) ? here : later).push_back(p);
+            pending.swap(later);
+            return here;
+        };
+        while (!items.empty())
+        {
+            size_t pick = 0;
+            for (size_t i = 0; i < items.size() && !any_lateral; ++i)
+            {
+                std::set<uint16_t> both = cur.rtes;
+                both.insert(items[i].rtes.begin(), items[i].rtes.end());
+                const bool linked = std::any_of(pending.begin(), pending.end(), [&](const bound::expr* p) {
+                    return reads_only(*p, both) && !reads_only(*p, cur.rtes) && !reads_only(*p, items[i].rtes);
+                });
+                if (linked)
+                {
+                    pick = i;
+                    break;
+                }
+            }
+            rel_plan next = std::move(items[pick]);
+            items.erase(items.begin() + static_cast<ptrdiff_t>(pick));
+            std::set<uint16_t> joined = cur.rtes;
+            joined.insert(next.rtes.begin(), next.rtes.end());
+            const auto here = take_preds(joined);
+            rel_plan j;
+            if (!join(q, std::move(cur), std::move(next), range_entry::join_type::inner, here, outer, j))
+                return false;
+            cur = std::move(j);
+        }
+        for (const uint16_t rte : lateral)
+        {
+            rel_plan p;
+            if (!from_item(q, rte, pending, outer, &cur, p))
+                return false;
+            std::set<uint16_t> joined = cur.rtes;
+            joined.insert(p.rtes.begin(), p.rtes.end());
+            const auto here = take_preds(joined);
+            rel_plan j;
+            if (!join(q, std::move(cur), std::move(p), range_entry::join_type::inner, here, outer, j))
+                return false;
+            cur = std::move(j);
+        }
+    }
+    // What no item took (constant conditions, sublinks) filters the joined rows.
+    if (!pending.empty())
+    {
+        auto f = make<filter_node>();
+        if (!compile_all(pending, with_outer(cur.l, outer), f->predicate))
+            return false;
+        filter_detail(*f, "Filter", pending, q);
+        f->out = cur.n->out;
+        f->width = cur.n->width;
+        cur.rows = times_other(cur.rows, pending.size());
+        f->rows = cur.rows;
+        f->children.push_back(std::move(cur.n));
+        cur.n = std::move(f);
+    }
+    // FOR UPDATE/SHARE: each locked relation's rows by their key, the newer row tested against WHERE again.
+    if (!q.locks.empty())
+    {
+        auto lk = make<lock_rows_node>();
+        for (const auto& l : q.locks)
+        {
+            const range_entry& e = q.rtable[l.rte];
+            if (e.t != range_entry::type::relation)
+                continue;
+            const relation_desc& r = *e.rel;
+            const index_desc* pk = r.primary();
+            if (!pk)
+                return fail("0A000", "FOR UPDATE on a table without a primary key is not supported yet");
+            lock_rows_node::target tg;
+            tg.tree = r.tree;
+            for (const int16_t a : pk->columns)
+            {
+                tg.key_columns.push_back(cur.l.cols.at({l.rte, static_cast<uint16_t>(a)}));
+                tg.key_types.push_back(r.columns[static_cast<size_t>(a - 1)].type);
+            }
+            for (size_t i = 0; i < r.columns.size(); ++i)
+            {
+                tg.row_columns.push_back(cur.l.cols.at({l.rte, static_cast<uint16_t>(i + 1)}));
+                tg.table_columns.push_back(r.columns[i].type);
+            }
+            lk->targets.push_back(std::move(tg));
+            lk->mode = l.strength == ast::locking::strength::update          ? row_mode::update
+                       : l.strength == ast::locking::strength::no_key_update ? row_mode::no_key_update
+                       : l.strength == ast::locking::strength::share         ? row_mode::share
+                                                                             : row_mode::key_share;
+            lk->wait = l.wait == ast::locking::wait::nowait        ? lock_wait::nowait
+                       : l.wait == ast::locking::wait::skip_locked ? lock_wait::skip
+                                                                   : lock_wait::block;
+        }
+        if (q.from.where)
+        {
+            program p;
+            if (!compile(*q.from.where, with_outer(cur.l, outer), p))
+                return false;
+            lk->recheck = std::move(p);
+        }
+        lk->out = cur.n->out;
+        lk->rows = cur.rows;
+        lk->width = cur.n->width;
+        lk->children.push_back(std::move(cur.n));
+        cur.n = std::move(lk);
+        cur.reverse = nullptr;
+        cur.order.clear();
+    }
+    return true;
+}
+
+bool planner::limit(const query& q, const layout& outer, node_ptr& n)
+{
+    if (!q.limit && !q.offset)
+        return true;
+    auto lim = make<limit_node>();
+    if (q.limit)
+    {
+        program c;
+        if (!compile(*q.limit, outer, c))
+            return false;
+        lim->count = std::move(c);
+    }
+    if (q.offset)
+    {
+        program c;
+        if (!compile(*q.offset, outer, c))
+            return false;
+        lim->offset = std::move(c);
+    }
+    lim->with_ties = q.with_ties;
+    if (q.with_ties)
+        for (const order_key& k : q.order_by)
+        {
+            sort_key sk;
+            sk.expr = column_program(k.target, n->out[k.target]);
+            sk.desc = k.desc;
+            sk.nulls_first = k.nulls_first;
+            lim->ties_on.push_back(std::move(sk));
+        }
+    lim->out = n->out;
+    lim->width = n->width;
+    lim->rows = n->rows;
+    if (q.limit && q.limit->k == bound::kind::constant && !static_cast<const bound::constant&>(*q.limit).null)
+        lim->rows = std::min(lim->rows, std::atof(static_cast<const bound::constant&>(*q.limit).text.c_str()));
+    lim->children.push_back(std::move(n));
+    n = std::move(lim);
+    return true;
+}
+
+bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, double& rows)
+{
+    if (q.set_op)
+    {
+        // Each side alone, then appended (UNION ALL) or combined; ORDER BY and LIMIT over the result's columns.
+        node_ptr l, r;
+        double lr = 0, rr = 0;
+        if (!plan_query(*q.set_left, outer, l, lr) || !plan_query(*q.set_right, outer, r, rr))
+            return false;
+        node_ptr n;
+        const bool union_ = *q.set_op == ast::select_stmt::set_op::union_;
+        if (union_ && q.set_all)
+            n = make<append_node>();
+        else
+        {
+            auto s = make<set_op_node>();
+            s->op = union_ ? set_op_node::op_kind::union_
+                    : *q.set_op == ast::select_stmt::set_op::intersect ? set_op_node::op_kind::intersect
+                                                                       : set_op_node::op_kind::except;
+            s->all = q.set_all;
+            n = std::move(s);
+        }
+        for (const target_entry& t : q.targets)
+            if (!t.junk)
+                n->out.push_back(t.e->type);
+        n->rows = union_ ? lr + rr : std::max(lr, rr);
+        n->width = width_of(n->out);
+        n->children.push_back(std::move(l));
+        n->children.push_back(std::move(r));
+        if (!q.order_by.empty())
+        {
+            // The set's targets are its output columns, by place.
+            auto s = make<sort_node>(node_kind::sort);
+            for (const order_key& k : q.order_by)
+            {
+                sort_key sk;
+                sk.expr = column_program(k.target, n->out[k.target]);
+                sk.desc = k.desc;
+                sk.nulls_first = k.nulls_first;
+                s->keys.push_back(std::move(sk));
+            }
+            s->out = n->out;
+            s->rows = n->rows;
+            s->width = n->width;
+            s->children.push_back(std::move(n));
+            n = std::move(s);
+        }
+        if (!limit(q, outer, n))
+            return false;
+        rows = n->rows;
+        out = std::move(n);
+        return true;
+    }
+    rel_plan cur;
+    if (!plan_from(q, outer, cur))
+        return false;
+    return finish(q, std::move(cur), outer, out, rows);
+}
+
+bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr& out, double& rows)
+{
+    layout l = with_outer(cur.l, outer);
+    bool sorted_by_scan = false;
+    // ORDER BY a scan's own key order needs no sort: the rows come so, or reversed.
+    if (!q.order_by.empty() && cur.reverse && !q.has_aggregates && q.group_by.empty() && !q.has_windows &&
+        !q.distinct && cur.order.size() >= q.order_by.size())
+    {
+        bool same_dir = true, all_reversed = true;
+        for (size_t i = 0; i < q.order_by.size(); ++i)
+        {
+            const order_key& k = q.order_by[i];
+            const bound::expr& e = *q.targets[k.target].e;
+            const auto& [rte, attno, desc] = cur.order[i];
+            const auto* c = e.k == bound::kind::column ? static_cast<const bound::column*>(&e) : nullptr;
+            const bool is_col = c && c->levels_up == 0 && c->rte == rte && c->attno == attno;
+            // A descending column's key puts its NULLs first, as DESC's default does.
+            same_dir &= is_col && k.desc == desc && k.nulls_first == desc;
+            all_reversed &= is_col && k.desc != desc && k.nulls_first == !desc;
+        }
+        if (same_dir || all_reversed)
+        {
+            *cur.reverse = !same_dir;
+            sorted_by_scan = true;
+        }
+    }
+    // Aggregation: the group keys, then the aggregates; above it they are computed columns.
+    if (q.has_aggregates || !q.group_by.empty())
+    {
+        auto a = make<aggregate_node>(node_kind::hash_agg);
+        layout above;
+        above.outer = outer.outer;
+        uint16_t col = 0;
+        for (const uint16_t g : q.group_by)
+        {
+            program p;
+            if (!compile(*q.targets[g].e, l, p))
+                return false;
+            a->out.push_back(p.type);
+            a->keys.push_back(std::move(p));
+            above.computed.emplace_back(q.targets[g].e.get(), col++);
+        }
+        a->grouping_sets = q.grouping_sets;
+        for (const bound::aggregate* ag : q.aggregates)
+        {
+            agg_call c;
+            c.func = ag->func;
+            c.distinct = ag->distinct;
+            c.result = ag->type;
+            for (const auto& x : ag->args)
+            {
+                program p;
+                if (!compile(*x, l, p))
+                    return false;
+                c.args.push_back(std::move(p));
+            }
+            if (ag->filter)
+            {
+                program p;
+                if (!compile(*ag->filter, l, p))
+                    return false;
+                c.filter = std::move(p);
+            }
+            for (const auto& [x, desc] : ag->order)
+            {
+                program p;
+                if (!compile(*x, l, p))
+                    return false;
+                c.order.push_back(std::move(p));
+                c.order_desc.push_back(desc);
+            }
+            a->out.push_back(ag->type);
+            a->aggs.push_back(std::move(c));
+            above.computed.emplace_back(ag, col++);
+        }
+        a->rows = q.group_by.empty() ? 1 : std::max(1.0, cur.rows / 10);
+        a->width = width_of(a->out);
+        a->children.push_back(std::move(cur.n));
+        cur.rows = a->rows;
+        cur.n = std::move(a);
+        l = std::move(above);
+        if (q.having)
+        {
+            auto f = make<filter_node>();
+            if (!compile(*q.having, l, f->predicate))
+                return false;
+            f->details.push_back("Filter: " + deparse(*q.having, q));
+            f->out = cur.n->out;
+            f->width = cur.n->width;
+            cur.rows = times_other(cur.rows, 1);
+            f->rows = cur.rows;
+            f->children.push_back(std::move(cur.n));
+            cur.n = std::move(f);
+        }
+    }
+    // Windows: one node per window clause, its rows sorted by partition and order first.
+    if (q.has_windows)
+    {
+        std::vector<const bound::window*> calls;
+        for (const target_entry& t : q.targets)
+            windows_in(*t.e, calls);
+        for (size_t w = 0; w < q.windows.size(); ++w)
+        {
+            const window_clause& wc = q.windows[w];
+            auto s = make<sort_node>(node_kind::sort);
+            window_spec spec;
+            for (const uint16_t pt : wc.partition)
+            {
+                sort_key sk;
+                program p;
+                if (!compile(*q.targets[pt].e, l, sk.expr) || !compile(*q.targets[pt].e, l, p))
+                    return false;
+                spec.partition.push_back(std::move(p));
+                s->keys.push_back(std::move(sk));
+            }
+            for (const order_key& k : wc.order)
+            {
+                sort_key sk, sk2;
+                if (!compile(*q.targets[k.target].e, l, sk.expr) || !compile(*q.targets[k.target].e, l, sk2.expr))
+                    return false;
+                sk.desc = sk2.desc = k.desc;
+                sk.nulls_first = sk2.nulls_first = k.nulls_first;
+                s->keys.push_back(std::move(sk));
+                spec.order.push_back(std::move(sk2));
+            }
+            spec.frame_mode = wc.mode == ast::window_def::frame::rows     ? window_spec::mode::rows
+                              : wc.mode == ast::window_def::frame::groups ? window_spec::mode::groups
+                                                                           : window_spec::mode::range;
+            // ast::frame_bound::type and frame_edge::kind name the same five edges in the same order.
+            spec.start.k = static_cast<frame_edge::kind>(wc.start);
+            spec.end.k = static_cast<frame_edge::kind>(wc.end);
+            spec.excl = wc.excl == ast::window_def::exclude::current_row ? window_spec::exclude::current_row
+                        : wc.excl == ast::window_def::exclude::group     ? window_spec::exclude::group
+                        : wc.excl == ast::window_def::exclude::ties      ? window_spec::exclude::ties
+                                                                         : window_spec::exclude::none;
+            if (wc.start_offset)
+            {
+                program p;
+                if (!compile(*wc.start_offset, outer, p))
+                    return false;
+                spec.start.offset = std::move(p);
+            }
+            if (wc.end_offset)
+            {
+                program p;
+                if (!compile(*wc.end_offset, outer, p))
+                    return false;
+                spec.end.offset = std::move(p);
+            }
+            auto wn = make<window_node>();
+            wn->windows.push_back(std::move(spec));
+            wn->out = cur.n->out;
+            auto col = static_cast<uint16_t>(wn->out.size());
+            layout above = l;
+            for (const bound::window* c : calls)
+            {
+                if (c->clause != w)
+                    continue;
+                window_call call;
+                call.func = c->func;
+                call.result = c->type;
+                for (const auto& x : c->args)
+                {
+                    program p;
+                    if (!compile(*x, l, p))
+                        return false;
+                    call.args.push_back(std::move(p));
+                }
+                if (c->filter)
+                {
+                    program p;
+                    if (!compile(*c->filter, l, p))
+                        return false;
+                    call.filter = std::move(p);
+                }
+                wn->calls.push_back(std::move(call));
+                wn->out.push_back(c->type);
+                above.computed.emplace_back(c, col++);
+            }
+            if (!s->keys.empty())
+            {
+                s->out = cur.n->out;
+                s->rows = cur.rows;
+                s->width = cur.n->width;
+                s->children.push_back(std::move(cur.n));
+                cur.n = std::move(s);
+            }
+            wn->rows = cur.rows;
+            wn->width = width_of(wn->out);
+            wn->children.push_back(std::move(cur.n));
+            cur.n = std::move(wn);
+            l = std::move(above);
+        }
+    }
+    // The target list, junk targets included (ORDER BY's), as one projection.
+    auto pr = make<project_node>();
+    for (const target_entry& t : q.targets)
+    {
+        program p;
+        if (!compile(*t.e, l, p))
+            return false;
+        pr->out.push_back(p.type);
+        pr->exprs.push_back(std::move(p));
+    }
+    pr->rows = cur.rows;
+    pr->width = width_of(pr->out);
+    pr->children.push_back(std::move(cur.n));
+    cur.n = std::move(pr);
+    if (!q.distinct_on.empty())
+        return fail("0A000", "SELECT DISTINCT ON is not supported yet");
+    if (q.distinct)
+    {
+        // One row of each distinct output: a grouping by every target and no aggregates.
+        auto a = make<aggregate_node>(node_kind::hash_agg);
+        for (uint16_t i = 0; i < q.targets.size(); ++i)
+        {
+            a->keys.push_back(column_program(i, cur.n->out[i]));
+            a->out.push_back(cur.n->out[i]);
+        }
+        a->rows = std::max(1.0, cur.rows / 2);
+        a->width = cur.n->width;
+        a->children.push_back(std::move(cur.n));
+        cur.rows = a->rows;
+        cur.n = std::move(a);
+    }
+    if (!q.order_by.empty() && !sorted_by_scan)
+    {
+        // With LIMIT and no OFFSET a top-n keeps only the first rows of the order.
+        const bool top = q.limit && !q.offset && !q.with_ties;
+        auto s = make<sort_node>(top ? node_kind::top_n : node_kind::sort);
+        std::string line = "Sort Key: ";
+        for (size_t i = 0; i < q.order_by.size(); ++i)
+        {
+            const order_key& k = q.order_by[i];
+            sort_key sk;
+            sk.expr = column_program(k.target, cur.n->out[k.target]);
+            sk.desc = k.desc;
+            sk.nulls_first = k.nulls_first;
+            s->keys.push_back(std::move(sk));
+            line += (i ? ", " : "") + deparse(*q.targets[k.target].e, q) + (k.desc ? " DESC" : "");
+        }
+        s->details.push_back(std::move(line));
+        if (top)
+        {
+            program c;
+            if (!compile(*q.limit, outer, c))
+                return false;
+            s->count = std::move(c);
+        }
+        s->out = cur.n->out;
+        s->rows = cur.rows;
+        s->width = cur.n->width;
+        s->children.push_back(std::move(cur.n));
+        cur.n = std::move(s);
+    }
+    // LIMIT over the top-n too: a NULL or negative count reads there as Postgres reads it.
+    if (!limit(q, outer, cur.n))
+        return false;
+    // The junk targets taken out again.
+    if (std::any_of(q.targets.begin(), q.targets.end(), [](const target_entry& t) { return t.junk; }))
+    {
+        auto pj = make<project_node>();
+        for (uint16_t i = 0; i < q.targets.size(); ++i)
+            if (!q.targets[i].junk)
+            {
+                pj->exprs.push_back(column_program(i, cur.n->out[i]));
+                pj->out.push_back(cur.n->out[i]);
+            }
+        pj->rows = cur.n->rows;
+        pj->width = width_of(pj->out);
+        pj->children.push_back(std::move(cur.n));
+        cur.n = std::move(pj);
+    }
+    rows = cur.n->rows;
+    out = std::move(cur.n);
+    return true;
+}
+
+bool planner::bind_text(const std::string& sql, const relation_desc& r, std::optional<type_ref> want,
+                        bound::expr_ptr& out)
+{
+    if (!m_o.bind || !m_o.bind->catalog)
+        return fail("XX000", "the planner was given no binding for the catalog's expressions");
+    std::shared_ptr<const relation_desc> rel;
+    for (const auto& sp : m_o.bind->catalog->relations())
+        if (sp.get() == &r)
+            rel = sp;
+    bind_error be;
+    if (!bind_expression(sql, rel, *m_o.bind, want, out, be))
+        return fail(be.sqlstate, "in \"" + r.name + "\": " + be.message);
+    return true;
+}
+
+namespace
+{
+
+// A table's own trees and columns as a change to it needs them, without its expressions.
+void table_shape(const relation_desc& r, target_table& t)
+{
+    t.tree = r.tree;
+    t.relation = r.name;
+    for (const column_desc& c : r.columns)
+    {
+        t.columns.push_back(c.type);
+        t.not_null.push_back(c.not_null && !c.dropped);
+        t.names.push_back(c.name);
+    }
+    if (const index_desc* pk = r.primary())
+        for (size_t k = 0; k < pk->columns.size(); ++k)
+        {
+            t.key.push_back(static_cast<uint16_t>(pk->columns[k] - 1));
+            t.key_desc.push_back(k < pk->desc.size() && pk->desc[k]);
+        }
+}
+
+bool expression_index(const index_desc& x)
+{
+    return std::any_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; });
+}
+
+target_table::index index_shape(const index_desc& x)
+{
+    target_table::index ix;
+    ix.tree = x.tree;
+    for (size_t k = 0; k < x.columns.size(); ++k)
+    {
+        ix.columns.push_back(static_cast<uint16_t>(x.columns[k] - 1));
+        ix.desc.push_back(k < x.desc.size() && x.desc[k]);
+    }
+    ix.unique = x.unique;
+    ix.nulls_not_distinct = x.nulls_not_distinct;
+    ix.name = x.name;
+    return ix;
+}
+
+}   // namespace
+
+bool planner::make_target(const relation_desc& r, target_table& t)
+{
+    // A row of the table as range entry 0 sees it: each column at its place.
+    layout row;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    table_shape(r, t);
+    for (const column_desc& c : r.columns)
+        if (c.generated_sql && !c.dropped)
+            return fail("0A000", "generated columns are not supported yet");
+    for (const index_desc& x : r.indexes)
+    {
+        if (x.primary)
+            continue;
+        if (expression_index(x))
+            return fail("0A000", "changes to a table with an index on an expression are not supported yet");
+        target_table::index ix = index_shape(x);
+        if (x.where_sql)
+        {
+            bound::expr_ptr w;
+            program p;
+            if (!bind_text(*x.where_sql, r, type_ref{types::bool_, -1}, w) || !compile(*w, row, p))
+                return false;
+            ix.where = std::move(p);
+        }
+        t.indexes.push_back(std::move(ix));
+    }
+    const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
+    for (const constraint_desc& c : r.constraints)
+    {
+        if (c.k == constraint_desc::kind::check && c.check_sql)
+        {
+            bound::expr_ptr e;
+            target_table::check ck;
+            if (!bind_text(*c.check_sql, r, type_ref{types::bool_, -1}, e) || !compile(*e, row, ck.expr))
+                return false;
+            ck.name = c.name;
+            t.checks.push_back(std::move(ck));
+            continue;
+        }
+        if (c.k != constraint_desc::kind::foreign || !cat)
+            continue;
+        const relation_desc* ref = cat->relation(c.ref_relation);
+        if (!ref)
+            return fail("XX000", "foreign key \"" + c.name + "\" references a relation that is gone");
+        // The referenced key: the primary key when its columns are the referenced ones, else that unique index.
+        const index_desc* by = nullptr;
+        for (const index_desc& x : ref->indexes)
+            if ((x.primary || x.unique) && x.columns.size() == c.ref_columns.size() &&
+                std::is_permutation(x.columns.begin(), x.columns.end(), c.ref_columns.begin()) && (!by || x.primary))
+                by = &x;
+        if (!by)
+            return fail("42830", "there is no unique constraint matching given keys for referenced table \"" +
+                                     ref->name + "\"");
+        target_table::foreign_key fk;
+        fk.name = c.name;
+        fk.ref_relation = ref->name;
+        fk.match_full = c.match_full;
+        fk.deferrable = c.deferrable;
+        fk.initially_deferred = c.initially_deferred;
+        fk.ref_primary = by->primary;
+        fk.ref_tree = by->primary ? ref->tree : by->tree;
+        for (size_t k = 0; k < by->columns.size(); ++k)
+        {
+            const auto at = static_cast<size_t>(std::find(c.ref_columns.begin(), c.ref_columns.end(), by->columns[k]) -
+                                                c.ref_columns.begin());
+            fk.columns.push_back(static_cast<uint16_t>(c.columns[at] - 1));
+            fk.ref_types.push_back(ref->columns[static_cast<size_t>(by->columns[k] - 1)].type);
+            fk.ref_desc.push_back(k < by->desc.size() && by->desc[k]);
+        }
+        t.foreign_keys.push_back(std::move(fk));
+    }
+    if (!cat)
+        return true;
+    // The foreign keys that reference this table, each with its table's shape for the follow-on changes.
+    for (const relation_desc* child : cat->referencing(r.id))
+        for (const constraint_desc& c : child->constraints)
+        {
+            if (c.k != constraint_desc::kind::foreign || c.ref_relation != r.id)
+                continue;
+            target_table::referencing rf;
+            rf.name = c.name;
+            rf.on_delete = c.on_delete;
+            rf.on_update = c.on_update;
+            rf.deferrable = c.deferrable;
+            rf.initially_deferred = c.initially_deferred;
+            // The key in the order of an index of the child that starts with the foreign key's columns, if one does.
+            std::vector<size_t> order(c.columns.size());
+            for (size_t k = 0; k < order.size(); ++k)
+                order[k] = k;
+            for (const index_desc& x : child->indexes)
+            {
+                if (expression_index(x) || x.columns.size() < c.columns.size() ||
+                    !std::is_permutation(x.columns.begin(), x.columns.begin() + static_cast<ptrdiff_t>(c.columns.size()),
+                                         c.columns.begin()))
+                    continue;
+                rf.child_index = x.primary ? child->tree : x.tree;
+                for (const int16_t a : x.columns)
+                    rf.child_index_columns.push_back(child->columns[static_cast<size_t>(a - 1)].type);
+                if (!x.primary)
+                {
+                    if (const index_desc* cpk = child->primary())
+                        for (const int16_t a : cpk->columns)
+                            rf.child_index_columns.push_back(child->columns[static_cast<size_t>(a - 1)].type);
+                    else
+                        rf.child_index_columns.push_back({types::int8, -1});
+                }
+                for (size_t k = 0; k < c.columns.size(); ++k)
+                    order[k] = static_cast<size_t>(std::find(c.columns.begin(), c.columns.end(), x.columns[k]) -
+                                                   c.columns.begin());
+                break;
+            }
+            for (const size_t k : order)
+            {
+                rf.key.push_back(static_cast<uint16_t>(c.ref_columns[k] - 1));
+                rf.child_columns.push_back(static_cast<uint16_t>(c.columns[k] - 1));
+            }
+            auto ct = std::make_shared<target_table>();
+            table_shape(*child, *ct);
+            for (const index_desc& x : child->indexes)
+                if (!x.primary && !expression_index(x))
+                    ct->indexes.push_back(index_shape(x));
+            rf.child = std::move(ct);
+            t.referenced_by.push_back(std::move(rf));
+        }
+    return true;
+}
+
+bool planner::plan_dml(const query& q, node_ptr& out)
+{
+    const range_entry& target = q.rtable[q.result_rte];
+    const relation_desc& r = *target.rel;
+    if (r.k != relation_desc::kind::table)
+        return fail("42809", "cannot change relation \"" + r.name + "\"");
+    const node_kind k = q.cmd == query::command::insert   ? node_kind::insert
+                        : q.cmd == query::command::update ? node_kind::update
+                                                          : node_kind::delete_;
+    auto m = make<modify_node>(k);
+    if (!make_target(r, m->table))
+        return false;
+    m->label = " on " + r.name + (target.alias != r.name ? " " + target.alias : "");
+    // A row of the table as RETURNING, the recheck and ON CONFLICT read it: the target's columns at their places.
+    layout row;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        row.cols[{q.result_rte, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    const layout none;
+    if (q.cmd == query::command::insert)
+    {
+        // The columns' defaults, for those not given and for DEFAULT in VALUES.
+        m_defaults.clear();
+        m_defaults.resize(r.columns.size());
+        m->defaults.resize(r.columns.size());
+        for (size_t i = 0; i < r.columns.size(); ++i)
+        {
+            const column_desc& c = r.columns[i];
+            if (c.dropped || !c.default_sql)
+                continue;
+            program p;
+            if (!bind_text(*c.default_sql, r, c.type, m_defaults[i]) || !compile(*m_defaults[i], none, p))
+                return false;
+            m->defaults[i] = std::move(p);
+        }
+        // The source is the query's own FROM (VALUES or a subquery) and its targets.
+        m_dml = &q;
+        node_ptr src;
+        double rows = 0;
+        const bool ok = plan_query(q, none, src, rows);
+        m_dml = nullptr;
+        if (!ok)
+            return false;
+        m->columns = q.insert_columns;
+        m->rows = rows;
+        m->children.push_back(std::move(src));
+        if (q.on_conflict)
+        {
+            const conflict_clause& cc = *q.on_conflict;
+            modify_node::conflict c;
+            c.index = cc.arbiter;
+            c.do_update = cc.do_update;
+            // The existing row, then EXCLUDED's: the row the insert proposed.
+            layout both = row;
+            for (size_t i = 0; i < r.columns.size(); ++i)
+                both.cols[{cc.excluded, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(r.columns.size() + i);
+            for (const auto& [col, v] : cc.set)
+            {
+                program p;
+                if (!compile(*v, both, p))
+                    return false;
+                c.set.emplace_back(col, std::move(p));
+            }
+            if (cc.where)
+            {
+                program p;
+                if (!compile(*cc.where, both, p))
+                    return false;
+                c.where = std::move(p);
+            }
+            m->on_conflict = std::move(c);
+        }
+    }
+    else
+    {
+        m_rowid_rte = r.hidden_key ? q.result_rte : -1;
+        rel_plan from;
+        const bool ok = plan_from(q, none, from);
+        m_rowid_rte = -1;
+        if (!ok)
+            return false;
+        // The child's places of the target's key and row.
+        if (const index_desc* pk = r.primary())
+            for (const int16_t a : pk->columns)
+                m->key_from.push_back(from.l.cols.at({q.result_rte, static_cast<uint16_t>(a)}));
+        else
+            m->key_from.push_back(from.l.cols.at({q.result_rte, 0}));
+        for (size_t i = 0; i < r.columns.size(); ++i)
+            m->row_from.push_back(from.l.cols.at({q.result_rte, static_cast<uint16_t>(i + 1)}));
+        for (const auto& [col, v] : q.set)
+        {
+            program p;
+            const column_desc& c = r.columns[col];
+            if (v->k != bound::kind::default_)
+            {
+                if (!compile(*v, from.l, p))
+                    return false;
+            }
+            else if (c.default_sql)
+            {
+                bound::expr_ptr d;
+                if (!bind_text(*c.default_sql, r, c.type, d) || !compile(*d, none, p))
+                    return false;
+            }
+            else
+            {
+                bound::constant null;
+                null.null = true;
+                null.type = c.type;
+                if (!compile(null, none, p))
+                    return false;
+            }
+            m->set.emplace_back(col, std::move(p));
+        }
+        // READ COMMITTED tests a newer version of the row against the conditions on the target alone.
+        std::vector<const bound::expr*> preds, mine;
+        conjuncts(q.from.where.get(), preds);
+        const std::set<uint16_t> self{q.result_rte};
+        for (const bound::expr* p : preds)
+            if (reads_only(*p, self))
+                mine.push_back(p);
+        if (!mine.empty())
+        {
+            program p;
+            if (!compile_all(mine, row, p))
+                return false;
+            m->recheck = std::move(p);
+        }
+        m->rows = from.rows;
+        m->children.push_back(std::move(from.n));
+    }
+    for (const target_entry& t : q.returning)
+    {
+        program p;
+        if (!compile(*t.e, row, p))
+            return false;
+        m->out.push_back(p.type);
+        m->returning.push_back(std::move(p));
+    }
+    m->width = width_of(m->out);
+    out = std::move(m);
+    return true;
+}
+
+// ── EXPLAIN ─────────────────────────────────────────────────────────────────
+
+std::string planner::deparse(const bound::expr& e, const query& q) const
+{
+    const auto args = [&](const std::vector<bound::expr_ptr>& v, const char* sep) {
+        std::string s;
+        for (size_t i = 0; i < v.size(); ++i)
+            s += (i ? sep : "") + deparse(*v[i], q);
+        return s;
+    };
+    switch (e.k)
+    {
+    case bound::kind::column:
+    {
+        const auto& c = static_cast<const bound::column&>(e);
+        if (c.levels_up || c.rte >= q.rtable.size())
+            return "outer.c" + std::to_string(c.attno);
+        const range_entry& r = q.rtable[c.rte];
+        std::string name = "c" + std::to_string(c.attno);
+        if (c.attno == 0)
+            name = "ctid";
+        else if (r.rel && c.attno <= r.rel->columns.size())
+            name = r.rel->columns[c.attno - 1].name;
+        else if (c.attno <= r.names.size())
+            name = r.names[c.attno - 1];
+        return q.rtable.size() > 1 ? r.alias + "." + name : name;
+    }
+    case bound::kind::constant:
+    {
+        const auto& c = static_cast<const bound::constant&>(e);
+        if (c.null)
+            return "NULL";
+        const type_oid t = c.type.oid;
+        if (integer_family(t) || t == types::numeric || t == types::float8 || t == types::float4)
+            return c.text;
+        std::string s = "'";
+        for (const char ch : c.text)
+            s += ch == '\'' ? std::string("''") : std::string(1, ch);
+        return s + "'::" + type_name(c.type);
+    }
+    case bound::kind::param: return "$" + std::to_string(static_cast<const bound::param&>(e).number);
+    case bound::kind::call:
+    {
+        const auto& c = static_cast<const bound::call&>(e);
+        if (!c.op.empty() && c.args.size() == 2)
+            return "(" + deparse(*c.args[0], q) + " " + c.op + " " + deparse(*c.args[1], q) + ")";
+        if (!c.op.empty() && c.args.size() == 1)
+            return "(" + c.op + " " + deparse(*c.args[0], q) + ")";
+        return std::string(c.func ? c.func->name : "f") + "(" + args(c.args, ", ") + ")";
+    }
+    case bound::kind::cast: return "(" + deparse(*static_cast<const bound::cast&>(e).arg, q) + ")::" + type_name(e.type);
+    case bound::kind::and_: return "(" + args(static_cast<const bound::list&>(e).args, " AND ") + ")";
+    case bound::kind::or_: return "(" + args(static_cast<const bound::list&>(e).args, " OR ") + ")";
+    case bound::kind::not_: return "(NOT " + args(static_cast<const bound::list&>(e).args, "") + ")";
+    case bound::kind::coalesce: return "COALESCE(" + args(static_cast<const bound::list&>(e).args, ", ") + ")";
+    case bound::kind::null_test:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        return "(" + deparse(*t.arg, q) + (t.negated ? " IS NOT NULL)" : " IS NULL)");
+    }
+    case bound::kind::in_list:
+    {
+        const auto& x = static_cast<const bound::quantified&>(e);
+        return "(" + deparse(*x.left, q) + (x.all ? " <> ALL (" : " = ANY (") + args(x.items, ", ") + "))";
+    }
+    case bound::kind::sublink: return "(SubPlan)";
+    case bound::kind::aggregate:
+    {
+        const auto& a = static_cast<const bound::aggregate&>(e);
+        return std::string(a.func ? a.func->name : "agg") + "(" + (a.star ? std::string("*") : args(a.args, ", ")) + ")";
+    }
+    case bound::kind::window:
+    {
+        const auto& w = static_cast<const bound::window&>(e);
+        return std::string(w.func ? w.func->name : "win") + "(" + (w.star ? std::string("*") : args(w.args, ", ")) +
+               ") OVER (...)";
+    }
+    default: return "...";
+    }
+}
+
+void planner::filter_detail(node& n, const char* what, const std::vector<const bound::expr*>& v, const query& q) const
+{
+    if (v.empty())
+        return;
+    std::string s = std::string(what) + ": ";
+    if (v.size() == 1)
+        s += deparse(*v[0], q);
+    else
+    {
+        s += "(";
+        for (size_t i = 0; i < v.size(); ++i)
+            s += (i ? " AND " : "") + deparse(*v[i], q);
+        s += ")";
+    }
+    n.details.push_back(std::move(s));
+}
+
+namespace
+{
+
+// Costs in Postgres' units, roughly: a row 0.01, a page 1; each node's total its children's and its own.
+double cost_of(node& n)
+{
+    double c = 0;
+    for (auto& ch : n.children)
+        c += cost_of(*ch);
+    switch (n.kind)
+    {
+    case node_kind::scan:
+    case node_kind::index_scan:
+        c += n.rows * 0.0125 + std::max(1.0, n.rows / 100) * (n.kind == node_kind::scan ? 1 : 4);
+        break;
+    case node_kind::sort:
+    case node_kind::top_n: c += n.rows * std::log2(std::max(2.0, n.rows)) * 0.005; break;
+    case node_kind::hash_join:
+    case node_kind::hash_agg: c += n.rows * 0.02; break;
+    default: c += n.rows * 0.01; break;
+    }
+    n.cost = c;
+    return c;
+}
+
+std::string name_of(const node& n)
+{
+    switch (n.kind)
+    {
+    case node_kind::scan:
+    {
+        const auto& s = static_cast<const scan_node&>(n);
+        return std::string(s.range.lower || s.range.upper ? "Index Scan" : "Seq Scan") + (s.reverse ? " Backward" : "");
+    }
+    case node_kind::index_scan: return static_cast<const index_scan_node&>(n).reverse ? "Index Scan Backward" : "Index Scan";
+    case node_kind::function_scan: return "Function Scan";
+    case node_kind::values: return "Values Scan";
+    case node_kind::project:
+    case node_kind::filter:
+    case node_kind::result: return "Result";
+    case node_kind::nested_loop:
+    {
+        const auto t = static_cast<const nested_loop_node&>(n).type;
+        return t == join_type::left ? "Nested Loop Left Join" : t == join_type::full ? "Nested Loop Full Join" : "Nested Loop";
+    }
+    case node_kind::hash_join:
+    {
+        const auto t = static_cast<const hash_join_node&>(n).type;
+        return t == join_type::left ? "Hash Left Join" : t == join_type::full ? "Hash Full Join" : "Hash Join";
+    }
+    case node_kind::merge_join: return "Merge Join";
+    case node_kind::hash_agg:
+        return static_cast<const aggregate_node&>(n).keys.empty() ? "Aggregate" : "HashAggregate";
+    case node_kind::sort_agg: return "GroupAggregate";
+    case node_kind::sort:
+    case node_kind::top_n: return "Sort";
+    case node_kind::limit: return "Limit";
+    case node_kind::append: return "Append";
+    case node_kind::set_op: return "HashSetOp";
+    case node_kind::lock_rows: return "LockRows";
+    case node_kind::insert: return "Insert";
+    case node_kind::update: return "Update";
+    case node_kind::delete_: return "Delete";
+    case node_kind::window: return "WindowAgg";
+    case node_kind::materialize: return "Materialize";
+    case node_kind::cte_scan: return "CTE Scan";
+    }
+    return "?";
+}
+
+void explain_node(const node& n, int depth, bool costs, bool analyze, std::string& out)
+{
+    // A projection over a child is shown as Postgres folds it: into the child.
+    if (n.kind == node_kind::project && n.children.size() == 1 && n.details.empty())
+    {
+        explain_node(*n.children[0], depth, costs, analyze, out);
+        return;
+    }
+    std::string line;
+    if (depth > 0)
+        line = std::string(static_cast<size_t>(depth * 6 - 4), ' ') + "->  ";
+    line += name_of(n) + n.label;
+    char buf[160];
+    if (costs)
+    {
+        std::snprintf(buf, sizeof buf, "  (cost=0.00..%.2f rows=%.0f width=%u)", n.cost, std::max(1.0, std::round(n.rows)),
+                      static_cast<unsigned>(n.width));
+        line += buf;
+    }
+    if (analyze)
+    {
+        const double loops = std::max<double>(1, static_cast<double>(n.loops));
+        std::snprintf(buf, sizeof buf, " (actual time=0.000..%.3f rows=%.0f loops=%llu)", n.actual_ms / loops,
+                      std::round(static_cast<double>(n.actual_rows) / loops), static_cast<unsigned long long>(n.loops));
+        line += buf;
+    }
+    out += line + "\n";
+    const std::string pad(static_cast<size_t>(depth > 0 ? depth * 6 + 2 : 2), ' ');
+    for (const std::string& d : n.details)
+        out += pad + d + "\n";
+    for (const auto& c : n.children)
+        explain_node(*c, depth + 1, costs, analyze, out);
+}
+
+}   // namespace
+
+}   // namespace detail
+
+bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err)
+{
+    out = plan{};
+    detail::planner p(o, err, out);
+    const detail::layout none;
+    if (q.cmd == query::command::select || q.cmd == query::command::values)
+    {
+        double rows = 0;
+        if (!p.plan_query(q, none, out.root, rows))
+            return false;
+        for (const target_entry& t : q.targets)
+            if (!t.junk)
+            {
+                out.names.push_back(t.name);
+                out.types.push_back(t.e->type);
+            }
+        out.tag = "SELECT";
+    }
+    else
+    {
+        if (!p.plan_dml(q, out.root))
+            return false;
+        for (const target_entry& t : q.returning)
+        {
+            out.names.push_back(t.name);
+            out.types.push_back(t.e->type);
+        }
+        out.tag = q.cmd == query::command::insert ? "INSERT" : q.cmd == query::command::update ? "UPDATE" : "DELETE";
+    }
+    out.params = q.param_types;
+    detail::cost_of(*out.root);
+    for (auto& s : out.subplans)
+        detail::cost_of(*s);
+    return true;
+}
+
+std::string explain(const plan& p, bool costs, bool analyze)
+{
+    std::string out;
+    if (p.root)
+        detail::explain_node(*p.root, 0, costs, analyze, out);
+    for (size_t i = 0; i < p.subplans.size(); ++i)
+    {
+        out += "  SubPlan " + std::to_string(i + 1) + "\n";
+        detail::explain_node(*p.subplans[i], 1, costs, analyze, out);
+    }
+    if (!out.empty())
+        out.pop_back();
+    return out;
+}
+
+}   // namespace socketley::sql::db

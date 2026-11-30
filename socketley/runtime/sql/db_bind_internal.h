@@ -1,0 +1,88 @@
+#pragma once
+// The binder's working parts, shared by db_bind.cpp (statements, FROM, clauses) and db_bind_expr.cpp (expressions).
+#include <string>
+#include <vector>
+
+#include "db_bind.h"
+
+namespace socketley::sql::db::detail
+{
+
+// Where an expression stands, for what it may hold (aggregates, windows, DEFAULT, sublinks) and for the messages.
+enum class place : uint8_t { target, where, join_on, group_by, having, order_by, limit, values, set, returning,
+                             conflict, function_args, check };
+
+const char* place_name(place p);
+
+// One name the FROM clause makes visible: a range entry reachable by its alias and/or by its columns unqualified.
+struct visible
+{
+    uint16_t rte;
+    bool by_alias{true};       // `alias.col` reaches it
+    bool by_columns{true};     // `col` alone reaches its columns
+};
+
+// A query being bound and the queries around it, for correlated references.
+struct scope
+{
+    query* q{nullptr};
+    scope* outer{nullptr};
+    std::vector<visible> names;
+    const std::vector<cte_entry>* ctes{nullptr};   // this level's WITH, searched outward with the scopes
+};
+
+class binder
+{
+public:
+    binder(const bind_context& cx, bind_error& err) : m_cx(cx), m_err(err) {}
+
+    // ── statements (db_bind.cpp) ─────────────────────────────────────────────
+    bool select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out);
+    bool insert(const ast::insert_statement& s, std::unique_ptr<query>& out);
+    bool update(const ast::update_statement& s, std::unique_ptr<query>& out);
+    bool remove(const ast::delete_statement& s, std::unique_ptr<query>& out);
+    bool check_rights(const query& q);
+    bool group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out);
+    bool returning(const ast::returning_list& rl, query& q, scope& sc);
+
+    // ── expressions (db_bind_expr.cpp) ───────────────────────────────────────
+    bool expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out);
+    // `e` made `to` by an implicit, assignment or explicit cast; an unknown constant or parameter takes the type.
+    bool coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_t loc);
+    // One type the expressions can all become (Postgres' select_common_type), and them made it.
+    bool unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> slots, type_ref& out, const char* what,
+               ast::loc_t loc);
+    bool boolean(bound::expr_ptr& e, const char* what, ast::loc_t loc);
+    bool type_of_name(const ast::type_name& t, type_ref& out);
+    // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).
+    const func_info* ordering(type_oid t, std::string_view op, ast::loc_t loc);
+    const func_info* equality(type_oid t, ast::loc_t loc);
+    // The name an output column takes from its expression, as Postgres' FigureColname.
+    static std::string column_name(const ast::expr& e);
+
+    bool fail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string hint = {});
+    const bind_context& cx() const { return m_cx; }
+
+private:
+    bool column_ref(const ast::column_ref& c, scope& sc, place p, bound::expr_ptr& out);
+    bool func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out);
+    bool op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc, bound::expr_ptr& out);
+    bool sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr_ptr& out);
+    // The column `name` of `rte` in `q` as an expression; a join's merged column made from its sides.
+    bound::expr_ptr column_of(const query& q, uint16_t rte, uint16_t attno, uint16_t levels_up, ast::loc_t loc);
+
+    const bind_context& m_cx;
+    bind_error& m_err;
+
+public:
+    // The statement's parameters' types as given or inferred, shared by every query level.
+    std::vector<type_ref> m_params;
+    // The OVER clauses of the query being bound, which select() turns into its window clauses.
+    std::vector<const ast::window_def*> m_pending_windows;
+    bool m_in_aggregate{false};
+};
+
+// Structural equality of two bound expressions (GROUP BY's and ORDER BY's matching of a target).
+bool same(const bound::expr& a, const bound::expr& b);
+
+}   // namespace socketley::sql::db::detail

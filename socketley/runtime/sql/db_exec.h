@@ -85,7 +85,7 @@ enum class opcode : uint8_t
     any_op, all_op,                       // r[a] = r[b] op ANY/ALL (array r[c]), op in `func`
     array_build,                          // r[a] = ARRAY[args...] of `type`
     subscript,                            // r[a] = r[b][r[c]] (slices: r[d] upper)
-    subplan_exists, subplan_scalar, subplan_any, subplan_array,   // subplan b of the root, args as its parameters
+    subplan_exists, subplan_scalar, subplan_any, subplan_array,   // subplan b of the root, args as its outer row
     row_compare,                          // (args) op (args), for row constructors
     current_setting,                      // a GUC by name, for current_setting() and SHOW
 };
@@ -128,6 +128,12 @@ struct node
     std::vector<type_ref> out;            // the columns it gives
     double rows{0};                       // the planner's estimate, for EXPLAIN
     double cost{0};
+    uint16_t width{0};                    // the planner's bytes per row, for EXPLAIN
+    std::string label;                    // EXPLAIN's text after the node's name ("on t", "using t_pkey on t")
+    std::vector<std::string> details;     // EXPLAIN's lines under it ("Filter: (a > 5)", "Hash Cond: ...")
+    // what the run did, for EXPLAIN ANALYZE: the rows given over all loops, the loops, the time inside
+    uint64_t actual_rows{0}, loops{0};
+    double actual_ms{0};
     std::vector<std::unique_ptr<node>> children;
     explicit node(node_kind k) : kind(k) {}
     virtual ~node() = default;
@@ -135,6 +141,7 @@ struct node
 using node_ptr = std::unique_ptr<node>;
 
 // A range of a tree's keys: each bound a key built at open from programs over the parameters and the outer row.
+// A bound of fewer columns than the key stands for every key it is a prefix of; a column that is NULL leaves no rows.
 struct key_bound
 {
     std::vector<program> columns;         // the first columns of the key, encoded with db_keys
@@ -143,15 +150,19 @@ struct key_bound
 struct key_range
 {
     std::optional<key_bound> lower, upper;   // none: from the start / to the end
+    std::vector<bool> desc;                  // per bound column: encoded descending, as the tree's key is
 };
 
 // A table read by its primary key: the range, the columns decoded (indexes into the table's columns), the filter
 // applied to each batch, and (FOR UPDATE ...) the lock each row takes.
+// A `columns` entry for a table without a primary key: its hidden 64-bit row id (int8), the key UPDATE and DELETE use.
+inline constexpr uint16_t hidden_row_id = UINT16_MAX;
+
 struct scan_node final : node
 {
     tree_id tree{0};
     std::vector<type_ref> table_columns;  // the stored row's columns, to decode it
-    std::vector<uint16_t> columns;        // which of them it gives, in this order
+    std::vector<uint16_t> columns;        // which of them it gives, in this order; hidden_row_id the row's key
     key_range range;
     bool reverse{false};
     std::optional<program> filter;
@@ -162,9 +173,9 @@ struct scan_node final : node
 struct index_scan_node final : node
 {
     tree_id index{0}, table{0};
-    std::vector<type_ref> index_columns;  // the entry's columns, then the primary key's
+    std::vector<type_ref> index_columns;  // the entry's columns, then the primary key's (the row id without one)
     std::vector<type_ref> table_columns;
-    std::vector<uint16_t> columns;        // of the table row, or of the entry when index_only
+    std::vector<uint16_t> columns;        // of the table row (hidden_row_id too), or of the entry when index_only
     bool index_only{false};
     key_range range;
     bool reverse{false};
@@ -201,7 +212,7 @@ struct filter_node final : node
 
 enum class join_type : uint8_t { inner, left, right, full, semi, anti };
 
-// For each outer row the inner child runs again with the outer row as `outer` (an index lookup on the inner side).
+// For each outer row the inner child runs again with that row, then the loop's own outer row, as its `outer`.
 struct nested_loop_node final : node
 {
     join_type type{join_type::inner};
@@ -417,7 +428,7 @@ struct modify_node final : node
     target_table table;
     std::vector<uint16_t> columns;        // insert: which table column each child column fills
     std::vector<std::optional<program>> defaults;   // per table column, for those not given
-    std::vector<std::pair<uint16_t, program>> set;  // update: a table column and its new value over the old row
+    std::vector<std::pair<uint16_t, program>> set;  // update: a table column and its new value over the child's row
     std::vector<uint16_t> key_from;       // update, delete: the child columns of the primary key
     std::vector<uint16_t> row_from;       // update: the child columns of the whole old row, in table order
     std::optional<program> recheck;       // update, delete under READ COMMITTED: the WHERE on a newer row

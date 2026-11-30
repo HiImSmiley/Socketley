@@ -1,0 +1,1454 @@
+// The binder's statements: FROM and its joins, the target list and *, WHERE, GROUP BY and HAVING with their checks,
+// windows, ORDER BY, DISTINCT, LIMIT, VALUES, set operations, WITH, and the three changes with RETURNING and ON
+// CONFLICT; the rights each relation needs, checked last.
+#include <algorithm>
+#include <functional>
+#include <set>
+
+#include "db_bind_internal.h"
+#include "db_txn.h"
+
+namespace socketley::sql::db
+{
+
+namespace detail
+{
+
+namespace
+{
+
+// Postgres' ACL bits.
+constexpr uint32_t acl_insert = 1u << 0, acl_select = 1u << 1, acl_update = 1u << 2, acl_delete = 1u << 3;
+
+template <class T, class... A>
+std::unique_ptr<T> make(A&&... a)
+{
+    return std::make_unique<T>(std::forward<A>(a)...);
+}
+
+// A relation's live (not dropped) columns as a range entry's names and types; the attno map is identity over all
+// columns, dropped ones named "" so no name reaches them.
+void relation_columns(const relation_desc& r, range_entry& e)
+{
+    for (const column_desc& c : r.columns)
+    {
+        e.names.push_back(c.dropped ? std::string() : c.name);
+        e.types.push_back(c.type);
+    }
+}
+
+// Walks a bound expression tree, children before the node.
+template <class F>
+void walk(bound::expr& e, F&& f)
+{
+    switch (e.k)
+    {
+    case bound::kind::call:
+        for (auto& a : static_cast<bound::call&>(e).args)
+            walk(*a, f);
+        break;
+    case bound::kind::cast:
+        walk(*static_cast<bound::cast&>(e).arg, f);
+        break;
+    case bound::kind::and_:
+    case bound::kind::or_:
+    case bound::kind::not_:
+    case bound::kind::coalesce:
+    case bound::kind::nullif:
+    case bound::kind::greatest:
+    case bound::kind::least:
+    case bound::kind::array:
+    case bound::kind::row:
+        for (auto& a : static_cast<bound::list&>(e).args)
+            walk(*a, f);
+        break;
+    case bound::kind::case_:
+    {
+        auto& c = static_cast<bound::case_&>(e);
+        for (auto& [w, r] : c.whens)
+        {
+            walk(*w, f);
+            walk(*r, f);
+        }
+        if (c.otherwise)
+            walk(*c.otherwise, f);
+        break;
+    }
+    case bound::kind::null_test:
+    case bound::kind::bool_test:
+    case bound::kind::distinct:
+    {
+        auto& t = static_cast<bound::test&>(e);
+        walk(*t.arg, f);
+        if (t.other)
+            walk(*t.other, f);
+        break;
+    }
+    case bound::kind::in_list:
+    case bound::kind::any_all:
+    {
+        auto& q = static_cast<bound::quantified&>(e);
+        walk(*q.left, f);
+        for (auto& x : q.items)
+            walk(*x, f);
+        if (q.array)
+            walk(*q.array, f);
+        break;
+    }
+    case bound::kind::sublink:
+        if (auto& s = static_cast<bound::sublink&>(e); s.test)
+            walk(*s.test, f);
+        break;
+    case bound::kind::subscript:
+    {
+        auto& s = static_cast<bound::subscript&>(e);
+        walk(*s.base, f);
+        for (auto& [lo, hi] : s.ranges)
+        {
+            if (lo)
+                walk(*lo, f);
+            if (hi)
+                walk(*hi, f);
+        }
+        break;
+    }
+    // An aggregate's and a window's own arguments are below the grouping, so the walk does not enter them.
+    default:
+        break;
+    }
+    f(e);
+}
+
+}   // namespace
+
+// ── FROM ────────────────────────────────────────────────────────────────────
+
+namespace
+{
+
+struct from_binder
+{
+    binder& b;
+    scope& sc;
+    query& q;
+
+    uint16_t add(range_entry e)
+    {
+        q.rtable.push_back(std::move(e));
+        return static_cast<uint16_t>(q.rtable.size() - 1);
+    }
+
+    const cte_entry* find_cte(std::string_view name, uint16_t& levels) const
+    {
+        levels = 0;
+        for (const scope* s = &sc; s; s = s->outer, ++levels)
+            if (s->ctes)
+                for (const cte_entry& c : *s->ctes)
+                    if (c.name == name)
+                        return &c;
+        return nullptr;
+    }
+
+    // One FROM item into the range table; its names into `names` (a join's children's aliases too).
+    bool item(const ast::from_item& f, std::vector<visible>& names, uint16_t& out)
+    {
+        switch (f.kind)
+        {
+        case ast::from_kind::table:
+        {
+            const auto& t = static_cast<const ast::table_ref&>(f);
+            range_entry e;
+            const std::string name = t.name.last();
+            uint16_t levels = 0;
+            const cte_entry* cte = t.name.parts.size() == 1 ? find_cte(name, levels) : nullptr;
+            if (cte)
+            {
+                e.t = range_entry::type::cte;
+                e.alias = t.alias.present() ? t.alias.name : name;
+                for (const target_entry& te : cte->q->targets)
+                    if (!te.junk)
+                    {
+                        e.names.push_back(te.name);
+                        e.types.push_back(te.e->type);
+                    }
+                const_cast<cte_entry*>(cte)->references++;
+                e.cte_index = static_cast<int>(cte - sc.ctes->data());
+                if (levels > 0)
+                    return b.fail("0A000", "a WITH query of an outer level is not supported yet", f.loc);
+            }
+            else
+            {
+                const relation_desc* r = nullptr;
+                if (t.name.parts.size() == 1)
+                    r = b.cx().catalog->resolve(name, b.cx().search_path);
+                else if (t.name.parts.size() == 2)
+                {
+                    const schema_desc* s = b.cx().catalog->schema(t.name.parts[0]);
+                    if (!s)
+                        return b.fail("3F000", "schema \"" + t.name.parts[0] + "\" does not exist", f.loc);
+                    r = b.cx().catalog->relation(s->id, name);
+                }
+                else
+                    return b.fail("0A000", "cross-database references are not implemented: " + t.name.parts[0], f.loc);
+                if (!r)
+                    return b.fail("42P01", "relation \"" + name + "\" does not exist", t.name.loc ? t.name.loc : f.loc);
+                if (r->k == relation_desc::kind::view)
+                    return b.fail("0A000", "views are expanded by the rewriter, which is not in this build yet", f.loc);
+                e.t = range_entry::type::relation;
+                for (const auto& sp : b.cx().catalog->relations())
+                    if (sp.get() == r)
+                        e.rel = sp;
+                e.alias = t.alias.present() ? t.alias.name : name;
+                relation_columns(*r, e);
+                e.required_rights = acl_select;
+            }
+            if (t.alias.present() && !t.alias.columns.empty())
+            {
+                if (t.alias.columns.size() > e.names.size())
+                    return b.fail("42P10", "table \"" + e.alias + "\" has " + std::to_string(e.names.size()) +
+                                               " columns available but " + std::to_string(t.alias.columns.size()) +
+                                               " columns specified", f.loc);
+                for (size_t i = 0, j = 0; i < t.alias.columns.size(); ++j)
+                    if (!e.names[j].empty())
+                        e.names[j] = t.alias.columns[i++];
+            }
+            out = add(std::move(e));
+            names.push_back({out, true, true});
+            return true;
+        }
+        case ast::from_kind::subselect:
+        {
+            const auto& s = static_cast<const ast::subselect_ref&>(f);
+            if (!s.alias.present())
+                return b.fail("42601", "subquery in FROM must have an alias", f.loc, "For example, FROM (SELECT ...) [AS] foo.");
+            range_entry e;
+            e.t = range_entry::type::subquery;
+            e.alias = s.alias.name;
+            e.lateral = f.lateral;
+            // A LATERAL subquery sees the items before it; the others only the outer levels.
+            scope inner;
+            inner.q = &q;
+            inner.outer = sc.outer;
+            if (f.lateral)
+            {
+                inner.names = sc.names;
+                inner.ctes = sc.ctes;
+                if (!b.select(*s.sub, &sc, e.sub))
+                    return false;
+            }
+            else if (!b.select(*s.sub, sc.outer ? sc.outer : nullptr, e.sub))
+                return false;
+            for (const target_entry& te : e.sub->targets)
+                if (!te.junk)
+                {
+                    e.names.push_back(te.name);
+                    e.types.push_back(te.e->type);
+                }
+            for (size_t i = 0; i < s.alias.columns.size() && i < e.names.size(); ++i)
+                e.names[i] = s.alias.columns[i];
+            out = add(std::move(e));
+            names.push_back({out, true, true});
+            return true;
+        }
+        case ast::from_kind::function:
+        {
+            const auto& fn = static_cast<const ast::function_ref&>(f);
+            range_entry e;
+            e.t = range_entry::type::function;
+            e.ordinality = fn.ordinality;
+            e.lateral = true;   // a function in FROM may refer to the items before it, as Postgres allows
+            for (const auto& call : fn.funcs)
+            {
+                bound::expr_ptr x;
+                if (!b.expr(*call, sc, place::function_args, x))
+                    return false;
+                e.names.push_back(binder::column_name(*call));
+                e.types.push_back(x->type);
+                e.functions.push_back(std::move(x));
+            }
+            if (fn.ordinality)
+            {
+                e.names.push_back("ordinality");
+                e.types.push_back({types::int8, -1});
+            }
+            e.alias = fn.alias.present() ? fn.alias.name : (e.names.empty() ? "function" : e.names.front());
+            for (size_t i = 0; i < fn.alias.columns.size() && i < e.names.size(); ++i)
+                e.names[i] = fn.alias.columns[i];
+            out = add(std::move(e));
+            names.push_back({out, true, true});
+            return true;
+        }
+        case ast::from_kind::join:
+            return join(static_cast<const ast::join_ref&>(f), names, out);
+        }
+        return b.fail("XX000", "a FROM item the binder does not know", f.loc);
+    }
+
+    bool join(const ast::join_ref& j, std::vector<visible>& names, uint16_t& out)
+    {
+        std::vector<visible> left_names, right_names;
+        uint16_t l = 0, r = 0;
+        if (!item(*j.left, left_names, l))
+            return false;
+        // The right side of a LATERAL join sees the left; any side sees the outer levels.
+        std::vector<visible> saved = sc.names;
+        sc.names.insert(sc.names.end(), left_names.begin(), left_names.end());
+        const bool ok = item(*j.right, right_names, r);
+        sc.names = saved;
+        if (!ok)
+            return false;
+        range_entry e;
+        e.t = range_entry::type::join;
+        e.left = l;
+        e.right = r;
+        e.jt = static_cast<range_entry::join_type>(j.t);
+        // USING and NATURAL: the merged columns first, then the rest of each side, as Postgres orders them.
+        std::vector<std::string> using_cols = j.using_cols;
+        const range_entry& le = q.rtable[l];
+        const range_entry& re = q.rtable[r];
+        if (j.natural)
+            for (const std::string& n : le.names)
+                if (!n.empty() && std::find(re.names.begin(), re.names.end(), n) != re.names.end())
+                    using_cols.push_back(n);
+        std::set<uint16_t> used_l, used_r;
+        bound::expr_ptr quals;
+        for (const std::string& n : using_cols)
+        {
+            const auto find = [&](const range_entry& x) -> int {
+                int at = -1;
+                for (size_t i = 0; i < x.names.size(); ++i)
+                    if (x.names[i] == n)
+                    {
+                        if (at >= 0)
+                            return -2;
+                        at = static_cast<int>(i);
+                    }
+                return at;
+            };
+            const int la = find(le), ra = find(re);
+            if (la == -2 || ra == -2)
+                return b.fail("42702", "common column name \"" + n + "\" appears more than once in " +
+                                           (la == -2 ? "left" : "right") + " table", j.loc);
+            if (la < 0 || ra < 0)
+                return b.fail("42703", "column \"" + n + "\" specified in USING clause does not exist in " +
+                                           (la < 0 ? "left" : "right") + " table", j.loc);
+            used_l.insert(static_cast<uint16_t>(la));
+            used_r.insert(static_cast<uint16_t>(ra));
+            e.names.push_back(n);
+            e.join_from.push_back({static_cast<uint16_t>(la + 1), static_cast<uint16_t>(ra + 1)});
+            // The merged column's type is the sides' common one.
+            type_ref t = le.types[static_cast<size_t>(la)];
+            if (t.oid != re.types[static_cast<size_t>(ra)].oid)
+                t = can_coerce(re.types[static_cast<size_t>(ra)].oid, t.oid, cast_context::implicit) ? t : re.types[static_cast<size_t>(ra)];
+            e.types.push_back(t);
+            // ON l.n = r.n for each, ANDed.
+            bound::expr_ptr lc = make<bound::column>(), rc = make<bound::column>();
+            auto& lcc = static_cast<bound::column&>(*lc);
+            lcc.rte = l;
+            lcc.attno = static_cast<uint16_t>(la + 1);
+            lcc.type = le.types[static_cast<size_t>(la)];
+            auto& rcc = static_cast<bound::column&>(*rc);
+            rcc.rte = r;
+            rcc.attno = static_cast<uint16_t>(ra + 1);
+            rcc.type = re.types[static_cast<size_t>(ra)];
+            // A join side that is itself a join names its columns through it; the planner looks through.
+            bound::expr_ptr eq;
+            if (!equals(std::move(lc), std::move(rc), j.loc, eq))
+                return false;
+            if (!quals)
+                quals = std::move(eq);
+            else
+            {
+                auto a = make<bound::list>(bound::kind::and_);
+                a->type = {types::bool_, -1};
+                a->args.push_back(std::move(quals));
+                a->args.push_back(std::move(eq));
+                quals = std::move(a);
+            }
+        }
+        for (size_t i = 0; i < le.names.size(); ++i)
+            if (!used_l.count(static_cast<uint16_t>(i)))
+            {
+                e.names.push_back(le.names[i]);
+                e.types.push_back(le.types[i]);
+                e.join_from.push_back({static_cast<uint16_t>(i + 1), 0});
+            }
+        for (size_t i = 0; i < re.names.size(); ++i)
+            if (!used_r.count(static_cast<uint16_t>(i)))
+            {
+                e.names.push_back(re.names[i]);
+                e.types.push_back(re.types[i]);
+                e.join_from.push_back({0, static_cast<uint16_t>(i + 1)});
+            }
+        if (j.on)
+        {
+            scope on_scope = sc;
+            on_scope.names.insert(on_scope.names.end(), left_names.begin(), left_names.end());
+            on_scope.names.insert(on_scope.names.end(), right_names.begin(), right_names.end());
+            if (!b.expr(*j.on, on_scope, place::join_on, quals) || !b.boolean(quals, "JOIN/ON", j.on->loc))
+                return false;
+        }
+        e.quals = std::move(quals);
+        e.alias = j.alias.present() ? j.alias.name : (j.using_alias.empty() ? std::string() : j.using_alias);
+        out = add(std::move(e));
+        // The join's own columns are reached unqualified (its merged ones once); its sides by their aliases.
+        names.push_back({out, !q.rtable[out].alias.empty(), true});
+        for (visible v : left_names)
+        {
+            v.by_columns = false;
+            names.push_back(v);
+        }
+        for (visible v : right_names)
+        {
+            v.by_columns = false;
+            names.push_back(v);
+        }
+        return true;
+    }
+
+    bool equals(bound::expr_ptr l, bound::expr_ptr r, ast::loc_t loc, bound::expr_ptr& out)
+    {
+        resolved res;
+        db_error e;
+        if (!resolve_operator("=", l->type.oid, r->type.oid, res, e))
+            return b.fail("42883", e.message, loc);
+        auto c = make<bound::call>();
+        c->func = res.func;
+        c->op = "=";
+        c->type = res.result;
+        c->loc = loc;
+        c->args.push_back(std::move(l));
+        c->args.push_back(std::move(r));
+        out = std::move(c);
+        return true;
+    }
+};
+
+// The target index of `e` in `q` (a structurally equal one), adding it as a junk target when it is not there.
+uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
+{
+    for (size_t i = 0; i < q.targets.size(); ++i)
+        if (same(*q.targets[i].e, *e))
+            return static_cast<uint16_t>(i);
+    target_entry t;
+    t.e = std::move(e);
+    t.name = std::move(name);
+    t.junk = true;
+    q.targets.push_back(std::move(t));
+    return static_cast<uint16_t>(q.targets.size() - 1);
+}
+
+}   // namespace
+
+// ── SELECT ──────────────────────────────────────────────────────────────────
+
+bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out)
+{
+    auto q = std::make_unique<query>();
+    scope sc;
+    sc.q = q.get();
+    sc.outer = outer;
+    // The windows of this level are its own; an outer level's pending ones wait until this one is done.
+    std::vector<const ast::window_def*> saved_windows;
+    saved_windows.swap(m_pending_windows);
+    struct restore
+    {
+        binder& b;
+        std::vector<const ast::window_def*>& saved;
+        ~restore() { b.m_pending_windows.swap(saved); }
+    } r{*this, saved_windows};
+
+    // WITH: each query bound in order, later ones seeing earlier ones.
+    if (s.with)
+    {
+        if (s.with->recursive)
+            return fail("0A000", "WITH RECURSIVE is not supported yet", s.loc);
+        for (const ast::cte& c : s.with->ctes)
+        {
+            cte_entry ce;
+            ce.name = c.name;
+            ce.materialize = c.materialized == ast::cte::mat::yes;
+            sc.ctes = &q->ctes;
+            if (c.query->kind != ast::stmt_kind::select)
+                return fail("0A000", "data-modifying statements in WITH are not supported yet", c.loc);
+            if (!select(*static_cast<const ast::select_statement&>(*c.query).select, &sc, ce.q))
+                return false;
+            for (size_t i = 0; i < c.columns.size(); ++i)
+            {
+                size_t seen = 0;
+                for (target_entry& t : ce.q->targets)
+                    if (!t.junk && seen++ == i)
+                        t.name = c.columns[i];
+            }
+            q->ctes.push_back(std::move(ce));
+        }
+        sc.ctes = &q->ctes;
+    }
+    else if (outer)
+        sc.ctes = nullptr;
+
+    if (s.t == ast::select_stmt::type::values)
+    {
+        q->cmd = query::command::values;
+        range_entry e;
+        e.t = range_entry::type::values;
+        e.alias = "*VALUES*";
+        size_t width = 0;
+        for (const auto& row : s.values)
+        {
+            if (width && row.size() != width)
+                return fail("42601", "VALUES lists must all be the same length", s.loc);
+            width = row.size();
+            std::vector<bound::expr_ptr> brow;
+            for (const auto& x : row)
+            {
+                bound::expr_ptr b;
+                if (!expr(*x, sc, place::values, b))
+                    return false;
+                brow.push_back(std::move(b));
+            }
+            e.values.push_back(std::move(brow));
+        }
+        // Each column takes the rows' common type.
+        for (size_t c = 0; c < width; ++c)
+        {
+            std::vector<bound::expr*> es;
+            std::vector<bound::expr_ptr*> slots;
+            for (auto& row : e.values)
+            {
+                es.push_back(row[c].get());
+                slots.push_back(&row[c]);
+            }
+            type_ref t;
+            if (!unify(es, slots, t, "VALUES", s.loc))
+                return false;
+            e.names.push_back("column" + std::to_string(c + 1));
+            e.types.push_back(t);
+        }
+        const uint16_t rte = static_cast<uint16_t>(q->rtable.size());
+        q->rtable.push_back(std::move(e));
+        q->from.items.push_back(rte);
+        for (size_t c = 0; c < width; ++c)
+        {
+            target_entry t;
+            t.e = column_of(*q, rte, static_cast<uint16_t>(c + 1), 0, s.loc);
+            t.name = q->rtable[rte].names[c];
+            q->targets.push_back(std::move(t));
+        }
+    }
+    else if (s.t == ast::select_stmt::type::set_op)
+    {
+        q->set_op = s.op;
+        q->set_all = s.set_all;
+        if (!select(*s.left, outer, q->set_left) || !select(*s.right, outer, q->set_right))
+            return false;
+        std::vector<target_entry*> lt, rt;
+        for (auto& t : q->set_left->targets)
+            if (!t.junk)
+                lt.push_back(&t);
+        for (auto& t : q->set_right->targets)
+            if (!t.junk)
+                rt.push_back(&t);
+        const char* what = s.op == ast::select_stmt::set_op::union_ ? "UNION"
+                           : s.op == ast::select_stmt::set_op::intersect ? "INTERSECT" : "EXCEPT";
+        if (lt.size() != rt.size())
+            return fail("42601", std::string("each ") + what + " query must have the same number of columns", s.loc);
+        // The output is the left side's names over the sides' common types, as a range entry the ORDER BY reads.
+        range_entry e;
+        e.t = range_entry::type::subquery;
+        e.alias = "*SELECT*";
+        for (size_t i = 0; i < lt.size(); ++i)
+        {
+            type_ref t;
+            if (!unify({lt[i]->e.get(), rt[i]->e.get()}, {&lt[i]->e, &rt[i]->e}, t, what, s.loc))
+                return false;
+            e.names.push_back(lt[i]->name);
+            e.types.push_back(t);
+        }
+        const uint16_t rte = static_cast<uint16_t>(q->rtable.size());
+        q->rtable.push_back(std::move(e));
+        for (size_t i = 0; i < lt.size(); ++i)
+        {
+            target_entry t;
+            t.e = column_of(*q, rte, static_cast<uint16_t>(i + 1), 0, s.loc);
+            t.name = q->rtable[rte].names[i];
+            q->targets.push_back(std::move(t));
+        }
+        sc.names.push_back({rte, false, true});
+    }
+    else
+    {
+        // FROM: each item, then WHERE over all of them.
+        from_binder fb{*this, sc, *q};
+        for (const auto& f : s.from)
+        {
+            std::vector<visible> names;
+            uint16_t rte = 0;
+            if (!fb.item(*f, names, rte))
+                return false;
+            // Two items of one level with the same alias are an error, as in Postgres.
+            for (const visible& v : names)
+                if (v.by_alias && !q->rtable[v.rte].alias.empty())
+                    for (const visible& w : sc.names)
+                        if (w.by_alias && q->rtable[w.rte].alias == q->rtable[v.rte].alias)
+                            return fail("42712", "table name \"" + q->rtable[v.rte].alias + "\" specified more than once",
+                                        f->loc);
+            sc.names.insert(sc.names.end(), names.begin(), names.end());
+            q->from.items.push_back(rte);
+        }
+        if (s.where && (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc)))
+            return false;
+        // The target list, * expanded in the FROM's order.
+        for (const ast::target& t : s.targets)
+        {
+            const auto* c = t.value->kind == ast::expr_kind::column ? static_cast<const ast::column_ref*>(t.value.get())
+                                                                     : nullptr;
+            if ((c && !c->fields.empty() && c->fields.back() == "*") || t.value->kind == ast::expr_kind::star)
+            {
+                const std::string rel = c && c->fields.size() >= 2 ? c->fields[c->fields.size() - 2] : std::string();
+                bool any = false;
+                for (const visible& v : sc.names)
+                {
+                    if (rel.empty() ? !v.by_columns : (!v.by_alias || q->rtable[v.rte].alias != rel))
+                        continue;
+                    // A join's columns stand for its sides': * over a join gives its columns once.
+                    const range_entry& re = q->rtable[v.rte];
+                    for (size_t i = 0; i < re.names.size(); ++i)
+                    {
+                        if (re.names[i].empty())
+                            continue;
+                        target_entry te;
+                        te.e = column_of(*q, v.rte, static_cast<uint16_t>(i + 1), 0, t.loc);
+                        te.name = re.names[i];
+                        if (re.t == range_entry::type::relation)
+                        {
+                            te.source_table = re.rel->id;
+                            te.source_column = static_cast<int16_t>(i + 1);
+                        }
+                        q->targets.push_back(std::move(te));
+                    }
+                    any = true;
+                }
+                if (!any && !rel.empty())
+                    return fail("42P01", "missing FROM-clause entry for table \"" + rel + "\"", t.loc);
+                if (!any && s.from.empty())
+                    return fail("42601", "SELECT * with no tables specified is not valid", t.loc);
+                continue;
+            }
+            target_entry te;
+            if (!expr(*t.value, sc, place::target, te.e))
+                return false;
+            // An unknown literal in the output is text, as Postgres resolves it there.
+            if (te.e->type.oid == types::unknown && !coerce(te.e, {types::text, -1}, cast_context::implicit, t.loc))
+                return false;
+            te.name = t.alias.empty() ? column_name(*t.value) : t.alias;
+            if (te.e->k == bound::kind::column)
+            {
+                const auto& col = static_cast<const bound::column&>(*te.e);
+                const range_entry& re = q->rtable[col.rte];
+                if (col.levels_up == 0 && re.t == range_entry::type::relation)
+                {
+                    te.source_table = re.rel->id;
+                    te.source_column = static_cast<int16_t>(col.attno);
+                }
+            }
+            q->targets.push_back(std::move(te));
+        }
+        // GROUP BY: an output name or ordinal, else an expression; ROLLUP, CUBE and GROUPING SETS as sets.
+        for (const ast::grouping& g : s.group_by)
+        {
+            if (g.t != ast::grouping::type::expr)
+                return fail("0A000", "ROLLUP, CUBE and GROUPING SETS are not supported yet", s.loc);
+            uint16_t at = 0;
+            if (!group_or_order_item(*g.e, *q, sc, place::group_by, at))
+                return false;
+            if (std::find(q->group_by.begin(), q->group_by.end(), at) == q->group_by.end())
+                q->group_by.push_back(at);
+        }
+        if (s.having && (!expr(*s.having, sc, place::having, q->having) || !boolean(q->having, "HAVING", s.having->loc)))
+            return false;
+    }
+    // ORDER BY: an output name or ordinal, else an expression (added as a junk target).
+    for (const ast::sort_by& o : s.order_by)
+    {
+        uint16_t at = 0;
+        if (!group_or_order_item(*o.e, *q, sc, place::order_by, at))
+            return false;
+        order_key k;
+        k.target = at;
+        k.desc = o.d == ast::sort_by::dir::desc;
+        k.nulls_first = o.n == ast::sort_by::nulls::none ? k.desc : o.n == ast::sort_by::nulls::first;
+        k.cmp = ordering(q->targets[at].e->type.oid, o.d == ast::sort_by::dir::using_ ? o.using_op : std::string_view(),
+                         o.e->loc);
+        if (!k.cmp)
+            return false;
+        if (q->set_op && q->targets[at].junk)
+            return fail("0A000", "ORDER BY on a UNION/INTERSECT/EXCEPT result must be on one of the result columns",
+                        o.e->loc);
+        q->order_by.push_back(k);
+    }
+    // DISTINCT and DISTINCT ON.
+    if (s.dist == ast::select_stmt::distinct::distinct)
+    {
+        q->distinct = true;
+        for (const order_key& k : q->order_by)
+            if (q->targets[k.target].junk)
+                return fail("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                            s.order_by[&k - q->order_by.data()].e->loc);
+    }
+    else if (s.dist == ast::select_stmt::distinct::on)
+    {
+        q->distinct = true;
+        for (const auto& e : s.distinct_on)
+        {
+            uint16_t at = 0;
+            if (!group_or_order_item(*e, *q, sc, place::order_by, at))
+                return false;
+            order_key k;
+            k.target = at;
+            k.cmp = ordering(q->targets[at].e->type.oid, {}, e->loc);
+            if (!k.cmp)
+                return false;
+            q->distinct_on.push_back(k);
+        }
+    }
+    // LIMIT and OFFSET as int8, no column of the query allowed.
+    if (s.limit)
+    {
+        scope none;
+        none.q = q.get();
+        none.outer = outer;
+        if (!expr(*s.limit, none, place::limit, q->limit) ||
+            !coerce(q->limit, {types::int8, -1}, cast_context::assignment, s.limit->loc))
+            return false;
+        q->with_ties = s.fetch_with_ties;
+    }
+    if (s.offset)
+    {
+        scope none;
+        none.q = q.get();
+        none.outer = outer;
+        if (!expr(*s.offset, none, place::limit, q->offset) ||
+            !coerce(q->offset, {types::int8, -1}, cast_context::assignment, s.offset->loc))
+            return false;
+    }
+    // FOR UPDATE / SHARE.
+    for (const ast::locking& l : s.locks)
+    {
+        if (q->has_aggregates || !q->group_by.empty() || q->distinct || q->set_op)
+            return fail("0A000", "FOR UPDATE is not allowed with aggregates, GROUP BY, DISTINCT or set operations", s.loc);
+        for (uint16_t i = 0; i < q->rtable.size(); ++i)
+        {
+            const range_entry& re = q->rtable[i];
+            if (re.t != range_entry::type::relation)
+                continue;
+            bool named = l.of.empty();
+            for (const ast::qname& n : l.of)
+                named |= n.last() == re.alias;
+            if (named)
+            {
+                q->locks.push_back({i, l.s, l.w});
+                q->rtable[i].required_rights |= acl_update;
+            }
+        }
+    }
+    // Windows: each OVER of this level becomes a clause (a named one refined by its reference).
+    for (const ast::window_def* w : m_pending_windows)
+    {
+        const ast::window_def* base = w;
+        if (!w->ref.empty())
+        {
+            base = nullptr;
+            for (const ast::window_def& d : s.windows)
+                if (d.name == w->ref)
+                    base = &d;
+            if (!base)
+                return fail("42704", "window \"" + w->ref + "\" does not exist", s.loc);
+        }
+        window_clause wc;
+        for (const auto& pe : (w->partition.empty() ? base->partition : w->partition))
+        {
+            uint16_t at = 0;
+            if (!group_or_order_item(*pe, *q, sc, place::order_by, at))
+                return false;
+            wc.partition.push_back(at);
+        }
+        for (const ast::sort_by& o : (w->order.empty() ? base->order : w->order))
+        {
+            uint16_t at = 0;
+            if (!group_or_order_item(*o.e, *q, sc, place::order_by, at))
+                return false;
+            order_key k;
+            k.target = at;
+            k.desc = o.d == ast::sort_by::dir::desc;
+            k.nulls_first = o.n == ast::sort_by::nulls::none ? k.desc : o.n == ast::sort_by::nulls::first;
+            k.cmp = ordering(q->targets[at].e->type.oid, {}, o.e->loc);
+            if (!k.cmp)
+                return false;
+            wc.order.push_back(k);
+        }
+        const ast::window_def& fr = w->mode != ast::window_def::frame::none ? *w : *base;
+        wc.mode = fr.mode;
+        wc.start = fr.mode == ast::window_def::frame::none ? ast::frame_bound::type::unbounded_preceding : fr.start.t;
+        wc.end = fr.mode == ast::window_def::frame::none ? ast::frame_bound::type::current_row
+                 : fr.has_end ? fr.end.t : ast::frame_bound::type::current_row;
+        wc.excl = fr.excl;
+        for (auto [src, dst] : {std::pair{&fr.start, &wc.start_offset}, std::pair{&fr.end, &wc.end_offset}})
+            if (src->offset)
+            {
+                scope none;
+                none.q = q.get();
+                none.outer = outer;
+                if (!expr(*src->offset, none, place::limit, *dst))
+                    return false;
+            }
+        q->windows.push_back(std::move(wc));
+    }
+    // A query with aggregates or GROUP BY: every column outside an aggregate is grouped, or its table's primary key
+    // is (Postgres' functional dependency).
+    if (q->has_aggregates || !q->group_by.empty() || q->having)
+    {
+        std::set<std::pair<uint16_t, uint16_t>> grouped_cols;
+        std::set<uint16_t> grouped_by_pk;
+        for (const uint16_t g : q->group_by)
+            if (q->targets[g].e->k == bound::kind::column)
+            {
+                const auto& c = static_cast<const bound::column&>(*q->targets[g].e);
+                if (c.levels_up == 0)
+                    grouped_cols.insert({c.rte, c.attno});
+            }
+        for (uint16_t i = 0; i < q->rtable.size(); ++i)
+            if (const range_entry& re = q->rtable[i]; re.t == range_entry::type::relation && re.rel)
+                if (const index_desc* pk = re.rel->primary())
+                {
+                    bool all = true;
+                    for (const int16_t a : pk->columns)
+                        all &= a > 0 && grouped_cols.count({i, static_cast<uint16_t>(a)}) > 0;
+                    if (all)
+                        grouped_by_pk.insert(i);
+                }
+        const auto check = [&](bound::expr& e, ast::loc_t loc) {
+            bool ok = true;
+            std::string bad;
+            // A grouped expression stands for itself; below it nothing more is looked at.
+            std::function<void(bound::expr&)> visit = [&](bound::expr& x) {
+                if (!ok)
+                    return;
+                for (const uint16_t g : q->group_by)
+                    if (same(x, *q->targets[g].e))
+                        return;
+                if (x.k == bound::kind::aggregate || x.k == bound::kind::window || x.k == bound::kind::sublink)
+                    return;
+                if (x.k == bound::kind::column)
+                {
+                    const auto& c = static_cast<const bound::column&>(x);
+                    if (c.levels_up == 0 && !grouped_cols.count({c.rte, c.attno}) && !grouped_by_pk.count(c.rte))
+                    {
+                        ok = false;
+                        bad = q->rtable[c.rte].alias + "." + q->rtable[c.rte].names[c.attno - 1];
+                    }
+                    return;
+                }
+                walk(x, [&](bound::expr& y) {
+                    if (&y != &x)
+                        visit(y);
+                });
+            };
+            visit(e);
+            if (!ok)
+                fail("42803", "column \"" + bad + "\" must appear in the GROUP BY clause or be used in an aggregate function",
+                     loc);
+            return ok;
+        };
+        for (target_entry& t : q->targets)
+            if (!check(*t.e, t.e->loc))
+                return false;
+        if (q->having && !check(*q->having, q->having->loc))
+            return false;
+    }
+    if (m_err.sqlstate.empty() && !outer)
+        q->param_types = m_params;
+    out = std::move(q);
+    return m_err.sqlstate.empty();
+}
+
+// GROUP BY's and ORDER BY's item: an output column by its number or its name (ORDER BY's bare name, GROUP BY's when
+// no input column has it), else an expression over the input.
+bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out)
+{
+    if (e.kind == ast::expr_kind::constant && static_cast<const ast::constant&>(e).t == ast::constant::type::integer)
+    {
+        const long n = std::stol(static_cast<const ast::constant&>(e).value);
+        size_t seen = 0;
+        for (size_t i = 0; i < q.targets.size(); ++i)
+            if (!q.targets[i].junk && ++seen == static_cast<size_t>(n))
+                return out = static_cast<uint16_t>(i), true;
+        return fail("42P10", std::string(p == place::group_by ? "GROUP BY" : "ORDER BY") + " position " +
+                                 std::to_string(n) + " is not in select list", e.loc);
+    }
+    if (e.kind == ast::expr_kind::column)
+    {
+        const auto& c = static_cast<const ast::column_ref&>(e);
+        if (c.fields.size() == 1)
+        {
+            int match = -1;
+            for (size_t i = 0; i < q.targets.size(); ++i)
+                if (!q.targets[i].junk && q.targets[i].name == c.fields[0])
+                {
+                    if (match >= 0 && !same(*q.targets[static_cast<size_t>(match)].e, *q.targets[i].e))
+                    {
+                        if (p == place::order_by)
+                            return fail("42702", "ORDER BY \"" + c.fields[0] + "\" is ambiguous", e.loc);
+                    }
+                    else if (match < 0)
+                        match = static_cast<int>(i);
+                }
+            // ORDER BY prefers the output name; GROUP BY an input column of the name first.
+            if (match >= 0 && p == place::order_by)
+                return out = static_cast<uint16_t>(match), true;
+            if (match >= 0 && p == place::group_by)
+            {
+                bound::expr_ptr probe;
+                bind_error saved = m_err;
+                if (!column_ref(c, sc, p, probe))
+                {
+                    m_err = saved;
+                    return out = static_cast<uint16_t>(match), true;
+                }
+                return out = target_of(q, std::move(probe), c.fields[0]), true;
+            }
+        }
+    }
+    bound::expr_ptr b;
+    if (!expr(e, sc, p == place::group_by ? place::group_by : place::order_by, b))
+        return false;
+    if (b->type.oid == types::unknown && !coerce(b, {types::text, -1}, cast_context::implicit, e.loc))
+        return false;
+    out = target_of(q, std::move(b), column_name(e));
+    return true;
+}
+
+// ── INSERT, UPDATE, DELETE ──────────────────────────────────────────────────
+
+namespace
+{
+
+const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared_ptr<const relation_desc>& keep)
+{
+    const relation_desc* r = nullptr;
+    if (n.parts.size() == 1)
+        r = b.cx().catalog->resolve(n.last(), b.cx().search_path);
+    else if (n.parts.size() == 2)
+    {
+        if (const schema_desc* s = b.cx().catalog->schema(n.parts[0]))
+            r = b.cx().catalog->relation(s->id, n.last());
+    }
+    if (!r)
+    {
+        b.fail("42P01", "relation \"" + n.last() + "\" does not exist", n.loc);
+        return nullptr;
+    }
+    if (r->k != relation_desc::kind::table)
+    {
+        b.fail("42809", "cannot change relation \"" + r->name + "\"", n.loc);
+        return nullptr;
+    }
+    for (const auto& sp : b.cx().catalog->relations())
+        if (sp.get() == r)
+            keep = sp;
+    return r;
+}
+
+}   // namespace
+
+bool binder::returning(const ast::returning_list& rl, query& q, scope& sc)
+{
+    for (const ast::target& t : rl.targets)
+    {
+        const auto* c = t.value->kind == ast::expr_kind::column ? static_cast<const ast::column_ref*>(t.value.get())
+                                                                 : nullptr;
+        if ((c && !c->fields.empty() && c->fields.back() == "*") || t.value->kind == ast::expr_kind::star)
+        {
+            const range_entry& re = q.rtable[q.result_rte];
+            for (size_t i = 0; i < re.names.size(); ++i)
+                if (!re.names[i].empty())
+                {
+                    target_entry te;
+                    te.e = column_of(q, q.result_rte, static_cast<uint16_t>(i + 1), 0, t.loc);
+                    te.name = re.names[i];
+                    te.source_table = re.rel->id;
+                    te.source_column = static_cast<int16_t>(i + 1);
+                    q.returning.push_back(std::move(te));
+                }
+            continue;
+        }
+        target_entry te;
+        if (!expr(*t.value, sc, place::returning, te.e))
+            return false;
+        if (te.e->type.oid == types::unknown && !coerce(te.e, {types::text, -1}, cast_context::implicit, t.loc))
+            return false;
+        te.name = t.alias.empty() ? column_name(*t.value) : t.alias;
+        q.returning.push_back(std::move(te));
+    }
+    return true;
+}
+
+bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
+{
+    auto q = std::make_unique<query>();
+    q->cmd = query::command::insert;
+    scope sc;
+    sc.q = q.get();
+    std::shared_ptr<const relation_desc> rel;
+    const relation_desc* r = target_relation(*this, s.table, rel);
+    if (!r)
+        return false;
+    range_entry target;
+    target.t = range_entry::type::relation;
+    target.rel = rel;
+    target.alias = s.alias.empty() ? r->name : s.alias;
+    target.in_from = false;
+    target.required_rights = acl_insert;
+    relation_columns(*r, target);
+    q->result_rte = 0;
+    q->rtable.push_back(std::move(target));
+    // The columns given, or all live ones in order.
+    if (s.columns.empty())
+    {
+        for (size_t i = 0; i < r->columns.size(); ++i)
+            if (!r->columns[i].dropped)
+                q->insert_columns.push_back(static_cast<uint16_t>(i));
+    }
+    else
+        for (const std::string& c : s.columns)
+        {
+            int at = -1;
+            for (size_t i = 0; i < r->columns.size(); ++i)
+                if (!r->columns[i].dropped && r->columns[i].name == c)
+                    at = static_cast<int>(i);
+            if (at < 0)
+                return fail("42703", "column \"" + c + "\" of relation \"" + r->name + "\" does not exist", s.loc);
+            if (std::find(q->insert_columns.begin(), q->insert_columns.end(), static_cast<uint16_t>(at)) !=
+                q->insert_columns.end())
+                return fail("42701", "column \"" + c + "\" specified more than once", s.loc);
+            q->insert_columns.push_back(static_cast<uint16_t>(at));
+        }
+    // The source: VALUES rows coerced to the columns, or a query whose targets are.
+    if (s.default_values)
+        q->insert_columns.clear();
+    else if (s.source)
+    {
+        if (s.source->t == ast::select_stmt::type::values && !s.source->with && s.source->order_by.empty() &&
+            !s.source->limit)
+        {
+            range_entry e;
+            e.t = range_entry::type::values;
+            e.alias = "*VALUES*";
+            for (const auto& row : s.source->values)
+            {
+                if (row.size() > q->insert_columns.size())
+                    return fail("42601", "INSERT has more expressions than target columns", s.loc);
+                if (row.size() < q->insert_columns.size())
+                    return fail("42601", "INSERT has more target columns than expressions", s.loc);
+                std::vector<bound::expr_ptr> brow;
+                for (size_t i = 0; i < row.size(); ++i)
+                {
+                    bound::expr_ptr b;
+                    if (!expr(*row[i], sc, place::values, b))
+                        return false;
+                    const column_desc& col = r->columns[q->insert_columns[i]];
+                    if (b->k != bound::kind::default_)
+                    {
+                        if (col.ident == column_desc::identity::always &&
+                            s.over != ast::insert_statement::overriding::system)
+                            return fail("428C9", "cannot insert a non-DEFAULT value into column \"" + col.name + "\"",
+                                        row[i]->loc, "Use OVERRIDING SYSTEM VALUE to override.");
+                        if (col.generated_sql)
+                            return fail("428C9", "cannot insert a non-DEFAULT value into column \"" + col.name + "\"",
+                                        row[i]->loc, "Column \"" + col.name + "\" is a generated column.");
+                        if (!coerce(b, col.type, cast_context::assignment, row[i]->loc))
+                            return false;
+                    }
+                    else
+                        b->type = col.type;
+                    brow.push_back(std::move(b));
+                }
+                e.values.push_back(std::move(brow));
+            }
+            for (const uint16_t c : q->insert_columns)
+            {
+                e.names.push_back(r->columns[c].name);
+                e.types.push_back(r->columns[c].type);
+            }
+            const uint16_t rte = static_cast<uint16_t>(q->rtable.size());
+            q->rtable.push_back(std::move(e));
+            q->from.items.push_back(rte);
+            for (size_t i = 0; i < q->insert_columns.size(); ++i)
+            {
+                target_entry t;
+                t.e = column_of(*q, rte, static_cast<uint16_t>(i + 1), 0, s.loc);
+                t.name = r->columns[q->insert_columns[i]].name;
+                q->targets.push_back(std::move(t));
+            }
+        }
+        else
+        {
+            range_entry e;
+            e.t = range_entry::type::subquery;
+            e.alias = "*SELECT*";
+            if (!select(*s.source, nullptr, e.sub))
+                return false;
+            std::vector<target_entry*> ts;
+            for (auto& t : e.sub->targets)
+                if (!t.junk)
+                    ts.push_back(&t);
+            if (ts.size() > q->insert_columns.size())
+                return fail("42601", "INSERT has more expressions than target columns", s.loc);
+            if (ts.size() < q->insert_columns.size())
+                return fail("42601", "INSERT has more target columns than expressions", s.loc);
+            for (size_t i = 0; i < ts.size(); ++i)
+            {
+                const column_desc& col = r->columns[q->insert_columns[i]];
+                if (!coerce(ts[i]->e, col.type, cast_context::assignment, s.loc))
+                    return false;
+                e.names.push_back(col.name);
+                e.types.push_back(col.type);
+            }
+            const uint16_t rte = static_cast<uint16_t>(q->rtable.size());
+            q->rtable.push_back(std::move(e));
+            q->from.items.push_back(rte);
+            for (size_t i = 0; i < ts.size(); ++i)
+            {
+                target_entry t;
+                t.e = column_of(*q, rte, static_cast<uint16_t>(i + 1), 0, s.loc);
+                t.name = q->rtable[rte].names[i];
+                q->targets.push_back(std::move(t));
+            }
+        }
+    }
+    // ON CONFLICT: the arbiter is the unique index whose columns are the target's, or the constraint named.
+    if (s.conflict)
+    {
+        conflict_clause cc;
+        if (!s.conflict->constraint.empty())
+        {
+            bool found = false;
+            for (const constraint_desc& c : r->constraints)
+                if (c.name == s.conflict->constraint && (c.k == constraint_desc::kind::unique ||
+                                                         c.k == constraint_desc::kind::primary))
+                {
+                    for (size_t i = 0; i < r->indexes.size(); ++i)
+                        if (r->indexes[i].id == c.index)
+                            cc.arbiter = r->indexes[i].primary ? -1 : static_cast<int>(i);
+                    found = true;
+                }
+            if (!found)
+                return fail("42704", "constraint \"" + s.conflict->constraint + "\" for table \"" + r->name +
+                                         "\" does not exist", s.loc);
+        }
+        else if (!s.conflict->target.empty())
+        {
+            std::set<int16_t> want;
+            for (const ast::index_elem& ie : s.conflict->target)
+            {
+                const column_desc* c = ie.column.empty() ? nullptr : r->column(ie.column);
+                if (!c)
+                    return fail("42703", "column \"" + ie.column + "\" does not exist", s.loc);
+                want.insert(c->attnum);
+            }
+            bool found = false;
+            for (size_t i = 0; i < r->indexes.size() && !found; ++i)
+            {
+                const index_desc& x = r->indexes[i];
+                if (!x.unique || x.where_sql)
+                    continue;
+                std::set<int16_t> have(x.columns.begin(), x.columns.end());
+                if (have == want)
+                {
+                    cc.arbiter = x.primary ? -1 : static_cast<int>(i);
+                    found = true;
+                }
+            }
+            if (!found)
+                return fail("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification",
+                            s.loc);
+        }
+        else if (s.conflict->do_update)
+            return fail("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name", s.loc,
+                        "For example, ON CONFLICT (column_name).");
+        cc.do_update = s.conflict->do_update;
+        if (cc.do_update)
+        {
+            // EXCLUDED is the row that was proposed, a range entry of the target's columns.
+            range_entry ex;
+            ex.t = range_entry::type::relation;
+            ex.rel = rel;
+            ex.alias = "excluded";
+            ex.in_from = false;
+            relation_columns(*r, ex);
+            cc.excluded = static_cast<uint16_t>(q->rtable.size());
+            q->rtable.push_back(std::move(ex));
+            q->rtable[0].required_rights |= acl_update;
+            scope us;
+            us.q = q.get();
+            us.names = {{0, true, true}, {cc.excluded, true, false}};
+            for (const ast::set_clause& sc2 : s.conflict->set)
+            {
+                if (sc2.columns.size() != 1)
+                    return fail("0A000", "multiple-column SET in ON CONFLICT is not supported yet", sc2.loc);
+                const column_desc* c = r->column(sc2.columns[0]);
+                if (!c)
+                    return fail("42703", "column \"" + sc2.columns[0] + "\" of relation \"" + r->name + "\" does not exist",
+                                sc2.loc);
+                bound::expr_ptr v;
+                if (!expr(*sc2.value, us, place::set, v))
+                    return false;
+                if (v->k == bound::kind::default_)
+                    v->type = c->type;
+                else if (!coerce(v, c->type, cast_context::assignment, sc2.loc))
+                    return false;
+                cc.set.emplace_back(static_cast<uint16_t>(c->attnum - 1), std::move(v));
+            }
+            if (s.conflict->where && (!expr(*s.conflict->where, us, place::conflict, cc.where) ||
+                                      !boolean(cc.where, "WHERE", s.conflict->where->loc)))
+                return false;
+        }
+        q->on_conflict = std::move(cc);
+    }
+    sc.names = {{0, true, true}};
+    if (!s.returning.targets.empty())
+    {
+        q->rtable[0].required_rights |= acl_select;
+        if (!returning(s.returning, *q, sc))
+            return false;
+    }
+    q->param_types = m_params;
+    out = std::move(q);
+    return true;
+}
+
+bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out)
+{
+    if (!s.current_of.empty())
+        return fail("0A000", "WHERE CURRENT OF is not supported", s.loc);
+    auto q = std::make_unique<query>();
+    q->cmd = query::command::update;
+    scope sc;
+    sc.q = q.get();
+    std::shared_ptr<const relation_desc> rel;
+    const relation_desc* r = target_relation(*this, s.table, rel);
+    if (!r)
+        return false;
+    range_entry target;
+    target.t = range_entry::type::relation;
+    target.rel = rel;
+    target.alias = s.alias.empty() ? r->name : s.alias;
+    target.required_rights = acl_update;
+    relation_columns(*r, target);
+    q->rtable.push_back(std::move(target));
+    q->result_rte = 0;
+    q->from.items.push_back(0);
+    sc.names.push_back({0, true, true});
+    from_binder fb{*this, sc, *q};
+    for (const auto& f : s.from)
+    {
+        std::vector<visible> names;
+        uint16_t rte = 0;
+        if (!fb.item(*f, names, rte))
+            return false;
+        sc.names.insert(sc.names.end(), names.begin(), names.end());
+        q->from.items.push_back(rte);
+    }
+    for (const ast::set_clause& c : s.set)
+    {
+        if (c.columns.size() != 1)
+            return fail("0A000", "multiple-column SET is not supported yet", c.loc);
+        const column_desc* col = r->column(c.columns[0]);
+        if (!col)
+            return fail("42703", "column \"" + c.columns[0] + "\" of relation \"" + r->name + "\" does not exist", c.loc);
+        if (col->generated_sql)
+            return fail("428C9", "column \"" + col->name + "\" can only be updated to DEFAULT", c.loc,
+                        "Column \"" + col->name + "\" is a generated column.");
+        bound::expr_ptr v;
+        if (!expr(*c.value, sc, place::set, v))
+            return false;
+        if (v->k == bound::kind::default_)
+            v->type = col->type;
+        else if (!coerce(v, col->type, cast_context::assignment, c.loc))
+            return false;
+        for (const auto& [a, x] : q->set)
+            if (a == col->attnum - 1)
+                return fail("42601", "multiple assignments to same column \"" + col->name + "\"", c.loc);
+        q->set.emplace_back(static_cast<uint16_t>(col->attnum - 1), std::move(v));
+    }
+    if (s.where)
+    {
+        if (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc))
+            return false;
+        q->rtable[0].required_rights |= acl_select;
+    }
+    if (!s.returning.targets.empty())
+    {
+        q->rtable[0].required_rights |= acl_select;
+        if (!returning(s.returning, *q, sc))
+            return false;
+    }
+    q->param_types = m_params;
+    out = std::move(q);
+    return true;
+}
+
+bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out)
+{
+    if (!s.current_of.empty())
+        return fail("0A000", "WHERE CURRENT OF is not supported", s.loc);
+    auto q = std::make_unique<query>();
+    q->cmd = query::command::delete_;
+    scope sc;
+    sc.q = q.get();
+    std::shared_ptr<const relation_desc> rel;
+    const relation_desc* r = target_relation(*this, s.table, rel);
+    if (!r)
+        return false;
+    range_entry target;
+    target.t = range_entry::type::relation;
+    target.rel = rel;
+    target.alias = s.alias.empty() ? r->name : s.alias;
+    target.required_rights = acl_delete;
+    relation_columns(*r, target);
+    q->rtable.push_back(std::move(target));
+    q->result_rte = 0;
+    q->from.items.push_back(0);
+    sc.names.push_back({0, true, true});
+    from_binder fb{*this, sc, *q};
+    for (const auto& f : s.using_)
+    {
+        std::vector<visible> names;
+        uint16_t rte = 0;
+        if (!fb.item(*f, names, rte))
+            return false;
+        sc.names.insert(sc.names.end(), names.begin(), names.end());
+        q->from.items.push_back(rte);
+    }
+    if (s.where)
+    {
+        if (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc))
+            return false;
+        q->rtable[0].required_rights |= acl_select;
+    }
+    if (!s.returning.targets.empty())
+    {
+        q->rtable[0].required_rights |= acl_select;
+        if (!returning(s.returning, *q, sc))
+            return false;
+    }
+    q->param_types = m_params;
+    out = std::move(q);
+    return true;
+}
+
+// ── rights ──────────────────────────────────────────────────────────────────
+
+bool binder::check_rights(const query& q)
+{
+    if (m_cx.superuser)
+        return true;
+    for (const range_entry& e : q.rtable)
+    {
+        if (e.t == range_entry::type::relation && e.rel && e.required_rights && e.rel->owner != m_cx.user)
+        {
+            uint32_t have = 0;
+            for (const privilege_desc* p : m_cx.catalog->privileges(e.rel->id))
+                if (p->grantee == m_cx.user || p->grantee.empty())
+                    have |= p->rights;
+            if ((have & e.required_rights) != e.required_rights)
+                return fail("42501", "permission denied for table " + e.rel->name, 0);
+        }
+        if (e.sub && !check_rights(*e.sub))
+            return false;
+    }
+    for (const cte_entry& c : q.ctes)
+        if (!check_rights(*c.q))
+            return false;
+    if (q.set_left && (!check_rights(*q.set_left) || !check_rights(*q.set_right)))
+        return false;
+    return true;
+}
+
+}   // namespace detail
+
+bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
+                     std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err)
+{
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    const std::string text = "SELECT " + std::string(sql);
+    if (!ast::parse(text, stmts, pe) || stmts.size() != 1 || stmts[0]->kind != ast::stmt_kind::select)
+    {
+        err.sqlstate = "XX000";
+        err.message = "the catalog's expression does not parse: " + std::string(sql);
+        return false;
+    }
+    const auto& sel = *static_cast<const ast::select_statement&>(*stmts[0]).select;
+    if (sel.targets.size() != 1)
+    {
+        err.sqlstate = "XX000";
+        err.message = "the catalog's expression is not one expression: " + std::string(sql);
+        return false;
+    }
+    detail::binder b(cx, err);
+    query q;
+    detail::scope sc;
+    sc.q = &q;
+    if (rel)
+    {
+        range_entry e;
+        e.t = range_entry::type::relation;
+        e.rel = rel;
+        e.alias = rel->name;
+        for (const column_desc& c : rel->columns)
+        {
+            e.names.push_back(c.dropped ? std::string() : c.name);
+            e.types.push_back(c.type);
+        }
+        q.rtable.push_back(std::move(e));
+        sc.names.push_back({0, true, true});
+    }
+    if (!b.expr(*sel.targets[0].value, sc, detail::place::check, out))
+        return false;
+    if (want)
+        return b.coerce(out, *want, cast_context::assignment, 0);
+    if (out->type.oid == types::unknown)
+        return b.coerce(out, {types::text, -1}, cast_context::implicit, 0);
+    return true;
+}
+
+bool bind(const ast::statement& s, const bind_context& cx, std::unique_ptr<query>& out, bind_error& err)
+{
+    detail::binder b(cx, err);
+    bool ok = false;
+    switch (s.kind)
+    {
+    case ast::stmt_kind::select:
+        ok = b.select(*static_cast<const ast::select_statement&>(s).select, nullptr, out);
+        break;
+    case ast::stmt_kind::insert:
+        ok = b.insert(static_cast<const ast::insert_statement&>(s), out);
+        break;
+    case ast::stmt_kind::update:
+        ok = b.update(static_cast<const ast::update_statement&>(s), out);
+        break;
+    case ast::stmt_kind::delete_:
+        ok = b.remove(static_cast<const ast::delete_statement&>(s), out);
+        break;
+    default:
+        err.sqlstate = "XX000";
+        err.message = "the binder takes SELECT, INSERT, UPDATE and DELETE";
+        return false;
+    }
+    if (ok)
+        out->param_types = b.m_params;
+    return ok && b.check_rights(*out);
+}
+
+}   // namespace socketley::sql::db

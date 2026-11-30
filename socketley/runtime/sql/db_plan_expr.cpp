@@ -1,0 +1,490 @@
+// The planner's expression compiler: a bound expression into a db_exec program over a node's input columns, the outer
+// row and the statement's parameters.  AND, OR, CASE and COALESCE compute a later argument only on the rows where it
+// decides, through the mask stack, as Postgres' short-circuit evaluation does.
+#include <deque>
+#include <map>
+#include <mutex>
+
+#include "db_plan_internal.h"
+
+namespace socketley::sql::db::detail
+{
+
+const resolved* intern(const func_info* f, type_ref result)
+{
+    // The programs point at these for as long as the process lives; there are as many as functions and result types.
+    static std::mutex mu;
+    static std::deque<resolved> kept;
+    static std::map<std::pair<const func_info*, std::pair<type_oid, int32_t>>, const resolved*> index;
+    std::lock_guard g(mu);
+    const auto key = std::make_pair(f, std::make_pair(result.oid, result.typmod));
+    if (const auto it = index.find(key); it != index.end())
+        return it->second;
+    resolved r;
+    r.func = f;
+    r.result = result;
+    kept.push_back(std::move(r));
+    index[key] = &kept.back();
+    return &kept.back();
+}
+
+reg compiler::new_reg(type_ref t)
+{
+    m_p.regs.push_back(t);
+    return static_cast<reg>(m_p.regs.size() - 1);
+}
+
+reg compiler::emit(instruction i)
+{
+    m_p.code.push_back(std::move(i));
+    return m_p.code.back().a;
+}
+
+bool compiler::fail(std::string_view sqlstate, std::string message, ast::loc_t loc)
+{
+    m_err.sqlstate = std::string(sqlstate);
+    m_err.message = std::move(message);
+    m_err.position = loc ? loc + 1 : 0;
+    return false;
+}
+
+bool compiler::constant(const bound::constant& c, reg& out)
+{
+    type_ref t = c.type.oid == types::unknown ? type_ref{types::text, -1} : c.type;
+    datum d{};
+    bool null = c.null;
+    if (!null)
+    {
+        db_error e;
+        if (!from_text(t, c.text, m_p.constant_values, d, e, m_tz))
+            return fail(e.sqlstate.empty() ? "22P02" : e.sqlstate, e.message, c.loc);
+    }
+    m_p.constants.emplace_back(d, null);
+    instruction i;
+    i.op = opcode::constant;
+    i.a = new_reg(t);
+    i.b = static_cast<uint32_t>(m_p.constants.size() - 1);
+    i.type = t;
+    out = emit(std::move(i));
+    return true;
+}
+
+bool compiler::expr(const bound::expr& e, reg& out)
+{
+    // An expression a node below already computed (a group key, an aggregate, a window call) is that column.
+    for (const auto& [x, col] : m_l.computed)
+        if (same(*x, e))
+        {
+            instruction i;
+            i.op = opcode::column;
+            i.a = new_reg(e.type);
+            i.b = col;
+            i.type = e.type;
+            out = emit(std::move(i));
+            return true;
+        }
+    switch (e.k)
+    {
+    case bound::kind::column:
+    {
+        const auto& c = static_cast<const bound::column&>(e);
+        instruction i;
+        i.type = e.type;
+        i.a = new_reg(e.type);
+        if (c.levels_up == 0)
+        {
+            const auto it = m_l.cols.find({c.rte, c.attno});
+            if (it != m_l.cols.end())
+            {
+                i.op = opcode::column;
+                i.b = it->second;
+                out = emit(std::move(i));
+                return true;
+            }
+        }
+        const auto it = m_l.outer.find({static_cast<uint16_t>(c.levels_up), c.rte, c.attno});
+        if (it == m_l.outer.end())
+            return fail("XX000", "the planner lost a column of " + std::to_string(c.rte) + "." + std::to_string(c.attno),
+                        e.loc);
+        i.op = opcode::outer;
+        i.b = it->second;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::constant:
+        return constant(static_cast<const bound::constant&>(e), out);
+    case bound::kind::param:
+    {
+        instruction i;
+        i.op = opcode::param;
+        i.a = new_reg(e.type);
+        i.b = static_cast<uint32_t>(static_cast<const bound::param&>(e).number - 1);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::call:
+    {
+        const auto& c = static_cast<const bound::call&>(e);
+        instruction i;
+        i.op = opcode::call;
+        for (const auto& a : c.args)
+        {
+            reg r;
+            if (!expr(*a, r))
+                return false;
+            i.args.push_back(r);
+        }
+        i.func = intern(c.func, e.type);
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        if (c.func->vol == volatility::volatile_)
+            m_p.volatile_ = true;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::cast:
+    {
+        const auto& c = static_cast<const bound::cast&>(e);
+        reg r;
+        if (!expr(*c.arg, r))
+            return false;
+        instruction i;
+        i.op = opcode::cast;
+        i.b = r;
+        i.cast = c.how;
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::not_:
+    {
+        reg r;
+        if (!expr(*static_cast<const bound::list&>(e).args[0], r))
+            return false;
+        out = unary(opcode::not_, r, e.type);
+        return true;
+    }
+    case bound::kind::and_:
+    case bound::kind::or_:
+    {
+        // a AND b: b only where a is not false; a OR b: b only where a is not true; NULL takes part as SQL says.
+        const auto& l = static_cast<const bound::list&>(e);
+        reg acc;
+        if (!expr(*l.args[0], acc))
+            return false;
+        const bool is_and = e.k == bound::kind::and_;
+        for (size_t k = 1; k < l.args.size(); ++k)
+        {
+            const reg undecided = unary(is_and ? opcode::is_not_false : opcode::is_not_true, acc, {types::bool_, -1});
+            push(opcode::mask_true, undecided);
+            reg next;
+            if (!expr(*l.args[k], next))
+                return false;
+            const reg both = binary(is_and ? opcode::and_ : opcode::or_, acc, next, {types::bool_, -1});
+            choose(acc, both);
+            pop();
+        }
+        out = acc;
+        return true;
+    }
+    case bound::kind::case_:
+    {
+        // Each WHEN's rows take its result; the rows no WHEN took go on to the next, ELSE at the end.
+        const auto& c = static_cast<const bound::case_&>(e);
+        reg result;
+        if (!null_of(e.type, result))
+            return false;
+        size_t pushed = 0;
+        for (const auto& [w, t] : c.whens)
+        {
+            reg cond;
+            if (!expr(*w, cond))
+                return false;
+            push(opcode::mask_true, cond);
+            reg val;
+            if (!expr(*t, val))
+                return false;
+            choose(result, val);
+            pop();
+            push(opcode::mask_not_true, cond);
+            ++pushed;
+        }
+        if (c.otherwise)
+        {
+            reg val;
+            if (!expr(*c.otherwise, val))
+                return false;
+            choose(result, val);
+        }
+        for (size_t k = 0; k < pushed; ++k)
+            pop();
+        out = result;
+        return true;
+    }
+    case bound::kind::coalesce:
+    {
+        // The first argument not NULL: each later one only on the rows still NULL.
+        const auto& l = static_cast<const bound::list&>(e);
+        reg acc;
+        if (!expr(*l.args[0], acc))
+            return false;
+        for (size_t k = 1; k < l.args.size(); ++k)
+        {
+            push(opcode::mask_null, acc);
+            reg next;
+            if (!expr(*l.args[k], next))
+                return false;
+            choose(acc, next);
+        }
+        for (size_t k = 1; k < l.args.size(); ++k)
+            pop();
+        out = acc;
+        return true;
+    }
+    case bound::kind::nullif:
+    {
+        // NULLIF(a, b): NULL where a = b, else a.
+        const auto& l = static_cast<const bound::list&>(e);
+        reg a, b;
+        if (!expr(*l.args[0], a) || !expr(*l.args[1], b))
+            return false;
+        const reg eq = binary(opcode::eq, a, b, {types::bool_, -1}, l.args[0]->type);
+        reg null;
+        if (!null_of(e.type, null))
+            return false;
+        push(opcode::mask_true, eq);
+        choose(a, null);
+        pop();
+        out = a;
+        return true;
+    }
+    case bound::kind::greatest:
+    case bound::kind::least:
+    {
+        // NULLs are left out; the result is NULL only where all are.
+        const auto& l = static_cast<const bound::list&>(e);
+        reg acc;
+        if (!expr(*l.args[0], acc))
+            return false;
+        for (size_t k = 1; k < l.args.size(); ++k)
+        {
+            reg next;
+            if (!expr(*l.args[k], next))
+                return false;
+            // acc takes next where acc is NULL, or where next is not NULL and beats it.
+            push(opcode::mask_null, acc);
+            choose(acc, next);
+            pop();
+            const reg beats = binary(e.k == bound::kind::greatest ? opcode::gt : opcode::lt, next, acc,
+                                     {types::bool_, -1}, e.type);
+            push(opcode::mask_true, beats);
+            choose(acc, next);
+            pop();
+        }
+        out = acc;
+        return true;
+    }
+    case bound::kind::null_test:
+    case bound::kind::bool_test:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        reg r;
+        if (!expr(*t.arg, r))
+            return false;
+        opcode op = opcode::is_null;
+        if (e.k == bound::kind::null_test)
+            op = t.negated ? opcode::is_not_null : opcode::is_null;
+        else
+            switch (t.w)
+            {
+            case bound::test::what::true_: op = t.negated ? opcode::is_not_true : opcode::is_true; break;
+            case bound::test::what::false_: op = t.negated ? opcode::is_not_false : opcode::is_false; break;
+            default: op = t.negated ? opcode::is_not_unknown : opcode::is_unknown; break;
+            }
+        out = unary(op, r, e.type);
+        return true;
+    }
+    case bound::kind::distinct:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        reg a, b;
+        if (!expr(*t.arg, a) || !expr(*t.other, b))
+            return false;
+        instruction i;
+        i.op = t.negated ? opcode::is_not_distinct : opcode::is_distinct;
+        i.b = a;
+        i.c = b;
+        i.func = intern(t.cmp, {types::bool_, -1});
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::in_list:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        reg l;
+        if (!expr(*q.left, l))
+            return false;
+        instruction i;
+        i.op = opcode::in_list;
+        i.b = l;
+        for (const auto& x : q.items)
+        {
+            reg r;
+            if (!expr(*x, r))
+                return false;
+            i.args.push_back(r);
+        }
+        i.func = intern(q.cmp, {types::bool_, -1});
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        // NOT IN is <> ALL: the list compares with <>, and every item must hold.
+        if (q.all)
+            m_p.code.back().d = 1;
+        return true;
+    }
+    case bound::kind::any_all:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        reg l, a;
+        if (!expr(*q.left, l) || !expr(*q.array, a))
+            return false;
+        instruction i;
+        i.op = q.all ? opcode::all_op : opcode::any_op;
+        i.b = l;
+        i.c = a;
+        i.func = intern(q.cmp, {types::bool_, -1});
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::array:
+    {
+        const auto& l = static_cast<const bound::list&>(e);
+        instruction i;
+        i.op = opcode::array_build;
+        for (const auto& x : l.args)
+        {
+            reg r;
+            if (!expr(*x, r))
+                return false;
+            i.args.push_back(r);
+        }
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::subscript:
+    {
+        const auto& s = static_cast<const bound::subscript&>(e);
+        reg base, lo = 0, hi = 0;
+        if (!expr(*s.base, base))
+            return false;
+        if (s.ranges.empty() || !s.ranges[0].first)
+            return fail("0A000", "a slice without a lower bound is not supported yet", e.loc);
+        if (!expr(*s.ranges[0].first, lo))
+            return false;
+        const bool slice = s.ranges[0].second != nullptr;
+        if (slice && !expr(*s.ranges[0].second, hi))
+            return false;
+        instruction i;
+        i.op = opcode::subscript;
+        i.b = base;
+        i.c = lo;
+        i.d = slice ? hi : UINT32_MAX;
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
+    case bound::kind::sublink:
+        return m_sublink ? m_sublink(static_cast<const bound::sublink&>(e), *this, out)
+                         : fail("XX000", "a sublink where the planner takes none", e.loc);
+    case bound::kind::aggregate:
+    case bound::kind::window:
+        return fail("XX000", "an aggregate or window call the planner did not place below", e.loc);
+    case bound::kind::default_:
+        return fail("XX000", "a DEFAULT the planner did not replace", e.loc);
+    case bound::kind::row:
+    case bound::kind::field:
+        return fail("0A000", "row values are not supported here yet", e.loc);
+    }
+    return fail("XX000", "an expression the planner does not know", e.loc);
+}
+
+reg compiler::unary(opcode op, reg r, type_ref t)
+{
+    instruction i;
+    i.op = op;
+    i.b = r;
+    i.a = new_reg(t);
+    i.type = t;
+    return emit(std::move(i));
+}
+
+reg compiler::binary(opcode op, reg a, reg b, type_ref t, type_ref operand)
+{
+    instruction i;
+    i.op = op;
+    i.b = a;
+    i.c = b;
+    i.a = new_reg(t);
+    // The typed comparisons name their operands' type, which they compare by.
+    i.type = (op == opcode::eq || op == opcode::lt || op == opcode::gt) && operand.oid ? operand : t;
+    if (i.type.oid != t.oid)
+        m_p.regs.back() = t;
+    return emit(std::move(i));
+}
+
+bool compiler::null_of(type_ref t, reg& out)
+{
+    bound::constant c;
+    c.null = true;
+    c.type = t.oid == types::unknown ? type_ref{types::text, -1} : t;
+    return constant(c, out);
+}
+
+void compiler::push(opcode op, reg r)
+{
+    instruction i;
+    i.op = op;
+    i.a = r;
+    m_p.code.push_back(std::move(i));
+}
+
+void compiler::pop()
+{
+    instruction i;
+    i.op = opcode::mask_pop;
+    m_p.code.push_back(std::move(i));
+}
+
+void compiler::choose(reg into, reg from)
+{
+    instruction i;
+    i.op = opcode::choose;
+    i.a = into;
+    i.b = from;
+    m_p.code.push_back(std::move(i));
+}
+
+bool compile(const bound::expr& e, const layout& l, const plan_options& o, plan_error& err, program& out,
+             const compiler::sublink_fn& sublinks)
+{
+    out = program{};
+    compiler c(out, l, o.time_zone, err, sublinks);
+    reg r;
+    if (!c.expr(e, r))
+        return false;
+    out.result = r;
+    out.type = e.type.oid == types::unknown ? type_ref{types::text, -1} : e.type;
+    return true;
+}
+
+}   // namespace socketley::sql::db::detail

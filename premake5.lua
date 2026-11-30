@@ -1558,6 +1558,66 @@ project "test_sqldb_catalog"
 
 -- ─── A Postgres server of pg_server and the test engine, for test_sql_pg_clients.sh ───
 
+project "test_sqldb_plan"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        ".",
+        "thirdparty/doctest",
+        "thirdparty/sol2",
+        "thirdparty/luajit",
+        "socketley",
+        "sdk/include/linux"
+    }
+
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
+
+    files {
+        "test/unit/test_sqldb_plan.cpp",
+        "socketley/runtime/sql/db_bind.cpp",
+        "socketley/runtime/sql/db_bind_expr.cpp",
+        "socketley/runtime/sql/db_plan.cpp",
+        "socketley/runtime/sql/db_plan_expr.cpp",
+        "socketley/runtime/sql/db_catalog.cpp",
+        "socketley/runtime/sql/db_storage.cpp",
+        "socketley/runtime/sql/db_store.cpp",
+        "socketley/runtime/sql/db_buffer.cpp",
+        "socketley/runtime/sql/db_btree.cpp",
+        "socketley/runtime/sql/db_pages.cpp",
+        "socketley/runtime/sql/db_versions.cpp",
+        "socketley/runtime/sql/db_wal.cpp",
+        "socketley/runtime/sql/db_checkpoint.cpp",
+        "socketley/runtime/sql/db_keys.cpp",
+        "socketley/runtime/sql/db_numeric.cpp",
+        "socketley/runtime/sql/db_numeric_math.cpp",
+        "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_datetime.cpp",
+        "socketley/runtime/sql/db_funcs.cpp",
+        "socketley/shared/util/unicode.cpp",
+        "socketley/shared/util/regex.cpp",
+        "socketley/shared/sql/sql_parse.cpp",
+        "socketley/shared/sql/sql_deparse.cpp"
+    }
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
+-- ─── A Postgres server of pg_server and the test engine, for test_sql_pg_clients.sh ───
+
 project "test_sqldb_pages"
     kind "ConsoleApp"
     language "C++"
