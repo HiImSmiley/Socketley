@@ -629,3 +629,33 @@ TEST_CASE("regclass prints as regclassout: system relations by name, quoted, qua
     CHECK(f.run(s, "SELECT 's2.hidden'::regclass, 'hidden_a'::regclass").rows == rows{{"hidden", "hidden_a"}});
     CHECK(f.run(s, "SELECT 12345678::oid::regclass").rows == rows{{"12345678"}});
 }
+
+TEST_CASE("CREATE TABLE AS: the table from the query's columns and types, filled, its count as SELECT n")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE src (id int PRIMARY KEY, name varchar(20), n numeric(6, 2))").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO src VALUES (1, 'a', 1.5), (2, 'b', 2.25), (3, 'c', 3)").state.empty());
+    CHECK(f.run(s, "CREATE TABLE copy1 AS SELECT id, name, n * 2 AS doubled, 'x' AS lit FROM src WHERE id < 3")
+              .tags == std::vector<std::string>{"SELECT 2"});
+    CHECK(f.run(s, "SELECT id, name, doubled, lit FROM copy1 ORDER BY id").rows ==
+          rows{{"1", "a", "3.00", "x"}, {"2", "b", "4.50", "x"}});
+    CHECK(f.run(s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'copy1'::regclass "
+                   "AND attnum > 0 ORDER BY attnum")
+              .rows == rows{{"integer"}, {"character varying(20)"}, {"numeric"}, {"text"}});
+    CHECK(f.run(s, "CREATE TABLE copy2 (a, b) AS SELECT id, name FROM src WITH NO DATA").tags ==
+          std::vector<std::string>{"CREATE TABLE AS"});
+    CHECK(f.run(s, "SELECT count(*) FROM copy2").rows == rows{{"0"}});
+    CHECK(f.run(s, "SELECT a, b FROM copy2").cols == std::vector<std::string>{"a", "b"});
+    auto again = f.run(s, "CREATE TABLE IF NOT EXISTS copy1 AS SELECT 1");
+    CHECK(again.tags == std::vector<std::string>{"CREATE TABLE AS"});
+    CHECK(again.notices == std::vector<std::string>{"relation \"copy1\" already exists, skipping"});
+    CHECK(f.run(s, "CREATE TABLE copy1 AS SELECT 1").state == "42P07");
+    CHECK(f.run(s, "CREATE TEMP TABLE tmp AS SELECT generate_series(1, 4) AS g").tags ==
+          std::vector<std::string>{"SELECT 4"});
+    CHECK(f.run(s, "SELECT relpersistence, (SELECT count(*) FROM tmp) FROM pg_class WHERE relname = 'tmp'").rows ==
+          rows{{"t", "4"}});
+    CHECK(f.run(s, "CREATE TABLE bad (a, b, c) AS SELECT 1, 2").state == "42601");
+    CHECK(f.run(s, "CREATE TABLE bad2 AS SELECT * FROM nothing").state == "42P01");
+}

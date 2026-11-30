@@ -103,6 +103,10 @@ private:
     void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);
     // A statement of ours over the transaction (a constraint's check): `found` when it gives a row.
     void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);
+    // The same with its rows counted and its command tag, as the session's user unless `superuser`.
+    void run_internal_tag(const std::string& sql, bool superuser, std::function<void(db_error, uint64_t, std::string)> done);
+    // CREATE TABLE ... AS SELECT: the table made from the query's columns, then filled by it.
+    void run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done);
 
     // The transaction a statement runs in: the open one, or one begun for it (implicit).
     db_error ensure_txn();

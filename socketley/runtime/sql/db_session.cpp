@@ -1179,6 +1179,9 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         return done({}, d.name.empty() ? "DEALLOCATE ALL" : "DEALLOCATE");
     }
     default:
+        if (s.kind == K::create_table)
+            if (const auto& ct = static_cast<const ast::create_table_statement&>(s); ct.as_query || ct.as_execute)
+                return run_ctas(ct, std::move(done));
         if (is_ddl(s.kind))
             return run_ddl(s, std::move(done));
         return done(db_error{"0A000", "this statement is not supported yet"}, {});
@@ -2404,21 +2407,27 @@ void db_session::validate(const ddl_effect::validation& v, std::function<void(db
 
 void db_session::run_internal(const std::string& sql, std::function<void(db_error, bool)> done)
 {
+    run_internal_tag(sql, true, [done](db_error e, uint64_t rows, std::string) { done(e, rows > 0); });
+}
+
+void db_session::run_internal_tag(const std::string& sql, bool superuser,
+                                  std::function<void(db_error, uint64_t, std::string)> done)
+{
     std::vector<ast::statement_ptr> stmts;
     pg::sql_error perr;
     if (!parse_one(sql, stmts, perr) || stmts.size() != 1)
-        return done(db_error{"XX000", "an internal statement does not parse: " + perr.message}, false);
+        return done(db_error{"XX000", "an internal statement does not parse: " + perr.message}, 0, {});
     auto cat = catalog_for_statement();
     bind_context cx = binding(*cat);
-    cx.superuser = true;
+    cx.superuser = cx.superuser || superuser;
     auto p = std::make_shared<prepared>();
     bind_error be;
     if (!db::bind(*stmts[0], cx, p->q, be))
-        return done(failed(be), false);
+        return done(failed(be), 0, {});
     p->p = std::make_shared<plan>();
     plan_error pe;
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
-        return done(failed(pe), false);
+        return done(failed(pe), 0, {});
     p->made_at = cat.get();
     struct counting final : pg::result_sink
     {
@@ -2438,9 +2447,90 @@ void db_session::run_internal(const std::string& sql, std::function<void(db_erro
     auto c = std::make_shared<counting>();
     // The DDL's own run is saved: the check runs as a statement of its own and the DDL goes on after it.
     auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
-    run_query(p, {}, *c, false, 0, [this, c, saved, done, p](db_error e, std::string) {
+    run_query(p, {}, *c, false, 0, [this, c, saved, done, p](db_error e, std::string tag) {
         m_work = std::move(*saved);
-        done(e, c->rows > 0);
+        done(e, c->rows, std::move(tag));
+    });
+}
+
+void db_session::run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done)
+{
+    if (s.as_execute)
+        return done(db_error{"0A000", "CREATE TABLE AS EXECUTE is not supported yet"}, {});
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    // The query bound once for its columns: their names (or the ones the statement gives) and types make the table.
+    const std::string query_sql = ast::to_sql(*s.as_query);
+    std::vector<ast::statement_ptr> stmts;
+    pg::sql_error perr;
+    if (!parse_one(query_sql, stmts, perr) || stmts.size() != 1)
+        return done(db_error{"XX000", "CREATE TABLE AS: its query does not parse again: " + perr.message}, {});
+    auto cat = catalog_for_statement();
+    bind_context cx = binding(*cat);
+    std::unique_ptr<query> q;
+    bind_error be;
+    if (!db::bind(*stmts[0], cx, q, be))
+    {
+        db_error e = failed(be);
+        m_txn->abort_with(e);
+        return done(e, {});
+    }
+    std::string name;
+    for (size_t i = 0; i < s.name.parts.size(); ++i)
+        name += (i ? "." : "") + quote_identifier(s.name.parts[i]);
+    std::string cols;
+    size_t i = 0;
+    for (const target_entry& t : q->targets)
+    {
+        if (t.junk)
+            continue;
+        const std::string col = i < s.columns.size() ? s.columns[i].name : t.name;
+        // An untyped literal's column is text, as transformCreateTableAsStmt makes it.
+        const type_ref ty = t.e->type.oid == types::unknown ? type_ref{types::text, -1} : t.e->type;
+        cols += (i ? ", " : "") + quote_identifier(col) + " " + format_type(ty.oid, ty.typmod);
+        ++i;
+    }
+    if (s.columns.size() > i)
+        return done(db_error{"42601", "too many column names were specified"}, {});
+    using P = ast::create_table_statement::persistence;
+    using C = ast::create_table_statement::on_commit;
+    const std::string create = std::string("CREATE ") + (s.p == P::temp ? "TEMPORARY " : "") + "TABLE " +
+                               (s.if_not_exists ? "IF NOT EXISTS " : "") + name + " (" + cols + ")" +
+                               (s.commit == C::drop          ? " ON COMMIT DROP"
+                                : s.commit == C::delete_rows ? " ON COMMIT DELETE ROWS"
+                                : s.commit == C::preserve_rows ? " ON COMMIT PRESERVE ROWS"
+                                                               : "");
+    const auto before = catalog_for_statement();
+    const bool existed = s.if_not_exists && [&] {
+        bind_context b = binding(*before);
+        return s.name.parts.size() == 1 ? before->resolve(s.name.parts[0], b.search_path) != nullptr
+                                        : find_schema(b, s.name.parts[0]) &&
+                                              before->relation(find_schema(b, s.name.parts[0])->id, s.name.last());
+    }();
+    std::weak_ptr<bool> alive = m_alive;
+    const bool no_data = s.with_no_data;
+    run_ddl_text(create, [this, alive, existed, no_data, name, query_sql, done](db_error e) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return done(e, {});
+        if (existed)
+            return done({}, "CREATE TABLE AS");
+        if (no_data)
+            return done({}, "CREATE TABLE AS");
+        run_internal_tag("INSERT INTO " + name + " " + query_sql, false,
+                         [this, alive, done](db_error e2, uint64_t, std::string tag) {
+                             if (alive.expired())
+                                 return;
+                             if (!e2.sqlstate.empty())
+                             {
+                                 m_txn->abort_with(e2);
+                                 return done(e2, {});
+                             }
+                             // The count INSERT gives, as CREATE TABLE AS reports it: SELECT n.
+                             const size_t sp = tag.rfind(' ');
+                             done({}, "SELECT " + (sp == std::string::npos ? std::string("0") : tag.substr(sp + 1)));
+                         });
     });
 }
 
