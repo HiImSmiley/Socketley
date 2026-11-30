@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "db_catalog.h"
 #include "db_locks.h"
 #include "db_store.h"
 #include "db_txn.h"
@@ -375,6 +376,37 @@ struct target_table
     std::vector<bool> not_null;
     std::vector<std::string> names;                   // the columns', for the messages
     std::string relation;
+
+    // This table's foreign keys: a new or changed row's columns must be found in the referenced unique key (23503),
+    // at the statement's end, or at commit when deferred.
+    struct foreign_key
+    {
+        std::string name;
+        std::vector<uint16_t> columns;                // of this table, in the referenced key's order
+        tree_id ref_tree{0};                          // the referenced table's tree, or its unique index's
+        bool ref_primary{true};                       // ref_tree is the table's own (its primary key)
+        std::vector<type_ref> ref_types;              // the referenced key's columns
+        std::vector<bool> ref_desc;
+        bool match_full{false};                       // MATCH FULL: all columns NULL or none
+        bool deferrable{false}, initially_deferred{false};
+        std::string ref_relation;
+    };
+    std::vector<foreign_key> foreign_keys;
+    // The foreign keys of other tables that reference this one: what a delete, or an update of the referenced key,
+    // does to their rows.
+    struct referencing
+    {
+        std::string name;
+        std::vector<uint16_t> key;                    // this table's referenced columns
+        std::shared_ptr<target_table> child;          // the referencing table, for its follow-on changes
+        std::vector<uint16_t> child_columns;          // its foreign key's columns, in `key`'s order
+        tree_id child_index{0};                       // an index of the child over those columns, 0 for a scan
+        std::vector<type_ref> child_index_columns;    // that index's entry, then the child's primary key
+        fk_action on_delete{fk_action::no_action}, on_update{fk_action::no_action};
+        std::vector<uint16_t> set_columns;            // ON DELETE SET NULL (a): the columns it sets, empty for all
+        bool deferrable{false}, initially_deferred{false};
+    };
+    std::vector<referencing> referenced_by;
 };
 
 // insert: the child's rows (VALUES or a query) are the new rows' `columns`, the rest take `defaults`.  update: the
