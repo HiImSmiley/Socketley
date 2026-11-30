@@ -23,6 +23,23 @@ inline constexpr oid first_user_oid = 16384;
 inline constexpr oid pg_catalog_namespace = 11;
 inline constexpr oid public_namespace = 2200;
 
+// What ANALYZE found of a table (pg_statistic's figures): its rows, and per column the NULL share, the distinct
+// values, the most common values with their shares and a histogram's bounds over the rest, values in text form.
+struct table_stats
+{
+    double rows{-1};                       // -1: never analyzed
+    double pages{0};
+    struct column
+    {
+        double null_frac{0};
+        double distinct{0};                // n_distinct as Postgres keeps it: < 0 a fraction of the rows, 0 unknown
+        std::vector<std::string> common;   // most common values, their text forms
+        std::vector<double> common_freq;
+        std::vector<std::string> bounds;   // the histogram's bounds over the rest
+    };
+    std::vector<column> columns;           // per table column, dropped ones included
+};
+
 struct schema_desc
 {
     oid id{0};
@@ -159,6 +176,7 @@ public:
     std::vector<const relation_desc*> referencing(oid id) const;
     std::vector<const comment_desc*> comments(oid object) const;
     std::vector<const privilege_desc*> privileges(oid object) const;
+    const table_stats* statistics(oid relation) const;
 
     const std::vector<schema_desc>& schemas() const { return m_schemas; }
     const std::vector<std::shared_ptr<const relation_desc>>& relations() const { return m_relations; }
@@ -173,6 +191,7 @@ private:
     std::vector<enum_desc> m_enums;
     std::vector<comment_desc> m_comments;
     std::vector<privilege_desc> m_privileges;
+    std::unordered_map<oid, table_stats> m_stats;
     std::unordered_map<oid, size_t> m_by_oid;
     std::unordered_map<tree_id, size_t> m_by_tree;
     oid m_next_oid{first_user_oid};
@@ -208,6 +227,8 @@ public:
     static void put_enum(const enum_desc& d, std::vector<catalog_change>& out);
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);
     static void put_privilege(const privilege_desc& d, std::vector<catalog_change>& out);
+    // ANALYZE's figures of a relation; rows < 0 deletes them.
+    static void put_statistics(oid relation, const table_stats& d, std::vector<catalog_change>& out);
     // A view of `base` with `changes` applied: what a transaction's later statements see of its own DDL.
     static std::shared_ptr<const catalog_view> with(const catalog_view& base, const std::vector<catalog_change>& changes);
 

@@ -14,22 +14,7 @@
 namespace socketley::sql::db
 {
 
-// What a table's statistics say, for the costs (db_stats fills it; absent: Postgres' defaults).
-struct table_stats
-{
-    double rows{-1};                       // -1: never analyzed
-    double pages{0};
-    struct column
-    {
-        double null_frac{0};
-        double distinct{-1};               // n_distinct as Postgres keeps it: < 0 a fraction of the rows
-        std::vector<std::string> common;   // most common values, their text forms
-        std::vector<double> common_freq;
-        std::vector<std::string> bounds;   // the histogram's bounds over the rest
-    };
-    std::vector<column> columns;
-};
-
+// Statistics other than the catalog's (a test's); absent, the planner reads the catalog's.
 class stats_source
 {
 public:

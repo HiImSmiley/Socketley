@@ -13,7 +13,7 @@ namespace
 {
 
 // What a catalog row is, its key's first column; db_storage's root rows begin 0x00 and never meet these.
-enum class row_kind : uint8_t { schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5 };
+enum class row_kind : uint8_t { schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
 {
@@ -304,7 +304,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
 {
     keys::reader r(key);
     int64_t kind = 0, o = 0;
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 5 || o < 0 || o > UINT32_MAX)
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 6 || o < 0 || o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
     id = static_cast<oid>(o);
@@ -436,6 +436,12 @@ std::vector<const privilege_desc*> catalog_view::privileges(oid object) const
     return out;
 }
 
+const table_stats* catalog_view::statistics(oid relation) const
+{
+    const auto it = m_stats.find(relation);
+    return it == m_stats.end() ? nullptr : &it->second;
+}
+
 // ── rows ────────────────────────────────────────────────────────────────────
 
 void catalog::put_schema(const schema_desc& d, std::vector<catalog_change>& out)
@@ -455,6 +461,34 @@ void catalog::put_relation(const relation_desc& d, std::vector<catalog_change>& 
 void catalog::drop_relation(const relation_desc& d, std::vector<catalog_change>& out)
 {
     out.push_back({key_of(row_kind::relation, d.id), std::nullopt});
+    out.push_back({key_of(row_kind::statistic, d.id), std::nullopt});
+}
+
+void catalog::put_statistics(oid relation, const table_stats& d, std::vector<catalog_change>& out)
+{
+    if (d.rows < 0)
+    {
+        out.push_back({key_of(row_kind::statistic, relation), std::nullopt});
+        return;
+    }
+    // Doubles as their bits, so a figure reads back exactly.
+    const auto f = [](writer& w, double v) {
+        uint64_t bits;
+        std::memcpy(&bits, &v, sizeof bits);
+        w.u(bits);
+    };
+    writer w;
+    w.u(1);
+    f(w, d.rows);
+    f(w, d.pages);
+    w.list(d.columns, [&](const table_stats::column& c) {
+        f(w, c.null_frac);
+        f(w, c.distinct);
+        w.list(c.common, [&](const std::string& x) { w.s(x); });
+        w.list(c.common_freq, [&](double x) { f(w, x); });
+        w.list(c.bounds, [&](const std::string& x) { w.s(x); });
+    });
+    out.push_back({key_of(row_kind::statistic, relation), w.out});
 }
 
 void catalog::put_enum(const enum_desc& d, std::vector<catalog_change>& out)
@@ -574,6 +608,43 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         if (!r.ok)
             return false;
         v.m_comments.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::statistic:
+    {
+        v.m_stats.erase(id);
+        if (!row)
+            return true;
+        reader r{*row};
+        if (r.u() != 1)
+            return false;
+        const auto f = [&r] {
+            const uint64_t bits = r.u();
+            double v;
+            std::memcpy(&v, &bits, sizeof v);
+            return v;
+        };
+        table_stats d;
+        d.rows = f();
+        d.pages = f();
+        d.columns.resize(r.count());
+        for (table_stats::column& c : d.columns)
+        {
+            c.null_frac = f();
+            c.distinct = f();
+            c.common.resize(r.count());
+            for (std::string& x : c.common)
+                x = r.s();
+            c.common_freq.resize(r.count());
+            for (double& x : c.common_freq)
+                x = f();
+            c.bounds.resize(r.count());
+            for (std::string& x : c.bounds)
+                x = r.s();
+        }
+        if (!r.ok)
+            return false;
+        v.m_stats[id] = std::move(d);
         return true;
     }
     case row_kind::privilege:

@@ -108,6 +108,12 @@ struct fixture
             r.constraints.push_back(ck);
             db::catalog::put_relation(r, ch);
         }
+        {
+            auto r = table("big_view", {col("id", 1, db::types::int8), col("v", 2, db::types::int4)}, -1);
+            r.k = db::relation_desc::kind::view;
+            r.view_sql = "SELECT id, v FROM big_a WHERE v > 5";
+            db::catalog::put_relation(r, ch);
+        }
         db::catalog_view empty;
         view = db::catalog::with(empty, ch);
         cx.catalog = view.get();
@@ -399,4 +405,21 @@ TEST_CASE("set operations, CTEs used twice, and LIMIT over a UNION")
     REQUIRE(p.subplans.size() == 1);
     CHECK(p.subplans[0]->kind == db::node_kind::materialize);
     CHECK(find(*p.root, db::node_kind::cte_scan));
+}
+
+TEST_CASE("a view is its query; conditions on it and on a subquery go inside unless a LIMIT is in the way")
+{
+    fixture f;
+    const std::string v = f.explain("SELECT id FROM big_view WHERE id = 3");
+    CHECK(has(v, "Index Scan using big_a_pkey on big_a"));
+    CHECK(has(v, "Index Cond: (id = 3)"));
+    CHECK(has(v, "Filter: (v > 5)"));
+    const std::string s = f.explain("SELECT * FROM (SELECT id, v + 1 AS w FROM big_a) s WHERE w = 10");
+    CHECK(has(s, "Filter: ((v + 1) = 10)"));
+    const std::string l = f.explain("SELECT * FROM (SELECT id FROM big_a LIMIT 5) s WHERE id = 3");
+    CHECK(has(l, "Filter: (id = 3)"));
+    CHECK(l.find("Filter") < l.find("Limit"));
+    db::plan p;
+    std::string state;
+    CHECK_FALSE(f.plan("DELETE FROM big_view", p, state));
 }

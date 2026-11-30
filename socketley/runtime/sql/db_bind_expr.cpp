@@ -386,7 +386,8 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
     {
         if (!*a)
             continue;
-        const type_oid want = i < r.func->args.size() ? r.func->args[i] : (*a)->type.oid;
+        // The type resolution chose for it, polymorphic ones made concrete.
+        const type_oid want = i < r.args.size() ? r.args[i] : i < r.func->args.size() ? r.func->args[i] : (*a)->type.oid;
         if (is_unknown(**a) && want != types::any && want != types::anyelement && want != types::anyarray)
             (*a)->type = {want, -1};
         else if (i < r.casts.size() && r.casts[i])
@@ -536,7 +537,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
                     "No function matches the given name and argument types. You might need to add explicit type casts.");
     for (size_t i = 0; i < args.size(); ++i)
     {
-        const type_oid want = i < r.func->args.size() ? r.func->args[i] : args[i]->type.oid;
+        const type_oid want = i < r.args.size() ? r.args[i] : i < r.func->args.size() ? r.func->args[i] : args[i]->type.oid;
         if (is_unknown(*args[i]) && want != types::any && want != types::anyelement && want != types::anyarray)
             args[i]->type = {want, -1};
         else if (i < r.casts.size() && r.casts[i])

@@ -193,14 +193,33 @@ struct from_binder
                 if (!r)
                     return b.fail("42P01", "relation \"" + name + "\" does not exist", t.name.loc ? t.name.loc : f.loc);
                 if (r->k == relation_desc::kind::view)
-                    return b.fail("0A000", "views are expanded by the rewriter, which is not in this build yet", f.loc);
-                e.t = range_entry::type::relation;
-                for (const auto& sp : b.cx().catalog->relations())
-                    if (sp.get() == r)
-                        e.rel = sp;
-                e.alias = t.alias.present() ? t.alias.name : name;
-                relation_columns(*r, e);
-                e.required_rights = acl_select;
+                {
+                    // A view is its query as a subquery under its name, as Postgres' rewriter expands it.
+                    std::vector<ast::statement_ptr> stmts;
+                    ast::parse_error pe;
+                    if (!ast::parse(r->view_sql, stmts, pe) || stmts.size() != 1 || stmts[0]->kind != ast::stmt_kind::select)
+                        return b.fail("XX000", "the query of view \"" + name + "\" does not read: " + pe.message, f.loc);
+                    e.t = range_entry::type::subquery;
+                    e.alias = t.alias.present() ? t.alias.name : name;
+                    if (!b.select(*static_cast<const ast::select_statement&>(*stmts[0]).select, nullptr, e.sub))
+                        return false;
+                    for (const target_entry& te : e.sub->targets)
+                        if (!te.junk)
+                        {
+                            e.names.push_back(te.name);
+                            e.types.push_back(te.e->type);
+                        }
+                }
+                else
+                {
+                    e.t = range_entry::type::relation;
+                    for (const auto& sp : b.cx().catalog->relations())
+                        if (sp.get() == r)
+                            e.rel = sp;
+                    e.alias = t.alias.present() ? t.alias.name : name;
+                    relation_columns(*r, e);
+                    e.required_rights = acl_select;
+                }
             }
             if (t.alias.present() && !t.alias.columns.empty())
             {

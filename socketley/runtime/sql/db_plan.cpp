@@ -7,6 +7,7 @@
 #include <set>
 
 #include "db_plan_internal.h"
+#include "db_stats.h"
 
 namespace socketley::sql::db
 {
@@ -285,6 +286,153 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out)
     return false;
 }
 
+// A copy of `e` with each column of `rte` at this level replaced by a copy of that target's expression, and the
+// columns of outer levels moved `shift` further out; null for what cannot be copied (sublinks, aggregates, windows,
+// a volatile call), which then stays where it is.
+bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<target_entry>* targets, uint16_t shift)
+{
+    bound::expr_ptr out;
+    const auto all = [&](const std::vector<bound::expr_ptr>& from, std::vector<bound::expr_ptr>& to) {
+        for (const auto& x : from)
+        {
+            bound::expr_ptr c = x ? substitute(*x, rte, targets, shift) : nullptr;
+            if (x && !c)
+                return false;
+            to.push_back(std::move(c));
+        }
+        return true;
+    };
+    const auto one = [&](const bound::expr_ptr& from, bound::expr_ptr& to) {
+        if (!from)
+            return true;
+        to = substitute(*from, rte, targets, shift);
+        return to != nullptr;
+    };
+    switch (e.k)
+    {
+    case bound::kind::column:
+    {
+        const auto& c = static_cast<const bound::column&>(e);
+        if (c.levels_up == 0 && static_cast<int>(c.rte) == rte)
+        {
+            if (!targets || c.attno == 0 || c.attno > targets->size())
+                return nullptr;
+            // The target is the subquery's own, at its own level: no further substitution.
+            return substitute(*(*targets)[c.attno - 1u].e, -1, nullptr, 0);
+        }
+        auto x = std::make_unique<bound::column>(c);
+        if (x->levels_up > 0)
+            x->levels_up = static_cast<uint16_t>(x->levels_up + shift);
+        out = std::move(x);
+        break;
+    }
+    case bound::kind::constant: out = std::make_unique<bound::constant>(static_cast<const bound::constant&>(e)); break;
+    case bound::kind::param: out = std::make_unique<bound::param>(static_cast<const bound::param&>(e)); break;
+    case bound::kind::call:
+    {
+        const auto& c = static_cast<const bound::call&>(e);
+        if (c.func && c.func->vol == volatility::volatile_)
+            return nullptr;
+        auto x = std::make_unique<bound::call>();
+        x->func = c.func;
+        x->op = c.op;
+        if (!all(c.args, x->args))
+            return nullptr;
+        out = std::move(x);
+        break;
+    }
+    case bound::kind::cast:
+    {
+        const auto& c = static_cast<const bound::cast&>(e);
+        auto x = std::make_unique<bound::cast>();
+        x->how = c.how;
+        x->explicit_ = c.explicit_;
+        if (!one(c.arg, x->arg))
+            return nullptr;
+        out = std::move(x);
+        break;
+    }
+    case bound::kind::and_:
+    case bound::kind::or_:
+    case bound::kind::not_:
+    case bound::kind::coalesce:
+    case bound::kind::nullif:
+    case bound::kind::greatest:
+    case bound::kind::least:
+    case bound::kind::array:
+    {
+        auto x = std::make_unique<bound::list>(e.k);
+        if (!all(static_cast<const bound::list&>(e).args, x->args))
+            return nullptr;
+        out = std::move(x);
+        break;
+    }
+    case bound::kind::case_:
+    {
+        const auto& c = static_cast<const bound::case_&>(e);
+        auto x = std::make_unique<bound::case_>();
+        for (const auto& [w, r] : c.whens)
+        {
+            bound::expr_ptr cw, cr;
+            if (!one(w, cw) || !one(r, cr))
+                return nullptr;
+            x->whens.emplace_back(std::move(cw), std::move(cr));
+        }
+        if (!one(c.otherwise, x->otherwise))
+            return nullptr;
+        out = std::move(x);
+        break;
+    }
+    case bound::kind::null_test:
+    case bound::kind::bool_test:
+    case bound::kind::distinct:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        auto x = std::make_unique<bound::test>(e.k);
+        x->cmp = t.cmp;
+        x->negated = t.negated;
+        x->w = t.w;
+        if (!one(t.arg, x->arg) || !one(t.other, x->other))
+            return nullptr;
+        out = std::move(x);
+        break;
+    }
+    case bound::kind::in_list:
+    case bound::kind::any_all:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        auto x = std::make_unique<bound::quantified>(e.k);
+        x->cmp = q.cmp;
+        x->all = q.all;
+        if (!one(q.left, x->left) || !all(q.items, x->items) || !one(q.array, x->array))
+            return nullptr;
+        out = std::move(x);
+        break;
+    }
+    default:
+        return nullptr;
+    }
+    out->type = e.type;
+    out->loc = e.loc;
+    return out;
+}
+
+// WHERE conditions on a subquery's output may go into it when that keeps their meaning: no LIMIT, no grouping, no
+// windows, no DISTINCT, no set operation.
+bool pushdown_safe(const query& q)
+{
+    return !q.set_op && !q.limit && !q.offset && !q.has_aggregates && q.group_by.empty() && !q.has_windows &&
+           !q.distinct && q.distinct_on.empty() && q.locks.empty();
+}
+
+// A constant's text form, for the statistics; none for anything else.
+std::optional<std::string> constant_text(const bound::expr& e)
+{
+    if (e.k != bound::kind::constant || static_cast<const bound::constant&>(e).null)
+        return std::nullopt;
+    return static_cast<const bound::constant&>(e).text;
+}
+
 std::string type_name(type_ref t)
 {
     if (const type_info* i = type_of(t.oid))
@@ -379,7 +527,9 @@ public:
     planner(const plan_options& o, plan_error& err, plan& root) : m_o(o), m_err(err), m_root(root) {}
 
     // A query into a node whose output is its non-junk targets in order.
-    bool plan_query(const query& q, const layout& outer, node_ptr& out, double& rows);
+    // `extra`: conditions from the level above, already in this query's terms.
+    bool plan_query(const query& q, const layout& outer, node_ptr& out, double& rows,
+                    const std::vector<const bound::expr*>& extra = {});
     bool plan_dml(const query& q, node_ptr& out);
 
 private:
@@ -393,7 +543,10 @@ private:
     bool compile(const bound::expr& e, const layout& l, program& out);
     bool compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out);
     compiler::sublink_fn sublinks();
-    bool plan_from(const query& q, const layout& outer, rel_plan& out);
+    bool plan_from(const query& q, const layout& outer, rel_plan& out, const std::vector<const bound::expr*>& extra = {});
+    // The conditions on a subquery rte that go into it, copied into its terms; the others stay in `preds`.
+    std::vector<const bound::expr*> push_into(const query& sub, uint16_t rte, uint16_t shift,
+                                              std::vector<const bound::expr*>& preds);
     bool base(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds, const layout& outer,
               rel_plan& out);
     bool relation_access(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds,
@@ -405,6 +558,7 @@ private:
     bool finish(const query& q, rel_plan cur, const layout& outer, node_ptr& out, double& rows);
     bool limit(const query& q, const layout& outer, node_ptr& n);
     double estimate(const query& q, uint16_t rte) const;
+    const table_stats* stats_of(const relation_desc& r) const;
     bool make_target(const relation_desc& r, target_table& out);
     bool bind_text(const std::string& sql, const relation_desc& r, std::optional<type_ref> want, bound::expr_ptr& out);
     std::string deparse(const bound::expr& e, const query& q) const;
@@ -425,6 +579,7 @@ private:
     const query* m_dml{nullptr};                               // the INSERT whose DEFAULTs VALUES fills
     std::vector<bound::expr_ptr> m_defaults;                   // its columns' defaults, per table column
     int m_rowid_rte{-1};                                       // the change's target without a primary key
+    std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
 };
 
 bool planner::compile(const bound::expr& e, const layout& l, program& out)
@@ -505,14 +660,24 @@ compiler::sublink_fn planner::sublinks()
     };
 }
 
+const table_stats* planner::stats_of(const relation_desc& r) const
+{
+    if (m_o.stats)
+        if (const table_stats* s = m_o.stats->stats(r.id); s && s->rows >= 0)
+            return s;
+    if (m_o.bind && m_o.bind->catalog)
+        if (const table_stats* s = m_o.bind->catalog->statistics(r.id); s && s->rows >= 0)
+            return s;
+    return nullptr;
+}
+
 double planner::estimate(const query& q, uint16_t rte) const
 {
     const range_entry& e = q.rtable[rte];
     if (e.t == range_entry::type::relation && e.rel)
     {
-        if (m_o.stats)
-            if (const table_stats* s = m_o.stats->stats(e.rel->id); s && s->rows >= 0)
-                return std::max(1.0, s->rows);
+        if (const table_stats* s = stats_of(*e.rel))
+            return std::max(1.0, s->rows);
         if (e.rel->rows >= 0)
             return std::max(1.0, e.rel->rows);
     }
@@ -527,6 +692,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     const range_entry& e = q.rtable[rte];
     const relation_desc& r = *e.rel;
     const double total = estimate(q, rte);
+    const table_stats* st = stats_of(r);
     // A key's value may read only what the scan has when it opens: parameters and the outer row.
     std::vector<key_pred> kp;
     for (size_t i = 0; i < preds.size(); ++i)
@@ -604,6 +770,24 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         const bool unique_hit = p.eqs.size() == p.key.size() && !p.key.empty() && (!p.idx || p.idx->unique);
         if (unique_hit)
             p.rows = 1;
+        else if (st)
+        {
+            // ANALYZE's figures: a constant's own share, a parameter's the column's average.
+            for (const key_pred* eq : p.eqs)
+                p.rows *= eq_share(*st, static_cast<uint16_t>(eq->attno - 1), r.columns[eq->attno - 1u].type,
+                                   constant_text(*eq->value), m_o.time_zone);
+            if (p.lo || p.hi)
+            {
+                const key_pred* any = p.lo ? p.lo : p.hi;
+                const auto text = [](const key_pred* k) { return k ? constant_text(*k->value) : std::nullopt; };
+                const bool known = (!p.lo || text(p.lo)) && (!p.hi || text(p.hi));
+                p.rows *= known ? range_share(*st, static_cast<uint16_t>(any->attno - 1), r.columns[any->attno - 1u].type,
+                                              text(p.lo), p.lo && p.lo->op == ">=", text(p.hi), p.hi && p.hi->op == "<=",
+                                              m_o.time_zone)
+                        : p.lo && p.hi ? range_selectivity * range_selectivity * 2
+                                       : range_selectivity;
+            }
+        }
         else
         {
             for (size_t k = 0; k < p.eqs.size(); ++k)
@@ -740,6 +924,7 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
                    rel_plan& out)
 {
     const range_entry& e = q.rtable[rte];
+    std::vector<const bound::expr*> filters = preds;
     switch (e.t)
     {
     case range_entry::type::relation:
@@ -784,7 +969,8 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         // A lateral subquery reads this level's earlier items as its outer level; any other the level around this.
         node_ptr n;
         double rows = 0;
-        if (!plan_query(*e.sub, e.lateral ? deeper(outer) : outer, n, rows))
+        const auto pushed = e.lateral ? std::vector<const bound::expr*>{} : push_into(*e.sub, rte, 0, filters);
+        if (!plan_query(*e.sub, e.lateral ? deeper(outer) : outer, n, rows, pushed))
             return false;
         out.n = std::move(n);
         out.rows = rows;
@@ -821,9 +1007,10 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         double rows = 0;
         if (!ce.materialize && ce.references <= 1)
         {
-            // Used once: planned in place, as Postgres 12 inlines it.
+            // Used once: planned in place, as Postgres 12 inlines it, with the conditions on it inside.
             node_ptr n;
-            if (!plan_query(*ce.q, deeper(outer), n, rows))
+            const auto pushed = push_into(*ce.q, rte, 1, filters);
+            if (!plan_query(*ce.q, deeper(outer), n, rows, pushed))
                 return false;
             out.n = std::move(n);
         }
@@ -862,14 +1049,14 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         return fail("XX000", "a join where a base relation was expected");
     }
     out.own = preds;
-    if (!preds.empty())
+    if (!filters.empty())
     {
         auto f = make<filter_node>();
-        if (!compile_all(preds, with_outer(out.l, outer), f->predicate))
+        if (!compile_all(filters, with_outer(out.l, outer), f->predicate))
             return false;
-        filter_detail(*f, "Filter", preds, q);
+        filter_detail(*f, "Filter", filters, q);
         f->out = out.n->out;
-        out.rows = times_other(out.rows, preds.size());
+        out.rows = times_other(out.rows, filters.size());
         f->rows = out.rows;
         f->children.push_back(std::move(out.n));
         out.n = std::move(f);
@@ -1098,10 +1285,32 @@ bool planner::from_item(const query& q, uint16_t rte, std::vector<const bound::e
     return join(q, std::move(l), std::move(r), t, at_join, outer, out);
 }
 
-bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur)
+std::vector<const bound::expr*> planner::push_into(const query& sub, uint16_t rte, uint16_t shift,
+                                                   std::vector<const bound::expr*>& preds)
+{
+    std::vector<const bound::expr*> pushed, kept;
+    if (!pushdown_safe(sub))
+        return pushed;
+    for (const bound::expr* p : preds)
+    {
+        bound::expr_ptr c = substitute(*p, rte, &sub.targets, shift);
+        if (!c)
+        {
+            kept.push_back(p);
+            continue;
+        }
+        pushed.push_back(c.get());
+        m_owned.push_back(std::move(c));
+    }
+    preds.swap(kept);
+    return pushed;
+}
+
+bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, const std::vector<const bound::expr*>& extra)
 {
     std::vector<const bound::expr*> pending;
     conjuncts(q.from.where.get(), pending);
+    pending.insert(pending.end(), extra.begin(), extra.end());
     if (q.from.items.empty())
     {
         // No FROM: one row of no columns.
@@ -1290,7 +1499,8 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
     return true;
 }
 
-bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, double& rows)
+bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, double& rows,
+                         const std::vector<const bound::expr*>& extra)
 {
     if (q.set_op)
     {
@@ -1344,7 +1554,7 @@ bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, dou
         return true;
     }
     rel_plan cur;
-    if (!plan_from(q, outer, cur))
+    if (!plan_from(q, outer, cur, extra))
         return false;
     return finish(q, std::move(cur), outer, out, rows);
 }

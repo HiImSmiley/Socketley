@@ -93,7 +93,7 @@ enum class opcode : uint8_t
 
 struct instruction
 {
-    opcode op;
+    opcode op{opcode::copy};
     reg a{0};
     uint32_t b{0}, c{0}, d{0};
     const resolved* func{nullptr};        // call, any_op, all_op
