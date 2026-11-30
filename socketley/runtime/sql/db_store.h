@@ -1,0 +1,125 @@
+#pragma once
+// The seam between a sql database's storage and its transactions (plan sqldb_P61 8.3, 8.3a, 8.4, 8.5).  The store
+// keeps the committed state as copy-on-write B+-trees under a published root; a transaction reads a snapshot (one
+// published root), keeps its own changes in a write set above it, and at commit hands the store one change list that
+// goes into the WAL bundle and, once synced, into a new root.  Nothing here blocks: a read that needs a page from the
+// disk says `wait` and calls back when the page is in.
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace socketley::sql::db
+{
+
+// A tree of the database: a table (clustered by its primary key) or an index (key, then the primary key).
+using tree_id = uint32_t;
+inline constexpr tree_id catalog_tree = 1;   // the catalog's own tables start here; db_catalog names the rest
+
+// Keys are byte strings whose memcmp order is the order of the typed key (db_keys.h encodes them), so the trees and the
+// write sets compare bytes only.  A row is the stored row's bytes (db_rowfmt.h): its columns, a null bitmap and the
+// commit_ts of the commit that wrote it (6 bytes, for the writers' conflict check).
+struct row_view
+{
+    std::string_view bytes;
+    uint64_t commit_ts{0};
+};
+
+// A published state: the catalog's root page, the commit_ts of the last commit in it and the WAL position after it.
+struct root
+{
+    uint32_t catalog_page{0};
+    uint64_t commit_ts{0};
+    uint64_t lsn{0};
+};
+
+class store;
+
+// A snapshot holds its root and the epoch that keeps that root's pages from being freed (8.3a); moved, never copied.
+class snapshot
+{
+public:
+    snapshot() = default;
+    snapshot(snapshot&& o) noexcept;
+    snapshot& operator=(snapshot&& o) noexcept;
+    snapshot(const snapshot&) = delete;
+    snapshot& operator=(const snapshot&) = delete;
+    ~snapshot();   // releases the epoch
+
+    const root& at() const { return m_root; }
+    bool valid() const { return m_store != nullptr; }
+
+private:
+    friend class store;
+    store* m_store{nullptr};
+    root m_root{};
+    uint64_t m_epoch{0};
+};
+
+// What a read step brought: a row, the end, or "a page is on its way" (the caller parks and is called back).
+enum class step : uint8_t { row, end, wait, error };
+
+// A forward scan of one tree at one snapshot from a key, ascending; a descending scan is `reverse`.
+class cursor
+{
+public:
+    virtual ~cursor() = default;
+    // The next key and row; on `wait` the caller returns to the loop and calls next() again after `ready` ran.
+    virtual step next(std::string_view& key, row_view& row) = 0;
+    virtual void when_ready(std::function<void()> ready) = 0;
+};
+
+// One change of a commit: the row now under `key` in `tree`, or none (deleted).
+struct change
+{
+    tree_id tree{0};
+    std::string key;
+    std::optional<std::string> row;   // without the commit_ts, which the store writes
+};
+
+// A commit as the transaction layer hands it over: its changes in any order, and what it allocated.
+struct commit
+{
+    uint64_t txid{0};
+    std::vector<change> changes;
+    // Trees made or dropped by DDL in this commit (their pages come and go with the commit).
+    std::vector<tree_id> created, dropped;
+};
+
+class store
+{
+public:
+    virtual ~store() = default;
+
+    // ── reading ──────────────────────────────────────────────────────────────
+    // The newest published state, held until the snapshot goes.
+    virtual snapshot latest() = 0;
+    // The row under `key` at `s`; `wait` with `ready` called once the page is in.
+    virtual step get(const snapshot& s, tree_id t, std::string_view key, row_view& out,
+                     std::function<void()> ready) = 0;
+    virtual std::unique_ptr<cursor> scan(const snapshot& s, tree_id t, std::string_view from, bool reverse) = 0;
+    // The commit_ts of the newest committed row under `key` (0 for none), for a writer's first-updater check: newer
+    // than its snapshot means a concurrent commit changed it (40001 under REPEATABLE READ, re-read under READ COMMITTED).
+    virtual step newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready) = 0;
+
+    // ── writing ──────────────────────────────────────────────────────────────
+    // A new tree's number, made durable with the commit that creates it.
+    virtual tree_id new_tree() = 0;
+    // The commits go into the WAL as one bundle (8.5); `done(ok, commit_ts of each)` runs once the bundle is synced
+    // (per --fsync) and applied copy-on-write under a newly published root.  Commits handed over in one turn of the
+    // loop share a bundle (group commit).  ok false: the disk refused (53100), nothing of them is committed.
+    virtual void commit(std::vector<commit> commits,
+                        std::function<void(bool ok, std::vector<uint64_t> commit_ts)> done) = 0;
+
+    // ── state ────────────────────────────────────────────────────────────────
+    // Bytes the pages of older roots hold for open snapshots (the version store of 8.4); the transaction layer ends the
+    // oldest snapshot with 72000 past the bound this returns as well.
+    virtual uint64_t retained_bytes() const = 0;
+    virtual uint64_t retained_bound() const = 0;
+    virtual uint64_t oldest_snapshot_ts() const = 0;
+};
+
+}   // namespace socketley::sql::db
