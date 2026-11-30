@@ -1269,6 +1269,41 @@ project "test_sqldb_pages"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: db_btree, the copy-on-write trees against a map ───
+
+project "test_sqldb_btree"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs { "thirdparty/doctest", "socketley" }
+
+    files {
+        "test/unit/test_sqldb_btree.cpp",
+        "socketley/runtime/sql/db_btree.cpp",
+        "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/crc.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── A Postgres server of pg_server and the test engine, for test_sql_pg_clients.sh ───
 
 project "test_sql_pg_live"
