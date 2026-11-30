@@ -3,7 +3,8 @@
 # Integration test: Postgres' real clients against shared/sql/pg_server and the test engine (sqldb_P61 S1), before the
 # database's own engine exists -- psql's simple queries, COPY both ways, errors and transaction states; psycopg's
 # extended protocol with text and binary results and parameters, prepared statements and cancel; asyncpg's binary
-# codecs of every core type, Describe of statements and a cursor that fetches in pieces.  Skipped without psql.
+# codecs of every core type, Describe of statements and a cursor that fetches in pieces; pgjdbc's own protocol code
+# with server-side prepare and a fetch size.  Skipped without psql.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -175,6 +176,57 @@ ok "$(v after)" "1" "asyncpg: a statement after it"
 grep -q Traceback "$T/asyncpg.out" && tail -6 "$T/asyncpg.out" | sed 's/^/    /'
 else
     echo "  SKIP: asyncpg"
+fi
+
+# ── pgjdbc: its own protocol implementation, SET at connect, server-side prepare past its threshold ─────────
+JAR=${PGJDBC_JAR:-$HOME/socketley-perf/sql/pgjdbc/postgresql.jar}
+if command -v java >/dev/null && [ -f "$JAR" ]; then
+cat > "$T/Jdbc.java" <<'JAVA'
+import java.sql.*;
+public class Jdbc {
+    public static void main(String[] a) throws Exception {
+        String url = "jdbc:postgresql://127.0.0.1:" + a[0] + "/app?sslmode=disable&prepareThreshold=2";
+        try (Connection c = DriverManager.getConnection(url, "app", "app-pw")) {
+            try (Statement s = c.createStatement(); ResultSet r = s.executeQuery("select 1")) {
+                r.next(); System.out.println("select " + r.getInt(1));
+            }
+            String v = "";
+            try (PreparedStatement p = c.prepareStatement("select $1".replace("$1", "?"))) {
+                for (int i = 0; i < 4; i++) {
+                    p.setString(1, "jdbc" + i);
+                    try (ResultSet r = p.executeQuery()) { r.next(); v = r.getString(1); }
+                }
+            }
+            System.out.println("prepared " + v);
+            try (Statement s = c.createStatement(); ResultSet r = s.executeQuery("select * from types")) {
+                r.next();
+                System.out.println("types " + r.getInt("i4") + " " + r.getLong("i8") + " " + r.getBigDecimal("n") + " "
+                                   + r.getString("t") + " " + r.getBoolean("b") + " " + r.getDate("d"));
+            }
+            c.setAutoCommit(false);
+            try (Statement s = c.createStatement()) {
+                s.setFetchSize(2);
+                int n = 0;
+                try (ResultSet r = s.executeQuery("select generate_series(1, 5)")) { while (r.next()) n += r.getInt(1); }
+                System.out.println("fetch " + n);
+            }
+            c.commit();
+            try (Statement s = c.createStatement()) { s.executeQuery("select * from nope"); }
+            catch (SQLException e) { System.out.println("error " + e.getSQLState()); c.rollback(); }
+        }
+    }
+}
+JAVA
+(cd "$T" && timeout 120 java -cp "$JAR" Jdbc.java "$P") > "$T/jdbc.out" 2>&1
+v() { sed -n "s/^$1 //p" "$T/jdbc.out" | head -1; }
+ok "$(v select)" "1" "pgjdbc: signs in by SCRAM and reads a row"
+ok "$(v prepared)" "jdbc3" "pgjdbc: a statement prepared on the server after its threshold"
+ok "$(v types)" "42 9007199254740993 12345.678900 héllo true 2026-11-30" "pgjdbc: core types"
+ok "$(v fetch)" "15" "pgjdbc: a fetch size of two in a transaction reads the five rows"
+ok "$(v error)" "42P01" "pgjdbc: an error with its SQLSTATE"
+grep -qE 'Exception|Error:' "$T/jdbc.out" && ! grep -q '^error ' "$T/jdbc.out" && tail -8 "$T/jdbc.out" | sed 's/^/    /'
+else
+    echo "  SKIP: pgjdbc (java and \$PGJDBC_JAR)"
 fi
 
 echo "=== $PASS/$TOTAL passed ==="
