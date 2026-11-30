@@ -1205,7 +1205,47 @@ project "test_sql_pg_wire"
         linkoptions { "-fsanitize=address,undefined" }
     filter {}
 
+-- ─── Unit: pgoutput, the replication envelope, Postgres values as JSON, the change line ───
+
+project "test_sql_pg_logical"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+    targetdir ("bin/%{cfg.buildcfg}")
+    location("%{wks.location}")
+
+    includedirs {
+        "thirdparty/doctest",
+        "socketley"
+    }
+
+    files {
+        "test/unit/test_sql_pg_logical.cpp",
+        "socketley/shared/sql/pg_logical.cpp",
+        "socketley/shared/sql/pg_repl.cpp",
+        "socketley/shared/sql/pg_types.cpp",
+        "socketley/shared/sql/change_event.cpp"
+    }
+
+    filter "configurations:Debug"
+        defines { "DEBUG" }
+        symbols "On"
+    filter {}
+
+    filter "configurations:Release"
+        defines { "NDEBUG" }
+        optimize "Full"
+    filter {}
+
+    filter "configurations:Sanitize"
+        defines { "DEBUG" }
+        symbols "On"
+        buildoptions { "-fsanitize=address,undefined", "-fno-omit-frame-pointer" }
+        linkoptions { "-fsanitize=address,undefined" }
+    filter {}
+
 -- ─── Unit: SCRAM as Postgres speaks it, client and server, -PLUS over a real handshake ───
+
 
 project "test_sql_scram"
     kind "ConsoleApp"
@@ -3448,6 +3488,44 @@ project "fuzz_sql_my_auth_ops"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/shared/sql/my_auth.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_sql_pg_logical_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_sql_pg_logical_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/sql/pg_logical.cpp",
+        "socketley/shared/sql/pg_repl.cpp",
+        "socketley/shared/sql/pg_types.cpp",
+        "socketley/shared/sql/change_event.cpp"
+    }
+
+    fuzz_target_settings()
+
+
+project "fuzz_sql_change_event_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_sql_change_event_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/shared/sql/pg_logical.cpp",
+        "socketley/shared/sql/pg_types.cpp",
+        "socketley/shared/sql/change_event.cpp"
     }
 
     fuzz_target_settings()

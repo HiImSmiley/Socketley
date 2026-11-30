@@ -4598,6 +4598,69 @@ def sqlpgwire_seeds():
     }
 
 
+def sqlpglogical_seeds():
+    # fuzz_sql_pg_logical_ops: byte 0 = protocol version - 1 (low two bits), bit 2 = XLogData bodies; then messages,
+    # each a two-byte big-endian length and its bytes.
+    import struct
+
+    def be16(v): return struct.pack(">H", v)
+    def be32(v): return struct.pack(">I", v)
+    def be64(v): return struct.pack(">Q", v)
+    def c(s): return s + b"\0"
+    def tup(*vals):
+        t = be16(len(vals))
+        for v in vals:
+            t += b"n" if v is None else b"u" if v is ... else b"t" + be32(len(v)) + v
+        return t
+    def frame(*msgs): return b"".join(be16(len(m)) + m for m in msgs)
+    def wrap(m): return b"w" + be64(0x16B3748) + be64(0x16B3800) + be64(815000000000000) + m
+
+    rel = (b"R" + be32(16384) + c(b"public") + c(b"orders") + b"d" + be16(3) + b"\x01" + c(b"id") + be32(20) +
+           be32(0xffffffff) + b"\x00" + c(b"status") + be32(25) + be32(0xffffffff) + b"\x00" + c(b"note") + be32(25) +
+           be32(0xffffffff))
+    begin = b"B" + be64(0x16B3748) + be64(815000000000000) + be32(7712)
+    ins = b"I" + be32(16384) + b"N" + tup(b"42", b"new", None)
+    upd = b"U" + be32(16384) + b"K" + tup(b"41", None, None) + b"N" + tup(b"42", b"paid", ...)
+    dele = b"D" + be32(16384) + b"O" + tup(b"42", b"sent", b"x")
+    commit = b"C" + b"\x00" + be64(0x16B3748) + be64(0x16B3778) + be64(815000000000001)
+    trunc = b"T" + be32(1) + b"\x00" + be32(16384)
+    msg = b"M" + b"\x01" + be64(99) + c(b"socketley") + be32(5) + b"hello"
+    stream = (b"S" + be32(901) + b"\x01", b"R" + be32(901) + rel[1:], b"I" + be32(901) + ins[1:], b"E",
+              b"c" + be32(901) + b"\x00" + be64(1) + be64(2) + be64(3))
+    keep = b"k" + be64(0x16B3800) + be64(815000000000002) + b"\x01"
+    return {
+        "tx_v4": b"\x03" + frame(begin, rel, ins, upd, dele, trunc, msg, commit),
+        "tx_v1": b"\x00" + frame(begin, rel, ins, upd, commit),
+        "stream_v4": b"\x03" + frame(rel, *stream),
+        "wrapped_v4": b"\x07" + frame(wrap(begin), wrap(rel), wrap(ins), keep, wrap(commit)),
+        "unknown_relation": b"\x03" + frame(ins, upd),
+        "many_relations": b"\x03" + frame(*[b"R" + be32(i) + rel[5:] for i in range(12)], ins),
+        "two_phase": b"\x03" + frame(b"b" + be64(1) + be64(2) + be64(3) + be32(77) + c(b"g"),
+                                     b"P\x00" + be64(1) + be64(2) + be64(3) + be32(77) + c(b"g"),
+                                     b"r\x00" + be64(1) + be64(2) + be64(3) + be64(4) + be32(77) + c(b"g")),
+    }
+
+
+def sqlchange_seeds():
+    # fuzz_sql_change_event_ops: byte 0 bit 0 = 0 a line read, 1 a change built from the bytes (a byte of type and
+    # flags, a name length and name, a value length and value, per column) written and read back.
+    line = (b'{"op":"u","pos":"0/16B3748","xid":7712,"ts":1763372400123456,"db":"app","schema":"public",'
+            b'"table":"orders","key":{"id":42},"before":{"id":41},"after":{"id":42,"status":"paid"},'
+            b'"unchanged":["note"],"columns":[{"name":"id","type":"int8","oid":20,"key":true},'
+            b'{"name":"status","type":"text","oid":25}]}')
+    def col(t, name, val): return bytes([t, len(name)]) + name + bytes([len(val)]) + val
+    return {
+        "line_update": b"\x00" + line,
+        "line_commit": b"\x00" + b'{"op":"C","pos":"0/2","xid":3,"ts":4}',
+        "line_twice": b"\x00" + b'{"op":"c","op":"d","pos":"0/1","xid":1,"ts":1,"table":"t"}',
+        "line_deep": b"\x00" + b'{"op":"c","pos":"0/1","xid":1,"ts":1,"table":"t","after":{"a":' + b"[" * 40 + b"]" * 40 + b"}}",
+        "built_types": b"\x01" + col(0x83, b"id", b"42") + col(0x00, b"flag", b"t") + col(0x05, b"f", b"NaN") +
+                       col(0x06, b"n", b"12.50") + col(0x07, b"txt", b'a"b\\') + col(0x08, b"b", b"\\x00ff"),
+        "built_null_unchanged": b"\x01" + col(0x13, b"a", b"") + col(0x27, b"b", b"zz") + col(0x03, b"c", b"00"),
+        "built_bytes": b"\x01" + col(0x07, b"caf\xe9", b"\xff\xfe\xc3\xa9\xed\xa0\x80") + col(0x07, b"x", b"\x00\x1f\x7f"),
+    }
+
+
 def nats_seeds():
     # fuzz_nats: byte 0 even = a connection's bytes (byte 1 where a socket cuts them), odd = pattern NUL subject.
     session = (b"CONNECT {\"verbose\":false,\"pedantic\":false,\"headers\":true,\"user\":\"app\",\"pass\":\"x\"}\r\n"
@@ -4678,6 +4741,8 @@ def main(argv):
                         ("streamcluster", streamcluster_seeds()),
                         ("nats", nats_seeds()),
                         ("sqlpgwire", sqlpgwire_seeds()),
+                        ("sqlpglogical", sqlpglogical_seeds()),
+                        ("sqlchange", sqlchange_seeds()),
                         ("decompress", decompress_seeds()),
                         ("protobufwire", protobufwire_seeds()),
                         ("searchtokenizer", searchtokenizer_seeds()),

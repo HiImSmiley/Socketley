@@ -362,6 +362,8 @@ fuzz_corpus_of() {
         fuzz_nats)           corpus=nats ;;
         fuzz_sasl_scram)     corpus=sasl_scram ;;
         fuzz_sql_pg_wire_ops) corpus=sqlpgwire ;;
+        fuzz_sql_pg_logical_ops) corpus=sqlpglogical ;;
+        fuzz_sql_change_event_ops) corpus=sqlchange ;;
         # The drives' (share_P76) and the targets that came without a line here (mesh, search, cluster).
         fuzz_cluster_ops)    corpus=clusterops ;;
         fuzz_derp)           corpus=derp ;;
