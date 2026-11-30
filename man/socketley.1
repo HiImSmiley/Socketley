@@ -27884,10 +27884,10 @@ A
 runtime is a SQL database of its own that speaks Postgres' protocol: psql,
 libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them
 connect to it as to Postgres 18.
-It runs no Postgres; its tables, indexes and transactions are its own.
-Until the storage lands every statement with content is answered SQLSTATE
-0A000; sign-in, TLS, the rules, the hooks, the console and the statistics
-work as described here.
+It runs no Postgres; its tables, indexes and transactions are its own, kept
+in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ
+COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused
+with SQLSTATE 0A000 rather than run as something weaker.
 .PP
 .nf
 .RS 4
@@ -27922,6 +27922,28 @@ finds it; with shards, shard
 binds that name followed by
 .BI # i\fR.
 A connection there, from 127.0.0.1 or from ::1 counts as local.
+.TP
+.BI \-\-dir " path"
+Where the database's files are kept: its pages, its log, its control file.
+An absolute path; the state directory's
+.BI sql/ name
+unless given.
+.TP
+.BI \-\-fsync " always\fR|\fPinterval\fR|\fPnever"
+.B always
+(the default) answers a commit once it is on the disk;
+.B interval
+and
+.B never
+answer it once it is written, so a power loss can take the last ones.
+.TP
+.BI \-\-cache " size"
+The pages kept in memory, 256M unless given.
+.TP
+.BI \-\-max\-tx\-bytes " size"
+The most a transaction may write; past it the statement ends with SQLSTATE
+54000.
+1G unless given.
 .TP
 .BI \-\-users " file"
 The accounts, as
