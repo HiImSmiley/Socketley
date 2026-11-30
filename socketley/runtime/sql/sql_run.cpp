@@ -217,6 +217,12 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     w.admin = run.m_users.is_admin(u);
     w.id = number;
     auto e = std::make_unique<sql_session>(run, std::move(w));
+    // A notification reaches the protocol's session of this connection while it lives.
+    std::weak_ptr<client_link> me = run.shared_of(*this);
+    e->database().listen_through(number, [me](const db::notification& n) {
+        if (auto c = me.lock(); c && !c->dead && c->s)
+            c->s->notify(n.sender_pid, n.channel, n.payload);
+    });
     exec = e.get();
     signed_in_ok = true;
     ++run.m_c.signed_in;

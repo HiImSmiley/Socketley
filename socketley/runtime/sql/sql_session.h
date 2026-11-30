@@ -52,6 +52,7 @@ public:
     void cancel() override;
 
     const session_who& who() const { return m_who; }
+    db::db_session& database() { return *m_db; }
     // A statement is running: since when, and the deadline a rule gave it (0 for --query-timeout).
     bool running() const { return m_measure.to != nullptr; }
     clock::time_point running_since() const { return m_measure.since; }

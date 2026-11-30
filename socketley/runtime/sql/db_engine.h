@@ -9,6 +9,7 @@
 
 #include "db_catalog.h"
 #include "db_locks.h"
+#include "db_notify.h"
 #include "db_sequence.h"
 #include "db_storage.h"
 #include "db_txn.h"
@@ -64,6 +65,8 @@ public:
     catalog& cat() { return *m_catalog; }
     // Sequences' and row ids' blocks, shared by every session of the process.
     block_allocator& sequences() { return *m_sequences; }
+    // LISTEN and NOTIFY between the sessions of the process.
+    notify_hub& notifications() { return m_notify; }
     const engine_options& options() const { return m_opt; }
     // The ring the store and the spill files use; null for plain calls (tests).
     socketley::file_io* io() const { return m_io; }
@@ -79,6 +82,7 @@ private:
     std::unique_ptr<txn_manager> m_txns;
     std::unique_ptr<catalog> m_catalog;
     std::unique_ptr<block_allocator> m_sequences;
+    notify_hub m_notify;
     std::shared_ptr<const catalog_view> m_view;
     snapshot m_reading;                     // the snapshot the catalog is being read at
     bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};

@@ -345,3 +345,34 @@ TEST_CASE("COPY FROM STDIN in parts with defaults and a bad line, COPY TO STDOUT
     MESSAGE(m.detail);
     CHECK(f.run(s, "SELECT count(*), max(id) FROM many").rows == std::vector<std::vector<std::string>>{{"2000", "2000"}});
 }
+
+TEST_CASE("LISTEN and NOTIFY between two sessions: at commit, once per channel and payload, none after a rollback")
+{
+    fixture f;
+    db::db_session a(*f.e, "app", "app", true), b(*f.e, "app", "app", true);
+    std::vector<std::string> heard;
+    a.listen_through(101, [&](const db::notification& n) {
+        heard.push_back(std::to_string(n.sender_pid) + ":" + n.channel + ":" + n.payload);
+    });
+    b.listen_through(202, [](const db::notification&) {});
+    CHECK(f.run(a, "LISTEN jobs").tags == std::vector<std::string>{"LISTEN"});
+    CHECK(f.run(b, "NOTIFY jobs, 'one'").tags == std::vector<std::string>{"NOTIFY"});
+    CHECK(heard == std::vector<std::string>{"202:jobs:one"});
+    // Held to the commit, and folded: the same payload twice is sent once.
+    REQUIRE(f.run(b, "BEGIN").state.empty());
+    REQUIRE(f.run(b, "NOTIFY jobs, 'two'").state.empty());
+    REQUIRE(f.run(b, "NOTIFY jobs, 'two'").state.empty());
+    CHECK(heard.size() == 1);
+    REQUIRE(f.run(b, "COMMIT").state.empty());
+    CHECK(heard == std::vector<std::string>{"202:jobs:one", "202:jobs:two"});
+    REQUIRE(f.run(b, "BEGIN").state.empty());
+    REQUIRE(f.run(b, "SELECT pg_notify('jobs', 'three')").state.empty());
+    REQUIRE(f.run(b, "ROLLBACK").state.empty());
+    CHECK(heard.size() == 2);
+    CHECK(f.run(a, "SELECT * FROM pg_listening_channels()").rows == std::vector<std::vector<std::string>>{{"jobs"}});
+    REQUIRE(f.run(a, "UNLISTEN *").state.empty());
+    REQUIRE(f.run(b, "NOTIFY jobs, 'four'").state.empty());
+    CHECK(heard.size() == 2);
+    CHECK(f.run(b, "NOTIFY \"\"").state == "42601");
+    CHECK(f.run(b, "SELECT pg_notify('', 'x')").state == "22023");
+}

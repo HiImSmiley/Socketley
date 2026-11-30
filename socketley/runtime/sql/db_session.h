@@ -54,6 +54,11 @@ public:
     bool lastval(int64_t& out, db_error& err) override;
     answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) override;
     bool setting(std::string_view name, std::string& out) override;
+    bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
+    std::vector<std::string> listening_channels() override;
+
+    // Where this session's notifications go (the protocol's NotificationResponse), as backend `pid`.
+    void listen_through(uint32_t pid, notify_hub::deliver d);
 
     struct prepared;
     struct portal_state;
@@ -108,6 +113,8 @@ private:
     bool m_cat_written{false};
     std::vector<tree_id> m_seq_written;   // sequence states the transaction set, their blocks forgotten at commit
     session_sequences m_seqs;
+    notify_pending m_notes;               // the transaction's LISTEN, UNLISTEN and NOTIFY until its commit
+    uint64_t m_hub{0};
     struct savepoint_mark
     {
         std::string name;

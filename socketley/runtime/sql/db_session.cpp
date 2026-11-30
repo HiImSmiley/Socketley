@@ -329,6 +329,8 @@ db_session::db_session(db_engine& e, std::string user, std::string database, boo
 db_session::~db_session()
 {
     *m_alive = false;
+    if (m_hub)
+        m_engine.notifications().detach(m_hub);
     m_work.reset();
     m_portals.clear();
     if (m_txn && !m_txn->finished())
@@ -432,6 +434,23 @@ session_host::answer db_session::next_row_id(uint32_t rowid_state, int64_t& out,
     return static_cast<answer>(m_engine.sequences().next_row_id(rowid_state, out, err, std::move(ready)));
 }
 
+void db_session::listen_through(uint32_t pid, notify_hub::deliver d)
+{
+    if (m_hub)
+        m_engine.notifications().detach(m_hub);
+    m_hub = m_engine.notifications().attach(pid, std::move(d));
+}
+
+bool db_session::notify(std::string_view channel, std::string_view payload, db_error& err)
+{
+    return m_notes.notify(channel, payload, err);
+}
+
+std::vector<std::string> db_session::listening_channels()
+{
+    return m_hub ? m_engine.notifications().channels(m_hub) : std::vector<std::string>{};
+}
+
 bool db_session::setting(std::string_view name, std::string& out)
 {
     const auto it = m_gucs.find(lower(name));
@@ -471,6 +490,7 @@ void db_session::drop_txn()
     m_cat_view.reset();
     m_savepoints.clear();
     m_seq_written.clear();
+    m_notes = notify_pending{};
 }
 
 void db_session::commit_txn(std::function<void(db_error, bool)> done)
@@ -486,10 +506,15 @@ void db_session::commit_txn(std::function<void(db_error, bool)> done)
         if (alive.expired())
             return;
         const bool rolled = t->rolled_back();
-        // A sequence the transaction set starts again from what it wrote.
+        // A sequence the transaction set starts again from what it wrote; its notifications go out now.
         if (!rolled && e.sqlstate.empty())
+        {
             for (const tree_id s : seqs)
                 m_engine.sequences().forget(s);
+            if (m_hub && !m_notes.empty())
+                m_engine.notifications().commit(m_hub, m_notes);
+        }
+        m_notes = notify_pending{};
         m_txn.reset();
         m_explicit = false;
         m_failed = false;
@@ -692,6 +717,26 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::explain: return run_explain(s, std::move(done));
     case K::vacuum: return run_vacuum(s, std::move(done));
     case K::copy: return run_copy(s, std::move(done));
+    case K::listen:
+    case K::notify:
+    {
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {});
+        if (s.kind == K::notify)
+        {
+            const auto& n = static_cast<const ast::notify_statement&>(s);
+            db_error e;
+            if (!m_notes.notify(n.channel, n.payload, e))
+                return done(e, {});
+            return done({}, "NOTIFY");
+        }
+        const auto& l = static_cast<const ast::listen_statement&>(s);
+        if (l.unlisten)
+            m_notes.unlisten(l.channel);
+        else
+            m_notes.listen(l.channel);
+        return done({}, l.unlisten ? "UNLISTEN" : "LISTEN");
+    }
     case K::discard:
     {
         m_prepared.clear();
