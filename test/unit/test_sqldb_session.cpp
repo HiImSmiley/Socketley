@@ -696,3 +696,28 @@ TEST_CASE("auto-analyze: a table changed past 50 + 10 % of its rows is analyzed 
     analyze_due();
     CHECK(f.e->auto_analyses() == 2);
 }
+
+TEST_CASE("joins of three and four tables give the same rows in every order FROM writes them")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE c (id int PRIMARY KEY, name text)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE o (id int PRIMARY KEY, cust int, item int)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE i (id int PRIMARY KEY, price int)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE r (cust int PRIMARY KEY, region text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c SELECT g, 'c' || g FROM generate_series(1, 50) g").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO o SELECT g, g % 50 + 1, g % 7 + 1 FROM generate_series(1, 400) g").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO i SELECT g, g * 10 FROM generate_series(1, 7) g").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO r SELECT g, CASE WHEN g % 2 = 0 THEN 'even' ELSE 'odd' END FROM generate_series(1, 50) g")
+                .state.empty());
+    REQUIRE(f.run(s, "ANALYZE").state.empty());
+    const std::string tail = " WHERE o.cust = c.id AND o.item = i.id AND r.cust = c.id AND i.price > 20 "
+                             "GROUP BY r.region ORDER BY 1";
+    const rows want = f.run(s, "SELECT r.region, count(*), sum(i.price) FROM c, o, i, r" + tail).rows;
+    REQUIRE(want.size() == 2);
+    for (const char* from : {"o, i, r, c", "r, c, i, o", "i, r, o, c", "c, r, o, i"})
+        CHECK(f.run(s, std::string("SELECT r.region, count(*), sum(i.price) FROM ") + from + tail).rows == want);
+    CHECK(f.run(s, "SELECT count(*) FROM o JOIN c ON o.cust = c.id JOIN i ON o.item = i.id").rows == rows{{"400"}});
+    CHECK(f.run(s, "SELECT count(*) FROM c JOIN r ON c.id = r.cust").rows == rows{{"50"}});
+}

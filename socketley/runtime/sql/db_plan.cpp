@@ -1,6 +1,8 @@
 // The planner: access paths from WHERE's conjuncts, joins by index lookup, hash or loop, aggregation, windows,
 // DISTINCT, ORDER BY with LIMIT, set operations, CTEs, sublinks as subplans, and the changes with their target tables.
 #include <algorithm>
+#include <bit>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -582,6 +584,14 @@ private:
     bool compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out);
     compiler::sublink_fn sublinks();
     bool plan_from(const query& q, const layout& outer, rel_plan& out, const std::vector<const bound::expr*>& extra = {});
+    // FROM's items joined in the order of least cost, by dynamic programming over their subsets (System R's, bushy
+    // trees too): a subset's rows are its items' rows times the selectivity of the conditions within it, a split's
+    // cost what join() weighs (a hash over the smaller side, a loop probing one relation by its key, a product).
+    using take_fn = std::function<std::vector<const bound::expr*>(const std::set<uint16_t>&)>;
+    // The distinct values of a column in a join's condition: ANALYZE's figure, else a key's rows or a tenth of them.
+    double distinct_of(const query& q, const bound::column& c) const;
+    bool join_order(const query& q, std::vector<rel_plan>& items, const std::vector<const bound::expr*>& pending,
+                    const layout& outer, const take_fn& take_preds, rel_plan& out);
     // The conditions on a subquery rte that go into it, copied into its terms; the others stay in `preds`.
     std::vector<const bound::expr*> push_into(const query& sub, uint16_t rte, uint16_t shift,
                                               std::vector<const bound::expr*>& preds);
@@ -1280,6 +1290,40 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
     };
     split_keys();
     const bool hashable = !keys.empty() && m_o.enable_hashjoin;
+    // Both sides already in the order of the keys (a scan of each by them): merged as they come, nothing built.
+    const auto key_col = [&](const bound::expr* e) -> const bound::column* {
+        if (e->k != bound::kind::column)
+            return nullptr;
+        const auto* c = static_cast<const bound::column*>(e);
+        if (c->levels_up != 0)
+            return nullptr;
+        // NULLs have no place a merge agrees on; the key's columns are NOT NULL.
+        const range_entry& re = q.rtable[c->rte];
+        if (!re.rel || c->attno < 1 || static_cast<size_t>(c->attno) > re.rel->columns.size())
+            return nullptr;
+        const index_desc* pk = re.rel->primary();
+        const bool in_pk = pk && std::find(pk->columns.begin(), pk->columns.end(), static_cast<int16_t>(c->attno)) !=
+                                     pk->columns.end();
+        return re.rel->columns[static_cast<size_t>(c->attno - 1)].not_null || in_pk ? c : nullptr;
+    };
+    const auto mergeable = [&](const rel_plan& l, const rel_plan& r) {
+        if (keys.empty() || !m_o.enable_mergejoin || (jt != join_type::inner && jt != join_type::left) ||
+            l.order.size() < keys.size() || r.order.size() < keys.size())
+            return false;
+        for (size_t i = 0; i < keys.size(); ++i)
+        {
+            const bound::column* a = key_col(keys[i].first);
+            const bound::column* b = key_col(keys[i].second);
+            const auto& [lr, la, ld] = l.order[i];
+            const auto& [rr, ra, rd] = r.order[i];
+            if (!a || !b || a->rte != lr || a->attno != la || b->rte != rr || b->attno != ra || ld != rd ||
+                a->type.oid != b->type.oid)
+                return false;
+        }
+        return true;
+    };
+    const bool merge = mergeable(left, right);
+    const double merge_cost = merge ? left.rows + right.rows : INFINITY;
     if (right.base_rte >= 0 && (jt == join_type::inner || jt == join_type::left) && m_o.enable_nestloop &&
         !preds.empty())
     {
@@ -1291,12 +1335,53 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
             return false;
         const double loop_cost = left.rows * (probe.rows + 3);
         const double hash_cost = hashable ? left.rows + right.rows * 1.5 + 10 : INFINITY;
-        if (loop_cost < hash_cost && probe.n->rows < right.n->rows)
+        if (loop_cost < std::min(hash_cost, merge_cost) && probe.n->rows < right.n->rows)
         {
             // Every condition is the probe's: its key or its filter, over its row and the outer one.
             const double rows = left.rows * probe.rows;
             return loop(std::move(left), std::move(probe), {}, rows);
         }
+    }
+    if (merge)
+    {
+        rel_plan j = joined_layout(left, right);
+        auto m = make<merge_join_node>();
+        m->type = jt;
+        std::vector<const bound::expr*> conds;
+        for (size_t i = 0; i < keys.size(); ++i)
+        {
+            program pl, pr;
+            if (!compile(*keys[i].first, with_outer(left.l, outer), pl) ||
+                !compile(*keys[i].second, with_outer(right.l, outer), pr))
+                return false;
+            m->left_keys.push_back(std::move(pl));
+            m->right_keys.push_back(std::move(pr));
+            m->desc.push_back(std::get<2>(left.order[i]));
+        }
+        for (const bound::expr* p : preds)
+            if (std::find(extra.begin(), extra.end(), p) == extra.end())
+                conds.push_back(p);
+        filter_detail(*m, "Merge Cond", conds, q);
+        if (!extra.empty())
+        {
+            program p;
+            if (!compile_all(extra, with_outer(j.l, outer), p))
+                return false;
+            m->extra = std::move(p);
+            filter_detail(*m, "Join Filter", extra, q);
+        }
+        // Its rows keep the left side's order, so a merge above it or ORDER BY may use that order too.
+        j.order = left.order;
+        j.rows = times_other(std::max(left.rows, right.rows), extra.size());
+        m->out = left.n->out;
+        m->out.insert(m->out.end(), right.n->out.begin(), right.n->out.end());
+        m->rows = j.rows;
+        m->width = width_of(m->out);
+        m->children.push_back(std::move(left.n));
+        m->children.push_back(std::move(right.n));
+        j.n = std::move(m);
+        out = std::move(j);
+        return true;
     }
     // An inner join builds its hash table from the smaller side.
     if (jt == join_type::inner && right.rows > left.rows)
@@ -1443,6 +1528,135 @@ std::vector<const bound::expr*> planner::push_into(const query& sub, uint16_t rt
     return pushed;
 }
 
+double planner::distinct_of(const query& q, const bound::column& c) const
+{
+    const range_entry& e = q.rtable[c.rte];
+    if (c.levels_up || !e.rel || c.attno < 1)
+        return 200;
+    const relation_desc& r = *e.rel;
+    const double rows = std::max(1.0, r.rows);
+    if (const table_stats* s = m_o.bind ? m_o.bind->catalog->statistics(r.id) : nullptr; s && s->rows >= 0)
+        return distinct_values(*s, static_cast<uint16_t>(c.attno - 1));
+    // Without figures: a column that alone is a unique key has a value per row, any other one a tenth as many.
+    for (const index_desc& x : r.indexes)
+        if ((x.primary || x.unique) && x.columns.size() == 1 && x.columns[0] == static_cast<int16_t>(c.attno))
+            return rows;
+    return std::max(1.0, rows / 10);
+}
+
+bool planner::join_order(const query& q, std::vector<rel_plan>& items, const std::vector<const bound::expr*>& pending,
+                         const layout& outer, const take_fn& take_preds, rel_plan& out)
+{
+    const size_t n = items.size();
+    const unsigned full = (1u << n) - 1;
+    // Each condition by the items it reads, with its selectivity: an equality of two items' columns keeps a row of
+    // the larger per row of the smaller (a key's join), anything else Postgres' default share.
+    struct link
+    {
+        unsigned mask;
+        double sel;
+    };
+    std::vector<link> links;
+    for (const bound::expr* p : pending)
+    {
+        std::set<uint16_t> used;
+        bool opaque = false;
+        rtes_of(*p, used, opaque);
+        if (opaque)
+            continue;
+        unsigned m = 0;
+        bool outside = false;
+        for (const uint16_t u : used)
+        {
+            size_t at = n;
+            for (size_t i = 0; i < n; ++i)
+                if (items[i].rtes.count(u))
+                    at = i;
+            if (at == n)
+                outside = true;
+            else
+                m |= 1u << at;
+        }
+        if (outside || std::popcount(m) < 2)
+            continue;
+        double sel = other_selectivity;
+        if (p->k == bound::kind::call && std::popcount(m) == 2)
+            if (const auto& c = static_cast<const bound::call&>(*p);
+                c.op == "=" && c.args.size() == 2 && c.args[0]->k == bound::kind::column &&
+                c.args[1]->k == bound::kind::column)
+            {
+                // eqjoinsel without the common values: one over the larger number of distinct values.
+                const double a = distinct_of(q, static_cast<const bound::column&>(*c.args[0]));
+                const double b = distinct_of(q, static_cast<const bound::column&>(*c.args[1]));
+                sel = 1.0 / std::max({1.0, a, b});
+            }
+        links.push_back({m, sel});
+    }
+    std::vector<double> rows(full + 1, 1), cost(full + 1, INFINITY);
+    std::vector<unsigned> split(full + 1, 0);
+    for (unsigned m = 1; m <= full; ++m)
+    {
+        double r = 1;
+        for (size_t i = 0; i < n; ++i)
+            if (m & (1u << i))
+                r *= std::max(1.0, items[i].rows);
+        for (const link& l : links)
+            if ((l.mask & ~m) == 0)
+                r *= l.sel;
+        rows[m] = std::max(1.0, r);
+    }
+    for (size_t i = 0; i < n; ++i)
+        cost[1u << i] = std::max(1.0, items[i].rows);
+    for (unsigned m = 1; m <= full; ++m)
+    {
+        if (std::popcount(m) < 2)
+            continue;
+        for (unsigned a = (m - 1) & m; a; a = (a - 1) & m)
+        {
+            const unsigned b = m ^ a;
+            bool linked = false;
+            for (const link& l : links)
+                linked = linked || ((l.mask & ~m) == 0 && (l.mask & a) && (l.mask & b));
+            double jc;
+            if (!linked)
+                jc = rows[a] * rows[b] + 10;
+            else
+            {
+                jc = std::min(rows[a] + 1.5 * rows[b], rows[b] + 1.5 * rows[a]) + 10;
+                // One relation on the inner side, read by its key for each outer row.
+                if (std::popcount(b) == 1 && items[static_cast<size_t>(std::countr_zero(b))].base_rte >= 0)
+                    jc = std::min(jc, rows[a] * (rows[m] / rows[a] + 3));
+            }
+            const double c = cost[a] + cost[b] + jc;
+            if (c < cost[m])
+            {
+                cost[m] = c;
+                split[m] = a;
+            }
+        }
+    }
+    std::function<bool(unsigned, rel_plan&)> build = [&](unsigned m, rel_plan& r) {
+        if (std::popcount(m) == 1)
+        {
+            r = std::move(items[static_cast<size_t>(std::countr_zero(m))]);
+            return true;
+        }
+        rel_plan l, rr;
+        if (!build(split[m], l) || !build(m ^ split[m], rr))
+            return false;
+        std::set<uint16_t> joined = l.rtes;
+        joined.insert(rr.rtes.begin(), rr.rtes.end());
+        const auto here = take_preds(joined);
+        if (!join(q, std::move(l), std::move(rr), range_entry::join_type::inner, here, outer, r))
+            return false;
+        // The joins above weigh their sides by the same rows the order was chosen by.
+        r.rows = rows[m];
+        r.n->rows = rows[m];
+        return true;
+    };
+    return build(full, out);
+}
+
 bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, const std::vector<const bound::expr*>& extra)
 {
     std::vector<const bound::expr*> pending;
@@ -1478,12 +1692,6 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
                 return false;
             items.push_back(std::move(p));
         }
-        // Greedy order: the smallest first, then each one a predicate links to what is joined.
-        if (!any_lateral)
-            std::stable_sort(items.begin(), items.end(),
-                             [](const rel_plan& a, const rel_plan& b) { return a.rows < b.rows; });
-        cur = std::move(items.front());
-        items.erase(items.begin());
         const auto take_preds = [&](const std::set<uint16_t>& joined) {
             std::vector<const bound::expr*> here, later;
             for (const bound::expr* p : pending)
@@ -1491,31 +1699,45 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
             pending.swap(later);
             return here;
         };
-        while (!items.empty())
+        if (!any_lateral && items.size() >= 3 && items.size() <= 8)
         {
-            size_t pick = 0;
-            for (size_t i = 0; i < items.size() && !any_lateral; ++i)
-            {
-                std::set<uint16_t> both = cur.rtes;
-                both.insert(items[i].rtes.begin(), items[i].rtes.end());
-                const bool linked = std::any_of(pending.begin(), pending.end(), [&](const bound::expr* p) {
-                    return reads_only(*p, both) && !reads_only(*p, cur.rtes) && !reads_only(*p, items[i].rtes);
-                });
-                if (linked)
-                {
-                    pick = i;
-                    break;
-                }
-            }
-            rel_plan next = std::move(items[pick]);
-            items.erase(items.begin() + static_cast<ptrdiff_t>(pick));
-            std::set<uint16_t> joined = cur.rtes;
-            joined.insert(next.rtes.begin(), next.rtes.end());
-            const auto here = take_preds(joined);
-            rel_plan j;
-            if (!join(q, std::move(cur), std::move(next), range_entry::join_type::inner, here, outer, j))
+            if (!join_order(q, items, pending, outer, take_preds, cur))
                 return false;
-            cur = std::move(j);
+        }
+        else
+        {
+            // Greedy order: the smallest first, then each one a predicate links to what is joined.
+            if (!any_lateral)
+                std::stable_sort(items.begin(), items.end(),
+                                 [](const rel_plan& a, const rel_plan& b) { return a.rows < b.rows; });
+            cur = std::move(items.front());
+            items.erase(items.begin());
+            while (!items.empty())
+            {
+                size_t pick = 0;
+                for (size_t i = 0; i < items.size() && !any_lateral; ++i)
+                {
+                    std::set<uint16_t> both = cur.rtes;
+                    both.insert(items[i].rtes.begin(), items[i].rtes.end());
+                    const bool linked = std::any_of(pending.begin(), pending.end(), [&](const bound::expr* p) {
+                        return reads_only(*p, both) && !reads_only(*p, cur.rtes) && !reads_only(*p, items[i].rtes);
+                    });
+                    if (linked)
+                    {
+                        pick = i;
+                        break;
+                    }
+                }
+                rel_plan next = std::move(items[pick]);
+                items.erase(items.begin() + static_cast<ptrdiff_t>(pick));
+                std::set<uint16_t> joined = cur.rtes;
+                joined.insert(next.rtes.begin(), next.rtes.end());
+                const auto here = take_preds(joined);
+                rel_plan j;
+                if (!join(q, std::move(cur), std::move(next), range_entry::join_type::inner, here, outer, j))
+                    return false;
+                cur = std::move(j);
+            }
         }
         for (const uint16_t rte : lateral)
         {

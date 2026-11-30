@@ -89,6 +89,11 @@ struct fixture
             r.hidden_key = true;
             db::catalog::put_relation(r, ch);
         }
+        {
+            auto r = table("tiny", {col("id", 1, db::types::int4, true), col("v", 2, db::types::int4)}, 10);
+            r.indexes.push_back(index("tiny_pkey", next++, {1}, true, true));
+            db::catalog::put_relation(r, ch);
+        }
         for (const char* name : {"big_a", "big_b"})
         {
             auto r = table(name, {col("id", 1, db::types::int8, true), col("v", 2, db::types::int4)}, 1e6);
@@ -458,4 +463,30 @@ TEST_CASE("WITH RECURSIVE is a recursive union over its worktable; a function's 
         REQUIRE(it != e.code.end());
         CHECK(it->d == 1);
     }
+}
+
+TEST_CASE("two scans in the order of their join key are merged; three or more relations are ordered by their costs")
+{
+    fixture f;
+    const std::string m = f.explain("SELECT a.v, b.v FROM big_a a JOIN big_b b ON a.id = b.id");
+    CHECK(has(m, "Merge Join"));
+    CHECK(has(m, "Merge Cond: (a.id = b.id)"));
+    CHECK_FALSE(has(m, "Hash"));
+    // tiny joins big_a by a column of a hundred thousand values: about a hundred rows, each finding its big_b row
+    // by the key, where the order of the sizes alone would hash a million rows of big_b.
+    db::plan p;
+    std::string state;
+    REQUIRE(f.plan("SELECT t.id, a.id, b.v FROM big_b b, big_a a, tiny t WHERE a.id = b.id AND t.v = a.v", p, state));
+    MESSAGE(db::explain(p, false, false));
+    const db::node* top = p.root.get();
+    while (top && top->kind != db::node_kind::nested_loop && top->kind != db::node_kind::hash_join &&
+           top->kind != db::node_kind::merge_join && !top->children.empty())
+        top = top->children[0].get();
+    REQUIRE(top);
+    CHECK(top->kind == db::node_kind::nested_loop);
+    REQUIRE(top->children.size() == 2);
+    const auto* inner = static_cast<const db::scan_node*>(top->children[1].get());
+    REQUIRE(inner->kind == db::node_kind::scan);
+    CHECK(inner->range.lower);
+    CHECK(inner->label.find("big_b") != std::string::npos);
 }
