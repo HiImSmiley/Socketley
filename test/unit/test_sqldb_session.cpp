@@ -476,7 +476,8 @@ TEST_CASE("temporary tables: the session's own pg_temp searched first, ON COMMIT
     using rows = std::vector<std::vector<std::string>>;
     fixture f;
     auto a = std::make_unique<db::db_session>(*f.e, "app", "app", true);
-    db::db_session b(*f.e, "app", "app", true);
+    auto bp = std::make_unique<db::db_session>(*f.e, "app", "app", true);
+    db::db_session& b = *bp;
     REQUIRE(f.run(*a, "CREATE TABLE t (v text)").state.empty());
     REQUIRE(f.run(*a, "INSERT INTO t VALUES ('public')").state.empty());
     CHECK(f.run(*a, "CREATE TEMP TABLE t (v text)").tags == std::vector<std::string>{"CREATE TABLE"});
@@ -545,6 +546,7 @@ TEST_CASE("temporary tables: the session's own pg_temp searched first, ON COMMIT
     // One a killed run left is dropped once the next run has read its catalog.
     auto c = std::make_unique<db::db_session>(*f.e, "app", "app", true);
     REQUIRE(f.run(*c, "CREATE TEMP TABLE left_over (n int)").state.empty());
+    bp.reset();
     f.e->close();
     c.reset();
     f.open();
@@ -658,4 +660,39 @@ TEST_CASE("CREATE TABLE AS: the table from the query's columns and types, filled
           rows{{"t", "4"}});
     CHECK(f.run(s, "CREATE TABLE bad (a, b, c) AS SELECT 1, 2").state == "42601");
     CHECK(f.run(s, "CREATE TABLE bad2 AS SELECT * FROM nothing").state == "42P01");
+}
+
+TEST_CASE("auto-analyze: a table changed past 50 + 10 % of its rows is analyzed again; a rolled back change counts nothing")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    const auto reltuples = [&] { return f.run(s, "SELECT reltuples FROM pg_class WHERE relname = 'a'").rows; };
+    const auto analyze_due = [&] {
+        db::run_due_analyses(*f.e);
+        f.pump([] { return false; });
+    };
+    REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, v int)").state.empty());
+    CHECK(reltuples() == rows{{"-1"}});
+    REQUIRE(f.run(s, "INSERT INTO a SELECT g, g FROM generate_series(1, 1000) g").state.empty());
+    analyze_due();
+    CHECK(reltuples() == rows{{"1000"}});
+    CHECK(f.e->auto_analyses() == 1);
+    // 150 changes are the rule for 1000 rows: 120 are not enough, 40 more are.
+    REQUIRE(f.run(s, "UPDATE a SET v = v + 1 WHERE id <= 120").state.empty());
+    analyze_due();
+    CHECK(f.e->auto_analyses() == 1);
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "DELETE FROM a WHERE id > 500").state.empty());
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    analyze_due();
+    CHECK(f.e->auto_analyses() == 1);
+    REQUIRE(f.run(s, "DELETE FROM a WHERE id > 960").state.empty());
+    analyze_due();
+    CHECK(f.e->auto_analyses() == 2);
+    CHECK(reltuples() == rows{{"960"}});
+    // A temporary table is its session's: never analyzed by the database.
+    REQUIRE(f.run(s, "CREATE TEMP TABLE t AS SELECT generate_series(1, 500) AS g").state.empty());
+    analyze_due();
+    CHECK(f.e->auto_analyses() == 2);
 }

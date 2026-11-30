@@ -773,6 +773,9 @@ void sql_run::tick()
     {
         m_next_refresh = now + std::chrono::seconds(1);
         refresh_files();
+        // Tables changed past autovacuum's rule are analyzed again, once a second at most.
+        if (m_db)
+            db::run_due_analyses(*m_db);
         if (const uint32_t idle = m_owner.get_idle_timeout())
             m_front.sweep(wall::now_sec_coarse(), idle);
     }
@@ -883,6 +886,7 @@ std::string sql_run::stats() const
         line(o, "db_commits", st->commits());
         line(o, "db_syncs", m_fio.syncs());
         line(o, "db_checkpoints", st->checkpoints());
+        line(o, "db_auto_analyzes", m_db->auto_analyses());
         line(o, "db_wal_bytes", st->wal_end());
         line(o, "db_io_in_flight", m_fio.inflight());
         line(o, "db_page_writes", st->pool().writes_out());

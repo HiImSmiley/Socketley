@@ -293,6 +293,17 @@ struct txn_env final : ddl_env
 };
 
 // The trees a plan reads and changes, with the table lock each takes (AccessShare, RowExclusive).
+// The tree an INSERT, UPDATE, DELETE or COPY FROM changes, 0 for a plan that changes none.
+tree_id modified_tree(const node& n)
+{
+    if (n.kind == node_kind::insert || n.kind == node_kind::update || n.kind == node_kind::delete_)
+        return static_cast<const modify_node&>(n).table.tree;
+    for (const auto& c : n.children)
+        if (const tree_id t = modified_tree(*c))
+            return t;
+    return 0;
+}
+
 void tables_of(const node& n, std::map<tree_id, table_mode>& out)
 {
     const auto at_least = [&](tree_id t, table_mode m) {
@@ -479,7 +490,7 @@ struct engine_statement final : pg::result_sink
     void notice(const pg::sql_error&) override {}
     void error(const pg::sql_error& x) override
     {
-        LOG_WARN(("sql: temporary schemas could not be dropped: " + x.message).c_str());
+        LOG_WARN(("sql: the database's own statement failed: " + x.message).c_str());
     }
     void copy_in(uint16_t, bool) override {}
     void copy_out(uint16_t, bool) override {}
@@ -510,6 +521,23 @@ void drop_temp_schemas(db_engine& e, std::vector<std::string> names)
     auto st = std::make_shared<engine_statement>(e);
     e.hold(st);
     st->s.run(sql, *st);
+}
+
+void run_due_analyses(db_engine& e)
+{
+    if (!e.ready())
+        return;
+    const auto v = e.catalog_now();
+    for (const oid id : e.due_analyses())
+    {
+        const relation_desc* r = v ? v->relation(id) : nullptr;
+        const schema_desc* s = r ? v->schema(r->schema) : nullptr;
+        if (!r || !s)
+            continue;
+        auto st = std::make_shared<engine_statement>(e);
+        e.hold(st);
+        st->s.run("ANALYZE " + quote_identifier(s->name) + "." + quote_identifier(r->name), *st);
+    }
 }
 
 void drop_leftover_temp_schemas(db_engine& e)
@@ -774,6 +802,7 @@ void db_session::drop_txn()
     m_savepoints.clear();
     m_seq_written.clear();
     m_notes = notify_pending{};
+    m_txn_changes.clear();
 }
 
 void db_session::commit_txn(std::function<void(db_error, bool)> done)
@@ -823,12 +852,15 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         // A sequence the transaction set starts again from what it wrote; its notifications go out now.
         if (!rolled && e.sqlstate.empty())
         {
+            for (const auto& [tree, n] : m_txn_changes)
+                m_engine.note_changes(tree, n);
             for (const tree_id s : seqs)
                 m_engine.sequences().forget(s);
             if (m_hub && !m_notes.empty())
                 m_engine.notifications().commit(m_hub, m_notes);
         }
         m_notes = notify_pending{};
+        m_txn_changes.clear();
         m_txn.reset();
         m_explicit = false;
         m_failed = false;
@@ -1320,6 +1352,9 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             auto d = std::move(w.done);
             if (!e.sqlstate.empty())
                 return d(e, {});
+            // The rows it changed count toward its table's next analyze once the transaction commits.
+            if (const tree_id t = n ? modified_tree(*w.keep->root) : 0)
+                m_txn_changes[t] += n;
             d({}, tag_of(*w.keep, w.keep->tag == "SELECT" ? w.out.sent : n));
         });
         // COPY's data that came while the locks were taken.

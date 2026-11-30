@@ -24,6 +24,8 @@ namespace socketley::sql::db
 void drop_temp_schemas(db_engine& e, std::vector<std::string> names);
 // Those left by the sessions of an earlier run (a crash, a kill), once the catalog is read.
 void drop_leftover_temp_schemas(db_engine& e);
+// ANALYZE of the tables db_engine::due_analyses names, each by a session of the engine's own.
+void run_due_analyses(db_engine& e);
 
 class db_session final : public session_host
 {
@@ -153,6 +155,7 @@ private:
     // The temporary schema, named at the session's first DDL and dropped with all in it when the session ends.
     std::string m_temp_name;
     std::vector<ddl_effect::on_commit> m_on_commit;
+    std::map<tree_id, uint64_t> m_txn_changes;   // rows the open transaction changed per table, for auto-analyze
     std::shared_ptr<std::vector<ddl_effect::on_commit>> m_on_commit_running;
     // pg_sleep's timer: armed by the first ask, fired when its time is up.
     bool m_sleeping{false};

@@ -3,6 +3,7 @@
 // catalog, as every session of the process shares them, and the turns of the loop the sessions' parked work runs on.
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -96,6 +97,12 @@ public:
     uint64_t new_session() { return ++m_sessions; }
     // A number for a session's temporary schema, above every pg_temp_N the catalog held when it was first read.
     uint64_t next_temp() { return ++m_temps; }
+    // Rows a committed transaction inserted, updated or deleted in a table's tree, for autovacuum's analyze rule.
+    void note_changes(tree_id t, uint64_t n) { m_changes[t] += n; }
+    // The tables past 50 + 10 % of their rows changed since their last analyze (autovacuum_analyze_threshold and
+    // _scale_factor), their counts taken back to zero; temporary ones are the sessions' own, as autovacuum skips them.
+    std::vector<oid> due_analyses();
+    uint64_t auto_analyses() const { return m_auto_analyses; }
     // What the engine keeps alive until it lets it go or closes (a session of its own dropping temporary schemas).
     void hold(std::shared_ptr<void> p) { m_held.push_back(std::move(p)); }
     void let_go(const void* p)
@@ -122,7 +129,8 @@ private:
     bool m_told_broken{false};
     std::function<void()> m_waker;
     timer_fn m_timer;
-    uint64_t m_sessions{0}, m_temps{0};
+    uint64_t m_sessions{0}, m_temps{0}, m_auto_analyses{0};
+    std::map<tree_id, uint64_t> m_changes;
     std::vector<std::shared_ptr<void>> m_held;
 };
 

@@ -132,6 +132,12 @@ else:
         for d in cp:
             buf += d
     out("copy_out", bytes(buf).decode().replace("\n", "/"))
+    # The database analyzes the table again by itself once its rows changed past autovacuum's rule.
+    for _ in range(60):
+        if c.execute("SELECT reltuples FROM pg_class WHERE relname = 'items'").fetchone()[0] >= 2000:
+            break
+        time.sleep(0.1)
+    out("auto_analyze", c.execute("SELECT reltuples >= 2000 FROM pg_class WHERE relname = 'items'").fetchone()[0])
 PY
 
 declare -A got
@@ -172,6 +178,7 @@ ok "${got[after_restart]:-}" "apple:3,pear:5,plum:12,hidden:1" "the rows are rea
 ok "${got[serial_on]:-}" True "serial goes on past the values given before"
 ok "${got[copy_in]:-}" "(2000, $(python3 -c 'print(sum(i % 9 + 1 for i in range(2000)))'))" "COPY FROM STDIN of 2000 rows"
 ok "${got[copy_out]:-}" "bulk0000,1/bulk0001,2/" "COPY (query) TO STDOUT as CSV"
+ok "${got[auto_analyze]:-}" True "the table is analyzed again by itself after 2000 rows came in"
 
 echo "  $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

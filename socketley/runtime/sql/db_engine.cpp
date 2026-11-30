@@ -1,5 +1,7 @@
 #include "db_engine.h"
 
+#include <algorithm>
+#include <cstdlib>
 #include <filesystem>
 
 #include "../../shared/util/logging.h"
@@ -172,6 +174,36 @@ void db_engine::tick()
         m_txns->tick();
         m_txns->enforce_bound();
     }
+}
+
+std::vector<oid> db_engine::due_analyses()
+{
+    std::vector<oid> out;
+    if (!m_view || m_changes.empty())
+        return out;
+    std::map<tree_id, const relation_desc*> by_tree;
+    for (const auto& r : m_view->relations())
+        if (r->k == relation_desc::kind::table && r->tree)
+            by_tree[r->tree] = r.get();
+    for (auto it = m_changes.begin(); it != m_changes.end();)
+    {
+        const auto r = by_tree.find(it->first);
+        if (r == by_tree.end() || r->second->temporary)
+        {
+            it = m_changes.erase(it);
+            continue;
+        }
+        const double rows = std::max(0.0, r->second->rows);
+        if (static_cast<double>(it->second) > 50 + 0.1 * rows)
+        {
+            out.push_back(r->second->id);
+            ++m_auto_analyses;
+            it = m_changes.erase(it);
+        }
+        else
+            ++it;
+    }
+    return out;
 }
 
 void db_engine::run_later()
