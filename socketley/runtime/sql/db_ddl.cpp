@@ -1,0 +1,1813 @@
+// DDL into catalog descriptors, as Postgres' tablecmds.c, indexcmds.c, sequence.c and dependency.c decide it.
+#include "db_ddl.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <set>
+
+#include "db_bind_internal.h"
+#include "db_txn.h"
+
+namespace socketley::sql::db
+{
+
+namespace
+{
+
+// The longest identifier Postgres keeps (NAMEDATALEN - 1).
+constexpr size_t name_max = 63;
+
+class ddl
+{
+public:
+    ddl(const bind_context& cx, ddl_env& env, ddl_effect& out, bind_error& err)
+        : m_cx(cx), m_env(env), m_out(out), m_err(err), m_binder(cx, err)
+    {
+        m_cur = std::shared_ptr<const catalog_view>(cx.catalog, [](const catalog_view*) {});
+    }
+
+    bool run(const ast::statement& s);
+
+private:
+    bool fail(std::string_view sqlstate, std::string message, ast::loc_t loc = 0)
+    {
+        m_err.sqlstate = std::string(sqlstate);
+        m_err.message = std::move(message);
+        m_err.position = loc ? loc + 1 : 0;
+        return false;
+    }
+    void notice(std::string text) { m_out.notices.push_back(std::move(text)); }
+    // The changes taken into the statement's own view of the catalog.
+    void apply(std::vector<catalog_change> ch)
+    {
+        m_cur = catalog::with(*m_cur, ch);
+        m_out.changes.insert(m_out.changes.end(), std::make_move_iterator(ch.begin()), std::make_move_iterator(ch.end()));
+    }
+    void put(const relation_desc& r)
+    {
+        std::vector<catalog_change> ch;
+        catalog::put_relation(r, ch);
+        apply(std::move(ch));
+    }
+
+    // ── names ───────────────────────────────────────────────────────────────
+    // Where a new object goes: its schema's name, or the first schema of the search path that exists.
+    bool creation_schema(const ast::qname& n, oid& schema, std::string& name);
+    const relation_desc* lookup(const ast::qname& n, bool missing_ok, const char* what);
+    bool name_taken(oid schema, std::string_view name) const;
+    // Postgres' ChooseRelationName: base_suffix, cut to fit, numbered until free.
+    std::string choose(oid schema, const std::string& base, const std::string& suffix) const;
+    bool owner(const relation_desc& r);
+
+    // ── statements ──────────────────────────────────────────────────────────
+    bool create_table(const ast::create_table_statement& s);
+    bool create_index(const ast::create_index_statement& s);
+    bool create_sequence(const ast::create_sequence_statement& s);
+    bool create_view(const ast::create_view_statement& s);
+    bool create_schema(const ast::create_schema_statement& s);
+    bool alter_table(const ast::alter_table_statement& s);
+    bool alter_sequence(const ast::alter_sequence_statement& s);
+    bool alter_rename(const ast::alter_rename_statement& s);
+    bool drop(const ast::drop_statement& s);
+    bool truncate(const ast::truncate_statement& s);
+    bool comment(const ast::comment_statement& s);
+
+    // ── parts ───────────────────────────────────────────────────────────────
+    bool column_type(const ast::type_name& t, type_ref& out, bool& serial, type_oid& serial_type);
+    bool add_column(relation_desc& r, const ast::column_def& c, std::vector<ast::constraint>& table_constraints,
+                    bool existing);
+    bool add_constraint(relation_desc& r, const ast::constraint& c, bool existing);
+    bool sequence_from(const ast::sequence_options& o, sequence_desc& d, bool alter, std::optional<int64_t>* restart);
+    // A sequence owned by `r`'s column `attnum`, its default nextval of it.
+    bool owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o);
+    bool check_default(const relation_desc& r, const column_desc& c, const std::string& sql);
+    std::vector<int16_t> attnums(const relation_desc& r, const std::vector<std::string>& names, ast::loc_t loc, bool& ok);
+    // Drops a relation and, with `cascade`, what depends on it; without it 2BP01 for the first dependent.
+    bool drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gone);
+    // The views whose query no longer binds once `gone` are gone.
+    std::vector<const relation_desc*> dependent_views(const std::set<oid>& gone);
+    std::shared_ptr<const relation_desc> shared(const relation_desc& r) const
+    {
+        for (const auto& sp : m_cur->relations())
+            if (sp->id == r.id)
+                return sp;
+        return nullptr;
+    }
+
+    const bind_context& m_cx;
+    ddl_env& m_env;
+    ddl_effect& m_out;
+    bind_error& m_err;
+    detail::binder m_binder;
+    std::shared_ptr<const catalog_view> m_cur;
+    oid m_schema_override{0};   // CREATE SCHEMA's elements go into it
+};
+
+bool ddl::creation_schema(const ast::qname& n, oid& schema, std::string& name)
+{
+    name = n.last();
+    if (name.size() > name_max)
+        name.resize(name_max);
+    if (n.parts.size() == 2)
+    {
+        const schema_desc* s = m_cur->schema(n.parts[0]);
+        if (!s)
+            return fail("3F000", "schema \"" + n.parts[0] + "\" does not exist", n.loc);
+        schema = s->id;
+        return true;
+    }
+    if (n.parts.size() > 2)
+        return fail("0A000", "cross-database references are not implemented: " + n.parts[0], n.loc);
+    if (m_schema_override)
+    {
+        schema = m_schema_override;
+        return true;
+    }
+    for (const std::string& p : m_cx.search_path)
+        if (const schema_desc* s = m_cur->schema(p == "$user" ? m_cx.user : p))
+        {
+            schema = s->id;
+            return true;
+        }
+    return fail("3F000", "no schema has been selected to create in", n.loc);
+}
+
+const relation_desc* ddl::lookup(const ast::qname& n, bool missing_ok, const char* what)
+{
+    const relation_desc* r = nullptr;
+    if (n.parts.size() == 1)
+        r = m_cur->resolve(n.parts[0], m_cx.search_path);
+    else if (n.parts.size() == 2)
+    {
+        if (const schema_desc* s = m_cur->schema(n.parts[0]))
+            r = m_cur->relation(s->id, n.parts[1]);
+        else if (!missing_ok)
+        {
+            fail("3F000", "schema \"" + n.parts[0] + "\" does not exist", n.loc);
+            return nullptr;
+        }
+    }
+    if (!r && !missing_ok)
+        fail("42P01", std::string(what) + " \"" + n.last() + "\" does not exist", n.loc);
+    return r;
+}
+
+bool ddl::name_taken(oid schema, std::string_view name) const
+{
+    // Tables, views, sequences and indexes share one namespace per schema, as pg_class does.
+    if (m_cur->relation(schema, name))
+        return true;
+    for (const auto& r : m_cur->relations())
+        if (r->schema == schema)
+            for (const index_desc& x : r->indexes)
+                if (x.name == name)
+                    return true;
+    return false;
+}
+
+std::string ddl::choose(oid schema, const std::string& base, const std::string& suffix) const
+{
+    for (int n = 0;; ++n)
+    {
+        const std::string tail = (suffix.empty() ? "" : "_" + suffix) + (n ? std::to_string(n) : "");
+        std::string b = base.substr(0, std::min(base.size(), name_max - std::min(name_max, tail.size())));
+        if (!name_taken(schema, b + tail))
+            return b + tail;
+    }
+}
+
+bool ddl::owner(const relation_desc& r)
+{
+    if (m_cx.superuser || r.owner == m_cx.user)
+        return true;
+    const char* what = r.k == relation_desc::kind::view ? "view" : r.k == relation_desc::kind::sequence ? "sequence" : "table";
+    return fail("42501", std::string("must be owner of ") + what + " " + r.name);
+}
+
+std::vector<int16_t> ddl::attnums(const relation_desc& r, const std::vector<std::string>& names, ast::loc_t loc,
+                                  bool& ok)
+{
+    std::vector<int16_t> out;
+    ok = true;
+    for (const std::string& n : names)
+    {
+        const column_desc* c = r.column(n);
+        if (!c)
+        {
+            ok = fail("42703", "column \"" + n + "\" named in key does not exist", loc);
+            return out;
+        }
+        out.push_back(c->attnum);
+    }
+    return out;
+}
+
+bool ddl::column_type(const ast::type_name& t, type_ref& out, bool& serial, type_oid& serial_type)
+{
+    serial = false;
+    if (t.name.parts.size() == 1 && t.array_dims == 0)
+    {
+        const std::string& n = t.name.parts[0];
+        const type_oid st = n == "serial" || n == "serial4"       ? types::int4
+                            : n == "bigserial" || n == "serial8"  ? types::int8
+                            : n == "smallserial" || n == "serial2" ? types::int2
+                                                                   : 0;
+        if (st)
+        {
+            serial = true;
+            serial_type = st;
+            out = {st, -1};
+            return true;
+        }
+    }
+    return m_binder.type_of_name(t, out);
+}
+
+bool ddl::check_default(const relation_desc& r, const column_desc& c, const std::string& sql)
+{
+    // A default that does not bind is refused now, as Postgres refuses it at CREATE.
+    auto rel = std::make_shared<relation_desc>(r);
+    bound::expr_ptr e;
+    bind_error be;
+    if (!bind_expression(sql, rel, m_cx, c.type, e, be))
+    {
+        m_err = be;
+        return false;
+    }
+    return true;
+}
+
+bool ddl::sequence_from(const ast::sequence_options& o, sequence_desc& d, bool alter, std::optional<int64_t>* restart)
+{
+    bool min_given = false, max_given = false, start_given = false;
+    for (const ast::option& x : o.items)
+    {
+        const auto num = [&](int64_t& v) {
+            char* end = nullptr;
+            v = std::strtoll(x.value.c_str(), &end, 10);
+            return end && *end == 0;
+        };
+        if (x.name == "as")
+        {
+            ast::type_name t;
+            t.name.parts = {x.value};
+            type_ref r;
+            if (x.value == "smallint" || x.value == "int2")
+                r = {types::int2, -1};
+            else if (x.value == "integer" || x.value == "int" || x.value == "int4")
+                r = {types::int4, -1};
+            else if (x.value == "bigint" || x.value == "int8")
+                r = {types::int8, -1};
+            else
+                return fail("22023", "sequence type must be smallint, integer, or bigint");
+            d.type = r;
+            if (!max_given)
+                d.max = r.oid == types::int2 ? INT16_MAX : r.oid == types::int4 ? INT32_MAX : INT64_MAX;
+        }
+        else if (x.name == "increment")
+        {
+            if (!num(d.increment))
+                return fail("22023", "invalid INCREMENT value");
+            if (d.increment == 0)
+                return fail("22023", "INCREMENT must not be zero");
+        }
+        else if (x.name == "minvalue")
+        {
+            if (!num(d.min))
+                return fail("22023", "invalid MINVALUE value");
+            min_given = true;
+        }
+        else if (x.name == "maxvalue")
+        {
+            if (!num(d.max))
+                return fail("22023", "invalid MAXVALUE value");
+            max_given = true;
+        }
+        else if (x.name == "no minvalue" || x.name == "no maxvalue")
+            ;
+        else if (x.name == "start")
+        {
+            if (!num(d.start))
+                return fail("22023", "invalid START value");
+            start_given = true;
+        }
+        else if (x.name == "cache")
+        {
+            if (!num(d.cache) || d.cache < 1)
+                return fail("22023", "CACHE (" + x.value + ") must be greater than zero");
+        }
+        else if (x.name == "cycle")
+            d.cycle = true;
+        else if (x.name == "no cycle")
+            d.cycle = false;
+        else if (x.name == "restart" && restart)
+        {
+            int64_t v = d.start;
+            if (x.k == ast::option::kind::number && !num(v))
+                return fail("22023", "invalid RESTART value");
+            *restart = v;
+        }
+        else if (x.name == "owned by" || x.name == "sequence name")
+            ;   // taken by the caller
+        else
+            return fail("42601", "option \"" + x.name + "\" not recognized");
+    }
+    // A descending sequence counts from -1 down, as Postgres' defaults for a negative increment.
+    if (!alter)
+    {
+        const int64_t type_max = d.type.oid == types::int2 ? INT16_MAX : d.type.oid == types::int4 ? INT32_MAX : INT64_MAX;
+        if (d.increment < 0)
+        {
+            if (!max_given)
+                d.max = -1;
+            if (!min_given)
+                d.min = -type_max - 1;
+        }
+        else
+        {
+            if (!min_given)
+                d.min = 1;
+            if (!max_given)
+                d.max = type_max;
+        }
+        if (!start_given)
+            d.start = d.increment > 0 ? d.min : d.max;
+    }
+    if (d.min >= d.max)
+        return fail("22023", "MINVALUE (" + std::to_string(d.min) + ") must be less than MAXVALUE (" +
+                                 std::to_string(d.max) + ")");
+    if (d.start < d.min)
+        return fail("22023", "START value (" + std::to_string(d.start) + ") cannot be less than MINVALUE (" +
+                                 std::to_string(d.min) + ")");
+    if (d.start > d.max)
+        return fail("22023", "START value (" + std::to_string(d.start) + ") cannot be greater than MAXVALUE (" +
+                                 std::to_string(d.max) + ")");
+    return true;
+}
+
+bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o)
+{
+    relation_desc s;
+    s.k = relation_desc::kind::sequence;
+    s.schema = r.schema;
+    s.owner = r.owner;
+    s.name = choose(r.schema, r.name + "_" + c.name, "seq");
+    for (const ast::option& x : o ? o->items : std::vector<ast::option>{})
+        if (x.name == "sequence name" && !x.list.empty())
+            s.name = x.list.back();
+    s.tree = m_env.create_tree();
+    s.id = first_user_oid + s.tree;
+    sequence_desc d;
+    d.type = c.type;
+    if (o && !sequence_from(*o, d, false, nullptr))
+        return false;
+    if (!o && !sequence_from({}, d, false, nullptr))
+        return false;
+    d.owned_by_relation = r.id;
+    d.owned_by_column = c.attnum;
+    d.state = s.tree;
+    s.sequence = d;
+    put(s);
+    const schema_desc* sc = m_cur->schema(r.schema);
+    const std::string q = sc && sc->name != "public" ? sc->name + "." + s.name : s.name;
+    c.default_sql = "nextval('" + q + "'::regclass)";
+    return true;
+}
+
+bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<ast::constraint>& table_constraints,
+                     bool existing)
+{
+    if (r.column(cd.name))
+        return fail("42701", "column \"" + cd.name + "\" of relation \"" + r.name + "\" already exists", cd.loc);
+    if (r.columns.size() >= 1600)
+        return fail("54011", "tables can have at most 1600 columns");
+    column_desc c;
+    c.name = cd.name.substr(0, std::min(cd.name.size(), name_max));
+    c.attnum = static_cast<int16_t>(r.columns.size() + 1);
+    bool serial = false;
+    type_oid st = 0;
+    if (!column_type(cd.type, c.type, serial, st))
+        return false;
+    for (const ast::constraint& k : cd.constraints)
+    {
+        switch (k.t)
+        {
+        case ast::constraint::type::not_null: c.not_null = true; break;
+        case ast::constraint::type::null:
+            if (c.not_null)
+                return fail("42601", "conflicting NULL/NOT NULL declarations for column \"" + c.name + "\" of table \"" +
+                                         r.name + "\"", k.loc);
+            break;
+        case ast::constraint::type::default_: c.default_sql = ast::to_sql(*k.e); break;
+        case ast::constraint::type::generated: c.generated_sql = ast::to_sql(*k.e); break;
+        case ast::constraint::type::identity:
+            c.ident = k.always ? column_desc::identity::always : column_desc::identity::by_default;
+            c.not_null = true;
+            break;
+        case ast::constraint::type::collate: break;
+        default:
+        {
+            // A column's own PRIMARY KEY, UNIQUE, CHECK or REFERENCES is a table constraint over it.
+            ast::constraint t;
+            t.t = k.t;
+            t.name = k.name;
+            t.loc = k.loc;
+            if (k.e)
+                t.e = ast::expr_ptr(k.e.get());
+            t.columns = {c.name};
+            t.include = k.include;
+            t.nulls_not_distinct = k.nulls_not_distinct;
+            t.ref_table = k.ref_table;
+            t.ref_columns = k.ref_columns;
+            t.m = k.m;
+            t.on_delete = k.on_delete;
+            t.on_update = k.on_update;
+            t.on_delete_columns = k.on_delete_columns;
+            t.deferrable = k.deferrable;
+            t.initially_deferred = k.initially_deferred;
+            t.not_valid = k.not_valid;
+            table_constraints.push_back(std::move(t));
+        }
+        }
+    }
+    if (c.ident != column_desc::identity::none && c.default_sql)
+        return fail("42601", "both default and identity specified for column \"" + c.name + "\" of table \"" + r.name +
+                                 "\"", cd.loc);
+    if (serial && c.default_sql)
+        return fail("42601", "multiple default values specified for column \"" + c.name + "\" of table \"" + r.name +
+                                 "\"", cd.loc);
+    if (serial || c.ident != column_desc::identity::none)
+    {
+        if (existing)
+            return fail("0A000", "adding a serial or identity column to a table with rows is not supported yet", cd.loc);
+        c.not_null = true;
+        const ast::sequence_options* o = nullptr;
+        for (const ast::constraint& k : cd.constraints)
+            if (k.t == ast::constraint::type::identity)
+                o = &k.identity;
+        if (!owned_sequence(r, c, o))
+            return false;
+    }
+    // The nextval default made here is not bound yet: the sequence is part of this same statement.
+    if (c.default_sql && !serial && c.ident == column_desc::identity::none && !check_default(r, c, *c.default_sql))
+        return false;
+    if (existing)
+    {
+        // Rows stored before the column read its default when it is a constant (Postgres' attmissingval).
+        if (c.default_sql)
+        {
+            auto rel = std::make_shared<relation_desc>(r);
+            bound::expr_ptr e;
+            bind_error be;
+            if (!bind_expression(*c.default_sql, rel, m_cx, c.type, e, be))
+            {
+                m_err = be;
+                return false;
+            }
+            if (e->k == bound::kind::constant)
+            {
+                // Kept in the type's own text form, as attmissingval holds it.
+                const auto& k = static_cast<const bound::constant&>(*e);
+                if (!k.null)
+                {
+                    arena a;
+                    datum d{};
+                    db_error de;
+                    if (!from_text(c.type, k.text, a, d, de, m_cx.time_zone))
+                        return fail(de.sqlstate.empty() ? "22P02" : de.sqlstate, de.message, cd.loc);
+                    std::string text;
+                    to_text(c.type, d, text, m_cx.time_zone);
+                    c.missing_text = std::move(text);
+                }
+            }
+            else
+                return fail("0A000", "ADD COLUMN with a default that is not a constant needs a table rewrite, which "
+                                     "is not supported yet", cd.loc);
+        }
+        if (c.not_null && !c.missing_text)
+            m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null, c.name});
+        if (c.generated_sql)
+            return fail("0A000", "adding a generated column to a table with rows is not supported yet", cd.loc);
+    }
+    r.columns.push_back(std::move(c));
+    return true;
+}
+
+bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existing)
+{
+    bool ok = true;
+    switch (c.t)
+    {
+    case ast::constraint::type::primary_key:
+    case ast::constraint::type::unique:
+    {
+        const bool pk = c.t == ast::constraint::type::primary_key;
+        if (pk && r.primary())
+            return fail("42P16", "multiple primary keys for table \"" + r.name + "\" are not allowed", c.loc);
+        if (pk && existing)
+            return fail("0A000", "ADD PRIMARY KEY to a table that exists needs a table rewrite, which is not supported "
+                                 "yet", c.loc);
+        if (!c.using_index.empty())
+            return fail("0A000", "USING INDEX is not supported yet", c.loc);
+        index_desc x;
+        x.columns = attnums(r, c.columns, c.loc, ok);
+        if (!ok)
+            return false;
+        x.include = attnums(r, c.include, c.loc, ok);
+        if (!ok)
+            return false;
+        x.desc.assign(x.columns.size(), false);
+        x.primary = pk;
+        x.unique = true;
+        x.nulls_not_distinct = c.nulls_not_distinct;
+        std::string cols;
+        for (const std::string& n : c.columns)
+            cols += (cols.empty() ? "" : "_") + n;
+        x.name = !c.name.empty() ? c.name : choose(r.schema, pk ? r.name : r.name + "_" + cols, pk ? "pkey" : "key");
+        if (name_taken(r.schema, x.name) ||
+            std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.name == x.name; }))
+            return fail("42P07", "relation \"" + x.name + "\" already exists", c.loc);
+        if (pk)
+        {
+            // The table's rows are kept by their primary key: its tree is the table's own.
+            x.tree = r.tree;
+            x.id = m_env.new_oid();
+            r.hidden_key = false;
+            r.rowid_state = 0;
+            for (const int16_t a : x.columns)
+                r.columns[static_cast<size_t>(a - 1)].not_null = true;
+            r.indexes.insert(r.indexes.begin(), x);
+        }
+        else
+        {
+            x.tree = m_env.create_tree();
+            x.id = first_user_oid + x.tree;
+            r.indexes.push_back(x);
+            if (existing)
+                m_out.fills.push_back({nullptr, x.id});
+        }
+        constraint_desc d;
+        d.id = m_env.new_oid();
+        d.name = x.name;
+        d.k = pk ? constraint_desc::kind::primary : constraint_desc::kind::unique;
+        d.columns = x.columns;
+        d.index = x.id;
+        d.deferrable = c.deferrable;
+        d.initially_deferred = c.initially_deferred;
+        r.constraints.push_back(d);
+        return true;
+    }
+    case ast::constraint::type::check:
+    {
+        constraint_desc d;
+        d.id = m_env.new_oid();
+        d.k = constraint_desc::kind::check;
+        d.check_sql = ast::to_sql(*c.e);
+        std::string base = r.name;
+        if (c.columns.size() == 1)
+            base += "_" + c.columns[0];
+        d.name = c.name;
+        if (d.name.empty())
+        {
+            // Postgres numbers a check's default name past those the table has.
+            d.name = base.substr(0, name_max - 6) + "_check";
+            for (int n = 1; std::any_of(r.constraints.begin(), r.constraints.end(),
+                                        [&](const constraint_desc& x) { return x.name == d.name; });
+                 ++n)
+                d.name = base.substr(0, name_max - 7) + "_check" + std::to_string(n);
+        }
+        else if (std::any_of(r.constraints.begin(), r.constraints.end(),
+                             [&](const constraint_desc& x) { return x.name == d.name; }))
+            return fail("42710", "constraint \"" + d.name + "\" for relation \"" + r.name + "\" already exists", c.loc);
+        auto rel = std::make_shared<relation_desc>(r);
+        bound::expr_ptr e;
+        bind_error be;
+        if (!bind_expression(*d.check_sql, rel, m_cx, type_ref{types::bool_, -1}, e, be))
+        {
+            m_err = be;
+            return false;
+        }
+        d.validated = !c.not_valid;
+        r.constraints.push_back(d);
+        if (existing && !c.not_valid)
+            m_out.validations.push_back({nullptr, ddl_effect::validation::kind::check, d.name});
+        return true;
+    }
+    case ast::constraint::type::foreign_key:
+    {
+        constraint_desc d;
+        d.id = m_env.new_oid();
+        d.k = constraint_desc::kind::foreign;
+        d.columns = attnums(r, c.columns, c.loc, ok);
+        if (!ok)
+            return false;
+        // The referenced table: this one for a self-reference made with it.
+        const relation_desc* ref = nullptr;
+        if (c.ref_table.last() == r.name && (c.ref_table.parts.size() == 1 || m_cur->relation(r.schema, r.name) == nullptr))
+            ref = &r;
+        if (!ref)
+            ref = lookup(c.ref_table, false, "relation");
+        if (!ref)
+            return false;
+        if (ref->k != relation_desc::kind::table)
+            return fail("42809", "referenced relation \"" + ref->name + "\" is not a table", c.loc);
+        if (c.ref_columns.empty())
+        {
+            const index_desc* pk = ref->primary();
+            if (!pk)
+                return fail("42830", "there is no primary key for referenced table \"" + ref->name + "\"", c.loc);
+            d.ref_columns = pk->columns;
+        }
+        else
+        {
+            d.ref_columns = attnums(*ref, c.ref_columns, c.loc, ok);
+            if (!ok)
+                return false;
+        }
+        if (d.ref_columns.size() != d.columns.size())
+            return fail("42830", "number of referencing and referenced columns for foreign key disagree", c.loc);
+        const bool keyed = std::any_of(ref->indexes.begin(), ref->indexes.end(), [&](const index_desc& x) {
+            return x.unique && !x.where_sql && x.columns.size() == d.ref_columns.size() &&
+                   std::is_permutation(x.columns.begin(), x.columns.end(), d.ref_columns.begin());
+        });
+        if (!keyed)
+            return fail("42830", "there is no unique constraint matching given keys for referenced table \"" +
+                                     ref->name + "\"", c.loc);
+        // The columns must compare with an equality operator, as Postgres' ri_triggers need.
+        for (size_t i = 0; i < d.columns.size(); ++i)
+        {
+            const type_ref a = r.columns[static_cast<size_t>(d.columns[i] - 1)].type;
+            const type_ref b = ref->columns[static_cast<size_t>(d.ref_columns[i] - 1)].type;
+            resolved res;
+            db_error e;
+            if (!resolve_operator("=", a.oid, b.oid, res, e))
+                return fail("42804", "foreign key constraint cannot be implemented", c.loc);
+        }
+        const auto action = [](ast::constraint::action a) {
+            return a == ast::constraint::action::restrict    ? fk_action::restrict
+                   : a == ast::constraint::action::cascade   ? fk_action::cascade
+                   : a == ast::constraint::action::set_null  ? fk_action::set_null
+                   : a == ast::constraint::action::set_default ? fk_action::set_default
+                                                               : fk_action::no_action;
+        };
+        d.on_delete = action(c.on_delete);
+        d.on_update = action(c.on_update);
+        d.match_full = c.m == ast::constraint::match::full;
+        if (c.m == ast::constraint::match::partial)
+            return fail("0A000", "MATCH PARTIAL not yet implemented", c.loc);
+        d.deferrable = c.deferrable;
+        d.initially_deferred = c.initially_deferred;
+        d.validated = !c.not_valid;
+        d.ref_relation = ref == &r ? r.id : ref->id;
+        std::string cols;
+        for (const std::string& n : c.columns)
+            cols += (cols.empty() ? "" : "_") + n;
+        d.name = !c.name.empty() ? c.name : (r.name + "_" + cols).substr(0, name_max - 5) + "_fkey";
+        for (int n = 1; c.name.empty() && std::any_of(r.constraints.begin(), r.constraints.end(),
+                                                      [&](const constraint_desc& x) { return x.name == d.name; });
+             ++n)
+            d.name = (r.name + "_" + cols).substr(0, name_max - 6) + "_fkey" + std::to_string(n);
+        r.constraints.push_back(d);
+        if (existing && !c.not_valid)
+            m_out.validations.push_back({nullptr, ddl_effect::validation::kind::foreign, d.name});
+        return true;
+    }
+    case ast::constraint::type::exclude:
+        return fail("0A000", "EXCLUDE constraints are not supported yet", c.loc);
+    case ast::constraint::type::not_null:
+    {
+        bool found = true;
+        const auto at = attnums(r, c.columns, c.loc, found);
+        if (!found)
+            return false;
+        for (const int16_t a : at)
+            r.columns[static_cast<size_t>(a - 1)].not_null = true;
+        if (existing)
+            for (const std::string& n : c.columns)
+                m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null, n});
+        return true;
+    }
+    default:
+        return fail("42601", "this constraint cannot be a table constraint", c.loc);
+    }
+}
+
+bool ddl::create_table(const ast::create_table_statement& s)
+{
+    m_out.tag = "CREATE TABLE";
+    if (s.as_query || s.as_execute)
+        return fail("0A000", "CREATE TABLE AS is not supported yet", s.loc);
+    if (!s.partition_by.empty() || !s.partition_of.parts.empty())
+        return fail("0A000", "partitioned tables are not supported yet", s.loc);
+    if (!s.inherits.empty())
+        return fail("0A000", "INHERITS is not supported", s.loc);
+    if (!s.like.empty())
+        return fail("0A000", "CREATE TABLE ... LIKE is not supported yet", s.loc);
+    relation_desc r;
+    if (!creation_schema(s.name, r.schema, r.name))
+        return false;
+    if (name_taken(r.schema, r.name))
+    {
+        if (s.if_not_exists)
+        {
+            notice("relation \"" + r.name + "\" already exists, skipping");
+            m_out.view = m_cur;
+            return true;
+        }
+        return fail("42P07", "relation \"" + r.name + "\" already exists", s.name.loc);
+    }
+    r.k = relation_desc::kind::table;
+    r.owner = m_cx.user;
+    r.temporary = s.p == ast::create_table_statement::persistence::temp;
+    r.tree = m_env.create_tree();
+    r.id = first_user_oid + r.tree;
+    r.rows = 0;
+    std::vector<ast::constraint> table_constraints;
+    // A column's own constraints borrow its expressions; they are given back, not freed, below.
+    for (const ast::column_def& c : s.columns)
+    {
+        if (!add_column(r, c, table_constraints, false))
+        {
+            for (auto& t : table_constraints)
+            {
+                ast::expr* given_back = t.e.release();
+                (void)given_back;
+            }
+            return false;
+        }
+    }
+    bool ok = true;
+    // PRIMARY KEY first, so the table's tree is keyed before the other constraints look at it.
+    const auto each = [&](bool primary) {
+        for (const ast::constraint& c : table_constraints)
+            if ((c.t == ast::constraint::type::primary_key) == primary && ok)
+                ok = add_constraint(r, c, false);
+        for (const ast::constraint& c : s.constraints)
+            if ((c.t == ast::constraint::type::primary_key) == primary && ok)
+                ok = add_constraint(r, c, false);
+    };
+    each(true);
+    if (ok && !r.primary())
+    {
+        // Without a primary key the rows are kept by a hidden row id, given out from a tree of its own.
+        r.hidden_key = true;
+        r.rowid_state = m_env.create_tree();
+    }
+    if (ok)
+        each(false);
+    for (auto& t : table_constraints)
+    {
+        ast::expr* given_back = t.e.release();
+        (void)given_back;
+    }
+    if (!ok)
+        return false;
+    put(r);
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::create_index(const ast::create_index_statement& s)
+{
+    m_out.tag = "CREATE INDEX";
+    const relation_desc* t = lookup(s.table, false, "relation");
+    if (!t)
+        return false;
+    if (t->k != relation_desc::kind::table)
+        return fail("42809", "cannot create index on relation \"" + t->name + "\"", s.table.loc);
+    if (!owner(*t))
+        return false;
+    if (!s.method.empty() && s.method != "btree")
+        return fail("0A000", "access method \"" + s.method + "\" is not supported yet", s.loc);
+    relation_desc r = *t;
+    index_desc x;
+    bool ok = true;
+    std::string cols;
+    for (const ast::index_elem& e : s.elems)
+    {
+        if (!e.column.empty())
+        {
+            const column_desc* c = r.column(e.column);
+            if (!c)
+                return fail("42703", "column \"" + e.column + "\" does not exist", s.loc);
+            x.columns.push_back(c->attnum);
+            x.exprs.emplace_back();
+            cols += (cols.empty() ? "" : "_") + e.column;
+        }
+        else
+        {
+            x.columns.push_back(0);
+            x.exprs.push_back(ast::to_sql(*e.e));
+            auto rel = std::make_shared<relation_desc>(r);
+            bound::expr_ptr b;
+            bind_error be;
+            if (!bind_expression(x.exprs.back(), rel, m_cx, std::nullopt, b, be))
+            {
+                m_err = be;
+                return false;
+            }
+            cols += (cols.empty() ? "" : "_") + std::string("expr");
+        }
+        x.desc.push_back(e.d == ast::sort_by::dir::desc);
+        x.opclass.push_back(e.opclass.parts.empty() ? std::string() : e.opclass.last());
+    }
+    x.include = attnums(r, s.include, s.loc, ok);
+    if (!ok)
+        return false;
+    x.unique = s.unique;
+    x.nulls_not_distinct = s.nulls_not_distinct;
+    if (s.where)
+    {
+        x.where_sql = ast::to_sql(*s.where);
+        auto rel = std::make_shared<relation_desc>(r);
+        bound::expr_ptr b;
+        bind_error be;
+        if (!bind_expression(*x.where_sql, rel, m_cx, type_ref{types::bool_, -1}, b, be))
+        {
+            m_err = be;
+            return false;
+        }
+    }
+    x.name = s.name.empty() ? choose(r.schema, r.name + "_" + cols, "idx") : s.name;
+    if (name_taken(r.schema, x.name))
+    {
+        if (s.if_not_exists)
+        {
+            notice("relation \"" + x.name + "\" already exists, skipping");
+            m_out.view = m_cur;
+            return true;
+        }
+        return fail("42P07", "relation \"" + x.name + "\" already exists", s.loc);
+    }
+    x.tree = m_env.create_tree();
+    x.id = first_user_oid + x.tree;
+    r.indexes.push_back(x);
+    put(r);
+    m_out.fills.push_back({shared(r), x.id});
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::create_sequence(const ast::create_sequence_statement& s)
+{
+    m_out.tag = "CREATE SEQUENCE";
+    relation_desc r;
+    if (!creation_schema(s.name, r.schema, r.name))
+        return false;
+    if (name_taken(r.schema, r.name))
+    {
+        if (s.if_not_exists)
+        {
+            notice("relation \"" + r.name + "\" already exists, skipping");
+            m_out.view = m_cur;
+            return true;
+        }
+        return fail("42P07", "relation \"" + r.name + "\" already exists", s.name.loc);
+    }
+    r.k = relation_desc::kind::sequence;
+    r.owner = m_cx.user;
+    r.temporary = s.temp;
+    r.tree = m_env.create_tree();
+    r.id = first_user_oid + r.tree;
+    sequence_desc d;
+    d.type = {types::int8, -1};
+    if (!sequence_from(s.options, d, false, nullptr))
+        return false;
+    for (const ast::option& x : s.options.items)
+        if (x.name == "owned by" && x.k == ast::option::kind::list)
+        {
+            ast::qname tn;
+            tn.parts.assign(x.list.begin(), x.list.end() - 1);
+            const relation_desc* t = tn.parts.empty() ? nullptr : lookup(tn, false, "relation");
+            const column_desc* c = t ? t->column(x.list.back()) : nullptr;
+            if (!c)
+                return fail("42703", "column \"" + x.list.back() + "\" of relation does not exist");
+            d.owned_by_relation = t->id;
+            d.owned_by_column = c->attnum;
+        }
+    d.state = r.tree;
+    r.sequence = d;
+    put(r);
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::create_view(const ast::create_view_statement& s)
+{
+    m_out.tag = s.materialized ? "CREATE MATERIALIZED VIEW" : "CREATE VIEW";
+    if (s.materialized)
+        return fail("0A000", "materialized views are not supported yet", s.loc);
+    if (s.recursive)
+        return fail("0A000", "CREATE RECURSIVE VIEW is not supported yet", s.loc);
+    relation_desc r;
+    if (!creation_schema(s.name, r.schema, r.name))
+        return false;
+    const relation_desc* old = m_cur->relation(r.schema, r.name);
+    if (old && !(s.or_replace && old->k == relation_desc::kind::view))
+        return fail(old->k == relation_desc::kind::view ? "42P07" : "42809",
+                    old->k == relation_desc::kind::view ? "relation \"" + r.name + "\" already exists"
+                                                        : "\"" + r.name + "\" is not a view",
+                    s.name.loc);
+    if (!old && name_taken(r.schema, r.name))
+        return fail("42P07", "relation \"" + r.name + "\" already exists", s.name.loc);
+    // The query bound now: its columns are the view's, and a query that does not bind is refused here.
+    std::unique_ptr<query> q;
+    if (!m_binder.select(*s.query, nullptr, q))
+        return false;
+    r.k = relation_desc::kind::view;
+    r.owner = old ? old->owner : m_cx.user;
+    r.id = old ? old->id : m_env.new_oid();
+    r.temporary = s.temp;
+    r.view_sql = ast::to_sql(*s.query);
+    size_t i = 0;
+    for (const target_entry& t : q->targets)
+    {
+        if (t.junk)
+            continue;
+        column_desc c;
+        c.name = i < s.columns.size() ? s.columns[i] : t.name;
+        c.attnum = static_cast<int16_t>(r.columns.size() + 1);
+        c.type = t.e->type.oid == types::unknown ? type_ref{types::text, -1} : t.e->type;
+        if (r.column(c.name))
+            return fail("42701", "column \"" + c.name + "\" specified more than once", s.loc);
+        r.columns.push_back(std::move(c));
+        ++i;
+    }
+    if (s.columns.size() > r.columns.size())
+        return fail("42601", "CREATE VIEW specifies more column names than columns", s.loc);
+    if (old)
+    {
+        // OR REPLACE keeps the old columns: same names and types first, new ones only after them (Postgres' rule).
+        for (size_t k = 0; k < old->columns.size(); ++k)
+        {
+            if (k >= r.columns.size())
+                return fail("42P16", "cannot drop columns from view", s.loc);
+            if (old->columns[k].name != r.columns[k].name)
+                return fail("42P16", "cannot change name of view column \"" + old->columns[k].name + "\" to \"" +
+                                         r.columns[k].name + "\"", s.loc);
+            if (old->columns[k].type.oid != r.columns[k].type.oid)
+                return fail("42P16", "cannot change data type of view column \"" + old->columns[k].name + "\"", s.loc);
+        }
+    }
+    put(r);
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::create_schema(const ast::create_schema_statement& s)
+{
+    m_out.tag = "CREATE SCHEMA";
+    const std::string name = s.name.empty() ? s.authorization : s.name;
+    if (name.empty())
+        return fail("42601", "CREATE SCHEMA needs a name", s.loc);
+    if (name.rfind("pg_", 0) == 0)
+        return fail("42939", "unacceptable schema name \"" + name + "\"", s.loc);
+    if (m_cur->schema(name))
+    {
+        if (s.if_not_exists)
+        {
+            notice("schema \"" + name + "\" already exists, skipping");
+            m_out.view = m_cur;
+            return true;
+        }
+        return fail("42P06", "schema \"" + name + "\" already exists", s.loc);
+    }
+    schema_desc d;
+    d.id = m_env.new_oid();
+    d.name = name;
+    d.owner = s.authorization.empty() ? m_cx.user : s.authorization;
+    std::vector<catalog_change> ch;
+    catalog::put_schema(d, ch);
+    apply(std::move(ch));
+    // Its elements are created in it.
+    m_schema_override = d.id;
+    for (const auto& e : s.elements)
+    {
+        const std::string tag = m_out.tag;
+        if (!run(*e))
+            return false;
+        m_out.tag = tag;
+    }
+    m_schema_override = 0;
+    m_out.view = m_cur;
+    return true;
+}
+
+std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone)
+{
+    // A view depends on what its query names: bound against the catalog without them, it fails.
+    std::vector<catalog_change> ch;
+    for (const oid id : gone)
+        if (const relation_desc* r = m_cur->relation(id))
+            catalog::drop_relation(*r, ch);
+    const auto after = catalog::with(*m_cur, ch);
+    bind_context cx = m_cx;
+    cx.catalog = after.get();
+    cx.superuser = true;
+    std::vector<const relation_desc*> out;
+    for (const auto& v : m_cur->relations())
+    {
+        if (v->k != relation_desc::kind::view || gone.count(v->id))
+            continue;
+        std::vector<ast::statement_ptr> stmts;
+        ast::parse_error pe;
+        if (!ast::parse(v->view_sql, stmts, pe) || stmts.size() != 1)
+            continue;
+        std::unique_ptr<query> q;
+        bind_error be;
+        if (!db::bind(*stmts[0], cx, q, be))
+            out.push_back(v.get());
+    }
+    return out;
+}
+
+bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gone)
+{
+    if (gone.count(r.id))
+        return true;
+    gone.insert(r.id);
+    // The foreign keys of other tables that reference this one.
+    for (const relation_desc* child : m_cur->referencing(r.id))
+    {
+        if (gone.count(child->id))
+            continue;
+        for (const constraint_desc& c : child->constraints)
+            if (c.k == constraint_desc::kind::foreign && c.ref_relation == r.id)
+            {
+                if (!cascade)
+                    return fail("2BP01", "cannot drop table " + r.name + " because other objects depend on it\nDETAIL:  "
+                                         "constraint " + c.name + " on table " + child->name + " depends on table " +
+                                         r.name);
+                notice("drop cascades to constraint " + c.name + " on table " + child->name);
+            }
+        relation_desc changed = *child;
+        std::erase_if(changed.constraints, [&](const constraint_desc& c) {
+            return c.k == constraint_desc::kind::foreign && c.ref_relation == r.id;
+        });
+        put(changed);
+    }
+    // Views over it.
+    for (const relation_desc* v : dependent_views(gone))
+    {
+        if (!cascade)
+        {
+            gone.erase(r.id);
+            return fail("2BP01", "cannot drop " + std::string(r.k == relation_desc::kind::view ? "view " : "table ") +
+                                     r.name + " because other objects depend on it\nDETAIL:  view " + v->name +
+                                     " depends on " + (r.k == relation_desc::kind::view ? "view " : "table ") + r.name);
+        }
+        notice("drop cascades to view " + v->name);
+        if (!drop_relation(*v, true, gone))
+            return false;
+    }
+    // Its owned sequences go with it, as their dependency is automatic.
+    for (const auto& s : m_cur->relations())
+        if (s->k == relation_desc::kind::sequence && s->sequence && s->sequence->owned_by_relation == r.id &&
+            !gone.count(s->id))
+        {
+            gone.insert(s->id);
+            m_out.dropped.push_back(s->tree);
+            std::vector<catalog_change> ch;
+            catalog::drop_relation(*s, ch);
+            apply(std::move(ch));
+        }
+    if (r.k == relation_desc::kind::table)
+    {
+        m_out.dropped.push_back(r.tree);
+        if (r.rowid_state)
+            m_out.dropped.push_back(r.rowid_state);
+        for (const index_desc& x : r.indexes)
+            if (!x.primary)
+                m_out.dropped.push_back(x.tree);
+    }
+    else if (r.k == relation_desc::kind::sequence)
+        m_out.dropped.push_back(r.tree);
+    std::vector<catalog_change> ch;
+    catalog::drop_relation(r, ch);
+    for (const comment_desc* c : m_cur->comments(r.id))
+        catalog::put_comment({c->object, c->sub, ""}, ch);
+    apply(std::move(ch));
+    return true;
+}
+
+bool ddl::drop(const ast::drop_statement& s)
+{
+    const std::string& what = s.object;
+    std::string upper = what;
+    for (char& c : upper)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    m_out.tag = "DROP " + upper;
+    std::set<oid> gone;
+    for (const ast::qname& n : s.names)
+    {
+        if (what == "schema")
+        {
+            const schema_desc* sc = m_cur->schema(n.last());
+            if (!sc)
+            {
+                if (s.if_exists)
+                {
+                    notice("schema \"" + n.last() + "\" does not exist, skipping");
+                    continue;
+                }
+                return fail("3F000", "schema \"" + n.last() + "\" does not exist", n.loc);
+            }
+            if (sc->id == pg_catalog_namespace || sc->name == "information_schema")
+                return fail("42501", "cannot drop schema " + sc->name + " because it is required by the database system");
+            std::vector<const relation_desc*> inside;
+            for (const auto& r : m_cur->relations())
+                if (r->schema == sc->id)
+                    inside.push_back(r.get());
+            if (!inside.empty() && !s.cascade)
+                return fail("2BP01", "cannot drop schema " + sc->name + " because other objects depend on it\nDETAIL:  " +
+                                         std::string(inside[0]->k == relation_desc::kind::view ? "view " : "table ") +
+                                         inside[0]->name + " depends on schema " + sc->name);
+            const oid id = sc->id;
+            const std::string name = sc->name;
+            for (const relation_desc* r : inside)
+                if (const relation_desc* still = m_cur->relation(r->id))
+                {
+                    const relation_desc copy = *still;
+                    if (!drop_relation(copy, true, gone))
+                        return false;
+                }
+            // A schema's row is deleted by writing it with no row.
+            std::vector<catalog_change> ch;
+            schema_desc d{id, name, ""};
+            catalog::put_schema(d, ch);
+            for (auto& c : ch)
+                c.row.reset();
+            apply(std::move(ch));
+            continue;
+        }
+        if (what == "index")
+        {
+            const relation_desc* owner_rel = nullptr;
+            const index_desc* x = nullptr;
+            oid schema = 0;
+            if (n.parts.size() == 2)
+            {
+                if (const schema_desc* sc = m_cur->schema(n.parts[0]))
+                    schema = sc->id;
+            }
+            for (const auto& r : m_cur->relations())
+                for (const index_desc& i : r->indexes)
+                    if (i.name == n.last() && (!schema || r->schema == schema) && !x)
+                    {
+                        owner_rel = r.get();
+                        x = &i;
+                    }
+            if (!x)
+            {
+                if (s.if_exists)
+                {
+                    notice("index \"" + n.last() + "\" does not exist, skipping");
+                    continue;
+                }
+                return fail("42704", "index \"" + n.last() + "\" does not exist", n.loc);
+            }
+            if (!owner(*owner_rel))
+                return false;
+            for (const constraint_desc& c : owner_rel->constraints)
+                if (c.index == x->id)
+                    return fail("2BP01", "cannot drop index " + x->name + " because constraint " + c.name + " on table " +
+                                             owner_rel->name + " requires it");
+            relation_desc r = *owner_rel;
+            m_out.dropped.push_back(x->tree);
+            const oid id = x->id;
+            std::erase_if(r.indexes, [&](const index_desc& i) { return i.id == id; });
+            put(r);
+            continue;
+        }
+        if (what != "table" && what != "view" && what != "sequence")
+            return fail("0A000", "DROP " + upper + " is not supported yet", s.loc);
+        const relation_desc* r = lookup(n, true, what.c_str());
+        const relation_desc::kind want = what == "table"  ? relation_desc::kind::table
+                                         : what == "view" ? relation_desc::kind::view
+                                                          : relation_desc::kind::sequence;
+        if (!r)
+        {
+            if (!m_err.sqlstate.empty())
+                return false;
+            if (s.if_exists)
+            {
+                notice(what + " \"" + n.last() + "\" does not exist, skipping");
+                continue;
+            }
+            return fail("42P01", what + " \"" + n.last() + "\" does not exist", n.loc);
+        }
+        if (r->k != want)
+            return fail("42809", "\"" + r->name + "\" is not a " + what, n.loc);
+        if (!owner(*r))
+            return false;
+        if (want == relation_desc::kind::sequence && !s.cascade)
+        {
+            // A column's default that calls it depends on it.
+            for (const auto& t : m_cur->relations())
+                for (const column_desc& c : t->columns)
+                    if (c.default_sql && c.default_sql->find("'" + r->name + "'") != std::string::npos &&
+                        !(r->sequence && r->sequence->owned_by_relation == t->id))
+                        return fail("2BP01", "cannot drop sequence " + r->name + " because other objects depend on it\n"
+                                             "DETAIL:  default value for column " + c.name + " of table " + t->name +
+                                             " depends on sequence " + r->name);
+        }
+        if (want == relation_desc::kind::sequence && r->sequence && r->sequence->owned_by_relation &&
+            m_cur->relation(r->sequence->owned_by_relation))
+        {
+            // The owning column's default goes with an owned sequence.
+            relation_desc t = *m_cur->relation(r->sequence->owned_by_relation);
+            for (column_desc& c : t.columns)
+                if (c.attnum == r->sequence->owned_by_column)
+                    c.default_sql.reset();
+            put(t);
+        }
+        const relation_desc copy = *r;
+        if (!drop_relation(copy, s.cascade, gone))
+            return false;
+    }
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::truncate(const ast::truncate_statement& s)
+{
+    m_out.tag = "TRUNCATE TABLE";
+    std::vector<const relation_desc*> tables;
+    for (const ast::qname& n : s.tables)
+    {
+        const relation_desc* r = lookup(n, false, "relation");
+        if (!r)
+            return false;
+        if (r->k != relation_desc::kind::table)
+            return fail("42809", "\"" + r->name + "\" is not a table", n.loc);
+        if (!owner(*r))
+            return false;
+        tables.push_back(r);
+    }
+    // A table another one references can only go with it (or with CASCADE, which takes the other along).
+    for (size_t i = 0; i < tables.size(); ++i)
+        for (const relation_desc* child : m_cur->referencing(tables[i]->id))
+            if (std::find(tables.begin(), tables.end(), child) == tables.end())
+            {
+                if (!s.cascade)
+                    return fail("0A000", "cannot truncate a table referenced in a foreign key constraint\nDETAIL:  Table "
+                                         "\"" + child->name + "\" references \"" + tables[i]->name + "\".\nHINT:  "
+                                         "Truncate table \"" + child->name + "\" at the same time, or use TRUNCATE ... "
+                                         "CASCADE.");
+                notice("truncate cascades to table \"" + child->name + "\"");
+                tables.push_back(child);
+            }
+    // Each table and index gets a new, empty tree; the old ones go with the commit, as a new relfilenode in Postgres.
+    for (const relation_desc* t : tables)
+    {
+        relation_desc r = *t;
+        m_out.dropped.push_back(r.tree);
+        r.tree = m_env.create_tree();
+        for (index_desc& x : r.indexes)
+        {
+            if (x.primary)
+                x.tree = r.tree;
+            else
+            {
+                m_out.dropped.push_back(x.tree);
+                x.tree = m_env.create_tree();
+            }
+        }
+        r.rows = 0;
+        put(r);
+        if (s.restart_identity)
+            for (const auto& q : m_cur->relations())
+                if (q->k == relation_desc::kind::sequence && q->sequence && q->sequence->owned_by_relation == r.id)
+                    m_out.sequence_sets.emplace_back(q->sequence->state, q->sequence->start);
+    }
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::alter_table(const ast::alter_table_statement& s)
+{
+    m_out.tag = s.obj == ast::alter_table_statement::object::index      ? "ALTER INDEX"
+                : s.obj == ast::alter_table_statement::object::view     ? "ALTER VIEW"
+                : s.obj == ast::alter_table_statement::object::sequence ? "ALTER SEQUENCE"
+                                                                        : "ALTER TABLE";
+    const relation_desc* t = lookup(s.name, s.if_exists, "relation");
+    if (!t)
+    {
+        if (!m_err.sqlstate.empty())
+            return false;
+        notice("relation \"" + s.name.last() + "\" does not exist, skipping");
+        m_out.view = m_cur;
+        return true;
+    }
+    if (!owner(*t))
+        return false;
+    relation_desc r = *t;
+    const auto column = [&](const std::string& name, bool if_exists, column_desc*& out) {
+        out = nullptr;
+        for (column_desc& c : r.columns)
+            if (!c.dropped && c.name == name)
+                out = &c;
+        if (!out && !if_exists)
+            return fail("42703", "column \"" + name + "\" of relation \"" + r.name + "\" does not exist");
+        return true;
+    };
+    for (const ast::alter_table_cmd& c : s.cmds)
+    {
+        using T = ast::alter_table_cmd::type;
+        column_desc* col = nullptr;
+        switch (c.t)
+        {
+        case T::add_column:
+        {
+            if (c.if_not_exists && r.column(c.column.name))
+            {
+                notice("column \"" + c.column.name + "\" of relation \"" + r.name + "\" already exists, skipping");
+                break;
+            }
+            std::vector<ast::constraint> more;
+            const bool ok = add_column(r, c.column, more, true);
+            bool ok2 = ok;
+            for (const ast::constraint& k : more)
+                if (ok2)
+                    ok2 = add_constraint(r, k, true);
+            for (auto& k : more)
+            {
+                ast::expr* given_back = k.e.release();
+                (void)given_back;
+            }
+            if (!ok || !ok2)
+                return false;
+            break;
+        }
+        case T::drop_column:
+        {
+            if (!column(c.name, c.if_exists, col))
+                return false;
+            if (!col)
+            {
+                notice("column \"" + c.name + "\" of relation \"" + r.name + "\" does not exist, skipping");
+                break;
+            }
+            const int16_t at = col->attnum;
+            if (const index_desc* pk = r.primary();
+                pk && std::find(pk->columns.begin(), pk->columns.end(), at) != pk->columns.end())
+                return fail("0A000", "dropping a primary key column needs a table rewrite, which is not supported yet");
+            // Indexes and constraints over it go with it, as Postgres' automatic dependencies.
+            for (const index_desc& x : r.indexes)
+                if (std::find(x.columns.begin(), x.columns.end(), at) != x.columns.end())
+                    m_out.dropped.push_back(x.tree);
+            std::set<oid> idx_gone;
+            for (const index_desc& x : r.indexes)
+                if (std::find(x.columns.begin(), x.columns.end(), at) != x.columns.end())
+                    idx_gone.insert(x.id);
+            std::erase_if(r.indexes, [&](const index_desc& x) { return idx_gone.count(x.id) > 0; });
+            std::erase_if(r.constraints, [&](const constraint_desc& k) {
+                return idx_gone.count(k.index) || std::find(k.columns.begin(), k.columns.end(), at) != k.columns.end();
+            });
+            col->dropped = true;
+            col->name = "........pg.dropped." + std::to_string(at) + "........";
+            col->not_null = false;
+            col->default_sql.reset();
+            break;
+        }
+        case T::alter_type:
+        {
+            if (!column(c.name, false, col))
+                return false;
+            type_ref to;
+            bool serial = false;
+            type_oid st = 0;
+            if (!column_type(c.new_type, to, serial, st) || serial)
+                return serial ? fail("42704", "type \"serial\" does not exist") : false;
+            // Only a change the stored bytes already satisfy: the same type with a wider or no typmod, or text and
+            // varchar to each other without a limit to check.
+            const bool texty = [](type_oid x) { return x == types::text || x == types::varchar; }(col->type.oid) &&
+                               (to.oid == types::text || to.oid == types::varchar);
+            const bool wider = col->type.oid == to.oid &&
+                               (to.typmod < 0 || (col->type.typmod >= 0 && to.typmod >= col->type.typmod &&
+                                                  to.oid != types::numeric));
+            if (!(wider || (texty && (to.typmod < 0 || to.oid == types::varchar) && col->type.typmod < 0 && to.typmod < 0) ||
+                  (texty && col->type.oid == types::varchar && to.oid == types::text)))
+                return fail("0A000", "ALTER COLUMN TYPE that changes the stored values needs a table rewrite, which is "
+                                     "not supported yet");
+            const bool keyed = std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& x) {
+                return std::find(x.columns.begin(), x.columns.end(), col->attnum) != x.columns.end();
+            });
+            if (keyed && col->type.oid != to.oid)
+                return fail("0A000", "ALTER COLUMN TYPE of an indexed column is not supported yet");
+            col->type = to;
+            break;
+        }
+        case T::set_default:
+            if (!column(c.name, false, col))
+                return false;
+            if (col->ident != column_desc::identity::none)
+                return fail("42601", "column \"" + col->name + "\" of relation \"" + r.name + "\" is an identity column");
+            col->default_sql = ast::to_sql(*c.e);
+            if (!check_default(r, *col, *col->default_sql))
+                return false;
+            break;
+        case T::drop_default:
+            if (!column(c.name, false, col))
+                return false;
+            col->default_sql.reset();
+            break;
+        case T::set_not_null:
+            if (!column(c.name, false, col))
+                return false;
+            if (!col->not_null)
+                m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null, col->name});
+            col->not_null = true;
+            break;
+        case T::drop_not_null:
+        {
+            if (!column(c.name, false, col))
+                return false;
+            if (const index_desc* pk = r.primary();
+                pk && std::find(pk->columns.begin(), pk->columns.end(), col->attnum) != pk->columns.end())
+                return fail("42P16", "column \"" + col->name + "\" is in a primary key");
+            if (col->ident != column_desc::identity::none)
+                return fail("42P16", "column \"" + col->name + "\" of relation \"" + r.name + "\" is an identity column");
+            col->not_null = false;
+            break;
+        }
+        case T::add_identity:
+        {
+            if (!column(c.name, false, col))
+                return false;
+            if (col->ident != column_desc::identity::none)
+                return fail("42P17", "column \"" + col->name + "\" of relation \"" + r.name +
+                                         "\" is already an identity column");
+            if (col->default_sql)
+                return fail("42P17", "column \"" + col->name + "\" of relation \"" + r.name + "\" already has a default value");
+            col->ident = c.always ? column_desc::identity::always : column_desc::identity::by_default;
+            col->not_null = true;
+            const int16_t at = col->attnum;
+            if (!owned_sequence(r, *col, &c.identity))
+                return false;
+            for (column_desc& x : r.columns)
+                if (x.attnum == at)
+                    col = &x;
+            break;
+        }
+        case T::drop_identity:
+            if (!column(c.name, false, col))
+                return false;
+            if (col->ident == column_desc::identity::none)
+            {
+                if (c.if_exists)
+                    break;
+                return fail("42704", "column \"" + col->name + "\" of relation \"" + r.name + "\" is not an identity column");
+            }
+            col->ident = column_desc::identity::none;
+            col->default_sql.reset();
+            for (const auto& q : m_cur->relations())
+                if (q->k == relation_desc::kind::sequence && q->sequence && q->sequence->owned_by_relation == r.id &&
+                    q->sequence->owned_by_column == col->attnum)
+                {
+                    m_out.dropped.push_back(q->tree);
+                    std::vector<catalog_change> ch;
+                    catalog::drop_relation(*q, ch);
+                    apply(std::move(ch));
+                    break;
+                }
+            break;
+        case T::add_constraint:
+            if (!add_constraint(r, c.con, true))
+                return false;
+            break;
+        case T::drop_constraint:
+        {
+            const auto it = std::find_if(r.constraints.begin(), r.constraints.end(),
+                                         [&](const constraint_desc& k) { return k.name == c.name; });
+            if (it == r.constraints.end())
+            {
+                if (c.if_exists)
+                {
+                    notice("constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist, skipping");
+                    break;
+                }
+                return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
+            }
+            if (it->k == constraint_desc::kind::primary)
+                return fail("0A000", "dropping a primary key needs a table rewrite, which is not supported yet");
+            if (it->k == constraint_desc::kind::unique)
+            {
+                // A unique key another table's foreign key references needs CASCADE, which drops that key too.
+                for (const relation_desc* child : m_cur->referencing(r.id))
+                    for (const constraint_desc& fk : child->constraints)
+                        if (fk.k == constraint_desc::kind::foreign && fk.ref_relation == r.id &&
+                            std::is_permutation(fk.ref_columns.begin(), fk.ref_columns.end(), it->columns.begin(),
+                                                it->columns.end()))
+                        {
+                            if (!c.cascade)
+                                return fail("2BP01", "cannot drop constraint " + it->name + " on table " + r.name +
+                                                         " because other objects depend on it");
+                            relation_desc ch = *child;
+                            std::erase_if(ch.constraints, [&](const constraint_desc& x) { return x.name == fk.name; });
+                            put(ch);
+                        }
+                const oid idx = it->index;
+                for (const index_desc& x : r.indexes)
+                    if (x.id == idx)
+                        m_out.dropped.push_back(x.tree);
+                std::erase_if(r.indexes, [&](const index_desc& x) { return x.id == idx; });
+            }
+            r.constraints.erase(std::find_if(r.constraints.begin(), r.constraints.end(),
+                                             [&](const constraint_desc& k) { return k.name == c.name; }));
+            break;
+        }
+        case T::validate_constraint:
+        {
+            const auto it = std::find_if(r.constraints.begin(), r.constraints.end(),
+                                         [&](const constraint_desc& k) { return k.name == c.name; });
+            if (it == r.constraints.end())
+                return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
+            if (!it->validated)
+                m_out.validations.push_back({nullptr,
+                                             it->k == constraint_desc::kind::foreign ? ddl_effect::validation::kind::foreign
+                                                                                     : ddl_effect::validation::kind::check,
+                                             it->name});
+            it->validated = true;
+            break;
+        }
+        case T::rename_column:
+            if (!column(c.name, false, col))
+                return false;
+            if (r.column(c.new_name))
+                return fail("42701", "column \"" + c.new_name + "\" of relation \"" + r.name + "\" already exists");
+            col->name = c.new_name;
+            break;
+        case T::rename_constraint:
+        {
+            const auto it = std::find_if(r.constraints.begin(), r.constraints.end(),
+                                         [&](const constraint_desc& k) { return k.name == c.name; });
+            if (it == r.constraints.end())
+                return fail("42704", "constraint \"" + c.name + "\" for table \"" + r.name + "\" does not exist");
+            for (index_desc& x : r.indexes)
+                if (x.id == it->index)
+                    x.name = c.new_name;
+            it->name = c.new_name;
+            break;
+        }
+        case T::rename_table:
+            if (name_taken(r.schema, c.new_name))
+                return fail("42P07", "relation \"" + c.new_name + "\" already exists");
+            r.name = c.new_name;
+            break;
+        case T::set_schema:
+        {
+            const schema_desc* sc = m_cur->schema(c.target.last());
+            if (!sc)
+                return fail("3F000", "schema \"" + c.target.last() + "\" does not exist");
+            if (m_cur->relation(sc->id, r.name))
+                return fail("42P07", "relation \"" + r.name + "\" already exists in schema \"" + sc->name + "\"");
+            r.schema = sc->id;
+            break;
+        }
+        case T::owner_to:
+            r.owner = c.target.last();
+            break;
+        // What only tunes how Postgres stores or plans the table: accepted, as pg_dump and ORMs write them.
+        case T::set_statistics:
+        case T::set_storage:
+        case T::set_compression:
+        case T::set_options:
+        case T::reset_options:
+        case T::replica_identity:
+        case T::cluster_on:
+        case T::set_without_cluster:
+        case T::set_without_oids:
+        case T::set_logged:
+        case T::set_unlogged:
+        case T::set_tablespace:
+            break;
+        default:
+            return fail("0A000", "this ALTER TABLE command is not supported yet");
+        }
+    }
+    put(r);
+    // The constraints and indexes the commands left to check and fill name this table as it is now.
+    const auto now = shared(r);
+    for (auto& v : m_out.validations)
+        if (!v.table)
+            v.table = now;
+    for (auto& f : m_out.fills)
+        if (!f.table)
+            f.table = now;
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::alter_sequence(const ast::alter_sequence_statement& s)
+{
+    m_out.tag = "ALTER SEQUENCE";
+    const relation_desc* t = lookup(s.name, s.if_exists, "relation");
+    if (!t)
+    {
+        if (!m_err.sqlstate.empty())
+            return false;
+        notice("relation \"" + s.name.last() + "\" does not exist, skipping");
+        m_out.view = m_cur;
+        return true;
+    }
+    if (t->k != relation_desc::kind::sequence || !t->sequence)
+        return fail("42809", "\"" + t->name + "\" is not a sequence", s.name.loc);
+    if (!owner(*t))
+        return false;
+    relation_desc r = *t;
+    std::optional<int64_t> restart;
+    if (!sequence_from(s.options, *r.sequence, true, &restart))
+        return false;
+    if (restart)
+        m_out.sequence_sets.emplace_back(r.sequence->state, *restart);
+    put(r);
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::alter_rename(const ast::alter_rename_statement& s)
+{
+    std::string upper = s.object;
+    for (char& c : upper)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    m_out.tag = "ALTER " + upper;
+    if (s.object == "schema")
+    {
+        const schema_desc* sc = m_cur->schema(s.name.last());
+        if (!sc)
+            return fail("3F000", "schema \"" + s.name.last() + "\" does not exist", s.name.loc);
+        if (m_cur->schema(s.new_name))
+            return fail("42P06", "schema \"" + s.new_name + "\" already exists", s.loc);
+        schema_desc d = *sc;
+        d.name = s.new_name;
+        std::vector<catalog_change> ch;
+        catalog::put_schema(d, ch);
+        apply(std::move(ch));
+        m_out.view = m_cur;
+        return true;
+    }
+    if (s.object == "index")
+    {
+        for (const auto& r : m_cur->relations())
+            for (const index_desc& x : r->indexes)
+                if (x.name == s.name.last())
+                {
+                    if (name_taken(r->schema, s.new_name))
+                        return fail("42P07", "relation \"" + s.new_name + "\" already exists", s.loc);
+                    relation_desc c = *r;
+                    for (index_desc& y : c.indexes)
+                        if (y.id == x.id)
+                            y.name = s.new_name;
+                    for (constraint_desc& k : c.constraints)
+                        if (k.index == x.id)
+                            k.name = s.new_name;
+                    put(c);
+                    m_out.view = m_cur;
+                    return true;
+                }
+        if (s.if_exists)
+        {
+            notice("relation \"" + s.name.last() + "\" does not exist, skipping");
+            m_out.view = m_cur;
+            return true;
+        }
+        return fail("42P01", "relation \"" + s.name.last() + "\" does not exist", s.name.loc);
+    }
+    const relation_desc* r = lookup(s.name, s.if_exists, "relation");
+    if (!r)
+    {
+        if (!m_err.sqlstate.empty())
+            return false;
+        notice("relation \"" + s.name.last() + "\" does not exist, skipping");
+        m_out.view = m_cur;
+        return true;
+    }
+    if (!owner(*r))
+        return false;
+    if (name_taken(r->schema, s.new_name))
+        return fail("42P07", "relation \"" + s.new_name + "\" already exists", s.loc);
+    relation_desc c = *r;
+    c.name = s.new_name;
+    put(c);
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::comment(const ast::comment_statement& s)
+{
+    m_out.tag = "COMMENT";
+    comment_desc d;
+    d.text = s.null_text ? "" : s.text;
+    if (s.object == "schema")
+    {
+        const schema_desc* sc = m_cur->schema(s.name.last());
+        if (!sc)
+            return fail("3F000", "schema \"" + s.name.last() + "\" does not exist", s.name.loc);
+        d.object = sc->id;
+    }
+    else if (s.object == "column")
+    {
+        ast::qname t = s.name;
+        if (t.parts.size() < 2)
+            return fail("42601", "column name must be qualified", s.name.loc);
+        const std::string col = t.parts.back();
+        t.parts.pop_back();
+        const relation_desc* r = lookup(t, false, "relation");
+        if (!r)
+            return false;
+        const column_desc* c = r->column(col);
+        if (!c)
+            return fail("42703", "column \"" + col + "\" of relation \"" + r->name + "\" does not exist", s.name.loc);
+        d.object = r->id;
+        d.sub = c->attnum;
+    }
+    else if (s.object == "constraint")
+    {
+        const relation_desc* r = lookup(s.name, false, "relation");
+        if (!r)
+            return false;
+        const auto it = std::find_if(r->constraints.begin(), r->constraints.end(),
+                                     [&](const constraint_desc& k) { return k.name == s.constraint; });
+        if (it == r->constraints.end())
+            return fail("42704", "constraint \"" + s.constraint + "\" for table \"" + r->name + "\" does not exist");
+        d.object = it->id;
+    }
+    else if (s.object == "index")
+    {
+        for (const auto& r : m_cur->relations())
+            for (const index_desc& x : r->indexes)
+                if (x.name == s.name.last())
+                    d.object = x.id;
+        if (!d.object)
+            return fail("42704", "index \"" + s.name.last() + "\" does not exist", s.name.loc);
+    }
+    else if (s.object == "table" || s.object == "view" || s.object == "sequence")
+    {
+        const relation_desc* r = lookup(s.name, false, "relation");
+        if (!r)
+            return false;
+        d.object = r->id;
+    }
+    else
+        return fail("0A000", "COMMENT ON " + s.object + " is not supported yet", s.loc);
+    std::vector<catalog_change> ch;
+    catalog::put_comment(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::run(const ast::statement& s)
+{
+    switch (s.kind)
+    {
+    case ast::stmt_kind::create_table: return create_table(static_cast<const ast::create_table_statement&>(s));
+    case ast::stmt_kind::create_index: return create_index(static_cast<const ast::create_index_statement&>(s));
+    case ast::stmt_kind::create_sequence: return create_sequence(static_cast<const ast::create_sequence_statement&>(s));
+    case ast::stmt_kind::create_view: return create_view(static_cast<const ast::create_view_statement&>(s));
+    case ast::stmt_kind::create_schema: return create_schema(static_cast<const ast::create_schema_statement&>(s));
+    case ast::stmt_kind::alter_table: return alter_table(static_cast<const ast::alter_table_statement&>(s));
+    case ast::stmt_kind::alter_sequence: return alter_sequence(static_cast<const ast::alter_sequence_statement&>(s));
+    case ast::stmt_kind::alter_rename: return alter_rename(static_cast<const ast::alter_rename_statement&>(s));
+    case ast::stmt_kind::drop: return drop(static_cast<const ast::drop_statement&>(s));
+    case ast::stmt_kind::truncate: return truncate(static_cast<const ast::truncate_statement&>(s));
+    case ast::stmt_kind::comment: return comment(static_cast<const ast::comment_statement&>(s));
+    default: return fail("XX000", "not a DDL statement");
+    }
+}
+
+}   // namespace
+
+bool is_ddl(ast::stmt_kind k)
+{
+    switch (k)
+    {
+    case ast::stmt_kind::create_table:
+    case ast::stmt_kind::create_index:
+    case ast::stmt_kind::create_sequence:
+    case ast::stmt_kind::create_view:
+    case ast::stmt_kind::create_schema:
+    case ast::stmt_kind::alter_table:
+    case ast::stmt_kind::alter_sequence:
+    case ast::stmt_kind::alter_rename:
+    case ast::stmt_kind::drop:
+    case ast::stmt_kind::truncate:
+    case ast::stmt_kind::comment: return true;
+    default: return false;
+    }
+}
+
+bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, ddl_effect& out, bind_error& err)
+{
+    out = ddl_effect{};
+    ddl d(cx, env, out, err);
+    if (!d.run(s))
+        return false;
+    // The statement's own view borrows the caller's catalog until it changes: the caller gets one it owns.
+    if (!out.view || out.view.get() == cx.catalog)
+        out.view = catalog::with(*cx.catalog, out.changes);
+    return true;
+}
+
+}   // namespace socketley::sql::db

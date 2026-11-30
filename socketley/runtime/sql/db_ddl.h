@@ -1,0 +1,59 @@
+#pragma once
+// DDL (plan sqldb_P61 8.9): CREATE TABLE/INDEX/SEQUENCE/VIEW/SCHEMA, ALTER, DROP, TRUNCATE and COMMENT turned into
+// the catalog's descriptors -- the rows a transaction writes, the trees it makes and drops, the indexes to fill from
+// a table's rows and the constraints to check over them -- with Postgres' names, refusals and dependencies.
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "db_bind.h"
+#include "db_catalog.h"
+
+namespace socketley::sql::db
+{
+
+// What a DDL statement needs of the transaction it runs in.
+class ddl_env
+{
+public:
+    virtual ~ddl_env() = default;
+    // A tree made with the transaction (its pages come with the commit), for a table, an index or a sequence.
+    virtual tree_id create_tree() = 0;
+    // An OID for what has no tree (a constraint, a schema, an enum), not transactional.
+    virtual oid new_oid() = 0;
+};
+
+struct ddl_effect
+{
+    std::vector<catalog_change> changes;
+    std::vector<tree_id> dropped;                      // trees that go with the commit
+    // An index of a table with rows already: filled from them (and a unique one checked) before the commit.
+    struct fill
+    {
+        std::shared_ptr<const relation_desc> table;
+        oid index{0};
+    };
+    std::vector<fill> fills;
+    // A constraint added to a table with rows: every row tested before the commit (23514, 23502, 23503).
+    struct validation
+    {
+        std::shared_ptr<const relation_desc> table;
+        enum class kind : uint8_t { check, not_null, foreign } k{kind::check};
+        std::string constraint;                        // its name (check, foreign), or the column (not_null)
+    };
+    std::vector<validation> validations;
+    // A sequence set to a value (RESTART, TRUNCATE ... RESTART IDENTITY): its state tree and the next value.
+    std::vector<std::pair<tree_id, int64_t>> sequence_sets;
+    std::string tag;                                   // the command tag: CREATE TABLE, DROP INDEX ...
+    std::vector<std::string> notices;                  // "relation \"t\" already exists, skipping"
+    // The catalog with this statement's changes, for the transaction's later statements.
+    std::shared_ptr<const catalog_view> view;
+};
+
+// `s` against `cx.catalog`; false with `err` (42P07 exists, 42P01 missing, 2BP01 depended on, 0A000 not built ...).
+bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, ddl_effect& out, bind_error& err);
+
+// The statement kinds execute_ddl takes.
+bool is_ddl(ast::stmt_kind k);
+
+}   // namespace socketley::sql::db

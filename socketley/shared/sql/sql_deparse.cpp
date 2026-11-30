@@ -1496,4 +1496,10 @@ std::string to_sql(const expr& e)
     return w.e(e);
 }
 
+std::string to_sql(const select_stmt& s)
+{
+    writer w;
+    return w.select(s);
+}
+
 }   // namespace socketley::sql::ast

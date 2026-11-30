@@ -853,5 +853,6 @@ bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& 
 std::string to_sql(const statement& s);
 std::string to_sql(const expr& e);
 std::string to_sql(const type_name& t);
+std::string to_sql(const select_stmt& s);
 
 }   // namespace socketley::sql::ast
