@@ -77,6 +77,7 @@ step alice "CREATE TABLE t (id serial PRIMARY KEY, v text)" "INSERT INTO t (v) V
 step bob "SELECT * FROM t"
 step bob "SELECT EXISTS (SELECT 1 FROM t)"
 step bob "COPY t TO STDOUT"
+step bob "COPY t FROM STDIN" </dev/null
 step bob "TRUNCATE t"
 step bob "DROP TABLE t"
 step bob "SELECT * FROM pg_authid"
