@@ -110,10 +110,18 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
         const bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
         if (!own && !m_have)
             return step::end;
+        if (!own)
+        {
+            m_have = false;
+            key = m_key;
+            row = m_row;
+            return step::row;
+        }
+        // Read only while an own change is left: the end iterator is no entry, and crend() runs off the tree.
         const auto& entry = m_reverse ? *m_rev : *m_fwd;
         // Which comes first in the scan's direction: our own change, or the store's row.
-        const bool own_first = own && (!m_have || (m_reverse ? entry.first > m_key : entry.first < m_key));
-        const bool same = own && m_have && entry.first == m_key;
+        const bool own_first = !m_have || (m_reverse ? entry.first > m_key : entry.first < m_key);
+        const bool same = m_have && entry.first == m_key;
         if (own_first || same)
         {
             if (same)

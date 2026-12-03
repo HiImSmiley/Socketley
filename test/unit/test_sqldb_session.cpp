@@ -1189,51 +1189,54 @@ TEST_CASE("a prepared point read by the primary key answers as the executor does
 TEST_CASE("CREATE EXTENSION records the built-in ones in pg_extension, transactionally, and refuses the rest as Postgres does")
 {
     fixture f;
-    db::db_session s(*f.e, "app", "app", true);
     using rows = std::vector<std::vector<std::string>>;
-    const std::string list = "SELECT extname, extowner, (SELECT nspname FROM pg_namespace WHERE oid = extnamespace), extrelocatable, extversion, "
-                             "extconfig, extcondition FROM pg_extension ORDER BY 1";
-    CHECK(f.run(s, list).rows == rows{{"plpgsql", "10", "pg_catalog", "f", "1.0", "<null>", "<null>"}});
-    auto a = f.run(s, "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"");
-    CHECK(a.tags == std::vector<std::string>{"CREATE EXTENSION"});
-    const auto r = f.run(s, list).rows;
-    REQUIRE(r.size() == 2);
-    CHECK(r[1][0] == "uuid-ossp");
-    CHECK(r[1][2] == "public");
-    CHECK(r[1][3] == "t");
-    CHECK(r[1][4] == "1.1");
-    CHECK(f.run(s, "SELECT uuid_generate_v5(uuid_ns_dns(), 'www.example.com'), uuid_generate_v3(uuid_ns_url(), "
-                   "'http://x'), uuid_nil(), uuid_ns_x500()")
-              .rows == rows{{"2ed6657d-e927-568b-95e1-2665a8aea6a2", "53b14841-9895-312b-bb91-82c1f08c9edd",
-                             "00000000-0000-0000-0000-000000000000", "6ba7b814-9dad-11d1-80b4-00c04fd430c8"}});
-    CHECK(f.run(s, "SELECT uuid_generate_v1()::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab]', "
-                   "uuid_generate_v1mc()::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab]', "
-                   "uuid_generate_v4()::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4'")
-              .rows == rows{{"t", "t", "t"}});
-    auto dup = f.run(s, "CREATE EXTENSION \"uuid-ossp\"");
-    CHECK(dup.state == "42710");
-    CHECK(dup.detail == "extension \"uuid-ossp\" already exists");
-    CHECK(f.run(s, "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"").notices ==
-          std::vector<std::string>{"extension \"uuid-ossp\" already exists, skipping"});
-    CHECK(f.run(s, "CREATE EXTENSION plpgsql").state == "42710");
-    auto na = f.run(s, "CREATE EXTENSION citext");
-    CHECK(na.state == "0A000");
-    CHECK(na.detail == "extension \"citext\" is not available");
-    CHECK(f.run(s, "CREATE EXTENSION pgcrypto VERSION '9.9'").state == "22023");
-    CHECK(f.run(s, "DROP EXTENSION nope_ext").state == "42704");
-    CHECK(f.run(s, "DROP EXTENSION IF EXISTS nope_ext").notices ==
-          std::vector<std::string>{"extension \"nope_ext\" does not exist, skipping"});
-    // Transactional, as DDL is: a rollback takes it back.
-    REQUIRE(f.run(s, "BEGIN").state.empty());
-    REQUIRE(f.run(s, "CREATE EXTENSION pgcrypto").state.empty());
-    CHECK(f.run(s, "SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto'").rows == rows{{"1"}});
-    REQUIRE(f.run(s, "ROLLBACK").state.empty());
-    CHECK(f.run(s, "SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto'").rows == rows{{"0"}});
-    REQUIRE(f.run(s, "CREATE SCHEMA ext").state.empty());
-    REQUIRE(f.run(s, "CREATE EXTENSION pgcrypto SCHEMA ext").state.empty());
-    CHECK(f.run(s, "SELECT extname, (SELECT nspname FROM pg_namespace WHERE oid = extnamespace) FROM pg_extension WHERE extname = 'pgcrypto'").rows ==
-          rows{{"pgcrypto", "ext"}});
-    CHECK(f.run(s, "CREATE EXTENSION \"uuid-ossp\" SCHEMA nowhere").state == "42710");
+    {
+        // The session ends before the engine is opened again: its destructor reads the engine.
+        db::db_session s(*f.e, "app", "app", true);
+        const std::string list = "SELECT extname, extowner, (SELECT nspname FROM pg_namespace WHERE oid = extnamespace), extrelocatable, extversion, "
+                                 "extconfig, extcondition FROM pg_extension ORDER BY 1";
+        CHECK(f.run(s, list).rows == rows{{"plpgsql", "10", "pg_catalog", "f", "1.0", "<null>", "<null>"}});
+        auto a = f.run(s, "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"");
+        CHECK(a.tags == std::vector<std::string>{"CREATE EXTENSION"});
+        const auto r = f.run(s, list).rows;
+        REQUIRE(r.size() == 2);
+        CHECK(r[1][0] == "uuid-ossp");
+        CHECK(r[1][2] == "public");
+        CHECK(r[1][3] == "t");
+        CHECK(r[1][4] == "1.1");
+        CHECK(f.run(s, "SELECT uuid_generate_v5(uuid_ns_dns(), 'www.example.com'), uuid_generate_v3(uuid_ns_url(), "
+                       "'http://x'), uuid_nil(), uuid_ns_x500()")
+                  .rows == rows{{"2ed6657d-e927-568b-95e1-2665a8aea6a2", "53b14841-9895-312b-bb91-82c1f08c9edd",
+                                 "00000000-0000-0000-0000-000000000000", "6ba7b814-9dad-11d1-80b4-00c04fd430c8"}});
+        CHECK(f.run(s, "SELECT uuid_generate_v1()::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab]', "
+                       "uuid_generate_v1mc()::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-1[0-9a-f]{3}-[89ab]', "
+                       "uuid_generate_v4()::text ~ '^[0-9a-f]{8}-[0-9a-f]{4}-4'")
+                  .rows == rows{{"t", "t", "t"}});
+        auto dup = f.run(s, "CREATE EXTENSION \"uuid-ossp\"");
+        CHECK(dup.state == "42710");
+        CHECK(dup.detail == "extension \"uuid-ossp\" already exists");
+        CHECK(f.run(s, "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"").notices ==
+              std::vector<std::string>{"extension \"uuid-ossp\" already exists, skipping"});
+        CHECK(f.run(s, "CREATE EXTENSION plpgsql").state == "42710");
+        auto na = f.run(s, "CREATE EXTENSION citext");
+        CHECK(na.state == "0A000");
+        CHECK(na.detail == "extension \"citext\" is not available");
+        CHECK(f.run(s, "CREATE EXTENSION pgcrypto VERSION '9.9'").state == "22023");
+        CHECK(f.run(s, "DROP EXTENSION nope_ext").state == "42704");
+        CHECK(f.run(s, "DROP EXTENSION IF EXISTS nope_ext").notices ==
+              std::vector<std::string>{"extension \"nope_ext\" does not exist, skipping"});
+        // Transactional, as DDL is: a rollback takes it back.
+        REQUIRE(f.run(s, "BEGIN").state.empty());
+        REQUIRE(f.run(s, "CREATE EXTENSION pgcrypto").state.empty());
+        CHECK(f.run(s, "SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto'").rows == rows{{"1"}});
+        REQUIRE(f.run(s, "ROLLBACK").state.empty());
+        CHECK(f.run(s, "SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto'").rows == rows{{"0"}});
+        REQUIRE(f.run(s, "CREATE SCHEMA ext").state.empty());
+        REQUIRE(f.run(s, "CREATE EXTENSION pgcrypto SCHEMA ext").state.empty());
+        CHECK(f.run(s, "SELECT extname, (SELECT nspname FROM pg_namespace WHERE oid = extnamespace) FROM pg_extension WHERE extname = 'pgcrypto'").rows ==
+              rows{{"pgcrypto", "ext"}});
+        CHECK(f.run(s, "CREATE EXTENSION \"uuid-ossp\" SCHEMA nowhere").state == "42710");
+    }
     // It survives the database being opened again.
     f.e.reset();
     f.open();

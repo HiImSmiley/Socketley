@@ -506,7 +506,20 @@ uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
 {
     for (size_t i = 0; i < q.targets.size(); ++i)
         if (same(*q.targets[i].e, *e))
+        {
+            // The copy goes: the aggregates and sublinks it registered while it was bound go from the query's lists.
+            const std::function<void(const bound::expr&)> forget = [&](const bound::expr& x) {
+                if (x.k == bound::kind::aggregate)
+                    std::erase(q.aggregates, &static_cast<const bound::aggregate&>(x));
+                if (x.k == bound::kind::sublink)
+                    std::erase(q.sublinks, static_cast<const bound::sublink&>(x).sub.get());
+                detail::each_child(x, forget);
+            };
+            forget(*e);
+            for (size_t k = 0; k < q.aggregates.size(); ++k)
+                q.aggregates[k]->index = static_cast<uint16_t>(k);
             return static_cast<uint16_t>(i);
+        }
     target_entry t;
     t.e = std::move(e);
     t.name = std::move(name);
