@@ -936,6 +936,20 @@ TEST_CASE("a notification reaches an idle session at once and one in a transacti
     CHECK(types_of(r) == "CAZ");
 }
 
+TEST_CASE("Describe of a DECLAREd cursor's name answers its columns, as Postgres keeps cursors among the portals")
+{
+    // psycopg's server-side cursor describes the cursor so after its DECLARE; here it was 34000 for Django's iterator().
+    signed_in c;
+    pg::column id;
+    id.name = "id";
+    id.type_oid = 23;
+    c.io.eng->cursors["_django_curs_1"] = {id};
+    auto r = c.say(describe('P', "_django_curs_1") + sync_msg());
+    CHECK(types_of(r) == "TZ");
+    r = c.say(describe('P', "nope") + sync_msg());
+    CHECK(types_of(r) == "EZ");
+}
+
 TEST_CASE("a reported setting that changed is sent as ParameterStatus before ReadyForQuery, once")
 {
     // psycopg reads timestamptz into the zone the server reported: a SET TIME ZONE never reported shifted Django's

@@ -783,14 +783,17 @@ bool server_session::describe(std::string_view body)
     else
     {
         std::vector<column> cols;
+        // A portal Bind made, or a cursor DECLARE made, which is a portal of the same name in Postgres: its rows text.
         const auto wp = m_portals.find(std::string(t.name));
-        if (wp == m_portals.end() || !m_exec->portal(t.name, cols))
+        if (!m_exec->portal(t.name, cols))
         {
             fail_extended(err("34000", "portal \"" + std::string(t.name) + "\" does not exist"));
             return true;
         }
         if (cols.empty())
             empty_message(m_out, 'n');
+        else if (wp == m_portals.end())
+            row_description(m_out, cols, {});
         else
             row_description(m_out, cols, wp->second.formats);
     }

@@ -98,6 +98,7 @@ public:
     };
     std::map<std::string, statement_t> statements;
     std::map<std::string, portal_t> portals;
+    std::map<std::string, std::vector<pg::column>> cursors;   // DECLAREd ones, portals of the same name
 
     void run(std::string_view sql, pg::result_sink& sink) override
     {
@@ -196,7 +197,13 @@ public:
     {
         const auto it = portals.find(std::string(name));
         if (it == portals.end())
-            return false;
+        {
+            const auto c = cursors.find(std::string(name));
+            if (c == cursors.end())
+                return false;
+            out = c->second;
+            return true;
+        }
         out = it->second.shape.columns;
         return true;
     }
