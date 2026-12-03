@@ -249,6 +249,7 @@ struct nested_loop_node final : node
 {
     join_type type{join_type::inner};
     std::optional<program> on;            // over the outer and inner columns: outer first, then inner
+    bool inner_reads_left{true};          // false: the inner child was planned against the loop's own outer row alone
     nested_loop_node() : node(node_kind::nested_loop) {}
 };
 

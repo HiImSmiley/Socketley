@@ -1197,10 +1197,12 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
         j.rtes.insert(r.rtes.begin(), r.rtes.end());
         return j;
     };
-    const auto loop = [&](rel_plan l, rel_plan r, const std::vector<const bound::expr*>& on, double rows) {
+    const auto loop = [&](rel_plan l, rel_plan r, const std::vector<const bound::expr*>& on, double rows,
+                          bool reads_left) {
         rel_plan j = joined_layout(l, r);
         auto nl = make<nested_loop_node>();
         nl->type = jt;
+        nl->inner_reads_left = reads_left;
         if (!on.empty())
         {
             program p;
@@ -1222,7 +1224,7 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
     };
     // A lateral item reads the outer side's row: it can only be a loop's inner side.
     if (right.reads_left)
-        return loop(std::move(left), std::move(right), preds, left.rows * right.rows);
+        return loop(std::move(left), std::move(right), preds, left.rows * right.rows, true);
     // A relation on the inner side read again for each outer row by its key, when that is cheaper than hashing it.
     std::vector<std::pair<const bound::expr*, const bound::expr*>> keys;
     std::vector<const bound::expr*> extra;
@@ -1302,7 +1304,7 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
         {
             // Every condition is the probe's: its key or its filter, over its row and the outer one.
             const double rows = left.rows * probe.rows;
-            return loop(std::move(left), std::move(probe), {}, rows);
+            return loop(std::move(left), std::move(probe), {}, rows, true);
         }
     }
     if (merge)
@@ -1367,7 +1369,7 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
             right.n = std::move(m);
         }
         const double rows = left.rows * right.rows * (preds.empty() ? 1.0 : eq_selectivity);
-        return loop(std::move(left), std::move(right), preds, rows);
+        return loop(std::move(left), std::move(right), preds, rows, false);
     }
     rel_plan j = joined_layout(left, right);
     auto h = make<hash_join_node>();

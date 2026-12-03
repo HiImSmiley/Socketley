@@ -1720,7 +1720,7 @@ stream nested_loop_op(const nested_loop_node& n, env& e, const row_ref* outer)
 {
     stream left = build(*n.children[0], e, outer);
     row_ref inner_outer;
-    stream inner = build(*n.children[1], e, &inner_outer);
+    stream inner = build(*n.children[1], e, n.inner_reads_left ? &inner_outer : outer);
     evaluator ev;
     batch out, comb;
     const size_t lcols = n.children[0]->out.size();
