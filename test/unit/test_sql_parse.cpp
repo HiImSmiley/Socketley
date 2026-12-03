@@ -516,6 +516,53 @@ TEST_CASE("transactions, settings, prepared statements, the rest")
     error_is("SET search_path =", "syntax error at end of input", 18);
 }
 
+TEST_CASE("roles, GRANT and REVOKE, owners")
+{
+    CHECK(sql("GRANT SELECT, INSERT (a, b) ON t, s.u TO bob, PUBLIC WITH GRANT OPTION") ==
+          "GRANT SELECT, INSERT (a, b) ON TABLE t, s.u TO bob, PUBLIC WITH GRANT OPTION");
+    CHECK(sql("grant all on table t to \"Bob\"") == "GRANT ALL PRIVILEGES ON TABLE t TO \"Bob\"");
+    CHECK(sql("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO CURRENT_USER") ==
+          "GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA public TO CURRENT_USER");
+    CHECK(sql("GRANT USAGE, SELECT ON SEQUENCE s TO r GRANTED BY SESSION_USER") ==
+          "GRANT USAGE, SELECT ON SEQUENCE s TO r GRANTED BY SESSION_USER");
+    CHECK(sql("GRANT CREATE, USAGE ON SCHEMA a, b TO r") == "GRANT CREATE, USAGE ON SCHEMA a, b TO r");
+    CHECK(sql("GRANT CONNECT, TEMP ON DATABASE d TO r") == "GRANT CONNECT, TEMPORARY ON DATABASE d TO r");
+    CHECK(sql("GRANT EXECUTE ON FUNCTION f(int, text) TO r") == "GRANT EXECUTE ON FUNCTION f TO r");
+    CHECK(sql("REVOKE GRANT OPTION FOR UPDATE ON t FROM r CASCADE") == "REVOKE GRANT OPTION FOR UPDATE ON TABLE t FROM r CASCADE");
+    CHECK(sql("REVOKE ALL ON SCHEMA public FROM public") == "REVOKE ALL PRIVILEGES ON SCHEMA public FROM PUBLIC");
+    const auto g = ok("GRANT admins, \"select\" TO bob WITH ADMIN OPTION");
+    const auto& gr = as<ast::grant_role_statement>(g[0], stmt_kind::grant_role);
+    CHECK(gr.roles == std::vector<std::string>{"admins", "select"});
+    CHECK(gr.admin_option);
+    CHECK(sql("GRANT a TO b WITH INHERIT FALSE, SET TRUE") == "GRANT a TO b WITH INHERIT FALSE");
+    CHECK(sql("REVOKE ADMIN OPTION FOR a FROM b") == "REVOKE ADMIN OPTION FOR a FROM b");
+    CHECK(sql("ALTER GROUP g ADD USER a, b") == "GRANT g TO a, b");
+    CHECK(sql("ALTER GROUP g DROP USER a") == "REVOKE g FROM a");
+
+    CHECK(sql("CREATE ROLE r WITH LOGIN SUPERUSER PASSWORD 'x' CONNECTION LIMIT 3 VALID UNTIL 'infinity' IN ROLE a, b") ==
+          "CREATE ROLE r LOGIN SUPERUSER PASSWORD 'x' CONNECTION LIMIT 3 VALID UNTIL 'infinity' IN ROLE a, b");
+    CHECK(sql("CREATE USER u ENCRYPTED PASSWORD 'p' NOCREATEDB") == "CREATE USER u PASSWORD 'p' NOCREATEDB");
+    CHECK(sql("CREATE GROUP g ROLE a ADMIN b") == "CREATE ROLE g ROLE a ADMIN b");
+    CHECK(sql("ALTER ROLE r PASSWORD NULL NOLOGIN") == "ALTER ROLE r PASSWORD NULL NOLOGIN");
+    CHECK(sql("ALTER USER CURRENT_USER WITH PASSWORD 'n'") == "ALTER ROLE CURRENT_USER PASSWORD 'n'");
+    CHECK(sql("ALTER ROLE r RENAME TO s") == "ALTER ROLE r RENAME TO s");
+    CHECK(sql("ALTER ROLE r SET search_path TO a, b") == "ALTER ROLE r SET search_path TO 'a', 'b'");
+    CHECK(sql("ALTER ROLE r IN DATABASE d RESET ALL") == "ALTER ROLE r IN DATABASE d RESET all");
+    CHECK(sql("DROP ROLE IF EXISTS a, b") == "DROP ROLE IF EXISTS a, b");
+    CHECK(sql("DROP USER u") == "DROP ROLE u");
+    CHECK(sql("DROP OWNED BY a, CURRENT_USER CASCADE") == "DROP OWNED BY a, CURRENT_USER CASCADE");
+    CHECK(sql("REASSIGN OWNED BY a TO b") == "REASSIGN OWNED BY a TO b");
+    CHECK(sql("ALTER TABLE t OWNER TO CURRENT_USER") == "ALTER TABLE t OWNER TO CURRENT_USER");
+    CHECK(sql("ALTER SCHEMA s OWNER TO bob") == "ALTER SCHEMA s OWNER TO bob");
+    CHECK(sql("ALTER SEQUENCE s OWNER TO bob") == "ALTER SEQUENCE s OWNER TO bob");
+
+    CHECK(bad("GRANT frobnicate ON t TO r").message == "unrecognized privilege type \"frobnicate\"");
+    CHECK(bad("CREATE ROLE r FLYING").message == "unrecognized role option \"flying\"");
+    CHECK(bad("CREATE ROLE r UNENCRYPTED PASSWORD 'x'").sqlstate == "0A000");
+    bad("GRANT a (x) TO b");
+    bad("REVOKE GRANT OPTION FOR a FROM b");
+}
+
 TEST_CASE("several statements, their places, and errors at a character position")
 {
     auto v = ok(" SELECT 1 ;; INSERT INTO t VALUES (1);\nCOMMIT ;");

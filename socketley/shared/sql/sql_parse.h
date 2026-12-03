@@ -6,6 +6,7 @@
 // precedence and keyword classes; an error is SQLSTATE 42601 at a character position, as Postgres reports it.
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -22,6 +23,13 @@ struct qname
     std::vector<std::string> parts;
     loc_t loc{0};
     std::string last() const { return parts.empty() ? std::string() : parts.back(); }
+};
+
+// A role as GRANT, OWNER TO and the role statements name one: a name, PUBLIC, or the session's own.
+struct role_spec
+{
+    enum class type : uint8_t { name, public_, current_user, current_role, session_user } t{type::name};
+    std::string name;
 };
 
 struct expr;
@@ -421,6 +429,7 @@ enum class stmt_kind : uint8_t
     alter_table, alter_sequence, alter_rename, drop, truncate,
     transaction, set, reset, show, explain, prepare, execute, deallocate,
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
+    grant, grant_role, role,
 };
 
 struct statement
@@ -683,7 +692,8 @@ struct alter_table_cmd
     sequence_options identity;
     bool always{true};
     std::vector<option> options;
-    qname target;              // ATTACH PARTITION, INHERIT, SET SCHEMA, OWNER TO
+    qname target;              // ATTACH PARTITION, INHERIT, SET SCHEMA
+    role_spec owner;           // OWNER TO
     std::string text;          // what a command keeps as written (a partition bound, a replica identity)
 };
 
@@ -701,7 +711,8 @@ struct alter_rename_statement final : statement
 {
     std::string object;   // "schema", "index", "sequence", "view"
     qname name;
-    std::string new_name;
+    std::string new_name;      // RENAME TO, empty for OWNER TO
+    std::optional<role_spec> owner;
     bool if_exists{false};
     alter_rename_statement() : statement(stmt_kind::alter_rename) {}
 };
@@ -846,6 +857,55 @@ struct do_statement final : statement
     std::string language;   // empty for the default, plpgsql
     std::string code;
     do_statement() : statement(stmt_kind::do_) {}
+};
+
+// GRANT/REVOKE of privileges on objects.
+struct grant_statement final : statement
+{
+    bool grant{true};
+    // As Postgres names them (select, insert, update, delete, truncate, references, trigger, usage, create, connect,
+    // temporary, execute, maintain); empty for ALL [PRIVILEGES].
+    std::vector<std::string> privileges;
+    std::vector<std::vector<std::string>> columns;   // per privilege its columns, empty for the whole object
+    enum class target : uint8_t
+    {
+        table, sequence, schema, database, function, type, domain, language, all_tables, all_sequences, all_functions,
+    } on{target::table};
+    std::vector<qname> objects;                      // the objects, or the schemas of ALL ... IN SCHEMA
+    std::vector<role_spec> grantees;
+    bool grant_option{false};                        // WITH GRANT OPTION, REVOKE GRANT OPTION FOR
+    std::optional<role_spec> granted_by;
+    bool cascade{false}, restrict{false};
+    grant_statement() : statement(stmt_kind::grant) {}
+};
+
+// GRANT/REVOKE of roles to roles.
+struct grant_role_statement final : statement
+{
+    bool grant{true};
+    std::vector<std::string> roles;
+    std::vector<role_spec> grantees;
+    bool admin_option{false};                        // WITH ADMIN OPTION, REVOKE ADMIN OPTION FOR
+    bool no_inherit{false}, no_set{false};           // WITH INHERIT FALSE, WITH SET FALSE (and REVOKE ... OPTION FOR)
+    std::optional<role_spec> granted_by;
+    bool cascade{false}, restrict{false};
+    grant_role_statement() : statement(stmt_kind::grant_role) {}
+};
+
+// CREATE ROLE/USER/GROUP, ALTER ROLE/USER, DROP ROLE/USER/GROUP.
+struct role_statement final : statement
+{
+    enum class type : uint8_t { create, alter, drop, drop_owned, reassign_owned } t{type::create};
+    bool user{false};                                // CREATE USER: LOGIN unless it says NOLOGIN
+    std::vector<role_spec> names;                    // one, or DROP's list
+    std::string new_name;                            // ALTER ROLE r RENAME TO n
+    bool if_exists{false};
+    // superuser, nosuperuser, login, nologin, createdb, createrole, inherit, replication, bypassrls (and their no-
+    // forms), password (string, or none for NULL), valid until (string), connection limit (number), in role, role,
+    // admin (lists), sysid (number); ALTER ROLE ... SET/RESET as "set" with the setting's name and value in list.
+    std::vector<option> options;
+    role_spec to;                                    // REASSIGN OWNED BY ... TO
+    role_statement() : statement(stmt_kind::role) {}
 };
 
 // ── parsing ──────────────────────────────────────────────────────────────────

@@ -65,6 +65,34 @@ std::string dotted(const std::vector<std::string>& parts)
 
 std::string name(const qname& q) { return dotted(q.parts); }
 
+std::string role(const role_spec& r)
+{
+    switch (r.t)
+    {
+    case role_spec::type::public_: return "PUBLIC";
+    case role_spec::type::current_user: return "CURRENT_USER";
+    case role_spec::type::current_role: return "CURRENT_ROLE";
+    case role_spec::type::session_user: return "SESSION_USER";
+    case role_spec::type::name: break;
+    }
+    return ident(r.name);
+}
+
+std::string roles(const std::vector<role_spec>& v)
+{
+    std::string q;
+    for (size_t i = 0; i < v.size(); ++i)
+        q += (i ? ", " : "") + role(v[i]);
+    return q;
+}
+
+std::string upper(std::string s)
+{
+    for (char& c : s)
+        c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
+    return s;
+}
+
 // A name dotted in one string, as settings and options keep it.
 std::string dotted_text(std::string_view s)
 {
@@ -982,7 +1010,7 @@ public:
         case T::rename_constraint: return "RENAME CONSTRAINT " + ident(c.name) + " TO " + ident(c.new_name);
         case T::rename_table: return "RENAME TO " + ident(c.new_name);
         case T::set_schema: return "SET SCHEMA " + ident(c.name);
-        case T::owner_to: return "OWNER TO " + ident(c.target.parts[0]);
+        case T::owner_to: return "OWNER TO " + role(c.owner);
         case T::set_options:
         case T::reset_options:
             return (c.name.empty() ? std::string() : col + " ") + (c.t == T::set_options ? "SET " : "RESET ") + reloptions(c.options);
@@ -1315,6 +1343,8 @@ public:
         case stmt_kind::alter_rename:
         {
             const auto& s = static_cast<const alter_rename_statement&>(st);
+            if (s.owner)
+                return "ALTER SCHEMA " + name(s.name) + " OWNER TO " + role(*s.owner);
             return "ALTER SCHEMA " + name(s.name) + " RENAME TO " + ident(s.new_name);
         }
         case stmt_kind::drop:
@@ -1483,6 +1513,126 @@ public:
             for (size_t i = 0; i < s.names.size(); ++i)
                 q += (i ? ", " : "") + name(s.names[i]);
             return q + (s.deferred ? " DEFERRED" : " IMMEDIATE");
+        }
+        case stmt_kind::grant:
+        {
+            const auto& s = static_cast<const grant_statement&>(st);
+            std::string q = s.grant ? "GRANT " : "REVOKE ";
+            if (!s.grant && s.grant_option)
+                q += "GRANT OPTION FOR ";
+            const auto cols = [&](size_t i) {
+                std::string c;
+                if (i < s.columns.size() && !s.columns[i].empty())
+                {
+                    c = " (";
+                    for (size_t k = 0; k < s.columns[i].size(); ++k)
+                        c += (k ? ", " : "") + ident(s.columns[i][k]);
+                    c += ")";
+                }
+                return c;
+            };
+            if (s.privileges.empty())
+                q += "ALL PRIVILEGES" + cols(0);
+            for (size_t i = 0; i < s.privileges.size(); ++i)
+                q += (i ? ", " : "") + upper(s.privileges[i]) + cols(i);
+            using T = grant_statement::target;
+            switch (s.on)
+            {
+            case T::table: q += " ON TABLE "; break;
+            case T::sequence: q += " ON SEQUENCE "; break;
+            case T::schema: q += " ON SCHEMA "; break;
+            case T::database: q += " ON DATABASE "; break;
+            case T::function: q += " ON FUNCTION "; break;
+            case T::type: q += " ON TYPE "; break;
+            case T::domain: q += " ON DOMAIN "; break;
+            case T::language: q += " ON LANGUAGE "; break;
+            case T::all_tables: q += " ON ALL TABLES IN SCHEMA "; break;
+            case T::all_sequences: q += " ON ALL SEQUENCES IN SCHEMA "; break;
+            case T::all_functions: q += " ON ALL FUNCTIONS IN SCHEMA "; break;
+            }
+            for (size_t i = 0; i < s.objects.size(); ++i)
+                q += (i ? ", " : "") + name(s.objects[i]);
+            q += (s.grant ? " TO " : " FROM ") + roles(s.grantees);
+            if (s.grant && s.grant_option)
+                q += " WITH GRANT OPTION";
+            if (s.granted_by)
+                q += " GRANTED BY " + role(*s.granted_by);
+            return q + (s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "");
+        }
+        case stmt_kind::grant_role:
+        {
+            const auto& s = static_cast<const grant_role_statement&>(st);
+            std::string q = s.grant ? "GRANT " : "REVOKE ";
+            if (!s.grant)
+                q += s.admin_option ? "ADMIN OPTION FOR " : s.no_inherit ? "INHERIT OPTION FOR "
+                                                         : s.no_set      ? "SET OPTION FOR "
+                                                                         : "";
+            for (size_t i = 0; i < s.roles.size(); ++i)
+                q += (i ? ", " : "") + ident(s.roles[i]);
+            q += (s.grant ? " TO " : " FROM ") + roles(s.grantees);
+            if (s.grant)
+            {
+                std::string w;
+                if (s.admin_option)
+                    w += ", ADMIN OPTION";
+                if (s.no_inherit)
+                    w += ", INHERIT FALSE";
+                if (s.no_set)
+                    w += ", SET FALSE";
+                if (!w.empty())
+                    q += " WITH " + w.substr(2);
+            }
+            if (s.granted_by)
+                q += " GRANTED BY " + role(*s.granted_by);
+            return q + (s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "");
+        }
+        case stmt_kind::role:
+        {
+            const auto& s = static_cast<const role_statement&>(st);
+            using R = role_statement::type;
+            if (s.t == R::drop)
+                return std::string("DROP ROLE ") + (s.if_exists ? "IF EXISTS " : "") + roles(s.names);
+            if (s.t == R::drop_owned)
+                return "DROP OWNED BY " + roles(s.names) + (s.options.empty() ? "" : " CASCADE");
+            if (s.t == R::reassign_owned)
+                return "REASSIGN OWNED BY " + roles(s.names) + " TO " + role(s.to);
+            std::string q = s.t == R::create ? (s.user ? "CREATE USER " : "CREATE ROLE ") : "ALTER ROLE ";
+            q += role(s.names.at(0));
+            if (!s.new_name.empty())
+                return q + " RENAME TO " + ident(s.new_name);
+            for (const option& o : s.options)
+            {
+                if (o.name == "in database")
+                    q += " IN DATABASE " + ident(o.value);
+                else if (o.name == "set")
+                {
+                    q += " SET " + o.value;
+                    if (o.k == option::kind::star)
+                        q += " FROM CURRENT";
+                    else if (o.k == option::kind::none)
+                        q += " TO DEFAULT";
+                    else
+                        for (size_t i = 0; i < o.list.size(); ++i)
+                            q += (i ? ", " : " TO ") + literal(o.list[i]);
+                }
+                else if (o.name == "reset")
+                    q += " RESET " + o.value;
+                else if (o.name == "password")
+                    q += o.k == option::kind::string ? " PASSWORD " + literal(o.value) : std::string(" PASSWORD NULL");
+                else if (o.name == "valid until")
+                    q += " VALID UNTIL " + literal(o.value);
+                else if (o.name == "connection limit" || o.name == "sysid")
+                    q += " " + upper(o.name) + " " + o.value;
+                else if (o.k == option::kind::list)
+                {
+                    q += " " + upper(o.name);
+                    for (size_t i = 0; i < o.list.size(); ++i)
+                        q += (i ? ", " : " ") + ident(o.list[i]);
+                }
+                else
+                    q += " " + upper(o.name);
+            }
+            return q;
         }
         }
         return std::string();

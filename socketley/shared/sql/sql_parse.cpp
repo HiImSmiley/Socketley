@@ -4190,6 +4190,8 @@ private:
             return create_view(at0, or_replace, temp, false);
         if (or_replace)
             fail();
+        if (!temp && !unlogged && (kw("role") || kw("user") || kw("group")))
+            return create_role(at0);
         if (kw("table"))
             return create_table(at0, temp ? create_table_statement::persistence::temp
                                      : unlogged ? create_table_statement::persistence::unlogged
@@ -4442,7 +4444,7 @@ private:
         {
             m_p += 2;
             c.t = T::owner_to;
-            c.target.parts.push_back(name(nm::non_reserved));
+            c.owner = role_spec_();
             return c;
         }
         if (kw("set") && at(tk::lparen, 1))
@@ -4569,12 +4571,19 @@ private:
             obj = O::foreign_table;
         else if (accept("sequence"))
             obj = O::sequence;
+        else if (kw("role") || kw("user") || kw("group"))
+            return alter_role(at0);
         else if (accept("schema"))
         {
             auto s = mk<alter_rename_statement>(at0);
             s->object = "schema";
             s->name.loc = here();
             s->name.parts.push_back(col_id());
+            if (accept2("owner", "to"))
+            {
+                s->owner = role_spec_();
+                return s;
+            }
             expect("rename");
             expect("to");
             s->new_name = col_id();
@@ -4643,6 +4652,12 @@ private:
 
     statement_ptr drop_()
     {
+        if (kw("drop") && (kw("role", 1) || kw("user", 1) || kw("group", 1) || kw("owned", 1)))
+        {
+            const loc_t at0 = here();
+            advance();
+            return drop_role(at0);
+        }
         auto s = mk<drop_statement>(here());
         expect("drop");
         static constexpr std::string_view plain[] = {"table", "sequence", "view", "index", "schema", "type",
@@ -5138,6 +5153,432 @@ private:
         return s;
     }
 
+    // ── roles and privileges ─────────────────────────────────────────────────
+
+    role_spec role_spec_()
+    {
+        role_spec r;
+        using R = role_spec::type;
+        if (accept("public"))
+            r.t = R::public_;
+        else if (accept("current_user"))
+            r.t = R::current_user;
+        else if (accept("current_role"))
+            r.t = R::current_role;
+        else if (accept("session_user"))
+            r.t = R::session_user;
+        else
+            r.name = name(nm::non_reserved);
+        if (r.t != R::name)
+            r.name = m_v[m_p - 1];
+        return r;
+    }
+
+    std::vector<role_spec> role_list()
+    {
+        std::vector<role_spec> out;
+        do
+            out.push_back(role_spec_());
+        while (accept(tk::comma));
+        return out;
+    }
+
+    std::vector<std::string> role_names()
+    {
+        std::vector<std::string> out;
+        do
+            out.push_back(name(nm::non_reserved));
+        while (accept(tk::comma));
+        return out;
+    }
+
+    // GRANT/REVOKE: privileges ON objects, or roles TO roles.
+    statement_ptr grant_()
+    {
+        const loc_t at0 = here();
+        const bool grant = accept("grant");
+        if (!grant)
+            expect("revoke");
+        bool grant_option = false, admin_option = false, no_inherit = false, no_set = false;
+        if (!grant)
+        {
+            // REVOKE GRANT OPTION FOR / ADMIN OPTION FOR / INHERIT OPTION FOR / SET OPTION FOR.
+            if ((kw("grant") || kw("admin") || kw("inherit") || kw("set")) && kw("option", 1) && kw("for", 2))
+            {
+                const std::string w = v();
+                m_p += 3;
+                grant_option = w == "grant";
+                admin_option = w == "admin";
+                no_inherit = w == "inherit";
+                no_set = w == "set";
+            }
+        }
+        std::vector<std::string> privs;
+        std::vector<std::vector<std::string>> cols;
+        bool all = false;
+        if (kw("all") && (kw("privileges", 1) || kw("on", 1) || at(tk::lparen, 1)))
+        {
+            advance();
+            accept("privileges");
+            all = true;
+            if (at(tk::lparen))
+                cols.push_back(paren_names());
+        }
+        else
+            do
+            {
+                privs.push_back(name(nm::label));
+                cols.emplace_back(at(tk::lparen) ? paren_names() : std::vector<std::string>{});
+            } while (accept(tk::comma));
+        if (accept("on"))
+        {
+            if (admin_option || no_inherit || no_set)
+                fail();
+            auto s = mk<grant_statement>(at0);
+            s->grant = grant;
+            s->grant_option = grant_option;
+            using T = grant_statement::target;
+            for (std::string& p : privs)
+            {
+                if (p == "temp")
+                    p = "temporary";
+                static constexpr std::string_view known[] = {"select", "insert", "update", "delete", "truncate",
+                                                             "references", "trigger", "usage", "create", "connect",
+                                                             "temporary", "execute", "maintain"};
+                if (std::find(std::begin(known), std::end(known), p) == std::end(known))
+                    fail(at0, "unrecognized privilege type \"" + p + "\"", "42601");
+            }
+            s->privileges = std::move(privs);
+            s->columns = std::move(cols);
+            if (kw("all") && (kw("tables", 1) || kw("sequences", 1) || kw("functions", 1) || kw("procedures", 1) ||
+                              kw("routines", 1)))
+            {
+                const std::string w = v(1);
+                m_p += 2;
+                expect("in");
+                expect("schema");
+                s->on = w == "tables" ? T::all_tables : w == "sequences" ? T::all_sequences : T::all_functions;
+                for (const std::string& n : name_list())
+                {
+                    qname q;
+                    q.parts.push_back(n);
+                    s->objects.push_back(std::move(q));
+                }
+            }
+            else if (accept("schema") || accept("database") || accept("language"))
+            {
+                const std::string w = m_v[m_p - 1];
+                s->on = w == "schema" ? T::schema : w == "database" ? T::database : T::language;
+                for (const std::string& n : name_list())
+                {
+                    qname q;
+                    q.parts.push_back(n);
+                    s->objects.push_back(std::move(q));
+                }
+            }
+            else if (accept("function") || accept("procedure") || accept("routine"))
+            {
+                s->on = T::function;
+                do
+                {
+                    s->objects.push_back(any_name());
+                    if (at(tk::lparen))
+                        skip_parens();
+                } while (accept(tk::comma));
+            }
+            else
+            {
+                if (accept("sequence"))
+                    s->on = T::sequence;
+                else if (accept("type"))
+                    s->on = T::type;
+                else if (accept("domain"))
+                    s->on = T::domain;
+                else
+                    accept("table");
+                s->objects = qualified_list();
+            }
+            if (grant)
+                expect("to");
+            else
+                expect("from");
+            s->grantees = role_list();
+            if (grant && accept("with"))
+            {
+                expect("grant");
+                expect("option");
+                s->grant_option = true;
+            }
+            if (accept2("granted", "by"))
+                s->granted_by = role_spec_();
+            if (!grant)
+            {
+                if (accept("cascade"))
+                    s->cascade = true;
+                else if (accept("restrict"))
+                    s->restrict = true;
+            }
+            return s;
+        }
+        // Roles: plain names, no columns, no ALL.
+        if (all || grant_option)
+            fail();
+        for (const auto& c : cols)
+            if (!c.empty())
+                fail();
+        auto s = mk<grant_role_statement>(at0);
+        s->grant = grant;
+        s->admin_option = admin_option;
+        s->no_inherit = no_inherit;
+        s->no_set = no_set;
+        s->roles = std::move(privs);
+        if (grant)
+            expect("to");
+        else
+            expect("from");
+        s->grantees = role_list();
+        if (grant)
+            while (accept("with") || accept(tk::comma))
+            {
+                if (!accept("admin") && !accept("inherit") && !accept("set"))
+                    fail();
+                const std::string what = m_v[m_p - 1];
+                bool on = true;
+                if (accept("option") || accept("true"))
+                    on = true;
+                else if (accept("false"))
+                    on = false;
+                else
+                    fail();
+                if (what == "admin")
+                    s->admin_option = on;
+                else if (what == "inherit")
+                    s->no_inherit = !on;
+                else
+                    s->no_set = !on;
+            }
+        if (accept2("granted", "by"))
+            s->granted_by = role_spec_();
+        if (!grant)
+        {
+            if (accept("cascade"))
+                s->cascade = true;
+            else if (accept("restrict"))
+                s->restrict = true;
+        }
+        return s;
+    }
+
+    // ( ... ) taken whole, as a function's argument types in GRANT ... ON FUNCTION f(int).
+    void skip_parens()
+    {
+        expect(tk::lparen);
+        int depth = 1;
+        while (depth > 0)
+        {
+            if (!peek())
+                fail();
+            if (at(tk::lparen))
+                ++depth;
+            else if (at(tk::rparen))
+                --depth;
+            advance();
+        }
+    }
+
+    // CREATE/ALTER ROLE's options, after the name and an optional WITH.
+    void role_options(std::vector<option>& out, bool create)
+    {
+        for (;;)
+        {
+            const loc_t at1 = here();
+            if (accept("password") || accept2("encrypted", "password"))
+            {
+                option o = opt("password");
+                if (!accept("null"))
+                {
+                    o.k = option::kind::string;
+                    o.value = sconst();
+                }
+                o.loc = at1;
+                out.push_back(std::move(o));
+            }
+            else if (kw("unencrypted") && kw("password", 1))
+                fail(at1, "UNENCRYPTED PASSWORD is no longer supported", "0A000");
+            else if (accept2("connection", "limit"))
+            {
+                option o = opt("connection limit", option::kind::number, numeric_only());
+                o.loc = at1;
+                out.push_back(std::move(o));
+            }
+            else if (accept2("valid", "until"))
+            {
+                option o = opt("valid until", option::kind::string, sconst());
+                o.loc = at1;
+                out.push_back(std::move(o));
+            }
+            else if (create && (accept2("in", "role") || accept2("in", "group")))
+            {
+                option o = opt("in role", option::kind::list);
+                o.list = role_names();
+                out.push_back(std::move(o));
+            }
+            else if (create && (accept("role") || accept("user") || accept("admin")))
+            {
+                const std::string w = m_v[m_p - 1];
+                option o = opt(w == "admin" ? "admin" : "role", option::kind::list);
+                o.list = role_names();
+                out.push_back(std::move(o));
+            }
+            else if (create && accept("sysid"))
+                out.push_back(opt("sysid", option::kind::number, numeric_only()));
+            else if (at(tk::word) && !kw("rename") && !kw("set") && !kw("reset") && !kw("in"))
+            {
+                static constexpr std::string_view flags[] = {
+                    "superuser", "nosuperuser", "createdb", "nocreatedb", "createrole", "nocreaterole",
+                    "inherit", "noinherit", "login", "nologin", "replication", "noreplication",
+                    "bypassrls", "nobypassrls"};
+                if (std::find(std::begin(flags), std::end(flags), v()) == std::end(flags))
+                    fail(at1, "unrecognized role option \"" + v() + "\"", "42601");
+                option o = opt(v());
+                o.loc = at1;
+                advance();
+                out.push_back(std::move(o));
+            }
+            else
+                return;
+        }
+    }
+
+    // CREATE ROLE/USER/GROUP, after CREATE.
+    statement_ptr create_role(loc_t at0)
+    {
+        auto s = mk<role_statement>(at0);
+        s->t = role_statement::type::create;
+        s->user = accept("user");
+        if (!s->user && !accept("group"))
+            expect("role");
+        s->names.push_back(role_spec_());
+        accept("with");
+        role_options(s->options, true);
+        return s;
+    }
+
+    // ALTER ROLE/USER/GROUP, after ALTER.
+    statement_ptr alter_role(loc_t at0)
+    {
+        auto s = mk<role_statement>(at0);
+        s->t = role_statement::type::alter;
+        const bool group = accept("group");
+        if (!group && !accept("user"))
+            expect("role");
+        s->names.push_back(role_spec_());
+        if (group)
+        {
+            // ALTER GROUP g ADD/DROP USER u, ...: membership, as GRANT/REVOKE g TO/FROM u.
+            if (accept("rename"))
+            {
+                expect("to");
+                s->new_name = name(nm::non_reserved);
+                return s;
+            }
+            auto g = mk<grant_role_statement>(at0);
+            if (accept("add"))
+                g->grant = true;
+            else
+            {
+                expect("drop");
+                g->grant = false;
+            }
+            expect("user");
+            g->roles.push_back(s->names[0].name);
+            g->grantees = role_list();
+            return g;
+        }
+        if (accept("rename"))
+        {
+            expect("to");
+            s->new_name = name(nm::non_reserved);
+            return s;
+        }
+        if (accept2("in", "database"))
+        {
+            option o = opt("in database", option::kind::word, col_id());
+            s->options.push_back(std::move(o));
+        }
+        if (accept("set"))
+        {
+            option o = opt("set", option::kind::list);
+            o.value = var_name();
+            if (accept2("from", "current"))
+                o.k = option::kind::star;
+            else
+            {
+                if (!accept("to") && !accept_op("="))
+                    fail();
+                if (accept("default"))
+                    o.k = option::kind::none;
+                else
+                    do
+                    {
+                        const expr_ptr e = var_value();
+                        o.list.push_back(e->kind == expr_kind::constant ? static_cast<const constant&>(*e).value
+                                                                        : to_sql(*e));
+                    } while (accept(tk::comma));
+            }
+            s->options.push_back(std::move(o));
+            return s;
+        }
+        if (accept("reset"))
+        {
+            option o = opt("reset", option::kind::word);
+            o.value = accept("all") ? std::string("all") : var_name();
+            s->options.push_back(std::move(o));
+            return s;
+        }
+        accept("with");
+        role_options(s->options, false);
+        if (s->options.empty())
+            fail();
+        return s;
+    }
+
+    // DROP ROLE/USER/GROUP and DROP OWNED BY, after DROP.
+    statement_ptr drop_role(loc_t at0)
+    {
+        auto s = mk<role_statement>(at0);
+        if (accept("owned"))
+        {
+            expect("by");
+            s->t = role_statement::type::drop_owned;
+            s->names = role_list();
+            if (accept("cascade"))
+                s->options.push_back(opt("cascade"));
+            else
+                accept("restrict");
+            return s;
+        }
+        s->t = role_statement::type::drop;
+        if (!accept("user") && !accept("group"))
+            expect("role");
+        s->if_exists = if_exists();
+        s->names = role_list();
+        return s;
+    }
+
+    statement_ptr reassign_()
+    {
+        auto s = mk<role_statement>(here());
+        expect("reassign");
+        expect("owned");
+        expect("by");
+        s->t = role_statement::type::reassign_owned;
+        s->names = role_list();
+        expect("to");
+        s->to = role_spec_();
+        return s;
+    }
+
     statement_ptr statement_()
     {
         depth_guard d(*this);
@@ -5214,6 +5655,10 @@ private:
         }
         if (w == "comment")
             return comment_();
+        if (w == "grant" || w == "revoke")
+            return grant_();
+        if (w == "reassign")
+            return reassign_();
         if (w == "do")
         {
             advance();
