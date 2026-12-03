@@ -22,6 +22,8 @@ public:
     virtual const table_stats* stats(oid relation) const = 0;
 };
 
+struct plan_error;
+
 struct plan_options
 {
     const stats_source* stats{nullptr};
@@ -33,6 +35,8 @@ struct plan_options
     uint64_t work_mem{64u << 20};
     bool enable_hashjoin{true}, enable_mergejoin{true}, enable_nestloop{true}, enable_seqscan{true},
         enable_indexscan{true}, enable_sort{true}, enable_hashagg{true};
+    // Parse's plan: a constant that does not compute goes here, left to the run, and the plan is made without it.
+    plan_error* fold_error{nullptr};
 };
 
 struct plan_error

@@ -176,6 +176,11 @@ private:
     void end_cursors(bool committed);
     // A prepared statement's query bound and planned against the catalog this statement sees.
     bool plan_prepared(prepared& p, pg::sql_error& err);
+    // Parse and Bind themselves; an error of theirs fails an explicit transaction, as any error in Postgres does.
+    bool prepare_statement(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
+                           pg::statement_shape& out, pg::sql_error& err);
+    bool bind_portal(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
+                     pg::sql_error& err);
     // A prepared point read run without the executor, once its table lock answered `e`.
     void point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
                       std::function<void(db_error, std::string)> finish, std::function<void()> parked);

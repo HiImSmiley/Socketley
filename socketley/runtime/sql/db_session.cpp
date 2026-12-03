@@ -507,6 +507,7 @@ struct db_session::prepared
     std::unique_ptr<point_read> point; // the plan as a point read, when it is one
     const plan* point_of{nullptr};     // the plan `point` was taken from
     bool analyze{false};               // EXPLAIN ANALYZE's run: the nodes count their rows and time
+    plan_error fold_error;             // a constant of the query that does not compute, Bind's error
 };
 
 struct db_session::portal_state
@@ -3913,6 +3914,16 @@ std::string declare_query_text(const std::string& text, const ast::statement& st
 bool db_session::prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
                          pg::statement_shape& out, pg::sql_error& err)
 {
+    if (prepare_statement(name, sql, param_types, out, err))
+        return true;
+    if (m_explicit)
+        m_failed = true;
+    return false;
+}
+
+bool db_session::prepare_statement(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
+                                   pg::statement_shape& out, pg::sql_error& err)
+{
     if (!name.empty() && m_prepared.count(name))
     {
         err = pg::sql_error{"42P05", "prepared statement \"" + std::string(name) + "\" already exists", "", "", 0};
@@ -3925,6 +3936,12 @@ bool db_session::prepare(std::string_view name, std::string_view sql, std::span<
     if (p->ast.size() > 1)
     {
         err = pg::sql_error{"42601", "cannot insert multiple commands into a prepared statement", "", "", 0};
+        return false;
+    }
+    if (m_failed && !p->ast.empty() && p->ast[0]->kind != ast::stmt_kind::transaction)
+    {
+        err = pg::sql_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block",
+                            "", "", 0};
         return false;
     }
     for (const uint32_t t : param_types)
@@ -3977,7 +3994,10 @@ bool db_session::plan_prepared(prepared& p, pg::sql_error& err)
     }
     p.p = std::make_shared<plan>();
     plan_error pe;
-    if (!make_plan(*p.q, planning(cx), *p.p, pe))
+    plan_options po = planning(cx);
+    p.fold_error = {};
+    po.fold_error = &p.fold_error;
+    if (!make_plan(*p.q, po, *p.p, pe))
     {
         err = pg::sql_error{pe.sqlstate, pe.message, pe.detail, pe.hint, pe.position};
         return false;
@@ -4193,6 +4213,16 @@ bool db_session::statement(std::string_view name, pg::statement_shape& out)
 bool db_session::bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
                       pg::sql_error& err)
 {
+    if (bind_portal(portal, statement, params, err))
+        return true;
+    if (m_explicit)
+        m_failed = true;
+    return false;
+}
+
+bool db_session::bind_portal(std::string_view portal, std::string_view statement,
+                             std::span<const pg::text_value> params, pg::sql_error& err)
+{
     const auto it = m_prepared.find(statement);
     if (it == m_prepared.end())
     {
@@ -4203,6 +4233,13 @@ bool db_session::bind(std::string_view portal, std::string_view statement, std::
     {
         err = pg::sql_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block",
                             "", "", 0};
+        return false;
+    }
+    // Postgres plans at Bind, so a constant that does not compute fails here and not at Parse.
+    if (!it->second->fold_error.sqlstate.empty())
+    {
+        const plan_error& f = it->second->fold_error;
+        err = pg::sql_error{f.sqlstate, f.message, f.detail, f.hint, 0};
         return false;
     }
     auto ps = std::make_shared<portal_state>();

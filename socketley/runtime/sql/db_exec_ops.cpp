@@ -2556,14 +2556,6 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 rd.feed(e.copy.bytes);
                 e.copy.bytes.clear();
             }
-            if (e.copy.failed)
-            {
-                // At the line it was waiting for, as Postgres' cur_lineno counts it.
-                db_error f{"57014", "COPY from stdin failed: " + e.copy.message};
-                f.context = "COPY " + n.relation + ", line " + std::to_string(rd.line() + 1);
-                e.fail(std::move(f));
-                SQL_FAIL();
-            }
             db_error err;
             const auto r = rd.next(fields, quoted, e.copy.done, err);
             if (r == copy_reader::result::error)
@@ -2576,6 +2568,15 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 break;
             if (r == copy_reader::result::more)
             {
+                // The lines whole before CopyFail are read first, so the line is the one it was waiting for, as
+                // Postgres' cur_lineno counts it.
+                if (e.copy.failed)
+                {
+                    db_error f{"57014", "COPY from stdin failed: " + e.copy.message};
+                    f.context = "COPY " + n.relation + ", line " + std::to_string(rd.line() + 1);
+                    e.fail(std::move(f));
+                    SQL_FAIL();
+                }
                 if (out.rows)
                 {
                     co_yield &out;

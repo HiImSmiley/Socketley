@@ -515,6 +515,8 @@ private:
     }
     bool compile(const bound::expr& e, const layout& l, program& out);
     bool constant_errors(const bound::expr& e, const layout& l);
+    // A constant that does not compute: the plan's error (false), or Parse's to keep while the plan goes on (true).
+    bool fold_failed(const db_error& err);
     bool compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out);
     compiler::sublink_fn sublinks();
     bool plan_from(const query& q, const layout& outer, rel_plan& out, const std::vector<const bound::expr*>& extra = {});
@@ -676,18 +678,7 @@ bool planner::constant_errors(const bound::expr& e, const layout& l)
             return -1;
         db_error err;
         if (!fold_constant(p, m_o.time_zone, &err))
-        {
-            if (!err.sqlstate.empty())
-            {
-                m_err.sqlstate = err.sqlstate;
-                m_err.message = err.message;
-                m_err.detail = err.detail;
-                m_err.hint = err.hint;
-                m_err.position = 0;
-                return -1;
-            }
-            return 2;
-        }
+            return !err.sqlstate.empty() && !fold_failed(err) ? -1 : 2;
         const auto& c = p.constants.front();
         return c.second ? 3 : x.type.oid == types::bool_ && c.first.b ? 1 : 0;
     };
@@ -784,15 +775,23 @@ bool planner::compile(const bound::expr& e, const layout& l, program& out)
     // Constant folding: what reads nothing but constants and immutable functions is computed once, here.
     db_error err;
     if (!fold_constant(out, m_o.time_zone, &err) && whole && !err.sqlstate.empty())
-    {
-        m_err.sqlstate = err.sqlstate;
-        m_err.message = err.message;
-        m_err.detail = err.detail;
-        m_err.hint = err.hint;
-        m_err.position = 0;
-        return false;
-    }
+        return fold_failed(err);
     return true;
+}
+
+bool planner::fold_failed(const db_error& err)
+{
+    plan_error& to = m_o.fold_error ? *m_o.fold_error : m_err;
+    // Parse's plan keeps the first one, as the run would meet it first.
+    if (to.sqlstate.empty())
+    {
+        to.sqlstate = err.sqlstate;
+        to.message = err.message;
+        to.detail = err.detail;
+        to.hint = err.hint;
+        to.position = 0;
+    }
+    return m_o.fold_error != nullptr;
 }
 
 bool planner::compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out)
