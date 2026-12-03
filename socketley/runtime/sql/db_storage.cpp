@@ -800,12 +800,12 @@ void disk_store::pump()
     {
         auto j = m_jobs.front();
         m_jobs.pop_front();
-        // A page made after the last checkpoint and the running one is on no disk's path: it waits for readers alone
-        // -- where no other shard reads the pages, whose frames and file reads (8.3a) assume the checkpoint's delay.
+        // A page made after the last checkpoint and the running one is on no disk's path: it waits for readers alone,
+        // other shards' pins and frame epochs as any freed page does.
         std::vector<page_no> young;
         std::erase_if(j->replaced, [&](page_no p) {
             const auto b = m_born.find(p);
-            if (m_shared || b == m_born.end() || (m_ckpt_running && b->second <= m_ckpt_version))
+            if (b == m_born.end() || (m_ckpt_running && b->second <= m_ckpt_version))
                 return false;
             young.push_back(p);
             return true;
