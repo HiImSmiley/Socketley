@@ -88,6 +88,23 @@ bool hold(type_ref t, datum& d, arena& a, bool explicit_cast, db_error& e)
         if (d.i64 != dt::ts_pos_inf && d.i64 != dt::ts_neg_inf)
             d.i64 = dt::round_precision(d.i64, t.typmod);
         return true;
+    case types::timetz:
+    {
+        int64_t us = 0;
+        int32_t west = 0;
+        decode_timetz(d.s.view(), us, west);
+        d.s = a.own(encode_timetz(dt::round_precision(us, t.typmod), west));
+        return true;
+    }
+    case types::bit:
+    case types::varbit:
+    {
+        std::string s(d.s.view());
+        if (!hold_bits(t, s, explicit_cast, e))
+            return false;
+        d.s = a.own(std::move(s));
+        return true;
+    }
     case types::interval:
     {
         bool overflow = false;
@@ -159,6 +176,24 @@ bool cast_value(const instruction& in, type_oid from, datum& d, eval_context& cx
         // An explicit cast to a string type cuts it to its length; the typmod comes after.
         if (!from_text(type_ref{in.type.oid, -1}, s, *cx.out, d, e, cx.tz, true))
             return false;
+    }
+    // An integer to bit(n) keeps its low n bits, sign-extended past its width, where hold() would keep the high ones.
+    if (in.type.oid == types::bit && (from == types::int4 || from == types::int8) && in.type.typmod > 0)
+    {
+        std::string packed, low;
+        uint32_t bits = 0;
+        decode_bits(d.s.view(), packed, bits);
+        const auto n = static_cast<uint32_t>(in.type.typmod);
+        low.assign((n + 7) / 8, '\0');
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            const int64_t from_bit = static_cast<int64_t>(bits) - n + i;
+            const uint32_t src = from_bit < 0 ? 0 : static_cast<uint32_t>(from_bit);
+            if ((static_cast<uint8_t>(packed[src / 8]) >> (7 - src % 8)) & 1)
+                low[i / 8] = static_cast<char>(low[i / 8] | (0x80 >> (i % 8)));
+        }
+        d.s = cx.out->own(encode_bits(low, n));
+        return true;
     }
     return hold(in.type, d, *cx.out, in.d == 1, e);
 }

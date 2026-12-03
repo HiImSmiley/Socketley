@@ -38,7 +38,7 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776,
                           anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079,
                           tid = 27, inet = 869, cidr = 650, int2vector = 22,
-                          oidvector = 30;
+                          oidvector = 30, money = 790, macaddr = 829, macaddr8 = 774, bit = 1560, varbit = 1562;
 // The array types of the built-in ones.
 inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
                           text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
@@ -46,7 +46,8 @@ inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 10
                           time_array = 1183, timestamp_array = 1115, timestamptz_array = 1185,
                           interval_array = 1187, numeric_array = 1231, uuid_array = 2951, json_array = 199,
                           jsonb_array = 3807, name_array = 1003, tid_array = 1010, inet_array = 1041,
-                          cidr_array = 651;
+                          cidr_array = 651, money_array = 791, macaddr_array = 1040, macaddr8_array = 775,
+                          bit_array = 1561, varbit_array = 1563, timetz_array = 1270;
 }   // namespace types
 
 // A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.
@@ -65,7 +66,7 @@ enum class phys : uint8_t
     boolean,     // b
     int16,       // i16: int2
     int32,       // i32: int4, oid and the reg types, date (days since 2000-01-01), an enum's label position
-    int64,       // i64: int8, time (µs), timestamp and timestamptz (µs since 2000-01-01 00:00 UTC), timetz is P2
+    int64,       // i64: int8, time (µs), timestamp and timestamptz (µs since 2000-01-01 00:00 UTC), money (cents)
     float32,     // f32
     float64,     // f64
     bytes,       // s: text, varchar, bpchar, name, bytea, json, and the encoded forms of jsonb and arrays
@@ -178,6 +179,15 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
 // The same as an explicit cast to `t` reads a literal: varchar(n) and char(n) cut past n instead of refusing.
 bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& err, const zone* tz, bool explicit_cast);
 
+// bit and varbit in a datum's bytes: the bits packed from the high one with each 0 byte written 0 0xff, then 0 0 and
+// the bit count in four bytes, so a byte comparison is Postgres' bit_cmp order (the shorter first on an equal prefix).
+std::string encode_bits(std::string_view packed, uint32_t bits);
+bool decode_bits(std::string_view s, std::string& packed, uint32_t& bits);
+// timetz in a datum's 12 bytes: the UTC time and the zone (seconds west), each sign-flipped big-endian, so a byte
+// comparison is Postgres' timetz_cmp order.
+std::string encode_timetz(int64_t us, int32_t west);
+void decode_timetz(std::string_view s, int64_t& us, int32_t& west);
+
 // inet and cidr in a datum's bytes, which sort as Postgres orders them: the family, the network part, the mask
 // length, then the whole address.
 std::string encode_inet(const pg::inet_value& v);
@@ -191,6 +201,9 @@ bool input_check(std::string_view text, std::string_view type_text, const zone* 
 // varchar(n) and bpchar(n) holding a value: past n characters 22001, unless the rest is blanks or the cast is explicit
 // (then cut); bpchar padded to n.
 bool hold_string(type_ref t, std::string& s, db_error& err, bool explicit_cast);
+// bit(n) and varbit(n) as their length coercions hold an encoded value: 22026 for a bit(n) of another length, 22001
+// for a varbit too long, an explicit cast cutting or zero-padding on the right instead.
+bool hold_bits(type_ref t, std::string& datum_bytes, bool explicit_cast, db_error& err);
 
 // Sorting and hashing as Postgres' btree and hash opclasses do: -1, 0, 1 (text in byte order, the C collation;
 // numeric 12.5 equal to 12.50 and hashed alike; NaN after everything).
@@ -316,6 +329,7 @@ struct func_info
     bool window;                       // a window function (row_number, rank, lag ...)
     // A set-returning function of a record (json_each: key, value): its columns' names and types, as FROM names them.
     std::vector<std::pair<std::string_view, type_oid>> out_columns;
+    std::string_view out_name;   // a single OUT argument's name, which names its column in FROM (value)
 };
 
 struct operator_info

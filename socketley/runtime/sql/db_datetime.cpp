@@ -1922,6 +1922,45 @@ int64_t round_precision(int64_t us, int32_t precision)
     return -((-us + half) / s * s);
 }
 
+bool parse_timetz(std::string_view input, const zone* tz, int64_t now_us, int32_t precision, int64_t& us, int32_t& west,
+                  db_error& e)
+{
+    decode_context cx;
+    cx.session = tz;
+    cx.now_us = now_us;
+    cx.zones.reserve(max_date_fields * 2);
+    std::vector<std::string> field;
+    std::vector<int> ftype;
+    tm_fields tm;
+    int64_t fsec = 0;
+    int zone_west = 0, dtype = 0;
+    int r = parse_fields(input, field, ftype);
+    if (r == 0)
+        r = decode_time_only(cx, field, ftype, dtype, tm, fsec, &zone_west);
+    if (r != 0)
+    {
+        e = parse_error(r, cx, input, "time with time zone");
+        return false;
+    }
+    us = round_precision(((static_cast<int64_t>(tm.hour) * 60 + tm.min) * 60 + tm.sec) * usecs_per_sec + fsec, precision);
+    west = zone_west;
+    return true;
+}
+
+std::string timetz_text(int64_t us, int32_t west)
+{
+    std::string out = time_text(us);
+    const int32_t a = west < 0 ? -west : west;
+    char buf[16];
+    if (a % 60)
+        std::snprintf(buf, sizeof buf, "%c%02d:%02d:%02d", west <= 0 ? '+' : '-', a / 3600, a / 60 % 60, a % 60);
+    else if (a / 60 % 60)
+        std::snprintf(buf, sizeof buf, "%c%02d:%02d", west <= 0 ? '+' : '-', a / 3600, a / 60 % 60);
+    else
+        std::snprintf(buf, sizeof buf, "%c%02d", west <= 0 ? '+' : '-', a / 3600);
+    return out + buf;
+}
+
 bool parse(std::string_view input, what w, const zone* tz, int64_t now_us, int32_t precision, int64_t& out, db_error& e)
 {
     decode_context cx;

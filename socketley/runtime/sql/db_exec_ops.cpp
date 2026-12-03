@@ -3211,7 +3211,33 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         };
         const std::string_view f = n.func ? n.func->name : std::string_view();
         const bool strict_null = std::any_of(nulls.begin(), nulls.end(), [](bool b) { return b; });
-        if (strict_null)
+        if (n.func && !n.func->set_returning && n.func->fn)
+        {
+            // A scalar function in FROM is one row of its value, NULL for a strict one of a NULL.
+            datum d{};
+            bool null = strict_null && n.func->strict;
+            if (!null)
+            {
+                eval_context cx = e.cx;
+                cx.out = &keep;
+                std::vector<type_oid> tt;
+                for (const auto& a : n.args)
+                    tt.push_back(a.type.oid);
+                cx.types = tt;
+                std::vector<datum> av(args.begin(), args.end());
+                const std::unique_ptr<bool[]> an(new bool[nulls.size() + 1]);
+                for (size_t i = 0; i < nulls.size(); ++i)
+                    an[i] = nulls[i];
+                db_error fe;
+                if (!n.func->fn(cx, av, std::span<const bool>(an.get(), nulls.size()), d, null, fe))
+                {
+                    e.fail(fe);
+                    SQL_FAIL();
+                }
+            }
+            emit({{d, null}});
+        }
+        else if (strict_null)
             ;   // a strict set-returning function of a NULL gives no rows
         else if (f == "generate_series")
         {
@@ -3402,6 +3428,79 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                             shape(out, n.out);
                         }
                     }
+            }
+        }
+        else if (f.ends_with("_to_record") || f.ends_with("_to_recordset"))
+        {
+            // populate_record: each object's members by the column names, NULL where one is missing or JSON null.
+            json::jvalue v;
+            jsonb::read(args[0].s.view(), v);
+            const bool set = f.ends_with("set");
+            std::vector<const json::jvalue*> objs;
+            if (set && v.k != json::jvalue::kind::array)
+            {
+                e.fail("22023", "cannot call " + std::string(f) + " on a non-array");
+                SQL_FAIL();
+            }
+            if (set)
+                for (const auto& x : v.items)
+                    objs.push_back(&x);
+            else
+                objs.push_back(&v);
+            for (const json::jvalue* o : objs)
+            {
+                if (o->k != json::jvalue::kind::object)
+                {
+                    e.fail("22023", set ? "argument of " + std::string(f) + " must be an array of objects"
+                                        : "cannot call " + std::string(f) + " on a non-object");
+                    SQL_FAIL();
+                }
+                const uint16_t r = out.rows++;
+                for (size_t c = 0; c < vcols && c < n.record_names.size(); ++c)
+                {
+                    const json::jvalue* x = nullptr;
+                    for (const auto& [k, mv] : o->members)
+                        if (k == n.record_names[c])
+                            x = &mv;
+                    const type_ref t = n.out[c];
+                    if (!x || (x->k == json::jvalue::kind::null && t.oid != types::json && t.oid != types::jsonb))
+                    {
+                        out.cols[c].set_null(r, true);
+                        continue;
+                    }
+                    std::string text;
+                    if (t.oid == types::jsonb)
+                        jsonb::write(*x, text);
+                    else if (t.oid == types::json)
+                        jsonb::write_json(*x, text);
+                    else if (x->k == json::jvalue::kind::string || x->k == json::jvalue::kind::number)
+                        text = x->s;
+                    else if (x->k == json::jvalue::kind::boolean)
+                        text = x->b ? "true" : "false";
+                    else
+                        jsonb::write_json(*x, text);
+                    datum d{};
+                    db_error ce;
+                    if (t.oid == types::jsonb || t.oid == types::json)
+                        d.s = out.values.own(std::move(text));
+                    else if (!from_text(t, text, out.values, d, ce, e.cx.tz))
+                    {
+                        e.fail(ce);
+                        SQL_FAIL();
+                    }
+                    out.cols[c].set_null(r, false);
+                    out.cols[c].values[r] = d;
+                }
+                if (n.ordinality)
+                {
+                    out.cols[vcols].values[r].i64 = ++ordinal;
+                    out.cols[vcols].set_null(r, false);
+                }
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
             }
         }
         else if (f.starts_with("json"))

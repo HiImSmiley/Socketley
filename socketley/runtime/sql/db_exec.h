@@ -212,6 +212,7 @@ struct function_scan_node final : node
     const func_info* func{nullptr};
     std::vector<program> args;
     bool ordinality{false};
+    std::vector<std::string> record_names;   // a record function's columns by name (json_to_record's keys)
     function_scan_node() : node(node_kind::function_scan) {}
 };
 

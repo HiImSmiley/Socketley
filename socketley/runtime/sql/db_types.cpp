@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -66,6 +67,12 @@ const type_info builtin[] = {
     {types::jsonb, "jsonb", C::user, false, phys::bytes, 0, types::jsonb_array, -1},
     {types::inet, "inet", C::network, true, phys::bytes, 0, types::inet_array, -1},
     {types::cidr, "cidr", C::network, false, phys::bytes, 0, types::cidr_array, -1},
+    {types::money, "money", C::numeric, false, phys::int64, 0, types::money_array, 8},
+    {types::macaddr, "macaddr", C::user, false, phys::bytes, 0, types::macaddr_array, 6},
+    {types::macaddr8, "macaddr8", C::user, false, phys::bytes, 0, types::macaddr8_array, 8},
+    {types::bit, "bit", C::bitstring, false, phys::bytes, 0, types::bit_array, -1},
+    {types::varbit, "varbit", C::bitstring, true, phys::bytes, 0, types::varbit_array, -1},
+    {types::timetz, "timetz", C::datetime, false, phys::bytes, 0, types::timetz_array, 12},
     {types::record, "record", C::pseudo, false, phys::bytes, 0, 2287, -1},
     {types::cstring, "cstring", C::pseudo, false, phys::bytes, 0, 1263, -2},
     {types::any, "any", C::pseudo, false, phys::bytes, 0, 0, 4},
@@ -111,6 +118,12 @@ const type_info builtin[] = {
     {types::jsonb_array, "_jsonb", C::array, false, phys::bytes, types::jsonb, 0, -1},
     {types::inet_array, "_inet", C::array, false, phys::bytes, types::inet, 0, -1},
     {types::cidr_array, "_cidr", C::array, false, phys::bytes, types::cidr, 0, -1},
+    {types::money_array, "_money", C::array, false, phys::bytes, types::money, 0, -1},
+    {types::macaddr_array, "_macaddr", C::array, false, phys::bytes, types::macaddr, 0, -1},
+    {types::macaddr8_array, "_macaddr8", C::array, false, phys::bytes, types::macaddr8, 0, -1},
+    {types::bit_array, "_bit", C::array, false, phys::bytes, types::bit, 0, -1},
+    {types::varbit_array, "_varbit", C::array, false, phys::bytes, types::varbit, 0, -1},
+    {types::timetz_array, "_timetz", C::array, false, phys::bytes, types::timetz, 0, -1},
     {2287, "_record", C::pseudo, false, phys::bytes, types::record, 0, -1},
     {1263, "_cstring", C::array, false, phys::bytes, types::cstring, 0, -1},
 };
@@ -446,6 +459,9 @@ int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view in
         e = db_error{std::move(state), std::move(msg)};
         return INT32_MIN;
     };
+    // BIT alone is bit(1), as the grammar makes it.
+    if (mods.empty() && t == types::bit)
+        return 1;
     if (mods.empty() && (t != types::interval || interval_fields.empty()))
         return -1;
     switch (t)
@@ -472,6 +488,18 @@ int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view in
         if (sc < -1000 || sc > 1000)
             return bad("22023", "NUMERIC scale " + std::to_string(sc) + " must be between -1000 and 1000");
         return static_cast<int32_t>(((p << 16) | (sc & 0x7ff)) + 4);
+    }
+    case types::bit:
+    case types::varbit:
+    {
+        const char* what = t == types::bit ? "bit" : "varbit";
+        if (mods.size() != 1)
+            return bad("22023", "invalid type modifier");
+        if (mods[0] < 1)
+            return bad("22023", std::string("length for type ") + what + " must be at least 1");
+        if (mods[0] > 83886080)
+            return bad("22023", std::string("length for type ") + what + " cannot exceed 83886080");
+        return static_cast<int32_t>(mods[0]);
     }
     case types::time:
     case types::timetz:
@@ -550,6 +578,10 @@ struct type_io
     uint32_t procs[4];
 };
 constexpr type_io type_ios[] = {
+    {790, 886, 887, 2492, 2493}, {791, 750, 751, 2400, 2401}, {829, 436, 437, 2494, 2495}, {1040, 750, 751, 2400, 2401},
+    {774, 4110, 4111, 3446, 3447}, {775, 750, 751, 2400, 2401}, {1560, 1564, 1565, 2456, 2457},
+    {1561, 750, 751, 2400, 2401}, {1562, 1579, 1580, 2458, 2459}, {1563, 750, 751, 2400, 2401},
+    {1266, 1350, 1351, 2472, 2473}, {1270, 750, 751, 2400, 2401},
     {22, 40, 41, 2410, 2411}, {30, 54, 55, 2420, 2421},
     {2202, 2212, 2213, 2446, 2447}, {2207, 750, 751, 2400, 2401},
     {16, 1242, 1243, 2436, 2437}, {17, 1244, 31, 2412, 2413}, {18, 1245, 33, 2434, 2435}, {19, 34, 35, 2422, 2423},
@@ -585,23 +617,26 @@ constexpr std::pair<uint32_t, std::string_view> io_procs[] = {
     {49, "tidout(tid)"}, {54, "oidvectorin(cstring)"}, {55, "oidvectorout(oidvector)"}, {109, "unknownin(cstring)"},
     {110, "unknownout(unknown)"}, {200, "float4in(cstring)"}, {201, "float4out(real)"}, {214, "float8in(cstring)"},
     {215, "float8out(double"}, {321, "json_in(cstring)"}, {322, "json_out(json)"}, {323, "json_recv(internal)"},
-    {324, "json_send(json)"}, {460, "int8in(cstring)"}, {461, "int8out(bigint)"},
-    {750, "array_in(cstring,oid,integer)"}, {751, "array_out(anyarray)"}, {910, "inet_in(cstring)"},
-    {911, "inet_out(inet)"}, {1044, "bpcharin(cstring,oid,integer)"}, {1045, "bpcharout(character)"},
-    {1046, "varcharin(cstring,oid,integer)"}, {1047, "varcharout(character"}, {1084, "date_in(cstring)"},
-    {1085, "date_out(date)"}, {1143, "time_in(cstring,oid,integer)"}, {1144, "time_out(time"},
-    {1150, "timestamptz_in(cstring,oid,integer)"}, {1151, "timestamptz_out(timestamp"},
-    {1160, "interval_in(cstring,oid,integer)"}, {1161, "interval_out(interval)"}, {1242, "boolin(cstring)"},
-    {1243, "boolout(boolean)"}, {1244, "byteain(cstring)"}, {1245, "charin(cstring)"}, {1267, "cidr_in(cstring)"},
-    {1312, "timestamp_in(cstring,oid,integer)"}, {1313, "timestamp_out(timestamp"}, {1427, "cidr_out(cidr)"},
-    {1701, "numeric_in(cstring,oid,integer)"}, {1702, "numeric_out(numeric)"}, {1798, "oidin(cstring)"},
-    {1799, "oidout(oid)"}, {2212, "regprocedurein(cstring)"}, {2213, "regprocedureout(regprocedure)"},
-    {2218, "regclassin(cstring)"}, {2219, "regclassout(regclass)"}, {2220, "regtypein(cstring)"},
-    {2221, "regtypeout(regtype)"}, {2290, "record_in(cstring,oid,integer)"}, {2291, "record_out(record)"},
-    {2292, "cstring_in(cstring)"}, {2293, "cstring_out(cstring)"}, {2294, "any_in(cstring)"},
-    {2295, "any_out(\"any\")"}, {2296, "anyarray_in(cstring)"}, {2297, "anyarray_out(anyarray)"},
-    {2298, "void_in(cstring)"}, {2299, "void_out(void)"}, {2312, "anyelement_in(cstring)"},
-    {2313, "anyelement_out(anyelement)"}, {2400, "array_recv(internal,oid,integer)"}, {2401, "array_send(anyarray)"},
+    {324, "json_send(json)"}, {436, "macaddr_in(cstring)"}, {437, "macaddr_out(macaddr)"}, {460, "int8in(cstring)"},
+    {461, "int8out(bigint)"}, {750, "array_in(cstring,oid,integer)"}, {751, "array_out(anyarray)"},
+    {886, "cash_in(cstring)"}, {887, "cash_out(money)"}, {910, "inet_in(cstring)"}, {911, "inet_out(inet)"},
+    {1044, "bpcharin(cstring,oid,integer)"}, {1045, "bpcharout(character)"}, {1046, "varcharin(cstring,oid,integer)"},
+    {1047, "varcharout(character"}, {1084, "date_in(cstring)"}, {1085, "date_out(date)"},
+    {1143, "time_in(cstring,oid,integer)"}, {1144, "time_out(time"}, {1150, "timestamptz_in(cstring,oid,integer)"},
+    {1151, "timestamptz_out(timestamp"}, {1160, "interval_in(cstring,oid,integer)"}, {1161, "interval_out(interval)"},
+    {1242, "boolin(cstring)"}, {1243, "boolout(boolean)"}, {1244, "byteain(cstring)"}, {1245, "charin(cstring)"},
+    {1267, "cidr_in(cstring)"}, {1312, "timestamp_in(cstring,oid,integer)"}, {1313, "timestamp_out(timestamp"},
+    {1350, "timetz_in(cstring,oid,integer)"}, {1351, "timetz_out(time"}, {1427, "cidr_out(cidr)"},
+    {1564, "bit_in(cstring,oid,integer)"}, {1565, "bit_out(bit)"}, {1579, "varbit_in(cstring,oid,integer)"},
+    {1580, "varbit_out(bit"}, {1701, "numeric_in(cstring,oid,integer)"}, {1702, "numeric_out(numeric)"},
+    {1798, "oidin(cstring)"}, {1799, "oidout(oid)"}, {2212, "regprocedurein(cstring)"},
+    {2213, "regprocedureout(regprocedure)"}, {2218, "regclassin(cstring)"}, {2219, "regclassout(regclass)"},
+    {2220, "regtypein(cstring)"}, {2221, "regtypeout(regtype)"}, {2290, "record_in(cstring,oid,integer)"},
+    {2291, "record_out(record)"}, {2292, "cstring_in(cstring)"}, {2293, "cstring_out(cstring)"},
+    {2294, "any_in(cstring)"}, {2295, "any_out(\"any\")"}, {2296, "anyarray_in(cstring)"},
+    {2297, "anyarray_out(anyarray)"}, {2298, "void_in(cstring)"}, {2299, "void_out(void)"},
+    {2312, "anyelement_in(cstring)"}, {2313, "anyelement_out(anyelement)"},
+    {2400, "array_recv(internal,oid,integer)"}, {2401, "array_send(anyarray)"},
     {2402, "record_recv(internal,oid,integer)"}, {2403, "record_send(record)"}, {2404, "int2recv(internal)"},
     {2405, "int2send(smallint)"}, {2406, "int4recv(internal)"}, {2407, "int4send(integer)"},
     {2408, "int8recv(internal)"}, {2409, "int8send(bigint)"}, {2410, "int2vectorrecv(internal)"},
@@ -616,17 +651,23 @@ constexpr std::pair<uint32_t, std::string_view> io_procs[] = {
     {2438, "tidrecv(internal)"}, {2439, "tidsend(tid)"}, {2444, "regprocrecv(internal)"},
     {2445, "regprocsend(regproc)"}, {2446, "regprocedurerecv(internal)"}, {2447, "regproceduresend(regprocedure)"},
     {2452, "regclassrecv(internal)"}, {2453, "regclasssend(regclass)"}, {2454, "regtyperecv(internal)"},
-    {2455, "regtypesend(regtype)"}, {2460, "numeric_recv(internal,oid,integer)"}, {2461, "numeric_send(numeric)"},
-    {2468, "date_recv(internal)"}, {2469, "date_send(date)"}, {2470, "without"}, {2471, "time"}, {2474, "without"},
-    {2475, "time"}, {2476, "with"}, {2477, "time"}, {2478, "interval_recv(internal,oid,integer)"},
-    {2479, "interval_send(interval)"}, {2496, "inet_recv(internal)"}, {2497, "inet_send(inet)"},
-    {2498, "cidr_recv(internal)"}, {2499, "cidr_send(cidr)"}, {2500, "cstring_recv(internal)"},
-    {2501, "cstring_send(cstring)"}, {2502, "anyarray_recv(internal)"}, {2503, "anyarray_send(anyarray)"},
-    {2777, "anynonarray_in(cstring)"}, {2778, "anynonarray_out(anynonarray)"}, {2952, "uuid_in(cstring)"},
-    {2953, "uuid_out(uuid)"}, {2961, "uuid_recv(internal)"}, {2962, "uuid_send(uuid)"}, {3120, "void_recv(internal)"},
-    {3121, "void_send(void)"}, {3506, "enum_in(cstring,oid)"}, {3507, "enum_out(anyenum)"},
-    {3532, "enum_recv(internal,oid)"}, {3533, "enum_send(anyenum)"}, {3803, "jsonb_send(jsonb)"},
-    {3804, "jsonb_out(jsonb)"}, {3805, "jsonb_recv(internal)"}, {3806, "jsonb_in(cstring)"},
+    {2455, "regtypesend(regtype)"}, {2456, "bit_recv(internal,oid,integer)"}, {2457, "bit_send(bit)"},
+    {2458, "varbit_recv(internal,oid,integer)"}, {2459, "varbit_send(bit"},
+    {2460, "numeric_recv(internal,oid,integer)"}, {2461, "numeric_send(numeric)"}, {2468, "date_recv(internal)"},
+    {2469, "date_send(date)"}, {2470, "without"}, {2471, "time"}, {2472, "timetz_recv(internal,oid,integer)"},
+    {2473, "timetz_send(time"}, {2474, "without"}, {2475, "time"}, {2476, "with"}, {2477, "time"},
+    {2478, "interval_recv(internal,oid,integer)"}, {2479, "interval_send(interval)"}, {2492, "cash_recv(internal)"},
+    {2493, "cash_send(money)"}, {2494, "macaddr_recv(internal)"}, {2495, "macaddr_send(macaddr)"},
+    {2496, "inet_recv(internal)"}, {2497, "inet_send(inet)"}, {2498, "cidr_recv(internal)"},
+    {2499, "cidr_send(cidr)"}, {2500, "cstring_recv(internal)"}, {2501, "cstring_send(cstring)"},
+    {2502, "anyarray_recv(internal)"}, {2503, "anyarray_send(anyarray)"}, {2777, "anynonarray_in(cstring)"},
+    {2778, "anynonarray_out(anynonarray)"}, {2952, "uuid_in(cstring)"}, {2953, "uuid_out(uuid)"},
+    {2961, "uuid_recv(internal)"}, {2962, "uuid_send(uuid)"}, {3120, "void_recv(internal)"},
+    {3121, "void_send(void)"}, {3446, "macaddr8_recv(internal)"}, {3447, "macaddr8_send(macaddr8)"},
+    {3506, "enum_in(cstring,oid)"}, {3507, "enum_out(anyenum)"}, {3532, "enum_recv(internal,oid)"},
+    {3533, "enum_send(anyenum)"}, {3803, "jsonb_send(jsonb)"}, {3804, "jsonb_out(jsonb)"},
+    {3805, "jsonb_recv(internal)"}, {3806, "jsonb_in(cstring)"}, {4110, "macaddr8_in(cstring)"},
+    {4111, "macaddr8_out(macaddr8)"},
 };
 
 }   // namespace
@@ -766,6 +807,331 @@ bool decode_inet(std::string_view s, pg::inet_value& v)
     return true;
 }
 
+std::string encode_bits(std::string_view packed, uint32_t bits)
+{
+    std::string out;
+    out.reserve(packed.size() + 6);
+    for (const char c : packed)
+    {
+        out += c;
+        if (c == 0)
+            out += static_cast<char>(0xff);
+    }
+    out += '\0';
+    out += '\0';
+    for (int sh = 24; sh >= 0; sh -= 8)
+        out += static_cast<char>((bits >> sh) & 0xff);
+    return out;
+}
+
+bool decode_bits(std::string_view s, std::string& packed, uint32_t& bits)
+{
+    packed.clear();
+    size_t i = 0;
+    for (;;)
+    {
+        if (i + 1 >= s.size())
+            return false;
+        if (s[i] != 0)
+            packed += s[i++];
+        else if (static_cast<uint8_t>(s[i + 1]) == 0xff)
+        {
+            packed += '\0';
+            i += 2;
+        }
+        else
+            break;
+    }
+    i += 2;
+    if (s.size() != i + 4)
+        return false;
+    bits = 0;
+    for (int k = 0; k < 4; ++k)
+        bits = (bits << 8) | static_cast<uint8_t>(s[i + static_cast<size_t>(k)]);
+    return packed.size() == (bits + 7) / 8;
+}
+
+std::string encode_timetz(int64_t us, int32_t west)
+{
+    std::string out(12, '\0');
+    const uint64_t utc = static_cast<uint64_t>(us + static_cast<int64_t>(west) * 1000000) ^ (uint64_t{1} << 63);
+    const uint32_t z = static_cast<uint32_t>(west) ^ (uint32_t{1} << 31);
+    for (int k = 0; k < 8; ++k)
+        out[static_cast<size_t>(k)] = static_cast<char>(utc >> (56 - 8 * k));
+    for (int k = 0; k < 4; ++k)
+        out[static_cast<size_t>(8 + k)] = static_cast<char>(z >> (24 - 8 * k));
+    return out;
+}
+
+void decode_timetz(std::string_view s, int64_t& us, int32_t& west)
+{
+    uint64_t utc = 0;
+    uint32_t z = 0;
+    for (size_t k = 0; k < 8 && k < s.size(); ++k)
+        utc = (utc << 8) | static_cast<uint8_t>(s[k]);
+    for (size_t k = 8; k < 12 && k < s.size(); ++k)
+        z = (z << 8) | static_cast<uint8_t>(s[k]);
+    west = static_cast<int32_t>(z ^ (uint32_t{1} << 31));
+    us = static_cast<int64_t>(utc ^ (uint64_t{1} << 63)) - static_cast<int64_t>(west) * 1000000;
+}
+
+namespace
+{
+
+// cash_out as Postgres writes money under lc_monetary en_US or C: $, a comma per thousand, two decimals.
+std::string money_text(int64_t v)
+{
+    const bool neg = v < 0;
+    const uint64_t a = neg ? 0 - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
+    std::string digits = std::to_string(a / 100);
+    std::string grouped;
+    for (size_t i = 0; i < digits.size(); ++i)
+    {
+        if (i && (digits.size() - i) % 3 == 0)
+            grouped += ',';
+        grouped += digits[i];
+    }
+    const unsigned cents = static_cast<unsigned>(a % 100);
+    return std::string(neg ? "-$" : "$") + grouped + "." + static_cast<char>('0' + cents / 10) +
+           static_cast<char>('0' + cents % 10);
+}
+
+// cash_in: blanks, $, a sign or an opening parenthesis, digits with commas, two decimals rounded half away from zero
+// on the third, and a closing parenthesis, sign, $ or blanks after.
+bool money_from_text(std::string_view text, int64_t& out, db_error& e)
+{
+    const std::string q = "\"" + std::string(text) + "\"";
+    const auto bad = [&] {
+        e = err("22P02", "invalid input syntax for type money: " + q);
+        return false;
+    };
+    const auto range = [&] {
+        e = err("22003", "value " + q + " is out of range for type money");
+        return false;
+    };
+    size_t i = 0;
+    const auto blanks = [&] {
+        while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+            ++i;
+    };
+    int sgn = 1;
+    blanks();
+    if (i < text.size() && text[i] == '$')
+        ++i;
+    blanks();
+    if (i < text.size() && text[i] == '-')
+        sgn = -1, ++i;
+    else if (i < text.size() && text[i] == '(')
+        sgn = -1, ++i;
+    else if (i < text.size() && text[i] == '+')
+        ++i;
+    blanks();
+    if (i < text.size() && text[i] == '$')
+        ++i;
+    blanks();
+    // Accumulated negative, as cash_in does, so INT64_MIN is reachable.
+    int64_t value = 0;
+    int dec = 0;
+    bool seen_dot = false;
+    for (; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (c >= '0' && c <= '9' && (!seen_dot || dec < 2))
+        {
+            if (__builtin_mul_overflow(value, 10, &value) || __builtin_sub_overflow(value, c - '0', &value))
+                return range();
+            if (seen_dot)
+                ++dec;
+        }
+        else if (c == '.' && !seen_dot)
+            seen_dot = true;
+        else if (c != ',')
+            break;
+    }
+    if (i < text.size() && text[i] >= '5' && text[i] <= '9' && __builtin_sub_overflow(value, 1, &value))
+        return range();
+    for (; dec < 2; ++dec)
+        if (__builtin_mul_overflow(value, 10, &value))
+            return range();
+    while (i < text.size() && text[i] >= '0' && text[i] <= '9')
+        ++i;
+    for (; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (std::isspace(static_cast<unsigned char>(c)) || c == ')' || c == '$' || c == '+')
+            continue;
+        if (c == '-')
+        {
+            sgn = -1;
+            continue;
+        }
+        return bad();
+    }
+    if (sgn > 0)
+    {
+        if (value == std::numeric_limits<int64_t>::min())
+            return range();
+        value = -value;
+    }
+    out = value;
+    return true;
+}
+
+// macaddr_in's spellings: six bytes apart by : or -, two groups of three, three groups of two (with . or -), or none.
+bool macaddr_from_text(std::string_view text, std::string& out)
+{
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.front())))
+        text.remove_prefix(1);
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+        text.remove_suffix(1);
+    const auto hex = [](char c) {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    };
+    // Each pattern as the bytes of each group and the separator between them.
+    struct pattern
+    {
+        int groups, per;
+        char sep;
+    };
+    static constexpr pattern patterns[] = {{6, 1, ':'}, {6, 1, '-'}, {2, 3, ':'}, {2, 3, '-'}, {3, 2, '.'}, {3, 2, '-'},
+                                           {1, 6, 0}};
+    for (const pattern& p : patterns)
+    {
+        std::string bytes;
+        size_t i = 0;
+        bool ok = true;
+        for (int g = 0; g < p.groups && ok; ++g)
+        {
+            if (g && (i >= text.size() || text[i++] != p.sep))
+                ok = false;
+            for (int b = 0; b < p.per && ok; ++b)
+            {
+                // A byte alone in its group may have one digit, as %2x reads it.
+                int v = i < text.size() ? hex(text[i]) : -1;
+                if (v < 0)
+                {
+                    ok = false;
+                    break;
+                }
+                ++i;
+                if (i < text.size() && hex(text[i]) >= 0)
+                    v = v * 16 + hex(text[i++]);
+                else if (p.per != 1)
+                    ok = false;
+                bytes += static_cast<char>(v);
+            }
+        }
+        if (ok && i == text.size())
+        {
+            out = std::move(bytes);
+            return true;
+        }
+    }
+    return false;
+}
+
+// macaddr8_in: pairs of hex digits, one separator (:, - or .) used throughout between pairs; six bytes take ff:fe in
+// their middle.
+bool macaddr8_from_text(std::string_view text, std::string& out)
+{
+    const auto hex = [](char c) {
+        return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+    };
+    size_t i = 0;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+        ++i;
+    std::string bytes;
+    char spacer = 0;
+    while (i < text.size() && !std::isspace(static_cast<unsigned char>(text[i])))
+    {
+        if (bytes.size() && (text[i] == ':' || text[i] == '-' || text[i] == '.'))
+        {
+            if (spacer && spacer != text[i])
+                return false;
+            spacer = text[i++];
+            if (i >= text.size() || hex(text[i]) < 0)
+                return false;
+        }
+        if (i + 1 >= text.size() || hex(text[i]) < 0 || hex(text[i + 1]) < 0 || bytes.size() == 8)
+            return false;
+        bytes += static_cast<char>(hex(text[i]) * 16 + hex(text[i + 1]));
+        i += 2;
+    }
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+        ++i;
+    if (i != text.size() || (bytes.size() != 6 && bytes.size() != 8))
+        return false;
+    if (bytes.size() == 6)
+        bytes.insert(3, "\xff\xfe", 2);
+    out = std::move(bytes);
+    return true;
+}
+
+// bit_in and varbit_in: B or no prefix for binary digits, X for hexadecimal ones.
+bool bits_from_text(std::string_view text, std::string& packed, uint32_t& bits, db_error& e)
+{
+    bool hexd = false;
+    if (!text.empty() && (text[0] == 'b' || text[0] == 'B'))
+        text.remove_prefix(1);
+    else if (!text.empty() && (text[0] == 'x' || text[0] == 'X'))
+    {
+        hexd = true;
+        text.remove_prefix(1);
+    }
+    packed.clear();
+    bits = 0;
+    for (const char c : text)
+    {
+        int v = -1;
+        if (hexd)
+            v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        else
+            v = c == '0' ? 0 : c == '1' ? 1 : -1;
+        if (v < 0)
+        {
+            e = err("22P02", "\"" + std::string(1, c) + "\" is not a valid " + (hexd ? "hexadecimal" : "binary") + " digit");
+            return false;
+        }
+        for (int k = hexd ? 3 : 0; k >= 0; --k)
+        {
+            if (bits % 8 == 0)
+                packed += '\0';
+            if ((v >> k) & 1)
+                packed.back() = static_cast<char>(packed.back() | (0x80 >> (bits % 8)));
+            ++bits;
+        }
+    }
+    return true;
+}
+
+}   // namespace
+
+bool hold_bits(type_ref t, std::string& datum_bytes, bool explicit_cast, db_error& e)
+{
+    if (t.typmod <= 0 || (t.oid != types::bit && t.oid != types::varbit))
+        return true;
+    std::string packed;
+    uint32_t bits = 0;
+    if (!decode_bits(datum_bytes, packed, bits))
+        return true;
+    const uint32_t n = static_cast<uint32_t>(t.typmod);
+    if (bits == n || (t.oid == types::varbit && bits < n))
+        return true;
+    if (!explicit_cast)
+    {
+        e = t.oid == types::bit ? err("22026", "bit string length " + std::to_string(bits) + " does not match type bit(" +
+                                                   std::to_string(n) + ")")
+                                : err("22001", "bit string too long for type bit varying(" + std::to_string(n) + ")");
+        return false;
+    }
+    // An explicit cast cuts on the right, and to bit(n) pads with zeros there.
+    packed.resize((n + 7) / 8, '\0');
+    if (n % 8)
+        packed.back() = static_cast<char>(packed.back() & (0xff << (8 - n % 8)));
+    datum_bytes = encode_bits(packed, n);
+    return true;
+}
+
 void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
 {
     const type_info* info = type_of(t.oid);
@@ -809,6 +1175,39 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
         out += "(" + std::to_string(static_cast<uint64_t>(d.i64) >> 16) + "," + std::to_string(d.i64 & 0xffff) + ")";
         return;
     case types::int8: out += std::to_string(d.i64); return;
+    case types::money: out += money_text(d.i64); return;
+    case types::macaddr:
+    case types::macaddr8:
+    {
+        static constexpr char hexc[] = "0123456789abcdef";
+        for (size_t i = 0; i < d.s.n; ++i)
+        {
+            const auto c = static_cast<uint8_t>(d.s.p[i]);
+            if (i)
+                out += ':';
+            out += hexc[c >> 4];
+            out += hexc[c & 15];
+        }
+        return;
+    }
+    case types::bit:
+    case types::varbit:
+    {
+        std::string packed;
+        uint32_t bits = 0;
+        if (decode_bits(d.s.view(), packed, bits))
+            for (uint32_t i = 0; i < bits; ++i)
+                out += (static_cast<uint8_t>(packed[i / 8]) >> (7 - i % 8)) & 1 ? '1' : '0';
+        return;
+    }
+    case types::timetz:
+    {
+        int64_t us = 0;
+        int32_t west = 0;
+        decode_timetz(d.s.view(), us, west);
+        out += dt::timetz_text(us, west);
+        return;
+    }
     case types::inet:
     case types::cidr:
     {
@@ -1082,6 +1481,43 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         return true;
     }
     case types::uuid: return parse_uuid(text, out.uuid, e);   // string_to_uuid takes no blanks around it
+    case types::money: return money_from_text(text, out.i64, e);
+    case types::macaddr:
+    case types::macaddr8:
+    {
+        std::string bytes;
+        if (!(t.oid == types::macaddr ? macaddr_from_text(text, bytes) : macaddr8_from_text(text, bytes)))
+        {
+            e = err("22P02", std::string("invalid input syntax for type ") + std::string(info->name) + ": \"" +
+                                 std::string(text) + "\"");
+            return false;
+        }
+        out.s = a.own(std::move(bytes));
+        return true;
+    }
+    case types::bit:
+    case types::varbit:
+    {
+        std::string packed;
+        uint32_t bits = 0;
+        if (!bits_from_text(text, packed, bits, e))
+            return false;
+        std::string enc = encode_bits(packed, bits);
+        if (!hold_bits(t, enc, explicit_cast, e))
+            return false;
+        out.s = a.own(std::move(enc));
+        return true;
+    }
+    case types::timetz:
+    {
+        int64_t us = 0;
+        int32_t west = 0;
+        const int64_t now = (static_cast<int64_t>(std::time(nullptr)) - 946684800) * 1000000;
+        if (!dt::parse_timetz(text, tz ? tz : &utc(), now, t.typmod, us, west, e))
+            return false;
+        out.s = a.own(encode_timetz(us, west));
+        return true;
+    }
     case types::inet:
     case types::cidr:
     {

@@ -84,6 +84,11 @@ enum class what : uint8_t { date, time, timestamp, timestamptz };
 // The input functions: days for a date, else microseconds (since midnight for time, since 2000-01-01 for the
 // timestamps, UTC for timestamptz).  `precision` -1 for none; `now_us` for now, today and the like.
 bool parse(std::string_view s, what w, const zone* tz, int64_t now_us, int32_t precision, int64_t& out, db_error& err);
+// timetz_in: the time and the zone in seconds west of UTC, the session's offset on the day of `now_us` for none.
+bool parse_timetz(std::string_view s, const zone* tz, int64_t now_us, int32_t precision, int64_t& us, int32_t& west,
+                  db_error& err);
+// timetz_out: the time, then +hh[:mm[:ss]] east of UTC.
+std::string timetz_text(int64_t us, int32_t west);
 // DecodeTimezoneName, for timezone() and AT TIME ZONE: an abbreviation of the session's zone or of the Default
 // table (a fixed one as its offset, a dynamic one as its zone), else a tzdata zone by name; 22023 for none.
 bool zone_by_name(std::string_view name, const zone* session, zone& out, db_error& err, std::string* dyn_abbrev = nullptr);

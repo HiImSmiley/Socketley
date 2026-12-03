@@ -2473,3 +2473,62 @@ TEST_CASE("another session's temporary view does not hold a DROP TABLE of a tabl
     REQUIRE(f.run(a, "CREATE TEMPORARY VIEW held_v AS SELECT col FROM held").state.empty());
     CHECK(f.run(b, "DROP TABLE held").state == "2BP01");
 }
+
+TEST_CASE("money, macaddr, macaddr8, bit, varbit and timetz: input, output, operators, casts, typmods and order, as Postgres 18 answers")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    // Postgres 18.7's answers, TimeZone UTC.
+    CHECK(f.run(s, "SELECT '1234.567'::money::text, '-1234.5'::money::text, '$1,234.56'::money::text, '(12.34)'::money::text, '1.005'::money::text, '-1.005'::money::text").rows == rows{{"$1,234.57", "-$1,234.50", "$1,234.56", "-$12.34", "$1.01", "-$1.01"}});
+    CHECK(f.run(s, "SELECT ('1'::money + '2.50'::money)::text, ('5'::money - '7'::money)::text, ('2'::money * 1.5)::text, (3 * '2'::money)::text, ('10'::money / 4)::text, '10'::money / '4'::money, ('10'::money / 3.0::float8)::text").rows == rows{{"$3.50", "-$2.00", "$3.00", "$6.00", "$2.50", "2.5", "$3.33"}});
+    CHECK(f.run(s, "SELECT 5::money::text, 5.678::numeric::money::text, '5.5'::money::numeric, '-0.07'::money::numeric").rows == rows{{"$5.00", "$5.68", "5.50", "-0.07"}});
+    CHECK(f.run(s, "SELECT sum(x)::text, min(x)::text, max(x)::text FROM (VALUES ('1'::money), ('2.5'), ('-3')) v(x)").rows == rows{{"$0.50", "-$3.00", "$2.50"}});
+    CHECK(f.run(s, "SELECT ARRAY['1'::money, '2.5']::text, '{1,\"$2.50\"}'::money[] @> ARRAY['2.5'::money], ('{1,2,3}'::money[])[2:3]::text").rows == rows{{"{$1.00,$2.50}", "t", "{$2.00,$3.00}"}});
+    CHECK(f.run(s, "SELECT '08:00:2b:01:02:03'::macaddr::text, '08-00-2b-01-02-03'::macaddr::text, '08002b:010203'::macaddr::text, '0800.2b01.0203'::macaddr::text, '08002b010203'::macaddr::text").rows == rows{{"08:00:2b:01:02:03", "08:00:2b:01:02:03", "08:00:2b:01:02:03", "08:00:2b:01:02:03", "08:00:2b:01:02:03"}});
+    CHECK(f.run(s, "SELECT '08:00:2B:01:02:03:04:05'::macaddr8::text, '08:00:2b:01:02:03'::macaddr8::text, '0800.2b01.0203.0405'::macaddr8::text, trunc('08:00:2b:01:02:03'::macaddr)::text, '08:00:2b:ff:fe:01:02:03'::macaddr8::macaddr::text").rows == rows{{"08:00:2b:01:02:03:04:05", "08:00:2b:ff:fe:01:02:03", "08:00:2b:01:02:03:04:05", "08:00:2b:00:00:00", "08:00:2b:01:02:03"}});
+    CHECK(f.run(s, "SELECT '08:00:2b:01:02:03'::macaddr < '08:00:2b:01:02:04'::macaddr, (~'08:00:2b:01:02:03'::macaddr)::text, ('ff:00:2b:01:02:03'::macaddr & '0f:0f:0f:0f:0f:0f'::macaddr)::text").rows == rows{{"t", "f7:ff:d4:fe:fd:fc", "0f:00:0b:01:02:03"}});
+    CHECK(f.run(s, "SELECT 'zz'::macaddr").state == "22P02");
+    CHECK(f.run(s, "SELECT '08:00:2b:01:02:03:04:05'::macaddr8::macaddr").state == "22003");
+    CHECK(f.run(s, "SELECT '101'::bit::text, '101'::varbit::text, B'101'::bit(4)::text, B'10101'::bit(3)::text, x'1F'::bit(8)::text, 'x1F'::varbit::text").rows == rows{{"1", "101", "1010", "101", "00011111", "00011111"}});
+    CHECK(f.run(s, "SELECT (B'101' || B'11')::text, (B'1100' & B'1010')::text, (B'1100' # B'1010')::text, (~B'1100')::text, (B'1100' << 1)::text, (B'1100' >> 2)::text").rows == rows{{"10111", "1000", "0110", "0011", "1000", "0011"}});
+    CHECK(f.run(s, "SELECT length(B'10101'), 5::bit(4)::text, (-1)::bit(3)::text, B'0101'::int4, get_bit(B'0101', 1), set_bit(B'0101', 0, 1)::text, substring(B'110101' from 2 for 3)::text, position(B'01' in B'11010'), bit_count(B'1101'), octet_length(B'110101101')").rows == rows{{"5", "0101", "111", "5", "1", "1101", "101", "3", "3", "2"}});
+    CHECK(f.run(s, "SELECT B'1' < B'10', B'1' < B'100000000', B'0' < B'00', B'11' > B'1', B'100000000' > B'10000000000000000000000000000000000000000000000000'").rows == rows{{"t", "t", "t", "t", "f"}});
+    CHECK(f.run(s, "SELECT B'1100' & B'10'").state == "22026");
+    CHECK(f.run(s, "SELECT B'12'").state == "22P02");
+    CHECK(f.run(s, "SELECT '12:34:56+02'::timetz::text, '12:34:56.789-05:30'::timetz::text, '12:34:56'::timetz::text, '12:34:56+05:30:15'::timetz::text").rows == rows{{"12:34:56+02", "12:34:56.789-05:30", "12:34:56+00", "12:34:56+05:30:15"}});
+    CHECK(f.run(s, "SELECT '12:00+01'::timetz = '11:00+00'::timetz, '12:00+01'::timetz < '11:00+00'::timetz, '12:00+01'::timetz::time::text, '12:00'::time::timetz::text, '2020-01-01 12:00+00'::timestamptz::timetz::text").rows == rows{{"f", "t", "12:00:00", "12:00:00+00", "12:00:00+00"}});
+    CHECK(f.run(s, "SELECT ('12:00+01'::timetz + '1 hour'::interval)::text, ('23:30+01'::timetz + '1 hour'::interval)::text, ('12:00+01'::timetz - '13 hours'::interval)::text, (date '2020-01-01' + '12:00+01'::timetz)::text, pg_typeof(current_time)::text").rows == rows{{"13:00:00+01", "00:30:00+01", "23:00:00+01", "2020-01-01 11:00:00+00", "time with time zone"}});
+    CHECK(f.run(s, "SELECT 'x'::timetz").state == "22007");
+    REQUIRE(f.run(s, "CREATE TABLE ty (id int PRIMARY KEY, m money, a macaddr, a8 macaddr8, b bit, b3 bit(3), v varbit, v2 varbit(2), t timetz, t0 timetz(0))").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO ty VALUES (1, '12.5', '08:00:2b:01:02:03', '08:00:2b:01:02:03:04:05', '1', '101', '1111', '11', '12:00:00.6+01', '12:00:00.6+01')").state.empty());
+    CHECK(f.run(s, "INSERT INTO ty (id, b3) VALUES (2, '10')").state == "22026");
+    CHECK(f.run(s, "INSERT INTO ty (id, v2) VALUES (3, '101')").state == "22001");
+    REQUIRE(f.run(s, "INSERT INTO ty (id, m, b3, t) VALUES (4, 3, B'011', '11:00+00'), (5, '-1', B'111', '13:00+02')").state.empty());
+    CHECK(f.run(s, "SELECT id, m::text, a::text, a8::text, b::text, b3::text, v::text, v2::text, t::text, t0::text FROM ty ORDER BY id").rows == rows{{"1", "$12.50", "08:00:2b:01:02:03", "08:00:2b:01:02:03:04:05", "1", "101", "1111", "11", "12:00:00.6+01", "12:00:01+01"}, {"4", "$3.00", "<null>", "<null>", "<null>", "011", "<null>", "<null>", "11:00:00+00", "<null>"}, {"5", "-$1.00", "<null>", "<null>", "<null>", "111", "<null>", "<null>", "13:00:00+02", "<null>"}});
+    CHECK(f.run(s, "SELECT id FROM ty WHERE b3 IS NOT NULL ORDER BY b3, id").rows == rows{{"4"}, {"1"}, {"5"}});
+    CHECK(f.run(s, "SELECT id FROM ty WHERE t IS NOT NULL ORDER BY t DESC, id").rows == rows{{"1"}, {"4"}, {"5"}});
+    CHECK(f.run(s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ty'::regclass AND attnum > 1 ORDER BY attnum").rows == rows{{"money"}, {"macaddr"}, {"macaddr8"}, {"bit(1)"}, {"bit(3)"}, {"bit varying"}, {"bit varying(2)"}, {"time with time zone"}, {"time(0) with time zone"}});
+    CHECK(f.run(s, "SELECT data_type FROM information_schema.columns WHERE table_name = 'ty' AND column_name <> 'id' ORDER BY ordinal_position").rows == rows{{"money"}, {"macaddr"}, {"macaddr8"}, {"bit"}, {"bit"}, {"bit varying"}, {"bit varying"}, {"time with time zone"}, {"time with time zone"}});
+}
+
+TEST_CASE("functions in FROM: a scalar one is one row, json_to_record(set) take a column definition list, a single OUT argument names its column")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    // Postgres 18.7's answers.
+    CHECK(f.run(s, "SELECT pg_typeof(d)::text FROM current_date AS d").rows == rows{{"date"}});
+    CHECK(f.run(s, "SELECT * FROM lower('A')").rows == rows{{"a"}});
+    CHECK(f.run(s, "SELECT x FROM lower('A') x").rows == rows{{"a"}});
+    CHECK(f.run(s, "SELECT count(*), count(l) FROM lower(NULL) l").rows == rows{{"1", "0"}});
+    CHECK(f.run(s, "SELECT elem.value FROM jsonb_array_elements('[1,\"a\"]') AS elem").rows == rows{{"1"}, {"\"a\""}});
+    CHECK(f.run(s, "SELECT * FROM json_array_elements_text('[1,\"a\",null]') e").rows == rows{{"1"}, {"a"}, {"<null>"}});
+    CHECK(f.run(s, "SELECT * FROM json_to_recordset('[{\"a\":1,\"b\":\"x\"},{\"a\":2,\"c\":true}]') AS t(a int, b text, c bool)").rows == rows{{"1", "x", "<null>"}, {"2", "<null>", "t"}});
+    CHECK(f.run(s, "SELECT a, j::text, m FROM jsonb_to_record('{\"a\":\"7\",\"j\":{\"k\":[1]},\"m\":null}') AS t(a int, j jsonb, m text)").rows == rows{{"7", "{\"k\": [1]}", "<null>"}});
+    CHECK(f.run(s, "SELECT * FROM json_to_recordset('[{\"a\":1}]')").state == "42601");
+    CHECK(f.run(s, "SELECT * FROM lower('a') AS t(a int)").state == "42601");
+    CHECK(f.run(s, "SELECT * FROM json_to_recordset('{\"a\":1}') AS t(a int)").state == "22023");
+    CHECK(f.run(s, "SELECT * FROM json_to_recordset('[{\"a\":\"x\"}]') AS t(a int)").state == "22P02");
+    CHECK(f.run(s, "SELECT 1259::int2::regclass::text, 1259::int8::regclass::text").rows == rows{{"pg_class", "pg_class"}});
+}

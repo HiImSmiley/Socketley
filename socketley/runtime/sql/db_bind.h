@@ -209,6 +209,7 @@ struct range_entry
     std::vector<std::vector<bound::expr_ptr>> values;   // values: its rows
     std::vector<bound::expr_ptr> functions;  // function: ROWS FROM's calls
     bool ordinality{false};
+    bool record_columns{false};   // its names and types are a column definition list's, json_to_record's keys
     bool lateral{false};
     bool in_from{true};                      // false for the target of UPDATE/DELETE when not also in FROM
     bool wants_row_id{false};                // relation: ctid is read, so its scan gives the row id

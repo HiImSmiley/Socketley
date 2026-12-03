@@ -1054,6 +1054,8 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         }
         f->ordinality = e.ordinality;
         f->out = e.types;
+        if (e.record_columns)
+            f->record_names.assign(e.names.begin(), e.names.end() - (e.ordinality ? 1 : 0));
         f->rows = default_rows;
         f->label = " on " + std::string(c.func ? c.func->name : "function") + " " + e.alias;
         out.n = std::move(f);

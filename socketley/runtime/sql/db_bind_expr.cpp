@@ -200,7 +200,7 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain)
     }
     out.oid = oid;
     out.typmod = -1;
-    if (!t.mods.empty() || !t.interval_fields.empty())
+    if (!t.mods.empty() || !t.interval_fields.empty() || oid == types::bit)
     {
         std::vector<int64_t> mods;
         for (const auto& m : t.mods)
@@ -1250,7 +1250,8 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             out = typed_constant({}, {types::unknown, -1}, e.loc, true);
             return true;
         case ast::constant::type::bit_string:
-            return fail("0A000", "bit strings are not supported", e.loc);
+            out = typed_constant(c.value, {types::bit, -1}, e.loc);
+            return true;
         }
         return false;
     }

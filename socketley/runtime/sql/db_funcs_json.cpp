@@ -1175,12 +1175,18 @@ void register_json(registry& g)
             true, false);
     for (const char* f : {"jsonb_object_keys", "json_object_keys"})
         add_srf(g, f, {std::string_view(f).starts_with("jsonb") ? jsonb : json}, text);
+    for (const char* f : {"json_to_record", "json_to_recordset", "jsonb_to_record", "jsonb_to_recordset"})
+        add_srf(g, f, {std::string_view(f).starts_with("jsonb") ? jsonb : json}, record);
     // The record ones name their columns as Postgres' pg_proc does (proargnames of their OUT arguments).
     for (const type_oid j : {jsonb, json})
     {
         const bool b = j == jsonb;
-        add_srf(g, b ? "jsonb_array_elements" : "json_array_elements", {j}, j);
-        add_srf(g, b ? "jsonb_array_elements_text" : "json_array_elements_text", {j}, text);
+        for (const char* name : {b ? "jsonb_array_elements" : "json_array_elements",
+                                 b ? "jsonb_array_elements_text" : "json_array_elements_text"})
+        {
+            add_srf(g, name, {j}, std::string_view(name).ends_with("_text") ? text : j);
+            const_cast<func_info&>(*g.by_name[name].back()).out_name = "value";
+        }
         for (const bool as_text : {false, true})
         {
             const char* name = b ? (as_text ? "jsonb_each_text" : "jsonb_each") : (as_text ? "json_each_text" : "json_each");

@@ -332,6 +332,7 @@ struct from_binder
             e.t = range_entry::type::function;
             e.ordinality = fn.ordinality;
             e.lateral = true;   // a function in FROM may refer to the items before it, as Postgres allows
+            bool named_out = false;
             for (const auto& call : fn.funcs)
             {
                 bound::expr_ptr x;
@@ -347,11 +348,33 @@ struct from_binder
                     }
                 else
                 {
-                    e.names.push_back(binder::column_name(*call));
+                    e.names.push_back(fi && !fi->out_name.empty() ? std::string(fi->out_name) : binder::column_name(*call));
                     e.types.push_back(x->type);
+                    named_out = fi && !fi->out_name.empty();
                 }
                 e.functions.push_back(std::move(x));
             }
+            // A function of type record takes its columns from the definition list AS t(a int, b text).
+            const bool record = e.types.size() == 1 && e.types[0].oid == types::record;
+            if (!fn.column_types.empty())
+            {
+                if (fn.funcs.size() != 1 || !record)
+                    return b.fail("42601", "a column definition list is only allowed for functions returning \"record\"",
+                                  f.loc);
+                e.names.clear();
+                e.types.clear();
+                for (const auto& [cn, tn] : fn.column_types)
+                {
+                    type_ref t;
+                    if (!b.type_of_name(tn, t))
+                        return false;
+                    e.names.push_back(cn);
+                    e.types.push_back(t);
+                }
+                e.record_columns = true;
+            }
+            else if (record)
+                return b.fail("42601", "a column definition list is required for functions returning \"record\"", f.loc);
             if (fn.ordinality)
             {
                 e.names.push_back("ordinality");
@@ -359,7 +382,8 @@ struct from_binder
             }
             e.alias = fn.alias.present() ? fn.alias.name : (e.names.empty() ? "function" : e.names.front());
             // A function of one column takes the table alias as its column's name, as Postgres names it.
-            if (fn.alias.present() && fn.funcs.size() == 1 && e.names.size() == 1u + (fn.ordinality ? 1u : 0u))
+            if (fn.alias.present() && fn.funcs.size() == 1 && e.names.size() == 1u + (fn.ordinality ? 1u : 0u) && !named_out &&
+                !e.record_columns)
                 e.names[0] = fn.alias.name;
             for (size_t i = 0; i < fn.alias.columns.size() && i < e.names.size(); ++i)
                 e.names[i] = fn.alias.columns[i];

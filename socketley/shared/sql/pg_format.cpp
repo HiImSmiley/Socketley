@@ -744,7 +744,8 @@ constexpr array_pair arrays[] = {
     {1000, 16},   {1001, 17},   {1003, 19},   {1005, 21},   {1007, 23},   {1009, 25},   {1028, 26},
     {1014, 1042}, {1015, 1043}, {1016, 20},   {1021, 700},  {1022, 701},  {1231, 1700}, {1182, 1082},
     {1183, 1083}, {1270, 1266}, {1115, 1114}, {1185, 1184}, {1187, 1186}, {2951, 2950}, {199, 114},
-    {3807, 3802}, {1041, 869},  {651, 650},
+    {3807, 3802}, {1041, 869},  {651, 650},   {791, 790},   {1040, 829},  {775, 774},   {1561, 1560},
+    {1563, 1562},
 };
 
 }   // namespace
@@ -1011,6 +1012,72 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
     }
     case 1186:
         return interval_to_binary(text, out) || fail();
+    case 790:   // money: cents, from cash_out's text
+    {
+        const std::string_view t = trim(text);
+        int64_t v = 0;
+        bool neg = false, dot = false;
+        int dec = 0;
+        for (const char c : t)
+        {
+            if (c == '-' || c == '(')
+                neg = true;
+            else if (c == '.')
+                dot = true;
+            else if (c >= '0' && c <= '9' && (!dot || dec < 2))
+            {
+                v = v * 10 + (c - '0');
+                dec += dot;
+            }
+            else if (c != '$' && c != ',' && c != ')' && c != ' ')
+                return fail();
+        }
+        for (; dec < 2; ++dec)
+            v *= 10;
+        bc::append_be64(out, static_cast<uint64_t>(neg ? -v : v));
+        return true;
+    }
+    case 829:   // macaddr and macaddr8: their bytes
+    case 774:
+    {
+        std::string_view t = trim(text);
+        std::string bytes;
+        for (size_t i = 0; i < t.size();)
+        {
+            const auto hex = [](char c) {
+                return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+            };
+            if (t[i] == ':')
+            {
+                ++i;
+                continue;
+            }
+            if (i + 1 >= t.size() || hex(t[i]) < 0 || hex(t[i + 1]) < 0)
+                return fail();
+            bytes += static_cast<char>(hex(t[i]) * 16 + hex(t[i + 1]));
+            i += 2;
+        }
+        if (bytes.size() != (type == 829 ? 6u : 8u))
+            return fail();
+        out += bytes;
+        return true;
+    }
+    case 1560:   // bit and varbit: the bit count, then the bits packed from the high one
+    case 1562:
+    {
+        const std::string_view t = trim(text);
+        bc::append_be32(out, static_cast<uint32_t>(t.size()));
+        for (size_t i = 0; i < t.size(); ++i)
+        {
+            if (t[i] != '0' && t[i] != '1')
+                return fail();
+            if (i % 8 == 0)
+                out += '\0';
+            if (t[i] == '1')
+                out.back() = static_cast<char>(out.back() | (0x80 >> (i % 8)));
+        }
+        return true;
+    }
     case 869:   // inet
     case 650:   // cidr
     {
@@ -1033,6 +1100,51 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
     out.clear();
     switch (type)
     {
+    case 790:
+    {
+        if (b.size() != 8)
+            return false;
+        const auto v = static_cast<int64_t>(bc::load_be64(b.data()));
+        const uint64_t a = v < 0 ? 0 - static_cast<uint64_t>(v) : static_cast<uint64_t>(v);
+        const std::string digits = std::to_string(a / 100);
+        out = v < 0 ? "-$" : "$";
+        for (size_t i = 0; i < digits.size(); ++i)
+        {
+            if (i && (digits.size() - i) % 3 == 0)
+                out += ',';
+            out += digits[i];
+        }
+        out += '.';
+        two(out, static_cast<unsigned>(a % 100));
+        return true;
+    }
+    case 829:
+    case 774:
+    {
+        if (b.size() != (type == 829 ? 6u : 8u))
+            return false;
+        static constexpr char hexc[] = "0123456789abcdef";
+        for (size_t i = 0; i < b.size(); ++i)
+        {
+            if (i)
+                out += ':';
+            out += hexc[static_cast<uint8_t>(b[i]) >> 4];
+            out += hexc[static_cast<uint8_t>(b[i]) & 15];
+        }
+        return true;
+    }
+    case 1560:
+    case 1562:
+    {
+        if (b.size() < 4)
+            return false;
+        const uint32_t bits = bc::load_be32(b.data());
+        if (b.size() != 4 + (static_cast<size_t>(bits) + 7) / 8)
+            return false;
+        for (uint32_t i = 0; i < bits; ++i)
+            out += (static_cast<uint8_t>(b[4 + i / 8]) >> (7 - i % 8)) & 1 ? '1' : '0';
+        return true;
+    }
     case 869:
     case 650:
     {
@@ -1174,6 +1286,11 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
             {
                 out += ':';
                 two(out, static_cast<unsigned>(a / 60 % 60));
+            }
+            if (a % 60)
+            {
+                out += ':';
+                two(out, static_cast<unsigned>(a % 60));
             }
         }
         return true;

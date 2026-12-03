@@ -2252,7 +2252,7 @@ registry& reg()
         add_op(g, "|/", 0, float8, float8, float_sqrt);
         add_op(g, "@", 0, float8, float8, float_abs);
         for (const type_oid t : {bool_, text, bpchar, name, bytea, date, time, timestamp, timestamptz, interval, uuid, oid, char_, tid,
-                                  inet})
+                                  inet, money, macaddr, macaddr8, bit, varbit, timetz})
         {
             switch (t)
             {
@@ -2271,6 +2271,12 @@ registry& reg()
             case char_: comparisons<char_>(g); break;
             case tid: comparisons<tid>(g); break;
             case inet: comparisons<inet>(g); break;
+            case money: comparisons<money>(g); break;
+            case macaddr: comparisons<macaddr>(g); break;
+            case macaddr8: comparisons<macaddr8>(g); break;
+            case bit: comparisons<bit>(g); break;
+            case varbit: comparisons<varbit>(g); break;
+            case timetz: comparisons<timetz>(g); break;
             default: break;
             }
         }
@@ -2547,8 +2553,9 @@ registry& reg()
         {
             add_cast(g, oid, r, I, nullptr);
             add_cast(g, r, oid, I, nullptr);
+            add_cast(g, int2, r, I, int2_to_oid);
             add_cast(g, int4, r, I, nullptr);
-            add_cast(g, int8, r, I, nullptr);
+            add_cast(g, int8, r, I, int8_to_oid);
             add_cast(g, r, int8, S, nullptr);
         }
         // the string types among themselves: binary-coercible, or bpchar's blanks taken off
@@ -2588,6 +2595,7 @@ registry& reg()
         register_catalog(g);
         register_numfmt(g);
         register_math(g);
+        register_types(g);
         return x;
     }();
     return *r;

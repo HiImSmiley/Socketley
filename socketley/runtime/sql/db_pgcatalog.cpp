@@ -85,6 +85,8 @@ std::string sql_type_name(type_ref ty)
     case types::uuid: return "uuid";
     case types::oid: return "oid";
     case types::name: return "name";
+    case types::bit: return "bit";
+    case types::varbit: return "bit varying";
     default: break;
     }
     const type_info* i = info(ty.oid);
@@ -342,6 +344,8 @@ std::string format_type(type_oid ty, int32_t tm)
     case types::timestamptz: return tm < 0 ? "timestamp with time zone" : "timestamp(" + std::to_string(tm) + ") with time zone";
     case types::time: return tm < 0 ? "time without time zone" : "time(" + std::to_string(tm) + ") without time zone";
     case types::timetz: return tm < 0 ? "time with time zone" : "time(" + std::to_string(tm) + ") with time zone";
+    case types::bit: return tm < 0 ? "bit" : "bit(" + std::to_string(tm) + ")";
+    case types::varbit: return tm < 0 ? "bit varying" : "bit varying(" + std::to_string(tm) + ")";
     case types::interval: return "interval" + dt::interval_typmod_text(tm);
     default: break;
     }
