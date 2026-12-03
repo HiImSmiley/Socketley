@@ -68,6 +68,7 @@ public:
     void sync(std::function<void(bool ok)> done);
     // The free pages and the file's length in pages, as the checkpoint records them.
     std::vector<page_no> free_pages() const { return m_free; }
+    size_t free_count() const { return m_free.size(); }
     uint32_t file_pages() const { return m_file_pages; }
 
     // Clean pages evicted until the frames are within the bound; answers how many dirty ones stand over it (the
