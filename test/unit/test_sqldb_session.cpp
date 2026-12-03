@@ -1406,3 +1406,24 @@ TEST_CASE("DECLARE, FETCH, MOVE and CLOSE answer as Postgres 18 does, WITH HOLD 
     CHECK(a.rows == rows{{"1", "v1"}, {"2", "v2"}, {"3", "v3"}, {"4", "v4"}});
     CHECK(a.tags == std::vector<std::string>{"FETCH 4"});
 }
+
+TEST_CASE("a simple CASE whose argument holds an aggregate, a window call or a sublink answers as Postgres 18 does")
+{
+    // The argument was bound once more and thrown away, leaving the query an address of a freed aggregate: sqllogictest's
+    // random/expr/slt_good_0 crashed the runtime on it.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    auto a = f.run(s, "SELECT ALL COALESCE ( - 59, + 86 ) + - - CASE - + ( - 11 ) WHEN - 97 * + + 88 + - CASE - - MAX ( - 89 ) "
+                      "WHEN - + 98 * 79 THEN - 67 * 98 ELSE NULL END + + - ( - 92 ) * - COUNT ( * ) THEN - 49 + - 64 * + - 65 / "
+                      "+ 99 ELSE + 78 * 97 END + 38 / - MAX ( ALL 28 ) AS col2");
+    CHECK_MESSAGE((a.rows == rows{{"7506"}}), a.detail);
+    a = f.run(s, "SELECT CASE max(v) WHEN 3 THEN 'three' ELSE 'other' END, CASE count(*) WHEN 2 THEN 'x' WHEN 3 THEN 'y' END "
+                 "FROM (VALUES (1),(2),(3)) s(v)");
+    CHECK_MESSAGE((a.rows == rows{{"three", "y"}}), a.detail);
+    a = f.run(s, "SELECT v, CASE sum(v) OVER (ORDER BY v) WHEN 1 THEN 'a' WHEN 3 THEN 'b' ELSE 'c' END "
+                 "FROM (VALUES (1),(2),(3)) s(v) ORDER BY v");
+    CHECK_MESSAGE((a.rows == rows{{"1", "a"}, {"2", "b"}, {"3", "c"}}), a.detail);
+    a = f.run(s, "SELECT CASE (SELECT max(v) FROM (VALUES (1),(2)) s(v)) WHEN 1 THEN 'one' WHEN 2 THEN 'two' END");
+    CHECK_MESSAGE((a.rows == rows{{"two"}}), a.detail);
+}

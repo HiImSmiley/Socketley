@@ -1116,16 +1116,14 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         const auto& c = static_cast<const ast::case_expr&>(e);
         auto k = make<bound::case_>();
         k->loc = e.loc;
-        bound::expr_ptr arg;
-        if (c.arg && !expr(*c.arg, sc, p, arg))
-            return false;
         for (const auto& [w, t] : c.whens)
         {
             bound::expr_ptr cond, res;
             if (!expr(*w, sc, p, cond))
                 return false;
-            // A simple CASE compares its argument with each WHEN, the argument evaluated once by the planner.
-            if (arg)
+            // A simple CASE compares a binding of its argument per WHEN; none is thrown away, since an aggregate,
+            // window or sublink in it is registered with the query by address.
+            if (c.arg)
             {
                 bound::expr_ptr copy;
                 if (!expr(*c.arg, sc, p, copy) || !op("=", std::move(copy), std::move(cond), w->loc, cond))
