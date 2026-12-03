@@ -47,6 +47,7 @@ void buffer_pool::close()
     m_write_wait.clear();
     m_writing.clear();
     m_page_after.clear();
+    m_queued.clear();
     m_dirty = 0;
     if (m_fd >= 0)
         ::close(m_fd);
@@ -299,25 +300,34 @@ void buffer_pool::write(page_no p, std::function<void(bool)> done)
         done(true);
         return;
     }
-    // The bytes go from a copy, so a release while the write is in flight frees nothing the ring still reads.
-    auto copy = std::shared_ptr<frame>(new frame);
-    std::memcpy(copy->bytes, s->bytes, page_size);
-    const auto finish = [this, p, copy, alive = std::weak_ptr<bool>(m_alive), done](int64_t res) {
-        if (!alive.lock())
-            return;
-        const bool ok = res == static_cast<int64_t>(page_size);
-        if (ok)
-            if (slot* x = find(p); x && x->dirty && std::memcmp(x->bytes, copy->bytes, page_size) == 0)
-            {
-                x->dirty = false;
-                --m_dirty;
-            }
-        done(ok);
-    };
-    // A checkpoint asks for every dirty page at once: the copies are taken now, the writes wait for room.
-    m_write_wait.emplace_back(p, [this, p, copy, finish, alive = std::weak_ptr<bool>(m_alive)] {
+    // A write of the page not yet sent takes this one's answer too: it sends what the page holds when it goes out, and
+    // trim() asks again for the same pages each turn (400k waiting writes for 53k dirty pages under a long load).
+    if (const auto q = m_queued.find(p); q != m_queued.end())
+    {
+        q->second.push_back(std::move(done));
+        return;
+    }
+    m_queued[p].push_back(std::move(done));
+    // A checkpoint asks for every dirty page at once; each waits for room and is copied as it goes out, so at most
+    // max_writes copies exist, not one per dirty page.  A page the checkpoint's root reaches changes no more and is
+    // not freed before it ends; one that changed meanwhile stays dirty, and the copy keeps a release while the write
+    // is in flight from freeing what the ring reads.
+    m_write_wait.emplace_back(p, [this, p, alive = std::weak_ptr<bool>(m_alive)] {
+        std::vector<std::function<void(bool)>> done;
+        if (const auto q = m_queued.find(p); q != m_queued.end())
+        {
+            done = std::move(q->second);
+            m_queued.erase(q);
+        }
         ++m_writes_out;
-        const auto ended = [this, p, finish, alive](int64_t res) {
+        const slot* now = find(p);
+        std::shared_ptr<frame> copy;
+        if (now && now->dirty)
+        {
+            copy = std::shared_ptr<frame>(new frame);
+            std::memcpy(copy->bytes, now->bytes, page_size);
+        }
+        const auto ended = [this, p, copy, done = std::move(done), alive](int64_t res) {
             if (!alive.lock())
                 return;
             --m_writes_out;
@@ -330,9 +340,20 @@ void buffer_pool::write(page_no p, std::function<void(bool)> done)
                 if (it->second.empty())
                     m_page_after.erase(it);
             }
-            finish(res);
+            const bool ok = res == static_cast<int64_t>(page_size);
+            if (ok && copy)
+                if (slot* x = find(p); x && x->dirty && std::memcmp(x->bytes, copy->bytes, page_size) == 0)
+                {
+                    x->dirty = false;
+                    --m_dirty;
+                }
+            for (const auto& d : done)
+                d(ok);
             pump_writes();
         };
+        // Released or written meanwhile: nothing left to write.
+        if (!copy)
+            return ended(static_cast<int64_t>(page_size));
         if (!m_io->pwrite(m_fd, copy->bytes, static_cast<uint32_t>(page_size), uint64_t(p) * page_size, ended))
             ended(-EIO);
     });
@@ -341,6 +362,11 @@ void buffer_pool::write(page_no p, std::function<void(bool)> done)
 
 void buffer_pool::pump_writes()
 {
+    // A write that ends at once (its page clean by then) pumps from inside the loop: the loop goes on instead, as
+    // a recursion per clean page overflowed the stack on a load four times the cache.
+    if (m_pumping)
+        return;
+    m_pumping = true;
     while (m_writes_out < max_writes && !m_write_wait.empty())
     {
         auto [p, issue] = std::move(m_write_wait.front());
@@ -352,6 +378,7 @@ void buffer_pool::pump_writes()
         }
         issue();
     }
+    m_pumping = false;
 }
 
 void buffer_pool::sync(std::function<void(bool)> done)

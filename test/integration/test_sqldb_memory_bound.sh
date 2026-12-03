@@ -9,6 +9,10 @@
 #   * the plan cache keeping a load's literal rows: each 69 KB INSERT's plan weighs 10 MB, 150 of them 1.5 GB
 #   * the plan cache bounded by entries alone: 1024 plans of statements just under the length limit, 1.2 MB each
 #   * a load that loses or doubles rows on the way (the count)
+#   * a checkpoint copying every dirty page when it starts: at 100 warehouses a worker of 6 GB over a 3 GB pool, here
+#     2 GB over 256 MB; copied as each write goes out, at most 256 pages are copies at once
+#   * the same page asked for again each turn while its write waits: 400k waiting writes for 53k dirty pages, and the
+#     checkpoint's writes behind them, so dirty pages piled up past the cache
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -79,6 +83,32 @@ ok "$([ "${text:-0}" -gt 0 ] && [ "${text:-0}" -le 1048576 ] && echo within || e
 ok "$([ $((r2 - r0)) -lt 400 ] && echo within || echo "grew $((r2 - r0)) MB")" within "600 cached INSERTs of 7.6 KB grow the worker by less than 400 MB"
 
 ok "$(sql_psql "$P" app app-pw postgres "SELECT count(*), count(DISTINCT a) FROM t")" "216000|216000" "every row loaded once"
+
+# A load four times the cache in statements of 200k rows, each a checkpoint's worth of dirty pages: the peak stays
+# within the cache and 1 GB, the bound sqldb_P61 §4.5 sets (copies taken at the checkpoint's start reached 2 GB).
+"$BIN" create sql big -p "$((P + 1))" --users "$T/users" --dir "$T/big" --fsync never --cache 256M -s >/dev/null 2>&1 ||
+    { echo "  FAIL: the second runtime did not start"; exit 1; }
+sql_ready "$((P + 1))" || { echo "  FAIL: the second runtime does not answer"; exit 1; }
+BPID=$("$BIN" stats big 2>/dev/null | sed -n 's/^pid://p')
+kb() { awk -v k="$1:" '$1 == k {print $2}' "/proc/$BPID/status"; }
+sql_psql "$((P + 1))" app app-pw postgres "CREATE TABLE big (a int, b int, c text)" >/dev/null
+b0=$(( $(kb VmRSS) / 1024 ))
+for i in $(seq 0 15); do
+    out=$(sql_psql "$((P + 1))" app app-pw postgres \
+        "INSERT INTO big SELECT g, g % 97, repeat('x', 300) FROM generate_series($((i * 200000 + 1)), $(((i + 1) * 200000))) g")
+    [ "$out" = "" ] || { echo "    $out" | head -3; break; }
+done
+waiting=$("$BIN" stats big 2>/dev/null | sed -n 's/^db_page_writes_waiting://p')
+cached=$("$BIN" stats big 2>/dev/null | sed -n 's/^db_pages_cached://p')
+ok "$([ "${waiting:-0}" -le "${cached:-0}" ] && echo within || echo "${waiting:-none} waiting for ${cached:-none} pages")" within \
+   "no more writes wait than the pool holds pages: a page asked for again joins its waiting write"
+"$BIN" checkpoint big >/dev/null 2>&1
+peak=$(( $(kb VmHWM) / 1024 ))
+echo "    RSS ${b0} MB at the start, a peak of ${peak} MB over a load of 3.2M rows of 300 bytes at --cache 256M"
+ok "$([ $((peak - b0)) -lt 1280 ] && echo within || echo "peak $((peak - b0)) MB over the start")" within \
+   "a load four times the cache peaks within the cache and 1 GB"
+ok "$(sql_psql "$((P + 1))" app app-pw postgres "SELECT count(*), sum(length(c)) FROM big")" "3200000|960000000" \
+   "every row of the large load is there"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"

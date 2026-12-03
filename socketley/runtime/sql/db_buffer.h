@@ -131,10 +131,12 @@ private:
     size_t m_dirty{0};
     std::unordered_map<page_no, std::vector<std::function<void(bool, const std::string&)>>> m_loading;
     size_t m_writes_out{0};
+    bool m_pumping{false};
     std::deque<std::pair<page_no, std::function<void()>>> m_write_wait;
     // One write of a page in the ring at a time: the ring orders no writes, so a later one of the same page (a fresh
     // page changed after an early write) waits here for the one before it, or the older bytes could land last.
     std::unordered_set<page_no> m_writing;
+    std::unordered_map<page_no, std::vector<std::function<void(bool)>>> m_queued;   // asked for, not yet sent
     std::unordered_map<page_no, std::deque<std::function<void()>>> m_page_after;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     uint64_t m_reads{0}, m_evictions{0};
