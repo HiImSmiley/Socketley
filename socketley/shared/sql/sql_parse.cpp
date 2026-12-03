@@ -4391,6 +4391,9 @@ private:
             }
             return s;
         }
+        // ICU collations are P3 (the plan's 6.3): refused as a feature, not as a syntax error.
+        if (kw("collation"))
+            fail(here(), "CREATE COLLATION is not supported yet", "0A000");
         if (accept("extension"))
         {
             auto s = mk<create_extension_statement>(at0);

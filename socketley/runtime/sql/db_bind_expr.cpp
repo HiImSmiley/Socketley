@@ -194,7 +194,8 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out)
         if (e)
             return fail(e.sqlstate, e.message, t.loc);
     }
-    for (int i = 0; i < t.array_dims; ++i)
+    // int[][] is int[], as Postgres takes it: an array type does not fix its number of dimensions.
+    if (t.array_dims > 0)
     {
         const type_info* el = type_of(out.oid);
         if (!el || !el->array)

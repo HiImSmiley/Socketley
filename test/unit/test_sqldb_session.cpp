@@ -1586,3 +1586,24 @@ TEST_CASE("JSON_OBJECT and JSON_ARRAY with their ON NULL, UNIQUE and RETURNING c
     CHECK(a.detail == "duplicate JSON object key value: \"a\"");
 }
 
+TEST_CASE("an array type written with more than one pair of brackets is the one array type, as Postgres takes it")
+{
+    // SQLAlchemy's ArrayReflectionTest declares INTEGER[][]; here it was 42704 "could not find array type".
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    auto a = f.run(s, "CREATE TABLE ad (d int[][], t varchar(5)[][][])");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(f.run(s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'ad'::regclass AND attnum > 0 "
+                   "ORDER BY attnum").rows == rows{{"integer[]"}, {"character varying(5)[]"}});
+    CHECK(f.run(s, "SELECT pg_typeof('{1,2}'::int[][])::text").rows == rows{{"integer[]"}});
+}
+
+TEST_CASE("CREATE COLLATION is refused as not supported, not as a syntax error")
+{
+    // Django's and SQLAlchemy's suites create a collation and skip what needs it on 0A000.
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "CREATE COLLATION german (provider = icu, locale = 'de-DE')").state == "0A000");
+    CHECK(f.run(s, "CREATE COLLATION IF NOT EXISTS c2 FROM \"C\"").state == "0A000");
+}
