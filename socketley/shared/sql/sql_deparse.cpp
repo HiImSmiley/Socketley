@@ -1545,6 +1545,8 @@ public:
                 q += ident(s.constraint) + " ON ";
             return q + name(s.name) + " IS " + (s.null_text ? std::string("NULL") : literal(s.text));
         }
+        case stmt_kind::checkpoint:
+            return "CHECKPOINT";
         case stmt_kind::discard:
         {
             std::string w = static_cast<const discard_statement&>(st).what;

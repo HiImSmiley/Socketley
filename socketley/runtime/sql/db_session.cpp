@@ -1549,6 +1549,19 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::show: return run_show(s, std::move(done));
     case K::explain: return run_explain(s, std::move(done));
     case K::vacuum: return run_vacuum(s, std::move(done));
+    case K::checkpoint:
+    {
+        // ExecCheckpoint: a superuser's, as pg_checkpoint is no role here; the database's pages, as its shard owns them.
+        if (!who(*catalog_for_statement()).superuser)
+            return done(db_error{"42501", "permission denied to execute CHECKPOINT command",
+                                 "Only roles with privileges of the \"pg_checkpoint\" role may execute this command."},
+                        {});
+        return m_engine.store().checkpoint_after([done](bool ok) {
+            if (!ok)
+                return done(db_error{"58030", "could not complete the checkpoint: the disk refused a write"}, {});
+            done({}, "CHECKPOINT");
+        });
+    }
     case K::copy: return run_copy(s, std::move(done));
     case K::set_constraints: return run_set_constraints(s, std::move(done));
     case K::listen:

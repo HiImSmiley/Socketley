@@ -431,6 +431,7 @@ enum class stmt_kind : uint8_t
     transaction, set, reset, show, explain, prepare, execute, deallocate,
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
+    checkpoint,
 };
 
 struct statement
@@ -851,6 +852,12 @@ struct vacuum_statement final : statement
     bool full{false}, freeze{false}, analyze{false}, verbose{false};
     std::vector<std::pair<qname, std::vector<std::string>>> tables;
     vacuum_statement() : statement(stmt_kind::vacuum) {}
+};
+
+// CHECKPOINT: the database's pages written now, as Postgres' forced checkpoint.
+struct checkpoint_statement final : statement
+{
+    checkpoint_statement() : statement(stmt_kind::checkpoint) {}
 };
 
 struct discard_statement final : statement

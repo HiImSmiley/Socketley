@@ -77,6 +77,8 @@ public:
     // A checkpoint now; `done(ok)` once `control` holds it.  One at a time.
     void checkpoint(std::function<void(bool ok)> done);
     bool checkpointing() const { return m_ckpt_running; }
+    // A checkpoint begun after the running one, if any, so it holds every commit answered before the call.
+    void checkpoint_after(std::function<void(bool ok)> done);
 
     // Why the database takes no more writes (the disk refused one, a page did not read), empty while it does.
     const std::string& broken() const { return m_broken; }
@@ -183,6 +185,7 @@ private:
     uint64_t m_ckpt_version{0};   // the version the running checkpoint writes
     std::string m_broken;
     std::string m_full;
+    std::vector<std::function<void(bool)>> m_ckpt_next;   // CHECKPOINTs waiting for the running one to end
     std::string m_row;             // the bytes a get() answered, valid until the next call
     uint64_t m_commits{0}, m_checkpoints{0};
     uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};

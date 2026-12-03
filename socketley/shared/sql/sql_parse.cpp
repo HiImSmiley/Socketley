@@ -6069,6 +6069,11 @@ private:
                 fail();
             return s;
         }
+        if (w == "checkpoint")
+        {
+            advance();
+            return mk<checkpoint_statement>(at0);
+        }
         if (w == "discard")
         {
             advance();

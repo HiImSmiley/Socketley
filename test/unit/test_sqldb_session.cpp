@@ -298,6 +298,23 @@ TEST_CASE("ADD PRIMARY KEY moves the rows of a table without one; ANALYZE counts
     REQUIRE(f.run(s, "ROLLBACK").state.empty());
 }
 
+TEST_CASE("CHECKPOINT writes the database's pages now, and is a superuser's alone")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE c (k int PRIMARY KEY, v text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c SELECT g, repeat('v', 100) FROM generate_series(1, 2000) g").state.empty());
+    REQUIRE(f.e->store().pool().dirty_count() > 0);
+    const uint64_t before = f.e->store().checkpoints();
+    CHECK(f.run(s, "CHECKPOINT").tags == std::vector<std::string>{"CHECKPOINT"});
+    CHECK(f.e->store().checkpoints() == before + 1);
+    CHECK(f.e->store().pool().dirty_count() == 0);
+    REQUIRE(f.run(s, "CREATE ROLE plain LOGIN").state.empty());
+    db::db_session p(*f.e, "plain", "app", false);
+    CHECK(f.run(p, "CHECKPOINT").state == "42501");
+    CHECK(f.e->store().checkpoints() == before + 1);
+}
+
 TEST_CASE("COPY FROM STDIN in parts with defaults and a bad line, COPY TO STDOUT of a table and of a query")
 {
     fixture f;

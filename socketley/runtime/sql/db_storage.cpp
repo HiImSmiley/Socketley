@@ -894,6 +894,13 @@ void disk_store::tick()
         checkpoint([](bool) {});
 }
 
+void disk_store::checkpoint_after(std::function<void(bool)> done)
+{
+    if (!m_ckpt_running)
+        return checkpoint(std::move(done));
+    m_ckpt_next.push_back(std::move(done));
+}
+
 void disk_store::checkpoint(std::function<void(bool)> done)
 {
     if (m_ckpt_running || !m_broken.empty() || !m_full.empty())
@@ -960,6 +967,12 @@ void disk_store::checkpoint(std::function<void(bool)> done)
                 refused("a checkpoint failed" + (w.empty() ? std::string() : ": " + w));
             m_ckpt_running = false;
             done(good);
+            // The CHECKPOINTs asked for meanwhile share one more, begun after this one.
+            if (!m_ckpt_next.empty() && alive.lock())
+                checkpoint([waiting = std::exchange(m_ckpt_next, {})](bool r) {
+                    for (const auto& w : waiting)
+                        w(r);
+                });
         });
     };
     const auto one_done = [left, ok, finish](bool written) {
