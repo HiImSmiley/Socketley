@@ -36,7 +36,7 @@ std::string root_row(page_no p)
 }
 
 // A bundle as the log holds it: the first commit_ts, then each commit's txid, changes, created and dropped trees.
-std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first_ts)
+std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first_ts, tree_id next_tree)
 {
     std::string out;
     socketley::bytes::append_uvarint(out, first_ts);
@@ -65,10 +65,12 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
         for (const tree_id t : c.dropped)
             socketley::bytes::append_uvarint(out, t);
     }
+    // The next tree number, since ids are handed out as object ids too (a database's, a type's) that no commit creates.
+    socketley::bytes::append_uvarint(out, next_tree);
     return out;
 }
 
-bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& first_ts)
+bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& first_ts, tree_id& next_tree)
 {
     size_t at = 0;
     const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(b.data(), b.size(), at, v); };
@@ -118,6 +120,12 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
             }
         }
     }
+    // A bundle written before the next tree number was carried ends here.
+    next_tree = 0;
+    uint64_t nt = 0;
+    if (at < b.size() && (!num(nt) || nt > UINT32_MAX))
+        return false;
+    next_tree = static_cast<tree_id>(nt);
     return at == b.size();
 }
 
@@ -229,7 +237,8 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
                 return;
             std::vector<db::commit> commits;
             uint64_t first = 0;
-            if (!decode_bundle(bundle, commits, first))
+            tree_id next = 0;
+            if (!decode_bundle(bundle, commits, first, next))
             {
                 fail = "the bundle before log position " + std::to_string(lsn) + " does not decode";
                 return;
@@ -265,6 +274,7 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
                 note_born(p, m_versions->current_version());
             m_next_version = m_versions->current_version() + 1;
             m_next_ts = std::max(m_next_ts, ts.empty() ? m_next_ts : ts.back() + 1);
+            m_next_tree = std::max(m_next_tree, next);
             for (const db::commit& cm : commits)
                 for (const tree_id t : cm.created)
                     m_next_tree = std::max<tree_id>(m_next_tree, t + 1);
@@ -636,7 +646,7 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
     for (uint64_t& t : j->ts)
         t = m_next_ts++;
     std::string why;
-    j->lsn = m_wal.append(encode_bundle(commits, j->ts.front()), why);
+    j->lsn = m_wal.append(encode_bundle(commits, j->ts.front(), m_next_tree), why);
     if (!j->lsn)
     {
         m_broken = why;
