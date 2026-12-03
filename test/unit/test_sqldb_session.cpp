@@ -2235,6 +2235,9 @@ TEST_CASE("a WITH query is read from a later WITH query, a FROM subquery, a UNIO
           rows{{"1"}, {"2"}, {"6"}, {"7"}});
     CHECK(ask("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) "
               "SELECT (SELECT count(*) FROM r), (SELECT sum(n) FROM r)") == rows{{"3", "6"}});
+    // A join on an OR reads the worktable through a nested loop; each round reads that round's rows, not the first's.
+    CHECK(ask("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT g.x FROM generate_series(1, 6) g(x), n "
+              "WHERE g.x = n.i + 1 OR g.x < 0) SELECT string_agg(i::text, ',') FROM n") == rows{{"1,2,3,4,5,6"}});
     CHECK(ask("WITH a(x) AS (VALUES (1), (2), (3)) SELECT v.c FROM (VALUES (1), (4)) v(c) "
               "WHERE EXISTS (SELECT 1 FROM a WHERE x = c)") == rows{{"1"}});
     CHECK(ask("WITH a(x) AS (VALUES (1)) SELECT * FROM (WITH b AS (SELECT x + 1 y FROM a) SELECT y FROM b) s") ==

@@ -453,6 +453,17 @@ layout deeper(const layout& outer)
 }
 
 // The outer row has range entry `rte` of this level (a loop's outer side).
+// Whether a plan reads a WITH RECURSIVE's worktable, whose rows change with every round of its union.
+bool reads_worktable(const node& n)
+{
+    if (n.kind == node_kind::worktable_scan)
+        return true;
+    for (const auto& c : n.children)
+        if (c && reads_worktable(*c))
+            return true;
+    return false;
+}
+
 bool outer_has(const layout& outer, uint16_t rte)
 {
     const auto it = outer.outer.lower_bound({0, rte, 0});
@@ -1325,9 +1336,10 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
     }
     if (!hashable)
     {
-        // The inner side runs once per outer row; anything but a scan is computed once and read again.
+        // The inner side runs once per outer row; anything but a scan is computed once and read again, unless it
+        // reads the worktable, which a recursive union's next round fills anew.
         if (right.n->kind != node_kind::scan && right.n->kind != node_kind::index_scan &&
-            right.n->kind != node_kind::values && right.n->kind != node_kind::materialize)
+            right.n->kind != node_kind::values && right.n->kind != node_kind::materialize && !reads_worktable(*right.n))
         {
             auto m = make<materialize_node>();
             m->out = right.n->out;
