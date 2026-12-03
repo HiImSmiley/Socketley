@@ -4962,6 +4962,32 @@ project "fuzz_sqldb_page_ops"
 
     fuzz_target_settings()
 
+project "fuzz_sqldb_wal_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { ".", "socketley", "test/fuzz", "sdk/include/linux" }
+    libdirs { "thirdparty/luajit", "thirdparty/liburing" }
+    links { "socketley_sdk", "luajit", "uring:static" } links(tls_libs())
+
+    files {
+        "test/fuzz/fuzz_sqldb_wal_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/sql/db_storage.cpp",
+        "socketley/runtime/sql/db_store.cpp",
+        "socketley/runtime/sql/db_buffer.cpp",
+        "socketley/runtime/sql/db_btree.cpp",
+        "socketley/runtime/sql/db_pages.cpp",
+        "socketley/runtime/sql/db_versions.cpp",
+        "socketley/runtime/sql/db_wal.cpp",
+        "socketley/runtime/sql/db_checkpoint.cpp",
+        "socketley/runtime/sql/db_keys.cpp"
+    }
+
+    fuzz_target_settings()
+
 project "fuzz_sql_pg_server_ops"
     kind "ConsoleApp"
     language "C++"
