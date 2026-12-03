@@ -116,6 +116,7 @@ private:
     bool create_sequence(const ast::create_sequence_statement& s);
     bool create_view(const ast::create_view_statement& s);
     bool create_schema(const ast::create_schema_statement& s);
+    bool create_extension(const ast::create_extension_statement& s);
     bool alter_table(const ast::alter_table_statement& s);
     bool alter_sequence(const ast::alter_sequence_statement& s);
     bool alter_rename(const ast::alter_rename_statement& s);
@@ -1498,6 +1499,62 @@ bool ddl::create_schema(const ast::create_schema_statement& s)
     return true;
 }
 
+namespace
+{
+
+// The extensions built in (plan 6.2), at the version Postgres 18 ships; plpgsql is in every database from the start.
+struct builtin_extension
+{
+    std::string_view name, version;
+};
+constexpr builtin_extension builtin_extensions[] = {{"pgcrypto", "1.3"}, {"uuid-ossp", "1.1"}};
+
+}   // namespace
+
+bool ddl::create_extension(const ast::create_extension_statement& s)
+{
+    m_out.tag = "CREATE EXTENSION";
+    if (s.name == "plpgsql" || m_cur->extension(s.name))
+    {
+        if (s.if_not_exists)
+        {
+            notice("extension \"" + s.name + "\" already exists, skipping");
+            m_out.view = m_cur;
+            return true;
+        }
+        return fail("42710", "extension \"" + s.name + "\" already exists", s.loc);
+    }
+    const builtin_extension* b = nullptr;
+    for (const builtin_extension& x : builtin_extensions)
+        if (x.name == s.name)
+            b = &x;
+    if (!b)
+        return fail("0A000", "extension \"" + s.name + "\" is not available\nHINT:  The sql runtime has pgcrypto "
+                             "(gen_random_uuid), uuid-ossp and plpgsql built in and loads no other extension.", s.loc);
+    if (!s.version.empty() && s.version != b->version)
+        return fail("22023", "extension \"" + s.name + "\" has no installation script nor update path for version \"" +
+                                 s.version + "\"", s.loc);
+    ast::qname at;
+    if (!s.schema.empty())
+        at.parts.push_back(s.schema);
+    at.parts.push_back(s.name);
+    at.loc = s.loc;
+    extension_desc d;
+    std::string name;
+    bool temp = false;
+    if (!creation_schema(at, d.schema, name, temp))
+        return false;
+    d.id = m_env.new_oid();
+    d.name = s.name;
+    d.owner = m_cx.user;
+    d.version = std::string(b->version);
+    std::vector<catalog_change> ch;
+    catalog::put_extension(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
 std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone)
 {
     // A view depends on what its query names: bound against the catalog without them, it fails.
@@ -1649,6 +1706,28 @@ bool ddl::drop(const ast::drop_statement& s)
             catalog::put_schema(d, ch);
             for (auto& c : ch)
                 c.row.reset();
+            apply(std::move(ch));
+            continue;
+        }
+        if (what == "extension")
+        {
+            const extension_desc* x = m_cur->extension(n.last());
+            if (!x && n.last() == "plpgsql")
+                return fail("2BP01", "cannot drop extension plpgsql because the sql runtime's procedural language is "
+                                     "built in", n.loc);
+            if (!x)
+            {
+                if (s.if_exists)
+                {
+                    notice("extension \"" + n.last() + "\" does not exist, skipping");
+                    continue;
+                }
+                return fail("42704", "extension \"" + n.last() + "\" does not exist", n.loc);
+            }
+            if (!must_own(x->owner, "extension", x->name))
+                return false;
+            std::vector<catalog_change> ch;
+            catalog::drop_extension(x->id, ch);
             apply(std::move(ch));
             continue;
         }
@@ -3313,6 +3392,8 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::create_sequence: return create_sequence(static_cast<const ast::create_sequence_statement&>(s));
     case ast::stmt_kind::create_view: return create_view(static_cast<const ast::create_view_statement&>(s));
     case ast::stmt_kind::create_schema: return create_schema(static_cast<const ast::create_schema_statement&>(s));
+    case ast::stmt_kind::create_extension:
+        return create_extension(static_cast<const ast::create_extension_statement&>(s));
     case ast::stmt_kind::alter_table: return alter_table(static_cast<const ast::alter_table_statement&>(s));
     case ast::stmt_kind::alter_sequence: return alter_sequence(static_cast<const ast::alter_sequence_statement&>(s));
     case ast::stmt_kind::alter_rename: return alter_rename(static_cast<const ast::alter_rename_statement&>(s));
@@ -3337,6 +3418,7 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::create_sequence:
     case ast::stmt_kind::create_view:
     case ast::stmt_kind::create_schema:
+    case ast::stmt_kind::create_extension:
     case ast::stmt_kind::alter_table:
     case ast::stmt_kind::alter_sequence:
     case ast::stmt_kind::alter_rename:

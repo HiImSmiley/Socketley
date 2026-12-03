@@ -896,6 +896,14 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({n(s.id), t(s.name), n(role_oid(role_catalog(cat, cx.global.get()), s.owner)),
                            acl_text(cat, s.id, acl::object::schema, s.owner)});
     }
+    else if (name == "pg_extension")
+    {
+        // plpgsql is in every database, as Postgres installs it; the others are what CREATE EXTENSION recorded.
+        out.push_back({n(13600), t("plpgsql"), n(10), n(pg_catalog_namespace), b(false), t("1.0"), null, null});
+        for (const extension_desc& x : cat.extensions())
+            out.push_back({n(x.id), t(x.name), n(role_oid(role_catalog(cat, cx.global.get()), x.owner)), n(x.schema),
+                           b(true), t(x.version), null, null});
+    }
     else if (name == "pg_class")
     {
         for (const auto& r : all_relations(cat))

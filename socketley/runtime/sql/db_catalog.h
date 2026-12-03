@@ -172,6 +172,14 @@ struct enum_desc
     std::vector<std::string> labels;        // in sort order
 };
 
+// An extension CREATE EXTENSION recorded (pg_extension): one of those built in, with the schema it was put in.
+struct extension_desc
+{
+    oid id{0};
+    std::string name, owner, version;
+    oid schema{public_namespace};
+};
+
 // The comments (COMMENT ON) and privileges (GRANT) of an object, for pg_description and the binder's checks.
 struct comment_desc
 {
@@ -257,6 +265,8 @@ public:
     const std::vector<schema_desc>& schemas() const { return m_schemas; }
     const std::vector<std::shared_ptr<const relation_desc>>& relations() const { return m_relations; }
     const std::vector<enum_desc>& enums() const { return m_enums; }
+    const std::vector<extension_desc>& extensions() const { return m_extensions; }
+    const extension_desc* extension(std::string_view name) const;
     // socketley_global's: the runtime's databases.
     const std::vector<database_desc>& databases() const { return m_databases; }
     const database_desc* database(std::string_view name) const;
@@ -268,6 +278,7 @@ private:
     std::vector<schema_desc> m_schemas;
     std::vector<std::shared_ptr<const relation_desc>> m_relations;
     std::vector<enum_desc> m_enums;
+    std::vector<extension_desc> m_extensions;
     std::vector<comment_desc> m_comments;
     std::vector<privilege_desc> m_privileges;
     std::vector<role_desc> m_roles;
@@ -313,6 +324,8 @@ public:
     static void put_relation(const relation_desc& d, std::vector<catalog_change>& out);
     static void drop_relation(const relation_desc& d, std::vector<catalog_change>& out);
     static void put_enum(const enum_desc& d, std::vector<catalog_change>& out);
+    static void put_extension(const extension_desc& d, std::vector<catalog_change>& out);
+    static void drop_extension(oid id, std::vector<catalog_change>& out);
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);
     // A privilege row; one with no rights stays, as what makes an object's empty ACL differ from its default one.
     static void put_privilege(const privilege_desc& d, std::vector<catalog_change>& out);

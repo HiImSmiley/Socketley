@@ -33,7 +33,8 @@ namespace
 // 7 is the roles', 8 socketley_global's databases.
 enum class row_kind : uint8_t
 {
-    schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8
+    schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
+    extension = 9
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -333,7 +334,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
 {
     keys::reader r(key);
     int64_t kind = 0, o = 0;
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 8 || o < 0 || o > UINT32_MAX)
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 9 || o < 0 || o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
     id = static_cast<oid>(o);
@@ -475,6 +476,14 @@ std::vector<const privilege_desc*> catalog_view::privileges(oid object) const
     return out;
 }
 
+const extension_desc* catalog_view::extension(std::string_view name) const
+{
+    for (const extension_desc& x : m_extensions)
+        if (x.name == name)
+            return &x;
+    return nullptr;
+}
+
 const role_desc* catalog_view::role(std::string_view name) const
 {
     for (const role_desc& r : m_roles)
@@ -576,6 +585,22 @@ void catalog::put_enum(const enum_desc& d, std::vector<catalog_change>& out)
     w.s(d.name);
     w.list(d.labels, [&](const std::string& l) { w.s(l); });
     out.push_back({key_of(row_kind::enum_type, d.id), w.out});
+}
+
+void catalog::put_extension(const extension_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.s(d.name);
+    w.s(d.owner);
+    w.s(d.version);
+    w.u(d.schema);
+    out.push_back({key_of(row_kind::extension, d.id), w.out});
+}
+
+void catalog::drop_extension(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::extension, id), std::nullopt});
 }
 
 void catalog::put_comment(const comment_desc& d, std::vector<catalog_change>& out)
@@ -700,6 +725,25 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         if (!r.ok)
             return false;
         v.m_enums.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::extension:
+    {
+        std::erase_if(v.m_extensions, [&](const extension_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        extension_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.name = r.s();
+        d.owner = r.s();
+        d.version = r.s();
+        d.schema = static_cast<oid>(r.u());
+        if (!r.ok)
+            return false;
+        v.m_extensions.push_back(std::move(d));
         return true;
     }
     case row_kind::comment:
@@ -1009,6 +1053,9 @@ const std::vector<system_table>& system_tables()
           {"conexclop", OA}, {"conbin", T}}},
         {2604, pc, "pg_attrdef", {{"oid", O}, {"adrelid", O}, {"adnum", I2}, {"adbin", T}}},
         {2609, pc, "pg_description", {{"objoid", O}, {"classoid", O}, {"objsubid", I4}, {"description", T}}},
+        {3079, pc, "pg_extension",
+         {{"oid", O}, {"extname", N}, {"extowner", O}, {"extnamespace", O}, {"extrelocatable", B},
+          {"extversion", T}, {"extconfig", OA}, {"extcondition", TA}}},
         {2611, pc, "pg_inherits", {{"inhrelid", O}, {"inhparent", O}, {"inhseqno", I4}, {"inhdetachpending", B}}},
         {3350, pc, "pg_partitioned_table",
          {{"partrelid", O}, {"partstrat", C}, {"partnatts", I2}, {"partdefid", O}, {"partattrs", I2A},

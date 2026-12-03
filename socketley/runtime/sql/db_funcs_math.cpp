@@ -8,6 +8,7 @@
 #include <sys/random.h>
 #include <limits>
 
+#include "../../shared/crypto/mac.h"
 #include "../../shared/sql/sql_parse.h"
 #include "db_funcs_registry.h"
 
@@ -792,6 +793,84 @@ ROW_FN(uuidv4_fn)
     return true;
 }
 
+// uuid-ossp's: name-based (v3 MD5, v5 SHA-1), time-based (v1, v1mc with a random multicast node), nil, namespaces.
+void uuid_version(uint8_t* u, uint8_t version)
+{
+    u[6] = static_cast<uint8_t>((u[6] & 0x0f) | (version << 4));
+    u[8] = static_cast<uint8_t>((u[8] & 0x3f) | 0x80);
+}
+
+template <int Version>
+ROW_FN(uuid_named_fn)
+{
+    UNUSED_ROW;
+    std::string in(reinterpret_cast<const char*>(a[0].uuid), 16);
+    in.append(sv(a[1]));
+    const std::string d = crypto::digest(Version == 3 ? EVP_md5() : EVP_sha1(), in);
+    std::memcpy(o.uuid, d.data(), 16);
+    uuid_version(o.uuid, Version);
+    return true;
+}
+
+// v1 takes the process's random node, v1mc a new one per call; both carry the multicast bit RFC 4122 4.5 asks of a
+// node that is not a MAC address.
+template <bool PerCall>
+ROW_FN(uuid_time_fn)
+{
+    UNUSED_ROW;
+    static uint8_t node[6];
+    static bool have_node = false;
+    uint8_t fresh[6];
+    uint8_t* nd = PerCall ? fresh : node;
+    if (PerCall || !have_node)
+    {
+        if (!random_bytes(nd, 6, e))
+            return false;
+        nd[0] |= 0x01;
+        have_node = have_node || !PerCall;
+    }
+    uint8_t seq[2];
+    if (!random_bytes(seq, 2, e))
+        return false;
+    timespec ts{};
+    ::clock_gettime(CLOCK_REALTIME, &ts);
+    // 100 ns intervals since 1582-10-15, the Gregorian reform.
+    const uint64_t t = static_cast<uint64_t>(ts.tv_sec) * 10000000u + static_cast<uint64_t>(ts.tv_nsec) / 100u +
+                       0x01B21DD213814000ull;
+    const uint32_t low = static_cast<uint32_t>(t);
+    const uint16_t mid = static_cast<uint16_t>(t >> 32), high = static_cast<uint16_t>((t >> 48) & 0x0fff);
+    o.uuid[0] = static_cast<uint8_t>(low >> 24);
+    o.uuid[1] = static_cast<uint8_t>(low >> 16);
+    o.uuid[2] = static_cast<uint8_t>(low >> 8);
+    o.uuid[3] = static_cast<uint8_t>(low);
+    o.uuid[4] = static_cast<uint8_t>(mid >> 8);
+    o.uuid[5] = static_cast<uint8_t>(mid);
+    o.uuid[6] = static_cast<uint8_t>(high >> 8);
+    o.uuid[7] = static_cast<uint8_t>(high);
+    o.uuid[8] = seq[0];
+    o.uuid[9] = seq[1];
+    std::memcpy(o.uuid + 10, nd, 6);
+    uuid_version(o.uuid, 1);
+    return true;
+}
+
+// uuid_nil and the RFC 4122 namespaces: 6ba7b81X-9dad-11d1-80b4-00c04fd430c8.
+template <int Ns>
+ROW_FN(uuid_const_fn)
+{
+    UNUSED_ROW;
+    static constexpr uint8_t base[16] = {0x6b, 0xa7, 0xb8, 0x10, 0x9d, 0xad, 0x11, 0xd1,
+                                         0x80, 0xb4, 0x00, 0xc0, 0x4f, 0xd4, 0x30, 0xc8};
+    if (Ns < 0)
+        std::memset(o.uuid, 0, 16);
+    else
+    {
+        std::memcpy(o.uuid, base, 16);
+        o.uuid[3] = static_cast<uint8_t>(0x10 + Ns);
+    }
+    return true;
+}
+
 // get_real_time_ns_ascending: the clock in nanoseconds, each call past the one before by the 12 sub-millisecond bits'
 // step, so a session's version 7 ids sort in the order they were made.
 int64_t real_time_ns_ascending()
@@ -1240,6 +1319,16 @@ void register_math(registry& g)
     add_cast(g, int4, bytea, cast_context::explicit_, int_to_bytea_fn<4>);
     add_cast(g, int8, bytea, cast_context::explicit_, int_to_bytea_fn<8>);
     add_fn(g, "uuidv4", {}, uuid, uuidv4_fn, true, volatility::volatile_);
+    add_fn(g, "uuid_generate_v4", {}, uuid, uuidv4_fn, true, volatility::volatile_);
+    add_fn(g, "uuid_generate_v1", {}, uuid, uuid_time_fn<false>, true, volatility::volatile_);
+    add_fn(g, "uuid_generate_v1mc", {}, uuid, uuid_time_fn<true>, true, volatility::volatile_);
+    add_fn(g, "uuid_generate_v3", {uuid, text}, uuid, uuid_named_fn<3>);
+    add_fn(g, "uuid_generate_v5", {uuid, text}, uuid, uuid_named_fn<5>);
+    add_fn(g, "uuid_nil", {}, uuid, uuid_const_fn<-1>);
+    add_fn(g, "uuid_ns_dns", {}, uuid, uuid_const_fn<0>);
+    add_fn(g, "uuid_ns_url", {}, uuid, uuid_const_fn<1>);
+    add_fn(g, "uuid_ns_oid", {}, uuid, uuid_const_fn<2>);
+    add_fn(g, "uuid_ns_x500", {}, uuid, uuid_const_fn<4>);
     add_fn(g, "uuidv7", {}, uuid, uuidv7_fn, true, volatility::volatile_);
     add_fn(g, "uuidv7", {interval}, uuid, uuidv7_fn, true, volatility::volatile_);
     add_fn(g, "uuid_extract_timestamp", {uuid}, timestamptz, uuid_extract_timestamp_fn);
