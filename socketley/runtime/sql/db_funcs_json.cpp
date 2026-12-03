@@ -5,6 +5,7 @@
 #include <charconv>
 #include <climits>
 #include <optional>
+#include <set>
 
 #include "../../shared/json/json_escape.h"
 #include "db_funcs_registry.h"
@@ -859,7 +860,8 @@ bool key_text(eval_context& cx, size_t i, const datum& d, bool null, std::string
     return true;
 }
 
-template <bool JSON>
+// ABSENT: a pair whose value is NULL is left out (JSON_OBJECT ... ABSENT ON NULL); UNIQUE: a key twice is 22030.
+template <bool JSON, bool ABSENT = false, bool UNIQUE = false>
 ROW_FN(build_object_fn)
 {
     UNUSED_ROW;
@@ -868,6 +870,13 @@ ROW_FN(build_object_fn)
         e = err("22023", "argument list must have even number of elements");
         return false;
     }
+    std::set<std::string> seen;
+    const auto twice = [&](const std::string& k) {
+        if (!UNIQUE || seen.insert(k).second)
+            return false;
+        e = err("22030", "duplicate JSON object key value: \"" + k + "\"");
+        return true;
+    };
     if (JSON)
     {
         std::string s = "{";
@@ -876,7 +885,11 @@ ROW_FN(build_object_fn)
             std::string k;
             if (!key_text(cx, i, a[i], n[i], k, e))
                 return false;
-            if (i)
+            if (ABSENT && n[i + 1])
+                continue;
+            if (twice(k))
+                return false;
+            if (s.size() > 1)
                 s += ", ";
             s += '"';
             json::escape_into(s, k);
@@ -892,6 +905,10 @@ ROW_FN(build_object_fn)
         std::string k;
         if (!key_text(cx, i, a[i], n[i], k, e))
             return false;
+        if (ABSENT && n[i + 1])
+            continue;
+        if (twice(k))
+            return false;
         jv v;
         if (!n[i + 1])
             jsonb::from_datum(arg_type(cx, i + 1), a[i + 1], &session_zone(cx), v);
@@ -901,14 +918,17 @@ ROW_FN(build_object_fn)
     return true;
 }
 
-template <bool JSON>
+// ABSENT: NULL elements are left out (JSON_ARRAY's default, ABSENT ON NULL).
+template <bool JSON, bool ABSENT = false>
 ROW_FN(build_array_fn)
 {
     UNUSED_ROW;
     std::string s = "[";
     for (size_t i = 0; i < a.size(); ++i)
     {
-        if (i)
+        if (ABSENT && n[i])
+            continue;
+        if (s.size() > 1)
             s += ", ";
         s += json_text(cx, i, a[i], n[i], JSON);
     }
@@ -1041,6 +1061,17 @@ void register_json(registry& g)
     add_fn(g, "jsonb_build_array", {any}, jsonb, build_array_fn<false>, false, volatility::stable, true);
     add_fn(g, "json_build_array", {}, json, build_array_fn<true>, false);
     add_fn(g, "json_build_array", {any}, json, build_array_fn<true>, false, volatility::stable, true);
+    // What JSON_OBJECT and JSON_ARRAY are parsed into for ABSENT ON NULL and WITH UNIQUE KEYS.
+    add_fn(g, "json_build_object_absent", {any}, json, build_object_fn<true, true>, false, volatility::stable, true);
+    add_fn(g, "jsonb_build_object_absent", {any}, jsonb, build_object_fn<false, true>, false, volatility::stable, true);
+    add_fn(g, "json_build_object_unique", {any}, json, build_object_fn<true, false, true>, false, volatility::stable, true);
+    add_fn(g, "jsonb_build_object_unique", {any}, jsonb, build_object_fn<false, false, true>, false, volatility::stable, true);
+    add_fn(g, "json_build_object_absent_unique", {any}, json, build_object_fn<true, true, true>, false, volatility::stable,
+           true);
+    add_fn(g, "jsonb_build_object_absent_unique", {any}, jsonb, build_object_fn<false, true, true>, false,
+           volatility::stable, true);
+    add_fn(g, "json_build_array_absent", {any}, json, build_array_fn<true, true>, false, volatility::stable, true);
+    add_fn(g, "jsonb_build_array_absent", {any}, jsonb, build_array_fn<false, true>, false, volatility::stable, true);
     add_fn(g, "to_jsonb", {anyelement}, jsonb, to_json_fn<false>, true, volatility::stable);
     add_fn(g, "to_json", {anyelement}, json, to_json_fn<true>, true, volatility::stable);
     add_fn(g, "array_to_json", {anyarray}, json, to_json_fn<true>, true, volatility::stable);

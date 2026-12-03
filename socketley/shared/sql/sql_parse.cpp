@@ -1971,6 +1971,13 @@ private:
             expect(tk::rparen);
             return f;
         }
+        if (w == "json_object" || w == "json_array")
+        {
+            advance();
+            advance();
+            full_expr g(*this);
+            return json_constructor(at0, w == "json_object");
+        }
         if (w == "extract" || w == "position" || w == "substring" || w == "trim" || w == "overlay" || w == "normalize")
         {
             advance();
@@ -1985,6 +1992,85 @@ private:
         if (keyword_type_at(0))
             return nullptr;
         fail(at0, "syntax error at or near \"" + raw(m_p) + "\"");
+    }
+
+    // JSON_OBJECT(k VALUE v, ... [NULL|ABSENT ON NULL] [WITH|WITHOUT UNIQUE [KEYS]] [RETURNING t [FORMAT JSON]]) and
+    // JSON_ARRAY(v, ...) as json(b)_build_object/_array: ABSENT ON NULL (JSON_ARRAY's default) and WITH UNIQUE KEYS are
+    // the _absent and _unique variants, RETURNING other than json or jsonb a cast of the json result.
+    expr_ptr json_constructor(loc_t at0, bool object)
+    {
+        const auto options = [&] { return at(tk::rparen) || kw("returning") || (kw("null") && kw("on", 1)) ||
+                                          kw("absent") || kw("with") || kw("without"); };
+        const auto formatted = [&](expr_ptr v) -> expr_ptr {
+            if (!accept("format"))
+                return v;
+            expect("json");
+            auto c = mk<cast_expr>(v->loc);
+            c->type.name = sys_name("json", v->loc);
+            c->arg = std::move(v);
+            return c;
+        };
+        auto f = mk<func_call>(at0);
+        if (!object && (kw("select") || kw("values") || kw("with") || at(tk::lparen)) && !options())
+            fail(here(), "JSON_ARRAY of a query is not supported yet", "0A000");
+        while (!options())
+        {
+            expr_ptr k = a_expr();
+            if (object)
+            {
+                if (!accept_op(":"))
+                    expect("value");
+                f->args.push_back(std::move(k));
+                f->args.push_back(formatted(a_expr()));
+            }
+            else
+                f->args.push_back(formatted(std::move(k)));
+            if (!accept(tk::comma))
+                break;
+        }
+        bool absent = !object, unique = false;
+        if (accept("null"))
+        {
+            expect("on");
+            expect("null");
+            absent = false;
+        }
+        else if (accept("absent"))
+        {
+            expect("on");
+            expect("null");
+            absent = true;
+        }
+        if (object && accept("with"))
+        {
+            expect("unique");
+            accept("keys");
+            unique = true;
+        }
+        else if (object && accept("without"))
+        {
+            expect("unique");
+            accept("keys");
+        }
+        type_name returning;
+        if (accept("returning"))
+        {
+            returning = type_();
+            if (accept("format"))
+                expect("json");
+        }
+        expect(tk::rparen);
+        const std::string t = returning.name.last();
+        const bool binary = t == "jsonb";
+        f->name = sys_name(std::string(binary ? "jsonb" : "json") + (object ? "_build_object" : "_build_array") +
+                               (absent && !f->args.empty() ? "_absent" : "") + (unique ? "_unique" : ""),
+                           at0);
+        if (t.empty() || t == "json" || t == "jsonb")
+            return f;
+        auto c = mk<cast_expr>(at0);
+        c->type = std::move(returning);
+        c->arg = std::move(f);
+        return c;
     }
 
     // The arguments of EXTRACT, POSITION, SUBSTRING, TRIM, OVERLAY and NORMALIZE, inside their parentheses.

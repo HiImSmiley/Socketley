@@ -1559,3 +1559,30 @@ TEST_CASE("ALTER COLUMN TYPE that changes the stored values rewrites the table, 
     CHECK(f.run(s, "SELECT x + 1, y FROM b").rows == rows{{"2", "1"}});
 }
 
+TEST_CASE("JSON_OBJECT and JSON_ARRAY with their ON NULL, UNIQUE and RETURNING clauses answer as Postgres 18 does")
+{
+    // Django 5.2 on Postgres 16+ builds JSONObject and JSONArray with them.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"SELECT JSON_OBJECT('a': 1, 'b' VALUE NULL)", "{\"a\" : 1, \"b\" : null}"},
+        {"SELECT JSON_OBJECT('a': 1, 'b' VALUE NULL ABSENT ON NULL RETURNING jsonb)", "{\"a\": 1}"},
+        {"SELECT JSON_OBJECT(('k') VALUE 2 RETURNING JSONB)", "{\"k\": 2}"},
+        {"SELECT JSON_ARRAY(1, NULL, 'x')", "[1, \"x\"]"},
+        {"SELECT JSON_ARRAY(1, NULL, 'x' NULL ON NULL RETURNING JSONB)", "[1, null, \"x\"]"},
+        {"SELECT JSON_ARRAY(RETURNING JSONB)", "[]"},
+        {"SELECT JSON_ARRAY('{\"a\":1}' FORMAT JSON, 2)", "[{\"a\":1}, 2]"},
+        {"SELECT JSON_OBJECT('a': 1 RETURNING text)", "{\"a\" : 1}"},
+        {"SELECT pg_typeof(JSON_OBJECT('a': 1))::text || ' ' || pg_typeof(JSON_ARRAY(1))::text", "json json"},
+    };
+    for (const auto& [q, want] : cases)
+    {
+        auto a = f.run(s, q);
+        CHECK_MESSAGE((a.rows == rows{{want}}), q << " -> " << a.detail);
+    }
+    auto a = f.run(s, "SELECT JSON_OBJECT('a': 1, 'a': 2 WITH UNIQUE KEYS)");
+    CHECK(a.state == "22030");
+    CHECK(a.detail == "duplicate JSON object key value: \"a\"");
+}
+
