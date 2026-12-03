@@ -1612,3 +1612,35 @@ TEST_CASE("CREATE COLLATION is refused as not supported, not as a syntax error")
     CHECK(f.run(s, "CREATE COLLATION german (provider = icu, locale = 'de-DE')").state == "0A000");
     CHECK(f.run(s, "CREATE COLLATION IF NOT EXISTS c2 FROM \"C\"").state == "0A000");
 }
+
+TEST_CASE("a deferred foreign key check passes over a row deleted or rekeyed since, as Postgres' RI_FKey_check does")
+{
+    // Django's delete tests insert a child, delete it and its parent in one transaction, then SET CONSTRAINTS ALL
+    // IMMEDIATE: here the check queued by the insert still looked for the parent and failed with 23503.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE p (id int PRIMARY KEY)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE c (id int PRIMARY KEY, p_id int REFERENCES p DEFERRABLE INITIALLY DEFERRED)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE h (x int REFERENCES p DEFERRABLE INITIALLY DEFERRED)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO p VALUES (1), (2), (3)").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c VALUES (10, 2), (11, 3), (12, 1)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO h VALUES (2)").state.empty());
+    REQUIRE(f.run(s, "DELETE FROM c WHERE id = 10").state.empty());
+    REQUIRE(f.run(s, "DELETE FROM h").state.empty());
+    REQUIRE(f.run(s, "UPDATE c SET p_id = 1 WHERE id = 11").state.empty());
+    REQUIRE(f.run(s, "DELETE FROM p WHERE id IN (2, 3)").state.empty());
+    CHECK(f.run(s, "SET CONSTRAINTS ALL IMMEDIATE").state.empty());
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+    CHECK(f.run(s, "SELECT id, p_id FROM c ORDER BY id").rows == rows{{"11", "1"}, {"12", "1"}});
+    // A row still there with its key is checked: the parent it names is gone.
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c VALUES (13, 1)").state.empty());
+    REQUIRE(f.run(s, "UPDATE c SET id = 14 WHERE id = 13").state.empty());
+    REQUIRE(f.run(s, "DELETE FROM p WHERE id = 1 AND false").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c VALUES (15, 9)").state.empty());
+    auto a = f.run(s, "COMMIT");
+    CHECK(a.state == "23503");
+    CHECK(a.detail == "insert or update on table \"c\" violates foreign key constraint \"c_p_id_fkey\"");
+}

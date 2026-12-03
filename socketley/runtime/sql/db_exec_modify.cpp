@@ -422,34 +422,79 @@ void probe(std::shared_ptr<txn> t, tree_id tree, std::string prefix,
     (*keep)();
 }
 
+// The referenced key looked up: found, or 23503.
+void find_referenced(std::shared_ptr<txn> t, bool primary, tree_id tree, const std::string& key, const std::string& msg,
+                     const std::string& det, std::function<void(db_error)> done)
+{
+    if (primary)
+    {
+        // Locked FOR KEY SHARE, so a concurrent delete of the referenced row waits on this transaction.
+        t->lock_row(tree, key, row_mode::key_share, lock_wait::block, [done, msg, det](txn::lock_outcome o) {
+            if (o.k == txn::lock_outcome::kind::error)
+                return done(o.err);
+            if (o.k == txn::lock_outcome::kind::gone || o.k == txn::lock_outcome::kind::skipped)
+                return done(db_error{"23503", msg, det});
+            done({});
+        });
+        return;
+    }
+    probe(t, tree, key, nullptr, [done, msg, det](int r, db_error e) {
+        if (r < 0)
+            return done(e);
+        done(r == 0 ? db_error{"23503", msg, det} : db_error{});
+    });
+}
+
+// The row a deferred check was queued for, read back when it runs: Postgres' RI_FKey_check skips a row that is gone or
+// whose key columns were changed since, the change having queued a check of its own.
+struct checked_row
+{
+    tree_id tree{0};
+    std::string key;                                 // the row's own, in the table's tree
+    std::shared_ptr<target_table> shape;             // the columns to decode it with
+    std::vector<uint16_t> columns;                   // the foreign key's
+    std::vector<type_ref> types;
+    std::vector<bool> desc;
+};
+
 // A row's foreign key to check: the referenced key must be found (23503 otherwise).
 txn::deferred_check child_check(std::weak_ptr<txn> wt, const target_table::foreign_key& fk, std::string key,
-                                std::string relation, std::string detail)
+                                std::string relation, std::string detail, std::shared_ptr<const checked_row> row = {})
 {
     const bool primary = fk.ref_primary;
     const tree_id tree = fk.ref_tree;
     std::string msg = "insert or update on table \"" + relation + "\" violates foreign key constraint \"" + fk.name + "\"";
     std::string det = detail + " is not present in table \"" + fk.ref_relation + "\".";
-    return [wt, primary, tree, key, msg, det](std::function<void(db_error)> done) {
+    return [wt, primary, tree, key, msg, det, row](std::function<void(db_error)> done) {
         auto t = wt.lock();
         if (!t)
             return done({});
-        if (primary)
-        {
-            // Locked FOR KEY SHARE, so a concurrent delete of the referenced row waits on this transaction.
-            t->lock_row(tree, key, row_mode::key_share, lock_wait::block, [done, msg, det](txn::lock_outcome o) {
-                if (o.k == txn::lock_outcome::kind::error)
-                    return done(o.err);
-                if (o.k == txn::lock_outcome::kind::gone || o.k == txn::lock_outcome::kind::skipped)
-                    return done(db_error{"23503", msg, det});
-                done({});
-            });
-            return;
-        }
-        probe(t, tree, key, nullptr, [done, msg, det](int r, db_error e) {
+        if (!row)
+            return find_referenced(t, primary, tree, key, msg, det, std::move(done));
+        auto same = [row, key](std::string_view k, std::string_view bytes) {
+            if (k != row->key)
+                return false;
+            table_row r;
+            if (!decode_all(*row->shape, bytes, r))
+                return false;
+            std::vector<datum> kv;
+            for (const uint16_t c : row->columns)
+            {
+                if (r.null[c])
+                    return false;
+                kv.push_back(r.v[c]);
+            }
+            const std::unique_ptr<bool[]> rd(new bool[row->desc.size() + 1]);
+            for (size_t i = 0; i < row->desc.size(); ++i)
+                rd[i] = row->desc[i];
+            return key_of(row->types, kv, std::span<const bool>(rd.get(), row->desc.size())) == key;
+        };
+        probe(t, row->tree, row->key, same, [t, primary, tree, key, msg, det, done](int r, db_error e) {
             if (r < 0)
                 return done(e);
-            done(r == 0 ? db_error{"23503", msg, det} : db_error{});
+            if (r == 0)
+                return done({});
+            find_referenced(t, primary, tree, key, msg, det, done);
         });
     };
 }
@@ -731,11 +776,21 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             std::string key = key_of(fk.ref_types, kv, std::span<const bool>(rd.get(), fk.ref_desc.size()));
             std::string kd = key_detail(t, fk.columns, *nw, e.cx.tz, "");
             kd.pop_back();
-            auto check = child_check(wt, fk, std::move(key), t.relation, std::move(kd));
             if (e.t->deferred(fk.name, fk.deferrable, fk.initially_deferred))
-                e.t->defer(std::move(check), fk.name);
+            {
+                auto row = std::make_shared<checked_row>();
+                row->tree = t.tree;
+                row->key = nw->key;
+                row->shape = std::make_shared<target_table>();
+                row->shape->columns = t.columns;
+                row->shape->missing = t.missing;
+                row->columns = fk.columns;
+                row->types = fk.ref_types;
+                row->desc = fk.ref_desc;
+                e.t->defer(child_check(wt, fk, std::move(key), t.relation, std::move(kd), std::move(row)), fk.name);
+            }
             else
-                cs.at_end.push_back(std::move(check));
+                cs.at_end.push_back(child_check(wt, fk, std::move(key), t.relation, std::move(kd)));
         }
     // The rows that reference this one: RESTRICT now, NO ACTION at the end, the actions on them.
     if (old)
