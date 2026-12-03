@@ -36760,11 +36760,19 @@ planned.
 The uuid\-ossp functions answer without CREATE EXTENSION, and DROP EXTENSION
 plpgsql is refused with 2BP01, since the built\-in functions cannot be taken away.
 .IP \(bu 2
-A table with a stored generated column can be made, indexed, read and
-deleted from; a write that would compute the column is refused with 0A000.
+INSERT, UPDATE and DELETE go through a view as through Postgres' automatically
+updatable one, WITH LOCAL and CASCADED CHECK OPTION included; ON CONFLICT on a
+view is refused with 0A000, and MERGE is a syntax error.
+When a view over a view sets a column the inner view computes, the refusal
+(0A000, cannot update column) names the outer view where Postgres names the
+inner one.
+pg_get_viewdef gives a view's query on one line, in a form of its own that
+reads back to the same view, where Postgres prints it over several.
 .IP \(bu 2
-A view is read\-only: INSERT, UPDATE and DELETE through it are refused with
-42809, where Postgres writes through a simple view to its table.
+A data\-modifying statement in WITH (INSERT, UPDATE or DELETE ... RETURNING)
+runs before the main query, which sees its changes; in Postgres the main query
+reads the rows as they were before them and gets the changes only through
+RETURNING.
 .IP \(bu 2
 Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE
 KEYS and RETURNING clauses, JSON_ARRAY of a query too; the queries (JSON_QUERY,
@@ -36792,15 +36800,21 @@ index serves equality on an array column).
 A regular expression (~, regexp_replace ...) is matched in linear time, without
 back-references (\\1): one is refused with 2201B.
 .IP \(bu 2
-Range and multirange types (int4range, tstzrange ...), bit and varbit, timetz,
-tsvector and domains are not types here: their names are 42704 and CREATE
-DOMAIN is refused with 0A000.
+Range and multirange types (int4range, tstzrange ...) and tsvector are not
+types here: their names are 42704.
 CREATE TYPE makes enums alone; a composite, range, base or shell type is refused
 with 0A000.
-A label ALTER TYPE ... ADD VALUE adds may be used in the transaction that adds
-it, where Postgres refuses it with 55P04, and its stored value never changes:
-ADD VALUE BEFORE or AFTER is refused with 0A000 once about sixteen labels have
-gone between the same two, where Postgres renumbers the type.
+A label's stored value never changes: ADD VALUE BEFORE or AFTER is refused with
+0A000 once about sixteen labels have gone between the same two, where Postgres
+renumbers the type.
+.IP \(bu 2
+A domain's NOT NULL and CHECKs hold for its columns, on every write and in
+COPY; a cast to the domain (CAST(x AS d), x::d) checks neither, where Postgres
+refuses a value that fails them (23502, 23514).
+Under COPY's ON_ERROR ignore a row whose value fails a domain's CHECK ends the
+COPY, where Postgres skips it as it skips a NULL for a NOT NULL domain.
+information_schema has no domains or domain_constraints view (42P01); pg_type
+and pg_constraint list the domains and their constraints.
 int[][] names the same type as int[], as in Postgres: an array type does not fix
 its number of dimensions.
 .IP \(bu 2
@@ -36812,6 +36826,18 @@ among them, come later.
 A cursor's rows are made at DECLARE, as Postgres' snapshot fixes them, and held
 in memory, up to 256 MiB per session; past it the DECLARE ends with 54000.
 DECLARE BINARY is refused with 0A000.
+.IP \(bu 2
+Rows a query does not order come in a table's primary\-key order, not in
+Postgres' heap order, and an UPDATE goes through them in that order too: one
+that moves a unique key onto its neighbour's (SET k = k + 1) can end with 23505
+where Postgres, going in its order, gets through, and the other way round.
+.IP \(bu 2
+An error raised inside a foreign key's action (a CHECK of the child table, a
+key out of the child column's range) or by a constraint during COPY has no
+CONTEXT line naming the statement or the COPY line it came from.
+A CHECK constraint that reads a system column (tableoid) beside one column of
+its table is named after that column, <table>_<column>_check, where Postgres,
+counting the system column, names it <table>_check.
 .IP \(bu 2
 pg_stat_activity lists the sessions of the shard that answers, which holds
 every session of its databases; backend_xid, backend_xmin and wait_event are
