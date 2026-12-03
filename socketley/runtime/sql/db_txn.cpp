@@ -1099,7 +1099,8 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     db::commit c;
     c.txid = m_id;
     c.statistics_only = !m_schema_written;
-    std::map<tree_id, std::map<std::string, std::optional<std::string>>> flat;
+    // The write set moved, not copied: a load of millions of rows holds each key and row once.
+    decltype(layer::rows) flat = std::move(m_layers.front().rows);
     std::vector<tree_id> created, dropped_trees;
     for (layer& l : m_layers)
     {
@@ -1116,12 +1117,19 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     for (const tree_id t : dropped_trees)
         if (!in(created, t))
             c.dropped.push_back(t);
+    size_t total = 0;
+    for (const auto& [t, rows] : flat)
+        total += rows.size();
+    c.changes.reserve(total);
     for (auto& [t, rows] : flat)
     {
         if (in(dropped_trees, t))
             continue;
-        for (auto& [k, v] : rows)
-            c.changes.push_back(change{t, k, std::move(v)});
+        while (!rows.empty())
+        {
+            auto node = rows.extract(rows.begin());
+            c.changes.push_back(change{t, std::move(node.key()), std::move(node.mapped())});
+        }
     }
     // A change of a tree an earlier commit dropped would reach the log and break the store; this commit fails alone.
     for (const change& x : c.changes)

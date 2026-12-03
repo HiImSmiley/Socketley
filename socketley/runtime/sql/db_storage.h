@@ -191,7 +191,8 @@ private:
     std::string m_row;             // the bytes a get() answered, valid until the next call
     uint64_t m_commits{0}, m_checkpoints{0};
     uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};
-    uint64_t m_apply_tries{0};             // applies that stopped for pages to read, each try counted
+    uint64_t m_apply_tries{0};
+    bool m_apply_reading{false};           // an apply's pages are on their way: only their arrival tries it again             // applies that stopped for pages to read, each try counted
     // A dropped tree's pages found so far, by its root, kept across the tries its reads take (btree::gather).
     struct drop_walk
     {

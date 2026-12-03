@@ -568,17 +568,18 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         m_drop_base = base.catalog_page;
     }
     // Every tree's changes in key order, a later commit's change of a key winning over an earlier one's.
+    // Views into the commits, which outlive the apply: a load of millions of rows is not copied once more.
     struct one
     {
-        std::optional<std::string> row;
+        const std::optional<std::string>* row;
         uint64_t ts;
     };
-    std::map<tree_id, std::map<std::string, one>> by_tree;
+    std::map<tree_id, std::map<std::string_view, one>> by_tree;
     std::set<tree_id> created, dropped;
     for (size_t i = 0; i < commits.size(); ++i)
     {
         for (const change& x : commits[i]->changes)
-            by_tree[x.tree][x.key] = one{x.row, ts[i]};
+            by_tree[x.tree][x.key] = one{&x.row, ts[i]};
         created.insert(commits[i]->created.begin(), commits[i]->created.end());
         dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
     }
@@ -593,7 +594,7 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     {
         auto& v = changes[t];
         for (auto& [k, o] : m)
-            v.push_back({k, o.row ? &*o.row : nullptr, o.ts});
+            v.push_back({k, *o.row ? &**o.row : nullptr, o.ts});
     }
     for (auto& [t, v] : changes)
     {
@@ -685,7 +686,7 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         merged[k] = {r, last_ts};
     if (const auto it = by_tree.find(catalog_tree); it != by_tree.end())
         for (auto& [k, o] : it->second)
-            merged[k] = {o.row, o.ts};
+            merged[std::string(k)] = {*o.row, o.ts};
     std::vector<tree_change> cv;
     for (auto& [k, p] : merged)
         cv.push_back({k, p.first ? &*p.first : nullptr, p.second});
@@ -796,7 +797,8 @@ void disk_store::pump()
     // A bundle alone is applied at once, while its sync runs (one client waits for nothing else).
     if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied)
         last = 1;
-    if (first < last)
+    // While an apply waits for its pages only their arrival tries it again, as each try walks the whole batch.
+    if (first < last && !m_apply_reading)
     {
         std::vector<const db::commit*> commits;
         std::vector<uint64_t> ts;
@@ -821,11 +823,15 @@ void disk_store::pump()
                 ++m_apply_waits;
             ++m_apply_tries;
             j->waited = true;
+            m_apply_reading = !missing.empty();
             auto left = std::make_shared<size_t>(missing.size());
             for (const page_no p : missing)
                 bring(p, [this, left] {
                     if (--*left == 0)
+                    {
+                        m_apply_reading = false;
                         pump();
+                    }
                 });
             return;
         }

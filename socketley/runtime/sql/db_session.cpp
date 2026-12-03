@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <malloc.h>
 #include <set>
 
 #include "db_bind_internal.h"
@@ -1474,7 +1475,8 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     auto seqs = std::move(m_seq_written);
     m_seq_written.clear();
     std::weak_ptr<bool> alive = m_alive;
-    t->commit([this, t, catalog, seqs, alive, done = std::move(done)](db_error e, uint64_t) mutable {
+    const uint64_t written = t->bytes();
+    t->commit([this, t, catalog, seqs, alive, written, done = std::move(done)](db_error e, uint64_t) mutable {
         if (alive.expired())
             return;
         const bool rolled = t->rolled_back();
@@ -1501,6 +1503,10 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         m_cat_changes.clear();
         m_cat_view.reset();
         m_savepoints.clear();
+        // A load's write set goes back to the system once freed, or the heap stays at its peak and the memory
+        // pressure gate refuses new connections (W3's prepare left 16 GB behind).
+        if (written >= (16u << 20))
+            m_engine.later([] { malloc_trim(0); });
         // The new catalog is read before the next statement, so this session sees its own DDL at once.
         if (catalog && !rolled && e.sqlstate.empty())
             m_engine.catalog_changed([e, rolled, done = std::move(done)]() mutable { done(e, rolled); });

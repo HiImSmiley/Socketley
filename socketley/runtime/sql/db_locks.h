@@ -5,7 +5,6 @@
 // it would close a cycle of waits, which is refused at once (40P01).  All of it runs in the owner shard's loop; a
 // lock is held by a session, for its transaction or (advisory) for the session.
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <string>
 #include <string_view>
@@ -135,7 +134,7 @@ private:
         uint32_t tree;
         std::string key;
         std::vector<holder> holders;
-        std::deque<waiter> waiters;
+        std::vector<waiter> waiters;      // not a deque, whose empty one holds 576 bytes: a target per inserted row
     };
 
     static std::string name_of(lock_kind kind, uint32_t tree, std::string_view key);
