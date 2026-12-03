@@ -1896,3 +1896,39 @@ TEST_CASE("DROP CONSTRAINT of a primary key and DROP COLUMN of its column keep t
     REQUIRE_MESSAGE(a.state.empty(), a.detail);
     CHECK(f.run(s, "SELECT v FROM p WHERE v = 'c'").rows == rows{{"c"}});
 }
+
+TEST_CASE("a column's COLLATE \"C\" or \"POSIX\" is kept and shown in pg_attribute; an ALTER TYPE without one resets it")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    const std::string q = "SELECT attname, CASE WHEN collname = 'default' THEN NULL ELSE collname END FROM pg_attribute a "
+                          "LEFT JOIN pg_collation co ON a.attcollation = co.oid WHERE attrelid = 'cd'::regclass AND attnum > 0 "
+                          "ORDER BY attnum";
+    CHECK(f.run(s, "CREATE TABLE cc (a int COLLATE \"C\")").state == "42804");
+    CHECK(f.run(s, "CREATE TABLE cc (a text COLLATE \"sv-x-icu\")").state == "42704");
+    REQUIRE(f.run(s, "CREATE TABLE cd (a text[] COLLATE \"C\", b text, n int)").state.empty());
+    REQUIRE(f.run(s, "ALTER TABLE cd ALTER b TYPE varchar(5) COLLATE \"POSIX\"").state.empty());
+    CHECK(f.run(s, q).rows == rows{{"a", "C"}, {"b", "POSIX"}, {"n", "<null>"}});
+    REQUIRE(f.run(s, "ALTER TABLE cd ALTER b TYPE text").state.empty());
+    REQUIRE(f.run(s, "ALTER TABLE cd ADD COLUMN c varchar(3) COLLATE \"C\"").state.empty());
+    CHECK(f.run(s, q).rows == rows{{"a", "C"}, {"b", "<null>"}, {"n", "<null>"}, {"c", "C"}});
+}
+
+TEST_CASE("pg_sequences lists each sequence with its type and bounds, as Django reads a serial's after a type change")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE sq (id serial PRIMARY KEY)").state.empty());
+    REQUIRE(f.run(s, "CREATE SEQUENCE big AS bigint START 5 INCREMENT 2 CYCLE").state.empty());
+    CHECK(f.run(s, "SELECT sequencename, data_type::text, start_value, min_value, max_value, increment_by, cycle, "
+                   "cache_size FROM pg_sequences ORDER BY 1").rows ==
+          rows{{"big", "bigint", "5", "1", "9223372036854775807", "2", "t", "1"},
+               {"sq_id_seq", "integer", "1", "1", "2147483647", "1", "f", "1"}});
+    // The column's new type leaves its sequence as it was, as in Postgres; Django changes it on its own after.
+    REQUIRE(f.run(s, "ALTER TABLE sq ALTER id TYPE bigint").state.empty());
+    CHECK(f.run(s, "SELECT data_type::text FROM pg_sequences WHERE sequencename = 'sq_id_seq'").rows == rows{{"integer"}});
+    REQUIRE(f.run(s, "ALTER SEQUENCE sq_id_seq AS bigint").state.empty());
+    CHECK(f.run(s, "SELECT data_type::text FROM pg_sequences WHERE sequencename = 'sq_id_seq'").rows == rows{{"bigint"}});
+}

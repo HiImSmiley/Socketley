@@ -1060,7 +1060,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
                                t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(c.default_sql.has_value()),
                                b(c.missing_text.has_value()), ch(ident), ch(c.generated_sql ? 's' : 0), b(c.dropped),
-                               b(true), n(0), n(texty(ty) ? 100 : 0), null, null, null, null,
+                               b(true), n(0), n(c.collation ? c.collation : texty(ty) ? 100 : 0), null, null, null, null,
                                c.missing_text ? t("{" + *c.missing_text + "}") : null});
             }
             for (const index_desc& x : r->indexes)
@@ -1210,6 +1210,16 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 const sequence_desc& s = *r->sequence;
                 out.push_back({n(r->id), n(s.type.oid), n(s.start), n(s.increment), n(s.max), n(s.min), n(s.cache),
                                b(s.cycle)});
+            }
+    }
+    else if (name == "pg_sequences")
+    {
+        for (const auto& r : cat.relations())
+            if (r->sequence)
+            {
+                const sequence_desc& s = *r->sequence;
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(r->owner), n(s.type.oid), n(s.start),
+                               n(s.min), n(s.max), n(s.increment), b(s.cycle), n(s.cache)});
             }
     }
     else if (name == "pg_database")

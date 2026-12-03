@@ -167,6 +167,8 @@ private:
     bool add_constraint(relation_desc& r, const ast::constraint& c, bool existing);
     // The primary key dropped: the rows move to a hidden row id and the other indexes are filled again for it.
     bool drop_primary_key(relation_desc& r);
+    // A column's COLLATE: C and POSIX are the byte order the runtime compares by; any other does not exist here.
+    bool column_collation(const ast::qname& n, type_ref t, oid& out);
     // ALTER COLUMN TYPE that changes stored values: the table's rows parked under a hidden relation for an INSERT to convert.
     bool convert_column(relation_desc& r, const column_desc& col, const ast::alter_table_cmd& c);
     bool sequence_from(const ast::sequence_options& o, sequence_desc& d, bool alter, std::optional<int64_t>* restart);
@@ -624,7 +626,10 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
             c.ident = k.always ? column_desc::identity::always : column_desc::identity::by_default;
             c.not_null = true;
             break;
-        case ast::constraint::type::collate: break;
+        case ast::constraint::type::collate:
+            if (!column_collation(k.collation, c.type, c.collation))
+                return false;
+            break;
         default:
         {
             // A column's own PRIMARY KEY, UNIQUE, CHECK or REFERENCES is a table constraint over it.
@@ -1939,6 +1944,24 @@ bool ddl::drop_primary_key(relation_desc& r)
     return true;
 }
 
+bool ddl::column_collation(const ast::qname& n, type_ref t, oid& out)
+{
+    const type_info* ti = type_of(t.oid);
+    const type_oid base = ti && ti->cat == category::array ? ti->element : t.oid;
+    if (base != types::text && base != types::varchar && base != types::bpchar && base != types::name)
+        return fail("42804", "collations are not supported by type " + (ti ? std::string(ti->name) : std::to_string(t.oid)));
+    const std::string c = n.last();
+    if (c == "default")
+        out = 0;
+    else if (c == "C")
+        out = 950;
+    else if (c == "POSIX")
+        out = 951;
+    else
+        return fail("42704", "collation \"" + c + "\" for encoding \"UTF8\" does not exist", n.loc);
+    return true;
+}
+
 // ALTER INDEX: an index lives in its table's entry, so it is found among the tables' indexes, as DROP INDEX finds it.
 bool ddl::alter_index(const ast::alter_table_statement& s)
 {
@@ -2080,6 +2103,11 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             type_oid st = 0;
             if (!column_type(c.new_type, to, serial, st) || serial)
                 return serial ? fail("42704", "type \"serial\" does not exist") : false;
+            // The collation given, or the new type's default.
+            oid collation = 0;
+            if (!c.collation.parts.empty() && !column_collation(c.collation, to, collation))
+                return false;
+            col->collation = collation;
             // In place when the stored bytes already satisfy the new type: the same type with a wider or no typmod, or
             // text and varchar to each other without a limit to check, and no index ordered by the old type.
             const bool texty = [](type_oid x) { return x == types::text || x == types::varchar; }(col->type.oid) &&

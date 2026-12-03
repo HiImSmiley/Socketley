@@ -1105,6 +1105,11 @@ const std::vector<system_table>& system_tables()
          {{"oid", O}, {"roleid", O}, {"member", O}, {"grantor", O}, {"admin_option", B}, {"inherit_option", B},
           {"set_option", B}}},
         // backend_xid and backend_xmin are xid in Postgres; text here, always NULL.
+        // Without last_value: the catalog is read without the sequences' state, and NULL would claim "never read".
+        {12009, pc, "pg_sequences",
+         {{"schemaname", N}, {"sequencename", N}, {"sequenceowner", N}, {"data_type", types::regtype},
+          {"start_value", I8}, {"min_value", I8}, {"max_value", I8}, {"increment_by", I8}, {"cycle", B},
+          {"cache_size", I8}}},
         {12008, pc, "pg_cursors",
          {{"name", T}, {"statement", T}, {"is_holdable", B}, {"is_binary", B}, {"is_scrollable", B},
           {"creation_time", types::timestamptz}}},
