@@ -3430,7 +3430,14 @@ bool db_session::portal(std::string_view name, std::vector<pg::column>& out)
 {
     const auto it = m_portals.find(name);
     if (it == m_portals.end())
-        return false;
+    {
+        // A DECLAREd cursor is a portal of the same name, as in Postgres: psycopg describes it so after the DECLARE.
+        const auto c = m_cursors.find(name);
+        if (c == m_cursors.end())
+            return false;
+        out = c->second.cols;
+        return true;
+    }
     out = it->second->st->shape.columns;
     // FETCH answers with its cursor's rows, as Postgres' UtilityTupleDescriptor describes them.
     const prepared& st = *it->second->st;
