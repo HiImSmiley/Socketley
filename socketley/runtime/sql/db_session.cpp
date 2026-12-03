@@ -2544,12 +2544,13 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
         m_cat_view.reset();
         // The indexes to fill and the constraints to check, one after the other, over the rows the table has.
         auto rewrites = std::make_shared<size_t>(0);
+        auto conversions = std::make_shared<size_t>(0);
         auto fills = std::make_shared<size_t>(0);
         auto checks = std::make_shared<size_t>(0);
         auto col_fills = std::make_shared<size_t>(0);
         auto finish = std::make_shared<std::function<void()>>();
         std::weak_ptr<std::function<void()>> weak_finish = finish;
-        *finish = [this, alive, eff, rewrites, fills, col_fills, checks, weak_finish, done]() mutable {
+        *finish = [this, alive, eff, rewrites, conversions, fills, col_fills, checks, weak_finish, done]() mutable {
             if (alive.expired())
                 return;
             auto finish = weak_finish.lock();
@@ -2561,6 +2562,15 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             {
                 const auto& w = eff->rewrites[(*rewrites)++];
                 return rewrite_table(w.table, w.from, [finish, fail](db_error e) mutable {
+                    if (!e.sqlstate.empty())
+                        return fail(e);
+                    (*finish)();
+                });
+            }
+            if (*conversions < eff->conversions.size())
+            {
+                const auto& cv = eff->conversions[(*conversions)++];
+                return convert_table(cv, [finish, fail](db_error e) mutable {
                     if (!e.sqlstate.empty())
                         return fail(e);
                     (*finish)();
@@ -2609,6 +2619,45 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
         (*finish)();
     };
     (*step)(0);
+}
+
+void db_session::convert_table(const ddl_effect::conversion& cv, std::function<void(db_error)> done)
+{
+    auto cat = catalog_for_statement();
+    const relation_desc* r = cv.table ? cat->relation(cv.table->id) : nullptr;
+    const relation_desc* h = cat->relation(cv.hidden);
+    const schema_desc* sc = r ? cat->schema(r->schema) : nullptr;
+    if (!r || !h || !sc)
+        return done({});
+    std::string cols, exprs;
+    for (const column_desc& c : r->columns)
+    {
+        if (c.dropped)
+            continue;
+        const auto u = cv.using_sql.find(c.attnum);
+        cols += (cols.empty() ? "" : ", ") + quote_identifier(c.name);
+        exprs += (exprs.empty() ? "" : ", ") + (u == cv.using_sql.end() ? quote_identifier(c.name) : "(" + u->second + ")");
+    }
+    const std::string schema = quote_identifier(sc->name);
+    const std::string sql = "INSERT INTO " + schema + "." + quote_identifier(r->name) + " (" + cols +
+                            ") OVERRIDING SYSTEM VALUE SELECT " + exprs + " FROM " + schema + "." +
+                            quote_identifier(h->name) + " AS " + quote_identifier(r->name);
+    std::weak_ptr<bool> alive = m_alive;
+    run_internal_tag(sql, true, [this, alive, hidden = *h, done](db_error e, uint64_t, std::string) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return done(e);
+        std::vector<catalog_change> ch;
+        catalog::drop_relation(hidden, ch);
+        for (const catalog_change& c : ch)
+            if (db_error w = c.row ? m_txn->put(catalog_tree, c.key, *c.row) : m_txn->erase(catalog_tree, c.key);
+                !w.sqlstate.empty())
+                return done(w);
+        m_cat_changes.insert(m_cat_changes.end(), ch.begin(), ch.end());
+        m_cat_view.reset();
+        done({});
+    });
 }
 
 void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, std::function<void(db_error)> done)

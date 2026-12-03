@@ -1,5 +1,6 @@
 // DDL into catalog descriptors, as Postgres' tablecmds.c, indexcmds.c, sequence.c and dependency.c decide it.
 #include "db_ddl.h"
+#include "db_pgcatalog.h"
 
 #include <cctype>
 #include <cerrno>
@@ -160,6 +161,8 @@ private:
     bool add_column(relation_desc& r, const ast::column_def& c, std::vector<ast::constraint>& table_constraints,
                     bool existing);
     bool add_constraint(relation_desc& r, const ast::constraint& c, bool existing);
+    // ALTER COLUMN TYPE that changes stored values: the table's rows parked under a hidden relation for an INSERT to convert.
+    bool convert_column(relation_desc& r, const column_desc& col, const ast::alter_table_cmd& c);
     bool sequence_from(const ast::sequence_options& o, sequence_desc& d, bool alter, std::optional<int64_t>* restart);
     // A sequence owned by `r`'s column `attnum`, its default nextval of it.
     bool owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_options* o,
@@ -1972,23 +1975,36 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             type_oid st = 0;
             if (!column_type(c.new_type, to, serial, st) || serial)
                 return serial ? fail("42704", "type \"serial\" does not exist") : false;
-            // Only a change the stored bytes already satisfy: the same type with a wider or no typmod, or text and
-            // varchar to each other without a limit to check.
+            // In place when the stored bytes already satisfy the new type: the same type with a wider or no typmod, or
+            // text and varchar to each other without a limit to check, and no index ordered by the old type.
             const bool texty = [](type_oid x) { return x == types::text || x == types::varchar; }(col->type.oid) &&
                                (to.oid == types::text || to.oid == types::varchar);
             const bool wider = col->type.oid == to.oid &&
                                (to.typmod < 0 || (col->type.typmod >= 0 && to.typmod >= col->type.typmod &&
                                                   to.oid != types::numeric));
-            if (!(wider || (texty && (to.typmod < 0 || to.oid == types::varchar) && col->type.typmod < 0 && to.typmod < 0) ||
-                  (texty && col->type.oid == types::varchar && to.oid == types::text)))
-                return fail("0A000", "ALTER COLUMN TYPE that changes the stored values needs a table rewrite, which is "
-                                     "not supported yet");
             const bool keyed = std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& x) {
                 return std::find(x.columns.begin(), x.columns.end(), col->attnum) != x.columns.end();
             });
-            if (keyed && col->type.oid != to.oid)
-                return fail("0A000", "ALTER COLUMN TYPE of an indexed column is not supported yet");
+            const bool in_place =
+                !c.e && !(keyed && col->type.oid != to.oid) &&
+                (wider || (texty && (to.typmod < 0 || to.oid == types::varchar) && col->type.typmod < 0 && to.typmod < 0) ||
+                 (texty && col->type.oid == types::varchar && to.oid == types::text));
+            if (!in_place)
+            {
+                if (!c.e && col->type.oid != to.oid)
+                {
+                    const cast_info* how = find_cast(col->type.oid, to.oid);
+                    if (!how || how->context == cast_context::explicit_)
+                        return fail("42804", "column \"" + col->name + "\" cannot be cast automatically to type " +
+                                                 format_type(to.oid, -1) + "\nHINT:  You might need to specify \"USING " +
+                                                 col->name + "::" + format_type(to.oid, to.typmod) + "\".");
+                }
+                if (!convert_column(r, *col, c))
+                    return false;
+            }
             col->type = to;
+            if (col->default_sql && !check_default(r, *col, *col->default_sql, nullptr))
+                return false;
             break;
         }
         case T::set_default:
@@ -2206,7 +2222,67 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
     for (auto& w : m_out.rewrites)
         if (!w.table)
             w.table = now;
+    for (auto& cv : m_out.conversions)
+        if (!cv.table)
+        {
+            cv.table = now;
+            // The INSERT that moves the rows fills every index of the table as it is now.
+            std::erase_if(m_out.fills, [&](const ddl_effect::fill& f) { return f.table == now; });
+        }
     m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::convert_column(relation_desc& r, const column_desc& col, const ast::alter_table_cmd& c)
+{
+    if (std::any_of(r.columns.begin(), r.columns.end(), [](const column_desc& x) { return x.generated_sql && !x.dropped; }))
+        return fail("0A000", "ALTER COLUMN TYPE that changes the stored values of a table with a generated column is not "
+                             "supported yet");
+    if (!m_out.rewrites.empty())
+        return fail("0A000", "ALTER COLUMN TYPE together with ADD PRIMARY KEY in one statement is not supported yet");
+    auto it = std::find_if(m_out.conversions.begin(), m_out.conversions.end(),
+                           [](const ddl_effect::conversion& x) { return !x.table; });
+    if (it == m_out.conversions.end())
+    {
+        // The table as stored, under a name of its own, keeps the old trees for the INSERT to read.
+        relation_desc h = r;
+        h.id = m_env.new_oid();
+        h.name = "pg_alter_" + std::to_string(r.id);
+        // A table kept by its primary key is read by that key, so the copy keeps the key alone, under a name of its own.
+        std::erase_if(h.indexes, [](const index_desc& x) { return !x.primary; });
+        for (index_desc& x : h.indexes)
+        {
+            x.id = m_env.new_oid();
+            x.name = h.name + "_pkey";
+        }
+        h.constraints.clear();
+        h.rowid_state = 0;
+        for (column_desc& x : h.columns)
+        {
+            x.default_sql.reset();
+            x.ident = column_desc::identity::none;
+            x.not_null = false;
+        }
+        put(h);
+        m_out.dropped.push_back(r.tree);
+        const tree_id old = r.tree;
+        r.tree = m_env.create_tree();
+        for (index_desc& ix : r.indexes)
+        {
+            if (ix.tree == old)
+            {
+                ix.tree = r.tree;
+                continue;
+            }
+            m_out.dropped.push_back(ix.tree);
+            ix.tree = m_env.create_tree();
+        }
+        m_out.conversions.push_back({nullptr, h.id, {}});
+        it = std::prev(m_out.conversions.end());
+    }
+    if (it->using_sql.count(col.attnum))
+        return fail("0A000", "changing the type of column \"" + col.name + "\" twice in one statement is not supported yet");
+    it->using_sql[col.attnum] = c.e ? ast::to_sql(*c.e) : quote_identifier(col.name);
     return true;
 }
 

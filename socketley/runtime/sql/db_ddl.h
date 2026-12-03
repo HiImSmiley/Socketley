@@ -2,6 +2,7 @@
 // DDL (plan sqldb_P61 8.9): CREATE TABLE/INDEX/SEQUENCE/VIEW/SCHEMA, ALTER, DROP, TRUNCATE and COMMENT turned into
 // the catalog's descriptors -- the rows a transaction writes, the trees it makes and drops, the indexes to fill from
 // a table's rows and the constraints to check over them -- with Postgres' names, refusals and dependencies.
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,6 +46,16 @@ struct ddl_effect
         tree_id from{0};
     };
     std::vector<rewrite> rewrites;
+    // ALTER COLUMN TYPE that changes stored values: the rows stay under `hidden` (the table as stored, its old trees)
+    // and go into the table's new trees by INSERT ... SELECT, each converted column computed by its USING expression
+    // (or the column itself, cast by the INSERT); `hidden` leaves the catalog after.
+    struct conversion
+    {
+        std::shared_ptr<const relation_desc> table;
+        oid hidden{0};
+        std::map<int16_t, std::string> using_sql;      // by attnum
+    };
+    std::vector<conversion> conversions;
     // A constraint added to a table with rows: every row tested before the commit (23514, 23502, 23503).
     struct validation
     {

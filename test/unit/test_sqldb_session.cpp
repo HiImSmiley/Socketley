@@ -1515,3 +1515,47 @@ TEST_CASE("SELECT DISTINCT ON keeps the first row of each key in the ORDER BY's 
     }
 }
 
+TEST_CASE("ALTER COLUMN TYPE that changes the stored values rewrites the table, its indexes and defaults with it, as Postgres 18 answers")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, code text UNIQUE, n int DEFAULT 5, v varchar(20))").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO a VALUES (1, '10', 1, 'short'), (2, '20', 2, 'a longer value')").state.empty());
+    auto a = f.run(s, "ALTER TABLE a ALTER COLUMN id TYPE bigint");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(f.run(s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'a'::regclass AND attname = 'id'")
+              .rows == rows{{"bigint"}});
+    // The primary key's index is the table's new tree: a conflict on it is found, a read by it finds the row.
+    CHECK(f.run(s, "INSERT INTO a (id, code) VALUES (1, '99') ON CONFLICT (id) DO NOTHING").state.empty());
+    CHECK(f.run(s, "SELECT v FROM a WHERE id = 2").rows == rows{{"a longer value"}});
+    CHECK(f.run(s, "SELECT v FROM a WHERE id > 1 ORDER BY id DESC").rows == rows{{"a longer value"}});
+    a = f.run(s, "ALTER TABLE a ALTER COLUMN code TYPE integer");
+    CHECK(a.state == "42804");
+    CHECK(a.detail == "column \"code\" cannot be cast automatically to type integer");
+    a = f.run(s, "ALTER TABLE a ALTER COLUMN code TYPE integer USING code::integer");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(f.run(s, "SELECT * FROM a ORDER BY id").rows ==
+          rows{{"1", "10", "1", "short"}, {"2", "20", "2", "a longer value"}});
+    // The unique index holds the converted values.
+    CHECK(f.run(s, "INSERT INTO a (id, code) VALUES (3, 10)").state == "23505");
+    REQUIRE(f.run(s, "ALTER TABLE a ALTER COLUMN n TYPE text").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO a (id, code) VALUES (4, 40)").state.empty());
+    CHECK(f.run(s, "SELECT id, n FROM a ORDER BY id").rows == rows{{"1", "1"}, {"2", "2"}, {"4", "5"}});
+    CHECK(f.run(s, "ALTER TABLE a ALTER COLUMN v TYPE varchar(5)").state == "22001");
+    a = f.run(s, "ALTER TABLE a ALTER COLUMN v TYPE varchar(30), ALTER COLUMN n TYPE bigint USING n::bigint * 10");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(f.run(s, "SELECT * FROM a ORDER BY id").rows ==
+          rows{{"1", "10", "10", "short"}, {"2", "20", "20", "a longer value"}, {"4", "40", "50", "<null>"}});
+    // No relation of the rewrite is left behind.
+    CHECK(f.run(s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'pg_alter_%'").rows == rows{{"0"}});
+    // A table without a primary key; a value the USING cannot convert leaves the table as it was.
+    REQUIRE(f.run(s, "CREATE TABLE b (x text, y int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO b VALUES ('1', 1), ('x', 2)").state.empty());
+    CHECK(f.run(s, "ALTER TABLE b ALTER COLUMN x TYPE int USING x::int").state == "22P02");
+    CHECK(f.run(s, "SELECT * FROM b ORDER BY y").rows == rows{{"1", "1"}, {"x", "2"}});
+    REQUIRE(f.run(s, "DELETE FROM b WHERE x = 'x'").state.empty());
+    REQUIRE(f.run(s, "ALTER TABLE b ALTER COLUMN x TYPE int USING x::int").state.empty());
+    CHECK(f.run(s, "SELECT x + 1, y FROM b").rows == rows{{"2", "1"}});
+}
+
