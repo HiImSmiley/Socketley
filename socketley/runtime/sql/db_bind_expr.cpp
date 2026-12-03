@@ -1869,6 +1869,20 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
                 }
             return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
         }
+        if (b->k == bound::kind::call)
+            if (auto& c = static_cast<bound::call&>(*b); c.func && c.func->set_returning && c.func->out_columns.size() > 1)
+            {
+                // A column of a set-returning function's rows, each call running in step as Postgres' ProjectSet.
+                for (size_t i = 0; i < c.func->out_columns.size(); ++i)
+                    if (c.func->out_columns[i].first == f.field)
+                    {
+                        c.out_column = static_cast<int>(i);
+                        c.type = {c.func->out_columns[i].second, -1};
+                        out = std::move(b);
+                        return true;
+                    }
+                return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
+            }
         return fail("0A000", "field selection from a composite value is not supported", e.loc);
     }
     case K::star:
@@ -1979,7 +1993,7 @@ bool same(const bound::expr& a, const bound::expr& b)
     {
         const auto& x = static_cast<const bound::call&>(a);
         const auto& y = static_cast<const bound::call&>(b);
-        if (x.func != y.func || x.args.size() != y.args.size())
+        if (x.func != y.func || x.args.size() != y.args.size() || x.out_column != y.out_column)
             return false;
         for (size_t i = 0; i < x.args.size(); ++i)
             if (!same(*x.args[i], *y.args[i]))

@@ -93,6 +93,9 @@ int hexval(char c)
     return -1;
 }
 
+// The identifiers parse() cut while it runs, for its caller's notices.
+thread_local std::vector<std::pair<std::string, std::string>>* g_truncated = nullptr;
+
 std::string truncate_name(std::string s)
 {
     if (s.size() <= max_name)
@@ -100,8 +103,12 @@ std::string truncate_name(std::string s)
     size_t n = max_name;
     while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xc0) == 0x80)
         --n;
-    s.resize(n);
-    return s;
+    std::string cut = s.substr(0, n);
+    // The parser may read a name twice while it decides; Postgres' scanner says it once.
+    if (g_truncated && std::find_if(g_truncated->begin(), g_truncated->end(),
+                                    [&](const auto& t) { return t.first == s; }) == g_truncated->end())
+        g_truncated->emplace_back(std::move(s), cut);
+    return cut;
 }
 
 std::string fold(std::string_view w)
@@ -6295,6 +6302,12 @@ bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& 
         err.position = 0;
         return false;
     }
+    err.truncated.clear();
+    g_truncated = &err.truncated;
+    struct reset
+    {
+        ~reset() { g_truncated = nullptr; }
+    } r;
     try
     {
         parser p(text);

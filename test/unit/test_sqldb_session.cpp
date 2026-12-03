@@ -2540,3 +2540,15 @@ TEST_CASE("functions in FROM: a scalar one is one row, json_to_record(set) take 
     CHECK(f.run(s, "SELECT * FROM json_to_recordset('[{\"a\":\"x\"}]') AS t(a int)").state == "22P02");
     CHECK(f.run(s, "SELECT 1259::int2::regclass::text, 1259::int8::regclass::text").rows == rows{{"pg_class", "pg_class"}});
 }
+
+TEST_CASE("an identifier past 63 bytes is cut with a NOTICE, once per name, as Postgres' scanner does")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    const std::string a(70, 'a'), cut(63, 'a');
+    const answer r = f.run(s, "SELECT 1 AS " + a + ", 2 AS " + a + "b");
+    CHECK(r.notices == std::vector<std::string>{"identifier \"" + a + "\" will be truncated to \"" + cut + "\"",
+                                                "identifier \"" + a + "b\" will be truncated to \"" + cut + "\""});
+    CHECK(r.cols == std::vector<std::string>{cut, cut});
+    CHECK(f.run(s, "SELECT 1 AS short").notices.empty());
+}

@@ -1661,7 +1661,10 @@ bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>
     if (!m_role_settings_done)
         apply_role_settings();
     ast::parse_error pe;
-    if (!ast::parse(sql, out, pe))
+    const bool ok = ast::parse(sql, out, pe);
+    for (const auto& [name, cut] : pe.truncated)
+        notice(db_error{"42622", "identifier \"" + name + "\" will be truncated to \"" + cut + "\""});
+    if (!ok)
     {
         err = pg::sql_error{};
         err.sqlstate = pe.sqlstate.empty() ? "42601" : pe.sqlstate;

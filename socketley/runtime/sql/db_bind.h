@@ -87,6 +87,7 @@ struct call final : expr
     std::vector<expr_ptr> args;   // casts already wrapped around the arguments that needed them
     std::string op;               // the operator's name when it was one, for EXPLAIN and deparse
     bool variadic_array{false};   // the last argument is VARIADIC arr: its elements are the variadic arguments
+    int out_column{-1};           // (srf(...)).col of a set-returning function of several columns: that column
     call() : expr(kind::call) {}
 };
 

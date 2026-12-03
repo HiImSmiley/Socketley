@@ -2041,7 +2041,7 @@ bool planner::project_set(const std::vector<const bound::call*>& srfs, rel_plan&
     z->project_set = true;
     for (const bound::call* c : srfs)
     {
-        if (c->func->out_columns.size() > 1)
+        if (c->func->out_columns.size() > 1 && c->out_column < 0)
             return fail("0A000", std::string("set-returning function ") + std::string(c->func->name) +
                                      " gives several columns: in a select list it is not supported yet, put it in FROM");
         auto f = make<function_scan_node>();
@@ -2056,11 +2056,26 @@ bool planner::project_set(const std::vector<const bound::call*>& srfs, rel_plan&
             pr->out.push_back(p.type);
             pr->exprs.push_back(std::move(p));
         }
-        f->out = {c->type};
         f->rows = default_rows;
         f->label = " on " + std::string(c->func->name);
         z->out.push_back(c->type);
-        z->children.push_back(std::move(f));
+        if (c->out_column < 0)
+        {
+            f->out = {c->type};
+            z->children.push_back(std::move(f));
+            continue;
+        }
+        // (srf(...)).col: the function's rows, of which a projection keeps that column.
+        for (const auto& [name, t] : c->func->out_columns)
+            f->out.push_back({t, -1});
+        f->width = width_of(f->out);
+        auto one = make<project_node>();
+        one->exprs.push_back(column_program(static_cast<uint16_t>(c->out_column), c->type));
+        one->out = {c->type};
+        one->rows = f->rows;
+        one->width = width_of(one->out);
+        one->children.push_back(std::move(f));
+        z->children.push_back(std::move(one));
     }
     pr->rows = cur.rows;
     pr->width = width_of(pr->out);

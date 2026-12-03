@@ -160,5 +160,8 @@ static const exec_case exec_cases[] = {
     {"SELECT json_agg(x.*) FROM (SELECT id FROM t WHERE id > 100 ORDER BY id) x", "[{\"id\":101}, \n {\"id\":102}, \n {\"id\":103}]"},
     {"SELECT id, (SELECT row_to_json(s) FROM (SELECT t.v AS vv) s) FROM t WHERE id > 100 ORDER BY id", "101|{\"vv\":\"a\"}\n102|{\"vv\":null}\n103|{\"vv\":\"c d\"}"},
     {"SELECT count(t) FROM t WHERE id > 100", "3"},
+    {"SELECT id, (jsonb_each(j)).key, (jsonb_each(j)).value FROM (VALUES (1, '{\"a\":1,\"b\":[2]}'::jsonb), (2, '{}'::jsonb), (3, '{\"c\":null}'::jsonb)) v(id, j) ORDER BY 1, 2", "1|a|1\n1|b|[2]\n3|c|null"},
+    {"SELECT (json_each('{\"x\":\"y\"}')).value, (json_each_text('{\"x\":\"y\"}')).value", "\"y\"|y"},
+    {"SELECT (jsonb_each('{\"a\":1}')).nope", "ERROR 42703"},
     {"DELETE FROM t WHERE id > 100", "DELETE 3"},
 };
