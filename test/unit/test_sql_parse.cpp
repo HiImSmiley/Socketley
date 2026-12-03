@@ -116,7 +116,10 @@ TEST_CASE("operators bind as Postgres binds them")
     CHECK(expr("a IS NOT DISTINCT FROM b") == "(a IS NOT DISTINCT FROM b)");
     CHECK(expr("a ISNULL") == "(a IS NULL)");
     CHECK(expr("a IS NOT TRUE") == "(a IS NOT TRUE)");
-    CHECK(expr("a[1:2][3]") == "((a)[1:2])[3]");
+    // A chain is written as one subscripting, [n] as [1:n] beside a slice: parentheses would make it two.
+    CHECK(expr("a[1:2][3]") == "(a)[1:2][1:3]");
+    CHECK(expr("a[1][2]") == "(a)[1][2]");
+    CHECK(expr("a[:2][2:]") == "(a)[:2][2:]");
     CHECK(expr("(a).b") == "(a).b");
     CHECK(expr("a.b.c") == "a.b.c");
     CHECK(expr("t.*") == "t.*");

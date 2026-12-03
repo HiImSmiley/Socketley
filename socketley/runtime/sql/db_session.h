@@ -213,6 +213,8 @@ private:
     // The transaction a statement runs in: the open one, or one begun for it (implicit).
     db_error ensure_txn();
     // The end of the implicit transaction: committed when it went well, rolled back when not.
+    // A statement of a query string of several, which run in one implicit transaction.
+    bool in_string() const { return m_at < m_stmts.size() && m_stmts.size() > 1; }
     void end_implicit(bool ok, std::function<void(db_error)> done);
     void commit_txn(std::function<void(db_error, bool rolled_back)> done);
     // The commit itself, the ON COMMIT actions done.

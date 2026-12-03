@@ -2030,8 +2030,8 @@ bool ddl::alter_type(const ast::alter_type_statement& s)
     if (!found)
     {
         if (const type_info* t = s.name.parts.size() == 1 ? type_by_name(s.name.last()) : nullptr)
-            return fail("42809", format_type(t->oid, -1) + " is not an enum", s.name.loc);
-        return fail("42704", "type \"" + s.name.last() + "\" does not exist", s.name.loc);
+            return fail("42809", format_type(t->oid, -1) + " is not an enum");
+        return fail("42704", "type \"" + s.name.last() + "\" does not exist");
     }
     enum_desc d = *found;
     const auto label_at = [&](const std::string& l) -> ptrdiff_t {

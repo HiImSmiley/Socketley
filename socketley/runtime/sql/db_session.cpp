@@ -1540,6 +1540,12 @@ void db_session::run_ddl_text(const std::string& sql, std::function<void(db_erro
 
 void db_session::end_implicit(bool ok, std::function<void(db_error)> done)
 {
+    // A default changed inside a query string holds from the next transaction, its implicit one having begun before.
+    if (!m_txn)
+    {
+        m_next_txn = m_default_txn;
+        m_gucs["transaction_isolation"] = level_name(m_next_txn);
+    }
     // SET LOCAL outside a block lasts to the end of its query string, with or without a transaction.
     if (!m_explicit)
     {
@@ -2192,7 +2198,8 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
             m_out->notice(pg::sql_error{"25001", "there is already a transaction in progress", "", "", 0, {}, true});
             return done({}, "BEGIN");
         }
-        txn_options o = m_default_txn;
+        // In a query string its implicit transaction began with the string, under the default of then.
+        txn_options o = in_string() ? m_next_txn : m_default_txn;
         if (db_error e = options(o); !e.sqlstate.empty())
             return done(e, {});
         if (!m_txn)
@@ -2347,7 +2354,8 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             o.read_only = false;
         if (s.characteristics)
         {
-            m_next_txn = m_default_txn;
+            if (!in_string())
+                m_next_txn = m_default_txn;
             m_gucs["default_transaction_isolation"] = level_name(m_default_txn);
         }
         if (!m_txn)
@@ -2372,8 +2380,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
     {
         // Outside any transaction SET LOCAL has nothing to last for, as Postgres warns; in the implicit one of a
         // query string it lasts to that string's end.
-        const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
-        if (!m_explicit && !m_txn && !in_string)
+        if (!m_explicit && !m_txn && !in_string())
         {
             m_out->notice(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0, {}, true});
             return done({}, "SET");
@@ -2494,7 +2501,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
                                           "REPEATABLE READ, never a weaker level silently"};
         m_default_txn.level = v == "repeatable read" ? isolation::repeatable_read : isolation::read_committed;
         m_default_txn.level_name = v;
-        if (!m_txn)
+        if (!m_txn && !in_string())
         {
             m_next_txn.level = m_default_txn.level;
             m_next_txn.level_name = v;

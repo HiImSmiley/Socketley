@@ -3447,9 +3447,21 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             jsonb::read(args[0].s.view(), v);
             const bool set = f.ends_with("set");
             std::vector<const json::jvalue*> objs;
+            // Postgres' json functions name what they got; its jsonb ones say "non-array".
+            const auto what = [&] {
+                return v.k == json::jvalue::kind::object  ? "an object"
+                       : v.k == json::jvalue::kind::array ? "an array"
+                                                          : "a scalar";
+            };
             if (set && v.k != json::jvalue::kind::array)
             {
-                e.fail("22023", "cannot call " + std::string(f) + " on a non-array");
+                e.fail("22023", "cannot call " + std::string(f) + " on " +
+                                    (f.starts_with("jsonb") ? std::string("a non-array") : std::string(what())));
+                SQL_FAIL();
+            }
+            if (!set && v.k != json::jvalue::kind::object)
+            {
+                e.fail("22023", "cannot call populate_composite on " + std::string(what()));
                 SQL_FAIL();
             }
             if (set)

@@ -1,6 +1,8 @@
 // The tree of sql_parse written back as SQL: every compound expression in parentheses, every name a keyword could
 // take quoted, so that what it writes parses back to the same tree.
+#include <algorithm>
 #include <string>
+#include <vector>
 
 #include "sql_keywords.h"
 #include "sql_parse.h"
@@ -229,8 +231,16 @@ public:
         }
         case expr_kind::subscript:
         {
-            const auto& s = static_cast<const subscript_expr&>(x);
-            return "(" + e(*s.arg) + ")" + subscript(s);
+            // A chain is one subscripting: parenthesized links would read back as a subscript of a slice.
+            std::vector<const subscript_expr*> chain;
+            const expr* a = &x;
+            for (; a->kind == expr_kind::subscript; a = static_cast<const subscript_expr*>(a)->arg.get())
+                chain.push_back(static_cast<const subscript_expr*>(a));
+            const bool slice = std::any_of(chain.begin(), chain.end(), [](const subscript_expr* s) { return s->slice; });
+            std::string out = "(" + e(*a) + ")";
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+                out += subscript(**it, slice);
+            return out;
         }
         case expr_kind::field:
         {
@@ -253,9 +263,12 @@ public:
         return "NULL";
     }
 
-    static std::string subscript(const subscript_expr& s)
+    // One link of a chain; in a chain with a slice, [n] is [1:n], as Postgres stores it.
+    static std::string subscript(const subscript_expr& s, bool in_slice = false)
     {
         writer w;
+        if (in_slice && !s.slice)
+            return "[1:" + w.e(*s.lower) + "]";
         std::string out = "[";
         if (s.lower)
             out += w.e(*s.lower);
