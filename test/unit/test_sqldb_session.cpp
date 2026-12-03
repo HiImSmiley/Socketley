@@ -2161,6 +2161,37 @@ TEST_CASE("an enum's change rolled back, to the transaction's start or to a save
     REQUIRE(f.run(s, "ROLLBACK TO a").state.empty());
     CHECK(f.run(s, "SELECT 'b'::c").state == "22P02");
     REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    // A label added to an enum older than the transaction is refused until the commit; one of a type it made is not.
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c ADD VALUE 'b'").state.empty());
+    auto u = f.run(s, "SELECT 'b'::c");
+    CHECK(u.state == "55P04");
+    CHECK(u.detail == "unsafe use of new value \"b\" of enum type c");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c ADD VALUE IF NOT EXISTS 'y'").state.empty());
+    CHECK(f.run(s, "INSERT INTO ct VALUES ('y')").state == "55P04");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c ADD VALUE 'v'").state.empty());
+    REQUIRE(f.run(s, "SAVEPOINT p").state.empty());
+    CHECK(f.run(s, "SELECT enum_range(NULL::c)").state == "55P04");
+    REQUIRE(f.run(s, "ROLLBACK TO p").state.empty());
+    CHECK(f.run(s, "SELECT 'g'::c").rows == rows{{"g"}});
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+    CHECK(f.run(s, "SELECT 'v'::c, enum_range(NULL::c)::text").rows == rows{{"v", "{r,g,v}"}});
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "SAVEPOINT q").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c ADD VALUE 'z'").state.empty());
+    REQUIRE(f.run(s, "ROLLBACK TO q").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c ADD VALUE 'z2'").state.empty());
+    REQUIRE(f.run(s, "CREATE TYPE fresh AS ENUM ('x')").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE fresh ADD VALUE 'y'").state.empty());
+    CHECK(f.run(s, "SELECT 'y'::fresh").rows == rows{{"y"}});
+    CHECK(f.run(s, "SELECT 'z2'::c").state == "55P04");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c ADD VALUE 'w'").state.empty());
+    CHECK(f.run(s, "SELECT 'w'::c").rows == rows{{"w"}});
     // A schema's enums go with it, and hold it back without CASCADE.
     REQUIRE(f.run(s, "CREATE SCHEMA s2").state.empty());
     REQUIRE(f.run(s, "CREATE TYPE s2.c AS ENUM ('x')").state.empty());

@@ -508,6 +508,7 @@ db_session::~db_session()
     m_portals.clear();
     if (m_txn && !m_txn->finished())
         m_txn->rollback();
+    labels_settle(0);
     // The session's advisory locks go with it, as a backend's do at its exit.
     if (m_engine.locks_if())
         m_engine.locks().release_session(m_id);
@@ -1292,6 +1293,15 @@ db_error db_session::ensure_txn()
     return {};
 }
 
+void db_session::labels_settle(size_t keep)
+{
+    while (!m_new_labels.empty() && std::get<2>(m_new_labels.back()) >= keep)
+    {
+        enum_label_pending(std::get<0>(m_new_labels.back()), std::get<1>(m_new_labels.back()), this, false);
+        m_new_labels.pop_back();
+    }
+}
+
 void db_session::enums_back(size_t keep)
 {
     if (keep >= m_cat_changes.size() ||
@@ -1314,6 +1324,7 @@ void db_session::drop_txn()
     m_gucs["transaction_isolation"] = level_name(m_next_txn);
     m_explicit = false;
     m_failed = false;
+    labels_settle(0);
     enums_back(0);
     m_cat_changes.clear();
     m_cat_view.reset();
@@ -1388,6 +1399,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         m_gucs["transaction_isolation"] = level_name(m_next_txn);
         m_explicit = false;
         m_failed = false;
+        labels_settle(0);
         if (rolled || !e.sqlstate.empty())
             enums_back(0);
         m_cat_changes.clear();
@@ -2182,6 +2194,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         for (size_t i = m_savepoints.size(); i-- > 0;)
             if (m_savepoints[i].name == s.savepoint)
             {
+                labels_settle(m_savepoints[i].cat_changes);
                 enums_back(m_savepoints[i].cat_changes);
                 m_cat_changes.resize(m_savepoints[i].cat_changes);
                 m_savepoints.resize(i + 1);
@@ -3089,6 +3102,14 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                 return done(e, {});
             m_seq_written.push_back(state);
         }
+        if (!eff->added_labels.empty())
+            if (const auto base = m_engine.catalog_now())
+                for (const auto& [type, label] : eff->added_labels)
+                    if (std::ranges::any_of(base->enums(), [&](const enum_desc& d) { return d.id == type; }))
+                    {
+                        m_new_labels.emplace_back(type, label, m_cat_changes.size());
+                        enum_label_pending(type, label, this, true);
+                    }
         m_cat_changes.insert(m_cat_changes.end(), eff->changes.begin(), eff->changes.end());
         m_cat_written = m_cat_written || !eff->changes.empty();
         m_cat_view.reset();

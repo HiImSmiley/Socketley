@@ -1,6 +1,7 @@
 #include "db_types.h"
 
 #include <array>
+#include <atomic>
 
 #include <algorithm>
 #include <cctype>
@@ -134,6 +135,8 @@ struct user_types
     std::map<type_oid, type_info> infos;
     std::map<type_oid, std::string> names;
     std::map<type_oid, enum_values> labels;
+    std::map<type_oid, std::vector<std::pair<std::string, const void*>>> pending;
+    std::atomic<size_t> pending_count{0};
 };
 
 user_types& users()
@@ -729,6 +732,35 @@ const enum_values* enum_labels(type_oid t)
     std::lock_guard<std::mutex> g(u.m);
     const auto it = u.labels.find(t);
     return it == u.labels.end() ? nullptr : &it->second;
+}
+
+void enum_label_pending(type_oid t, const std::string& label, const void* owner, bool pending)
+{
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    auto& v = u.pending[t];
+    const auto it = std::find(v.begin(), v.end(), std::pair<std::string, const void*>{label, owner});
+    if (pending && it == v.end())
+        v.emplace_back(label, owner), ++u.pending_count;
+    else if (!pending && it != v.end())
+        v.erase(it), --u.pending_count;
+    if (v.empty())
+        u.pending.erase(t);
+}
+
+std::optional<std::string> enum_pending(type_oid t, std::string_view label)
+{
+    user_types& u = users();
+    if (u.pending_count.load(std::memory_order_relaxed) == 0)
+        return std::nullopt;
+    std::lock_guard<std::mutex> g(u.m);
+    const auto it = u.pending.find(t);
+    if (it == u.pending.end())
+        return std::nullopt;
+    for (const auto& [l, owner] : it->second)
+        if (label.empty() || l == label)
+            return l;
+    return std::nullopt;
 }
 
 bytes_view arena::copy(std::string_view s) { return own(std::string(s)); }
@@ -1373,6 +1405,13 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         for (size_t i = 0; l && i < l->labels.size(); ++i)
             if (l->labels[i] == text)
             {
+                if (enum_pending(t.oid, text))
+                {
+                    e = err("55P04", "unsafe use of new value \"" + std::string(text) + "\" of enum type " +
+                                         std::string(info->name));
+                    e.hint = "New enum values must be committed before they can be used.";
+                    return false;
+                }
                 out.i32 = l->positions[i];
                 return true;
             }

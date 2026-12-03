@@ -1939,6 +1939,7 @@ bool ddl::alter_type(const ast::alter_type_statement& s)
                                  "runtime keeps each label's stored value; make the type again to renumber it.", s.loc);
         d.labels.insert(d.labels.begin() + static_cast<ptrdiff_t>(at), s.value);
         d.positions.insert(d.positions.begin() + static_cast<ptrdiff_t>(at), static_cast<int32_t>(lo + (hi - lo) / 2));
+        m_out.added_labels.emplace_back(d.id, s.value);
         break;
     }
     case A::rename_value:

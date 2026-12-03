@@ -67,6 +67,7 @@ struct ddl_effect
     std::vector<validation> validations;
     // A sequence set to a value (RESTART, TRUNCATE ... RESTART IDENTITY): its state tree and the next value.
     std::vector<std::pair<tree_id, int64_t>> sequence_sets;
+    std::vector<std::pair<oid, std::string>> added_labels;   // ALTER TYPE ... ADD VALUE, by enum
     // A column ADD COLUMN gave a default that is not one constant (now(), a sequence's nextval): each row there
     // takes it by UPDATE ... SET col = DEFAULT, after the indexes are filled and before the constraints are checked.
     struct column_fill

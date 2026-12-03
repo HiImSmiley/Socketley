@@ -113,6 +113,10 @@ struct enum_values
 };
 // An enum's labels; null for a type that is not a registered enum.
 const enum_values* enum_labels(type_oid t);
+// A label ADD VALUE gave a type made before the open transaction of `owner`: refused as input (55P04) until it ends.
+void enum_label_pending(type_oid t, const std::string& label, const void* owner, bool pending);
+// The first label of t still pending, if any; with a label given, that label alone.
+std::optional<std::string> enum_pending(type_oid t, std::string_view label = {});
 
 // ── values ──────────────────────────────────────────────────────────────────
 

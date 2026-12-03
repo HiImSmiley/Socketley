@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <string_view>
 #include <vector>
 
@@ -218,6 +219,7 @@ private:
     void drop_txn();
     // The enums as the catalog changes before `keep` leave them, registered again when a later change rolls back.
     void enums_back(size_t keep);
+    void labels_settle(size_t keep);
     // The catalog this statement sees: the last committed one with the transaction's own DDL on it.
     std::shared_ptr<const catalog_view> catalog_for_statement();
     bind_context binding(const catalog_view& cat, std::vector<type_oid> params = {}) const;
@@ -256,6 +258,8 @@ private:
     bool m_explicit{false};              // inside BEGIN ... COMMIT
     bool m_failed{false};                // a statement failed in the block: 25P02 until ROLLBACK
     std::vector<catalog_change> m_cat_changes;   // the transaction's own DDL
+    // Labels ADD VALUE gave an enum older than the transaction, with m_cat_changes' size before each: input refuses them.
+    std::vector<std::tuple<oid, std::string, size_t>> m_new_labels;
     bool m_cat_written{false};
     std::vector<tree_id> m_seq_written;   // sequence states the transaction set, their blocks forgotten at commit
     session_sequences m_seqs;

@@ -570,6 +570,13 @@ ROW_FN(enum_fn)
 {
     UNUSED_ROW;
     const type_oid t = arg_type(cx, 0);
+    if (const auto fresh = enum_pending(t))
+    {
+        e = db_error{"55P04", "unsafe use of new value \"" + *fresh + "\" of enum type " +
+                                      std::string(type_of(t) ? type_of(t)->name : "")};
+        e.hint = "New enum values must be committed before they can be used.";
+        return false;
+    }
     const enum_values* labels = enum_labels(t);
     if (!labels || labels->positions.empty())
         return on = true, true;
