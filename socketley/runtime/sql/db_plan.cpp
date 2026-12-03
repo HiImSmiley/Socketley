@@ -1498,8 +1498,10 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
         rel_plan probe;
         if (!relation_access(q, static_cast<uint16_t>(right.base_rte), inner_preds, inner_outer, probe))
             return false;
-        const double loop_cost = left.rows * (probe.rows + 3);
-        const double hash_cost = hashable ? left.rows + right.rows * 1.5 + 10 : INFINITY;
+        // What each side reads, not what passes its filter: a probe of a secondary index reads the entry, then the row.
+        const bool by_index = dynamic_cast<const index_scan_node*>(probe.n.get()) != nullptr;
+        const double loop_cost = left.rows * (probe.n->rows * (by_index ? 2.2 : 1) + 3);
+        const double hash_cost = hashable ? left.rows + std::max(right.rows, right.n->rows) * 1.5 + 10 : INFINITY;
         if (loop_cost < std::min(hash_cost, merge_cost) && probe.n->rows < right.n->rows)
         {
             // Every condition is the probe's: its key or its filter, over its row and the outer one.
@@ -3472,6 +3474,9 @@ std::string name_of(const node& n)
     return "?";
 }
 
+// A node's costs and what its run did, as the line after its name gives them.
+std::string measures(const node& n, const explain_options& eo);
+
 void explain_node(const node& n, int depth, const explain_options& eo, std::string& out)
 {
     // A projection over a child is shown as Postgres folds it: into the child.
@@ -3483,7 +3488,35 @@ void explain_node(const node& n, int depth, const explain_options& eo, std::stri
     std::string line;
     if (depth > 0)
         line = std::string(static_cast<size_t>(depth * 6 - 4), ' ') + "->  ";
-    line += name_of(n) + n.label;
+    line += name_of(n) + n.label + measures(n, eo);
+    out += line + "\n";
+    char buf[160];
+    const std::string pad(static_cast<size_t>(depth > 0 ? depth * 6 + 2 : 2), ' ');
+    for (const std::string& d : n.details)
+    {
+        out += pad + d + "\n";
+        if (eo.analyze && n.loops && n.removed && d.starts_with("Filter: "))
+        {
+            std::snprintf(buf, sizeof buf, "Rows Removed by Filter: %.0f", static_cast<double>(n.removed) / static_cast<double>(n.loops));
+            out += pad + buf + "\n";
+        }
+    }
+    for (size_t i = 0; i < n.children.size(); ++i)
+    {
+        // Postgres shows the hash a hash join builds as a Hash node over its inner side.
+        if (n.kind == node_kind::hash_join && i == 1)
+        {
+            out += std::string(static_cast<size_t>((depth + 1) * 6 - 4), ' ') + "->  Hash" + measures(*n.children[i], eo) + "\n";
+            explain_node(*n.children[i], depth + 2, eo, out);
+        }
+        else
+            explain_node(*n.children[i], depth + 1, eo, out);
+    }
+}
+
+std::string measures(const node& n, const explain_options& eo)
+{
+    std::string line;
     char buf[160];
     if (eo.costs)
     {
@@ -3504,19 +3537,7 @@ void explain_node(const node& n, int depth, const explain_options& eo, std::stri
                           static_cast<unsigned long long>(n.loops));
         line += buf;
     }
-    out += line + "\n";
-    const std::string pad(static_cast<size_t>(depth > 0 ? depth * 6 + 2 : 2), ' ');
-    for (const std::string& d : n.details)
-    {
-        out += pad + d + "\n";
-        if (eo.analyze && n.loops && n.removed && d.starts_with("Filter: "))
-        {
-            std::snprintf(buf, sizeof buf, "Rows Removed by Filter: %.0f", static_cast<double>(n.removed) / static_cast<double>(n.loops));
-            out += pad + buf + "\n";
-        }
-    }
-    for (const auto& c : n.children)
-        explain_node(*c, depth + 1, eo, out);
+    return line;
 }
 
 // The plan as Postgres' structured EXPLAIN formats give it: a tree of named fields, written as JSON, XML or YAML.
@@ -3574,6 +3595,42 @@ std::vector<std::string> split_list(std::string_view v)
     }
     out.emplace_back(v.substr(from));
     return out;
+}
+
+// The Hash node Postgres shows over a hash join's inner side, with that side's figures.
+ex_obj hash_over(const node& inner, ex_obj child, const explain_options& eo)
+{
+    ex_obj o;
+    o.add("Node Type", "Hash");
+    o.add("Parent Relationship", "Inner");
+    o.add("Parallel Aware", "false", ex_field::kind::number);
+    o.add("Async Capable", "false", ex_field::kind::number);
+    if (eo.costs)
+    {
+        o.add("Startup Cost", fixed(inner.cost, 2), ex_field::kind::number);
+        o.add("Total Cost", fixed(inner.cost, 2), ex_field::kind::number);
+        o.add("Plan Rows", fixed(std::max(1.0, std::round(inner.rows)), 0), ex_field::kind::number);
+        o.add("Plan Width", std::to_string(inner.width), ex_field::kind::number);
+    }
+    if (eo.analyze)
+    {
+        const double loops = std::max<double>(1, static_cast<double>(inner.loops));
+        if (eo.timing)
+        {
+            o.add("Actual Startup Time", fixed(inner.actual_ms / loops, 3), ex_field::kind::number);
+            o.add("Actual Total Time", fixed(inner.actual_ms / loops, 3), ex_field::kind::number);
+        }
+        o.add("Actual Rows", fixed(static_cast<double>(inner.actual_rows) / loops, inner.loops ? 2 : 0),
+              ex_field::kind::number);
+        o.add("Actual Loops", std::to_string(inner.loops), ex_field::kind::number);
+    }
+    o.add("Disabled", "false", ex_field::kind::number);
+    ex_field f;
+    f.key = "Plans";
+    f.k = ex_field::kind::plans;
+    f.plans.push_back(std::move(child));
+    o.fields.push_back(std::move(f));
+    return o;
 }
 
 ex_obj structured(const node& top, const char* parent, const explain_options& eo)
@@ -3706,7 +3763,12 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         const bool join_node = n.kind == node_kind::nested_loop || n.kind == node_kind::hash_join || n.kind == node_kind::merge_join;
         const bool members = n.kind == node_kind::append || n.kind == node_kind::set_op || n.kind == node_kind::recursive_union;
         for (size_t i = 0; i < n.children.size(); ++i)
-            f.plans.push_back(structured(*n.children[i], members ? "Member" : join_node && i == 1 ? "Inner" : "Outer", eo));
+        {
+            if (n.kind == node_kind::hash_join && i == 1)
+                f.plans.push_back(hash_over(*n.children[i], structured(*n.children[i], "Outer", eo), eo));
+            else
+                f.plans.push_back(structured(*n.children[i], members ? "Member" : join_node && i == 1 ? "Inner" : "Outer", eo));
+        }
         o.fields.push_back(std::move(f));
     }
     return o;
