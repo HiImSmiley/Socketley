@@ -98,6 +98,8 @@ CATALOG_FN(f_get_userbyid, "pg_get_userbyid", name)
 CATALOG_FN(f_obj_description, "obj_description", text)
 CATALOG_FN(f_col_description, "col_description", text)
 CATALOG_FN(f_get_viewdef, "pg_get_viewdef", text)
+CATALOG_FN(f_relation_is_updatable, "pg_relation_is_updatable", int4)
+CATALOG_FN(f_column_is_updatable, "pg_column_is_updatable", bool_)
 CATALOG_FN(f_get_functiondef, "pg_get_functiondef", text)
 CATALOG_FN(f_get_function_arguments, "pg_get_function_arguments", text)
 CATALOG_FN(f_get_function_identity_arguments, "pg_get_function_identity_arguments", text)
@@ -247,6 +249,8 @@ void register_catalog(registry& g)
     add_fn(g, "pg_my_temp_schema", {}, oid, f_my_temp_schema, true, S);
     add_fn(g, "pg_is_other_temp_schema", {oid}, bool_, f_other_temp_schema, true, S);
     add_fn(g, "pg_table_is_visible", {oid}, bool_, f_table_visible, true, S);
+    add_fn(g, "pg_relation_is_updatable", {oid, bool_}, int4, f_relation_is_updatable, true, S);
+    add_fn(g, "pg_column_is_updatable", {oid, int2, bool_}, bool_, f_column_is_updatable, true, S);
     add_fn(g, "pg_type_is_visible", {oid}, bool_, f_type_visible, true, S);
     add_fn(g, "format_type", {oid, int4}, text, f_format_type, false, S);
     add_fn(g, "to_regtype", {text}, regtype, f_to_regtype, true, S);

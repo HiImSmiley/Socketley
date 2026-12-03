@@ -1734,6 +1734,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         {
             if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::view)
                 continue;
+            std::vector<bool> view_cols;
+            if (r->k == relation_desc::kind::view && cx.view_updatable && !cx.view_updatable(r, view_cols))
+                view_cols.clear();
             int64_t pos = 0;
             for (const column_desc& c : r->columns)
             {
@@ -1776,7 +1779,10 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                t("pg_catalog"), t(type_name(ty)), t(identity ? "YES" : "NO"),
                                identity ? t(c.ident == column_desc::identity::always ? "ALWAYS" : "BY DEFAULT") : null,
                                t(c.generated_sql ? "ALWAYS" : "NEVER"), c.generated_sql ? t(*c.generated_sql) : null,
-                               t(r->k == relation_desc::kind::table ? "YES" : "NO")});
+                               t(r->k == relation_desc::kind::table || (pos <= static_cast<int64_t>(view_cols.size()) &&
+                                                                         view_cols[static_cast<size_t>(pos - 1)])
+                                     ? "YES"
+                                     : "NO")});
             }
         }
     }
@@ -1810,8 +1816,17 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     {
         for (const auto& r : cat.relations())
             if (r->k == relation_desc::kind::view)
-                out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name), t(r->view_sql), t("NONE"), t("NO"),
-                               t("NO"), t("NO"), t("NO"), t("NO")});
+            {
+                // is_updatable wants UPDATE and DELETE, is_insertable_into INSERT, as pg_relation_is_updatable counts.
+                std::vector<bool> cols;
+                const bool auto_updatable = cx.view_updatable && cx.view_updatable(r, cols);
+                const bool writable = auto_updatable && std::ranges::find(cols, true) != cols.end();
+                const char* check = r->check_option == relation_desc::check::local      ? "LOCAL"
+                                    : r->check_option == relation_desc::check::cascaded ? "CASCADED"
+                                                                                        : "NONE";
+                out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name), t(r->view_sql), t(check),
+                               t(writable ? "YES" : "NO"), t(writable ? "YES" : "NO"), t("NO"), t("NO"), t("NO")});
+            }
     }
     else if (name == "sequences")
     {

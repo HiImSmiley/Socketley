@@ -1174,7 +1174,8 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
 namespace
 {
 
-const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared_ptr<const relation_desc>& keep)
+const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared_ptr<const relation_desc>& keep,
+                                     bool views = false)
 {
     const relation_desc* r = nullptr;
     // The system catalogs are made from the descriptors and not changed by statements.
@@ -1204,7 +1205,7 @@ const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared
         b.fail("42P01", "relation \"" + n.last() + "\" does not exist", n.loc);
         return nullptr;
     }
-    if (r->k != relation_desc::kind::table)
+    if (r->k != relation_desc::kind::table && !(views && r->k == relation_desc::kind::view))
     {
         b.fail("42809", "cannot change relation \"" + r->name + "\"", n.loc);
         return nullptr;
@@ -1235,13 +1236,16 @@ bool binder::returning(const ast::returning_list& rl, query& q, scope& sc)
         if ((c && !c->fields.empty() && c->fields.back() == "*") || t.value->kind == ast::expr_kind::star)
         {
             const range_entry& re = q.rtable[q.result_rte];
-            for (size_t i = 0; i < re.names.size(); ++i)
-                if (!re.names[i].empty())
+            const std::vector<std::string>& names = visible_names(re);
+            for (size_t i = 0; i < names.size(); ++i)
+                if (!names[i].empty())
                 {
                     target_entry te;
-                    te.e = column_of(q, q.result_rte, static_cast<uint16_t>(i + 1), 0, t.loc);
-                    te.name = re.names[i];
-                    te.source_table = re.rel->id;
+                    te.e = visible_column(q, q.result_rte, static_cast<uint16_t>(i + 1), 0, t.loc);
+                    if (!te.e)
+                        return fail("0A000", "a view column holding a sub-select cannot be returned here", t.loc);
+                    te.name = names[i];
+                    te.source_table = re.through_view ? re.through_view->id : re.rel->id;
                     te.source_column = static_cast<int16_t>(i + 1);
                     q.returning.push_back(std::move(te));
                 }
@@ -1258,6 +1262,209 @@ bool binder::returning(const ast::returning_list& rl, query& q, scope& sc)
     return true;
 }
 
+bool binder::dml_target(const ast::qname& n, char verb, query& q, bound::expr_ptr& qual)
+{
+    std::shared_ptr<const relation_desc> rel;
+    const relation_desc* r = target_relation(*this, n, rel, true);
+    if (!r)
+        return false;
+    if (r->k == relation_desc::kind::table)
+    {
+        range_entry target;
+        target.t = range_entry::type::relation;
+        target.rel = rel;
+        relation_columns(*r, target);
+        q.rtable.push_back(std::move(target));
+        return true;
+    }
+    if (view_target(rel, q, qual, 0))
+        return true;
+    if (m_err.sqlstate == "55000" && m_err.message.empty())
+    {
+        // The view is not automatically updatable: the DETAIL says why, as Postgres' rewriter words it.
+        const std::string what = verb == 'i' ? "insert into" : verb == 'u' ? "update" : "delete from";
+        const std::string doing = verb == 'i' ? "inserting into" : verb == 'u' ? "updating" : "deleting from";
+        const std::string op = verb == 'i' ? "INSERT" : verb == 'u' ? "UPDATE" : "DELETE";
+        m_err.message = "cannot " + what + " view \"" + r->name + "\"";
+        m_err.hint = "To enable " + doing + " the view, provide an INSTEAD OF " + op + " trigger or an unconditional ON " +
+                     op + " DO INSTEAD rule.";
+        m_err.position = 0;
+    }
+    return false;
+}
+
+bool binder::view_target(const std::shared_ptr<const relation_desc>& v, query& q, bound::expr_ptr& qual, int depth,
+                         bool cascaded)
+{
+    const auto no = [&](const char* why) {
+        m_err = bind_error{"55000", "", why, "", 0};
+        return false;
+    };
+    auto stmts = std::make_shared<std::vector<ast::statement_ptr>>();
+    ast::parse_error pe;
+    if (depth > 64 || !ast::parse(v->view_sql, *stmts, pe) || stmts->size() != 1 ||
+        (*stmts)[0]->kind != ast::stmt_kind::select)
+        return fail("XX000", "the query of view \"" + v->name + "\" does not read: " + pe.message, 0);
+    const ast::select_stmt& s = *static_cast<const ast::select_statement&>(*(*stmts)[0]).select;
+    using T = ast::select_stmt::type;
+    if (s.t == T::set_op)
+        return no("Views containing UNION, INTERSECT, or EXCEPT are not automatically updatable.");
+    if (s.with)
+        return no("Views containing WITH are not automatically updatable.");
+    if (s.t == T::simple && s.dist != ast::select_stmt::distinct::none)
+        return no("Views containing DISTINCT are not automatically updatable.");
+    if (!s.group_by.empty())
+        return no("Views containing GROUP BY are not automatically updatable.");
+    if (s.having)
+        return no("Views containing HAVING are not automatically updatable.");
+    if (s.limit || s.offset)
+        return no("Views containing LIMIT or OFFSET are not automatically updatable.");
+    if (s.t != T::simple || s.from.size() != 1 || s.from[0]->kind != ast::from_kind::table)
+        return no("Views that do not select from a single table or view are not automatically updatable.");
+    const auto& from = static_cast<const ast::table_ref&>(*s.from[0]);
+    if (!from.sample_method.parts.empty())
+        return no("Views containing TABLESAMPLE are not automatically updatable.");
+    std::shared_ptr<const relation_desc> base;
+    {
+        ++view_depth;
+        const relation_desc* b = target_relation(*this, from.name, base, true);
+        --view_depth;
+        if (!b)
+        {
+            if (m_err.sqlstate != "42809")
+                return false;
+            return no("Views that do not select from a single table or view are not automatically updatable.");
+        }
+    }
+    if (base->k == relation_desc::kind::view)
+    {
+        if (!view_target(base, q, qual, depth + 1, cascaded || v->check_option == relation_desc::check::cascaded))
+            return false;
+    }
+    else
+    {
+        range_entry target;
+        target.t = range_entry::type::relation;
+        target.rel = base;
+        relation_columns(*base, target);
+        q.rtable.push_back(std::move(target));
+    }
+    range_entry& e = q.rtable[0];
+    e.alias = from.alias.present() ? from.alias.name : base->name;
+    const bool straight = !e.through_view;
+    if (from.alias.present())
+    {
+        std::vector<std::string>& names = e.through_view ? e.view_names : e.names;
+        for (size_t i = 0, j = 0; i < from.alias.columns.size() && j < names.size(); ++j)
+            if (!names[j].empty())
+                names[j] = from.alias.columns[i++];
+    }
+    // The view's columns and WHERE over the table's row, read with the view's owner's names.
+    scope inner;
+    inner.q = &q;
+    inner.names.push_back({0, true, true});
+    std::vector<bound::expr_ptr> cols;
+    std::vector<const ast::expr*> sources;
+    bound::expr_ptr where;
+    ++view_depth;
+    bool ok = true;
+    for (const ast::target& t : s.targets)
+    {
+        const auto* c = t.value->kind == ast::expr_kind::column ? static_cast<const ast::column_ref*>(t.value.get())
+                                                                 : nullptr;
+        if ((c && !c->fields.empty() && c->fields.back() == "*") || t.value->kind == ast::expr_kind::star)
+        {
+            const std::vector<std::string>& names = visible_names(e);
+            for (size_t i = 0; ok && i < names.size(); ++i)
+                if (!names[i].empty())
+                {
+                    ok = (cols.emplace_back(visible_column(q, 0, static_cast<uint16_t>(i + 1), 0, t.loc))) != nullptr;
+                    sources.push_back(nullptr);
+                }
+            continue;
+        }
+        bound::expr_ptr x;
+        ok = ok && expr(*t.value, inner, place::target, x);
+        if (ok && x->type.oid == types::unknown)
+            ok = coerce(x, {types::text, -1}, cast_context::implicit, t.loc);
+        if (ok)
+        {
+            cols.push_back(std::move(x));
+            sources.push_back(straight ? t.value.get() : nullptr);
+        }
+    }
+    if (ok && s.where)
+        ok = expr(*s.where, inner, place::where, where) && boolean(where, "WHERE", s.where->loc);
+    --view_depth;
+    if (!ok)
+        return false;
+    for (const bound::expr_ptr& x : cols)
+    {
+        const char* why = nullptr;
+        walk(*x, [&](bound::expr& n) {
+            if (n.k == bound::kind::aggregate)
+                why = "Views that return aggregate functions are not automatically updatable.";
+            else if (n.k == bound::kind::window)
+                why = "Views that return window functions are not automatically updatable.";
+            else if (n.k == bound::kind::call && static_cast<bound::call&>(n).func &&
+                     static_cast<bound::call&>(n).func->set_returning)
+                why = "Views that return set-returning functions are not automatically updatable.";
+        });
+        if (why)
+            return no(why);
+    }
+    std::vector<std::string> names;
+    for (const column_desc& c : v->columns)
+        if (!c.dropped)
+            names.push_back(c.name);
+    if (names.size() != cols.size())
+        return fail("XX000", "the query of view \"" + v->name + "\" does not give its columns", 0);
+    // Its own condition is the new row's to meet when it has a check option or one above it is CASCADED.
+    if (where && (cascaded || v->check_option != relation_desc::check::none))
+        q.view_checks.emplace_back(v->name, clone_shifted(*where, 0));
+    if (where)
+    {
+        if (qual)
+        {
+            auto a = make<bound::list>(bound::kind::and_);
+            a->type = {types::bool_, -1};
+            a->args.push_back(std::move(qual));
+            a->args.push_back(std::move(where));
+            qual = std::move(a);
+        }
+        else
+            qual = std::move(where);
+    }
+    if (!e.owner_view)
+        e.owner_view = v;
+    if (straight)
+        e.view_from_alias = e.alias;
+    e.through_view = v;
+    e.view_names = std::move(names);
+    e.view_exprs = std::move(cols);
+    e.view_sources = std::move(sources);
+    e.view_query = straight ? std::shared_ptr<const std::vector<ast::statement_ptr>>(std::move(stmts)) : nullptr;
+    return true;
+}
+
+const column_desc* binder::view_column(const range_entry& e, const std::string& name, char verb, ast::loc_t loc)
+{
+    for (size_t i = 0; i < e.view_names.size(); ++i)
+        if (e.view_names[i] == name)
+        {
+            const bound::expr& x = *e.view_exprs[i];
+            if (x.k == bound::kind::column && static_cast<const bound::column&>(x).levels_up == 0 &&
+                static_cast<const bound::column&>(x).rte == 0)
+                return &e.rel->columns[static_cast<const bound::column&>(x).attno - 1];
+            fail_detail("0A000", std::string(verb == 'i' ? "cannot insert into" : "cannot update") + " column \"" +
+                                     name + "\" of view \"" + e.through_view->name + "\"",
+                        0, "View columns that are not columns of their base relation are not updatable.");
+            return nullptr;
+        }
+    fail("42703", "column \"" + name + "\" of relation \"" + e.through_view->name + "\" does not exist", loc);
+    return nullptr;
+}
+
 bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out, const scope* cte_up)
 {
     auto q = std::make_unique<query>();
@@ -1268,20 +1475,39 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
     if (s.with && !with_clause(*s.with, sc, *q, !cte_up))
         return false;
     std::shared_ptr<const relation_desc> rel;
-    const relation_desc* r = target_relation(*this, s.table, rel);
-    if (!r)
+    bound::expr_ptr view_qual;
+    if (!dml_target(s.table, 'i', *q, view_qual))
         return false;
-    range_entry target;
-    target.t = range_entry::type::relation;
-    target.rel = rel;
-    target.alias = s.alias.empty() ? r->name : s.alias;
-    target.in_from = false;
-    target.required_rights = acl_insert;
-    relation_columns(*r, target);
+    const relation_desc* r = q->rtable[0].rel.get();
+    const std::shared_ptr<const relation_desc> view = q->rtable[0].through_view;
+    q->rtable[0].alias = s.alias.empty() ? (view ? view->name : r->name) : s.alias;
+    q->rtable[0].in_from = false;
+    q->rtable[0].required_rights = acl_insert;
     q->result_rte = 0;
-    q->rtable.push_back(std::move(target));
+    if (view && s.conflict)
+        return fail("0A000", "ON CONFLICT is not supported on a view", s.loc);
+    // A view's column that is no column of the table, reached by the values: refused as Postgres does.
+    constexpr uint16_t not_a_column = UINT16_MAX;
+    std::vector<std::string> implicit;
+    const auto view_columns_reached = [&]() {
+        for (size_t i = 0; i < q->insert_columns.size(); ++i)
+            if (q->insert_columns[i] == not_a_column)
+                return view_column(q->rtable[0], implicit[i], 'i', s.loc) != nullptr;
+        return true;
+    };
     // The columns given, or all live ones in order.
-    if (s.columns.empty())
+    if (s.columns.empty() && view)
+    {
+        for (const std::string& name : q->rtable[0].view_names)
+        {
+            const bound::expr& x = *q->rtable[0].view_exprs[implicit.size()];
+            implicit.push_back(name);
+            q->insert_columns.push_back(x.k == bound::kind::column && static_cast<const bound::column&>(x).levels_up == 0
+                                            ? static_cast<uint16_t>(static_cast<const bound::column&>(x).attno - 1)
+                                            : not_a_column);
+        }
+    }
+    else if (s.columns.empty())
     {
         for (size_t i = 0; i < r->columns.size(); ++i)
             if (!r->columns[i].dropped)
@@ -1295,7 +1521,14 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 return fail("0A000", "INSERT into an array element or a field of column \"" + c + "\" is not supported",
                             s.loc);
             int at = -1;
-            for (size_t i = 0; i < r->columns.size(); ++i)
+            if (view)
+            {
+                const column_desc* col = view_column(q->rtable[0], c, 'i', s.loc);
+                if (!col)
+                    return false;
+                at = col->attnum - 1;
+            }
+            for (size_t i = 0; !view && i < r->columns.size(); ++i)
                 if (!r->columns[i].dropped && r->columns[i].name == c)
                     at = static_cast<int>(i);
             if (at < 0)
@@ -1319,6 +1552,8 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             // Without a column list, fewer values fill the first columns and the rest take their defaults.
             if (s.columns.empty() && !s.source->values.empty() && s.source->values.front().size() < q->insert_columns.size())
                 q->insert_columns.resize(s.source->values.front().size());
+            if (!view_columns_reached())
+                return false;
             for (const auto& row : s.source->values)
             {
                 // At the row's opening parenthesis, as Postgres points at the list that differs.
@@ -1389,6 +1624,8 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 return fail("42601", "INSERT has more expressions than target columns", s.loc);
             if (s.columns.empty() && ts.size() < q->insert_columns.size())
                 q->insert_columns.resize(ts.size());
+            if (!view_columns_reached())
+                return false;
             if (ts.size() < q->insert_columns.size())
                 return fail("42601", "INSERT has more target columns than expressions", s.loc);
             for (size_t i = 0; i < ts.size(); ++i)
@@ -1582,9 +1819,13 @@ bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_de
                         c.value->loc);
         for (size_t k = 0; k < n; ++k)
         {
+            const column_desc* col_through = nullptr;
             const std::string& name = c.columns[k];
             const std::vector<ast::expr_ptr>& ind = c.indirection[k];
-            const column_desc* col = r.column(name);
+            const range_entry& target = sc.q->rtable[0];
+            if (target.through_view && !(col_through = view_column(target, name, 'u', c.loc)))
+                return false;
+            const column_desc* col = target.through_view ? col_through : r.column(name);
             if (!col)
                 return fail("42703", "column \"" + name + "\" of relation \"" + r.name + "\" does not exist", c.loc,
                             !ind.empty() && name == refname ? "SET target columns cannot be qualified with the relation name."
@@ -1778,17 +2019,13 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out,
     sc.cte_up = cte_up;
     if (s.with && !with_clause(*s.with, sc, *q, !cte_up))
         return false;
-    std::shared_ptr<const relation_desc> rel;
-    const relation_desc* r = target_relation(*this, s.table, rel);
-    if (!r)
+    bound::expr_ptr view_qual;
+    if (!dml_target(s.table, 'u', *q, view_qual))
         return false;
-    range_entry target;
-    target.t = range_entry::type::relation;
-    target.rel = rel;
-    target.alias = s.alias.empty() ? r->name : s.alias;
-    target.required_rights = acl_update;
-    relation_columns(*r, target);
-    q->rtable.push_back(std::move(target));
+    const relation_desc* r = q->rtable[0].rel.get();
+    q->rtable[0].alias = s.alias.empty() ? (q->rtable[0].through_view ? q->rtable[0].through_view->name : r->name)
+                                         : s.alias;
+    q->rtable[0].required_rights = acl_update;
     q->result_rte = 0;
     q->from.items.push_back(0);
     sc.names.push_back({0, true, true});
@@ -1810,6 +2047,17 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out,
             return false;
         q->rtable[0].required_rights |= acl_select;
     }
+    // Through a view, only the rows it shows.
+    if (view_qual && q->from.where)
+    {
+        auto a = make<bound::list>(bound::kind::and_);
+        a->type = {types::bool_, -1};
+        a->args.push_back(std::move(view_qual));
+        a->args.push_back(std::move(q->from.where));
+        q->from.where = std::move(a);
+    }
+    else if (view_qual)
+        q->from.where = std::move(view_qual);
     if (!s.returning.targets.empty())
     {
         q->rtable[0].required_rights |= acl_select;
@@ -1832,17 +2080,14 @@ bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out,
     sc.cte_up = cte_up;
     if (s.with && !with_clause(*s.with, sc, *q, !cte_up))
         return false;
-    std::shared_ptr<const relation_desc> rel;
-    const relation_desc* r = target_relation(*this, s.table, rel);
-    if (!r)
+    bound::expr_ptr view_qual;
+    if (!dml_target(s.table, 'd', *q, view_qual))
         return false;
-    range_entry target;
-    target.t = range_entry::type::relation;
-    target.rel = rel;
-    target.alias = s.alias.empty() ? r->name : s.alias;
-    target.required_rights = acl_delete;
-    relation_columns(*r, target);
-    q->rtable.push_back(std::move(target));
+    q->view_checks.clear();
+    const relation_desc* r = q->rtable[0].rel.get();
+    q->rtable[0].alias = s.alias.empty() ? (q->rtable[0].through_view ? q->rtable[0].through_view->name : r->name)
+                                         : s.alias;
+    q->rtable[0].required_rights = acl_delete;
     q->result_rte = 0;
     q->from.items.push_back(0);
     sc.names.push_back({0, true, true});
@@ -1862,6 +2107,17 @@ bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out,
             return false;
         q->rtable[0].required_rights |= acl_select;
     }
+    // Through a view, only the rows it shows.
+    if (view_qual && q->from.where)
+    {
+        auto a = make<bound::list>(bound::kind::and_);
+        a->type = {types::bool_, -1};
+        a->args.push_back(std::move(view_qual));
+        a->args.push_back(std::move(q->from.where));
+        q->from.where = std::move(a);
+    }
+    else if (view_qual)
+        q->from.where = std::move(view_qual);
     if (!s.returning.targets.empty())
     {
         q->rtable[0].required_rights |= acl_select;
@@ -1890,6 +2146,20 @@ bool binder::check_rights(const query& q, const principal& p)
     const catalog_view& cat = *m_cx.catalog;
     for (const range_entry& e : q.rtable)
     {
+        // Through a view: its rights are the statement's, and its owner's reach the table under it.
+        if (e.through_view && e.required_rights)
+        {
+            const relation_desc& v = *e.through_view;
+            if ((rights_of(cat, v.id, acl::object::table, v.owner, p) & e.required_rights) != e.required_rights)
+                return fail("42501", "permission denied for view " + v.name, 0);
+            const principal owner =
+                principal_of(role_catalog(cat, m_cx.global.get()), e.owner_view->owner, false, m_cx.accounts);
+            if (!owner.superuser &&
+                (rights_of(cat, e.rel->id, acl::object::table, e.rel->owner, owner) & e.required_rights) !=
+                    e.required_rights)
+                return fail("42501", "permission denied for table " + e.rel->name, 0);
+            continue;
+        }
         const relation_desc* rel = e.t == range_entry::type::relation ? e.rel.get() : e.view.get();
         // pg_authid holds the password verifiers: a superuser's alone.
         if (rel && rel->k == relation_desc::kind::system && rel->name == "pg_authid")
@@ -1926,6 +2196,26 @@ bool binder::check_rights(const query& q, const principal& p)
 }
 
 }   // namespace detail
+
+bool view_updatability(const std::shared_ptr<const relation_desc>& v, const bind_context& cx, std::vector<bool>& columns,
+                       std::string* why)
+{
+    bind_error err;
+    detail::binder b(cx, err);
+    query q;
+    bound::expr_ptr qual;
+    if (!b.view_target(v, q, qual, 0))
+    {
+        if (why)
+            *why = err.sqlstate == "55000" ? err.detail : err.message;
+        return false;
+    }
+    columns.clear();
+    for (const bound::expr_ptr& x : q.rtable[0].view_exprs)
+        columns.push_back(x->k == bound::kind::column && static_cast<const bound::column&>(*x).levels_up == 0);
+    return true;
+}
+
 
 namespace
 {

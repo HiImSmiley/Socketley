@@ -404,6 +404,9 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
             if (!t.checks[k].domain.empty())
                 e.fail(db_error{"23514", "value for domain " + t.checks[k].domain + " violates check constraint \"" +
                                              t.checks[k].name + "\""});
+            else if (!t.checks[k].view.empty())
+                e.fail(db_error{"44000", "new row violates check option for view \"" + t.checks[k].view + "\"",
+                                failing_row(t, r, e.cx.tz)});
             else
                 e.fail(db_error{"23514", "new row for relation \"" + t.relation + "\" violates check constraint \"" +
                                              t.checks[k].name + "\"", failing_row(t, r, e.cx.tz)});

@@ -979,6 +979,36 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
             out = reg_name(t, *args[0], cat.get(), system().search_path);
         return true;
     }
+    // INSERT (8), UPDATE (4) and DELETE (16) as Postgres' relation_is_updatable counts them: a table all three, an
+    // automatically updatable view DELETE and, with a column of its table, the other two.
+    if ((name == "pg_relation_is_updatable" || name == "pg_column_is_updatable") && args.size() >= 2 && args[0])
+    {
+        const oid id = static_cast<oid>(std::strtoul(args[0]->c_str(), nullptr, 10));
+        const int attnum = name == "pg_column_is_updatable" && args[1] ? std::atoi(args[1]->c_str()) : 0;
+        int events = 0;
+        bool column = false;
+        for (const auto& r : cat->relations())
+            if (r->id == id)
+            {
+                std::vector<bool> cols;
+                if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::system)
+                {
+                    events = 28;
+                    column = attnum > 0 && static_cast<size_t>(attnum) <= r->columns.size() &&
+                             !r->columns[static_cast<size_t>(attnum - 1)].dropped;
+                }
+                else if (r->k == relation_desc::kind::view && system().view_updatable &&
+                         system().view_updatable(r, cols))
+                {
+                    const bool any = std::ranges::find(cols, true) != cols.end();
+                    events = 16 | (any ? 12 : 0);
+                    // The view's attnums count its live columns, as the ones it was made with.
+                    column = attnum > 0 && static_cast<size_t>(attnum) <= cols.size() && cols[static_cast<size_t>(attnum - 1)];
+                }
+            }
+        out = name == "pg_relation_is_updatable" ? std::to_string(events) : column ? "t" : "f";
+        return true;
+    }
     if (name == "pg_get_viewdef" && !args.empty() && args[0])
     {
         out = view_definition(static_cast<oid>(std::strtoul(args[0]->c_str(), nullptr, 10)), *cat);
@@ -1545,6 +1575,12 @@ system_context db_session::system() const
         if (!bind_expression(sql, rel, bcx, std::nullopt, b, be, expression_kind::check))
             return std::nullopt;
         return b->type.oid;
+    };
+    cx.view_updatable = [this, cat](const std::shared_ptr<const relation_desc>& v, std::vector<bool>& columns) {
+        bind_context bcx = binding(*cat);
+        if (const schema_desc* sc = cat->schema(v->schema))
+            bcx.search_path.insert(bcx.search_path.begin(), sc->name);
+        return view_updatability(v, bcx, columns);
     };
     cx.cursors = [this] {
         std::vector<cursor_activity> out;

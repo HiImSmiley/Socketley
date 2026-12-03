@@ -885,7 +885,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             return false;
         filter = std::move(pr);
     }
-    const std::string on = " on " + r.name + (e.alias != r.name ? " " + e.alias : "");
+    const std::string& alias = e.through_view ? e.view_from_alias : e.alias;
+    const std::string on = " on " + r.name + (!alias.empty() && alias != r.name ? " " + alias : "");
     if (!best->idx)
     {
         auto s = make<scan_node>();
@@ -2776,7 +2777,23 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     auto m = make<modify_node>(k);
     if (!make_target(r, m->table))
         return false;
-    m->label = " on " + r.name + (target.alias != r.name ? " " + target.alias : "");
+    m->label = " on " + r.name + (target.alias != r.name && !target.through_view ? " " + target.alias : "");
+    // A view's WITH CHECK OPTION: its condition over the new row, after the table's own checks.
+    if (!q.view_checks.empty())
+    {
+        layout own;
+        for (size_t i = 0; i < r.columns.size(); ++i)
+            own.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+        for (const auto& [view, cond] : q.view_checks)
+        {
+            target_table::check ck;
+            if (!cond || !compile(*cond, own, ck.expr))
+                return fail("XX000", "the check option of view \"" + view + "\" does not compile");
+            ck.name = view;
+            ck.view = view;
+            m->table.checks.push_back(std::move(ck));
+        }
+    }
     // A row of the table as RETURNING, the recheck and ON CONFLICT read it: the target's columns at their places.
     layout row;
     for (size_t i = 0; i < r.columns.size(); ++i)

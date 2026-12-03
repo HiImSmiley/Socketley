@@ -592,6 +592,165 @@ bound::expr_ptr binder::column_of(const query& q, uint16_t rte, uint16_t attno, 
     return c;
 }
 
+// A copy of a target view's column expression, its columns moved `up` levels out; null where it holds what has no
+// copy (a sub-select, an aggregate), which the view's check has refused before.
+bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up)
+{
+    using K = bound::kind;
+    const auto c = [up](const bound::expr_ptr& x) -> bound::expr_ptr { return x ? clone_shifted(*x, up) : nullptr; };
+    const auto all = [&](const std::vector<bound::expr_ptr>& from, std::vector<bound::expr_ptr>& to) {
+        for (const auto& x : from)
+            if (!(to.emplace_back(c(x))))
+                return false;
+        return true;
+    };
+    bound::expr_ptr out;
+    bool ok = true;
+    switch (e.k)
+    {
+    case K::column:
+    {
+        const auto& f = static_cast<const bound::column&>(e);
+        auto n = std::make_unique<bound::column>();
+        n->rte = f.rte, n->attno = f.attno, n->levels_up = static_cast<uint16_t>(f.levels_up + up);
+        out = std::move(n);
+        break;
+    }
+    case K::constant:
+    {
+        const auto& f = static_cast<const bound::constant&>(e);
+        auto n = std::make_unique<bound::constant>();
+        n->null = f.null, n->text = f.text, n->explicit_cast = f.explicit_cast;
+        out = std::move(n);
+        break;
+    }
+    case K::param:
+    {
+        auto n = std::make_unique<bound::param>();
+        n->number = static_cast<const bound::param&>(e).number;
+        out = std::move(n);
+        break;
+    }
+    case K::call:
+    {
+        const auto& f = static_cast<const bound::call&>(e);
+        auto n = std::make_unique<bound::call>();
+        n->func = f.func, n->op = f.op, n->variadic_array = f.variadic_array, n->out_column = f.out_column;
+        ok = all(f.args, n->args);
+        out = std::move(n);
+        break;
+    }
+    case K::cast:
+    {
+        const auto& f = static_cast<const bound::cast&>(e);
+        auto n = std::make_unique<bound::cast>();
+        n->how = f.how, n->explicit_ = f.explicit_, n->arg = c(f.arg);
+        ok = n->arg != nullptr;
+        out = std::move(n);
+        break;
+    }
+    case K::and_: case K::or_: case K::not_: case K::coalesce: case K::nullif: case K::greatest: case K::least:
+    case K::array: case K::row:
+    {
+        const auto& f = static_cast<const bound::list&>(e);
+        auto n = std::make_unique<bound::list>(e.k);
+        n->names = f.names;
+        ok = all(f.args, n->args);
+        out = std::move(n);
+        break;
+    }
+    case K::case_:
+    {
+        const auto& f = static_cast<const bound::case_&>(e);
+        auto n = std::make_unique<bound::case_>();
+        for (const auto& [w, t] : f.whens)
+        {
+            n->whens.emplace_back(c(w), c(t));
+            ok = ok && n->whens.back().first && n->whens.back().second;
+        }
+        n->otherwise = c(f.otherwise);
+        ok = ok && (n->otherwise || !f.otherwise);
+        out = std::move(n);
+        break;
+    }
+    case K::null_test: case K::bool_test: case K::distinct:
+    {
+        const auto& f = static_cast<const bound::test&>(e);
+        auto n = std::make_unique<bound::test>(e.k);
+        n->arg = c(f.arg), n->other = c(f.other), n->cmp = f.cmp, n->negated = f.negated, n->w = f.w;
+        ok = (n->arg || !f.arg) && (n->other || !f.other);
+        out = std::move(n);
+        break;
+    }
+    case K::in_list: case K::any_all:
+    {
+        const auto& f = static_cast<const bound::quantified&>(e);
+        auto n = std::make_unique<bound::quantified>(e.k);
+        n->left = c(f.left), n->array = c(f.array), n->cmp = f.cmp, n->all = f.all;
+        ok = all(f.items, n->items) && (n->left || !f.left) && (n->array || !f.array);
+        out = std::move(n);
+        break;
+    }
+    case K::subscript:
+    {
+        const auto& f = static_cast<const bound::subscript&>(e);
+        auto n = std::make_unique<bound::subscript>();
+        n->base = c(f.base), n->slices = f.slices;
+        ok = n->base != nullptr;
+        for (const auto& [lo, hi] : f.ranges)
+        {
+            n->ranges.emplace_back(c(lo), c(hi));
+            ok = ok && (n->ranges.back().first || !lo) && (n->ranges.back().second || !hi);
+        }
+        out = std::move(n);
+        break;
+    }
+    case K::field:
+    {
+        const auto& f = static_cast<const bound::field&>(e);
+        auto n = std::make_unique<bound::field>();
+        n->base = c(f.base), n->attno = f.attno;
+        ok = n->base != nullptr;
+        out = std::move(n);
+        break;
+    }
+    case K::sublink: case K::aggregate: case K::window: case K::default_:
+        return nullptr;
+    }
+    if (!ok || !out)
+        return nullptr;
+    out->type = e.type;
+    return out;
+}
+
+bound::expr_ptr binder::visible_column(query& q, uint16_t rte, uint16_t attno, uint16_t levels_up, ast::loc_t loc)
+{
+    range_entry& r = q.rtable[rte];
+    if (!r.through_view)
+        return column_of(q, rte, attno, levels_up, loc);
+    bound::expr_ptr e = clone_shifted(*r.view_exprs[attno - 1], levels_up);
+    const ast::expr* src = attno <= r.view_sources.size() ? r.view_sources[attno - 1] : nullptr;
+    if (!e && levels_up == 0 && src)
+    {
+        // A sub-select has no copy: the view's expression is bound again over the table's row, under its FROM name.
+        std::shared_ptr<const relation_desc> view = std::move(r.through_view);
+        std::string alias = std::exchange(r.alias, r.view_from_alias);
+        scope inner;
+        inner.q = &q;
+        inner.names.push_back({rte, true, true});
+        ++view_depth;
+        const bool ok = expr(*src, inner, place::target, e);
+        --view_depth;
+        q.rtable[rte].through_view = std::move(view);
+        q.rtable[rte].alias = std::move(alias);
+        if (!ok)
+            e.reset();
+    }
+    if (e)
+        e->loc = loc;
+    return e;
+}
+
 bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::expr_ptr& out)
 {
     const std::vector<std::string>& f = c.fields;
@@ -630,8 +789,9 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
             }
             else if (!v.by_columns)
                 continue;
-            for (size_t i = 0; i < r.names.size(); ++i)
-                if (r.names[i] == col)
+            const std::vector<std::string>& names = visible_names(r);
+            for (size_t i = 0; i < names.size(); ++i)
+                if (names[i] == col)
                 {
                     if (found_rte >= 0 && !(found_rte == v.rte && found_att == static_cast<int>(i)))
                         return fail("42702", "column reference \"" + col + "\" is ambiguous", c.loc);
@@ -643,7 +803,10 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
         }
         if (found_rte >= 0)
         {
-            out = column_of(*s->q, static_cast<uint16_t>(found_rte), static_cast<uint16_t>(found_att + 1), level, c.loc);
+            out = visible_column(*s->q, static_cast<uint16_t>(found_rte), static_cast<uint16_t>(found_att + 1), level,
+                                 c.loc);
+            if (!out)
+                return fail("0A000", "a view column holding a sub-select cannot be read here", c.loc);
             if (level > 0)
                 sc.q->has_sublinks = true;
             (void)p;
@@ -656,7 +819,7 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
             for (const visible& v : s->names)
             {
                 const range_entry& r = s->q->rtable[v.rte];
-                if (r.t != range_entry::type::relation || !r.rel || r.proposed ||
+                if (r.t != range_entry::type::relation || !r.rel || r.proposed || r.through_view ||
                     (!rel.empty() ? !v.by_alias || r.alias != rel : !v.by_columns))
                     continue;
                 if (at >= 0 && at != v.rte)
@@ -716,11 +879,14 @@ bool binder::whole_row(scope& sc, const std::string& name, ast::loc_t loc, bound
                 continue;
             auto r = make<bound::list>(bound::kind::row);
             const range_entry& re = s->q->rtable[v.rte];
-            for (size_t i = 0; i < re.names.size(); ++i)
-                if (!re.names[i].empty())
+            const std::vector<std::string>& names = visible_names(re);
+            for (size_t i = 0; i < names.size(); ++i)
+                if (!names[i].empty())
                 {
-                    r->args.push_back(column_of(*s->q, v.rte, static_cast<uint16_t>(i + 1), level, loc));
-                    r->names.push_back(re.names[i]);
+                    r->args.push_back(visible_column(*s->q, v.rte, static_cast<uint16_t>(i + 1), level, loc));
+                    if (!r->args.back())
+                        return fail("0A000", "a view column holding a sub-select cannot be read here", loc);
+                    r->names.push_back(names[i]);
                 }
             r->type = {types::record, -1};
             r->loc = loc;

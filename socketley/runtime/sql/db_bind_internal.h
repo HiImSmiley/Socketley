@@ -26,6 +26,10 @@ struct visible
 };
 
 // A query being bound and the queries around it, for correlated references.
+// A copy of a bound expression with its columns `up` levels further out; null for one holding a sub-select or an
+// aggregate, which have no copy.
+bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up);
+
 struct scope
 {
     query* q{nullptr};
@@ -43,6 +47,13 @@ public:
     // ── statements (db_bind.cpp) ─────────────────────────────────────────────
     bool select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
     // A change; `cte_up` is the level whose WITH it is part of, where it looks for the names of WITH queries.
+    // The target of INSERT ('i'), UPDATE ('u') or DELETE ('d') as range entry 0 of q: a table, or an automatically
+    // updatable view over one with its WHERE in `qual` (Postgres' rewriteTargetView).
+    bool dml_target(const ast::qname& n, char verb, query& q, bound::expr_ptr& qual);
+    bool view_target(const std::shared_ptr<const relation_desc>& v, query& q, bound::expr_ptr& qual, int depth,
+                     bool cascaded = false);
+    // The table column a target view's column is, or null after failing as Postgres does for one that is not.
+    const column_desc* view_column(const range_entry& e, const std::string& name, char verb, ast::loc_t loc);
     bool insert(const ast::insert_statement& s, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
     bool update(const ast::update_statement& s, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
     bool remove(const ast::delete_statement& s, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
@@ -111,6 +122,12 @@ private:
     bool sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr_ptr& out);
     // The column `name` of `rte` in `q` as an expression; a join's merged column made from its sides.
     bound::expr_ptr column_of(const query& q, uint16_t rte, uint16_t attno, uint16_t levels_up, ast::loc_t loc);
+    // A column of a range entry as the query sees it: through a target view, that column's expression over the row.
+    bound::expr_ptr visible_column(query& q, uint16_t rte, uint16_t attno, uint16_t levels_up, ast::loc_t loc);
+    const std::vector<std::string>& visible_names(const range_entry& r) const
+    {
+        return r.through_view ? r.view_names : r.names;
+    }
 
     const bind_context& m_cx;
     bind_error& m_err;

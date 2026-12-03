@@ -477,6 +477,7 @@ struct target_table
         program expr;
         std::string name;
         std::string domain;                           // a domain's CHECK over its column, named in the message
+        std::string view;                             // a view's WITH CHECK OPTION, named in the message
     };
     std::vector<check> checks;
     std::vector<std::string> domain_not_null;         // per column, its domain's name when the domain is NOT NULL

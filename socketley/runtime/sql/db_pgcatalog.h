@@ -59,6 +59,8 @@ struct system_context
     // The type of a stored expression of `rel` (an index expression's, for its operator class), none where it binds not.
     std::function<std::optional<type_oid>(const std::shared_ptr<const relation_desc>& rel, const std::string& sql)>
         expr_type;
+    // Whether a view is automatically updatable, and which of its columns are (db_bind's view_updatability).
+    std::function<bool(const std::shared_ptr<const relation_desc>& view, std::vector<bool>& columns)> view_updatable;
 };
 
 using system_row = std::vector<std::optional<std::string>>;

@@ -164,6 +164,7 @@ struct relation_desc
     std::vector<constraint_desc> constraints;
     std::optional<sequence_desc> sequence;
     std::string view_sql;                   // a view's query, as deparsed (sql_deparse)
+    enum class check : uint8_t { none, local, cascaded } check_option{check::none};   // a view's WITH CHECK OPTION
     bool temporary{false};
     // ALTER TABLE ... DISABLE TRIGGER ALL: its foreign keys go unchecked, as Postgres' RI triggers on it then are.
     bool triggers_disabled{false};

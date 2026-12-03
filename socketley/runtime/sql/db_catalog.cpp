@@ -146,7 +146,7 @@ std::string encode(const relation_desc& d)
     writer w;
     // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
     // indexes' NULLS order and options, the foreign keys' SET columns.
-    w.u(4);
+    w.u(5);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -232,6 +232,7 @@ std::string encode(const relation_desc& d)
         w.list(x.options, [&](const std::string& o) { w.s(o); });
     });
     w.list(d.constraints, [&](const constraint_desc& c) { w.list(c.set_columns, [&](int16_t x) { w.i(x); }); });
+    w.u(static_cast<uint8_t>(d.check_option));
     return w.out;
 }
 
@@ -239,7 +240,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 4)
+    if (version < 1 || version > 5)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -368,6 +369,13 @@ bool decode(std::string_view row, relation_desc& d)
             for (int16_t& x : c.set_columns)
                 x = static_cast<int16_t>(r.i());
         }
+    }
+    if (version >= 5)
+    {
+        const uint64_t c = r.u();
+        if (c > 2)
+            return false;
+        d.check_option = static_cast<relation_desc::check>(c);
     }
     return r.ok && r.at == row.size();
 }

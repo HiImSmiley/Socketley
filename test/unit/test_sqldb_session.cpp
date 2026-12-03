@@ -2206,6 +2206,66 @@ TEST_CASE("an enum's change rolled back, to the transaction's start or to a save
     CHECK(f.run(s, "CREATE TYPE pt AS (a int)").state == "0A000");
 }
 
+TEST_CASE("INSERT, UPDATE and DELETE through an automatically updatable view, its CHECK OPTION and what reports it")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE t (id int PRIMARY KEY, a int, b text DEFAULT 'dflt', hidden int DEFAULT 5)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE o (id int, note text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (1, 1, 'one', 0), (2, 20, 'two', 0), (3, 30, 'three', 0)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO o VALUES (2, 'x'), (3, 'y')").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW lo AS SELECT id, a, b FROM t WHERE a > 10").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW hi_local AS SELECT id, a FROM lo WHERE a < 100 WITH LOCAL CHECK OPTION").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW hi_casc AS SELECT id, a FROM lo WHERE a < 100 WITH CASCADED CHECK OPTION").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW ren (k, val) AS SELECT id, a FROM t").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW sub AS SELECT id, (SELECT count(*) FROM o WHERE o.id = t.id) AS n, a FROM t").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW grp AS SELECT a, count(*) FROM t GROUP BY a").state.empty());
+    auto r = f.run(s, "CREATE VIEW bad AS SELECT DISTINCT a FROM t WITH CHECK OPTION");
+    CHECK(r.state == "0A000");
+    CHECK(r.detail == "WITH CHECK OPTION is supported only on automatically updatable views");
+    // The rows a view shows are the ones its UPDATE and DELETE reach; an INSERT fills the rest with the defaults.
+    CHECK(f.run(s, "UPDATE lo SET b = lo.b || o.note FROM o WHERE o.id = lo.id RETURNING lo.*, o.note").rows ==
+          rows{{"2", "20", "twox", "x"}, {"3", "30", "threey", "y"}});
+    CHECK(f.run(s, "UPDATE lo SET b = 'never' WHERE id = 1").state.empty());
+    CHECK(f.run(s, "INSERT INTO lo (id) VALUES (30) RETURNING *").rows == rows{{"30", "<null>", "dflt"}});
+    CHECK(f.run(s, "DELETE FROM lo WHERE id = 3 RETURNING *").rows == rows{{"3", "30", "threey"}});
+    CHECK(f.run(s, "UPDATE ren SET val = val + 1 WHERE k = 1 RETURNING k, val, ren").rows == rows{{"1", "2", "(1,2)"}});
+    CHECK(f.run(s, "UPDATE ren SET hidden = 1").state == "42703");
+    CHECK(f.run(s, "SELECT hidden FROM ren").state == "42703");
+    CHECK(f.run(s, "UPDATE sub SET a = a + n WHERE id = 2 RETURNING *").rows == rows{{"2", "1", "21"}});
+    r = f.run(s, "UPDATE sub SET n = 1");
+    CHECK(r.state == "0A000");
+    CHECK(r.detail == "cannot update column \"n\" of view \"sub\"");
+    CHECK(f.run(s, "INSERT INTO sub VALUES (40, 0, 4)").state == "0A000");
+    CHECK(f.run(s, "INSERT INTO sub (id, a) VALUES (20, 20) RETURNING id, n, a").rows == rows{{"20", "0", "20"}});
+    r = f.run(s, "INSERT INTO grp VALUES (1, 1)");
+    CHECK(r.state == "55000");
+    CHECK(r.detail == "cannot insert into view \"grp\"");
+    // LOCAL checks the view's own condition and those of views below with their own option; CASCADED all below it.
+    CHECK(f.run(s, "INSERT INTO hi_local VALUES (10, 5)").state.empty());
+    r = f.run(s, "INSERT INTO hi_casc VALUES (11, 5)");
+    CHECK(r.state == "44000");
+    CHECK(r.detail == "new row violates check option for view \"lo\"");
+    r = f.run(s, "INSERT INTO hi_local VALUES (12, 500)");
+    CHECK(r.state == "44000");
+    CHECK(r.detail == "new row violates check option for view \"hi_local\"");
+    CHECK(f.run(s, "UPDATE hi_casc SET a = 200 WHERE id = 2").state == "44000");
+    CHECK(f.run(s, "SELECT id, a, b, hidden FROM t ORDER BY id").rows ==
+          rows{{"1", "2", "one", "0"}, {"2", "21", "twox", "0"}, {"10", "5", "dflt", "5"}, {"20", "20", "dflt", "5"},
+               {"30", "<null>", "dflt", "5"}});
+    CHECK(f.run(s, "SELECT table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views "
+                   "WHERE table_schema = 'public' ORDER BY 1").rows ==
+          rows{{"grp", "NONE", "NO", "NO"}, {"hi_casc", "CASCADED", "YES", "YES"}, {"hi_local", "LOCAL", "YES", "YES"},
+               {"lo", "NONE", "YES", "YES"}, {"ren", "NONE", "YES", "YES"}, {"sub", "NONE", "YES", "YES"}});
+    CHECK(f.run(s, "SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = 'sub' "
+                   "ORDER BY ordinal_position").rows == rows{{"id", "YES"}, {"n", "NO"}, {"a", "YES"}});
+    CHECK(f.run(s, "SELECT pg_relation_is_updatable('lo'::regclass, false), pg_relation_is_updatable('grp'::regclass, "
+                   "false), pg_relation_is_updatable('t'::regclass, false), pg_column_is_updatable('sub'::regclass, "
+                   "2::smallint, false), pg_column_is_updatable('sub'::regclass, 3::smallint, false)").rows ==
+          rows{{"28", "0", "28", "f", "t"}});
+}
+
 TEST_CASE("row constructors compare pair by pair, IN a list of rows too, with Postgres' NULL answers")
 {
     using rows = std::vector<std::vector<std::string>>;

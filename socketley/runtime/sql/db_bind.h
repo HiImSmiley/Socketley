@@ -226,6 +226,16 @@ struct range_entry
     uint32_t required_rights{0};             // the ACL bits the query needs on it, checked at bind
     // subquery: the view it expands, whose SELECT the reader needs and whose owner's rights its query runs with
     std::shared_ptr<const relation_desc> view;
+    // relation, the target of INSERT/UPDATE/DELETE through an automatically updatable view: that view, whose rights
+    // the statement needs while its owner's reach the table, and its columns as expressions over the table's row.
+    std::shared_ptr<const relation_desc> through_view;
+    std::shared_ptr<const relation_desc> owner_view;   // the view directly over the table, whose owner needs its rights
+    std::vector<std::string> view_names;
+    std::vector<bound::expr_ptr> view_exprs;
+    std::string view_from_alias;             // the table's name in the view's FROM, as EXPLAIN shows the scan
+    // A view straight over the table: its parsed query, and per column the expression a sub-select is bound from again.
+    std::shared_ptr<const std::vector<ast::statement_ptr>> view_query;
+    std::vector<const ast::expr*> view_sources;
 };
 
 // The join tree: the FROM list's top-level items (cross-joined) and WHERE.
@@ -302,6 +312,8 @@ struct query
     std::vector<std::pair<uint16_t, bound::expr_ptr>> set;   // update: column (0-based) and value
     std::optional<conflict_clause> on_conflict;
     std::vector<target_entry> returning;
+    // INSERT/UPDATE through a view WITH CHECK OPTION: each such view's condition over the new row, by the view's name.
+    std::vector<std::pair<std::string, bound::expr_ptr>> view_checks;
     // FOR UPDATE/SHARE: the range entries locked and how
     struct lock
     {
@@ -360,6 +372,10 @@ enum class expression_kind : uint8_t { check, column_default, index_expression, 
 
 // An expression kept as text in the catalog (a column's DEFAULT, a CHECK, an index's WHERE) bound over `rel`'s columns
 // as range entry 0, made `want` by an assignment cast when `want` is given.
+// Whether a view is automatically updatable, as INSERT, UPDATE and DELETE through it find it, with per column whether
+// it is a column of the table under it (pg_relation_is_updatable, information_schema's is_updatable).
+bool view_updatability(const std::shared_ptr<const relation_desc>& v, const bind_context& cx, std::vector<bool>& columns,
+                       std::string* why = nullptr);
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err,
                      expression_kind kind = expression_kind::check);

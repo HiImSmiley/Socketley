@@ -1677,6 +1677,16 @@ bool ddl::create_view(const ast::create_view_statement& s)
     r.id = old ? old->id : m_env.new_oid();
     r.temporary = temp;
     r.view_sql = ast::to_sql(*s.query);
+    r.check_option = s.check_option == ast::create_view_statement::check::local      ? relation_desc::check::local
+                     : s.check_option == ast::create_view_statement::check::cascaded ? relation_desc::check::cascaded
+                                                                                     : relation_desc::check::none;
+    for (const ast::option& o : s.with)
+        if (o.name == "check_option")
+        {
+            if (o.value != "local" && o.value != "cascaded")
+                return fail("22023", "invalid value for enum option \"check_option\": " + o.value, s.loc);
+            r.check_option = o.value == "local" ? relation_desc::check::local : relation_desc::check::cascaded;
+        }
     size_t i = 0;
     for (const target_entry& t : q->targets)
     {
@@ -1706,6 +1716,15 @@ bool ddl::create_view(const ast::create_view_statement& s)
             if (old->columns[k].type.oid != r.columns[k].type.oid)
                 return fail("42P16", "cannot change data type of view column \"" + old->columns[k].name + "\"", s.loc);
         }
+    }
+    // A check option needs a view that INSERT and UPDATE reach the table through.
+    if (r.check_option != relation_desc::check::none)
+    {
+        std::vector<bool> cols;
+        std::string why;
+        if (!view_updatability(std::make_shared<const relation_desc>(r), m_cx, cols, &why))
+            return fail("0A000", "WITH CHECK OPTION is supported only on automatically updatable views\nHINT:  " + why,
+                        s.loc);
     }
     put(r);
     m_out.view = m_cur;
