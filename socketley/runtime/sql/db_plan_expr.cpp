@@ -172,6 +172,8 @@ bool compiler::expr(const bound::expr& e, reg& out)
         reg r;
         if (!expr(*c.arg, r))
             return false;
+        if (c.domain)
+            return domain_check(c, r, out);
         instruction i;
         i.op = opcode::cast;
         i.b = r;
@@ -547,12 +549,46 @@ reg compiler::binary(opcode op, reg a, reg b, type_ref t, type_ref operand)
     return emit(std::move(i));
 }
 
+bool compiler::domain_check(const bound::cast& c, reg value, reg& out)
+{
+    auto d = std::make_shared<domain_program>();
+    d->name = c.domain->name;
+    d->not_null = c.domain->not_null;
+    d->elements = c.domain_elements;
+    d->position = c.domain_position;
+    const type_info* ti = type_of(c.type.oid);
+    d->base = c.domain_elements && ti && ti->element ? type_ref{ti->element, -1} : c.type;
+    layout one;
+    one.cols[{0, 1}] = 0;
+    for (const auto& [name, check] : c.domain->checks)
+    {
+        program p;
+        compiler sub(p, one, m_tz, m_err, nullptr);
+        reg r;
+        if (!sub.expr(*check, r))
+            return false;
+        p.result = r;
+        p.type = {types::bool_, -1};
+        d->checks.emplace_back(name, std::move(p));
+    }
+    m_p.domains.push_back(std::move(d));
+    instruction i;
+    i.op = opcode::domain_check;
+    i.b = value;
+    i.c = static_cast<uint32_t>(m_p.domains.size() - 1);
+    i.a = new_reg(c.type);
+    i.type = c.type;
+    out = emit(std::move(i));
+    return true;
+}
+
 bool compiler::null_constant(const bound::expr& e)
 {
     switch (e.k)
     {
     case bound::kind::constant: return static_cast<const bound::constant&>(e).null;
-    case bound::kind::cast: return null_constant(*static_cast<const bound::cast&>(e).arg);
+    case bound::kind::cast:
+        return !static_cast<const bound::cast&>(e).domain && null_constant(*static_cast<const bound::cast&>(e).arg);
     case bound::kind::call:
     {
         // Folded from the bottom up, as Postgres folds: a strict call over a NULL constant is one.

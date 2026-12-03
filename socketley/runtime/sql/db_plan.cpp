@@ -301,6 +301,9 @@ bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<targ
         auto x = std::make_unique<bound::cast>();
         x->how = c.how;
         x->explicit_ = c.explicit_;
+        x->domain = c.domain;
+        x->domain_elements = c.domain_elements;
+        x->domain_position = c.domain_position;
         if (!one(c.arg, x->arg))
             return nullptr;
         out = std::move(x);
@@ -558,7 +561,7 @@ private:
         if (c.default_sql || !c.domain || !m_o.bind || !m_o.bind->catalog)
             return c.default_sql;
         const domain_desc* d = m_o.bind->catalog->domain(c.domain);
-        return d ? d->default_sql : none;
+        return d && d->base.oid == c.type.oid ? d->default_sql : none;
     }
     // The NOT NULL and CHECKs of the domains of `r`'s columns, held by `t` over its row.
     bool domain_targets(const relation_desc& r, target_table& t);
@@ -2566,10 +2569,46 @@ bool planner::domain_targets(const relation_desc& r, target_table& t)
         const domain_desc* d = c.domain && !c.dropped ? cat->domain(c.domain) : nullptr;
         if (!d)
             continue;
-        if (d->not_null)
-            t.domain_not_null[i] = d->name;
         layout row;
         row.cols[{0, 1}] = static_cast<uint16_t>(i);
+        if (d->base.oid != c.type.oid)
+        {
+            // An array of the domain: each element held to it by a domain cast, which fails itself.
+            std::shared_ptr<const bound::domain_rule> rule;
+            bind_error be;
+            if (!domain_rule_of(*d, *m_o.bind, rule, be))
+                return fail(be.sqlstate, be.message);
+            if (!rule)
+                continue;
+            auto col = std::make_unique<bound::column>();
+            col->attno = 1;
+            col->type = c.type;
+            auto cast = std::make_unique<bound::cast>();
+            cast->type = c.type;
+            cast->explicit_ = true;
+            cast->domain = std::move(rule);
+            cast->domain_elements = true;
+            cast->arg = std::move(col);
+            auto is_null = std::make_unique<bound::test>(bound::kind::null_test);
+            is_null->type = {types::bool_, -1};
+            is_null->arg = std::move(cast);
+            auto yes = std::make_unique<bound::constant>();
+            yes->type = {types::bool_, -1};
+            yes->text = "true";
+            bound::list either(bound::kind::or_);
+            either.type = {types::bool_, -1};
+            either.args.push_back(std::move(is_null));
+            either.args.push_back(std::move(yes));
+            target_table::check ck;
+            if (!compile(either, row, ck.expr))
+                return false;
+            ck.name = d->name;
+            ck.domain = d->name;
+            t.checks.push_back(std::move(ck));
+            continue;
+        }
+        if (d->not_null)
+            t.domain_not_null[i] = d->name;
         for (const domain_desc::check& k : d->checks)
         {
             bound::expr_ptr e;
@@ -2766,7 +2805,7 @@ bool planner::plan_changes(const query& q)
         m_root.subplans.push_back(std::move(m));
         const auto at = static_cast<uint32_t>(m_root.subplans.size() - 1);
         m_ctes.emplace(std::make_pair(&q, static_cast<int>(i)), at);
-        m_root.first.push_back(at);
+        (q.ctes[i].references ? m_root.first : m_root.after).push_back(at);
     }
     return true;
 }
@@ -2777,6 +2816,7 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     const relation_desc& r = *target.rel;
     if (r.k != relation_desc::kind::table)
         return fail("42809", "cannot change relation \"" + r.name + "\"");
+    (r.temporary ? m_root.writes_temp : m_root.writes) = true;
     const node_kind k = q.cmd == query::command::insert   ? node_kind::insert
                         : q.cmd == query::command::update ? node_kind::update
                                                           : node_kind::delete_;
@@ -3011,7 +3051,7 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
         src->names.push_back(c.name);
         row.cols[{0, static_cast<uint16_t>(cols[i] + 1)}] = static_cast<uint16_t>(i);
         const domain_desc* d = c.domain && m_o.bind && m_o.bind->catalog ? m_o.bind->catalog->domain(c.domain) : nullptr;
-        src->domain_not_null.push_back(d && d->not_null ? d->name : std::string());
+        src->domain_not_null.push_back(d && d->not_null && d->base.oid == c.type.oid ? d->name : std::string());
     }
     // FORCE_NOT_NULL and FORCE_NULL name columns of the data, as Postgres checks them.
     const auto per_column = [&](const std::vector<std::string>& names, std::vector<bool>& into, const char* what,
@@ -3593,6 +3633,7 @@ bool make_copy_plan(const relation_desc& r, const std::vector<uint16_t>& columns
     if (!p.copy_from(r, columns, opts, where, out.root))
         return false;
     out.tag = "COPY";
+    out.writes = !r.temporary;
     detail::cost_of(*out.root);
     return true;
 }

@@ -250,6 +250,7 @@ private:
     principal who(const catalog_view& cat) const;
     // Whether the current role holds any of `any_of` on sequence `r`; false with 42501.
     bool sequence_right(const catalog_view& cat, const relation_desc& r, uint32_t any_of, db_error& err) const;
+    bool sequence_writable(const relation_desc& r, const char* what, db_error& err) const;
     // The settings ALTER ROLE ... SET gave who signed in, once, before its first statement.
     void apply_role_settings();
     bool m_role_settings_done{false};

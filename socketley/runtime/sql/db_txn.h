@@ -172,7 +172,10 @@ public:
     // ── reading ──────────────────────────────────────────────────────────────
     // The row under `key` as this transaction sees it: step::row with `row`, end, wait (then `ready`), or error, which
     // read_error() then names.
-    step get(tree_id t, std::string_view key, std::string& row, std::function<void()> ready);
+    // `as_of_statement`: a query's own read, which leaves out what this statement changed while statement_view() is
+    // on.
+    step get(tree_id t, std::string_view key, std::string& row, std::function<void()> ready,
+             bool as_of_statement = false);
     // The store's own word on a failed read (a page another shard holds, a damaged one) where it has one.
     const db_error& read_error() const
     {
@@ -183,7 +186,23 @@ public:
         return m_read_error;
     }
     // `stop` bounds the far end (exclusive forward, inclusive in reverse); empty for none.
-    std::unique_ptr<txn_cursor> scan(tree_id t, std::string_view from, bool reverse, std::string_view stop = {});
+    std::unique_ptr<txn_cursor> scan(tree_id t, std::string_view from, bool reverse, std::string_view stop = {},
+                                     bool as_of_statement = false);
+    // A statement with a change in WITH: its parts read the rows as they were when it began, as under Postgres' one
+    // command id for them all; on until the statement ends or fails.
+    void statement_view(bool on)
+    {
+        m_stmt_view = on;
+        m_before.clear();
+    }
+    // A plan that changes only temporary tables was let through a read-only transaction, as Postgres lets it.
+    void writes_checked() { m_writes_checked = true; }
+    // A row the statement under statement_view() changed already, which a later part of it leaves alone.
+    bool changed_in_statement(tree_id t, std::string_view key) const
+    {
+        const auto tr = m_before.find(t);
+        return tr != m_before.end() && tr->second.find(key) != tr->second.end();
+    }
 
     // ── locking and writing ──────────────────────────────────────────────────
     // Locks a row the statement found, for FOR UPDATE/SHARE or before it changes or deletes it.
@@ -314,6 +333,10 @@ private:
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
     uint64_t m_bytes{0};
+    // Under statement_view(): each key's own version before the statement first wrote it (null: none of its own).
+    bool m_stmt_view{false};
+    bool m_writes_checked{false};
+    std::map<tree_id, std::map<std::string, std::optional<std::optional<std::string>>, std::less<>>> m_before;
 };
 
 }   // namespace socketley::sql::db

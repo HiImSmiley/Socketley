@@ -95,7 +95,11 @@ public:
     bool regnamespace_oid(std::string& text, ast::loc_t loc);
     void note_param(const bound::expr& e);
     // A domain's name is its base type here; `domain`, when given, is set to the domain's OID (0 for none).
-    bool type_of_name(const ast::type_name& t, type_ref& out, oid* domain = nullptr);
+    // `array_domain`, when given, is set to the domain of an array of one (d[]), which `domain` leaves at 0.
+    bool type_of_name(const ast::type_name& t, type_ref& out, oid* domain = nullptr, oid* array_domain = nullptr);
+    // `e` held to domain `d`'s constraints (each element's with `elements`), as Postgres' CoerceToDomain; a domain
+    // without any leaves it as it is.
+    bool domain_cast(bound::expr_ptr& e, oid d, bool elements, ast::loc_t loc, uint32_t position = 0);
     // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).
     const func_info* ordering(type_oid t, std::string_view op, ast::loc_t loc);
     const func_info* equality(type_oid t, ast::loc_t loc);

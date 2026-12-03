@@ -491,7 +491,12 @@ bool ddl::column_type(const ast::type_name& t, type_ref& out, bool& serial, type
             return true;
         }
     }
-    return m_binder.type_of_name(t, out, domain);
+    oid array_domain = 0;
+    if (!m_binder.type_of_name(t, out, domain, domain ? &array_domain : nullptr))
+        return false;
+    if (domain && array_domain)
+        *domain = array_domain;   // an array of the domain: `out` is the base type's array
+    return true;
 }
 
 bool ddl::check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e)
@@ -1099,6 +1104,10 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             return false;
         if (ref->k != relation_desc::kind::table)
             return fail("42809", "referenced relation \"" + ref->name + "\" is not a table", c.loc);
+        // Neither side may outlive the other, as in Postgres: a read-only transaction then writes only temporary rows.
+        if (r.temporary != ref->temporary)
+            return fail("42P16", r.temporary ? "constraints on temporary tables may reference only temporary tables"
+                                             : "constraints on permanent tables may reference only permanent tables");
         // ON DELETE SET NULL (a): each column one of the key's, as transformFkeyCheckAttrs requires.
         for (const std::string& n : c.on_delete_columns)
         {
@@ -2349,9 +2358,15 @@ bool ddl::alter_domain(const ast::alter_domain_statement& s)
         return std::find_if(d.checks.begin(), d.checks.end(), [&](const domain_desc::check& c) { return c.name == n; });
     };
     // A new NOT NULL or CHECK holds for the rows there are: each column of the domain is checked, as a table's is.
+    bool array_users = false;
     const auto validate = [&](bool not_null, const std::string& check_sql) {
         for (const auto& [r, c] : users)
         {
+            if (c->type.oid != d.base.oid)
+            {
+                array_users = true;
+                continue;
+            }
             ddl_effect::validation v;
             v.table = std::make_shared<relation_desc>(*r);
             v.k = not_null ? ddl_effect::validation::kind::domain_not_null : ddl_effect::validation::kind::domain_check;
@@ -2485,6 +2500,10 @@ bool ddl::alter_domain(const ast::alter_domain_statement& s)
             d.owner = s.owner->name;
         break;
     }
+    if (array_users)
+        return fail("0A000", "a new constraint of domain \"" + d.name +
+                                 "\" is not checked against the arrays of it a table holds; it is refused while one does",
+                    s.loc);
     std::vector<catalog_change> ch;
     catalog::put_domain(d, ch);
     apply(std::move(ch));

@@ -177,6 +177,7 @@ db_error txn::fail(std::string sqlstate, std::string message)
 // Postgres undoes the failed (sub)transaction at the error, not at ROLLBACK: its changes and locks go at once.
 void txn::abort_level()
 {
+    statement_view(false);
     layer& top = m_layers.back();
     m_bytes -= top.bytes;
     top.rows.clear();
@@ -211,7 +212,7 @@ db_error txn::writable()
 {
     if (db_error e = usable())
         return e;
-    if (m_opt.read_only)
+    if (m_opt.read_only && !m_writes_checked)
         return fail("25006", "cannot execute a write in a read-only transaction");
     if (m_mgr.mirror())
         return fail(std::string(needs_owner_state), "a write");
@@ -256,6 +257,8 @@ db_error txn::statement_begin()
 
 void txn::statement_end()
 {
+    statement_view(false);
+    m_writes_checked = false;
     if (m_opt.level == isolation::read_committed)
         drop_snapshot();
 }
@@ -290,7 +293,7 @@ bool txn::dropped(tree_id t) const
     return false;
 }
 
-step txn::get(tree_id t, std::string_view key, std::string& row, std::function<void()> ready)
+step txn::get(tree_id t, std::string_view key, std::string& row, std::function<void()> ready, bool as_of_statement)
 {
     if (db_error e = usable())
     {
@@ -299,7 +302,19 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
     }
     if (dropped(t))
         return step::end;
-    if (const auto* o = own(t, key))
+    const std::optional<std::optional<std::string>>* before = nullptr;
+    if (as_of_statement && m_stmt_view)
+        if (const auto tr = m_before.find(t); tr != m_before.end())
+            if (const auto k = tr->second.find(key); k != tr->second.end())
+                before = &k->second;
+    if (before && *before)
+    {
+        if (!**before)
+            return step::end;
+        row = ***before;
+        return step::row;
+    }
+    if (const auto* o = before ? nullptr : own(t, key))
     {
         if (!*o)
             return step::end;
@@ -315,7 +330,8 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
     return st;
 }
 
-std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool reverse, std::string_view stop)
+std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool reverse, std::string_view stop,
+                                      bool as_of_statement)
 {
     auto c = std::make_unique<txn_cursor>();
     c->m_reverse = reverse;
@@ -323,18 +339,30 @@ std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool rev
     {
         // The own changes the scan can reach flattened, the newest layer winning: a probe copied them all, O(n) each.
         const bool none = !stop.empty() && !from.empty() && (reverse ? stop > from : stop <= from);
+        const auto in_range = [&](const auto& rows) {
+            auto it = reverse ? (stop.empty() ? rows.begin() : rows.lower_bound(stop)) : rows.lower_bound(from);
+            const auto end = reverse ? (from.empty() ? rows.end() : rows.upper_bound(from))
+                                     : (stop.empty() ? rows.end() : rows.lower_bound(stop));
+            return std::make_pair(it, end);
+        };
         for (const layer& l : m_layers)
         {
             const auto tr = l.rows.find(t);
             if (none || tr == l.rows.end())
                 continue;
-            const auto& rows = tr->second;
-            auto it = reverse ? (stop.empty() ? rows.begin() : rows.lower_bound(stop)) : rows.lower_bound(from);
-            const auto end = reverse ? (from.empty() ? rows.end() : rows.upper_bound(from))
-                                     : (stop.empty() ? rows.end() : rows.lower_bound(stop));
-            for (; it != end; ++it)
+            for (auto [it, end] = in_range(tr->second); it != end; ++it)
                 c->m_own[it->first] = it->second;
         }
+        // The rows this statement changed, as they were before it: its own version then, or the snapshot's.
+        if (const auto tr = as_of_statement && m_stmt_view && !none ? m_before.find(t) : m_before.end();
+            tr != m_before.end())
+            for (auto [it, end] = in_range(tr->second); it != end; ++it)
+            {
+                if (it->second)
+                    c->m_own[it->first] = *it->second;
+                else
+                    c->m_own.erase(it->first);
+            }
         // A snapshot ended from outside is not taken again: the scan says what ended it.
         if (m_fatal)
             c->m_gone = std::make_shared<const bool>(true);
@@ -426,7 +454,7 @@ void txn::lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wai
         out.err = fail(std::string(needs_owner_state), "a row lock");
         return done(std::move(out));
     }
-    if (mode >= row_mode::no_key_update && m_opt.read_only)
+    if (mode >= row_mode::no_key_update && m_opt.read_only && !m_writes_checked)
     {
         out.k = lock_outcome::kind::error;
         out.err = fail("25006", "cannot execute SELECT FOR UPDATE in a read-only transaction");
@@ -746,6 +774,12 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
         return fail("54000", "the transaction's changes exceed --max-tx-bytes (" +
                                  std::to_string(m_mgr.m_opt.max_tx_bytes) + " bytes)");
     m_bytes += add;
+    if (m_stmt_view)
+        if (auto& b = m_before[t]; b.find(key) == b.end())
+        {
+            const auto* o = own(t, key);
+            b.emplace(std::string(key), o ? std::optional<std::optional<std::string>>(*o) : std::nullopt);
+        }
     layer& top = m_layers.back();
     top.bytes += add;
     auto& rows = top.rows[t];
@@ -845,6 +879,7 @@ db_error txn::rollback_to(std::string_view name)
         return usable();
     for (size_t k = i; k < m_layers.size(); ++k)
         m_bytes -= m_layers[k].bytes;
+    statement_view(false);
     m_layers.resize(i + 1);
     m_layers[i].rows.clear();
     m_layers[i].created.clear();

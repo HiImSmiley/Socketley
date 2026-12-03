@@ -91,8 +91,14 @@ ast::loc_t start_of(const ast::expr& e)
 bool binder::assign(bound::expr_ptr& v, const column_desc& col, ast::loc_t loc)
 {
     const type_oid from = v->type.oid;
+    // A string literal of an array of a domain is read by the domain's input at once, as Postgres' array_in does, so
+    // its failure has the literal's place.
+    const bool literal = v->k == bound::kind::constant && from == types::unknown;
     if (coerce(v, col.type, cast_context::assignment, loc))
-        return true;
+    {
+        const domain_desc* d = literal && col.domain && m_cx.catalog ? m_cx.catalog->domain(col.domain) : nullptr;
+        return !d || d->base.oid == col.type.oid || domain_cast(v, d->id, true, loc, loc + 1);
+    }
     if (m_err.sqlstate == "42804")
         m_err.message = "column \"" + col.name + "\" is of type " + format_type(col.type.oid, -1) +
                         " but expression is of type " + format_type(from, -1);
@@ -149,11 +155,13 @@ type_oid integer_type(std::string_view digits)
 
 }   // namespace
 
-bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain)
+bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, oid* array_domain)
 {
     std::string name = t.name.last();
     if (domain)
         *domain = 0;
+    if (array_domain)
+        *array_domain = 0;
     // An enum or a domain of the catalog, by its schema or the search path.
     const type_info* ti = nullptr;
     type_oid oid = 0;
@@ -185,6 +193,8 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain)
                 if (!el || !el->array)
                     return fail("42704", "could not find array type for data type " + name, t.loc);
                 out.oid = el->array;
+                if (array_domain)
+                    *array_domain = d->id;
             }
             else if (domain)
                 *domain = d->id;
@@ -330,6 +340,29 @@ void binder::note_param(const bound::expr& e)
         m_params[static_cast<size_t>(n) - 1] = e.type;
 }
 
+bool binder::domain_cast(bound::expr_ptr& e, oid d, bool elements, ast::loc_t loc, uint32_t position)
+{
+    const domain_desc* dd = m_cx.catalog ? m_cx.catalog->domain(d) : nullptr;
+    std::shared_ptr<const bound::domain_rule> rule;
+    bind_error be;
+    if (!dd)
+        return true;
+    if (!domain_rule_of(*dd, m_cx, rule, be))
+        return fail(be.sqlstate, be.message, loc);
+    if (!rule)
+        return true;
+    auto c = make<bound::cast>();
+    c->type = e->type;
+    c->loc = loc;
+    c->explicit_ = true;
+    c->domain = std::move(rule);
+    c->domain_elements = elements;
+    c->domain_position = position;
+    c->arg = std::move(e);
+    e = std::move(c);
+    return true;
+}
+
 bool binder::regtype_oid(std::string& text, ast::loc_t loc)
 {
     if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
@@ -350,10 +383,11 @@ bool binder::regtype_oid(std::string& text, ast::loc_t loc)
     // Its errors point at the literal, not into the text parsed here.
     tn->loc = loc;
     type_ref t;
-    oid dom = 0;
-    if (!type_of_name(*tn, t, &dom))
+    oid dom = 0, array_dom = 0;
+    if (!type_of_name(*tn, t, &dom, &array_dom))
         return false;
-    text = std::to_string(dom ? dom : t.oid);
+    const domain_desc* ad = array_dom ? m_cx.catalog->domain(array_dom) : nullptr;
+    text = std::to_string(dom ? dom : ad && ad->array_id ? ad->array_id : t.oid);
     return true;
 }
 
@@ -701,6 +735,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up)
         const auto& f = static_cast<const bound::cast&>(e);
         auto n = std::make_unique<bound::cast>();
         n->how = f.how, n->explicit_ = f.explicit_, n->arg = c(f.arg);
+        n->domain = f.domain, n->domain_elements = f.domain_elements, n->domain_position = f.domain_position;
         ok = n->arg != nullptr;
         out = std::move(n);
         break;
@@ -1521,11 +1556,15 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         b->number = pr.number;
         b->loc = e.loc;
         const size_t i = static_cast<size_t>(pr.number) - 1;
+        // A parameter declared as a domain is its base type, its value held to the domain's constraints.
+        const domain_desc* d = i < m_cx.param_types.size() && m_cx.param_types[i] && m_cx.catalog
+                                   ? m_cx.catalog->domain(m_cx.param_types[i])
+                                   : nullptr;
         if (i < m_cx.param_types.size() && m_cx.param_types[i] && m_params[i].oid == types::unknown)
-            m_params[i] = {m_cx.param_types[i], -1};
+            m_params[i] = d ? d->base : type_ref{m_cx.param_types[i], -1};
         b->type = m_params[i];
         out = std::move(b);
-        return true;
+        return !d || domain_cast(out, d->id, false, e.loc);
     }
     case K::op:
     {
@@ -1566,7 +1605,8 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
     {
         const auto& c = static_cast<const ast::cast_expr&>(e);
         type_ref t;
-        if (!type_of_name(c.type, t))
+        oid dom = 0, array_dom = 0;
+        if (!type_of_name(c.type, t, &dom, &array_dom))
             return false;
         // ARRAY[...]::t[] casts each element to t, as Postgres' transformTypeCast passes the type down (one level).
         const type_info* tt = type_of(t.oid);
@@ -1586,12 +1626,17 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
                 }
                 a->type = {t.oid, -1};
                 out = std::move(a);
-                return coerce(out, t, cast_context::explicit_, e.loc);
+                return coerce(out, t, cast_context::explicit_, e.loc) &&
+                       (!array_dom || domain_cast(out, array_dom, true, e.loc));
             }
         }
         if (!expr(*c.arg, sc, p, out))
             return false;
-        return coerce(out, t, cast_context::explicit_, e.loc);
+        const bool literal = out->k == bound::kind::constant && out->type.oid == types::unknown;
+        if (!coerce(out, t, cast_context::explicit_, e.loc))
+            return false;
+        return !(dom || array_dom) ||
+               domain_cast(out, dom ? dom : array_dom, !dom, e.loc, literal && !dom ? c.arg->loc + 1 : 0);
     }
     case K::case_:
     {
@@ -2235,7 +2280,8 @@ bool same(const bound::expr& a, const bound::expr& b)
     {
         const auto& x = static_cast<const bound::cast&>(a);
         const auto& y = static_cast<const bound::cast&>(b);
-        return x.type.typmod == y.type.typmod && same(*x.arg, *y.arg);
+        return x.type.typmod == y.type.typmod && (x.domain ? x.domain->domain : 0) == (y.domain ? y.domain->domain : 0) &&
+               x.domain_elements == y.domain_elements && same(*x.arg, *y.arg);
     }
     case bound::kind::and_:
     case bound::kind::or_:
@@ -2318,4 +2364,29 @@ bool same(const bound::expr& a, const bound::expr& b)
 }
 
 }   // namespace detail
+
+bool domain_rule_of(const domain_desc& d, const bind_context& cx, std::shared_ptr<const bound::domain_rule>& out,
+                    bind_error& err)
+{
+    out.reset();
+    if (!d.not_null && d.checks.empty())
+        return true;
+    auto rule = std::make_shared<bound::domain_rule>();
+    rule->domain = d.id;
+    rule->name = d.name;
+    rule->not_null = d.not_null;
+    for (const domain_desc::check& k : d.checks)
+    {
+        bound::expr_ptr x;
+        if (!bind_expression(k.sql, domain_value_relation(d), cx, type_ref{types::bool_, -1}, x, err))
+        {
+            err.message = "in domain \"" + d.name + "\": " + err.message;
+            return false;
+        }
+        rule->checks.emplace_back(k.name, std::move(x));
+    }
+    out = std::move(rule);
+    return true;
+}
+
 }   // namespace socketley::sql::db

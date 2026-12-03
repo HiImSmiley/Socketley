@@ -1354,7 +1354,10 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 const char ident = c.ident == column_desc::identity::always      ? 'a'
                                    : c.ident == column_desc::identity::by_default ? 'd'
                                                                                   : 0;
-                out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : c.domain ? c.domain : ty), n(len), n(c.attnum),
+                // A column of an array of a domain has the domain's array type.
+                const domain_desc* dom = c.domain ? cat.domain(c.domain) : nullptr;
+                const oid declared = !dom ? ty : dom->base.oid == ty ? dom->id : dom->array_id ? dom->array_id : ty;
+                out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : declared), n(len), n(c.attnum),
                                n(c.domain ? -1 : c.type.typmod),
                                n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
                                t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(attrdef_text(c) != nullptr),

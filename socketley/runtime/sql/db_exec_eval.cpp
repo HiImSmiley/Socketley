@@ -253,6 +253,62 @@ void copy_value(const type_ref& t, const datum& d, arena& a, datum& out)
         out.num = a.own(numeric(*d.num));
 }
 
+// The values of `src` the mask selects (each element with `elements`) against the domain's NOT NULL, then its CHECKs in
+// order, value by value, as Postgres' ExecEvalConstraintNotNull and ExecEvalConstraintCheck; false once e failed.
+static bool check_domain(const domain_program& d, const column& src, const mask& m, uint16_t rows, uint16_t first_row,
+                  env& e)
+{
+    std::vector<std::pair<datum, bool>> values;
+    arena scratch;
+    each(m, rows, first_row, [&](uint16_t i) {
+        if (!d.elements || src.null(i))
+        {
+            if (!d.elements)
+                values.emplace_back(src.values[i], src.null(i));
+            return;
+        }
+        array_value v;
+        array_read(src.values[i].s, scratch, v);
+        for (size_t k = 0; k < v.items.size(); ++k)
+            values.emplace_back(v.items[k], v.nulls[k]);
+    });
+    batch b;
+    b.reset(1);
+    b.cols[0].type = d.base;
+    evaluator ev;
+    for (const auto& [v, null] : values)
+    {
+        if (null && d.not_null)
+        {
+            db_error err{"23502", "domain " + d.name + " does not allow null values"};
+            err.position = d.position;
+            e.fail(std::move(err));
+            return false;
+        }
+        b.cols[0].values[0] = v;
+        b.cols[0].set_null(0, null);
+        b.rows = 1;
+        for (const auto& [name, check] : d.checks)
+        {
+            if (run_program(check, &b, 1, nullptr, e, ev) != eval_status::ok || e.failed())
+            {
+                if (!e.failed())
+                    e.fail(db_error{"0A000", "a domain's CHECK that waits is not supported"});
+                return false;
+            }
+            const column& r = ev.regs[check.result];
+            if (!r.null(0) && !r.values[0].b)
+            {
+                db_error err{"23514", "value for domain " + d.name + " violates check constraint \"" + name + "\""};
+                err.position = d.position;
+                e.fail(std::move(err));
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 eval_status run_program(const program& p, const batch* input, uint16_t rows, const row_ref* outer, env& e, evaluator& ev)
 {
     if (ev.regs.size() < p.regs.size())
@@ -446,6 +502,17 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 e.fail(err);
                 return eval_status::error;
             }
+            break;
+        }
+        case opcode::domain_check:
+        {
+            const column& src = ev.regs[in.b];
+            each(m, rows, first_row, [&](uint16_t i) {
+                dst.values[i] = src.values[i];
+                dst.set_null(i, src.null(i));
+            });
+            if (!check_domain(*p.domains[in.c], src, m, rows, first_row, e))
+                return eval_status::error;
             break;
         }
         case opcode::eq:
@@ -1207,6 +1274,7 @@ bool fold_constant(program& p, const zone* tz)
         case opcode::subplan_any:
         case opcode::subplan_array:
         case opcode::current_setting:
+        case opcode::domain_check:   // ALTER DOMAIN may change what a cached plan's value must pass
             return false;
         case opcode::call:
         case opcode::any_op:

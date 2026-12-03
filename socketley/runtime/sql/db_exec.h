@@ -97,6 +97,7 @@ enum class opcode : uint8_t
     subplan_exists, subplan_scalar, subplan_any, subplan_array,   // subplan b of the root, args as its outer row
     row_compare,                          // (args) op (args), for row constructors
     current_setting,                      // a GUC by name, for current_setting() and SHOW
+    domain_check,                         // r[a] = r[b], held to the domain rule c of the program (CoerceToDomain)
 };
 
 struct instruction
@@ -110,6 +111,8 @@ struct instruction
     std::vector<reg> args;                // call, in_list, array_build, row_build, row_compare, subplans
     std::vector<std::string> names;       // row_build
 };
+
+struct domain_program;
 
 // A compiled expression: its constants, its registers' types, its steps, and the register that holds the result.
 struct program
@@ -128,6 +131,18 @@ struct program
     reg result{0};
     type_ref type;
     bool volatile_{false};                // random(), nextval() ...: not folded, not cached
+    std::vector<std::shared_ptr<const domain_program>> domains;   // domain_check's rules
+};
+
+// A domain's constraints as domain_check runs them: each CHECK a program over a batch whose column 0 is the value.
+struct domain_program
+{
+    std::string name;
+    bool not_null{false};
+    bool elements{false};                 // the value is an array of the domain: each element is checked
+    uint32_t position{0};                 // the error's place in the statement, for a string literal's
+    type_ref base;
+    std::vector<std::pair<std::string, program>> checks;
 };
 
 // A program that reads no row, parameter, subplan or setting and calls only immutable functions (no cast through a
@@ -572,9 +587,12 @@ struct plan
     std::vector<type_ref> types;
     std::vector<node_ptr> subplans;
     std::vector<uint32_t> first;          // the subplans of WITH's changes, run to their end before the root
+    std::vector<uint32_t> after;          // and those nothing reads, run after it
     fk_target_set fk_targets;
     std::vector<type_ref> params;
     std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
+    bool writes{false};                   // changes a table that is not temporary (in WITH too)
+    bool writes_temp{false};              // changes a temporary table
 };
 
 // The bytes every statement of the process spilled to temp files so far (metrics, EXPLAIN ANALYZE).

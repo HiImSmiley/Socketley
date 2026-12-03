@@ -1481,7 +1481,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 }
                 else if (n.on_conflict->do_update)
                 {
-                    if (!cs.touched.insert(existing).second)
+                    if (!cs.touched.insert(existing).second || e.t->changed_in_statement(t.tree, existing))
                     {
                         db_error twice{"21000", "ON CONFLICT DO UPDATE command cannot affect row a second time"};
                         twice.hint = "Ensure that no rows proposed for insertion within the same command have duplicate "
@@ -1556,7 +1556,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 if (key_null)
                     continue;
                 const std::string key = key_of(key_types, kv, std::span<const bool>(key_desc.get(), hidden ? 0 : t.key.size()));
-                if (cs.touched.contains(key))
+                // A row an earlier part of the statement changed is left alone, as Postgres' TM_SelfModified.
+                if (cs.touched.contains(key) || e.t->changed_in_statement(t.tree, key))
                     continue;
                 txn::lock_outcome lo;
                 if (!co_await lock_row(e, t.tree, key, row_mode::update, lock_wait::block, lo))
@@ -1725,6 +1726,11 @@ stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer)
                     if (null)
                         continue;   // the outer join's missing side locks nothing
                     const std::string key = key_of(tg.key_types, kv, {});
+                    if (e.t->changed_in_statement(tg.tree, key))
+                    {
+                        keep = false;
+                        break;
+                    }
                     txn::lock_outcome lo;
                     if (!co_await lock_row(e, tg.tree, key, n.mode, n.wait, lo))
                         SQL_FAIL();

@@ -42,6 +42,15 @@ struct printer
     std::string open() const { return cx.pretty ? "" : "("; }
     std::string close() const { return cx.pretty ? "" : ")"; }
 
+    // The type a cast names: its domain (or the domain's array type) where it is one.
+    type_ref domain_type(const bound::cast& c) const
+    {
+        if (!c.domain)
+            return c.type;
+        const domain_desc* d = cx.catalog ? cx.catalog->domain(c.domain->domain) : nullptr;
+        return {c.domain_elements ? (d ? d->array_id : c.type.oid) : c.domain->domain, -1};
+    }
+
     std::string type(type_ref t) const
     {
         if (cx.catalog && cx.search_path)
@@ -264,11 +273,11 @@ struct printer
             if (!c.explicit_ && !showimplicit)
                 return paren(*c.arg, n, false);
             std::string a;
-            if (c.arg->k == kind::constant && c.arg->type.oid == n.type.oid && c.arg->type.typmod < 0)
+            if (!c.domain && c.arg->k == kind::constant && c.arg->type.oid == n.type.oid && c.arg->type.typmod < 0)
                 a = constant(static_cast<const bound::constant&>(*c.arg), -1);
             else
                 a = cx.pretty ? paren(*c.arg, n, false) : "(" + expr(*c.arg, false) + ")";
-            return a + "::" + type(n.type);
+            return a + "::" + type(domain_type(c));
         }
         case kind::and_:
         case kind::or_:

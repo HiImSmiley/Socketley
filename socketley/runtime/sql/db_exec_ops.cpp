@@ -277,7 +277,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 g = e.t->get(n.tree, *rc.lo, row, [ready] {
                     if (*ready)
                         (*ready)();
-                });
+                }, true);
                 if (g != step::wait)
                     break;
                 co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
@@ -303,7 +303,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
         }
         else if (!empty)
         {
-            auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse));
+            auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse), true);
             shape(out, n.out);
             for (;;)
             {
@@ -363,7 +363,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
         SQL_TRY_EVAL(open_range(n.range, outer, e, kev, rc, empty));
         if (!empty)
         {
-            auto cur = e.t->scan(n.index, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse));
+            auto cur = e.t->scan(n.index, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse), true);
             shape(out, n.out);
             for (;;)
             {
@@ -412,7 +412,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                         g = e.t->get(n.table, tkey, trow, [ready] {
                             if (*ready)
                                 (*ready)();
-                        });
+                        }, true);
                         if (g != step::wait)
                             break;
                         co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
@@ -3742,11 +3742,14 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
 
 }   // namespace
 
-stream changes_then_root(env& e)
+namespace
 {
-    // A change in WITH runs to its end even when nothing reads it, and its rows are not the statement's count.
+
+// WITH's changes `which`, each run to its end into the rows its name reads; they are not the statement's count.
+stream run_changes(env& e, const std::vector<uint32_t>& which)
+{
     const uint64_t affected = e.affected;
-    for (const uint32_t s : e.p->first)
+    for (const uint32_t s : which)
     {
         auto rows = std::make_shared<row_buffer>();
         stream child = build(*e.p->subplans[s], e, nullptr);
@@ -3763,12 +3766,36 @@ stream changes_then_root(env& e)
         e.ctes[s] = rows;
     }
     e.affected = affected;
+    SQL_FAIL();
+}
+
+}   // namespace
+
+stream changes_then_root(env& e)
+{
+    // A change the statement reads runs before it, any other after it, as Postgres' ExecPostprocessPlan runs those.
+    e.t->statement_view(true);
+    {
+        stream before = run_changes(e, e.p->first);
+        co_await before.next();
+        if (e.failed())
+            SQL_FAIL();
+    }
     stream root = build(*e.p->root, e, nullptr);
     for (;;)
     {
         const batch* b = co_await root.next();
+        if (!b)
+            break;
         co_yield b;
     }
+    if (e.failed())
+        SQL_FAIL();
+    stream after = run_changes(e, e.p->after);
+    co_await after.next();
+    if (!e.failed())
+        e.t->statement_view(false);
+    SQL_FAIL();
 }
 
 stream build(const node& n, env& e, const row_ref* outer)

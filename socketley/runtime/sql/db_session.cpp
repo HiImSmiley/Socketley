@@ -819,6 +819,15 @@ bool db_session::sequence_right(const catalog_view& cat, const relation_desc& r,
     return false;
 }
 
+// A read-only transaction may move only a temporary sequence, as Postgres' PreventCommandIfReadOnly in nextval_internal.
+bool db_session::sequence_writable(const relation_desc& r, const char* what, db_error& err) const
+{
+    if (r.temporary || !(m_txn ? m_txn->read_only() : m_next_txn.read_only))
+        return true;
+    err = db_error{"25006", std::string("cannot execute ") + what + " in a read-only transaction"};
+    return false;
+}
+
 session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready)
 {
     if (m_engine.mirror())
@@ -833,7 +842,7 @@ session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& e
         err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
         return answer::error;
     }
-    if (!sequence_right(*cat, *r, acl::usage | acl::update, err))
+    if (!sequence_right(*cat, *r, acl::usage | acl::update, err) || !sequence_writable(*r, "nextval()", err))
         return answer::error;
     // A sequence this transaction made counts in the transaction until the tree it keeps its state in is committed.
     if (m_txn && m_txn->created_here(r->sequence->state))
@@ -865,7 +874,7 @@ session_host::answer db_session::setval(uint32_t seq, int64_t v, bool is_called,
         err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
         return answer::error;
     }
-    if (!sequence_right(*cat, *r, acl::update, err))
+    if (!sequence_right(*cat, *r, acl::update, err) || !sequence_writable(*r, "setval()", err))
         return answer::error;
     if (m_txn && m_txn->created_here(r->sequence->state))
     {
@@ -2357,6 +2366,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             if (!in_string())
                 m_next_txn = m_default_txn;
             m_gucs["default_transaction_isolation"] = level_name(m_default_txn);
+            m_gucs["default_transaction_read_only"] = m_default_txn.read_only ? "on" : "off";
         }
         if (!m_txn)
             m_gucs["transaction_isolation"] = level_name(m_next_txn);
@@ -2507,6 +2517,23 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             m_next_txn.level_name = v;
             m_gucs["transaction_isolation"] = v;
         }
+    }
+    else if (name == "default_transaction_read_only")
+    {
+        // Postgres' parse_bool: on, off, true, false, yes, no, 1, 0, and a word's unambiguous start.
+        const std::string v = lower(value);
+        const auto starts = [&](std::string_view word, size_t least) {
+            return v.size() >= least && v.size() <= word.size() && word.substr(0, v.size()) == v;
+        };
+        bool on = false;
+        if (v == "1" || starts("true", 1) || starts("yes", 1) || starts("on", 2))
+            on = true;
+        else if (!(v == "0" || starts("false", 1) || starts("no", 1) || starts("off", 2)))
+            return db_error{"22023", "parameter \"default_transaction_read_only\" requires a Boolean value"};
+        m_default_txn.read_only = on;
+        if (!m_txn && !in_string())
+            m_next_txn.read_only = on;
+        value = on ? "on" : "off";
     }
     m_gucs[name] = value;
     return {};
@@ -3922,9 +3949,10 @@ void db_session::run_sql_prepare(const ast::statement& st, std::function<void(db
         for (const ast::type_name& t : s.types)
         {
             type_ref r;
-            if (!b.type_of_name(t, r))
+            oid dom = 0;
+            if (!b.type_of_name(t, r, &dom))
                 return done(failed(be), {});
-            types.push_back(r.oid);
+            types.push_back(dom ? dom : r.oid);
         }
     }
     pg::statement_shape shape;

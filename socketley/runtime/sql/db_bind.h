@@ -91,11 +91,25 @@ struct call final : expr
     call() : expr(kind::call) {}
 };
 
+// A domain's NOT NULL and CHECKs as a cast to it holds them, each CHECK bound over VALUE as column 1 of range entry 0.
+struct domain_rule
+{
+    oid domain{0};
+    std::string name;
+    bool not_null{false};
+    std::vector<std::pair<std::string, expr_ptr>> checks;   // constraint name, condition
+};
+
 struct cast final : expr
 {
     const cast_info* how{nullptr};   // null for a typmod alone or a binary-coercible relabel
     expr_ptr arg;
     bool explicit_{false};
+    // A cast to a domain with constraints (CoerceToDomain): its value, or with `domain_elements` each element of the
+    // array, checked against them; `type` stays the base type.
+    std::shared_ptr<const domain_rule> domain;
+    bool domain_elements{false};
+    uint32_t domain_position{0};   // a string literal's, where Postgres' domain_in reports a failure (1-based)
     cast() : expr(kind::cast) {}
 };
 
@@ -379,6 +393,9 @@ bool view_updatability(const std::shared_ptr<const relation_desc>& v, const bind
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err,
                      expression_kind kind = expression_kind::check);
+// Domain `d`'s NOT NULL and CHECKs bound for a cast to it; null `out` for a domain without any.
+bool domain_rule_of(const domain_desc& d, const bind_context& cx, std::shared_ptr<const bound::domain_rule>& out,
+                    bind_error& err);
 // A partial index's predicate (its catalog text) implied by `where`: each of its conjuncts is one of where's.
 bool implies(const ast::expr& where, const std::string& predicate_sql);
 // The same over the expression as the client wrote it, its errors placed in that statement.

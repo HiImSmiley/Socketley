@@ -8,7 +8,8 @@ namespace socketley::sql::db
 {
 
 program::program(const program& o)
-    : regs(o.regs), constants(o.constants), code(o.code), result(o.result), type(o.type), volatile_(o.volatile_)
+    : regs(o.regs), constants(o.constants), code(o.code), result(o.result), type(o.type), volatile_(o.volatile_),
+      domains(o.domains)
 {
     // Each constant by the type of the instruction that loads it.
     for (const instruction& in : code)
@@ -236,7 +237,13 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     }
     if (!m->e.p->root)
         return m->finish(db_error{"XX000", "a plan without a root"});
-    m->root = m->e.p->first.empty() ? exec::build(*m->e.p->root, m->e, nullptr) : exec::changes_then_root(m->e);
+    // Before any row, as Postgres' ExecCheckXactReadOnly: a change that would change nothing is refused too.
+    if (m->e.p->writes && m->e.t->read_only())
+        return m->finish(db_error{"25006", "cannot execute " + (m->e.p->tag == "COPY" ? std::string("COPY FROM") : m->e.p->tag) +
+                                            " in a read-only transaction"});
+    if (m->e.p->writes_temp)
+        m->e.t->writes_checked();
+    m->root = m->e.p->first.empty() && m->e.p->after.empty() ? exec::build(*m->e.p->root, m->e, nullptr) : exec::changes_then_root(m->e);
     m->run();
 }
 

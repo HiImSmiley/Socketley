@@ -44,6 +44,7 @@ private:
     bool constant(const bound::constant& c, reg& out);
     bool null_of(type_ref t, reg& out);
     static bool null_constant(const bound::expr& e);   // NULL, under casts and strict calls
+    bool domain_check(const bound::cast& c, reg value, reg& out);
     static bool reads_nothing(const bound::expr& e);   // no column, parameter, sublink, aggregate or non-immutable call
     reg unary(opcode op, reg r, type_ref t);
     reg binary(opcode op, reg a, reg b, type_ref t, type_ref operand = {});
