@@ -5158,6 +5158,7 @@ private:
     role_spec role_spec_()
     {
         role_spec r;
+        r.loc = here();
         using R = role_spec::type;
         if (accept("public"))
             r.t = R::public_;

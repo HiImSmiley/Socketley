@@ -462,6 +462,8 @@ db_session::db_session(db_engine& e, std::string user, std::string database, boo
     m_id = e.new_session();
     m_gucs = default_gucs();
     m_gucs["is_superuser"] = superuser ? "on" : "off";
+    m_gucs["role"] = "none";
+    m_gucs["session_authorization"] = m_user;
     zone_of("UTC", m_zone);
     m_reset = m_gucs;
 }
@@ -626,14 +628,33 @@ std::string db_session::setting(std::string_view name) const
 
 // ── what functions ask of the session ───────────────────────────────────────
 
+bool db_session::sequence_right(const catalog_view& cat, const relation_desc& r, uint32_t any_of, db_error& err) const
+{
+    // An identity column's sequence is the table's own: its INSERT right covers it, as in Postgres.
+    if (any_of != acl::update && r.sequence && r.sequence->owned_by_relation)
+        if (const relation_desc* t = cat.relation(r.sequence->owned_by_relation))
+            if (r.sequence->owned_by_column > 0 &&
+                static_cast<size_t>(r.sequence->owned_by_column) <= t->columns.size() &&
+                t->columns[static_cast<size_t>(r.sequence->owned_by_column - 1)].ident != column_desc::identity::none)
+                return true;
+    const principal p = who(cat);
+    if (p.superuser || (rights_of(cat, r.id, acl::object::sequence, r.owner, p) & any_of))
+        return true;
+    err = db_error{"42501", "permission denied for sequence " + r.name};
+    return false;
+}
+
 session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready)
 {
-    const relation_desc* r = catalog_for_statement()->relation(seq);
+    auto cat = catalog_for_statement();
+    const relation_desc* r = cat->relation(seq);
     if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
     {
         err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
         return answer::error;
     }
+    if (!sequence_right(*cat, *r, acl::usage | acl::update, err))
+        return answer::error;
     // A sequence this transaction made counts in the transaction until the tree it keeps its state in is committed.
     if (m_txn && m_txn->created_here(r->sequence->state))
     {
@@ -652,12 +673,15 @@ session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& e
 session_host::answer db_session::setval(uint32_t seq, int64_t v, bool is_called, db_error& err,
                                         std::function<void()> ready)
 {
-    const relation_desc* r = catalog_for_statement()->relation(seq);
+    auto cat = catalog_for_statement();
+    const relation_desc* r = cat->relation(seq);
     if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
     {
         err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
         return answer::error;
     }
+    if (!sequence_right(*cat, *r, acl::update, err))
+        return answer::error;
     if (m_txn && m_txn->created_here(r->sequence->state))
     {
         if (!block_allocator::set_in(*m_txn, r->sequence->state, *r->sequence, r->name, v, is_called, err))
@@ -675,6 +699,9 @@ session_host::answer db_session::setval(uint32_t seq, int64_t v, bool is_called,
 
 bool db_session::currval(uint32_t seq, int64_t& out, db_error& err)
 {
+    auto cat = catalog_for_statement();
+    if (const relation_desc* r = cat->relation(seq); r && !sequence_right(*cat, *r, acl::usage | acl::select, err))
+        return false;
     const auto it = m_seqs.last.find(seq);
     if (it == m_seqs.last.end())
     {
@@ -694,6 +721,10 @@ bool db_session::lastval(int64_t& out, db_error& err)
         err = db_error{"55000", "lastval is not yet defined in this session"};
         return false;
     }
+    auto cat = catalog_for_statement();
+    if (const relation_desc* r = cat->relation(m_seqs.last_used);
+        r && !sequence_right(*cat, *r, acl::usage | acl::select, err))
+        return false;
     out = m_seqs.last[m_seqs.last_used];
     return true;
 }
@@ -1001,13 +1032,68 @@ std::vector<std::string> db_session::path_as_set() const
                 out.push_back(m_temp_name);
         }
         else
-            out.push_back(s == "$user" ? m_user : s);
+            out.push_back(s == "$user" ? current_user() : s);
     return out;
 }
 
 system_context db_session::system() const
 {
-    return system_context{m_user, m_database, m_superuser, &m_gucs, path_as_set(), m_pid, m_temp_name};
+    auto cat = m_engine.catalog_now();
+    principal p = who(*cat);
+    system_context cx;
+    cx.user = current_user();
+    cx.database = m_database;
+    cx.superuser = p.superuser;
+    cx.settings = &m_gucs;
+    cx.search_path = path_as_set();
+    cx.pid = m_pid;
+    cx.temp_schema = m_temp_name;
+    cx.session_user = session_user();
+    cx.accounts = &m_engine.accounts();
+    cx.who = std::move(p);
+    return cx;
+}
+
+principal db_session::who(const catalog_view& cat) const
+{
+    // Only who signed in carries --users' admin; a role set since is judged by what it is.
+    return principal_of(cat, current_user(), m_role.empty() && m_auth.empty() && m_superuser, &m_engine.accounts());
+}
+
+db_error db_session::set_role(bool authorization, std::string value)
+{
+    if (value == "none" || value == "default" || value.empty())
+        value.clear();
+    auto cat = catalog_for_statement();
+    if (!cat)
+        return db_error{"57P03", "the database system is starting up"};
+    if (!value.empty())
+    {
+        bool exists = value == bootstrap_role || cat->role(value);
+        for (const account_role& a : m_engine.accounts())
+            exists = exists || a.name == value;
+        if (!exists)
+            return db_error{"42704", "role \"" + value + "\" does not exist"};
+    }
+    if (authorization)
+    {
+        // Only a superuser who signed in may become another session user, as in Postgres.
+        if (!m_superuser && !value.empty() && value != m_user)
+            return db_error{"42501", "permission denied to set session authorization \"" + value + "\""};
+        m_auth = value == m_user ? std::string() : value;
+        m_role.clear();
+        m_gucs["session_authorization"] = session_user();
+    }
+    else
+    {
+        const principal s = principal_of(*cat, session_user(), m_auth.empty() && m_superuser, &m_engine.accounts());
+        if (!value.empty() && !s.superuser && !member_of(*cat, session_user(), value, false))
+            return db_error{"42501", "permission denied to set role \"" + value + "\""};
+        m_role = value;
+        m_gucs["role"] = value.empty() ? "none" : value;
+    }
+    m_gucs["is_superuser"] = who(*cat).superuser ? "on" : "off";
+    return {};
 }
 
 bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> params) const
@@ -1020,8 +1106,12 @@ bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> 
         std::find(cx.search_path.begin(), cx.search_path.end(), m_temp_name) == cx.search_path.end())
         cx.search_path.insert(cx.search_path.begin(), m_temp_name);
     cx.temp_schema = m_temp_name;
-    cx.user = m_user;
-    cx.superuser = m_superuser;
+    cx.who = who(cat);
+    cx.user = current_user();
+    cx.superuser = cx.who.superuser;
+    cx.session_user = session_user();
+    cx.database_name = m_database.empty() ? "postgres" : m_database;
+    cx.accounts = &m_engine.accounts();
     cx.param_types = std::move(params);
     cx.time_zone = &m_zone;
     return cx;
@@ -1035,8 +1125,34 @@ plan_options db_session::planning(const bind_context& cx) const
     return o;
 }
 
+void db_session::apply_role_settings()
+{
+    m_role_settings_done = true;
+    auto cat = m_engine.catalog_now();
+    const role_desc* r = cat ? cat->role(m_user) : nullptr;
+    if (!r)
+        return;
+    // ALTER ROLE ... SET is the role's default: what the startup or a SET already changed keeps its value.
+    const auto& defaults = default_gucs();
+    for (const std::string& c : r->config)
+    {
+        const size_t eq = c.find('=');
+        if (eq == std::string::npos)
+            continue;
+        const std::string name = lower(c.substr(0, eq));
+        const auto d = defaults.find(name);
+        const auto now = m_gucs.find(name);
+        if (now != m_gucs.end() && (d == defaults.end() || now->second != d->second))
+            continue;
+        if (set_guc(name, c.substr(eq + 1)).sqlstate.empty())
+            m_reset[name] = m_gucs[name];
+    }
+}
+
 bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>& out, pg::sql_error& err)
 {
+    if (!m_role_settings_done)
+        apply_role_settings();
     ast::parse_error pe;
     if (!ast::parse(sql, out, pe))
     {
@@ -1625,6 +1741,8 @@ db_error db_session::set_guc(const std::string& name, std::string value)
 {
     if (read_only_guc(name))
         return db_error{"55P02", "parameter \"" + name + "\" cannot be changed"};
+    if (name == "role" || name == "session_authorization")
+        return set_role(name == "session_authorization", std::move(value));
     if (name == "timezone")
     {
         zone z;
@@ -1993,6 +2111,8 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
             db_error ne{"42P01", "relation \"" + s.table.last() + "\" does not exist"};
             return done(ne, {});
         }
+        if (bind_error re; !check_relation_rights(cx, *r, s.from ? acl::insert : acl::select, re))
+            return done(failed(re), {});
         if (!copy_options_of(s.options, s.from, opts, oe))
             return done(oe, {});
         // Postgres' CopyGetAttnums: no generated column, none twice.
@@ -2185,7 +2305,14 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         return done(e, {});
     }
     for (const std::string& n : eff->notices)
-        m_out->notice(pg::sql_error{"00000", n, "", "", 0});
+    {
+        // DDL writes a warning with its level in front, as psql shows it.
+        constexpr std::string_view w = "WARNING:  ";
+        if (n.starts_with(w))
+            m_out->notice(pg::sql_error{"01007", n.substr(w.size()), "", "", 0, {}, true});
+        else
+            m_out->notice(pg::sql_error{"00000", n, "", "", 0});
+    }
     m_on_commit.insert(m_on_commit.end(), eff->on_commits.begin(), eff->on_commits.end());
     // The relations it changes or drops are locked AccessExclusive first, as Postgres' DDL takes them.
     std::vector<tree_id> trees;
@@ -2639,8 +2766,8 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
 std::string db_session::plan_key(const bind_context& cx) const
 {
     // What binding and planning read besides the text: who (the rights), where (the path), and how constants parse.
-    std::string k = m_user;
-    k += '\0';
+    std::string k = cx.user;
+    k += cx.superuser ? '\1' : '\0';
     for (const std::string& s : cx.search_path)
         k += s + ',';
     for (const char* g : {"timezone", "datestyle", "intervalstyle"})

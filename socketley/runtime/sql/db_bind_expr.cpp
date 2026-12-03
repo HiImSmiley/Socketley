@@ -638,6 +638,7 @@ bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr
     if (!select(*s.sub, &sc, l->sub))
         return false;
     sc.q->has_sublinks = true;
+    sc.q->sublinks.push_back(l->sub.get());
     const auto visible_targets = [&] {
         size_t n = 0;
         for (const target_entry& t : l->sub->targets)

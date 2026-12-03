@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "db_acl.h"
 #include "db_catalog.h"
 #include "db_txn.h"
 
@@ -21,6 +22,9 @@ struct system_context
     std::vector<std::string> search_path;   // as set, the session's temporary schema left out unless named in it
     uint32_t pid{0};
     std::string temp_schema;                // pg_temp_N, empty while the session has made none
+    std::string session_user;
+    const std::vector<account_role>* accounts{nullptr};
+    principal who;                          // the current role and what it inherits
 };
 
 using system_row = std::vector<std::optional<std::string>>;
@@ -38,5 +42,7 @@ std::string format_type(type_oid t, int32_t typmod);
 
 // A role's OID as the system catalogs show it: 10 for the bootstrap superuser, a stable number for the others.
 oid role_oid(std::string_view name);
+// The OID of a role the catalog keeps, else role_oid(name).
+oid role_oid(const catalog_view& cat, std::string_view name);
 
 }   // namespace socketley::sql::db

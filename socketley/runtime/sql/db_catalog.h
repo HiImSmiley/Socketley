@@ -180,12 +180,35 @@ struct comment_desc
     std::string text;
 };
 
+// One aclitem of an object's ACL (db_acl.h's bits); an object with none has its kind's default ACL.
 struct privilege_desc
 {
     oid object{0};
     std::string grantee;                    // a role, or "" for PUBLIC
+    std::string grantor;
     uint32_t rights{0};                     // Postgres' ACL bits: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, ...
-    bool grant_option{false};
+    uint32_t grant_options{0};              // the rights of them the grantee may grant on
+    uint32_t order{0};                      // its place in the ACL as Postgres shows it, the owner's first
+};
+
+// A role CREATE ROLE made (pg_authid), with the roles that are members of it (pg_auth_members).
+struct role_desc
+{
+    oid id{0};
+    std::string name;
+    bool superuser{false}, inherit{true}, createrole{false}, createdb{false}, login{false}, replication{false},
+        bypassrls{false};
+    int32_t connection_limit{-1};
+    std::string password;                   // a SCRAM-SHA-256 verifier in Postgres' form, empty for none
+    std::optional<std::string> valid_until; // as written, NULL for no end
+    std::vector<std::string> config;        // ALTER ROLE ... SET: "name=value"
+    struct member
+    {
+        std::string name;
+        std::string grantor;
+        bool admin{false}, inherit{true}, set{true};
+    };
+    std::vector<member> members;
 };
 
 // The descriptors of one catalog state, built once and shared by every statement that reads that state.
@@ -207,7 +230,11 @@ public:
     std::vector<const relation_desc*> referencing(oid id) const;
     std::vector<const comment_desc*> comments(oid object) const;
     std::vector<const privilege_desc*> privileges(oid object) const;
+    const std::vector<privilege_desc>& all_privileges() const { return m_privileges; }
     const table_stats* statistics(oid relation) const;
+    const role_desc* role(std::string_view name) const;
+    const role_desc* role(oid id) const;
+    const std::vector<role_desc>& roles() const { return m_roles; }
 
     const std::vector<schema_desc>& schemas() const { return m_schemas; }
     const std::vector<std::shared_ptr<const relation_desc>>& relations() const { return m_relations; }
@@ -222,6 +249,7 @@ private:
     std::vector<enum_desc> m_enums;
     std::vector<comment_desc> m_comments;
     std::vector<privilege_desc> m_privileges;
+    std::vector<role_desc> m_roles;
     std::unordered_map<oid, table_stats> m_stats;
     std::unordered_map<oid, size_t> m_by_oid;
     std::unordered_map<tree_id, size_t> m_by_tree;
@@ -264,7 +292,11 @@ public:
     static void drop_relation(const relation_desc& d, std::vector<catalog_change>& out);
     static void put_enum(const enum_desc& d, std::vector<catalog_change>& out);
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);
+    // A privilege row; one with no rights stays, as what makes an object's empty ACL differ from its default one.
     static void put_privilege(const privilege_desc& d, std::vector<catalog_change>& out);
+    static void drop_privilege(oid object, const std::string& grantee, std::vector<catalog_change>& out);
+    static void put_role(const role_desc& d, std::vector<catalog_change>& out);
+    static void drop_role(const role_desc& d, std::vector<catalog_change>& out);
     // ANALYZE's figures of a relation; rows < 0 deletes them.
     static void put_statistics(oid relation, const table_stats& d, std::vector<catalog_change>& out);
     // A view of `base` with `changes` applied: what a transaction's later statements see of its own DDL.

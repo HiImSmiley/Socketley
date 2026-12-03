@@ -30,6 +30,7 @@ struct role_spec
 {
     enum class type : uint8_t { name, public_, current_user, current_role, session_user } t{type::name};
     std::string name;
+    loc_t loc{0};
 };
 
 struct expr;

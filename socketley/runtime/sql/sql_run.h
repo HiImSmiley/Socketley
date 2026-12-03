@@ -112,6 +112,8 @@ public:
     sql_instance& owner() { return m_owner; }
     // The database the sessions run their statements on.
     db::db_engine& engine() { return *m_db; }
+    bool engine_ready() const { return m_db && m_db->ready(); }
+    const user_table& users() const { return m_users; }
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};

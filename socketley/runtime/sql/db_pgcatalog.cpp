@@ -1,6 +1,7 @@
 #include "db_pgcatalog.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <set>
 
@@ -137,6 +138,100 @@ std::string quote_ident(const std::string& s)
     return quote_identifier(s);
 }
 
+// A text[]'s text form.
+std::string text_array(const std::vector<std::string>& v)
+{
+    std::string s = "{";
+    for (size_t i = 0; i < v.size(); ++i)
+    {
+        if (i)
+            s += ',';
+        s += '"';
+        for (const char c : v[i])
+        {
+            if (c == '"' || c == '\\')
+                s += '\\';
+            s += c;
+        }
+        s += '"';
+    }
+    return s + "}";
+}
+
+// A role as pg_roles shows it: the bootstrap superuser, --users' accounts, the catalog's roles, and any other name
+// that owns something (an account since removed, a session of --anonymous).
+struct role_row
+{
+    std::string name;
+    oid id{0};
+    bool super{false}, inherit{true}, createrole{false}, createdb{false}, login{false}, replication{false},
+        bypassrls{false};
+    int64_t conn{-1};
+    std::optional<std::string> valid_until;
+    std::vector<std::string> config;
+    std::string password;
+};
+
+std::vector<role_row> all_roles(const catalog_view& cat, const system_context& cx)
+{
+    std::vector<role_row> out;
+    std::set<std::string> seen;
+    const auto add = [&](role_row r) {
+        if (!r.name.empty() && seen.insert(r.name).second)
+            out.push_back(std::move(r));
+    };
+    role_row boot;
+    boot.name = std::string(bootstrap_role);
+    boot.id = 10;
+    boot.super = boot.createrole = boot.createdb = boot.replication = boot.bypassrls = true;
+    add(boot);
+    for (const role_desc& d : cat.roles())
+    {
+        role_row r;
+        r.name = d.name;
+        r.id = d.id;
+        r.super = d.superuser;
+        r.inherit = d.inherit;
+        r.createrole = d.createrole;
+        r.createdb = d.createdb;
+        r.login = d.login;
+        r.replication = d.replication;
+        r.bypassrls = d.bypassrls;
+        r.conn = d.connection_limit;
+        r.valid_until = d.valid_until;
+        r.config = d.config;
+        r.password = d.password;
+        add(std::move(r));
+    }
+    if (cx.accounts)
+        for (const account_role& a : *cx.accounts)
+        {
+            role_row r;
+            r.name = a.name;
+            r.id = role_oid(cat, a.name);
+            r.login = true;
+            r.super = r.createrole = r.createdb = r.bypassrls = a.admin;
+            add(std::move(r));
+        }
+    std::vector<std::string> others{cx.user, cx.session_user};
+    for (const auto& r : cat.relations())
+        others.push_back(r->owner);
+    for (const schema_desc& s : cat.schemas())
+        others.push_back(s.owner);
+    for (const std::string& o : others)
+    {
+        role_row r;
+        r.name = o;
+        r.id = role_oid(cat, o);
+        r.login = true;
+        r.super = (o == cx.user && cx.superuser);
+        r.createrole = r.createdb = r.bypassrls = r.super;
+        add(std::move(r));
+    }
+    std::sort(out.begin(), out.end(), [](const role_row& a, const role_row& b) { return a.id < b.id; });
+    return out;
+}
+
 std::string index_def(const catalog_view& cat, const relation_desc& r, const index_desc& x)
 {
     std::string s = std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + quote_ident(x.name) + " ON " +
@@ -255,6 +350,248 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
 
 }   // namespace
 
+namespace
+{
+
+// A name as text, maybe qualified and quoted, into its parts: unquoted ones folded to lower case.
+std::vector<std::string> name_parts(std::string_view text)
+{
+    std::vector<std::string> out(1);
+    bool quoted = false;
+    for (size_t i = 0; i < text.size(); ++i)
+    {
+        const char c = text[i];
+        if (quoted)
+        {
+            if (c == '"' && i + 1 < text.size() && text[i + 1] == '"')
+                out.back() += '"', ++i;
+            else if (c == '"')
+                quoted = false;
+            else
+                out.back() += c;
+        }
+        else if (c == '"')
+            quoted = true;
+        else if (c == '.')
+            out.emplace_back();
+        else
+            out.back() += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return out;
+}
+
+// has_*_privilege and pg_has_role: `kinds` names each argument's type (t text, n name, o oid, 2 int2).
+bool privilege_call(std::string_view fn, std::string_view kinds, std::span<const std::optional<std::string>> args,
+                    const catalog_view& cat, const system_context& cx, std::optional<std::string>& out, db_error& err)
+{
+    const auto arg = [&](size_t i) -> std::string { return i < args.size() && args[i] ? *args[i] : std::string(); };
+    const bool column = fn == "has_column_privilege";
+    const bool with_user = kinds.size() == (column ? 4u : 3u);
+    size_t at = 0;
+    // Who is asked about: the current role, or the role the first argument names.
+    principal p = cx.who;
+    if (p.roles.empty())
+        p = principal_of(cat, cx.user, cx.superuser, cx.accounts);
+    if (with_user)
+    {
+        std::string user = arg(0);
+        if (kinds[0] == 'o')
+        {
+            const oid id = static_cast<oid>(std::strtoul(user.c_str(), nullptr, 10));
+            user.clear();
+            for (const role_row& r : all_roles(cat, cx))
+                if (r.id == id)
+                    user = r.name;
+            if (user.empty())
+                return out = "f", true;
+        }
+        else if (!cat.role(user) && user != bootstrap_role && user != "public")
+        {
+            bool known = false;
+            for (const role_row& r : all_roles(cat, cx))
+                known = known || r.name == user;
+            if (!known)
+            {
+                err = db_error{"42704", "role \"" + user + "\" does not exist"};
+                return false;
+            }
+        }
+        p = principal_of(cat, user, user == cx.user && cx.superuser, cx.accounts);
+        at = 1;
+    }
+    const size_t obj = at, priv = column ? at + 2 : at + 1;
+    // The privileges asked for: a comma list, each maybe WITH GRANT OPTION; true when any is held.
+    std::vector<std::pair<uint32_t, bool>> asked;
+    {
+        std::string list = arg(priv);
+        for (char& c : list)
+            c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        size_t start = 0;
+        while (start <= list.size())
+        {
+            size_t comma = list.find(',', start);
+            if (comma == std::string::npos)
+                comma = list.size();
+            std::string one = list.substr(start, comma - start);
+            const auto trim = [](std::string& x) {
+                while (!x.empty() && std::isspace(static_cast<unsigned char>(x.back())))
+                    x.pop_back();
+                while (!x.empty() && std::isspace(static_cast<unsigned char>(x.front())))
+                    x.erase(0, 1);
+            };
+            trim(one);
+            bool option = false;
+            if (const size_t w = one.find(" with grant option"); w != std::string::npos)
+            {
+                option = true;
+                one.resize(w);
+                trim(one);
+            }
+            const uint32_t bit = fn == "pg_has_role" ? (one == "member" ? 1u : one == "usage" ? 2u : one == "set" ? 4u : 0u)
+                                                     : acl::bit(one);
+            if (!bit)
+            {
+                // The name as it was written, before folding.
+                std::string as_written = arg(priv).substr(start, comma - start);
+                while (!as_written.empty() && std::isspace(static_cast<unsigned char>(as_written.front())))
+                    as_written.erase(0, 1);
+                while (!as_written.empty() && std::isspace(static_cast<unsigned char>(as_written.back())))
+                    as_written.pop_back();
+                err = db_error{"22023", "unrecognized privilege type: \"" + as_written + "\""};
+                return false;
+            }
+            asked.emplace_back(bit, option);
+            start = comma + 1;
+        }
+    }
+    uint32_t have = 0, options = 0;
+    if (fn == "pg_has_role")
+    {
+        std::string role = arg(obj);
+        if (kinds[obj] == 'o')
+        {
+            const oid id = static_cast<oid>(std::strtoul(role.c_str(), nullptr, 10));
+            for (const role_row& r : all_roles(cat, cx))
+                if (r.id == id)
+                    role = r.name;
+        }
+        if (p.superuser || member_of(cat, p.user, role, false))
+            have |= 1u | 4u;
+        if (p.superuser || p.has(role))
+            have |= 2u;
+        options = admin_of(cat, p.user, role) || p.superuser ? 7u : 0u;
+    }
+    else
+    {
+        const bool by_oid = kinds[obj] == 'o';
+        const std::string text = arg(obj);
+        const oid id = by_oid ? static_cast<oid>(std::strtoul(text.c_str(), nullptr, 10)) : 0;
+        std::string owner;
+        oid object = 0;
+        acl::object k = acl::object::table;
+        if (fn == "has_schema_privilege")
+        {
+            const std::vector<std::string> parts = name_parts(text);
+            const schema_desc* sc = by_oid ? cat.schema(id) : cat.schema(parts.back());
+            if (!sc)
+            {
+                if (by_oid)
+                    return true;
+                err = db_error{"3F000", "schema \"" + text + "\" does not exist"};
+                return false;
+            }
+            object = sc->id;
+            owner = sc->owner;
+            k = acl::object::schema;
+        }
+        else if (fn == "has_database_privilege")
+        {
+            if (!by_oid && text != cx.database && !(cx.database.empty() && text == "postgres"))
+            {
+                err = db_error{"3D000", "database \"" + text + "\" does not exist"};
+                return false;
+            }
+            // Until databases are kept by the global catalog, the one database is owned by the bootstrap role.
+            object = 1;
+            owner = std::string(bootstrap_role);
+            k = acl::object::database;
+        }
+        else if (fn == "has_function_privilege")
+        {
+            // Every function is built in, and PUBLIC may run each.
+            have = acl::execute;
+            options = p.superuser ? acl::execute : 0;
+            object = 0;
+        }
+        else
+        {
+            const relation_desc* r = nullptr;
+            static thread_local std::shared_ptr<const relation_desc> sys;
+            if (by_oid)
+            {
+                r = cat.relation(id);
+                if (!r)
+                {
+                    sys = system_relation(id);
+                    r = sys.get();
+                }
+                if (!r)
+                    return true;
+            }
+            else
+            {
+                const std::vector<std::string> parts = name_parts(text);
+                if (parts.size() == 1)
+                    r = cat.resolve(parts[0], cx.search_path);
+                else if (const schema_desc* sc = cat.schema(parts[parts.size() - 2]))
+                    r = cat.relation(sc->id, parts.back());
+                if (!r)
+                {
+                    sys = parts.size() <= 2 ? system_relation(pg_catalog_namespace, parts.back()) : nullptr;
+                    r = sys.get();
+                }
+                if (!r)
+                {
+                    err = db_error{"42P01", "relation \"" + text + "\" does not exist"};
+                    return false;
+                }
+            }
+            if (fn == "has_sequence_privilege" && r->k != relation_desc::kind::sequence)
+            {
+                err = db_error{"42809", "\"" + text + "\" is not a sequence"};
+                return false;
+            }
+            if (r->k == relation_desc::kind::system)
+            {
+                // The system catalogs: SELECT for everyone but pg_authid, which is a superuser's.
+                have = r->name == "pg_authid" && !p.superuser ? 0 : acl::select;
+                options = p.superuser ? acl::all(acl::object::table) : 0;
+                if (p.superuser)
+                    have = acl::all(acl::object::table);
+                object = 0;
+            }
+            else
+            {
+                object = r->id;
+                owner = r->owner;
+                k = r->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table;
+            }
+        }
+        if (object)
+        {
+            have = rights_of(cat, object, k, owner, p);
+            options = grant_options_of(cat, object, k, owner, p);
+        }
+    }
+    bool yes = false;
+    for (const auto& [bit, option] : asked)
+        yes = yes || ((have & bit) && (!option || (options & bit)));
+    out = yes ? "t" : "f";
+    return true;
+}
+
+}   // namespace
+
 bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
                   const system_context& cx, std::optional<std::string>& out, db_error& err)
 {
@@ -270,6 +607,8 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     };
     const std::string db = cx.database.empty() ? "postgres" : cx.database;
     out.reset();
+    if (const size_t hash = name.find('#'); hash != std::string_view::npos)
+        return privilege_call(name.substr(0, hash), name.substr(hash + 1), args, cat, cx, out, err);
     if (name == "current_schemas")
     {
         std::string s = "{";
@@ -309,8 +648,10 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     }
     else if (name == "current_database")
         out = db;
-    else if (name == "current_user" || name == "session_user")
+    else if (name == "current_user")
         out = cx.user;
+    else if (name == "session_user")
+        out = cx.session_user.empty() ? cx.user : cx.session_user;
     else if (name == "version")
         out = "PostgreSQL 18.0 (socketley sql) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit";
     else if (name == "pg_backend_pid")
@@ -324,7 +665,7 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
                 v = true;
         out = v ? "t" : "f";
     }
-    else if (name == "pg_type_is_visible" || name == "has_privilege")
+    else if (name == "pg_type_is_visible")
         out = "t";
     else if (name == "format_type")
     {
@@ -362,15 +703,10 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     else if (name == "pg_get_userbyid")
     {
         const oid id = static_cast<oid>(num(0));
-        std::set<std::string> roles{cx.user, "socketley"};
-        for (const auto& r : cat.relations())
-            roles.insert(r->owner);
-        for (const schema_desc& sc : cat.schemas())
-            roles.insert(sc.owner);
         out = "unknown (OID=" + std::to_string(id) + ")";
-        for (const std::string& role : roles)
-            if (role_oid(role) == id)
-                out = role;
+        for (const role_row& r : all_roles(cat, cx))
+            if (r.id == id)
+                out = r.name;
     }
     else if (name == "obj_description" || name == "col_description")
     {
@@ -426,6 +762,13 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     return true;
 }
 
+oid role_oid(const catalog_view& cat, std::string_view name)
+{
+    if (const role_desc* r = cat.role(name))
+        return r->id;
+    return role_oid(name);
+}
+
 oid role_oid(std::string_view name)
 {
     if (name == "socketley" || name == "postgres")
@@ -448,7 +791,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     if (name == "pg_namespace")
     {
         for (const schema_desc& s : cat.schemas())
-            out.push_back({n(s.id), t(s.name), n(role_oid(s.owner)), null});
+            out.push_back({n(s.id), t(s.name), n(role_oid(cat, s.owner)),
+                           acl_text(cat, s.id, acl::object::schema, s.owner)});
     }
     else if (name == "pg_class")
     {
@@ -458,14 +802,18 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             for (const constraint_desc& c : r->constraints)
                 checks += c.k == constraint_desc::kind::check;
             const char* kind = relkind(*r);
-            out.push_back({n(r->id), t(r->name), n(r->schema), n(0), n(0), n(role_oid(r->owner)),
+            out.push_back({n(r->id), t(r->name), n(r->schema), n(0), n(0), n(role_oid(cat, r->owner)),
                            n(r->k == relation_desc::kind::table ? 2 : 0), n(r->id), n(0),
                            n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0),
                            b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
                            n(static_cast<int64_t>(r->columns.size())), n(checks), b(false), b(false), b(false),
-                           b(false), b(false), b(true), t("d"), b(false), n(0), n(0), n(0), null, null, null});
+                           b(false), b(false), b(true), t("d"), b(false), n(0), n(0), n(0),
+                           acl_text(cat, r->id,
+                                    r->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table,
+                                    r->owner),
+                           null, null});
             for (const index_desc& x : r->indexes)
-                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(r->owner)), n(403), n(x.id),
+                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(cat, r->owner)), n(403), n(x.id),
                                n(0), n(0), t("-1"), n(0), n(0), b(false), b(false), t("p"), t("i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
                                b(false), b(false), b(false), b(true), t("n"), b(false), n(0), n(0), n(0), null, null,
@@ -622,27 +970,37 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     else if (name == "pg_database")
     {
         out.push_back({n(16384), t(db), n(10), n(6), t("c"), b(false), b(true), n(-1), n(0), n(0), n(1663), t("C"),
-                       t("C"), null, null, null, null});
+                       t("C"), null, null, null,
+                       acl_text(cat, database_acl_oid, acl::object::database, bootstrap_role)});
     }
-    else if (name == "pg_roles" || name == "pg_user")
+    else if (name == "pg_roles" || name == "pg_user" || name == "pg_authid")
     {
-        std::set<std::string> roles{cx.user};
-        for (const auto& r : cat.relations())
-            roles.insert(r->owner);
-        for (const schema_desc& s : cat.schemas())
-            roles.insert(s.owner);
-        for (const std::string& role : roles)
+        // pg_authid holds the password verifiers: the binder lets only a superuser read it.
+        if (name == "pg_authid" && !cx.who.superuser && !cx.superuser)
+            return true;
+        for (const role_row& r : all_roles(cat, cx))
         {
-            if (role.empty())
-                continue;
-            const bool super = role == "socketley" || (role == cx.user && cx.superuser);
+            const cell valid = r.valid_until ? t(*r.valid_until) : null;
             if (name == "pg_roles")
-                out.push_back({t(role), b(super), b(true), b(super), b(super), b(true), b(false), n(-1), t("********"),
-                               null, b(super), null, n(role_oid(role))});
+                out.push_back({t(r.name), b(r.super), b(r.inherit), b(r.createrole), b(r.createdb), b(r.login),
+                               b(r.replication), n(r.conn), t("********"), valid, b(r.bypassrls),
+                               r.config.empty() ? null : t(text_array(r.config)), n(r.id)});
+            else if (name == "pg_user")
+                out.push_back({t(r.name), n(r.id), b(r.createdb), b(r.super), b(r.replication), b(r.bypassrls),
+                               t("********"), valid, r.config.empty() ? null : t(text_array(r.config))});
             else
-                out.push_back({t(role), n(role_oid(role)), b(super), b(super), b(false), b(super), t("********"), null,
-                               null});
+                out.push_back({n(r.id), t(r.name), b(r.super), b(r.inherit), b(r.createrole), b(r.createdb),
+                               b(r.login), b(r.replication), b(r.bypassrls), n(r.conn),
+                               r.password.empty() ? null : t(r.password), valid});
         }
+    }
+    else if (name == "pg_auth_members")
+    {
+        for (const role_desc& r : cat.roles())
+            for (const role_desc::member& m : r.members)
+                out.push_back({n(static_cast<int64_t>(r.id) * 1000 + role_oid(cat, m.name) % 1000), n(r.id),
+                               n(role_oid(cat, m.name)), n(role_oid(cat, m.grantor)), b(m.admin), b(m.inherit),
+                               b(m.set)});
     }
     else if (name == "pg_settings")
     {

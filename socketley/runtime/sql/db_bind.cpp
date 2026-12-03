@@ -18,8 +18,8 @@ namespace detail
 namespace
 {
 
-// Postgres' ACL bits.
-constexpr uint32_t acl_insert = 1u << 0, acl_select = 1u << 1, acl_update = 1u << 2, acl_delete = 1u << 3;
+constexpr uint32_t acl_insert = acl::insert, acl_select = acl::select, acl_update = acl::update,
+                   acl_delete = acl::delete_;
 
 template <class T, class... A>
 std::unique_ptr<T> make(A&&... a)
@@ -203,6 +203,16 @@ struct from_binder
                     const schema_desc* s = find_schema(b.cx(), t.name.parts[0]);
                     if (!s)
                         return b.fail("3F000", "schema \"" + t.name.parts[0] + "\" does not exist", f.loc);
+                    // A schema named in the text needs USAGE where it is named, as Postgres' namespace lookup checks
+                    // it; a view's own names are its owner's, checked with its query.
+                    if (b.view_depth == 0 && !b.cx().superuser)
+                    {
+                        principal scratch;
+                        const principal& p = who_of(b.cx(), scratch);
+                        if (!(rights_of(*b.cx().catalog, s->id, acl::object::schema, s->owner, p) & acl::usage))
+                            return b.fail("42501", "permission denied for schema " + s->name,
+                                          t.name.loc ? t.name.loc : f.loc);
+                    }
                     r = b.cx().catalog->relation(s->id, name);
                 }
                 else
@@ -218,7 +228,14 @@ struct from_binder
                         return b.fail("XX000", "the query of view \"" + name + "\" does not read: " + pe.message, f.loc);
                     e.t = range_entry::type::subquery;
                     e.alias = t.alias.present() ? t.alias.name : name;
-                    if (!b.select(*static_cast<const ast::select_statement&>(*stmts[0]).select, nullptr, e.sub))
+                    for (const auto& sp : b.cx().catalog->relations())
+                        if (sp.get() == r)
+                            e.view = sp;
+                    e.required_rights = acl_select;
+                    ++b.view_depth;
+                    const bool bound = b.select(*static_cast<const ast::select_statement&>(*stmts[0]).select, nullptr, e.sub);
+                    --b.view_depth;
+                    if (!bound)
                         return false;
                     for (const target_entry& te : e.sub->targets)
                         if (!te.junk)
@@ -1670,26 +1687,48 @@ bool binder::check_rights(const query& q)
 {
     if (m_cx.superuser)
         return true;
+    principal scratch;
+    return check_rights(q, who_of(m_cx, scratch));
+}
+
+bool binder::check_rights(const query& q, const principal& p)
+{
+    if (p.superuser)
+        return true;
+    const catalog_view& cat = *m_cx.catalog;
     for (const range_entry& e : q.rtable)
     {
+        const relation_desc* rel = e.t == range_entry::type::relation ? e.rel.get() : e.view.get();
+        // pg_authid holds the password verifiers: a superuser's alone.
+        if (rel && rel->k == relation_desc::kind::system && rel->name == "pg_authid")
+            return fail("42501", "permission denied for table pg_authid", 0);
         // The system catalogs are readable by everyone, as Postgres grants them to PUBLIC.
-        if (e.t == range_entry::type::relation && e.rel && e.required_rights && e.rel->owner != m_cx.user &&
-            e.rel->k != relation_desc::kind::system)
+        if (rel && e.required_rights && rel->k != relation_desc::kind::system)
         {
-            uint32_t have = 0;
-            for (const privilege_desc* p : m_cx.catalog->privileges(e.rel->id))
-                if (p->grantee == m_cx.user || p->grantee.empty())
-                    have |= p->rights;
-            if ((have & e.required_rights) != e.required_rights)
-                return fail("42501", "permission denied for table " + e.rel->name, 0);
+            const acl::object k = rel->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table;
+            if ((rights_of(cat, rel->id, k, rel->owner, p) & e.required_rights) != e.required_rights)
+                return fail("42501", "permission denied for " + relation_kind_name(*rel) + " " + rel->name, 0);
+            if (const schema_desc* sc = cat.schema(rel->schema);
+                sc && !(rights_of(cat, sc->id, acl::object::schema, sc->owner, p) & acl::usage))
+                return fail("42501", "permission denied for schema " + sc->name, 0);
         }
-        if (e.sub && !check_rights(*e.sub))
+        // A view's query reads with its owner's rights, as Postgres' rewriter checks them.
+        if (e.sub && e.view)
+        {
+            const principal owner = principal_of(cat, e.view->owner, false, m_cx.accounts);
+            if (!check_rights(*e.sub, owner))
+                return false;
+        }
+        else if (e.sub && !check_rights(*e.sub, p))
             return false;
     }
     for (const cte_entry& c : q.ctes)
-        if (!check_rights(*c.q))
+        if (!check_rights(*c.q, p))
             return false;
-    if (q.set_left && (!check_rights(*q.set_left) || !check_rights(*q.set_right)))
+    for (const query* sub : q.sublinks)
+        if (!check_rights(*sub, p))
+            return false;
+    if (q.set_left && (!check_rights(*q.set_left, p) || !check_rights(*q.set_right, p)))
         return false;
     return true;
 }
@@ -1730,6 +1769,50 @@ bool implies(const ast::expr& where, const std::string& predicate_sql)
     conjunct_texts(*sel.targets[0].value, need);
     return std::all_of(need.begin(), need.end(),
                        [&](const std::string& n) { return std::find(have.begin(), have.end(), n) != have.end(); });
+}
+
+std::string relation_kind_name(const relation_desc& r)
+{
+    switch (r.k)
+    {
+    case relation_desc::kind::view: return "view";
+    case relation_desc::kind::materialized_view: return "materialized view";
+    case relation_desc::kind::sequence: return "sequence";
+    default: return "table";
+    }
+}
+
+const principal& who_of(const bind_context& cx, principal& scratch)
+{
+    if (!cx.who.roles.empty())
+        return cx.who;
+    scratch.user = cx.user;
+    scratch.superuser = cx.superuser;
+    scratch.roles = {cx.user};
+    return scratch;
+}
+
+bool check_relation_rights(const bind_context& cx, const relation_desc& r, uint32_t rights, bind_error& err)
+{
+    principal scratch;
+    const principal& p = who_of(cx, scratch);
+    if (cx.superuser || p.superuser || r.k == relation_desc::kind::system)
+        return true;
+    const acl::object k = r.k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table;
+    if ((rights_of(*cx.catalog, r.id, k, r.owner, p) & rights) != rights)
+    {
+        err.sqlstate = "42501";
+        err.message = "permission denied for " + relation_kind_name(r) + " " + r.name;
+        return false;
+    }
+    if (const schema_desc* sc = cx.catalog->schema(r.schema);
+        sc && !(rights_of(*cx.catalog, sc->id, acl::object::schema, sc->owner, p) & acl::usage))
+    {
+        err.sqlstate = "42501";
+        err.message = "permission denied for schema " + sc->name;
+        return false;
+    }
+    return true;
 }
 
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,

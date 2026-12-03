@@ -50,6 +50,7 @@ public:
     // Column `k` of `n` that (a, b) = (SELECT ...) assigns.
     bool multi_set_value(const ast::sublink_expr& s, size_t k, size_t n, scope& sc, bound::expr_ptr& out);
     bool check_rights(const query& q);
+    bool check_rights(const query& q, const principal& p);
     bool group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out);
     bool returning(const ast::returning_list& rl, query& q, scope& sc);
 
@@ -76,6 +77,7 @@ public:
     bool fail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string hint = {});
     bool fail_detail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string detail);
     const bind_context& cx() const { return m_cx; }
+    int view_depth{0};                       // inside a view's query, whose names its owner's rights cover
 
 private:
     bool column_ref(const ast::column_ref& c, scope& sc, place p, bound::expr_ptr& out);

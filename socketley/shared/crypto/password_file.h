@@ -24,6 +24,13 @@ public:
     size_t size() const { return m_hashes.size(); }
     // Whether the line of `user` ends in `admin`: an account that may administer the runtime (a stream's).
     bool is_admin(std::string_view user) const;
+    // `f(name, admin)` for every user, in no order.
+    template <class F>
+    void each(F&& f) const
+    {
+        for (const auto& [name, hash] : m_hashes)
+            f(name, m_admins.contains(name));
+    }
 
 private:
     std::unordered_map<std::string, std::string, string_hash, string_equal> m_hashes;

@@ -30,7 +30,7 @@ namespace
 {
 
 // What a catalog row is, its key's first column; db_storage's root rows begin 0x00 and never meet these.
-enum class row_kind : uint8_t { schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6 };
+enum class row_kind : uint8_t { schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
 {
@@ -329,7 +329,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
 {
     keys::reader r(key);
     int64_t kind = 0, o = 0;
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 6 || o < 0 || o > UINT32_MAX)
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 7 || o < 0 || o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
     id = static_cast<oid>(o);
@@ -454,11 +454,29 @@ std::vector<const comment_desc*> catalog_view::comments(oid object) const
 
 std::vector<const privilege_desc*> catalog_view::privileges(oid object) const
 {
+    // Sorted by object in reindex, so an object with none costs one search.
     std::vector<const privilege_desc*> out;
-    for (const privilege_desc& p : m_privileges)
-        if (p.object == object)
-            out.push_back(&p);
+    auto it = std::lower_bound(m_privileges.begin(), m_privileges.end(), object,
+                               [](const privilege_desc& p, oid o) { return p.object < o; });
+    for (; it != m_privileges.end() && it->object == object; ++it)
+        out.push_back(&*it);
     return out;
+}
+
+const role_desc* catalog_view::role(std::string_view name) const
+{
+    for (const role_desc& r : m_roles)
+        if (r.name == name)
+            return &r;
+    return nullptr;
+}
+
+const role_desc* catalog_view::role(oid id) const
+{
+    for (const role_desc& r : m_roles)
+        if (r.id == id)
+            return &r;
+    return nullptr;
 }
 
 const table_stats* catalog_view::statistics(oid relation) const
@@ -541,18 +559,48 @@ void catalog::put_comment(const comment_desc& d, std::vector<catalog_change>& ou
     }
 }
 
+void catalog::drop_privilege(oid object, const std::string& grantee, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::privilege, object, 0, grantee), std::nullopt});
+}
+
 void catalog::put_privilege(const privilege_desc& d, std::vector<catalog_change>& out)
 {
-    if (d.rights == 0)
-        out.push_back({key_of(row_kind::privilege, d.object, 0, d.grantee), std::nullopt});
-    else
+    writer w;
+    w.u(1);
+    w.u(d.rights);
+    w.u(d.grant_options);
+    w.s(d.grantor);
+    w.u(d.order);
+    out.push_back({key_of(row_kind::privilege, d.object, 0, d.grantee), w.out});
+}
+
+void catalog::put_role(const role_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.s(d.name);
+    w.u((d.superuser ? 1u : 0u) | (d.inherit ? 2u : 0u) | (d.createrole ? 4u : 0u) | (d.createdb ? 8u : 0u) |
+        (d.login ? 16u : 0u) | (d.replication ? 32u : 0u) | (d.bypassrls ? 64u : 0u));
+    w.i(d.connection_limit);
+    w.s(d.password);
+    w.os(d.valid_until);
+    w.u(d.config.size());
+    for (const std::string& c : d.config)
+        w.s(c);
+    w.u(d.members.size());
+    for (const role_desc::member& m : d.members)
     {
-        writer w;
-        w.u(1);
-        w.u(d.rights);
-        w.b(d.grant_option);
-        out.push_back({key_of(row_kind::privilege, d.object, 0, d.grantee), w.out});
+        w.s(m.name);
+        w.s(m.grantor);
+        w.u((m.admin ? 1u : 0u) | (m.inherit ? 2u : 0u) | (m.set ? 4u : 0u));
     }
+    out.push_back({key_of(row_kind::role, d.id), w.out});
+}
+
+void catalog::drop_role(const role_desc& d, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::role, d.id), std::nullopt});
 }
 
 void catalog::initial(std::vector<catalog_change>& out)
@@ -684,10 +732,52 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         d.object = id;
         d.grantee = name;
         d.rights = static_cast<uint32_t>(r.u());
-        d.grant_option = r.b();
+        d.grant_options = static_cast<uint32_t>(r.u());
+        d.grantor = r.s();
+        d.order = static_cast<uint32_t>(r.u());
         if (!r.ok)
             return false;
         v.m_privileges.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::role:
+    {
+        std::erase_if(v.m_roles, [&](const role_desc& d) { return d.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        if (r.u() != 1)
+            return false;
+        role_desc d;
+        d.id = id;
+        d.name = r.s();
+        const uint64_t f = r.u();
+        d.superuser = f & 1;
+        d.inherit = f & 2;
+        d.createrole = f & 4;
+        d.createdb = f & 8;
+        d.login = f & 16;
+        d.replication = f & 32;
+        d.bypassrls = f & 64;
+        d.connection_limit = static_cast<int32_t>(r.i());
+        d.password = r.s();
+        d.valid_until = r.os();
+        for (uint64_t n = r.u(); r.ok && n > 0; --n)
+            d.config.push_back(r.s());
+        for (uint64_t n = r.u(); r.ok && n > 0; --n)
+        {
+            role_desc::member m;
+            m.name = r.s();
+            m.grantor = r.s();
+            const uint64_t mf = r.u();
+            m.admin = mf & 1;
+            m.inherit = mf & 2;
+            m.set = mf & 4;
+            d.members.push_back(std::move(m));
+        }
+        if (!r.ok)
+            return false;
+        v.m_roles.push_back(std::move(d));
         return true;
     }
     }
@@ -696,6 +786,11 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
 
 void catalog::reindex(catalog_view& v)
 {
+    std::sort(v.m_privileges.begin(), v.m_privileges.end(), [](const privilege_desc& a, const privilege_desc& b) {
+        return a.object != b.object ? a.object < b.object : a.grantee < b.grantee;
+    });
+    for (const role_desc& r : v.m_roles)
+        v.m_next_oid = std::max<oid>(v.m_next_oid, r.id + 1);
     std::sort(v.m_relations.begin(), v.m_relations.end(),
               [](const auto& a, const auto& b) { return a->id < b->id; });
     v.m_by_oid.clear();
@@ -803,7 +898,7 @@ const std::vector<system_table>& system_tables()
                        OA = types::oid_array, TA = types::text_array;
     constexpr oid pc = pg_catalog_namespace, is = information_schema_namespace;
     static const std::vector<system_table> t{
-        {2615, pc, "pg_namespace", {{"oid", O}, {"nspname", N}, {"nspowner", O}, {"nspacl", T}}},
+        {2615, pc, "pg_namespace", {{"oid", O}, {"nspname", N}, {"nspowner", O}, {"nspacl", TA}}},
         {1259, pc, "pg_class",
          {{"oid", O}, {"relname", N}, {"relnamespace", O}, {"reltype", O}, {"reloftype", O}, {"relowner", O},
           {"relam", O}, {"relfilenode", O}, {"reltablespace", O}, {"relpages", I4}, {"reltuples", F4},
@@ -811,20 +906,20 @@ const std::vector<system_table>& system_tables()
           {"relkind", C}, {"relnatts", I2}, {"relchecks", I2}, {"relhasrules", B}, {"relhastriggers", B},
           {"relhassubclass", B}, {"relrowsecurity", B}, {"relforcerowsecurity", B}, {"relispopulated", B},
           {"relreplident", C}, {"relispartition", B}, {"relrewrite", O}, {"relfrozenxid", O}, {"relminmxid", O},
-          {"relacl", T}, {"reloptions", TA}, {"relpartbound", T}}},
+          {"relacl", TA}, {"reloptions", TA}, {"relpartbound", T}}},
         {1249, pc, "pg_attribute",
          {{"attrelid", O}, {"attname", N}, {"atttypid", O}, {"attlen", I2}, {"attnum", I2}, {"atttypmod", I4},
           {"attndims", I2}, {"attbyval", B}, {"attalign", C}, {"attstorage", C}, {"attcompression", C},
           {"attnotnull", B}, {"atthasdef", B}, {"atthasmissing", B}, {"attidentity", C}, {"attgenerated", C},
           {"attisdropped", B}, {"attislocal", B}, {"attinhcount", I2}, {"attcollation", O}, {"attstattarget", I2},
-          {"attacl", T}, {"attoptions", TA}, {"attfdwoptions", TA}, {"attmissingval", T}}},
+          {"attacl", TA}, {"attoptions", TA}, {"attfdwoptions", TA}, {"attmissingval", T}}},
         {1247, pc, "pg_type",
          {{"oid", O}, {"typname", N}, {"typnamespace", O}, {"typowner", O}, {"typlen", I2}, {"typbyval", B},
           {"typtype", C}, {"typcategory", C}, {"typispreferred", B}, {"typisdefined", B}, {"typdelim", C},
           {"typrelid", O}, {"typsubscript", O}, {"typelem", O}, {"typarray", O}, {"typinput", O}, {"typoutput", O},
           {"typreceive", O}, {"typsend", O}, {"typmodin", O}, {"typmodout", O}, {"typanalyze", O}, {"typalign", C},
           {"typstorage", C}, {"typnotnull", B}, {"typbasetype", O}, {"typtypmod", I4}, {"typndims", I4},
-          {"typcollation", O}, {"typdefaultbin", T}, {"typdefault", T}, {"typacl", T}}},
+          {"typcollation", O}, {"typdefaultbin", T}, {"typdefault", T}, {"typacl", TA}}},
         {2610, pc, "pg_index",
          {{"indexrelid", O}, {"indrelid", O}, {"indnatts", I2}, {"indnkeyatts", I2}, {"indisunique", B},
           {"indnullsnotdistinct", B}, {"indisprimary", B}, {"indisexclusion", B}, {"indimmediate", B},
@@ -845,7 +940,7 @@ const std::vector<system_table>& system_tables()
          {{"partrelid", O}, {"partstrat", C}, {"partnatts", I2}, {"partdefid", O}, {"partattrs", I2A},
           {"partclass", OA}, {"partcollation", OA}, {"partexprs", T}}},
         {2601, pc, "pg_am", {{"oid", O}, {"amname", N}, {"amhandler", O}, {"amtype", C}}},
-        {1213, pc, "pg_tablespace", {{"oid", O}, {"spcname", N}, {"spcowner", O}, {"spcacl", T}, {"spcoptions", TA}}},
+        {1213, pc, "pg_tablespace", {{"oid", O}, {"spcname", N}, {"spcowner", O}, {"spcacl", TA}, {"spcoptions", TA}}},
         {3541, pc, "pg_range",
          {{"rngtypid", O}, {"rngsubtype", O}, {"rngmultitypid", O}, {"rngcollation", O}, {"rngsubopc", O},
           {"rngcanonical", O}, {"rngsubdiff", O}}},
@@ -859,18 +954,28 @@ const std::vector<system_table>& system_tables()
          {{"oid", O}, {"datname", N}, {"datdba", O}, {"encoding", I4}, {"datlocprovider", C}, {"datistemplate", B},
           {"datallowconn", B}, {"datconnlimit", I4}, {"datfrozenxid", O}, {"datminmxid", O}, {"dattablespace", O},
           {"datcollate", T}, {"datctype", T}, {"datlocale", T}, {"daticurules", T}, {"datcollversion", T},
-          {"datacl", T}}},
+          {"datacl", TA}}},
         {1255, pc, "pg_proc",
          {{"oid", O}, {"proname", N}, {"pronamespace", O}, {"proowner", O}, {"prolang", O}, {"procost", F4},
           {"prorows", F4}, {"provariadic", O}, {"prosupport", O}, {"prokind", C}, {"prosecdef", B},
           {"proleakproof", B}, {"proisstrict", B}, {"proretset", B}, {"provolatile", C}, {"proparallel", C},
           {"pronargs", I2}, {"pronargdefaults", I2}, {"prorettype", O}, {"proargtypes", OA}, {"proallargtypes", OA},
           {"proargmodes", T}, {"proargnames", TA}, {"proargdefaults", T}, {"protrftypes", OA}, {"prosrc", T},
-          {"probin", T}, {"prosqlbody", T}, {"proconfig", TA}, {"proacl", T}}},
+          {"probin", T}, {"prosqlbody", T}, {"proconfig", TA}, {"proacl", TA}}},
         {12001, pc, "pg_roles",
          {{"rolname", N}, {"rolsuper", B}, {"rolinherit", B}, {"rolcreaterole", B}, {"rolcreatedb", B},
           {"rolcanlogin", B}, {"rolreplication", B}, {"rolconnlimit", I4}, {"rolpassword", T}, {"rolvaliduntil", T},
           {"rolbypassrls", B}, {"rolconfig", TA}, {"oid", O}}},
+        {3256, pc, "pg_policy",
+         {{"oid", O}, {"polname", N}, {"polrelid", O}, {"polcmd", C}, {"polpermissive", B}, {"polroles", OA},
+          {"polqual", T}, {"polwithcheck", T}}},
+        {1260, pc, "pg_authid",
+         {{"oid", O}, {"rolname", N}, {"rolsuper", B}, {"rolinherit", B}, {"rolcreaterole", B}, {"rolcreatedb", B},
+          {"rolcanlogin", B}, {"rolreplication", B}, {"rolbypassrls", B}, {"rolconnlimit", I4}, {"rolpassword", T},
+          {"rolvaliduntil", T}}},
+        {1261, pc, "pg_auth_members",
+         {{"oid", O}, {"roleid", O}, {"member", O}, {"grantor", O}, {"admin_option", B}, {"inherit_option", B},
+          {"set_option", B}}},
         {12002, pc, "pg_settings",
          {{"name", T}, {"setting", T}, {"unit", T}, {"category", T}, {"short_desc", T}, {"extra_desc", T},
           {"context", T}, {"vartype", T}, {"source", T}, {"min_val", T}, {"max_val", T}, {"enumvals", TA},

@@ -136,7 +136,14 @@ TEST_CASE("descriptors go into catalog rows and come back whole in the view of t
     db::catalog::put_relation(u, ch);
     db::catalog::put_enum({cat.new_oid(), 777, db::public_namespace, "mood", {"sad", "ok", "happy"}}, ch);
     db::catalog::put_comment({u.id, 2, "the address"}, ch);
-    db::catalog::put_privilege({u.id, "reader", 1, false}, ch);
+    db::catalog::put_privilege({u.id, "reader", "app", 1, 0, 1}, ch);
+    db::role_desc role;
+    role.id = cat.new_oid();
+    role.name = "reader";
+    role.login = true;
+    role.password = "SCRAM-SHA-256$4096:c2FsdA==$a:b";
+    role.members.push_back({"bob", "app", true, false, true});
+    db::catalog::put_role(role, ch);
     f.write(ch);
     const auto v = f.view(cat);
     REQUIRE(v);
@@ -165,6 +172,18 @@ TEST_CASE("descriptors go into catalog rows and come back whole in the view of t
     CHECK(r->column("email")->missing_text == std::string());
     CHECK(v->comments(u.id).front()->text == "the address");
     CHECK(v->privileges(u.id).front()->grantee == "reader");
+    CHECK(v->privileges(u.id).front()->grantor == "app");
+    CHECK(v->privileges(u.id).front()->grant_options == 0);
+    const db::role_desc* back = v->role("reader");
+    REQUIRE(back);
+    CHECK(back->id == role.id);
+    CHECK(back->login);
+    CHECK(!back->superuser);
+    CHECK(back->password == role.password);
+    REQUIRE(back->members.size() == 1);
+    CHECK(back->members[0].name == "bob");
+    CHECK(back->members[0].admin);
+    CHECK(!back->members[0].inherit);
     CHECK(v->next_oid() > u.id);
     // The same state is one view, shared.
     CHECK(f.view(cat) == v);

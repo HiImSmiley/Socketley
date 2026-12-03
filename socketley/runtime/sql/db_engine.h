@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "db_acl.h"
 #include "db_catalog.h"
 #include "db_locks.h"
 #include "db_notify.h"
@@ -94,6 +95,9 @@ public:
     const engine_options& options() const { return m_opt; }
     // --max-bytes as an edit changes it while the database runs.
     void set_max_bytes(uint64_t b) { m_opt.max_bytes = b; }
+    // --users' accounts: roles that sign in, the runtime's rather than the catalog's.
+    void set_accounts(std::vector<account_role> a) { m_accounts = std::move(a); }
+    const std::vector<account_role>& accounts() const { return m_accounts; }
     // The ring the store and the spill files use; null for plain calls (tests).
     socketley::file_io* io() const { return m_io; }
     uint64_t new_session() { return ++m_sessions; }
@@ -120,6 +124,7 @@ public:
     }
 
 private:
+    std::vector<account_role> m_accounts;
     void read_catalog();
 
     engine_options m_opt;

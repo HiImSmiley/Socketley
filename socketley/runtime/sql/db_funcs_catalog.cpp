@@ -54,7 +54,50 @@ CATALOG_FN(f_get_userbyid, "pg_get_userbyid", name)
 CATALOG_FN(f_obj_description, "obj_description", text)
 CATALOG_FN(f_col_description, "col_description", text)
 CATALOG_FN(f_get_viewdef, "pg_get_viewdef", text)
-CATALOG_FN(f_has_privilege, "has_privilege", bool_)
+CATALOG_FN(f_has_table_tt, "has_table_privilege#tt", bool_)
+CATALOG_FN(f_has_table_ot, "has_table_privilege#ot", bool_)
+CATALOG_FN(f_has_table_ntt, "has_table_privilege#ntt", bool_)
+CATALOG_FN(f_has_table_not, "has_table_privilege#not", bool_)
+CATALOG_FN(f_has_table_ott, "has_table_privilege#ott", bool_)
+CATALOG_FN(f_has_table_oot, "has_table_privilege#oot", bool_)
+CATALOG_FN(f_has_schema_tt, "has_schema_privilege#tt", bool_)
+CATALOG_FN(f_has_schema_ot, "has_schema_privilege#ot", bool_)
+CATALOG_FN(f_has_schema_ntt, "has_schema_privilege#ntt", bool_)
+CATALOG_FN(f_has_schema_not, "has_schema_privilege#not", bool_)
+CATALOG_FN(f_has_schema_ott, "has_schema_privilege#ott", bool_)
+CATALOG_FN(f_has_schema_oot, "has_schema_privilege#oot", bool_)
+CATALOG_FN(f_has_database_tt, "has_database_privilege#tt", bool_)
+CATALOG_FN(f_has_database_ot, "has_database_privilege#ot", bool_)
+CATALOG_FN(f_has_database_ntt, "has_database_privilege#ntt", bool_)
+CATALOG_FN(f_has_database_not, "has_database_privilege#not", bool_)
+CATALOG_FN(f_has_database_ott, "has_database_privilege#ott", bool_)
+CATALOG_FN(f_has_database_oot, "has_database_privilege#oot", bool_)
+CATALOG_FN(f_has_sequence_tt, "has_sequence_privilege#tt", bool_)
+CATALOG_FN(f_has_sequence_ot, "has_sequence_privilege#ot", bool_)
+CATALOG_FN(f_has_sequence_ntt, "has_sequence_privilege#ntt", bool_)
+CATALOG_FN(f_has_sequence_not, "has_sequence_privilege#not", bool_)
+CATALOG_FN(f_has_sequence_ott, "has_sequence_privilege#ott", bool_)
+CATALOG_FN(f_has_sequence_oot, "has_sequence_privilege#oot", bool_)
+CATALOG_FN(f_has_function_tt, "has_function_privilege#tt", bool_)
+CATALOG_FN(f_has_function_ot, "has_function_privilege#ot", bool_)
+CATALOG_FN(f_has_function_ntt, "has_function_privilege#ntt", bool_)
+CATALOG_FN(f_has_function_not, "has_function_privilege#not", bool_)
+CATALOG_FN(f_has_function_ott, "has_function_privilege#ott", bool_)
+CATALOG_FN(f_has_function_oot, "has_function_privilege#oot", bool_)
+CATALOG_FN(f_has_column_ttt, "has_column_privilege#ttt", bool_)
+CATALOG_FN(f_has_column_ott, "has_column_privilege#ott", bool_)
+CATALOG_FN(f_has_column_t2t, "has_column_privilege#t2t", bool_)
+CATALOG_FN(f_has_column_o2t, "has_column_privilege#o2t", bool_)
+CATALOG_FN(f_has_column_nttt, "has_column_privilege#nttt", bool_)
+CATALOG_FN(f_has_column_nott, "has_column_privilege#nott", bool_)
+CATALOG_FN(f_has_column_ottt, "has_column_privilege#ottt", bool_)
+CATALOG_FN(f_has_column_oott, "has_column_privilege#oott", bool_)
+CATALOG_FN(f_has_role_nt, "pg_has_role#nt", bool_)
+CATALOG_FN(f_has_role_ot, "pg_has_role#ot", bool_)
+CATALOG_FN(f_has_role_nnt, "pg_has_role#nnt", bool_)
+CATALOG_FN(f_has_role_not, "pg_has_role#not", bool_)
+CATALOG_FN(f_has_role_ont, "pg_has_role#ont", bool_)
+CATALOG_FN(f_has_role_oot, "pg_has_role#oot", bool_)
 CATALOG_FN(f_encoding_to_char, "pg_encoding_to_char", name)
 CATALOG_FN(f_get_serial_sequence, "pg_get_serial_sequence", text)
 CATALOG_FN(f_relation_size, "pg_relation_size", int8)
@@ -94,15 +137,51 @@ void register_catalog(registry& g)
     add_fn(g, "col_description", {oid, int4}, text, f_col_description, true, S);
     add_fn(g, "pg_get_viewdef", {oid}, text, f_get_viewdef, true, S);
     add_fn(g, "pg_get_viewdef", {oid, bool_}, text, f_get_viewdef, true, S);
-    // Every privilege test holds: the binder checks the rights where they matter.
-    for (const char* f : {"has_table_privilege", "has_schema_privilege", "has_database_privilege",
-                          "has_sequence_privilege", "has_column_privilege", "has_function_privilege"})
-    {
-        add_fn(g, f, {text, text}, bool_, f_has_privilege, true, S);
-        add_fn(g, f, {oid, text}, bool_, f_has_privilege, true, S);
-        add_fn(g, f, {name, text, text}, bool_, f_has_privilege, true, S);
-        add_fn(g, f, {name, oid, text}, bool_, f_has_privilege, true, S);
-    }
+    // The privilege tests: their argument kinds after the '#', for the session to tell a name from an OID.
+    add_fn(g, "has_table_privilege", {text, text}, bool_, f_has_table_tt, true, S);
+    add_fn(g, "has_table_privilege", {oid, text}, bool_, f_has_table_ot, true, S);
+    add_fn(g, "has_table_privilege", {name, text, text}, bool_, f_has_table_ntt, true, S);
+    add_fn(g, "has_table_privilege", {name, oid, text}, bool_, f_has_table_not, true, S);
+    add_fn(g, "has_table_privilege", {oid, text, text}, bool_, f_has_table_ott, true, S);
+    add_fn(g, "has_table_privilege", {oid, oid, text}, bool_, f_has_table_oot, true, S);
+    add_fn(g, "has_schema_privilege", {text, text}, bool_, f_has_schema_tt, true, S);
+    add_fn(g, "has_schema_privilege", {oid, text}, bool_, f_has_schema_ot, true, S);
+    add_fn(g, "has_schema_privilege", {name, text, text}, bool_, f_has_schema_ntt, true, S);
+    add_fn(g, "has_schema_privilege", {name, oid, text}, bool_, f_has_schema_not, true, S);
+    add_fn(g, "has_schema_privilege", {oid, text, text}, bool_, f_has_schema_ott, true, S);
+    add_fn(g, "has_schema_privilege", {oid, oid, text}, bool_, f_has_schema_oot, true, S);
+    add_fn(g, "has_database_privilege", {text, text}, bool_, f_has_database_tt, true, S);
+    add_fn(g, "has_database_privilege", {oid, text}, bool_, f_has_database_ot, true, S);
+    add_fn(g, "has_database_privilege", {name, text, text}, bool_, f_has_database_ntt, true, S);
+    add_fn(g, "has_database_privilege", {name, oid, text}, bool_, f_has_database_not, true, S);
+    add_fn(g, "has_database_privilege", {oid, text, text}, bool_, f_has_database_ott, true, S);
+    add_fn(g, "has_database_privilege", {oid, oid, text}, bool_, f_has_database_oot, true, S);
+    add_fn(g, "has_sequence_privilege", {text, text}, bool_, f_has_sequence_tt, true, S);
+    add_fn(g, "has_sequence_privilege", {oid, text}, bool_, f_has_sequence_ot, true, S);
+    add_fn(g, "has_sequence_privilege", {name, text, text}, bool_, f_has_sequence_ntt, true, S);
+    add_fn(g, "has_sequence_privilege", {name, oid, text}, bool_, f_has_sequence_not, true, S);
+    add_fn(g, "has_sequence_privilege", {oid, text, text}, bool_, f_has_sequence_ott, true, S);
+    add_fn(g, "has_sequence_privilege", {oid, oid, text}, bool_, f_has_sequence_oot, true, S);
+    add_fn(g, "has_function_privilege", {text, text}, bool_, f_has_function_tt, true, S);
+    add_fn(g, "has_function_privilege", {oid, text}, bool_, f_has_function_ot, true, S);
+    add_fn(g, "has_function_privilege", {name, text, text}, bool_, f_has_function_ntt, true, S);
+    add_fn(g, "has_function_privilege", {name, oid, text}, bool_, f_has_function_not, true, S);
+    add_fn(g, "has_function_privilege", {oid, text, text}, bool_, f_has_function_ott, true, S);
+    add_fn(g, "has_function_privilege", {oid, oid, text}, bool_, f_has_function_oot, true, S);
+    add_fn(g, "has_column_privilege", {text, text, text}, bool_, f_has_column_ttt, true, S);
+    add_fn(g, "has_column_privilege", {oid, text, text}, bool_, f_has_column_ott, true, S);
+    add_fn(g, "has_column_privilege", {text, int2, text}, bool_, f_has_column_t2t, true, S);
+    add_fn(g, "has_column_privilege", {oid, int2, text}, bool_, f_has_column_o2t, true, S);
+    add_fn(g, "has_column_privilege", {name, text, text, text}, bool_, f_has_column_nttt, true, S);
+    add_fn(g, "has_column_privilege", {name, oid, text, text}, bool_, f_has_column_nott, true, S);
+    add_fn(g, "has_column_privilege", {oid, text, text, text}, bool_, f_has_column_ottt, true, S);
+    add_fn(g, "has_column_privilege", {oid, oid, text, text}, bool_, f_has_column_oott, true, S);
+    add_fn(g, "pg_has_role", {name, text}, bool_, f_has_role_nt, true, S);
+    add_fn(g, "pg_has_role", {oid, text}, bool_, f_has_role_ot, true, S);
+    add_fn(g, "pg_has_role", {name, name, text}, bool_, f_has_role_nnt, true, S);
+    add_fn(g, "pg_has_role", {name, oid, text}, bool_, f_has_role_not, true, S);
+    add_fn(g, "pg_has_role", {oid, name, text}, bool_, f_has_role_ont, true, S);
+    add_fn(g, "pg_has_role", {oid, oid, text}, bool_, f_has_role_oot, true, S);
     add_fn(g, "pg_encoding_to_char", {int4}, name, f_encoding_to_char, true, S);
     add_fn(g, "pg_get_serial_sequence", {text, text}, text, f_get_serial_sequence, true, S);
     for (const char* f : {"pg_relation_size", "pg_total_relation_size", "pg_table_size", "pg_indexes_size"})

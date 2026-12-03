@@ -149,6 +149,19 @@ private:
     db_engine& m_engine;
     std::string m_user, m_database;
     bool m_superuser{false};
+    std::string m_role;                   // SET ROLE, empty for NONE
+    std::string m_auth;                   // SET SESSION AUTHORIZATION, empty for who signed in
+    const std::string& session_user() const { return m_auth.empty() ? m_user : m_auth; }
+    const std::string& current_user() const { return m_role.empty() ? session_user() : m_role; }
+    // The principal statements run as over `cat`: the current role and what it inherits.
+    principal who(const catalog_view& cat) const;
+    // Whether the current role holds any of `any_of` on sequence `r`; false with 42501.
+    bool sequence_right(const catalog_view& cat, const relation_desc& r, uint32_t any_of, db_error& err) const;
+    // The settings ALTER ROLE ... SET gave who signed in, once, before its first statement.
+    void apply_role_settings();
+    bool m_role_settings_done{false};
+    // SET ROLE and SET SESSION AUTHORIZATION, checked against the catalog.
+    db_error set_role(bool authorization, std::string value);
     uint64_t m_id{0};
 
     std::shared_ptr<txn> m_txn;

@@ -14,6 +14,8 @@
 #include "sql_instance.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
+#include "../../shared/sql/pg_auth.h"
+#include "db_datetime.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/net/unix_listener.h"
 #include "../../shared/persist/secret_file.h"
@@ -118,6 +120,35 @@ std::string_view client_link::alpn() const
     return ssl && handshaken ? tls_context::negotiated_alpn(ssl) : std::string_view{};
 }
 
+namespace
+{
+
+// A role CREATE ROLE made in the database: null for a name --users has, or one the catalog does not keep.
+const db::role_desc* catalog_role(sql_run& run, std::string_view u, std::shared_ptr<const db::catalog_view>& hold)
+{
+    if (run.users().hash_of(u) || run.users().scram_of(u, false) || !run.engine_ready())
+        return nullptr;
+    hold = run.engine().catalog_now();
+    return hold ? hold->role(u) : nullptr;
+}
+
+// Whether a role's VALID UNTIL has passed.
+bool expired(const db::role_desc& r)
+{
+    if (!r.valid_until || *r.valid_until == "infinity")
+        return false;
+    db::zone utc;
+    int64_t at = 0;
+    db::db_error e;
+    const int64_t now = socketley::wall::now_ms() * 1000 - 946684800000000LL;
+    if (!db::dt::zone_by_name("UTC", nullptr, utc, e) ||
+        !db::dt::parse(*r.valid_until, db::dt::what::timestamptz, &utc, now, -1, at, e))
+        return true;
+    return at < now;
+}
+
+}   // namespace
+
 pg::account client_link::account_of(std::string_view u)
 {
     pg::account a;
@@ -125,6 +156,18 @@ pg::account client_link::account_of(std::string_view u)
     const std::string* scram = run.m_users.scram_of(u, false);
     a.known = hash || scram;
     a.password_hash = hash != nullptr;
+    // A role of the catalog signs in by its SCRAM verifier, or its password checked against it.
+    std::shared_ptr<const db::catalog_view> hold;
+    if (const db::role_desc* r = catalog_role(run, u, hold); r && r->login && !expired(*r))
+    {
+        socketley::sasl::scram_credential c;
+        if (!r->password.empty() && pg::parse_verifier(r->password, c))
+        {
+            a.known = true;
+            a.scram_sha256 = socketley::sasl::scram_text(c);
+            a.password_hash = true;
+        }
+    }
     // --anonymous: this machine's connections need no password, as Postgres' trust method lets them in.
     a.trust = run.m_owner.get_anonymous() && local;
     if (scram)
@@ -134,6 +177,27 @@ pg::account client_link::account_of(std::string_view u)
 
 void client_link::check_password(std::string_view u, std::string_view password, std::function<void(bool)> done)
 {
+    std::shared_ptr<const db::catalog_view> hold;
+    if (const db::role_desc* r = catalog_role(run, u, hold); r && r->login && !r->password.empty())
+    {
+        auto cred = std::make_shared<socketley::sasl::scram_credential>();
+        auto ok = std::make_shared<bool>(false);
+        if (!pg::parse_verifier(r->password, *cred))
+            return done(false);
+        run.m_hash.submit(
+            0,
+            [cred, pw = std::string(password), ok] {
+                const auto c = socketley::sasl::scram_make(socketley::sasl::scram_hash::sha256, pw, cred->salt,
+                                                           cred->iterations);
+                *ok = !c.stored_key.empty() && socketley::crypto::secure_equal(c.stored_key, cred->stored_key) &&
+                      socketley::crypto::secure_equal(c.server_key, cred->server_key);
+            },
+            [alive = run.m_alive, ok, done = std::move(done)] {
+                if (*alive)
+                    done(*ok);
+            });
+        return;
+    }
     const std::string* hash = run.m_users.hash_of(u);
     // An unknown name costs the same scrypt as a known one, so the time says nothing of who exists.
     auto h = std::make_shared<std::string>(hash ? *hash : std::string());
@@ -268,6 +332,34 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
         ++run.m_c.signed_in;
         return make_console(run, *this);
     }
+    // A role of the catalog without LOGIN, or past VALID UNTIL, is refused even where no password was asked.
+    std::shared_ptr<const db::catalog_view> hold;
+    if (const db::role_desc* r = catalog_role(run, u, hold))
+    {
+        if (!r->login)
+        {
+            why = refusal("28000", "role \"" + std::string(u) + "\" is not permitted to log in");
+            return nullptr;
+        }
+        if (expired(*r))
+        {
+            why = refusal("28P01", "password authentication failed for user \"" + std::string(u) + "\"");
+            return nullptr;
+        }
+    }
+    // CONNECT on the database: PUBLIC holds it until a REVOKE, as in Postgres.
+    if (run.engine_ready() && !run.m_users.is_admin(u))
+        if (auto cat = run.engine().catalog_now())
+        {
+            const db::principal p = db::principal_of(*cat, std::string(u), false, &run.engine().accounts());
+            if (!p.superuser && !(db::rights_of(*cat, db::database_acl_oid, db::acl::object::database,
+                                                db::bootstrap_role, p) & db::acl::connect))
+            {
+                why = refusal("42501", "permission denied for database \"" + std::string(db) + "\"");
+                why.detail = "User does not have CONNECT privilege.";
+                return nullptr;
+            }
+        }
     session_who w;
     w.user.assign(u);
     w.database.assign(db);
@@ -404,6 +496,9 @@ bool sql_run::start(std::string& why)
         return false;
     }
     m_db = std::make_unique<db::db_engine>();
+    std::vector<db::account_role> accounts;
+    m_users.each([&](const std::string& name, bool admin) { accounts.push_back({name, admin}); });
+    m_db->set_accounts(std::move(accounts));
     m_db->set_waker([this] {
         if (m_later_armed || m_stopped)
             return;

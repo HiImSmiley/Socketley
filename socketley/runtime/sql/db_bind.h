@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "db_acl.h"
 #include "db_catalog.h"
 #include "db_types.h"
 #include "../../shared/sql/sql_parse.h"
@@ -217,6 +218,8 @@ struct range_entry
     // the columns a join's merged column comes from, per its column: (left attno, right attno), 0 for none
     std::vector<std::pair<uint16_t, uint16_t>> join_from;
     uint32_t required_rights{0};             // the ACL bits the query needs on it, checked at bind
+    // subquery: the view it expands, whose SELECT the reader needs and whose owner's rights its query runs with
+    std::shared_ptr<const relation_desc> view;
 };
 
 // The join tree: the FROM list's top-level items (cross-joined) and WHERE.
@@ -303,6 +306,7 @@ struct query
     std::vector<lock> locks;
     bool has_aggregates{false}, has_windows{false}, has_sublinks{false};
     std::vector<type_ref> param_types;       // $n's types, as given or as inferred
+    std::vector<const query*> sublinks;      // the queries of its expressions' sublinks, for the rights they need
 };
 
 // What the binder needs of the session.
@@ -312,11 +316,24 @@ struct bind_context
     std::vector<std::string> search_path{"public"};
     std::string user;
     bool superuser{false};
+    // The current role and every role whose rights it uses; filled by binding(), or from user/superuser when empty.
+    principal who;
+    std::string session_user;                // who signed in, for SESSION_USER
+    std::string database_name;               // the session's database, as GRANT ... ON DATABASE names it
+    const std::vector<account_role>* accounts{nullptr};   // --users' accounts, roles beside the catalog's
     std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
     const zone* time_zone{nullptr};
     // The session's temporary schema (pg_temp_N), whether made yet or not; empty for a session that has none.
     std::string temp_schema;
 };
+
+// What Postgres calls a relation of this kind in its messages: table, view, sequence ...
+std::string relation_kind_name(const relation_desc& r);
+// The principal `cx` binds as: cx.who, or one made of cx.user and cx.superuser in `scratch`.
+const principal& who_of(const bind_context& cx, principal& scratch);
+// Whether cx's principal holds `rights` (db_acl.h's bits) on `r` and USAGE on its schema; false with 42501 in `err`.
+struct bind_error;
+bool check_relation_rights(const bind_context& cx, const relation_desc& r, uint32_t rights, bind_error& err);
 
 // A schema by the name a statement wrote: pg_temp is the session's temporary schema; null for none.
 const schema_desc* find_schema(const bind_context& cx, std::string_view name);
