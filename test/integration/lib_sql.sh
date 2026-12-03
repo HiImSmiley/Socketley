@@ -7,6 +7,7 @@
 #   pg_sql <sql> [db]      a statement as the superuser over the server's own socket, -XAt output
 #   pg_role <name> <pw>    a login role and a database of the same name it owns
 #   sql_users <file> <user> <pw> [--admin]  a --users line (scrypt and SCRAM fields) written by socketley's own writer
+#   psql_bin               the psql to use: the server's, else the one on PATH
 #   sql_psql <port> <user> <pw> <db> <sql...>   psql to the runtime, -XAt, stops at the first error
 #   sql_ready <port>       the runtime answers a startup packet (pg_isready), 10 s at most
 #   sql_in <output>        "in" for psql output that shows a signed-in session's statement reached the engine
@@ -84,11 +85,17 @@ sql_users() {
     return 0
 }
 
+# psql alone, for a machine with the client and no server: the server's own when there is one.
+psql_bin() {
+    local d; d=$(pg_bin)
+    if [ -n "$d" ] && [ -x "$d/psql" ]; then echo "$d/psql"; else command -v psql; fi
+}
+
 sql_psql() {
     local port=$1 user=$2 pw=$3 db=$4; shift 4
     local a=()
     for s in "$@"; do a+=(-c "$s"); done
-    PGPASSWORD=$pw PGCONNECT_TIMEOUT=5 timeout 30 "$(pg_bin)/psql" -XAtq -v ON_ERROR_STOP=1 \
+    PGPASSWORD=$pw PGCONNECT_TIMEOUT=5 timeout 30 "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
         "host=127.0.0.1 port=$port user=$user dbname=$db sslmode=disable" "${a[@]}" 2>&1
 }
 
