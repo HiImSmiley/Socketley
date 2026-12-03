@@ -4,6 +4,7 @@
 #include <cstring>
 
 #include "db_bind_internal.h"
+#include "db_pgcatalog.h"
 #include "db_txn.h"
 
 namespace socketley::sql::db
@@ -64,6 +65,44 @@ bool binder::fail(std::string_view sqlstate, std::string message, ast::loc_t loc
     m_err.message = std::move(message);
     m_err.hint = std::move(hint);
     m_err.position = loc ? loc + 1 : 0;
+    return false;
+}
+
+ast::loc_t start_of(const ast::expr& e)
+{
+    // Postgres' exprLocation: a postfix form starts where its argument does.
+    using K = ast::expr_kind;
+    const ast::expr* arg = nullptr;
+    switch (e.kind)
+    {
+    case K::cast: arg = static_cast<const ast::cast_expr&>(e).arg.get(); break;
+    case K::op: arg = static_cast<const ast::op_expr&>(e).left.get(); break;
+    case K::between: arg = static_cast<const ast::between_expr&>(e).arg.get(); break;
+    case K::like: arg = static_cast<const ast::like_expr&>(e).arg.get(); break;
+    case K::subscript: arg = static_cast<const ast::subscript_expr&>(e).arg.get(); break;
+    case K::field: arg = static_cast<const ast::field_expr&>(e).arg.get(); break;
+    case K::collate: arg = static_cast<const ast::collate_expr&>(e).arg.get(); break;
+    case K::at_time_zone: arg = static_cast<const ast::zone_expr&>(e).arg.get(); break;
+    default: break;
+    }
+    return arg ? std::min(e.loc, start_of(*arg)) : e.loc;
+}
+
+bool binder::assign(bound::expr_ptr& v, const column_desc& col, ast::loc_t loc)
+{
+    const type_oid from = v->type.oid;
+    if (coerce(v, col.type, cast_context::assignment, loc))
+        return true;
+    if (m_err.sqlstate == "42804")
+        m_err.message = "column \"" + col.name + "\" is of type " + format_type(col.type.oid, -1) +
+                        " but expression is of type " + format_type(from, -1);
+    return false;
+}
+
+bool binder::fail_detail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string detail)
+{
+    fail(sqlstate, std::move(message), loc);
+    m_err.detail = std::move(detail);
     return false;
 }
 
@@ -202,13 +241,10 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
     }
     if (!can_coerce(e->type.oid, to.oid, ctx))
     {
-        const type_info* f = type_of(e->type.oid);
-        const type_info* t = type_of(to.oid);
-        const std::string fn = f ? std::string(f->name) : std::to_string(e->type.oid);
-        const std::string tn = t ? std::string(t->name) : std::to_string(to.oid);
+        const std::string fn = format_type(e->type.oid, -1), tn = format_type(to.oid, -1);
         if (ctx == cast_context::explicit_)
             return fail("42846", "cannot cast type " + fn + " to " + tn, loc);
-        return fail("42804", "column or expression is of type " + fn + " but expression is of type " + tn, loc,
+        return fail("42804", "expression is of type " + fn + " but " + tn + " is wanted", loc,
                     "You will need to rewrite or cast the expression.");
     }
     auto c = make<bound::cast>();
@@ -428,6 +464,17 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
     for (scope* s = &sc; s; s = s->outer, ++level)
     {
         int found_rte = -1, found_att = -1;
+        if (!rel.empty())
+        {
+            int named = -1;
+            for (const visible& v : s->names)
+                if (v.by_alias && s->q->rtable[v.rte].alias == rel)
+                {
+                    if (named >= 0 && named != v.rte)
+                        return fail("42P09", "table reference \"" + rel + "\" is ambiguous", c.loc);
+                    named = v.rte;
+                }
+        }
         for (const visible& v : s->names)
         {
             const range_entry& r = s->q->rtable[v.rte];
@@ -464,7 +511,8 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
             for (const visible& v : s->names)
             {
                 const range_entry& r = s->q->rtable[v.rte];
-                if (r.t != range_entry::type::relation || !r.rel || (!rel.empty() && (!v.by_alias || r.alias != rel)))
+                if (r.t != range_entry::type::relation || !r.rel || r.proposed ||
+                    (!rel.empty() ? !v.by_alias || r.alias != rel : !v.by_columns))
                     continue;
                 if (at >= 0 && at != v.rte)
                     return fail("42702", "column reference \"" + col + "\" is ambiguous", c.loc);
@@ -506,8 +554,31 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
         }
     }
     if (!rel.empty())
-        return fail("42P01", "missing FROM-clause entry for table \"" + rel + "\"", c.loc);
+        return missing_rte(sc, rel, c.loc);
     return fail("42703", "column \"" + col + "\" does not exist", c.loc);
+}
+
+bool binder::missing_rte(scope& sc, const std::string& rel, ast::loc_t loc)
+{
+    // Postgres' errorMissingRTE: the name is a table's that an alias in sight renamed, or an entry's out of sight.
+    for (scope* s = &sc; s; s = s->outer)
+        for (size_t i = 0; i < s->q->rtable.size(); ++i)
+        {
+            const range_entry& r = s->q->rtable[i];
+            const bool by_name = r.t == range_entry::type::relation && r.rel && r.rel->name == rel;
+            if (r.alias != rel && !by_name)
+                continue;
+            const std::string msg = "invalid reference to FROM-clause entry for table \"" + rel + "\"";
+            if (r.alias != rel)
+                for (scope* t = &sc; t; t = t->outer)
+                    for (const visible& v : t->names)
+                        if (t->q == s->q && v.rte == i && v.by_alias)
+                            return fail("42P01", msg, loc, "Perhaps you meant to reference the table alias \"" + r.alias + "\".");
+            return fail_detail("42P01", msg, loc,
+                               "There is an entry for table \"" + r.alias +
+                                   "\", but it cannot be referenced from this part of the query.");
+        }
+    return fail("42P01", "missing FROM-clause entry for table \"" + rel + "\"", loc);
 }
 
 bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
@@ -939,6 +1010,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
     if (r.func->vol != volatility::immutable && p == place::generated)
         return fail("42P17", "generation expression is not immutable", 0);
+    m_volatile_calls += r.func->vol == volatility::volatile_;
     auto c = make<bound::call>();
     c->func = r.func;
     c->args = std::move(args);

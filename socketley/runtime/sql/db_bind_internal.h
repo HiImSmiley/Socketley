@@ -44,6 +44,11 @@ public:
     bool insert(const ast::insert_statement& s, std::unique_ptr<query>& out);
     bool update(const ast::update_statement& s, std::unique_ptr<query>& out);
     bool remove(const ast::delete_statement& s, std::unique_ptr<query>& out);
+    // SET's assignments over the target (range entry 0 of `sc`), as UPDATE and ON CONFLICT DO UPDATE take them.
+    bool set_list(const std::vector<ast::set_clause>& set, const relation_desc& r, const std::string& refname, scope& sc,
+                  std::vector<std::pair<uint16_t, bound::expr_ptr>>& out);
+    // Column `k` of `n` that (a, b) = (SELECT ...) assigns.
+    bool multi_set_value(const ast::sublink_expr& s, size_t k, size_t n, scope& sc, bound::expr_ptr& out);
     bool check_rights(const query& q);
     bool group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out);
     bool returning(const ast::returning_list& rl, query& q, scope& sc);
@@ -52,6 +57,8 @@ public:
     bool expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out);
     // `e` made `to` by an implicit, assignment or explicit cast; an unknown constant or parameter takes the type.
     bool coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_t loc);
+    // A value made the type of the column it is stored in, with Postgres' message when it cannot be.
+    bool assign(bound::expr_ptr& v, const column_desc& col, ast::loc_t loc);
     // One type the expressions can all become (Postgres' select_common_type), and them made it.
     bool unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> slots, type_ref& out, const char* what,
                ast::loc_t loc);
@@ -67,11 +74,14 @@ public:
     static std::string column_name(const ast::expr& e);
 
     bool fail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string hint = {});
+    bool fail_detail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string detail);
     const bind_context& cx() const { return m_cx; }
 
 private:
     bool column_ref(const ast::column_ref& c, scope& sc, place p, bound::expr_ptr& out);
     bool func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out);
+    // 42P01 for a table name nothing in sight is called, with Postgres' hint or detail where one fits.
+    bool missing_rte(scope& sc, const std::string& rel, ast::loc_t loc);
     // `args` put in the order pg_proc's names give them, defaults for the parameters skipped; 42883 for none that fits.
     bool named_args(const ast::func_call& f, std::vector<bound::expr_ptr>& args);
     bool op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc, bound::expr_ptr& out);
@@ -88,8 +98,12 @@ public:
     // The OVER clauses of the query being bound, which select() turns into its window clauses.
     std::vector<const ast::window_def*> m_pending_windows;
     bool m_in_aggregate{false};
+    uint32_t m_volatile_calls{0};            // volatile functions bound so far
     uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments
 };
+
+// Where an expression's text starts, for an error placed at it.
+ast::loc_t start_of(const ast::expr& e);
 
 // Structural equality of two bound expressions (GROUP BY's and ORDER BY's matching of a target).
 bool same(const bound::expr& a, const bound::expr& b);

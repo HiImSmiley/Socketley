@@ -147,7 +147,11 @@ std::string index_def(const catalog_view& cat, const relation_desc& r, const ind
         if (x.columns[i] > 0)
             s += quote_ident(r.columns[static_cast<size_t>(x.columns[i] - 1)].name);
         else
-            s += i < x.exprs.size() ? "(" + x.exprs[i] + ")" : "?";
+            s += i < x.exprs.size() ? index_expression_text(x.exprs[i]) : "?";
+        if (i < x.collation.size() && !x.collation[i].empty())
+            s += " COLLATE " + quote_ident(x.collation[i]);
+        if (i < x.opclass.size() && !x.opclass[i].empty())
+            s += " " + x.opclass[i];
         if (i < x.desc.size() && x.desc[i])
             s += " DESC";
     }

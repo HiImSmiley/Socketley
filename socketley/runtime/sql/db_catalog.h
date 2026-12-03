@@ -4,6 +4,7 @@
 // their own kind, so DDL is transactional like any write (8.4).  Readers -- the binder, the planner, the executor's
 // changes, pg_catalog's views -- take a catalog_view: the descriptors of one catalog state, built once per state and
 // shared, never changed.  OIDs are stable per object, user objects from 16384 as in Postgres.
+#include <cctype>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -78,6 +79,7 @@ struct index_desc
     std::vector<std::string> exprs;
     std::vector<bool> desc;
     std::vector<std::string> opclass;       // per part, empty for the type's default (pg_dump and \d show them)
+    std::vector<std::string> collation;     // per part, empty for the column's (COLLATE "C")
     std::vector<int16_t> include;           // INCLUDE columns, kept in the leaves
     bool unique{false}, primary{false}, nulls_not_distinct{false};
     std::optional<std::string> where_sql;   // a partial index
@@ -85,6 +87,29 @@ struct index_desc
 };
 
 enum class fk_action : uint8_t { no_action, restrict, cascade, set_null, set_default };
+
+// pg_get_indexdef's text of an index expression: a call as it is, anything else in parentheses.
+inline std::string index_expression_text(const std::string& sql)
+{
+    size_t i = 0;
+    while (i < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '_' || sql[i] == '.'))
+        ++i;
+    // A call, or the expression already in its own parentheses.
+    if (i < sql.size() && sql[i] == '(')
+    {
+        int depth = 0;
+        size_t j = i;
+        for (; j < sql.size(); ++j)
+        {
+            depth += sql[j] == '(' ? 1 : sql[j] == ')' ? -1 : 0;
+            if (depth == 0)
+                break;
+        }
+        if (j + 1 == sql.size())
+            return sql;
+    }
+    return "(" + sql + ")";
+}
 
 struct constraint_desc
 {

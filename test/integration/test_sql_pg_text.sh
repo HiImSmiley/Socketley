@@ -898,7 +898,7 @@ WANT
 drop_ptx
 
 # A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes, tid and ctid, named
-# not-null constraints and the transaction warnings.
+# not-null constraints, the transaction warnings, ON CONFLICT's arbiters and SET's forms.
 check_in iso $'' "$(cat <<'WANT'
 ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
 DETAIL:  Failing row contains (1, null, z).
@@ -1174,6 +1174,246 @@ WARNING:  there is already a transaction in progress
 WARNING:  SET LOCAL can only be used in transaction blocks
 WANT
 )" 'COMMIT' 'ROLLBACK' 'BEGIN' 'BEGIN' 'COMMIT' 'SET LOCAL timezone = '\''UTC'\'''
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+ key | fruit 
+-----+-------
+   0 | b
+(1 row)
+
+ key | fruit 
+-----+-------
+   0 | a
+(1 row)
+
+ key | fruit 
+-----+-------
+   0 | B!
+(1 row)
+
+ key | fruit 
+-----+-------
+   0 | B
+(1 row)
+
+                                               pg_get_indexdef                                               
+-------------------------------------------------------------------------------------------------------------
+ CREATE UNIQUE INDEX ptx_o1_ex ON public.ptx_o1 USING btree (key, lower(fruit) COLLATE "C" text_pattern_ops)
+(1 row)
+
+ key | fruit 
+-----+-------
+   0 | B
+   0 | B!
+   0 | a
+(3 rows)
+WANT
+)" 'CREATE TABLE ptx_o1 (key int, fruit text)' 'CREATE UNIQUE INDEX ptx_o1_op ON ptx_o1 (key, fruit text_pattern_ops)' 'CREATE UNIQUE INDEX ptx_o1_co ON ptx_o1 (key, fruit COLLATE "C")' 'CREATE UNIQUE INDEX ptx_o1_ex ON ptx_o1 (key, lower(fruit) COLLATE "C" text_pattern_ops)' 'INSERT INTO ptx_o1 VALUES (0, '\''a'\'') ON CONFLICT (key) DO NOTHING' 'INSERT INTO ptx_o1 VALUES (0, '\''a'\'') ON CONFLICT (fruit, key) DO NOTHING' 'INSERT INTO ptx_o1 VALUES (0, '\''a'\'') ON CONFLICT (key, fruit COLLATE "C") DO UPDATE SET fruit = '\''b'\'' RETURNING *' 'INSERT INTO ptx_o1 VALUES (0, '\''a'\'') ON CONFLICT (key, fruit COLLATE "C") DO UPDATE SET fruit = '\''c'\'' RETURNING *' 'INSERT INTO ptx_o1 VALUES (0, '\''B'\'') ON CONFLICT (key, lower(fruit) text_pattern_ops) DO UPDATE SET fruit = excluded.fruit || '\''!'\'' RETURNING *' 'INSERT INTO ptx_o1 VALUES (0, '\''B'\'') ON CONFLICT DO NOTHING RETURNING *' 'SELECT pg_get_indexdef('\''ptx_o1_ex'\''::regclass)' 'SELECT * FROM ptx_o1 ORDER BY fruit'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+ key | fruit  
+-----+--------
+   1 | xberry
+(1 row)
+
+ key | fruit  
+-----+--------
+   1 | xberry
+(1 row)
+
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+ERROR:  column "ptx_o2" of relation "ptx_o2" does not exist
+LINE 1: ...S (1, 'z') ON CONFLICT (key, fruit) DO UPDATE SET ptx_o2.fru...
+                                                             ^
+HINT:  SET target columns cannot be qualified with the relation name.
+ERROR:  ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+ERROR:  ON CONFLICT does not support deferrable unique constraints/exclusion constraints as arbiters
+WANT
+)" 'CREATE TABLE ptx_o2 (key int, fruit text)' 'CREATE UNIQUE INDEX ptx_o2_p ON ptx_o2 (key) WHERE fruit LIKE '\''%berry'\''' 'INSERT INTO ptx_o2 VALUES (1, '\''x'\'') ON CONFLICT (key) DO NOTHING' 'INSERT INTO ptx_o2 VALUES (1, '\''xberry'\'') ON CONFLICT (key) WHERE fruit LIKE '\''%berry'\'' DO UPDATE SET fruit = '\''y'\'' RETURNING *' 'INSERT INTO ptx_o2 VALUES (1, '\''xberry'\'') ON CONFLICT (key) WHERE fruit LIKE '\''%berry'\'' AND fruit = '\''q'\'' DO UPDATE SET fruit = excluded.fruit RETURNING *' 'INSERT INTO ptx_o2 VALUES (1, '\''xberry'\'') ON CONFLICT (key) WHERE fruit LIKE '\''%berry'\'' OR fruit = '\''q'\'' DO NOTHING' 'INSERT INTO ptx_o2 VALUES (1, '\''z'\'') ON CONFLICT (key, fruit) DO UPDATE SET ptx_o2.fruit = '\''m'\''' 'CREATE TABLE ptx_o3 (a int UNIQUE DEFERRABLE)' 'INSERT INTO ptx_o3 VALUES (1) ON CONFLICT (a) DO NOTHING' 'INSERT INTO ptx_o3 VALUES (1) ON CONFLICT DO NOTHING'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ key | fruit | n 
+-----+-------+---
+   1 | b     | 3
+   2 | c     | 3
+(2 rows)
+
+ERROR:  invalid reference to FROM-clause entry for table "excluded"
+LINE 1: ...y) DO UPDATE SET fruit = excluded.fruit RETURNING excluded.f...
+                                                             ^
+DETAIL:  There is an entry for table "excluded", but it cannot be referenced from this part of the query.
+ERROR:  invalid reference to FROM-clause entry for table "ptx_o4"
+LINE 1: ... (1, 'b') ON CONFLICT (key) DO UPDATE SET fruit = ptx_o4.fru...
+                                                             ^
+HINT:  Perhaps you meant to reference the table alias "t".
+ key | fruit | n 
+-----+-------+---
+   1 | bq    | 3
+(1 row)
+
+ERROR:  column excluded.ctid does not exist
+LINE 1: ...ALUES (1) ON CONFLICT (key) DO UPDATE SET fruit = excluded.c...
+                                                             ^
+ERROR:  ON CONFLICT DO UPDATE command cannot affect row a second time
+HINT:  Ensure that no rows proposed for insertion within the same command have duplicate constrained values.
+ERROR:  invalid reference to FROM-clause entry for table "ptx_o4"
+LINE 1: SELECT u.fruit FROM ptx_o4 u WHERE ptx_o4.key = 1
+                                           ^
+HINT:  Perhaps you meant to reference the table alias "u".
+ key | fruit | n 
+-----+-------+---
+   1 | bq    | 3
+   2 | c     | 3
+(2 rows)
+WANT
+)" 'CREATE TABLE ptx_o4 (key int PRIMARY KEY, fruit text, n int)' 'INSERT INTO ptx_o4 VALUES (1, '\''a'\'', 1)' 'INSERT INTO ptx_o4 VALUES (1, '\''b'\'', 2), (2, '\''c'\'', 3) ON CONFLICT (key) DO UPDATE SET (fruit, n) = (excluded.fruit, ptx_o4.n + excluded.n) RETURNING *' 'INSERT INTO ptx_o4 VALUES (1, '\''b'\'') ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit RETURNING excluded.fruit' 'INSERT INTO ptx_o4 AS t VALUES (1, '\''b'\'') ON CONFLICT (key) DO UPDATE SET fruit = ptx_o4.fruit' 'INSERT INTO ptx_o4 AS t VALUES (1, '\''q'\'') ON CONFLICT (key) DO UPDATE SET fruit = t.fruit || excluded.fruit WHERE t.n > 0 RETURNING *' 'INSERT INTO ptx_o4 VALUES (1) ON CONFLICT (key) DO UPDATE SET fruit = excluded.ctid::text' 'INSERT INTO ptx_o4 VALUES (3, '\''x'\''), (3, '\''y'\'') ON CONFLICT (key) DO UPDATE SET n = 0' 'SELECT u.fruit FROM ptx_o4 u WHERE ptx_o4.key = 1' 'SELECT * FROM ptx_o4 ORDER BY key'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  table reference "excluded" is ambiguous
+LINE 1: ...S (1, '2') ON CONFLICT (key) DO UPDATE SET data = excluded.d...
+                                                             ^
+ key | data 
+-----+------
+   1 | 2
+(1 row)
+
+ key | data 
+-----+------
+   1 | 23
+(1 row)
+WANT
+)" 'CREATE TABLE excluded (key int PRIMARY KEY, data text)' 'INSERT INTO excluded VALUES (1, '\''1'\'')' 'INSERT INTO excluded VALUES (1, '\''2'\'') ON CONFLICT (key) DO UPDATE SET data = excluded.data RETURNING *' 'INSERT INTO excluded AS target VALUES (1, '\''2'\'') ON CONFLICT (key) DO UPDATE SET data = excluded.data RETURNING *' 'INSERT INTO excluded AS target VALUES (1, '\''3'\'') ON CONFLICT (key) DO UPDATE SET data = target.data || excluded.data RETURNING *' 'DROP TABLE excluded'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  cannot insert a non-DEFAULT value into column "k"
+DETAIL:  Column "k" is an identity column defined as GENERATED ALWAYS.
+HINT:  Use OVERRIDING SYSTEM VALUE to override.
+ERROR:  column "k" can only be updated to DEFAULT
+DETAIL:  Column "k" is an identity column defined as GENERATED ALWAYS.
+ k 
+---
+ 2
+(1 row)
+
+ERROR:  cannot subscript type integer because it does not support subscripting
+LINE 1: UPDATE ptx_g1 SET a[1] = 3
+                          ^
+ERROR:  cannot assign to field "x" of column "a" because its type integer is not a composite type
+LINE 1: UPDATE ptx_g1 SET a.x = 3
+                          ^
+ERROR:  column "ptx_g1" of relation "ptx_g1" does not exist
+LINE 1: UPDATE ptx_g1 SET ptx_g1.a = 3
+                          ^
+HINT:  SET target columns cannot be qualified with the relation name.
+ERROR:  multiple assignments to same column "a"
+ERROR:  column "a" is of type integer but expression is of type text
+LINE 1: UPDATE ptx_g1 SET a = 'x'::text
+                              ^
+HINT:  You will need to rewrite or cast the expression.
+ERROR:  column "a" is of type integer but expression is of type timestamp with time zone
+LINE 1: INSERT INTO ptx_g1 (a) VALUES (now())
+                                       ^
+HINT:  You will need to rewrite or cast the expression.
+ a 
+---
+ 7
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_g1 (k int GENERATED ALWAYS AS IDENTITY, a int)' 'INSERT INTO ptx_g1 (a) VALUES (1)' 'INSERT INTO ptx_g1 (k, a) VALUES (5, 1)' 'UPDATE ptx_g1 SET k = 3' 'UPDATE ptx_g1 SET k = DEFAULT RETURNING k' 'UPDATE ptx_g1 SET a[1] = 3' 'UPDATE ptx_g1 SET a.x = 3' 'UPDATE ptx_g1 SET ptx_g1.a = 3' 'UPDATE ptx_g1 SET a = 1, a = 2' 'UPDATE ptx_g1 SET a = '\''x'\''::text' 'INSERT INTO ptx_g1 (a) VALUES (now())' 'UPDATE ptx_g1 SET (a) = ROW(7) RETURNING a'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+         a          
+--------------------
+ [3:3]={7}
+ [3:3]={7}
+ {1,2,7}
+ [0:3]={1,2,NULL,7}
+(4 rows)
+
+            a             
+--------------------------
+ [-1:3]={0,NULL,9,NULL,7}
+ [-1:3]={0,NULL,9,NULL,7}
+ [-1:3]={0,NULL,9,2,7}
+ [-1:3]={0,1,9,NULL,7}
+(4 rows)
+
+            a            
+-------------------------
+ [-1:4]={0,NULL,9,5,6,7}
+ [-1:4]={0,NULL,9,5,6,7}
+ [-1:4]={0,NULL,9,5,6,7}
+ [-1:4]={0,1,9,5,6,7}
+(4 rows)
+
+ERROR:  source array too small
+ERROR:  array subscript in assignment must not be null
+              a              
+-----------------------------
+ [-1:4]={0,NULL,11,NULL,1,1}
+ [-1:4]={0,NULL,11,NULL,1,1}
+ [-1:4]={0,NULL,11,NULL,1,1}
+ [-1:4]={0,1,11,NULL,1,1}
+(4 rows)
+
+              a              
+-----------------------------
+ [-1:4]={0,NULL,11,NULL,1,1}
+(1 row)
+
+ERROR:  array slice subscript must provide both boundaries
+DETAIL:  When assigning to a slice of an empty array value, slice boundaries must be fully specified.
+ERROR:  value too long for type character varying(2)
+     v      
+------------
+ [2:2]={ab}
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_h1 (id int, a int[], v varchar(2)[])' 'INSERT INTO ptx_h1 VALUES (1, NULL), (2, '\''{}'\''), (3, '\''{1,2}'\''), (4, '\''[0:1]={1,2}'\'')' 'UPDATE ptx_h1 SET a[3] = 7' 'SELECT a FROM ptx_h1 ORDER BY id' 'UPDATE ptx_h1 SET a[-1] = 0, a[1] = 9' 'SELECT a FROM ptx_h1 ORDER BY id' 'UPDATE ptx_h1 SET a[2:4] = '\''{5,6,7}'\''' 'SELECT a FROM ptx_h1 ORDER BY id' 'UPDATE ptx_h1 SET a[2:4] = '\''{5}'\''' 'UPDATE ptx_h1 SET a[NULL] = 1' 'UPDATE ptx_h1 SET a[1:] = '\''{1,1,1,1,1,1,1,1}'\''' 'UPDATE ptx_h1 SET (a[1], a[2]) = (11, NULL) RETURNING a' 'UPDATE ptx_h1 SET a[2:3] = NULL WHERE id = 1 RETURNING a' 'UPDATE ptx_h1 SET a = NULL WHERE id = 1' 'UPDATE ptx_h1 SET a[:2] = '\''{1}'\'' WHERE id = 1' 'UPDATE ptx_h1 SET v[1] = '\''abc'\'' WHERE id = 1' 'UPDATE ptx_h1 SET v[2] = '\''ab'\'' WHERE id = 1 RETURNING v' 'UPDATE ptx_h1 SET a[2:1] = '\''{1}'\'' WHERE id = 1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  number of columns does not match number of values
+LINE 1: UPDATE ptx_m1 SET (x, y) = (SELECT 2)
+                                   ^
+ERROR:  number of columns does not match number of values
+LINE 1: UPDATE ptx_m1 SET (x, y) = (SELECT 2, 'b', 3)
+                                   ^
+ERROR:  source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression
+LINE 1: UPDATE ptx_m1 SET (x, y) = (2)
+                                    ^
+ERROR:  number of columns does not match number of values
+LINE 1: UPDATE ptx_m1 SET (x, y) = (2, 'b', 3)
+                                   ^
+ x | y 
+---+---
+ 2 | b
+(1 row)
+
+ x | y 
+---+---
+ 3 | c
+(1 row)
+
+ x | y 
+---+---
+   | 
+(1 row)
+
+ x | y 
+---+---
+ 5 | e
+(1 row)
+
+ x | y 
+---+---
+ 5 | z
+(1 row)
+
+ERROR:  multiple assignments to same column "x"
+WANT
+)" 'CREATE TABLE ptx_m1 (x int, y text)' 'INSERT INTO ptx_m1 VALUES (1, '\''a'\'')' 'UPDATE ptx_m1 SET (x, y) = (SELECT 2)' 'UPDATE ptx_m1 SET (x, y) = (SELECT 2, '\''b'\'', 3)' 'UPDATE ptx_m1 SET (x, y) = (2)' 'UPDATE ptx_m1 SET (x, y) = (2, '\''b'\'', 3)' 'UPDATE ptx_m1 SET (x, y) = ROW(2, '\''b'\'') RETURNING *' 'UPDATE ptx_m1 SET (y, x) = (SELECT '\''c'\'', x + 1 FROM ptx_m1 u WHERE u.x = ptx_m1.x) RETURNING *' 'UPDATE ptx_m1 SET (x, y) = (SELECT 3, '\''c'\'' FROM ptx_m1 WHERE false) RETURNING *' 'UPDATE ptx_m1 SET (x, y) = (SELECT 5, '\''e'\'' ORDER BY 1) RETURNING *' 'UPDATE ptx_m1 SET (y) = (SELECT '\''z'\'') RETURNING *' 'UPDATE ptx_m1 SET (x, x) = (1, 2)'
 drop_ptx
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

@@ -181,6 +181,113 @@ ROW_FN(array_add_fn)
     return true;
 }
 
+// a[i] = x and a[i:j] = b in SET, Postgres' array_set_element and array_set_slice for one dimension: a NULL or
+// empty array starts at the subscript, one past either end pads with NULLs; a slice's missing bound is the array's.
+template <bool SLICE>
+ROW_FN(array_assign_fn)
+{
+    const size_t src = SLICE ? 3 : 2;
+    const type_oid elem = SLICE ? element_of(arg_type(cx, 3)) : arg_type(cx, 2);
+    if (n[1] || (SLICE && n[2]))
+    {
+        e = err("22004", "array subscript in assignment must not be null");
+        return false;
+    }
+    arena ar;
+    array_value v = empty_of(elem);
+    if (!n[0])
+        read_array(a[0], ar, v);
+    v.elem = elem;
+    if (v.dims.size() > 1)
+    {
+        e = err("0A000", "assigning to a part of a multidimensional array is not supported");
+        return false;
+    }
+    const bool empty = v.dims.empty() || v.dims[0] == 0;
+    int64_t lo = a[1].i32, hi = SLICE ? a[2].i32 : a[1].i32;
+    array_value from;
+    if (SLICE)
+    {
+        const bool open_lo = lo == INT32_MIN, open_hi = hi == INT32_MAX;
+        if ((open_lo || open_hi) && empty)
+        {
+            e = err("2202E", "array slice subscript must provide both boundaries");
+            e.detail = "When assigning to a slice of an empty array value, slice boundaries must be fully specified.";
+            return false;
+        }
+        if (open_lo)
+            lo = v.lbounds[0];
+        if (open_hi)
+            hi = static_cast<int64_t>(v.lbounds[0]) + v.dims[0] - 1;
+        // An empty array takes an empty slice as its new size: none at all, or one that does not exist.
+        if (hi < lo && empty && hi == lo - 1)
+        {
+            o = array_out(cx, empty_of(elem));
+            return true;
+        }
+        if (hi < lo)
+        {
+            e = empty ? err("54000", "array size exceeds the maximum allowed (134217727)")
+                      : err("2202E", "upper bound cannot be less than lower bound");
+            return false;
+        }
+        // A NULL source leaves the array as it was.
+        if (n[src])
+        {
+            if (n[0])
+                return on = true, true;
+            o = a[0];
+            return true;
+        }
+        read_array(a[src], ar, from);
+        if (static_cast<int64_t>(from.items.size()) < hi - lo + 1)
+        {
+            e = err("2202E", "source array too small");
+            return false;
+        }
+    }
+    const int64_t lb = empty ? lo : std::min<int64_t>(lo, v.lbounds[0]);
+    const int64_t ub = empty ? hi : std::max<int64_t>(hi, static_cast<int64_t>(v.lbounds[0]) + v.dims[0] - 1);
+    constexpr int64_t max_array = 134217727;
+    if (ub - lb + 1 > max_array || ub > INT32_MAX)
+    {
+        e = err("54000", "array size exceeds the maximum allowed (134217727)");
+        return false;
+    }
+    if (empty)
+    {
+        v.items.assign(static_cast<size_t>(ub - lb + 1), datum{});
+        v.nulls.assign(v.items.size(), true);
+    }
+    else
+    {
+        const size_t before = static_cast<size_t>(v.lbounds[0] - lb);
+        v.items.insert(v.items.begin(), before, datum{});
+        v.nulls.insert(v.nulls.begin(), before, true);
+        v.items.resize(static_cast<size_t>(ub - lb + 1), datum{});
+        v.nulls.resize(v.items.size(), true);
+    }
+    v.dims = {static_cast<int32_t>(ub - lb + 1)};
+    v.lbounds = {static_cast<int32_t>(lb)};
+    for (int64_t i = lo; i <= hi; ++i)
+    {
+        const size_t at = static_cast<size_t>(i - lb);
+        if (SLICE)
+        {
+            const size_t k = static_cast<size_t>(i - lo);
+            v.items[at] = from.items[k];
+            v.nulls[at] = from.nulls[k];
+        }
+        else
+        {
+            v.items[at] = n[src] ? datum{} : a[src];
+            v.nulls[at] = n[src];
+        }
+    }
+    o = array_out(cx, v);
+    return true;
+}
+
 template <int WHAT>
 ROW_FN(array_dim_fn)
 {
@@ -536,6 +643,8 @@ void register_arrays(registry& g)
     add_fn(g, "array_cat", {ca, ca}, ca, array_cat_fn, false);
     add_fn(g, "array_append", {ca, ce}, ca, array_add_fn<true>, false);
     add_fn(g, "array_prepend", {ce, ca}, ca, array_add_fn<false>, false);
+    add_fn(g, "array_assign", {anyarray, int4, anyelement}, anyarray, array_assign_fn<false>, false);
+    add_fn(g, "array_assign_slice", {anyarray, int4, int4, anyarray}, anyarray, array_assign_fn<true>, false);
     add_fn(g, "array_length", {anyarray, int4}, int4, array_dim_fn<0>);
     add_fn(g, "array_upper", {anyarray, int4}, int4, array_dim_fn<1>);
     add_fn(g, "array_lower", {anyarray, int4}, int4, array_dim_fn<2>);

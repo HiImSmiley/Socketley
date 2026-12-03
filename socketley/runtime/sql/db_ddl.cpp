@@ -1227,6 +1227,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
         }
         x.desc.push_back(e.d == ast::sort_by::dir::desc);
         x.opclass.push_back(e.opclass.parts.empty() ? std::string() : e.opclass.last());
+        x.collation.push_back(e.collation.parts.empty() ? std::string() : e.collation.last());
     }
     x.include = attnums(r, s.include, s.loc, ok);
     if (!ok)

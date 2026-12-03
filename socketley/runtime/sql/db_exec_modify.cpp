@@ -1096,14 +1096,22 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 std::string existing;   // ON CONFLICT: the key of the row in the way
                 if (n.on_conflict)
                 {
-                    const int arbiter = n.on_conflict->index;
-                    if (arbiter >= static_cast<int>(t.indexes.size()))
+                    // Each arbiter in turn: the first that holds a row like this one names the row in the way.
+                    bool pk_arbiter = false;
+                    for (const int arbiter : n.on_conflict->indexes)
                     {
-                        e.fail("XX000", "ON CONFLICT's arbiter is not an index of the table");
-                        SQL_FAIL();
-                    }
-                    if (arbiter >= 0)
-                    {
+                        if (arbiter >= static_cast<int>(t.indexes.size()))
+                        {
+                            e.fail("XX000", "ON CONFLICT's arbiter is not an index of the table");
+                            SQL_FAIL();
+                        }
+                        if (arbiter < 0)
+                        {
+                            pk_arbiter = true;
+                            continue;
+                        }
+                        if (!existing.empty())
+                            break;
                         const auto& ix = t.indexes[static_cast<size_t>(arbiter)];
                         bool takes = true;
                         cs.wev.resize(std::max(cs.wev.size(), t.indexes.size()));
@@ -1164,7 +1172,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                             }
                         }
                     }
-                    else
+                    if (existing.empty() && pk_arbiter)
                     {
                         reply<db_error> rp;
                         e.t->insert(t.tree, nr.key, encode_table_row(t, nr), rp.sink(), true);
@@ -1194,8 +1202,10 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 {
                     if (!cs.touched.insert(existing).second)
                     {
-                        e.fail(db_error{"21000", "ON CONFLICT DO UPDATE command cannot affect row a second time",
-                                        "Ensure that no rows proposed for insertion within the same command have duplicate constrained values."});
+                        db_error twice{"21000", "ON CONFLICT DO UPDATE command cannot affect row a second time"};
+                        twice.hint = "Ensure that no rows proposed for insertion within the same command have duplicate "
+                                     "constrained values.";
+                        e.fail(std::move(twice));
                         SQL_FAIL();
                     }
                     txn::lock_outcome lo;

@@ -138,7 +138,7 @@ struct reader
 std::string encode(const relation_desc& d)
 {
     writer w;
-    w.u(1);   // the row format's version
+    w.u(2);   // the row format's version: 2 adds the indexes' collations
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -175,6 +175,7 @@ std::string encode(const relation_desc& d)
         w.b(x.nulls_not_distinct);
         w.os(x.where_sql);
         w.b(x.valid);
+        w.list(x.collation, [&](const std::string& c) { w.s(c); });
     });
     w.list(d.constraints, [&](const constraint_desc& c) {
         w.u(c.id);
@@ -220,7 +221,8 @@ std::string encode(const relation_desc& d)
 bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
-    if (r.u() != 1)
+    const uint64_t version = r.u();
+    if (version != 1 && version != 2)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -270,6 +272,12 @@ bool decode(std::string_view row, relation_desc& d)
         x.nulls_not_distinct = r.b();
         x.where_sql = r.os();
         x.valid = r.b();
+        if (version >= 2)
+        {
+            x.collation.resize(r.count());
+            for (std::string& c : x.collation)
+                c = r.s();
+        }
     }
     d.constraints.resize(r.count());
     for (constraint_desc& c : d.constraints)

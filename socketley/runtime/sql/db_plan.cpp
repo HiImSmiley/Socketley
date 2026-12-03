@@ -2468,28 +2468,6 @@ void table_shape(const relation_desc& r, target_table& t)
         }
 }
 
-// pg_get_indexdef's text of an index expression: a function call as it is, anything else in parentheses.
-std::string index_expression_text(const std::string& sql)
-{
-    size_t i = 0;
-    while (i < sql.size() && (std::isalnum(static_cast<unsigned char>(sql[i])) || sql[i] == '_' || sql[i] == '.'))
-        ++i;
-    // A call, or the expression already in its own parentheses.
-    if (i < sql.size() && sql[i] == '(')
-    {
-        int depth = 0;
-        size_t j = i;
-        for (; j < sql.size(); ++j)
-        {
-            depth += sql[j] == '(' ? 1 : sql[j] == ')' ? -1 : 0;
-            if (depth == 0)
-                break;
-        }
-        if (j + 1 == sql.size())
-            return sql;
-    }
-    return "(" + sql + ")";
-}
 
 bool expression_index(const index_desc& x)
 {
@@ -2730,12 +2708,23 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         {
             const conflict_clause& cc = *q.on_conflict;
             modify_node::conflict c;
-            // The binder names the arbiter among the relation's indexes; the target's leave the primary key out.
-            c.index = -1;
-            if (cc.arbiter >= 0 && static_cast<size_t>(cc.arbiter) < r.indexes.size())
+            // The binder names the arbiters among the relation's indexes; the target's leave the primary key out.
+            for (const int a : cc.arbiters)
+            {
+                if (a < 0 || static_cast<size_t>(a) >= r.indexes.size())
+                {
+                    c.indexes.push_back(-1);
+                    continue;
+                }
+                const index_desc& ix = r.indexes[static_cast<size_t>(a)];
+                for (const constraint_desc& k : r.constraints)
+                    if (k.index == ix.id && k.deferrable)
+                        return fail("55000", "ON CONFLICT does not support deferrable unique constraints/exclusion "
+                                             "constraints as arbiters");
                 for (size_t x = 0; x < m->table.indexes.size(); ++x)
-                    if (m->table.indexes[x].tree == r.indexes[static_cast<size_t>(cc.arbiter)].tree)
-                        c.index = static_cast<int>(x);
+                    if (m->table.indexes[x].tree == ix.tree)
+                        c.indexes.push_back(static_cast<int>(x));
+            }
             c.do_update = cc.do_update;
             // The existing row, then EXCLUDED's: the row the insert proposed.
             layout both = row;

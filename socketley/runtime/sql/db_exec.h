@@ -516,7 +516,7 @@ struct modify_node final : node
     std::optional<program> recheck;       // update, delete under READ COMMITTED: the WHERE on a newer row
     struct conflict
     {
-        int index{-1};                    // the arbiter: an index of `table`, -1 for the primary key
+        std::vector<int> indexes;         // the arbiters: indexes of `table`, -1 for the primary key
         bool do_update{false};
         std::vector<std::pair<uint16_t, program>> set;   // over the existing row, then EXCLUDED's columns
         std::optional<program> where;

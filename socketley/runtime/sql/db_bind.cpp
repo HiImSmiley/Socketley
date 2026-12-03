@@ -6,6 +6,7 @@
 #include <set>
 
 #include "db_bind_internal.h"
+#include "db_pgcatalog.h"
 #include "db_txn.h"
 
 namespace socketley::sql::db
@@ -715,7 +716,7 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                     any = true;
                 }
                 if (!any && !rel.empty())
-                    return fail("42P01", "missing FROM-clause entry for table \"" + rel + "\"", t.loc);
+                    return missing_rte(sc, rel, t.loc);
                 if (!any && s.from.empty())
                     return fail("42601", "SELECT * with no tables specified is not valid", t.loc);
                 continue;
@@ -1061,6 +1062,15 @@ const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared
     return r;
 }
 
+// The value a[i] = x or a[i:j] = b gave, which a later assignment to the same column applies to.
+bool is_array_assignment(const bound::expr& e)
+{
+    if (e.k != bound::kind::call)
+        return false;
+    const std::string_view f = static_cast<const bound::call&>(e).func->name;
+    return f == "array_assign" || f == "array_assign_slice";
+}
+
 }   // namespace
 
 bool binder::returning(const ast::returning_list& rl, query& q, scope& sc)
@@ -1124,6 +1134,10 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
     else
         for (const std::string& c : s.columns)
         {
+            const size_t ci = static_cast<size_t>(&c - s.columns.data());
+            if (ci < s.column_indirection.size() && !s.column_indirection[ci].empty())
+                return fail("0A000", "INSERT into an array element or a field of column \"" + c + "\" is not supported",
+                            s.loc);
             int at = -1;
             for (size_t i = 0; i < r->columns.size(); ++i)
                 if (!r->columns[i].dropped && r->columns[i].name == c)
@@ -1170,12 +1184,16 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
                     {
                         if (col.ident == column_desc::identity::always &&
                             s.over != ast::insert_statement::overriding::system)
-                            return fail("428C9", "cannot insert a non-DEFAULT value into column \"" + col.name + "\"",
-                                        row[i]->loc, "Use OVERRIDING SYSTEM VALUE to override.");
+                        {
+                            fail_detail("428C9", "cannot insert a non-DEFAULT value into column \"" + col.name + "\"",
+                                        0, "Column \"" + col.name + "\" is an identity column defined as GENERATED ALWAYS.");
+                            m_err.hint = "Use OVERRIDING SYSTEM VALUE to override.";
+                            return false;
+                        }
                         if (col.generated_sql)
-                            return fail("428C9", "cannot insert a non-DEFAULT value into column \"" + col.name + "\"",
-                                        row[i]->loc, "Column \"" + col.name + "\" is a generated column.");
-                        if (!coerce(b, col.type, cast_context::assignment, row[i]->loc))
+                            return fail_detail("428C9", "cannot insert a non-DEFAULT value into column \"" + col.name + "\"",
+                                               0, "Column \"" + col.name + "\" is a generated column.");
+                        if (!assign(b, col, start_of(*row[i])))
                             return false;
                     }
                     else
@@ -1220,7 +1238,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
             for (size_t i = 0; i < ts.size(); ++i)
             {
                 const column_desc& col = r->columns[q->insert_columns[i]];
-                if (!coerce(ts[i]->e, col.type, cast_context::assignment, s.loc))
+                if (!assign(ts[i]->e, col, s.loc))
                     return false;
                 e.names.push_back(col.name);
                 e.types.push_back(col.type);
@@ -1238,20 +1256,24 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
         }
     }
     // ON CONFLICT: the arbiter is the unique index whose columns are the target's, or the constraint named.
+    bool no_arbiter = false;
     if (s.conflict)
     {
         conflict_clause cc;
+        // Postgres' infer_arbiter_indexes: every valid unique index whose key is the target's columns and expressions
+        // (in any order, a collation or opclass named matching that part), and whose predicate WHERE implies.
         if (!s.conflict->constraint.empty())
         {
             bool found = false;
             for (const constraint_desc& c : r->constraints)
-                if (c.name == s.conflict->constraint && (c.k == constraint_desc::kind::unique ||
-                                                         c.k == constraint_desc::kind::primary))
+                if (c.name == s.conflict->constraint)
                 {
+                    found = true;
+                    if (c.k != constraint_desc::kind::unique && c.k != constraint_desc::kind::primary)
+                        return fail("42809", "constraint in ON CONFLICT clause has no associated index", s.loc);
                     for (size_t i = 0; i < r->indexes.size(); ++i)
                         if (r->indexes[i].id == c.index)
-                            cc.arbiter = r->indexes[i].primary ? -1 : static_cast<int>(i);
-                    found = true;
+                            cc.arbiters.push_back(r->indexes[i].primary ? -1 : static_cast<int>(i));
                 }
             if (!found)
                 return fail("42704", "constraint \"" + s.conflict->constraint + "\" for table \"" + r->name +
@@ -1259,34 +1281,85 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
         }
         else if (!s.conflict->target.empty())
         {
+            // The target's columns, and its expressions as the catalog would keep them.
+            auto rel_sp = std::make_shared<relation_desc>(*r);
             std::set<int16_t> want;
+            std::vector<std::string> want_exprs;
             for (const ast::index_elem& ie : s.conflict->target)
             {
-                const column_desc* c = ie.column.empty() ? nullptr : r->column(ie.column);
-                if (!c)
-                    return fail("42703", "column \"" + ie.column + "\" does not exist", s.loc);
-                want.insert(c->attnum);
+                if (!ie.column.empty())
+                {
+                    const column_desc* c = r->column(ie.column);
+                    if (!c)
+                        return fail("42703", "column \"" + ie.column + "\" does not exist", s.loc);
+                    want.insert(c->attnum);
+                    continue;
+                }
+                // An expression binds over the target as an index expression does, its errors placed in the statement.
+                bound::expr_ptr b;
+                if (!bind_expression(*ie.e, rel_sp, m_cx, std::nullopt, b, m_err, expression_kind::index_expression))
+                    return false;
+                want_exprs.push_back(ast::to_sql(*ie.e));
             }
-            bool found = false;
-            for (size_t i = 0; i < r->indexes.size() && !found; ++i)
+            std::sort(want_exprs.begin(), want_exprs.end());
+            want_exprs.erase(std::unique(want_exprs.begin(), want_exprs.end()), want_exprs.end());
+            const auto same_part = [](const ast::index_elem& ie, const index_desc& x, size_t k) {
+                const std::string coll = ie.collation.parts.empty() ? std::string() : ie.collation.last();
+                const std::string opc = ie.opclass.parts.empty() ? std::string() : ie.opclass.last();
+                return (coll.empty() || (k < x.collation.size() && x.collation[k] == coll)) &&
+                       (opc.empty() || (k < x.opclass.size() && x.opclass[k] == opc));
+            };
+            for (size_t i = 0; i < r->indexes.size(); ++i)
             {
                 const index_desc& x = r->indexes[i];
-                if (!x.unique || x.where_sql)
+                if (!x.unique || !x.valid)
                     continue;
-                std::set<int16_t> have(x.columns.begin(), x.columns.end());
-                if (have == want)
+                std::set<int16_t> have;
+                std::vector<std::string> have_exprs;
+                for (size_t k = 0; k < x.columns.size(); ++k)
                 {
-                    cc.arbiter = x.primary ? -1 : static_cast<int>(i);
-                    found = true;
+                    if (x.columns[k] > 0)
+                        have.insert(x.columns[k]);
+                    else if (k < x.exprs.size())
+                        have_exprs.push_back(x.exprs[k]);
                 }
+                std::sort(have_exprs.begin(), have_exprs.end());
+                have_exprs.erase(std::unique(have_exprs.begin(), have_exprs.end()), have_exprs.end());
+                if (have != want || have_exprs != want_exprs)
+                    continue;
+                // A collation or opclass the target names must be that of a part of the index over the same thing.
+                bool parts = true;
+                for (const ast::index_elem& ie : s.conflict->target)
+                {
+                    if (ie.collation.parts.empty() && ie.opclass.parts.empty())
+                        continue;
+                    bool any = false;
+                    for (size_t k = 0; k < x.columns.size() && !any; ++k)
+                    {
+                        const bool same = !ie.column.empty()
+                                              ? x.columns[k] > 0 && r->columns[static_cast<size_t>(x.columns[k] - 1)].name == ie.column
+                                              : x.columns[k] == 0 && k < x.exprs.size() && x.exprs[k] == ast::to_sql(*ie.e);
+                        any = same && same_part(ie, x, k);
+                    }
+                    parts = parts && any;
+                }
+                if (!parts)
+                    continue;
+                // A partial index arbitrates only where the target's WHERE says its predicate holds.
+                if (x.where_sql && (!s.conflict->target_where || !implies(*s.conflict->target_where, *x.where_sql)))
+                    continue;
+                cc.arbiters.push_back(x.primary ? -1 : static_cast<int>(i));
             }
-            if (!found)
-                return fail("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification",
-                            s.loc);
+            // The planner's error in Postgres, so it comes after every error of the statement's analysis.
+            no_arbiter = cc.arbiters.empty();
         }
         else if (s.conflict->do_update)
             return fail("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name", s.loc,
                         "For example, ON CONFLICT (column_name).");
+        else
+            for (size_t i = 0; i < r->indexes.size(); ++i)
+                if (r->indexes[i].unique && r->indexes[i].valid)
+                    cc.arbiters.push_back(r->indexes[i].primary ? -1 : static_cast<int>(i));
         cc.do_update = s.conflict->do_update;
         if (cc.do_update)
         {
@@ -1296,6 +1369,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
             ex.rel = rel;
             ex.alias = "excluded";
             ex.in_from = false;
+            ex.proposed = true;
             relation_columns(*r, ex);
             cc.excluded = static_cast<uint16_t>(q->rtable.size());
             q->rtable.push_back(std::move(ex));
@@ -1303,23 +1377,8 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
             scope us;
             us.q = q.get();
             us.names = {{0, true, true}, {cc.excluded, true, false}};
-            for (const ast::set_clause& sc2 : s.conflict->set)
-            {
-                if (sc2.columns.size() != 1)
-                    return fail("0A000", "multiple-column SET in ON CONFLICT is not supported yet", sc2.loc);
-                const column_desc* c = r->column(sc2.columns[0]);
-                if (!c)
-                    return fail("42703", "column \"" + sc2.columns[0] + "\" of relation \"" + r->name + "\" does not exist",
-                                sc2.loc);
-                bound::expr_ptr v;
-                if (!expr(*sc2.value, us, place::set, v))
-                    return false;
-                if (v->k == bound::kind::default_)
-                    v->type = c->type;
-                else if (!coerce(v, c->type, cast_context::assignment, sc2.loc))
-                    return false;
-                cc.set.emplace_back(static_cast<uint16_t>(c->attnum - 1), std::move(v));
-            }
+            if (!set_list(s.conflict->set, *r, q->rtable[0].alias, us, cc.set))
+                return false;
             if (s.conflict->where && (!expr(*s.conflict->where, us, place::conflict, cc.where) ||
                                       !boolean(cc.where, "WHERE", s.conflict->where->loc)))
                 return false;
@@ -1333,8 +1392,175 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
         if (!returning(s.returning, *q, sc))
             return false;
     }
+    if (no_arbiter)
+        return fail("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification", s.loc);
     q->param_types = m_params;
     out = std::move(q);
+    return true;
+}
+
+bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_desc& r, const std::string& refname,
+                      scope& sc, std::vector<std::pair<uint16_t, bound::expr_ptr>>& out)
+{
+    for (const ast::set_clause& c : set)
+    {
+        const size_t n = c.columns.size();
+        // Several columns take a ROW's items or one sub-select's columns, each its own.
+        std::vector<const ast::expr*> values(n, nullptr);
+        const ast::sublink_expr* multi = nullptr;
+        if (n == 1 && c.value->kind != ast::expr_kind::row)
+            values[0] = c.value.get();
+        else if (c.value->kind == ast::expr_kind::row)
+        {
+            const auto& l = static_cast<const ast::list_expr&>(*c.value);
+            if (l.items.size() != n)
+                return fail("42601", "number of columns does not match number of values", c.value->loc);
+            for (size_t k = 0; k < n; ++k)
+                values[k] = l.items[k].get();
+        }
+        else if (c.value->kind == ast::expr_kind::sublink &&
+                 static_cast<const ast::sublink_expr&>(*c.value).t == ast::sublink_expr::type::scalar)
+            multi = static_cast<const ast::sublink_expr*>(c.value.get());
+        else
+            return fail("42601", "source for a multiple-column UPDATE item must be a sub-SELECT or ROW() expression",
+                        c.value->loc);
+        for (size_t k = 0; k < n; ++k)
+        {
+            const std::string& name = c.columns[k];
+            const std::vector<ast::expr_ptr>& ind = c.indirection[k];
+            const column_desc* col = r.column(name);
+            if (!col)
+                return fail("42703", "column \"" + name + "\" of relation \"" + r.name + "\" does not exist", c.loc,
+                            !ind.empty() && name == refname ? "SET target columns cannot be qualified with the relation name."
+                                                            : "");
+            bound::expr_ptr v;
+            if (multi ? !multi_set_value(*multi, k, n, sc, v) : !expr(*values[k], sc, place::set, v))
+                return false;
+            const bool to_default = v->k == bound::kind::default_;
+            if (col->generated_sql && !to_default)
+                return fail_detail("428C9", "column \"" + col->name + "\" can only be updated to DEFAULT", 0,
+                                   "Column \"" + col->name + "\" is a generated column.");
+            if (col->ident == column_desc::identity::always && !to_default)
+                return fail_detail("428C9", "column \"" + col->name + "\" can only be updated to DEFAULT", 0,
+                                   "Column \"" + col->name + "\" is an identity column defined as GENERATED ALWAYS.");
+            const uint16_t at = static_cast<uint16_t>(col->attnum - 1);
+            auto prior = std::find_if(out.begin(), out.end(), [&](const auto& x) { return x.first == at; });
+            if (ind.empty())
+            {
+                if (to_default)
+                    v->type = col->type;
+                else if (!assign(v, *col, values[k] ? start_of(*values[k]) : c.loc))
+                    return false;
+                if (prior != out.end())
+                    return fail("42601", "multiple assignments to same column \"" + col->name + "\"", 0);
+                out.emplace_back(at, std::move(v));
+                continue;
+            }
+            // a[i] = x and a[i:j] = b: the array with that part replaced, a second one to the same column applied
+            // to the first's result.
+            if (ind.size() > 1)
+                return fail("0A000", "an assignment to a nested subscript or field is not supported", c.loc);
+            if (ind[0]->kind != ast::expr_kind::subscript)
+            {
+                const auto& f = static_cast<const ast::constant&>(*ind[0]);
+                return fail("42804", "cannot assign to field \"" + f.value + "\" of column \"" + name +
+                                         "\" because its type " + format_type(col->type.oid, -1) +
+                                         " is not a composite type",
+                            c.loc);
+            }
+            const type_info* ti = type_of(col->type.oid);
+            if (!ti || !ti->element)
+                return fail("42804", "cannot subscript type " + format_type(col->type.oid, -1) +
+                                         " because it does not support subscripting",
+                            c.loc);
+            if (to_default)
+                return fail("0A000", "DEFAULT for an array element is not supported", c.loc);
+            if (prior != out.end() && !is_array_assignment(*prior->second))
+                return fail("42601", "multiple assignments to same column \"" + col->name + "\"", 0);
+            const auto& sub = static_cast<const ast::subscript_expr&>(*ind[0]);
+            std::vector<bound::expr_ptr> args;
+            args.push_back(prior != out.end() ? std::move(prior->second)
+                                              : column_of(*sc.q, 0, static_cast<uint16_t>(col->attnum), 0, c.loc));
+            // A slice's missing bound is the array's own, given as the int4 range's end.
+            const auto bound_of = [&](const ast::expr_ptr& x, int32_t missing, bound::expr_ptr& b) {
+                if (!x)
+                {
+                    auto m = std::make_unique<bound::constant>();
+                    m->text = std::to_string(missing);
+                    m->type = {types::int4, -1};
+                    m->loc = c.loc;
+                    b = std::move(m);
+                    return true;
+                }
+                return expr(*x, sc, place::set, b) && coerce(b, {types::int4, -1}, cast_context::assignment, x->loc);
+            };
+            bound::expr_ptr lo, hi;
+            if (!bound_of(sub.lower, INT32_MIN, lo))
+                return false;
+            args.push_back(std::move(lo));
+            if (sub.slice)
+            {
+                if (!bound_of(sub.upper, INT32_MAX, hi))
+                    return false;
+                args.push_back(std::move(hi));
+            }
+            const type_ref want = sub.slice ? col->type : type_ref{ti->element, col->type.typmod};
+            if (!coerce(v, want, cast_context::assignment, values[k] ? values[k]->loc : c.loc))
+                return false;
+            args.push_back(std::move(v));
+            std::vector<type_oid> types_of;
+            for (const auto& x : args)
+                types_of.push_back(x->type.oid);
+            resolved rf;
+            db_error e;
+            if (!resolve_function(sub.slice ? "array_assign_slice" : "array_assign", types_of, rf, e))
+                return fail(e.sqlstate, e.message, c.loc);
+            auto call = std::make_unique<bound::call>();
+            call->func = rf.func;
+            call->args = std::move(args);
+            call->type = col->type;
+            call->loc = c.loc;
+            if (prior != out.end())
+                prior->second = std::move(call);
+            else
+                out.emplace_back(at, std::move(call));
+        }
+    }
+    return true;
+}
+
+bool binder::multi_set_value(const ast::sublink_expr& s, size_t k, size_t n, scope& sc, bound::expr_ptr& out)
+{
+    // The sub-select is bound once per column with the other columns junk, so it runs once per column:
+    // only where that cannot change what it gives.
+    if (s.sub->t != ast::select_stmt::type::simple || s.sub->dist != ast::select_stmt::distinct::none)
+        return fail("0A000", "a multiple-column SET from a sub-select with UNION, INTERSECT, EXCEPT or DISTINCT is not supported",
+                    s.loc);
+    const uint32_t volatile_before = m_volatile_calls;
+    auto l = std::make_unique<bound::sublink>();
+    l->loc = s.loc;
+    if (!select(*s.sub, &sc, l->sub))
+        return false;
+    if (m_volatile_calls != volatile_before)
+        return fail("0A000", "a multiple-column SET from a sub-select with volatile functions is not supported", s.loc);
+    sc.q->has_sublinks = true;
+    size_t seen = 0;
+    type_ref t{types::text, -1};
+    for (target_entry& te : l->sub->targets)
+    {
+        if (te.junk)
+            continue;
+        if (seen == k)
+            t = te.e->type.oid == types::unknown ? type_ref{types::text, -1} : te.e->type;
+        else
+            te.junk = true;
+        ++seen;
+    }
+    if (seen != n)
+        return fail("42601", "number of columns does not match number of values", s.loc);
+    l->t = bound::sublink::form::scalar;
+    l->type = t;
+    out = std::move(l);
     return true;
 }
 
@@ -1370,28 +1596,8 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out)
         sc.names.insert(sc.names.end(), names.begin(), names.end());
         q->from.items.push_back(rte);
     }
-    for (const ast::set_clause& c : s.set)
-    {
-        if (c.columns.size() != 1)
-            return fail("0A000", "multiple-column SET is not supported yet", c.loc);
-        const column_desc* col = r->column(c.columns[0]);
-        if (!col)
-            return fail("42703", "column \"" + c.columns[0] + "\" of relation \"" + r->name + "\" does not exist", c.loc);
-        if (col->generated_sql)
-            return fail("428C9", "column \"" + col->name + "\" can only be updated to DEFAULT", c.loc,
-                        "Column \"" + col->name + "\" is a generated column.");
-        bound::expr_ptr v;
-        if (!expr(*c.value, sc, place::set, v))
-            return false;
-        if (v->k == bound::kind::default_)
-            v->type = col->type;
-        else if (!coerce(v, col->type, cast_context::assignment, c.loc))
-            return false;
-        for (const auto& [a, x] : q->set)
-            if (a == col->attnum - 1)
-                return fail("42601", "multiple assignments to same column \"" + col->name + "\"", c.loc);
-        q->set.emplace_back(static_cast<uint16_t>(col->attnum - 1), std::move(v));
-    }
+    if (!set_list(s.set, *r, q->rtable[0].alias, sc, q->set))
+        return false;
     if (s.where)
     {
         if (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc))
@@ -1489,6 +1695,42 @@ bool binder::check_rights(const query& q)
 }
 
 }   // namespace detail
+
+namespace
+{
+
+// The conjuncts of an expression as the deparser writes them, AND flattened.
+void conjunct_texts(const ast::expr& e, std::vector<std::string>& out)
+{
+    if (e.kind == ast::expr_kind::and_)
+    {
+        for (const auto& a : static_cast<const ast::bool_expr&>(e).args)
+            conjunct_texts(*a, out);
+        return;
+    }
+    out.push_back(ast::to_sql(e));
+}
+
+}   // namespace
+
+// A partial index's predicate (its catalog text) implied by a WHERE: each of its conjuncts is one of the WHERE's, the
+// part of Postgres' predicate_implied_by that ON CONFLICT's inference needs.
+bool implies(const ast::expr& where, const std::string& predicate_sql)
+{
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    if (!ast::parse("SELECT " + predicate_sql, stmts, pe) || stmts.size() != 1 ||
+        stmts[0]->kind != ast::stmt_kind::select)
+        return false;
+    const auto& sel = *static_cast<const ast::select_statement&>(*stmts[0]).select;
+    if (sel.targets.size() != 1)
+        return false;
+    std::vector<std::string> have, need;
+    conjunct_texts(where, have);
+    conjunct_texts(*sel.targets[0].value, need);
+    return std::all_of(need.begin(), need.end(),
+                       [&](const std::string& n) { return std::find(have.begin(), have.end(), n) != have.end(); });
+}
 
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind)

@@ -209,6 +209,7 @@ struct range_entry
     bool lateral{false};
     bool in_from{true};                      // false for the target of UPDATE/DELETE when not also in FROM
     bool wants_row_id{false};                // relation: ctid is read, so its scan gives the row id
+    bool proposed{false};                    // ON CONFLICT's EXCLUDED: a row not stored, without system columns
     // join: its two sides, type and condition; USING's and NATURAL's merged columns are its own columns
     enum class join_type : uint8_t { inner, left, right, full, cross } jt{join_type::inner};
     uint16_t left{0}, right{0};
@@ -257,7 +258,8 @@ struct cte_entry
 
 struct conflict_clause
 {
-    int arbiter{-1};                         // an index of the target relation, -1 for the primary key
+    // The arbiters: indexes of the target relation, -1 for the primary key; with no target, every unique one.
+    std::vector<int> arbiters;
     bool do_update{false};
     std::vector<std::pair<uint16_t, bound::expr_ptr>> set;   // column (0-based) and value; EXCLUDED is range entry `excluded`
     bound::expr_ptr where;
@@ -335,6 +337,8 @@ enum class expression_kind : uint8_t { check, column_default, index_expression, 
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err,
                      expression_kind kind = expression_kind::check);
+// A partial index's predicate (its catalog text) implied by `where`: each of its conjuncts is one of where's.
+bool implies(const ast::expr& where, const std::string& predicate_sql);
 // The same over the expression as the client wrote it, its errors placed in that statement.
 bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind);
