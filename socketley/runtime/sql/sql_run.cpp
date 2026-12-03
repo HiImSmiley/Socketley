@@ -1664,8 +1664,8 @@ std::string sql_run::stats() const
     // The database's own state: what the cache holds and what is on its way, so a wait shows what it waits on.
     // Summed over the databases (socketley_global's own engine among them).
     uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
-             hits = 0, plans = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0, lock_wait_us = 0,
-             file_pages = 0, free_pages = 0;
+             hits = 0, plans = 0, plan_text = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0,
+             lock_wait_us = 0, file_pages = 0, free_pages = 0;
     db::disk_store::timing ct{};
     std::string broken, read_only;
     each_engine([&](db::db_engine& e) {
@@ -1695,6 +1695,7 @@ std::string sql_run::stats() const
         analyzes += e.auto_analyses();
         hits += e.plan_cache_hits();
         plans += e.plan_cache_size();
+        plan_text += e.plan_cache_text();
         wal += st->wal_end();
         file_pages += st->pool().file_pages();
         free_pages += st->pool().free_count();
@@ -1727,6 +1728,7 @@ std::string sql_run::stats() const
         line(o, "db_auto_analyzes", analyzes);
         line(o, "db_plan_cache_hits", hits);
         line(o, "db_plan_cache_entries", plans);
+        line(o, "db_plan_cache_text_bytes", plan_text);
         line(o, "db_wal_bytes", wal);
         line(o, "db_file_pages", file_pages);
         line(o, "db_free_pages", free_pages);

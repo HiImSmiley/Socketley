@@ -63,6 +63,8 @@ void db_engine::close()
     held.clear();
     m_plans.clear();
     m_plan_lru.clear();
+    m_plan_text = 0;
+    m_plan_cat = nullptr;
     m_txns.reset();
     m_sequences.reset();
     m_locks.reset();
@@ -250,6 +252,7 @@ std::shared_ptr<void> db_engine::cached_plan(const std::string& key, const catal
         return nullptr;
     if (it->second.at.get() != at)
     {
+        m_plan_text -= key.size();
         m_plan_lru.erase(it->second.lru);
         m_plans.erase(it);
         return nullptr;
@@ -261,16 +264,31 @@ std::shared_ptr<void> db_engine::cached_plan(const std::string& key, const catal
 
 void db_engine::cache_plan(std::string key, std::shared_ptr<const catalog_view> at, std::shared_ptr<void> p)
 {
+    // A text this long is a load's literal rows, run once.
+    if (key.size() > plan_cache_max_text)
+        return;
+    // Plans of an older catalog are found by no later statement, and each holds its catalog.
+    if (at.get() != m_plan_cat)
+    {
+        m_plans.clear();
+        m_plan_lru.clear();
+        m_plan_text = 0;
+        m_plan_cat = at.get();
+    }
     if (const auto it = m_plans.find(key); it != m_plans.end())
     {
+        m_plan_text -= key.size();
         m_plan_lru.erase(it->second.lru);
         m_plans.erase(it);
     }
-    while (m_plans.size() >= plan_cache_entries && !m_plan_lru.empty())
+    while ((m_plans.size() >= plan_cache_entries || m_plan_text + key.size() > plan_cache_text_bytes) &&
+           !m_plan_lru.empty())
     {
+        m_plan_text -= m_plan_lru.back().size();
         m_plans.erase(m_plan_lru.back());
         m_plan_lru.pop_back();
     }
+    m_plan_text += key.size();
     m_plan_lru.push_front(key);
     m_plans.emplace(std::move(key), cached{std::move(at), std::move(p), m_plan_lru.begin()});
 }

@@ -136,6 +136,10 @@ public:
     uint64_t plan_cache_hits() const { return m_plan_hits; }
     size_t plan_cache_size() const { return m_plans.size(); }
     static constexpr size_t plan_cache_entries = 1024;
+    // A plan weighs about 150 bytes per byte of its text (a 69 KB INSERT's 10 MB), so the texts are bounded too.
+    static constexpr size_t plan_cache_text_bytes = 1u << 20;
+    static constexpr size_t plan_cache_max_text = 16u << 10;
+    size_t plan_cache_text() const { return m_plan_text; }
     // What the engine keeps alive until it lets it go or closes (a session of its own dropping temporary schemas).
     void hold(std::shared_ptr<void> p) { m_held.push_back(std::move(p)); }
     void let_go(const void* p)
@@ -176,6 +180,8 @@ private:
     std::unordered_map<std::string, cached> m_plans;
     std::list<std::string> m_plan_lru;               // the most recently used first
     uint64_t m_plan_hits{0};
+    size_t m_plan_text{0};                           // the cached keys' bytes
+    const catalog_view* m_plan_cat{nullptr};         // the catalog the cached plans were made under
     std::vector<std::shared_ptr<void>> m_held;
 };
 
