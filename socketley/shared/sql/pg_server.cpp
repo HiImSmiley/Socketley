@@ -293,6 +293,8 @@ size_t server_session::startup_bytes(std::string_view in)
     }
     case first_packet::startup:
         startup_packet(packet);
+        if (m_handed)
+            return 0;
         return m_phase == phase::closed ? in.size() : len;
     default:
         break;
@@ -322,6 +324,12 @@ bool server_session::startup_packet(std::string_view packet)
     m_database = std::string(v.get("database"));
     if (m_database.empty())
         m_database = m_user;
+    if (m_io.hand_over(m_database))
+    {
+        m_handed = true;
+        m_phase = phase::closed;
+        return false;
+    }
     m_application = std::string(v.get("application_name"));
     for (size_t i = 0; i < v.count; ++i)
         if (!v.params[i].key.starts_with("_pq_.") && v.params[i].key != "user" && v.params[i].key != "database")

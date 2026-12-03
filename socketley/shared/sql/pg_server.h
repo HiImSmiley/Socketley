@@ -144,6 +144,9 @@ public:
                                 std::function<void(bool ok)> done) = 0;
     virtual bool may_sign_in() = 0;
     virtual void sign_in_failed(std::string_view user, std::string_view method) = 0;
+    // A server of several shards takes the connection to the one that owns `database` once its startup packet is read;
+    // true when it goes there, and this session ends without a word, its packet and what follows not consumed.
+    virtual bool hand_over(std::string_view /*database*/) { return false; }
     // Signed in as `user` to `database`: `done` gets the executor to run its statements, or null and the refusal;
     // it may run inside the call or later (a hook that decides the sign-in), never after the session is gone.
     virtual void open(std::string_view user, std::string_view database, std::string_view method,
@@ -244,6 +247,7 @@ private:
     std::unordered_map<std::string, std::string> m_startup;
     uint32_t m_version{0};
     bool m_direct_tls{false};
+    bool m_handed{false};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::string m_out;
 
