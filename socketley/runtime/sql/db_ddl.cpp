@@ -558,8 +558,13 @@ bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_o
     s.sequence = d;
     put(s);
     const schema_desc* sc = m_cur->schema(r.schema);
-    const std::string q = sc && sc->name != "public" ? sc->name + "." + s.name : s.name;
-    c.default_sql = "nextval('" + q + "'::regclass)";
+    // The name as regclassout writes it: quoted where it must be, so a mixed-case table's sequence is found again.
+    const std::string q = sc && sc->name != "public" ? quote_identifier(sc->name) + "." + quote_identifier(s.name)
+                                                    : quote_identifier(s.name);
+    std::string lit;
+    for (const char ch : q)
+        lit += ch == '\'' ? std::string("''") : std::string(1, ch);
+    c.default_sql = "nextval('" + lit + "'::regclass)";
     return true;
 }
 
