@@ -2434,3 +2434,27 @@ TEST_CASE("a DEFAULT's string literal carries its column's type and a pretty CHE
     REQUIRE(f.run(s, "INSERT INTO dflt (v) VALUES (1)").state.empty());
     CHECK(f.run(s, "SELECT g, i, e::text, j::text FROM dflt").rows == rows{{"y", "ab", "happy", "{1}"}});
 }
+
+TEST_CASE("a set operation's leaves keep an unknown literal for the union to type, and REFERENCES t resolves t by search_path")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    // Postgres 18's answers.
+    CHECK(f.run(s, "SELECT 1 UNION ALL SELECT NULL ORDER BY 1").rows == rows{{"1"}, {"<null>"}});
+    CHECK(f.run(s, "SELECT pg_typeof(x)::text FROM (SELECT NULL UNION SELECT 2) s(x) LIMIT 1").rows == rows{{"integer"}});
+    auto a = f.run(s, "SELECT x FROM (SELECT NULL UNION ALL SELECT 'b' UNION ALL SELECT 2.5) s(x)");
+    CHECK(a.state == "42804");
+    CHECK(a.detail == "UNION types text and numeric cannot be matched");
+    a = f.run(s, "SELECT 1 UNION SELECT 'a'::text");
+    CHECK(a.state == "42804");
+    CHECK(a.detail == "UNION types integer and text cannot be matched");
+    REQUIRE(f.run(s, "CREATE SCHEMA s2").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE t (id int PRIMARY KEY); INSERT INTO t VALUES (2)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE s2.t (id int PRIMARY KEY, x int REFERENCES t)").state.empty());
+    CHECK(f.run(s, "INSERT INTO s2.t VALUES (1, 2)").state.empty());
+    CHECK(f.run(s, "INSERT INTO s2.t VALUES (3, 1)").state == "23503");
+    REQUIRE(f.run(s, "CREATE TABLE s2.u (id int PRIMARY KEY, x int REFERENCES s2.u)").state.empty());
+    CHECK(f.run(s, "INSERT INTO s2.u VALUES (1, 1)").state.empty());
+    CHECK(f.run(s, "INSERT INTO s2.u VALUES (2, 9)").state == "23503");
+}
