@@ -497,6 +497,8 @@ public:
                     const std::vector<const bound::expr*>& extra = {});
     bool plan_dml(const query& q, node_ptr& out);
     bool target(const relation_desc& r, target_table& out) { return make_target(r, out); }
+    // WITH's changes of `q`, each planned once into a subplan the statement runs before its root.
+    bool plan_changes(const query& q);
     bool copy_from(const relation_desc& r, const std::vector<uint16_t>& cols, const copy_options& opts,
                    const bound::expr* where, node_ptr& out);
 
@@ -547,6 +549,7 @@ private:
     bool make_target(const relation_desc& r, target_table& out);
     // The table's secondary indexes into `t`: their shapes, partial predicates and expressions.
     bool index_targets(const relation_desc& r, target_table& t);
+    bool generated_targets(const relation_desc& r, target_table& t);
     bool bind_text(const std::string& sql, const relation_desc& r, std::optional<type_ref> want, bound::expr_ptr& out);
     std::string deparse(const bound::expr& e, const query& q) const;
     void filter_detail(node& n, const char* what, const std::vector<const bound::expr*>& v, const query& q) const;
@@ -565,6 +568,7 @@ private:
     std::map<std::pair<const query*, int>, uint32_t> m_ctes;   // a materialized CTE's subplan
     const query* m_dml{nullptr};                               // the INSERT whose DEFAULTs VALUES fills
     std::vector<bound::expr_ptr> m_defaults;                   // its columns' defaults, per table column
+    std::vector<bound::expr_ptr> m_kept;                       // an earlier INSERT's defaults, alive with its plan
     int m_rowid_rte{-1};                                       // the change's target without a primary key
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
     std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
@@ -1063,8 +1067,9 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         }
         const query& owner = e.cte_owner ? *e.cte_owner : q;
         const cte_entry& ce = owner.ctes[static_cast<size_t>(e.cte_index)];
-        if (ce.q->cmd != query::command::select && ce.q->cmd != query::command::values)
-            return fail("0A000", "WITH holding INSERT, UPDATE or DELETE is not supported yet");
+        if (ce.q->cmd != query::command::select && ce.q->cmd != query::command::values &&
+            !m_ctes.contains(std::make_pair(&owner, e.cte_index)))
+            return fail("0A000", "WITH holding INSERT, UPDATE or DELETE below the top level is not supported");
         double rows = 0;
         // A WITH query of an outer level is computed once for the statement and read here, never planned in place.
         if (!ce.materialize && ce.references <= 1 && &owner == &q)
@@ -2516,6 +2521,26 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
     return true;
 }
 
+// The table's stored generated columns, each as a program over its row.
+bool planner::generated_targets(const relation_desc& r, target_table& t)
+{
+    layout row;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    for (size_t i = 0; i < r.columns.size(); ++i)
+    {
+        const column_desc& c = r.columns[i];
+        if (!c.generated_sql || c.dropped)
+            continue;
+        bound::expr_ptr e;
+        program p;
+        if (!bind_text(*c.generated_sql, r, c.type, e) || !compile(*e, row, p))
+            return false;
+        t.generated.emplace_back(static_cast<uint16_t>(i), std::move(p));
+    }
+    return true;
+}
+
 bool planner::make_target(const relation_desc& r, target_table& t)
 {
     // A row of the table as range entry 0 sees it: each column at its place.
@@ -2523,7 +2548,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     for (size_t i = 0; i < r.columns.size(); ++i)
         row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
     table_shape(r, t);
-    if (!index_targets(r, t))
+    if (!index_targets(r, t) || !generated_targets(r, t))
         return false;
     const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
     for (const constraint_desc& c : r.constraints)
@@ -2617,11 +2642,35 @@ bool planner::make_target(const relation_desc& r, target_table& t)
             }
             auto ct = std::make_shared<target_table>();
             table_shape(*child, *ct);
-            if (!index_targets(*child, *ct))
+            if (!index_targets(*child, *ct) || !generated_targets(*child, *ct))
                 return false;
             rf.child = std::move(ct);
             t.referenced_by.push_back(std::move(rf));
         }
+    return true;
+}
+
+bool planner::plan_changes(const query& q)
+{
+    for (size_t i = 0; i < q.ctes.size(); ++i)
+    {
+        const query& c = *q.ctes[i].q;
+        if (c.cmd == query::command::select || c.cmd == query::command::values)
+            continue;
+        node_ptr n;
+        if (!plan_changes(c) || !plan_dml(c, n))
+            return false;
+        auto m = make<materialize_node>();
+        m->out = n->out;
+        m->rows = n->rows;
+        m->width = n->width;
+        m->label = " " + q.ctes[i].name;
+        m->children.push_back(std::move(n));
+        m_root.subplans.push_back(std::move(m));
+        const auto at = static_cast<uint32_t>(m_root.subplans.size() - 1);
+        m_ctes.emplace(std::make_pair(&q, static_cast<int>(i)), at);
+        m_root.first.push_back(at);
+    }
     return true;
 }
 
@@ -2634,11 +2683,6 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     const node_kind k = q.cmd == query::command::insert   ? node_kind::insert
                         : q.cmd == query::command::update ? node_kind::update
                                                           : node_kind::delete_;
-    // Writing a stored generated column's value is P2; reading, deleting and indexing such a table are not.
-    if (k != node_kind::delete_)
-        for (const column_desc& c : r.columns)
-            if (c.generated_sql && !c.dropped)
-                return fail("0A000", "generated columns are not supported yet");
     auto m = make<modify_node>(k);
     if (!make_target(r, m->table))
         return false;
@@ -2651,6 +2695,9 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     if (q.cmd == query::command::insert)
     {
         // The columns' defaults, for those not given and for DEFAULT in VALUES.
+        for (auto& d : m_defaults)
+            if (d)
+                m_kept.push_back(std::move(d));
         m_defaults.clear();
         m_defaults.resize(r.columns.size());
         m->defaults.resize(r.columns.size());
@@ -2812,9 +2859,13 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
 {
     if (r.k != relation_desc::kind::table)
         return fail("42809", "cannot copy to relation \"" + r.name + "\"");
-    for (const column_desc& c : r.columns)
-        if (c.generated_sql && !c.dropped)
-            return fail("0A000", "generated columns are not supported yet");
+    for (const uint16_t c : cols)
+        if (r.columns[c].generated_sql)
+        {
+            fail("428C9", "column \"" + r.columns[c].name + "\" is a generated column");
+            m_err.detail = "Generated columns cannot be used in COPY.";
+            return false;
+        }
     auto m = make<modify_node>(node_kind::insert);
     if (!make_target(r, m->table))
         return false;
@@ -3443,6 +3494,8 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
     out = plan{};
     detail::planner p(o, err, out);
     const detail::layout none;
+    if (!p.plan_changes(q))
+        return false;
     if (q.cmd == query::command::select || q.cmd == query::command::values)
     {
         double rows = 0;

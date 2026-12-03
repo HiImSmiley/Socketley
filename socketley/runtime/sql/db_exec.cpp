@@ -236,7 +236,7 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     }
     if (!m->e.p->root)
         return m->finish(db_error{"XX000", "a plan without a root"});
-    m->root = exec::build(*m->e.p->root, m->e, nullptr);
+    m->root = m->e.p->first.empty() ? exec::build(*m->e.p->root, m->e, nullptr) : exec::changes_then_root(m->e);
     m->run();
 }
 

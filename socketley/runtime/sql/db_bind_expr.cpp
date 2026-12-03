@@ -205,6 +205,38 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out)
     return true;
 }
 
+bool binder::jsonb_key(const ast::expr& x, scope& sc, place p, bound::expr_ptr& out, bool& is_int)
+{
+    if (!expr(x, sc, p, out))
+        return false;
+    is_int = !is_unknown(*out) && can_coerce(out->type.oid, types::int4, cast_context::implicit);
+    if (is_int)
+        return coerce(out, {types::int4, -1}, cast_context::implicit, x.loc) &&
+               coerce(out, {types::text, -1}, cast_context::explicit_, x.loc);
+    if (!is_unknown(*out) && !can_coerce(out->type.oid, types::text, cast_context::implicit))
+        return fail("42804", "subscript type " + format_type(out->type.oid, -1) + " is not supported", x.loc,
+                    "jsonb subscript must be coercible to either integer or text.");
+    return coerce(out, {types::text, -1}, cast_context::implicit, x.loc);
+}
+
+bool binder::call_of(std::string_view name, std::vector<bound::expr_ptr> args, ast::loc_t loc, bound::expr_ptr& out)
+{
+    std::vector<type_oid> ts;
+    for (const auto& a : args)
+        ts.push_back(a->type.oid);
+    resolved r;
+    db_error err;
+    if (!resolve_function(name, ts, r, err))
+        return fail(err.sqlstate.empty() ? "42883" : err.sqlstate, err.message, loc);
+    auto c = make<bound::call>();
+    c->func = r.func;
+    c->args = std::move(args);
+    c->type = r.result;
+    c->loc = loc;
+    out = std::move(c);
+    return true;
+}
+
 bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_t loc)
 {
     if (e->type.oid == to.oid && (to.typmod < 0 || e->type.typmod == to.typmod))
@@ -1256,7 +1288,30 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
     {
         const auto& c = static_cast<const ast::cast_expr&>(e);
         type_ref t;
-        if (!type_of_name(c.type, t) || !expr(*c.arg, sc, p, out))
+        if (!type_of_name(c.type, t))
+            return false;
+        // ARRAY[...]::t[] casts each element to t, as Postgres' transformTypeCast passes the type down (one level).
+        const type_info* tt = type_of(t.oid);
+        if (c.arg->kind == K::array && tt && tt->element)
+        {
+            const auto& l = static_cast<const ast::list_expr&>(*c.arg);
+            if (std::none_of(l.items.begin(), l.items.end(), [](const ast::expr_ptr& x) { return x->kind == K::array; }))
+            {
+                auto a = make<bound::list>(bound::kind::array);
+                a->loc = c.arg->loc;
+                for (const auto& x : l.items)
+                {
+                    bound::expr_ptr b;
+                    if (!expr(*x, sc, p, b) || !coerce(b, {tt->element, t.typmod}, cast_context::explicit_, x->loc))
+                        return false;
+                    a->args.push_back(std::move(b));
+                }
+                a->type = {t.oid, -1};
+                out = std::move(a);
+                return coerce(out, t, cast_context::explicit_, e.loc);
+            }
+        }
+        if (!expr(*c.arg, sc, p, out))
             return false;
         return coerce(out, t, cast_context::explicit_, e.loc);
     }
@@ -1516,7 +1571,15 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         if (!resolve_operator(q.op, is_unknown(*x->left) ? elem : x->left->type.oid, elem, r, err))
             return fail("42883", err.message, e.loc);
         if (is_unknown(*x->left))
-            x->left->type = {r.func->args.empty() ? elem : r.func->args[0], -1};
+        {
+            // The type resolution chose, a polymorphic one (anyenum's =) made the array's element.
+            type_oid want = !r.args.empty() ? r.args[0] : r.func->args.empty() ? elem : r.func->args[0];
+            if (want == types::any || want == types::anyelement || want == types::anyenum || want == types::anyarray ||
+                want == types::anynonarray || want == types::unknown)
+                want = elem;
+            x->left->type = {want, -1};
+            note_param(*x->left);
+        }
         if (r.result.oid != types::bool_)
             return fail("42809", "op ANY/ALL (array) requires operator to yield boolean", e.loc);
         x->cmp = r.func;
@@ -1585,6 +1648,20 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         x->loc = e.loc;
         if (!expr(*s.arg, sc, p, x->base))
             return false;
+        if (x->base->type.oid == types::jsonb)
+        {
+            // jsonb[k] reads as jsonb_extract_path(jsonb, k): a key of an object, an element of an array.
+            if (s.slice)
+                return fail("42804", "jsonb subscript does not support slices", s.upper ? s.upper->loc : e.loc);
+            bound::expr_ptr k;
+            bool is_int = false;
+            if (!jsonb_key(*s.lower, sc, p, k, is_int))
+                return false;
+            std::vector<bound::expr_ptr> args;
+            args.push_back(std::move(x->base));
+            args.push_back(std::move(k));
+            return call_of("jsonb_extract_path", std::move(args), e.loc, out);
+        }
         const type_info* at = type_of(x->base->type.oid);
         // name is a fixed array of "char" from 0 on, as pg_dump's typname[0] = '_' reads it.
         if (x->base->type.oid == types::name && !s.slice && s.lower)
@@ -1599,7 +1676,7 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         }
         if (!at || !at->element)
             return fail("42804", "cannot subscript type " + (at ? std::string(at->name) : "?") +
-                                     " because it does not support subscripting", e.loc);
+                                     " because it does not support subscripting", start_of(*s.arg));
         bound::expr_ptr lo, hi;
         if (s.lower && (!expr(*s.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc)))
             return false;
@@ -1723,6 +1800,7 @@ int figure_name(const ast::expr& e, std::string& name)
     case K::array: name = "array"; return 2;
     case K::row: name = "row"; return 2;
     case K::collate: return figure_name(*static_cast<const ast::collate_expr&>(e).arg, name);
+    case K::subscript: return figure_name(*static_cast<const ast::subscript_expr&>(e).arg, name);
     default: return 0;
     }
 }

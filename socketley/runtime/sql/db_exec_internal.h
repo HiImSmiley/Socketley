@@ -332,6 +332,8 @@ eval_status run_scalar(const program& p, const row_ref* outer, env& e, evaluator
 
 // The operator of a plan node, its outer row read from `outer` (null at the top).
 stream build(const node& n, env& e, const row_ref* outer);
+// The statement's root, after the plan's `first` subplans (WITH's changes) have each run to their end.
+stream changes_then_root(env& e);
 // The modify and lock nodes (db_exec_modify.cpp).
 stream build_modify(const modify_node& n, env& e, const row_ref* outer);
 stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer);

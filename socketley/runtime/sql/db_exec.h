@@ -473,6 +473,8 @@ struct target_table
         std::string name;
     };
     std::vector<check> checks;
+    // A stored generated column and its expression over the new row, run before the checks.
+    std::vector<std::pair<uint16_t, program>> generated;
     std::vector<bool> not_null;
     std::vector<bool> dropped;                        // a dropped column, left out of a failing row's text
     std::vector<std::string> names;                   // the columns', for the messages
@@ -544,6 +546,7 @@ struct plan
     std::vector<std::string> names;
     std::vector<type_ref> types;
     std::vector<node_ptr> subplans;
+    std::vector<uint32_t> first;          // the subplans of WITH's changes, run to their end before the root
     std::vector<type_ref> params;
     std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
 };

@@ -51,6 +51,7 @@ struct txn_options
     isolation level{isolation::read_committed};
     bool read_only{false};
     uint64_t lock_timeout_ms{0};   // 0 waits as long as it takes
+    std::string level_name;        // as the client named it (read uncommitted runs as read committed); empty: `level`'s
 };
 
 class txn;

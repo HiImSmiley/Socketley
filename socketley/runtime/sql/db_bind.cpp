@@ -169,7 +169,11 @@ struct from_binder
             {
                 e.t = range_entry::type::cte;
                 e.alias = t.alias.present() ? t.alias.name : name;
-                for (const target_entry& te : cte->q->targets)
+                // A change in WITH is read through its RETURNING.
+                const bool change = cte->q->cmd != query::command::select && cte->q->cmd != query::command::values;
+                if (change && cte->q->returning.empty())
+                    return b.fail("42P10", "WITH query \"" + name + "\" does not have a RETURNING clause", t.loc);
+                for (const target_entry& te : change ? cte->q->returning : cte->q->targets)
                     if (!te.junk)
                     {
                         e.names.push_back(te.name);
@@ -539,6 +543,87 @@ uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
 
 // ── SELECT ──────────────────────────────────────────────────────────────────
 
+bool binder::with_clause(const ast::with_clause& w, scope& sc, query& q, bool top)
+{
+    const auto rename = [&](const ast::cte& c, query& cq) {
+        for (size_t i = 0; i < c.columns.size(); ++i)
+        {
+            size_t seen = 0;
+            for (target_entry& t : cq.targets)
+                if (!t.junk && seen++ == i)
+                    t.name = c.columns[i];
+        }
+    };
+    for (const ast::cte& c : w.ctes)
+    {
+        cte_entry ce;
+        ce.name = c.name;
+        ce.materialize = c.materialized == ast::cte::mat::yes;
+        sc.ctes = &q.ctes;
+        if (c.query->kind != ast::stmt_kind::select)
+        {
+            // A change: run once, to its end, before the statement, its RETURNING rows what the name reads.
+            if (!top)
+                return fail("0A000", "WITH clause containing a data-modifying statement must be at the top level",
+                            c.loc);
+            bool ok = false;
+            switch (c.query->kind)
+            {
+            case ast::stmt_kind::insert: ok = insert(static_cast<const ast::insert_statement&>(*c.query), ce.q, &sc); break;
+            case ast::stmt_kind::update: ok = update(static_cast<const ast::update_statement&>(*c.query), ce.q, &sc); break;
+            case ast::stmt_kind::delete_: ok = remove(static_cast<const ast::delete_statement&>(*c.query), ce.q, &sc); break;
+            default: return fail("0A000", "this statement is not allowed in WITH", c.loc);
+            }
+            if (!ok)
+                return false;
+            for (size_t i = 0; i < c.columns.size() && i < ce.q->returning.size(); ++i)
+                ce.q->returning[i].name = c.columns[i];
+            ce.materialize = true;
+            q.ctes.push_back(std::move(ce));
+            continue;
+        }
+        const ast::select_stmt& cs = *static_cast<const ast::select_statement&>(*c.query).select;
+        if (w.recursive && cs.t == ast::select_stmt::type::set_op && cs.op == ast::select_stmt::set_op::union_ &&
+            cs.left && cs.order_by.empty() && !cs.limit)
+        {
+            // The non-recursive term first: its columns are what the recursive term reads of the CTE.
+            if (!select(*cs.left, &sc, ce.q))
+                return false;
+            rename(c, *ce.q);
+            ce.recursive = true;
+            ce.materialize = true;
+            q.ctes.push_back(std::move(ce));
+            sc.ctes = &q.ctes;
+            std::unique_ptr<query> whole;
+            m_recursive_terms.push_back(&q.ctes.back());
+            const bool bound = select(cs, &sc, whole);
+            m_recursive_terms.pop_back();
+            if (!bound)
+                return false;
+            rename(c, *whole);
+            const query& first = *q.ctes.back().q;
+            for (size_t i = 0, j = 0; i < whole->targets.size() && j < first.targets.size(); ++i, ++j)
+            {
+                const type_ref a = first.targets[j].e->type, b = whole->targets[i].e->type;
+                if (a.oid != b.oid)
+                    return fail("42804", "recursive query \"" + c.name + "\" column " + std::to_string(i + 1) +
+                                             " has type " + std::string(type_of(a.oid) ? type_of(a.oid)->name : "?") +
+                                             " in non-recursive term but type " +
+                                             std::string(type_of(b.oid) ? type_of(b.oid)->name : "?") + " overall",
+                                c.loc, "Cast the output of the non-recursive term to the correct type.");
+            }
+            q.ctes.back().q = std::move(whole);
+            continue;
+        }
+        if (!select(cs, &sc, ce.q))
+            return false;
+        rename(c, *ce.q);
+        q.ctes.push_back(std::move(ce));
+    }
+    sc.ctes = &q.ctes;
+    return true;
+}
+
 bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up)
 {
     auto q = std::make_unique<query>();
@@ -559,62 +644,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     // WITH: each query bound in order, later ones seeing earlier ones.
     if (s.with)
     {
-        const auto rename = [&](const ast::cte& c, query& cq) {
-            for (size_t i = 0; i < c.columns.size(); ++i)
-            {
-                size_t seen = 0;
-                for (target_entry& t : cq.targets)
-                    if (!t.junk && seen++ == i)
-                        t.name = c.columns[i];
-            }
-        };
-        for (const ast::cte& c : s.with->ctes)
-        {
-            cte_entry ce;
-            ce.name = c.name;
-            ce.materialize = c.materialized == ast::cte::mat::yes;
-            sc.ctes = &q->ctes;
-            if (c.query->kind != ast::stmt_kind::select)
-                return fail("0A000", "data-modifying statements in WITH are not supported yet", c.loc);
-            const ast::select_stmt& cs = *static_cast<const ast::select_statement&>(*c.query).select;
-            if (s.with->recursive && cs.t == ast::select_stmt::type::set_op && cs.op == ast::select_stmt::set_op::union_ &&
-                cs.left && cs.order_by.empty() && !cs.limit)
-            {
-                // The non-recursive term first: its columns are what the recursive term reads of the CTE.
-                if (!select(*cs.left, &sc, ce.q))
-                    return false;
-                rename(c, *ce.q);
-                ce.recursive = true;
-                ce.materialize = true;
-                q->ctes.push_back(std::move(ce));
-                sc.ctes = &q->ctes;
-                std::unique_ptr<query> whole;
-                m_recursive_terms.push_back(&q->ctes.back());
-                const bool bound = select(cs, &sc, whole);
-                m_recursive_terms.pop_back();
-                if (!bound)
-                    return false;
-                rename(c, *whole);
-                const query& first = *q->ctes.back().q;
-                for (size_t i = 0, j = 0; i < whole->targets.size() && j < first.targets.size(); ++i, ++j)
-                {
-                    const type_ref a = first.targets[j].e->type, b = whole->targets[i].e->type;
-                    if (a.oid != b.oid)
-                        return fail("42804", "recursive query \"" + c.name + "\" column " + std::to_string(i + 1) +
-                                                 " has type " + std::string(type_of(a.oid) ? type_of(a.oid)->name : "?") +
-                                                 " in non-recursive term but type " +
-                                                 std::string(type_of(b.oid) ? type_of(b.oid)->name : "?") + " overall",
-                                    c.loc, "Cast the output of the non-recursive term to the correct type.");
-                }
-                q->ctes.back().q = std::move(whole);
-                continue;
-            }
-            if (!select(cs, &sc, ce.q))
-                return false;
-            rename(c, *ce.q);
-            q->ctes.push_back(std::move(ce));
-        }
-        sc.ctes = &q->ctes;
+        if (!with_clause(*s.with, sc, *q, !outer && !cte_up))
+            return false;
     }
     else if (outer)
         sc.ctes = nullptr;
@@ -1158,7 +1189,7 @@ bool is_array_assignment(const bound::expr& e)
     if (e.k != bound::kind::call)
         return false;
     const std::string_view f = static_cast<const bound::call&>(e).func->name;
-    return f == "array_assign" || f == "array_assign_slice";
+    return f == "array_assign" || f == "array_assign_slice" || f == "jsonb_subscript_assign";
 }
 
 }   // namespace
@@ -1195,12 +1226,15 @@ bool binder::returning(const ast::returning_list& rl, query& q, scope& sc)
     return true;
 }
 
-bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
+bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out, const scope* cte_up)
 {
     auto q = std::make_unique<query>();
     q->cmd = query::command::insert;
     scope sc;
     sc.q = q.get();
+    sc.cte_up = cte_up;
+    if (s.with && !with_clause(*s.with, sc, *q, !cte_up))
+        return false;
     std::shared_ptr<const relation_desc> rel;
     const relation_desc* r = target_relation(*this, s.table, rel);
     if (!r)
@@ -1313,7 +1347,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out)
             range_entry e;
             e.t = range_entry::type::subquery;
             e.alias = "*SELECT*";
-            if (!select(*s.source, nullptr, e.sub))
+            if (!select(*s.source, nullptr, e.sub, &sc))
                 return false;
             std::vector<target_entry*> ts;
             for (auto& t : e.sub->targets)
@@ -1546,6 +1580,53 @@ bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_de
                 out.emplace_back(at, std::move(v));
                 continue;
             }
+            if (col->type.oid == types::jsonb)
+            {
+                // j[k]...[k] = v: jsonb_subscript_assign(j, v, first is an integer, k...), a second one to the
+                // same column applied to the first's result.
+                if (to_default)
+                    return fail("0A000", "DEFAULT for a jsonb element is not supported", c.loc);
+                if (prior != out.end() && !is_array_assignment(*prior->second))
+                    return fail("42601", "multiple assignments to same column \"" + col->name + "\"", 0);
+                std::vector<bound::expr_ptr> args;
+                args.push_back(prior != out.end() ? std::move(prior->second)
+                                                  : column_of(*sc.q, 0, static_cast<uint16_t>(col->attnum), 0, c.loc));
+                if (!coerce(v, col->type, cast_context::assignment, values[k] ? values[k]->loc : c.loc))
+                    return false;
+                args.push_back(std::move(v));
+                args.push_back(nullptr);
+                bool first_int = false;
+                for (size_t i = 0; i < ind.size(); ++i)
+                {
+                    if (ind[i]->kind != ast::expr_kind::subscript)
+                        return fail("42804", "cannot assign to field of column \"" + name + "\" because its type jsonb "
+                                             "is not a composite type", c.loc);
+                    const auto& sub = static_cast<const ast::subscript_expr&>(*ind[i]);
+                    if (sub.slice)
+                        return fail("42804", "jsonb subscript does not support slices",
+                                    sub.upper ? sub.upper->loc : c.loc);
+                    bound::expr_ptr key;
+                    bool is_int = false;
+                    if (!jsonb_key(*sub.lower, sc, place::set, key, is_int))
+                        return false;
+                    if (i == 0)
+                        first_int = is_int;
+                    args.push_back(std::move(key));
+                }
+                auto flag = std::make_unique<bound::constant>();
+                flag->text = first_int ? "t" : "f";
+                flag->type = {types::bool_, -1};
+                flag->loc = c.loc;
+                args[2] = std::move(flag);
+                bound::expr_ptr call;
+                if (!call_of("jsonb_subscript_assign", std::move(args), c.loc, call))
+                    return false;
+                if (prior != out.end())
+                    prior->second = std::move(call);
+                else
+                    out.emplace_back(at, std::move(call));
+                continue;
+            }
             // a[i] = x and a[i:j] = b: the array with that part replaced, a second one to the same column applied
             // to the first's result.
             if (ind.size() > 1)
@@ -1654,7 +1735,7 @@ bool binder::multi_set_value(const ast::sublink_expr& s, size_t k, size_t n, sco
     return true;
 }
 
-bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out)
+bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out, const scope* cte_up)
 {
     if (!s.current_of.empty())
         return fail("0A000", "WHERE CURRENT OF is not supported", s.loc);
@@ -1662,6 +1743,9 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out)
     q->cmd = query::command::update;
     scope sc;
     sc.q = q.get();
+    sc.cte_up = cte_up;
+    if (s.with && !with_clause(*s.with, sc, *q, !cte_up))
+        return false;
     std::shared_ptr<const relation_desc> rel;
     const relation_desc* r = target_relation(*this, s.table, rel);
     if (!r)
@@ -1705,7 +1789,7 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out)
     return true;
 }
 
-bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out)
+bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out, const scope* cte_up)
 {
     if (!s.current_of.empty())
         return fail("0A000", "WHERE CURRENT OF is not supported", s.loc);
@@ -1713,6 +1797,9 @@ bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out)
     q->cmd = query::command::delete_;
     scope sc;
     sc.q = q.get();
+    sc.cte_up = cte_up;
+    if (s.with && !with_clause(*s.with, sc, *q, !cte_up))
+        return false;
     std::shared_ptr<const relation_desc> rel;
     const relation_desc* r = target_relation(*this, s.table, rel);
     if (!r)

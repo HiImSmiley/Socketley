@@ -3621,6 +3621,35 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
 
 }   // namespace
 
+stream changes_then_root(env& e)
+{
+    // A change in WITH runs to its end even when nothing reads it, and its rows are not the statement's count.
+    const uint64_t affected = e.affected;
+    for (const uint32_t s : e.p->first)
+    {
+        auto rows = std::make_shared<row_buffer>();
+        stream child = build(*e.p->subplans[s], e, nullptr);
+        for (;;)
+        {
+            const batch* b = co_await child.next();
+            if (e.failed())
+                SQL_FAIL();
+            if (!b)
+                break;
+            for (uint16_t i = 0; i < b->rows; ++i)
+                rows->add(*b, i);
+        }
+        e.ctes[s] = rows;
+    }
+    e.affected = affected;
+    stream root = build(*e.p->root, e, nullptr);
+    for (;;)
+    {
+        const batch* b = co_await root.next();
+        co_yield b;
+    }
+}
+
 stream build(const node& n, env& e, const row_ref* outer)
 {
     switch (n.kind)

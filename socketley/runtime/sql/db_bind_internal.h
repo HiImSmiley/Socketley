@@ -42,9 +42,12 @@ public:
 
     // ── statements (db_bind.cpp) ─────────────────────────────────────────────
     bool select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
-    bool insert(const ast::insert_statement& s, std::unique_ptr<query>& out);
-    bool update(const ast::update_statement& s, std::unique_ptr<query>& out);
-    bool remove(const ast::delete_statement& s, std::unique_ptr<query>& out);
+    // A change; `cte_up` is the level whose WITH it is part of, where it looks for the names of WITH queries.
+    bool insert(const ast::insert_statement& s, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
+    bool update(const ast::update_statement& s, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
+    bool remove(const ast::delete_statement& s, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
+    // WITH's queries into `q.ctes`, each seeing those before it; a change among them only at the statement's top.
+    bool with_clause(const ast::with_clause& w, scope& sc, query& q, bool top);
     // SET's assignments over the target (range entry 0 of `sc`), as UPDATE and ON CONFLICT DO UPDATE take them.
     bool set_list(const std::vector<ast::set_clause>& set, const relation_desc& r, const std::string& refname, scope& sc,
                   std::vector<std::pair<uint16_t, bound::expr_ptr>>& out);
@@ -65,6 +68,10 @@ public:
     bool unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> slots, type_ref& out, const char* what,
                ast::loc_t loc);
     bool boolean(bound::expr_ptr& e, const char* what, ast::loc_t loc);
+    // A jsonb subscript made the text of its path step: an integer's digits or a text; `is_int` for the first kind.
+    bool jsonb_key(const ast::expr& x, scope& sc, place p, bound::expr_ptr& out, bool& is_int);
+    // A call of the built-in function `name` over `args` as they are typed.
+    bool call_of(std::string_view name, std::vector<bound::expr_ptr> args, ast::loc_t loc, bound::expr_ptr& out);
     // A regclass literal's relation name made its OID's digits; false with 42P01.
     bool regclass_oid(std::string& text, ast::loc_t loc);
     // A type's name as regtype, made its OID as Postgres' regtypein makes it; 42704 for a name that is no type.

@@ -778,8 +778,9 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
         }
         if (c.not_null && !c.missing_text)
             m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null, c.name});
+        // Rows stored before a generated column compute it, as Postgres rewrites the table for it.
         if (c.generated_sql)
-            return fail("0A000", "adding a generated column to a table with rows is not supported yet", cd.loc);
+            m_out.column_fills.push_back({r.id, c.name});
     }
     r.columns.push_back(std::move(c));
     return true;

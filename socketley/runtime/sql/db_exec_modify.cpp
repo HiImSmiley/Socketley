@@ -358,17 +358,34 @@ eval_status not_null_violation(const target_table& t, const table_row& r, size_t
     return eval_status::error;
 }
 
-// The checks a new or changed row passes before it is written: NOT NULL, then each CHECK (NULL passes).
-eval_status check_row(const target_table& t, const table_row& r, env& e, std::vector<evaluator>& cev)
+// A new or changed row's generated columns, then the checks it passes before it is written: NOT NULL, then each
+// CHECK (NULL passes).
+eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<evaluator>& cev)
 {
+    cev.resize(std::max(cev.size(), t.checks.size() + t.generated.size()));
+    batch b;
+    if (!t.generated.empty())
+    {
+        row_batch(t, r, b);
+        for (size_t k = 0; k < t.generated.size(); ++k)
+            if (const eval_status s = run_program(t.generated[k].second, &b, 1, nullptr, e, cev[t.checks.size() + k]);
+                s != eval_status::ok)
+                return s;
+        for (size_t k = 0; k < t.generated.size(); ++k)
+        {
+            const uint16_t c = t.generated[k].first;
+            const column& v = cev[t.checks.size() + k].regs[t.generated[k].second.result];
+            r.null[c] = v.null(0);
+            if (!r.null[c])
+                copy_value(t.columns[c], v.values[0], r.a, r.v[c]);
+        }
+    }
     for (size_t c = 0; c < t.columns.size(); ++c)
         if (c < t.not_null.size() && t.not_null[c] && r.null[c])
             return not_null_violation(t, r, c, e);
     if (t.checks.empty())
         return eval_status::ok;
-    batch b;
     row_batch(t, r, b);
-    cev.resize(t.checks.size());
     for (size_t k = 0; k < t.checks.size(); ++k)
     {
         const eval_status s = run_program(t.checks[k].expr, &b, 1, nullptr, e, cev[k]);
@@ -722,7 +739,6 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
             e.fail("0A000", "ON DELETE/UPDATE SET DEFAULT is not supported yet");
             co_return false;
         }
-        cs.cev.resize(std::max<size_t>(cs.cev.size(), ct.checks.size()));
         TASK_TRY_EVAL(check_row(ct, cnew, e, cs.cev));
         cnew.key = ct.key.empty() ? cold.key : table_key_of(ct, cnew);
         if (!co_await write_change(e, ct, &cold, &cnew, cs, false))

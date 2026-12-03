@@ -660,6 +660,93 @@ ROW_FN(set_fn)
     return true;
 }
 
+// A jsonb subscript assignment's walk (Postgres' setPath with FILL_GAPS and CREATE): a missing key or element is
+// made, an array is filled with nulls up to the index, and a container is made for each missing level below.
+bool assign_path(jv& v, const std::vector<std::optional<std::string>>& path, size_t level, const jv& nv, db_error& e)
+{
+    const std::string& p = *path[level];
+    const bool last = level + 1 == path.size();
+    // A missing level's container: an array when the next subscript reads as an integer, else an object.
+    const auto fresh = [&] {
+        jv c;
+        int64_t i = 0;
+        c.k = !last && index_of(*path[level + 1], i) ? jkind::array : jkind::object;
+        return c;
+    };
+    const auto into = [&](jv& x) {
+        if (last)
+            return x = nv, true;
+        if (x.k != jkind::object && x.k != jkind::array)
+        {
+            e = err("22023", "cannot replace existing key");
+            e.detail = "The path assumes key is a composite object, but it is a scalar value.";
+            return false;
+        }
+        return assign_path(x, path, level + 1, nv, e);
+    };
+    if (v.k == jkind::object)
+    {
+        for (auto& [k, x] : v.members)
+            if (k == p)
+                return into(x);
+        v.members.emplace_back(p, last ? nv : fresh());
+        return last || assign_path(v.members.back().second, path, level + 1, nv, e);
+    }
+    if (v.k != jkind::array)
+    {
+        e = err("22023", "cannot replace existing key");
+        e.detail = "The path assumes key is a composite object, but it is a scalar value.";
+        return false;
+    }
+    int64_t i = 0;
+    if (!path_index(p, level, i, e))
+        return false;
+    const auto n = static_cast<int64_t>(v.items.size());
+    if (i < 0)
+    {
+        if (-i > n)
+        {
+            e = err("22023", "path element at position " + std::to_string(level + 1) + " is out of range: " +
+                                 std::to_string(i));
+            return false;
+        }
+        i += n;
+    }
+    if (i < n)
+        return into(v.items[static_cast<size_t>(i)]);
+    v.items.resize(static_cast<size_t>(i));
+    v.items.push_back(last ? nv : fresh());
+    return last || assign_path(v.items.back(), path, level + 1, nv, e);
+}
+
+// jsonb_subscript_assign(source, value, int_root, path...): `source[path...] = value`; a NULL source starts as an
+// array when the first subscript is an integer, else as an object, and a NULL value is JSON null.
+ROW_FN(subscript_assign_fn)
+{
+    UNUSED_ROW;
+    std::vector<std::optional<std::string>> path;
+    for (size_t i = 3; i < a.size(); ++i)
+    {
+        if (n[i])
+        {
+            e = err("22004", "jsonb subscript in assignment must not be null");
+            return false;
+        }
+        path.emplace_back(std::string(sv(a[i])));
+    }
+    jv v, nv;
+    if (n[0])
+        v.k = !n[2] && a[2].b ? jkind::array : jkind::object;
+    else
+        read_arg(a[0], v);
+    if (!n[1])
+        read_arg(a[1], nv);
+    if (!path.empty() && !assign_path(v, path, 0, nv, e))
+        return false;
+    o = jsonb_out(cx, v);
+    return true;
+}
+
 void strip_nulls(jv& v)
 {
     if (v.k == jkind::object)
@@ -1047,6 +1134,9 @@ void register_json(registry& g)
     add_fn(g, "jsonb_set", {jsonb, text_array, jsonb, bool_}, jsonb, set_fn<false>, false);
     add_fn(g, "jsonb_insert", {jsonb, text_array, jsonb}, jsonb, set_fn<true>, false);
     add_fn(g, "jsonb_insert", {jsonb, text_array, jsonb, bool_}, jsonb, set_fn<true>, false);
+    // What an UPDATE's SET j['a'][0] = v is bound to.
+    add_fn(g, "jsonb_subscript_assign", {jsonb, jsonb, bool_, text}, jsonb, subscript_assign_fn, false,
+           volatility::immutable, true);
     add_fn(g, "jsonb_strip_nulls", {jsonb}, jsonb, strip_nulls_fn);
     add_fn(g, "jsonb_pretty", {jsonb}, text, pretty_fn);
     add_fn(g, "jsonb_typeof", {jsonb}, text, typeof_fn);

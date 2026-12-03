@@ -91,6 +91,14 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
     return type_of(id) ? format_type(id, -1) : s;
 }
 
+// transaction_isolation's value for a transaction of `o`.
+std::string level_name(const txn_options& o)
+{
+    if (!o.level_name.empty())
+        return o.level_name;
+    return o.level == isolation::repeatable_read ? "repeatable read" : "read committed";
+}
+
 // The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
 const std::map<std::string, std::string>& default_gucs()
 {
@@ -109,6 +117,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"jit", "off"},
         {"lock_timeout", "0"},
         {"max_identifier_length", "63"},
+        {"max_prepared_transactions", "0"},
         {"search_path", "\"$user\", public"},
         {"server_encoding", "UTF8"},
         {"server_version", "18.0"},
@@ -127,7 +136,7 @@ const std::map<std::string, std::string>& default_gucs()
 bool read_only_guc(std::string_view n)
 {
     return n == "server_version" || n == "server_version_num" || n == "server_encoding" || n == "integer_datetimes" ||
-           n == "max_identifier_length" || n == "is_superuser";
+           n == "max_identifier_length" || n == "max_prepared_transactions" || n == "is_superuser";
 }
 
 std::string lower(std::string_view s)
@@ -601,6 +610,11 @@ bool runs_on_mirror(const ast::statement& s)
     switch (s.kind)
     {
     case K::select:
+    {
+        // A SELECT whose WITH holds a change writes.
+        const auto& w = static_cast<const ast::select_statement&>(s).select->with;
+        return !w || std::all_of(w->ctes.begin(), w->ctes.end(), [](const ast::cte& c) { return c.query->kind == K::select; });
+    }
     case K::set:
     case K::reset:
     case K::show:
@@ -1247,6 +1261,7 @@ db_error db_session::ensure_txn()
         o.lock_timeout_ms = lt;
     m_txn = m_engine.txns().begin(m_id, o);
     m_xact_start = pg_now_us();
+    m_gucs["transaction_isolation"] = level_name(o);
     m_next_txn = m_default_txn;
     m_cat_changes.clear();
     m_cat_written = false;
@@ -1275,6 +1290,7 @@ void db_session::drop_txn()
     if (m_txn && !m_txn->finished())
         m_txn->rollback();
     m_txn.reset();
+    m_gucs["transaction_isolation"] = level_name(m_next_txn);
     m_explicit = false;
     m_failed = false;
     enums_back(0);
@@ -1348,6 +1364,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         m_txn_changes.clear();
         end_cursors(!rolled && e.sqlstate.empty());
         m_txn.reset();
+        m_gucs["transaction_isolation"] = level_name(m_next_txn);
         m_explicit = false;
         m_failed = false;
         if (rolled || !e.sqlstate.empty())
@@ -2034,6 +2051,8 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
             o.level = isolation::repeatable_read;
         else if (s.isolation == "read committed" || s.isolation == "read uncommitted")
             o.level = isolation::read_committed;
+        if (!s.isolation.empty())
+            o.level_name = s.isolation;
         if (s.access == ast::transaction_statement::rw::read_only)
             o.read_only = true;
         else if (s.access == ast::transaction_statement::rw::read_write)
@@ -2196,12 +2215,19 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             o.level = isolation::repeatable_read;
         else if (!t.isolation.empty())
             o.level = isolation::read_committed;
+        if (!t.isolation.empty())
+            o.level_name = t.isolation;
         if (t.access == ast::transaction_statement::rw::read_only)
             o.read_only = true;
         else if (t.access == ast::transaction_statement::rw::read_write)
             o.read_only = false;
         if (s.characteristics)
+        {
             m_next_txn = m_default_txn;
+            m_gucs["default_transaction_isolation"] = level_name(m_default_txn);
+        }
+        if (!m_txn)
+            m_gucs["transaction_isolation"] = level_name(m_next_txn);
         return done({}, "SET");
     }
     const std::string name = lower(s.name);
@@ -2339,8 +2365,13 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             return db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and "
                                           "REPEATABLE READ, never a weaker level silently"};
         m_default_txn.level = v == "repeatable read" ? isolation::repeatable_read : isolation::read_committed;
+        m_default_txn.level_name = v;
         if (!m_txn)
+        {
             m_next_txn.level = m_default_txn.level;
+            m_next_txn.level_name = v;
+            m_gucs["transaction_isolation"] = v;
+        }
     }
     m_gucs[name] = value;
     return {};
