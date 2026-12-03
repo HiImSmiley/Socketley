@@ -27952,6 +27952,13 @@ Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with
 SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room
 comes back with the next checkpoint.
 No bound unless given.
+A disk that fills before the bound does the same to every commit: it ends
+with 53100 and the database is read-only, its reads still answered and
+.B stats
+saying
+.BR db_read_only ,
+until the disk has room again, when commits are taken without a restart.
+A start on a full disk serves what its log holds, read-only.
 .TP
 .B \-\-anonymous
 A connection over the unix socket or loopback signs in by the user name it

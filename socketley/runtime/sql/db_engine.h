@@ -162,7 +162,7 @@ private:
     bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};
     std::string m_failure;
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;
-    bool m_told_broken{false};
+    bool m_told_broken{false}, m_told_full{false};
     std::function<void()> m_waker;
     timer_fn m_timer;
     uint64_t m_sessions{0}, m_temps{0}, m_auto_analyses{0};

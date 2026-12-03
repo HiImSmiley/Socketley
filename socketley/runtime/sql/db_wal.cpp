@@ -243,8 +243,10 @@ bool wal::open_segment(uint64_t start, uint64_t at, std::string& why)
             socketley::bytes::store64(h + 8, start);
             if (!write_all(fd, h, header, 0) || ::fdatasync(fd) != 0 || !sync_dir(m_dir))
             {
+                // A segment without its header is none: the next open would write records into it.
                 why = path + ": " + std::strerror(errno);
                 ::close(fd);
+                ::unlink(path.c_str());
                 return false;
             }
         }

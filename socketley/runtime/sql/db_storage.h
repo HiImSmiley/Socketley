@@ -80,6 +80,9 @@ public:
 
     // Why the database takes no more writes (the disk refused one, a page did not read), empty while it does.
     const std::string& broken() const { return m_broken; }
+    // Why the database takes no commits for now (a write found the disk full), empty while it does: reads go on, and
+    // tick() takes commits again once the disk has room.
+    const std::string& read_only() const { return m_full; }
     uint64_t commits() const { return m_commits; }
     uint64_t checkpoints() const { return m_checkpoints; }
     // Where a commit's answer waits, summed in microseconds over its bundles: from the log to the disk, and to the
@@ -139,6 +142,8 @@ private:
     // Pages free to reuse given to the pool.
     void release_pages(const std::vector<page_no>& freed);
     void fail_all(const std::string& why);
+    // A write the disk refused: read-only while the disk is full, broken for any other cause or for a failed sync.
+    void refused(const std::string& why);
     // `p` brought in, then `then`; a page that does not read breaks the database.
     void bring(page_no p, std::function<void()> then);
     void note_born(page_no p, uint64_t version);
@@ -177,6 +182,7 @@ private:
     bool m_ckpt_running{false};
     uint64_t m_ckpt_version{0};   // the version the running checkpoint writes
     std::string m_broken;
+    std::string m_full;
     std::string m_row;             // the bytes a get() answered, valid until the next call
     uint64_t m_commits{0}, m_checkpoints{0};
     uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};

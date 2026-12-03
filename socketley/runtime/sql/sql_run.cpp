@@ -1658,7 +1658,7 @@ std::string sql_run::stats() const
     uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
              hits = 0, plans = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0, lock_wait_us = 0;
     db::disk_store::timing ct{};
-    std::string broken;
+    std::string broken, read_only;
     each_engine([&](db::db_engine& e) {
         if (const db::lock_manager* lm = e.locks_if())
         {
@@ -1691,6 +1691,8 @@ std::string sql_run::stats() const
         parked += e.later_count();
         if (broken.empty() && !st->broken().empty())
             broken = st->broken();
+        if (read_only.empty() && !st->read_only().empty())
+            read_only = st->read_only();
     });
     {
         line(o, "databases", m_dbs.size());
@@ -1721,6 +1723,8 @@ std::string sql_run::stats() const
         line(o, "db_timers", m_timers.size());
         if (!broken.empty())
             o += "db_broken:" + broken + "\n";
+        if (!read_only.empty())
+            o += "db_read_only:" + read_only + "\n";
     }
     return o;
 }

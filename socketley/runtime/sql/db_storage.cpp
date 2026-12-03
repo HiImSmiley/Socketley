@@ -13,6 +13,7 @@
 #include <set>
 
 #include "../../shared/util/byte_codec.h"
+#include "../../shared/util/disk_room.h"
 
 namespace socketley::sql::db
 {
@@ -302,7 +303,8 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     {
         bool ok = false;
         checkpoint([&](bool r) { ok = r; });
-        if (!ok)
+        // On a full disk the recovered state is served read-only; the log keeps it for the next start.
+        if (!ok && m_full.empty())
             return why = "the first checkpoint of " + o.dir + " failed" + (m_broken.empty() ? "" : ": " + m_broken), false;
     }
     m_io = io;
@@ -665,11 +667,10 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
 {
     if (m_reader)
         return done(false, {});
-    if (!m_broken.empty() || commits.empty())
-    {
-        done(m_broken.empty(), {});
-        return;
-    }
+    if (commits.empty())
+        return done(m_broken.empty(), {});
+    if (!m_broken.empty() || !m_full.empty())
+        return done(false, {});
     auto j = std::make_shared<job>();
     j->ts.resize(commits.size());
     for (uint64_t& t : j->ts)
@@ -679,7 +680,7 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
     j->logged_us = now_us();
     if (!j->lsn)
     {
-        m_broken = why;
+        refused(why);
         done(false, {});
         return;
     }
@@ -725,6 +726,18 @@ void disk_store::when_durable(uint64_t lsn, std::function<void(bool)> then)
     if (!m_opts.sync_each_commit || !m_broken.empty() || m_wal.durable() >= lsn)
         return then(m_broken.empty());
     m_wal.when_durable(std::move(then));
+}
+
+void disk_store::refused(const std::string& why)
+{
+    // Less room than a log segment: the disk is full, and what is on it is whole, so commits wait for room.
+    if (!m_wal.broken() && disk_room(m_opts.dir) < wal::segment_bytes)
+    {
+        if (m_full.empty())
+            m_full = why;
+    }
+    else if (m_broken.empty())
+        m_broken = why;
 }
 
 void disk_store::fail_all(const std::string& why)
@@ -864,7 +877,15 @@ void disk_store::tick()
     }
     if (!m_opts.sync_each_commit)
         m_wal.sync_soon();
-    if (!m_ckpt_running && m_broken.empty() &&
+    // Commits again once the disk has room for a segment and the checkpoint's pages, and nothing is in flight.
+    if (!m_full.empty() && m_jobs.empty() && !m_ckpt_running && !m_wal.syncing() &&
+        disk_room(m_opts.dir) >= wal::segment_bytes + m_pool->dirty_count() * page_size)
+    {
+        std::string why;
+        if (m_wal.is_open() || m_wal.open(m_opts.dir + "/wal", m_wal.end(), m_io, why))
+            m_full.clear();
+    }
+    if (!m_ckpt_running && m_broken.empty() && m_full.empty() &&
         (m_wal.end() - m_ckpt_lsn > m_opts.checkpoint_bytes ||
          (m_opts.checkpoint_dirty_share &&
           m_pool->dirty_count() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share) ||
@@ -875,7 +896,7 @@ void disk_store::tick()
 
 void disk_store::checkpoint(std::function<void(bool)> done)
 {
-    if (m_ckpt_running || !m_broken.empty())
+    if (m_ckpt_running || !m_broken.empty() || !m_full.empty())
     {
         done(false);
         return;
@@ -885,7 +906,7 @@ void disk_store::checkpoint(std::function<void(bool)> done)
     if (!m_wal.rotate(why))
     {
         m_ckpt_running = false;
-        m_broken = why;
+        refused(why);
         done(false);
         return;
     }
@@ -929,8 +950,14 @@ void disk_store::checkpoint(std::function<void(bool)> done)
                 collect();
                 ++m_checkpoints;
             }
-            else if (m_broken.empty())
-                m_broken = "a checkpoint failed" + (w.empty() ? std::string() : ": " + w);
+            else if (*ok && !synced)
+            {
+                // A sync that failed may have dropped pages it marked written: no checkpoint is trusted after it.
+                if (m_broken.empty())
+                    m_broken = "a checkpoint's pages could not be synced";
+            }
+            else
+                refused("a checkpoint failed" + (w.empty() ? std::string() : ": " + w));
             m_ckpt_running = false;
             done(good);
         });

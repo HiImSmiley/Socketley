@@ -1,5 +1,5 @@
 #include "stream_run.h"
-#include "stream_disk.h"
+#include "../../shared/util/disk_room.h"
 #include "stream_node_frames.h"
 #include "../../shared/ipc/exit_bound.h"
 #include "../../shared/runtime/cgroup.h"

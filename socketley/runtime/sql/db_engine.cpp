@@ -227,6 +227,15 @@ void db_engine::tick()
         m_told_broken = true;
         LOG_ERROR(("sql: the database at " + m_opt.dir + " takes no more commits: " + m_store->broken()).c_str());
     }
+    if (m_told_full != !m_store->read_only().empty())
+    {
+        m_told_full = !m_told_full;
+        if (m_told_full)
+            LOG_ERROR(("sql: the database at " + m_opt.dir + " is read-only until its disk has room: " +
+                       m_store->read_only()).c_str());
+        else
+            LOG_INFO(("sql: the database at " + m_opt.dir + " takes commits again").c_str());
+    }
     if (m_txns)
     {
         m_txns->tick();

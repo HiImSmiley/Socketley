@@ -64,6 +64,8 @@ public:
     uint64_t syncs() const { return m_syncs; }
     uint64_t sync_us() const { return m_sync_us; }
     bool broken() const { return m_broken; }
+    // Whether a sync is in flight or a change waits for one.
+    bool syncing() const { return m_sync.running() || m_sync.pending(); }
     // What broke it, for the log.
     const std::string& error() const { return m_error; }
     static std::string segment_name(uint64_t start);
