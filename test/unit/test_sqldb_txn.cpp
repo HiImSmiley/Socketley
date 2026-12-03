@@ -544,6 +544,30 @@ TEST_CASE("DDL is transactional: trees and catalog rows come with the commit and
     CHECK(e.st.commits().back().changes.size() == 1);
 }
 
+TEST_CASE("a commit that changes a tree an earlier commit dropped fails alone with 40001 and never reaches the store")
+{
+    // A plan made before a DROP wrote to the dropped tree; the disk store took that commit as damage and refused all later ones.
+    env e;
+    auto t1 = e.begin(1);
+    const tree_id made = t1->create_tree();
+    REQUIRE_FALSE(e.commit(*t1)->first);
+    auto writer = e.begin(2);
+    REQUIRE_FALSE(writer->put(made, "1", "row"));
+    auto dropper = e.begin(3);
+    REQUIRE_FALSE(dropper->drop_tree(made));
+    REQUIRE_FALSE(e.commit(*dropper)->first);
+    const size_t before = e.st.commits().size();
+    auto c = e.commit(*writer);
+    REQUIRE(c.ready());
+    CHECK(c->first.sqlstate == "40001");
+    CHECK(writer->finished());
+    CHECK(e.st.commits().size() == before);
+    auto next = e.begin(4);
+    REQUIRE_FALSE(next->put(T, "k", "v"));
+    CHECK_FALSE(e.commit(*next)->first);
+    CHECK(e.st.commits().size() == before + 1);
+}
+
 TEST_CASE("a scan merges own inserts and deletes over the snapshot, both ways")
 {
     for (const double wait : {0.0, 0.5})

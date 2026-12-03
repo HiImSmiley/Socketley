@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 #include "db_locks.h"
@@ -92,6 +93,7 @@ private:
     uint64_t m_next{1};
     uint64_t m_ended{0};
     std::map<uint64_t, txn*> m_live;
+    std::unordered_set<tree_id> m_gone;   // trees a commit handed to the store has dropped; tree numbers are never reused
 };
 
 // A merged scan: the transaction's own changes over its snapshot, in key order.

@@ -942,6 +942,14 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
         for (auto& [k, v] : rows)
             c.changes.push_back(change{t, k, std::move(v)});
     }
+    // A change of a tree an earlier commit dropped would reach the log and break the store; this commit fails alone.
+    for (const change& x : c.changes)
+        if (m_mgr.m_gone.count(x.tree))
+        {
+            rollback();
+            return done(err_of("40001", "could not serialize access: a table this transaction changed has been dropped"), 0);
+        }
+    m_mgr.m_gone.insert(c.dropped.begin(), c.dropped.end());
     m_layers.clear();
     m_layers.emplace_back();
     drop_snapshot();
