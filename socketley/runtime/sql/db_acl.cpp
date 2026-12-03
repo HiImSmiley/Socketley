@@ -156,6 +156,13 @@ std::vector<privilege_desc> default_acl(oid object, acl::object k, std::string_v
         p.rights = pub;
         p.order = 1;
         out.push_back(p);
+        // acldefault puts PUBLIC first; the schemas' ACLs initdb writes put their owner first.
+        if (k == acl::object::database)
+        {
+            std::swap(out[0], out[1]);
+            out[0].order = 0;
+            out[1].order = 1;
+        }
     }
     return out;
 }
@@ -183,8 +190,11 @@ uint32_t rights_of(const catalog_view& cat, oid object, acl::object k, std::stri
     {
         if (p.has(owner))
             return acl::all(k);
-        const std::vector<privilege_desc> d = default_acl(object, k, owner);
-        return d.size() > 1 ? d[1].rights : 0;
+        uint32_t pub = 0;
+        for (const privilege_desc& d : default_acl(object, k, owner))
+            if (d.grantee.empty())
+                pub |= d.rights;
+        return pub;
     }
     uint32_t have = 0;
     for (const privilege_desc* d : rows)

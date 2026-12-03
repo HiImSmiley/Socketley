@@ -320,6 +320,7 @@ struct bind_context
     principal who;
     std::string session_user;                // who signed in, for SESSION_USER
     std::string database_name;               // the session's database, as GRANT ... ON DATABASE names it
+    std::shared_ptr<const catalog_view> global;           // socketley_global's catalog: roles, databases
     const std::vector<account_role>* accounts{nullptr};   // --users' accounts, roles beside the catalog's
     std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
     const zone* time_zone{nullptr};

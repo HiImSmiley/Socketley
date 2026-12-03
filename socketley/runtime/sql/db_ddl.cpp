@@ -29,6 +29,7 @@ public:
         : m_cx(cx), m_env(env), m_out(out), m_err(err), m_binder(cx, err)
     {
         m_cur = std::shared_ptr<const catalog_view>(cx.catalog, [](const catalog_view*) {});
+        m_g = cx.global;
     }
 
     bool run(const ast::statement& s);
@@ -60,6 +61,17 @@ private:
         m_keep.push_back(m_cur);
         m_cur = catalog::with(*m_cur, ch);
         m_out.changes.insert(m_out.changes.end(), std::make_move_iterator(ch.begin()), std::make_move_iterator(ch.end()));
+    }
+    // Roles and databases' ACLs: socketley_global's catalog when the runtime has one, else the database's.
+    const catalog_view& rcat() const { return m_g ? *m_g : *m_cur; }
+    void apply_global(std::vector<catalog_change> ch)
+    {
+        if (!m_g)
+            return apply(std::move(ch));
+        m_keep.push_back(m_g);
+        m_g = catalog::with(*m_g, ch);
+        m_out.global_changes.insert(m_out.global_changes.end(), std::make_move_iterator(ch.begin()),
+                                    std::make_move_iterator(ch.end()));
     }
     void put(const relation_desc& r)
     {
@@ -129,11 +141,11 @@ private:
     bool must_own(std::string_view owner, const char* what, const std::string& name);
     bool may_create_in(const schema_desc& s, ast::loc_t loc = 0);
     // The object's privilege rows made `items`, in their order.
-    void write_acl(oid object, const std::string& owner, std::vector<privilege_desc> items);
+    void write_acl(oid object, const std::string& owner, std::vector<privilege_desc> items, bool global = false);
     void drop_acl(oid object);
     // The owner's place in an ACL taken by `to`, as a change of owner does.
-    void move_acl(oid object, const std::string& from, const std::string& to);
-    void move_names_in_acl(oid object, const std::string& from, const std::string& to);
+    void move_acl(oid object, const std::string& from, const std::string& to, bool global = false);
+    void move_names_in_acl(oid object, const std::string& from, const std::string& to, bool global = false);
     // ALTER ... OWNER TO of relation `t` into its copy `r`, with its owned sequences.
     bool owner_to(const relation_desc& t, const ast::role_spec& spec, relation_desc& r);
     bool role_options(const ast::role_statement& s, role_desc& d, bool create, bool& changes_super);
@@ -180,6 +192,7 @@ private:
     bind_error& m_err;
     detail::binder m_binder;
     std::shared_ptr<const catalog_view> m_cur;
+    std::shared_ptr<const catalog_view> m_g;
     std::vector<std::shared_ptr<const catalog_view>> m_keep;
     oid m_schema_override{0};   // CREATE SCHEMA's elements go into it
 };
@@ -2169,7 +2182,7 @@ bool ddl::alter_rename(const ast::alter_rename_statement& s)
             const principal p = who();
             if (!p.superuser && !must_own(sc->owner, "schema", sc->name))
                 return false;
-            if (!p.superuser && !member_of(*m_cur, p.user, to, false))
+            if (!p.superuser && !member_of(rcat(), p.user, to, false))
                 return fail("42501", "must be able to SET ROLE \"" + to + "\"");
             const schema_desc old = *sc;
             move_acl(old.id, old.owner, to);
@@ -2325,7 +2338,7 @@ bool ddl::is_account(std::string_view name) const
 
 bool ddl::role_exists(std::string_view name) const
 {
-    return name == bootstrap_role || m_cur->role(name) || is_account(name);
+    return name == bootstrap_role || rcat().role(name) || is_account(name);
 }
 
 bool ddl::role_name(const ast::role_spec& r, std::string& out, bool public_ok)
@@ -2365,7 +2378,7 @@ bool ddl::may_create_in(const schema_desc& s, ast::loc_t loc)
     return fail("42501", "permission denied for schema " + s.name, loc);
 }
 
-void ddl::write_acl(oid object, const std::string& owner, std::vector<privilege_desc> items)
+void ddl::write_acl(oid object, const std::string& owner, std::vector<privilege_desc> items, bool global)
 {
     std::erase_if(items, [](const privilege_desc& d) { return d.rights == 0 && d.grant_options == 0; });
     // An ACL emptied of all rights is still explicit: the owner's row with none keeps it from its default.
@@ -2378,7 +2391,7 @@ void ddl::write_acl(oid object, const std::string& owner, std::vector<privilege_
         items.push_back(d);
     }
     std::vector<catalog_change> ch;
-    for (const privilege_desc* old : m_cur->privileges(object))
+    for (const privilege_desc* old : (global ? rcat() : *m_cur).privileges(object))
         if (std::none_of(items.begin(), items.end(), [&](const privilege_desc& d) { return d.grantee == old->grantee; }))
             catalog::drop_privilege(object, old->grantee, ch);
     uint32_t order = 0;
@@ -2388,7 +2401,10 @@ void ddl::write_acl(oid object, const std::string& owner, std::vector<privilege_
         d.order = order++;
         catalog::put_privilege(d, ch);
     }
-    apply(std::move(ch));
+    if (global)
+        apply_global(std::move(ch));
+    else
+        apply(std::move(ch));
 }
 
 void ddl::drop_acl(oid object)
@@ -2400,9 +2416,9 @@ void ddl::drop_acl(oid object)
         apply(std::move(ch));
 }
 
-void ddl::move_acl(oid object, const std::string& from, const std::string& to)
+void ddl::move_acl(oid object, const std::string& from, const std::string& to, bool global)
 {
-    std::vector<const privilege_desc*> rows = m_cur->privileges(object);
+    std::vector<const privilege_desc*> rows = (global ? rcat() : *m_cur).privileges(object);
     if (rows.empty())
         return;
     std::vector<privilege_desc> items;
@@ -2429,7 +2445,7 @@ void ddl::move_acl(oid object, const std::string& from, const std::string& to)
             it->grant_options |= d.grant_options;
         }
     }
-    write_acl(object, to, std::move(merged));
+    write_acl(object, to, std::move(merged), global);
 }
 
 bool ddl::owner_to(const relation_desc& t, const ast::role_spec& spec, relation_desc& r)
@@ -2444,10 +2460,10 @@ bool ddl::owner_to(const relation_desc& t, const ast::role_spec& spec, relation_
     {
         if (!must_own(t.owner, t.k == relation_desc::kind::view ? "view" : t.k == relation_desc::kind::sequence ? "sequence" : "table", t.name))
             return false;
-        if (!member_of(*m_cur, p.user, to, false))
+        if (!member_of(rcat(), p.user, to, false))
             return fail("42501", "must be able to SET ROLE \"" + to + "\"");
         const schema_desc* sc = m_cur->schema(t.schema);
-        if (sc && !(rights_of(*m_cur, sc->id, acl::object::schema, sc->owner, principal_of(*m_cur, to, false, m_cx.accounts)) &
+        if (sc && !(rights_of(*m_cur, sc->id, acl::object::schema, sc->owner, principal_of(rcat(), to, false, m_cx.accounts)) &
                     acl::create))
             return fail("42501", "permission denied for schema " + sc->name);
     }
@@ -2489,6 +2505,7 @@ bool ddl::grant(const ast::grant_statement& s)
         oid id;
         acl::object k;
         std::string owner, name;
+        bool global{false};   // a database's, in socketley_global
     };
     std::vector<target> targets;
     for (const ast::qname& n : s.objects)
@@ -2502,6 +2519,14 @@ bool ddl::grant(const ast::grant_statement& s)
         }
         else if (s.on == T::database)
         {
+            if (m_g)
+            {
+                const database_desc* d = m_g->database(n.last());
+                if (!d)
+                    return fail("3D000", "database \"" + n.last() + "\" does not exist", n.loc);
+                targets.push_back({d->id, acl::object::database, d->owner, d->name, true});
+                continue;
+            }
             if (n.last() != m_cx.database_name)
                 return fail("3D000", "database \"" + n.last() + "\" does not exist", n.loc);
             targets.push_back({database_acl_oid, acl::object::database, std::string(bootstrap_role), n.last()});
@@ -2574,8 +2599,8 @@ bool ddl::grant(const ast::grant_statement& s)
         if (!p.superuser && !p.has(t.owner))
         {
             grantor = p.user;
-            avail = grant_options_of(*m_cur, t.id, t.k, t.owner, p);
-            if (avail == 0 && !(rights_of(*m_cur, t.id, t.k, t.owner, p)))
+            avail = grant_options_of(t.global ? *m_g : *m_cur, t.id, t.k, t.owner, p);
+            if (avail == 0 && !(rights_of(t.global ? *m_g : *m_cur, t.id, t.k, t.owner, p)))
                 return fail("42501", "permission denied for " + acl::kind_name(t.k) + " " + t.name);
             if ((want & avail) == 0)
             {
@@ -2588,7 +2613,7 @@ bool ddl::grant(const ast::grant_statement& s)
                        " for \"" + t.name + "\"");
             want &= avail;
         }
-        std::vector<privilege_desc> items = acl_of(*m_cur, t.id, t.k, t.owner);
+        std::vector<privilege_desc> items = acl_of(t.global ? *m_g : *m_cur, t.id, t.k, t.owner);
         for (const std::string& g : grantees)
         {
             auto it = std::find_if(items.begin(), items.end(), [&](const privilege_desc& d) { return d.grantee == g; });
@@ -2629,7 +2654,7 @@ bool ddl::grant(const ast::grant_statement& s)
             it->grant_options &= ~lose_options;
             it->rights &= ~lose_rights;
         }
-        write_acl(t.id, t.owner, std::move(items));
+        write_acl(t.id, t.owner, std::move(items), t.global);
     }
     m_out.view = m_cur;
     return true;
@@ -2652,7 +2677,7 @@ bool ddl::grant_role(const ast::grant_role_statement& s)
         return false;
     for (const std::string& rn : s.roles)
     {
-        const role_desc* r = m_cur->role(rn);
+        const role_desc* r = rcat().role(rn);
         if (!r)
         {
             if (is_account(rn) || rn == bootstrap_role)
@@ -2660,14 +2685,14 @@ bool ddl::grant_role(const ast::grant_role_statement& s)
             return fail("42704", "role \"" + rn + "\" does not exist");
         }
         // A superuser, or who holds ADMIN OPTION on it; a superuser role is granted by superusers alone.
-        if (!p.superuser && (r->superuser || !admin_of(*m_cur, p.user, rn)))
+        if (!p.superuser && (r->superuser || !admin_of(rcat(), p.user, rn)))
             return fail("42501", "permission denied to " + std::string(s.grant ? "grant" : "revoke") + " role \"" + rn +
                                      "\"\nDETAIL:  Only roles with the ADMIN option on role \"" + rn + "\" may " +
                                      (s.grant ? "grant" : "revoke") + " this role.");
         role_desc d = *r;
         for (const std::string& m : members)
         {
-            if (s.grant && member_of(*m_cur, rn, m, false))
+            if (s.grant && member_of(rcat(), rn, m, false))
                 return fail("0LP01", "role \"" + rn + "\" is a member of role \"" + m + "\"");
             auto it = std::find_if(d.members.begin(), d.members.end(), [&](const auto& x) { return x.name == m; });
             if (s.grant)
@@ -2709,7 +2734,7 @@ bool ddl::grant_role(const ast::grant_role_statement& s)
         }
         std::vector<catalog_change> ch;
         catalog::put_role(d, ch);
-        apply(std::move(ch));
+        apply_global(std::move(ch));
     }
     m_out.view = m_cur;
     return true;
@@ -2796,7 +2821,7 @@ bool ddl::create_role(const ast::role_statement& s)
 {
     m_out.tag = "CREATE ROLE";
     const principal p = who();
-    const role_desc* self = m_cur->role(p.user);
+    const role_desc* self = rcat().role(p.user);
     if (!p.superuser && !(self && self->createrole))
         return fail("42501", "permission denied to create role\nDETAIL:  Only roles with the CREATEROLE attribute may "
                              "create roles.");
@@ -2835,21 +2860,21 @@ bool ddl::create_role(const ast::role_statement& s)
                 d.members.push_back({m, p.user, o.name == "admin", true, true});
             }
     catalog::put_role(d, ch);
-    apply(std::move(ch));
+    apply_global(std::move(ch));
     for (const ast::option& o : s.options)
         if (o.name == "in role")
             for (const std::string& rn : o.list)
             {
-                const role_desc* r = m_cur->role(rn);
+                const role_desc* r = rcat().role(rn);
                 if (!r)
                     return fail("42704", "role \"" + rn + "\" does not exist");
-                if (!p.superuser && !admin_of(*m_cur, p.user, rn))
+                if (!p.superuser && !admin_of(rcat(), p.user, rn))
                     return fail("42501", "permission denied to grant role \"" + rn + "\"");
                 role_desc c = *r;
                 c.members.push_back({name, p.user, false, true, true});
                 std::vector<catalog_change> more;
                 catalog::put_role(c, more);
-                apply(std::move(more));
+                apply_global(std::move(more));
             }
     m_out.view = m_cur;
     return true;
@@ -2861,13 +2886,13 @@ bool ddl::alter_role(const ast::role_statement& s)
     std::string name;
     if (!role_name(s.names.at(0), name, false))
         return false;
-    const role_desc* r = m_cur->role(name);
+    const role_desc* r = rcat().role(name);
     if (!r)
         return fail("0A000", "role \"" + name + "\" is " +
                                  (name == bootstrap_role ? std::string("the bootstrap role")
                                                          : std::string("an account of --users: change it there")));
     const principal p = who();
-    const role_desc* self = m_cur->role(p.user);
+    const role_desc* self = rcat().role(p.user);
     role_desc d = *r;
     if (!s.new_name.empty())
     {
@@ -2875,7 +2900,7 @@ bool ddl::alter_role(const ast::role_statement& s)
             return fail("0A000", "session user cannot be renamed");
         if (name == m_cx.user)
             return fail("0A000", "current user cannot be renamed");
-        if (!p.superuser && (r->superuser || !(self && self->createrole) || !admin_of(*m_cur, p.user, name)))
+        if (!p.superuser && (r->superuser || !(self && self->createrole) || !admin_of(rcat(), p.user, name)))
             return fail("42501", "permission denied to rename role");
         if (s.new_name.rfind("pg_", 0) == 0)
             return fail("42939", "role name \"" + s.new_name + "\" is reserved");
@@ -2890,7 +2915,7 @@ bool ddl::alter_role(const ast::role_statement& s)
             return fail("0A000", "ALTER ROLE ... IN DATABASE is not supported yet");
         if (o.name == "set" || o.name == "reset")
         {
-            if (!p.superuser && name != p.user && !admin_of(*m_cur, p.user, name))
+            if (!p.superuser && name != p.user && !admin_of(rcat(), p.user, name))
                 return fail("42501", "permission denied to alter role");
             const std::string key = o.value + "=";
             std::erase_if(d.config, [&](const std::string& c) {
@@ -2907,7 +2932,7 @@ bool ddl::alter_role(const ast::role_statement& s)
                 return fail("0A000", "SET ... FROM CURRENT is not supported for roles");
             std::vector<catalog_change> ch;
             catalog::put_role(d, ch);
-            apply(std::move(ch));
+            apply_global(std::move(ch));
             m_out.view = m_cur;
             return true;
         }
@@ -2932,13 +2957,13 @@ bool ddl::alter_role(const ast::role_statement& s)
                                              std::string(up == "BYPASSRLS" || up == "REPLICATION" ? up : "SUPERUSER") +
                                              " attribute may change the " + up + " attribute.");
                 }
-        if (!(only_password && name == p.user) && !((self && self->createrole) && admin_of(*m_cur, p.user, name)))
+        if (!(only_password && name == p.user) && !((self && self->createrole) && admin_of(rcat(), p.user, name)))
             return fail("42501", "permission denied to alter role\nDETAIL:  Only roles with the CREATEROLE attribute "
                                  "and the ADMIN option on role \"" + name + "\" may alter this role.");
     }
     std::vector<catalog_change> ch;
     catalog::put_role(d, ch);
-    apply(std::move(ch));
+    apply_global(std::move(ch));
     m_out.view = m_cur;
     return true;
 }
@@ -2946,7 +2971,7 @@ bool ddl::alter_role(const ast::role_statement& s)
 bool ddl::rename_role(const std::string& from, const std::string& to)
 {
     std::vector<catalog_change> ch;
-    for (const role_desc& r : m_cur->roles())
+    for (const role_desc& r : rcat().roles())
     {
         role_desc d = r;
         bool changed = false;
@@ -2962,7 +2987,7 @@ bool ddl::rename_role(const std::string& from, const std::string& to)
         if (changed)
             catalog::put_role(d, ch);
     }
-    apply(std::move(ch));
+    apply_global(std::move(ch));
     for (const auto& r : m_cur->relations())
     {
         move_names_in_acl(r->id, from, to);
@@ -2985,14 +3010,28 @@ bool ddl::rename_role(const std::string& from, const std::string& to)
             apply(std::move(more));
         }
     }
-    move_names_in_acl(database_acl_oid, from, to);
+    if (m_g)
+        for (const database_desc& db : std::vector<database_desc>(m_g->databases()))
+        {
+            move_names_in_acl(db.id, from, to, true);
+            if (db.owner == from)
+            {
+                database_desc d = db;
+                d.owner = to;
+                std::vector<catalog_change> more;
+                catalog::put_database(d, more);
+                apply_global(std::move(more));
+            }
+        }
+    else
+        move_names_in_acl(database_acl_oid, from, to);
     m_out.view = m_cur;
     return true;
 }
 
-void ddl::move_names_in_acl(oid object, const std::string& from, const std::string& to)
+void ddl::move_names_in_acl(oid object, const std::string& from, const std::string& to, bool global)
 {
-    std::vector<const privilege_desc*> rows = m_cur->privileges(object);
+    std::vector<const privilege_desc*> rows = (global ? rcat() : *m_cur).privileges(object);
     bool any = false;
     for (const privilege_desc* p : rows)
         any = any || p->grantee == from || p->grantor == from;
@@ -3009,7 +3048,7 @@ void ddl::move_names_in_acl(oid object, const std::string& from, const std::stri
         items.push_back(d);
     }
     std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
-    write_acl(object, to, std::move(items));
+    write_acl(object, to, std::move(items), global);
 }
 
 // What a role owns or holds rights on, as Postgres' DETAIL lists it; empty when nothing.
@@ -3034,8 +3073,17 @@ std::string ddl::dependents_of(const std::string& role) const
                 add("privileges for " + relation_kind_name(*r) + " " + named(*r));
             else if (const schema_desc* sc = m_cur->schema(p.object); sc && sc->owner != role)
                 add("privileges for schema " + sc->name);
-            else if (p.object == database_acl_oid)
+            else if (!m_g && p.object == database_acl_oid)
                 add("privileges for database " + m_cx.database_name);
+        }
+    if (m_g)
+        for (const database_desc& d : m_g->databases())
+        {
+            if (d.owner == role)
+                add("owner of database " + d.name);
+            for (const privilege_desc* p : m_g->privileges(d.id))
+                if ((p->grantee == role || p->grantor == role) && p->rights && d.owner != role)
+                    add("privileges for database " + d.name);
         }
     return out;
 }
@@ -3044,13 +3092,13 @@ bool ddl::drop_roles(const ast::role_statement& s)
 {
     m_out.tag = "DROP ROLE";
     const principal p = who();
-    const role_desc* self = m_cur->role(p.user);
+    const role_desc* self = rcat().role(p.user);
     for (const ast::role_spec& spec : s.names)
     {
         if (spec.t != ast::role_spec::type::name)
             return fail("42704", "cannot use special role specifier in DROP ROLE");
         const std::string& name = spec.name;
-        const role_desc* r = m_cur->role(name);
+        const role_desc* r = rcat().role(name);
         if (!r)
         {
             if (is_account(name) || name == bootstrap_role)
@@ -3068,7 +3116,7 @@ bool ddl::drop_roles(const ast::role_statement& s)
             return fail("55006", "current user cannot be dropped");
         if (name == m_cx.session_user)
             return fail("55006", "session user cannot be dropped");
-        if (!p.superuser && (r->superuser || !(self && self->createrole) || !admin_of(*m_cur, p.user, name)))
+        if (!p.superuser && (r->superuser || !(self && self->createrole) || !admin_of(rcat(), p.user, name)))
             return fail("42501", "permission denied to drop role\nDETAIL:  Only roles with the CREATEROLE attribute and "
                                  "the ADMIN option on role \"" + name + "\" may drop this role.");
         if (const std::string deps = dependents_of(name); !deps.empty())
@@ -3077,7 +3125,7 @@ bool ddl::drop_roles(const ast::role_statement& s)
         std::vector<catalog_change> ch;
         catalog::drop_role(*r, ch);
         // Its memberships in other roles go with it.
-        for (const role_desc& o : m_cur->roles())
+        for (const role_desc& o : rcat().roles())
             if (o.id != r->id && std::any_of(o.members.begin(), o.members.end(), [&](const auto& m) {
                     return m.name == name || m.grantor == name;
                 }))
@@ -3089,7 +3137,7 @@ bool ddl::drop_roles(const ast::role_statement& s)
                         m.grantor = std::string(bootstrap_role);
                 catalog::put_role(c, ch);
             }
-        apply(std::move(ch));
+        apply_global(std::move(ch));
     }
     m_out.view = m_cur;
     return true;
@@ -3137,6 +3185,24 @@ bool ddl::drop_owned(const ast::role_statement& s)
                     items.push_back(*x);
             std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
             write_acl(pd.object, owner, std::move(items));
+        }
+    // Their rights on the databases, as Postgres' DROP OWNED takes them from the shared objects too.
+    if (m_g)
+        for (const database_desc& d : std::vector<database_desc>(m_g->databases()))
+        {
+            std::vector<privilege_desc> items;
+            bool held = false;
+            for (const privilege_desc* x : m_g->privileges(d.id))
+            {
+                if (owned(x->grantee))
+                    held = true;
+                else
+                    items.push_back(*x);
+            }
+            if (!held)
+                continue;
+            std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
+            write_acl(d.id, d.owner, std::move(items), true);
         }
     for (const relation_desc::kind k : {relation_desc::kind::view, relation_desc::kind::table,
                                         relation_desc::kind::sequence})
@@ -3215,6 +3281,18 @@ bool ddl::reassign_owned(const ast::role_statement& s)
             catalog::put_schema(d, ch);
             apply(std::move(ch));
         }
+    // The databases they own, as Postgres' REASSIGN OWNED moves shared objects.
+    if (m_g)
+        for (const database_desc& db : std::vector<database_desc>(m_g->databases()))
+            if (owned(db.owner))
+            {
+                move_acl(db.id, db.owner, to, true);
+                database_desc d = db;
+                d.owner = to;
+                std::vector<catalog_change> ch;
+                catalog::put_database(d, ch);
+                apply_global(std::move(ch));
+            }
     m_out.tag = "REASSIGN OWNED";
     m_out.view = m_cur;
     return true;

@@ -112,10 +112,6 @@ public:
     sql_lua& lua() { return m_lua; }
     stmt_stats& statements() { return m_stmts; }
     sql_instance& owner() { return m_owner; }
-    // The engine roles live in until socketley_global holds them: postgres' (null before it is open).
-    db::db_engine* role_engine() const;
-    bool engine_ready() const { return role_engine() && role_engine()->ready(); }
-    db::db_engine& engine() const { return *role_engine(); }
     const user_table& users() const { return m_users; }
     // The engine of database `name` for a session, which keeps it open; null with `refusal` (3D000 for one that does
     // not exist, 55000 for one that takes no connections, 53300 past its limit, which a superuser may pass).
@@ -125,6 +121,7 @@ public:
     void create_database(db::database_desc d, std::function<void(db::db_error)> done) override;
     void drop_database(const std::string& name, bool force, uint32_t pid,
                        std::function<void(db::db_error)> done) override;
+    void write_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done) override;
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};

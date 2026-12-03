@@ -38,6 +38,8 @@ public:
     // The session `pid` asks; it is not one of those using the database.
     virtual void drop_database(const std::string& name, bool force, uint32_t pid,
                                std::function<void(db_error)> done) = 0;
+    // Rows of socketley_global a statement changes (roles, a database's ACL or owner), committed on their own.
+    virtual void write_global(std::vector<catalog_change> changes, std::function<void(db_error)> done) = 0;
 };
 
 class db_session final : public session_host
@@ -118,6 +120,9 @@ private:
                    bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
                    std::function<void()> parked = {}, std::function<void(work&)> prepare = {});
     void run_ddl(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    // A DDL statement's effect on the transaction after it was decided: locks, rows, fills and checks.
+    void ddl_effects(std::shared_ptr<const catalog_view> before, std::shared_ptr<ddl_effect> eff,
+                     std::function<void(db_error, std::string)> done);
     void run_transaction(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_set(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_show(const ast::statement& s, std::function<void(db_error, std::string)> done);

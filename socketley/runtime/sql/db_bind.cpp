@@ -1715,7 +1715,7 @@ bool binder::check_rights(const query& q, const principal& p)
         // A view's query reads with its owner's rights, as Postgres' rewriter checks them.
         if (e.sub && e.view)
         {
-            const principal owner = principal_of(cat, e.view->owner, false, m_cx.accounts);
+            const principal owner = principal_of(role_catalog(cat, m_cx.global.get()), e.view->owner, false, m_cx.accounts);
             if (!check_rights(*e.sub, owner))
                 return false;
         }

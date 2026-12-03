@@ -26,6 +26,9 @@ public:
 struct ddl_effect
 {
     std::vector<catalog_change> changes;
+    // Rows of socketley_global (roles, a database's ACL): written at once, outside the transaction, as Postgres' shared
+    // catalogs are not.
+    std::vector<catalog_change> global_changes;
     std::vector<tree_id> dropped;                      // trees that go with the commit
     // An index of a table with rows already: filled from them (and a unique one checked) before the commit.
     struct fill

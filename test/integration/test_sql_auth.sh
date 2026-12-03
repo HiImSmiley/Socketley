@@ -161,7 +161,7 @@ def err(b):
     return "?"
 def signin(src, user, password):
     s = socket.socket(); s.settimeout(10); s.bind((src, 0)); s.connect((host, port))
-    body = struct.pack("!I", 196608) + b"user\0" + user.encode() + b"\0database\0app\0\0"
+    body = struct.pack("!I", 196608) + b"user\0" + user.encode() + b"\0database\0postgres\0\0"
     s.sendall(struct.pack("!I", len(body) + 4) + body)
     t, b = read(s)
     if t == b"E": return "refused " + err(b)

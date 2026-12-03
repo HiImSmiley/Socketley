@@ -5,7 +5,7 @@
 # user, database, application) and seen on every call with per_call; a hook that errors or never returns taking the
 # --rules default and leaving the runtime serving; on_connect refusing an address; on_auth with the last word.
 # The script counts its own calls and answers them through a refusal's text.  A statement the script lets through
-# reaches the engine, which answers 0A000 until the storage lands.  Skipped without psql.
+# reaches the engine, which answers it.  Skipped without psql.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
@@ -74,7 +74,7 @@ calls() { e "SELECT 'hook_calls'" | sed -n 's/.*calls=\([0-9]*\).*/\1/p'; }
 R=$(e "DELETE FROM ledger WHERE a = 1")
 ok "$(sqlstate "$R")" "42501" "on_query refuses a DELETE of ledger by kind and table"
 case "$R" in *"ledger is append-only"*) ok text text "with the script's text";; *) ok "$R" "ledger is append-only" "the text";; esac
-ok "$(sqlstate "$(e "SELECT count(*) FROM ledger")")" "0A000" "a SELECT of ledger reaches the engine"
+ok "$(sqlstate "$(e "SELECT count(*) FROM ledger")")" "42P01" "a SELECT of ledger reaches the engine, which has no such table"
 
 c0=$(calls)
 for i in $(seq 1 10); do e "SELECT a FROM ledger WHERE a = $i" >/dev/null; done
@@ -87,12 +87,12 @@ ok "$((c2 - c1))" "3" "the same shape from another application and another user 
 c3=$(calls)
 ok "$((c3 - c2))" "1" "per_call: the counting query is seen on every call"
 
-ok "$(sqlstate "$(e "SELECT 'explode' AS x" 1)")" "0A000" "a hook that raises takes the default (pass) and the statement goes on"
+ok "$(e "SELECT 'explode' AS x" 1)" "explode" "a hook that raises takes the default (pass) and the statement goes on"
 # A hook past its deadline costs its worker, which the daemon replaces; the runtime serves on after it.
 R=$(e "SELECT 'spin_forever' AS y, 2 AS z" 1)
 sql_ready "$P"
-for _ in $(seq 1 50); do [ "$(sqlstate "$(e "SELECT 'still serving'")")" = 0A000 ] && break; sleep 0.2; done
-ok "$(sqlstate "$(e "SELECT 'still serving'")")" "0A000" "a hook that never returns costs its worker, and the runtime serves on ($R)"
+for _ in $(seq 1 50); do [ "$(e "SELECT 'still serving'")" = "still serving" ] && break; sleep 0.2; done
+ok "$(e "SELECT 'still serving'")" "still serving" "a hook that never returns costs its worker, and the runtime serves on ($R)"
 
 # psql's connections to 127.0.0.2 leave from 127.0.0.1, so this client binds its source.
 R=$(python3 - "$P" <<'PY' 2>&1
@@ -109,7 +109,7 @@ except socket.timeout:
 PY
 )
 ok "$R" "closed" "on_connect's false refuses the address before a byte is answered"
-ok "$(sqlstate "$(e "SELECT 'from 127.0.0.1'")")" "0A000" "and lets another in"
+ok "$(e "SELECT 'from 127.0.0.1'")" "from 127.0.0.1" "and lets another in"
 R=$(e "SELECT 1" 1 tests banned banned-pw)
 case "$R" in *"$SQL_NO_TABLES"*) ok "let in" "refused" "on_auth's false has the last word over a right password";;
              *"password authentication failed"*) ok refused refused "on_auth's false has the last word over a right password";;

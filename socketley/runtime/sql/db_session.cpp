@@ -1059,7 +1059,9 @@ system_context db_session::system() const
 principal db_session::who(const catalog_view& cat) const
 {
     // Only who signed in carries --users' admin; a role set since is judged by what it is.
-    return principal_of(cat, current_user(), m_role.empty() && m_auth.empty() && m_superuser, &m_engine.accounts());
+    const auto g = m_cluster ? m_cluster->global_view() : nullptr;
+    return principal_of(role_catalog(cat, g.get()), current_user(), m_role.empty() && m_auth.empty() && m_superuser,
+                        &m_engine.accounts());
 }
 
 db_error db_session::set_role(bool authorization, std::string value)
@@ -1069,9 +1071,11 @@ db_error db_session::set_role(bool authorization, std::string value)
     auto cat = catalog_for_statement();
     if (!cat)
         return db_error{"57P03", "the database system is starting up"};
+    const auto g = m_cluster ? m_cluster->global_view() : nullptr;
+    const catalog_view& rc = role_catalog(*cat, g.get());
     if (!value.empty())
     {
-        bool exists = value == bootstrap_role || cat->role(value);
+        bool exists = value == bootstrap_role || rc.role(value);
         for (const account_role& a : m_engine.accounts())
             exists = exists || a.name == value;
         if (!exists)
@@ -1088,8 +1092,8 @@ db_error db_session::set_role(bool authorization, std::string value)
     }
     else
     {
-        const principal s = principal_of(*cat, session_user(), m_auth.empty() && m_superuser, &m_engine.accounts());
-        if (!value.empty() && !s.superuser && !member_of(*cat, session_user(), value, false))
+        const principal s = principal_of(rc, session_user(), m_auth.empty() && m_superuser, &m_engine.accounts());
+        if (!value.empty() && !s.superuser && !member_of(rc, session_user(), value, false))
             return db_error{"42501", "permission denied to set role \"" + value + "\""};
         m_role = value;
         m_gucs["role"] = value.empty() ? "none" : value;
@@ -1114,6 +1118,8 @@ bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> 
     cx.session_user = session_user();
     cx.database_name = m_database.empty() ? "postgres" : m_database;
     cx.accounts = &m_engine.accounts();
+    if (m_cluster)
+        cx.global = m_cluster->global_view();
     cx.param_types = std::move(params);
     cx.time_zone = &m_zone;
     return cx;
@@ -1130,7 +1136,7 @@ plan_options db_session::planning(const bind_context& cx) const
 void db_session::apply_role_settings()
 {
     m_role_settings_done = true;
-    auto cat = m_engine.catalog_now();
+    auto cat = m_cluster ? m_cluster->global_view() : m_engine.catalog_now();
     const role_desc* r = cat ? cat->role(m_user) : nullptr;
     if (!r)
         return;
@@ -2320,6 +2326,29 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
             m_out->notice(pg::sql_error{"00000", n, "", "", 0});
     }
     m_on_commit.insert(m_on_commit.end(), eff->on_commits.begin(), eff->on_commits.end());
+    // Roles and databases' ACLs go to socketley_global first and stay, whatever the transaction comes to.
+    if (!eff->global_changes.empty() && m_cluster)
+    {
+        std::weak_ptr<bool> alive = m_alive;
+        auto changes = std::move(eff->global_changes);
+        eff->global_changes.clear();
+        return m_cluster->write_global(std::move(changes), [this, alive, before, eff, done](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+            {
+                m_txn->abort_with(e);
+                return done(e, {});
+            }
+            ddl_effects(before, eff, done);
+        });
+    }
+    ddl_effects(before, eff, std::move(done));
+}
+
+void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::shared_ptr<ddl_effect> eff,
+                             std::function<void(db_error, std::string)> done)
+{
     // The relations it changes or drops are locked AccessExclusive first, as Postgres' DDL takes them.
     std::vector<tree_id> trees;
     for (const auto& r : before->relations())

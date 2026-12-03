@@ -47,7 +47,7 @@ ok "$([ -S "$T/s1/.s.PGSQL.$P1" ] && echo yes)" "yes" "the socket is <dir>/.s.PG
 
 q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$1" -p "$2" -U app -d "${4:-postgres}" -c "$3" 2>&1)"; }
 ok "$(q "$T/s1" "$P1" "SELECT 'unix'")" "in" "psql -h <dir> -p <port> signs in"
-ok "$(q "$T/s1" "$P1" "SHOW SESSIONS" socketley | grep -c '|local|')" "1" "and is local: the console takes it and names it so"
+ok "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$T/s1" -p "$P1" -U app -d socketley -c "SHOW SESSIONS" 2>&1 | grep -c '|local|')" "1" "and is local: the console takes it and names it so"
 n=0
 for _ in $(seq 1 20); do [ "$(q "$T/s2" "$P2" "SELECT 1")" = in ] && n=$((n+1)); done
 ok "$n" "20" "twenty connections to the two-shard runtime's libpq name are all served"

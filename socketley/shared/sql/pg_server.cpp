@@ -432,7 +432,9 @@ void server_session::auth_step(auth_server::step s, std::string& out)
                 signed_in_as("password");
             else
                 auth_step(step, m_out);
-            m_io.wake();
+            // A refusal may have closed the connection, and this session with it.
+            if (*a)
+                m_io.wake();
         });
         return;
     }

@@ -35,7 +35,7 @@ daemon_start "$BIN"
 "$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
 sql_ready "$P" || { echo "  FAIL: the runtime does not answer"; exit 1; }
 
-declare -A PW=([postgres]=postgres [alice]=pw-alice [bob]=pw-bob [carol]=pw-carol)
+declare -A PW=([postgres]=postgres [alice]=pw-alice [bob]=pw-bob [carol]=pw-carol [erin]=pw-erin)
 
 # One psql run as `user` against port `port`: aligned output, errors with their DETAIL and HINT.
 run_as() {
@@ -43,7 +43,7 @@ run_as() {
     local a=()
     for s in "$@"; do a+=(-c "$s"); done
     PGPASSWORD="${PW[$user]}" PGCONNECT_TIMEOUT=5 timeout 30 "$PSQL" -X -q \
-        "host=127.0.0.1 port=$port user=$user dbname=postgres sslmode=disable" "${a[@]}" 2>&1
+        "host=127.0.0.1 port=$port user=$user dbname=${DB:-postgres} sslmode=disable" "${a[@]}" 2>&1
 }
 
 # The statements as `user` on both; the answers must be the same text.
@@ -178,6 +178,22 @@ want=$(PGPASSWORD=x "$PSQL" -X -q -c 'SELECT 1' "host=127.0.0.1 port=$PGP user=r
 got=$(PGPASSWORD=x "$PSQL" -X -q -c 'SELECT 1' "host=127.0.0.1 port=$P user=readers dbname=postgres sslmode=disable" 2>&1 | sed 's/.*FATAL/FATAL/')
 TOTAL=$((TOTAL+1))
 if [ "$got" = "$want" ]; then PASS=$((PASS+1)); echo "  PASS: a NOLOGIN role"; else FAIL=$((FAIL+1)); echo "  FAIL: a NOLOGIN role"; diff <(echo "$want") <(echo "$got") | sed 's/^/    /'; fi
+
+# Roles and a database's rights are the runtime's: a role made in one database signs in to another, and CONNECT is
+# each database's own.
+step postgres "CREATE DATABASE other"
+DB=other step postgres "CREATE ROLE erin LOGIN PASSWORD 'pw-erin'"
+DB=other step erin "SELECT current_user, current_database()"
+step postgres "REVOKE CONNECT ON DATABASE other FROM PUBLIC" \
+    "SELECT datname, datacl FROM pg_database WHERE datname IN ('postgres', 'other') ORDER BY 1"
+want=$(DB=other run_as "$PGP" erin "SELECT 1" | sed 's/.*FATAL/FATAL/')
+got=$(DB=other run_as "$P" erin "SELECT 1" | sed 's/.*FATAL/FATAL/')
+TOTAL=$((TOTAL+1))
+if [ "$got" = "$want" ]; then PASS=$((PASS+1)); echo "  PASS: CONNECT is the database's own"; else FAIL=$((FAIL+1)); echo "  FAIL: CONNECT is the database's own"; diff <(echo "$want") <(echo "$got") | sed 's/^/    /'; fi
+step postgres "GRANT CONNECT ON DATABASE other TO erin" "SELECT has_database_privilege('erin', 'other', 'CONNECT')"
+DB=other step erin "SELECT current_database()"
+step postgres "DROP ROLE erin"
+step postgres "REVOKE CONNECT ON DATABASE other FROM erin" "DROP ROLE erin" "DROP DATABASE other"
 
 echo ""
 echo "=== $PASS/$TOTAL passed ==="

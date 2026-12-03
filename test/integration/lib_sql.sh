@@ -101,4 +101,5 @@ sql_ready() {
 # Until the storage lands every statement with content is answered 0A000 by the engine, which only a signed-in
 # session's statement reaches.
 SQL_NO_TABLES="holds no tables yet"
-sql_in() { case "$1" in *"$SQL_NO_TABLES"*) echo in;; *) echo "$1";; esac; }
+# "in" for a statement a signed-in session answered, the answer itself when psql printed an error instead.
+sql_in() { case "$1" in *"$SQL_NO_TABLES"*) echo in;; ""|*ERROR*|*FATAL*|*"error:"*) echo "$1";; *) echo in;; esac; }

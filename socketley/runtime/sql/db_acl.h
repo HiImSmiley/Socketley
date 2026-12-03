@@ -34,8 +34,14 @@ std::string letters(uint32_t rights, uint32_t grant_options = 0);
 std::string kind_name(object k);
 }   // namespace acl
 
-// Where the database's own ACL (CONNECT, CREATE, TEMPORARY) is kept until databases are rows of the global catalog.
+// Where a database's own ACL (CONNECT, CREATE, TEMPORARY) is kept when no socketley_global holds the databases.
 inline constexpr oid database_acl_oid = 1;
+
+// Where roles are read: socketley_global's catalog when there is one, else the database's own.
+inline const catalog_view& role_catalog(const catalog_view& db, const catalog_view* global)
+{
+    return global ? *global : db;
+}
 
 // The bootstrap superuser, owner of the system schemas.
 inline constexpr std::string_view bootstrap_role = "socketley";

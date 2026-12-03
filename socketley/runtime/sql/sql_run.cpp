@@ -123,12 +123,12 @@ std::string_view client_link::alpn() const
 namespace
 {
 
-// A role CREATE ROLE made in the database: null for a name --users has, or one the catalog does not keep.
+// A role CREATE ROLE made, kept by socketley_global: null for a name --users has, or one the catalog does not keep.
 const db::role_desc* catalog_role(sql_run& run, std::string_view u, std::shared_ptr<const db::catalog_view>& hold)
 {
-    if (run.users().hash_of(u) || run.users().scram_of(u, false) || !run.engine_ready())
+    if (run.users().hash_of(u) || run.users().scram_of(u, false))
         return nullptr;
-    hold = run.engine().catalog_now();
+    hold = run.global_view();
     return hold ? hold->role(u) : nullptr;
 }
 
@@ -353,12 +353,12 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     if (!engine)
         return nullptr;
     // CONNECT on the database: PUBLIC holds it until a REVOKE, as in Postgres.
-    if (engine->ready() && !run.m_users.is_admin(u))
-        if (auto cat = engine->catalog_now())
+    if (!run.m_users.is_admin(u))
+        if (auto g = run.global_view(); g && g->database(db))
         {
-            const db::principal p = db::principal_of(*cat, std::string(u), false, &engine->accounts());
-            if (!p.superuser && !(db::rights_of(*cat, db::database_acl_oid, db::acl::object::database,
-                                                db::bootstrap_role, p) & db::acl::connect))
+            const db::database_desc& d = *g->database(db);
+            const db::principal p = db::principal_of(*g, std::string(u), false, &engine->accounts());
+            if (!p.superuser && !(db::rights_of(*g, d.id, db::acl::object::database, d.owner, p) & db::acl::connect))
             {
                 why = refusal("42501", "permission denied for database \"" + std::string(db) + "\"");
                 why.detail = "User does not have CONNECT privilege.";
@@ -673,12 +673,6 @@ std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool su
     return nullptr;
 }
 
-db::db_engine* sql_run::role_engine() const
-{
-    const auto it = m_dbs.find("postgres");
-    return it == m_dbs.end() ? nullptr : it->second.get();
-}
-
 std::shared_ptr<const db::catalog_view> sql_run::global_view() const
 {
     return m_global ? m_global->catalog_now() : nullptr;
@@ -702,6 +696,13 @@ void sql_run::create_database(db::database_desc d, std::function<void(db::db_err
             return done({"58000", "database \"" + d.name + "\" could not be made: " + why});
         done({});
     });
+}
+
+void sql_run::write_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done)
+{
+    if (!m_global || m_stopped)
+        return done({"57P03", "the database system is shutting down"});
+    m_global->write_catalog(std::move(changes), std::move(done));
 }
 
 void sql_run::drop_database(const std::string& name, bool force, uint32_t pid, std::function<void(db::db_error)> done)
