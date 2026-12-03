@@ -710,6 +710,13 @@ std::string db_session::setting(std::string_view name) const
     return it == m_gucs.end() ? std::string() : it->second;
 }
 
+void db_session::reported(std::vector<std::pair<std::string, std::string>>& out) const
+{
+    for (const char* n : {"client_encoding", "DateStyle", "IntervalStyle", "TimeZone", "application_name",
+                          "standard_conforming_strings"})
+        out.emplace_back(n, setting(n));
+}
+
 // ── what functions ask of the session ───────────────────────────────────────
 
 bool db_session::sequence_right(const catalog_view& cat, const relation_desc& r, uint32_t any_of, db_error& err) const

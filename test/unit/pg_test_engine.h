@@ -78,6 +78,7 @@ public:
     std::string copied;                              // what a COPY FROM STDIN received
     pg::result_sink* held{nullptr};                  // a SLOW statement waiting to be finished
     bool canceled{false};
+    std::vector<std::pair<std::string, std::string>> reports;   // what reported() gives, as SET left it
     int syncs{0};
     std::vector<std::string> closed;                 // "S name" / "P name", in order
 
@@ -263,6 +264,10 @@ public:
     }
 
     char tx_status() const override { return status; }
+    void reported(std::vector<std::pair<std::string, std::string>>& out) const override
+    {
+        out.insert(out.end(), reports.begin(), reports.end());
+    }
     void cancel() override
     {
         canceled = true;

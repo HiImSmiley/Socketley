@@ -81,6 +81,8 @@ public:
 
     // A setting as SHOW gives it; empty for one that does not exist.
     std::string setting(std::string_view name) const;
+    // The settings the protocol reports as they change, under the names ParameterStatus gives them.
+    void reported(std::vector<std::pair<std::string, std::string>>& out) const;
     // A setting as SET gives it (the startup's parameters too): checked, applied, and shown by SHOW; empty for done.
     db_error set_guc(const std::string& name, std::string value);
     // The settings as they are now are what RESET goes back to (called once the startup's are applied).

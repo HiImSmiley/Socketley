@@ -936,6 +936,20 @@ TEST_CASE("a notification reaches an idle session at once and one in a transacti
     CHECK(types_of(r) == "CAZ");
 }
 
+TEST_CASE("a reported setting that changed is sent as ParameterStatus before ReadyForQuery, once")
+{
+    // psycopg reads timestamptz into the zone the server reported: a SET TIME ZONE never reported shifted Django's
+    // datetimes by the zone's offset.
+    signed_in c;
+    c.io.eng->reports = {{"TimeZone", "UTC"}, {"DateStyle", "ISO, MDY"}};
+    CHECK(types_of(c.say(query("select 1"))) == "TDCZ");
+    c.io.eng->reports = {{"TimeZone", "America/Chicago"}, {"DateStyle", "ISO, MDY"}};
+    auto r = c.say(query("set time zone 'America/Chicago'"));
+    CHECK(types_of(r) == "CSZ");
+    CHECK(params_of(r) == std::map<std::string, std::string>{{"TimeZone", "America/Chicago"}});
+    CHECK(types_of(c.say(query("select 1"))) == "TDCZ");
+}
+
 // ── bounds ──────────────────────────────────────────────────────────────────
 
 TEST_CASE("a message over the bound or under its own length ends the session with 08P01")

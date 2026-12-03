@@ -52,6 +52,11 @@ public:
     void copy_data(std::string_view bytes) override;
     void copy_done(bool fail, std::string_view message) override;
     char tx_status() const override { return m_db ? m_db->tx_status() : 'I'; }
+    void reported(std::vector<std::pair<std::string, std::string>>& out) const override
+    {
+        if (m_db)
+            m_db->reported(out);
+    }
     void cancel() override;
 
     const session_who& who() const { return m_who; }

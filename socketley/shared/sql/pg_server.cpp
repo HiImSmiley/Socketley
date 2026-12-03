@@ -506,7 +506,9 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
     build_auth_ok(m_out);
     const auto param = [&](std::string_view name, std::string_view fallback) {
         const auto it = m_startup.find(std::string(name));
-        build_param_status(m_out, name, it == m_startup.end() ? fallback : std::string_view(it->second));
+        const std::string_view v = it == m_startup.end() ? fallback : std::string_view(it->second);
+        build_param_status(m_out, name, v);
+        m_reported[std::string(name)] = std::string(v);
     };
     // Clients read the leading number as the Postgres version whose features they may use.
     build_param_status(m_out, "server_version", "18.0 (socketley " SOCKETLEY_VERSION ")");
@@ -516,7 +518,7 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
     param("IntervalStyle", "postgres");
     param("TimeZone", "UTC");
     build_param_status(m_out, "integer_datetimes", "on");
-    build_param_status(m_out, "standard_conforming_strings", "on");
+    param("standard_conforming_strings", "on");
     param("application_name", "");
     build_param_status(m_out, "is_superuser", "off");
     build_param_status(m_out, "session_authorization", m_user);
@@ -860,6 +862,17 @@ void server_session::send_ready()
     m_out.clear();
     if (status == 'I')
         flush_notifications();
+    if (m_exec)
+    {
+        std::vector<std::pair<std::string, std::string>> now;
+        m_exec->reported(now);
+        for (const auto& [name, value] : now)
+            if (std::string& last = m_reported[name]; last != value)
+            {
+                build_param_status(m_out, name, value);
+                last = value;
+            }
+    }
     build_ready(m_out, status);
     m_io.send(m_out);
     if (m_keep)

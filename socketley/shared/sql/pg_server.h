@@ -112,6 +112,9 @@ public:
     virtual void copy_done(bool fail, std::string_view message) = 0;
     // Where the session's transaction stands: 'I' idle, 'T' in a transaction, 'E' in a failed one.
     virtual char tx_status() const = 0;
+    // The settings Postgres reports as they change (GUC_REPORT), as they are now: the session sends ParameterStatus
+    // for each that changed since it last did, before ReadyForQuery, as ReportChangedGUCOptions does.
+    virtual void reported(std::vector<std::pair<std::string, std::string>>& out) const { (void)out; }
     // The client asked to stop the running statement (its cancel key matched).
     virtual void cancel() = 0;
 };
@@ -261,6 +264,7 @@ private:
     auth_server m_auth;
     std::string m_user, m_database, m_application, m_method;
     std::unordered_map<std::string, std::string> m_startup;
+    std::unordered_map<std::string, std::string> m_reported;   // what ParameterStatus last said, by name
     uint32_t m_version{0};
     bool m_direct_tls{false};
     bool m_handed{false};
