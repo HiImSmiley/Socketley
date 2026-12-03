@@ -1564,8 +1564,372 @@ LINE 1: INSERT INTO ptx_i1 VALUES (7, 'x', NULL)
 WANT
 )" 'CREATE TABLE ptx_i1 (id int PRIMARY KEY, a inet, c cidr)' 'INSERT INTO ptx_i1 VALUES (1, '\''10.1.0.0/16'\'', '\''10.1.0.0/16'\''), (2, '\''10.0.0.0/8'\'', '\''10.0.0.0/8'\''), (3, '\''10.0.0.0/16'\'', NULL), (4, '\''::1'\'', '\''::/0'\''), (5, '\''9.255.255.255'\'', '\''9.0.0.0/8'\''), (6, '\''10.0.0.5/8'\'', NULL)' 'SELECT id, a, c FROM ptx_i1 ORDER BY a' 'SELECT id FROM ptx_i1 WHERE a << '\''10.0.0.0/8'\'' ORDER BY id' 'CREATE INDEX ON ptx_i1 (a)' 'SELECT id FROM ptx_i1 WHERE a = '\''10.0.0.5/8'\''' 'SELECT min(a), max(a), count(DISTINCT c) FROM ptx_i1' 'UPDATE ptx_i1 SET c = a WHERE id = 6 RETURNING c' 'INSERT INTO ptx_i1 VALUES (7, '\''x'\'', NULL)' 'SELECT a::text, c::varchar, host(a) FROM ptx_i1 WHERE id = 1' 'SELECT to_regtype('\''integer'\'')::oid, to_regtype('\''int4[]'\'')::oid, to_regtype('\''nosuch'\'') IS NULL, to_regclass('\''ptx_i1'\'') = '\''ptx_i1'\''::regclass, to_regclass('\''public.nosuch'\'') IS NULL, to_regnamespace('\''public'\'')::oid'
 drop_ptx
+# pg_regress constraints, foreign_key and copy2: checks' names and order, NOT ENFORCED, ALTER CONSTRAINT, names taken
+# twice, foreign keys' type checks, DETAILs and cascades, regclass[], COMMENT ON CONSTRAINT ON DOMAIN, COPY's default
+# marker, a NOT NULL domain's NULL and NO INHERIT on not-null; the expected text is Postgres 18.7's psql output.
+check_in iso $'' "$(cat <<'WANT'
+    conname     | conenforced | convalidated |     pg_get_constraintdef     
+----------------+-------------+--------------+------------------------------
+ aa             | t           | t            | CHECK ((b < 100))
+ ptx_k2_a_check | t           | t            | CHECK ((a > 0))
+ ptx_k2_check   | t           | t            | CHECK (((a + b) > 0))
+ zz             | f           | f            | CHECK ((b > 0)) NOT ENFORCED
+(4 rows)
 
-# Another client encoding is refused at the start, not answered in UTF8 under its name; UTF-8 by any spelling is UTF8.
+ERROR:  new row for relation "ptx_k2" violates check constraint "ptx_k2_a_check"
+DETAIL:  Failing row contains (-1, -5).
+ERROR:  new row for relation "ptx_k2" violates check constraint "aa"
+DETAIL:  Failing row contains (1, 200).
+ERROR:  new row for relation "ptx_k2" violates check constraint "ptx_k2_check"
+DETAIL:  Failing row contains (1, -200).
+ERROR:  new row for relation "ptx_k2" violates check constraint "ptx_k2_check"
+DETAIL:  Failing row contains (1, -1).
+ constraint_name | enforced 
+-----------------+----------
+ aa              | YES
+ ptx_k2_a_check  | YES
+ ptx_k2_check    | YES
+ zz              | NO
+(4 rows)
+WANT
+)" 'CREATE TABLE ptx_k2 (a int, b int, CHECK (a > 0), CHECK (a + b > 0), CONSTRAINT zz CHECK (b > 0) NOT ENFORCED, CONSTRAINT aa CHECK (b < 100))' 'SELECT conname, conenforced, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '\''ptx_k2'\''::regclass ORDER BY 1' 'INSERT INTO ptx_k2 VALUES (-1, -5)' 'INSERT INTO ptx_k2 VALUES (1, 200)' 'INSERT INTO ptx_k2 VALUES (1, -200)' 'INSERT INTO ptx_k2 VALUES (1, -1) RETURNING *' 'SELECT constraint_name, enforced FROM information_schema.table_constraints WHERE table_name = '\''ptx_k2'\'' AND constraint_type = '\''CHECK'\'' ORDER BY 1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  misplaced NOT ENFORCED clause
+LINE 1: CREATE TABLE ptx_k2 (a int UNIQUE NOT ENFORCED)
+                                          ^
+ERROR:  misplaced ENFORCED clause
+LINE 1: CREATE TABLE ptx_k2 (a int UNIQUE ENFORCED)
+                                          ^
+ERROR:  UNIQUE constraints cannot be marked NOT ENFORCED
+LINE 1: CREATE TABLE ptx_k2 (a int, UNIQUE (a) NOT ENFORCED)
+                                               ^
+ERROR:  PRIMARY KEY constraints cannot be marked NOT ENFORCED
+LINE 1: CREATE TABLE ptx_k2 (a int, PRIMARY KEY (a) NOT ENFORCED)
+                                                    ^
+ERROR:  system column "ctid" reference in check constraint is invalid
+LINE 1: ...REATE TABLE ptx_k2 (a int, c int CHECK (c > 0 AND ctid::text...
+                                                             ^
+WANT
+)" 'CREATE TABLE ptx_k2 (a int UNIQUE NOT ENFORCED)' 'CREATE TABLE ptx_k2 (a int UNIQUE ENFORCED)' 'CREATE TABLE ptx_k2 (a int, UNIQUE (a) NOT ENFORCED)' 'CREATE TABLE ptx_k2 (a int, PRIMARY KEY (a) NOT ENFORCED)' 'CREATE TABLE ptx_k2 (a int, c int CHECK (c > 0 AND ctid::text <> '\'''\''))' 'CREATE TABLE ptx_k2 (a int CHECK (tableoid > 0))'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+    conname    | condeferrable | condeferred | conenforced | convalidated |                               pg_get_constraintdef                               
+---------------+---------------+-------------+-------------+--------------+----------------------------------------------------------------------------------
+ ptx_f2_a_fkey | t             | t           | f           | f            | FOREIGN KEY (a) REFERENCES ptx_p2(id) DEFERRABLE INITIALLY DEFERRED NOT ENFORCED
+(1 row)
+
+ERROR:  insert or update on table "ptx_f2" violates foreign key constraint "ptx_f2_a_fkey"
+DETAIL:  Key (a)=(5) is not present in table "ptx_p2".
+ condeferrable | condeferred | conenforced | convalidated 
+---------------+-------------+-------------+--------------
+ f             | f           | t           | t
+(1 row)
+
+ERROR:  insert or update on table "ptx_f2" violates foreign key constraint "ptx_f2_a_fkey"
+DETAIL:  Key (a)=(6) is not present in table "ptx_p2".
+ERROR:  update or delete on table "ptx_p2" violates foreign key constraint "ptx_f2_a_fkey" on table "ptx_f2"
+DETAIL:  Key (id)=(1) is still referenced from table "ptx_f2".
+ condeferrable | condeferred | conenforced | convalidated |                               pg_get_constraintdef                               
+---------------+-------------+-------------+--------------+----------------------------------------------------------------------------------
+ t             | t           | f           | f            | FOREIGN KEY (a) REFERENCES ptx_p2(id) DEFERRABLE INITIALLY DEFERRED NOT ENFORCED
+(1 row)
+
+ a | b 
+---+---
+ 1 | 2
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_p2 (id int PRIMARY KEY)' 'INSERT INTO ptx_p2 VALUES (1)' 'CREATE TABLE ptx_f2 (a int REFERENCES ptx_p2 NOT ENFORCED DEFERRABLE INITIALLY DEFERRED, b int)' 'SELECT conname, condeferrable, condeferred, conenforced, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '\''ptx_f2'\''::regclass' 'INSERT INTO ptx_f2 VALUES (5, 1), (1, 2)' 'DELETE FROM ptx_p2' 'INSERT INTO ptx_p2 VALUES (1)' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey ENFORCED' 'DELETE FROM ptx_f2 WHERE a = 5' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey ENFORCED' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey NOT DEFERRABLE' 'SELECT condeferrable, condeferred, conenforced, convalidated FROM pg_constraint WHERE conname = '\''ptx_f2_a_fkey'\''' 'INSERT INTO ptx_f2 VALUES (6, 3)' 'DELETE FROM ptx_p2' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey DEFERRABLE INITIALLY DEFERRED NOT ENFORCED' 'SELECT condeferrable, condeferred, conenforced, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = '\''ptx_f2_a_fkey'\''' 'DELETE FROM ptx_p2' 'SELECT * FROM ptx_f2'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  cannot alter enforceability of constraint "zz" of relation "ptx_f2"
+ERROR:  constraint "aa" of relation "ptx_f2" is not a foreign key constraint
+ERROR:  constraint "ptx_p2_pkey" of relation "ptx_p2" is not a foreign key constraint
+ERROR:  constraints cannot be altered to be NOT VALID
+LINE 1: ALTER TABLE ptx_f2 ALTER CONSTRAINT aa NOT VALID
+                                               ^
+ERROR:  constraint "nosuch" of relation "ptx_f2" does not exist
+ERROR:  constraint "ptx_f2_a_fkey" of relation "ptx_f2" is not a not-null constraint
+ERROR:  constraint "aa" of relation "ptx_f2" is not a not-null constraint
+WANT
+)" 'CREATE TABLE ptx_p2 (id int PRIMARY KEY)' 'CREATE TABLE ptx_f2 (a int REFERENCES ptx_p2, b int, CONSTRAINT aa CHECK (b < 100), CONSTRAINT zz CHECK (b > 0) NOT ENFORCED)' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT zz ENFORCED' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT aa DEFERRABLE' 'ALTER TABLE ptx_p2 ALTER CONSTRAINT ptx_p2_pkey DEFERRABLE' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT aa NOT VALID' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT nosuch DEFERRABLE' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey NO INHERIT' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT aa NO INHERIT'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  constraint "blah" for relation "ptx_k3" already exists
+ERROR:  check constraint "blah" already exists
+ERROR:  constraint "blah" for relation "ptx_k3" already exists
+ERROR:  constraint "x" for relation "ptx_k3" already exists
+ERROR:  constraint "ptx_k3_a_not_null" for relation "ptx_k3" already exists
+ERROR:  constraint "x" for relation "ptx_k3" already exists
+ERROR:  constraint "x" for relation "ptx_k3" already exists
+      conname      | contype 
+-------------------+---------
+ ptx_k3_a_not_null | n
+ x                 | c
+(2 rows)
+WANT
+)" 'CREATE TABLE ptx_k3 (a int CONSTRAINT blah NOT NULL, b int CONSTRAINT blah NOT NULL)' 'CREATE TABLE ptx_k3 (a int CONSTRAINT blah CHECK (a > 0), b int CONSTRAINT blah CHECK (b > 0))' 'CREATE TABLE ptx_k3 (a int, CONSTRAINT blah CHECK (a > 0), CONSTRAINT blah UNIQUE (a))' 'CREATE TABLE ptx_k3 (a int, b int CONSTRAINT ptx_k3_a_not_null NOT NULL, CONSTRAINT x CHECK (a > b))' 'ALTER TABLE ptx_k3 ADD CONSTRAINT x CHECK (a > 0)' 'ALTER TABLE ptx_k3 ADD CONSTRAINT ptx_k3_a_not_null CHECK (a > 0)' 'ALTER TABLE ptx_k3 ADD COLUMN c int CONSTRAINT x NOT NULL' 'ALTER TABLE ptx_k3 ADD CONSTRAINT x FOREIGN KEY (a) REFERENCES ptx_k3 (a)' 'SELECT conname, contype FROM pg_constraint WHERE conrelid = '\''ptx_k3'\''::regclass ORDER BY 1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  foreign key constraint "ptx_f3_x_fkey" cannot be implemented
+DETAIL:  Key columns "x" of the referencing table and "id" of the referenced table are of incompatible types: double precision and integer.
+ERROR:  foreign key constraint "ptx_f3_y_fkey" cannot be implemented
+DETAIL:  Key columns "y" of the referencing table and "id" of the referenced table are of incompatible types: character varying and integer.
+ERROR:  foreign key constraint "fkz" cannot be implemented
+DETAIL:  Key columns "z" of the referencing table and "id" of the referenced table are of incompatible types: integer[] and integer.
+ERROR:  insert or update on table "ptx_f3" violates foreign key constraint "ptx_f3_i_fkey"
+DETAIL:  Key (i)=(43) is not present in table "ptx_p3".
+ERROR:  insert or update on table "ptx_f3" violates foreign key constraint "ptx_f3_t_fkey"
+DETAIL:  Key (t)=(q) is not present in table "ptx_p3".
+WANT
+)" 'CREATE TABLE ptx_p3 (id int PRIMARY KEY, n numeric UNIQUE, s varchar(10) UNIQUE)' 'CREATE TABLE ptx_f3 (x float8, y varchar, z int[], i int, t text)' 'ALTER TABLE ptx_f3 ADD FOREIGN KEY (x) REFERENCES ptx_p3 (id)' 'ALTER TABLE ptx_f3 ADD FOREIGN KEY (y) REFERENCES ptx_p3 (id)' 'ALTER TABLE ptx_f3 ADD CONSTRAINT fkz FOREIGN KEY (z) REFERENCES ptx_p3 (id)' 'ALTER TABLE ptx_f3 ADD FOREIGN KEY (i) REFERENCES ptx_p3 (n)' 'ALTER TABLE ptx_f3 ADD FOREIGN KEY (t) REFERENCES ptx_p3 (s)' 'INSERT INTO ptx_p3 VALUES (1, 42, '\''k'\'')' 'INSERT INTO ptx_f3 (i, t) VALUES (42, '\''k'\'')' 'INSERT INTO ptx_f3 (i) VALUES (43)' 'INSERT INTO ptx_f3 (t) VALUES ('\''q'\'')'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  insert or update on table "ptx_f4" violates foreign key constraint "ptx_f4_a_b_fkey"
+DETAIL:  MATCH FULL does not allow mixing of null and nonnull key values.
+ERROR:  insert or update on table "ptx_f4" violates foreign key constraint "ptx_f4_a_b_fkey"
+DETAIL:  Key (a, b)=(1, 2) is not present in table "ptx_p4".
+ERROR:  cannot drop table ptx_p4 because other objects depend on it
+DETAIL:  constraint ptx_f4_fk on table ptx_f4 depends on table ptx_p4
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  cannot drop constraint ptx_p4_pkey on table ptx_p4 because other objects depend on it
+DETAIL:  constraint ptx_f4_fk on table ptx_f4 depends on index ptx_p4_pkey
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+WANT
+)" 'CREATE TABLE ptx_p4 (a int, b int, PRIMARY KEY (a, b))' 'CREATE TABLE ptx_f4 (a int, b int)' 'INSERT INTO ptx_f4 VALUES (1, NULL)' 'ALTER TABLE ptx_f4 ADD FOREIGN KEY (a, b) REFERENCES ptx_p4 MATCH FULL' 'UPDATE ptx_f4 SET b = 2' 'ALTER TABLE ptx_f4 ADD FOREIGN KEY (a, b) REFERENCES ptx_p4' 'INSERT INTO ptx_p4 VALUES (1, 2)' 'ALTER TABLE ptx_f4 ADD CONSTRAINT ptx_f4_fk FOREIGN KEY (a, b) REFERENCES ptx_p4' 'DROP TABLE ptx_p4' 'ALTER TABLE ptx_p4 DROP CONSTRAINT ptx_p4_pkey'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+    regclass     |   regclass    
+-----------------+---------------
+ {ptx_r1,ptx_r2} | {ptx_r1,NULL}
+(1 row)
+
+ERROR:  relation "ptx_nosuch" does not exist
+LINE 1: SELECT '{ptx_r1,ptx_nosuch}'::regclass[]
+               ^
+    regtype     
+----------------
+ {integer,text}
+(1 row)
+
+ relname 
+---------
+ ptx_r1
+ ptx_r2
+(2 rows)
+WANT
+)" 'CREATE TABLE ptx_r1 (a int)' 'CREATE TABLE ptx_r2 (a int)' 'SELECT '\''{ptx_r1, "ptx_r2"}'\''::regclass[], '\''{ptx_r1,NULL}'\''::regclass[]' 'SELECT '\''{ptx_r1,ptx_nosuch}'\''::regclass[]' 'SELECT '\''{int4,text}'\''::regtype[]' 'PREPARE ptx_rq(regclass[]) AS SELECT relname FROM pg_class WHERE oid = ANY ($1) ORDER BY 1' 'EXECUTE ptx_rq('\''{ptx_r2,ptx_r1}'\'')'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  constraint "nosuch" for domain ptx_dpos does not exist
+ERROR:  type "ptx_nosuchdom" does not exist
+ obj_description 
+-----------------
+ positive
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+WANT
+)" 'CREATE DOMAIN ptx_dpos AS int CONSTRAINT ptx_dpos_check CHECK (VALUE > 0) NOT NULL' 'COMMENT ON CONSTRAINT ptx_dpos_check ON DOMAIN ptx_dpos IS '\''positive'\''' 'COMMENT ON CONSTRAINT nosuch ON DOMAIN ptx_dpos IS '\''x'\''' 'COMMENT ON CONSTRAINT ptx_dpos_check ON DOMAIN ptx_nosuchdom IS '\''x'\''' 'SELECT obj_description(oid, '\''pg_constraint'\'') FROM pg_constraint WHERE conname = '\''ptx_dpos_check'\''' 'COMMENT ON CONSTRAINT ptx_dpos_check ON DOMAIN ptx_dpos IS NULL' 'SELECT obj_description(oid, '\''pg_constraint'\'') IS NULL FROM pg_constraint WHERE conname = '\''ptx_dpos_check'\''' 'DROP DOMAIN ptx_dpos'
+drop_ptx
+check_in iso $'\\D\tvalue\n' "$(cat <<'WANT'
+ERROR:  unexpected default marker in COPY data
+DETAIL:  Column "id" has no default value.
+CONTEXT:  COPY ptx_c3, line 1: "\D	value"
+WANT
+)" 'CREATE TABLE ptx_c3 (id int NOT NULL, v text, d int DEFAULT 7)' 'COPY ptx_c3 FROM STDIN WITH (DEFAULT '\''\D'\'')'
+drop_ptx
+check_in iso $'1\t\\D\t\\D\n' "$(cat <<'WANT'
+ERROR:  unexpected default marker in COPY data
+DETAIL:  Column "v" has no default value.
+CONTEXT:  COPY ptx_c3, line 1: "1	\D	\D"
+ id | v | d 
+----+---+---
+(0 rows)
+WANT
+)" 'CREATE TABLE ptx_c3 (id int NOT NULL, v text, d int DEFAULT 7)' 'COPY ptx_c3 FROM STDIN WITH (DEFAULT '\''\D'\'')' 'SELECT * FROM ptx_c3'
+drop_ptx
+check_in iso $'1\tx\n2\t\\N\n3\ty\n' "$(cat <<'WANT'
+NOTICE:  skipping row due to data type incompatibility at line 2 for column "l": null input
+NOTICE:  1 row was skipped due to data type incompatibility
+ n | l 
+---+---
+ 1 | x
+ 3 | y
+(2 rows)
+WANT
+)" 'CREATE DOMAIN ptx_dnn AS varchar(15) NOT NULL' 'CREATE TABLE ptx_c3 (n int, l ptx_dnn)' 'COPY ptx_c3 FROM STDIN WITH (ON_ERROR ignore, LOG_VERBOSITY verbose)' 'SELECT * FROM ptx_c3 ORDER BY n' 'DROP TABLE ptx_c3' 'DROP DOMAIN ptx_dnn'
+drop_ptx
+check_in iso $'1\tx\n2\t\\N\n' "$(cat <<'WANT'
+ERROR:  domain ptx_dnn does not allow null values
+CONTEXT:  COPY ptx_c3, line 2, column l: null input
+WANT
+)" 'CREATE DOMAIN ptx_dnn AS varchar(15) NOT NULL' 'CREATE TABLE ptx_c3 (n int, l ptx_dnn)' 'COPY ptx_c3 FROM STDIN' 'DROP TABLE ptx_c3' 'DROP DOMAIN ptx_dnn'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  update or delete on table "ptx_p5" violates RESTRICT setting of foreign key constraint "ptx_f5_a_fkey" on table "ptx_f5"
+DETAIL:  Key (id)=(1) is referenced from table "ptx_f5".
+ERROR:  update or delete on table "ptx_p5" violates RESTRICT setting of foreign key constraint "ptx_f5_a_fkey" on table "ptx_f5"
+DETAIL:  Key (id)=(1) is referenced from table "ptx_f5".
+ERROR:  system columns cannot be used in foreign keys
+ERROR:  multiple ENFORCED/NOT ENFORCED clauses not allowed
+LINE 1: ...TE TABLE ptx_f6 (a int REFERENCES ptx_p5 ENFORCED NOT ENFORC...
+                                                             ^
+ERROR:  multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed
+LINE 1: ... TABLE ptx_f6 (a int REFERENCES ptx_p5 DEFERRABLE NOT DEFERR...
+                                                             ^
+ count 
+-------
+     0
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_p5 (id int PRIMARY KEY)' 'CREATE TABLE ptx_f5 (a int REFERENCES ptx_p5 ON DELETE RESTRICT ON UPDATE RESTRICT)' 'INSERT INTO ptx_p5 VALUES (1), (2)' 'INSERT INTO ptx_f5 VALUES (1)' 'DELETE FROM ptx_p5 WHERE id = 1' 'UPDATE ptx_p5 SET id = 3 WHERE id = 1' 'CREATE TABLE ptx_f6 (a int, CONSTRAINT x FOREIGN KEY (tableoid) REFERENCES ptx_p5 (id))' 'CREATE TABLE ptx_f6 (a int REFERENCES ptx_p5 ENFORCED NOT ENFORCED)' 'CREATE TABLE ptx_f6 (a int REFERENCES ptx_p5 DEFERRABLE NOT DEFERRABLE)' 'DROP TABLE ptx_p5, ptx_f5' 'SELECT count(*) FROM pg_class WHERE relname IN ('\''ptx_p5'\'', '\''ptx_f5'\'')'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ f1 
+----
+  0
+(1 row)
+
+ERROR:  update or delete on table "ptx_p6" violates foreign key constraint "ptx_f6_f1_fkey" on table "ptx_f6"
+DETAIL:  Key (f1)=(0) is still referenced from table "ptx_f6".
+ERROR:  insert or update on table "ptx_f6" violates foreign key constraint "ptx_f6_f1_fkey"
+DETAIL:  Key (f1)=(9) is not present in table "ptx_p6".
+WANT
+)" 'CREATE TABLE ptx_p6 (f1 int PRIMARY KEY)' 'CREATE TABLE ptx_f6 (f1 int DEFAULT 0 REFERENCES ptx_p6 ON DELETE SET DEFAULT)' 'INSERT INTO ptx_p6 VALUES (0), (1), (2)' 'INSERT INTO ptx_f6 VALUES (2)' 'DELETE FROM ptx_p6 WHERE f1 = 2' 'SELECT * FROM ptx_f6' 'DELETE FROM ptx_p6 WHERE f1 = 0' 'ALTER TABLE ptx_f6 ALTER COLUMN f1 SET DEFAULT 9' 'DELETE FROM ptx_p6 WHERE f1 = 0'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  constraint declared INITIALLY DEFERRED must be DEFERRABLE
+LINE 1: ...Y INITIALLY DEFERRED, b int UNIQUE NOT DEFERRABLE INITIALLY ...
+                                                             ^
+   conname    | condeferrable | condeferred 
+--------------+---------------+-------------
+ ptx_k7_b_key | t             | f
+ ptx_k7_pkey  | t             | t
+ ptx_k8_b_key | t             | f
+ ptx_k8_pkey  | t             | t
+(4 rows)
+WANT
+)" 'CREATE TABLE ptx_k7 (a int PRIMARY KEY INITIALLY DEFERRED, b int UNIQUE NOT DEFERRABLE INITIALLY DEFERRED)' 'CREATE TABLE ptx_k7 (a int PRIMARY KEY INITIALLY DEFERRED, b int UNIQUE DEFERRABLE)' 'CREATE TABLE ptx_k8 (LIKE ptx_k7 INCLUDING INDEXES)' 'SELECT conname, condeferrable, condeferred FROM pg_constraint WHERE conrelid IN ('\''ptx_k7'\''::regclass, '\''ptx_k8'\''::regclass) AND contype IN ('\''p'\'', '\''u'\'') ORDER BY 1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ x | y  | z  
+---+----+----
+ 1 | r1 | -1
+ 2 | r2 | -2
+ 3 | r3 | -3
+ 4 | r4 | -4
+(4 rows)
+WANT
+)" 'CREATE SEQUENCE ptx_s9' 'CREATE TABLE ptx_k9 (x int DEFAULT nextval('\''ptx_s9'\''), y text, z int DEFAULT -1 * currval('\''ptx_s9'\''))' 'INSERT INTO ptx_k9 (y) SELECT '\''r'\'' || g FROM generate_series(1, 4) g' 'SELECT * FROM ptx_k9 ORDER BY x' 'DROP TABLE ptx_k9' 'DROP SEQUENCE ptx_s9'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  insert or update on table "ptx_fa" violates foreign key constraint "ptx_fa_a_fkey"
+DETAIL:  Key (a)=(5) is not present in table "ptx_pa".
+ERROR:  insert or update on table "ptx_fa" violates foreign key constraint "ptx_fa_g_fkey"
+DETAIL:  Key (g)=(1.1) is not present in table "ptx_pa".
+ERROR:  update or delete on table "ptx_pa" violates foreign key constraint "ptx_fa_a_fkey" on table "ptx_fa"
+DETAIL:  Key (id)=(-5) is still referenced from table "ptx_fa".
+ a  |  g  
+----+-----
+ -5 | 0.5
+  8 |    
+(2 rows)
+WANT
+)" 'CREATE TABLE ptx_pa (id int8 PRIMARY KEY, f float8 UNIQUE)' 'CREATE TABLE ptx_fa (a int4 REFERENCES ptx_pa ON UPDATE CASCADE, g float4 REFERENCES ptx_pa (f))' 'INSERT INTO ptx_pa VALUES (-5, 0.5), (7, 1.1), (5000000000, 2)' 'INSERT INTO ptx_fa VALUES (-5, 0.5), (7, NULL)' 'INSERT INTO ptx_fa VALUES (5, NULL)' 'INSERT INTO ptx_fa VALUES (NULL, 1.1)' 'DELETE FROM ptx_pa WHERE id = -5' 'DELETE FROM ptx_pa WHERE id = 5000000000' 'UPDATE ptx_pa SET id = 8 WHERE id = 7' 'SELECT * FROM ptx_fa ORDER BY a'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  insert or update on table "ptx_fb" violates foreign key constraint "ptx_fb_fk_fkey"
+DETAIL:  Key (fk)=(20) is not present in table "ptx_pb".
+ id | fk 
+----+----
+  1 |  5
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_pb (id int PRIMARY KEY)' 'INSERT INTO ptx_pb VALUES (5)' 'CREATE TABLE ptx_fb (id int PRIMARY KEY, fk int REFERENCES ptx_pb DEFERRABLE INITIALLY DEFERRED)' 'BEGIN' 'INSERT INTO ptx_fb VALUES (0, 20)' 'UPDATE ptx_fb SET id = id + 1' 'COMMIT' 'BEGIN' 'INSERT INTO ptx_fb VALUES (0, 5)' 'UPDATE ptx_fb SET id = id + 1' 'COMMIT' 'SELECT * FROM ptx_fb'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+  a  |  b  
+-----+-----
+   1 |   1
+   2 | 123
+ 123 | 123
+(3 rows)
+
+ a | b 
+---+---
+ 1 | 1
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_sr (a int PRIMARY KEY, b int, FOREIGN KEY (b) REFERENCES ptx_sr (a) ON UPDATE CASCADE ON DELETE CASCADE)' 'INSERT INTO ptx_sr VALUES (0, 0), (1, 1), (2, 0)' 'UPDATE ptx_sr SET a = 123 WHERE a = 0' 'SELECT * FROM ptx_sr ORDER BY a' 'DELETE FROM ptx_sr WHERE a = 123' 'SELECT * FROM ptx_sr ORDER BY a'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ x | y  
+---+----
+ 0 | -0
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_pz (a float8, b float8, PRIMARY KEY (a, b))' 'CREATE TABLE ptx_fz (x float8, y float8, FOREIGN KEY (x, y) REFERENCES ptx_pz (a, b) ON UPDATE CASCADE)' 'INSERT INTO ptx_pz VALUES ('\''-0'\'', '\''-0'\'')' 'INSERT INTO ptx_fz VALUES ('\''-0'\'', '\''-0'\'')' 'UPDATE ptx_pz SET a = '\''0'\'' WHERE a = '\''-0'\''' 'SELECT * FROM ptx_fz'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  a column list with SET NULL is only supported for ON DELETE actions
+LINE 1: ... int, f int, FOREIGN KEY (t, f) REFERENCES ptx_pc ON UPDATE ...
+                                                             ^
+ERROR:  a column list with SET DEFAULT is only supported for ON DELETE actions
+LINE 1: ... int, f int, FOREIGN KEY (t, f) REFERENCES ptx_pc ON UPDATE ...
+                                                             ^
+ERROR:  column "b" referenced in foreign key constraint does not exist
+ERROR:  column "w" referenced in foreign key constraint does not exist
+ERROR:  conflicting constraint properties
+LINE 1: ...AINT x FOREIGN KEY (a) REFERENCES ptx_pc ENFORCED NOT ENFORC...
+                                                             ^
+ERROR:  conflicting constraint properties
+LINE 1: ALTER TABLE ptx_fc ALTER CONSTRAINT x ENFORCED NOT ENFORCED
+                                                       ^
+ERROR:  conflicting constraint properties
+LINE 1: ALTER TABLE ptx_fc ALTER CONSTRAINT x DEFERRABLE NOT DEFERRA...
+                                                         ^
+WANT
+)" 'CREATE TABLE ptx_pc (id int PRIMARY KEY, v int)' 'CREATE TABLE ptx_fc (t int, f int, FOREIGN KEY (t, f) REFERENCES ptx_pc ON UPDATE SET NULL (f))' 'CREATE TABLE ptx_fc (t int, f int, FOREIGN KEY (t, f) REFERENCES ptx_pc ON UPDATE SET DEFAULT (f))' 'CREATE TABLE ptx_fc (a int, CONSTRAINT x FOREIGN KEY (b) REFERENCES ptx_pc)' 'CREATE TABLE ptx_fc (a int, CONSTRAINT x FOREIGN KEY (a) REFERENCES ptx_pc (w))' 'CREATE TABLE ptx_fc (a int, CONSTRAINT x FOREIGN KEY (a) REFERENCES ptx_pc ENFORCED NOT ENFORCED)' 'CREATE TABLE ptx_fc (a int, CONSTRAINT x CHECK (a > 0) ENFORCED ENFORCED)' 'ALTER TABLE ptx_fc ALTER CONSTRAINT x ENFORCED NOT ENFORCED' 'ALTER TABLE ptx_fc ALTER CONSTRAINT x DEFERRABLE NOT DEFERRABLE'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  conflicting NO INHERIT declarations for not-null constraints on column "a"
+ERROR:  conflicting NO INHERIT declaration for not-null constraint on column "a"
+ERROR:  conflicting not-null constraint names "foo" and "bar"
+ERROR:  conflicting not-null constraint names "foo" and "bar"
+ERROR:  conflicting NO INHERIT declaration for not-null constraint on column "a"
+ERROR:  conflicting NO INHERIT declarations for not-null constraints on column "a"
+ERROR:  conflicting NO INHERIT declarations for not-null constraints on column "a"
+ERROR:  conflicting NO INHERIT declarations for not-null constraints on column "a"
+ERROR:  conflicting NO INHERIT declaration for not-null constraint on column "a"
+ERROR:  conflicting NO INHERIT declaration for not-null constraint on column "a"
+ERROR:  conflicting NO INHERIT declaration for not-null constraint on column "a"
+ERROR:  conflicting NO INHERIT declarations for not-null constraints on column "a"
+      conname      
+-------------------
+ ptx_nf_a_not_null
+ ptx_nf_b_not_null
+(2 rows)
+WANT
+)" 'create table ptx_nf (a serial constraint foo not null no inherit constraint foo not null)' 'create table ptx_nf (a int constraint foo not null, constraint foo not null a no inherit)' 'create table ptx_nf (a serial constraint foo not null, constraint bar not null a)' 'create table ptx_nf (a serial, constraint foo not null a, constraint bar not null a)' 'create table ptx_nf (a serial, constraint foo not null a no inherit)' 'create table ptx_nf (a serial not null no inherit)' 'create table ptx_nf (a int primary key constraint foo not null no inherit)' 'create table ptx_nf (a int not null no inherit primary key)' 'create table ptx_nf (a int primary key, not null a no inherit)' 'create table ptx_nf (a int, primary key(a), not null a no inherit)' 'create table ptx_nf (a int generated by default as identity, constraint foo not null a no inherit)' 'create table ptx_nf (a int generated by default as identity not null no inherit)' 'create table ptx_nf (a int not null no inherit, b int, not null b no inherit)' 'SELECT conname FROM pg_constraint WHERE conrelid = '\''ptx_nf'\''::regclass ORDER BY 1'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ERROR:  cannot ALTER TABLE "ptx_fe" because it has pending trigger events
+ERROR:  cannot ALTER TABLE "ptx_fe" because it has pending trigger events
+ERROR:  cannot DROP TABLE "ptx_fe" because it has pending trigger events
+ERROR:  cannot TRUNCATE "ptx_fe" because it has pending trigger events
+ count 
+-------
+     0
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_pe (f1 int PRIMARY KEY)' 'CREATE TABLE ptx_fe (f1 int REFERENCES ptx_pe DEFERRABLE INITIALLY DEFERRED)' 'INSERT INTO ptx_pe VALUES (1)' 'BEGIN' 'INSERT INTO ptx_fe VALUES (2)' 'ALTER TABLE ptx_fe DROP CONSTRAINT ptx_fe_f1_fkey' 'ROLLBACK' 'BEGIN' 'INSERT INTO ptx_fe VALUES (1)' 'DELETE FROM ptx_pe WHERE f1 = 1' 'ALTER TABLE ptx_fe DROP CONSTRAINT ptx_fe_f1_fkey' 'ROLLBACK' 'BEGIN' 'INSERT INTO ptx_fe VALUES (2)' 'DROP TABLE ptx_fe' 'ROLLBACK' 'BEGIN' 'INSERT INTO ptx_fe VALUES (2)' 'TRUNCATE ptx_fe' 'ROLLBACK' 'BEGIN' 'INSERT INTO ptx_fe VALUES (2)' 'ALTER TABLE ptx_pe ADD COLUMN z int' 'ROLLBACK' 'BEGIN' 'SAVEPOINT s' 'INSERT INTO ptx_fe VALUES (2)' 'ROLLBACK TO s' 'ALTER TABLE ptx_fe ADD COLUMN z int' 'COMMIT' 'SELECT count(*) FROM ptx_fe'
+drop_ptx
+
 enc() {
     local name=$1 want=$2 got; shift 2
     got=$(PGPASSWORD=app-pw PGCLIENTENCODING=$name timeout 30 "$PSQL" -X -q -A -t "$@" \

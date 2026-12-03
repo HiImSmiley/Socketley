@@ -1,0 +1,2063 @@
+#!/bin/bash
+# Scripts an application runs against the sql runtime, each in a database of its own, as psql shows the answers:
+# domains, catalog reflection, updatable views and their check options, cascades, sequences, CTEs, EXPLAIN, enum
+# labels in an open transaction (55P04) and the newer types.  The expected text is Postgres 18.7's for the same script.
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+PSQL="$(pg_bin)/psql"
+[ -x "$PSQL" ] || PSQL=$(command -v psql)
+[ -n "$PSQL" ] || { echo "  SKIP: psql is required"; exit 0; }
+
+daemon_isolate sql_pg_probes
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 1954))
+
+PASS=0; FAIL=0; TOTAL=0
+trap 'daemon_stop' EXIT
+
+echo "=== Integration: application scripts as psql shows them ==="
+sql_users "$T/users" app app-pw --admin || { echo "  FAIL: no users line written"; exit 1; }
+chmod 600 "$T/users"
+daemon_start "$BIN"
+"$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
+for _ in $(seq 100); do
+    PGPASSWORD=app-pw "$PSQL" -X -q -c 'SELECT 1' "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" >/dev/null 2>&1 && break
+    sleep 0.1
+done
+
+# One script in a new database `name`, each statement its own -c in one session, in UTC.
+probe() {
+    local name=$1 want=$2 got; shift 2
+    local args=()
+    for c in "$@"; do args+=(-c "$c"); done
+    PGPASSWORD=app-pw "$PSQL" -X -q -c "CREATE DATABASE $name" "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" >/dev/null 2>&1
+    got=$(PGPASSWORD=app-pw PGTZ=UTC timeout 60 "$PSQL" -X -q "${args[@]}" \
+          "host=127.0.0.1 port=$P user=app dbname=$name sslmode=disable" 2>&1)
+    TOTAL=$((TOTAL+1))
+    if [ "$got" = "$want" ]; then
+        PASS=$((PASS+1)); echo "  PASS: $name"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL [$name]"; diff <(echo "$want") <(echo "$got") | sed 's/^/    /'
+    fi
+}
+
+probe pr_ae "$(cat <<'WANT'
+   p   
+-------
+ {a,b}
+ {b}
+(2 rows)
+
+  p  
+-----
+ {b}
+(1 row)
+
+   p   
+-------
+ {a,b}
+ {b}
+(2 rows)
+
+   p   
+-------
+ {a,b}
+ {b}
+(2 rows)
+WANT
+)" \
+    'CREATE TYPE pgenum AS ENUM ('\''a'\'', '\''b'\'', '\''c'\'')' \
+    'CREATE TABLE et (id serial, p pgenum[])' \
+    'INSERT INTO et (p) VALUES ('\''{a,b}'\''), ('\''{b}'\'')' \
+    'SELECT p FROM et WHERE '\''b'\'' = ANY (p)' \
+    'SELECT p FROM et WHERE '\''b'\'' = ALL (p)' \
+    'PREPARE q(unknown) AS SELECT p FROM et WHERE $1 = ANY (p) ORDER BY id' \
+    'EXECUTE q('\''b'\'')' \
+    'PREPARE q2 AS SELECT p FROM et WHERE $1 = ANY (p) ORDER BY id' \
+    'EXECUTE q2('\''b'\'')'
+probe pr_ae2 "$(cat <<'WANT'
+   p   | p | ?column? | ?column? | ?column? | ?column? 
+-------+---+----------+----------+----------+----------
+ {a,b} | a | f        | t        | t        | t
+ {b}   | b | t        | t        | t        | t
+(2 rows)
+
+ ?column? 
+----------
+ t
+(1 row)
+WANT
+)" \
+    'CREATE TYPE pgenum AS ENUM ('\''a'\'', '\''b'\'', '\''c'\'')' \
+    'CREATE TABLE et (id serial, p pgenum[])' \
+    'INSERT INTO et (p) VALUES ('\''{a,b}'\''), ('\''{b}'\'')' \
+    'SELECT p, p[1], p[1] = '\''b'\'', '\''b'\''::pgenum = ANY(p), '\''b'\'' = ANY('\''{a,b}'\''::pgenum[]), '\''b'\''::pgenum = ANY('\''{a,b}'\''::pgenum[]) FROM et' \
+    'SELECT 2 = ANY('\''{1,2}'\''::int[])'
+probe pr_casc "$(cat <<'WANT'
+ id | parent 
+----+--------
+(0 rows)
+
+     name      
+---------------
+ pointy haired
+(1 row)
+
+ name  |     boss      
+-------+---------------
+ wally | pointy haired
+(1 row)
+
+  string_agg   
+---------------
+ a and b and c
+(1 row)
+
+  string_agg   
+---------------
+ a and b and c
+(1 row)
+
+   string_agg    
+-----------------
+ a 🐍試 b 🐍試 c
+(1 row)
+WANT
+)" \
+    'CREATE TABLE tree (id int PRIMARY KEY, parent int REFERENCES tree ON DELETE CASCADE)' \
+    'INSERT INTO tree VALUES (1, NULL), (2, 1), (3, 2), (4, 3)' \
+    'DELETE FROM tree WHERE id = 1' \
+    'SELECT * FROM tree' \
+    'CREATE TABLE person (name text PRIMARY KEY)' \
+    'CREATE TABLE manager (name text PRIMARY KEY REFERENCES person ON UPDATE CASCADE)' \
+    'CREATE TABLE engineer (name text PRIMARY KEY REFERENCES person ON UPDATE CASCADE, boss text REFERENCES manager ON UPDATE CASCADE)' \
+    'INSERT INTO person VALUES ('\''dogbert'\''), ('\''wally'\'')' \
+    'INSERT INTO manager VALUES ('\''dogbert'\'')' \
+    'INSERT INTO engineer VALUES ('\''wally'\'', '\''dogbert'\'')' \
+    'UPDATE person SET name = '\''pointy haired'\'' WHERE name = '\''dogbert'\''' \
+    'SELECT * FROM manager; SELECT * FROM engineer' \
+    'SELECT string_agg(v, '\'' and '\'') FROM (VALUES ('\''a'\''::varchar), ('\''b'\''), (NULL), ('\''c'\'')) t(v)' \
+    'CREATE TABLE vv (value varchar(42)); INSERT INTO vv VALUES ('\''a'\''), ('\''b'\''), (NULL), ('\''c'\'')' \
+    'SELECT string_agg(value, '\'' and '\'') FROM vv' \
+    'SELECT string_agg(CAST(value AS varchar(42)), '\'' 🐍試 '\'') FROM vv'
+probe pr_casc2 "$(cat <<'WANT'
+ id | b_id 
+----+------
+(0 rows)
+
+ id | a_id 
+----+------
+(0 rows)
+
+ id | k 
+----+---
+  1 | 1
+(1 row)
+
+ id | parent 
+----+--------
+  2 |      9
+  3 |      2
+  9 |       
+(3 rows)
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_id int)' \
+    'CREATE TABLE b (id int PRIMARY KEY, a_id int REFERENCES a ON DELETE CASCADE)' \
+    'ALTER TABLE a ADD FOREIGN KEY (b_id) REFERENCES b ON DELETE CASCADE' \
+    'INSERT INTO a VALUES (1, NULL), (2, NULL)' \
+    'INSERT INTO b VALUES (10, 1), (20, 2)' \
+    'UPDATE a SET b_id = 20 WHERE id = 1' \
+    'DELETE FROM a WHERE id = 2' \
+    'SELECT * FROM a; SELECT * FROM b' \
+    'CREATE TABLE p (k int PRIMARY KEY)' \
+    'CREATE TABLE c (id int PRIMARY KEY, k int REFERENCES p ON UPDATE CASCADE CHECK (k < 100))' \
+    'INSERT INTO p VALUES (1); INSERT INTO c VALUES (1, 1)' \
+    'SELECT * FROM c' \
+    'CREATE TABLE t2 (id int PRIMARY KEY, parent int REFERENCES t2 ON UPDATE CASCADE)' \
+    'INSERT INTO t2 VALUES (1, NULL), (2, 1), (3, 2)' \
+    'UPDATE t2 SET id = 9 WHERE id = 1' \
+    'SELECT * FROM t2 ORDER BY id'
+probe pr_cte "$(cat <<'WANT'
+ id | name 
+----+------
+  1 | x
+  2 | y
+(2 rows)
+
+ name 
+------
+ x
+ z
+(2 rows)
+
+   what    
+-----------
+ deleted z
+(1 row)
+
+ id | name 
+----+------
+ 10 | ten
+(1 row)
+
+ id | name 
+----+------
+ 10 | TEN
+(1 row)
+
+ id 
+----
+ 10
+(1 row)
+
+ count 
+-------
+     2
+(1 row)
+
+ ?column? 
+----------
+        1
+(1 row)
+
+   what    
+-----------
+ deleted z
+ unread
+(2 rows)
+
+ERROR:  WITH query "x" does not have a RETURNING clause
+LINE 1: ...H x AS (INSERT INTO log (what) VALUES ('q')) SELECT * FROM x
+                                                                      ^
+ a  | b  
+----+----
+ 20 | tw
+(1 row)
+
+ERROR:  WITH clause containing a data-modifying statement must be at the top level
+LINE 1: SELECT * FROM (WITH x AS (DELETE FROM u RETURNING *) SELECT ...
+                            ^
+ what 
+------
+ tw
+(1 row)
+
+ERROR:  duplicate key value violates unique constraint "u_pkey"
+DETAIL:  Key (id)=(1) already exists.
+ id | name 
+----+------
+  1 | X
+  2 | Y
+(2 rows)
+WANT
+)" \
+    'CREATE TABLE u (id int PRIMARY KEY, name text)' \
+    'CREATE TABLE log (id serial, what text)' \
+    'WITH a AS (INSERT INTO u VALUES (1, '\''x'\''), (2, '\''y'\'') RETURNING id, name) SELECT * FROM a ORDER BY id' \
+    'WITH a AS (INSERT INTO u VALUES (3, '\''z'\'') RETURNING *) SELECT name FROM u WHERE id = 1 UNION SELECT name FROM a' \
+    'WITH d AS (DELETE FROM u WHERE id = 3 RETURNING name) INSERT INTO log (what) SELECT '\''deleted '\'' || name FROM d' \
+    'SELECT what FROM log' \
+    'WITH v AS (SELECT 10 AS k) INSERT INTO u SELECT k, '\''ten'\'' FROM v RETURNING *' \
+    'WITH v AS (SELECT '\''TEN'\'' AS n) UPDATE u SET name = v.n FROM v WHERE id = 10 RETURNING u.*' \
+    'WITH v AS (SELECT 10 AS k) DELETE FROM u USING v WHERE u.id = v.k RETURNING u.id' \
+    'WITH x AS (UPDATE u SET name = upper(name) RETURNING id) SELECT count(*) FROM x' \
+    'WITH x AS (INSERT INTO log (what) VALUES ('\''unread'\'')) SELECT 1' \
+    'SELECT what FROM log ORDER BY id' \
+    'WITH x AS (INSERT INTO log (what) VALUES ('\''q'\'')) SELECT * FROM x' \
+    'WITH x(a, b) AS (INSERT INTO u VALUES (20, '\''tw'\'') RETURNING id, name) SELECT a, b FROM x' \
+    'SELECT * FROM (WITH x AS (DELETE FROM u RETURNING *) SELECT * FROM x) s' \
+    'WITH x AS (DELETE FROM u WHERE id = 20 RETURNING *), y AS (INSERT INTO log (what) SELECT name FROM x RETURNING what) SELECT * FROM y' \
+    'WITH x AS (INSERT INTO u VALUES (1, '\''dup'\'') RETURNING *) SELECT * FROM x' \
+    'SELECT * FROM u ORDER BY id'
+probe pr_dom "$(cat <<'WANT'
+ id | n |   e   
+----+---+-------
+  1 | 4 | x@y.z
+(1 row)
+
+ERROR:  value for domain pos_int violates check constraint "pos_int_check"
+ERROR:  domain pos_int does not allow null values
+ERROR:  value for domain email violates check constraint "email_check"
+ERROR:  value for domain pos_int violates check constraint "pos_int_check"
+ typname | typtype | format_type | typnotnull |  typdefault   | typcollation 
+---------+---------+-------------+------------+---------------+--------------
+ email   | d       | text        | f          | 'x@y.z'::text |          950
+ pos_int | d       | integer     | t          |               |            0
+(2 rows)
+
+     conname      | contype |        pg_get_constraintdef         | conrelid 
+------------------+---------+-------------------------------------+----------
+ email_check      | c       | CHECK (VALUE ~ '[^@]+@[^@]+'::text) |        0
+ pos_int_check    | c       | CHECK (VALUE > 0)                   |        0
+ pos_int_not_null | n       | NOT NULL                            |        0
+(3 rows)
+
+ attname | format_type | attnotnull 
+---------+-------------+------------
+ id      | integer     | t
+ n       | pos_int     | f
+ e       | email       | f
+(3 rows)
+
+ regtype | to_regtype 
+---------+------------
+ pos_int | email
+(1 row)
+
+ERROR:  cannot drop type pos_int because other objects depend on it
+DETAIL:  column n of table t depends on type pos_int
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  column "e" of table "t" contains values that violate the new constraint
+   e   
+-------
+ a@b.c
+(1 row)
+
+ERROR:  constraint "nope" of domain "email" does not exist
+ERROR:  type "pos_int" already exists
+ERROR:  unique constraints not possible for domains
+LINE 1: CREATE DOMAIN d2 AS varchar(5) UNIQUE
+                                       ^
+ERROR:  value too long for type character varying(5)
+ format_type 
+-------------
+ vc
+(1 row)
+
+ERROR:  domain vc does not allow null values
+NOTICE:  drop cascades to column v of table t2
+--
+(0 rows)
+
+ count 
+-------
+     0
+(1 row)
+WANT
+)" \
+    'CREATE DOMAIN pos_int AS integer NOT NULL CHECK (VALUE > 0)' \
+    'CREATE DOMAIN email text CHECK (VALUE ~ '\''[^@]+@[^@]+'\'') COLLATE "C" DEFAULT '\''x@y.z'\''' \
+    'CREATE TABLE t (id serial PRIMARY KEY, n pos_int, e email)' \
+    'INSERT INTO t (n) VALUES (4) RETURNING *' \
+    'INSERT INTO t (n) VALUES (-4)' \
+    'INSERT INTO t (n) VALUES (NULL)' \
+    'INSERT INTO t (n, e) VALUES (5, '\''fred'\'')' \
+    'UPDATE t SET n = 0' \
+    'SELECT typname, typtype, format_type(typbasetype, typtypmod), typnotnull, typdefault, typcollation FROM pg_type WHERE typtype = '\''d'\'' AND typnamespace <> '\''information_schema'\''::regnamespace ORDER BY 1' \
+    'SELECT conname, contype, pg_get_constraintdef(oid, true), conrelid FROM pg_constraint WHERE contypid <> 0 AND connamespace <> '\''information_schema'\''::regnamespace ORDER BY 1' \
+    'SELECT attname, format_type(atttypid, atttypmod), attnotnull FROM pg_attribute WHERE attrelid = '\''t'\''::regclass AND attnum > 0 ORDER BY attnum' \
+    'SELECT '\''pos_int'\''::regtype, to_regtype('\''email'\'')' \
+    'DROP DOMAIN pos_int' \
+    'ALTER DOMAIN email ADD CONSTRAINT long CHECK (length(VALUE) > 10)' \
+    'ALTER DOMAIN email ADD CONSTRAINT short CHECK (length(VALUE) < 10)' \
+    'ALTER DOMAIN email SET DEFAULT '\''a@b.c'\''' \
+    'INSERT INTO t (n) VALUES (7) RETURNING e' \
+    'ALTER DOMAIN email DROP CONSTRAINT short' \
+    'ALTER DOMAIN email DROP CONSTRAINT nope' \
+    'CREATE DOMAIN pos_int AS int' \
+    'CREATE DOMAIN d2 AS varchar(5) UNIQUE' \
+    'CREATE DOMAIN vc AS varchar(5)' \
+    'CREATE TABLE t2 (v vc)' \
+    'INSERT INTO t2 VALUES ('\''abcdefg'\'')' \
+    'SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = '\''t2'\''::regclass AND attname = '\''v'\''' \
+    'ALTER DOMAIN vc SET NOT NULL' \
+    'INSERT INTO t2 VALUES (NULL)' \
+    'DROP DOMAIN vc CASCADE' \
+    'SELECT * FROM t2' \
+    'DROP TABLE t' \
+    'DROP DOMAIN pos_int, email' \
+    'SELECT count(*) FROM pg_type WHERE typtype = '\''d'\'' AND typnamespace <> '\''information_schema'\''::regnamespace'
+probe pr_dom2 "$(cat <<'WANT'
+       typname       | format_type | typnotnull | typdefault | pg_type_is_visible |  nspname   | collname 
+---------------------+-------------+------------+------------+--------------------+------------+----------
+ Quoted.Domain       | integer     | f          | 0          | f                  | SomeSchema | 
+ arraydomain         | integer[]   | f          |            | t                  | public     | 
+ my_int              | integer     | f          |            | t                  | public     | 
+ not_nullable_domain | text        | t          |            | t                  | public     | default
+ nullable_domain     | text        | f          |            | t                  | public     | C
+ testdomain          | integer     | t          | 42         | t                  | public     | 
+(6 rows)
+
+      contypid       |                            array_agg                             |                array_agg                 
+---------------------+------------------------------------------------------------------+------------------------------------------
+ nullable_domain     | {"CHECK (VALUE = ANY (ARRAY['FOO'::text, 'BAR'::text]))"}        | {nullable_domain_check}
+ not_nullable_domain | {"NOT NULL"}                                                     | {not_nullable_domain_not_null}
+ testdomain          | {"NOT NULL"}                                                     | {testdomain_not_null}
+ my_int              | {"CHECK (VALUE > 1)","CHECK (VALUE < 42)","CHECK (VALUE <> 22)"} | {b_my_int_one,a_my_int_two,my_int_check}
+(4 rows)
+
+ attrelid  | attname  |         format_type          
+-----------+----------+------------------------------
+ testtable | question | integer
+ q         | id       | integer
+ testtable | answer   | testdomain
+ q         | data     | "SomeSchema"."Quoted.Domain"
+ q         | a        | arraydomain
+(5 rows)
+WANT
+)" \
+    'CREATE SCHEMA "SomeSchema"' \
+    'CREATE DOMAIN nullable_domain AS TEXT COLLATE "C" CHECK (VALUE IN('\''FOO'\'', '\''BAR'\''))' \
+    'CREATE DOMAIN not_nullable_domain AS TEXT NOT NULL' \
+    'CREATE DOMAIN testdomain INTEGER NOT NULL DEFAULT 42' \
+    'CREATE DOMAIN "SomeSchema"."Quoted.Domain" INTEGER DEFAULT 0' \
+    'CREATE DOMAIN arraydomain AS INTEGER[]' \
+    'CREATE DOMAIN my_int AS int CONSTRAINT b_my_int_one CHECK (VALUE > 1) CONSTRAINT a_my_int_two CHECK (VALUE < 42) CHECK(VALUE != 22)' \
+    'CREATE TABLE testtable (question integer, answer testdomain)' \
+    'CREATE TABLE q (id integer, data "SomeSchema"."Quoted.Domain", a arraydomain)' \
+    'SELECT t.typname, format_type(t.typbasetype, t.typtypmod), t.typnotnull, t.typdefault, pg_type_is_visible(t.oid), n.nspname, c.collname
+ FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace LEFT JOIN pg_collation c ON c.oid = t.typcollation WHERE t.typtype = '\''d'\'' AND t.typnamespace <> '\''information_schema'\''::regnamespace ORDER BY 6, 1' \
+    'SELECT contypid::regtype, array_agg(pg_get_constraintdef(oid, true)), array_agg(conname::text) FROM pg_constraint WHERE contypid != 0 AND connamespace <> '\''information_schema'\''::regnamespace GROUP BY contypid ORDER BY 1::text' \
+    'SELECT attrelid::regclass, attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid IN ('\''testtable'\''::regclass, '\''q'\''::regclass) AND attnum > 0 ORDER BY 1::text, attnum'
+probe pr_ex "$(cat <<'WANT'
+ a_id 
+------
+    1
+    2
+(2 rows)
+
+ x 
+---
+ 1
+  
+(2 rows)
+
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: ...CT * FROM (SELECT 1 AS a, NULL AS b) s UNION ALL SELECT 2, 3
+                                                                      ^
+ conrelid | confrelid 
+----------+-----------
+ ts.t     | t
+(1 row)
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_ids varchar(50))' \
+    'CREATE TABLE b (id varchar(10) PRIMARY KEY)' \
+    'INSERT INTO a VALUES (1, '\''1'\''), (2, '\''2 3'\''); INSERT INTO b VALUES ('\''1'\''), ('\''2'\''), ('\''3'\'')' \
+    'SELECT a.id AS a_id FROM a WHERE EXISTS (SELECT 1 FROM b, (SELECT a.id AS aid, b.id AS id FROM a JOIN b ON a.b_ids LIKE ('\''%'\'' || b.id || '\''%'\'')) AS anon_1 WHERE a.id = anon_1.aid AND b.id = anon_1.id) ORDER BY 1' \
+    'SELECT 1 AS x UNION ALL SELECT NULL' \
+    'SELECT * FROM (SELECT 1 AS a, NULL AS b) s UNION ALL SELECT 2, 3' \
+    'CREATE TABLE t (id int PRIMARY KEY); CREATE SCHEMA ts; CREATE TABLE ts.t (id1 int, FOREIGN KEY (id1) REFERENCES t (id))' \
+    'SELECT conrelid::regclass, confrelid::regclass FROM pg_constraint WHERE contype = '\''f'\'''
+probe pr_ex2 "$(cat <<'WANT'
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     1
+  2 |     2
+(2 rows)
+
+ x 
+---
+ 1
+  
+(2 rows)
+
+ERROR:  UNION types text and integer cannot be matched
+LINE 1: SELECT NULL UNION SELECT NULL UNION SELECT 1
+                                                   ^
+ conrelid | confrelid 
+----------+-----------
+ ts.t     | t
+(1 row)
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_ids varchar(50))' \
+    'CREATE TABLE b (id varchar(10) PRIMARY KEY)' \
+    'INSERT INTO a VALUES (1, '\''1'\''), (2, '\''2 3'\''); INSERT INTO b VALUES ('\''1'\''), ('\''2'\''), ('\''3'\'')' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b, (SELECT a.id AS aid, b.id AS id FROM a JOIN b ON a.b_ids LIKE ('\''%'\'' || b.id || '\''%'\'')) AS anon_1 WHERE a.id + 0 = anon_1.aid AND b.id = anon_1.id) ORDER BY 1' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT a.id AS aid, b.id AS id FROM a JOIN b ON a.b_ids LIKE ('\''%'\'' || b.id || '\''%'\'')) AS anon_1 WHERE a.id = anon_1.aid) ORDER BY 1' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b, (SELECT a2.id AS aid, b2.id AS id FROM a a2 JOIN b b2 ON a2.b_ids LIKE ('\''%'\'' || b2.id || '\''%'\'')) AS anon_1 WHERE a.id = anon_1.aid AND b.id = anon_1.id) ORDER BY 1' \
+    'SELECT a.id, (SELECT count(*) FROM b, (SELECT a.id AS aid, b.id AS id FROM a JOIN b ON a.b_ids LIKE ('\''%'\'' || b.id || '\''%'\'')) AS anon_1 WHERE a.id = anon_1.aid AND b.id = anon_1.id) FROM a ORDER BY 1' \
+    'SELECT 1 AS x UNION ALL SELECT NULL' \
+    'SELECT NULL UNION SELECT NULL UNION SELECT 1' \
+    'CREATE TABLE t (id int PRIMARY KEY); CREATE SCHEMA ts; CREATE TABLE ts.t (id1 int, FOREIGN KEY (id1) REFERENCES t (id))' \
+    'SELECT conrelid::regclass, confrelid::regclass FROM pg_constraint WHERE contype = '\''f'\'''
+probe pr_ex3 "$(cat <<'WANT'
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+(1 row)
+
+ id 
+----
+  1
+(1 row)
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_ids varchar(50))' \
+    'CREATE TABLE b (id varchar(10) PRIMARY KEY)' \
+    'INSERT INTO a VALUES (1, '\''1'\''), (2, '\''2 3'\''); INSERT INTO b VALUES ('\''1'\''), ('\''2'\''), ('\''3'\'')' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT a2.id AS aid FROM a a2) s WHERE a.id = s.aid)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT a2.id AS aid FROM a a2 JOIN b b2 ON true) s WHERE a.id = s.aid)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT a2.id AS aid FROM a a2 JOIN b b2 ON a2.b_ids LIKE ('\''%'\'' || b2.id || '\''%'\'')) s WHERE a.id = s.aid)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT a2.id AS aid FROM a a2, b b2 WHERE a2.b_ids LIKE ('\''%'\'' || b2.id || '\''%'\'')) s WHERE a.id = s.aid)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT a2.id AS aid FROM b b2 JOIN a a2 ON a2.b_ids = b2.id) s WHERE a.id = s.aid)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM (SELECT a2.id AS aid FROM a a2 JOIN b b2 ON a2.b_ids = b2.id) s WHERE a.id = s.aid)'
+probe pr_ex4 "$(cat <<'WANT'
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     3
+  2 |     3
+(2 rows)
+
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id | c 
+----+---
+  1 | 3
+  2 | 3
+(2 rows)
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_ids varchar(50))' \
+    'CREATE TABLE b (id varchar(10) PRIMARY KEY)' \
+    'INSERT INTO a VALUES (1, '\''1'\''), (2, '\''2 3'\''); INSERT INTO b VALUES ('\''1'\''), ('\''2'\''), ('\''3'\'')' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM a a2 JOIN b b2 ON true WHERE a.id = a2.id)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b b2 JOIN a a2 ON true WHERE a.id = a2.id)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b b2 , a a2 WHERE a.id = a2.id)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b b2 , a a2 WHERE a.id = a2.id and b2.id = '\''1'\'')' \
+    'SELECT a.id, (SELECT count(*) FROM b b2, a a2 WHERE a.id = a2.id) FROM a' \
+    'SELECT a.id FROM a WHERE a.id IN (SELECT a2.id FROM b b2, a a2 WHERE a.id = a2.id)' \
+    'SELECT a.id, s.c FROM a, LATERAL (SELECT count(*) c FROM b b2, a a2 WHERE a.id = a2.id) s'
+probe pr_ex5 "$(cat <<'WANT'
+ id 
+----
+  1
+  2
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     3
+  2 |     3
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     2
+  2 |     2
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     2
+  2 |     2
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     2
+  2 |     2
+(2 rows)
+
+ id | array_agg 
+----+-----------
+  1 | {5,6}
+  2 | {5,6}
+(2 rows)
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_ids varchar(50))' \
+    'CREATE TABLE b (id varchar(10) PRIMARY KEY)' \
+    'CREATE TABLE c (k int)' \
+    'INSERT INTO a VALUES (1, '\''1'\''), (2, '\''2 3'\''); INSERT INTO b VALUES ('\''1'\''), ('\''2'\''), ('\''3'\''); INSERT INTO c VALUES (5),(6)' \
+    'SELECT a.id FROM a WHERE EXISTS (SELECT 1 FROM b b2 , a a2 WHERE a2.id = 1)' \
+    'SELECT a.id, (SELECT count(*) FROM b b2, a a2 WHERE a2.id = a.id + 0) FROM a' \
+    'SELECT a.id, (SELECT count(*) FROM c, a a2 WHERE a2.id = a.id) FROM a' \
+    'SELECT a.id, (SELECT count(*) FROM c, a a2 WHERE a2.id = c.k - 4) FROM a' \
+    'SELECT a.id, (SELECT count(*) FROM c, a a2 WHERE a2.id = c.k - 4 + a.id - a.id) FROM a' \
+    'SELECT a.id, (SELECT array_agg(c.k) FROM c, a a2 WHERE a2.id = a.id) FROM a'
+probe pr_ex6 "$(cat <<'WANT'
+
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_ids varchar(50))' \
+    'CREATE TABLE c (k int)'
+probe pr_ex7 "$(cat <<'WANT'
+ count 
+-------
+     2
+(1 row)
+
+ id | count 
+----+-------
+  1 |     2
+  2 |     2
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     2
+  2 |     2
+(2 rows)
+
+ id | count 
+----+-------
+  1 |     2
+  2 |     2
+(2 rows)
+WANT
+)" \
+    'CREATE TABLE a (id int PRIMARY KEY, b_ids varchar(50))' \
+    'CREATE TABLE c (k int)' \
+    'INSERT INTO a VALUES (1, '\''1'\''), (2, '\''2 3'\''); INSERT INTO c VALUES (5),(6)' \
+    'SET enable_hashjoin = off; SET enable_mergejoin = off' \
+    'SELECT count(*) FROM c, a a2 WHERE a2.id = c.k - 4' \
+    'SELECT a.id, (SELECT count(*) FROM c, a a2 WHERE a2.id = c.k - 4 + a.id - a.id) FROM a' \
+    'SELECT a.id, (SELECT count(*) FROM c, a a2 WHERE a2.id = a.id and c.k > a.id) FROM a' \
+    'SELECT a.id, (SELECT count(*) FROM c, a a2 WHERE a2.id = a.id + c.k - c.k) FROM a'
+probe pr_ext "$(cat <<'WANT'
+           uuid_generate_v5           |           uuid_generate_v3           |               uuid_nil               |             uuid_ns_x500             
+--------------------------------------+--------------------------------------+--------------------------------------+--------------------------------------
+ 2ed6657d-e927-568b-95e1-2665a8aea6a2 | 53b14841-9895-312b-bb91-82c1f08c9edd | 00000000-0000-0000-0000-000000000000 | 6ba7b814-9dad-11d1-80b4-00c04fd430c8
+(1 row)
+
+  extname  | extnamespace | extrelocatable | extversion | extconfig | extcondition 
+-----------+--------------+----------------+------------+-----------+--------------
+ plpgsql   | pg_catalog   | f              | 1.0        |           | 
+ uuid-ossp | public       | t              | 1.1        |           | 
+(2 rows)
+
+ERROR:  extension "uuid-ossp" already exists
+NOTICE:  extension "uuid-ossp" already exists, skipping
+ERROR:  extension "pgcrypto" has no installation script nor update path for version "9.9"
+ count 
+-------
+     0
+(1 row)
+
+ extname  | extnamespace 
+----------+--------------
+ pgcrypto | ext
+(1 row)
+
+ extname 
+---------
+ plpgsql
+(1 row)
+WANT
+)" \
+    'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"' \
+    'SELECT uuid_generate_v5(uuid_ns_dns(), '\''www.example.com'\''), uuid_generate_v3(uuid_ns_url(), '\''http://x'\''), uuid_nil(), uuid_ns_x500()' \
+    'SELECT extname, extnamespace::regnamespace, extrelocatable, extversion, extconfig, extcondition FROM pg_extension ORDER BY 1' \
+    'CREATE EXTENSION "uuid-ossp"' \
+    'CREATE EXTENSION IF NOT EXISTS "uuid-ossp"' \
+    'CREATE EXTENSION pgcrypto VERSION '\''9.9'\''' \
+    'BEGIN; CREATE EXTENSION pgcrypto; ROLLBACK' \
+    'SELECT count(*) FROM pg_extension WHERE extname='\''pgcrypto'\''' \
+    'CREATE SCHEMA ext; CREATE EXTENSION pgcrypto SCHEMA ext' \
+    'SELECT extname, extnamespace::regnamespace FROM pg_extension WHERE extname='\''pgcrypto'\''' \
+    'DROP EXTENSION pgcrypto, "uuid-ossp"' \
+    'SELECT extname FROM pg_extension'
+probe pr_from "$(cat <<'WANT'
+ pg_typeof 
+-----------
+ date
+(1 row)
+
+ lower 
+-------
+ a
+(1 row)
+
+ x 
+---
+ a
+(1 row)
+
+ count | count 
+-------+-------
+     1 |     0
+(1 row)
+
+ value 
+-------
+ 1
+ "a"
+(2 rows)
+
+ value 
+-------
+ 1
+ a
+ 
+(3 rows)
+
+ a | b | c 
+---+---+---
+ 1 | x | 
+ 2 |   | t
+(2 rows)
+
+ a |     j      | m 
+---+------------+---
+ 7 | {"k": [1]} | 
+(1 row)
+
+ERROR:  a column definition list is required for functions returning "record"
+LINE 1: SELECT * FROM json_to_recordset('[{"a":1}]')
+                      ^
+ERROR:  cannot call json_to_recordset on an object
+ERROR:  invalid input syntax for type integer: "x"
+   text   |   text   
+----------+----------
+ pg_class | pg_class
+(1 row)
+WANT
+)" \
+    'SELECT pg_typeof(d)::text FROM current_date AS d' \
+    'SELECT * FROM lower('\''A'\'')' \
+    'SELECT x FROM lower('\''A'\'') x' \
+    'SELECT count(*), count(l) FROM lower(NULL) l' \
+    'SELECT elem.value FROM jsonb_array_elements('\''[1,"a"]'\'') AS elem' \
+    'SELECT * FROM json_array_elements_text('\''[1,"a",null]'\'') e' \
+    'SELECT * FROM json_to_recordset('\''[{"a":1,"b":"x"},{"a":2,"c":true}]'\'') AS t(a int, b text, c bool)' \
+    'SELECT a, j::text, m FROM jsonb_to_record('\''{"a":"7","j":{"k":[1]},"m":null}'\'') AS t(a int, j jsonb, m text)' \
+    'SELECT * FROM json_to_recordset('\''[{"a":1}]'\'')' \
+    'SELECT * FROM json_to_recordset('\''{"a":1}'\'') AS t(a int)' \
+    'SELECT * FROM json_to_recordset('\''[{"a":"x"}]'\'') AS t(a int)' \
+    'SELECT 1259::int2::regclass::text, 1259::int8::regclass::text'
+probe pr_gen "$(cat <<'WANT'
+ id | side | area | perim 
+----+------+------+-------
+  1 |   10 |  100 |    40
+  2 |    3 |    9 |    12
+(2 rows)
+
+ area 
+------
+   25
+(1 row)
+
+ERROR:  cannot insert a non-DEFAULT value into column "area"
+DETAIL:  Column "area" is a generated column.
+ id | side | area | perim 
+----+------+------+-------
+  1 |   11 |  121 |    44
+(1 row)
+
+ERROR:  column "area" can only be updated to DEFAULT
+DETAIL:  Column "area" is a generated column.
+ id | side | area | perim 
+----+------+------+-------
+  2 |    3 |    9 |    12
+(1 row)
+
+ id | side | area | perim 
+----+------+------+-------
+  2 |    9 |   81 |    36
+(1 row)
+
+ id | side | area | perim 
+----+------+------+-------
+  1 |   11 |  121 |    44
+  2 |    9 |   81 |    36
+  3 |    5 |   25 |    20
+(3 rows)
+
+ id | side | area | perim | dbl 
+----+------+------+-------+-----
+  1 |   11 |  121 |    44 |  22
+  2 |    9 |   81 |    36 |  18
+  3 |    5 |   25 |    20 |  10
+(3 rows)
+
+ pid |  g  
+-----+-----
+   5 | 105
+(1 row)
+
+ERROR:  new row for relation "ck" violates check constraint "ck_b_check"
+DETAIL:  Failing row contains (6, 12).
+WANT
+)" \
+    'CREATE TABLE sq (id int PRIMARY KEY, side int, area int GENERATED ALWAYS AS (side * side) STORED, perim int GENERATED ALWAYS AS (4 * side) STORED)' \
+    'INSERT INTO sq (id, side) VALUES (1, 10), (2, 3) RETURNING *' \
+    'INSERT INTO sq VALUES (3, 5, DEFAULT, DEFAULT) RETURNING area' \
+    'INSERT INTO sq VALUES (4, 5, 7)' \
+    'UPDATE sq SET side = side + 1 WHERE id = 1 RETURNING *' \
+    'UPDATE sq SET area = 5' \
+    'UPDATE sq SET area = DEFAULT WHERE id = 2 RETURNING *' \
+    'INSERT INTO sq (id, side) VALUES (2, 9) ON CONFLICT (id) DO UPDATE SET side = excluded.side RETURNING *' \
+    'SELECT * FROM sq ORDER BY id' \
+    'ALTER TABLE sq ADD COLUMN dbl int GENERATED ALWAYS AS (side * 2) STORED' \
+    'SELECT * FROM sq ORDER BY id' \
+    'CREATE TABLE p (id int PRIMARY KEY)' \
+    'CREATE TABLE c (pid int REFERENCES p ON UPDATE CASCADE, g int GENERATED ALWAYS AS (pid + 100) STORED)' \
+    'INSERT INTO p VALUES (1); INSERT INTO c (pid) VALUES (1)' \
+    'UPDATE p SET id = 5' \
+    'SELECT * FROM c' \
+    'CREATE TABLE ck (a int, b int GENERATED ALWAYS AS (a * 2) STORED CHECK (b < 10))' \
+    'INSERT INTO ck (a) VALUES (6)'
+probe pr_ht "$(cat <<'WANT'
+  relname   
+------------
+ test_table
+ user_tmp_v
+ user_tmp_x
+ vv
+(4 rows)
+
+  relname   
+------------
+ new_table
+ user_tmp_v
+ user_tmp_x
+(3 rows)
+WANT
+)" \
+    'CREATE TABLE test_table (id int PRIMARY KEY, data varchar(50))' \
+    'CREATE VIEW vv AS SELECT id, data FROM test_table' \
+    'CREATE TEMPORARY TABLE user_tmp_x (id int PRIMARY KEY, name varchar(50))' \
+    'create temporary view user_tmp_v as select * from user_tmp_x' \
+    'SELECT relname FROM pg_class WHERE relname IN ('\''user_tmp_x'\'','\''user_tmp_v'\'','\''test_table'\'','\''vv'\'') ORDER BY 1' \
+    'CREATE TABLE new_table (col int)' \
+    'SELECT relname FROM pg_class WHERE relname IN ('\''user_tmp_x'\'','\''user_tmp_v'\'','\''new_table'\'') ORDER BY 1' \
+    'DROP TABLE new_table' \
+    'CREATE TABLE new_table2 (col int)' \
+    'DROP TABLE new_table2'
+probe pr_iso "$(cat <<'WANT'
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+ transaction_isolation 
+-----------------------
+ read uncommitted
+(1 row)
+
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+
+ current_setting 
+-----------------
+ repeatable read
+(1 row)
+
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+ transaction_isolation 
+-----------------------
+ read committed
+(1 row)
+
+ default_transaction_isolation 
+-------------------------------
+ read committed
+(1 row)
+
+ transaction_isolation 
+-----------------------
+ repeatable read
+(1 row)
+WANT
+)" \
+    'SHOW transaction_isolation' \
+    'BEGIN ISOLATION LEVEL READ UNCOMMITTED; SHOW transaction_isolation; COMMIT' \
+    'SHOW transaction_isolation' \
+    'BEGIN ISOLATION LEVEL REPEATABLE READ; SHOW transaction_isolation; SELECT current_setting('\''transaction_isolation'\''); ROLLBACK' \
+    'SET default_transaction_isolation = '\''repeatable read'\''; SHOW transaction_isolation; BEGIN; SHOW transaction_isolation; COMMIT' \
+    'SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ COMMITTED; SHOW default_transaction_isolation; SHOW transaction_isolation'
+probe pr_js "$(cat <<'WANT'
+        v        
+-----------------
+ {"x": {"y": 1}}
+(1 row)
+
+            v            
+-------------------------
+ {"2": 1, "x": {"y": 1}}
+(1 row)
+
+        v        
+-----------------
+ [null, null, 1]
+(1 row)
+
+              v              
+-----------------------------
+ {"a": 2, "b": [{"c": "z"}]}
+(1 row)
+
+            v             
+--------------------------
+ [1, null, null, null, 9]
+(1 row)
+
+ERROR:  path element at position 1 is out of range: -9
+ERROR:  cannot replace existing key
+DETAIL:  The path assumes key is a composite object, but it is a scalar value.
+ERROR:  cannot replace existing key
+DETAIL:  The path assumes key is a composite object, but it is a scalar value.
+ERROR:  jsonb subscript in assignment must not be null
+ERROR:  subscript type numeric is not supported
+LINE 1: UPDATE j SET v[1.5] = '9' WHERE id = 5
+                       ^
+HINT:  jsonb subscript must be coercible to either integer or text.
+ v | v | jsonb | jsonb | jsonb | jsonb 
+---+---+-------+-------+-------+-------
+ 2 |   | 3     | 2     | 2     | 3
+(1 row)
+
+ERROR:  jsonb subscript does not support slices
+LINE 1: SELECT ('{"a":1}'::jsonb)[1:2]
+                                    ^
+ERROR:  cannot subscript type json because it does not support subscripting
+LINE 1: SELECT ('{"a":1}'::json)['a']
+                ^
+ERROR:  subscript type boolean is not supported
+LINE 1: SELECT ('{"a":1}'::jsonb)[true]
+                                  ^
+HINT:  jsonb subscript must be coercible to either integer or text.
+ERROR:  jsonb subscript does not support slices
+LINE 1: UPDATE j SET v[1:2] = '9' WHERE id = 3
+                         ^
+                   v                    
+----------------------------------------
+ {"a": 2, "b": [{"c": "z"}], "q": null}
+(1 row)
+
+                   v                    
+----------------------------------------
+ {"a": 2, "b": [{"c": "z"}], "q": null}
+(1 row)
+WANT
+)" \
+    'CREATE TEMP TABLE j (id int, v jsonb)' \
+    'INSERT INTO j VALUES (1, NULL), (2, '\''{"a":1}'\''), (3, '\''[1]'\''), (4, '\''5'\''), (5, '\''{"a":5}'\'')' \
+    'UPDATE j SET v['\''x'\'']['\''y'\''] = '\''1'\'' WHERE id = 1; SELECT v FROM j WHERE id = 1' \
+    'UPDATE j SET v[2] = '\''1'\'' WHERE id = 1; SELECT v FROM j WHERE id = 1' \
+    'UPDATE j SET v = NULL WHERE id = 1; UPDATE j SET v[2] = '\''1'\'' WHERE id = 1; SELECT v FROM j WHERE id = 1' \
+    'UPDATE j SET v['\''b'\'']['\''0'\'']['\''c'\''] = '\''"z"'\'', v['\''a'\''] = '\''2'\'' WHERE id = 2; SELECT v FROM j WHERE id = 2' \
+    'UPDATE j SET v[4] = '\''9'\'' WHERE id = 3; SELECT v FROM j WHERE id = 3' \
+    'UPDATE j SET v[-9] = '\''9'\'' WHERE id = 3' \
+    'UPDATE j SET v['\''a'\''] = '\''9'\'' WHERE id = 4' \
+    'UPDATE j SET v['\''a'\'']['\''b'\''] = '\''9'\'' WHERE id = 5' \
+    'UPDATE j SET v[NULL::text] = '\''9'\'' WHERE id = 5' \
+    'UPDATE j SET v[1.5] = '\''9'\'' WHERE id = 5' \
+    'SELECT v['\''a'\''], v[0], ('\''[1,2,3]'\''::jsonb)[-1], ('\''[1,2,3]'\''::jsonb)['\''1'\''], ('\''{"a":{"b":2}}'\''::jsonb)['\''a'\'']['\''b'\''], ('\''{"1":3}'\''::jsonb)[1] FROM j WHERE id = 2' \
+    'SELECT ('\''{"a":1}'\''::jsonb)[1:2]' \
+    'SELECT ('\''{"a":1}'\''::json)['\''a'\'']' \
+    'SELECT ('\''{"a":1}'\''::jsonb)[true]' \
+    'UPDATE j SET v[1:2] = '\''9'\'' WHERE id = 3' \
+    'UPDATE j SET v['\''q'\''] = '\''null'\'' WHERE id = 2; SELECT v FROM j WHERE id = 2' \
+    'UPDATE j SET v['\''q'\''] = NULL WHERE id = 2; SELECT v FROM j WHERE id = 2'
+probe pr_rec "$(cat <<'WANT'
+ array 
+-------
+     3
+(1 row)
+
+ int4 | ?column? 
+------+----------
+    3 | t
+(1 row)
+
+     array     
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+     int4      
+---------------
+ {{5,6},{8,9}}
+(1 row)
+
+     int4      
+---------------
+ {{4,5},{7,8}}
+(1 row)
+
+   int4    
+-----------
+ {{4,5,6}}
+(1 row)
+
+ int4  | int4  | int4  |   int4    
+-------+-------+-------+-----------
+ {2,3} | {1,2} | {3,4} | {1,2,3,4}
+(1 row)
+
+ ?column? | int4 
+----------+------
+ t        | {}
+(1 row)
+
+ int4 | int4  
+------+-------
+    7 | {7,8}
+(1 row)
+
+ ?column? |     text     
+----------+--------------
+ t        | {{b},{NULL}}
+(1 row)
+
+           row            
+--------------------------
+ (1,"a b",,"","x""y",2.5)
+(1 row)
+
+     row_to_json     
+---------------------
+ {"f1":1,"f2":"foo"}
+(1 row)
+
+ row_to_json  
+--------------
+ {"f1":1,    +
+  "f2":"foo"}
+(1 row)
+
+                   to_json                   
+---------------------------------------------
+ {"f1":1,"f2":[1,2],"f3":{"k": 1},"f4":null}
+(1 row)
+
+       to_jsonb       
+----------------------
+ {"f1": 1, "f2": "q"}
+(1 row)
+
+     rr     
+------------
+ (1,a,1.5)
+ (2,,2)
+ (3,"c d",)
+(3 rows)
+
+         row_to_json         
+-----------------------------
+ {"id":1,"x":"a","y":1.5}
+ {"id":2,"x":null,"y":2}
+ {"id":3,"x":"c d","y":null}
+(3 rows)
+
+    row_to_json    
+-------------------
+ {"id":1,"x":"a"}
+ {"id":2,"x":null}
+(2 rows)
+
+           json_agg            
+-------------------------------
+ [{"id":1,"x":"a","y":1.5},   +
+  {"id":2,"x":null,"y":2},    +
+  {"id":3,"x":"c d","y":null}]
+(1 row)
+
+                                            jsonb_agg                                            
+-------------------------------------------------------------------------------------------------
+ [{"x": "a", "y": 1.5, "id": 1}, {"x": null, "y": 2, "id": 2}, {"x": "c d", "y": null, "id": 3}]
+(1 row)
+
+  json_agg   
+-------------
+ [{"id":1}, +
+  {"id":2}, +
+  {"id":3}]
+(1 row)
+
+  x  
+-----
+ a
+ 
+ c d
+(3 rows)
+
+ id | row_to_json  
+----+--------------
+  1 | {"xx":"a"}
+  2 | {"xx":null}
+  3 | {"xx":"c d"}
+(3 rows)
+
+ count 
+-------
+     3
+(1 row)
+
+ ?column? 
+----------
+ f
+ f
+ f
+(3 rows)
+
+       a       |   b   
+---------------+-------
+ {{1,2},{3,4}} | {2,3}
+(1 row)
+WANT
+)" \
+    'SELECT (ARRAY[ARRAY[1,2],ARRAY[3,4]])[2][1]' \
+    'SELECT ('\''{{1,2},{3,4}}'\''::int[])[2][1], ('\''{{1,2},{3,4}}'\''::int[])[2] IS NULL' \
+    'SELECT (ARRAY[ARRAY[1,2],ARRAY[3,4]])[1:2][2]' \
+    'SELECT ('\''{{1,2,3},{4,5,6},{7,8,9}}'\''::int[])[2:3][2:3]' \
+    'SELECT ('\''{{1,2,3},{4,5,6},{7,8,9}}'\''::int[])[2:][:2]' \
+    'SELECT ('\''{{1,2,3},{4,5,6}}'\''::int[])[2:2]' \
+    'SELECT ('\''{1,2,3,4}'\''::int[])[2:3], ('\''{1,2,3,4}'\''::int[])[:2], ('\''{1,2,3,4}'\''::int[])[3:], ('\''{1,2,3,4}'\''::int[])[:]' \
+    'SELECT ('\''{1,2,3}'\''::int[])[1][1] IS NULL, ('\''{1,2,3}'\''::int[])[5:9]' \
+    'SELECT ('\''[0:2]={7,8,9}'\''::int[])[0], ('\''[0:2]={7,8,9}'\''::int[])[0:1]' \
+    'SELECT ('\''{{a,b},{c,NULL}}'\''::text[])[2][2] IS NULL, ('\''{{a,b},{c,NULL}}'\''::text[])[1:2][2:2]' \
+    'SELECT row(1,'\''a b'\'',null,'\'''\'', '\''x"y'\'', 2.5)' \
+    'SELECT row_to_json(row(1,'\''foo'\''))' \
+    'SELECT row_to_json(row(1,'\''foo'\''), true)' \
+    'SELECT to_json(row(1, ARRAY[1,2], '\''{"k":1}'\''::jsonb, NULL::text))' \
+    'SELECT to_jsonb(row(1, '\''q'\''))' \
+    'CREATE TABLE rr (id int PRIMARY KEY, x text, y numeric)' \
+    'INSERT INTO rr VALUES (1,'\''a'\'',1.5),(2,NULL,2),(3,'\''c d'\'',NULL)' \
+    'SELECT rr FROM rr ORDER BY id' \
+    'SELECT row_to_json(rr) FROM rr ORDER BY id' \
+    'SELECT row_to_json(q) FROM (SELECT id, x FROM rr WHERE id < 3 ORDER BY id) q' \
+    'SELECT json_agg(rr ORDER BY id) FROM rr' \
+    'SELECT jsonb_agg(t ORDER BY t.id) FROM rr t' \
+    'SELECT json_agg(t.*) FROM (SELECT id FROM rr ORDER BY id) t' \
+    'SELECT (rr).x FROM rr ORDER BY id' \
+    'SELECT id, (SELECT row_to_json(s) FROM (SELECT rr.x AS xx) s) FROM rr ORDER BY id' \
+    'SELECT count(rr) FROM rr' \
+    'SELECT rr IS NULL FROM rr ORDER BY id' \
+    'CREATE VIEW rv AS SELECT ('\''{{1,2},{3,4}}'\''::int[])[1:2][2] AS a, ('\''{1,2,3}'\''::int[])[2:] AS b' \
+    'SELECT * FROM rv'
+probe pr_refl "$(cat <<'WANT'
+       conname       |             pg_get_constraintdef             
+---------------------+----------------------------------------------
+ referer_id_not_null | NOT NULL id
+ referer_pkey        | PRIMARY KEY (id)
+ referer_ref_fkey    | FOREIGN KEY (ref) REFERENCES ts2.subject(id)
+(3 rows)
+
+     relname     | relpersistence | pg_table_is_visible | ?column? 
+-----------------+----------------+---------------------+----------
+ some_temp_table | t              | t                   | t
+(1 row)
+
+                                 pg_get_indexdef                                  |                             pg_get_indexdef                             
+----------------------------------------------------------------------------------+-------------------------------------------------------------------------
+ CREATE INDEX idx2 ON public.party USING btree (name DESC, aname DESC NULLS LAST) | CREATE INDEX idx3 ON public.party USING btree (name NULLS FIRST, aname)
+(1 row)
+
+ indoption 
+-----------
+ 3 1
+ 2 0
+(2 rows)
+
+     conname      | obj_description 
+------------------+-----------------
+ ch_1             | ch comment
+ foo_id_not_null  | 
+ foo_id_value_key | 
+ foo_pk           | pk comment
+(4 rows)
+
+            pg_get_expr             
+------------------------------------
+ nextval('foobar_id_seq'::regclass)
+(1 row)
+
+   reloptions    
+-----------------
+ {fillfactor=50}
+(1 row)
+
+ attname |        format_type        
+---------+---------------------------
+ a       | interval day to second(3)
+ b       | interval(6)
+ c       | interval year
+(3 rows)
+
+                                        pg_get_constraintdef                                         
+-----------------------------------------------------------------------------------------------------
+ FOREIGN KEY (tid, fk_id_del_set_null) REFERENCES fk2(id, x) ON DELETE SET NULL (fk_id_del_set_null)
+(1 row)
+WANT
+)" \
+    'CREATE SCHEMA ts1; CREATE SCHEMA ts2' \
+    'CREATE TABLE ts2.subject (id int PRIMARY KEY)' \
+    'CREATE TABLE ts1.referer (id int PRIMARY KEY, ref int REFERENCES ts2.subject(id))' \
+    'SELECT conname, pg_get_constraintdef(oid, true) FROM pg_constraint WHERE conrelid = '\''ts1.referer'\''::regclass ORDER BY 1' \
+    'CREATE TEMP TABLE some_temp_table (id int PRIMARY KEY, name varchar(50))' \
+    'SELECT relname, relpersistence, pg_table_is_visible(c.oid), n.nspname LIKE '\''pg_temp%'\'' FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE relname = '\''some_temp_table'\''' \
+    'CREATE TABLE party (id varchar(10) NOT NULL, name varchar(20), aname varchar(20))' \
+    'CREATE INDEX idx2 ON party (name DESC NULLS FIRST, aname DESC NULLS LAST)' \
+    'CREATE INDEX idx3 ON party (name ASC NULLS FIRST, aname ASC NULLS LAST)' \
+    'SELECT pg_get_indexdef('\''idx2'\''::regclass), pg_get_indexdef('\''idx3'\''::regclass)' \
+    'SELECT indoption FROM pg_index WHERE indexrelid IN ('\''idx2'\''::regclass, '\''idx3'\''::regclass) ORDER BY indexrelid' \
+    'CREATE TABLE foo (id int, value int, CONSTRAINT foo_pk PRIMARY KEY (id), CONSTRAINT ch_1 CHECK (id > 0), UNIQUE (id) INCLUDE (value))' \
+    'COMMENT ON CONSTRAINT foo_pk ON foo IS '\''pk comment'\''' \
+    'COMMENT ON CONSTRAINT ch_1 ON foo IS '\''ch comment'\''' \
+    'SELECT conname, obj_description(oid, '\''pg_constraint'\'') FROM pg_constraint WHERE conrelid = '\''foo'\''::regclass ORDER BY 1' \
+    'CREATE TABLE t (id serial PRIMARY KEY)' \
+    'ALTER SEQUENCE t_id_seq RENAME TO foobar_id_seq' \
+    'SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = '\''t'\''::regclass' \
+    'CREATE TABLE fk2 (id int, x int, PRIMARY KEY (id, x))' \
+    'CREATE TABLE fk (id int PRIMARY KEY, tid int, fk_id_del_set_null int, FOREIGN KEY (tid, fk_id_del_set_null) REFERENCES fk2 (id, x) ON DELETE SET NULL (fk_id_del_set_null))' \
+    'CREATE INDEX idxs ON party (id) WITH (fillfactor = 50)' \
+    'SELECT reloptions FROM pg_class WHERE relname = '\''idxs'\''' \
+    'CREATE TABLE ival (a interval DAY TO SECOND(3), b interval(6), c interval YEAR)' \
+    'SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = '\''ival'\''::regclass AND attnum > 0 ORDER BY attnum' \
+    'SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '\''fk'\''::regclass AND contype = '\''f'\'''
+probe pr_refl2 "$(cat <<'WANT'
+     conname     | description |   classoid    | objsubid 
+-----------------+-------------+---------------+----------
+ fk_1            | fk comment  | pg_constraint |        0
+ foo_id_not_null |             |               |         
+ foo_pk          | pk comment  | pg_constraint |        0
+ un_1            | un comment  | pg_constraint |        0
+(4 rows)
+
+ conname | attnum | ord | indnkeyatts | description 
+---------+--------+-----+-------------+-------------
+ foo_pk  |      1 |   0 |           1 | pk comment
+(1 row)
+
+ id 
+----
+  1
+(1 row)
+
+ERROR:  cannot move an owned sequence into another schema
+DETAIL:  Sequence "foobar_id_seq" is linked to table "t".
+            pg_get_expr             
+------------------------------------
+ nextval('foobar_id_seq'::regclass)
+(1 row)
+
+ id | a | b 
+----+---+---
+  1 | 1 |  
+(1 row)
+
+ id | a | b 
+----+---+---
+  1 | 1 | 8
+  2 | 2 | 2
+(2 rows)
+
+ id | a | b 
+----+---+---
+  1 | 1 | 8
+  2 | 7 | 8
+(2 rows)
+
+ERROR:  column "b" referenced in ON DELETE SET action must be part of foreign key
+                                 pg_get_constraintdef                                  | confdelsetcols 
+---------------------------------------------------------------------------------------+----------------
+ FOREIGN KEY (a, b) REFERENCES p(a, b) ON DELETE SET NULL (b)                          | {3}
+ FOREIGN KEY (a, b) REFERENCES p(a, b) ON UPDATE SET DEFAULT ON DELETE SET DEFAULT (b) | {3}
+ FOREIGN KEY (a, b) REFERENCES p(a, b) ON DELETE SET NULL (b, a)                       | {3,2}
+(3 rows)
+
+ERROR:  value 5 out of bounds for option "fillfactor"
+DETAIL:  Valid values are between "10" and "100".
+ERROR:  invalid value for integer option "fillfactor": x
+ERROR:  unrecognized parameter "foo"
+              reloptions               
+---------------------------------------
+ {deduplicate_items=off,fillfactor=80}
+(1 row)
+
+   reloptions    
+-----------------
+ {fillfactor=80}
+(1 row)
+
+ indexrelid  
+-------------
+ inc_a_b_key
+ inc_b_a_idx
+(2 rows)
+WANT
+)" \
+    'CREATE TABLE foo (id int, foo_id int, CONSTRAINT foo_pk PRIMARY KEY (id), CONSTRAINT un_1 UNIQUE (id, foo_id), CONSTRAINT fk_1 FOREIGN KEY (foo_id) REFERENCES foo (id))' \
+    'COMMENT ON CONSTRAINT foo_pk ON foo IS '\''pk comment'\''' \
+    'COMMENT ON CONSTRAINT un_1 ON foo IS '\''un comment'\''' \
+    'COMMENT ON CONSTRAINT fk_1 ON foo IS '\''fk comment'\''' \
+    'SELECT c.conname, d.description, d.classoid::regclass, d.objsubid FROM pg_constraint c LEFT JOIN pg_description d ON d.objoid = c.oid WHERE c.conrelid = '\''foo'\''::regclass ORDER BY 1' \
+    'SELECT c.conname, unnest(i.indkey) AS attnum, generate_subscripts(i.indkey, 1) AS ord, i.indnkeyatts, d.description FROM pg_constraint c JOIN pg_index i ON c.conindid = i.indexrelid LEFT JOIN pg_description d ON d.objoid = c.oid WHERE c.contype = '\''p'\'' AND c.conrelid IN ('\''foo'\''::regclass)' \
+    'CREATE TABLE t (id serial PRIMARY KEY)' \
+    'ALTER SEQUENCE t_id_seq RENAME TO foobar_id_seq' \
+    'INSERT INTO t DEFAULT VALUES' \
+    'SELECT * FROM t' \
+    'CREATE SCHEMA s9; ALTER SEQUENCE foobar_id_seq SET SCHEMA s9' \
+    'INSERT INTO t DEFAULT VALUES' \
+    'SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = '\''t'\''::regclass' \
+    'CREATE TABLE p (a int, b int, PRIMARY KEY (a, b))' \
+    'CREATE TABLE c (id int PRIMARY KEY, a int DEFAULT 7, b int DEFAULT 8, FOREIGN KEY (a, b) REFERENCES p ON DELETE SET NULL (b))' \
+    'CREATE TABLE c2 (id int PRIMARY KEY, a int DEFAULT 7, b int DEFAULT 8, FOREIGN KEY (a, b) REFERENCES p ON DELETE SET DEFAULT (b) ON UPDATE SET DEFAULT)' \
+    'INSERT INTO p VALUES (1, 1), (1, 8), (7, 8), (2, 2)' \
+    'INSERT INTO c VALUES (1, 1, 1)' \
+    'INSERT INTO c2 VALUES (1, 1, 1), (2, 2, 2)' \
+    'DELETE FROM p WHERE a = 1 AND b = 1' \
+    'SELECT * FROM c' \
+    'SELECT * FROM c2 ORDER BY id' \
+    'UPDATE p SET a = 3 WHERE a = 2' \
+    'SELECT * FROM c2 ORDER BY id' \
+    'CREATE TABLE c3 (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a) REFERENCES p (a) ON DELETE SET NULL (b))' \
+    'CREATE TABLE c4 (id int PRIMARY KEY, a int, b int, FOREIGN KEY (a, b) REFERENCES p ON DELETE SET NULL (b, a))' \
+    'SELECT pg_get_constraintdef(oid), confdelsetcols FROM pg_constraint WHERE conrelid IN ('\''c'\''::regclass, '\''c2'\''::regclass, '\''c4'\''::regclass) AND contype = '\''f'\'' ORDER BY conrelid' \
+    'CREATE INDEX ff ON p (a) WITH (fillfactor = 5)' \
+    'CREATE INDEX ff ON p (a) WITH (fillfactor = '\''x'\'')' \
+    'CREATE INDEX ff ON p (a) WITH (foo = 1)' \
+    'CREATE INDEX ff ON p (a) WITH (fillfactor = 70, deduplicate_items = off)' \
+    'ALTER INDEX ff SET (fillfactor = 80)' \
+    'SELECT reloptions FROM pg_class WHERE relname = '\''ff'\''' \
+    'ALTER INDEX ff RESET (deduplicate_items)' \
+    'SELECT reloptions FROM pg_class WHERE relname = '\''ff'\''' \
+    'CREATE TABLE inc (a int, b int, UNIQUE (a) INCLUDE (b)); CREATE INDEX ON inc (b) INCLUDE (a)' \
+    'SELECT indexrelid::regclass FROM pg_index WHERE indrelid = '\''inc'\''::regclass ORDER BY 1::text'
+probe pr_schema "$(cat <<'WANT'
+ nextval | nextval 
+---------+---------
+     100 |     105
+(1 row)
+WANT
+)" \
+    'CREATE TYPE mood AS ENUM ('\''sad'\'', '\''ok'\'', '\''happy'\'')' \
+    'CREATE TABLE author (id serial PRIMARY KEY, name text NOT NULL UNIQUE, born date, mood mood DEFAULT '\''ok'\'')' \
+    'CREATE TABLE book (
+    id bigint GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+    author_id int NOT NULL REFERENCES author (id) ON DELETE CASCADE,
+    title varchar(200) NOT NULL,
+    price numeric(8,2) CHECK (price >= 0),
+    tags text[],
+    meta jsonb,
+    added timestamptz NOT NULL DEFAULT '\''2026-01-01 00:00:00+00'\'')' \
+    'CREATE INDEX book_title ON book (title)' \
+    'CREATE UNIQUE INDEX book_author_title ON book (author_id, title)' \
+    'CREATE VIEW cheap AS SELECT id, title, price FROM book WHERE price < 10' \
+    'CREATE SEQUENCE ticket START 100 INCREMENT 5' \
+    'COMMENT ON TABLE book IS '\''the books'\''' \
+    'INSERT INTO author (name, born, mood) VALUES ('\''Ada'\'', '\''1815-12-10'\'', '\''happy'\''), ('\''Grace'\'', '\''1906-12-09'\'', NULL), ('\''O'\'''\''Brien'\'', NULL, '\''sad'\'')' \
+    'INSERT INTO book (author_id, title, price, tags, meta)
+    SELECT 1 + g % 3, '\''title '\'' || g, (g % 40) * 0.75, ARRAY['\''t'\'' || g % 5, '\''x'\''], ('\''{"n": '\'' || g || '\'', "s": "a\tb"}'\'')::jsonb
+    FROM generate_series(1, 500) g' \
+    'INSERT INTO book (author_id, title, price) VALUES (2, E'\''line\nbreak and \\ backslash'\'', NULL)' \
+    'SELECT nextval('\''ticket'\''), nextval('\''ticket'\'')'
+probe pr_seqn "$(cat <<'WANT'
+NOTICE:  identifier "tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1" will be truncated to "tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1"
+                             relname                             
+-----------------------------------------------------------------
+ tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1t_abc_seq
+ tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1_q_key
+ tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1t_pkey
+ tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1
+(4 rows)
+
+NOTICE:  identifier "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" will be truncated to "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+NOTICE:  identifier "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" will be truncated to "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                             relname                             
+-----------------------------------------------------------------
+ xx
+ xx_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa_seq
+ xx_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb_key
+(3 rows)
+WANT
+)" \
+    'CREATE TABLE "tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1tb1" (abc serial PRIMARY KEY, q text, UNIQUE (q))' \
+    'SELECT relname FROM pg_class WHERE relname LIKE '\''tb1%'\'' ORDER BY 1' \
+    'CREATE TABLE xx (aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa serial, bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb int UNIQUE)' \
+    'SELECT relname FROM pg_class WHERE relname LIKE '\''xx%'\'' ORDER BY 1'
+probe pr_types "$(cat <<'WANT'
+   text    |    text    |   text    |  text   | text  |  text  
+-----------+------------+-----------+---------+-------+--------
+ $1,234.57 | -$1,234.50 | $1,234.56 | -$12.34 | $1.01 | -$1.01
+(1 row)
+
+ text  |  text  | text  | text  | text  | ?column? | text  
+-------+--------+-------+-------+-------+----------+-------
+ $3.50 | -$2.00 | $3.00 | $6.00 | $2.50 |      2.5 | $3.33
+(1 row)
+
+ text  | text  | numeric | numeric 
+-------+-------+---------+---------
+ $5.00 | $5.68 |    5.50 |   -0.07
+(1 row)
+
+  sum  |  min   |  max  
+-------+--------+-------
+ $0.50 | -$3.00 | $2.50
+(1 row)
+
+     array     | ?column? |     text      
+---------------+----------+---------------
+ {$1.00,$2.50} | t        | {$2.00,$3.00}
+(1 row)
+
+       text        |       text        |       text        |       text        |       text        
+-------------------+-------------------+-------------------+-------------------+-------------------
+ 08:00:2b:01:02:03 | 08:00:2b:01:02:03 | 08:00:2b:01:02:03 | 08:00:2b:01:02:03 | 08:00:2b:01:02:03
+(1 row)
+
+          text           |          text           |          text           |       trunc       |       text        
+-------------------------+-------------------------+-------------------------+-------------------+-------------------
+ 08:00:2b:01:02:03:04:05 | 08:00:2b:ff:fe:01:02:03 | 08:00:2b:01:02:03:04:05 | 08:00:2b:00:00:00 | 08:00:2b:01:02:03
+(1 row)
+
+ ?column? |       text        |       text        
+----------+-------------------+-------------------
+ t        | f7:ff:d4:fe:fd:fc | 0f:00:0b:01:02:03
+(1 row)
+
+ERROR:  invalid input syntax for type macaddr: "zz"
+LINE 1: SELECT 'zz'::macaddr
+               ^
+ERROR:  macaddr8 data out of range to convert to macaddr
+HINT:  Only addresses that have FF and FE as values in the 4th and 5th bytes from the left, for example xx:xx:xx:ff:fe:xx:xx:xx, are eligible to be converted from macaddr8 to macaddr.
+ text | text | text | text |   text   |   text   
+------+------+------+------+----------+----------
+ 1    | 101  | 1010 | 101  | 00011111 | 00011111
+(1 row)
+
+ text  | text | text | text | text | text 
+-------+------+------+------+------+------
+ 10111 | 1000 | 0110 | 0011 | 1000 | 0011
+(1 row)
+
+ length | text | text | int4 | get_bit | set_bit | substring | position | bit_count | octet_length 
+--------+------+------+------+---------+---------+-----------+----------+-----------+--------------
+      5 | 0101 | 111  |    5 |       1 | 1101    | 101       |        3 |         3 |            2
+(1 row)
+
+ ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+----------+----------+----------+----------
+ t        | t        | t        | t        | f
+(1 row)
+
+ERROR:  cannot AND bit strings of different sizes
+ERROR:  "2" is not a valid binary digit
+LINE 1: SELECT B'12'
+               ^
+    text     |        text        |    text     |       text        
+-------------+--------------------+-------------+-------------------
+ 12:34:56+02 | 12:34:56.789-05:30 | 12:34:56+00 | 12:34:56+05:30:15
+(1 row)
+
+ ?column? | ?column? |   text   |    text     |    text     
+----------+----------+----------+-------------+-------------
+ f        | t        | 12:00:00 | 12:00:00+00 | 12:00:00+00
+(1 row)
+
+    text     |    text     |    text     |          text          |      pg_typeof      
+-------------+-------------+-------------+------------------------+---------------------
+ 13:00:00+01 | 00:30:00+01 | 23:00:00+01 | 2020-01-01 11:00:00+00 | time with time zone
+(1 row)
+
+ERROR:  invalid input syntax for type time with time zone: "x"
+LINE 1: SELECT 'x'::timetz
+               ^
+ERROR:  bit string length 2 does not match type bit(3)
+ERROR:  bit string too long for type bit varying(2)
+ id |   m    |         a         |           a8            | b | b3  |  v   | v2 |       t       |     t0      
+----+--------+-------------------+-------------------------+---+-----+------+----+---------------+-------------
+  1 | $12.50 | 08:00:2b:01:02:03 | 08:00:2b:01:02:03:04:05 | 1 | 101 | 1111 | 11 | 12:00:00.6+01 | 12:00:01+01
+  4 | $3.00  |                   |                         |   | 011 |      |    | 11:00:00+00   | 
+  5 | -$1.00 |                   |                         |   | 111 |      |    | 13:00:00+02   | 
+(3 rows)
+
+ id 
+----
+  4
+  1
+  5
+(3 rows)
+
+ id 
+----
+  1
+  4
+  5
+(3 rows)
+
+      format_type       
+------------------------
+ money
+ macaddr
+ macaddr8
+ bit(1)
+ bit(3)
+ bit varying
+ bit varying(2)
+ time with time zone
+ time(0) with time zone
+(9 rows)
+
+      data_type      
+---------------------
+ money
+ macaddr
+ macaddr8
+ bit
+ bit
+ bit varying
+ bit varying
+ time with time zone
+ time with time zone
+(9 rows)
+WANT
+)" \
+    'SELECT '\''1234.567'\''::money::text, '\''-1234.5'\''::money::text, '\''$1,234.56'\''::money::text, '\''(12.34)'\''::money::text, '\''1.005'\''::money::text, '\''-1.005'\''::money::text' \
+    'SELECT ('\''1'\''::money + '\''2.50'\''::money)::text, ('\''5'\''::money - '\''7'\''::money)::text, ('\''2'\''::money * 1.5)::text, (3 * '\''2'\''::money)::text, ('\''10'\''::money / 4)::text, '\''10'\''::money / '\''4'\''::money, ('\''10'\''::money / 3.0::float8)::text' \
+    'SELECT 5::money::text, 5.678::numeric::money::text, '\''5.5'\''::money::numeric, '\''-0.07'\''::money::numeric' \
+    'SELECT sum(x)::text, min(x)::text, max(x)::text FROM (VALUES ('\''1'\''::money), ('\''2.5'\''), ('\''-3'\'')) v(x)' \
+    'SELECT ARRAY['\''1'\''::money, '\''2.5'\'']::text, '\''{1,"$2.50"}'\''::money[] @> ARRAY['\''2.5'\''::money], ('\''{1,2,3}'\''::money[])[2:3]::text' \
+    'SELECT '\''08:00:2b:01:02:03'\''::macaddr::text, '\''08-00-2b-01-02-03'\''::macaddr::text, '\''08002b:010203'\''::macaddr::text, '\''0800.2b01.0203'\''::macaddr::text, '\''08002b010203'\''::macaddr::text' \
+    'SELECT '\''08:00:2B:01:02:03:04:05'\''::macaddr8::text, '\''08:00:2b:01:02:03'\''::macaddr8::text, '\''0800.2b01.0203.0405'\''::macaddr8::text, trunc('\''08:00:2b:01:02:03'\''::macaddr)::text, '\''08:00:2b:ff:fe:01:02:03'\''::macaddr8::macaddr::text' \
+    'SELECT '\''08:00:2b:01:02:03'\''::macaddr < '\''08:00:2b:01:02:04'\''::macaddr, (~'\''08:00:2b:01:02:03'\''::macaddr)::text, ('\''ff:00:2b:01:02:03'\''::macaddr & '\''0f:0f:0f:0f:0f:0f'\''::macaddr)::text' \
+    'SELECT '\''zz'\''::macaddr' \
+    'SELECT '\''08:00:2b:01:02:03:04:05'\''::macaddr8::macaddr' \
+    'SELECT '\''101'\''::bit::text, '\''101'\''::varbit::text, B'\''101'\''::bit(4)::text, B'\''10101'\''::bit(3)::text, x'\''1F'\''::bit(8)::text, '\''x1F'\''::varbit::text' \
+    'SELECT (B'\''101'\'' || B'\''11'\'')::text, (B'\''1100'\'' & B'\''1010'\'')::text, (B'\''1100'\'' # B'\''1010'\'')::text, (~B'\''1100'\'')::text, (B'\''1100'\'' << 1)::text, (B'\''1100'\'' >> 2)::text' \
+    'SELECT length(B'\''10101'\''), 5::bit(4)::text, (-1)::bit(3)::text, B'\''0101'\''::int4, get_bit(B'\''0101'\'', 1), set_bit(B'\''0101'\'', 0, 1)::text, substring(B'\''110101'\'' from 2 for 3)::text, position(B'\''01'\'' in B'\''11010'\''), bit_count(B'\''1101'\''), octet_length(B'\''110101101'\'')' \
+    'SELECT B'\''1'\'' < B'\''10'\'', B'\''1'\'' < B'\''100000000'\'', B'\''0'\'' < B'\''00'\'', B'\''11'\'' > B'\''1'\'', B'\''100000000'\'' > B'\''10000000000000000000000000000000000000000000000000'\''' \
+    'SELECT B'\''1100'\'' & B'\''10'\''' \
+    'SELECT B'\''12'\''' \
+    'SELECT '\''12:34:56+02'\''::timetz::text, '\''12:34:56.789-05:30'\''::timetz::text, '\''12:34:56'\''::timetz::text, '\''12:34:56+05:30:15'\''::timetz::text' \
+    'SELECT '\''12:00+01'\''::timetz = '\''11:00+00'\''::timetz, '\''12:00+01'\''::timetz < '\''11:00+00'\''::timetz, '\''12:00+01'\''::timetz::time::text, '\''12:00'\''::time::timetz::text, '\''2020-01-01 12:00+00'\''::timestamptz::timetz::text' \
+    'SELECT ('\''12:00+01'\''::timetz + '\''1 hour'\''::interval)::text, ('\''23:30+01'\''::timetz + '\''1 hour'\''::interval)::text, ('\''12:00+01'\''::timetz - '\''13 hours'\''::interval)::text, (date '\''2020-01-01'\'' + '\''12:00+01'\''::timetz)::text, pg_typeof(current_time)::text' \
+    'SELECT '\''x'\''::timetz' \
+    'CREATE TABLE ty (id int PRIMARY KEY, m money, a macaddr, a8 macaddr8, b bit, b3 bit(3), v varbit, v2 varbit(2), t timetz, t0 timetz(0))' \
+    'INSERT INTO ty VALUES (1, '\''12.5'\'', '\''08:00:2b:01:02:03'\'', '\''08:00:2b:01:02:03:04:05'\'', '\''1'\'', '\''101'\'', '\''1111'\'', '\''11'\'', '\''12:00:00.6+01'\'', '\''12:00:00.6+01'\'')' \
+    'INSERT INTO ty (id, b3) VALUES (2, '\''10'\'')' \
+    'INSERT INTO ty (id, v2) VALUES (3, '\''101'\'')' \
+    'INSERT INTO ty (id, m, b3, t) VALUES (4, 3, B'\''011'\'', '\''11:00+00'\''), (5, '\''-1'\'', B'\''111'\'', '\''13:00+02'\'')' \
+    'SELECT id, m::text, a::text, a8::text, b::text, b3::text, v::text, v2::text, t::text, t0::text FROM ty ORDER BY id' \
+    'SELECT id FROM ty WHERE b3 IS NOT NULL ORDER BY b3, id' \
+    'SELECT id FROM ty WHERE t IS NOT NULL ORDER BY t DESC, id' \
+    'SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = '\''ty'\''::regclass AND attnum > 1 ORDER BY attnum' \
+    'SELECT data_type FROM information_schema.columns WHERE table_name = '\''ty'\'' AND column_name <> '\''id'\'' ORDER BY ordinal_position'
+probe pr_uv "$(cat <<'WANT'
+ id | a  | b | c  
+----+----+---+----
+  1 | x  | 1 | 10
+  2 | y! | 2 | 20
+  4 | w! | 7 |   
+(3 rows)
+
+ERROR:  cannot update column "ua" of view "v2"
+DETAIL:  View columns that are not columns of their base relation are not updatable.
+ k | ua | b 
+---+----+---
+ 5 |    | 5
+(1 row)
+
+ERROR:  cannot insert into view "v3"
+DETAIL:  Views containing GROUP BY are not automatically updatable.
+HINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.
+ERROR:  new row violates check option for view "vc"
+DETAIL:  Failing row contains (6, n, 0, null).
+ERROR:  new row violates check option for view "vc"
+DETAIL:  Failing row contains (2, y!, 0, 20).
+ table_name | is_updatable | is_insertable_into 
+------------+--------------+--------------------
+ v1         | YES          | YES
+ v2         | YES          | YES
+ v3         | NO           | NO
+ vc         | YES          | YES
+(4 rows)
+
+ table_name | column_name | is_updatable 
+------------+-------------+--------------
+ v2         | k           | YES
+ v2         | ua          | NO
+ v2         | b           | YES
+(3 rows)
+
+ pg_relation_is_updatable | pg_relation_is_updatable | pg_column_is_updatable 
+--------------------------+--------------------------+------------------------
+                       28 |                        0 | f
+(1 row)
+
+ id | a  | b | c  
+----+----+---+----
+  1 | x  | 9 | 10
+  2 | y! | 2 | 20
+  4 | w! | 7 |   
+  5 |    | 5 |   
+  6 | n  | 6 |   
+(5 rows)
+
+ id | a  |  b  
+----+----+-----
+  2 | y! | 102
+(1 row)
+
+ id | a  |  b  | c  
+----+----+-----+----
+  1 | x  |   9 | 10
+  2 | y! | 102 | 20
+  4 | w! |   7 |   
+  5 |    |   5 |   
+  6 | n  |   6 |   
+(5 rows)
+WANT
+)" \
+    'CREATE TABLE base (id int PRIMARY KEY, a text, b int DEFAULT 7, c int)' \
+    'INSERT INTO base VALUES (1, '\''x'\'', 1, 10), (2, '\''y'\'', 2, 20), (3, '\''z'\'', 3, 30)' \
+    'CREATE VIEW v1 AS SELECT id, a, b FROM base WHERE b > 1' \
+    'CREATE VIEW v2 AS SELECT id AS k, upper(a) AS ua, b FROM base' \
+    'CREATE VIEW v3 AS SELECT b, count(*) FROM base GROUP BY b' \
+    'CREATE VIEW vc AS SELECT id, a, b FROM base WHERE b > 1 WITH CHECK OPTION' \
+    'INSERT INTO v1 (id, a) VALUES (4, '\''w'\'')' \
+    'UPDATE v1 SET a = a || '\''!'\'' WHERE id >= 2' \
+    'DELETE FROM v1 WHERE id = 3' \
+    'SELECT * FROM base ORDER BY id' \
+    'UPDATE v2 SET b = 9 WHERE k = 1' \
+    'UPDATE v2 SET ua = '\''q'\''' \
+    'INSERT INTO v2 (k, b) VALUES (5, 5) RETURNING *' \
+    'INSERT INTO v3 VALUES (1, 1)' \
+    'INSERT INTO vc VALUES (6, '\''n'\'', 0)' \
+    'UPDATE vc SET b = 0 WHERE id = 2' \
+    'INSERT INTO vc VALUES (6, '\''n'\'', 6)' \
+    'SELECT table_name, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = '\''public'\'' ORDER BY 1' \
+    'SELECT table_name, column_name, is_updatable FROM information_schema.columns WHERE table_name IN ('\''v2'\'') ORDER BY ordinal_position' \
+    'SELECT pg_relation_is_updatable('\''v1'\''::regclass, false), pg_relation_is_updatable('\''v3'\''::regclass, false), pg_column_is_updatable('\''v2'\''::regclass, 2::smallint, false)' \
+    'SELECT * FROM base ORDER BY id' \
+    'CREATE VIEW vv AS SELECT * FROM v1 WHERE id < 100' \
+    'UPDATE vv SET b = b + 100 WHERE id = 2 RETURNING *' \
+    'SELECT * FROM base ORDER BY id'
+probe pr_uv2 "$(cat <<'WANT'
+ERROR:  WITH CHECK OPTION is supported only on automatically updatable views
+HINT:  Views containing GROUP BY are not automatically updatable.
+ERROR:  WITH CHECK OPTION is supported only on automatically updatable views
+HINT:  Views containing DISTINCT are not automatically updatable.
+ERROR:  new row violates check option for view "lo"
+DETAIL:  Failing row contains (11, 5, dflt, 5).
+ERROR:  new row violates check option for view "hi_local"
+DETAIL:  Failing row contains (12, 500, dflt, 5).
+ id | a  
+----+----
+ 13 | 50
+(1 row)
+
+ k | val |  ren  
+---+-----+-------
+ 1 |   2 | (1,2)
+(1 row)
+
+ERROR:  column "hidden" of relation "ren" does not exist
+LINE 1: UPDATE ren SET hidden = 1
+                       ^
+ERROR:  column "hidden" does not exist
+LINE 1: SELECT hidden FROM ren
+               ^
+ id | a  |   b    | note 
+----+----+--------+------
+  2 | 20 | twox   | x
+  3 | 30 | threey | y
+(2 rows)
+
+ id | a  |   b    
+----+----+--------
+  3 | 30 | threey
+(1 row)
+
+ id | n | a  
+----+---+----
+  2 | 1 | 21
+(1 row)
+
+ERROR:  cannot update column "n" of view "sub"
+DETAIL:  View columns that are not columns of their base relation are not updatable.
+ id | n | a  
+----+---+----
+ 20 | 0 | 20
+(1 row)
+
+ERROR:  null value in column "id" of relation "t" violates not-null constraint
+DETAIL:  Failing row contains (null, null, dflt, 5).
+ id | a |  b   
+----+---+------
+ 30 |   | dflt
+(1 row)
+
+ id | a  |  b   | hidden 
+----+----+------+--------
+  1 |  2 | one  |      0
+  2 | 42 | pair |      0
+ 10 |  5 | dflt |      5
+ 13 | 50 | dflt |      5
+ 20 | 20 | dflt |      5
+ 30 |    | dflt |      5
+(6 rows)
+
+ table_name | check_option | is_updatable | is_insertable_into 
+------------+--------------+--------------+--------------------
+ hi_casc    | CASCADED     | YES          | YES
+ hi_local   | LOCAL        | YES          | YES
+ lo         | NONE         | YES          | YES
+ ren        | NONE         | YES          | YES
+ sub        | NONE         | YES          | YES
+(5 rows)
+
+ column_name | is_updatable 
+-------------+--------------
+ id          | YES
+ n           | NO
+ a           | YES
+(3 rows)
+
+             QUERY PLAN             
+------------------------------------
+ Update on t
+   ->  Index Scan using t_pkey on t
+         Index Cond: (id = 2)
+         Filter: (a > 10)
+(4 rows)
+WANT
+)" \
+    'CREATE TABLE t (id int PRIMARY KEY, a int, b text DEFAULT '\''dflt'\'', hidden int DEFAULT 5)' \
+    'CREATE TABLE o (id int, note text)' \
+    'INSERT INTO t VALUES (1, 1, '\''one'\'', 0), (2, 20, '\''two'\'', 0), (3, 30, '\''three'\'', 0)' \
+    'INSERT INTO o VALUES (2, '\''x'\''), (3, '\''y'\'')' \
+    'CREATE VIEW lo AS SELECT id, a, b FROM t WHERE a > 10' \
+    'CREATE VIEW hi_local AS SELECT id, a FROM lo WHERE a < 100 WITH LOCAL CHECK OPTION' \
+    'CREATE VIEW hi_casc AS SELECT id, a FROM lo WHERE a < 100 WITH CASCADED CHECK OPTION' \
+    'CREATE VIEW ren (k, val) AS SELECT id, a FROM t' \
+    'CREATE VIEW sub AS SELECT id, (SELECT count(*) FROM o WHERE o.id = t.id) AS n, a FROM t' \
+    'CREATE VIEW bad WITH (check_option = local) AS SELECT a, count(*) FROM t GROUP BY a' \
+    'CREATE VIEW bad2 AS SELECT DISTINCT a FROM t WITH CHECK OPTION' \
+    'INSERT INTO hi_local VALUES (10, 5)' \
+    'INSERT INTO hi_casc VALUES (11, 5)' \
+    'INSERT INTO hi_local VALUES (12, 500)' \
+    'INSERT INTO hi_casc VALUES (13, 50) RETURNING *' \
+    'UPDATE ren SET val = val + 1 WHERE k = 1 RETURNING k, val, ren' \
+    'UPDATE ren SET hidden = 1' \
+    'SELECT hidden FROM ren' \
+    'UPDATE lo SET b = lo.b || o.note FROM o WHERE o.id = lo.id RETURNING lo.*, o.note' \
+    'DELETE FROM lo WHERE id = 3 RETURNING *' \
+    'UPDATE sub SET a = a + n WHERE id = 2 RETURNING *' \
+    'UPDATE sub SET n = 1' \
+    'INSERT INTO sub (id, a) VALUES (20, 20) RETURNING id, n, a' \
+    'INSERT INTO lo DEFAULT VALUES' \
+    'INSERT INTO lo (id) VALUES (30) RETURNING *' \
+    'UPDATE lo SET (a, b) = (a * 2, '\''pair'\'') WHERE id = 2' \
+    'SELECT * FROM t ORDER BY id' \
+    'SELECT table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = '\''public'\'' ORDER BY 1' \
+    'SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = '\''sub'\'' ORDER BY ordinal_position' \
+    'EXPLAIN (COSTS OFF) UPDATE lo SET a = 11 WHERE id = 2'
+probe pr_uvt "$(cat <<'WANT'
+ERROR:  WITH CHECK OPTION is supported only on automatically updatable views
+HINT:  Views containing DISTINCT are not automatically updatable.
+ id | a  |   b    | note 
+----+----+--------+------
+  2 | 20 | twox   | x
+  3 | 30 | threey | y
+(2 rows)
+
+ id | a |  b   
+----+---+------
+ 30 |   | dflt
+(1 row)
+
+ id | a  |   b    
+----+----+--------
+  3 | 30 | threey
+(1 row)
+
+ k | val |  ren  
+---+-----+-------
+ 1 |   2 | (1,2)
+(1 row)
+
+ERROR:  column "hidden" of relation "ren" does not exist
+LINE 1: UPDATE ren SET hidden = 1
+                       ^
+ERROR:  column "hidden" does not exist
+LINE 1: SELECT hidden FROM ren
+               ^
+ id | n | a  
+----+---+----
+  2 | 1 | 21
+(1 row)
+
+ERROR:  cannot update column "n" of view "sub"
+DETAIL:  View columns that are not columns of their base relation are not updatable.
+ERROR:  cannot insert into column "n" of view "sub"
+DETAIL:  View columns that are not columns of their base relation are not updatable.
+ id | n | a  
+----+---+----
+ 20 | 0 | 20
+(1 row)
+
+ERROR:  cannot insert into view "grp"
+DETAIL:  Views containing GROUP BY are not automatically updatable.
+HINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.
+ERROR:  new row violates check option for view "lo"
+DETAIL:  Failing row contains (11, 5, dflt, 5).
+ERROR:  new row violates check option for view "hi_local"
+DETAIL:  Failing row contains (12, 500, dflt, 5).
+ERROR:  new row violates check option for view "hi_casc"
+DETAIL:  Failing row contains (2, 200, twox, 0).
+ id | a  |  b   | hidden 
+----+----+------+--------
+  1 |  2 | one  |      0
+  2 | 21 | twox |      0
+ 10 |  5 | dflt |      5
+ 20 | 20 | dflt |      5
+ 30 |    | dflt |      5
+(5 rows)
+
+ table_name | check_option | is_updatable | is_insertable_into 
+------------+--------------+--------------+--------------------
+ lo         | NONE         | YES          | YES
+ hi_local   | LOCAL        | YES          | YES
+ hi_casc    | CASCADED     | YES          | YES
+ ren        | NONE         | YES          | YES
+ sub        | NONE         | YES          | YES
+ grp        | NONE         | NO           | NO
+(6 rows)
+
+ column_name | is_updatable 
+-------------+--------------
+ id          | YES
+ n           | NO
+ a           | YES
+(3 rows)
+
+ERROR:  syntax error at end of input
+LINE 1: ...regclass, false), pg_relation_is_updatable('grp'::regclass, 
+                                                                       ^
+WANT
+)" \
+    'CREATE TABLE t (id int PRIMARY KEY, a int, b text DEFAULT '\''dflt'\'', hidden int DEFAULT 5)' \
+    'CREATE TABLE o (id int, note text)' \
+    'INSERT INTO t VALUES (1, 1, '\''one'\'', 0), (2, 20, '\''two'\'', 0), (3, 30, '\''three'\'', 0)' \
+    'INSERT INTO o VALUES (2, '\''x'\''), (3, '\''y'\'')' \
+    'CREATE VIEW lo AS SELECT id, a, b FROM t WHERE a > 10' \
+    'CREATE VIEW hi_local AS SELECT id, a FROM lo WHERE a < 100 WITH LOCAL CHECK OPTION' \
+    'CREATE VIEW hi_casc AS SELECT id, a FROM lo WHERE a < 100 WITH CASCADED CHECK OPTION' \
+    'CREATE VIEW ren (k, val) AS SELECT id, a FROM t' \
+    'CREATE VIEW sub AS SELECT id, (SELECT count(*) FROM o WHERE o.id = t.id) AS n, a FROM t' \
+    'CREATE VIEW grp AS SELECT a, count(*) FROM t GROUP BY a' \
+    'CREATE VIEW bad AS SELECT DISTINCT a FROM t WITH CHECK OPTION' \
+    'UPDATE lo SET b = lo.b || o.note FROM o WHERE o.id = lo.id RETURNING lo.*, o.note' \
+    'UPDATE lo SET b = '\''never'\'' WHERE id = 1' \
+    'INSERT INTO lo (id) VALUES (30) RETURNING *' \
+    'DELETE FROM lo WHERE id = 3 RETURNING *' \
+    'UPDATE ren SET val = val + 1 WHERE k = 1 RETURNING k, val, ren' \
+    'UPDATE ren SET hidden = 1' \
+    'SELECT hidden FROM ren' \
+    'UPDATE sub SET a = a + n WHERE id = 2 RETURNING *' \
+    'UPDATE sub SET n = 1' \
+    'INSERT INTO sub VALUES (40, 0, 4)' \
+    'INSERT INTO sub (id, a) VALUES (20, 20) RETURNING id, n, a' \
+    'INSERT INTO grp VALUES (1, 1)' \
+    'INSERT INTO hi_local VALUES (10, 5)' \
+    'INSERT INTO hi_casc VALUES (11, 5)' \
+    'INSERT INTO hi_local VALUES (12, 500)' \
+    'UPDATE hi_casc SET a = 200 WHERE id = 2' \
+    'SELECT id, a, b, hidden FROM t ORDER BY id' \
+    'SELECT table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = '\''public'\'' ' \
+    'SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = '\''sub'\'' ' \
+    'SELECT pg_relation_is_updatable('\''lo'\''::regclass, false), pg_relation_is_updatable('\''grp'\''::regclass, '
+probe pr_uvt2 "$(cat <<'WANT'
+ERROR:  WITH CHECK OPTION is supported only on automatically updatable views
+HINT:  Views containing DISTINCT are not automatically updatable.
+ id | a  |   b    | note 
+----+----+--------+------
+  2 | 20 | twox   | x
+  3 | 30 | threey | y
+(2 rows)
+
+ id | a |  b   
+----+---+------
+ 30 |   | dflt
+(1 row)
+
+ id | a  |   b    
+----+----+--------
+  3 | 30 | threey
+(1 row)
+
+ k | val |  ren  
+---+-----+-------
+ 1 |   2 | (1,2)
+(1 row)
+
+ERROR:  column "hidden" of relation "ren" does not exist
+LINE 1: UPDATE ren SET hidden = 1
+                       ^
+ERROR:  column "hidden" does not exist
+LINE 1: SELECT hidden FROM ren
+               ^
+ id | n | a  
+----+---+----
+  2 | 1 | 21
+(1 row)
+
+ERROR:  cannot update column "n" of view "sub"
+DETAIL:  View columns that are not columns of their base relation are not updatable.
+ERROR:  cannot insert into column "n" of view "sub"
+DETAIL:  View columns that are not columns of their base relation are not updatable.
+ id | n | a  
+----+---+----
+ 20 | 0 | 20
+(1 row)
+
+ERROR:  cannot insert into view "grp"
+DETAIL:  Views containing GROUP BY are not automatically updatable.
+HINT:  To enable inserting into the view, provide an INSTEAD OF INSERT trigger or an unconditional ON INSERT DO INSTEAD rule.
+ERROR:  new row violates check option for view "lo"
+DETAIL:  Failing row contains (11, 5, dflt, 5).
+ERROR:  new row violates check option for view "hi_local"
+DETAIL:  Failing row contains (12, 500, dflt, 5).
+ERROR:  new row violates check option for view "hi_casc"
+DETAIL:  Failing row contains (2, 200, twox, 0).
+ id | a  |  b   | hidden 
+----+----+------+--------
+  1 |  2 | one  |      0
+  2 | 21 | twox |      0
+ 10 |  5 | dflt |      5
+ 20 | 20 | dflt |      5
+ 30 |    | dflt |      5
+(5 rows)
+
+ table_name | check_option | is_updatable | is_insertable_into 
+------------+--------------+--------------+--------------------
+ lo         | NONE         | YES          | YES
+ hi_local   | LOCAL        | YES          | YES
+ hi_casc    | CASCADED     | YES          | YES
+ ren        | NONE         | YES          | YES
+ sub        | NONE         | YES          | YES
+ grp        | NONE         | NO           | NO
+(6 rows)
+
+ column_name | is_updatable 
+-------------+--------------
+ id          | YES
+ n           | NO
+ a           | YES
+(3 rows)
+
+ERROR:  syntax error at end of input
+LINE 1: ...regclass, false), pg_relation_is_updatable('grp'::regclass, 
+                                                                       ^
+WANT
+)" \
+    'CREATE TABLE t (id int PRIMARY KEY, a int, b text DEFAULT '\''dflt'\'', hidden int DEFAULT 5)' \
+    'CREATE TABLE o (id int, note text)' \
+    'INSERT INTO t VALUES (1, 1, '\''one'\'', 0), (2, 20, '\''two'\'', 0), (3, 30, '\''three'\'', 0)' \
+    'INSERT INTO o VALUES (2, '\''x'\''), (3, '\''y'\'')' \
+    'CREATE VIEW lo AS SELECT id, a, b FROM t WHERE a > 10' \
+    'CREATE VIEW hi_local AS SELECT id, a FROM lo WHERE a < 100 WITH LOCAL CHECK OPTION' \
+    'CREATE VIEW hi_casc AS SELECT id, a FROM lo WHERE a < 100 WITH CASCADED CHECK OPTION' \
+    'CREATE VIEW ren (k, val) AS SELECT id, a FROM t' \
+    'CREATE VIEW sub AS SELECT id, (SELECT count(*) FROM o WHERE o.id = t.id) AS n, a FROM t' \
+    'CREATE VIEW grp AS SELECT a, count(*) FROM t GROUP BY a' \
+    'CREATE VIEW bad AS SELECT DISTINCT a FROM t WITH CHECK OPTION' \
+    'UPDATE lo SET b = lo.b || o.note FROM o WHERE o.id = lo.id RETURNING lo.*, o.note' \
+    'UPDATE lo SET b = '\''never'\'' WHERE id = 1' \
+    'INSERT INTO lo (id) VALUES (30) RETURNING *' \
+    'DELETE FROM lo WHERE id = 3 RETURNING *' \
+    'UPDATE ren SET val = val + 1 WHERE k = 1 RETURNING k, val, ren' \
+    'UPDATE ren SET hidden = 1' \
+    'SELECT hidden FROM ren' \
+    'UPDATE sub SET a = a + n WHERE id = 2 RETURNING *' \
+    'UPDATE sub SET n = 1' \
+    'INSERT INTO sub VALUES (40, 0, 4)' \
+    'INSERT INTO sub (id, a) VALUES (20, 20) RETURNING id, n, a' \
+    'INSERT INTO grp VALUES (1, 1)' \
+    'INSERT INTO hi_local VALUES (10, 5)' \
+    'INSERT INTO hi_casc VALUES (11, 5)' \
+    'INSERT INTO hi_local VALUES (12, 500)' \
+    'UPDATE hi_casc SET a = 200 WHERE id = 2' \
+    'SELECT id, a, b, hidden FROM t ORDER BY id' \
+    'SELECT table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = '\''public'\'' ' \
+    'SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = '\''sub'\'' ' \
+    'SELECT pg_relation_is_updatable('\''lo'\''::regclass, false), pg_relation_is_updatable('\''grp'\''::regclass, '
+
+echo ""
+echo "  $PASS/$TOTAL passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]
