@@ -1,0 +1,193 @@
+#!/bin/bash
+# suite: isolated -- its own daemon, socket and port window, so it runs beside the others
+# Reading on every shard (sqldb_P61 8.3a, 13.x) as psycopg drives it: a runtime of four shards whose one database
+# is written on its owner and read on the other shards through the owner's published pages; readers on three shards
+# beside a writer never see a torn state; a connection reading on another shard that writes moves to the owner with
+# its settings, prepared statements and transaction block, its client noticing nothing; a table made on the owner is
+# read at once elsewhere; DROP DATABASE counts the readers on the other shards.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * no reader on another shard (every connection handed to the owner as before)
+#   * a reader pinning nothing: the owner frees and reuses pages it reads, so a sum or count comes out wrong, most
+#     plainly in a snapshot held across a pause
+#   * a frame reused under a reader (no epoch), the same
+#   * a write refused on a reading shard instead of moved, or moved without its SET, its prepared statement or its BEGIN
+#   * a mirror's catalog read once: a table made since is "does not exist" there
+#   * DROP DATABASE blind to the other shards' readers
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+PY=${SQL_PYTHON:-python3}
+"$PY" -c 'import psycopg' 2>/dev/null || { echo "  SKIP: psycopg is required (SQL_PYTHON names a python that has it)"; exit 0; }
+
+daemon_isolate sql_shared_reads
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 1991))
+
+PASS=0; FAIL=0; TOTAL=0
+ok()  { TOTAL=$((TOTAL+1))
+        if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
+        else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
+trap 'daemon_stop' EXIT
+
+echo "=== Integration: reading on every shard ==="
+sql_users "$T/users" app app-pw || { echo "  FAIL: no users line written"; exit 1; }
+sed -i 's/^\(app:.*\)$/\1 admin/' "$T/users"
+chmod 600 "$T/users"
+daemon_start "$BIN"
+# A small cache, so checkpoints come often and the owner frees and reuses page numbers while the readers read.
+"$BIN" create sql sr -p "$P" --shards 4 --bind 127.0.0.1 --users "$T/users" --dir "$T/db" --cache 4M \
+    --fsync never -s >/dev/null 2>&1
+ok "$?" 0 "a runtime of four shards starts"
+sql_ready "$P" >/dev/null 2>&1
+
+stat_sum() { "$BIN" stats sr 2>/dev/null | awk -F: -v k="$1" '$1 == k { s += $2 } END { print s + 0 }'; }
+
+cat > "$T/drive.py" <<'PY'
+import sys, time, threading, random, psycopg
+port, phase = int(sys.argv[1]), sys.argv[2]
+ROWS = 20000
+def say(name, value):
+    print(f"{name}|{value}", flush=True)
+def connect(db="r", **kw):
+    return psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname={db} sslmode=disable "
+                           "connect_timeout=5", autocommit=True, **kw)
+def one(c, sql, *a):
+    return c.execute(sql, a or None).fetchone()[0]
+
+if phase == "setup":
+    pg = connect("postgres")
+    pg.execute("CREATE DATABASE r")
+    c = connect()
+    c.execute("CREATE TABLE acct (k int PRIMARY KEY, v int NOT NULL, pad text)")
+    c.execute(f"INSERT INTO acct SELECT g, 100, repeat('x', 400) FROM generate_series(1, {ROWS}) g")
+    c.execute("CREATE TABLE ticket (id int PRIMARY KEY, n bigint NOT NULL)")
+    c.execute("INSERT INTO ticket VALUES (1, 0)")
+    c.execute("CREATE SEQUENCE s")
+    say("setup", one(c, "SELECT count(*) FROM acct"))
+
+elif phase == "torn":
+    stop = time.time() + 6
+    bad, reads, writes = [], [0], [0]
+    def writer():
+        w = connect()
+        while time.time() < stop:
+            a, b = random.randint(1, ROWS), random.randint(1, ROWS)
+            with w.transaction():
+                w.execute("UPDATE acct SET v = v - 7 WHERE k = %s", (a,))
+                w.execute("UPDATE acct SET v = v + 7 WHERE k = %s", (b,))
+                w.execute("UPDATE ticket SET n = n + 1 WHERE id = 1")
+            writes[0] += 1
+    def reader():
+        c = connect()
+        last = -1
+        while time.time() < stop:
+            # One statement, one snapshot: the transfers are whole in it or absent.
+            s, n, t = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
+            reads[0] += 1
+            if s != ROWS * 100 or n != ROWS or t < last:
+                bad.append((s, n, t, last))
+            last = t
+    def holder():
+        # One snapshot held across a pause, while the owner frees and reuses what newer versions replaced.
+        c = connect()
+        while time.time() < stop:
+            c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            first = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
+            time.sleep(0.3)
+            again = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
+            c.execute("COMMIT")
+            reads[0] += 2
+            if first != again or first[0] != ROWS * 100 or first[1] != ROWS:
+                bad.append((first, again))
+    ts = [threading.Thread(target=writer)] + [threading.Thread(target=reader) for _ in range(6)] + \
+         [threading.Thread(target=holder) for _ in range(3)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    say("torn states", len(bad))
+    if bad: say("first torn", bad[:3])
+    say("busy", "yes" if reads[0] > 50 and writes[0] > 50 else f"reads {reads[0]} writes {writes[0]}")
+
+elif phase == "move":
+    res = set()
+    for i in range(8):
+        c = connect()
+        pid = one(c, "SELECT pg_backend_pid()")
+        c.execute("SET application_name = 'moved app'")
+        c.execute("SET search_path = public, pg_catalog")
+        q = "SELECT v FROM acct WHERE k = %s"
+        for _ in range(6):   # psycopg prepares it from its fifth run on: a named statement
+            c.execute(q, (5,), prepare=True)
+        before = one(c, "SELECT v FROM acct WHERE k = 1")
+        with c.transaction():
+            v = one(c, "SELECT v FROM acct WHERE k = 1")
+            c.execute("UPDATE acct SET v = v + 1 WHERE k = 1")
+            v2 = one(c, "SELECT v FROM acct WHERE k = 1")
+        c.execute("UPDATE acct SET v = v - 1 WHERE k = 1")
+        res.add((pid == one(c, "SELECT pg_backend_pid()"), one(c, "SHOW application_name"),
+                 one(c, "SHOW search_path"), c.execute(q, (5,), prepare=True).fetchone() is not None, v2 - v,
+                 one(c, "SELECT nextval('s')") > 0))
+        c.close()
+    say("moved sessions", sorted(res))
+    # A table made on the owner is read at once on every shard.
+    w = connect()
+    w.execute("CREATE TABLE fresh (x int)")
+    w.execute("INSERT INTO fresh VALUES (1)")
+    seen = {one(connect(), "SELECT count(*) FROM fresh") for _ in range(8)}
+    say("fresh table", sorted(seen))
+
+elif phase == "drop":
+    held = [connect() for _ in range(8)]
+    for h in held:
+        one(h, "SELECT 1 FROM acct LIMIT 1")
+    pg = connect("postgres")
+    try:
+        pg.execute("DROP DATABASE r")
+        say("drop with readers", "dropped")
+    except psycopg.Error as e:
+        say("drop with readers", e.diag.sqlstate)
+        say("readers counted", "yes" if "8 other sessions" in (e.diag.message_detail or "") else e.diag.message_detail)
+    for h in held: h.close()
+    pg.execute("DROP DATABASE r")
+    say("drop after", "dropped")
+PY
+
+run() { "$PY" "$T/drive.py" "$P" "$1" 2>&1; }
+check() {   # check <output> <name> <want>
+    local got
+    got=$(printf '%s\n' "$1" | awk -F'|' -v k="$2" '$1 == k { print substr($0, length(k) + 2); exit }')
+    ok "$got" "$3" "$2"
+}
+
+out=$(run setup); check "$out" setup 20000
+ck=$(stat_sum db_checkpoints)
+out=$(run torn); echo "$out" | grep -E '^first torn' | sed 's/^/    /'
+check "$out" "torn states" 0
+check "$out" busy yes
+ck2=$(stat_sum db_checkpoints)
+ok "$([ $((ck2 - ck)) -ge 2 ] && echo yes || echo "$((ck2 - ck))")" yes "checkpoints while reading, so the owner frees and reuses pages"
+ms=$(stat_sum mirror_sessions)
+ok "$([ "$ms" -ge 3 ] && echo yes || echo "$ms")" yes "readers served on other shards than the owner"
+mo=$(stat_sum moved_out); mi=$(stat_sum moved_in)
+out=$(run move)
+check "$out" "moved sessions" "[(True, 'moved app', 'public, pg_catalog', True, 1, True)]"
+check "$out" "fresh table" "[1]"
+mo2=$(stat_sum moved_out); mi2=$(stat_sum moved_in)
+ok "$([ $((mo2 - mo)) -ge 1 ] && [ $((mi2 - mi)) -eq $((mo2 - mo)) ] && echo yes || echo "out $((mo2-mo)) in $((mi2-mi))")" yes \
+   "writing sessions moved from reading shards to the owner, each taken there"
+ok "$(stat_sum move_refused)" 0 "no move refused"
+out=$(run drop)
+check "$out" "drop with readers" 55006
+check "$out" "readers counted" yes
+check "$out" "drop after" dropped
+
+echo ""
+echo "  $PASS/$TOTAL passed"
+[ "$FAIL" -eq 0 ]

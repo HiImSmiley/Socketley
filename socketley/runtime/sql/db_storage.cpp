@@ -1,6 +1,8 @@
 #include "db_storage.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -133,26 +135,28 @@ std::string inflight_key(tree_id t, std::string_view key)
 class disk_cursor final : public cursor
 {
 public:
-    disk_cursor(disk_store& s, root at, tree_id t, std::string from, bool reverse)
-        : m_s(s), m_at(at), m_tree(t), m_from(std::move(from)), m_reverse(reverse) {}
+    disk_cursor(disk_store& s, root at, uint64_t version, tree_id t, std::string from, bool reverse)
+        : m_s(s), m_at(at), m_version(version), m_tree(t), m_from(std::move(from)), m_reverse(reverse) {}
 
     step next(std::string_view& key, row_view& row) override
     {
         if (!m_s.m_broken.empty())
             return step::error;
+        if (m_s.m_reader)
+            m_s.m_reader->reading(m_version);
         if (!m_inner)
         {
             page_no rt = m_at.catalog_page;
             if (m_tree != catalog_tree)
             {
-                const step st = m_s.root_of(m_at.catalog_page, m_tree, rt, m_missing);
+                const step st = m_s.settled(m_s.root_of(m_at.catalog_page, m_tree, rt, m_missing));
                 if (st != step::row)
                     return st;
             }
-            m_inner = std::make_unique<btree::cursor>(*m_s.m_pool, rt, m_from, m_reverse);
+            m_inner = std::make_unique<btree::cursor>(m_s.src(), rt, m_from, m_reverse);
         }
         uint64_t ts = 0;
-        const step st = m_inner->next(m_key, m_row, ts, m_missing);
+        const step st = m_s.settled(m_inner->next(m_key, m_row, ts, m_missing));
         if (st == step::row)
         {
             key = m_key;
@@ -166,6 +170,7 @@ public:
 private:
     disk_store& m_s;
     root m_at;
+    uint64_t m_version;
     tree_id m_tree;
     std::string m_from;
     bool m_reverse;
@@ -193,6 +198,13 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     if (!read_control(m_control_path, c, exists, why))
         return false;
     m_pool = std::make_unique<buffer_pool>(o.cache_bytes);
+    if (o.shared_frames)
+    {
+        m_shared = std::make_unique<shared_pages>();
+        if (!m_shared->create(o.shared_frames, why))
+            return false;
+        m_pool->share(m_shared.get());
+    }
     if (!m_pool->open(o.dir + "/data", c.file_pages, c.free, nullptr, why))
         return false;
     if (!exists)
@@ -278,11 +290,70 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     if (io && !m_wal.open(o.dir + "/wal", m_wal.end(), io, why))
         return false;
     m_wal.set_lazy(!o.sync_each_commit);
+    show_published();
     return true;
+}
+
+bool disk_store::open_mirror(const std::string& dir, int pages_fd, uint32_t shard, std::string& why)
+{
+    m_opts.dir = dir;
+    m_shared = std::make_unique<shared_pages>();
+    if (!m_shared->attach(pages_fd, why))
+        return false;
+    if (shard >= shared_pages::max_shards)
+        return why = "shard " + std::to_string(shard) + " has no slot in the shared pages", false;
+    const int fd = ::open((dir + "/data").c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return why = dir + "/data: " + std::strerror(errno), false;
+    m_reader = std::make_unique<shared_reader>(*m_shared, fd, shard);
+    return true;
+}
+
+bool disk_store::failure(std::string& sqlstate, std::string& message)
+{
+    if (!m_reader)
+        return false;
+    if (m_reader->owner_held())
+    {
+        sqlstate = needs_owner_state;
+        message = "a page the owning shard holds";
+        return true;
+    }
+    if (m_reader->error().empty())
+        return false;
+    sqlstate = "XX001";
+    message = m_reader->error();
+    return true;
+}
+
+void disk_store::warm(const std::vector<page_no>& pages)
+{
+    if (!m_pool || m_reader)
+        return;
+    for (const page_no p : pages)
+        if (p && p < m_pool->file_pages())
+            m_pool->fetch(p, [](bool, const std::string&) {});
+}
+
+void disk_store::show_published()
+{
+    if (m_shared)
+        m_shared->publish(m_versions->current(), m_versions->current_version(), m_catalog_gen);
+}
+
+void disk_store::collect()
+{
+    if (!m_versions)
+        return;
+    std::vector<page_no> freed;
+    m_versions->collect(freed, m_shared ? m_shared->oldest_pin() : 0);
+    if (!freed.empty())
+        m_pool->release(freed);
 }
 
 void disk_store::close()
 {
+    m_reader.reset();
     for (auto& j : m_jobs)
         if (j->done)
             j->done(false, {});
@@ -294,17 +365,27 @@ void disk_store::close()
 
 void disk_store::release(uint64_t epoch)
 {
+    if (m_reader)
+        return m_reader->give_back(epoch);
     if (!m_versions)
         return;
     m_versions->unpin(epoch);
     std::vector<page_no> freed;
-    m_versions->collect(freed);
+    m_versions->collect(freed, m_shared ? m_shared->oldest_pin() : 0);
     if (!freed.empty())
         m_pool->release(freed);
 }
 
 snapshot disk_store::latest()
 {
+    if (m_reader)
+    {
+        shared_pages::published pb;
+        if (!m_reader->take(pb))
+            return make_snapshot(root{}, 0);
+        m_taken_gen = pb.catalog_gen;
+        return make_snapshot(pb.r, pb.version);
+    }
     return make_snapshot(m_versions->current(), m_versions->pin());
 }
 
@@ -331,7 +412,7 @@ step disk_store::root_of(page_no catalog, tree_id t, page_no& out, page_no& miss
 {
     std::string row;
     uint64_t ts = 0;
-    const step st = btree::get(*m_pool, catalog, root_key(t), row, ts, missing);
+    const step st = btree::get(src(), catalog, root_key(t), row, ts, missing);
     if (st != step::row)
         return st;
     if (row.size() != 4)
@@ -344,17 +425,19 @@ step disk_store::get(const snapshot& s, tree_id t, std::string_view key, row_vie
 {
     if (!m_broken.empty())
         return step::error;
+    if (m_reader)
+        m_reader->reading(epoch_of(s));
     page_no rt = s.at().catalog_page, missing = 0;
     if (t != catalog_tree)
     {
-        const step st = root_of(s.at().catalog_page, t, rt, missing);
+        const step st = settled(root_of(s.at().catalog_page, t, rt, missing));
         if (st == step::wait)
             bring(missing, std::move(ready));
         if (st != step::row)
             return st;
     }
     uint64_t ts = 0;
-    const step st = btree::get(*m_pool, rt, key, m_row, ts, missing);
+    const step st = settled(btree::get(src(), rt, key, m_row, ts, missing));
     if (st == step::wait)
         bring(missing, std::move(ready));
     if (st == step::row)
@@ -364,11 +447,13 @@ step disk_store::get(const snapshot& s, tree_id t, std::string_view key, row_vie
 
 std::unique_ptr<cursor> disk_store::scan(const snapshot& s, tree_id t, std::string_view from, bool reverse)
 {
-    return std::make_unique<disk_cursor>(*this, s.at(), t, std::string(from), reverse);
+    return std::make_unique<disk_cursor>(*this, s.at(), epoch_of(s), t, std::string(from), reverse);
 }
 
 step disk_store::newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready)
 {
+    if (m_reader)
+        return step::error;   // a writer's question, which no mirror is asked
     if (const auto it = m_inflight.find(inflight_key(t, key)); it != m_inflight.end())
     {
         commit_ts = it->second;
@@ -539,6 +624,8 @@ bool disk_store::apply_bundle(const root& base, const std::vector<db::commit>& c
 
 void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool, std::vector<uint64_t>)> done)
 {
+    if (m_reader)
+        return done(false, {});
     if (!m_broken.empty() || commits.empty())
     {
         done(m_broken.empty(), {});
@@ -631,6 +718,13 @@ void disk_store::pump()
         auto j = m_jobs.front();
         m_jobs.pop_front();
         m_versions->publish(j->after, std::move(j->replaced));
+        // Another shard reads the catalog again when a bundle wrote its rows.
+        for (const db::commit& cm : j->commits)
+            if (std::any_of(cm.changes.begin(), cm.changes.end(), [](const change& x) { return x.tree == catalog_tree; }))
+            {
+                ++m_catalog_gen;
+                break;
+            }
         for (size_t i = 0; i < j->commits.size(); ++i)
             for (const change& x : j->commits[i].changes)
                 if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
@@ -639,10 +733,9 @@ void disk_store::pump()
         m_commits += j->commits.size();
         answered.push_back(std::move(j));
     }
-    std::vector<page_no> freed;
-    m_versions->collect(freed);
-    if (!freed.empty())
-        m_pool->release(freed);
+    if (!answered.empty())
+        show_published();
+    collect();
     for (auto& j : answered)
         if (j->done)
             j->done(true, j->ts);
@@ -650,8 +743,11 @@ void disk_store::pump()
 
 void disk_store::tick()
 {
-    if (!m_pool)
+    if (!m_pool || m_reader)
         return;
+    // Pages other shards stopped reading since the last bundle.
+    if (m_shared)
+        collect();
     // Dirty pages over the bound are written early, then evicted: their numbers are free in every durable control
     // (8.3a), so a page on the disk before its checkpoint harms nothing.
     if (const size_t over = m_pool->trim())
@@ -727,10 +823,7 @@ void disk_store::checkpoint(std::function<void(bool)> done)
                 m_ckpt_lsn = at.lsn;
                 for (auto it = m_born.begin(); it != m_born.end();)
                     it = it->second <= version ? m_born.erase(it) : std::next(it);
-                std::vector<page_no> freed;
-                m_versions->collect(freed);
-                if (!freed.empty())
-                    m_pool->release(freed);
+                collect();
                 ++m_checkpoints;
             }
             else if (m_broken.empty())

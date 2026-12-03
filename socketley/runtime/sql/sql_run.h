@@ -38,6 +38,9 @@ namespace socketley::sql
 class sql_run;
 struct core_call;
 
+// An error as a refusal sends it: its sqlstate and message alone.
+pg::sql_error refusal(std::string_view sqlstate, std::string message);
+
 // A client connection: conn_server's, with the protocol's session and what the runtime knows of it.
 struct client_link final : socketley::http::server_conn, pg::server_io
 {
@@ -66,6 +69,19 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     bool relayed_tls{false};
     bool hand_waits{false};   // handed once what this shard sends it has gone
     std::string relayed_user, relayed_alpn;
+    // Reading on every shard (plan 13.x): a session on a mirror of another shard's database holds its answers until
+    // its pipeline ends, so a pipeline that must write can run again on the owner, which this connection then moves
+    // to with the session's state; on the owner a moved one answers nothing until that state is replayed.
+    bool mirror_pending{false}, on_mirror{false};
+    std::string held;
+    bool held_lost{false};   // answers of this pipeline went out: it cannot run again elsewhere
+    bool moving{false}, move_begun{false};
+    std::string move_state;  // what goes ahead of the client's bytes to the owner
+    bool muted{false}, resumed{false};
+    std::string sign_in_method;
+    size_t silent_left{0};
+    char tx_at_start{'I'};   // the transaction status the pipeline began in
+    static constexpr size_t held_max = 256u << 10;
 
     // pg::server_io
     void send(std::string_view bytes) override;
@@ -86,6 +102,9 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     std::string_view secret() const override { return key_secret; }
     void cancel(uint32_t pid, std::string_view secret) override;
     bool hand_over(std::string_view database) override;
+    bool redirect(pg::sql_error& e) override;
+    void pipeline_done() override;
+    void pipeline_flushed() override;
     void wake() override;
     void close() override;
 
@@ -139,6 +158,7 @@ public:
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
         uint64_t cancels{0}, kills{0}, slow{0}, violations{0}, rule_refusals{0}, calls{0};
         uint64_t handed_out{0}, handed_in{0}, handed_tls{0}, relayed{0};
+        uint64_t mirror_sessions{0}, moved_out{0}, moved_in{0}, move_refused{0};
     };
     counters& counts() { return m_c; }
 
@@ -213,10 +233,23 @@ private:
     void open_owned();
     void shard_call(uint64_t ticket, std::string_view payload);
     void answer_ticket(uint64_t ticket, std::string reply);
-    void cancel_here(uint32_t pid, std::string_view secret);
+    // `here_only`: a session moved off the shard in its top byte, looked for on this one alone.
+    void cancel_here(uint32_t pid, std::string_view secret, bool here_only = false);
     // The connection whose startup packet named another shard's database given to it: false when it could not be.
     bool hand(const std::shared_ptr<client_link>& c);
     void take_handed(int fd, std::string backlog);
+    // ── reading on every shard (plan 13.x) ──
+    // A mirror of another shard's database `name` asked for once; its shared pages come through the mailbox.
+    void ask_mirror(const db::database_desc& d);
+    void open_mirror(int fd, std::string_view rest);
+    // The owner: database `name`'s shared pages given to shard `to`, once its engine is ready.
+    void give_pages(const std::string& name, uint32_t to, uint64_t ticket);
+    // A mirror session's connection to the owner with its state, once what it answered before is out.
+    void move(const std::shared_ptr<client_link>& c);
+    void move_failed(client_link& c);
+    // Mirrors of `name` closed on the other shards, their sessions ended with `force`; `done(sessions left)`.
+    void unmirror_peers(const std::string& name, bool force, std::function<void(size_t)> done);
+    void send_warm();
     std::string box_path(uint32_t shard) const;
     // An engine on the runtime's ring and timers, opened and recovered.
     bool open_engine(db::db_engine& e, const db::engine_options& o, std::string& why);
@@ -231,6 +264,8 @@ private:
             f(*m_global);
         for (auto& [name, e] : m_dbs)
             f(*e);
+        for (auto& [name, e] : m_mirrors)
+            f(*e);
     }
     // The live sessions on database `name` other than `pid`'s, and whether `pid`'s is still there to be answered.
     std::vector<client_link*> sessions_on(std::string_view name, uint32_t pid, bool& asker) const;
@@ -244,6 +279,8 @@ private:
     void finish_create(db::database_desc d, bool made, std::function<void(db::db_error)> done);
     // One look at who else uses the database DROP DATABASE is to remove, which waits for them as Postgres does.
     void drop_attempt(const std::string& name, bool force, uint32_t pid, int tries,
+                      std::function<void(db::db_error)> done);
+    void drop_counted(const std::string& name, bool force, uint32_t pid, int tries, size_t remote,
                       std::function<void(db::db_error)> done);
     void answer_call(core_call& c, std::string reply);
 
@@ -261,7 +298,16 @@ private:
         sockaddr_storage peer{};
         bool tls{false};
         std::string user, binding, alpn;
+        // A session moved from a mirror: who signed in how, its number and key, its startup packet, and how many of
+        // the bytes that follow replay its state without answering.
+        bool resumed{false};
+        std::string as_user, method, key, startup;
+        uint32_t number{0};
+        uint64_t silent{0};
     };
+    // Mirrors of other shards' databases by name, and those asked for.
+    std::map<std::string, std::shared_ptr<db::db_engine>, std::less<>> m_mirrors;
+    std::set<std::string, std::less<>> m_mirror_asked;
     handed_meta* m_incoming{nullptr};        // what came with a connection being adopted now
     uint32_t m_shard{0}, m_nshards{1};
     std::unique_ptr<socketley::ipc::channel_transport> m_peers;

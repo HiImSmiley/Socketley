@@ -16,6 +16,7 @@
 
 #include "db_btree.h"
 #include "db_pages.h"
+#include "db_shared.h"
 
 namespace socketley
 {
@@ -40,6 +41,8 @@ public:
     void close();
     // The ring from here on (recovery reads before it).
     void set_io(socketley::file_io* io) { m_io = io; }
+    // Frames from `shared` from here on, where other shards read the pages (null: this process's own).
+    void share(shared_pages* shared) { m_shared = shared; }
 
     // ── page_source ──────────────────────────────────────────────────────────
     const char* page(page_no p) override;
@@ -95,13 +98,21 @@ private:
     {
         alignas(64) char bytes[page_size];
     };
+    static constexpr uint32_t no_frame = UINT32_MAX;
     struct slot
     {
-        std::unique_ptr<frame> f;
+        std::unique_ptr<frame> f;   // a frame of this process's own, when the shared ones ran out
+        char* bytes{nullptr};
+        uint32_t shared{no_frame};
         bool dirty{false};
         bool referenced{false};
     };
     slot* find(page_no p);
+    // A frame for a page, the shared region's while it has one; shown() maps it there once its bytes are in.
+    void give_frame(slot& s);
+    void shown(page_no p, const slot& s);
+    // A page's frame given back: unmapped, and a shared one reused once no other shard can still be reading it.
+    void drop_frame(page_no p, const slot& s);
     bool read_now(page_no p, std::string& why);
     bool write_now(page_no p);
     void pump_writes();
@@ -126,6 +137,9 @@ private:
     std::unordered_map<page_no, std::deque<std::function<void()>>> m_page_after;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     uint64_t m_reads{0}, m_evictions{0};
+    shared_pages* m_shared{nullptr};
+    std::deque<std::pair<uint32_t, uint64_t>> m_retired;   // shared frames and the epoch they wait out
+    uint32_t m_next_frame{0};
 };
 
 }   // namespace socketley::sql::db

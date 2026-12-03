@@ -65,7 +65,7 @@ const char* buffer_pool::page(page_no p)
     if (!s)
         return nullptr;
     s->referenced = true;
-    return s->f->bytes;
+    return s->bytes;
 }
 
 char* buffer_pool::fresh(page_no& p)
@@ -82,15 +82,57 @@ char* buffer_pool::fresh(page_no& p)
             p = m_file_pages++;
     } while (p == 0);
     slot& s = m_map[p];
-    if (!s.f)
-        s.f = std::make_unique<frame>();
+    if (!s.bytes)
+    {
+        // No published root reaches a fresh page, so it is shown at once.
+        give_frame(s);
+        shown(p, s);
+    }
     if (!s.dirty)
         ++m_dirty;
     s.dirty = true;
     s.referenced = true;
     m_clock.push_back(p);
     m_fresh.push_back(p);
-    return s.f->bytes;
+    return s.bytes;
+}
+
+void buffer_pool::give_frame(slot& s)
+{
+    if (m_shared)
+    {
+        uint32_t f = no_frame;
+        if (!m_retired.empty() && m_shared->quiet_since(m_retired.front().second))
+        {
+            f = m_retired.front().first;
+            m_retired.pop_front();
+        }
+        else if (m_next_frame < m_shared->frames())
+            f = m_next_frame++;
+        if (f != no_frame)
+        {
+            s.shared = f;
+            s.bytes = m_shared->frame(f);
+            return;
+        }
+    }
+    s.f = std::make_unique<frame>();
+    s.bytes = s.f->bytes;
+}
+
+void buffer_pool::shown(page_no p, const slot& s)
+{
+    if (m_shared)
+        m_shared->map_page(p, s.shared == no_frame ? shared_pages::owner_only : s.shared);
+}
+
+void buffer_pool::drop_frame(page_no p, const slot& s)
+{
+    if (!m_shared)
+        return;
+    m_shared->unmap_page(p);
+    if (s.shared != no_frame)
+        m_retired.emplace_back(s.shared, m_shared->retire());
 }
 
 void buffer_pool::replaced(page_no p)
@@ -120,6 +162,7 @@ void buffer_pool::release(const std::vector<page_no>& pages)
         {
             if (it->second.dirty)
                 --m_dirty;
+            drop_frame(p, it->second);
             m_map.erase(it);
         }
         m_free.push_back(p);
@@ -150,7 +193,9 @@ bool buffer_pool::read_now(page_no p, std::string& why)
         return false;
     }
     slot& s = m_map[p];
-    s.f = std::move(f);
+    give_frame(s);
+    std::memcpy(s.bytes, f->bytes, page_size);
+    shown(p, s);
     s.referenced = true;
     m_clock.push_back(p);
     ++m_reads;
@@ -191,8 +236,9 @@ void buffer_pool::fetch(page_no p, std::function<void(bool, const std::string&)>
         if (ok && !find(p))
         {
             slot& s = m_map[p];
-            s.f = std::make_unique<frame>();
-            std::memcpy(s.f->bytes, f->bytes, page_size);
+            give_frame(s);
+            std::memcpy(s.bytes, f->bytes, page_size);
+            shown(p, s);
             s.referenced = true;
             m_clock.push_back(p);
             ++m_reads;
@@ -225,7 +271,7 @@ bool buffer_pool::write_now(page_no p)
     size_t done = 0;
     while (done < page_size)
     {
-        const ssize_t n = ::pwrite(m_fd, s->f->bytes + done, page_size - done,
+        const ssize_t n = ::pwrite(m_fd, s->bytes + done, page_size - done,
                                    static_cast<off_t>(uint64_t(p) * page_size + done));
         if (n < 0 && errno == EINTR)
             continue;
@@ -254,13 +300,13 @@ void buffer_pool::write(page_no p, std::function<void(bool)> done)
     }
     // The bytes go from a copy, so a release while the write is in flight frees nothing the ring still reads.
     auto copy = std::shared_ptr<frame>(new frame);
-    std::memcpy(copy->bytes, s->f->bytes, page_size);
+    std::memcpy(copy->bytes, s->bytes, page_size);
     const auto finish = [this, p, copy, alive = std::weak_ptr<bool>(m_alive), done](int64_t res) {
         if (!alive.lock())
             return;
         const bool ok = res == static_cast<int64_t>(page_size);
         if (ok)
-            if (slot* x = find(p); x && x->dirty && std::memcmp(x->f->bytes, copy->bytes, page_size) == 0)
+            if (slot* x = find(p); x && x->dirty && std::memcmp(x->bytes, copy->bytes, page_size) == 0)
             {
                 x->dirty = false;
                 --m_dirty;
@@ -344,6 +390,7 @@ size_t buffer_pool::trim()
             ++m_hand;
             continue;
         }
+        drop_frame(p, *s);
         m_map.erase(p);
         ++m_evictions;
         m_clock[m_hand] = m_clock.back();

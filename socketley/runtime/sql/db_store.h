@@ -15,6 +15,10 @@
 namespace socketley::sql::db
 {
 
+// The sqlstate of a statement that must run on the database's owning shard (plan sqldb_P61 13.x): another shard reads
+// published pages alone, so a write, a lock or a sequence moves the connection there and never reaches a client.
+inline constexpr std::string_view needs_owner_state = "SKLMV";
+
 // A tree of the database: a table (clustered by its primary key) or an index (key, then the primary key).
 using tree_id = uint32_t;
 inline constexpr tree_id catalog_tree = 1;   // the catalog's own tables start here; db_catalog names the rest
@@ -120,6 +124,10 @@ public:
     virtual uint64_t retained_bytes() const = 0;
     virtual uint64_t retained_bound() const = 0;
     virtual uint64_t oldest_snapshot_ts() const = 0;
+    // Why the last read answered error, where the store says more than "a read failed".
+    virtual bool failure(std::string& /*sqlstate*/, std::string& /*message*/) { return false; }
+    // Another shard's store: the catalog generation of the state latest() took last (0 on the owner).
+    virtual uint64_t taken_gen() const { return 0; }
 
 protected:
     friend class snapshot;
@@ -132,6 +140,7 @@ protected:
         s.m_epoch = epoch;
         return s;
     }
+    static uint64_t epoch_of(const snapshot& s) { return s.m_epoch; }
     // A snapshot's epoch given back.
     virtual void release(uint64_t epoch) = 0;
 };

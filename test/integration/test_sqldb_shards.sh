@@ -51,7 +51,7 @@ ok "$?" 0 "a runtime of four shards starts"
 sql_ready "$P" >/dev/null 2>&1
 
 cat > "$T/drive.py" <<'PY'
-import sys, time, threading, psycopg
+import os, subprocess, sys, time, threading, psycopg
 port, sock, phase = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 N = 8
 def say(name, value):
@@ -82,26 +82,29 @@ if phase == "first":
         c.execute(f"INSERT INTO t VALUES ('{d}')")
         c.close()
 
-# Every connection to a database, plaintext and TLS, is served by one shard and finds its rows.
-owners, served, found, tls_ok = {}, 0, 0, 0
+# Every connection to a database, plaintext and TLS, finds its rows on whichever shard serves it; stats name the owners.
+owners, found, tls_ok = {}, 0, 0
 for d in dbs + ["postgres"]:
-    seen = set()
     for i in range(12):
         how = i % 3
         c = connect(d, ssl="require" if how == 2 else "disable", extra="application_name=a%d" % how)
-        seen.add(shard(c))
         if how == 2 and c.info.pgconn.ssl_in_use:
-            # A statement of many records each way, which the kernel decrypts and encrypts on the database's shard.
+            # A statement of many records each way, which the kernel decrypts and encrypts on the serving shard.
             big = "x" * 200000
             if c.execute("SELECT length(%s::text), repeat('y', 300000)", (big,)).fetchone() == (200000, "y" * 300000):
                 tls_ok += 1
         if d != "postgres" and one(c, "SELECT string_agg(v, ',') FROM t") == d:
             found += 1
         c.close()
-    if len(seen) == 1:
-        served += 1
-    owners[d] = min(seen)
-say("one shard each", served)
+def owned():
+    o = {}
+    for l in subprocess.run([os.environ["BIN"], "stats", "sh"], capture_output=True, text=True).stdout.splitlines():
+        if l.startswith("owns:"):
+            n, _, names = l[5:].partition(" ")
+            for d in filter(None, names.split(",")):
+                o[d] = int(n)
+    return o
+owners = owned()
 say("rows found", found)
 say("tls kept", tls_ok)
 say("postgres on", owners["postgres"])
@@ -142,7 +145,7 @@ if phase == "first":
     say("copied", state(pg, f"CREATE DATABASE dc TEMPLATE {src}"))
     c = connect("dc")
     say("copy rows", "same" if one(c, "SELECT string_agg(v, ',') FROM t") == src else "differ")
-    say("copy shard", "template's" if shard(c) == owners[src] else "another")
+    say("copy shard", "template's" if owned().get("dc") == owners[src] else "another")
     c.close()
 
     # A role made on one shard signs in on every other, over TLS with its channel bound too.
@@ -171,7 +174,7 @@ if phase == "first":
     # DROP DATABASE from shard 0's postgres of a database another shard owns, a session there ended by FORCE.
     pg.execute("CREATE DATABASE dv")
     held = connect("dv")
-    say("dv elsewhere", "yes" if shard(held) != 0 else "no")
+    say("dv elsewhere", "yes" if owned().get("dv", 0) != 0 else "no")
     say("drop forced", state(pg, "DROP DATABASE dv WITH (FORCE)"))
     try:
         held.execute("SELECT 1")
@@ -181,7 +184,6 @@ if phase == "first":
 PY
 
 declare -A want=(
-  ["one shard each"]="9"
   ["rows found"]="96"
   ["tls kept"]="36"
   ["postgres on"]="0"
@@ -202,19 +204,19 @@ run() {
     while IFS='|' read -r name value; do
         seen=$((seen+1))
         ok "$value" "${want[$name]:-?}" "$1: $name"
-    done < <("$PY" "$T/drive.py" "$P" "$T/s" "$1" "$T/owners" 2>&1)
+    done < <(BIN="$BIN" "$PY" "$T/drive.py" "$P" "$T/s" "$1" "$T/owners" 2>&1)
 }
 run first
-# A TLS connection goes to its database's shard with both keys in the kernel, none through a relay.
+# A TLS connection read on a mirror, or handed before one is ready, has both keys in the kernel: none goes through a relay.
 STATS=$("$BIN" stats sh 2>&1)
 ok "$(echo "$STATS" | awk -F: '$1=="relayed"{s+=$2} END{print s+0}')" 0 "no TLS connection relayed"
-ok "$(echo "$STATS" | awk -F: '$1=="handed_tls"{s+=$2} END{print (s>=20)}')" 1 "TLS connections handed with kernel TLS"
+ok "$(echo "$STATS" | awk -F: '$1=="handed_tls"{s+=$2} END{print (s>=1)}')" 1 "TLS connections handed with kernel TLS"
 ok "$(ls "$T/db/db" | wc -l)" 10 "ten databases on the disk, the dropped one's directory gone"
 "$BIN" stop sh >/dev/null 2>&1 && "$BIN" start sh >/dev/null 2>&1
 sql_ready "$P" >/dev/null 2>&1
 run again
 ok "$(cut -d' ' -f2- "$T/owners" | sort -u | wc -l)" 1 "a restart keeps each database on its shard"
-ok "$seen" "$(( 15 + 6 ))" "every check ran"
+ok "$seen" "$(( 14 + 5 ))" "every check ran"
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

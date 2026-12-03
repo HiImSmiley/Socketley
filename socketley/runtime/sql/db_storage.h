@@ -37,6 +37,7 @@ public:
         bool sync_each_commit{true};            // --fsync always; else the answers do not wait for the disk
         uint64_t checkpoint_bytes{64u << 20};   // log written since the last checkpoint that begins the next
         size_t checkpoint_dirty_share{2};       // or dirty pages over 1/share of the frames; 0 for the log alone
+        uint32_t shared_frames{0};              // frames in shared memory other shards read the pages in, 0 for none
     };
 
     disk_store();
@@ -45,6 +46,10 @@ public:
     // Opened and recovered: `control`'s state with the log after it applied.  With `io` the reads, writes and syncs go
     // through the ring; recovery itself reads and applies before the ring is used.
     bool open(const options& o, socketley::file_io* io, std::string& why);
+    // Another shard's view of the database at `dir`, read through the owner's shared pages behind `pages_fd` (which
+    // this takes): it reads published states alone and writes nothing.
+    bool open_mirror(const std::string& dir, int pages_fd, uint32_t shard, std::string& why);
+    bool mirror() const { return m_reader != nullptr; }
     void close();
 
     // ── store ────────────────────────────────────────────────────────────────
@@ -58,6 +63,7 @@ public:
     uint64_t retained_bytes() const override { return m_versions ? m_versions->snapshot_pages() * page_size : 0; }
     uint64_t retained_bound() const override { return m_opts.cache_bytes / 4; }
     uint64_t oldest_snapshot_ts() const override { return m_versions ? m_versions->oldest_pinned_ts() : 0; }
+    bool failure(std::string& sqlstate, std::string& message) override;
 
     // ── upkeep, on the owner's loop turns ────────────────────────────────────
     // Frames trimmed, freed pages taken back, a checkpoint begun when the log or the dirty pages ask for one.
@@ -75,6 +81,16 @@ public:
     uint64_t bytes() const { return (m_pool ? uint64_t(m_pool->file_pages()) * page_size : 0) + (m_wal.end() - m_ckpt_lsn); }
     const buffer_pool& pool() const { return *m_pool; }
     const root& published() const { return m_versions->current(); }
+    // The region other shards read this database's published pages in, null without one.
+    shared_pages* shared() const { return m_shared.get(); }
+    // The owner: pages another shard read from the file, brought into the shared frames.
+    void warm(const std::vector<page_no>& pages);
+    // A mirror: the catalog generation of the state latest() took last, and the pages it read from the file.
+    uint64_t taken_gen() const override { return m_taken_gen; }
+    // A mirror: the generation the owner has published now, without pinning anything.
+    uint64_t published_gen() const { return m_shared ? m_shared->read_root().catalog_gen : 0; }
+    std::vector<page_no> take_warm() { return m_reader ? m_reader->take_warm() : std::vector<page_no>{}; }
+    const shared_reader* reader() const { return m_reader.get(); }
 
 private:
     friend class disk_cursor;
@@ -107,7 +123,17 @@ private:
 
     options m_opts;
     socketley::file_io* m_io{nullptr};
+    std::unique_ptr<shared_pages> m_shared;
+    uint64_t m_catalog_gen{0};
+    std::unique_ptr<shared_reader> m_reader;   // a mirror's pages
+    uint64_t m_taken_gen{0};
+    page_source& src() { return m_reader ? static_cast<page_source&>(*m_reader) : static_cast<page_source&>(*m_pool); }
+    // A mirror's page that did not come: an error, as nothing is brought in on a mirror.
+    step settled(step st) const { return st == step::wait && m_reader ? step::error : st; }
     std::unique_ptr<buffer_pool> m_pool;
+    // The published state into the shared region, and the pages no version or other shard reads freed.
+    void show_published();
+    void collect();
     std::unique_ptr<versions> m_versions;
     wal m_wal;
     std::string m_control_path;

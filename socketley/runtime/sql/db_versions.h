@@ -34,7 +34,8 @@ public:
     void checkpointed(uint64_t version);
 
     // Pages free to reuse now, appended to `out`.
-    void collect(std::vector<page_no>& out);
+    // `remote` is the oldest version other shards read (0: none), which holds pages as a pin here does.
+    void collect(std::vector<page_no>& out, uint64_t remote = 0);
     // Pages still held that versions up to `version` replaced: not on the disk's path of a checkpoint at `version`.
     void held_upto(uint64_t version, std::vector<page_no>& out) const;
 

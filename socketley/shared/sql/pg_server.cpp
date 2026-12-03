@@ -208,7 +208,8 @@ size_t server_session::feed(std::string_view bytes)
         if (m_phase == phase::closed)
             return bytes.size();
         // While a statement runs or a password is checked, the client's next messages wait where they are.
-        if (m_phase == phase::running || m_phase == phase::checking || m_phase == phase::startup)
+        if (m_phase == phase::running || m_phase == phase::checking || m_phase == phase::startup ||
+            m_phase == phase::moved)
             return used;
         const std::string_view rest = bytes.substr(used);
         const auto h = peek(rest);
@@ -224,6 +225,8 @@ size_t server_session::feed(std::string_view bytes)
         if (rest.size() < h->total())
             return used;
         used += h->total();
+        if (m_keep && m_phase != phase::auth)
+            m_pipeline.append(rest.substr(0, h->total()));
         if (!message(h->type, rest.substr(head_size, h->len - 4)))
             return m_phase == phase::closed ? bytes.size() : used;
     }
@@ -314,6 +317,7 @@ bool server_session::startup_packet(std::string_view packet)
     };
     if (!read_startup(packet, v, why))
         return refuse("08P01", why);
+    m_startup_raw.assign(packet);
     if (m_direct_tls && m_io.alpn() != "postgresql")
         return refuse("08P01", "direct TLS without the ALPN protocol postgresql");
     if (replication_asked(v.get("replication")))
@@ -324,7 +328,7 @@ bool server_session::startup_packet(std::string_view packet)
     m_database = std::string(v.get("database"));
     if (m_database.empty())
         m_database = m_user;
-    if (m_io.hand_over(m_database))
+    if (!m_resuming && m_io.hand_over(m_database))
     {
         m_handed = true;
         m_phase = phase::closed;
@@ -352,9 +356,29 @@ bool server_session::startup_packet(std::string_view packet)
         build_negotiate_version(m_out, version_3_0 | (minor > 2 ? 2 : minor), unknown, unknown_count);
     if (!m_out.empty())
         m_io.send(m_out);
+    if (m_resuming)
+    {
+        signed_in_as(m_method);
+        return m_phase != phase::closed;
+    }
     m_phase = phase::auth;
     begin_auth();
     return m_phase != phase::closed;
+}
+
+void server_session::resume(std::string_view startup_packet_bytes, std::string_view method)
+{
+    m_resuming = true;
+    m_method = std::string(method);
+    startup_packet(startup_packet_bytes);
+}
+
+void server_session::pipeline(std::string& parsed, std::string& answered, std::string& live) const
+{
+    for (const auto& [name, bytes] : m_parsed)
+        parsed += bytes;
+    answered.append(m_pipeline, 0, m_flushed);
+    live.append(m_pipeline, m_flushed, std::string::npos);
 }
 
 void server_session::begin_auth()
@@ -586,6 +610,12 @@ bool server_session::message(char type, std::string_view body)
         sync();
         return true;
     case 'H':
+        // What was answered so far goes out now; a pipeline run again elsewhere answers it no more.
+        if (m_keep)
+        {
+            m_flushed = m_pipeline.size();
+            m_io.pipeline_flushed();
+        }
         return true;
     case 'd':
     case 'c':
@@ -633,6 +663,13 @@ bool server_session::parse(std::string_view body)
     {
         fail_extended(e);
         return true;
+    }
+    if (m_keep)
+    {
+        std::string raw(1, 'P');
+        socketley::bytes::append_be32(raw, static_cast<uint32_t>(body.size() + 4));
+        raw.append(body);
+        m_parsed_now.emplace_back(std::string(pv.name), std::move(raw));
     }
     m_out.clear();
     empty_message(m_out, '1');
@@ -799,6 +836,8 @@ bool server_session::close_target(std::string_view body)
     m_exec->close(t.kind, t.name);
     if (t.kind == 'P')
         m_portals.erase(std::string(t.name));
+    else if (m_keep)
+        m_parsed_now.emplace_back(std::string(t.name), std::nullopt);
     m_out.clear();
     empty_message(m_out, '3');
     m_io.send(m_out);
@@ -823,6 +862,18 @@ void server_session::send_ready()
         flush_notifications();
     build_ready(m_out, status);
     m_io.send(m_out);
+    if (m_keep)
+    {
+        m_pipeline.clear();
+        m_flushed = 0;
+        for (auto& [name, bytes] : m_parsed_now)
+            if (bytes)
+                m_parsed[name] = std::move(*bytes);
+            else
+                m_parsed.erase(name);
+        m_parsed_now.clear();
+        m_io.pipeline_done();
+    }
 }
 
 void server_session::flush_notifications()
@@ -971,7 +1022,13 @@ void server_session::notice(const sql_error& n)
 
 void server_session::error(const sql_error& e)
 {
-    send_error(e);
+    sql_error sent = e;
+    if (m_keep && m_phase == phase::running && m_io.redirect(sent))
+    {
+        m_phase = phase::moved;
+        return;
+    }
+    send_error(sent);
     if (!m_simple)
         m_skip_to_sync = true;
 }
@@ -1016,7 +1073,7 @@ void server_session::copy_data(std::string_view bytes)
 
 void server_session::finished()
 {
-    if (m_phase == phase::closed)
+    if (m_phase == phase::closed || m_phase == phase::moved)
         return;
     const bool simple = m_simple;
     m_running = nullptr;

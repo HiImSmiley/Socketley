@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <map>
 #include <functional>
 #include <memory>
@@ -147,6 +148,12 @@ public:
     // A server of several shards takes the connection to the one that owns `database` once its startup packet is read;
     // true when it goes there, and this session ends without a word, its packet and what follows not consumed.
     virtual bool hand_over(std::string_view /*database*/) { return false; }
+    // A session that keeps its pipeline (keep_pipeline): an error the runtime answers by moving the connection
+    // elsewhere, which then never reaches the client; true when it is so taken, else the error as it is to be sent.
+    virtual bool redirect(sql_error& /*e*/) { return false; }
+    // Its pipeline ended with ReadyForQuery, or a Flush sent what it answered so far.
+    virtual void pipeline_done() {}
+    virtual void pipeline_flushed() {}
     // Signed in as `user` to `database`: `done` gets the executor to run its statements, or null and the refusal;
     // it may run inside the call or later (a hook that decides the sign-in), never after the session is gone.
     virtual void open(std::string_view user, std::string_view database, std::string_view method,
@@ -179,6 +186,15 @@ public:
     size_t feed(std::string_view bytes);
     // A notification for a channel this session listens on, sent when it is not in a transaction.
     void notify(uint32_t pid, std::string_view channel, std::string_view payload);
+    // Another shard's session, signed in there as `method` with `startup_packet`: signed in here without asking again.
+    void resume(std::string_view startup_packet, std::string_view method);
+    // The messages since the last ReadyForQuery and the prepared statements before them are kept, so the pipeline can
+    // run again elsewhere: the Parse messages of the statements before it (`parsed`), what of it a Flush answered
+    // (`answered`), and what it did not (`live`).
+    void keep_pipeline() { m_keep = true; }
+    void pipeline(std::string& parsed, std::string& answered, std::string& live) const;
+    const std::string& startup_raw() const { return m_startup_raw; }
+    bool moved() const { return m_phase == phase::moved; }
     // The client's cancel key matched: the running statement is asked to stop.
     void cancel();
     // The session ends with `why` as a FATAL error (a shutdown, a kill), its running statement cancelled.
@@ -196,7 +212,7 @@ public:
     const std::unordered_map<std::string, std::string>& startup_params() const { return m_startup; }
 
 private:
-    enum class phase : uint8_t { startup, auth, checking, ready, running, copy, closed };
+    enum class phase : uint8_t { startup, auth, checking, ready, running, copy, closed, moved };
 
     // What the wire keeps of a portal: the result formats its Bind asked for and the types they apply to.
     struct wire_portal
@@ -248,6 +264,15 @@ private:
     uint32_t m_version{0};
     bool m_direct_tls{false};
     bool m_handed{false};
+    bool m_resuming{false};
+    std::string m_startup_raw;
+    // keep_pipeline: the messages since ReadyForQuery, how many of their bytes a Flush answered, and the Parse
+    // messages of the statements that live past them (with this pipeline's Parses and Closes, applied at its end).
+    bool m_keep{false};
+    std::string m_pipeline;
+    size_t m_flushed{0};
+    std::unordered_map<std::string, std::string> m_parsed;
+    std::vector<std::pair<std::string, std::optional<std::string>>> m_parsed_now;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::string m_out;
 

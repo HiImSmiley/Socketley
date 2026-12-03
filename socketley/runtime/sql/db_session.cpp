@@ -568,6 +568,37 @@ namespace
 {
 
 // A binding's or a plan's failure as the statement's, its hint and position kept for the client.
+db_error owner_needed(std::string what) { return db_error{std::string(needs_owner_state), std::move(what)}; }
+
+// What another shard's session runs itself: reads, the transaction's frame and the session's own settings.  The rest
+// changes the database or keeps state no published page holds (a savepoint, LISTEN, a SQL PREPARE), and goes to the
+// owner; writes inside a read (a row lock, nextval) are caught where they happen.
+bool runs_on_mirror(const ast::statement& s)
+{
+    using K = ast::stmt_kind;
+    switch (s.kind)
+    {
+    case K::select:
+    case K::set:
+    case K::reset:
+    case K::show:
+    case K::explain:
+    case K::discard:
+    case K::deallocate:
+    case K::execute:
+    case K::set_constraints:
+        return true;
+    case K::copy: return !static_cast<const ast::copy_statement&>(s).from;
+    case K::transaction:
+    {
+        using T = ast::transaction_statement::type;
+        const auto t = static_cast<const ast::transaction_statement&>(s).t;
+        return t == T::begin || t == T::start || t == T::commit || t == T::rollback;
+    }
+    default: return false;
+    }
+}
+
 db_error failed(const bind_error& be)
 {
     db_error e{be.sqlstate, be.message, be.detail};
@@ -615,6 +646,45 @@ pg::sql_error db_session::to_pg(const bind_error& e)
     return out;
 }
 
+std::vector<std::string> db_session::replay_state(char tx_at_start) const
+{
+    const auto lit = [](std::string_view v) {
+        std::string o(1, '\'');
+        for (const char c : v)
+        {
+            o += c;
+            if (c == '\'')
+                o += c;
+        }
+        return o + '\'';
+    };
+    const auto set = [&](const std::string& k, const std::string& v, bool local) {
+        return "SELECT pg_catalog.set_config(" + lit(k) + ", " + lit(v) + (local ? ", true)" : ", false)");
+    };
+    // The block's own settings come with its BEGIN.
+    const auto kept = [](const std::string& k) {
+        return !read_only_guc(k) && k != "transaction_isolation" && k != "transaction_read_only" &&
+               k != "transaction_deferrable";
+    };
+    std::vector<std::string> out;
+    const bool block = tx_at_start == 'T' && m_explicit && m_txn;
+    const auto& base = block && m_gucs_at_begin ? *m_gucs_at_begin : m_gucs;
+    for (const auto& [k, v] : base)
+        if (kept(k))
+            if (const auto r = m_reset.find(k); r == m_reset.end() || r->second != v)
+                out.push_back(set(k, v, false));
+    if (!block)
+        return out;
+    out.push_back(std::string("BEGIN ISOLATION LEVEL ") +
+                  (m_txn->level() == isolation::read_committed ? "READ COMMITTED" : "REPEATABLE READ") +
+                  (m_txn->read_only() ? " READ ONLY" : " READ WRITE"));
+    for (const auto& [k, v] : m_gucs)
+        if (kept(k))
+            if (const auto b = base.find(k); b == base.end() || b->second != v)
+                out.push_back(set(k, v, false));
+    return out;
+}
+
 char db_session::tx_status() const
 {
     if (!m_explicit)
@@ -648,6 +718,11 @@ bool db_session::sequence_right(const catalog_view& cat, const relation_desc& r,
 
 session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready)
 {
+    if (m_engine.mirror())
+    {
+        err = owner_needed("nextval");
+        return answer::error;
+    }
     auto cat = catalog_for_statement();
     const relation_desc* r = cat->relation(seq);
     if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
@@ -675,6 +750,11 @@ session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& e
 session_host::answer db_session::setval(uint32_t seq, int64_t v, bool is_called, db_error& err,
                                         std::function<void()> ready)
 {
+    if (m_engine.mirror())
+    {
+        err = owner_needed("setval");
+        return answer::error;
+    }
     auto cat = catalog_for_statement();
     const relation_desc* r = cat->relation(seq);
     if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
@@ -734,6 +814,11 @@ bool db_session::lastval(int64_t& out, db_error& err)
 session_host::answer db_session::next_row_id(uint32_t rowid_state, int64_t& out, db_error& err,
                                              std::function<void()> ready)
 {
+    if (m_engine.mirror())
+    {
+        err = owner_needed("a row id");
+        return answer::error;
+    }
     if (m_txn && m_txn->created_here(rowid_state))
         return block_allocator::next_in(*m_txn, rowid_state, block_allocator::row_ids(), "row ids", out, err)
                    ? answer::ok
@@ -1272,6 +1357,8 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     if (m_failed && s.kind != K::transaction)
         return done(db_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block"},
                     {});
+    if (m_engine.mirror() && !runs_on_mirror(s))
+        return done(owner_needed("a statement that writes"), {});
     switch (s.kind)
     {
     case K::select:

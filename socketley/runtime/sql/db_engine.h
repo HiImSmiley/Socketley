@@ -34,6 +34,9 @@ struct engine_options
     uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes
     std::string temp_dir;                   // where sorts and hashes spill
     uint64_t max_bytes{0};                  // --max-bytes: past it writes are refused (53100), 0 for no bound
+    uint32_t shared_frames{0};              // the owner's frames other shards read in, 0 for none
+    int mirror_pages{-1};                   // another shard's: the owner's shared pages, which open() takes
+    uint32_t shard{0};                      // the shard a mirror reads on
 };
 
 class db_engine
@@ -49,6 +52,19 @@ public:
     bool open(const engine_options& o, socketley::file_io* io, std::string& why);
     void close();
     bool ready() const { return m_ready; }
+    // Another shard's view of a database: it reads the owner's published pages and writes nothing (plan 13.x).
+    bool mirror() const { return m_store && m_store->mirror(); }
+    // A mirror whose catalog view is older than the owner's published one: read it again before a statement binds.
+    bool mirror_stale() const { return mirror() && m_ready && m_store->published_gen() != m_view_gen; }
+    // A stale mirror's catalog read now: a mirror reads its pages at once, so the read ends inside this call.
+    void mirror_refresh()
+    {
+        if (mirror_stale() && !m_read_queued)
+        {
+            m_read_queued = true;
+            read_catalog();
+        }
+    }
     const std::string& failure() const { return m_failure; }
     // `f` once the catalog is read (at once when it is).
     void when_ready(std::function<void()> f);
@@ -140,6 +156,7 @@ private:
     notify_hub m_notify;
     std::shared_ptr<const catalog_view> m_view;
     snapshot m_reading;                     // the snapshot the catalog is being read at
+    uint64_t m_view_gen{0}, m_reading_gen{0};   // a mirror: the catalog generations of the view and of m_reading
     bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};
     std::string m_failure;
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;

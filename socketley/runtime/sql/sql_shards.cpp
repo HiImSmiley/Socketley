@@ -31,6 +31,10 @@ namespace
 
 // What a handed connection's bytes open with: the client's address and the TLS the giving shard had it with.
 constexpr std::string_view handed_marker = "SQLH1\n";
+// A session moved from a mirror: the same, then who it is and how many of the bytes replay its state unanswered.
+constexpr std::string_view moved_marker = "SQLH2\n";
+// A database's shared pages, from its owner to a shard that reads it.
+constexpr std::string_view pages_marker = "SQLP1\n";
 // What a relayed connection may hold unsent either way before the other side waits for it.
 constexpr size_t relay_window = 256u << 10;
 constexpr size_t most_row = 16u << 20;
@@ -44,6 +48,10 @@ enum op : uint8_t
     op_copy = 'K',     // a template's files copied for CREATE DATABASE, to the template's shard
     op_drop = 'D',     // DROP DATABASE, to the database's shard
     op_cancel = 'X',   // a CancelRequest, to the shard in its process id's top byte
+    op_cancel_moved = 'Y',   // the same, to every shard, for a session moved off the shard in its top byte
+    op_pages = 'M',    // a shard asks a database's owner for its shared pages
+    op_warm = 'V',     // pages a mirror read from the file, to the owner to bring into the shared frames
+    op_unmirror = 'U', // DROP DATABASE: mirrors closed, their sessions counted (and ended when forced)
 };
 
 std::string frame(op o)
@@ -344,22 +352,66 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         return drop_attempt(name, force, pid, 0, answer);
     }
     case op_cancel:
+    case op_cancel_moved:
     {
         uint32_t pid = 0;
         std::string secret;
-        if (r.u32(pid) && r.bytes(secret, 256) && (pid >> 24) == m_shard)
-            cancel_here(pid, secret);
+        if (r.u32(pid) && r.bytes(secret, 256) && ((pid >> 24) == m_shard || o == op_cancel_moved))
+            cancel_here(pid, secret, o == op_cancel_moved);
         return answer_ticket(ticket, {});
+    }
+    case op_pages:
+    {
+        std::string name;
+        uint32_t to = 0;
+        if (!r.bytes(name, most_row) || !r.u32(to) || to >= m_nshards)
+            return answer({"XX000", "a shard's request did not decode"});
+        return give_pages(name, to, ticket);
+    }
+    case op_warm:
+    {
+        std::string name;
+        uint32_t n = 0;
+        if (!r.bytes(name, most_row) || !r.u32(n) || n > r.left() / 4)
+            return answer_ticket(ticket, {});
+        std::vector<db::page_no> pages(n);
+        for (auto& p : pages)
+            if (!r.u32(p))
+                return answer_ticket(ticket, {});
+        if (const auto it = m_dbs.find(name); it != m_dbs.end())
+            it->second->store().warm(pages);
+        return answer_ticket(ticket, {});
+    }
+    case op_unmirror:
+    {
+        std::string name;
+        bool force = false;
+        if (!r.bytes(name, most_row) || !r.flag(force))
+            return answer_ticket(ticket, {});
+        bool asker = false;
+        const auto users = m_dbs.count(name) ? std::vector<client_link*>{} : sessions_on(name, 0, asker);
+        if (force)
+            for (client_link* c : users)
+                if (c->s)
+                    c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+        if (users.empty())
+        {
+            m_mirrors.erase(name);
+            m_mirror_asked.erase(name);
+        }
+        writer w;
+        w.u32(static_cast<uint32_t>(users.size()));
+        return answer_ticket(ticket, w.take());
     }
     default:
         return answer_ticket(ticket, {});
     }
 }
 
-void sql_run::cancel_here(uint32_t pid, std::string_view sec)
+void sql_run::cancel_here(uint32_t pid, std::string_view sec, bool here_only)
 {
     // A key names its shard in its top byte: one of another shard's sessions is cancelled there.
-    if (sharded() && (pid >> 24) != m_shard)
+    if (sharded() && !here_only && (pid >> 24) != m_shard)
     {
         if (!m_peers)
             return;
@@ -371,6 +423,18 @@ void sql_run::cancel_here(uint32_t pid, std::string_view sec)
     }
     // A key is whole only at the length its session handed out, so a 3.2 session's is never guessed in four bytes.
     const auto it = m_clients.find(pid);
+    if (it == m_clients.end() && sharded() && !here_only && m_peers)
+    {
+        // Moved to its database's owner, which keeps its number: every other shard is asked.
+        writer w(frame(op_cancel_moved));
+        w.u32(pid);
+        w.bytes(sec);
+        const std::string payload = w.take();
+        for (uint32_t s = 0; s < m_nshards; ++s)
+            if (s != m_shard)
+                m_peers->call(s, payload, [](bool, std::string_view) {});
+        return;
+    }
     if (it == m_clients.end() || !it->second->signed_in_ok || !it->second->s)
         return;
     const std::string& want = it->second->key_secret;
@@ -387,25 +451,38 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     const uint32_t to = static_cast<uint32_t>(c->hand_to);
     if (!m_box)
         return false;
-    const bool tls = c->ssl && c->handshaken;
-    writer w(handed_marker);
+    const bool tls = (c->ssl && c->handshaken) || (c->moving && c->relayed_tls);
+    writer w(c->moving ? moved_marker : handed_marker);
     w.flag(tls);
     w.bytes(std::string_view(reinterpret_cast<const char*>(&c->peer), sizeof c->peer));
     w.bytes(tls ? c->certificate_user() : std::string());
     w.bytes(tls ? c->channel_binding() : std::string_view{});
     w.bytes(tls ? c->alpn() : std::string_view{});
+    if (c->moving)
+    {
+        w.bytes(c->user);
+        w.bytes(c->exec ? c->exec->who().database : c->database);
+        w.bytes(c->s ? c->s->startup_raw() : std::string());
+        w.u32(c->number);
+        w.bytes(c->key_secret);
+        w.bytes(c->sign_in_method);
+    }
     std::string backlog = w.take();
+    backlog.append(c->moving ? std::string_view(c->move_state) : std::string_view{});
     backlog.append(c->in.view());
     if (backlog.size() > socketley::net::handover_box::max_backlog)
         return false;
     // With both keys in the kernel the socket carries plaintext, and the connection is one handed in to this shard.
     bool kernel = false;
-    if (tls && !c->in_held)
+    if (tls && !c->ssl)
+        kernel = true;   // handed in so: the socket carries plaintext already
+    else if (tls && !c->in_held)
     {
         // What the handshake left to send (its tickets) still going: the handover waits for it rather than relaying.
         if (c->unsent() != 0 || c->wr_pending)
         {
             c->hand_waits = true;
+            m_front.flush(c);
             return true;
         }
         std::string user = c->certificate_user(), alpn(c->alpn());
@@ -423,9 +500,17 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     }
     if (!tls || kernel)
     {
+        // A moved session's earlier answers go out first.
+        if (c->moving && (c->unsent() != 0 || c->wr_pending))
+        {
+            c->hand_waits = true;
+            m_front.flush(c);
+            return true;
+        }
         // The descriptor itself: nothing of this shard stands between the client and its database.
         if (c->unsent() != 0 || c->in_held || !m_box->give(box_path(to), c->fd, backlog))
             return false;
+        m_c.moved_out += c->moving;
         ++m_c.handed_out;
         m_c.handed_tls += kernel;
         m_front.give_away(c);
@@ -449,6 +534,9 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
                                                                                     : 100000);
     c->in.clear();
     c->s.reset();
+    c->exec = nullptr;
+    c->moving = false;
+    c->on_mirror = false;
     c->hand_to = -2;
     c->relaying = true;
     ++m_c.relayed;
@@ -463,11 +551,19 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
 
 void sql_run::take_handed(int fd, std::string backlog)
 {
+    if (std::string_view(backlog).starts_with(pages_marker))
+        return open_mirror(fd, std::string_view(backlog).substr(pages_marker.size()));
     reader r(backlog);
     handed_meta m;
     std::string peer;
-    if (!r.marker(handed_marker) || !r.flag(m.tls) || !r.bytes(peer, sizeof m.peer) || peer.size() != sizeof m.peer ||
-        !r.bytes(m.user, 4096) || !r.bytes(m.binding, 256) || !r.bytes(m.alpn, 256) || m_stopped)
+    m.resumed = std::string_view(backlog).starts_with(moved_marker);
+    std::string database;
+    if (!r.marker(m.resumed ? moved_marker : handed_marker) || !r.flag(m.tls) || !r.bytes(peer, sizeof m.peer) ||
+        peer.size() != sizeof m.peer || !r.bytes(m.user, 4096) || !r.bytes(m.binding, 256) || !r.bytes(m.alpn, 256) ||
+        (m.resumed && (!r.bytes(m.as_user, 4096) || !r.bytes(database, 4096) || !r.bytes(m.startup, 1u << 20) ||
+                       !r.u32(m.number) || !r.bytes(m.key, 256) || !r.bytes(m.method, 64) || !r.u64(m.silent) ||
+                       m.silent > r.left())) ||
+        m_stopped)
     {
         ::close(fd);
         return;
@@ -476,6 +572,142 @@ void sql_run::take_handed(int fd, std::string backlog)
     m_incoming = &m;
     m_front.adopt(fd, r.rest());
     m_incoming = nullptr;
+}
+
+// ── reading on every shard (plan 13.x) ──────────────────────────────────────
+
+void sql_run::ask_mirror(const db::database_desc& d)
+{
+    if (!m_peers || m_stopped || !m_mirror_asked.insert(d.name).second)
+        return;
+    writer w(frame(op_pages));
+    w.bytes(d.name);
+    w.u32(m_shard);
+    m_peers->call(owner_of(d), w.take(), [this, alive = m_alive, name = d.name](bool ok, std::string_view reply) {
+        if (!*alive || m_stopped)
+            return;
+        // Refused or unanswered: asked again by the next connection after a second.
+        if (!ok || decode_error(reply, 0).sqlstate.size())
+            after(1000, [this, name] { m_mirror_asked.erase(name); });
+    });
+}
+
+void sql_run::give_pages(const std::string& name, uint32_t to, uint64_t ticket)
+{
+    const auto it = m_dbs.find(name);
+    if (it == m_dbs.end() || !m_box)
+        return answer_ticket(ticket, encode_error({"3D000", "database \"" + name + "\" is not served here"}));
+    std::weak_ptr<db::db_engine> we = it->second;
+    it->second->when_ready([this, alive = m_alive, we, name, to, ticket] {
+        if (!*alive)
+            return;
+        auto e = we.lock();
+        const db::disk_store* st = e ? e->store_if() : nullptr;
+        const auto g = global_view();
+        const db::database_desc* d = g ? g->database(name) : nullptr;
+        if (!st || !st->shared() || !d || !e->ready())
+            return answer_ticket(ticket, encode_error({"55000", "database \"" + name + "\" has no shared pages"}));
+        writer w(pages_marker);
+        w.u32(d->id);
+        w.bytes(name);
+        if (!m_box->give(box_path(to), st->shared()->fd(), w.take()))
+            return answer_ticket(ticket, encode_error({"57P03", "shard " + std::to_string(to) + " could not be reached"}));
+        answer_ticket(ticket, encode_error({}));
+    });
+}
+
+void sql_run::open_mirror(int fd, std::string_view rest)
+{
+    reader r(rest);
+    uint32_t id = 0;
+    std::string name;
+    const auto g = global_view();
+    const db::database_desc* d = g && r.u32(id) && r.bytes(name, most_row) ? g->database(name) : nullptr;
+    if (m_stopped || !d || d->id != id || m_mirrors.count(name) || m_dbs.count(name))
+    {
+        ::close(fd);
+        return;
+    }
+    db::engine_options o = m_eo;
+    o.dir = m_eo.dir + "/db/" + std::to_string(id);
+    o.mirror_pages = fd;
+    o.shard = m_shard;
+    auto e = std::make_shared<db::db_engine>();
+    std::string why;
+    if (!open_engine(*e, o, why))
+    {
+        LOG_WARN(("sql " + std::string(m_owner.get_name()) + ": database " + name + " is not read on shard " +
+                  std::to_string(m_shard) + ": " + why).c_str());
+        e->close();
+        return;
+    }
+    m_mirrors[name] = std::move(e);
+}
+
+void sql_run::send_warm()
+{
+    if (!m_peers)
+        return;
+    const auto g = global_view();
+    for (auto& [name, e] : m_mirrors)
+    {
+        const std::vector<db::page_no> pages = e->store().take_warm();
+        const db::database_desc* d = g ? g->database(name) : nullptr;
+        if (pages.empty() || !d)
+            continue;
+        writer w(frame(op_warm));
+        w.bytes(name);
+        w.u32(static_cast<uint32_t>(pages.size()));
+        for (const db::page_no p : pages)
+            w.u32(p);
+        m_peers->call(owner_of(*d), w.take(), [](bool, std::string_view) {});
+    }
+}
+
+void sql_run::move(const std::shared_ptr<client_link>& c)
+{
+    if (c->dead)
+        return;
+    // Nothing more is read until the owner has the connection.
+    c->waiting = true;
+    if (!hand(c))
+        move_failed(*c);
+}
+
+void sql_run::move_failed(client_link& c)
+{
+    // The client's pipeline was not answered here, and cannot be: its connection ends with the reason.
+    ++m_c.move_refused;
+    c.moving = false;
+    c.muted = false;
+    c.on_mirror = false;
+    c.held.clear();
+    if (c.s && !c.dead)
+        c.s->terminate(refusal("57P03", "database \"" + c.database + "\" is written on another shard, which could not "
+                                        "take this connection"));
+    else
+        end_client(c);
+}
+
+void sql_run::unmirror_peers(const std::string& name, bool force, std::function<void(size_t)> done)
+{
+    if (!sharded() || !m_peers)
+        return done(0);
+    writer w(frame(op_unmirror));
+    w.bytes(name);
+    w.flag(force);
+    const std::string payload = w.take();
+    auto left = std::make_shared<size_t>(0);
+    const uint64_t all = m_nshards >= 64 ? ~uint64_t{0} : (uint64_t{1} << m_nshards) - 1;
+    socketley::ipc::each_peer(
+        *m_peers, m_shard, m_nshards, all, [&payload](uint32_t) { return payload; },
+        [left](uint32_t, bool ok, std::string_view reply) {
+            reader r(reply);
+            uint32_t n = 0;
+            if (ok && r.u32(n))
+                *left += n;
+        },
+        [left, done = std::move(done)] { done(*left); }, m_alive);
 }
 
 void sql_run::relay(client_link& c)
@@ -503,11 +735,17 @@ bool sql_run::front_hooks::written(const std::shared_ptr<http::server_conn>& c)
     if (std::exchange(l->hand_waits, false))
     {
         // The session that asked for the handover is done; its startup packet is still in `in`, for the owner.
+        const bool moving = l->moving;
         if (!run.hand(std::static_pointer_cast<client_link>(c)))
         {
-            l->hand_to = -2;
-            l->s = std::make_unique<pg::server_session>(*l);
-            serve(c);
+            if (moving)
+                run.move_failed(*l);
+            else
+            {
+                l->hand_to = -2;
+                l->s = std::make_unique<pg::server_session>(*l);
+                serve(c);
+            }
         }
         return c->dead;
     }

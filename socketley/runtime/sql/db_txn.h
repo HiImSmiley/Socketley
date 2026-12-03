@@ -59,6 +59,7 @@ public:
     {
         uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes: a write set past it ends with 54000
         std::function<uint64_t()> now_ms;           // the clock lock deadlines are set and checked against
+        bool mirror{false};                         // another shard's: it reads, and what writes needs the owner
     };
 
     txn_manager(store& s, lock_manager& l, options o);
@@ -75,6 +76,9 @@ public:
 
     store& storage() { return m_store; }
     lock_manager& locks() { return m_locks; }
+    bool mirror() const { return m_opt.mirror; }
+    // A mirror: the catalog generation the engine's view was read at, which a statement's snapshot must match.
+    void set_view_gen(uint64_t g) { m_view_gen = g; }
     uint64_t now() const { return m_opt.now_ms ? m_opt.now_ms() : 0; }
     size_t live() const { return m_live.size(); }
     uint64_t snapshots_ended() const { return m_ended; }
@@ -84,6 +88,7 @@ private:
     store& m_store;
     lock_manager& m_locks;
     options m_opt;
+    uint64_t m_view_gen{0};
     uint64_t m_next{1};
     uint64_t m_ended{0};
     std::map<uint64_t, txn*> m_live;
@@ -153,7 +158,13 @@ public:
     // The row under `key` as this transaction sees it: step::row with `row`, end, wait (then `ready`), or error, which
     // read_error() then names.
     step get(tree_id t, std::string_view key, std::string& row, std::function<void()> ready);
-    const db_error& read_error() const { return m_read_error; }
+    // The store's own word on a failed read (a page another shard holds, a damaged one) where it has one.
+    const db_error& read_error() const
+    {
+        if (m_read_error.sqlstate.empty())
+            m_mgr.m_store.failure(m_read_error.sqlstate, m_read_error.message);
+        return m_read_error;
+    }
     std::unique_ptr<txn_cursor> scan(tree_id t, std::string_view from, bool reverse);
 
     // ── locking and writing ──────────────────────────────────────────────────
@@ -254,7 +265,8 @@ private:
     state m_state{state::active};
     bool m_fatal{false};
     db_error m_unreported;
-    db_error m_read_error;
+    mutable db_error m_read_error;
+    uint64_t m_snap_gen{0};   // a mirror: the catalog generation of m_snap
     snapshot m_snap;
     std::vector<layer> m_layers;
     uint64_t m_bytes{0};

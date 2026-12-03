@@ -54,11 +54,11 @@ uint64_t versions::oldest_pinned_ts() const
     return m_ts.empty() ? 0 : m_ts.begin()->second;
 }
 
-void versions::collect(std::vector<page_no>& out)
+void versions::collect(std::vector<page_no>& out, uint64_t remote)
 {
     // A page replaced at version V is read by versions before V alone: free once none of them is pinned and the
     // durable checkpoint is at V or later.
-    const uint64_t oldest = m_pinned.empty() ? UINT64_MAX : m_pinned.begin()->first;
+    const uint64_t oldest = std::min(m_pinned.empty() ? UINT64_MAX : m_pinned.begin()->first, remote ? remote : UINT64_MAX);
     while (!m_held.empty())
     {
         const batch& b = m_held.front();

@@ -33,13 +33,18 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     so.dir = o.dir;
     so.cache_bytes = o.cache_bytes;
     so.sync_each_commit = o.sync_each_commit;
-    if (!m_store->open(so, io, why))
+    so.shared_frames = o.shared_frames;
+    const bool opened = o.mirror_pages >= 0 ? m_store->open_mirror(o.dir, o.mirror_pages, o.shard, why)
+                                            : m_store->open(so, io, why);
+    m_opt.mirror_pages = -1;
+    if (!opened)
     {
         m_store.reset();
         return false;
     }
     m_locks = std::make_unique<lock_manager>();
     txn_manager::options to;
+    to.mirror = m_store->mirror();
     to.max_tx_bytes = o.max_tx_bytes;
     to.now_ms = [] { return static_cast<uint64_t>(socketley::wall::now_ms()); };
     m_txns = std::make_unique<txn_manager>(*m_store, *m_locks, to);
@@ -83,7 +88,10 @@ void db_engine::read_catalog()
     if (!m_store)
         return;
     if (!m_reading.valid())
+    {
         m_reading = m_store->latest();
+        m_reading_gen = m_store->taken_gen();
+    }
     std::shared_ptr<const catalog_view> v;
     const step st = m_catalog->view_at(m_reading, v, [this] {
         // The page came: the read goes on at the next loop turn, outside the store's completion.
@@ -92,6 +100,19 @@ void db_engine::read_catalog()
     if (st == step::wait)
         return;
     m_reading = snapshot{};
+    if (st == step::error && mirror())
+    {
+        // A catalog page the owner holds where this shard cannot read it, or one it is changing: read again soon.
+        std::string state, message;
+        m_store->failure(state, message);
+        if (state == needs_owner_state)
+        {
+            m_reading = snapshot{};
+            if (!after(10, [this] { read_catalog(); }))
+                later([this] { read_catalog(); });
+            return;
+        }
+    }
     if (st == step::error)
     {
         m_failure = "the catalog does not read: " +
@@ -110,7 +131,7 @@ void db_engine::read_catalog()
             f();
         return;
     }
-    if (!v->schema(public_namespace) && !m_initializing)
+    if (!v->schema(public_namespace) && !m_initializing && !mirror())
     {
         // A new database: pg_catalog, public and information_schema written once.
         m_initializing = true;
@@ -134,6 +155,8 @@ void db_engine::read_catalog()
         return;
     }
     m_view = std::move(v);
+    m_view_gen = m_reading_gen;
+    m_txns->set_view_gen(m_view_gen);
     const bool first = !m_ready;
     m_ready = true;
     if (first)

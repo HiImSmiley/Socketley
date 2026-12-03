@@ -166,6 +166,7 @@ void sql_session::run(std::string_view sql, pg::result_sink& sink)
         sink.finished();
         return;
     }
+    m_engine->mirror_refresh();
     m_db->run(sql, begin(sql, sink));
 }
 
@@ -174,6 +175,7 @@ bool sql_session::prepare(std::string_view name, std::string_view sql, std::span
 {
     if (!judged(sql, err))
         return false;
+    m_engine->mirror_refresh();
     return m_db->prepare(name, sql, types, out, err);
 }
 
@@ -195,6 +197,7 @@ bool sql_session::portal(std::string_view name, std::vector<pg::column>& out)
 
 void sql_session::execute(std::string_view portal, uint32_t max_rows, pg::result_sink& sink)
 {
+    m_engine->mirror_refresh();
     m_db->execute(portal, max_rows, begin({}, sink));
 }
 

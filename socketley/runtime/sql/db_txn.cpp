@@ -203,6 +203,8 @@ db_error txn::writable()
         return e;
     if (m_opt.read_only)
         return fail("25006", "cannot execute a write in a read-only transaction");
+    if (m_mgr.mirror())
+        return fail(std::string(needs_owner_state), "a write");
     return {};
 }
 
@@ -214,8 +216,20 @@ db_error txn::statement_begin()
 {
     if (db_error e = usable())
         return e;
+    // A snapshot a writing transaction keeps for its whole length is taken where it can write.
+    if (m_mgr.mirror() && m_opt.level != isolation::read_committed && !m_opt.read_only)
+        return fail(std::string(needs_owner_state), "a writing transaction's snapshot");
     if (m_opt.level == isolation::read_committed || !m_snap.valid())
+    {
         take_snapshot();
+        if (m_mgr.mirror())
+            m_snap_gen = m_mgr.m_store.taken_gen();
+    }
+    // A DDL the owner committed between the statement's binding and its snapshot: its plan read another catalog.
+    if (m_mgr.mirror() && m_snap_gen != m_mgr.m_view_gen)
+        return m_opt.level == isolation::read_committed
+                   ? fail(std::string(needs_owner_state), "a catalog changed meanwhile")
+                   : fail("40001", "could not serialize access due to a concurrent change of the catalog");
     return {};
 }
 
@@ -362,6 +376,18 @@ void txn::lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wai
     {
         out.k = lock_outcome::kind::error;
         out.err = std::move(e);
+        return done(std::move(out));
+    }
+    if (m_mgr.mirror() && m_opt.read_only && mode >= row_mode::no_key_update)
+    {
+        out.k = lock_outcome::kind::error;
+        out.err = fail("25006", "cannot execute SELECT FOR UPDATE in a read-only transaction");
+        return done(std::move(out));
+    }
+    if (m_mgr.mirror())
+    {
+        out.k = lock_outcome::kind::error;
+        out.err = fail(std::string(needs_owner_state), "a row lock");
         return done(std::move(out));
     }
     if (mode >= row_mode::no_key_update && m_opt.read_only)

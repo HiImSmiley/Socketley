@@ -80,6 +80,10 @@ public:
     void keep_as_reset() { m_reset = m_gucs; }
     // Where CREATE and DROP DATABASE go and pg_database reads from; without one only the session's database is shown.
     void set_cluster(cluster_host* c) { m_cluster = c; }
+    // The statements that make a fresh session on the owner this one as its pipeline began (plan 13.x): its settings
+    // and, when the pipeline began inside a transaction block (`tx_at_start` 'T'), that block's BEGIN and the settings
+    // changed in it.  Settings come first, outside the block, where a refused one ends nothing.
+    std::vector<std::string> replay_state(char tx_at_start) const;
     // The settings back to `to`, what they drive (the zone, the styles) with them.
     void restore_gucs(const std::map<std::string, std::string>& to);
 
