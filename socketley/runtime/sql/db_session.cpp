@@ -780,6 +780,21 @@ bool db_session::setting(std::string_view name, std::string& out)
     return true;
 }
 
+bool db_session::set_setting(std::string_view name, std::optional<std::string_view> value, bool local, std::string& out,
+                             db_error& err)
+{
+    const std::string n = lower(name);
+    // Outside a transaction block a local change lasts to the end of the statement's own transaction.
+    if (local && !m_local_saved.count(n))
+        m_local_saved[n] = m_gucs.count(n) ? m_gucs[n] : std::string();
+    // A NULL value is the reset value, as SET ... TO DEFAULT.
+    const std::string v = value ? std::string(*value) : m_reset.count(n) ? m_reset.at(n) : std::string();
+    if (err = set_guc(n, v); !err.sqlstate.empty())
+        return false;
+    setting(n, out);
+    return true;
+}
+
 // ── the transaction ─────────────────────────────────────────────────────────
 
 db_error db_session::ensure_txn()
@@ -1227,6 +1242,10 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         }
         return done({}, tag);
     }
+    case K::prepare:
+        return run_sql_prepare(s, std::move(done));
+    case K::execute:
+        return run_sql_execute(s, std::move(done));
     case K::deallocate:
     {
         const auto& d = static_cast<const ast::deallocate_statement&>(s);
@@ -2783,6 +2802,84 @@ bool db_session::prepare(std::string_view name, std::string_view sql, std::span<
     return true;
 }
 
+void db_session::run_sql_prepare(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::prepare_statement&>(st);
+    const ast::statement& inner = *s.stmt;
+    using K = ast::stmt_kind;
+    if (inner.kind != K::select && inner.kind != K::insert && inner.kind != K::update && inner.kind != K::delete_)
+        return done(db_error{"42601", "syntax error at or near \"" + m_query_text.substr(inner.loc, 6) + "\""}, {});
+    // The statement's own text, from its start to the end of PREPARE, made a prepared statement as Parse makes one.
+    const size_t end = std::min<size_t>(m_query_text.size(), st.loc + st.len);
+    const std::string text = inner.loc < end ? m_query_text.substr(inner.loc, end - inner.loc) : std::string();
+    std::vector<uint32_t> types;
+    if (!s.types.empty())
+    {
+        auto cat = catalog_for_statement();
+        bind_context cx = binding(*cat);
+        bind_error be;
+        detail::binder b(cx, be);
+        for (const ast::type_name& t : s.types)
+        {
+            type_ref r;
+            if (!b.type_of_name(t, r))
+                return done(failed(be), {});
+            types.push_back(r.oid);
+        }
+    }
+    pg::statement_shape shape;
+    pg::sql_error err;
+    if (!prepare(s.name, text, types, shape, err))
+        return done(db_error{err.sqlstate, err.message, err.detail}, {});
+    done({}, "PREPARE");
+}
+
+void db_session::run_sql_execute(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::execute_statement&>(st);
+    const auto it = m_prepared.find(s.name);
+    if (it == m_prepared.end())
+        return done(db_error{"26000", "prepared statement \"" + s.name + "\" does not exist"}, {});
+    std::shared_ptr<prepared> p = it->second;
+    const size_t want = p->shape.param_types.size();
+    if (s.params.size() != want)
+        return done(db_error{"42601", "wrong number of parameters for prepared statement \"" + s.name + "\"",
+                             "Expected " + std::to_string(want) + " parameters but got " +
+                                 std::to_string(s.params.size()) + "."},
+                    {});
+    // Each parameter is a constant, a cast one taken as its text: the statement's types read it.
+    std::vector<std::string> texts(want);
+    std::vector<pg::text_value> values(want);
+    for (size_t i = 0; i < want; ++i)
+    {
+        const ast::expr* e = s.params[i].get();
+        while (e->kind == ast::expr_kind::cast)
+            e = static_cast<const ast::cast_expr&>(*e).arg.get();
+        std::string sign;
+        if (e->kind == ast::expr_kind::op && static_cast<const ast::op_expr&>(*e).op == "-" &&
+            !static_cast<const ast::op_expr&>(*e).left)
+        {
+            sign = "-";
+            e = static_cast<const ast::op_expr&>(*e).right.get();
+        }
+        if (e->kind != ast::expr_kind::constant)
+            return done(db_error{"0A000", "EXECUTE takes constants as its parameters here"}, {});
+        const auto& c = static_cast<const ast::constant&>(*e);
+        values[i].null = c.t == ast::constant::type::null;
+        texts[i] = sign + (c.t == ast::constant::type::boolean ? (c.value == "t" ? "true" : "false") : c.value);
+        values[i].text = texts[i];
+    }
+    auto args = std::make_shared<arena>();
+    std::vector<std::pair<datum, bool>> params;
+    pg::sql_error err;
+    if (!param_values(*p, values, *args, params, err))
+        return done(db_error{err.sqlstate, err.message, err.detail}, {});
+    if (!p->runs_plan)
+        return done(db_error{"0A000", "EXECUTE of this statement is not supported"}, {});
+    run_query(std::move(p), std::move(params), *m_out, true, 0,
+              [args, done = std::move(done)](db_error e, std::string tag) { done(std::move(e), std::move(tag)); });
+}
+
 bool db_session::statement(std::string_view name, pg::statement_shape& out)
 {
     const auto it = m_prepared.find(name);
@@ -2817,6 +2914,16 @@ bool db_session::bind(std::string_view portal, std::string_view statement, std::
                                      std::to_string(types.size()), "", "", 0};
         return false;
     }
+    if (!param_values(*ps->st, params, ps->args, ps->params, err))
+        return false;
+    m_portals[std::string(portal)] = std::move(ps);
+    return true;
+}
+
+bool db_session::param_values(const prepared& p, std::span<const pg::text_value> params, arena& args,
+                              std::vector<std::pair<datum, bool>>& out, pg::sql_error& err)
+{
+    const auto& types = p.shape.param_types;
     for (size_t i = 0; i < params.size(); ++i)
     {
         datum d{};
@@ -2838,15 +2945,14 @@ bool db_session::bind(std::string_view portal, std::string_view statement, std::
                     return false;
                 }
             }
-            if (!from_text({types[i], -1}, text, ps->args, d, e, &m_zone))
+            if (!from_text({types[i], -1}, text, args, d, e, &m_zone))
             {
                 err = to_pg(e);
                 return false;
             }
         }
-        ps->params.emplace_back(d, params[i].null);
+        out.emplace_back(d, params[i].null);
     }
-    m_portals[std::string(portal)] = std::move(ps);
     return true;
 }
 

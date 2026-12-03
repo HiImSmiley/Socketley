@@ -510,6 +510,12 @@ bool session_host::catalog_call(std::string_view name, std::span<const std::opti
     return false;
 }
 
+bool session_host::set_setting(std::string_view, std::optional<std::string_view>, bool, std::string&, db_error& err)
+{
+    err = db_error{"0A000", "set_config is not available here"};
+    return false;
+}
+
 bool session_host::notify(std::string_view, std::string_view, db_error& err)
 {
     err = db_error{"0A000", "NOTIFY is not supported by this session"};

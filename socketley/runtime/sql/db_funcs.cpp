@@ -1000,6 +1000,28 @@ ROW_FN(current_setting_fn)
     return true;
 }
 
+// set_config(name, value, is_local): strict on the name only, a NULL value resetting it as SET ... TO DEFAULT.
+ROW_FN(set_config_fn)
+{
+    UNUSED_ROW;
+    if (n[0])
+    {
+        e = err("22023", "SET requires parameter name");
+        return false;
+    }
+    std::string v;
+    const bool local = !n[2] && a[2].b;
+    const std::optional<std::string_view> value = n[1] ? std::nullopt : std::optional<std::string_view>(sv(a[1]));
+    if (!cx.host || !cx.host->set_setting(sv(a[0]), value, local, v, e))
+    {
+        if (!cx.host)
+            e = err("0A000", "set_config is not available here");
+        return false;
+    }
+    o = bytes_out(cx, std::move(v));
+    return true;
+}
+
 ROW_FN(float_sign)
 {
     UNUSED_ROW;
@@ -2311,6 +2333,7 @@ registry& reg()
         add_fn(g, "currval", {regclass}, int8, sequence_fn<3>, true, volatility::volatile_);
         add_fn(g, "lastval", {}, int8, sequence_fn<4>, true, volatility::volatile_);
         add_fn(g, "current_setting", {text}, text, current_setting_fn, true, volatility::stable);
+        add_fn(g, "set_config", {text, text, bool_}, text, set_config_fn, false, volatility::volatile_);
         add_fn(g, "pg_notify", {text, text}, void_, pg_notify_fn, false, volatility::volatile_);
         add_srf(g, "pg_listening_channels", {}, text);
         add_fn(g, "current_setting", {text, bool_}, text, current_setting_fn, true, volatility::stable);

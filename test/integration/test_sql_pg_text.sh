@@ -898,7 +898,7 @@ WANT
 drop_ptx
 
 # A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes, tid and ctid, named
-# not-null constraints, the transaction warnings, ON CONFLICT's arbiters and SET's forms.
+# not-null constraints, transaction warnings, set_config, SQL PREPARE/EXECUTE, ON CONFLICT arbiters, SET's forms.
 check_in iso $'' "$(cat <<'WANT'
 ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
 DETAIL:  Failing row contains (1, null, z).
@@ -1174,6 +1174,71 @@ WARNING:  there is already a transaction in progress
 WARNING:  SET LOCAL can only be used in transaction blocks
 WANT
 )" 'COMMIT' 'ROLLBACK' 'BEGIN' 'BEGIN' 'COMMIT' 'SET LOCAL timezone = '\''UTC'\'''
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ set_config 
+------------
+ UTC
+(1 row)
+
+ set_config  | current_setting 
+-------------+-----------------
+ German, DMY | German, DMY
+(1 row)
+
+ set_config | current_setting 
+------------+-----------------
+ v1         | v1
+(1 row)
+
+ set_config 
+------------
+ x
+(1 row)
+
+ search_path 
+-------------
+ x
+(1 row)
+
+   search_path   
+-----------------
+ "$user", public
+(1 row)
+
+ERROR:  SET requires parameter name
+WANT
+)" 'SELECT set_config('\''TimeZone'\'', '\''UTC'\'', false)' 'SELECT set_config('\''datestyle'\'', '\''german'\'', false), current_setting('\''datestyle'\'')' 'SELECT set_config('\''my.var'\'', '\''v1'\'', false), current_setting('\''my.var'\'')' 'BEGIN' 'SELECT set_config('\''search_path'\'', '\''x'\'', true)' 'SHOW search_path' 'COMMIT' 'SHOW search_path' 'SELECT set_config(NULL, '\''x'\'', false)'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ a | b 
+---+---
+ 1 | x
+(1 row)
+
+ a  | b 
+----+---
+ -2 | 
+(1 row)
+
+ a  | b 
+----+---
+ -2 | 
+  1 | x
+(2 rows)
+
+ERROR:  wrong number of parameters for prepared statement "ptx_q"
+DETAIL:  Expected 1 parameters but got 2.
+ERROR:  prepared statement "ptx_nosuch" does not exist
+ERROR:  prepared statement "ptx_ins" already exists
+ERROR:  prepared statement "ptx_ins" does not exist
+ a  | b 
+----+---
+ -2 | 
+  1 | z
+(2 rows)
+WANT
+)" 'CREATE TABLE ptx_p1 (a int, b text)' 'PREPARE ptx_ins(int, text) AS INSERT INTO ptx_p1 VALUES ($1, $2) RETURNING *' 'EXECUTE ptx_ins(1, '\''x'\'')' 'EXECUTE ptx_ins(-2, NULL)' 'PREPARE ptx_q AS SELECT * FROM ptx_p1 WHERE a > $1 ORDER BY a' 'EXECUTE ptx_q(-5)' 'EXECUTE ptx_q(1, 2)' 'EXECUTE ptx_nosuch(1)' 'PREPARE ptx_ins AS SELECT 1' 'DEALLOCATE ptx_ins' 'EXECUTE ptx_ins(1, '\''y'\'')' 'PREPARE ptx_u AS UPDATE ptx_p1 SET b = $2 WHERE a = $1' 'EXECUTE ptx_u(1, '\''z'\'')' 'SELECT * FROM ptx_p1 ORDER BY a'
 drop_ptx
 check_in iso $'' "$(cat <<'WANT'
 ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification

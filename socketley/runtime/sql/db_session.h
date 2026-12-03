@@ -68,6 +68,8 @@ public:
     bool lastval(int64_t& out, db_error& err) override;
     answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) override;
     bool setting(std::string_view name, std::string& out) override;
+    bool set_setting(std::string_view name, std::optional<std::string_view> value, bool local, std::string& out,
+                     db_error& err) override;
     bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
     answer sleep(double seconds, std::function<void()> ready) override;
     std::vector<std::string> listening_channels() override;
@@ -90,6 +92,11 @@ private:
     void finish_query();
     void statement_done(const db_error& e, std::string tag);
     void run_statement(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    // A statement's parameters from their text, made the types it takes.
+    bool param_values(const prepared& p, std::span<const pg::text_value> params, arena& args,
+                      std::vector<std::pair<datum, bool>>& out, pg::sql_error& err);
+    void run_sql_prepare(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    void run_sql_execute(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                    bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
                    std::function<void()> parked = {}, std::function<void(work&)> prepare = {});
