@@ -23,7 +23,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
 
 daemon_isolate sql_rules
 T="$SOCKETLEY_TMPD"
@@ -57,7 +57,7 @@ mk pn "$PN" ""; ok "$?" 0 "a runtime without rules starts"
 sql_ready "$P" && sql_ready "$PS" && sql_ready "$PN" || { echo "  FAIL: a runtime never answered"; exit 1; }
 
 # the error's SQLSTATE and message, one line
-e() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -v VERBOSITY=verbose \
+e() { PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq -v VERBOSITY=verbose \
         "host=127.0.0.1 port=$1 user=app dbname=postgres sslmode=disable" -c "$2" 2>&1 | head -1; }
 sqlstate() { sed -n 's/.*ERROR: *\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$1"; }
 

@@ -26,7 +26,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
 
 daemon_isolate sql_auth
 T="$SOCKETLEY_TMPD"
@@ -55,11 +55,11 @@ ok "$?" 0 "a runtime on $H starts"
 "$BIN" create sql pt -p "$PTLS" --tls --cert "$T/cert.pem" --key "$T/key.pem" --bind 127.0.0.1 --users "$T/users" \
       -s >/dev/null 2>&1
 ok "$?" 0 "a runtime with --tls starts"
-for _ in $(seq 1 100); do "$(pg_bin)/pg_isready" -q -h "$H" -p "$P"; [ $? -le 1 ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do "$(pg_tool pg_isready)" -q -h "$H" -p "$P"; [ $? -le 1 ] && break; sleep 0.1; done
 sql_ready "$PTLS" || { echo "  FAIL: the TLS runtime never answered"; exit 1; }
 
 # A statement's answer, "in" when it reached the engine of a signed-in session.
-c() { sql_in "$(PGCONNECT_TIMEOUT=5 timeout 20 "$(pg_bin)/psql" -XAtq "$1" -c "${2:-SELECT current_user}" 2>&1)"; }
+c() { sql_in "$(PGCONNECT_TIMEOUT=5 timeout 20 "$(pg_tool psql)" -XAtq "$1" -c "${2:-SELECT current_user}" 2>&1)"; }
 
 # ── SCRAM ──────────────────────────────────────────────────────────────────
 ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=postgres sslmode=disable require_auth=scram-sha-256")" "in" \
@@ -79,7 +79,7 @@ ok "$(PGPASSWORD=app-pw c "host=127.0.0.1 port=$PTLS user=app dbname=postgres ss
       "SELECT 'bound'")" "in" "SCRAM-SHA-256-PLUS over TLS (channel_binding=require)"
 ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=postgres sslmode=verify-full sslrootcert=$T/cert.pem" \
       "SELECT 'verified'")" "in" "the certificate verifies with sslmode=verify-full"
-if [ "$("$(pg_bin)/pg_config" --version 2>/dev/null | grep -oE '[0-9]+' | head -1)" -ge 17 ] 2>/dev/null; then
+if [ "$("$(pg_tool pg_config)" --version 2>/dev/null | grep -oE '[0-9]+' | head -1)" -ge 17 ] 2>/dev/null; then
     ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=postgres sslmode=verify-full sslrootcert=$T/cert.pem sslnegotiation=direct" \
           "SELECT 'direct'")" "in" "direct TLS with ALPN postgresql (sslnegotiation=direct)"
 fi

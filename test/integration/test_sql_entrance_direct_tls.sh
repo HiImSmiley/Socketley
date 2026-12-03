@@ -37,8 +37,8 @@ until_ok() { local n=$1; shift; for _ in $(seq 1 "$n"); do eval "$1" && return 0
 
 echo "=== Integration: Postgres over 443 through the entrance ==="
 ip link set lo up
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
-[ "$("$(pg_bin)/psql" --version | grep -oE '[0-9]+' | head -1)" -ge 17 ] || { echo "  SKIP: psql 17 or later (sslnegotiation=direct) is required"; exit 0; }
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+[ "$("$(pg_tool psql)" --version | grep -oE '[0-9]+' | head -1)" -ge 17 ] || { echo "  SKIP: psql 17 or later (sslnegotiation=direct) is required"; exit 0; }
 
 daemon_isolate sql_entrance
 T=$SOCKETLEY_TMPD
@@ -68,7 +68,7 @@ table() { find "$T" -name 'routes-ent' -exec cat {} + 2>/dev/null; }
 until_ok 100 'table | grep -q "^postgresql pg.example "'
 ok "$(table | grep -x "postgresql pg.example 127.0.0.1:$P" | wc -l | tr -d ' ')" "1" "the table passes pg.example's ALPN postgresql to the runtime's own port"
 
-q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq "$1" -c "$2" 2>&1)"; }
+q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq "$1" -c "$2" 2>&1)"; }
 ok "$(q "host=pg.example port=443 user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg.pem sslnegotiation=direct" "SELECT 'over 443'")" \
    "in" "psql with sslnegotiation=direct signs in through 443, verifying the runtime's own certificate"
 ok "$(q "host=pg.example port=$P user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg.pem" "SELECT 'own port'")" \

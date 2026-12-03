@@ -25,7 +25,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
 
 daemon_isolate sql_lua_hooks
 T="$SOCKETLEY_TMPD"
@@ -66,7 +66,7 @@ daemon_start "$BIN"
 ok "$?" 0 "a runtime with a script starts"
 sql_ready "$P" || { echo "  FAIL: the runtime never answered"; exit 1; }
 
-e() { PGAPPNAME=${3:-tests} PGPASSWORD=${5:-app-pw} timeout 20 "$(pg_bin)/psql" -XAtq -v VERBOSITY=verbose \
+e() { PGAPPNAME=${3:-tests} PGPASSWORD=${5:-app-pw} timeout 20 "$(pg_tool psql)" -XAtq -v VERBOSITY=verbose \
         "host=127.0.0.1 port=$P user=${4:-app} dbname=postgres sslmode=disable" -c "$1" 2>&1 | head -${2:-1}; }
 sqlstate() { sed -n 's/.*ERROR: *\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$1"; }
 calls() { e "SELECT 'hook_calls'" | sed -n 's/.*calls=\([0-9]*\).*/\1/p'; }

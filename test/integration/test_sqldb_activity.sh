@@ -20,8 +20,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
-PSQL="$(pg_bin)/psql"
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+PSQL="$(pg_tool psql)"
 
 daemon_isolate sqldb_activity
 T="$SOCKETLEY_TMPD"

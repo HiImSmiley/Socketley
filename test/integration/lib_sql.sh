@@ -85,11 +85,14 @@ sql_users() {
     return 0
 }
 
-# psql alone, for a machine with the client and no server: the server's own when there is one.
-psql_bin() {
+# A client tool (psql, pg_isready, pg_config), for a machine with the client and no server: the server's own when
+# there is one.
+pg_tool() {
     local d; d=$(pg_bin)
-    if [ -n "$d" ] && [ -x "$d/psql" ]; then echo "$d/psql"; else command -v psql; fi
+    if [ -n "$d" ] && [ -x "$d/$1" ]; then echo "$d/$1"; else command -v "$1"; fi
 }
+
+psql_bin() { pg_tool psql; }
 
 sql_psql() {
     local port=$1 user=$2 pw=$3 db=$4; shift 4
@@ -102,7 +105,7 @@ sql_psql() {
 sql_ready() {
     local i
     for i in $(seq 1 100); do
-        "$(pg_bin)/pg_isready" -q -h 127.0.0.1 -p "$1"; [ $? -le 1 ] && return 0
+        "$(pg_tool pg_isready)" -q -h 127.0.0.1 -p "$1"; [ $? -le 1 ] && return 0
         sleep 0.1
     done
     return 1

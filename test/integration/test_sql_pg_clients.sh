@@ -24,7 +24,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_sql.sh"
 
 echo "=== Integration: real Postgres clients against pg_server ==="
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
 [ -x "$LIVE" ] || { echo "  FAIL: $LIVE is not built"; exit 1; }
 
 T=$(mktemp -d)
@@ -41,7 +41,7 @@ for _ in $(seq 1 50); do grep -q ready "$T/live.out" && break; sleep 0.1; done
 grep -q ready "$T/live.out" || { echo "  FAIL: the live server did not start: $(cat "$T/live.out")"; exit 1; }
 
 DSN="host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable"
-q() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -v ON_ERROR_STOP=1 "$DSN" "$@" 2>&1; }
+q() { PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq -v ON_ERROR_STOP=1 "$DSN" "$@" 2>&1; }
 
 # ── psql ───────────────────────────────────────────────────────────────────
 ok "$(q -c "select 1")" "1" "psql signs in by SCRAM and reads a row"
@@ -49,15 +49,15 @@ ok "$(q -c "select 1; select 2" | tr '\n' ' ')" "1 2 " "a simple query of two st
 ok "$(q -c "select generate_series(1, 5)" | tr '\n' ' ')" "1 2 3 4 5 " "five rows"
 R=$(q -c "select * from nope")
 case "$R" in *'relation "nope" does not exist'*) ok error error "an error comes with its message";; *) ok "$R" "relation \"nope\" does not exist" "the error";; esac
-ok "$(PGPASSWORD=app-pw "$(pg_bin)/psql" -XAtq "$DSN" -c "select version()" 2>&1)" \
+ok "$(PGPASSWORD=app-pw "$(pg_tool psql)" -XAtq "$DSN" -c "select version()" 2>&1)" \
    "PostgreSQL 18.0 (socketley sql test engine)" "select version()"
 ok "$(q -c "show server_version")" "app" "a SHOW goes to the engine"
-ok "$(PGPASSWORD=app-pw "$(pg_bin)/psql" -XAt "$DSN" -c "\\echo :SERVER_VERSION_NAME" 2>&1 | cut -d' ' -f1-2)" "18.0 (socketley" \
+ok "$(PGPASSWORD=app-pw "$(pg_tool psql)" -XAt "$DSN" -c "\\echo :SERVER_VERSION_NAME" 2>&1 | cut -d' ' -f1-2)" "18.0 (socketley" \
    "psql reads the server_version ParameterStatus"
 ok "$(q -c "copy t to stdout" | tr '\n\t' '|,')" "1,one|2,two|" "COPY TO STDOUT"
 ok "$(printf '1\tone\n2\ttwo\n3\tthree\n' | q -c "copy t from stdin")" "" "COPY FROM STDIN takes three lines"
-ok "$(printf '1\tone\n' | PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAt "$DSN" -c "copy t from stdin" 2>&1)" "COPY 1" "and says how many"
-R=$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq "$DSN" -f - 2>&1 <<'SQL'
+ok "$(printf '1\tone\n' | PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAt "$DSN" -c "copy t from stdin" 2>&1)" "COPY 1" "and says how many"
+R=$(PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq "$DSN" -f - 2>&1 <<'SQL'
 begin;
 select * from nope;
 select 1;
@@ -69,8 +69,9 @@ case "$R" in *"current transaction is aborted"*2) ok tx tx "an error in a transa
              *) ok "$R" "aborted ... 2" "the failed transaction";; esac
 
 # ── psycopg: extended protocol, binary, prepared, cancel ───────────────────
-if python3 -c 'import psycopg' 2>/dev/null; then
-python3 - "$P" <<'PY' > "$T/psycopg.out" 2>&1
+PY=${SQL_PYTHON:-python3}
+if "$PY" -c 'import psycopg' 2>/dev/null; then
+"$PY" - "$P" <<'PY' > "$T/psycopg.out" 2>&1
 import sys, threading, time, datetime, decimal, uuid, psycopg
 dsn = f"host=127.0.0.1 port={sys.argv[1]} user=app password=app-pw dbname=postgres sslmode=disable"
 c = psycopg.connect(dsn, autocommit=True)
@@ -131,8 +132,8 @@ else
 fi
 
 # ── asyncpg: binary codecs, Describe, a cursor ─────────────────────────────
-if python3 -c 'import asyncpg' 2>/dev/null; then
-python3 - "$P" <<'PY' > "$T/asyncpg.out" 2>&1
+if "$PY" -c 'import asyncpg' 2>/dev/null; then
+"$PY" - "$P" <<'PY' > "$T/asyncpg.out" 2>&1
 import asyncio, sys, datetime, decimal, uuid, asyncpg
 async def main():
     c = await asyncpg.connect(host="127.0.0.1", port=int(sys.argv[1]), user="app", password="app-pw", database="postgres",

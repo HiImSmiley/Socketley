@@ -20,7 +20,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
 
 daemon_isolate sql_unix_socket
 T="$SOCKETLEY_TMPD"
@@ -49,9 +49,9 @@ ok "$?" 0 "and one with two shards"
 for _ in $(seq 1 100); do [ -S "$T/s1/.s.PGSQL.$P1" ] && [ -S "$T/s2/.s.PGSQL.$P2" ] && break; sleep 0.1; done
 ok "$([ -S "$T/s1/.s.PGSQL.$P1" ] && echo yes)" "yes" "the socket is <dir>/.s.PGSQL.<port>"
 
-q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$1" -p "$2" -U app -d "${4:-postgres}" -c "$3" 2>&1)"; }
+q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq -h "$1" -p "$2" -U app -d "${4:-postgres}" -c "$3" 2>&1)"; }
 ok "$(q "$T/s1" "$P1" "SELECT 'unix'")" "in" "psql -h <dir> -p <port> signs in"
-ok "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$T/s1" -p "$P1" -U app -d socketley -c "SHOW SESSIONS" 2>&1 | grep -c '|local|')" "1" "and is local: the console takes it and names it so"
+ok "$(PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq -h "$T/s1" -p "$P1" -U app -d socketley -c "SHOW SESSIONS" 2>&1 | grep -c '|local|')" "1" "and is local: the console takes it and names it so"
 n=0
 for _ in $(seq 1 20); do [ "$(q "$T/s2" "$P2" "SELECT 1")" = in ] && n=$((n+1)); done
 ok "$n" "20" "twenty connections to the two-shard runtime's libpq name are all served"
@@ -59,7 +59,7 @@ ok "$n" "20" "twenty connections to the two-shard runtime's libpq name are all s
 # owns their database, so both shards' sockets see the same data, which two shards opening one directory would not.
 mkdir -p "$T/s2b"
 ln -sf "$T/s2/.s.PGSQL.$P2#1" "$T/s2b/.s.PGSQL.$P2"
-qa() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$1" -p "$P2" -U app -d "$2" -c "$3" 2>&1; }
+qa() { PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq -h "$1" -p "$P2" -U app -d "$2" -c "$3" 2>&1; }
 qa "$T/s2" postgres "CREATE DATABASE u2a" >/dev/null
 qa "$T/s2" postgres "CREATE DATABASE u2b" >/dev/null
 for d in postgres u2a u2b; do qa "$T/s2b" "$d" "CREATE TABLE t (v text); INSERT INTO t VALUES ('$d')" >/dev/null; done

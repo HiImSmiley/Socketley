@@ -22,8 +22,9 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 . "$HERE/lib_daemon.sh"
 . "$HERE/lib_sql.sh"
 
-[ -n "$(pg_bin)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
-python3 -c 'import psycopg' 2>/dev/null || { echo "  SKIP: psycopg is required"; exit 0; }
+[ -n "$(pg_tool psql)" ] || { echo "  SKIP: psql (postgresql-NN) is required"; exit 0; }
+PY=${SQL_PYTHON:-python3}
+"$PY" -c 'import psycopg' 2>/dev/null || { echo "  SKIP: psycopg is required"; exit 0; }
 
 daemon_isolate sql_console
 T="$SOCKETLEY_TMPD"
@@ -44,8 +45,8 @@ daemon_start "$BIN"
 ok "$?" 0 "a two-shard runtime starts"
 sql_ready "$P" || { echo "  FAIL: the runtime never answered"; exit 1; }
 
-q() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" -c "$1" 2>&1; }
-adm() { PGPASSWORD=app-pw timeout 10 "$(pg_bin)/psql" -X -A -F '|' -P footer=off "host=127.0.0.1 port=$P user=app dbname=socketley sslmode=disable" -c "$1" 2>&1; }
+q() { PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" -c "$1" 2>&1; }
+adm() { PGPASSWORD=app-pw timeout 10 "$(pg_tool psql)" -X -A -F '|' -P footer=off "host=127.0.0.1 port=$P user=app dbname=socketley sslmode=disable" -c "$1" 2>&1; }
 
 # 40 connections (so both shards serve some), each one statement of one shape with another literal
 for i in $(seq 1 40); do q "SELECT v FROM kv WHERE k = $i" >/dev/null; done
@@ -64,7 +65,7 @@ ok "$(adm "SHOW NOTHING" | grep -c 'SHOW takes')" "1" "an unknown SHOW is refuse
 ok "$(adm "SELECT 1" | grep -c "$SQL_NO_TABLES")" "0" "a console statement never reaches the engine"
 
 # kill-session: the one named, no other
-python3 - "$P" "$BIN" <<'PY' > "$T/kill.out" 2>&1
+"$PY" - "$P" "$BIN" <<'PY' > "$T/kill.out" 2>&1
 import subprocess, sys, time, psycopg
 port, bin_ = int(sys.argv[1]), sys.argv[2]
 dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=postgres sslmode=disable"
