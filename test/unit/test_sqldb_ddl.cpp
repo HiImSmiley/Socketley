@@ -211,7 +211,12 @@ TEST_CASE("ALTER TABLE: constant defaults need no rewrite, others fill each row;
     CHECK(f.last.validations[0].table->id == f.rel("t")->id);
     REQUIRE(f.run("ALTER TABLE t ALTER COLUMN name TYPE varchar(20)"));
     CHECK(f.rel("t")->columns[1].type.typmod == 24);
-    CHECK(f.refused("ALTER TABLE t ALTER COLUMN must TYPE text") == "0A000");
+    // A change of the stored values moves the rows through a hidden copy of the table, which keeps its primary key.
+    REQUIRE(f.run("ALTER TABLE t ADD COLUMN code int"));
+    REQUIRE(f.run("ALTER TABLE t ALTER COLUMN code TYPE text"));
+    REQUIRE(f.last.conversions.size() == 1);
+    CHECK(f.rel("t")->column("code")->type.oid == db::types::text);
+    CHECK(f.last.conversions[0].using_sql.size() == 1);
     REQUIRE(f.run("ALTER TABLE t ADD CONSTRAINT pos CHECK (must > 0)"));
     CHECK(f.last.validations.size() == 1);
     REQUIRE(f.run("ALTER TABLE t ADD CONSTRAINT nn CHECK (must > 0) NOT VALID"));
