@@ -92,6 +92,11 @@ struct index_desc
 
 enum class fk_action : uint8_t { no_action, restrict, cascade, set_null, set_default };
 
+// A table's or view's row type and its array, as pg_class.reltype and pg_type list them: OIDs from its own, above
+// the range the catalog hands out (2^31 on), so no other object ever has them.
+inline oid row_type_of(oid relation) { return 0x80000000u + 2 * relation; }
+inline oid row_array_of(oid relation) { return row_type_of(relation) + 1; }
+
 // pg_get_indexdef's text of an index expression: a call as it is, anything else in parentheses.
 inline std::string index_expression_text(const std::string& sql)
 {

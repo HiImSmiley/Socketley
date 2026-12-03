@@ -108,6 +108,13 @@ const char* relkind(const relation_desc& r)
     return "r";
 }
 
+// A user's table or view has a row type; a sequence and the system's relations here do not.
+bool has_row_type(const relation_desc& r)
+{
+    return r.k == relation_desc::kind::table || r.k == relation_desc::kind::view ||
+           r.k == relation_desc::kind::materialized_view;
+}
+
 char fk_char(fk_action a)
 {
     switch (a)
@@ -1169,6 +1176,8 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         if (!out && id == public_namespace && sub == 0 && name == "obj_description")
             out = "standard public schema";
     }
+    else if (name.starts_with("pg_get_function"))
+        out = std::nullopt;   // pg_proc holds no function of a user's, and Postgres gives NULL for an OID that is none
     else if (name == "pg_get_viewdef")
     {
         if (const relation_desc* r = relation_of(0); r && r->k == relation_desc::kind::view)
@@ -1312,7 +1321,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             for (const constraint_desc& c : r->constraints)
                 checks += c.k == constraint_desc::kind::check;
             const char* kind = relkind(*r);
-            out.push_back({n(r->id), t(r->name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)),
+            out.push_back({n(r->id), t(r->name), n(r->schema), n(has_row_type(*r) ? row_type_of(r->id) : 0), n(0),
+                           n(role_oid(role_catalog(cat, cx.global.get()), r->owner)),
                            n(r->k == relation_desc::kind::table ? 2 : 0), n(r->id), n(0),
                            n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0), n(0),
                            b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
@@ -1388,6 +1398,20 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({n(e.array_id), t("_" + e.name), n(e.schema), n(10), n(-1), b(false), t("b"), t("A"),
                            b(false), b(true), t(","), n(0), n(0), n(e.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),
                            n(aio[3]), n(0), n(0), n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
+        }
+        // A table's or view's row type, typtype c, and its array, which Prisma's introspection joins pg_class by.
+        for (const auto& r : cat.relations())
+        {
+            if (!has_row_type(*r))
+                continue;
+            const auto aio = type_io_procs(types::int4_array, false);
+            const oid row = row_type_of(r->id), arr = row_array_of(r->id);
+            out.push_back({n(row), t(r->name), n(r->schema), n(10), n(-1), b(false), t("c"), t("C"), b(false), b(true),
+                           t(","), n(r->id), n(0), n(0), n(arr), n(2290), n(2291), n(2402), n(2403), n(0), n(0), n(0),
+                           t("d"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
+            out.push_back({n(arr), t("_" + r->name), n(r->schema), n(10), n(-1), b(false), t("b"), t("A"), b(false),
+                           b(true), t(","), n(0), n(0), n(row), n(0), n(aio[0]), n(aio[1]), n(aio[2]), n(aio[3]), n(0),
+                           n(0), n(0), t("d"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
         }
         // A domain is its base type's row with typtype d, its base, NOT NULL, default and collation.
         for (const domain_desc& d : cat.domains())

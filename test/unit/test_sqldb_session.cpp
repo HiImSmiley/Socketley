@@ -2580,4 +2580,27 @@ TEST_CASE("x = ANY ($1) takes $1 as an array of x's type, of text where x is unk
     answer a;
     s.execute("", 0, a);
     CHECK(a.rows == std::vector<std::vector<std::string>>{{"pg_catalog"}, {"public"}});
+    // What the schema engine asks of pg_proc's rows next: NULL for an OID that is no function, as Postgres 18.7.
+    CHECK(f.run(s, "SELECT pg_get_functiondef(0) IS NULL, pg_get_function_arguments(0) IS NULL, "
+                   "pg_get_function_identity_arguments(0) IS NULL, pg_get_function_result(0) IS NULL")
+              .rows == std::vector<std::vector<std::string>>{{"t", "t", "t", "t"}});
+}
+
+TEST_CASE("a table and a view have a row type in pg_type, typtype c, with its array; a sequence has none")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE rt (id int PRIMARY KEY)").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW rv AS SELECT 1 AS a").state.empty());
+    REQUIRE(f.run(s, "CREATE SEQUENCE rs").state.empty());
+    // Postgres 18.7's answers; Prisma's introspection joins pg_class WHERE reltype > 0.
+    CHECK(f.run(s, "SELECT c.relname, c.reltype > 0, t.typname, t.typtype, t.typcategory, t.typrelid = c.oid, "
+                   "a.typname, a.typelem = t.oid, t.typinput::text, a.typoutput::text FROM pg_class c "
+                   "JOIN pg_type t ON t.oid = c.reltype JOIN pg_type a ON a.oid = t.typarray "
+                   "WHERE c.relname IN ('rt', 'rv') ORDER BY 1")
+              .rows == rows{{"rt", "t", "rt", "c", "C", "t", "_rt", "t", "record_in", "array_out"},
+                            {"rv", "t", "rv", "c", "C", "t", "_rv", "t", "record_in", "array_out"}});
+    CHECK(f.run(s, "SELECT relname, reltype FROM pg_class WHERE relname IN ('rs', 'rt_pkey') ORDER BY 1").rows ==
+          rows{{"rs", "0"}, {"rt_pkey", "0"}});
 }

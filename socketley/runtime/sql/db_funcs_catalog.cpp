@@ -98,6 +98,10 @@ CATALOG_FN(f_get_userbyid, "pg_get_userbyid", name)
 CATALOG_FN(f_obj_description, "obj_description", text)
 CATALOG_FN(f_col_description, "col_description", text)
 CATALOG_FN(f_get_viewdef, "pg_get_viewdef", text)
+CATALOG_FN(f_get_functiondef, "pg_get_functiondef", text)
+CATALOG_FN(f_get_function_arguments, "pg_get_function_arguments", text)
+CATALOG_FN(f_get_function_identity_arguments, "pg_get_function_identity_arguments", text)
+CATALOG_FN(f_get_function_result, "pg_get_function_result", text)
 CATALOG_FN(f_has_table_tt, "has_table_privilege#tt", bool_)
 CATALOG_FN(f_has_table_ot, "has_table_privilege#ot", bool_)
 CATALOG_FN(f_has_table_ntt, "has_table_privilege#ntt", bool_)
@@ -274,6 +278,10 @@ void register_catalog(registry& g)
     add_fn(g, "col_description", {oid, int4}, text, f_col_description, true, S);
     add_fn(g, "pg_get_viewdef", {oid}, text, f_get_viewdef, true, S);
     add_fn(g, "pg_get_viewdef", {oid, bool_}, text, f_get_viewdef, true, S);
+    add_fn(g, "pg_get_functiondef", {oid}, text, f_get_functiondef, true, S);
+    add_fn(g, "pg_get_function_arguments", {oid}, text, f_get_function_arguments, true, S);
+    add_fn(g, "pg_get_function_identity_arguments", {oid}, text, f_get_function_identity_arguments, true, S);
+    add_fn(g, "pg_get_function_result", {oid}, text, f_get_function_result, true, S);
     // The privilege tests: their argument kinds after the '#', for the session to tell a name from an OID.
     add_fn(g, "has_table_privilege", {text, text}, bool_, f_has_table_tt, true, S);
     add_fn(g, "has_table_privilege", {oid, text}, bool_, f_has_table_ot, true, S);
