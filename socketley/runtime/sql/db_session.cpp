@@ -426,7 +426,7 @@ struct db_session::prepared
     std::vector<type_oid> client_types;
     std::unique_ptr<query> q;
     std::shared_ptr<plan> p;
-    const catalog_view* made_at{nullptr};
+    std::shared_ptr<const catalog_view> made_at;   // held, so a later view never reuses its address
     pg::statement_shape shape;
     bool runs_plan{false};             // SELECT, INSERT, UPDATE, DELETE, VALUES; the rest runs as a command
     std::unique_ptr<point_read> point; // the plan as a point read, when it is one
@@ -1409,7 +1409,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         plan_error pe;
         if (!make_plan(*p->q, planning(cx), *p->p, pe))
             return done(failed(pe), {});
-        p->made_at = cat.get();
+        p->made_at = cat;
         if (!shape_of(*p, err))
             return done(db_error{err.sqlstate, err.message}, {});
         if (!key.empty())
@@ -1541,7 +1541,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         return done(e, {});
     // A plan made before the catalog changed is made again (a prepared statement over a table altered since).
     auto cat = catalog_for_statement();
-    if (p->made_at != cat.get() && !p->ast.empty())
+    if (p->made_at != cat && !p->ast.empty())
     {
         bind_context cx = binding(*cat, p->client_types);
         bind_error be;
@@ -1554,7 +1554,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             return done(failed(pe), {});
         p->q = std::move(q);
         p->p = std::move(np);
-        p->made_at = cat.get();
+        p->made_at = cat;
     }
     if (p->q && (p->q->cmd == query::command::insert || p->q->cmd == query::command::update))
         if (db_error e = room_to_write(); !e.sqlstate.empty())
@@ -2020,7 +2020,7 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     plan_error pe;
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
         return done(failed(pe), {});
-    p->made_at = cat.get();
+    p->made_at = cat;
     auto send = [this, p, costs, analyze, done](db_error e) {
         if (!e.sqlstate.empty())
             return done(e, {});
@@ -2304,7 +2304,7 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
                             {});
             if (!make_copy_plan(*r, cols, opts, where.get(), planning(cx), *p->p, pe))
                 return done(db_error{pe.sqlstate, pe.message}, {});
-            p->made_at = cat.get();
+            p->made_at = cat;
             m_out->copy_in(static_cast<uint16_t>(cols.size()), false);
             return run_query(p, {}, *m_out, false, 0, std::move(done));
         }
@@ -2342,7 +2342,7 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
     }
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
         return done(db_error{pe.sqlstate, pe.message}, {});
-    p->made_at = cat.get();
+    p->made_at = cat;
     m_out->copy_out(static_cast<uint16_t>(p->p->types.size()), false);
     auto held = std::make_shared<copy_options>(opts);
     if (opts.header)
@@ -2888,7 +2888,7 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
     plan_error pe;
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
         return done(failed(pe), 0, {});
-    p->made_at = cat.get();
+    p->made_at = cat;
     struct counting final : pg::result_sink
     {
         uint64_t rows{0};
@@ -3067,7 +3067,7 @@ bool db_session::prepare(std::string_view name, std::string_view sql, std::span<
             err = pg::sql_error{pe.sqlstate, pe.message, pe.detail, pe.hint, pe.position};
             return false;
         }
-        p->made_at = cat.get();
+        p->made_at = cat;
         if (!shape_of(*p, err))
             return false;
     }
@@ -3452,7 +3452,7 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
     {
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return finish(e, {});
-        if (st.made_at == catalog_for_statement().get())
+        if (st.made_at == catalog_for_statement())
             return m_txn->lock_table(st.point->tree, table_mode::access_share, lock_wait::block,
                                      [this, alive, ps, &out, finish, parked](db_error e) {
                                          if (alive.expired())

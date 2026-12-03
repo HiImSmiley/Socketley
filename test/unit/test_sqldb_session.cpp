@@ -1300,3 +1300,33 @@ TEST_CASE("what Django's suite asks beyond the basics: trigonometry, pgcrypto's 
     CHECK(f.run(s, "DELETE FROM g").tags == std::vector<std::string>{"DELETE 0"});
     CHECK(f.run(s, "INSERT INTO g (a) VALUES (1)").state == "0A000");
 }
+
+TEST_CASE("a prepared INSERT run across DROP and CREATE of its table is planned against each new table, never the dropped one")
+{
+    // SQLAlchemy's tests drop and create the same table around a statement psycopg has prepared; a plan kept by the
+    // address of a freed catalog view wrote to a dropped tree, and the store took no commit after it.
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    pg::statement_shape shape;
+    pg::sql_error err;
+    const uint32_t none[2] = {0, 0};
+    REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, x int)").state.empty());
+    REQUIRE(s.prepare("ins", "INSERT INTO a (id, x) VALUES ($1, $2)", none, shape, err));
+    for (int i = 0; i < 40; ++i)
+    {
+        if (i)
+            REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, x int)").state.empty());
+        const std::string id = std::to_string(i);
+        const pg::text_value params[2] = {{false, id}, {false, "7"}};
+        REQUIRE(s.bind("", "ins", params, err));
+        answer a;
+        s.execute("", 0, a);
+        f.pump([&] { return a.done; });
+        s.sync();
+        REQUIRE_MESSAGE(a.state.empty(), a.detail);
+        CHECK(f.run(s, "SELECT id FROM a").rows == std::vector<std::vector<std::string>>{{id}});
+        REQUIRE(f.run(s, "DROP TABLE a").state.empty());
+    }
+    CHECK(f.run(s, "CREATE TABLE z (v int)").state.empty());
+    CHECK(f.run(s, "INSERT INTO z VALUES (1)").state.empty());
+}
