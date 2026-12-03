@@ -2458,3 +2458,18 @@ TEST_CASE("a set operation's leaves keep an unknown literal for the union to typ
     CHECK(f.run(s, "INSERT INTO s2.u VALUES (1, 1)").state.empty());
     CHECK(f.run(s, "INSERT INTO s2.u VALUES (2, 9)").state == "23503");
 }
+
+TEST_CASE("another session's temporary view does not hold a DROP TABLE of a table it never named")
+{
+    fixture f;
+    db::db_session a(*f.e, "app", "app", true), b(*f.e, "app", "app", true);
+    REQUIRE(f.run(a, "CREATE TEMPORARY TABLE user_tmp (id int PRIMARY KEY, name varchar(50))").state.empty());
+    REQUIRE(f.run(a, "CREATE TEMPORARY VIEW user_tmp_v AS SELECT * FROM user_tmp").state.empty());
+    REQUIRE(f.run(b, "CREATE TABLE new_table (col int)").state.empty());
+    const auto r = f.run(b, "DROP TABLE new_table");
+    CHECK_MESSAGE(r.state.empty(), r.detail);
+    // A view of either kind over the table still holds it.
+    REQUIRE(f.run(b, "CREATE TABLE held (col int)").state.empty());
+    REQUIRE(f.run(a, "CREATE TEMPORARY VIEW held_v AS SELECT col FROM held").state.empty());
+    CHECK(f.run(b, "DROP TABLE held").state == "2BP01");
+}

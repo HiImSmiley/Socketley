@@ -2425,9 +2425,10 @@ std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone
         if (const relation_desc* r = m_cur->relation(id))
             catalog::drop_relation(*r, ch);
     const auto after = catalog::with(*m_cur, ch);
-    bind_context cx = m_cx;
+    bind_context cx = m_cx, now = m_cx;
     cx.catalog = after.get();
-    cx.superuser = true;
+    cx.superuser = now.superuser = true;
+    now.catalog = m_cur.get();
     std::vector<const relation_desc*> out;
     for (const auto& v : m_cur->relations())
     {
@@ -2437,9 +2438,10 @@ std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone
         ast::parse_error pe;
         if (!ast::parse(v->view_sql, stmts, pe) || stmts.size() != 1)
             continue;
-        std::unique_ptr<query> q;
-        bind_error be;
-        if (!db::bind(*stmts[0], cx, q, be))
+        std::unique_ptr<query> q, q_now;
+        bind_error be, be_now;
+        // Another session's temporary view does not bind here at all, and depends on nothing this drop takes.
+        if (!db::bind(*stmts[0], cx, q, be) && db::bind(*stmts[0], now, q_now, be_now))
             out.push_back(v.get());
     }
     return out;
