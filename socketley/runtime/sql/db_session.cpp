@@ -958,6 +958,7 @@ void db_session::drop_txn()
     m_seq_written.clear();
     m_notes = notify_pending{};
     m_txn_changes.clear();
+    end_cursors(false);
 }
 
 void db_session::commit_txn(std::function<void(db_error, bool)> done)
@@ -994,7 +995,10 @@ void db_session::commit_txn(std::function<void(db_error, bool)> done)
 void db_session::commit_now(std::function<void(db_error, bool)> done)
 {
     if (!m_txn)
+    {
+        end_cursors(true);
         return done({}, false);
+    }
     auto t = m_txn;
     const bool catalog = m_cat_written;
     auto seqs = std::move(m_seq_written);
@@ -1016,6 +1020,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         }
         m_notes = notify_pending{};
         m_txn_changes.clear();
+        end_cursors(!rolled && e.sqlstate.empty());
         m_txn.reset();
         m_explicit = false;
         m_failed = false;
@@ -1150,6 +1155,12 @@ system_context db_session::system() const
     cx.session_user = session_user();
     cx.accounts = &m_engine.accounts();
     cx.who = std::move(p);
+    cx.cursors = [this] {
+        std::vector<cursor_activity> out;
+        for (const auto& [name, c] : m_cursors)
+            out.push_back({name, c.statement, c.hold, false, c.scroll, c.created});
+        return out;
+    };
     if (m_cluster)
         cx.global = m_cluster->global_view();
     if (m_cluster)
@@ -1463,6 +1474,11 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
             m_prepared.clear();
             m_portals.clear();
         }
+        if (what == "all")
+        {
+            m_cursors.clear();
+            m_cursor_bytes = 0;
+        }
         if (what == "all" || what == "sequences")
             m_seqs = session_sequences{};
         if (what == "all")
@@ -1484,6 +1500,9 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         return run_sql_prepare(s, std::move(done));
     case K::execute:
         return run_sql_execute(s, std::move(done));
+    case K::declare_cursor: return run_declare(s, std::move(done));
+    case K::fetch: return run_fetch(s, std::move(done));
+    case K::close_cursor: return run_close(s, std::move(done));
     case K::deallocate:
     {
         const auto& d = static_cast<const ast::deallocate_statement&>(s);
@@ -3052,23 +3071,7 @@ bool db_session::prepare(std::string_view name, std::string_view sql, std::span<
     }
     if (p->runs_plan && m_engine.ready())
     {
-        auto cat = catalog_for_statement();
-        bind_context cx = binding(*cat, p->client_types);
-        bind_error be;
-        if (!db::bind(*p->ast[0], cx, p->q, be))
-        {
-            err = to_pg(be);
-            return false;
-        }
-        p->p = std::make_shared<plan>();
-        plan_error pe;
-        if (!make_plan(*p->q, planning(cx), *p->p, pe))
-        {
-            err = pg::sql_error{pe.sqlstate, pe.message, pe.detail, pe.hint, pe.position};
-            return false;
-        }
-        p->made_at = cat;
-        if (!shape_of(*p, err))
+        if (!plan_prepared(*p, err))
             return false;
     }
     else
@@ -3077,6 +3080,27 @@ bool db_session::prepare(std::string_view name, std::string_view sql, std::span<
     out = p->shape;
     m_prepared[std::string(name)] = std::move(p);
     return true;
+}
+
+bool db_session::plan_prepared(prepared& p, pg::sql_error& err)
+{
+    auto cat = catalog_for_statement();
+    bind_context cx = binding(*cat, p.client_types);
+    bind_error be;
+    if (!db::bind(*p.ast[0], cx, p.q, be))
+    {
+        err = to_pg(be);
+        return false;
+    }
+    p.p = std::make_shared<plan>();
+    plan_error pe;
+    if (!make_plan(*p.q, planning(cx), *p.p, pe))
+    {
+        err = pg::sql_error{pe.sqlstate, pe.message, pe.detail, pe.hint, pe.position};
+        return false;
+    }
+    p.made_at = cat;
+    return shape_of(p, err);
 }
 
 void db_session::run_sql_prepare(const ast::statement& st, std::function<void(db_error, std::string)> done)
@@ -3269,6 +3293,13 @@ bool db_session::statement(std::string_view name, pg::statement_shape& out)
     if (it == m_prepared.end())
         return false;
     out = it->second->shape;
+    const prepared& st = *it->second;
+    if (!st.ast.empty() && st.ast[0]->kind == ast::stmt_kind::fetch)
+    {
+        const auto& f = static_cast<const ast::fetch_statement&>(*st.ast[0]);
+        if (const auto c = m_cursors.find(f.name); c != m_cursors.end() && !f.move)
+            out.columns = c->second.cols;
+    }
     return true;
 }
 
@@ -3345,6 +3376,14 @@ bool db_session::portal(std::string_view name, std::vector<pg::column>& out)
     if (it == m_portals.end())
         return false;
     out = it->second->st->shape.columns;
+    // FETCH answers with its cursor's rows, as Postgres' UtilityTupleDescriptor describes them.
+    const prepared& st = *it->second->st;
+    if (!st.ast.empty() && st.ast[0]->kind == ast::stmt_kind::fetch)
+    {
+        const auto& f = static_cast<const ast::fetch_statement&>(*st.ast[0]);
+        if (const auto c = m_cursors.find(f.name); c != m_cursors.end() && !f.move)
+            out = c->second.cols;
+    }
     return true;
 }
 
@@ -3428,6 +3467,8 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
             out.finished();
             return;
         }
+        // DECLARE and PREPARE read their inner statement's text from the statement's own.
+        m_query_text = ps->st->sql;
         run_statement(*ps->st->ast[0], finish);
         return;
     }
@@ -3526,6 +3567,218 @@ void db_session::cancel()
     m_cancel = true;
     if (m_work && m_work->run)
         m_work->run->cancel();
+}
+
+// ── cursors ─────────────────────────────────────────────────────────────────
+
+namespace
+{
+
+// A cursor's rows as DECLARE reads them, stopped by a cancel once they pass what the session may hold.
+struct cursor_sink final : pg::result_sink
+{
+    std::vector<pg::column> cols;
+    std::vector<std::string> cells;
+    std::vector<uint8_t> nulls;
+    size_t rows{0}, bytes{0}, room{0};
+    bool over{false};
+    std::function<void()> stop;
+    void columns(std::span<const pg::column> c) override { cols.assign(c.begin(), c.end()); }
+    void row(std::span<const pg::text_value> v) override
+    {
+        if (over)
+            return;
+        for (const pg::text_value& x : v)
+        {
+            cells.emplace_back(x.null ? std::string_view() : x.text);
+            nulls.push_back(x.null ? 1 : 0);
+            bytes += x.text.size() + sizeof(std::string) + 1;
+        }
+        ++rows;
+        if (bytes > room)
+        {
+            over = true;
+            stop();
+        }
+    }
+    void complete(std::string_view) override {}
+    void suspended() override {}
+    void empty() override {}
+    void notice(const pg::sql_error&) override {}
+    void error(const pg::sql_error&) override {}
+    void copy_in(uint16_t, bool) override {}
+    void copy_out(uint16_t, bool) override {}
+    void copy_data(std::string_view) override {}
+    void finished() override {}
+};
+
+}   // namespace
+
+void db_session::run_declare(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::declare_cursor_statement&>(st);
+    if (!s.hold && !m_explicit)
+        return done(db_error{"25P01", "DECLARE CURSOR can only be used in transaction blocks"}, {});
+    if (m_cursors.count(s.name))
+        return done(db_error{"42P03", "cursor \"" + s.name + "\" already exists"}, {});
+    if (s.binary)
+    {
+        db_error e{"0A000", "DECLARE BINARY is not supported"};
+        e.hint = "Ask for binary results in the Bind of the FETCH instead.";
+        return done(e, {});
+    }
+    // The query's own text, from its start to the end of DECLARE, planned as Parse plans one.
+    const size_t end = std::min<size_t>(m_query_text.size(), st.loc + st.len);
+    const size_t from = std::min<size_t>(s.query->loc, end);
+    auto p = std::make_shared<prepared>();
+    p->sql = m_query_text.substr(from, end - from);
+    pg::sql_error perr;
+    if (!parse_one(p->sql, p->ast, perr) || p->ast.size() != 1)
+        return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, {});
+    p->runs_plan = true;
+    if (!plan_prepared(*p, perr))
+    {
+        db_error e{perr.sqlstate, perr.message, perr.detail};
+        e.hint = perr.hint;
+        return done(e, {});
+    }
+    auto sink = std::make_shared<cursor_sink>();
+    sink->room = cursor_bytes_max - std::min(cursor_bytes_max, m_cursor_bytes);
+    sink->stop = [this] { cancel(); };
+    cursor c;
+    c.statement = m_query_text;   // the query string as sent, as pg_cursors shows it
+    c.hold = s.hold;
+    c.scroll = !s.no_scroll;
+    c.created = pg_now_us();
+    const std::string name = s.name;
+    std::weak_ptr<bool> alive = m_alive;
+    run_query(p, {}, *sink, true, 0,
+              [this, alive, p, sink, name, c = std::move(c), done = std::move(done)](db_error e, std::string) mutable {
+                  if (alive.expired())
+                      return;
+                  if (sink->over)
+                  {
+                      db_error big{"54000", "a cursor's rows passed the " + std::to_string(cursor_bytes_max >> 20) +
+                                                " MB a session's cursors may hold"};
+                      big.hint = "The sql runtime keeps a cursor's rows in memory; narrow the query.";
+                      return done(big, {});
+                  }
+                  if (!e.sqlstate.empty())
+                      return done(e, {});
+                  c.cols = std::move(p->shape.columns);
+                  if (!sink->cols.empty())
+                      c.cols = std::move(sink->cols);
+                  c.cells = std::move(sink->cells);
+                  c.nulls = std::move(sink->nulls);
+                  c.rows = sink->rows;
+                  c.bytes = sink->bytes;
+                  m_cursor_bytes += c.bytes;
+                  m_cursors[name] = std::move(c);
+                  done({}, "DECLARE CURSOR");
+              });
+}
+
+void db_session::run_fetch(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& f = static_cast<const ast::fetch_statement&>(st);
+    const auto it = m_cursors.find(f.name);
+    if (it == m_cursors.end())
+        return done(db_error{"34000", "cursor \"" + f.name + "\" does not exist"}, {});
+    cursor& c = it->second;
+    using D = ast::fetch_statement::dir;
+    const int64_t n = static_cast<int64_t>(c.rows);
+    int64_t pos = static_cast<int64_t>(c.pos);
+    // The rows in the order they go out, as PortalRunSelect and DoPortalRunFetch walk them.
+    std::vector<int64_t> out;
+    // NO SCROLL refuses what reads a row again or from the end: backward, LAST, RELATIVE 0 or less, an earlier row.
+    const bool backward = f.d == D::backward || (f.d == D::absolute && (f.count < 0 || (f.count > 0 && f.count <= pos))) ||
+                          (f.d == D::relative && f.count <= 0);
+    if (backward && !c.scroll)
+    {
+        db_error e{"55000", "cursor can only scan forward"};
+        e.hint = "Declare it with SCROLL option to enable backward scan.";
+        return done(e, {});
+    }
+    if (f.d == D::forward || f.d == D::backward)
+    {
+        const int64_t want = f.all ? INT64_MAX : f.count;
+        if (f.d == D::forward)
+        {
+            for (int64_t k = 0; k < want && pos <= n; ++k)
+                if (++pos <= n)
+                    out.push_back(pos);
+            if (pos > n)
+                pos = n + 1;
+        }
+        else
+        {
+            for (int64_t k = 0; k < want && pos >= 1; ++k)
+                if (--pos >= 1)
+                    out.push_back(pos);
+            if (pos < 1)
+                pos = 0;
+        }
+    }
+    else
+    {
+        // ABSOLUTE and RELATIVE: one row at most, the position before the first or after the last when out of range.
+        int64_t target = f.d == D::absolute ? (f.count >= 0 ? f.count : n + 1 + f.count) : pos + f.count;
+        if (f.d == D::relative && f.count == 0)
+            target = pos;
+        if (target < 1)
+            pos = 0;
+        else if (target > n)
+            pos = n + 1;
+        else
+        {
+            pos = target;
+            out.push_back(pos);
+        }
+    }
+    c.pos = static_cast<size_t>(pos);
+    if (!f.move)
+    {
+        m_out->columns(c.cols);
+        const size_t w = c.cols.size();
+        std::vector<pg::text_value> v(w);
+        for (const int64_t r : out)
+        {
+            const size_t at = static_cast<size_t>(r - 1) * w;
+            for (size_t i = 0; i < w; ++i)
+                v[i] = {c.nulls[at + i] != 0, c.cells[at + i]};
+            m_out->row(v);
+        }
+    }
+    done({}, std::string(f.move ? "MOVE " : "FETCH ") + std::to_string(out.size()));
+}
+
+void db_session::run_close(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::close_cursor_statement&>(st);
+    if (s.name.empty())
+    {
+        m_cursors.clear();
+        m_cursor_bytes = 0;
+        return done({}, "CLOSE CURSOR ALL");
+    }
+    const auto it = m_cursors.find(s.name);
+    if (it == m_cursors.end())
+        return done(db_error{"34000", "cursor \"" + s.name + "\" does not exist"}, {});
+    m_cursor_bytes -= std::min(m_cursor_bytes, it->second.bytes);
+    m_cursors.erase(it);
+    done({}, "CLOSE CURSOR");
+}
+
+void db_session::end_cursors(bool committed)
+{
+    for (auto it = m_cursors.begin(); it != m_cursors.end();)
+        if (!it->second.hold || (!committed && it->second.this_txn))
+        {
+            m_cursor_bytes -= std::min(m_cursor_bytes, it->second.bytes);
+            it = m_cursors.erase(it);
+        }
+        else
+            (it++)->second.this_txn = false;
 }
 
 }   // namespace socketley::sql::db

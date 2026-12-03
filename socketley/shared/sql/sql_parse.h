@@ -430,7 +430,7 @@ enum class stmt_kind : uint8_t
     alter_table, alter_sequence, alter_rename, drop, truncate,
     transaction, set, reset, show, explain, prepare, execute, deallocate,
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
-    grant, grant_role, role, create_database,
+    grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor,
 };
 
 struct statement
@@ -799,6 +799,33 @@ struct execute_statement final : statement
     std::string name;
     std::vector<expr_ptr> params;
     execute_statement() : statement(stmt_kind::execute) {}
+};
+
+// DECLARE name [BINARY] [INSENSITIVE] [[NO] SCROLL] CURSOR [WITH[OUT] HOLD] FOR query
+struct declare_cursor_statement final : statement
+{
+    std::string name;
+    bool binary{false}, scroll{false}, no_scroll{false}, hold{false};
+    statement_ptr query;   // a SELECT or VALUES
+    declare_cursor_statement() : statement(stmt_kind::declare_cursor) {}
+};
+
+// FETCH and MOVE: a count forward or backward (ALL as `all`), or a row by its place from the start or the cursor.
+struct fetch_statement final : statement
+{
+    enum class dir : uint8_t { forward, backward, absolute, relative };
+    dir d{dir::forward};
+    int64_t count{1};
+    bool all{false};
+    bool move{false};
+    std::string name;
+    fetch_statement() : statement(stmt_kind::fetch) {}
+};
+
+struct close_cursor_statement final : statement
+{
+    std::string name;   // empty for ALL
+    close_cursor_statement() : statement(stmt_kind::close_cursor) {}
 };
 
 struct deallocate_statement final : statement

@@ -1,6 +1,8 @@
 #include "sql_parse.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -5159,6 +5161,91 @@ private:
         return s;
     }
 
+    statement_ptr declare_()
+    {
+        const loc_t at0 = here();
+        expect("declare");
+        auto s = mk<declare_cursor_statement>(at0);
+        s->name = col_id();
+        for (;;)
+        {
+            if (accept("binary"))
+                s->binary = true;
+            else if (accept("insensitive") || accept("asensitive"))
+                continue;
+            else if (accept("scroll"))
+                s->scroll = true;
+            else if (kw("no") && kw("scroll", 1))
+                m_p += 2, s->no_scroll = true;
+            else
+                break;
+        }
+        if (s->scroll && s->no_scroll)
+            fail(at0, "cannot specify both SCROLL and NO SCROLL", "42P11");
+        expect("cursor");
+        if (accept("with"))
+            expect("hold"), s->hold = true;
+        else if (accept("without"))
+            expect("hold");
+        expect("for");
+        const loc_t q = here();
+        statement_ptr inner = preparable();
+        if (inner->kind != stmt_kind::select)
+            fail(q, "DECLARE CURSOR must not contain data-modifying statements in WITH", "0A000");
+        s->query = std::move(inner);
+        return s;
+    }
+
+    statement_ptr fetch_()
+    {
+        const loc_t at0 = here();
+        auto s = mk<fetch_statement>(at0);
+        s->move = kw("move");
+        advance();
+        using D = fetch_statement::dir;
+        const auto count = [&] {
+            const std::string n = numeric_only();
+            errno = 0;
+            const long long v = std::strtoll(n.c_str(), nullptr, 10);
+            if (errno || n.find('.') != std::string::npos)
+                fail();
+            return static_cast<int64_t>(v);
+        };
+        if (accept("next"))
+            s->d = D::forward;
+        else if (accept("prior"))
+            s->d = D::backward;
+        else if (accept("first"))
+            s->d = D::absolute;
+        else if (accept("last"))
+            s->d = D::absolute, s->count = -1;
+        else if (accept("absolute"))
+            s->d = D::absolute, s->count = count();
+        else if (accept("relative"))
+            s->d = D::relative, s->count = count();
+        else if (accept("all"))
+            s->all = true;
+        else if (kw("forward") || kw("backward"))
+        {
+            s->d = kw("backward") ? D::backward : D::forward;
+            advance();
+            if (accept("all"))
+                s->all = true;
+            else if (at_number())
+                s->count = count();
+        }
+        else if (at_number())
+        {
+            s->count = count();
+            if (s->count < 0)
+                s->d = D::backward, s->count = -s->count;
+        }
+        if (!accept("from"))
+            accept("in");
+        s->name = col_id();
+        return s;
+    }
+
     statement_ptr prepare_()
     {
         const loc_t at0 = here();
@@ -5715,6 +5802,18 @@ private:
             advance();
             auto s = mk<show_statement>(at0);
             s->name = setting_name();
+            return s;
+        }
+        if (w == "declare")
+            return declare_();
+        if (w == "fetch" || w == "move")
+            return fetch_();
+        if (w == "close")
+        {
+            advance();
+            auto s = mk<close_cursor_statement>(at0);
+            if (!accept("all"))
+                s->name = col_id();
             return s;
         }
         if (w == "explain")

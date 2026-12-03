@@ -1330,3 +1330,79 @@ TEST_CASE("a prepared INSERT run across DROP and CREATE of its table is planned 
     CHECK(f.run(s, "CREATE TABLE z (v int)").state.empty());
     CHECK(f.run(s, "INSERT INTO z VALUES (1)").state.empty());
 }
+
+TEST_CASE("DECLARE, FETCH, MOVE and CLOSE answer as Postgres 18 does, WITH HOLD past the commit, pg_cursors listing them")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE c (id int PRIMARY KEY, v text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c SELECT g, 'v' || g FROM generate_series(1, 5) g").state.empty());
+    CHECK(f.run(s, "DECLARE x CURSOR FOR SELECT * FROM c").detail == "DECLARE CURSOR can only be used in transaction blocks");
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    auto d = f.run(s, "DECLARE x SCROLL CURSOR FOR SELECT id, v FROM c ORDER BY id");
+    CHECK(d.tags == std::vector<std::string>{"DECLARE CURSOR"});
+    auto two = f.run(s, "FETCH 2 FROM x");
+    CHECK(two.cols == std::vector<std::string>{"id", "v"});
+    CHECK(two.rows == rows{{"1", "v1"}, {"2", "v2"}});
+    CHECK(two.tags == std::vector<std::string>{"FETCH 2"});
+    CHECK(f.run(s, "FETCH NEXT x").rows == rows{{"3", "v3"}});
+    CHECK(f.run(s, "FETCH PRIOR FROM x").rows == rows{{"2", "v2"}});
+    CHECK(f.run(s, "FETCH ABSOLUTE -1 IN x").rows == rows{{"5", "v5"}});
+    CHECK(f.run(s, "FETCH FORWARD ALL FROM x").rows.empty());
+    CHECK(f.run(s, "FETCH BACKWARD 2 FROM x").rows == rows{{"5", "v5"}, {"4", "v4"}});
+    CHECK(f.run(s, "MOVE FIRST IN x").tags == std::vector<std::string>{"MOVE 1"});
+    CHECK(f.run(s, "FETCH RELATIVE 0 FROM x").rows == rows{{"1", "v1"}});
+    CHECK(f.run(s, "FETCH ALL x").rows == rows{{"2", "v2"}, {"3", "v3"}, {"4", "v4"}, {"5", "v5"}});
+    auto none = f.run(s, "FETCH x");
+    CHECK(none.rows.empty());
+    CHECK(none.tags == std::vector<std::string>{"FETCH 0"});
+    CHECK(f.run(s, "DECLARE x CURSOR FOR SELECT 1").detail == "cursor \"x\" already exists");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "DECLARE y NO SCROLL CURSOR FOR SELECT id FROM c ORDER BY id").state.empty());
+    CHECK(f.run(s, "FETCH 2 y").rows == rows{{"1"}, {"2"}});
+    auto back = f.run(s, "FETCH PRIOR y");
+    CHECK(back.state == "55000");
+    CHECK(back.detail == "cursor can only scan forward");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    // WITH HOLD outside a block: the rows as of DECLARE, through the commit, a later INSERT not among them.
+    const std::string hold = "DECLARE h NO SCROLL CURSOR WITH HOLD FOR SELECT id, v FROM c WHERE id > 3 ORDER BY id";
+    REQUIRE(f.run(s, hold).state.empty());
+    CHECK(f.run(s, "SELECT name, statement, is_holdable, is_binary, is_scrollable FROM pg_cursors").rows ==
+          rows{{"h", hold, "t", "f", "f"}});
+    REQUIRE(f.run(s, "INSERT INTO c VALUES (6, 'v6')").state.empty());
+    CHECK(f.run(s, "FETCH FORWARD 5 FROM h").rows == rows{{"4", "v4"}, {"5", "v5"}});
+    CHECK(f.run(s, "CLOSE h").tags == std::vector<std::string>{"CLOSE CURSOR"});
+    CHECK(f.run(s, "CLOSE h").detail == "cursor \"h\" does not exist");
+    CHECK(f.run(s, "FETCH 1 FROM nope").state == "34000");
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "DECLARE a CURSOR WITH HOLD FOR SELECT 1 AS one").state.empty());
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    CHECK(f.run(s, "FETCH a").detail == "cursor \"a\" does not exist");
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "DECLARE b CURSOR WITH HOLD FOR SELECT 2 AS two").state.empty());
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+    auto b = f.run(s, "FETCH b");
+    CHECK(b.cols == std::vector<std::string>{"two"});
+    CHECK(b.rows == rows{{"2"}});
+    CHECK(f.run(s, "CLOSE ALL").tags == std::vector<std::string>{"CLOSE CURSOR ALL"});
+    CHECK(f.run(s, "SELECT count(*) FROM pg_cursors").rows == rows{{"0"}});
+
+    // Through the extended protocol, as psycopg's server-side cursor sends FETCH: Describe gives the cursor's columns.
+    REQUIRE(f.run(s, "DECLARE e NO SCROLL CURSOR WITH HOLD FOR SELECT id, v FROM c ORDER BY id").state.empty());
+    pg::statement_shape shape;
+    pg::sql_error err;
+    REQUIRE(s.prepare("", "FETCH FORWARD 4 FROM e", {}, shape, err));
+    REQUIRE(s.bind("", "", {}, err));
+    std::vector<pg::column> cols;
+    REQUIRE(s.portal("", cols));
+    REQUIRE(cols.size() == 2);
+    CHECK(cols[0].type_oid == db::types::int4);
+    answer a;
+    s.execute("", 0, a);
+    f.pump([&] { return a.done; });
+    s.sync();
+    CHECK(a.rows == rows{{"1", "v1"}, {"2", "v2"}, {"3", "v3"}, {"4", "v4"}});
+    CHECK(a.tags == std::vector<std::string>{"FETCH 4"});
+}

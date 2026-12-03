@@ -16,6 +16,14 @@
 namespace socketley::sql::db
 {
 
+// A cursor as pg_cursors shows it; its creation in µs since 2000-01-01 UTC.
+struct cursor_activity
+{
+    std::string name, statement;
+    bool holdable{false}, binary{false}, scrollable{false};
+    int64_t created{0};
+};
+
 // A signed-in session as pg_stat_activity shows it; times in µs since 2000-01-01 UTC, 0 for none.
 struct backend_activity
 {
@@ -41,6 +49,8 @@ struct system_context
     // allowed); none for a session outside a runtime.
     std::function<std::vector<backend_activity>()> backends;
     std::function<int(uint32_t pid, bool terminate)> signal;
+    // pg_cursors: the session's open cursors.
+    std::function<std::vector<cursor_activity>()> cursors;
 };
 
 using system_row = std::vector<std::optional<std::string>>;

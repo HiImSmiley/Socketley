@@ -132,6 +132,14 @@ private:
     void run_create_database(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_drop_database(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_sql_execute(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    // DECLARE, FETCH/MOVE and CLOSE: a cursor's rows are read at DECLARE, as Postgres' snapshot of it, and kept here.
+    void run_declare(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    void run_fetch(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    void run_close(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    // A transaction ended: cursors without HOLD go, and with a rollback those it declared.
+    void end_cursors(bool committed);
+    // A prepared statement's query bound and planned against the catalog this statement sees.
+    bool plan_prepared(prepared& p, pg::sql_error& err);
     // A prepared point read run without the executor, once its table lock answered `e`.
     void point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
                       std::function<void(db_error, std::string)> finish, std::function<void()> parked);
@@ -254,6 +262,21 @@ private:
 
     std::map<std::string, std::shared_ptr<prepared>, std::less<>> m_prepared;
     std::map<std::string, std::shared_ptr<portal_state>, std::less<>> m_portals;
+    struct cursor
+    {
+        std::string statement;            // the text that declared it, as pg_cursors shows it
+        std::vector<pg::column> cols;
+        std::vector<std::string> cells;   // row after row, cols.size() each
+        std::vector<uint8_t> nulls;
+        size_t rows{0}, pos{0};           // pos 0 is before the first row, rows + 1 after the last
+        size_t bytes{0};
+        bool hold{false}, scroll{true}, this_txn{true};
+        int64_t created{0};
+    };
+    std::map<std::string, cursor, std::less<>> m_cursors;
+    size_t m_cursor_bytes{0};
+    // What a session's cursors may hold together; Postgres spills to disk, this runtime keeps them in memory.
+    static constexpr size_t cursor_bytes_max = size_t{256} << 20;
 
     // The simple query running.
     std::vector<ast::statement_ptr> m_stmts;

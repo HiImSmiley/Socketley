@@ -1479,6 +1479,29 @@ public:
             const auto& s = static_cast<const execute_statement&>(st);
             return "EXECUTE " + ident(s.name) + (s.params.empty() ? std::string() : " (" + list(s.params) + ")");
         }
+        case stmt_kind::declare_cursor:
+        {
+            const auto& s = static_cast<const declare_cursor_statement&>(st);
+            return "DECLARE " + ident(s.name) + (s.binary ? " BINARY" : "") + (s.scroll ? " SCROLL" : "") +
+                   (s.no_scroll ? " NO SCROLL" : "") + " CURSOR" + (s.hold ? " WITH HOLD" : "") + " FOR " +
+                   stmt(*s.query);
+        }
+        case stmt_kind::fetch:
+        {
+            const auto& s = static_cast<const fetch_statement&>(st);
+            using D = fetch_statement::dir;
+            std::string q = s.move ? "MOVE " : "FETCH ";
+            if (s.d == D::absolute || s.d == D::relative)
+                q += (s.d == D::absolute ? "ABSOLUTE " : "RELATIVE ") + std::to_string(s.count);
+            else
+                q += (s.d == D::backward ? "BACKWARD " : "FORWARD ") + (s.all ? std::string("ALL") : std::to_string(s.count));
+            return q + " FROM " + ident(s.name);
+        }
+        case stmt_kind::close_cursor:
+        {
+            const auto& s = static_cast<const close_cursor_statement&>(st);
+            return "CLOSE " + (s.name.empty() ? std::string("ALL") : ident(s.name));
+        }
         case stmt_kind::deallocate:
         {
             const auto& s = static_cast<const deallocate_statement&>(st);

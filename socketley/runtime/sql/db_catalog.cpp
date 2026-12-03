@@ -1105,6 +1105,9 @@ const std::vector<system_table>& system_tables()
          {{"oid", O}, {"roleid", O}, {"member", O}, {"grantor", O}, {"admin_option", B}, {"inherit_option", B},
           {"set_option", B}}},
         // backend_xid and backend_xmin are xid in Postgres; text here, always NULL.
+        {12008, pc, "pg_cursors",
+         {{"name", T}, {"statement", T}, {"is_holdable", B}, {"is_binary", B}, {"is_scrollable", B},
+          {"creation_time", types::timestamptz}}},
         {12007, pc, "pg_stat_activity",
          {{"datid", O}, {"datname", N}, {"pid", I4}, {"leader_pid", I4}, {"usesysid", O}, {"usename", N},
           {"application_name", T}, {"client_addr", types::inet}, {"client_hostname", T}, {"client_port", I4},
