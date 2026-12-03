@@ -57,6 +57,7 @@ struct statement_shape
 {
     std::vector<uint32_t> param_types;
     std::vector<column> columns;
+    bool rows{false};   // returns rows, though perhaps of no columns (`SELECT FROM t`)
 };
 
 // Where the engine reports a running statement.  A simple query of several statements reports each in turn:
@@ -99,8 +100,8 @@ public:
     // Bind: the portal `portal` of statement `statement` with `params` in text form; false with `err`.
     virtual bool bind(std::string_view portal, std::string_view statement, std::span<const text_value> params,
                       sql_error& err) = 0;
-    // Describe of a portal: the columns it returns (none for a statement without rows), false for none such.
-    virtual bool portal(std::string_view name, std::vector<column>& out) = 0;
+    // Describe of a portal: the columns it returns and whether it returns rows, false for none such.
+    virtual bool portal(std::string_view name, statement_shape& out) = 0;
     // Execute: up to `max_rows` rows (0 for all) of the portal, reported to `sink`.
     virtual void execute(std::string_view portal, uint32_t max_rows, result_sink& sink) = 0;
     // Close of a statement ('S') or a portal ('P'); one that does not exist is no error.

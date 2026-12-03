@@ -51,6 +51,11 @@ struct system_context
     std::function<int(uint32_t pid, bool terminate)> signal;
     // pg_cursors: the session's open cursors.
     std::function<std::vector<cursor_activity>()> cursors;
+    // A stored expression of `rel` as ruleutils prints it (index expressions, predicates, a domain's CHECK over its
+    // VALUE), none where it cannot.
+    std::function<std::optional<std::string>(const std::shared_ptr<const relation_desc>& rel, const std::string& sql,
+                                             bool pretty, bool domain_value)>
+        rule;
 };
 
 using system_row = std::vector<std::optional<std::string>>;

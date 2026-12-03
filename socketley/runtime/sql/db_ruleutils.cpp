@@ -241,7 +241,7 @@ struct printer
             const auto& c = static_cast<const bound::column&>(n);
             if (c.levels_up || c.rte != 0 || c.attno == 0 || c.attno > rel.columns.size())
                 break;
-            return quote_identifier(rel.columns[c.attno - 1u].name);
+            return cx.domain_value ? std::string("VALUE") : quote_identifier(rel.columns[c.attno - 1u].name);
         }
         case kind::constant: return constant(static_cast<const bound::constant&>(n), 0);
         case kind::param: return "$" + std::to_string(static_cast<const bound::param&>(n).number);

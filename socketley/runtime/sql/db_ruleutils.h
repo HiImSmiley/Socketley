@@ -20,6 +20,7 @@ struct rule_context
     std::function<std::string(type_oid, const std::string&)> reg_out;
     const std::vector<std::string>* search_path{nullptr};   // what a type or relation is named against
     bool pretty{false};
+    bool domain_value{false};   // the relation is a domain's, its one column printed as VALUE
 };
 
 // `e` bound over `rel` as range entry 0; none for an expression it cannot print, whose stored text then stands.

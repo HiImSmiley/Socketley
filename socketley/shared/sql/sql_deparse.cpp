@@ -1497,6 +1497,36 @@ public:
                 q += (s.d == D::backward ? "BACKWARD " : "FORWARD ") + (s.all ? std::string("ALL") : std::to_string(s.count));
             return q + " FROM " + ident(s.name);
         }
+        case stmt_kind::create_domain:
+        {
+            const auto& s = static_cast<const create_domain_statement&>(st);
+            std::string q = "CREATE DOMAIN " + name(s.name) + " AS " + to_sql(s.type);
+            for (const constraint& x : s.constraints)
+                q += " " + con(x, false);
+            return q;
+        }
+        case stmt_kind::alter_domain:
+        {
+            const auto& s = static_cast<const alter_domain_statement&>(st);
+            using A = alter_domain_statement::action;
+            std::string q = "ALTER DOMAIN " + name(s.name) + " ";
+            switch (s.act)
+            {
+            case A::set_default: return q + "SET DEFAULT " + e(*s.value);
+            case A::drop_default: return q + "DROP DEFAULT";
+            case A::set_not_null: return q + "SET NOT NULL";
+            case A::drop_not_null: return q + "DROP NOT NULL";
+            case A::add_constraint: return q + "ADD " + con(s.con, false) + (s.con.not_valid ? " NOT VALID" : "");
+            case A::drop_constraint:
+                return q + "DROP CONSTRAINT " + (s.if_exists ? "IF EXISTS " : "") + ident(s.target) +
+                       (s.cascade ? " CASCADE" : "");
+            case A::rename_constraint: return q + "RENAME CONSTRAINT " + ident(s.target) + " TO " + ident(s.new_name);
+            case A::validate_constraint: return q + "VALIDATE CONSTRAINT " + ident(s.target);
+            case A::rename: return q + "RENAME TO " + ident(s.new_name);
+            case A::owner: return q + "OWNER TO " + (s.owner ? role(*s.owner) : std::string());
+            }
+            return q;
+        }
         case stmt_kind::create_type:
         {
             const auto& s = static_cast<const create_type_statement&>(st);

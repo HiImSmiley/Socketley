@@ -2045,6 +2045,14 @@ ROW_FN(bool_agg_step)
 ROW_FN(string_agg_step)
 {
     UNUSED_ROW;
+    // A NULL value is skipped, as string_agg_transfn does; the state stays as it is.
+    if (n[1])
+    {
+        on = n[0];
+        if (!n[0])
+            o = a[0];
+        return true;
+    }
     std::string s = n[0] ? std::string() : std::string(sv(a[0]));
     if (!n[0] && !n[2])
         s.append(sv(a[2]));

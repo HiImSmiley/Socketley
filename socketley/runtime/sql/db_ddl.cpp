@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cerrno>
 #include <algorithm>
+#include <charconv>
 #include <cstdlib>
 #include <map>
 #include <set>
@@ -109,14 +110,18 @@ private:
     bool name_taken(oid schema, std::string_view name) const;
     // An index by its (schema-qualified) name, found among its tables' entries; `owner` set to its table.
     const index_desc* index_named(const ast::qname& n, const relation_desc*& owner) const;
-    // Postgres' ChooseRelationName: base_suffix, cut to fit, numbered until free, also of the indexes `r` is given.
-    std::string choose(oid schema, const std::string& base, const std::string& suffix,
+    // Postgres' ChooseRelationName: name1_name2_suffix as makeObjectName cuts it, numbered until free, also of the
+    // indexes `r` is given.
+    std::string choose(oid schema, const std::string& name1, const std::string& name2, const std::string& suffix,
                        const relation_desc* r = nullptr) const;
     bool owner(const relation_desc& r);
 
     // ── statements ──────────────────────────────────────────────────────────
     bool create_table(const ast::create_table_statement& s);
     bool create_index(const ast::create_index_statement& s);
+    bool index_options(const std::vector<ast::option>& with, std::vector<std::string>& out);
+    std::string nextval_text(oid schema, const std::string& name) const;
+    void follow_sequence(const relation_desc& before, const relation_desc& after);
     bool create_sequence(const ast::create_sequence_statement& s);
     bool create_view(const ast::create_view_statement& s);
     bool create_schema(const ast::create_schema_statement& s);
@@ -124,6 +129,14 @@ private:
     bool create_type(const ast::create_type_statement& s);
     bool alter_type(const ast::alter_type_statement& s);
     bool drop_type(const ast::qname& n, bool if_exists, bool cascade);
+    bool create_domain(const ast::create_domain_statement& s);
+    bool alter_domain(const ast::alter_domain_statement& s);
+    bool drop_domain(const ast::qname& n, bool if_exists, bool cascade);
+    const domain_desc* domain_named(const ast::qname& n) const;
+    // A CHECK of a domain bound over VALUE; false with the binder's error.
+    bool domain_check(const domain_desc& d, const ast::expr& e);
+    // The live columns declared with domain `id`, each with its table.
+    std::vector<std::pair<const relation_desc*, const column_desc*>> domain_columns(oid id) const;
     // An enum by its (schema-qualified) name, as a type name in a statement finds it; null for none.
     const enum_desc* enum_named(const ast::qname& n) const;
     // A new enum's OID and its array's.
@@ -172,7 +185,8 @@ private:
     std::string schema_of(oid id) const;
 
     // ── parts ───────────────────────────────────────────────────────────────
-    bool column_type(const ast::type_name& t, type_ref& out, bool& serial, type_oid& serial_type);
+    bool column_type(const ast::type_name& t, type_ref& out, bool& serial, type_oid& serial_type,
+                     oid* domain = nullptr);
     bool add_column(relation_desc& r, const ast::column_def& c, std::vector<ast::constraint>& table_constraints,
                     bool existing);
     bool add_constraint(relation_desc& r, const ast::constraint& c, bool existing);
@@ -342,16 +356,45 @@ bool ddl::name_taken(oid schema, std::string_view name) const
     return false;
 }
 
-std::string ddl::choose(oid schema, const std::string& base, const std::string& suffix, const relation_desc* r) const
+namespace
+{
+
+// The first `n` bytes of `s`, less any UTF-8 character cut in two (pg_mbcliplen).
+std::string clip(const std::string& s, size_t n)
+{
+    n = std::min(n, s.size());
+    while (n > 0 && n < s.size() && (static_cast<unsigned char>(s[n]) & 0xc0) == 0x80)
+        --n;
+    return s.substr(0, n);
+}
+
+// Postgres' makeObjectName: name1_name2_label in at most 63 bytes, the longer of the two names cut first.
+std::string object_name(const std::string& name1, const std::string& name2, const std::string& label)
+{
+    const size_t overhead = (name2.empty() ? 0 : 1) + (label.empty() ? 0 : label.size() + 1);
+    size_t n1 = name1.size(), n2 = name2.size();
+    const size_t avail = name_max - std::min(name_max, overhead);
+    while (n1 + n2 > avail)
+        (n1 > n2 ? n1 : n2)--;
+    std::string s = clip(name1, n1);
+    if (!name2.empty())
+        s += "_" + clip(name2, n2);
+    if (!label.empty())
+        s += "_" + label;
+    return s;
+}
+
+}   // namespace
+
+std::string ddl::choose(oid schema, const std::string& name1, const std::string& name2, const std::string& suffix,
+                        const relation_desc* r) const
 {
     for (int n = 0;; ++n)
     {
-        const std::string tail = (suffix.empty() ? "" : "_" + suffix) + (n ? std::to_string(n) : "");
-        std::string b = base.substr(0, std::min(base.size(), name_max - std::min(name_max, tail.size())));
-        if (!name_taken(schema, b + tail) &&
-            (!r || std::none_of(r->indexes.begin(), r->indexes.end(),
-                                [&](const index_desc& i) { return i.name == b + tail; })))
-            return b + tail;
+        const std::string name = object_name(name1, name2, suffix + (n ? std::to_string(n) : ""));
+        if (!name_taken(schema, name) &&
+            (!r || std::none_of(r->indexes.begin(), r->indexes.end(), [&](const index_desc& i) { return i.name == name; })))
+            return name;
     }
 }
 
@@ -399,9 +442,11 @@ std::vector<int16_t> ddl::attnums(const relation_desc& r, const std::vector<std:
     return out;
 }
 
-bool ddl::column_type(const ast::type_name& t, type_ref& out, bool& serial, type_oid& serial_type)
+bool ddl::column_type(const ast::type_name& t, type_ref& out, bool& serial, type_oid& serial_type, oid* domain)
 {
     serial = false;
+    if (domain)
+        *domain = 0;
     if (t.name.parts.size() == 1 && t.array_dims == 0)
     {
         const std::string& n = t.name.parts[0];
@@ -417,7 +462,7 @@ bool ddl::column_type(const ast::type_name& t, type_ref& out, bool& serial, type
             return true;
         }
     }
-    return m_binder.type_of_name(t, out);
+    return m_binder.type_of_name(t, out, domain);
 }
 
 bool ddl::check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e)
@@ -573,7 +618,7 @@ bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_o
     s.k = relation_desc::kind::sequence;
     s.schema = r.schema;
     s.owner = r.owner;
-    s.name = choose(r.schema, r.name + "_" + c.name, "seq");
+    s.name = choose(r.schema, r.name, c.name, "seq");
     // SEQUENCE NAME [schema.]name, as pg_dump writes an identity's sequence; the rest are the sequence's own options.
     ast::sequence_options rest;
     for (const ast::option& x : o ? o->items : std::vector<ast::option>{})
@@ -609,15 +654,45 @@ bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_o
     d.state = s.tree;
     s.sequence = d;
     put(s);
-    const schema_desc* sc = m_cur->schema(s.schema);
-    // The name as regclassout writes it: quoted where it must be, so a mixed-case table's sequence is found again.
-    const std::string q = sc && sc->name != "public" ? quote_identifier(sc->name) + "." + quote_identifier(s.name)
-                                                    : quote_identifier(s.name);
+    c.default_sql = nextval_text(s.schema, s.name);
+    return true;
+}
+
+// nextval of a sequence as a default keeps it, the name as regclassout writes it: quoted where it must be, so a
+// mixed-case table's sequence is found again.
+std::string ddl::nextval_text(oid schema, const std::string& name) const
+{
+    const schema_desc* sc = m_cur->schema(schema);
+    const std::string q = sc && sc->name != "public" ? quote_identifier(sc->name) + "." + quote_identifier(name)
+                                                    : quote_identifier(name);
     std::string lit;
     for (const char ch : q)
         lit += ch == '\'' ? std::string("''") : std::string(1, ch);
-    c.default_sql = "nextval('" + lit + "'::regclass)";
-    return true;
+    return "nextval('" + lit + "'::regclass)";
+}
+
+// A sequence renamed or moved: the defaults that call nextval on it follow it, as Postgres' regclass constant (an
+// oid) does.
+void ddl::follow_sequence(const relation_desc& before, const relation_desc& after)
+{
+    const std::string from = nextval_text(before.schema, before.name), to = nextval_text(after.schema, after.name);
+    for (const auto& rel : m_cur->relations())
+    {
+        if (rel->k != relation_desc::kind::table)
+            continue;
+        relation_desc copy;
+        bool changed = false;
+        for (size_t i = 0; i < rel->columns.size(); ++i)
+            if (rel->columns[i].default_sql == from)
+            {
+                if (!changed)
+                    copy = *rel;
+                changed = true;
+                copy.columns[i].default_sql = to;
+            }
+        if (changed)
+            put(copy);
+    }
 }
 
 namespace
@@ -666,8 +741,10 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
     c.attnum = static_cast<int16_t>(r.columns.size() + 1);
     bool serial = false;
     type_oid st = 0;
-    if (!column_type(cd.type, c.type, serial, st))
+    if (!column_type(cd.type, c.type, serial, st, &c.domain))
         return false;
+    if (const domain_desc* d = c.domain ? m_cur->domain(c.domain) : nullptr)
+        c.collation = d->collation;
     for (const ast::constraint& k : cd.constraints)
     {
         switch (k.t)
@@ -810,10 +887,13 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         x.primary = pk;
         x.unique = true;
         x.nulls_not_distinct = c.nulls_not_distinct;
+        // The INCLUDE columns are part of the chosen name, as ChooseIndexColumnNames takes them.
         std::string cols;
         for (const std::string& n : c.columns)
             cols += (cols.empty() ? "" : "_") + n;
-        x.name = !c.name.empty() ? c.name : choose(r.schema, pk ? r.name : r.name + "_" + cols, pk ? "pkey" : "key", &r);
+        for (const std::string& n : c.include)
+            cols += "_" + n;
+        x.name = !c.name.empty() ? c.name : choose(r.schema, r.name, pk ? "" : cols, pk ? "pkey" : "key", &r);
         if (name_taken(r.schema, x.name) ||
             std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.name == x.name; }))
             return fail("42P07", "relation \"" + x.name + "\" already exists", c.loc);
@@ -869,18 +949,16 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         d.id = m_env.new_oid();
         d.k = constraint_desc::kind::check;
         d.check_sql = ast::to_sql(*c.e);
-        std::string base = r.name;
-        if (c.columns.size() == 1)
-            base += "_" + c.columns[0];
+        const std::string col = c.columns.size() == 1 ? c.columns[0] : std::string();
         d.name = c.name;
         if (d.name.empty())
         {
             // Postgres numbers a check's default name past those the table has.
-            d.name = base.substr(0, name_max - 6) + "_check";
+            d.name = object_name(r.name, col, "check");
             for (int n = 1; std::any_of(r.constraints.begin(), r.constraints.end(),
                                         [&](const constraint_desc& x) { return x.name == d.name; });
                  ++n)
-                d.name = base.substr(0, name_max - 7) + "_check" + std::to_string(n);
+                d.name = object_name(r.name, col, "check" + std::to_string(n));
         }
         else if (std::any_of(r.constraints.begin(), r.constraints.end(),
                              [&](const constraint_desc& x) { return x.name == d.name; }))
@@ -927,6 +1005,17 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             return false;
         if (ref->k != relation_desc::kind::table)
             return fail("42809", "referenced relation \"" + ref->name + "\" is not a table", c.loc);
+        // ON DELETE SET NULL (a): each column one of the key's, as transformFkeyCheckAttrs requires.
+        for (const std::string& n : c.on_delete_columns)
+        {
+            const column_desc* col = r.column(n);
+            if (!col)
+                return fail("42703", "column \"" + n + "\" referenced in foreign key constraint does not exist", c.loc);
+            if (std::find(d.columns.begin(), d.columns.end(), col->attnum) == d.columns.end())
+                return fail("42P10", "column \"" + n + "\" referenced in ON DELETE SET action must be part of foreign key");
+            if (std::find(d.set_columns.begin(), d.set_columns.end(), col->attnum) == d.set_columns.end())
+                d.set_columns.push_back(col->attnum);
+        }
         if (c.ref_columns.empty())
         {
             const index_desc* pk = ref->primary();
@@ -985,11 +1074,11 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         std::string cols;
         for (const std::string& n : c.columns)
             cols += (cols.empty() ? "" : "_") + n;
-        d.name = !c.name.empty() ? c.name : (r.name + "_" + cols).substr(0, name_max - 5) + "_fkey";
+        d.name = !c.name.empty() ? c.name : object_name(r.name, cols, "fkey");
         for (int n = 1; c.name.empty() && std::any_of(r.constraints.begin(), r.constraints.end(),
                                                       [&](const constraint_desc& x) { return x.name == d.name; });
              ++n)
-            d.name = (r.name + "_" + cols).substr(0, name_max - 6) + "_fkey" + std::to_string(n);
+            d.name = object_name(r.name, cols, "fkey" + std::to_string(n));
         r.constraints.push_back(d);
         if (existing && !c.not_valid)
             m_out.validations.push_back({nullptr, ddl_effect::validation::kind::foreign, d.name});
@@ -1076,12 +1165,11 @@ void ddl::sync_not_null(relation_desc& r)
         else
         {
             // ChooseConstraintName: <table>_<column>_not_null, cut to fit, numbered past the table's names.
-            const std::string base = r.name + "_" + c.name;
-            d.name = base.substr(0, name_max - 9) + "_not_null";
+            d.name = object_name(r.name, c.name, "not_null");
             for (int n = 1; std::any_of(r.constraints.begin(), r.constraints.end(),
                                         [&](const constraint_desc& x) { return x.name == d.name; });
                  ++n)
-                d.name = base.substr(0, name_max - 9 - std::to_string(n).size()) + "_not_null" + std::to_string(n);
+                d.name = object_name(r.name, c.name, "not_null" + std::to_string(n));
         }
         d.validated = !(w != m_nn_wishes.end() && w->second.not_valid);
         r.constraints.push_back(std::move(d));
@@ -1341,7 +1429,7 @@ bool ddl::create_table(const ast::create_table_statement& s)
         return false;
     for (index_desc& x : rest.indexes)
     {
-        x.name = choose(r.schema, r.name + "_" + x.name, "idx", &r);
+        x.name = choose(r.schema, r.name, x.name, "idx", &r);
         x.tree = m_env.create_tree();
         x.id = first_user_oid + x.tree;
         r.indexes.push_back(std::move(x));
@@ -1355,6 +1443,35 @@ bool ddl::create_table(const ast::create_table_statement& s)
         apply(std::move(ch));
     }
     m_out.view = m_cur;
+    return true;
+}
+
+// A btree's WITH options, as reloptions keeps them: fillfactor (10 to 100) and deduplicate_items.
+bool ddl::index_options(const std::vector<ast::option>& with, std::vector<std::string>& out)
+{
+    for (const ast::option& o : with)
+    {
+        if (o.name == "fillfactor")
+        {
+            int64_t v = 0;
+            const auto [p, ec] = std::from_chars(o.value.data(), o.value.data() + o.value.size(), v);
+            if (o.k != ast::option::kind::number || ec != std::errc{} || p != o.value.data() + o.value.size())
+                return fail("22023", "invalid value for integer option \"fillfactor\": " + o.value, o.loc);
+            if (v < 10 || v > 100)
+                return fail("22023", "value " + o.value + " out of bounds for option \"fillfactor\"\nDETAIL:  Valid "
+                                     "values are between \"10\" and \"100\".", o.loc);
+        }
+        else if (o.name == "deduplicate_items")
+        {
+            static constexpr std::string_view words[] = {"on", "off", "true", "false", "yes", "no", "1", "0", "t", "f"};
+            if (o.k != ast::option::kind::none &&
+                std::find(std::begin(words), std::end(words), o.value) == std::end(words))
+                return fail("22023", "invalid value for boolean option \"deduplicate_items\": " + o.value, o.loc);
+        }
+        else
+            return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+        out.push_back(o.name + "=" + (o.k == ast::option::kind::none ? std::string("true") : o.value));
+    }
     return true;
 }
 
@@ -1400,11 +1517,16 @@ bool ddl::create_index(const ast::create_index_statement& s)
             cols += (cols.empty() ? "" : "_") + index_column_name(x.exprs.back());
         }
         x.desc.push_back(e.d == ast::sort_by::dir::desc);
+        x.nulls_first.push_back(e.n == ast::sort_by::nulls::none ? x.desc.back() : e.n == ast::sort_by::nulls::first);
         x.opclass.push_back(e.opclass.parts.empty() ? std::string() : e.opclass.last());
         x.collation.push_back(e.collation.parts.empty() ? std::string() : e.collation.last());
     }
     x.include = attnums(r, s.include, s.loc, ok);
     if (!ok)
+        return false;
+    for (const std::string& n : s.include)
+        cols += (cols.empty() ? "" : "_") + n;
+    if (!index_options(s.with, x.options))
         return false;
     x.unique = s.unique;
     x.nulls_not_distinct = s.nulls_not_distinct;
@@ -1420,7 +1542,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
             return false;
         }
     }
-    x.name = s.name.empty() ? choose(r.schema, r.name + "_" + cols, "idx") : s.name;
+    x.name = s.name.empty() ? choose(r.schema, r.name, cols, "idx") : s.name;
     if (name_taken(r.schema, x.name))
     {
         if (s.if_not_exists)
@@ -1916,6 +2038,363 @@ bool ddl::drop_type(const ast::qname& n, bool if_exists, bool cascade)
     return true;
 }
 
+const domain_desc* ddl::domain_named(const ast::qname& n) const
+{
+    if (n.parts.size() == 2)
+    {
+        const schema_desc* sd = find_schema(m_cx, n.parts[0]);
+        return sd ? m_cur->domain(sd->id, n.last()) : nullptr;
+    }
+    if (n.parts.size() != 1)
+        return nullptr;
+    for (const std::string& p : m_cx.search_path)
+        if (const schema_desc* sd = find_schema(m_cx, p))
+            if (const domain_desc* d = m_cur->domain(sd->id, n.last()))
+                return d;
+    return nullptr;
+}
+
+std::vector<std::pair<const relation_desc*, const column_desc*>> ddl::domain_columns(oid id) const
+{
+    std::vector<std::pair<const relation_desc*, const column_desc*>> out;
+    for (const auto& r : m_cur->relations())
+        for (const column_desc& c : r->columns)
+            if (!c.dropped && c.domain == id)
+                out.emplace_back(r.get(), &c);
+    return out;
+}
+
+bool ddl::domain_check(const domain_desc& d, const ast::expr& e)
+{
+    bound::expr_ptr b;
+    bind_error be;
+    if (!bind_expression(e, domain_value_relation(d), m_cx, type_ref{types::bool_, -1}, b, be, expression_kind::check))
+    {
+        m_err = be;
+        return false;
+    }
+    return true;
+}
+
+bool ddl::create_domain(const ast::create_domain_statement& s)
+{
+    m_out.tag = "CREATE DOMAIN";
+    domain_desc d;
+    std::string name;
+    bool temp = false;
+    if (!creation_schema(s.name, d.schema, name, temp))
+        return false;
+    if (m_cur->enum_type(d.schema, name) || m_cur->domain(d.schema, name) || m_cur->relation(d.schema, name))
+        return fail("42710", "type \"" + name + "\" already exists", s.loc);
+    d.name = name;
+    d.owner = m_cx.user;
+    oid inner = 0;
+    if (!m_binder.type_of_name(s.type, d.base, &inner))
+        return false;
+    if (inner)
+        return fail("0A000", "a domain over a domain is not supported yet", s.type.loc);
+    std::tie(d.id, d.array_id) = enum_oids();
+    if (!d.id)
+        return fail("54000", "this database holds as many user types as it can", s.loc);
+    bool said_null = false;
+    // Postgres' ChooseConstraintName for a domain: <domain>_<what>, then a number until it is free.
+    std::set<std::string> taken;
+    const auto pick = [&](const std::string& given, const std::string& what) {
+        std::string n = given;
+        if (n.empty())
+        {
+            n = name.substr(0, std::min(name.size(), name_max - what.size() - 1)) + "_" + what;
+            for (int k = 1; taken.contains(n); ++k)
+                n = name + "_" + what + std::to_string(k);
+        }
+        taken.insert(n);
+        return n;
+    };
+    for (const ast::constraint& k : s.constraints)
+        switch (k.t)
+        {
+        case ast::constraint::type::not_null:
+            if (said_null)
+                return fail("42601", "conflicting NULL/NOT NULL constraints", k.loc);
+            d.not_null = true;
+            if (!d.not_null_id)
+            {
+                d.not_null_id = m_env.new_oid();
+                d.not_null_name = pick(k.name, "not_null");
+            }
+            break;
+        case ast::constraint::type::null:
+            if (d.not_null)
+                return fail("42601", "conflicting NULL/NOT NULL constraints", k.loc);
+            said_null = true;
+            break;
+        case ast::constraint::type::default_:
+            if (d.default_sql)
+                return fail("42601", "multiple default expressions", k.loc);
+            d.default_sql = default_text(*k.e, d.base, *m_cur);
+            break;
+        case ast::constraint::type::collate:
+            if (!column_collation(k.collation, d.base, d.collation))
+                return false;
+            break;
+        case ast::constraint::type::check:
+        {
+            if (k.no_inherit)
+                return fail("42P17", "check constraints for domains cannot be marked NO INHERIT", k.loc);
+            if (!domain_check(d, *k.e))
+                return false;
+            domain_desc::check c;
+            c.id = m_env.new_oid();
+            c.name = pick(k.name, "check");
+            c.sql = ast::to_sql(*k.e);
+            d.checks.push_back(std::move(c));
+            break;
+        }
+        case ast::constraint::type::unique: return fail("42601", "unique constraints not possible for domains", k.loc);
+        case ast::constraint::type::primary_key:
+            return fail("42601", "primary key constraints not possible for domains", k.loc);
+        case ast::constraint::type::foreign_key:
+            return fail("42601", "foreign key constraints not possible for domains", k.loc);
+        case ast::constraint::type::exclude:
+            return fail("42601", "exclusion constraints not possible for domains", k.loc);
+        default: return fail("42601", "this constraint is not possible for domains", k.loc);
+        }
+    if (d.default_sql)
+    {
+        // The default must take the base type, as a column's must.
+        bound::expr_ptr b;
+        bind_error be;
+        if (!bind_expression(*d.default_sql, domain_value_relation(d), m_cx, d.base, b, be,
+                             expression_kind::column_default))
+        {
+            m_err = be;
+            return false;
+        }
+    }
+    std::vector<catalog_change> ch;
+    catalog::put_domain(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::alter_domain(const ast::alter_domain_statement& s)
+{
+    using A = ast::alter_domain_statement::action;
+    m_out.tag = "ALTER DOMAIN";
+    const domain_desc* found = domain_named(s.name);
+    if (!found)
+        return fail("42704", "type \"" + s.name.last() + "\" does not exist", s.name.loc);
+    if (!must_own(found->owner, "type", found->name))
+        return false;
+    domain_desc d = *found;
+    const auto users = domain_columns(d.id);
+    const auto find_check = [&](const std::string& n) {
+        return std::find_if(d.checks.begin(), d.checks.end(), [&](const domain_desc::check& c) { return c.name == n; });
+    };
+    // A new NOT NULL or CHECK holds for the rows there are: each column of the domain is checked, as a table's is.
+    const auto validate = [&](bool not_null, const std::string& check_sql) {
+        for (const auto& [r, c] : users)
+        {
+            ddl_effect::validation v;
+            v.table = std::make_shared<relation_desc>(*r);
+            v.k = not_null ? ddl_effect::validation::kind::domain_not_null : ddl_effect::validation::kind::domain_check;
+            v.constraint = c->name;
+            if (!not_null)
+            {
+                // VALUE becomes the column's quoted name.
+                std::string col = "\"";
+                for (const char ch : c->name)
+                    col += ch == '"' ? std::string("\"\"") : std::string(1, ch);
+                col += "\"";
+                const std::string text = domain_check_text(check_sql);
+                const auto word = [](char x) { return std::isalnum(static_cast<unsigned char>(x)) || x == '_'; };
+                for (size_t k = 0; k < text.size();)
+                {
+                    if (text.compare(k, 5, "VALUE") == 0 && (k == 0 || !word(text[k - 1])) &&
+                        (k + 5 >= text.size() || !word(text[k + 5])))
+                    {
+                        v.condition += col;
+                        k += 5;
+                    }
+                    else
+                        v.condition += text[k++];
+                }
+            }
+            m_out.validations.push_back(std::move(v));
+        }
+    };
+    switch (s.act)
+    {
+    case A::set_default: d.default_sql = default_text(*s.value, d.base, *m_cur); break;
+    case A::drop_default: d.default_sql.reset(); break;
+    case A::set_not_null:
+        if (!d.not_null)
+        {
+            d.not_null = true;
+            d.not_null_id = m_env.new_oid();
+            d.not_null_name = d.name + "_not_null";
+            validate(true, {});
+        }
+        break;
+    case A::drop_not_null:
+        d.not_null = false;
+        d.not_null_id = 0;
+        d.not_null_name.clear();
+        break;
+    case A::add_constraint:
+    {
+        if (s.con.t == ast::constraint::type::not_null)
+        {
+            if (!d.not_null)
+            {
+                d.not_null = true;
+                d.not_null_id = m_env.new_oid();
+                d.not_null_name = s.con.name.empty() ? d.name + "_not_null" : s.con.name;
+                if (!s.con.not_valid)
+                    validate(true, {});
+            }
+            break;
+        }
+        if (!domain_check(d, *s.con.e))
+            return false;
+        domain_desc::check c;
+        c.id = m_env.new_oid();
+        c.name = s.con.name;
+        if (c.name.empty())
+        {
+            c.name = d.name + "_check";
+            for (int k = 1; find_check(c.name) != d.checks.end(); ++k)
+                c.name = d.name + "_check" + std::to_string(k);
+        }
+        else if (find_check(c.name) != d.checks.end() || c.name == d.not_null_name)
+            return fail("42710", "constraint \"" + c.name + "\" for domain \"" + d.name + "\" already exists", s.con.loc);
+        c.sql = ast::to_sql(*s.con.e);
+        c.validated = !s.con.not_valid;
+        if (c.validated)
+            validate(false, c.sql);
+        d.checks.push_back(std::move(c));
+        break;
+    }
+    case A::drop_constraint:
+    {
+        const auto it = find_check(s.target);
+        if (it != d.checks.end())
+            d.checks.erase(it);
+        else if (d.not_null && s.target == d.not_null_name)
+        {
+            d.not_null = false;
+            d.not_null_id = 0;
+            d.not_null_name.clear();
+        }
+        else if (s.if_exists)
+            notice("constraint \"" + s.target + "\" of domain \"" + d.name + "\" does not exist, skipping");
+        else
+            return fail("42704", "constraint \"" + s.target + "\" of domain \"" + d.name + "\" does not exist", s.loc);
+        break;
+    }
+    case A::rename_constraint:
+    {
+        const auto it = find_check(s.target);
+        if (it == d.checks.end() && !(d.not_null && s.target == d.not_null_name))
+            return fail("42704", "constraint \"" + s.target + "\" for domain \"" + d.name + "\" does not exist", s.loc);
+        if (find_check(s.new_name) != d.checks.end() || (d.not_null && d.not_null_name == s.new_name))
+            return fail("42710", "constraint \"" + s.new_name + "\" for domain \"" + d.name + "\" already exists", s.loc);
+        if (it != d.checks.end())
+            it->name = s.new_name;
+        else
+            d.not_null_name = s.new_name;
+        break;
+    }
+    case A::validate_constraint:
+    {
+        const auto it = find_check(s.target);
+        if (it == d.checks.end())
+            return fail("42704", "constraint \"" + s.target + "\" of domain \"" + d.name + "\" does not exist", s.loc);
+        if (!it->validated)
+        {
+            validate(false, it->sql);
+            it->validated = true;
+        }
+        break;
+    }
+    case A::rename:
+        if (m_cur->enum_type(d.schema, s.new_name) || m_cur->domain(d.schema, s.new_name) ||
+            m_cur->relation(d.schema, s.new_name))
+            return fail("42710", "type \"" + s.new_name + "\" already exists", s.loc);
+        d.name = s.new_name;
+        break;
+    case A::owner:
+        if (s.owner)
+            d.owner = s.owner->name;
+        break;
+    }
+    std::vector<catalog_change> ch;
+    catalog::put_domain(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::drop_domain(const ast::qname& n, bool if_exists, bool cascade)
+{
+    const domain_desc* found = domain_named(n);
+    if (!found)
+    {
+        if (if_exists)
+        {
+            notice("type \"" + n.last() + "\" does not exist, skipping");
+            return true;
+        }
+        return fail("42704", "type \"" + n.last() + "\" does not exist", n.loc);
+    }
+    if (!must_own(found->owner, "type", found->name))
+        return false;
+    const domain_desc d = *found;
+    const auto users = domain_columns(d.id);
+    if (!users.empty() && !cascade)
+    {
+        std::string detail;
+        for (const auto& [r, c] : users)
+            detail += (detail.empty() ? "" : "\n") + std::string("column ") + c->name + " of " + relation_kind_name(*r) +
+                      " " + r->name + " depends on type " + d.name;
+        return fail("2BP01", "cannot drop type " + d.name + " because other objects depend on it\nDETAIL:  " + detail +
+                                 "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
+    }
+    std::set<oid> done;
+    for (const auto& [r, c0] : users)
+    {
+        if (!done.insert(r->id).second)
+            continue;
+        const relation_desc* now = m_cur->relation(r->id);
+        if (!now)
+            continue;
+        // A table loses the columns, as ALTER TABLE ... DROP COLUMN ... CASCADE takes them.
+        ast::alter_table_statement a;
+        a.loc = n.loc;
+        a.name.parts = {schema_of(now->schema), now->name};
+        a.name.loc = n.loc;
+        for (const column_desc& c : now->columns)
+            if (!c.dropped && c.domain == d.id)
+            {
+                notice("drop cascades to column " + c.name + " of " + relation_kind_name(*now) + " " + now->name);
+                ast::alter_table_cmd cmd;
+                cmd.t = ast::alter_table_cmd::type::drop_column;
+                cmd.name = c.name;
+                cmd.cascade = true;
+                a.cmds.push_back(std::move(cmd));
+            }
+        const std::string tag = m_out.tag;
+        if (!alter_table(a))
+            return false;
+        m_out.tag = tag;
+    }
+    std::vector<catalog_change> ch;
+    catalog::drop_domain(d.id, ch);
+    apply(std::move(ch));
+    return true;
+}
+
 std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone)
 {
     // A view depends on what its query names: bound against the catalog without them, it fails.
@@ -2137,6 +2616,12 @@ bool ddl::drop(const ast::drop_statement& s)
             m_out.tag = "DROP TYPE";
             continue;
         }
+        if (what == "domain")
+        {
+            if (!drop_domain(n, s.if_exists, s.cascade))
+                return false;
+            continue;
+        }
         if (what != "table" && what != "view" && what != "sequence")
             return fail("0A000", "DROP " + upper + " is not supported yet", s.loc);
         const relation_desc* r = lookup(n, true, what.c_str());
@@ -2327,9 +2812,25 @@ bool ddl::alter_index(const ast::alter_table_statement& s)
                     k.name = c.new_name;
             break;
         }
-        // What only tunes how Postgres stores the index: accepted, as pg_dump writes it.
+        // SET and RESET change reloptions, a name set again replacing its value.
         case T::set_options:
         case T::reset_options:
+        {
+            std::vector<std::string> given;
+            if (c.t == T::set_options && !index_options(c.options, given))
+                return false;
+            for (index_desc& i : r.indexes)
+                if (i.id == id)
+                    for (const ast::option& o : c.options)
+                    {
+                        std::erase_if(i.options, [&](const std::string& v) { return v.starts_with(o.name + "="); });
+                        for (const std::string& v : given)
+                            if (v.starts_with(o.name + "="))
+                                i.options.push_back(v);
+                    }
+            break;
+        }
+        // What only tunes how Postgres stores the index: accepted, as pg_dump writes it.
         case T::set_tablespace:
         case T::set_statistics: break;
         default: return fail("0A000", "this form of ALTER INDEX is not supported yet");
@@ -2436,8 +2937,10 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             type_ref to;
             bool serial = false;
             type_oid st = 0;
-            if (!column_type(c.new_type, to, serial, st) || serial)
+            oid dom = 0;
+            if (!column_type(c.new_type, to, serial, st, &dom) || serial)
                 return serial ? fail("42704", "type \"serial\" does not exist") : false;
+            col->domain = dom;
             // The collation given, or the new type's default.
             oid collation = 0;
             if (!c.collation.parts.empty() && !column_collation(c.collation, to, collation))
@@ -2648,15 +3151,33 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         case T::rename_table:
             if (name_taken(r.schema, c.new_name))
                 return fail("42P07", "relation \"" + c.new_name + "\" already exists");
+            if (r.k == relation_desc::kind::sequence)
+            {
+                const relation_desc before = r;
+                r.name = c.new_name;
+                follow_sequence(before, r);
+            }
             r.name = c.new_name;
             break;
         case T::set_schema:
         {
-            const schema_desc* sc = m_cur->schema(c.target.last());
+            const schema_desc* sc = m_cur->schema(c.name);
             if (!sc)
-                return fail("3F000", "schema \"" + c.target.last() + "\" does not exist");
+                return fail("3F000", "schema \"" + c.name + "\" does not exist");
             if (m_cur->relation(sc->id, r.name))
                 return fail("42P07", "relation \"" + r.name + "\" already exists in schema \"" + sc->name + "\"");
+            if (r.k == relation_desc::kind::sequence && r.sequence && r.sequence->owned_by_relation)
+            {
+                const relation_desc* by = m_cur->relation(r.sequence->owned_by_relation);
+                return fail("0A000", "cannot move an owned sequence into another schema\nDETAIL:  Sequence \"" + r.name +
+                                         "\" is linked to table \"" + (by ? by->name : std::string("?")) + "\".");
+            }
+            if (r.k == relation_desc::kind::sequence)
+            {
+                const relation_desc before = r;
+                r.schema = sc->id;
+                follow_sequence(before, r);
+            }
             r.schema = sc->id;
             break;
         }
@@ -3962,6 +4483,8 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::create_extension:
         return create_extension(static_cast<const ast::create_extension_statement&>(s));
     case ast::stmt_kind::create_type: return create_type(static_cast<const ast::create_type_statement&>(s));
+    case ast::stmt_kind::create_domain: return create_domain(static_cast<const ast::create_domain_statement&>(s));
+    case ast::stmt_kind::alter_domain: return alter_domain(static_cast<const ast::alter_domain_statement&>(s));
     case ast::stmt_kind::alter_type: return alter_type(static_cast<const ast::alter_type_statement&>(s));
     case ast::stmt_kind::alter_table: return alter_table(static_cast<const ast::alter_table_statement&>(s));
     case ast::stmt_kind::alter_sequence: return alter_sequence(static_cast<const ast::alter_sequence_statement&>(s));
@@ -3990,6 +4513,8 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::create_extension:
     case ast::stmt_kind::create_type:
     case ast::stmt_kind::alter_type:
+    case ast::stmt_kind::create_domain:
+    case ast::stmt_kind::alter_domain:
     case ast::stmt_kind::alter_table:
     case ast::stmt_kind::alter_sequence:
     case ast::stmt_kind::alter_rename:

@@ -81,7 +81,8 @@ public:
     // regnamespacein: a schema's name made its OID; 3F000 for one there is not.
     bool regnamespace_oid(std::string& text, ast::loc_t loc);
     void note_param(const bound::expr& e);
-    bool type_of_name(const ast::type_name& t, type_ref& out);
+    // A domain's name is its base type here; `domain`, when given, is set to the domain's OID (0 for none).
+    bool type_of_name(const ast::type_name& t, type_ref& out, oid* domain = nullptr);
     // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).
     const func_info* ordering(type_oid t, std::string_view op, ast::loc_t loc);
     const func_info* equality(type_oid t, ast::loc_t loc);

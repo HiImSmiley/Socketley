@@ -1,6 +1,7 @@
 #include "db_catalog.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 
 #include "db_keys.h"
@@ -34,7 +35,7 @@ namespace
 enum class row_kind : uint8_t
 {
     schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
-    extension = 9
+    extension = 9, domain = 10
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -143,7 +144,9 @@ struct reader
 std::string encode(const relation_desc& d)
 {
     writer w;
-    w.u(3);   // the row format's version: 2 adds the indexes' collations, 3 triggers_disabled
+    // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
+    // indexes' NULLS order and options, the foreign keys' SET columns.
+    w.u(4);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -221,6 +224,14 @@ std::string encode(const relation_desc& d)
     w.u(rows_bits);
     w.u(d.pages);
     w.b(d.triggers_disabled);
+    w.list(d.columns, [&](const column_desc& c) { w.u(c.domain); });
+    w.list(d.indexes, [&](const index_desc& x) {
+        w.u(x.nulls_first.size());
+        for (const bool v : x.nulls_first)
+            w.b(v);
+        w.list(x.options, [&](const std::string& o) { w.s(o); });
+    });
+    w.list(d.constraints, [&](const constraint_desc& c) { w.list(c.set_columns, [&](int16_t x) { w.i(x); }); });
     return w.out;
 }
 
@@ -228,7 +239,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 3)
+    if (version < 1 || version > 4)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -329,6 +340,35 @@ bool decode(std::string_view row, relation_desc& d)
     d.pages = r.u();
     if (version >= 3)
         d.triggers_disabled = r.b();
+    if (version >= 4)
+    {
+        const size_t n = r.count();
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto dom = static_cast<oid>(r.u());
+            if (i < d.columns.size())
+                d.columns[i].domain = dom;
+        }
+        if (r.count() != d.indexes.size())
+            return false;
+        for (index_desc& x : d.indexes)
+        {
+            x.nulls_first.resize(r.count());
+            for (size_t i = 0; i < x.nulls_first.size(); ++i)
+                x.nulls_first[i] = r.b();
+            x.options.resize(r.count());
+            for (std::string& o : x.options)
+                o = r.s();
+        }
+        if (r.count() != d.constraints.size())
+            return false;
+        for (constraint_desc& c : d.constraints)
+        {
+            c.set_columns.resize(r.count());
+            for (int16_t& x : c.set_columns)
+                x = static_cast<int16_t>(r.i());
+        }
+    }
     return r.ok && r.at == row.size();
 }
 
@@ -337,7 +377,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
 {
     keys::reader r(key);
     int64_t kind = 0, o = 0;
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 9 || o < 0 || o > UINT32_MAX)
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 10 || o < 0 || o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
     id = static_cast<oid>(o);
@@ -435,6 +475,22 @@ const enum_desc* catalog_view::enum_type(oid id) const
     for (const enum_desc& e : m_enums)
         if (e.id == id)
             return &e;
+    return nullptr;
+}
+
+const domain_desc* catalog_view::domain(oid id) const
+{
+    for (const domain_desc& d : m_domains)
+        if (d.id == id)
+            return &d;
+    return nullptr;
+}
+
+const domain_desc* catalog_view::domain(oid schema_id, std::string_view name) const
+{
+    for (const domain_desc& d : m_domains)
+        if (d.schema == schema_id && d.name == name)
+            return &d;
     return nullptr;
 }
 
@@ -599,6 +655,130 @@ void catalog::put_enum(const enum_desc& d, std::vector<catalog_change>& out)
 void catalog::drop_enum(oid id, std::vector<catalog_change>& out)
 {
     out.push_back({key_of(row_kind::enum_type, id), std::nullopt});
+}
+
+void catalog::put_domain(const domain_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.array_id);
+    w.u(d.schema);
+    w.s(d.name);
+    w.s(d.owner);
+    w.t(d.base);
+    w.u(d.collation);
+    w.b(d.not_null);
+    w.u(d.not_null_id);
+    w.s(d.not_null_name);
+    w.os(d.default_sql);
+    w.list(d.checks, [&](const domain_desc::check& c) {
+        w.u(c.id);
+        w.s(c.name);
+        w.s(c.sql);
+        w.b(c.validated);
+    });
+    out.push_back({key_of(row_kind::domain, d.id), w.out});
+}
+
+void catalog::drop_domain(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::domain, id), std::nullopt});
+}
+
+std::shared_ptr<const relation_desc> domain_value_relation(const domain_desc& d)
+{
+    auto r = std::make_shared<relation_desc>();
+    r->name = d.name;
+    r->schema = d.schema;
+    column_desc c;
+    c.name = "value";
+    c.attnum = 1;
+    c.type = d.base;
+    c.collation = d.collation;
+    r->columns.push_back(std::move(c));
+    return r;
+}
+
+std::string domain_check_text(std::string_view sql)
+{
+    // One pair of parentheses around the whole goes, as ruleutils prints a CHECK's condition.
+    if (sql.size() > 2 && sql.front() == '(' && sql.back() == ')')
+    {
+        int depth = 0;
+        size_t close = 0;
+        for (size_t i = 0; i < sql.size(); ++i)
+            if (sql[i] == '(')
+                ++depth;
+            else if (sql[i] == ')' && --depth == 0)
+            {
+                close = i;
+                break;
+            }
+        if (close == sql.size() - 1)
+            sql = sql.substr(1, sql.size() - 2);
+    }
+    std::string out;
+    const auto word = [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '$'; };
+    for (size_t i = 0; i < sql.size();)
+    {
+        const char c = sql[i];
+        if (c == '\'' || c == '"')
+        {
+            // A literal or a quoted name, its doubled quotes inside it, as it is.
+            size_t j = i + 1;
+            for (; j < sql.size(); ++j)
+                if (sql[j] == c)
+                {
+                    if (j + 1 < sql.size() && sql[j + 1] == c)
+                        ++j;
+                    else
+                        break;
+                }
+            out.append(sql.substr(i, j + 1 - i));
+            i = j + 1;
+            continue;
+        }
+        if (word(c))
+        {
+            size_t j = i;
+            while (j < sql.size() && word(sql[j]))
+                ++j;
+            const std::string_view w = sql.substr(i, j - i);
+            out += w == "value" ? std::string("VALUE") : std::string(w);
+            i = j;
+            continue;
+        }
+        out += c;
+        ++i;
+    }
+    return out;
+}
+
+void register_domain(const domain_desc& d)
+{
+    const type_info* b = type_of(d.base.oid);
+    if (!b)
+        return;
+    type_info t = *b;
+    t.oid = d.id;
+    t.name = d.name;
+    if (t.cat == category::enumeration)
+        t.cat = category::user;   // labels are the base enum's alone
+    t.preferred = false;
+    t.element = 0;
+    t.array = d.array_id;
+    register_type(t);
+    type_info a{};
+    a.oid = d.array_id;
+    const std::string array_name = "_" + d.name;
+    a.name = array_name;
+    a.cat = category::array;
+    a.preferred = false;
+    a.rep = phys::bytes;
+    a.element = d.id;
+    a.array = 0;
+    a.length = -1;
+    register_type(a);
 }
 
 void register_enum(const enum_desc& e)
@@ -784,6 +964,40 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
             return false;
         register_enum(d);
         v.m_enums.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::domain:
+    {
+        std::erase_if(v.m_domains, [&](const domain_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        domain_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.array_id = static_cast<oid>(r.u());
+        d.schema = static_cast<oid>(r.u());
+        d.name = r.s();
+        d.owner = r.s();
+        d.base = r.t();
+        d.collation = static_cast<oid>(r.u());
+        d.not_null = r.b();
+        d.not_null_id = static_cast<oid>(r.u());
+        d.not_null_name = r.s();
+        d.default_sql = r.os();
+        d.checks.resize(r.count());
+        for (domain_desc::check& c : d.checks)
+        {
+            c.id = static_cast<oid>(r.u());
+            c.name = r.s();
+            c.sql = r.s();
+            c.validated = r.b();
+        }
+        if (!r.ok)
+            return false;
+        register_domain(d);
+        v.m_domains.push_back(std::move(d));
         return true;
     }
     case row_kind::extension:

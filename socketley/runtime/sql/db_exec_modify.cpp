@@ -380,6 +380,13 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
                 copy_value(t.columns[c], v.values[0], r.a, r.v[c]);
         }
     }
+    // A domain's NOT NULL is its value's, checked before the table's own.
+    for (size_t c = 0; c < t.domain_not_null.size() && c < r.null.size(); ++c)
+        if (r.null[c] && !t.domain_not_null[c].empty())
+        {
+            e.fail(db_error{"23502", "domain " + t.domain_not_null[c] + " does not allow null values"});
+            return eval_status::error;
+        }
     for (size_t c = 0; c < t.columns.size(); ++c)
         if (c < t.not_null.size() && t.not_null[c] && r.null[c])
             return not_null_violation(t, r, c, e);
@@ -394,8 +401,12 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
         const column& c = cev[k].regs[t.checks[k].expr.result];
         if (!c.null(0) && !c.values[0].b)
         {
-            e.fail(db_error{"23514", "new row for relation \"" + t.relation + "\" violates check constraint \"" +
-                                         t.checks[k].name + "\"", failing_row(t, r, e.cx.tz)});
+            if (!t.checks[k].domain.empty())
+                e.fail(db_error{"23514", "value for domain " + t.checks[k].domain + " violates check constraint \"" +
+                                             t.checks[k].name + "\""});
+            else
+                e.fail(db_error{"23514", "new row for relation \"" + t.relation + "\" violates check constraint \"" +
+                                             t.checks[k].name + "\"", failing_row(t, r, e.cx.tz)});
             return eval_status::error;
         }
     }
@@ -702,6 +713,8 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
         co_return false;
     const fk_action act = nw ? rf.on_update : rf.on_delete;
     const target_table& ct = *rf.child;
+    std::vector<evaluator> dev;
+    batch db;
     for (const std::string& k : keys_)
     {
         txn::lock_outcome lo;
@@ -728,16 +741,26 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
                 if (!cnew.null[cc])
                     copy_value(ct.columns[cc], nw->v[pc], cnew.a, cnew.v[cc]);
             }
-        else if (act == fk_action::set_null)
-        {
-            const auto& cols = rf.set_columns.empty() ? rf.child_columns : rf.set_columns;
-            for (const uint16_t cc : cols)
-                cnew.null[cc] = true;
-        }
         else
         {
-            e.fail("0A000", "ON DELETE/UPDATE SET DEFAULT is not supported yet");
-            co_return false;
+            // SET NULL / SET DEFAULT: the listed columns (ON DELETE only), else every key column.
+            const auto& cols = !nw && !rf.set_columns.empty() ? rf.set_columns : rf.child_columns;
+            for (const uint16_t cc : cols)
+                cnew.null[cc] = true;
+            if (act == fk_action::set_default)
+                for (size_t k = 0; k < rf.defaults.size(); ++k)
+                {
+                    const uint16_t cc = rf.defaults[k].first;
+                    if (std::find(cols.begin(), cols.end(), cc) == cols.end())
+                        continue;
+                    dev.resize(rf.defaults.size());
+                    row_batch(ct, cold, db);
+                    TASK_TRY_EVAL(run_program(rf.defaults[k].second, &db, 1, nullptr, e, dev[k]));
+                    const column& v = dev[k].regs[rf.defaults[k].second.result];
+                    cnew.null[cc] = v.null(0);
+                    if (!cnew.null[cc])
+                        copy_value(ct.columns[cc], v.values[0], cnew.a, cnew.v[cc]);
+                }
         }
         TASK_TRY_EVAL(check_row(ct, cnew, e, cs.cev));
         cnew.key = ct.key.empty() ? cold.key : table_key_of(ct, cnew);

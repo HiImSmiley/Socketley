@@ -130,6 +130,8 @@ bool interval_negate(const interval_v& a, interval_v& out);
 bool interval_sub(const interval_v& a, const interval_v& b, interval_v& out);
 // INTERVAL's typmod from its fields as the parser writes them ("day to second") and a precision (-1 for none).
 int32_t interval_typmod(std::string_view fields, int32_t precision);
+// The typmod's fields and precision as format_type prints them after "interval": " day to second(3)".
+std::string interval_typmod_text(int32_t typmod);
 // age(a, b): years, months and days apart by the calendar, then the time.
 interval_v age(int64_t a, int64_t b, const zone* tz);
 // date_trunc(field, ts) in `tz` (null for timestamp); false for a field it does not know (22023).

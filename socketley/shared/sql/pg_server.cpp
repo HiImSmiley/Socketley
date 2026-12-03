@@ -778,27 +778,27 @@ bool server_session::describe(std::string_view body)
         for (const uint32_t oid : s.param_types)
             socketley::bytes::append_be32(m_out, oid ? oid : 25);
         end_message(m_out, at);
-        if (s.columns.empty())
+        if (s.columns.empty() && !s.rows)
             empty_message(m_out, 'n');
         else
             row_description(m_out, s.columns, {});
     }
     else
     {
-        std::vector<column> cols;
+        statement_shape s;
         // A portal Bind made, or a cursor DECLARE made, which is a portal of the same name in Postgres: its rows text.
         const auto wp = m_portals.find(std::string(t.name));
-        if (!m_exec->portal(t.name, cols))
+        if (!m_exec->portal(t.name, s))
         {
             fail_extended(err("34000", "portal \"" + std::string(t.name) + "\" does not exist"));
             return true;
         }
-        if (cols.empty())
+        if (s.columns.empty() && !s.rows)
             empty_message(m_out, 'n');
         else if (wp == m_portals.end())
-            row_description(m_out, cols, {});
+            row_description(m_out, s.columns, {});
         else
-            row_description(m_out, cols, wp->second.formats);
+            row_description(m_out, s.columns, wp->second.formats);
     }
     m_io.send(m_out);
     return true;

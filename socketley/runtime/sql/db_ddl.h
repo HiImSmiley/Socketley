@@ -60,8 +60,9 @@ struct ddl_effect
     struct validation
     {
         std::shared_ptr<const relation_desc> table;
-        enum class kind : uint8_t { check, not_null, foreign } k{kind::check};
-        std::string constraint;                        // its name (check, foreign), or the column (not_null)
+        enum class kind : uint8_t { check, not_null, foreign, domain_not_null, domain_check } k{kind::check};
+        std::string constraint;                        // its name (check, foreign), or the column (not_null, domain_*)
+        std::string condition{};                       // domain_check: the CHECK over the column
     };
     std::vector<validation> validations;
     // A sequence set to a value (RESTART, TRUNCATE ... RESTART IDENTITY): its state tree and the next value.

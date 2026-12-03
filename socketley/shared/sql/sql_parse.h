@@ -432,6 +432,7 @@ enum class stmt_kind : uint8_t
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock,
+    create_domain, alter_domain,
 };
 
 struct statement
@@ -911,6 +912,33 @@ struct create_type_statement final : statement
     qname name;
     std::vector<std::string> labels;
     create_type_statement() : statement(stmt_kind::create_type) {}
+};
+
+// CREATE DOMAIN name [AS] type, then DEFAULT, COLLATE, NOT NULL, NULL and CHECK as a column takes them.
+struct create_domain_statement final : statement
+{
+    qname name;
+    type_name type;
+    std::vector<constraint> constraints;
+    create_domain_statement() : statement(stmt_kind::create_domain) {}
+};
+
+// ALTER DOMAIN name SET/DROP DEFAULT, SET/DROP NOT NULL, ADD/DROP/RENAME/VALIDATE CONSTRAINT, RENAME TO, OWNER TO.
+struct alter_domain_statement final : statement
+{
+    enum class action : uint8_t
+    {
+        set_default, drop_default, set_not_null, drop_not_null, add_constraint, drop_constraint, rename_constraint,
+        validate_constraint, rename, owner
+    } act{action::set_default};
+    qname name;
+    expr_ptr value;          // SET DEFAULT's
+    constraint con;          // ADD CONSTRAINT's
+    std::string target;      // the constraint DROP, RENAME or VALIDATE names
+    std::string new_name;    // RENAME's, RENAME CONSTRAINT's
+    std::optional<role_spec> owner;
+    bool if_exists{false}, cascade{false};
+    alter_domain_statement() : statement(stmt_kind::alter_domain) {}
 };
 
 // ALTER TYPE name ADD VALUE, RENAME VALUE, RENAME TO, OWNER TO or SET SCHEMA.

@@ -1547,14 +1547,14 @@ TEST_CASE("DECLARE, FETCH, MOVE and CLOSE answer as Postgres 18 does, WITH HOLD 
     pg::sql_error err;
     REQUIRE(s.prepare("", "FETCH FORWARD 4 FROM e", {}, shape, err));
     REQUIRE(s.bind("", "", {}, err));
-    std::vector<pg::column> cols;
+    pg::statement_shape cols;
     REQUIRE(s.portal("", cols));
-    REQUIRE(cols.size() == 2);
-    CHECK(cols[0].type_oid == db::types::int4);
+    REQUIRE(cols.columns.size() == 2);
+    CHECK(cols.columns[0].type_oid == db::types::int4);
     // psycopg describes the cursor itself by its name right after the DECLARE: a cursor is a portal in Postgres.
-    std::vector<pg::column> by_name;
+    pg::statement_shape by_name;
     REQUIRE(s.portal("e", by_name));
-    CHECK(by_name.size() == 2);
+    CHECK(by_name.columns.size() == 2);
     CHECK_FALSE(s.portal("nope", by_name));
     answer a;
     s.execute("", 0, a);

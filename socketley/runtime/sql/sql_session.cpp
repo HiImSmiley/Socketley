@@ -190,7 +190,7 @@ bool sql_session::bind(std::string_view portal, std::string_view statement, std:
     return m_db->bind(portal, statement, params, err);
 }
 
-bool sql_session::portal(std::string_view name, std::vector<pg::column>& out)
+bool sql_session::portal(std::string_view name, pg::statement_shape& out)
 {
     return m_db->portal(name, out);
 }

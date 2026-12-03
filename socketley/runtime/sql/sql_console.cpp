@@ -54,7 +54,7 @@ public:
         err = error_of("0A000", "the console takes simple queries only");
         return false;
     }
-    bool portal(std::string_view, std::vector<pg::column>&) override { return false; }
+    bool portal(std::string_view, pg::statement_shape&) override { return false; }
     void execute(std::string_view, uint32_t, pg::result_sink& sink) override
     {
         sink.error(error_of("0A000", "the console takes simple queries only"));

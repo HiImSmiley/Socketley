@@ -547,9 +547,21 @@ private:
     double estimate(const query& q, uint16_t rte) const;
     const table_stats* stats_of(const relation_desc& r) const;
     bool make_target(const relation_desc& r, target_table& out);
+    std::shared_ptr<target_table> fk_target(const relation_desc& r);
     // The table's secondary indexes into `t`: their shapes, partial predicates and expressions.
     bool index_targets(const relation_desc& r, target_table& t);
     bool generated_targets(const relation_desc& r, target_table& t);
+    // A column's DEFAULT, or its domain's when it has none.
+    const std::optional<std::string>& default_of(const column_desc& c) const
+    {
+        static const std::optional<std::string> none;
+        if (c.default_sql || !c.domain || !m_o.bind || !m_o.bind->catalog)
+            return c.default_sql;
+        const domain_desc* d = m_o.bind->catalog->domain(c.domain);
+        return d ? d->default_sql : none;
+    }
+    // The NOT NULL and CHECKs of the domains of `r`'s columns, held by `t` over its row.
+    bool domain_targets(const relation_desc& r, target_table& t);
     bool bind_text(const std::string& sql, const relation_desc& r, std::optional<type_ref> want, bound::expr_ptr& out);
     std::string deparse(const bound::expr& e, const query& q) const;
     void filter_detail(node& n, const char* what, const std::vector<const bound::expr*>& v, const query& q) const;
@@ -568,6 +580,7 @@ private:
     std::map<std::pair<const query*, int>, uint32_t> m_ctes;   // a materialized CTE's subplan
     const query* m_dml{nullptr};                               // the INSERT whose DEFAULTs VALUES fills
     std::vector<bound::expr_ptr> m_defaults;                   // its columns' defaults, per table column
+    std::map<oid, std::shared_ptr<target_table>> m_fk_targets;   // the foreign key actions' tables, once each
     std::vector<bound::expr_ptr> m_kept;                       // an earlier INSERT's defaults, alive with its plan
     int m_rowid_rte{-1};                                       // the change's target without a primary key
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
@@ -2521,6 +2534,39 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
     return true;
 }
 
+bool planner::domain_targets(const relation_desc& r, target_table& t)
+{
+    const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
+    t.domain_not_null.assign(r.columns.size(), std::string());
+    if (!cat)
+        return true;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+    {
+        const column_desc& c = r.columns[i];
+        const domain_desc* d = c.domain && !c.dropped ? cat->domain(c.domain) : nullptr;
+        if (!d)
+            continue;
+        if (d->not_null)
+            t.domain_not_null[i] = d->name;
+        layout row;
+        row.cols[{0, 1}] = static_cast<uint16_t>(i);
+        for (const domain_desc::check& k : d->checks)
+        {
+            bound::expr_ptr e;
+            bind_error be;
+            if (!bind_expression(k.sql, domain_value_relation(*d), *m_o.bind, type_ref{types::bool_, -1}, e, be))
+                return fail(be.sqlstate, "in domain \"" + d->name + "\": " + be.message);
+            target_table::check ck;
+            if (!compile(*e, row, ck.expr))
+                return false;
+            ck.name = k.name;
+            ck.domain = d->name;
+            t.checks.push_back(std::move(ck));
+        }
+    }
+    return true;
+}
+
 // The table's stored generated columns, each as a program over its row.
 bool planner::generated_targets(const relation_desc& r, target_table& t)
 {
@@ -2548,7 +2594,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     for (size_t i = 0; i < r.columns.size(); ++i)
         row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
     table_shape(r, t);
-    if (!index_targets(r, t) || !generated_targets(r, t))
+    if (!index_targets(r, t) || !generated_targets(r, t) || !domain_targets(r, t))
         return false;
     const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
     for (const constraint_desc& c : r.constraints)
@@ -2640,14 +2686,39 @@ bool planner::make_target(const relation_desc& r, target_table& t)
                 rf.key.push_back(static_cast<uint16_t>(c.ref_columns[k] - 1));
                 rf.child_columns.push_back(static_cast<uint16_t>(c.columns[k] - 1));
             }
-            auto ct = std::make_shared<target_table>();
-            table_shape(*child, *ct);
-            if (!index_targets(*child, *ct) || !generated_targets(*child, *ct))
+            for (const int16_t a : c.set_columns)
+                rf.set_columns.push_back(static_cast<uint16_t>(a - 1));
+            // SET DEFAULT: each key column's default, NULL for one without.
+            if (c.on_delete == fk_action::set_default || c.on_update == fk_action::set_default)
+                for (const uint16_t cc : rf.child_columns)
+                {
+                    const column_desc& col = child->columns[cc];
+                    if (!default_of(col))
+                        continue;
+                    bound::expr_ptr d;
+                    program p;
+                    if (!bind_text(*default_of(col), *child, col.type, d) || !compile(*d, layout{}, p))
+                        return false;
+                    m_kept.push_back(std::move(d));
+                    rf.defaults.emplace_back(cc, std::move(p));
+                }
+            // The child whole: its checks, its own foreign keys and the tables that reference it in turn.
+            rf.child = fk_target(*child);
+            if (!rf.child)
                 return false;
-            rf.child = std::move(ct);
             t.referenced_by.push_back(std::move(rf));
         }
     return true;
+}
+
+std::shared_ptr<target_table> planner::fk_target(const relation_desc& r)
+{
+    if (const auto it = m_fk_targets.find(r.id); it != m_fk_targets.end())
+        return it->second;
+    auto t = std::make_shared<target_table>();
+    m_fk_targets.emplace(r.id, t);
+    m_root.fk_targets.all.push_back(t);
+    return make_target(r, *t) ? t : nullptr;
 }
 
 bool planner::plan_changes(const query& q)
@@ -2713,10 +2784,10 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         for (size_t i = 0; i < r.columns.size(); ++i)
         {
             const column_desc& c = r.columns[i];
-            if (c.dropped || !c.default_sql || (given[i] && !defaulted[i]))
+            if (c.dropped || !default_of(c) || (given[i] && !defaulted[i]))
                 continue;
             program p;
-            if (!bind_text(*c.default_sql, r, c.type, m_defaults[i]) || !compile(*m_defaults[i], none, p))
+            if (!bind_text(*default_of(c), r, c.type, m_defaults[i]) || !compile(*m_defaults[i], none, p))
                 return false;
             m->defaults[i] = std::move(p);
         }
@@ -2799,10 +2870,10 @@ bool planner::plan_dml(const query& q, node_ptr& out)
                 if (!compile(*v, from.l, p))
                     return false;
             }
-            else if (c.default_sql)
+            else if (default_of(c))
             {
                 bound::expr_ptr d;
-                if (!bind_text(*c.default_sql, r, c.type, d) || !compile(*d, none, p))
+                if (!bind_text(*default_of(c), r, c.type, d) || !compile(*d, none, p))
                     return false;
             }
             else
@@ -2879,11 +2950,11 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
     for (size_t i = 0; i < r.columns.size(); ++i)
     {
         const column_desc& c = r.columns[i];
-        if (given[i] || c.dropped || !c.default_sql)
+        if (given[i] || c.dropped || !default_of(c))
             continue;
         bound::expr_ptr d;
         program p;
-        if (!bind_text(*c.default_sql, r, c.type, d) || !compile(*d, none, p))
+        if (!bind_text(*default_of(c), r, c.type, d) || !compile(*d, none, p))
             return false;
         m->defaults[i] = std::move(p);
     }
@@ -2922,11 +2993,11 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
         for (size_t i = 0; i < cols.size(); ++i)
         {
             const column_desc& c = r.columns[cols[i]];
-            if (!c.default_sql)
+            if (!default_of(c))
                 continue;
             bound::expr_ptr d;
             program p;
-            if (!bind_text(*c.default_sql, r, c.type, d) || !compile(*d, none, p))
+            if (!bind_text(*default_of(c), r, c.type, d) || !compile(*d, none, p))
                 return false;
             src->defaults[i] = std::move(p);
         }

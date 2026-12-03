@@ -66,7 +66,7 @@ public:
     bool statement(std::string_view name, pg::statement_shape& out);
     bool bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
               pg::sql_error& err);
-    bool portal(std::string_view name, std::vector<pg::column>& out);
+    bool portal(std::string_view name, pg::statement_shape& out);
     void execute(std::string_view portal, uint32_t max_rows, pg::result_sink& out);
     void close(char kind, std::string_view name);
     void sync();
@@ -111,6 +111,10 @@ public:
     std::optional<std::string> view_definition(oid id, const catalog_view& cat);
     bool rule_call(std::string_view name, std::span<const std::optional<std::string>> args,
                    const std::shared_ptr<const catalog_view>& cat, std::optional<std::string>& out, db_error& err);
+    // `sql` stored for `rel` (a column default when `want` is given), bound again and printed as ruleutils does.
+    std::optional<std::string> rule_of(const std::shared_ptr<const relation_desc>& rel, const std::string& sql,
+                                       std::optional<type_ref> want, bool pretty, bool domain_value,
+                                       const std::shared_ptr<const catalog_view>& cat) const;
     answer relation_bytes(uint32_t rel, int form, uint64_t& bytes, db_error& err, std::function<void()> ready) override;
     answer sequence_data(uint32_t seq, std::optional<int64_t>& last, bool& called, db_error& err,
                          std::function<void()> ready) override;

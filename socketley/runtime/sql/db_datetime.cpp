@@ -3162,6 +3162,33 @@ int32_t interval_typmod(std::string_view fields, int32_t precision)
     return (range << 16) | (precision < 0 ? 0xffff : precision);
 }
 
+std::string interval_typmod_text(int32_t typmod)
+{
+    if (typmod < 0)
+        return "";
+    std::string s;
+    switch ((typmod >> 16) & 0x7fff)
+    {
+    case f_year: s = " year"; break;
+    case f_month: s = " month"; break;
+    case f_day: s = " day"; break;
+    case f_hour: s = " hour"; break;
+    case f_minute: s = " minute"; break;
+    case f_second: s = " second"; break;
+    case f_year | f_month: s = " year to month"; break;
+    case f_day | f_hour: s = " day to hour"; break;
+    case f_day | f_hour | f_minute: s = " day to minute"; break;
+    case f_day | f_hour | f_minute | f_second: s = " day to second"; break;
+    case f_hour | f_minute: s = " hour to minute"; break;
+    case f_hour | f_minute | f_second: s = " hour to second"; break;
+    case f_minute | f_second: s = " minute to second"; break;
+    default: break;
+    }
+    if ((typmod & 0xffff) != 0xffff)
+        s += "(" + std::to_string(typmod & 0xffff) + ")";
+    return s;
+}
+
 bool parse_interval(std::string_view input, int32_t typmod, interval_v& out, db_error& e, const zone* z)
 {
     const int range = typmod >= 0 ? (typmod >> 16) & 0x7fff : full_range;

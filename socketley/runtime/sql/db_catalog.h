@@ -64,6 +64,7 @@ struct column_desc
     // A column ADD COLUMN gave a default without rewriting the rows: what rows stored before it read as (Postgres'
     // attmissingval), in its text form; none reads NULL.
     std::optional<std::string> missing_text;
+    oid domain{0};                          // the domain the column was declared with; `type` is its base type
 };
 
 struct relation_desc;
@@ -79,6 +80,8 @@ struct index_desc
     std::vector<int16_t> columns;
     std::vector<std::string> exprs;
     std::vector<bool> desc;
+    std::vector<bool> nulls_first;          // per part, as declared (empty when every part takes its default)
+    std::vector<std::string> options;       // WITH (fillfactor=50), as reloptions lists them
     std::vector<std::string> opclass;       // per part, empty for the type's default (pg_dump and \d show them)
     std::vector<std::string> collation;     // per part, empty for the column's (COLLATE "C")
     std::vector<int16_t> include;           // INCLUDE columns, kept in the leaves
@@ -124,6 +127,7 @@ struct constraint_desc
     oid ref_relation{0};
     std::vector<int16_t> ref_columns;
     fk_action on_delete{fk_action::no_action}, on_update{fk_action::no_action};
+    std::vector<int16_t> set_columns;       // ON DELETE SET NULL (a): the columns it sets, empty for all
     bool match_full{false};
     bool deferrable{false}, initially_deferred{false};
     bool validated{true};
@@ -181,6 +185,36 @@ struct enum_desc
 inline int32_t enum_position(size_t k) { return static_cast<int32_t>((k + 1) * 65536); }
 // Registers the enum and its array type with db_types, for this process; every view that holds it does so.
 void register_enum(const enum_desc& e);
+
+// A domain (CREATE DOMAIN): a column declared with it stores its base type and is held to its NOT NULL and CHECKs,
+// and takes its default when it has none of its own.
+struct domain_desc
+{
+    oid id{0};
+    oid array_id{0};
+    oid schema{public_namespace};
+    std::string name, owner;
+    type_ref base;
+    oid collation{0};
+    bool not_null{false};
+    oid not_null_id{0};                     // NOT NULL's pg_constraint row, named not_null_name
+    std::string not_null_name;
+    std::optional<std::string> default_sql;
+    struct check
+    {
+        oid id{0};
+        std::string name, sql;              // the condition over VALUE, as pg_get_constraintdef shows it
+        bool validated{true};
+    };
+    std::vector<check> checks;
+};
+// Registers the domain's name and its array type's with db_types, for format_type and regtype.
+void register_domain(const domain_desc& d);
+struct relation_desc;
+// What a domain's CHECK binds over: a relation of one column, value, of its base type.
+std::shared_ptr<const relation_desc> domain_value_relation(const domain_desc& d);
+// A domain CHECK's text as Postgres shows it, the bare word value spelled VALUE.
+std::string domain_check_text(std::string_view sql);
 
 // An extension CREATE EXTENSION recorded (pg_extension): one of those built in, with the schema it was put in.
 struct extension_desc
@@ -262,9 +296,12 @@ public:
     const relation_desc* by_tree(tree_id t) const;
     const enum_desc* enum_type(oid id) const;
     const enum_desc* enum_type(oid schema, std::string_view name) const;
+    const domain_desc* domain(oid id) const;
+    const domain_desc* domain(oid schema, std::string_view name) const;
     // The relations whose foreign keys reference `id`, for the actions of a delete or an update of it.
     std::vector<const relation_desc*> referencing(oid id) const;
     std::vector<const comment_desc*> comments(oid object) const;
+    const std::vector<comment_desc>& comments() const { return m_comments; }
     std::vector<const privilege_desc*> privileges(oid object) const;
     const std::vector<privilege_desc>& all_privileges() const { return m_privileges; }
     const table_stats* statistics(oid relation) const;
@@ -275,6 +312,7 @@ public:
     const std::vector<schema_desc>& schemas() const { return m_schemas; }
     const std::vector<std::shared_ptr<const relation_desc>>& relations() const { return m_relations; }
     const std::vector<enum_desc>& enums() const { return m_enums; }
+    const std::vector<domain_desc>& domains() const { return m_domains; }
     const std::vector<extension_desc>& extensions() const { return m_extensions; }
     const extension_desc* extension(std::string_view name) const;
     // socketley_global's: the runtime's databases.
@@ -288,6 +326,7 @@ private:
     std::vector<schema_desc> m_schemas;
     std::vector<std::shared_ptr<const relation_desc>> m_relations;
     std::vector<enum_desc> m_enums;
+    std::vector<domain_desc> m_domains;
     std::vector<extension_desc> m_extensions;
     std::vector<comment_desc> m_comments;
     std::vector<privilege_desc> m_privileges;
@@ -338,6 +377,8 @@ public:
     static void drop_relation(const relation_desc& d, std::vector<catalog_change>& out);
     static void put_enum(const enum_desc& d, std::vector<catalog_change>& out);
     static void drop_enum(oid id, std::vector<catalog_change>& out);
+    static void put_domain(const domain_desc& d, std::vector<catalog_change>& out);
+    static void drop_domain(oid id, std::vector<catalog_change>& out);
     static void put_extension(const extension_desc& d, std::vector<catalog_change>& out);
     static void drop_extension(oid id, std::vector<catalog_change>& out);
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);

@@ -45,7 +45,7 @@ public:
     bool statement(std::string_view name, pg::statement_shape& out) override;
     bool bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
               pg::sql_error& err) override;
-    bool portal(std::string_view name, std::vector<pg::column>& out) override;
+    bool portal(std::string_view name, pg::statement_shape& out) override;
     void execute(std::string_view portal, uint32_t max_rows, pg::result_sink& sink) override;
     void close(char kind, std::string_view name) override;
     void sync() override;

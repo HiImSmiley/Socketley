@@ -1023,22 +1023,7 @@ bool db_session::rule_call(std::string_view name, std::span<const std::optional<
     }
     if (!rel || sql.empty())
         return false;
-    bind_context bcx = binding(*cat);
-    // The stored text names what the table's schema held when it was written, so that schema is searched first.
-    if (const schema_desc* sc = cat->schema(rel->schema))
-        bcx.search_path.insert(bcx.search_path.begin(), sc->name);
-    bound::expr_ptr b;
-    bind_error be;
-    if (!bind_expression(sql, rel, bcx, want, b, be, want ? expression_kind::column_default : expression_kind::check))
-        return false;
-    rule_context rc;
-    rc.catalog = cat.get();
-    rc.tz = bcx.time_zone;
-    rc.pretty = pretty;
-    const system_context sys = system();
-    rc.search_path = &sys.search_path;
-    rc.reg_out = [&](type_oid t, const std::string& s) { return reg_name(t, s, cat.get(), sys.search_path); };
-    const std::optional<std::string> text = rule_text(*b, *rel, rc);
+    const std::optional<std::string> text = rule_of(rel, sql, want, pretty, false, cat);
     if (!text)
         return false;
     if (!check)
@@ -1065,6 +1050,29 @@ bool db_session::text_binary(uint32_t type_oid, uint32_t& element)
             return true;
         }
     return false;
+}
+
+std::optional<std::string> db_session::rule_of(const std::shared_ptr<const relation_desc>& rel, const std::string& sql,
+                                               std::optional<type_ref> want, bool pretty, bool domain_value,
+                                               const std::shared_ptr<const catalog_view>& cat) const
+{
+    bind_context bcx = binding(*cat);
+    // The stored text names what the table's schema held when it was written, so that schema is searched first.
+    if (const schema_desc* sc = cat->schema(rel->schema))
+        bcx.search_path.insert(bcx.search_path.begin(), sc->name);
+    bound::expr_ptr b;
+    bind_error be;
+    if (!bind_expression(sql, rel, bcx, want, b, be, want ? expression_kind::column_default : expression_kind::check))
+        return std::nullopt;
+    rule_context rc;
+    rc.catalog = cat.get();
+    rc.tz = bcx.time_zone;
+    rc.pretty = pretty;
+    rc.domain_value = domain_value;
+    const std::vector<std::string> path = path_as_set();
+    rc.search_path = &path;
+    rc.reg_out = [&](type_oid t, const std::string& s) { return reg_name(t, s, cat.get(), path); };
+    return rule_text(*b, *rel, rc);
 }
 
 std::optional<std::string> db_session::view_definition(oid id, const catalog_view& cat)
@@ -1500,6 +1508,8 @@ system_context db_session::system() const
     cx.session_user = session_user();
     cx.accounts = &m_engine.accounts();
     cx.who = std::move(p);
+    cx.rule = [this, cat](const std::shared_ptr<const relation_desc>& rel, const std::string& sql, bool pretty,
+                          bool domain_value) { return rule_of(rel, sql, std::nullopt, pretty, domain_value, cat); };
     cx.cursors = [this] {
         std::vector<cursor_activity> out;
         for (const auto& [name, c] : m_cursors)
@@ -1891,9 +1901,9 @@ bool db_session::shape_of(prepared& p, pg::sql_error&)
     for (const type_ref& t : p.p->params)
         p.shape.param_types.push_back(t.oid);
     size_t i = 0;
-    const std::vector<target_entry>& targets = p.q->cmd == query::command::select || p.q->cmd == query::command::values
-                                                   ? p.q->targets
-                                                   : p.q->returning;
+    const bool rows = p.q->cmd == query::command::select || p.q->cmd == query::command::values;
+    const std::vector<target_entry>& targets = rows ? p.q->targets : p.q->returning;
+    p.shape.rows = rows || !p.q->returning.empty();
     for (const target_entry& t : targets)
     {
         if (t.junk)
@@ -1943,7 +1953,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             m_txn->abort_with(e);
             return done(e, {});
         }
-    if (send_columns && !p->shape.columns.empty())
+    if (send_columns && (p->shape.rows || !p->shape.columns.empty()))
         out.columns(p->shape.columns);
     m_work = std::make_unique<work>();
     work& w = *m_work;
@@ -3423,6 +3433,17 @@ void db_session::validate(const ddl_effect::validation& v, std::function<void(db
         state = "23502";
         message = "column \"" + v.constraint + "\" of relation \"" + r->name + "\" contains null values";
         break;
+    case ddl_effect::validation::kind::domain_not_null:
+        sql = "SELECT 1 FROM " + table + " WHERE " + quote(v.constraint) + " IS NULL LIMIT 1";
+        state = "23502";
+        message = "column \"" + v.constraint + "\" of table \"" + r->name + "\" contains null values";
+        break;
+    case ddl_effect::validation::kind::domain_check:
+        sql = "SELECT 1 FROM " + table + " WHERE NOT (" + v.condition + ") LIMIT 1";
+        state = "23514";
+        message = "column \"" + v.constraint + "\" of table \"" + r->name +
+                  "\" contains values that violate the new constraint";
+        break;
     case ddl_effect::validation::kind::check:
     {
         const constraint_desc* c = nullptr;
@@ -3913,7 +3934,10 @@ bool db_session::statement(std::string_view name, pg::statement_shape& out)
     {
         const auto& f = static_cast<const ast::fetch_statement&>(*st.ast[0]);
         if (const auto c = m_cursors.find(f.name); c != m_cursors.end() && !f.move)
+        {
             out.columns = c->second.cols;
+            out.rows = true;
+        }
     }
     return true;
 }
@@ -3985,7 +4009,7 @@ bool db_session::param_values(const prepared& p, std::span<const pg::text_value>
     return true;
 }
 
-bool db_session::portal(std::string_view name, std::vector<pg::column>& out)
+bool db_session::portal(std::string_view name, pg::statement_shape& out)
 {
     const auto it = m_portals.find(name);
     if (it == m_portals.end())
@@ -3994,17 +4018,22 @@ bool db_session::portal(std::string_view name, std::vector<pg::column>& out)
         const auto c = m_cursors.find(name);
         if (c == m_cursors.end())
             return false;
-        out = c->second.cols;
+        out.columns = c->second.cols;
+        out.rows = true;
         return true;
     }
-    out = it->second->st->shape.columns;
+    out.columns = it->second->st->shape.columns;
+    out.rows = it->second->st->shape.rows;
     // FETCH answers with its cursor's rows, as Postgres' UtilityTupleDescriptor describes them.
     const prepared& st = *it->second->st;
     if (!st.ast.empty() && st.ast[0]->kind == ast::stmt_kind::fetch)
     {
         const auto& f = static_cast<const ast::fetch_statement&>(*st.ast[0]);
         if (const auto c = m_cursors.find(f.name); c != m_cursors.end() && !f.move)
-            out = c->second.cols;
+        {
+            out.columns = c->second.cols;
+            out.rows = true;
+        }
     }
     return true;
 }

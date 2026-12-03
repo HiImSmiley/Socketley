@@ -149,26 +149,47 @@ type_oid integer_type(std::string_view digits)
 
 }   // namespace
 
-bool binder::type_of_name(const ast::type_name& t, type_ref& out)
+bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain)
 {
     std::string name = t.name.last();
-    // An enum of the catalog, by its schema or the search path.
+    if (domain)
+        *domain = 0;
+    // An enum or a domain of the catalog, by its schema or the search path.
     const type_info* ti = nullptr;
     type_oid oid = 0;
     if (t.name.parts.size() <= 2)
     {
         const enum_desc* e = nullptr;
+        const domain_desc* d = nullptr;
+        const auto look = [&](const schema_desc* sd) {
+            if (sd && !(e = m_cx.catalog->enum_type(sd->id, name)))
+                d = m_cx.catalog->domain(sd->id, name);
+            return e || d;
+        };
         if (t.name.parts.size() == 2)
-        {
-            if (const schema_desc* sd = find_schema(m_cx, t.name.parts[0]))
-                e = m_cx.catalog->enum_type(sd->id, name);
-        }
+            look(find_schema(m_cx, t.name.parts[0]));
         else
             for (const std::string& s : m_cx.search_path)
-                if (const schema_desc* sd = m_cx.catalog->schema(s); sd && (e = m_cx.catalog->enum_type(sd->id, name)))
+                if (look(m_cx.catalog->schema(s)))
                     break;
         if (e)
             oid = e->id;
+        else if (d)
+        {
+            if (!t.mods.empty())
+                return fail("42601", "type modifier is not allowed for type \"" + name + "\"", t.loc);
+            out = d->base;
+            if (t.array_dims > 0)
+            {
+                const type_info* el = type_of(out.oid);
+                if (!el || !el->array)
+                    return fail("42704", "could not find array type for data type " + name, t.loc);
+                out.oid = el->array;
+            }
+            else if (domain)
+                *domain = d->id;
+            return true;
+        }
     }
     if (!oid)
     {
@@ -327,9 +348,10 @@ bool binder::regtype_oid(std::string& text, ast::loc_t loc)
     // Its errors point at the literal, not into the text parsed here.
     tn->loc = loc;
     type_ref t;
-    if (!type_of_name(*tn, t))
+    oid dom = 0;
+    if (!type_of_name(*tn, t, &dom))
         return false;
-    text = std::to_string(t.oid);
+    text = std::to_string(dom ? dom : t.oid);
     return true;
 }
 

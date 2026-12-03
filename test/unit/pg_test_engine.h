@@ -193,7 +193,7 @@ public:
         return true;
     }
 
-    bool portal(std::string_view name, std::vector<pg::column>& out) override
+    bool portal(std::string_view name, pg::statement_shape& out) override
     {
         const auto it = portals.find(std::string(name));
         if (it == portals.end())
@@ -201,10 +201,11 @@ public:
             const auto c = cursors.find(std::string(name));
             if (c == cursors.end())
                 return false;
-            out = c->second;
+            out.columns = c->second;
+            out.rows = true;
             return true;
         }
-        out = it->second.shape.columns;
+        out = it->second.shape;
         return true;
     }
 

@@ -471,8 +471,10 @@ struct target_table
     {
         program expr;
         std::string name;
+        std::string domain;                           // a domain's CHECK over its column, named in the message
     };
     std::vector<check> checks;
+    std::vector<std::string> domain_not_null;         // per column, its domain's name when the domain is NOT NULL
     // A stored generated column and its expression over the new row, run before the checks.
     std::vector<std::pair<uint16_t, program>> generated;
     std::vector<bool> not_null;
@@ -507,6 +509,7 @@ struct target_table
         std::vector<type_ref> child_index_columns;    // that index's entry, then the child's primary key
         fk_action on_delete{fk_action::no_action}, on_update{fk_action::no_action};
         std::vector<uint16_t> set_columns;            // ON DELETE SET NULL (a): the columns it sets, empty for all
+        std::vector<std::pair<uint16_t, program>> defaults;   // SET DEFAULT: the key columns' defaults
         bool deferrable{false}, initially_deferred{false};
     };
     std::vector<referencing> referenced_by;
@@ -540,6 +543,21 @@ struct modify_node final : node
 
 // The root: the statement's result columns, its subplans (sublinks the programs call by index), and its parameters'
 // types.
+// The tables a statement's foreign key actions change, each planned once; they may reference each other in a cycle
+// (a self-referencing table), which is cut when the plan goes.
+struct fk_target_set
+{
+    std::vector<std::shared_ptr<target_table>> all;
+    fk_target_set() = default;
+    fk_target_set(fk_target_set&&) = default;
+    fk_target_set& operator=(fk_target_set&&) = default;
+    ~fk_target_set()
+    {
+        for (const auto& t : all)
+            t->referenced_by.clear();
+    }
+};
+
 struct plan
 {
     node_ptr root;
@@ -547,6 +565,7 @@ struct plan
     std::vector<type_ref> types;
     std::vector<node_ptr> subplans;
     std::vector<uint32_t> first;          // the subplans of WITH's changes, run to their end before the root
+    fk_target_set fk_targets;
     std::vector<type_ref> params;
     std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
 };

@@ -4454,8 +4454,19 @@ private:
             }
             return s;
         }
-        if (kw("domain"))
-            fail(here(), "CREATE DOMAIN is not supported yet", "0A000");
+        if (accept("domain"))
+        {
+            auto s = mk<create_domain_statement>(at0);
+            s->name = qualified_name();
+            accept("as");
+            column_def c;
+            c.loc = here();
+            c.type = type_();
+            column_constraints(c);
+            s->type = std::move(c.type);
+            s->constraints = std::move(c.constraints);
+            return s;
+        }
         // ICU collations are P3 (the plan's 6.3): refused as a feature, not as a syntax error.
         if (kw("collation"))
             fail(here(), "CREATE COLLATION is not supported yet", "0A000");
@@ -4822,6 +4833,91 @@ private:
         fail();
     }
 
+    statement_ptr alter_domain(loc_t at0)
+    {
+        using A = alter_domain_statement::action;
+        auto s = mk<alter_domain_statement>(at0);
+        s->name = qualified_name();
+        if (accept("set"))
+        {
+            if (accept("default"))
+            {
+                s->act = A::set_default;
+                s->value = a_expr();
+            }
+            else if (accept2("not", "null"))
+                s->act = A::set_not_null;
+            else if (kw("schema"))
+                fail(here(), "ALTER DOMAIN SET SCHEMA is not supported yet", "0A000");
+            else
+                fail();
+        }
+        else if (accept("drop"))
+        {
+            if (accept("default"))
+                s->act = A::drop_default;
+            else if (accept2("not", "null"))
+                s->act = A::drop_not_null;
+            else
+            {
+                expect("constraint");
+                s->act = A::drop_constraint;
+                s->if_exists = if_exists();
+                s->target = col_id();
+                if (accept("cascade"))
+                    s->cascade = true;
+                else
+                    accept("restrict");
+            }
+        }
+        else if (accept("add"))
+        {
+            s->act = A::add_constraint;
+            s->con.loc = here();
+            if (accept("constraint"))
+                s->con.name = col_id();
+            if (accept2("not", "null"))
+                s->con.t = constraint::type::not_null;
+            else
+            {
+                expect("check");
+                s->con.t = constraint::type::check;
+                s->con.e = expr_in_parens();
+            }
+            if (accept2("not", "valid"))
+                s->con.not_valid = true;
+        }
+        else if (accept("rename"))
+        {
+            if (accept("constraint"))
+            {
+                s->act = A::rename_constraint;
+                s->target = col_id();
+                expect("to");
+                s->new_name = col_id();
+            }
+            else
+            {
+                expect("to");
+                s->act = A::rename;
+                s->new_name = col_id();
+            }
+        }
+        else if (accept2("validate", "constraint"))
+        {
+            s->act = A::validate_constraint;
+            s->target = col_id();
+        }
+        else if (accept2("owner", "to"))
+        {
+            s->act = A::owner;
+            s->owner = role_spec_();
+        }
+        else
+            fail();
+        return s;
+    }
+
     statement_ptr alter_()
     {
         const loc_t at0 = here();
@@ -4844,6 +4940,8 @@ private:
             return alter_role(at0);
         else if (accept("type"))
             return alter_type(at0);
+        else if (accept("domain"))
+            return alter_domain(at0);
         else if (accept("schema"))
         {
             auto s = mk<alter_rename_statement>(at0);

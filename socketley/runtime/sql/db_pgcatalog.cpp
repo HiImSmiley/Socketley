@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <set>
 
+#include "db_datetime.h"
 #include "db_types.h"
 #include "../../shared/sql/sql_parse.h"
 
@@ -241,8 +242,42 @@ std::vector<role_row> all_roles(const catalog_view& cat, const system_context& c
     return out;
 }
 
-std::string index_def(const catalog_view& cat, const relation_desc& r, const index_desc& x)
+// Whether ruleutils' text of an index expression is a bare call (looks_like_function), which goes unwrapped.
+bool bare_call(const std::string& s)
 {
+    size_t i = 0;
+    while (i < s.size() && (std::isalnum(static_cast<unsigned char>(s[i])) || s[i] == '_' || s[i] == '.' || s[i] == '"'))
+        ++i;
+    if (i == 0 || i >= s.size() || s[i] != '(')
+        return false;
+    int depth = 0;
+    bool quoted = false;
+    for (size_t j = i; j < s.size(); ++j)
+    {
+        if (s[j] == '\'')
+            quoted = !quoted;
+        else if (!quoted && s[j] == '(')
+            ++depth;
+        else if (!quoted && s[j] == ')' && --depth == 0)
+            return j == s.size() - 1;
+    }
+    return false;
+}
+
+// An index expression or predicate as ruleutils prints it, the stored text where it cannot.
+std::string index_expr(const system_context& cx, const std::shared_ptr<const relation_desc>& r, const std::string& sql,
+                       bool pretty, bool predicate)
+{
+    const std::optional<std::string> t = cx.rule ? cx.rule(r, sql, pretty, false) : std::nullopt;
+    if (!t)
+        return predicate ? sql : index_expression_text(sql);
+    return predicate || bare_call(*t) ? *t : "(" + *t + ")";
+}
+
+std::string index_def(const catalog_view& cat, const system_context& cx, const std::shared_ptr<const relation_desc>& rp,
+                      const index_desc& x, bool pretty)
+{
+    const relation_desc& r = *rp;
     std::string s = std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + quote_ident(x.name) + " ON " +
                     quote_ident(schema_name(cat, r.schema)) + "." + quote_ident(r.name) + " USING btree (";
     for (size_t i = 0; i < x.columns.size(); ++i)
@@ -251,13 +286,17 @@ std::string index_def(const catalog_view& cat, const relation_desc& r, const ind
         if (x.columns[i] > 0)
             s += quote_ident(r.columns[static_cast<size_t>(x.columns[i] - 1)].name);
         else
-            s += i < x.exprs.size() ? index_expression_text(x.exprs[i]) : "?";
+            s += i < x.exprs.size() ? index_expr(cx, rp, x.exprs[i], pretty, false) : "?";
         if (i < x.collation.size() && !x.collation[i].empty())
             s += " COLLATE " + quote_ident(x.collation[i]);
         if (i < x.opclass.size() && !x.opclass[i].empty())
             s += " " + x.opclass[i];
-        if (i < x.desc.size() && x.desc[i])
+        const bool desc = i < x.desc.size() && x.desc[i];
+        const bool nulls_first = i < x.nulls_first.size() ? x.nulls_first[i] : desc;
+        if (desc)
             s += " DESC";
+        if (nulls_first != desc)
+            s += nulls_first ? " NULLS FIRST" : " NULLS LAST";
     }
     s += ")";
     if (!x.include.empty())
@@ -268,7 +307,7 @@ std::string index_def(const catalog_view& cat, const relation_desc& r, const ind
         s += ")";
     }
     if (x.where_sql)
-        s += " WHERE " + *x.where_sql;
+        s += " WHERE " + index_expr(cx, rp, *x.where_sql, pretty, true);
     return s;
 }
 
@@ -303,7 +342,7 @@ std::string format_type(type_oid ty, int32_t tm)
     case types::timestamptz: return tm < 0 ? "timestamp with time zone" : "timestamp(" + std::to_string(tm) + ") with time zone";
     case types::time: return tm < 0 ? "time without time zone" : "time(" + std::to_string(tm) + ") without time zone";
     case types::timetz: return tm < 0 ? "time with time zone" : "time(" + std::to_string(tm) + ") with time zone";
-    case types::interval: return "interval";
+    case types::interval: return "interval" + dt::interval_typmod_text(tm);
     default: break;
     }
     return type_name(ty);
@@ -324,11 +363,91 @@ std::string format_type(const catalog_view& cat, type_oid ty, int32_t tm, const 
             const schema_desc* sc = visible ? nullptr : cat.schema(en.schema);
             return (sc ? quote_ident(sc->name) + "." : std::string()) + quote_ident(en.name) + (en.id == ty ? "" : "[]");
         }
+    for (const domain_desc& d : cat.domains())
+        if (d.id == ty || d.array_id == ty)
+        {
+            bool visible = false;
+            for (const std::string& p : path)
+                if (const schema_desc* s = cat.schema(p); s && cat.domain(s->id, d.name))
+                {
+                    visible = s->id == d.schema;
+                    break;
+                }
+            const schema_desc* sc = visible ? nullptr : cat.schema(d.schema);
+            return (sc ? quote_ident(sc->name) + "." : std::string()) + quote_ident(d.name) + (d.id == ty ? "" : "[]");
+        }
     return format_type(ty, tm);
 }
 
 namespace
 {
+
+// A user type (an enum, a domain or an array of one): its name, schema, and whether its bare name finds it, which
+// it does when its schema is the first on the search path to hold that name.  A built-in type has no name here.
+struct user_type_name
+{
+    std::string name;
+    oid schema{pg_catalog_namespace};
+    bool array{false};
+    bool visible{true};
+};
+
+user_type_name user_type(const catalog_view& cat, const system_context& cx, oid id)
+{
+    user_type_name u;
+    for (const enum_desc& e : cat.enums())
+        if (e.id == id || e.array_id == id)
+            u = {e.name, e.schema, e.array_id == id, true};
+    for (const domain_desc& d : cat.domains())
+        if (d.id == id || d.array_id == id)
+            u = {d.name, d.schema, d.array_id == id, true};
+    if (u.name.empty())
+        return u;
+    const auto has = [&](oid sid) {
+        for (const enum_desc& e : cat.enums())
+            if (e.schema == sid && e.name == u.name)
+                return true;
+        for (const domain_desc& d : cat.domains())
+            if (d.schema == sid && d.name == u.name)
+                return true;
+        return false;
+    };
+    u.visible = false;
+    for (const std::string& p : cx.search_path)
+        if (const schema_desc* sc = cat.schema(p))
+        {
+            if (sc->id == u.schema)
+                u.visible = true;
+            if (sc->id == u.schema || has(sc->id))
+                break;
+        }
+    return u;
+}
+
+// reloptions' text of an index's WITH options: {fillfactor=50,deduplicate_items=off}.
+std::string options_text(const std::vector<std::string>& options)
+{
+    std::string s = "{";
+    for (size_t i = 0; i < options.size(); ++i)
+        s += (i ? "," : "") + options[i];
+    return s + "}";
+}
+
+// Whether `r`'s bare name finds it: the session's temporary schema, then the search path, the first to hold the name.
+bool relation_visible(const catalog_view& cat, const system_context& cx, const relation_desc& r)
+{
+    if (r.schema == pg_catalog_namespace)
+        return true;
+    std::vector<std::string> path;
+    if (!cx.temp_schema.empty() && std::find(cx.search_path.begin(), cx.search_path.end(), cx.temp_schema) ==
+                                       cx.search_path.end())
+        path.push_back(cx.temp_schema);
+    path.insert(path.end(), cx.search_path.begin(), cx.search_path.end());
+    for (const std::string& p : path)
+        if (const schema_desc* sc = cat.schema(p); sc && (sc->id == r.schema || cat.relation(sc->id, r.name)))
+            return sc->id == r.schema;
+    return false;
+}
 
 std::string constraint_def(const catalog_view& cat, const relation_desc& r, const constraint_desc& c,
                            const std::vector<std::string>& path)
@@ -369,6 +488,8 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
             s += std::string(" ON UPDATE ") + act(c.on_update);
         if (c.on_delete != fk_action::no_action)
             s += std::string(" ON DELETE ") + act(c.on_delete);
+        if (!c.set_columns.empty())
+            s += " " + cols(r, c.set_columns);
         break;
     }
     }
@@ -777,8 +898,12 @@ std::optional<oid> reg_lookup(const catalog_view& cat, const system_context& cx,
             schemas = cx.search_path;
         for (const std::string& sn : schemas)
             if (const schema_desc* sc = cat.schema(sn))
+            {
                 if (const enum_desc* en = cat.enum_type(sc->id, tn.name.last()))
                     return array ? en->array_id : en->id;
+                if (const domain_desc* d = cat.domain(sc->id, tn.name.last()))
+                    return array ? d->array_id : d->id;
+            }
         return std::nullopt;
     }
     std::vector<std::string> parts = name_parts(text);
@@ -907,14 +1032,10 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
             for (const index_desc& x : t->indexes)
                 if (!r && x.id == static_cast<oid>(num(0)))
                     r = t.get();
-        bool v = r && (r->schema == pg_catalog_namespace);
-        for (const std::string& p : cx.search_path)
-            if (const schema_desc* sc = cat.schema(p); r && sc && sc->id == r->schema)
-                v = true;
-        out = v ? "t" : "f";
+        out = r && relation_visible(cat, cx, *r) ? "t" : "f";
     }
     else if (name == "pg_type_is_visible")
-        out = "t";
+        out = user_type(cat, cx, static_cast<oid>(num(0))).visible ? "t" : "f";
     else if (name == "format_type")
     {
         if (!args.empty() && args[0])
@@ -931,19 +1052,34 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
                 if (x.id == id)
                 {
                     const int64_t col = args.size() > 1 ? num(1) : 0;
+                    const bool pretty = args.size() > 2 && (arg(2) == "t" || arg(2) == "true");
                     if (col > 0 && static_cast<size_t>(col) <= x.columns.size())
                     {
                         const int16_t a = x.columns[static_cast<size_t>(col - 1)];
                         out = a > 0 ? quote_ident(r->columns[static_cast<size_t>(a - 1)].name)
-                                    : x.exprs[static_cast<size_t>(col - 1)];
+                                    : index_expr(cx, r, x.exprs[static_cast<size_t>(col - 1)], pretty, false);
                     }
                     else
-                        out = index_def(cat, *r, x);
+                        out = index_def(cat, cx, r, x, pretty);
                 }
     }
     else if (name == "pg_get_constraintdef")
     {
         const oid id = static_cast<oid>(num(0));
+        for (const domain_desc& d : cat.domains())
+        {
+            if (d.not_null && d.not_null_id == id)
+                return out = "NOT NULL", true;
+            for (const domain_desc::check& k : d.checks)
+                if (k.id == id)
+                {
+                    const bool pretty = args.size() > 1 && (arg(1) == "t" || arg(1) == "true");
+                    const std::optional<std::string> t =
+                        cx.rule ? cx.rule(domain_value_relation(d), k.sql, pretty, true) : std::nullopt;
+                    out = "CHECK (" + (t ? *t : domain_check_text(k.sql)) + ")" + (k.validated ? "" : " NOT VALID");
+                    return true;
+                }
+        }
         for (const auto& r : cat.relations())
             for (const constraint_desc& c : r->constraints)
                 if (c.id == id)
@@ -1186,8 +1322,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(403), n(x.id),
                                n(0), n(0), t("-1"), n(0), n(0), n(0), b(false), b(false), t("p"), t("i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
-                               b(false), b(false), b(false), b(true), t("n"), b(false), n(0), n(0), n(0), null, null,
-                               null});
+                               b(false), b(false), b(false), b(true), t("n"), b(false), n(0), n(0), n(0), null,
+                               x.options.empty() ? null : t(options_text(x.options)), null});
         }
     }
     else if (name == "pg_attribute")
@@ -1202,7 +1338,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 const char ident = c.ident == column_desc::identity::always      ? 'a'
                                    : c.ident == column_desc::identity::by_default ? 'd'
                                                                                   : 0;
-                out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : ty), n(len), n(c.attnum), n(c.type.typmod),
+                out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : c.domain ? c.domain : ty), n(len), n(c.attnum),
+                               n(c.domain ? -1 : c.type.typmod),
                                n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
                                t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(attrdef_text(c) != nullptr),
                                b(c.missing_text.has_value()), ch(ident), ch(c.generated_sql ? 's' : 0), b(c.dropped),
@@ -1248,6 +1385,24 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            b(false), b(true), t(","), n(0), n(0), n(e.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),
                            n(aio[3]), n(0), n(0), n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
         }
+        // A domain is its base type's row with typtype d, its base, NOT NULL, default and collation.
+        for (const domain_desc& d : cat.domains())
+        {
+            const type_info* bi = info(d.base.oid);
+            if (!bi)
+                continue;
+            const auto io = type_io_procs(d.base.oid, false), aio = type_io_procs(types::int4_array, false);
+            const oid coll = d.collation ? d.collation : texty(d.base.oid) ? 100 : 0;
+            out.push_back({n(d.id), t(d.name), n(d.schema), n(10), n(bi->length), b(bi->length > 0 && bi->length <= 8),
+                           t("d"), ch(static_cast<char>(bi->cat)), b(false), b(true), t(","), n(0), n(0), n(0),
+                           n(d.array_id), n(io[0]), n(io[1]), n(io[2]), n(io[3]), n(0), n(0), n(0),
+                           ch(type_align(d.base.oid)), t(bi->length > 0 ? "p" : "x"), b(d.not_null), n(d.base.oid),
+                           n(d.base.typmod), n(0), n(coll), null, d.default_sql ? t(*d.default_sql) : null, null});
+            out.push_back({n(d.array_id), t("_" + d.name), n(d.schema), n(10), n(-1), b(false), t("b"), t("A"),
+                           b(false), b(true), t(","), n(0), n(0), n(d.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),
+                           n(aio[3]), n(0), n(0), n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(coll), null, null,
+                           null});
+        }
     }
     else if (name == "pg_index")
     {
@@ -1264,7 +1419,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                     cls.push_back(c && k < x.columns.size()
                                       ? opclass_of(cat, k < x.opclass.size() ? x.opclass[k] : std::string(), c->type.oid)
                                       : 0);
-                    opt.push_back(k < x.desc.size() && x.desc[k] ? 3 : 0);
+                    const bool desc = k < x.desc.size() && x.desc[k];
+                    opt.push_back(static_cast<int16_t>((desc ? 1 : 0) |
+                                                       ((k < x.nulls_first.size() ? x.nulls_first[k] : desc) ? 2 : 0)));
                 }
                 bool deferrable = false;
                 for (const constraint_desc& c : r->constraints)
@@ -1297,9 +1454,22 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                fk ? ch(fk_char(c.on_update)) : t(" "), fk ? ch(fk_char(c.on_delete)) : t(" "),
                                fk ? t(c.match_full ? "f" : "s") : t(" "), b(true), n(0),
                                b(c.k != constraint_desc::kind::check && c.k != constraint_desc::kind::not_null), b(false),
-                               array(c.columns), fk ? array(c.ref_columns) : null, null, null, null, null, null,
+                               array(c.columns), fk ? array(c.ref_columns) : null, null, null, null,
+                               c.set_columns.empty() ? null : array(c.set_columns), null,
                                c.check_sql ? t(*c.check_sql) : null});
             }
+        // A domain's NOT NULL and CHECKs: contypid names it, conrelid is 0.
+        for (const domain_desc& d : cat.domains())
+        {
+            if (d.not_null)
+                out.push_back({n(d.not_null_id), t(d.not_null_name), n(d.schema), t("n"), b(false), b(false), b(true),
+                               b(true), n(0), n(d.id), n(0), n(0), n(0), t(" "), t(" "), t(" "), b(true), n(0), b(false),
+                               b(false), null, null, null, null, null, null, null, null});
+            for (const domain_desc::check& k : d.checks)
+                out.push_back({n(k.id), t(k.name), n(d.schema), t("c"), b(false), b(false), b(true), b(k.validated),
+                               n(0), n(d.id), n(0), n(0), n(0), t(" "), t(" "), t(" "), b(true), n(0), b(false), b(false),
+                               null, null, null, null, null, null, null, t(domain_check_text(k.sql))});
+        }
     }
     else if (name == "pg_attrdef")
     {
@@ -1311,18 +1481,32 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     }
     else if (name == "pg_description")
     {
+        // classoid names the catalog that holds the object: pg_class, pg_constraint, pg_type or pg_namespace.
+        std::map<oid, int64_t> class_of;
         for (const auto& r : cat.relations())
-            for (const comment_desc* c : cat.comments(r->id))
-                out.push_back({n(c->object), n(1259), n(c->sub), t(c->text)});
-        // public's comment from initdb, which pg_dump leaves out of a dump and writes as '' when it is missing.
+        {
+            class_of[r->id] = 1259;
+            for (const index_desc& x : r->indexes)
+                class_of[x.id] = 1259;
+            for (const constraint_desc& c : r->constraints)
+                class_of[c.id] = 2606;
+        }
+        for (const enum_desc& e : cat.enums())
+            class_of[e.id] = 1247;
+        for (const domain_desc& d : cat.domains())
+        {
+            class_of[d.id] = 1247;
+            for (const domain_desc::check& k : d.checks)
+                class_of[k.id] = 2606;
+        }
+        for (const schema_desc& s : cat.schemas())
+            class_of[s.id] = 2615;
+        for (const comment_desc& c : cat.comments())
+            if (const auto k = class_of.find(c.object); k != class_of.end())
+                out.push_back({n(c.object), n(k->second), n(c.sub), t(c.text)});
         bool public_noted = false;
-        for (const schema_desc& sc : cat.schemas())
-            for (const comment_desc* c : cat.comments(sc.id))
-                if (c->sub == 0)
-                {
-                    out.push_back({n(sc.id), n(2615), n(0), t(c->text)});
-                    public_noted = public_noted || sc.id == public_namespace;
-                }
+        for (const comment_desc& c : cat.comments())
+            public_noted = public_noted || (c.object == public_namespace && c.sub == 0);
         if (!public_noted && cat.schema(public_namespace))
             out.push_back({n(public_namespace), n(2615), n(0), t("standard public schema")});
     }
@@ -1489,7 +1673,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     {
         for (const auto& r : cat.relations())
             for (const index_desc& x : r->indexes)
-                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(x.name), null, t(index_def(cat, *r, x))});
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(x.name), null, t(index_def(cat, cx, r, x, false))});
     }
     else if (name == "pg_views")
     {
