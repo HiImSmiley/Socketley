@@ -1,6 +1,7 @@
 #!/bin/bash
 # Scripts an application runs against the sql runtime, each in a database of its own, as psql shows the answers:
-# domains, catalog reflection, updatable views and their check options, cascades, sequences, CTEs, EXPLAIN, enum
+# domains and casts to them, catalog reflection, updatable views and their check options, cascades, sequences and
+# read-only transactions, CTEs and changes in WITH, EXPLAIN, enum
 # labels in an open transaction (55P04) and the newer types.  The expected text is Postgres 18.7's for the same script.
 set -uo pipefail
 
@@ -2057,6 +2058,412 @@ WANT
     'SELECT table_name, check_option, is_updatable, is_insertable_into FROM information_schema.views WHERE table_schema = '\''public'\'' ' \
     'SELECT column_name, is_updatable FROM information_schema.columns WHERE table_name = '\''sub'\'' ' \
     'SELECT pg_relation_is_updatable('\''lo'\''::regclass, false), pg_relation_is_updatable('\''grp'\''::regclass, '
+
+probe pr_ro "$(cat <<'WANT'
+ERROR:  cannot execute nextval() in a read-only transaction
+ERROR:  cannot execute setval() in a read-only transaction
+ nextval 
+---------
+       1
+(1 row)
+
+ setval 
+--------
+     10
+(1 row)
+
+ currval 
+---------
+      10
+(1 row)
+
+ERROR:  cannot execute nextval() in a read-only transaction
+ default_transaction_read_only 
+-------------------------------
+ on
+(1 row)
+
+ transaction_read_only 
+-----------------------
+ on
+(1 row)
+
+ERROR:  cannot execute nextval() in a read-only transaction
+ERROR:  cannot execute setval() in a read-only transaction
+ERROR:  cannot execute INSERT in a read-only transaction
+ default_transaction_read_only 
+-------------------------------
+ on
+(1 row)
+
+ERROR:  parameter "default_transaction_read_only" requires a Boolean value
+ default_transaction_read_only 
+-------------------------------
+ off
+(1 row)
+
+ default_transaction_read_only 
+-------------------------------
+ on
+(1 row)
+
+ERROR:  cannot execute INSERT in a read-only transaction
+ default_transaction_read_only 
+-------------------------------
+ off
+(1 row)
+
+ nextval 
+---------
+       1
+(1 row)
+
+ a 
+---
+ 2
+(1 row)
+
+ERROR:  cannot execute DELETE in a read-only transaction
+ERROR:  cannot execute SELECT in a read-only transaction
+ a 
+---
+ 2
+(1 row)
+
+ERROR:  cannot execute SELECT FOR UPDATE in a read-only transaction
+ERROR:  current transaction is aborted, commands ignored until end of transaction block
+ERROR:  constraints on permanent tables may reference only permanent tables
+ERROR:  constraints on temporary tables may reference only temporary tables
+WANT
+)" \
+    'CREATE SEQUENCE s' \
+    'CREATE TEMP SEQUENCE ts' \
+    'CREATE TABLE x (a int PRIMARY KEY)' \
+    'BEGIN READ ONLY' \
+    'SELECT nextval('\''s'\'')' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'SELECT setval('\''s'\'', 5)' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'SELECT nextval('\''ts'\'')' \
+    'SELECT setval('\''ts'\'', 10)' \
+    'SELECT currval('\''ts'\'')' \
+    'ROLLBACK' \
+    'BEGIN' \
+    'SET TRANSACTION READ ONLY' \
+    'SELECT nextval('\''s'\'')' \
+    'ROLLBACK' \
+    'SET default_transaction_read_only = on' \
+    'SHOW default_transaction_read_only' \
+    'SHOW transaction_read_only' \
+    'SELECT nextval('\''s'\'')' \
+    'SELECT setval('\''s'\'', 3, false)' \
+    'INSERT INTO x VALUES (1)' \
+    'BEGIN READ WRITE' \
+    'INSERT INTO x VALUES (2)' \
+    'COMMIT' \
+    'SET default_transaction_read_only = yes' \
+    'SHOW default_transaction_read_only' \
+    'SET default_transaction_read_only = maybe' \
+    'SET default_transaction_read_only = 0' \
+    'SHOW default_transaction_read_only' \
+    'SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY' \
+    'SHOW default_transaction_read_only' \
+    'INSERT INTO x VALUES (3)' \
+    'RESET default_transaction_read_only' \
+    'SHOW default_transaction_read_only' \
+    'SELECT nextval('\''s'\'')' \
+    'SELECT a FROM x ORDER BY a' \
+    'CREATE TEMP TABLE tt (a int)' \
+    'BEGIN READ ONLY' \
+    'DELETE FROM x WHERE false' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'WITH w AS (INSERT INTO x VALUES (9) RETURNING a) SELECT * FROM w' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'INSERT INTO tt VALUES (1)' \
+    'UPDATE tt SET a = 2' \
+    'SELECT a FROM tt' \
+    'SELECT * FROM x FOR UPDATE' \
+    'SELECT * FROM tt FOR UPDATE' \
+    'ROLLBACK' \
+    'CREATE TEMP TABLE tp (id int PRIMARY KEY)' \
+    'CREATE TABLE pc (id int REFERENCES tp)' \
+    'CREATE TABLE pp (id int PRIMARY KEY)' \
+    'CREATE TEMP TABLE tc (id int REFERENCES pp)'
+probe pr_dmlcte "$(cat <<'WANT'
+ id | v  
+----+----
+  1 | 10
+  2 | 20
+(2 rows)
+
+ count 
+-------
+     2
+(1 row)
+
+ id | v  
+----+----
+  1 | 11
+(1 row)
+
+ count | count 
+-------+-------
+     1 |     1
+(1 row)
+
+  v  | v  
+-----+----
+ 100 | 11
+(1 row)
+
+ count | count 
+-------+-------
+     1 |     0
+(1 row)
+
+ id |  v  
+----+-----
+  1 | 100
+  3 |  30
+  4 |  40
+(3 rows)
+
+ id | v 
+----+---
+  1 | 6
+(1 row)
+
+ id | v  
+----+----
+  1 |  6
+  3 | 30
+  4 | 40
+(3 rows)
+
+ id | v 
+----+---
+  3 | 7
+(1 row)
+
+ id | v 
+----+---
+  1 | 6
+(1 row)
+
+ id | v  
+----+----
+  3 |  7
+  4 | 40
+(2 rows)
+
+ERROR:  duplicate key value violates unique constraint "t_pkey"
+DETAIL:  Key (id)=(9) already exists.
+ERROR:  duplicate key value violates unique constraint "t_pkey"
+DETAIL:  Key (id)=(10) already exists.
+ id | v  
+----+----
+  3 |  7
+  4 | 40
+(2 rows)
+
+ id | v 
+----+---
+(0 rows)
+
+ id |  v  
+----+-----
+ 10 | 102
+(1 row)
+
+  v  |  v  
+-----+-----
+ 200 | 201
+(1 row)
+
+  v  
+-----
+ 201
+(1 row)
+
+ pid 
+-----
+   1
+(1 row)
+WANT
+)" \
+    'create table t(id int primary key, v int)' \
+    'insert into t values (1, 10), (2, 20)' \
+    'with u as (update t set v = v + 1 where id = 1 returning *) select * from t order by id' \
+    'with d as (delete from t where id = 2 returning *) select count(*) from t' \
+    'select * from t order by id' \
+    'with i as (insert into t values (3, 30) returning *) select (select count(*) from t), (select count(*) from i)' \
+    'with a as (update t set v = 100 where id = 1 returning v), b as (select v from t where id = 1) select (select v from a), (select v from b)' \
+    'with a as (insert into t values (4, 40) returning id), b as (update t set v = -1 where id = 4 returning id) select (select count(*) from a), (select count(*) from b)' \
+    'select * from t order by id' \
+    'with a as (update t set v = 5 where id = 1 returning id) update t set v = 6 where id = 1 returning *' \
+    'select * from t order by id' \
+    'with a as (delete from t where id = 3 returning id) update t set v = 7 where id = 3 returning *' \
+    'with a as (update t set v = 8 where id = 1 returning id) delete from t where id = 1 returning *' \
+    'select * from t order by id' \
+    'with a as (insert into t values (9, 90) returning id) insert into t values (9, 91) on conflict (id) do update set v = excluded.v returning *' \
+    'with a as (insert into t values (10, 100) returning id) insert into t values (10, 101) on conflict (id) do nothing returning *' \
+    'select * from t order by id' \
+    'with a as (update t set v = 11 where id = 1 returning id) select * from t where id = 1 for update' \
+    'with a as (delete from t where id = 10 returning id) insert into t values (10, 102) returning *' \
+    'begin' \
+    'insert into t values (20, 200)' \
+    'with a as (update t set v = 201 where id = 20 returning v) select v, (select v from a) from t where id = 20' \
+    'select v from t where id = 20' \
+    'commit' \
+    'create table p(id int primary key)' \
+    'create table c(pid int references p)' \
+    'with x as (insert into p values (1) returning id) insert into c select id from x' \
+    'select * from c'
+probe pr_domcast "$(cat <<'WANT'
+ posint 
+--------
+      5
+(1 row)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+ posint 
+--------
+       
+(1 row)
+
+ERROR:  domain nn does not allow null values
+ nn 
+----
+ x
+(1 row)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+ERROR:  value for domain small violates check constraint "small_check1"
+ERROR:  value for domain small violates check constraint "small_check"
+ ?column? 
+----------
+        8
+(1 row)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+ERROR:  value for domain posint violates check constraint "posint_check"
+LINE 1: SELECT '{1,-1}'::posint[]
+               ^
+ posint 
+--------
+ {1,2}
+(1 row)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+ array 
+-------
+ {1,2}
+(1 row)
+
+ERROR:  domain nn does not allow null values
+LINE 1: SELECT '{a,NULL}'::nn[]
+               ^
+ERROR:  value for domain posint violates check constraint "posint_check"
+ case 
+------
+    1
+     
+(2 rows)
+
+ coalesce 
+----------
+        5
+(1 row)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+LINE 1: INSERT INTO t VALUES (1, '{1,-1}')
+                                 ^
+ERROR:  value for domain posint violates check constraint "posint_check"
+ERROR:  value for domain posint violates check constraint "posint_check"
+ a |    b    
+---+---------
+ 1 | {1,2,3}
+ 2 | 
+(2 rows)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+ERROR:  domain nn does not allow null values
+LINE 1: INSERT INTO u VALUES ('{a,NULL}')
+                              ^
+   c   
+-------
+ {a,b}
+(1 row)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+ x 
+---
+ 1
+ 2
+(2 rows)
+
+ERROR:  value for domain posint violates check constraint "posint_check"
+ ?column? 
+----------
+        5
+(1 row)
+
+ERROR:  domain nn does not allow null values
+ atttypid 
+----------
+ posint
+ posint[]
+(2 rows)
+WANT
+)" \
+    'CREATE DOMAIN posint AS int CHECK (VALUE > 0)' \
+    'CREATE DOMAIN nn AS text NOT NULL' \
+    'CREATE DOMAIN small AS int CHECK (VALUE < 10) CHECK (VALUE <> 5)' \
+    'SELECT 5::posint' \
+    'SELECT (-1)::posint' \
+    'SELECT NULL::posint' \
+    'SELECT NULL::nn' \
+    'SELECT '\''x'\''::nn' \
+    'SELECT CAST(-3 AS posint)' \
+    'SELECT 5::small' \
+    'SELECT 12::small' \
+    'SELECT '\''7'\''::posint + 1' \
+    'SELECT (-1)::posint::int' \
+    'SELECT '\''{1,-1}'\''::posint[]' \
+    'SELECT '\''{1,2}'\''::posint[]' \
+    'SELECT ARRAY[1,-2]::posint[]' \
+    'SELECT ARRAY[1,2]::posint[]' \
+    'SELECT '\''{a,NULL}'\''::nn[]' \
+    'SELECT a FROM (VALUES (1), (-1)) v(a) WHERE a::posint > 0' \
+    'SELECT CASE WHEN a > 0 THEN a::posint END FROM (VALUES (1), (-1)) v(a) ORDER BY 1' \
+    'SELECT coalesce(NULL, 5)::posint' \
+    'CREATE TABLE t (a posint, b posint[])' \
+    'INSERT INTO t VALUES (1, '\''{1,-1}'\'')' \
+    'INSERT INTO t VALUES (1, ARRAY[2,-2])' \
+    'INSERT INTO t VALUES (1, '\''{1,2}'\'')' \
+    'INSERT INTO t VALUES (2, NULL)' \
+    'UPDATE t SET b = b || -3 WHERE a = 1' \
+    'UPDATE t SET b = b || 3 WHERE a = 1' \
+    'SELECT a, b FROM t ORDER BY a' \
+    'INSERT INTO t SELECT v, ARRAY[v] FROM (VALUES (4), (-4)) s(v)' \
+    'CREATE TABLE u (c nn[])' \
+    'INSERT INTO u VALUES ('\''{a,NULL}'\'')' \
+    'INSERT INTO u VALUES ('\''{a,b}'\'')' \
+    'SELECT c FROM u' \
+    'CREATE VIEW vv AS SELECT a::posint AS x FROM (VALUES (1), (-1)) v(a)' \
+    'SELECT * FROM vv' \
+    'CREATE VIEW vok AS SELECT a::posint AS x FROM (VALUES (1), (2)) v(a)' \
+    'SELECT * FROM vok ORDER BY x' \
+    'PREPARE p(posint) AS SELECT $1' \
+    'EXECUTE p(-5)' \
+    'EXECUTE p(5)' \
+    'PREPARE q(nn) AS SELECT $1' \
+    'EXECUTE q(NULL)' \
+    'SELECT atttypid::regtype FROM pg_attribute WHERE attrelid = '\''t'\''::regclass AND attnum > 0 ORDER BY attnum'
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
