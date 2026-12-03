@@ -1427,3 +1427,23 @@ TEST_CASE("a simple CASE whose argument holds an aggregate, a window call or a s
     a = f.run(s, "SELECT CASE (SELECT max(v) FROM (VALUES (1),(2)) s(v)) WHEN 1 THEN 'one' WHEN 2 THEN 'two' END");
     CHECK_MESSAGE((a.rows == rows{{"two"}}), a.detail);
 }
+
+TEST_CASE("a strict call with a NULL constant argument is NULL before its other arguments are computed, as Postgres folds it")
+{
+    // sqllogictest's `WHERE NULL BETWEEN -col0 * 73 * 37 * col3 AND NULL` answered 22003 here where Postgres answers no row.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE t (a int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (1), (2147483647)").state.empty());
+    auto a = f.run(s, "SELECT count(*) FROM t WHERE NULL BETWEEN - a * 73 * 37 AND NULL");
+    CHECK_MESSAGE((a.rows == rows{{"0"}}), a.detail);
+    a = f.run(s, "SELECT count(*) FROM t WHERE (NULL) <> - 39 * a / 0");
+    CHECK_MESSAGE((a.rows == rows{{"0"}}), a.detail);
+    a = f.run(s, "SELECT a + CAST(NULL AS int) * (a / 0) FROM t");
+    CHECK_MESSAGE((a.rows == rows{{"<null>"}, {"<null>"}}), a.detail);
+    // An argument that reads nothing is still computed, as Postgres computes it while folding.
+    CHECK(f.run(s, "SELECT NULL::int + 1/0").state == "22012");
+    CHECK(f.run(s, "SELECT count(*) FROM (SELECT generate_series(NULL::int, 3)) g").rows == rows{{"0"}});
+    CHECK(f.run(s, "SELECT a * 73 * 37 FROM t WHERE a > 1").state == "22003");
+}

@@ -1,6 +1,7 @@
 // The planner's expression compiler: a bound expression into a db_exec program over a node's input columns, the outer
 // row and the statement's parameters.  AND, OR, CASE and COALESCE compute a later argument only on the rows where it
 // decides, through the mask stack, as Postgres' short-circuit evaluation does.
+#include <algorithm>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -137,6 +138,16 @@ bool compiler::expr(const bound::expr& e, reg& out)
     case bound::kind::call:
     {
         const auto& c = static_cast<const bound::call&>(e);
+        // A strict call with a NULL constant among its arguments is NULL, as Postgres folds it: of the others only those
+        // that read nothing are still computed, for their errors.
+        if (c.func->strict && !c.func->set_returning &&
+            std::any_of(c.args.begin(), c.args.end(), [](const bound::expr_ptr& a) { return null_constant(*a); }))
+        {
+            for (const auto& a : c.args)
+                if (reg r; reads_nothing(*a) && !expr(*a, r))
+                    return false;
+            return null_of(e.type, out);
+        }
         instruction i;
         i.op = opcode::call;
         for (const auto& a : c.args)
@@ -454,6 +465,36 @@ reg compiler::binary(opcode op, reg a, reg b, type_ref t, type_ref operand)
     if (i.type.oid != t.oid)
         m_p.regs.back() = t;
     return emit(std::move(i));
+}
+
+bool compiler::null_constant(const bound::expr& e)
+{
+    const bound::expr* x = &e;
+    while (x->k == bound::kind::cast)
+        x = static_cast<const bound::cast*>(x)->arg.get();
+    return x->k == bound::kind::constant && static_cast<const bound::constant*>(x)->null;
+}
+
+bool compiler::reads_nothing(const bound::expr& e)
+{
+    switch (e.k)
+    {
+    case bound::kind::column:
+    case bound::kind::param:
+    case bound::kind::sublink:
+    case bound::kind::aggregate:
+    case bound::kind::window:
+    case bound::kind::default_:
+        return false;
+    case bound::kind::call:
+        if (static_cast<const bound::call&>(e).func->vol != volatility::immutable)
+            return false;
+        break;
+    default: break;
+    }
+    bool pure = true;
+    each_child(e, [&](const bound::expr& x) { pure = pure && reads_nothing(x); });
+    return pure;
 }
 
 bool compiler::null_of(type_ref t, reg& out)

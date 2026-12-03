@@ -43,6 +43,8 @@ public:
 private:
     bool constant(const bound::constant& c, reg& out);
     bool null_of(type_ref t, reg& out);
+    static bool null_constant(const bound::expr& e);   // NULL, under casts
+    static bool reads_nothing(const bound::expr& e);   // no column, parameter, sublink, aggregate or non-immutable call
     reg unary(opcode op, reg r, type_ref t);
     reg binary(opcode op, reg a, reg b, type_ref t, type_ref operand = {});
     void push(opcode op, reg r);
@@ -55,6 +57,100 @@ private:
     plan_error& m_err;
     sublink_fn m_sublink;
 };
+
+// Each direct subexpression of `e` (not into a sublink's query).
+template <class F>
+void each_child(const bound::expr& e, F&& f)
+{
+    const auto all = [&](const std::vector<bound::expr_ptr>& v) {
+        for (const auto& x : v)
+            if (x)
+                f(*x);
+    };
+    switch (e.k)
+    {
+    case bound::kind::call: all(static_cast<const bound::call&>(e).args); break;
+    case bound::kind::cast: f(*static_cast<const bound::cast&>(e).arg); break;
+    case bound::kind::and_:
+    case bound::kind::or_:
+    case bound::kind::not_:
+    case bound::kind::coalesce:
+    case bound::kind::nullif:
+    case bound::kind::greatest:
+    case bound::kind::least:
+    case bound::kind::array:
+    case bound::kind::row: all(static_cast<const bound::list&>(e).args); break;
+    case bound::kind::case_:
+    {
+        const auto& c = static_cast<const bound::case_&>(e);
+        for (const auto& [w, r] : c.whens)
+        {
+            f(*w);
+            f(*r);
+        }
+        if (c.otherwise)
+            f(*c.otherwise);
+        break;
+    }
+    case bound::kind::null_test:
+    case bound::kind::bool_test:
+    case bound::kind::distinct:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        f(*t.arg);
+        if (t.other)
+            f(*t.other);
+        break;
+    }
+    case bound::kind::in_list:
+    case bound::kind::any_all:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        f(*q.left);
+        all(q.items);
+        if (q.array)
+            f(*q.array);
+        break;
+    }
+    case bound::kind::sublink:
+        if (const auto& s = static_cast<const bound::sublink&>(e); s.test)
+            f(*s.test);
+        break;
+    case bound::kind::subscript:
+    {
+        const auto& s = static_cast<const bound::subscript&>(e);
+        f(*s.base);
+        for (const auto& [lo, hi] : s.ranges)
+        {
+            if (lo)
+                f(*lo);
+            if (hi)
+                f(*hi);
+        }
+        break;
+    }
+    case bound::kind::field: f(*static_cast<const bound::field&>(e).base); break;
+    case bound::kind::aggregate:
+    {
+        const auto& a = static_cast<const bound::aggregate&>(e);
+        all(a.args);
+        if (a.filter)
+            f(*a.filter);
+        for (const auto& [x, d] : a.order)
+            f(*x);
+        break;
+    }
+    case bound::kind::window:
+    {
+        const auto& w = static_cast<const bound::window&>(e);
+        all(w.args);
+        if (w.filter)
+            f(*w.filter);
+        break;
+    }
+    default: break;
+    }
+}
 
 // `e` as a program over `l`.
 bool compile(const bound::expr& e, const layout& l, const plan_options& o, plan_error& err, program& out,
