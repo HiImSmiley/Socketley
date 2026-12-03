@@ -74,7 +74,7 @@ bool shared_pages::quiet_since(uint64_t tag) const
     return true;
 }
 
-void shared_pages::publish(const root& r, uint64_t version, uint64_t catalog_gen)
+void shared_pages::publish(const root& r, uint64_t version, uint64_t catalog_gen, uint64_t schema_gen)
 {
     const uint64_t v = memfd_region::begin_write(m_head->seq);
     m_head->catalog_page.store(r.catalog_page, std::memory_order_relaxed);
@@ -82,6 +82,7 @@ void shared_pages::publish(const root& r, uint64_t version, uint64_t catalog_gen
     m_head->lsn.store(r.lsn, std::memory_order_relaxed);
     m_head->version.store(version, std::memory_order_relaxed);
     m_head->catalog_gen.store(catalog_gen, std::memory_order_relaxed);
+    m_head->schema_gen.store(schema_gen, std::memory_order_relaxed);
     memfd_region::end_write(m_head->seq, v);
     // Ordered before the pins the owner reads next, against a shard pinning the root it read before this one.
     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -113,6 +114,7 @@ shared_pages::published shared_pages::read_root() const
         out.r.lsn = m_head->lsn.load(std::memory_order_relaxed);
         out.version = m_head->version.load(std::memory_order_relaxed);
         out.catalog_gen = m_head->catalog_gen.load(std::memory_order_relaxed);
+        out.schema_gen = m_head->schema_gen.load(std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_acquire);
         if (m_head->seq.load(std::memory_order_relaxed) == v)
             return out;

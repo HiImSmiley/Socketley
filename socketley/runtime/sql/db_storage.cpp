@@ -358,7 +358,7 @@ void disk_store::warm(const std::vector<page_no>& pages)
 void disk_store::show_published()
 {
     if (m_shared)
-        m_shared->publish(m_versions->current(), m_versions->current_version(), m_catalog_gen);
+        m_shared->publish(m_versions->current(), m_versions->current_version(), m_catalog_gen, m_schema_gen);
 }
 
 void disk_store::collect()
@@ -412,6 +412,7 @@ snapshot disk_store::latest()
         if (!m_reader->take(pb))
             return make_snapshot(root{}, 0);
         m_taken_gen = pb.catalog_gen;
+        m_taken_schema_gen = pb.schema_gen;
         return make_snapshot(pb.r, pb.version);
     }
     return make_snapshot(m_versions->current(), m_versions->pin());
@@ -812,13 +813,16 @@ void disk_store::pump()
         // A bundle applied with later ones is published with the last of them.
         if (!j->merged)
             m_versions->publish(j->after, std::move(j->replaced), std::move(young));
-        // Another shard reads the catalog again when a bundle wrote its rows.
+        // Another shard reads the catalog again when a bundle wrote its rows; its snapshots hold across ANALYZE's.
+        bool cat = false, schema = false;
         for (const db::commit& cm : j->commits)
             if (std::any_of(cm.changes.begin(), cm.changes.end(), [](const change& x) { return x.tree == catalog_tree; }))
             {
-                ++m_catalog_gen;
-                break;
+                cat = true;
+                schema = schema || !cm.statistics_only;
             }
+        m_catalog_gen += cat;
+        m_schema_gen += schema;
         for (size_t i = 0; i < j->commits.size(); ++i)
             for (const change& x : j->commits[i].changes)
                 if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));

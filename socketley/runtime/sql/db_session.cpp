@@ -2295,8 +2295,7 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             counted.pages = static_cast<uint64_t>(cur->run->result().pages);
             catalog::put_relation(counted, ch);
             for (const catalog_change& c : ch)
-                if (db_error e = c.row ? m_txn->put(catalog_tree, c.key, *c.row) : m_txn->erase(catalog_tree, c.key);
-                    !e.sqlstate.empty())
+                if (db_error e = m_txn->put_statistics(c.key, c.row); !e.sqlstate.empty())
                     return done(e, {});
             m_cat_changes.insert(m_cat_changes.end(), ch.begin(), ch.end());
             m_cat_written = true;

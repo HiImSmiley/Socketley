@@ -158,6 +158,7 @@ private:
     std::shared_ptr<const catalog_view> m_view;
     snapshot m_reading;                     // the snapshot the catalog is being read at
     uint64_t m_view_gen{0}, m_reading_gen{0};   // a mirror: the catalog generations of the view and of m_reading
+    uint64_t m_reading_schema_gen{0};          // and m_reading's schema generation
     bool m_ready{false}, m_read_queued{false}, m_again{false}, m_initializing{false};
     std::string m_failure;
     std::vector<std::function<void()>> m_waiting, m_later, m_after_read;

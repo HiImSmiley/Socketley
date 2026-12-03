@@ -91,6 +91,8 @@ struct commit
     std::vector<change> changes;
     // Trees made or dropped by DDL in this commit (their pages come and go with the commit).
     std::vector<tree_id> created, dropped;
+    // Its catalog rows are ANALYZE's figures alone, which bind no statement otherwise (not in the log).
+    bool statistics_only{false};
 };
 
 class store
@@ -146,6 +148,8 @@ public:
     virtual bool failure(std::string& /*sqlstate*/, std::string& /*message*/) { return false; }
     // Another shard's store: the catalog generation of the state latest() took last (0 on the owner).
     virtual uint64_t taken_gen() const { return 0; }
+    // Of that state, the generation of what binds a statement (the catalog but ANALYZE's statistics).
+    virtual uint64_t taken_schema_gen() const { return 0; }
 
 protected:
     friend class snapshot;

@@ -80,7 +80,7 @@ public:
     store& storage() { return m_store; }
     lock_manager& locks() { return m_locks; }
     bool mirror() const { return m_opt.mirror; }
-    // A mirror: the catalog generation the engine's view was read at, which a statement's snapshot must match.
+    // A mirror: the schema generation the engine's view was read at, which a statement's snapshot must match.
     void set_view_gen(uint64_t g) { m_view_gen = g; }
     uint64_t now() const { return m_opt.now_ms ? m_opt.now_ms() : 0; }
     size_t live() const { return m_live.size(); }
@@ -205,6 +205,8 @@ public:
     // The new row of a locked key, or its deletion; an index entry follows its row's lock.
     db_error put(tree_id t, std::string_view key, std::string row);
     db_error erase(tree_id t, std::string_view key);
+    // A catalog row of ANALYZE's (a table's statistics and counts), which leaves another shard's snapshots standing.
+    db_error put_statistics(std::string_view key, std::optional<std::string> row);
 
     // ── DDL ──────────────────────────────────────────────────────────────────
     // A tree the transaction makes (a table, an index); it exists for others once the commit is applied.
@@ -284,10 +286,11 @@ private:
     txn_options m_opt;
     state m_state{state::active};
     bool m_fatal{false};
+    bool m_schema_written{false};   // a catalog row but ANALYZE's
     // The statement that hears it through a read error takes it, so the next one hears 25P02.
     mutable db_error m_unreported;
     mutable db_error m_read_error;
-    uint64_t m_snap_gen{0};   // a mirror: the catalog generation of m_snap
+    uint64_t m_snap_gen{0};   // a mirror: the schema generation of m_snap
     uint64_t m_depends_lsn{0};   // the newest bundle not yet durable whose rows this transaction read under a lock
     snapshot m_snap;
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes

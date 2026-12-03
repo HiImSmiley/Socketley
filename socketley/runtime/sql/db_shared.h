@@ -33,6 +33,7 @@ public:
         root r{};
         uint64_t version{0};
         uint64_t catalog_gen{0};
+        uint64_t schema_gen{0};   // moved by catalog changes but statistics
     };
 
     shared_pages() = default;
@@ -56,7 +57,7 @@ public:
     // The tag a frame unmapped before this call waits under; it is free again once quiet_since(tag).
     uint64_t retire() { return m_head->epoch.fetch_add(1, std::memory_order_seq_cst) + 1; }
     bool quiet_since(uint64_t tag) const;
-    void publish(const root& r, uint64_t version, uint64_t catalog_gen);
+    void publish(const root& r, uint64_t version, uint64_t catalog_gen, uint64_t schema_gen);
     // The oldest version another shard reads (0 for none), which keeps the pages it reaches.
     uint64_t oldest_pin() const;
 
@@ -102,11 +103,11 @@ private:
         uint64_t magic;
         uint32_t frames;
         std::atomic<uint64_t> seq;
-        std::atomic<uint64_t> catalog_page, commit_ts, lsn, version, catalog_gen;
+        std::atomic<uint64_t> catalog_page, commit_ts, lsn, version, catalog_gen, schema_gen;
         std::atomic<uint64_t> epoch;
         slot slots[max_shards];
     };
-    static constexpr uint64_t magic_v1 = 0x31474150534c4b53ull;   // "SKLSPAG1"
+    static constexpr uint64_t magic_v1 = 0x32474150534c4b53ull;   // "SKLSPAG2"
     static constexpr size_t head_bytes = 64u << 10;
     static size_t bytes_for(uint32_t frames)
     {

@@ -235,7 +235,7 @@ db_error txn::statement_begin()
     {
         take_snapshot();
         if (m_mgr.mirror())
-            m_snap_gen = m_mgr.m_store.taken_gen();
+            m_snap_gen = m_mgr.m_store.taken_schema_gen();
     }
     // A DDL the owner committed between the statement's binding and its snapshot: its plan read another catalog.
     if (m_mgr.mirror() && m_snap_gen != m_mgr.m_view_gen)
@@ -752,6 +752,7 @@ db_error txn::put(tree_id t, std::string_view key, std::string row)
 {
     if (db_error e = writable())
         return e;
+    m_schema_written = m_schema_written || t == catalog_tree;
     return write(t, key, std::move(row));
 }
 
@@ -759,7 +760,15 @@ db_error txn::erase(tree_id t, std::string_view key)
 {
     if (db_error e = writable())
         return e;
+    m_schema_written = m_schema_written || t == catalog_tree;
     return write(t, key, std::nullopt);
+}
+
+db_error txn::put_statistics(std::string_view key, std::optional<std::string> row)
+{
+    if (db_error e = writable())
+        return e;
+    return write(catalog_tree, key, std::move(row));
 }
 
 tree_id txn::create_tree()
@@ -1035,6 +1044,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
         return done(usable(), 0);
     db::commit c;
     c.txid = m_id;
+    c.statistics_only = !m_schema_written;
     std::map<tree_id, std::map<std::string, std::optional<std::string>>> flat;
     std::vector<tree_id> created, dropped_trees;
     for (layer& l : m_layers)

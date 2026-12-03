@@ -103,6 +103,7 @@ public:
     void warm(const std::vector<page_no>& pages);
     // A mirror: the catalog generation of the state latest() took last, and the pages it read from the file.
     uint64_t taken_gen() const override { return m_taken_gen; }
+    uint64_t taken_schema_gen() const override { return m_taken_schema_gen; }
     // A mirror: the generation the owner has published now, without pinning anything.
     uint64_t published_gen() const { return m_shared ? m_shared->read_root().catalog_gen : 0; }
     std::vector<page_no> take_warm() { return m_reader ? m_reader->take_warm() : std::vector<page_no>{}; }
@@ -145,9 +146,9 @@ private:
     options m_opts;
     socketley::file_io* m_io{nullptr};
     std::unique_ptr<shared_pages> m_shared;
-    uint64_t m_catalog_gen{0};
+    uint64_t m_catalog_gen{0}, m_schema_gen{0};
     std::unique_ptr<shared_reader> m_reader;   // a mirror's pages
-    uint64_t m_taken_gen{0};
+    uint64_t m_taken_gen{0}, m_taken_schema_gen{0};
     page_source& src() { return m_reader ? static_cast<page_source&>(*m_reader) : static_cast<page_source&>(*m_pool); }
     // A mirror's page that did not come: an error, as nothing is brought in on a mirror.
     step settled(step st) const { return st == step::wait && m_reader ? step::error : st; }

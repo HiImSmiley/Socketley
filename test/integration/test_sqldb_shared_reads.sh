@@ -12,6 +12,9 @@
 #   * a reader pinning nothing: the owner frees and reuses pages it reads, so a sum or count comes out wrong, most
 #     plainly in a snapshot held across a pause
 #   * a frame reused under a reader (no epoch), the same
+#   * a snapshot ended at the version store's bound while its scan waits for a page, the scan going on over pages
+#     freed meanwhile (or a subquery taking a newer snapshot) instead of saying 72000
+#   * ANALYZE's statistics rows counted as a change of the catalog: a mirror's REPEATABLE READ ends with 40001
 #   * a write refused on a reading shard instead of moved, or moved without its SET, its prepared statement or its BEGIN
 #   * a mirror's catalog read once: a table made since is "does not exist" there
 #   * DROP DATABASE blind to the other shards' readers
@@ -79,7 +82,7 @@ if phase == "setup":
 
 elif phase == "torn":
     stop = time.time() + 6
-    bad, reads, writes = [], [0], [0]
+    bad, reads, writes, errors = [], [0], [0], set()
     def writer():
         w = connect()
         while time.time() < stop:
@@ -100,14 +103,21 @@ elif phase == "torn":
                 bad.append((s, n, t, last))
             last = t
     def holder():
-        # One snapshot held across a pause, while the owner frees and reuses what newer versions replaced.
+        # One snapshot held across a pause, while the owner frees and reuses what newer versions replaced.  ANALYZE
+        # changes no snapshot; one ended at the version store's bound says 72000 and reads nothing more.
         c = connect()
         while time.time() < stop:
-            c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
-            first = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
-            time.sleep(0.3)
-            again = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
-            c.execute("COMMIT")
+            try:
+                c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                first = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
+                time.sleep(0.3)
+                again = c.execute("SELECT sum(v), count(*), (SELECT n FROM ticket) FROM acct").fetchone()
+                c.execute("COMMIT")
+            except psycopg.Error as e:
+                c.execute("ROLLBACK")
+                if e.diag.sqlstate != "72000":
+                    errors.add(e.diag.sqlstate)
+                continue
             reads[0] += 2
             if first != again or first[0] != ROWS * 100 or first[1] != ROWS:
                 bad.append((first, again))
@@ -116,6 +126,7 @@ elif phase == "torn":
     for t in ts: t.start()
     for t in ts: t.join()
     say("torn states", len(bad))
+    say("holder errors", sorted(errors))
     if bad: say("first torn", bad[:3])
     say("busy", "yes" if reads[0] > 50 and writes[0] > 50 else f"reads {reads[0]} writes {writes[0]}")
 
@@ -172,9 +183,13 @@ check() {   # check <output> <name> <want>
 
 out=$(run setup); check "$out" setup 20000
 ck=$(stat_sum db_checkpoints)
+an=$(stat_sum db_auto_analyzes)
 out=$(run torn); echo "$out" | grep -E '^first torn' | sed 's/^/    /'
 check "$out" "torn states" 0
+check "$out" "holder errors" "[]"
 check "$out" busy yes
+an2=$(stat_sum db_auto_analyzes)
+ok "$([ $((an2 - an)) -ge 1 ] && echo yes || echo "$((an2 - an))")" yes "tables analyzed while the snapshots were held"
 ck2=$(stat_sum db_checkpoints)
 ok "$([ $((ck2 - ck)) -ge 2 ] && echo yes || echo "$((ck2 - ck))")" yes "checkpoints while reading, so the owner frees and reuses pages"
 ms=$(stat_sum mirror_sessions)
