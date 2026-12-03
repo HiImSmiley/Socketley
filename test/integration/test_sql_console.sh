@@ -133,6 +133,20 @@ for i in $(seq 1 50); do
 done
 ok "$([ "${c1:-0}" -gt "${c0:-0}" ] && echo yes || echo "no ($c0 -> $c1)")" "yes" "checkpoint runs one on postgres"
 
+# A statement prepared once and run in transactions of its own counts under its own text, not under the BEGIN before it.
+"$PY" - "$P" <<'PY' > "$T/prep.out" 2>&1
+import sys, psycopg
+c = psycopg.connect(f"host=127.0.0.1 port={sys.argv[1]} user=app password=app-pw dbname=postgres sslmode=disable")
+for i in range(10):
+    with c.transaction():
+        c.execute("SELECT v FROM lk WHERE id = %s", (1,), prepare=True).fetchall()
+print("ran", flush=True)
+PY
+grep -q Traceback "$T/prep.out" && tail -4 "$T/prep.out" | sed 's/^/    /'
+TOP=$("$BIN" pc top 100 2>&1)
+ok "$(awk -F'\t' '$NF ~ /^select v from lk where id = \$1$/ {print $2}' <<<"$TOP")" "10" \
+   "a prepared statement run ten times after a BEGIN each counts ten calls under its own text"
+
 STATS=$("$BIN" stats pc 2>&1)
 for f in clients signed_in queries kills; do
     ok "$(grep -c "^$f:" <<<"$STATS" | awk '{print ($1 > 0) ? "yes" : "no"}')" "yes" "stats carries $f"

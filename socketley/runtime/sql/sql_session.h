@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 #include "db_session.h"
 #include "../../shared/sql/pg_server.h"
@@ -99,12 +100,23 @@ private:
     bool judged(std::string_view text, pg::sql_error& refusal);
     pg::result_sink& begin(std::string_view text, pg::result_sink& sink);
 
+    // What judged() decided for a statement's text, kept with each prepared statement and portal made from it.
+    struct verdict_of
+    {
+        uint32_t timeout_ms{0};
+        uint8_t log{0};
+        uint64_t fingerprint{0};
+        std::string normalized;
+    };
+
     sql_run& m_run;
     session_who m_who;
     uint32_t m_timeout_ms{0};
     uint8_t m_log{0};
     uint64_t m_fingerprint{0};
     std::string m_normalized;
+    std::unordered_map<std::string, verdict_of> m_prepared;
+    std::unordered_map<std::string, verdict_of> m_portals;
     measure m_measure;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::shared_ptr<db::db_engine> m_engine;

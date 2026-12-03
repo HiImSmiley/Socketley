@@ -176,7 +176,16 @@ bool sql_session::prepare(std::string_view name, std::string_view sql, std::span
     if (!judged(sql, err))
         return false;
     m_engine->mirror_refresh();
-    return m_db->prepare(name, sql, types, out, err);
+    if (!m_db->prepare(name, sql, types, out, err))
+        return false;
+    // A name SQL's DEALLOCATE dropped leaves its entry here: past 1024, those whose statement is gone go.
+    if (m_prepared.size() >= 1024)
+    {
+        pg::statement_shape shape;
+        std::erase_if(m_prepared, [&](const auto& kv) { return !m_db->statement(kv.first, shape); });
+    }
+    m_prepared[std::string(name)] = verdict_of{m_timeout_ms, m_log, m_fingerprint, m_normalized};
+    return true;
 }
 
 bool sql_session::statement(std::string_view name, pg::statement_shape& out)
@@ -187,7 +196,13 @@ bool sql_session::statement(std::string_view name, pg::statement_shape& out)
 bool sql_session::bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
                        pg::sql_error& err)
 {
-    return m_db->bind(portal, statement, params, err);
+    if (!m_db->bind(portal, statement, params, err))
+        return false;
+    if (const auto it = m_prepared.find(std::string(statement)); it != m_prepared.end())
+        m_portals[std::string(portal)] = it->second;
+    else
+        m_portals.erase(std::string(portal));
+    return true;
 }
 
 bool sql_session::portal(std::string_view name, pg::statement_shape& out)
@@ -198,16 +213,28 @@ bool sql_session::portal(std::string_view name, pg::statement_shape& out)
 void sql_session::execute(std::string_view portal, uint32_t max_rows, pg::result_sink& sink)
 {
     m_engine->mirror_refresh();
+    // The statement's own verdict: the last text judged may be another's, as a BEGIN between Parse and Execute.
+    if (const auto it = m_portals.find(std::string(portal)); it != m_portals.end())
+    {
+        m_timeout_ms = it->second.timeout_ms;
+        m_log = it->second.log;
+        m_fingerprint = it->second.fingerprint;
+        m_normalized = it->second.normalized;
+    }
     m_db->execute(portal, max_rows, begin({}, sink));
 }
 
 void sql_session::close(char kind, std::string_view name)
 {
     m_db->close(kind, name);
+    (kind == 'S' ? m_prepared : m_portals).erase(std::string(name));
 }
 
 void sql_session::sync()
 {
+    // Portals end with their transaction.
+    if (m_db->tx_status() == 'I')
+        m_portals.clear();
     m_db->sync();
 }
 
