@@ -36857,11 +36857,16 @@ The runtime folds the strict calls, IN lists and NULL constants as Postgres
 does, and AND, OR, CASE and IN stop at the first part that decides; any other
 subexpression is computed per row as written, so an error in it (22003, 22012)
 can end a statement for which Postgres answers no row.
-The other way round, Postgres computes a constant subexpression once while it
-plans, even in a CASE branch or COALESCE argument no row reaches, and so ends
-with its error (22003, 22012) where the runtime, which computes such a part
-only when a row needs it, answers.
+A subexpression of constants alone is computed while the statement is planned,
+as Postgres' eval_const_expressions does, so SELECT 1/0 FROM t ends with 22012
+even when t has no rows; a CASE branch after a constant true test and a
+COALESCE argument after a non\-NULL constant are not computed.
 Postgres does not promise an order of evaluation either.
+.IP \(bu 2
+EXPLAIN ANALYZE gives each node's actual time, rows and loops, "Rows Removed
+by Filter" and the planning and execution times as Postgres 18 prints them;
+there are no Buffers lines (BUFFERS, WAL, MEMORY, SETTINGS and SERIALIZE are
+taken and add nothing) and no "Rows Removed by Join Filter".
 .SS WebSocket and other protocol upgrades
 A proxy in
 .B http
