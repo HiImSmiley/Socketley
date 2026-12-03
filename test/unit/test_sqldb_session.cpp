@@ -1471,3 +1471,15 @@ TEST_CASE("an IN list compares an item that reads the row only where the items b
     a = f.run(s, "SELECT a, a IN (0, 2, a+1), a NOT IN (a-1, 7) FROM t ORDER BY a");
     CHECK_MESSAGE((a.rows == rows{{"0", "t", "t"}, {"1", "f", "t"}, {"2", "t", "t"}, {"<null>", "<null>", "<null>"}}), a.detail);
 }
+
+TEST_CASE("regclass and regtype cast to text are the names regclassout and regtypeout give, not the numbers")
+{
+    // pg_typeof(x)::text is how Django and SQLAlchemy ask for a type's name; here it was the oid.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE ad (x int)").state.empty());
+    CHECK(f.run(s, "SELECT 'ad'::regclass::text, 'pg_class'::regclass::varchar, pg_typeof(now())::text, "
+                   "pg_typeof(1)::text || '!'").rows == rows{{"ad", "pg_class", "timestamp with time zone", "integer!"}});
+}
+

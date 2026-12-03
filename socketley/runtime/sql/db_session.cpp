@@ -59,6 +59,20 @@ std::string relation_name(const catalog_view& cat, oid id, std::string number, c
     return (sc ? quote_identifier(sc->name) + "." : std::string()) + quote_identifier(name);
 }
 
+// regclassout and regtypeout: a value of either as the client reads it, given its number as text.
+std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const std::vector<std::string>& path)
+{
+    const auto id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
+    if (t == types::regclass && cat)
+        return relation_name(*cat, id, std::move(s), path);
+    if (t != types::regtype)
+        return s;
+    // regtypeout: format_type's name of a type there is, else the number.
+    if (const enum_desc* en = cat ? cat->enum_type(id) : nullptr)
+        return en->name;
+    return type_of(id) ? format_type(id, -1) : s;
+}
+
 // The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
 const std::map<std::string, std::string>& default_gucs()
 {
@@ -250,20 +264,7 @@ struct row_out final : sink
                 {
                     std::string s;
                     to_text(b.cols[c].type, b.cols[c].values[r], s, tz);
-                    if (b.cols[c].type.oid == types::regclass && cat)
-                    {
-                        const oid id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
-                        s = relation_name(*cat, id, std::move(s), path);
-                    }
-                    else if (b.cols[c].type.oid == types::regtype)
-                    {
-                        // regtypeout: format_type's name of a type there is, else the number.
-                        const auto id = static_cast<type_oid>(std::strtoul(s.c_str(), nullptr, 10));
-                        if (const enum_desc* en = cat ? cat->enum_type(id) : nullptr)
-                            s = en->name;
-                        else if (type_of(id))
-                            s = format_type(id, -1);
-                    }
+                    s = reg_name(b.cols[c].type.oid, std::move(s), cat, path);
                     row[c] = std::move(s);
                 }
             if (full())
@@ -841,6 +842,12 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
                               std::optional<std::string>& out, db_error& err)
 {
     auto cat = catalog_for_statement();
+    if (name == "regclassout" || name == "regtypeout")
+    {
+        if (!args.empty() && args[0])
+            out = reg_name(name == "regclassout" ? types::regclass : types::regtype, *args[0], cat.get(), system().search_path);
+        return true;
+    }
     return db::catalog_call(name, args, *cat, system(), out, err);
 }
 

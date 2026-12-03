@@ -36,6 +36,27 @@ bool host_call(eval_context& cx, std::string_view name, type_oid result, A a, N 
 #define CATALOG_FN(id, nm, res)                                                                                        \
     ROW_FN(id) { return host_call(cx, nm, res, a, n, o, on, e); }
 
+// regclass and regtype to text: the name regclassout and regtypeout give, which the session's catalog knows.
+template <type_oid FROM>
+ROW_FN(reg_to_text)
+{
+    if (!cx.host)
+    {
+        e = err("0A000", "this cast needs a session");
+        return false;
+    }
+    std::vector<std::optional<std::string>> args(1);
+    std::string s;
+    to_text({FROM, -1}, a[0], s, cx.tz);
+    args[0] = std::move(s);
+    (void)n;
+    std::optional<std::string> out;
+    if (!cx.host->catalog_call(FROM == types::regclass ? "regclassout" : "regtypeout", args, out, e))
+        return false;
+    on = false;
+    return from_text({types::text, -1}, out ? *out : *args[0], *cx.out, o, e, cx.tz);
+}
+
 using namespace types;
 CATALOG_FN(f_current_schemas, "current_schemas", name_array)
 CATALOG_FN(f_current_schema, "current_schema", name)
@@ -139,6 +160,11 @@ void register_catalog(registry& g)
     // setval(pg_get_serial_sequence(...), n): text reaches regclass implicitly, as Postgres' text_regclass cast.
     add_cast(g, text, regclass, cast_context::implicit, f_text_regclass);
     add_cast(g, varchar, regclass, cast_context::implicit, f_text_regclass);
+    for (const type_oid to : {text, varchar})
+    {
+        add_cast(g, regclass, to, cast_context::assignment, reg_to_text<regclass>);
+        add_cast(g, regtype, to, cast_context::assignment, reg_to_text<regtype>);
+    }
     add_fn(g, "to_regnamespace", {text}, oid, f_to_regnamespace, true, S);
     add_fn(g, "to_regrole", {text}, oid, f_to_regrole, true, S);
     add_fn(g, "pg_get_expr", {text, oid}, text, f_get_expr, true, S);
