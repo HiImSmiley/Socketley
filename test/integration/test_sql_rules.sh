@@ -3,11 +3,11 @@
 # Integration test: `--rules` of the sql runtime (sqldb_P61 9.3) -- refuse by regex, kind and table with 42501 and the
 # rule's text before the engine sees the statement, the first matching rule winning, the file read again on change, a
 # broken file leaving the old rules in force with `stats` saying why, and the built-in profile strict.  A statement no
-# rule refuses reaches the engine, which answers 0A000 until the storage lands.  Skipped without psql.
+# rule refuses reaches the engine and gets its answer.  Skipped without psql.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
-#   * a refused statement reaching the engine (0A000 instead of 42501) or refused with another SQLSTATE or text
+#   * a refused statement reaching the engine (its answer instead of 42501) or refused with another SQLSTATE or text
 #   * a refusal matching too much: the same table's SELECT, another table's DELETE, a statement of another kind
 #   * a later rule winning over an earlier one that matches
 #   * a changed file not read again, or a broken one replacing good rules with none
@@ -64,8 +64,8 @@ sqlstate() { sed -n 's/.*ERROR: *\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$1"; }
 R=$(e "$P" "DELETE FROM audit WHERE a = 1")
 ok "$(sqlstate "$R")" "42501" "a DELETE FROM audit is refused with 42501"
 case "$R" in *"audit is append-only"*) ok text text "with the rule's own text";; *) ok "$R" "audit is append-only" "the rule's text";; esac
-ok "$(sqlstate "$(e "$P" "SELECT count(*) FROM audit")")" "0A000" "a SELECT of the same table reaches the engine"
-ok "$(sqlstate "$(e "$P" "DELETE FROM notes WHERE a = 1")")" "0A000" "a DELETE of notes reaches the engine: its table rule matches first"
+ok "$(sqlstate "$(e "$P" "SELECT count(*) FROM audit")")" "42P01" "a SELECT of the same table reaches the engine, which has no such table"
+ok "$(sqlstate "$(e "$P" "DELETE FROM notes WHERE a = 1")")" "42P01" "a DELETE of notes reaches the engine: its table rule matches first"
 ok "$(sqlstate "$(e "$P" "CREATE TABLE made (a int)")")" "42501" "kind ddl: CREATE TABLE refused"
 ok "$(sqlstate "$(e "$P" "SELECT * FROM secret")")" "42501" "table secret: a SELECT of it refused"
 # a prepared statement is judged at Parse
@@ -86,8 +86,8 @@ PY
 
 # read again on change; a broken file keeps the old rules
 sed -i '/kind      ddl/d' "$T/rules"
-for _ in $(seq 1 50); do [ "$(sqlstate "$(e "$P" "CREATE TABLE made (a int)")")" = 0A000 ] && break; sleep 0.2; done
-ok "$(sqlstate "$(e "$P" "CREATE TABLE made (a int)")")" "0A000" "the changed file is read again: CREATE TABLE now reaches the engine"
+for _ in $(seq 1 50); do [ "$(sqlstate "$(e "$P" "CREATE TABLE made (a int)")")" != 42501 ] && break; sleep 0.2; done
+ok "$(e "$P" "SELECT count(*) FROM made")" "0" "the changed file is read again: CREATE TABLE now reaches the engine"
 printf 'regex  (unclosed  refuse\nnonsense line here\n' >> "$T/rules"
 sleep 2
 ok "$(sqlstate "$(e "$P" "DELETE FROM audit WHERE a = 2")")" "42501" "a broken file leaves the old rules in force"
@@ -100,8 +100,8 @@ for st in "SELECT 1; SELECT 2" "COPY notes TO '/tmp/skl-strict-$$'" "SELECT pg_r
     R=$(e "$PS" "$st")
     ok "$(sqlstate "$R"):$(grep -c strict <<<"$R")" "42501:1" "profile strict refuses, naming the profile: $st"
 done
-ok "$(sqlstate "$(e "$PN" "SELECT 1; SELECT 2")")" "0A000" "without the profile a multi-statement query reaches the engine"
-ok "$(sqlstate "$(e "$PS" "SELECT 'plain'")")" "0A000" "and strict lets an ordinary statement through"
+ok "$(e "$PN" "SELECT 1; SELECT 2")" "1" "without the profile a multi-statement query reaches the engine"
+ok "$(e "$PS" "SELECT 'plain'")" "plain" "and strict lets an ordinary statement through"
 
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ]
