@@ -211,6 +211,17 @@ struct role_desc
     std::vector<member> members;
 };
 
+// A database of the runtime, a row of socketley_global's catalog (plan 8.1): pg_database's columns we keep.
+struct database_desc
+{
+    oid id{0};
+    std::string name, owner;
+    int32_t encoding{6};                    // UTF8, the one there is
+    std::string collate{"C"}, ctype{"C"};
+    bool is_template{false}, allow_connections{true};
+    int32_t connection_limit{-1};
+};
+
 // The descriptors of one catalog state, built once and shared by every statement that reads that state.
 class catalog_view
 {
@@ -239,6 +250,9 @@ public:
     const std::vector<schema_desc>& schemas() const { return m_schemas; }
     const std::vector<std::shared_ptr<const relation_desc>>& relations() const { return m_relations; }
     const std::vector<enum_desc>& enums() const { return m_enums; }
+    // socketley_global's: the runtime's databases.
+    const std::vector<database_desc>& databases() const { return m_databases; }
+    const database_desc* database(std::string_view name) const;
     oid next_oid() const { return m_next_oid; }
 
 private:
@@ -250,6 +264,7 @@ private:
     std::vector<comment_desc> m_comments;
     std::vector<privilege_desc> m_privileges;
     std::vector<role_desc> m_roles;
+    std::vector<database_desc> m_databases;
     std::unordered_map<oid, table_stats> m_stats;
     std::unordered_map<oid, size_t> m_by_oid;
     std::unordered_map<tree_id, size_t> m_by_tree;
@@ -297,6 +312,8 @@ public:
     static void drop_privilege(oid object, const std::string& grantee, std::vector<catalog_change>& out);
     static void put_role(const role_desc& d, std::vector<catalog_change>& out);
     static void drop_role(const role_desc& d, std::vector<catalog_change>& out);
+    static void put_database(const database_desc& d, std::vector<catalog_change>& out);
+    static void drop_database(oid id, std::vector<catalog_change>& out);
     // ANALYZE's figures of a relation; rows < 0 deletes them.
     static void put_statistics(oid relation, const table_stats& d, std::vector<catalog_change>& out);
     // A view of `base` with `changes` applied: what a transaction's later statements see of its own DDL.

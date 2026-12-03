@@ -36,7 +36,7 @@ ok "$?" 0 "a runtime with --dir starts"
 cat > "$T/drive.py" <<'PY'
 import sys, time, psycopg
 port, phase = int(sys.argv[1]), sys.argv[2]
-dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=app sslmode=disable"
+dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=postgres sslmode=disable"
 def connect():
     for _ in range(100):
         try:

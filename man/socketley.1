@@ -27894,7 +27894,7 @@ with SQLSTATE 0A000 rather than run as something weaker.
 socketley sql passwd /etc/socketley/pg.users alice
 socketley create sql pg \-\-users /etc/socketley/pg.users \e
     \-\-listen unix:/run/socketley \-s
-psql "host=127.0.0.1 port=5432 dbname=app user=alice"
+psql "host=127.0.0.1 port=5432 dbname=postgres user=alice"
 .RE
 .fi
 .PP

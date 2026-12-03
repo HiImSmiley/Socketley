@@ -161,6 +161,25 @@ void db_engine::read_catalog()
         f();
 }
 
+void db_engine::write_catalog(std::vector<catalog_change> changes, std::function<void(db_error)> done)
+{
+    auto t = m_txns->begin(0, txn_options{});
+    db_error e = t->statement_begin();
+    for (const catalog_change& c : changes)
+        if (e.sqlstate.empty())
+            e = c.row ? t->put(catalog_tree, c.key, *c.row) : t->erase(catalog_tree, c.key);
+    if (!e.sqlstate.empty())
+    {
+        t->rollback();
+        return done(e);
+    }
+    t->commit([this, t, done = std::move(done)](db_error e, uint64_t) mutable {
+        if (!e.sqlstate.empty() || t->rolled_back())
+            return done(e.sqlstate.empty() ? db_error{"40001", "the catalog change did not commit"} : e);
+        catalog_changed([done = std::move(done)] { done({}); });
+    });
+}
+
 void db_engine::catalog_changed(std::function<void()> done)
 {
     m_after_read.push_back(std::move(done));

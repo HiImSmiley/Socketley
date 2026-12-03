@@ -83,6 +83,9 @@ public:
     std::shared_ptr<const catalog_view> catalog_now() const { return m_view; }
     // A commit changed the catalog: it is read again, `done` once it is.
     void catalog_changed(std::function<void()> done);
+    // Catalog rows written by a transaction of their own (socketley_global's databases), the catalog read again
+    // before `done`.
+    void write_catalog(std::vector<catalog_change> changes, std::function<void(db_error)> done);
 
     disk_store& store() { return *m_store; }
     lock_manager& locks() { return *m_locks; }

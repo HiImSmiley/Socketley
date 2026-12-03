@@ -44,7 +44,7 @@ daemon_start "$BIN"
 ok "$?" 0 "a two-shard runtime starts"
 sql_ready "$P" || { echo "  FAIL: the runtime never answered"; exit 1; }
 
-q() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq "host=127.0.0.1 port=$P user=app dbname=app sslmode=disable" -c "$1" 2>&1; }
+q() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" -c "$1" 2>&1; }
 adm() { PGPASSWORD=app-pw timeout 10 "$(pg_bin)/psql" -X -A -F '|' -P footer=off "host=127.0.0.1 port=$P user=app dbname=socketley sslmode=disable" -c "$1" 2>&1; }
 
 # 40 connections (so both shards serve some), each one statement of one shape with another literal
@@ -67,7 +67,7 @@ ok "$(adm "SELECT 1" | grep -c "$SQL_NO_TABLES")" "0" "a console statement never
 python3 - "$P" "$BIN" <<'PY' > "$T/kill.out" 2>&1
 import subprocess, sys, time, psycopg
 port, bin_ = int(sys.argv[1]), sys.argv[2]
-dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=app sslmode=disable"
+dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=postgres sslmode=disable"
 a = psycopg.connect(dsn + " application_name=victim", autocommit=True)
 b = psycopg.connect(dsn + " application_name=bystander", autocommit=True)
 out = subprocess.run([bin_, "pc", "sessions"], capture_output=True, text=True).stdout

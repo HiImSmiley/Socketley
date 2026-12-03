@@ -350,7 +350,9 @@ void wal::start_sync(std::function<void(bool)> done)
         done(ok);
         return;
     }
-    if (!m_io->sync(m_fd, true, [this, upto, gen, done](int64_t res) {
+    if (!m_io->sync(m_fd, true, [this, upto, gen, done, alive = std::weak_ptr<bool>(m_alive)](int64_t res) {
+            if (!alive.lock())
+                return;
             // A segment since rotated was synced whole before the next one began: what this sync covers is durable.
             if (gen != m_gen)
                 return done(true);

@@ -62,25 +62,25 @@ sql_ready "$PTLS" || { echo "  FAIL: the TLS runtime never answered"; exit 1; }
 c() { sql_in "$(PGCONNECT_TIMEOUT=5 timeout 20 "$(pg_bin)/psql" -XAtq "$1" -c "${2:-SELECT current_user}" 2>&1)"; }
 
 # ── SCRAM ──────────────────────────────────────────────────────────────────
-ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=app sslmode=disable require_auth=scram-sha-256")" "in" \
+ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=postgres sslmode=disable require_auth=scram-sha-256")" "in" \
    "SCRAM-SHA-256 with the right password"
-R=$(PGPASSWORD=nope c "host=$H port=$P user=app dbname=app sslmode=disable")
+R=$(PGPASSWORD=nope c "host=$H port=$P user=app dbname=postgres sslmode=disable")
 case "$R" in *"password authentication failed"*) ok refused refused "a wrong password is refused";;
              *) ok "$R" "password authentication failed" "a wrong password";; esac
-R=$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=app sslmode=disable require_auth=md5")
+R=$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=postgres sslmode=disable require_auth=md5")
 case "$R" in *"server requested SASL authentication"*|*"authentication method requirement"*) ok scram-only scram-only "md5 is never offered";;
              *) ok "$R" "libpq refuses: the server asked for SASL" "md5 never offered";; esac
-R=$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=app sslmode=disable require_auth=password")
+R=$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=postgres sslmode=disable require_auth=password")
 case "$R" in *"server requested SASL authentication"*|*"authentication method requirement"*) ok scram-only scram-only "a cleartext password is never asked for over plain TCP";;
              *) ok "$R" "libpq refuses: the server asked for SASL" "cleartext never asked for";; esac
 
 # ── TLS and channel binding ────────────────────────────────────────────────
-ok "$(PGPASSWORD=app-pw c "host=127.0.0.1 port=$PTLS user=app dbname=app sslmode=require channel_binding=require" \
+ok "$(PGPASSWORD=app-pw c "host=127.0.0.1 port=$PTLS user=app dbname=postgres sslmode=require channel_binding=require" \
       "SELECT 'bound'")" "in" "SCRAM-SHA-256-PLUS over TLS (channel_binding=require)"
-ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=app sslmode=verify-full sslrootcert=$T/cert.pem" \
+ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=postgres sslmode=verify-full sslrootcert=$T/cert.pem" \
       "SELECT 'verified'")" "in" "the certificate verifies with sslmode=verify-full"
 if [ "$("$(pg_bin)/pg_config" --version 2>/dev/null | grep -oE '[0-9]+' | head -1)" -ge 17 ] 2>/dev/null; then
-    ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=app sslmode=verify-full sslrootcert=$T/cert.pem sslnegotiation=direct" \
+    ok "$(PGPASSWORD=app-pw c "host=localhost port=$PTLS user=app dbname=postgres sslmode=verify-full sslrootcert=$T/cert.pem sslnegotiation=direct" \
           "SELECT 'direct'")" "in" "direct TLS with ALPN postgresql (sslnegotiation=direct)"
 fi
 
@@ -133,7 +133,7 @@ grep -q Traceback "$T/raw.out" && tail -4 "$T/raw.out" | sed 's/^/    /'
 
 # ── protocol 3.2 ───────────────────────────────────────────────────────────
 if [ "$(python3 -c 'import psycopg; print(psycopg.pq.version())')" -ge 180000 ] 2>/dev/null; then
-    ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=app sslmode=disable max_protocol_version=3.2" "SELECT 'v32'")" \
+    ok "$(PGPASSWORD=app-pw c "host=$H port=$P user=app dbname=postgres sslmode=disable max_protocol_version=3.2" "SELECT 'v32'")" \
        "in" "protocol 3.2 (max_protocol_version=3.2) is served"
 fi
 

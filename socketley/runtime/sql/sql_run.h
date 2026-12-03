@@ -4,7 +4,9 @@
 // the accounts, the rules, the Lua hooks, the statistics, the verbs and socketley.sql's calls are here.
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -81,7 +83,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io
                                                pg::sql_error& refusal);
 };
 
-class sql_run : public io_handler
+class sql_run : public io_handler, public db::cluster_host
 {
 public:
     sql_run(sql_instance& owner, event_loop& loop);
@@ -110,10 +112,19 @@ public:
     sql_lua& lua() { return m_lua; }
     stmt_stats& statements() { return m_stmts; }
     sql_instance& owner() { return m_owner; }
-    // The database the sessions run their statements on.
-    db::db_engine& engine() { return *m_db; }
-    bool engine_ready() const { return m_db && m_db->ready(); }
+    // The engine roles live in until socketley_global holds them: postgres' (null before it is open).
+    db::db_engine* role_engine() const;
+    bool engine_ready() const { return role_engine() && role_engine()->ready(); }
+    db::db_engine& engine() const { return *role_engine(); }
     const user_table& users() const { return m_users; }
+    // The engine of database `name` for a session, which keeps it open; null with `refusal` (3D000 for one that does
+    // not exist, 55000 for one that takes no connections, 53300 past its limit, which a superuser may pass).
+    std::shared_ptr<db::db_engine> engine_of(std::string_view name, bool superuser, pg::sql_error& refusal);
+    // db::cluster_host: socketley_global's view, CREATE and DROP DATABASE.
+    std::shared_ptr<const db::catalog_view> global_view() const override;
+    void create_database(db::database_desc d, std::function<void(db::db_error)> done) override;
+    void drop_database(const std::string& name, bool force, uint32_t pid,
+                       std::function<void(db::db_error)> done) override;
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
@@ -149,6 +160,23 @@ private:
     void refresh_files();
     bool load_users(std::string& why);
     void next_call_step(core_call& c);
+    // An engine on the runtime's ring and timers, opened and recovered.
+    bool open_engine(db::db_engine& e, const db::engine_options& o, std::string& why);
+    // Database `d`'s engine at <dir>/db/<oid>, made on first open; its files go when it is dropped and let go.
+    std::shared_ptr<db::db_engine> open_database(const db::database_desc& d, std::string& why);
+    // socketley_global's catalog is read: the first start's databases written, every database opened, clients taken.
+    void databases_ready();
+    template <class F>
+    void each_engine(F f) const
+    {
+        if (m_global)
+            f(*m_global);
+        for (auto& [name, e] : m_dbs)
+            f(*e);
+    }
+    // One look at who else uses the database DROP DATABASE is to remove, which waits for them as Postgres does.
+    void drop_attempt(const std::string& name, bool force, uint32_t pid, int tries,
+                      std::function<void(db::db_error)> done);
     void answer_call(core_call& c, std::string reply);
 
     sql_instance& m_owner;
@@ -174,7 +202,22 @@ private:
     clock::time_point m_next_refresh{};
     stmt_stats m_stmts;
     sql_lua m_lua;
-    std::unique_ptr<db::db_engine> m_db;
+    // The runtime's databases (plan 8.1/8.2): socketley_global's engine holds their rows, each has an engine.
+    db::engine_options m_eo;                    // what each database's engine opens with, its directory aside
+    std::unique_ptr<db::db_engine> m_global;
+    std::map<std::string, std::shared_ptr<db::db_engine>, std::less<>> m_dbs;   // by name
+    std::map<std::string, std::shared_ptr<bool>, std::less<>> m_dropped;        // an open database's dropped flag
+    // Engines their last session let go, freed on the next loop turn rather than inside one of their own callbacks.
+    struct retired_db
+    {
+        std::unique_ptr<db::db_engine> e;
+        std::string dir;
+        std::shared_ptr<bool> dropped;
+    };
+    std::shared_ptr<std::vector<retired_db>> m_retired{std::make_shared<std::vector<retired_db>>()};
+    void free_retired();
+    std::set<std::string, std::less<>> m_making;  // names CREATE DATABASE is making
+    bool m_accepting{false};
 
     io_request m_tick_req{};
     // The database's timers (pg_sleep): each a timeout on the ring with what runs when it ends.

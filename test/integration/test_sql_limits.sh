@@ -37,7 +37,7 @@ port, host, phase = int(sys.argv[1]), sys.argv[2], sys.argv[3]
 def connect(h=host, user="whoever"):
     for _ in range(100):
         try:
-            return psycopg.connect(f"host={h} port={port} user={user} dbname=app sslmode=disable connect_timeout=3",
+            return psycopg.connect(f"host={h} port={port} user={user} dbname=postgres sslmode=disable connect_timeout=3",
                                    autocommit=True)
         except psycopg.OperationalError as e:
             last = e
@@ -58,7 +58,7 @@ if phase == "anon":
     out("user", c.execute("SELECT current_user").fetchone()[0])
     out("super", c.execute("SHOW is_superuser").fetchone()[0])
     try:
-        psycopg.connect(f"host={sys.argv[4]} port={port} user=whoever dbname=app sslmode=disable connect_timeout=3")
+        psycopg.connect(f"host={sys.argv[4]} port={port} user=whoever dbname=postgres sslmode=disable connect_timeout=3")
         out("remote", "in")
     except psycopg.OperationalError as e:
         out("remote", "refused" if "authentication failed" in str(e) or "password" in str(e) else str(e)[:80])

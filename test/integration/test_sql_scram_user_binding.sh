@@ -65,7 +65,7 @@ def read(s):
 def signin(startup_user, n_user, password):
     """Answers the session_authorization the session reports, or 'refused <SQLSTATE>'."""
     s = socket.create_connection(("127.0.0.1", port)); s.settimeout(10)
-    body = struct.pack("!I", 196608) + b"user\0" + startup_user.encode() + b"\0database\0app\0\0"
+    body = struct.pack("!I", 196608) + b"user\0" + startup_user.encode() + b"\0database\0postgres\0\0"
     s.sendall(struct.pack("!I", len(body) + 4) + body)
     t, b = read(s)
     if t == b"E": return "refused " + err(b)

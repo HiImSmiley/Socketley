@@ -7,6 +7,7 @@
 // (four at most) or unlinked.
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -80,6 +81,7 @@ private:
     uint64_t m_flushed{0};    // the LSN the file holds, which a sync begun now covers
     uint64_t m_durable{0};
     uint64_t m_gen{0};
+    std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};   // a sync in flight outlives a dropped database's log
     bool m_lazy{false}, m_broken{false};
     std::string m_error;
     persist::group_sync m_sync{[this](std::function<void(bool)> done) { start_sync(std::move(done)); }};

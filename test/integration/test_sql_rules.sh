@@ -58,7 +58,7 @@ sql_ready "$P" && sql_ready "$PS" && sql_ready "$PN" || { echo "  FAIL: a runtim
 
 # the error's SQLSTATE and message, one line
 e() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -v VERBOSITY=verbose \
-        "host=127.0.0.1 port=$1 user=app dbname=app sslmode=disable" -c "$2" 2>&1 | head -1; }
+        "host=127.0.0.1 port=$1 user=app dbname=postgres sslmode=disable" -c "$2" 2>&1 | head -1; }
 sqlstate() { sed -n 's/.*ERROR: *\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$1"; }
 
 R=$(e "$P" "DELETE FROM audit WHERE a = 1")
@@ -75,7 +75,7 @@ try:
     import psycopg
 except ImportError:
     print("skip"); sys.exit(0)
-c = psycopg.connect(f"host=127.0.0.1 port={sys.argv[1]} user=app password=app-pw dbname=app sslmode=disable", autocommit=True)
+c = psycopg.connect(f"host=127.0.0.1 port={sys.argv[1]} user=app password=app-pw dbname=postgres sslmode=disable", autocommit=True)
 try:
     c.execute("SELECT * FROM secret WHERE a = %s", (1,), prepare=True)
 except psycopg.Error as e:

@@ -4215,6 +4215,34 @@ private:
             fail();
         if (kw("index") || kw("unique"))
             return create_index(at0);
+        if (accept("database"))
+        {
+            auto s = mk<create_database_statement>(at0);
+            s->name = col_id();
+            accept("with");
+            while (peek() && (peek()->k == tk::word || peek()->k == tk::ident))
+            {
+                option o;
+                o.loc = peek()->off;
+                o.name = col_label();
+                if (o.name == "connection")
+                {
+                    expect("limit");
+                    o.name = "connection_limit";
+                }
+                accept_op("=");
+                option_value(o, false);
+                if (o.k == option::kind::none)
+                {
+                    if (!peek() || (peek()->k != tk::word && peek()->k != tk::ident))
+                        fail();
+                    o.k = option::kind::word;
+                    o.value = m_v[m_p++];
+                }
+                s->options.push_back(std::move(o));
+            }
+            return s;
+        }
         if (accept("schema"))
         {
             auto s = mk<create_schema_statement>(at0);
@@ -4661,7 +4689,7 @@ private:
         auto s = mk<drop_statement>(here());
         expect("drop");
         static constexpr std::string_view plain[] = {"table", "sequence", "view", "index", "schema", "type",
-                                                     "domain", "extension", "collation"};
+                                                     "domain", "extension", "collation", "database"};
         if (accept2("materialized", "view"))
             s->object = "materialized view";
         else if (accept2("foreign", "table"))
@@ -4676,6 +4704,22 @@ private:
         if (s->object == "index")
             s->concurrently = accept("concurrently");
         s->if_exists = if_exists();
+        if (s->object == "database")
+        {
+            // One name, then [WITH] ( FORCE [, ...] ).
+            s->names.push_back(qname{{col_id()}});
+            if (accept("with") || at(tk::lparen))
+            {
+                expect(tk::lparen);
+                do
+                {
+                    expect("force");
+                    s->force = true;
+                } while (accept(tk::comma));
+                expect(tk::rparen);
+            }
+            return s;
+        }
         do
             s->names.push_back(any_name());
         while (accept(tk::comma));

@@ -30,7 +30,7 @@ chmod 600 "$T/users"
 daemon_start "$BIN"
 "$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
 for _ in $(seq 100); do
-    PGPASSWORD=app-pw "$PSQL" -X -q -c 'SELECT 1' "host=127.0.0.1 port=$P user=app dbname=app sslmode=disable" >/dev/null 2>&1 && break
+    PGPASSWORD=app-pw "$PSQL" -X -q -c 'SELECT 1' "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" >/dev/null 2>&1 && break
     sleep 0.1
 done
 
@@ -38,7 +38,7 @@ done
 # postgres_verbose given as an option).
 check() {
     local mode=$1 sql=$2 want=$3 got
-    local conn="host=127.0.0.1 port=$P user=app dbname=app sslmode=disable"
+    local conn="host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable"
     if [ "$mode" = pg ]; then
         got=$(PGPASSWORD=app-pw PGDATESTYLE='Postgres, MDY' PGTZ=PST8PDT PGOPTIONS='-c intervalstyle=postgres_verbose' \
               timeout 30 "$PSQL" -X -q -c "$sql" "$conn" 2>&1)
@@ -56,7 +56,7 @@ check() {
 # The same with `data` on psql's stdin and each statement its own -c, as a COPY FROM STDIN needs.
 check_in() {
     local mode=$1 data=$2 want=$3 got; shift 3
-    local conn="host=127.0.0.1 port=$P user=app dbname=app sslmode=disable" args=()
+    local conn="host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" args=()
     for c in "$@"; do args+=(-c "$c"); done
     if [ "$mode" = pg ]; then
         got=$(printf '%s' "$data" | PGPASSWORD=app-pw PGDATESTYLE='Postgres, MDY' PGTZ=PST8PDT \
@@ -74,7 +74,7 @@ check_in() {
 
 # Every ptx_ table, view and sequence a check left, so the next one starts clean.
 drop_ptx() {
-    local conn="host=127.0.0.1 port=$P user=app dbname=app sslmode=disable" objs
+    local conn="host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" objs
     objs=$(PGPASSWORD=app-pw "$PSQL" -X -q -At -c "SELECT string_agg(relname, ', ') FROM pg_class WHERE relname LIKE 'ptx\_%' AND relkind IN ('r', 'v')" "$conn" 2>/dev/null)
     [ -n "$objs" ] && PGPASSWORD=app-pw "$PSQL" -X -q -c "DROP VIEW IF EXISTS $(echo "$objs" | tr ',' '\n' | grep -o 'ptx_v[0-9a-z_]*' | paste -sd, -) CASCADE" -c "DROP TABLE IF EXISTS $objs CASCADE" "$conn" >/dev/null 2>&1
     return 0

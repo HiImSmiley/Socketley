@@ -347,11 +347,16 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
             return nullptr;
         }
     }
+    auto engine = run.engine_of(
+        db, run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && local && run.m_owner.get_users_path().empty()),
+        why);
+    if (!engine)
+        return nullptr;
     // CONNECT on the database: PUBLIC holds it until a REVOKE, as in Postgres.
-    if (run.engine_ready() && !run.m_users.is_admin(u))
-        if (auto cat = run.engine().catalog_now())
+    if (engine->ready() && !run.m_users.is_admin(u))
+        if (auto cat = engine->catalog_now())
         {
-            const db::principal p = db::principal_of(*cat, std::string(u), false, &run.engine().accounts());
+            const db::principal p = db::principal_of(*cat, std::string(u), false, &engine->accounts());
             if (!p.superuser && !(db::rights_of(*cat, db::database_acl_oid, db::acl::object::database,
                                                 db::bootstrap_role, p) & db::acl::connect))
             {
@@ -375,7 +380,7 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     // Without --users an anonymous runtime has no accounts to tell admins by: its local sessions are all admins.
     w.admin = run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && local && run.m_owner.get_users_path().empty());
     w.id = number;
-    auto e = std::make_unique<sql_session>(run, std::move(w));
+    auto e = std::make_unique<sql_session>(run, std::move(w), std::move(engine));
     // A notification reaches the protocol's session of this connection while it lives.
     std::weak_ptr<client_link> me = run.shared_of(*this);
     e->database().listen_through(number, [me](const db::notification& n) {
@@ -478,28 +483,43 @@ bool sql_run::start(std::string& why)
         return false;
     if (!m_owner.get_listen_path().empty() && !listen_unix(port, why))
         return false;
-    // The database: its files under --dir, opened and recovered before the first client is taken.
-    db::engine_options eo;
-    eo.dir = m_owner.data_dir();
-    eo.sync_each_commit = m_owner.get_fsync() == "always";
+    // The databases: socketley_global under <dir>/global names them, each under <dir>/db/<oid>; clients are taken
+    // once every one is opened.
+    m_eo.dir = m_owner.data_dir();
+    m_eo.sync_each_commit = m_owner.get_fsync() == "always";
     if (m_owner.get_cache_bytes())
-        eo.cache_bytes = m_owner.get_cache_bytes();
+        m_eo.cache_bytes = m_owner.get_cache_bytes();
     if (m_owner.get_max_tx_bytes())
-        eo.max_tx_bytes = m_owner.get_max_tx_bytes();
-    eo.max_bytes = m_owner.get_max_bytes();
-    eo.temp_dir = eo.dir + "/tmp";
+        m_eo.max_tx_bytes = m_owner.get_max_tx_bytes();
+    m_eo.max_bytes = m_owner.get_max_bytes();
+    m_eo.temp_dir = m_eo.dir + "/tmp";
     std::error_code ec;
-    std::filesystem::create_directories(eo.temp_dir, ec);
+    std::filesystem::create_directories(m_eo.temp_dir, ec);
+    if (!ec)
+        std::filesystem::create_directories(m_eo.dir + "/db", ec);
     if (ec)
     {
-        why = "the database directory " + eo.dir + " could not be made: " + ec.message();
+        why = "the database directory " + m_eo.dir + " could not be made: " + ec.message();
         return false;
     }
-    m_db = std::make_unique<db::db_engine>();
+    db::engine_options go = m_eo;
+    go.dir = m_eo.dir + "/global";
+    go.cache_bytes = 4u << 20;
+    go.max_bytes = 0;
+    m_global = std::make_unique<db::db_engine>();
+    if (!open_engine(*m_global, go, why))
+        return false;
+    m_global->when_ready([this] { databases_ready(); });
+    arm_tick();
+    return true;
+}
+
+bool sql_run::open_engine(db::db_engine& e, const db::engine_options& o, std::string& why)
+{
     std::vector<db::account_role> accounts;
     m_users.each([&](const std::string& name, bool admin) { accounts.push_back({name, admin}); });
-    m_db->set_accounts(std::move(accounts));
-    m_db->set_waker([this] {
+    e.set_accounts(std::move(accounts));
+    e.set_waker([this] {
         if (m_later_armed || m_stopped)
             return;
         m_later_req = io_request{};
@@ -507,26 +527,245 @@ bool sql_run::start(std::string& why)
         m_later_req.type = op_nop;
         m_later_armed = m_loop.submit_nop(&m_later_req);
     });
-    m_db->set_timer([this](uint64_t ms, std::function<void()> f) {
+    // The engine holds the token its timers check, and lets go of it when it closes.
+    auto token = std::make_shared<bool>(true);
+    e.hold(token);
+    e.set_timer([this, alive = std::weak_ptr<bool>(token)](uint64_t ms, std::function<void()> f) {
         auto t = std::make_unique<timer>();
         t->req.owner = this;
         t->req.type = op_timeout;
         t->ts.tv_sec = static_cast<long long>(ms / 1000);
         t->ts.tv_nsec = static_cast<long long>((ms % 1000) * 1000000);
-        t->f = std::move(f);
+        t->f = [alive, f = std::move(f)] {
+            if (alive.lock())
+                f();
+        };
         io_request* key = &t->req;
         if (m_loop.submit_timeout(&t->ts, key))
             m_timers.emplace(key, std::move(t));
         else
             t->f();
     });
-    if (!m_db->open(eo, &m_fio, why))
+    if (!e.open(o, &m_fio, why))
         return false;
     // Temporary schemas a killed run left go first, before any client's session asks for its own.
-    m_db->when_ready([this] { db::drop_leftover_temp_schemas(*m_db); });
-    arm_tick();
-    m_front.start_accepting();
+    e.when_ready([&e] { db::drop_leftover_temp_schemas(e); });
     return true;
+}
+
+std::shared_ptr<db::db_engine> sql_run::open_database(const db::database_desc& d, std::string& why)
+{
+    db::engine_options o = m_eo;
+    o.dir = m_eo.dir + "/db/" + std::to_string(d.id);
+    auto dropped = std::make_shared<bool>(false);
+    std::shared_ptr<db::db_engine> e(new db::db_engine, [g = m_retired, dir = o.dir, dropped](db::db_engine* p) {
+        g->push_back(retired_db{std::unique_ptr<db::db_engine>(p), dir, dropped});
+    });
+    if (!open_engine(*e, o, why))
+    {
+        e->close();
+        return nullptr;
+    }
+    m_dbs[d.name] = e;
+    m_dropped[d.name] = dropped;
+    return e;
+}
+
+void sql_run::free_retired()
+{
+    auto gone = std::move(*m_retired);
+    m_retired->clear();
+    for (retired_db& r : gone)
+    {
+        r.e.reset();
+        std::error_code ec;
+        if (*r.dropped)
+            std::filesystem::remove_all(r.dir, ec);
+    }
+}
+
+void sql_run::databases_ready()
+{
+    if (m_stopped)
+        return;
+    const auto v = m_global->catalog_now();
+    if (v->databases().empty())
+    {
+        // The first start: Postgres' three databases, template0 and template1 as rows alone.
+        std::vector<db::catalog_change> ch;
+        db::database_desc t1;
+        t1.id = 1;
+        t1.name = "template1";
+        t1.owner = "postgres";
+        t1.is_template = true;
+        db::database_desc t0 = t1;
+        t0.id = 4;
+        t0.name = "template0";
+        t0.allow_connections = false;
+        db::database_desc pg = t1;
+        pg.id = 5;
+        pg.name = "postgres";
+        pg.is_template = false;
+        for (const auto* d : {&t1, &t0, &pg})
+            db::catalog::put_database(*d, ch);
+        m_global->write_catalog(std::move(ch), [this](db::db_error e) {
+            if (!e.sqlstate.empty())
+            {
+                LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": the databases could not be written: " +
+                           e.message).c_str());
+                return;
+            }
+            databases_ready();
+        });
+        return;
+    }
+    std::set<std::string> keep;
+    for (const db::database_desc& d : v->databases())
+    {
+        if (d.is_template)
+            continue;
+        keep.insert(std::to_string(d.id));
+        std::string why;
+        if (!m_dbs.count(d.name) && !open_database(d, why))
+            LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + d.name + " did not open: " + why)
+                          .c_str());
+    }
+    // A directory no row names is a database whose DROP or CREATE a stop cut short.
+    std::error_code ec;
+    for (const auto& f : std::filesystem::directory_iterator(m_eo.dir + "/db", ec))
+        if (!keep.count(f.path().filename().string()))
+        {
+            std::error_code rc;
+            std::filesystem::remove_all(f.path(), rc);
+        }
+    m_accepting = true;
+    m_front.start_accepting();
+}
+
+std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool superuser, pg::sql_error& out)
+{
+    if (!m_accepting || m_stopped)
+    {
+        out = refusal("57P03", "the database system is starting up");
+        return nullptr;
+    }
+    if (const auto it = m_dbs.find(name); it != m_dbs.end())
+    {
+        const db::database_desc* d = m_global->catalog_now()->database(name);
+        // The map holds one reference, each session one more.
+        if (d && !superuser && d->connection_limit >= 0 && it->second.use_count() - 1 >= d->connection_limit)
+        {
+            out = refusal("53300", "too many connections for database \"" + std::string(name) + "\"");
+            return nullptr;
+        }
+        if (d && !d->allow_connections)
+        {
+            out = refusal("55000", "database \"" + std::string(name) + "\" is not currently accepting connections");
+            return nullptr;
+        }
+        return it->second;
+    }
+    const db::database_desc* d = m_global->catalog_now()->database(name);
+    if (d && !m_making.count(name))
+        out = refusal("55000", "database \"" + std::string(name) + "\" is not currently accepting connections");
+    else
+        out = refusal("3D000", "database \"" + std::string(name) + "\" does not exist");
+    return nullptr;
+}
+
+db::db_engine* sql_run::role_engine() const
+{
+    const auto it = m_dbs.find("postgres");
+    return it == m_dbs.end() ? nullptr : it->second.get();
+}
+
+std::shared_ptr<const db::catalog_view> sql_run::global_view() const
+{
+    return m_global ? m_global->catalog_now() : nullptr;
+}
+
+void sql_run::create_database(db::database_desc d, std::function<void(db::db_error)> done)
+{
+    const auto v = global_view();
+    if (!v || m_making.count(d.name) || v->database(d.name))
+        return done({"42P04", "database \"" + d.name + "\" already exists"});
+    d.id = m_global->cat().new_oid();
+    std::vector<db::catalog_change> ch;
+    db::catalog::put_database(d, ch);
+    m_making.insert(d.name);
+    m_global->write_catalog(std::move(ch), [this, d, done = std::move(done)](db::db_error e) {
+        m_making.erase(d.name);
+        if (!e.sqlstate.empty())
+            return done(e);
+        std::string why;
+        if (!m_stopped && !d.is_template && !open_database(d, why))
+            return done({"58000", "database \"" + d.name + "\" could not be made: " + why});
+        done({});
+    });
+}
+
+void sql_run::drop_database(const std::string& name, bool force, uint32_t pid, std::function<void(db::db_error)> done)
+{
+    drop_attempt(name, force, pid, 0, std::move(done));
+}
+
+void sql_run::drop_attempt(const std::string& name, bool force, uint32_t pid, int tries,
+                           std::function<void(db::db_error)> done)
+{
+    if (m_stopped)
+        return;
+    const auto v = global_view();
+    const db::database_desc* d = v ? v->database(name) : nullptr;
+    if (!d)
+        return done({"3D000", "database \"" + name + "\" does not exist"});
+    std::vector<client_link*> others;
+    bool asker = false;
+    for (auto& [num, c] : m_clients)
+    {
+        if (c->dead)
+            continue;
+        if (c->number == pid)
+            asker = true;
+        else if (c->exec && c->database == name)
+            others.push_back(c.get());
+    }
+    if (!others.empty())
+    {
+        if (force && tries == 0)
+            for (client_link* c : others)
+                if (c->s)
+                    c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+        // Postgres gives them five seconds to go, while the session that asks is still there to be answered.
+        if (asker && tries < 50 &&
+            m_global->after(100, [this, name, force, pid, tries, done]() mutable {
+                drop_attempt(name, force, pid, tries + 1, std::move(done));
+            }))
+            return;
+        db::db_error e{"55006", "database \"" + name + "\" is being accessed by other users"};
+        e.detail = others.size() == 1 ? "There is 1 other session using the database."
+                                      : "There are " + std::to_string(others.size()) +
+                                            " other sessions using the database.";
+        return done(e);
+    }
+    std::vector<db::catalog_change> ch;
+    db::catalog::drop_database(d->id, ch);
+    m_global->write_catalog(std::move(ch), [this, name, id = d->id, done = std::move(done)](db::db_error e) {
+        if (!e.sqlstate.empty())
+            return done(e);
+        // Its files go once the last session lets go of its engine; one never opened goes now.
+        if (const auto it = m_dropped.find(name); it != m_dropped.end())
+        {
+            *it->second = true;
+            m_dropped.erase(it);
+            m_dbs.erase(name);
+        }
+        else
+        {
+            std::error_code ec;
+            std::filesystem::remove_all(m_eo.dir + "/db/" + std::to_string(id), ec);
+        }
+        done({});
+    });
 }
 
 bool sql_run::listen_unix(uint16_t port, std::string& why)
@@ -563,8 +802,9 @@ void sql_run::stop()
     m_clients.clear();
     m_calls.clear();
     // The sessions are gone; what is committed is on the disk, the rest of their transactions with them.
-    if (m_db)
-        m_db->close();
+    each_engine([](db::db_engine& e) { e.close(); });
+    m_dbs.clear();
+    free_retired();
     if (!m_unix_path.empty() && ::unlink(m_unix_path.c_str()) < 0) {}
     if (m_tick_armed)
         m_loop.submit_timeout_remove(&m_tick_req);
@@ -577,8 +817,9 @@ bool sql_run::drained() const
 
 void sql_run::on_loop_turn()
 {
-    if (m_db)
-        m_db->run_later();
+    each_engine([](db::db_engine& e) { e.run_later(); });
+    if (!m_retired->empty())
+        free_retired();
     m_front.on_loop_turn();
     std::vector<std::weak_ptr<client_link>> now;
     now.swap(m_resume);
@@ -858,19 +1099,17 @@ void sql_run::refresh_files()
 
 void sql_run::tick()
 {
-    if (m_db)
-    {
-        m_db->set_max_bytes(m_owner.get_max_bytes());
-        m_db->tick();
-    }
+    for (auto& [name, e] : m_dbs)
+        e->set_max_bytes(m_owner.get_max_bytes());
+    each_engine([](db::db_engine& e) { e.tick(); });
     const auto now = clock::now();
     if (now >= m_next_refresh)
     {
         m_next_refresh = now + std::chrono::seconds(1);
         refresh_files();
         // Tables changed past autovacuum's rule are analyzed again, once a second at most.
-        if (m_db)
-            db::run_due_analyses(*m_db);
+        for (auto& [name, e] : m_dbs)
+            db::run_due_analyses(*e);
         if (const uint32_t idle = m_owner.get_idle_timeout())
             m_front.sweep(wall::now_sec_coarse(), idle);
     }
@@ -917,11 +1156,15 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
     if (req == &m_later_req)
     {
         m_later_armed = false;
-        if (m_db && !m_stopped)
+        if (!m_stopped)
         {
-            m_db->run_later();
+            bool more = false;
+            each_engine([&more](db::db_engine& e) {
+                e.run_later();
+                more = more || e.has_later();
+            });
             // What ran asked for more: another turn soon.
-            if (m_db->has_later() && !m_later_armed)
+            if (more && !m_later_armed)
             {
                 m_later_req = io_request{};
                 m_later_req.owner = this;
@@ -972,27 +1215,52 @@ std::string sql_run::stats() const
     line(o, "lua_cached", m_lua.cached());
     line(o, "lua_errors", m_lua.errors());
     // The database's own state: what the cache holds and what is on its way, so a wait shows what it waits on.
-    if (const db::disk_store* st = m_db ? m_db->store_if() : nullptr)
+    // Summed over the databases (socketley_global's own engine among them).
+    uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
+             hits = 0, plans = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0;
+    std::string broken;
+    each_engine([&](db::db_engine& e) {
+        const db::disk_store* st = e.store_if();
+        if (!st)
+            return;
+        cached += st->pool().resident();
+        dirty += st->pool().dirty_count();
+        reads += st->pool().reads();
+        reads_waiting += st->pool().loading();
+        commits += st->commits();
+        checkpoints += st->checkpoints();
+        analyzes += e.auto_analyses();
+        hits += e.plan_cache_hits();
+        plans += e.plan_cache_size();
+        wal += st->wal_end();
+        writes += st->pool().writes_out();
+        writes_waiting += st->pool().writes_waiting();
+        parked += e.later_count();
+        if (broken.empty() && !st->broken().empty())
+            broken = st->broken();
+    });
+    if (m_global)
     {
-        line(o, "db_pages_cached", st->pool().resident());
-        line(o, "db_pages_dirty", st->pool().dirty_count());
-        line(o, "db_page_reads", st->pool().reads());
-        line(o, "db_page_reads_waiting", st->pool().loading());
-        line(o, "db_commits", st->commits());
+        line(o, "databases", m_dbs.size());
+        line(o, "db_pages_cached", cached);
+        line(o, "db_pages_dirty", dirty);
+        line(o, "db_page_reads", reads);
+        line(o, "db_page_reads_waiting", reads_waiting);
+        line(o, "db_commits", commits);
         line(o, "db_syncs", m_fio.syncs());
-        line(o, "db_checkpoints", st->checkpoints());
-        line(o, "db_auto_analyzes", m_db->auto_analyses());
-        line(o, "db_plan_cache_hits", m_db->plan_cache_hits());
-        line(o, "db_plan_cache_entries", m_db->plan_cache_size());
-        line(o, "db_wal_bytes", st->wal_end());
+        line(o, "db_checkpoints", checkpoints);
+        line(o, "db_auto_analyzes", analyzes);
+        line(o, "db_plan_cache_hits", hits);
+        line(o, "db_plan_cache_entries", plans);
+        line(o, "db_wal_bytes", wal);
         line(o, "db_io_in_flight", m_fio.inflight());
-        line(o, "db_page_writes", st->pool().writes_out());
-        line(o, "db_page_writes_waiting", st->pool().writes_waiting());
-        line(o, "db_parked", m_db->later_count());
+        line(o, "db_page_writes", writes);
+        line(o, "db_page_writes_waiting", writes_waiting);
+        line(o, "db_parked", parked);
         line(o, "db_parked_armed", m_later_armed);
         line(o, "db_timers", m_timers.size());
-        if (!st->broken().empty())
-            o += "db_broken:" + st->broken() + "\n";
+        if (!broken.empty())
+            o += "db_broken:" + broken + "\n";
     }
     return o;
 }

@@ -969,9 +969,16 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     }
     else if (name == "pg_database")
     {
-        out.push_back({n(16384), t(db), n(10), n(6), t("c"), b(false), b(true), n(-1), n(0), n(0), n(1663), t("C"),
-                       t("C"), null, null, null,
-                       acl_text(cat, database_acl_oid, acl::object::database, bootstrap_role)});
+        // socketley_global's rows; a session without the runtime's (a test's) has its own database alone.
+        const std::optional<std::string> acl = acl_text(cat, database_acl_oid, acl::object::database, bootstrap_role);
+        if (!cx.global)
+            out.push_back({n(16384), t(db), n(10), n(6), t("c"), b(false), b(true), b(false), n(-1), n(0), n(1),
+                           n(1663), t("C"), t("C"), null, null, null, acl});
+        else
+            for (const database_desc& d : cx.global->databases())
+                out.push_back({n(d.id), t(d.name), n(role_oid(cat, d.owner)), n(d.encoding), t("c"), b(d.is_template),
+                               b(d.allow_connections), b(false), n(d.connection_limit), n(0), n(1), n(1663),
+                               t(d.collate), t(d.ctype), null, null, null, d.name == db ? acl : null});
     }
     else if (name == "pg_roles" || name == "pg_user" || name == "pg_authid")
     {

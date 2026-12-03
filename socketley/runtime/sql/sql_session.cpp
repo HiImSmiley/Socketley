@@ -18,11 +18,13 @@ uint64_t us_since(clock::time_point t)
 
 }   // namespace
 
-sql_session::sql_session(sql_run& run, session_who who) : m_run(run), m_who(std::move(who))
+sql_session::sql_session(sql_run& run, session_who who, std::shared_ptr<db::db_engine> engine)
+    : m_run(run), m_who(std::move(who)), m_engine(std::move(engine))
 {
     m_measure.s = this;
     // An admin account of --users is the database's superuser, as the cluster's owner is in Postgres.
-    m_db = std::make_unique<db::db_session>(run.engine(), m_who.user, m_who.database, m_who.admin);
+    m_db = std::make_unique<db::db_session>(*m_engine, m_who.user, m_who.database, m_who.admin);
+    m_db->set_cluster(&run);
     // A setting the startup names that does not take is left at its default, as libpq's options often carry others'.
     for (const auto& [k, v] : m_who.settings)
         if (!m_db->set_guc(k, v).sqlstate.empty())

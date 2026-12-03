@@ -27,6 +27,19 @@ void drop_leftover_temp_schemas(db_engine& e);
 // ANALYZE of the tables db_engine::due_analyses names, each by a session of the engine's own.
 void run_due_analyses(db_engine& e);
 
+// The runtime's databases as a session reaches them (sql_run, which owns their engines): socketley_global's view,
+// and what CREATE and DROP DATABASE ask of the runtime.
+class cluster_host
+{
+public:
+    virtual ~cluster_host() = default;
+    virtual std::shared_ptr<const catalog_view> global_view() const = 0;
+    virtual void create_database(database_desc d, std::function<void(db_error)> done) = 0;
+    // The session `pid` asks; it is not one of those using the database.
+    virtual void drop_database(const std::string& name, bool force, uint32_t pid,
+                               std::function<void(db_error)> done) = 0;
+};
+
 class db_session final : public session_host
 {
 public:
@@ -58,6 +71,8 @@ public:
     db_error set_guc(const std::string& name, std::string value);
     // The settings as they are now are what RESET goes back to (called once the startup's are applied).
     void keep_as_reset() { m_reset = m_gucs; }
+    // Where CREATE and DROP DATABASE go and pg_database reads from; without one only the session's database is shown.
+    void set_cluster(cluster_host* c) { m_cluster = c; }
     // The settings back to `to`, what they drive (the zone, the styles) with them.
     void restore_gucs(const std::map<std::string, std::string>& to);
 
@@ -96,6 +111,8 @@ private:
     bool param_values(const prepared& p, std::span<const pg::text_value> params, arena& args,
                       std::vector<std::pair<datum, bool>>& out, pg::sql_error& err);
     void run_sql_prepare(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    void run_create_database(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    void run_drop_database(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_sql_execute(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                    bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
@@ -174,6 +191,7 @@ private:
     notify_pending m_notes;               // the transaction's LISTEN, UNLISTEN and NOTIFY until its commit
     uint64_t m_hub{0};
     uint32_t m_pid{0};                    // the backend pid clients see (the connection's number)
+    cluster_host* m_cluster{nullptr};
     // The temporary schema, named at the session's first DDL and dropped with all in it when the session ends.
     std::string m_temp_name;
     std::vector<ddl_effect::on_commit> m_on_commit;

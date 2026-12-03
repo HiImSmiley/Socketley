@@ -35,7 +35,8 @@ struct session_who
 class sql_session final : public pg::executor
 {
 public:
-    sql_session(sql_run& run, session_who who);
+    // A session on database `engine` (sql_run::engine_of), which it keeps open while it lives.
+    sql_session(sql_run& run, session_who who, std::shared_ptr<db::db_engine> engine);
     ~sql_session() override;
 
     void run(std::string_view sql, pg::result_sink& sink) override;
@@ -94,6 +95,7 @@ private:
     std::string m_normalized;
     measure m_measure;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    std::shared_ptr<db::db_engine> m_engine;
     std::unique_ptr<db::db_session> m_db;
 };
 

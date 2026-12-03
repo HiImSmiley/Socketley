@@ -36,7 +36,7 @@ ok "$?" 0 "a runtime starts"
 cat > "$T/drive.py" <<'PY'
 import sys, time, psycopg
 port = int(sys.argv[1])
-dsn = sys.argv[2] if len(sys.argv) > 2 else f"host=127.0.0.1 port={port} user=app password=app-pw dbname=app sslmode=disable"
+dsn = sys.argv[2] if len(sys.argv) > 2 else f"host=127.0.0.1 port={port} user=app password=app-pw dbname=postgres sslmode=disable"
 def connect():
     for _ in range(100):
         try:

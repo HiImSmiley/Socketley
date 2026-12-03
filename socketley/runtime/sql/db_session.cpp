@@ -1051,6 +1051,8 @@ system_context db_session::system() const
     cx.session_user = session_user();
     cx.accounts = &m_engine.accounts();
     cx.who = std::move(p);
+    if (m_cluster)
+        cx.global = m_cluster->global_view();
     return cx;
 }
 
@@ -1358,6 +1360,8 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         }
         return done({}, tag);
     }
+    case K::create_database:
+        return run_create_database(s, std::move(done));
     case K::prepare:
         return run_sql_prepare(s, std::move(done));
     case K::execute:
@@ -1372,6 +1376,8 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         return done({}, d.name.empty() ? "DEALLOCATE ALL" : "DEALLOCATE");
     }
     default:
+        if (s.kind == K::drop && static_cast<const ast::drop_statement&>(s).object == "database")
+            return run_drop_database(s, std::move(done));
         if (s.kind == K::create_table)
             if (const auto& ct = static_cast<const ast::create_table_statement&>(s); ct.as_query || ct.as_execute)
                 return run_ctas(ct, std::move(done));
@@ -3005,6 +3011,107 @@ void db_session::run_sql_execute(const ast::statement& st, std::function<void(db
         return done(db_error{"0A000", "EXECUTE of this statement is not supported"}, {});
     run_query(std::move(p), std::move(params), *m_out, true, 0,
               [args, done = std::move(done)](db_error e, std::string tag) { done(std::move(e), std::move(tag)); });
+}
+
+void db_session::run_create_database(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::create_database_statement&>(st);
+    if (m_explicit)
+        return done(db_error{"25001", "CREATE DATABASE cannot run inside a transaction block"}, {});
+    if (!m_cluster)
+        return done(db_error{"0A000", "CREATE DATABASE is not supported here"}, {});
+    if (!m_superuser)
+        return done(db_error{"42501", "permission denied to create database"}, {});
+    if (s.name == "socketley")
+        return done(db_error{"42939", "database name \"socketley\" is the console's"}, {});
+    database_desc d;
+    d.name = s.name;
+    d.owner = m_user;
+    // The C collation and UTF8 are all there is: any other locale or encoding is refused, never taken silently.
+    const auto g = m_cluster->global_view();
+    const auto bad = [&](const ast::option& o, std::string why) {
+        db_error e{"0A000", why};
+        e.position = o.loc + 1;
+        return done(e, {});
+    };
+    for (const ast::option& o : s.options)
+    {
+        const std::string v = lower(o.value);
+        const bool dflt = o.k == ast::option::kind::word && v == "default";
+        if (o.name == "owner")
+            d.owner = dflt ? m_user : o.value;
+        else if (o.name == "template")
+        {
+            if (!dflt && v != "template0" && v != "template1" && !(g && g->database(o.value)))
+                return done(db_error{"3D000", "template database \"" + o.value + "\" does not exist"}, {});
+            if (!dflt && v != "template0" && v != "template1")
+                return bad(o, "a database is made from template0 or template1 only, not from \"" + o.value + "\"");
+        }
+        else if (o.name == "encoding")
+        {
+            if (!dflt && v != "utf8" && v != "utf-8" && v != "unicode" && v != "6")
+                return bad(o, "encoding \"" + o.value + "\" is not supported: databases are UTF8");
+        }
+        else if (o.name == "locale" || o.name == "lc_collate" || o.name == "lc_ctype")
+        {
+            if (!dflt && v != "c" && v != "posix" && v != "c.utf8" && v != "c.utf-8")
+                return bad(o, "locale \"" + o.value + "\" is not supported: databases sort by the C collation");
+        }
+        else if (o.name == "locale_provider")
+        {
+            if (!dflt && v != "libc" && v != "builtin")
+                return bad(o, "locale provider \"" + o.value + "\" is not supported");
+        }
+        else if (o.name == "is_template")
+            d.is_template = v == "true" || v == "on" || v == "1" || v == "yes";
+        else if (o.name == "allow_connections")
+            d.allow_connections = !(v == "false" || v == "off" || v == "0" || v == "no");
+        else if (o.name == "connection_limit")
+            d.connection_limit = dflt ? -1 : std::atoi(o.value.c_str());
+        else if (o.name == "tablespace")
+        {
+            if (!dflt && v != "pg_default")
+                return bad(o, "tablespace \"" + o.value + "\" does not exist");
+        }
+        else if (o.name != "strategy" && o.name != "oid" && o.name != "icu_locale" && o.name != "icu_rules" &&
+                 o.name != "builtin_locale" && o.name != "collation_version")
+        {
+            db_error e{"42601", "option \"" + o.name + "\" not recognized"};
+            e.position = o.loc + 1;
+            return done(e, {});
+        }
+    }
+    m_cluster->create_database(std::move(d), [done = std::move(done)](db_error e) {
+        done(e, e.sqlstate.empty() ? "CREATE DATABASE" : std::string());
+    });
+}
+
+void db_session::run_drop_database(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::drop_statement&>(st);
+    if (m_explicit)
+        return done(db_error{"25001", "DROP DATABASE cannot run inside a transaction block"}, {});
+    if (!m_cluster)
+        return done(db_error{"0A000", "DROP DATABASE is not supported here"}, {});
+    const std::string name = s.names.empty() ? std::string() : s.names[0].last();
+    auto g = m_cluster->global_view();
+    const database_desc* d = g ? g->database(name) : nullptr;
+    if (!d)
+    {
+        if (!s.if_exists)
+            return done(db_error{"3D000", "database \"" + name + "\" does not exist"}, {});
+        m_out->notice(pg::sql_error{"00000", "database \"" + name + "\" does not exist, skipping", "", "", 0, {}});
+        return done({}, "DROP DATABASE");
+    }
+    if (!m_superuser && d->owner != m_user)
+        return done(db_error{"42501", "must be owner of database " + name}, {});
+    if (d->is_template)
+        return done(db_error{"42809", "cannot drop a template database"}, {});
+    if (name == m_database)
+        return done(db_error{"55006", "cannot drop the currently open database"}, {});
+    m_cluster->drop_database(name, s.force, m_pid, [done = std::move(done)](db_error e) {
+        done(e, e.sqlstate.empty() ? "DROP DATABASE" : std::string());
+    });
 }
 
 bool db_session::statement(std::string_view name, pg::statement_shape& out)

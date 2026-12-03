@@ -35,7 +35,7 @@ ok "$?" 0 "a runtime with --dir and --fsync always starts"
 cat > "$T/load.py" <<'PY'
 import sys, threading, time, psycopg
 port, phase, out = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=app sslmode=disable connect_timeout=5"
+dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=postgres sslmode=disable connect_timeout=5"
 def connect(autocommit=True):
     for _ in range(200):
         try:

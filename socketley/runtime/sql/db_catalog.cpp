@@ -30,7 +30,11 @@ namespace
 {
 
 // What a catalog row is, its key's first column; db_storage's root rows begin 0x00 and never meet these.
-enum class row_kind : uint8_t { schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7 };
+// 7 is the roles', 8 socketley_global's databases.
+enum class row_kind : uint8_t
+{
+    schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8
+};
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
 {
@@ -329,7 +333,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
 {
     keys::reader r(key);
     int64_t kind = 0, o = 0;
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 7 || o < 0 || o > UINT32_MAX)
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 8 || o < 0 || o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
     id = static_cast<oid>(o);
@@ -367,6 +371,14 @@ const schema_desc* catalog_view::schema(std::string_view name) const
     for (const schema_desc& s : m_schemas)
         if (s.name == name)
             return &s;
+    return nullptr;
+}
+
+const database_desc* catalog_view::database(std::string_view name) const
+{
+    for (const database_desc& d : m_databases)
+        if (d.name == name)
+            return &d;
     return nullptr;
 }
 
@@ -486,6 +498,26 @@ const table_stats* catalog_view::statistics(oid relation) const
 }
 
 // ── rows ────────────────────────────────────────────────────────────────────
+
+void catalog::put_database(const database_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.s(d.name);
+    w.s(d.owner);
+    w.i(d.encoding);
+    w.s(d.collate);
+    w.s(d.ctype);
+    w.b(d.is_template);
+    w.b(d.allow_connections);
+    w.i(d.connection_limit);
+    out.push_back({key_of(row_kind::database, d.id), w.out});
+}
+
+void catalog::drop_database(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::database, id), std::nullopt});
+}
 
 void catalog::put_schema(const schema_desc& d, std::vector<catalog_change>& out)
 {
@@ -681,6 +713,29 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         if (!r.ok)
             return false;
         v.m_comments.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::database:
+    {
+        std::erase_if(v.m_databases, [&](const database_desc& d) { return d.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        if (r.u() != 1)
+            return false;
+        database_desc d;
+        d.id = id;
+        d.name = r.s();
+        d.owner = r.s();
+        d.encoding = static_cast<int32_t>(r.i());
+        d.collate = r.s();
+        d.ctype = r.s();
+        d.is_template = r.b();
+        d.allow_connections = r.b();
+        d.connection_limit = static_cast<int32_t>(r.i());
+        if (!r.ok)
+            return false;
+        v.m_databases.push_back(std::move(d));
         return true;
     }
     case row_kind::statistic:
@@ -952,7 +1007,7 @@ const std::vector<system_table>& system_tables()
           {"seqcache", I8}, {"seqcycle", B}}},
         {1262, pc, "pg_database",
          {{"oid", O}, {"datname", N}, {"datdba", O}, {"encoding", I4}, {"datlocprovider", C}, {"datistemplate", B},
-          {"datallowconn", B}, {"datconnlimit", I4}, {"datfrozenxid", O}, {"datminmxid", O}, {"dattablespace", O},
+          {"datallowconn", B}, {"dathasloginevt", B}, {"datconnlimit", I4}, {"datfrozenxid", O}, {"datminmxid", O}, {"dattablespace", O},
           {"datcollate", T}, {"datctype", T}, {"datlocale", T}, {"daticurules", T}, {"datcollversion", T},
           {"datacl", TA}}},
         {1255, pc, "pg_proc",

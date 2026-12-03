@@ -67,7 +67,7 @@ ok "$?" 0 "a runtime with a script starts"
 sql_ready "$P" || { echo "  FAIL: the runtime never answered"; exit 1; }
 
 e() { PGAPPNAME=${3:-tests} PGPASSWORD=${5:-app-pw} timeout 20 "$(pg_bin)/psql" -XAtq -v VERBOSITY=verbose \
-        "host=127.0.0.1 port=$P user=${4:-app} dbname=app sslmode=disable" -c "$1" 2>&1 | head -${2:-1}; }
+        "host=127.0.0.1 port=$P user=${4:-app} dbname=postgres sslmode=disable" -c "$1" 2>&1 | head -${2:-1}; }
 sqlstate() { sed -n 's/.*ERROR: *\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$1"; }
 calls() { e "SELECT 'hook_calls'" | sed -n 's/.*calls=\([0-9]*\).*/\1/p'; }
 

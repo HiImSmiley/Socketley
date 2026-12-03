@@ -430,7 +430,7 @@ enum class stmt_kind : uint8_t
     alter_table, alter_sequence, alter_rename, drop, truncate,
     transaction, set, reset, show, explain, prepare, execute, deallocate,
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
-    grant, grant_role, role,
+    grant, grant_role, role, create_database,
 };
 
 struct statement
@@ -723,7 +723,16 @@ struct drop_statement final : statement
     std::string object;   // "table", "index", "sequence", "view", "materialized view", "schema", "type", ...
     std::vector<qname> names;
     bool if_exists{false}, cascade{false}, restrict{false}, concurrently{false};
+    bool force{false};    // DROP DATABASE ... WITH (FORCE)
     drop_statement() : statement(stmt_kind::drop) {}
+};
+
+// CREATE DATABASE name [WITH] [OWNER x] [TEMPLATE t] [ENCODING e] ... as options; CONNECTION LIMIT as connection_limit.
+struct create_database_statement final : statement
+{
+    std::string name;
+    std::vector<option> options;
+    create_database_statement() : statement(stmt_kind::create_database) {}
 };
 
 struct truncate_statement final : statement

@@ -40,7 +40,7 @@ trap 'kill "$LIVE_PID" 2>/dev/null; rm -rf "$T"' EXIT
 for _ in $(seq 1 50); do grep -q ready "$T/live.out" && break; sleep 0.1; done
 grep -q ready "$T/live.out" || { echo "  FAIL: the live server did not start: $(cat "$T/live.out")"; exit 1; }
 
-DSN="host=127.0.0.1 port=$P user=app dbname=app sslmode=disable"
+DSN="host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable"
 q() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -v ON_ERROR_STOP=1 "$DSN" "$@" 2>&1; }
 
 # ── psql ───────────────────────────────────────────────────────────────────
@@ -72,7 +72,7 @@ case "$R" in *"current transaction is aborted"*2) ok tx tx "an error in a transa
 if python3 -c 'import psycopg' 2>/dev/null; then
 python3 - "$P" <<'PY' > "$T/psycopg.out" 2>&1
 import sys, threading, time, datetime, decimal, uuid, psycopg
-dsn = f"host=127.0.0.1 port={sys.argv[1]} user=app password=app-pw dbname=app sslmode=disable"
+dsn = f"host=127.0.0.1 port={sys.argv[1]} user=app password=app-pw dbname=postgres sslmode=disable"
 c = psycopg.connect(dsn, autocommit=True)
 def say(k, v): print(k, v, flush=True)
 say("param", c.execute("select %s", ("héllo",)).fetchone()[0])
@@ -135,7 +135,7 @@ if python3 -c 'import asyncpg' 2>/dev/null; then
 python3 - "$P" <<'PY' > "$T/asyncpg.out" 2>&1
 import asyncio, sys, datetime, decimal, uuid, asyncpg
 async def main():
-    c = await asyncpg.connect(host="127.0.0.1", port=int(sys.argv[1]), user="app", password="app-pw", database="app",
+    c = await asyncpg.connect(host="127.0.0.1", port=int(sys.argv[1]), user="app", password="app-pw", database="postgres",
                               ssl=False)
     def say(k, v): print(k, v, flush=True)
     # The arrays' types asyncpg looks up in pg_type, which the test engine has not; psycopg reads them above.

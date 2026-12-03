@@ -2,6 +2,7 @@
 // The system catalogs and information_schema (plan sqldb_P61 6.5): what psql's \d family, pg_dump, the drivers'
 // type lookups and the ORMs read, made from one catalog view when a statement reads them, in Postgres' text forms.
 #include <map>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -25,6 +26,7 @@ struct system_context
     std::string session_user;
     const std::vector<account_role>* accounts{nullptr};
     principal who;                          // the current role and what it inherits
+    std::shared_ptr<const catalog_view> global;   // socketley_global's catalog: the databases pg_database lists
 };
 
 using system_row = std::vector<std::optional<std::string>>;

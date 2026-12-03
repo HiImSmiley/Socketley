@@ -45,7 +45,7 @@ ok "$?" 0 "and one with two shards"
 for _ in $(seq 1 100); do [ -S "$T/s1/.s.PGSQL.$P1" ] && [ -S "$T/s2/.s.PGSQL.$P2" ] && break; sleep 0.1; done
 ok "$([ -S "$T/s1/.s.PGSQL.$P1" ] && echo yes)" "yes" "the socket is <dir>/.s.PGSQL.<port>"
 
-q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$1" -p "$2" -U app -d "${4:-app}" -c "$3" 2>&1)"; }
+q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$1" -p "$2" -U app -d "${4:-postgres}" -c "$3" 2>&1)"; }
 ok "$(q "$T/s1" "$P1" "SELECT 'unix'")" "in" "psql -h <dir> -p <port> signs in"
 ok "$(q "$T/s1" "$P1" "SHOW SESSIONS" socketley | grep -c '|local|')" "1" "and is local: the console takes it and names it so"
 n=0

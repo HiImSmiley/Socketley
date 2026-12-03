@@ -169,13 +169,17 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
     who.admin = who.user == runtime_user || m_users.is_admin(who.user);
     who.database = text_of(field_of(doc, "db"));
     if (who.database.empty())
-        who.database = who.user == runtime_user ? std::string("postgres") : who.user;
+        who.database = "postgres";
     who.application = "socketley.sql";
     who.local = true;
     who.client = "local";
     if (const js::jvalue* mr = field_of(doc, "max_rows"); mr && mr->k == js::jvalue::kind::number)
         c->max_rows = static_cast<uint32_t>(std::min<double>(most_rows, std::max(0.0, std::stod(mr->s))));
-    c->session = std::make_unique<sql_session>(*this, std::move(who));
+    pg::sql_error closed;
+    auto engine = engine_of(who.database, who.admin, closed);
+    if (!engine)
+        return refuse(closed.sqlstate, closed.message);
+    c->session = std::make_unique<sql_session>(*this, std::move(who), std::move(engine));
     ++m_c.calls;
     core_call* raw = c.get();
     m_calls.emplace(raw, std::move(c));

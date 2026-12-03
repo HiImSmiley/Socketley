@@ -69,9 +69,9 @@ until_ok 100 'table | grep -q "^postgresql pg.example "'
 ok "$(table | grep -x "postgresql pg.example 127.0.0.1:$P" | wc -l | tr -d ' ')" "1" "the table passes pg.example's ALPN postgresql to the runtime's own port"
 
 q() { sql_in "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq "$1" -c "$2" 2>&1)"; }
-ok "$(q "host=pg.example port=443 user=app dbname=app sslmode=verify-full sslrootcert=$T/pg.pem sslnegotiation=direct" "SELECT 'over 443'")" \
+ok "$(q "host=pg.example port=443 user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg.pem sslnegotiation=direct" "SELECT 'over 443'")" \
    "in" "psql with sslnegotiation=direct signs in through 443, verifying the runtime's own certificate"
-ok "$(q "host=pg.example port=$P user=app dbname=app sslmode=verify-full sslrootcert=$T/pg.pem" "SELECT 'own port'")" \
+ok "$(q "host=pg.example port=$P user=app dbname=postgres sslmode=verify-full sslrootcert=$T/pg.pem" "SELECT 'own port'")" \
    "in" "and the runtime's own port answers alike"
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ]

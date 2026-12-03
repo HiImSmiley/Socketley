@@ -1356,7 +1356,20 @@ public:
             std::string q = "DROP " + o + (s.concurrently ? " CONCURRENTLY" : "") + (s.if_exists ? " IF EXISTS " : " ");
             for (size_t i = 0; i < s.names.size(); ++i)
                 q += (i ? ", " : "") + name(s.names[i]);
-            return q + (s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "");
+            return q + (s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "") + (s.force ? " WITH (FORCE)" : "");
+        }
+        case stmt_kind::create_database:
+        {
+            const auto& s = static_cast<const create_database_statement&>(st);
+            std::string q = "CREATE DATABASE " + ident(s.name);
+            for (const option& o : s.options)
+            {
+                std::string n = o.name == "connection_limit" ? "CONNECTION LIMIT" : o.name;
+                for (char& c : n)
+                    c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
+                q += " " + n + " " + (o.k == option::kind::string ? literal(o.value) : o.value);
+            }
+            return q;
         }
         case stmt_kind::vacuum:
         {
