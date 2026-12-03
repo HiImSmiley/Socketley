@@ -21,6 +21,7 @@
 
 #include <unistd.h>
 
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -119,6 +120,13 @@ tmpl make_template()
         m.root = "/tmp/fuzz_sqldb_wal_" + std::to_string(::getpid());
     fs::remove_all(m.root);
     fs::create_directories(m.root);
+    // The template and the copies go with the process: /dev/shm is memory.
+    static std::string gone_at_exit;
+    gone_at_exit = m.root;
+    std::atexit([] {
+        std::error_code ec;
+        fs::remove_all(gone_at_exit, ec);
+    });
     const std::string t = m.root + "/template";
     std::string why;
     {
