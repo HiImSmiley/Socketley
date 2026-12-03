@@ -310,10 +310,15 @@ TEST_CASE("GROUP BY is a hash aggregate, HAVING filters above it, DISTINCT group
     CHECK(has(a, "Aggregate"));
     const std::string d = f.explain("SELECT DISTINCT k FROM sbtest");
     CHECK(has(d, "HashAggregate"));
+    // DISTINCT ON keeps the first row of each run of a sort by its keys, as Postgres' Unique over Sort.
+    const std::string on = f.explain("SELECT DISTINCT ON (k) k, c FROM sbtest ORDER BY k, c DESC");
+    CHECK(has(on, "Unique"));
+    CHECK(has(on, "Sort"));
+    CHECK(on.find("Unique") < on.find("Sort"));
     db::plan p;
     std::string state;
-    CHECK_FALSE(f.plan("SELECT DISTINCT ON (k) k, c FROM sbtest", p, state));
-    CHECK(state == "0A000");
+    CHECK_FALSE(f.plan("SELECT DISTINCT ON (k) k, c FROM sbtest ORDER BY c", p, state));
+    CHECK(state == "42P10");
 }
 
 TEST_CASE("a correlated EXISTS is a subplan handed the outer column, which keys its scan")

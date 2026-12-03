@@ -2266,8 +2266,43 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
     pr->children.push_back(std::move(cur.n));
     cur.n = std::move(pr);
     if (!q.distinct_on.empty())
-        return fail("0A000", "SELECT DISTINCT ON is not supported yet");
-    if (q.distinct)
+    {
+        // Sorted by the DISTINCT ON keys and then the rest of the ORDER BY, the first row of each run kept, as Postgres
+        // plans it (Unique over Sort); the ORDER BY needs no sort of its own after.
+        auto s = make<sort_node>(node_kind::sort);
+        auto u = make<unique_node>();
+        std::string line = "Sort Key: ";
+        const auto add = [&](const order_key& k) {
+            sort_key sk;
+            sk.expr = column_program(k.target, cur.n->out[k.target]);
+            sk.desc = k.desc;
+            sk.nulls_first = k.nulls_first;
+            line += (s->keys.empty() ? "" : ", ") + deparse(*q.targets[k.target].e, q) + (k.desc ? " DESC" : "");
+            s->keys.push_back(std::move(sk));
+        };
+        for (const order_key& k : q.distinct_on)
+        {
+            add(k);
+            u->on.push_back(s->keys.back());
+        }
+        for (const order_key& k : q.order_by)
+            if (std::none_of(q.distinct_on.begin(), q.distinct_on.end(),
+                             [&](const order_key& d) { return d.target == k.target; }))
+                add(k);
+        s->details.push_back(std::move(line));
+        s->out = cur.n->out;
+        s->rows = cur.rows;
+        s->width = cur.n->width;
+        s->children.push_back(std::move(cur.n));
+        u->out = s->out;
+        u->rows = std::max(1.0, cur.rows / 2);
+        u->width = s->width;
+        u->children.push_back(std::move(s));
+        cur.rows = u->rows;
+        cur.n = std::move(u);
+        sorted_by_scan = true;
+    }
+    else if (q.distinct)
     {
         // One row of each distinct output: a grouping by every target and no aggregates.
         auto a = make<aggregate_node>(node_kind::hash_agg);
@@ -2977,6 +3012,7 @@ std::string name_of(const node& n)
     case node_kind::sort:
     case node_kind::top_n: return "Sort";
     case node_kind::limit: return "Limit";
+    case node_kind::unique: return "Unique";
     case node_kind::append: return "Append";
     case node_kind::set_op: return "HashSetOp";
     case node_kind::lock_rows: return "LockRows";

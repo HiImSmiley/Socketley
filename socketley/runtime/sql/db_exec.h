@@ -139,7 +139,7 @@ enum class node_kind : uint8_t
 {
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
-    cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source, zip,
+    cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source, zip, unique,
 };
 
 struct node
@@ -305,6 +305,13 @@ struct sort_node final : node
     std::vector<sort_key> keys;
     std::optional<program> count;         // top_n
     explicit sort_node(node_kind k) : node(k) {}
+};
+
+// DISTINCT ON over rows sorted by its keys first: the first row of each run of rows equal on `on`.
+struct unique_node final : node
+{
+    std::vector<sort_key> on;
+    unique_node() : node(node_kind::unique) {}
 };
 
 struct limit_node final : node

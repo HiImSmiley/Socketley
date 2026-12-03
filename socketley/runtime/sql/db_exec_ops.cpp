@@ -1068,6 +1068,56 @@ stream limit_op(const limit_node& n, env& e, const row_ref* outer)
     }
 }
 
+stream unique_op(const unique_node& n, env& e, const row_ref* outer)
+{
+    stream child = build(*n.children[0], e, outer);
+    std::vector<evaluator> evs(n.on.size());
+    batch out;
+    for (;;)
+    {
+        keyed last;   // the key of the last row given, carried from one batch to the next
+        for (;;)
+        {
+            const batch* in = co_await child.next();
+            if (e.failed())
+                SQL_FAIL();
+            if (!in)
+                break;
+            keyed kk;
+            SQL_TRY_EVAL(key_batch(n.on, *in, outer, e, evs, kk));
+            shape(out, [&] {
+                std::vector<type_ref> t;
+                for (const column& c : in->cols)
+                    t.push_back(c.type);
+                return t;
+            }());
+            for (uint16_t r = 0; r < in->rows; ++r)
+            {
+                const bool same = r ? compare_keys(n.on, kk.k[r], kk.kn[r], kk.k[r - 1], kk.kn[r - 1]) == 0
+                                    : !last.k.empty() && compare_keys(n.on, kk.k[0], kk.kn[0], last.k[0], last.kn[0]) == 0;
+                if (same)
+                    continue;
+                for (size_t c = 0; c < in->cols.size(); ++c)
+                {
+                    out.cols[c].values[out.rows] = in->cols[c].values[r];
+                    out.cols[c].set_null(out.rows, in->cols[c].null(r));
+                }
+                ++out.rows;
+            }
+            if (in->rows)
+            {
+                // The batch's last key lives in kk's arena, which `last` takes over.
+                last.k = {kk.k[in->rows - 1]};
+                last.kn = {kk.kn[in->rows - 1]};
+                std::swap(last.a, kk.a);
+            }
+            if (out.rows)
+                co_yield &out;
+        }
+        co_yield nullptr;
+    }
+}
+
 // ── aggregates ──────────────────────────────────────────────────────────────
 
 // One aggregate's state, its bytes and numeric owned by the group.
@@ -3528,6 +3578,7 @@ stream build(const node& n, env& e, const row_ref* outer)
     case node_kind::sort:
     case node_kind::top_n: return sort_op(static_cast<const sort_node&>(n), e, outer);
     case node_kind::limit: return limit_op(static_cast<const limit_node&>(n), e, outer);
+    case node_kind::unique: return unique_op(static_cast<const unique_node&>(n), e, outer);
     case node_kind::append: return append_op(static_cast<const append_node&>(n), e, outer);
     case node_kind::set_op: return set_op_op(static_cast<const set_op_node&>(n), e, outer);
     case node_kind::lock_rows: return build_lock_rows(static_cast<const lock_rows_node&>(n), e, outer);

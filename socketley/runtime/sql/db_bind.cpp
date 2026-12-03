@@ -802,15 +802,45 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     }
     else if (s.dist == ast::select_stmt::distinct::on)
     {
+        // As transformDistinctOnClause: the expressions lead the ORDER BY, those it lacks follow in their own order, and
+        // distinct_on holds them in that order with the ORDER BY's direction.
         q->distinct = true;
+        std::vector<std::pair<uint16_t, ast::loc_t>> on;
         for (const auto& e : s.distinct_on)
         {
             uint16_t at = 0;
             if (!group_or_order_item(*e, *q, sc, place::order_by, at))
                 return false;
+            on.emplace_back(at, e->loc);
+        }
+        const auto loc_of = [&](uint16_t t) {
+            return std::find_if(on.begin(), on.end(), [&](const auto& o) { return o.first == t; })->second;
+        };
+        const auto listed = [&](uint16_t t) {
+            return std::any_of(q->distinct_on.begin(), q->distinct_on.end(), [&](const order_key& k) { return k.target == t; });
+        };
+        const auto mismatch = [&](ast::loc_t at) {
+            return fail("42P10", "SELECT DISTINCT ON expressions must match initial ORDER BY expressions", at);
+        };
+        bool skipped = false;
+        for (const order_key& k : q->order_by)
+        {
+            if (std::none_of(on.begin(), on.end(), [&](const auto& o) { return o.first == k.target; }))
+                skipped = true;
+            else if (skipped)
+                return mismatch(loc_of(k.target));
+            else if (!listed(k.target))
+                q->distinct_on.push_back(k);
+        }
+        for (const auto& [at, loc] : on)
+        {
+            if (listed(at))
+                continue;
+            if (skipped)
+                return mismatch(loc);
             order_key k;
             k.target = at;
-            k.cmp = ordering(q->targets[at].e->type.oid, {}, e->loc);
+            k.cmp = ordering(q->targets[at].e->type.oid, {}, loc);
             if (!k.cmp)
                 return false;
             q->distinct_on.push_back(k);

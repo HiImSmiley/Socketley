@@ -1483,3 +1483,35 @@ TEST_CASE("regclass and regtype cast to text are the names regclassout and regty
                    "pg_typeof(1)::text || '!'").rows == rows{{"ad", "pg_class", "timestamp with time zone", "integer!"}});
 }
 
+TEST_CASE("SELECT DISTINCT ON keeps the first row of each key in the ORDER BY's order, as Postgres 18 answers")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE w (city text, day int, temp int, note text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO w VALUES ('a',1,10,'x'),('a',2,15,'y'),('b',1,7,NULL),('b',3,9,'z'),(NULL,1,1,'n'),"
+                     "(NULL,2,2,'m'),('a',2,20,'q')").state.empty());
+    auto a = f.run(s, "SELECT DISTINCT ON (city) city, day, temp FROM w ORDER BY city, day DESC, temp");
+    CHECK_MESSAGE((a.rows == rows{{"a", "2", "15"}, {"b", "3", "9"}, {"<null>", "2", "2"}}), a.detail);
+    a = f.run(s, "SELECT DISTINCT ON (city) city, temp FROM w ORDER BY city DESC NULLS LAST, temp");
+    CHECK_MESSAGE((a.rows == rows{{"b", "7"}, {"a", "10"}, {"<null>", "1"}}), a.detail);
+    a = f.run(s, "SELECT DISTINCT ON (day, city) day, city, note FROM w ORDER BY day, city, temp DESC");
+    CHECK_MESSAGE((a.rows == rows{{"1", "a", "x"}, {"1", "b", "<null>"}, {"1", "<null>", "n"}, {"2", "a", "q"},
+                                  {"2", "<null>", "m"}, {"3", "b", "z"}}), a.detail);
+    // DISTINCT ON keys the ORDER BY lacks follow it in their own order.
+    a = f.run(s, "SELECT DISTINCT ON (city, day) city, day FROM w ORDER BY city");
+    CHECK_MESSAGE((a.rows == rows{{"a", "1"}, {"a", "2"}, {"b", "1"}, {"b", "3"}, {"<null>", "1"}, {"<null>", "2"}}), a.detail);
+    CHECK(f.run(s, "SELECT count(*) FROM (SELECT DISTINCT ON (city) * FROM w) s").rows == rows{{"3"}});
+    a = f.run(s, "SELECT DISTINCT ON (lower(city)) note FROM w ORDER BY lower(city), note");
+    CHECK_MESSAGE((a.rows == rows{{"q"}, {"z"}, {"m"}}), a.detail);
+    a = f.run(s, "SELECT DISTINCT ON (city) city, temp FROM w ORDER BY city, temp DESC LIMIT 2");
+    CHECK_MESSAGE((a.rows == rows{{"a", "20"}, {"b", "9"}}), a.detail);
+    for (const char* q : {"SELECT DISTINCT ON (city) city, day FROM w ORDER BY day",
+                          "SELECT DISTINCT ON (city, day) city FROM w ORDER BY city, temp, day"})
+    {
+        a = f.run(s, q);
+        CHECK(a.state == "42P10");
+        CHECK(a.detail == "SELECT DISTINCT ON expressions must match initial ORDER BY expressions");
+    }
+}
+
