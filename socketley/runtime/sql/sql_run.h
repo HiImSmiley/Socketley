@@ -64,6 +64,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     std::weak_ptr<socketley::http::server_conn> pump;
     bool relaying{false};
     bool relayed_tls{false};
+    bool hand_waits{false};   // handed once what this shard sends it has gone
     std::string relayed_user, relayed_alpn;
 
     // pg::server_io
@@ -137,7 +138,7 @@ public:
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
         uint64_t cancels{0}, kills{0}, slow{0}, violations{0}, rule_refusals{0}, calls{0};
-        uint64_t handed_out{0}, handed_in{0}, relayed{0};
+        uint64_t handed_out{0}, handed_in{0}, handed_tls{0}, relayed{0};
     };
     counters& counts() { return m_c; }
 

@@ -12,7 +12,8 @@
 #   * a connection not handed to its database's shard (its backend pid's top byte names the shard serving it)
 #   * the databases all made on one shard, or a restart moving one
 #   * another shard's copy of socketley_global stale: pg_database or a new role differs between shards
-#   * TLS lost on the way to the database's shard: ssl_in_use, channel binding over the relay
+#   * TLS lost on the way to the database's shard: ssl_in_use, channel binding, a statement of many records each way
+#   * a TLS connection relayed through the shard that took it, rather than handed with both keys in the kernel
 #   * a cancel that only works when it lands on the session's own shard
 set -uo pipefail
 
@@ -90,7 +91,10 @@ for d in dbs + ["postgres"]:
         c = connect(d, ssl="require" if how == 2 else "disable", extra="application_name=a%d" % how)
         seen.add(shard(c))
         if how == 2 and c.info.pgconn.ssl_in_use:
-            tls_ok += 1
+            # A statement of many records each way, which the kernel decrypts and encrypts on the database's shard.
+            big = "x" * 200000
+            if c.execute("SELECT length(%s::text), repeat('y', 300000)", (big,)).fetchone() == (200000, "y" * 300000):
+                tls_ok += 1
         if d != "postgres" and one(c, "SELECT string_agg(v, ',') FROM t") == d:
             found += 1
         c.close()
@@ -114,6 +118,25 @@ for d in dbs:
 say("pg_database alike", len(lists))
 
 if phase == "first":
+    # Many TLS connections at once, so some arrive while their handshake's tickets are still being sent: each is
+    # handed once they are gone, its startup packet with it.
+    other = next(d for d in dbs if owners[d] != 0)
+    answered = []
+    def burst():
+        try:
+            c = connect(other, ssl="require")
+            answered.append(one(c, "SELECT count(*) FROM t"))
+            c.close()
+        except Exception:
+            pass
+    for _ in range(4):
+        ts = [threading.Thread(target=burst) for _ in range(48)]
+        for t in ts:
+            t.start()
+        for t in ts:
+            t.join(15)
+    say("burst answered", len(answered))
+
     # CREATE DATABASE ... TEMPLATE from shard 0 of a database another shard owns: that shard copies it and owns the copy.
     src = next(d for d in dbs if owners[d] != 0)
     say("copied", state(pg, f"CREATE DATABASE dc TEMPLATE {src}"))
@@ -166,6 +189,7 @@ declare -A want=(
   ["pg_database alike"]="1"
   ["role everywhere"]="8"
   ["cancelled"]="8"
+  ["burst answered"]="192"
   ["copied"]="ok"
   ["copy rows"]="same"
   ["copy shard"]="template's"
@@ -181,12 +205,16 @@ run() {
     done < <("$PY" "$T/drive.py" "$P" "$T/s" "$1" "$T/owners" 2>&1)
 }
 run first
+# A TLS connection goes to its database's shard with both keys in the kernel, none through a relay.
+STATS=$("$BIN" stats sh 2>&1)
+ok "$(echo "$STATS" | awk -F: '$1=="relayed"{s+=$2} END{print s+0}')" 0 "no TLS connection relayed"
+ok "$(echo "$STATS" | awk -F: '$1=="handed_tls"{s+=$2} END{print (s>=20)}')" 1 "TLS connections handed with kernel TLS"
 ok "$(ls "$T/db/db" | wc -l)" 10 "ten databases on the disk, the dropped one's directory gone"
 "$BIN" stop sh >/dev/null 2>&1 && "$BIN" start sh >/dev/null 2>&1
 sql_ready "$P" >/dev/null 2>&1
 run again
 ok "$(cut -d' ' -f2- "$T/owners" | sort -u | wc -l)" 1 "a restart keeps each database on its shard"
-ok "$seen" "$(( 14 + 6 ))" "every check ran"
+ok "$seen" "$(( 15 + 6 ))" "every check ran"
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

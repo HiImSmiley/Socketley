@@ -252,6 +252,9 @@ public:
         if (m_ktls && c.ssl && c.ktls == 0)
             c.ktls_wanted = true;
     }
+    // Both of a TLS connection's keys put on its socket, which from then on carries plaintext both ways, and its SSL
+    // freed, so the descriptor can go to another process; false leaves it a TLS connection here, as it was.
+    bool kernel_tls_both(const std::shared_ptr<server_conn>& c);
     // The kernel encrypts what is written to the socket, sendfile's included.
     static bool kernel_sends(const server_conn& c) { return c.ktls == 2; }
     // The port on `addr` (network order), every shard's at once when `shared`; -1 with `why` when it cannot be.

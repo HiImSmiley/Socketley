@@ -179,6 +179,13 @@ public:
     // nothing of OpenSSL's waiting; or end.  How the caller writes and waits stays its own.
     enum class kernel_drain { cipher, clear, wait, failed };
     static kernel_drain drain_to_kernel(SSL* ssl, std::string& out, size_t max = SIZE_MAX);
+    // Connections of this server context keep what their receive key can be put on the socket by, so a runtime can
+    // hand one's descriptor to another process with TLS on in the kernel both ways; false when this build cannot.
+    bool keep_receive_keys();
+    // The receive side could go to the kernel now: TLS 1.3, a cipher it takes, nothing read and not yet taken.
+    static bool kernel_can_receive(SSL* ssl);
+    // The receive key on the socket, after kernel_ready, from which the socket reads plaintext; false leaves it as it was.
+    static bool kernel_receives(SSL* ssl);
     // The protocols this server context negotiates by ALPN, in its order of preference ({"h2"} for HTTP/2, {"dot"}
     // for DoT, {"postgresql"} for Postgres' direct TLS); none when empty, as a new context has. A client that lists
     // none of them is served with no protocol, or with `require` refused by the no_application_protocol alert; one
@@ -255,6 +262,7 @@ private:
     SSL* create_ssl() const;
 
     SSL_CTX* m_ctx = nullptr;
+    bool     m_receive_keys = false;
 
     // One session and the name it was taken from.  A resumed handshake carries
     // no certificate, so nothing re-checks the name create_ssl_client pins --

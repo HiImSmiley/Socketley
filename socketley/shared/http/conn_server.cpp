@@ -936,6 +936,52 @@ bool conn_server::tls_ready(const std::shared_ptr<server_conn>& c)
     return true;
 }
 
+bool conn_server::kernel_tls_both(const std::shared_ptr<server_conn>& c)
+{
+    if (c->dead || !c->ssl || !c->handshaken || !m_ktls || c->unsent() != 0 || c->wr_pending || c->pl_pending ||
+        c->cn_pending || !tls_context::kernel_can_receive(c->ssl))
+        return false;
+    if (c->ktls == 0)
+        switch (tls_context::switch_to_kernel(c->ssl, m_ktls,
+                                              "the kernel has no TLS layer to give (modprobe tls), so TLS is encrypted here"))
+        {
+            case tls_context::kernel_switch::on: c->ktls = 1; break;
+            case tls_context::kernel_switch::failed: close_conn(c); return false;
+            default: return false;
+        }
+    if (c->ktls == 1)
+    {
+        // The key update that moves the send key, written at once, as nothing else of this connection is in flight.
+        tls_context::take_out(c->ssl, c->tls_out);
+        size_t off = 0;
+        while (off < c->tls_out.size())
+        {
+            const ssize_t n = ::send(c->fd, c->tls_out.data() + off, c->tls_out.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                break;
+            off += static_cast<size_t>(n);
+        }
+        runtime_instance::stat_add(m_rt.m_stat_bytes_out, off);
+        c->tls_out.erase(0, off);
+        // A socket without room for it: the rest goes by flush, and the connection stays here.
+        if (!c->tls_out.empty())
+            return false;
+        if (!tls_context::kernel_ready(c->ssl))
+        {
+            close_conn(c);
+            return false;
+        }
+        c->ktls = 2;
+    }
+    if (c->ktls != 2 || tls_context::has_pending_out(c->ssl) || !tls_context::kernel_receives(c->ssl))
+        return false;
+    tls_context::free_ssl(c->ssl);
+    c->ssl = nullptr;
+    return true;
+}
+
 void conn_server::flush(const std::shared_ptr<server_conn>& c)
 {
     if (c->dead || c->wr_pending || c->cn_pending || c->pl_pending)

@@ -479,6 +479,8 @@ bool sql_run::start(std::string& why)
             return false;
         }
         m_front.use_kernel_tls(64u << 10);
+        // A connection may go to its database's shard with both keys in the kernel rather than through a relay here.
+        if (m_owner.get_shards() > 1 && !m_tls->keep_receive_keys()) {}
     }
     if (!m_hash.attach(m_fio))
         m_hash.stop();
@@ -1400,6 +1402,7 @@ std::string sql_run::stats() const
     {
         line(o, "handed_out", m_c.handed_out);
         line(o, "handed_in", m_c.handed_in);
+        line(o, "handed_tls", m_c.handed_tls);
         line(o, "relayed", m_c.relayed);
     }
     line(o, "rules", m_rules.value().size());

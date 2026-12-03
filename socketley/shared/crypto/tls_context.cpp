@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "cert_keeper.h"
+#include "mac.h"
 #include "ticket_keys.h"
 #include "../persist/file_stamp.h"
 #include "../util/spare_buffers.h"
@@ -279,12 +280,61 @@ struct in_bio
     size_t lent_off = 0;
 
     size_t pending() const { return held.size() - held_off + lent_len - lent_off; }
+#if SOCKETLEY_KTLS
+    // A connection whose receive key may go to the kernel: the client's traffic secret, and the records read under it,
+    // counted from the first read after the handshake, which is the record sequence the kernel must go on from.
+    const SSL*    ssl = nullptr;
+    bool          counting = false;
+    bool          marked = false;
+    uint64_t      records = 0;
+    unsigned char head[5]{};
+    size_t        head_got = 0;
+    size_t        body_left = 0;
+    unsigned char secret[EVP_MAX_MD_SIZE]{};
+    size_t        secret_len = 0;
+
+    bool at_boundary() const { return head_got == 0; }
+    void count(const unsigned char* p, size_t n)
+    {
+        while (n > 0)
+        {
+            if (head_got < sizeof head)
+            {
+                head[head_got++] = *p++;
+                --n;
+                if (head_got == sizeof head)
+                    body_left = static_cast<size_t>(head[3]) << 8 | head[4];
+            }
+            else
+            {
+                const size_t k = std::min(n, body_left);
+                body_left -= k;
+                p += k;
+                n -= k;
+            }
+            if (head_got == sizeof head && body_left == 0)
+            {
+                // TLS 1.3's compatibility ChangeCipherSpec is the one record outside the sequence.
+                if (marked && head[0] != 20)
+                    ++records;
+                head_got = 0;
+            }
+        }
+    }
+    ~in_bio() { OPENSSL_cleanse(secret, sizeof secret); }
+#endif
 };
 
 int in_read(BIO* b, char* data, size_t len, size_t* read)
 {
     BIO_clear_retry_flags(b);
     auto* in = static_cast<in_bio*>(BIO_get_data(b));
+#if SOCKETLEY_KTLS
+    // OpenSSL reads a record only once it is done with the one before, so the first read after the handshake is the
+    // first record under the client's application key.
+    if (in->counting && !in->marked && in->at_boundary() && SSL_is_init_finished(in->ssl))
+        in->marked = true;
+#endif
     size_t n = std::min(len, in->held.size() - in->held_off);
     if (n > 0)
     {
@@ -310,6 +360,10 @@ int in_read(BIO* b, char* data, size_t len, size_t* read)
         BIO_set_retry_read(b);
         return 0;
     }
+#if SOCKETLEY_KTLS
+    if (in->counting)
+        in->count(reinterpret_cast<const unsigned char*>(data), n);
+#endif
     return 1;
 }
 
@@ -378,6 +432,40 @@ in_bio* in_of(const SSL* ssl)
     BIO* rbio = ssl ? SSL_get_rbio(ssl) : nullptr;
     return rbio && BIO_method_type(rbio) == in_type() ? static_cast<in_bio*>(BIO_get_data(rbio)) : nullptr;
 }
+
+#if SOCKETLEY_KTLS
+// The key log line of a server's receive secret, the client's first application traffic secret, kept on its read side.
+void keep_receive_secret(const SSL* ssl, const char* line)
+{
+    constexpr std::string_view label = "CLIENT_TRAFFIC_SECRET_0 ";
+    in_bio* in = in_of(ssl);
+    const std::string_view l(line);
+    if (!in || !SSL_is_server(ssl) || !l.starts_with(label))
+        return;
+    const size_t sp = l.find(' ', label.size());
+    if (sp == std::string_view::npos)
+        return;
+    const std::string_view hex = l.substr(sp + 1);
+    if (hex.size() % 2 != 0 || hex.size() / 2 > sizeof in->secret)
+        return;
+    const auto nib = [](char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; };
+    for (size_t i = 0; i < hex.size() / 2; ++i)
+        in->secret[i] = static_cast<unsigned char>(nib(hex[2 * i]) << 4 | nib(hex[2 * i + 1]));
+    in->secret_len = hex.size() / 2;
+}
+
+// HKDF-Expand-Label of RFC 8446 7.1 with an empty context.
+bool expand_label(const EVP_MD* md, std::string_view secret, std::string_view label, uint8_t* out, size_t n)
+{
+    std::string info;
+    info.push_back(static_cast<char>(n >> 8));
+    info.push_back(static_cast<char>(n & 0xff));
+    info.push_back(static_cast<char>(6 + label.size()));
+    info.append("tls13 ").append(label);
+    info.push_back('\0');
+    return socketley::crypto::hkdf_expand(md, secret, info, out, n);
+}
+#endif
 
 }   // namespace
 #endif
@@ -1031,7 +1119,8 @@ SSL* tls_context::create_ssl() const
     // Memory BIO pair and not a socket BIO, so OpenSSL only encodes and
     // decodes and every byte on the wire is carried by an io_uring submission.
     const BIO_METHOD* records = out_method();
-    BIO* rbio = BIO_new(BIO_s_mem());
+    const BIO_METHOD* counted = m_receive_keys ? in_method() : nullptr;
+    BIO* rbio = counted ? BIO_new(counted) : BIO_new(BIO_s_mem());
     BIO* wbio = records ? BIO_new(records) : nullptr;
     if (!rbio || !wbio)
     {
@@ -1049,6 +1138,14 @@ SSL* tls_context::create_ssl() const
 
     // SSL_free() frees both BIOs from here on; do not free them separately.
     SSL_set_bio(ssl, rbio, wbio);
+#if SOCKETLEY_KTLS
+    if (counted)
+    {
+        auto* in = static_cast<in_bio*>(BIO_get_data(rbio));
+        in->ssl = ssl;
+        in->counting = true;
+    }
+#endif
 
     // What BIO_read returns from an empty memory BIO: -1 with the retry flag
     // means ask again, where 0 would be read as a closed connection.
@@ -1911,6 +2008,117 @@ tls_context::kernel_switch tls_context::switch_to_kernel(SSL* ssl, bool& enabled
         LOG_WARN(std::string(warning).c_str());
     }
     return k;
+}
+
+bool tls_context::keep_receive_keys()
+{
+#if SOCKETLEY_KTLS
+    if (!m_ctx)
+        return false;
+    SSL_CTX_set_keylog_callback(m_ctx, keep_receive_secret);
+    m_receive_keys = true;
+    return true;
+#else
+    return false;
+#endif
+}
+
+#if SOCKETLEY_KTLS
+namespace
+{
+struct receive_cipher
+{
+    const EVP_MD* md;
+    uint16_t      type;
+    size_t        key;
+};
+
+bool receive_cipher_of(SSL* ssl, receive_cipher& rc)
+{
+    const SSL_CIPHER* c = SSL_get_current_cipher(ssl);
+    switch (c ? SSL_CIPHER_get_id(c) & 0xffff : 0)
+    {
+        case 0x1301: rc = {EVP_sha256(), TLS_CIPHER_AES_GCM_128, 16}; return true;
+        case 0x1302: rc = {EVP_sha384(), TLS_CIPHER_AES_GCM_256, 32}; return true;
+        case 0x1303: rc = {EVP_sha256(), TLS_CIPHER_CHACHA20_POLY1305, 32}; return true;
+        default:     return false;
+    }
+}
+
+// The kernel's record for one cipher: key, the IV's salt and rest, and the sequence it goes on from.
+template <typename Info>
+void fill_receive(Info& info, uint16_t type, const uint8_t* key, const uint8_t* iv, uint64_t seq)
+{
+    info.info.version = TLS_1_3_VERSION;
+    info.info.cipher_type = type;
+    std::memcpy(info.key, key, sizeof info.key);
+    std::memcpy(info.salt, iv, sizeof info.salt);
+    std::memcpy(info.iv, iv + sizeof info.salt, sizeof info.iv);
+    for (size_t i = 0; i < sizeof info.rec_seq; ++i)
+        info.rec_seq[i] = static_cast<unsigned char>(seq >> (8 * (sizeof info.rec_seq - 1 - i)));
+}
+}   // namespace
+#endif
+
+bool tls_context::kernel_can_receive(SSL* ssl)
+{
+#if SOCKETLEY_KTLS
+    const in_bio* in = in_of(ssl);
+    const out_bio* o = out_of(ssl);
+    receive_cipher rc{};
+    // A key update of the client's would leave the secret kept here behind: none is taken before the handover.
+    return in && o && o->fd >= 0 && !o->refused && !o->broken && in->marked && in->secret_len > 0 &&
+           in->pending() == 0 && in->at_boundary() && SSL_version(ssl) == TLS1_3_VERSION && SSL_pending(ssl) == 0 &&
+           receive_cipher_of(ssl, rc);
+#else
+    (void)ssl;
+    return false;
+#endif
+}
+
+bool tls_context::kernel_receives(SSL* ssl)
+{
+#if SOCKETLEY_KTLS
+    in_bio* in = in_of(ssl);
+    const out_bio* o = out_of(ssl);
+    receive_cipher rc{};
+    if (!kernel_can_receive(ssl) || !o->kernel || !receive_cipher_of(ssl, rc))
+        return false;
+    const std::string_view secret(reinterpret_cast<const char*>(in->secret), in->secret_len);
+    uint8_t key[32]{}, iv[12]{};
+    union
+    {
+        tls12_crypto_info_aes_gcm_128      g128;
+        tls12_crypto_info_aes_gcm_256      g256;
+        tls12_crypto_info_chacha20_poly1305 cc;
+    } info{};
+    socklen_t len = 0;
+    bool ok = expand_label(rc.md, secret, "key", key, rc.key) && expand_label(rc.md, secret, "iv", iv, sizeof iv);
+    if (ok)
+        switch (rc.type)
+        {
+            case TLS_CIPHER_AES_GCM_128:
+                fill_receive(info.g128, rc.type, key, iv, in->records);
+                len = sizeof info.g128;
+                break;
+            case TLS_CIPHER_AES_GCM_256:
+                fill_receive(info.g256, rc.type, key, iv, in->records);
+                len = sizeof info.g256;
+                break;
+            default:
+                fill_receive(info.cc, rc.type, key, iv, in->records);
+                len = sizeof info.cc;
+                break;
+        }
+    ok = ok && ::setsockopt(o->fd, SOL_TLS, TLS_RX, &info, len) == 0;
+    OPENSSL_cleanse(key, sizeof key);
+    OPENSSL_cleanse(iv, sizeof iv);
+    OPENSSL_cleanse(&info, sizeof info);
+    return ok;
+#else
+    (void)ssl;
+    return false;
+#endif
 }
 
 tls_context::kernel_drain tls_context::drain_to_kernel(SSL* ssl, std::string& out, size_t max)

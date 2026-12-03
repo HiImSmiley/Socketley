@@ -398,16 +398,41 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     backlog.append(c->in.view());
     if (backlog.size() > socketley::net::handover_box::max_backlog)
         return false;
-    if (!tls)
+    // With both keys in the kernel the socket carries plaintext, and the connection is one handed in to this shard.
+    bool kernel = false;
+    if (tls && !c->in_held)
+    {
+        // What the handshake left to send (its tickets) still going: the handover waits for it rather than relaying.
+        if (c->unsent() != 0 || c->wr_pending)
+        {
+            c->hand_waits = true;
+            return true;
+        }
+        std::string user = c->certificate_user(), alpn(c->alpn());
+        const std::string binding(c->channel_binding());
+        if (m_front.kernel_tls_both(c))
+        {
+            kernel = true;
+            c->relayed_tls = true;
+            c->relayed_user = std::move(user);
+            c->relayed_alpn = std::move(alpn);
+            c->binding = binding;
+        }
+        else if (c->dead)
+            return true;
+    }
+    if (!tls || kernel)
     {
         // The descriptor itself: nothing of this shard stands between the client and its database.
         if (c->unsent() != 0 || c->in_held || !m_box->give(box_path(to), c->fd, backlog))
             return false;
         ++m_c.handed_out;
+        m_c.handed_tls += kernel;
         m_front.give_away(c);
         return true;
     }
-    // TLS stays here, where its keys are: the database's shard gets one end of a pair, and this one pumps the other.
+    // Without kernel TLS it stays here, where its keys are: the database's shard gets one end of a pair, and this one
+    // pumps the other.
     int sv[2];
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0)
         return false;
@@ -475,6 +500,17 @@ bool sql_run::front_hooks::written(const std::shared_ptr<http::server_conn>& c)
 {
     // The client took what its database's shard answered: that shard's next answers are read again.
     auto* l = static_cast<client_link*>(c.get());
+    if (std::exchange(l->hand_waits, false))
+    {
+        // The session that asked for the handover is done; its startup packet is still in `in`, for the owner.
+        if (!run.hand(std::static_pointer_cast<client_link>(c)))
+        {
+            l->hand_to = -2;
+            l->s = std::make_unique<pg::server_session>(*l);
+            serve(c);
+        }
+        return c->dead;
+    }
     if (!l->relaying || !run.m_pumps)
         return false;
     if (auto p = l->pump.lock(); p && !p->dead && p->waiting && c->unsent() <= relay_window)
