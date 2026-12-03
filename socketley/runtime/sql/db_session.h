@@ -286,6 +286,7 @@ private:
     // The simple query running.
     std::vector<ast::statement_ptr> m_stmts;
     std::string m_query_text;                 // the simple query's text, the plan cache's key
+    std::shared_ptr<portal_state> m_stmt_portal;   // the portal a command runs from, whose Bind values DECLARE takes
     size_t m_at{0};
     pg::result_sink* m_out{nullptr};
     std::unique_ptr<work> m_work;        // the statement running now: its run, its sink, its arena

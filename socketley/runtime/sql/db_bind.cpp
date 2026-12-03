@@ -140,14 +140,16 @@ struct from_binder
         return static_cast<uint16_t>(q.rtable.size() - 1);
     }
 
-    const cte_entry* find_cte(std::string_view name, uint16_t& levels) const
+    const cte_entry* find_cte(std::string_view name, const query*& owner) const
     {
-        levels = 0;
-        for (const scope* s = &sc; s; s = s->outer, ++levels)
+        for (const scope* s = &sc; s; s = s->cte_up ? s->cte_up : s->outer)
             if (s->ctes)
                 for (const cte_entry& c : *s->ctes)
                     if (c.name == name)
+                    {
+                        owner = s->q;
                         return &c;
+                    }
         return nullptr;
     }
 
@@ -161,8 +163,8 @@ struct from_binder
             const auto& t = static_cast<const ast::table_ref&>(f);
             range_entry e;
             const std::string name = t.name.last();
-            uint16_t levels = 0;
-            const cte_entry* cte = t.name.parts.size() == 1 ? find_cte(name, levels) : nullptr;
+            const query* owner = nullptr;
+            const cte_entry* cte = t.name.parts.size() == 1 ? find_cte(name, owner) : nullptr;
             if (cte)
             {
                 e.t = range_entry::type::cte;
@@ -175,12 +177,14 @@ struct from_binder
                     }
                 const_cast<cte_entry*>(cte)->references++;
                 e.cte_name = cte->name;
-                if (levels > 0 && cte->recursive)
+                const auto& rt = b.m_recursive_terms;
+                if (std::find(rt.begin(), rt.end(), cte) != rt.end())
                     e.worktable = true;
-                else if (levels > 0)
-                    return b.fail("0A000", "a WITH query of an outer level is not supported yet", f.loc);
                 else
-                    e.cte_index = static_cast<int>(cte - sc.ctes->data());
+                {
+                    e.cte_owner = owner;
+                    e.cte_index = static_cast<int>(cte - owner->ctes.data());
+                }
             }
             else
             {
@@ -291,7 +295,7 @@ struct from_binder
                 if (!b.select(*s.sub, &sc, e.sub))
                     return false;
             }
-            else if (!b.select(*s.sub, sc.outer ? sc.outer : nullptr, e.sub))
+            else if (!b.select(*s.sub, sc.outer, e.sub, &sc))
                 return false;
             for (const target_entry& te : e.sub->targets)
                 if (!te.junk)
@@ -515,12 +519,13 @@ uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
 
 // ── SELECT ──────────────────────────────────────────────────────────────────
 
-bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out)
+bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up)
 {
     auto q = std::make_unique<query>();
     scope sc;
     sc.q = q.get();
     sc.outer = outer;
+    sc.cte_up = cte_up;
     // The windows of this level are its own; an outer level's pending ones wait until this one is done.
     std::vector<const ast::window_def*> saved_windows;
     saved_windows.swap(m_pending_windows);
@@ -564,7 +569,10 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                 q->ctes.push_back(std::move(ce));
                 sc.ctes = &q->ctes;
                 std::unique_ptr<query> whole;
-                if (!select(cs, &sc, whole))
+                m_recursive_terms.push_back(&q->ctes.back());
+                const bool bound = select(cs, &sc, whole);
+                m_recursive_terms.pop_back();
+                if (!bound)
                     return false;
                 rename(c, *whole);
                 const query& first = *q->ctes.back().q;
@@ -644,7 +652,7 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     {
         q->set_op = s.op;
         q->set_all = s.set_all;
-        if (!select(*s.left, outer, q->set_left) || !select(*s.right, outer, q->set_right))
+        if (!select(*s.left, outer, q->set_left, &sc) || !select(*s.right, outer, q->set_right, &sc))
             return false;
         std::vector<target_entry*> lt, rt;
         for (auto& t : q->set_left->targets)

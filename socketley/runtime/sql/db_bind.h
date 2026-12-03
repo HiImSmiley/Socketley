@@ -200,7 +200,8 @@ struct range_entry
     std::vector<type_ref> types;
     std::shared_ptr<const relation_desc> rel;   // relation
     std::unique_ptr<query> sub;              // subquery, cte (a copy is planned per reference when inlined)
-    int cte_index{-1};                       // cte: which of the query's ctes
+    int cte_index{-1};                       // cte: which of cte_owner's ctes
+    const query* cte_owner{nullptr};         // cte: the query whose WITH holds it, this one or one around it
     // cte: the recursive term's reference to its own WITH RECURSIVE query, which reads the last round's rows
     bool worktable{false};
     std::string cte_name;

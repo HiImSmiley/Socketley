@@ -32,6 +32,7 @@ struct scope
     scope* outer{nullptr};
     std::vector<visible> names;
     const std::vector<cte_entry>* ctes{nullptr};   // this level's WITH, searched outward with the scopes
+    const scope* cte_up{nullptr};   // where a WITH name is looked for next when that is not `outer` (FROM, UNION)
 };
 
 class binder
@@ -40,7 +41,7 @@ public:
     binder(const bind_context& cx, bind_error& err) : m_cx(cx), m_err(err) {}
 
     // ── statements (db_bind.cpp) ─────────────────────────────────────────────
-    bool select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out);
+    bool select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
     bool insert(const ast::insert_statement& s, std::unique_ptr<query>& out);
     bool update(const ast::update_statement& s, std::unique_ptr<query>& out);
     bool remove(const ast::delete_statement& s, std::unique_ptr<query>& out);
@@ -105,6 +106,8 @@ public:
     std::vector<type_ref> m_params;
     // The OVER clauses of the query being bound, which select() turns into its window clauses.
     std::vector<const ast::window_def*> m_pending_windows;
+    // The WITH RECURSIVE queries whose recursive term is being bound: a reference to one of them is its worktable.
+    std::vector<const cte_entry*> m_recursive_terms;
     bool m_in_aggregate{false};
     uint32_t m_volatile_calls{0};            // volatile functions bound so far
     uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments

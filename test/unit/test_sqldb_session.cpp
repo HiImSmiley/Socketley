@@ -2071,3 +2071,61 @@ TEST_CASE("smallint goes to oid implicitly, as psycopg's small ints meet pg_cata
     CHECK(f.run(s, "SELECT 5::oid IN (5::int2, 6::int2), pg_typeof(COALESCE(1::oid, 2::int2))::text, (-1)::int2::oid")
               .rows == rows{{"t", "oid", "4294967295"}});
 }
+
+TEST_CASE("a WITH query is read from a later WITH query, a FROM subquery, a UNION's branches and a sublink of any level")
+{
+    // Each of these was 42P01 or 0A000 "a WITH query of an outer level"; SQLAlchemy's CTE tests send them.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    const auto ask = [&](const char* sql) {
+        auto a = f.run(s, sql);
+        INFO(sql << ": " << a.detail);
+        CHECK(a.state.empty());
+        return a.rows;
+    };
+    CHECK(ask("WITH a AS (SELECT 1 x), b AS (SELECT x + 1 y FROM a) SELECT * FROM b") == rows{{"2"}});
+    CHECK(ask("WITH a AS (SELECT 1 x) SELECT (SELECT x FROM a) z, (SELECT count(*) FROM a) n") == rows{{"1", "1"}});
+    CHECK(ask("WITH a(x) AS (VALUES (1), (2)) SELECT * FROM (SELECT x * 10 FROM a) s ORDER BY 1") == rows{{"10"}, {"20"}});
+    CHECK(ask("WITH a(x) AS (VALUES (1), (2)) SELECT x FROM a UNION ALL SELECT x + 5 FROM a ORDER BY 1") ==
+          rows{{"1"}, {"2"}, {"6"}, {"7"}});
+    CHECK(ask("WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) "
+              "SELECT (SELECT count(*) FROM r), (SELECT sum(n) FROM r)") == rows{{"3", "6"}});
+    CHECK(ask("WITH a(x) AS (VALUES (1), (2), (3)) SELECT v.c FROM (VALUES (1), (4)) v(c) "
+              "WHERE EXISTS (SELECT 1 FROM a WHERE x = c)") == rows{{"1"}});
+    CHECK(ask("WITH a(x) AS (VALUES (1)) SELECT * FROM (WITH b AS (SELECT x + 1 y FROM a) SELECT y FROM b) s") ==
+          rows{{"2"}});
+    // Read at its own level and from a sublink: computed once, both readers see the same rows.
+    CHECK(ask("WITH a(x) AS (VALUES (1), (2)) SELECT x, (SELECT max(x) FROM a) FROM a ORDER BY x") ==
+          rows{{"1", "2"}, {"2", "2"}});
+}
+
+TEST_CASE("DECLARE through Parse and Bind takes its query's parameters, as psycopg's server-side cursor sends it")
+{
+    // run_declare planned the query without the Bind's values: "type with OID 0 does not exist".
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE c (id int PRIMARY KEY, v text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c SELECT g, 'v' || g FROM generate_series(1, 6) g").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    pg::statement_shape shape;
+    pg::sql_error err;
+    const uint32_t none[2] = {0, 0};
+    REQUIRE_MESSAGE(s.prepare("", "DECLARE k CURSOR FOR SELECT id, v FROM c WHERE id > $1 AND v <> $2 ORDER BY id", none,
+                              shape, err),
+                    err.message);
+    REQUIRE(shape.param_types.size() == 2);
+    CHECK(shape.param_types[0] == db::types::int4);
+    CHECK(shape.param_types[1] == db::types::text);
+    const pg::text_value params[2] = {{false, "2"}, {false, "v4"}};
+    REQUIRE_MESSAGE(s.bind("", "", params, err), err.message);
+    answer a;
+    s.execute("", 0, a);
+    f.pump([&] { return a.done; });
+    s.sync();
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(a.tags == std::vector<std::string>{"DECLARE CURSOR"});
+    CHECK(f.run(s, "FETCH ALL FROM k").rows == rows{{"3", "v3"}, {"5", "v5"}, {"6", "v6"}});
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+}

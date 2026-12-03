@@ -1050,11 +1050,13 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
             add_columns(out, rte, e.types);
             break;
         }
-        const cte_entry& ce = q.ctes[static_cast<size_t>(e.cte_index)];
+        const query& owner = e.cte_owner ? *e.cte_owner : q;
+        const cte_entry& ce = owner.ctes[static_cast<size_t>(e.cte_index)];
         if (ce.q->cmd != query::command::select && ce.q->cmd != query::command::values)
             return fail("0A000", "WITH holding INSERT, UPDATE or DELETE is not supported yet");
         double rows = 0;
-        if (!ce.materialize && ce.references <= 1)
+        // A WITH query of an outer level is computed once for the statement and read here, never planned in place.
+        if (!ce.materialize && ce.references <= 1 && &owner == &q)
         {
             // Used once: planned in place, as Postgres 12 inlines it, with the conditions on it inside.
             node_ptr n;
@@ -1066,7 +1068,7 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         else
         {
             // Computed once into a materialize subplan, which every reference reads from the start.
-            const auto key = std::make_pair(&q, e.cte_index);
+            const auto key = std::make_pair(&owner, e.cte_index);
             auto it = m_ctes.find(key);
             if (it == m_ctes.end())
             {

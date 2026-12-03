@@ -3169,6 +3169,20 @@ void db_session::run_ctas(const ast::create_table_statement& s, std::function<vo
 
 // ── the extended protocol ───────────────────────────────────────────────────
 
+namespace
+{
+
+// DECLARE's query: its own text, from its start to the end of DECLARE.
+std::string declare_query_text(const std::string& text, const ast::statement& st)
+{
+    const auto& s = static_cast<const ast::declare_cursor_statement&>(st);
+    const size_t end = std::min<size_t>(text.size(), st.loc + st.len);
+    const size_t from = std::min<size_t>(s.query->loc, end);
+    return text.substr(from, end - from);
+}
+
+}   // namespace
+
 bool db_session::prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> param_types,
                          pg::statement_shape& out, pg::sql_error& err)
 {
@@ -3198,6 +3212,23 @@ bool db_session::prepare(std::string_view name, std::string_view sql, std::span<
     {
         if (!plan_prepared(*p, err))
             return false;
+    }
+    else if (!p->ast.empty() && p->ast[0]->kind == ast::stmt_kind::declare_cursor && m_engine.ready())
+    {
+        // DECLARE's parameters are its query's, typed as Parse types that query's.
+        prepared inner;
+        inner.sql = declare_query_text(p->sql, *p->ast[0]);
+        if (!parse_one(inner.sql, inner.ast, err) || inner.ast.size() != 1)
+        {
+            if (err.sqlstate.empty())
+                err = pg::sql_error{"42601", "DECLARE CURSOR needs one query", "", "", 0};
+            return false;
+        }
+        inner.client_types = p->client_types;
+        inner.runs_plan = true;
+        if (!plan_prepared(inner, err))
+            return false;
+        p->shape.param_types = inner.shape.param_types;
     }
     else
         for (const uint32_t t : param_types)
@@ -3601,7 +3632,9 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         }
         // DECLARE and PREPARE read their inner statement's text from the statement's own.
         m_query_text = ps->st->sql;
+        m_stmt_portal = ps;
         run_statement(*ps->st->ast[0], finish);
+        m_stmt_portal.reset();
         return;
     }
     if (m_failed)
@@ -3759,11 +3792,12 @@ void db_session::run_declare(const ast::statement& st, std::function<void(db_err
         e.hint = "Ask for binary results in the Bind of the FETCH instead.";
         return done(e, {});
     }
-    // The query's own text, from its start to the end of DECLARE, planned as Parse plans one.
-    const size_t end = std::min<size_t>(m_query_text.size(), st.loc + st.len);
-    const size_t from = std::min<size_t>(s.query->loc, end);
+    // The query planned as Parse plans one; from a portal, with its parameters' types and the Bind's values.
+    std::shared_ptr<portal_state> from = std::move(m_stmt_portal);
     auto p = std::make_shared<prepared>();
-    p->sql = m_query_text.substr(from, end - from);
+    p->sql = declare_query_text(m_query_text, st);
+    if (from)
+        p->client_types.assign(from->st->shape.param_types.begin(), from->st->shape.param_types.end());
     pg::sql_error perr;
     if (!parse_one(p->sql, p->ast, perr) || p->ast.size() != 1)
         return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, {});
@@ -3784,8 +3818,9 @@ void db_session::run_declare(const ast::statement& st, std::function<void(db_err
     c.created = pg_now_us();
     const std::string name = s.name;
     std::weak_ptr<bool> alive = m_alive;
-    run_query(p, {}, *sink, true, 0,
-              [this, alive, p, sink, name, c = std::move(c), done = std::move(done)](db_error e, std::string) mutable {
+    auto params = from ? from->params : std::vector<std::pair<datum, bool>>{};
+    run_query(p, std::move(params), *sink, true, 0,
+              [this, alive, p, sink, name, from, c = std::move(c), done = std::move(done)](db_error e, std::string) mutable {
                   if (alive.expired())
                       return;
                   if (sink->over)
