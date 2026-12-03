@@ -225,6 +225,8 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
             // A relation's name as regclass is its OID, found now as Postgres' regclassin finds it.
             if (to.oid == types::regclass && !k.null && !regclass_oid(k.text, loc))
                 return false;
+            if (to.oid == types::regtype && !k.null && !regtype_oid(k.text, loc))
+                return false;
         }
         e->type = to;
         return true;
@@ -266,6 +268,32 @@ void binder::note_param(const bound::expr& e)
     const int n = static_cast<const bound::param&>(e).number;
     if (n > 0 && static_cast<size_t>(n) <= m_params.size() && m_params[static_cast<size_t>(n) - 1].oid == types::unknown)
         m_params[static_cast<size_t>(n) - 1] = e.type;
+}
+
+bool binder::regtype_oid(std::string& text, ast::loc_t loc)
+{
+    if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return true;
+    // The name through the grammar of a cast, so every spelling a column type takes is read the same way.
+    std::vector<ast::statement_ptr> st;
+    ast::parse_error pe;
+    ast::type_name* tn = nullptr;
+    if (ast::parse("SELECT NULL::" + text, st, pe) && st.size() == 1 && st[0]->kind == ast::stmt_kind::select)
+    {
+        auto& sel = *static_cast<ast::select_statement&>(*st[0]).select;
+        if (sel.t == ast::select_stmt::type::simple && sel.targets.size() == 1 &&
+            sel.targets[0].value->kind == ast::expr_kind::cast)
+            tn = &static_cast<ast::cast_expr&>(*sel.targets[0].value).type;
+    }
+    if (!tn || tn->setof)
+        return fail("42601", "invalid type name \"" + text + "\"", loc);
+    // Its errors point at the literal, not into the text parsed here.
+    tn->loc = loc;
+    type_ref t;
+    if (!type_of_name(*tn, t))
+        return false;
+    text = std::to_string(t.oid);
+    return true;
 }
 
 bool binder::regclass_oid(std::string& text, ast::loc_t loc)

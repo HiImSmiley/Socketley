@@ -430,7 +430,7 @@ enum class stmt_kind : uint8_t
     alter_table, alter_sequence, alter_rename, drop, truncate,
     transaction, set, reset, show, explain, prepare, execute, deallocate,
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
-    grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor,
+    grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
 };
 
 struct statement
@@ -886,6 +886,27 @@ struct create_extension_statement final : statement
     std::string name, schema, version;
     bool if_not_exists{false}, cascade{false};
     create_extension_statement() : statement(stmt_kind::create_extension) {}
+};
+
+// CREATE TYPE name AS ENUM ('label', ...): the one kind of CREATE TYPE there is; the parser refuses the others.
+struct create_type_statement final : statement
+{
+    qname name;
+    std::vector<std::string> labels;
+    create_type_statement() : statement(stmt_kind::create_type) {}
+};
+
+// ALTER TYPE name ADD VALUE, RENAME VALUE, RENAME TO, OWNER TO or SET SCHEMA.
+struct alter_type_statement final : statement
+{
+    enum class action : uint8_t { add_value, rename_value, rename, owner, set_schema } act{action::add_value};
+    qname name;
+    std::string value;      // the label ADD VALUE adds or RENAME VALUE renames
+    std::string neighbor;   // ADD VALUE's BEFORE or AFTER label, empty for the end
+    std::string new_name;   // RENAME VALUE's new label, RENAME TO's name, SET SCHEMA's schema
+    std::optional<role_spec> owner;
+    bool if_not_exists{false}, after{false};
+    alter_type_statement() : statement(stmt_kind::alter_type) {}
 };
 
 // DO [LANGUAGE l] 'code': the code kept as a string, which the language's own parser reads.

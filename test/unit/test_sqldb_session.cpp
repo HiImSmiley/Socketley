@@ -1934,3 +1934,90 @@ TEST_CASE("pg_sequences lists each sequence with its type and bounds, as Django 
     REQUIRE(f.run(s, "ALTER SEQUENCE sq_id_seq AS bigint").state.empty());
     CHECK(f.run(s, "SELECT data_type::text FROM pg_sequences WHERE sequencename = 'sq_id_seq'").rows == rows{{"bigint"}});
 }
+
+TEST_CASE("CREATE TYPE ... AS ENUM: values sort as declared, ADD VALUE between two keeps every stored row and index key")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE m (id int PRIMARY KEY, v mood)").state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX m_v ON m (v)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO m VALUES (1, 'happy'), (2, 'sad'), (3, 'ok')").state.empty());
+    CHECK(f.run(s, "SELECT id, v FROM m ORDER BY v").rows == rows{{"2", "sad"}, {"3", "ok"}, {"1", "happy"}});
+    auto a = f.run(s, "INSERT INTO m VALUES (4, 'meh')");
+    CHECK(a.state == "22P02");
+    CHECK(a.detail == "invalid input value for enum mood: \"meh\"");
+    REQUIRE(f.run(s, "ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok'").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE mood ADD VALUE 'ecstatic' AFTER 'happy'").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE mood ADD VALUE 'awful' BEFORE 'sad'").state.empty());
+    CHECK(f.run(s, "ALTER TYPE mood ADD VALUE IF NOT EXISTS 'ok'").state.empty());
+    CHECK(f.run(s, "ALTER TYPE mood ADD VALUE 'ok'").state == "42710");
+    CHECK(f.run(s, "ALTER TYPE mood ADD VALUE 'x' AFTER 'nope'").state == "22023");
+    REQUIRE(f.run(s, "INSERT INTO m VALUES (4, 'meh'), (5, 'ecstatic'), (6, 'awful')").state.empty());
+    // The index, written before the new labels, still answers in their order.
+    CHECK(f.run(s, "SELECT id FROM m WHERE v > 'meh' ORDER BY v").rows == rows{{"3"}, {"1"}, {"5"}});
+    CHECK(f.run(s, "SELECT id, v FROM m ORDER BY v").rows ==
+          rows{{"6", "awful"}, {"2", "sad"}, {"4", "meh"}, {"3", "ok"}, {"1", "happy"}, {"5", "ecstatic"}});
+    CHECK(f.run(s, "SELECT enum_range(NULL::mood)::text, enum_first(NULL::mood), enum_last(NULL::mood)").rows ==
+          rows{{"{awful,sad,meh,ok,happy,ecstatic}", "awful", "ecstatic"}});
+    CHECK(f.run(s, "SELECT enumlabel FROM pg_enum WHERE enumtypid = 'mood'::regtype ORDER BY enumsortorder").rows ==
+          rows{{"awful"}, {"sad"}, {"meh"}, {"ok"}, {"happy"}, {"ecstatic"}});
+    CHECK(f.run(s, "SELECT typname, typtype, typcategory FROM pg_type WHERE oid = 'mood'::regtype").rows ==
+          rows{{"mood", "e", "E"}});
+    REQUIRE(f.run(s, "ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'").state.empty());
+    CHECK(f.run(s, "ALTER TYPE mood RENAME VALUE 'nope' TO 'x'").state == "22023");
+    CHECK(f.run(s, "ALTER TYPE mood RENAME VALUE 'sad' TO 'happy'").state == "42710");
+    CHECK(f.run(s, "SELECT v FROM m WHERE id = 3").rows == rows{{"fine"}});
+    CHECK(f.run(s, "SELECT 'ok'::mood").state == "22P02");
+    REQUIRE(f.run(s, "ALTER TYPE mood RENAME TO feeling").state.empty());
+    CHECK(f.run(s, "SELECT pg_typeof(v)::text FROM m WHERE id = 3").rows == rows{{"feeling"}});
+    REQUIRE(f.run(s, "CREATE TABLE ma (a feeling[])").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO ma VALUES ('{sad,fine}')").state.empty());
+    CHECK(f.run(s, "SELECT a::text, a[2] FROM ma").rows == rows{{"{sad,fine}", "fine"}});
+    CHECK(f.run(s, "CREATE TYPE feeling AS ENUM ()").state == "42710");
+    CHECK(f.run(s, "CREATE TYPE m AS ENUM ('a')").state == "42710");
+    CHECK(f.run(s, "CREATE TYPE ee AS ENUM ('a', 'a')").state == "23505");
+    a = f.run(s, "DROP TYPE feeling");
+    CHECK(a.state == "2BP01");
+    CHECK(a.detail == "cannot drop type feeling because other objects depend on it");
+    CHECK(f.run(s, "DROP TYPE int4").state == "2BP01");
+    REQUIRE(f.run(s, "DROP TYPE feeling CASCADE").state.empty());
+    CHECK(f.run(s, "SELECT * FROM m ORDER BY id").rows == rows{{"1"}, {"2"}, {"3"}, {"4"}, {"5"}, {"6"}});
+    CHECK(f.run(s, "SELECT 'sad'::feeling").state == "42704");
+    CHECK(f.run(s, "DROP TYPE IF EXISTS feeling").state.empty());
+}
+
+TEST_CASE("an enum's change rolled back, to the transaction's start or to a savepoint, leaves its labels as they were")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TYPE c AS ENUM ('r', 'g')").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE ct (v c)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO ct VALUES ('r')").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c RENAME VALUE 'r' TO 'red'").state.empty());
+    CHECK(f.run(s, "SELECT 'red'::c, v FROM ct").rows == rows{{"red", "red"}});
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    CHECK(f.run(s, "SELECT 'r'::c::text, v FROM ct").rows == rows{{"r", "r"}});
+    CHECK(f.run(s, "SELECT 'red'::c").state == "22P02");
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "SAVEPOINT a").state.empty());
+    REQUIRE(f.run(s, "ALTER TYPE c ADD VALUE 'b'").state.empty());
+    REQUIRE(f.run(s, "ROLLBACK TO a").state.empty());
+    CHECK(f.run(s, "SELECT 'b'::c").state == "22P02");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    // A schema's enums go with it, and hold it back without CASCADE.
+    REQUIRE(f.run(s, "CREATE SCHEMA s2").state.empty());
+    REQUIRE(f.run(s, "CREATE TYPE s2.c AS ENUM ('x')").state.empty());
+    CHECK(f.run(s, "SELECT 'x'::s2.c, 'r'::c").rows == rows{{"x", "r"}});
+    auto a = f.run(s, "DROP SCHEMA s2");
+    CHECK(a.state == "2BP01");
+    REQUIRE(f.run(s, "DROP SCHEMA s2 CASCADE").state.empty());
+    CHECK(f.run(s, "SELECT 'x'::s2.c").state == "42704");
+    CHECK(f.run(s, "ALTER TYPE c SET SCHEMA nope").state == "3F000");
+    CHECK(f.run(s, "ALTER TYPE int4 ADD VALUE 'x'").state == "42809");
+    CHECK(f.run(s, "ALTER TYPE nope ADD VALUE 'x'").state == "42704");
+    CHECK(f.run(s, "CREATE TYPE pt AS (a int)").state == "0A000");
+}

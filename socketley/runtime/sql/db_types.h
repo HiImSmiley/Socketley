@@ -62,7 +62,7 @@ enum class phys : uint8_t
 {
     boolean,     // b
     int16,       // i16: int2
-    int32,       // i32: int4, oid and the reg types, date (days since 2000-01-01), an enum's label index
+    int32,       // i32: int4, oid and the reg types, date (days since 2000-01-01), an enum's label position
     int64,       // i64: int8, time (µs), timestamp and timestamptz (µs since 2000-01-01 00:00 UTC), timetz is P2
     float32,     // f32
     float64,     // f64
@@ -101,9 +101,15 @@ const type_info* type_by_name(std::string_view typname);
 // type that takes none.
 int32_t typmod_of(type_oid t, std::span<const int64_t> mods, std::string_view interval_fields, db_error& err);
 // Registers a user type (an enum and its array) for this process; db_catalog calls it when it loads or makes one.
-void register_type(const type_info& t, std::vector<std::string> enum_labels = {});
-// An enum's labels in their order.
-const std::vector<std::string>* enum_labels(type_oid t);
+void register_type(const type_info& t, std::vector<std::string> enum_labels = {}, std::vector<int32_t> positions = {});
+// An enum's labels in their order, with the datum of each.
+struct enum_values
+{
+    std::vector<std::string> labels;
+    std::vector<int32_t> positions;
+};
+// An enum's labels; null for a type that is not a registered enum.
+const enum_values* enum_labels(type_oid t);
 
 // ── values ──────────────────────────────────────────────────────────────────
 

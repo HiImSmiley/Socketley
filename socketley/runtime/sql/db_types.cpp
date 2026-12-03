@@ -113,7 +113,7 @@ struct user_types
     std::mutex m;
     std::map<type_oid, type_info> infos;
     std::map<type_oid, std::string> names;
-    std::map<type_oid, std::vector<std::string>> labels;
+    std::map<type_oid, enum_values> labels;
 };
 
 user_types& users()
@@ -526,7 +526,7 @@ bool session_host::notify(std::string_view, std::string_view, db_error& err)
     return false;
 }
 
-void register_type(const type_info& t, std::vector<std::string> enum_labels)
+void register_type(const type_info& t, std::vector<std::string> enum_labels, std::vector<int32_t> positions)
 {
     user_types& u = users();
     std::lock_guard<std::mutex> g(u.m);
@@ -535,11 +535,17 @@ void register_type(const type_info& t, std::vector<std::string> enum_labels)
     type_info copy = t;
     copy.name = name;
     u.infos[t.oid] = copy;
-    if (!enum_labels.empty())
-        u.labels[t.oid] = std::move(enum_labels);
+    if (t.cat == category::enumeration)
+    {
+        // Labels given without their datums sit where CREATE TYPE puts them.
+        for (size_t k = positions.size(); k < enum_labels.size(); ++k)
+            positions.push_back(static_cast<int32_t>((k + 1) * 65536));
+        positions.resize(enum_labels.size());
+        u.labels[t.oid] = enum_values{std::move(enum_labels), std::move(positions)};
+    }
 }
 
-const std::vector<std::string>* enum_labels(type_oid t)
+const enum_values* enum_labels(type_oid t)
 {
     user_types& u = users();
     std::lock_guard<std::mutex> g(u.m);
@@ -630,9 +636,12 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
         return array_to_text(info->element, d.s.view(), out, tz);
     if (info && info->cat == category::enumeration)
     {
-        const auto* l = enum_labels(t.oid);
-        if (l && d.i32 >= 0 && static_cast<size_t>(d.i32) < l->size())
-            out += (*l)[static_cast<size_t>(d.i32)];
+        if (const enum_values* l = enum_labels(t.oid))
+        {
+            const auto it = std::lower_bound(l->positions.begin(), l->positions.end(), d.i32);
+            if (it != l->positions.end() && *it == d.i32)
+                out += l->labels[static_cast<size_t>(it - l->positions.begin())];
+        }
         return;
     }
     switch (t.oid)
@@ -753,11 +762,11 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         return array_from_text(t, text, a, out, e, tz, explicit_cast);
     if (info->cat == category::enumeration)
     {
-        const auto* l = enum_labels(t.oid);
-        for (size_t i = 0; l && i < l->size(); ++i)
-            if ((*l)[i] == text)
+        const enum_values* l = enum_labels(t.oid);
+        for (size_t i = 0; l && i < l->labels.size(); ++i)
+            if (l->labels[i] == text)
             {
-                out.i32 = static_cast<int32_t>(i);
+                out.i32 = l->positions[i];
                 return true;
             }
         e = err("22P02", "invalid input value for enum " + std::string(info->name) + ": \"" + std::string(text) + "\"");

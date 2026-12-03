@@ -570,19 +570,19 @@ ROW_FN(enum_fn)
 {
     UNUSED_ROW;
     const type_oid t = arg_type(cx, 0);
-    const auto* labels = enum_labels(t);
-    if (!labels || labels->empty())
+    const enum_values* labels = enum_labels(t);
+    if (!labels || labels->positions.empty())
         return on = true, true;
     if (WHAT < 2)
     {
-        o.i32 = WHAT == 0 ? 0 : static_cast<int32_t>(labels->size()) - 1;
+        o.i32 = WHAT == 0 ? labels->positions.front() : labels->positions.back();
         return true;
     }
     array_value v = empty_of(t);
-    for (size_t i = 0; i < labels->size(); ++i)
+    for (const int32_t p : labels->positions)
     {
         datum d{};
-        d.i32 = static_cast<int32_t>(i);
+        d.i32 = p;
         v.items.push_back(d);
         v.nulls.push_back(false);
     }

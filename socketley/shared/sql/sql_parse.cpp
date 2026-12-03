@@ -4437,6 +4437,25 @@ private:
             }
             return s;
         }
+        if (accept("type"))
+        {
+            auto s = mk<create_type_statement>(at0);
+            s->name = qualified_name();
+            if (!accept("as") || !accept("enum"))
+                fail(here(), "CREATE TYPE makes enums alone: composite, range, base and shell types are not supported "
+                             "yet", "0A000");
+            expect(tk::lparen);
+            if (!accept(tk::rparen))
+            {
+                do
+                    s->labels.push_back(sconst());
+                while (accept(tk::comma));
+                expect(tk::rparen);
+            }
+            return s;
+        }
+        if (kw("domain"))
+            fail(here(), "CREATE DOMAIN is not supported yet", "0A000");
         // ICU collations are P3 (the plan's 6.3): refused as a feature, not as a syntax error.
         if (kw("collation"))
             fail(here(), "CREATE COLLATION is not supported yet", "0A000");
@@ -4460,6 +4479,57 @@ private:
             return s;
         }
         fail();
+    }
+
+    statement_ptr alter_type(loc_t at0)
+    {
+        using A = alter_type_statement::action;
+        auto s = mk<alter_type_statement>(at0);
+        s->name = qualified_name();
+        if (accept("add"))
+        {
+            if (!accept("value"))
+                fail(here(), "ALTER TYPE changes enums alone: composite types are not supported yet", "0A000");
+            s->act = A::add_value;
+            s->if_not_exists = if_not_exists();
+            s->value = sconst();
+            if (accept("before") || (s->after = accept("after")))
+                s->neighbor = sconst();
+        }
+        else if (accept("rename"))
+        {
+            if (accept("value"))
+            {
+                s->act = A::rename_value;
+                s->value = sconst();
+                expect("to");
+                s->new_name = sconst();
+            }
+            else if (accept("attribute"))
+                fail(here(), "ALTER TYPE changes enums alone: composite types are not supported yet", "0A000");
+            else
+            {
+                s->act = A::rename;
+                expect("to");
+                s->new_name = col_id();
+            }
+        }
+        else if (accept2("owner", "to"))
+        {
+            s->act = A::owner;
+            s->owner = role_spec_();
+        }
+        else if (accept("set"))
+        {
+            expect("schema");
+            s->act = A::set_schema;
+            s->new_name = col_id();
+        }
+        else if (kw("drop") || kw("alter"))
+            fail(here(), "ALTER TYPE changes enums alone: composite types are not supported yet", "0A000");
+        else
+            fail();
+        return s;
     }
 
     // One command of ALTER TABLE.
@@ -4772,6 +4842,8 @@ private:
             obj = O::sequence;
         else if (kw("role") || kw("user") || kw("group"))
             return alter_role(at0);
+        else if (accept("type"))
+            return alter_type(at0);
         else if (accept("schema"))
         {
             auto s = mk<alter_rename_statement>(at0);

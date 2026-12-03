@@ -1497,6 +1497,33 @@ public:
                 q += (s.d == D::backward ? "BACKWARD " : "FORWARD ") + (s.all ? std::string("ALL") : std::to_string(s.count));
             return q + " FROM " + ident(s.name);
         }
+        case stmt_kind::create_type:
+        {
+            const auto& s = static_cast<const create_type_statement&>(st);
+            std::string q = "CREATE TYPE " + name(s.name) + " AS ENUM (";
+            for (size_t i = 0; i < s.labels.size(); ++i)
+                q += (i ? ", " : "") + literal(s.labels[i]);
+            return q + ")";
+        }
+        case stmt_kind::alter_type:
+        {
+            const auto& s = static_cast<const alter_type_statement&>(st);
+            using A = alter_type_statement::action;
+            std::string q = "ALTER TYPE " + name(s.name) + " ";
+            switch (s.act)
+            {
+            case A::add_value:
+                q += std::string("ADD VALUE ") + (s.if_not_exists ? "IF NOT EXISTS " : "") + literal(s.value);
+                if (!s.neighbor.empty())
+                    q += (s.after ? " AFTER " : " BEFORE ") + literal(s.neighbor);
+                return q;
+            case A::rename_value: return q + "RENAME VALUE " + literal(s.value) + " TO " + literal(s.new_name);
+            case A::rename: return q + "RENAME TO " + ident(s.new_name);
+            case A::owner: return q + "OWNER TO " + role(*s.owner);
+            case A::set_schema: return q + "SET SCHEMA " + ident(s.new_name);
+            }
+            return q;
+        }
         case stmt_kind::close_cursor:
         {
             const auto& s = static_cast<const close_cursor_statement&>(st);

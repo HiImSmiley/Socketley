@@ -959,6 +959,20 @@ db_error db_session::ensure_txn()
     return {};
 }
 
+void db_session::enums_back(size_t keep)
+{
+    if (keep >= m_cat_changes.size() ||
+        !changes_enums(std::span<const catalog_change>(m_cat_changes).subspan(keep)) || !m_engine.ready())
+        return;
+    const auto base = m_engine.catalog_now();
+    if (!base)
+        return;
+    const std::vector<catalog_change> kept(m_cat_changes.begin(), m_cat_changes.begin() + static_cast<ptrdiff_t>(keep));
+    if (const auto v = kept.empty() ? base : catalog::with(*base, kept))
+        for (const enum_desc& e : v->enums())
+            register_enum(e);
+}
+
 void db_session::drop_txn()
 {
     if (m_txn && !m_txn->finished())
@@ -966,6 +980,7 @@ void db_session::drop_txn()
     m_txn.reset();
     m_explicit = false;
     m_failed = false;
+    enums_back(0);
     m_cat_changes.clear();
     m_cat_view.reset();
     m_savepoints.clear();
@@ -1038,6 +1053,8 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         m_txn.reset();
         m_explicit = false;
         m_failed = false;
+        if (rolled || !e.sqlstate.empty())
+            enums_back(0);
         m_cat_changes.clear();
         m_cat_view.reset();
         m_savepoints.clear();
@@ -1796,6 +1813,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         for (size_t i = m_savepoints.size(); i-- > 0;)
             if (m_savepoints[i].name == s.savepoint)
             {
+                enums_back(m_savepoints[i].cat_changes);
                 m_cat_changes.resize(m_savepoints[i].cat_changes);
                 m_savepoints.resize(i + 1);
                 m_cat_view.reset();

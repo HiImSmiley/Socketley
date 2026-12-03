@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdlib>
 #include <set>
 
@@ -1017,6 +1018,18 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const extension_desc& x : cat.extensions())
             out.push_back({n(x.id), t(x.name), n(role_oid(role_catalog(cat, cx.global.get()), x.owner)), n(x.schema),
                            b(true), t(x.version), null, null});
+    }
+    else if (name == "pg_enum")
+    {
+        for (const enum_desc& e : cat.enums())
+            for (size_t k = 0; k < e.labels.size(); ++k)
+            {
+                // Postgres' first labels sort as 1, 2, 3 ...; a label added between two takes a fraction.
+                char buf[32];
+                const auto r = std::to_chars(buf, buf + sizeof buf, static_cast<float>(e.positions[k] / 65536.0));
+                out.push_back({n(0x60000000 + ((e.id >> 1) & 0x7fff) * 4096 + static_cast<int64_t>(k % 4096)),
+                               n(e.id), t(std::string(buf, r.ptr)), t(e.labels[k])});
+            }
     }
     else if (name == "pg_class")
     {

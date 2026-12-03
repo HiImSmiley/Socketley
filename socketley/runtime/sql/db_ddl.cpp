@@ -121,6 +121,17 @@ private:
     bool create_view(const ast::create_view_statement& s);
     bool create_schema(const ast::create_schema_statement& s);
     bool create_extension(const ast::create_extension_statement& s);
+    bool create_type(const ast::create_type_statement& s);
+    bool alter_type(const ast::alter_type_statement& s);
+    bool drop_type(const ast::qname& n, bool if_exists, bool cascade);
+    // An enum by its (schema-qualified) name, as a type name in a statement finds it; null for none.
+    const enum_desc* enum_named(const ast::qname& n) const;
+    // A new enum's OID and its array's.
+    std::pair<oid, oid> enum_oids();
+    // 42602 for a label longer than Postgres' NAMEDATALEN allows.
+    bool enum_label_fits(const std::string& label, ast::loc_t loc);
+    // The columns of tables and views whose type is the enum or its array, as Postgres' DETAIL names each.
+    std::vector<std::pair<const relation_desc*, std::string>> enum_users(const enum_desc& e) const;
     bool alter_table(const ast::alter_table_statement& s);
     bool alter_index(const ast::alter_table_statement& s);
     bool alter_sequence(const ast::alter_sequence_statement& s);
@@ -1600,6 +1611,259 @@ bool ddl::create_extension(const ast::create_extension_statement& s)
     return true;
 }
 
+const enum_desc* ddl::enum_named(const ast::qname& n) const
+{
+    if (n.parts.size() == 2)
+    {
+        const schema_desc* sd = find_schema(m_cx, n.parts[0]);
+        return sd ? m_cur->enum_type(sd->id, n.last()) : nullptr;
+    }
+    if (n.parts.size() != 1)
+        return nullptr;
+    for (const std::string& p : m_cx.search_path)
+        if (const schema_desc* sd = find_schema(m_cx, p))
+            if (const enum_desc* e = m_cur->enum_type(sd->id, n.last()))
+                return e;
+    return nullptr;
+}
+
+std::pair<oid, oid> ddl::enum_oids()
+{
+    // db_types knows a type by its OID alone, for every database of the process: the database's OID is part of it.
+    oid db = 0;
+    if (m_cx.global)
+        if (const database_desc* d = m_cx.global->database(m_cx.database_name))
+            db = d->id;
+    const oid base = 0x40000000u | ((db % 16383 + 1) << 16);
+    oid n = static_cast<oid>(m_env.new_oid() % 32767 + 1);
+    for (int tries = 0; tries < 32767; ++tries, n = n % 32767 + 1)
+        if (!m_cur->enum_type(base | (n << 1)))
+            return {base | (n << 1), base | (n << 1) | 1};
+    return {0, 0};
+}
+
+bool ddl::enum_label_fits(const std::string& label, ast::loc_t loc)
+{
+    if (label.size() <= 63)
+        return true;
+    return fail("42602", "invalid enum label \"" + label + "\"\nDETAIL:  Labels must be 63 bytes or less.", loc);
+}
+
+std::vector<std::pair<const relation_desc*, std::string>> ddl::enum_users(const enum_desc& e) const
+{
+    std::vector<std::pair<const relation_desc*, std::string>> out;
+    for (const auto& r : m_cur->relations())
+        for (const column_desc& c : r->columns)
+            if (!c.dropped && (c.type.oid == e.id || c.type.oid == e.array_id))
+                out.emplace_back(r.get(), "column " + c.name + " of " + relation_kind_name(*r) + " " + r->name +
+                                              " depends on type " + e.name + (c.type.oid == e.id ? "" : "[]"));
+    return out;
+}
+
+bool ddl::create_type(const ast::create_type_statement& s)
+{
+    m_out.tag = "CREATE TYPE";
+    enum_desc d;
+    std::string name;
+    bool temp = false;
+    if (!creation_schema(s.name, d.schema, name, temp))
+        return false;
+    if (m_cur->enum_type(d.schema, name) || m_cur->relation(d.schema, name))
+        return fail("42710", "type \"" + name + "\" already exists", s.loc);
+    std::tie(d.id, d.array_id) = enum_oids();
+    if (!d.id)
+        return fail("54000", "this database holds as many enum types as it can", s.loc);
+    for (size_t k = 0; k < s.labels.size(); ++k)
+    {
+        if (!enum_label_fits(s.labels[k], s.loc))
+            return false;
+        for (size_t j = 0; j < k; ++j)
+            if (s.labels[j] == s.labels[k])
+                return fail("23505", "duplicate key value violates unique constraint \"pg_enum_typid_label_index\"\n"
+                                     "DETAIL:  Key (enumtypid, enumlabel)=(" + std::to_string(d.id) + ", " + s.labels[k] +
+                                     ") already exists.", s.loc);
+        d.labels.push_back(s.labels[k]);
+        d.positions.push_back(enum_position(k));
+    }
+    d.name = name;
+    std::vector<catalog_change> ch;
+    catalog::put_enum(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::alter_type(const ast::alter_type_statement& s)
+{
+    using A = ast::alter_type_statement::action;
+    m_out.tag = "ALTER TYPE";
+    const enum_desc* found = enum_named(s.name);
+    if (!found)
+    {
+        if (const type_info* t = s.name.parts.size() == 1 ? type_by_name(s.name.last()) : nullptr)
+            return fail("42809", format_type(t->oid, -1) + " is not an enum", s.name.loc);
+        return fail("42704", "type \"" + s.name.last() + "\" does not exist", s.name.loc);
+    }
+    enum_desc d = *found;
+    const auto label_at = [&](const std::string& l) -> ptrdiff_t {
+        const auto it = std::find(d.labels.begin(), d.labels.end(), l);
+        return it == d.labels.end() ? -1 : it - d.labels.begin();
+    };
+    switch (s.act)
+    {
+    case A::add_value:
+    {
+        if (!enum_label_fits(s.value, s.loc))
+            return false;
+        if (label_at(s.value) >= 0)
+        {
+            if (s.if_not_exists)
+            {
+                notice("enum label \"" + s.value + "\" already exists, skipping");
+                m_out.view = m_cur;
+                return true;
+            }
+            return fail("42710", "enum label \"" + s.value + "\" already exists", s.loc);
+        }
+        // The new label's datum lies between its neighbours', so no stored value or index key changes.
+        int64_t lo = d.positions.empty() ? 0 : d.positions.back(), hi = lo + 2 * 65536;
+        size_t at = d.labels.size();
+        if (!s.neighbor.empty())
+        {
+            const ptrdiff_t k = label_at(s.neighbor);
+            if (k < 0)
+                return fail("22023", "\"" + s.neighbor + "\" is not an existing enum label", s.loc);
+            at = static_cast<size_t>(k) + (s.after ? 1 : 0);
+            lo = at > 0 ? d.positions[at - 1] : int64_t{INT32_MIN};
+            hi = at < d.positions.size() ? d.positions[at] : int64_t{INT32_MAX};
+        }
+        hi = std::min<int64_t>(hi, INT32_MAX);
+        if (hi - lo < 2)
+            return fail("0A000", "enum " + d.name + " has no room for another label at that place\nHINT:  The sql "
+                                 "runtime keeps each label's stored value; make the type again to renumber it.", s.loc);
+        d.labels.insert(d.labels.begin() + static_cast<ptrdiff_t>(at), s.value);
+        d.positions.insert(d.positions.begin() + static_cast<ptrdiff_t>(at), static_cast<int32_t>(lo + (hi - lo) / 2));
+        break;
+    }
+    case A::rename_value:
+    {
+        const ptrdiff_t k = label_at(s.value);
+        if (k < 0)
+            return fail("22023", "\"" + s.value + "\" is not an existing enum label", s.loc);
+        if (s.new_name != s.value && label_at(s.new_name) >= 0)
+            return fail("42710", "enum label \"" + s.new_name + "\" already exists", s.loc);
+        if (!enum_label_fits(s.new_name, s.loc))
+            return false;
+        d.labels[static_cast<size_t>(k)] = s.new_name;
+        break;
+    }
+    case A::rename:
+        if (s.new_name != d.name && (m_cur->enum_type(d.schema, s.new_name) || m_cur->relation(d.schema, s.new_name)))
+            return fail("42710", "type \"" + s.new_name + "\" already exists in schema \"" + schema_of(d.schema) +
+                                     "\"", s.loc);
+        d.name = s.new_name;
+        break;
+    case A::owner:
+    {
+        // An enum keeps no owner of its own here: the role is checked and nothing changes.
+        std::string to;
+        if (!role_name(*s.owner, to, false))
+            return false;
+        m_out.view = m_cur;
+        return true;
+    }
+    case A::set_schema:
+    {
+        const schema_desc* sc = find_schema(m_cx, s.new_name);
+        if (!sc)
+            return fail("3F000", "schema \"" + s.new_name + "\" does not exist", s.loc);
+        if (sc->id == d.schema)
+        {
+            m_out.view = m_cur;
+            return true;
+        }
+        if (m_cur->enum_type(sc->id, d.name) || m_cur->relation(sc->id, d.name))
+            return fail("42710", "type \"" + d.name + "\" already exists in schema \"" + sc->name + "\"", s.loc);
+        if (!may_create_in(*sc, s.loc))
+            return false;
+        d.schema = sc->id;
+        break;
+    }
+    }
+    std::vector<catalog_change> ch;
+    catalog::put_enum(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::drop_type(const ast::qname& n, bool if_exists, bool cascade)
+{
+    const enum_desc* e = enum_named(n);
+    if (!e)
+    {
+        if (if_exists)
+        {
+            notice("type \"" + n.last() + "\" does not exist, skipping");
+            return true;
+        }
+        if (const type_info* t = n.parts.size() == 1 ? type_by_name(n.last()) : nullptr)
+            return fail("2BP01", "cannot drop type " + format_type(t->oid, -1) +
+                                     " because it is required by the database system", n.loc);
+        return fail("42704", "type \"" + n.last() + "\" does not exist", n.loc);
+    }
+    const enum_desc d = *e;
+    const auto users = enum_users(d);
+    if (!users.empty() && !cascade)
+    {
+        std::string detail;
+        for (const auto& u : users)
+            detail += (detail.empty() ? "" : "\n") + u.second;
+        return fail("2BP01", "cannot drop type " + d.name + " because other objects depend on it\nDETAIL:  " + detail +
+                                 "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.", n.loc);
+    }
+    std::set<oid> done;
+    for (const auto& u : users)
+    {
+        notice("drop cascades to " + u.second.substr(0, u.second.find(" depends on ")));
+        if (!done.insert(u.first->id).second)
+            continue;
+        const relation_desc* now = m_cur->relation(u.first->id);
+        if (!now)
+            continue;
+        if (now->k != relation_desc::kind::table)
+        {
+            std::set<oid> gone;
+            const relation_desc copy = *now;
+            if (!drop_relation(copy, true, gone))
+                return false;
+            continue;
+        }
+        // A table loses the columns, as ALTER TABLE ... DROP COLUMN ... CASCADE takes them.
+        ast::alter_table_statement a;
+        a.loc = n.loc;
+        a.name.parts = {schema_of(now->schema), now->name};
+        a.name.loc = n.loc;
+        for (const column_desc& c : now->columns)
+            if (!c.dropped && (c.type.oid == d.id || c.type.oid == d.array_id))
+            {
+                ast::alter_table_cmd cmd;
+                cmd.t = ast::alter_table_cmd::type::drop_column;
+                cmd.name = c.name;
+                cmd.cascade = true;
+                a.cmds.push_back(std::move(cmd));
+            }
+        const std::string tag = m_out.tag;
+        if (!alter_table(a))
+            return false;
+        m_out.tag = tag;
+    }
+    std::vector<catalog_change> ch;
+    catalog::drop_enum(d.id, ch);
+    apply(std::move(ch));
+    return true;
+}
+
 std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone)
 {
     // A view depends on what its query names: bound against the catalog without them, it fails.
@@ -1731,10 +1995,16 @@ bool ddl::drop(const ast::drop_statement& s)
             for (const auto& r : m_cur->relations())
                 if (r->schema == sc->id)
                     inside.push_back(r.get());
-            if (!inside.empty() && !s.cascade)
+            std::vector<std::string> types;
+            for (const enum_desc& e : m_cur->enums())
+                if (e.schema == sc->id)
+                    types.push_back(e.name);
+            if ((!inside.empty() || !types.empty()) && !s.cascade)
                 return fail("2BP01", "cannot drop schema " + sc->name + " because other objects depend on it\nDETAIL:  " +
-                                         std::string(inside[0]->k == relation_desc::kind::view ? "view " : "table ") +
-                                         inside[0]->name + " depends on schema " + sc->name);
+                                         (inside.empty() ? "type " + sc->name + "." + types[0]
+                                                         : std::string(inside[0]->k == relation_desc::kind::view
+                                                                           ? "view " : "table ") + inside[0]->name) +
+                                         " depends on schema " + sc->name);
             const oid id = sc->id;
             const std::string name = sc->name;
             for (const relation_desc* r : inside)
@@ -1744,6 +2014,12 @@ bool ddl::drop(const ast::drop_statement& s)
                     if (!drop_relation(copy, true, gone))
                         return false;
                 }
+            for (const std::string& t : types)
+            {
+                notice("drop cascades to type " + name + "." + t);
+                if (!drop_type(ast::qname{{name, t}, n.loc}, true, true))
+                    return false;
+            }
             drop_acl(id);
             // A schema's row is deleted by writing it with no row.
             std::vector<catalog_change> ch;
@@ -1800,6 +2076,13 @@ bool ddl::drop(const ast::drop_statement& s)
             const oid id = x->id;
             std::erase_if(r.indexes, [&](const index_desc& i) { return i.id == id; });
             put(r);
+            continue;
+        }
+        if (what == "type")
+        {
+            if (!drop_type(n, s.if_exists, s.cascade))
+                return false;
+            m_out.tag = "DROP TYPE";
             continue;
         }
         if (what != "table" && what != "view" && what != "sequence")
@@ -3607,6 +3890,8 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::create_schema: return create_schema(static_cast<const ast::create_schema_statement&>(s));
     case ast::stmt_kind::create_extension:
         return create_extension(static_cast<const ast::create_extension_statement&>(s));
+    case ast::stmt_kind::create_type: return create_type(static_cast<const ast::create_type_statement&>(s));
+    case ast::stmt_kind::alter_type: return alter_type(static_cast<const ast::alter_type_statement&>(s));
     case ast::stmt_kind::alter_table: return alter_table(static_cast<const ast::alter_table_statement&>(s));
     case ast::stmt_kind::alter_sequence: return alter_sequence(static_cast<const ast::alter_sequence_statement&>(s));
     case ast::stmt_kind::alter_rename: return alter_rename(static_cast<const ast::alter_rename_statement&>(s));
@@ -3632,6 +3917,8 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::create_view:
     case ast::stmt_kind::create_schema:
     case ast::stmt_kind::create_extension:
+    case ast::stmt_kind::create_type:
+    case ast::stmt_kind::alter_type:
     case ast::stmt_kind::alter_table:
     case ast::stmt_kind::alter_sequence:
     case ast::stmt_kind::alter_rename:

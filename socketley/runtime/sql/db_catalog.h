@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -170,7 +171,14 @@ struct enum_desc
     oid schema{public_namespace};
     std::string name;
     std::vector<std::string> labels;        // in sort order
+    // Each label's datum, rising: stored rows and index keys hold it, so ADD VALUE BEFORE or AFTER changes no row.
+    std::vector<int32_t> positions;
 };
+
+// The datum of an enum's k-th label as CREATE TYPE makes it: a gap of 65536 on either side for ADD VALUE.
+inline int32_t enum_position(size_t k) { return static_cast<int32_t>((k + 1) * 65536); }
+// Registers the enum and its array type with db_types, for this process; every view that holds it does so.
+void register_enum(const enum_desc& e);
 
 // An extension CREATE EXTENSION recorded (pg_extension): one of those built in, with the schema it was put in.
 struct extension_desc
@@ -301,6 +309,9 @@ struct catalog_change
     std::optional<std::string> row;
 };
 
+// Whether `changes` write or delete an enum's row.
+bool changes_enums(std::span<const catalog_change> changes);
+
 // Reading and writing the catalog.  A view is built from the catalog tree at a snapshot and cached by its commit_ts;
 // a DDL statement turns its new or changed descriptors into catalog_changes the transaction writes and, for its own
 // later statements, a view of its own with them applied.
@@ -324,6 +335,7 @@ public:
     static void put_relation(const relation_desc& d, std::vector<catalog_change>& out);
     static void drop_relation(const relation_desc& d, std::vector<catalog_change>& out);
     static void put_enum(const enum_desc& d, std::vector<catalog_change>& out);
+    static void drop_enum(oid id, std::vector<catalog_change>& out);
     static void put_extension(const extension_desc& d, std::vector<catalog_change>& out);
     static void drop_extension(oid id, std::vector<catalog_change>& out);
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);

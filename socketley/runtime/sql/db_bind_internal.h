@@ -66,6 +66,8 @@ public:
     bool boolean(bound::expr_ptr& e, const char* what, ast::loc_t loc);
     // A regclass literal's relation name made its OID's digits; false with 42P01.
     bool regclass_oid(std::string& text, ast::loc_t loc);
+    // A type's name as regtype, made its OID as Postgres' regtypein makes it; 42704 for a name that is no type.
+    bool regtype_oid(std::string& text, ast::loc_t loc);
     void note_param(const bound::expr& e);
     bool type_of_name(const ast::type_name& t, type_ref& out);
     // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).

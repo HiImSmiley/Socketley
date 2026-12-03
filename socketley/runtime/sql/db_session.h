@@ -182,6 +182,8 @@ private:
     // The commit itself, the ON COMMIT actions done.
     void commit_now(std::function<void(db_error, bool rolled_back)> done);
     void drop_txn();
+    // The enums as the catalog changes before `keep` leave them, registered again when a later change rolls back.
+    void enums_back(size_t keep);
     // The catalog this statement sees: the last committed one with the transaction's own DDL on it.
     std::shared_ptr<const catalog_view> catalog_for_statement();
     bind_context binding(const catalog_view& cat, std::vector<type_oid> params = {}) const;

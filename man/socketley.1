@@ -36773,8 +36773,14 @@ A regular expression (~, regexp_replace ...) is matched in linear time, without
 back-references (\\1): one is refused with 2201B.
 .IP \(bu 2
 Range and multirange types (int4range, tstzrange ...), bit and varbit, timetz,
-tsvector and CREATE DOMAIN are not types here: their names are 42704 and CREATE
-DOMAIN a syntax error.
+tsvector and domains are not types here: their names are 42704 and CREATE
+DOMAIN is refused with 0A000.
+CREATE TYPE makes enums alone; a composite, range, base or shell type is refused
+with 0A000.
+A label ALTER TYPE ... ADD VALUE adds may be used in the transaction that adds
+it, where Postgres refuses it with 55P04, and its stored value never changes:
+ADD VALUE BEFORE or AFTER is refused with 0A000 once about sixteen labels have
+gone between the same two, where Postgres renumbers the type.
 int[][] names the same type as int[], as in Postgres: an array type does not fix
 its number of dimensions.
 .IP \(bu 2

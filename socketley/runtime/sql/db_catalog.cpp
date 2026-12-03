@@ -579,12 +579,62 @@ void catalog::put_statistics(oid relation, const table_stats& d, std::vector<cat
 void catalog::put_enum(const enum_desc& d, std::vector<catalog_change>& out)
 {
     writer w;
-    w.u(1);
+    w.u(2);
     w.u(d.array_id);
     w.u(d.schema);
     w.s(d.name);
     w.list(d.labels, [&](const std::string& l) { w.s(l); });
+    // A descriptor made without positions takes those CREATE TYPE gives.
+    std::vector<int32_t> pos = d.positions;
+    for (size_t k = pos.size(); k < d.labels.size(); ++k)
+        pos.push_back(enum_position(k));
+    pos.resize(d.labels.size());
+    w.list(pos, [&](int32_t p) { w.i(p); });
     out.push_back({key_of(row_kind::enum_type, d.id), w.out});
+}
+
+void catalog::drop_enum(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::enum_type, id), std::nullopt});
+}
+
+void register_enum(const enum_desc& e)
+{
+    type_info t{};
+    t.oid = e.id;
+    t.name = e.name;
+    t.cat = category::enumeration;
+    t.preferred = false;
+    t.rep = phys::int32;
+    t.element = 0;
+    t.array = e.array_id;
+    t.length = 4;
+    register_type(t, e.labels, e.positions);
+    type_info a{};
+    a.oid = e.array_id;
+    const std::string array_name = "_" + e.name;
+    a.name = array_name;
+    a.cat = category::array;
+    a.preferred = false;
+    a.rep = phys::bytes;
+    a.element = e.id;
+    a.array = 0;
+    a.length = -1;
+    register_type(a);
+}
+
+bool changes_enums(std::span<const catalog_change> changes)
+{
+    for (const catalog_change& c : changes)
+    {
+        row_kind k;
+        oid id = 0;
+        int64_t sub = 0;
+        std::string name;
+        if (key_parts(c.key, k, id, sub, name) && k == row_kind::enum_type)
+            return true;
+    }
+    return false;
 }
 
 void catalog::put_extension(const extension_desc& d, std::vector<catalog_change>& out)
@@ -714,7 +764,8 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         reader r{*row};
         enum_desc d;
         d.id = id;
-        if (r.u() != 1)
+        const uint64_t version = r.u();
+        if (version != 1 && version != 2)
             return false;
         d.array_id = static_cast<oid>(r.u());
         d.schema = static_cast<oid>(r.u());
@@ -722,8 +773,13 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         d.labels.resize(r.count());
         for (std::string& l : d.labels)
             l = r.s();
-        if (!r.ok)
+        // Version 1 kept no positions: its labels sit where CREATE TYPE puts them.
+        d.positions.resize(version == 2 ? r.count() : d.labels.size());
+        for (size_t k = 0; k < d.positions.size(); ++k)
+            d.positions[k] = version == 2 ? static_cast<int32_t>(r.i()) : enum_position(k);
+        if (!r.ok || d.positions.size() != d.labels.size())
             return false;
+        register_enum(d);
         v.m_enums.push_back(std::move(d));
         return true;
     }
@@ -1056,6 +1112,7 @@ const std::vector<system_table>& system_tables()
         {3079, pc, "pg_extension",
          {{"oid", O}, {"extname", N}, {"extowner", O}, {"extnamespace", O}, {"extrelocatable", B},
           {"extversion", T}, {"extconfig", OA}, {"extcondition", TA}}},
+        {3501, pc, "pg_enum", {{"oid", O}, {"enumtypid", O}, {"enumsortorder", F4}, {"enumlabel", N}}},
         {2611, pc, "pg_inherits", {{"inhrelid", O}, {"inhparent", O}, {"inhseqno", I4}, {"inhdetachpending", B}}},
         {3350, pc, "pg_partitioned_table",
          {{"partrelid", O}, {"partstrat", C}, {"partnatts", I2}, {"partdefid", O}, {"partattrs", I2A},
