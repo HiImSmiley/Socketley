@@ -1,0 +1,534 @@
+// A sql runtime over several shards (plan sqldb_P61 8.1): each database is one shard's, shard 0 keeps socketley_global
+// and gives the others its rows, and a connection that names another shard's database goes there after its startup
+// packet -- its descriptor when it is plaintext, a socket pair this shard pumps through its TLS when it is not.
+#include "sql_run.h"
+
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstring>
+
+#include "sql_instance.h"
+#include "../../shared/crypto/mac.h"
+#include "../../shared/ipc/call_markers.h"
+#include "../../shared/ipc/shard_fanout.h"
+#include "../../shared/net/unix_listener.h"
+#include "../../shared/persist/paths.h"
+#include "../../shared/runtime/runtime_manager.h"
+#include "../../shared/util/byte_codec.h"
+#include "../../shared/util/logging.h"
+
+namespace socketley::sql
+{
+
+namespace http = socketley::http;
+using socketley::bytes::reader;
+using socketley::bytes::writer;
+
+namespace
+{
+
+// What a handed connection's bytes open with: the client's address and the TLS the giving shard had it with.
+constexpr std::string_view handed_marker = "SQLH1\n";
+// What a relayed connection may hold unsent either way before the other side waits for it.
+constexpr size_t relay_window = 256u << 10;
+constexpr size_t most_row = 16u << 20;
+
+enum op : uint8_t
+{
+    op_rows = 'R',     // socketley_global's rows, shard 0 to the others
+    op_ask = 'Q',      // a shard starting asks shard 0 for them
+    op_write = 'W',    // rows a statement on another shard changes, to shard 0
+    op_create = 'C',   // CREATE DATABASE, to shard 0
+    op_copy = 'K',     // a template's files copied for CREATE DATABASE, to the template's shard
+    op_drop = 'D',     // DROP DATABASE, to the database's shard
+    op_cancel = 'X',   // a CancelRequest, to the shard in its process id's top byte
+};
+
+std::string frame(op o)
+{
+    std::string f(socketley::sql::shard_marker);
+    f.push_back(static_cast<char>(o));
+    return f;
+}
+
+void put_changes(writer& w, const std::vector<db::catalog_change>& ch)
+{
+    w.u32(static_cast<uint32_t>(ch.size()));
+    for (const db::catalog_change& c : ch)
+    {
+        w.bytes(c.key);
+        w.flag(c.row.has_value());
+        w.bytes(c.row ? std::string_view(*c.row) : std::string_view{});
+    }
+}
+
+bool get_changes(reader& r, std::vector<db::catalog_change>& out)
+{
+    uint32_t n = 0;
+    if (!r.u32(n) || n > r.left())
+        return false;
+    out.reserve(n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        db::catalog_change c;
+        bool has = false;
+        std::string row;
+        if (!r.bytes(c.key, most_row) || !r.flag(has) || !r.bytes(row, most_row))
+            return false;
+        if (has)
+            c.row = std::move(row);
+        out.push_back(std::move(c));
+    }
+    return true;
+}
+
+std::string encode_error(const db::db_error& e)
+{
+    writer w;
+    w.flag(e.sqlstate.empty());
+    if (!e.sqlstate.empty())
+    {
+        w.bytes(e.sqlstate);
+        w.bytes(e.message);
+        w.bytes(e.detail);
+    }
+    return w.take();
+}
+
+db::db_error decode_error(std::string_view in, uint32_t from)
+{
+    reader r(in);
+    bool ok = false;
+    db::db_error e;
+    if (r.flag(ok) && (ok || (r.bytes(e.sqlstate, 16) && r.bytes(e.message, most_row) && r.bytes(e.detail, most_row))))
+        return ok ? db::db_error{} : e;
+    return {"57P03", "shard " + std::to_string(from) + " did not answer"};
+}
+
+// The client's end of a TLS connection's pair, on the shard that took it.
+struct pump_conn final : http::server_conn
+{
+    std::weak_ptr<client_link> front;
+};
+
+}   // namespace
+
+namespace
+{
+
+std::string encode_made(char o, const db::database_desc& d, const std::string& from, uint32_t pid)
+{
+    std::vector<db::catalog_change> ch;
+    db::catalog::put_database(d, ch);
+    writer w(frame(static_cast<op>(o)));
+    put_changes(w, ch);
+    w.bytes(from);
+    w.u32(pid);
+    return w.take();
+}
+
+}   // namespace
+
+std::string sql_run::encode_create(const db::database_desc& d, const std::string& from, uint32_t pid)
+{
+    return encode_made(op_create, d, from, pid);
+}
+
+std::string sql_run::encode_copy(const db::database_desc& d, const std::string& from, uint32_t pid)
+{
+    return encode_made(op_copy, d, from, pid);
+}
+
+std::string sql_run::encode_write(const std::vector<db::catalog_change>& changes)
+{
+    writer w(frame(op_write));
+    put_changes(w, changes);
+    return w.take();
+}
+
+std::string sql_run::encode_drop(const std::string& name, bool force, uint32_t pid)
+{
+    writer w(frame(op_drop));
+    w.bytes(name);
+    w.flag(force);
+    w.u32(pid);
+    return w.take();
+}
+
+uint32_t sql_run::owner_of(const db::database_desc& d) const
+{
+    // A runtime started again with fewer shards serves a database of a shard it no longer has on the one it falls to.
+    return m_nshards > 1 ? d.shard % m_nshards : 0;
+}
+
+std::string sql_run::box_path(uint32_t shard) const
+{
+    return socketley::unix_sock::companion_path(socketley_paths::resolve().socket_path.string(),
+                                                std::string(m_owner.get_name()) + ".sql" + std::to_string(shard));
+}
+
+bool sql_run::start_shards(std::string& why)
+{
+    m_shard = m_owner.get_shard_index();
+    m_nshards = std::max<uint32_t>(1, m_owner.get_shards());
+    if (m_nshards <= 1)
+        return true;
+    auto* mgr = m_owner.get_runtime_manager();
+    if (!mgr)
+    {
+        why = "the shards cannot reach each other";
+        return false;
+    }
+    m_peers = std::make_unique<socketley::ipc::channel_transport>(&mgr->requests(), std::string(m_owner.get_name()));
+    m_box = std::make_unique<socketley::net::handover_box>(m_loop);
+    const std::string path = box_path(m_shard);
+    if (path.empty())
+    {
+        why = "the shards' mailbox has no path beside the daemon's socket";
+        return false;
+    }
+    return m_box->open(path, [this](int fd, std::string backlog) { take_handed(fd, std::move(backlog)); }, why);
+}
+
+void sql_run::stop_shards()
+{
+    if (m_peers)
+        m_peers->stop();
+    if (m_box)
+        m_box->close();
+}
+
+void sql_run::ask_shard(uint32_t to, std::string payload, std::function<void(db::db_error)> done)
+{
+    if (!m_peers)
+        return done({"57P03", "shard " + std::to_string(to) + " cannot be reached"});
+    m_peers->call(to, std::move(payload),
+                  [alive = m_alive, to, done = std::move(done)](bool ok, std::string_view reply) {
+                      if (!*alive)
+                          return;
+                      done(ok ? decode_error(reply, to)
+                              : db::db_error{"57P03", "shard " + std::to_string(to) + " did not answer"});
+                  });
+}
+
+// ── socketley_global's rows ─────────────────────────────────────────────────
+
+void sql_run::commit_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done)
+{
+    if (!m_global || m_stopped)
+        return done({"57P03", "the database system is shutting down"});
+    m_global->write_catalog(std::move(changes), [this, done = std::move(done)](db::db_error e) {
+        if (!e.sqlstate.empty())
+            return done(e);
+        open_owned();
+        send_rows([done] { done({}); });
+    });
+}
+
+void sql_run::send_rows(std::function<void()> done)
+{
+    const auto v = global_view();
+    if (!sharded() || !m_peers || !v)
+        return done();
+    writer w(frame(op_rows));
+    w.u64(v->commit_ts());
+    put_changes(w, db::catalog::global_rows(*v));
+    const std::string payload = w.take();
+    const uint64_t all = m_nshards >= 64 ? ~uint64_t{0} : (uint64_t{1} << m_nshards) - 1;
+    // Each shard has opened the databases it owns when it answers, so a CREATE DATABASE is answered after that.
+    socketley::ipc::each_peer(
+        *m_peers, m_shard, m_nshards, all, [&payload](uint32_t) { return payload; },
+        [](uint32_t, bool, std::string_view) {}, std::move(done), m_alive);
+}
+
+bool sql_run::take_rows(std::string_view in)
+{
+    reader r(in);
+    uint64_t ts = 0;
+    std::vector<db::catalog_change> rows;
+    if (!r.u64(ts) || !get_changes(r, rows))
+        return false;
+    // A copy older than the one held came late, behind a newer one.
+    if (m_rows && ts < m_rows_ts)
+        return true;
+    auto v = db::catalog::with(db::catalog_view{}, rows);
+    if (!v)
+        return false;
+    m_rows = std::move(v);
+    m_rows_ts = ts;
+    open_owned();
+    return true;
+}
+
+void sql_run::ask_rows()
+{
+    if (m_stopped || m_rows)
+        return;
+    const auto again = [this] { after(100, [this] { ask_rows(); }); };
+    if (!m_peers)
+        return again();
+    m_peers->call(0, frame(op_ask), [this, alive = m_alive, again](bool ok, std::string_view reply) {
+        if (!*alive || m_stopped || m_rows)
+            return;
+        if (!ok || reply.empty() || !take_rows(reply))
+            again();
+    });
+}
+
+// ── what the shards ask of each other ───────────────────────────────────────
+
+void sql_run::answer_ticket(uint64_t ticket, std::string reply)
+{
+    if (auto* mgr = m_owner.get_runtime_manager())
+        mgr->requests().complete_deferred(ticket, request_status::ok, reply);
+}
+
+void sql_run::shard_call(uint64_t ticket, std::string_view payload)
+{
+    reader r(payload);
+    uint8_t o = 0;
+    if (!r.marker(socketley::sql::shard_marker) || !r.u8(o))
+        return answer_ticket(ticket, {});
+    const auto answer = [this, ticket, alive = m_alive](db::db_error e) {
+        if (*alive)
+            answer_ticket(ticket, encode_error(e));
+    };
+    switch (o)
+    {
+    case op_rows:
+        if (!take_rows(r.rest()))
+            LOG_WARN(("sql " + std::string(m_owner.get_name()) + ": shard 0's rows did not decode").c_str());
+        return answer_ticket(ticket, {});
+    case op_ask:
+    {
+        // Shard 0 gives its rows once they are read; until then the asker asks again.
+        const auto v = m_global && m_accepting ? global_view() : nullptr;
+        if (!v)
+            return answer_ticket(ticket, {});
+        writer w;
+        w.u64(v->commit_ts());
+        put_changes(w, db::catalog::global_rows(*v));
+        return answer_ticket(ticket, w.take());
+    }
+    case op_write:
+    {
+        std::vector<db::catalog_change> ch;
+        if (m_shard != 0 || !get_changes(r, ch))
+            return answer({"XX000", "a shard's request did not decode"});
+        return commit_global(std::move(ch), answer);
+    }
+    case op_create:
+    case op_copy:
+    {
+        std::vector<db::catalog_change> ch;
+        std::string from;
+        uint32_t pid = 0;
+        if (!get_changes(r, ch) || !r.bytes(from, most_row) || !r.u32(pid) || (o == op_create && m_shard != 0))
+            return answer({"XX000", "a shard's request did not decode"});
+        const auto v = db::catalog::with(db::catalog_view{}, ch);
+        if (!v || v->databases().size() != 1)
+            return answer({"XX000", "a shard's request did not decode"});
+        if (o == op_create)
+            return create_database(v->databases().front(), from, pid, answer);
+        return copy_attempt(v->databases().front(), from, pid, 0, false, answer);
+    }
+    case op_drop:
+    {
+        std::string name;
+        bool force = false;
+        uint32_t pid = 0;
+        if (!r.bytes(name, most_row) || !r.flag(force) || !r.u32(pid))
+            return answer({"XX000", "a shard's request did not decode"});
+        return drop_attempt(name, force, pid, 0, answer);
+    }
+    case op_cancel:
+    {
+        uint32_t pid = 0;
+        std::string secret;
+        if (r.u32(pid) && r.bytes(secret, 256) && (pid >> 24) == m_shard)
+            cancel_here(pid, secret);
+        return answer_ticket(ticket, {});
+    }
+    default:
+        return answer_ticket(ticket, {});
+    }
+}
+
+void sql_run::cancel_here(uint32_t pid, std::string_view sec)
+{
+    // A key names its shard in its top byte: one of another shard's sessions is cancelled there.
+    if (sharded() && (pid >> 24) != m_shard)
+    {
+        if (!m_peers)
+            return;
+        writer w(frame(op_cancel));
+        w.u32(pid);
+        w.bytes(sec);
+        m_peers->call(pid >> 24, w.take(), [](bool, std::string_view) {});
+        return;
+    }
+    // A key is whole only at the length its session handed out, so a 3.2 session's is never guessed in four bytes.
+    const auto it = m_clients.find(pid);
+    if (it == m_clients.end() || !it->second->signed_in_ok || !it->second->s)
+        return;
+    const std::string& want = it->second->key_secret;
+    if (sec.size() != it->second->s->key_bytes(want.size()) ||
+        !socketley::crypto::secure_equal(want.data(), sec.data(), sec.size()))
+        return;
+    it->second->s->cancel();
+}
+
+// ── connections handed to the database's shard ──────────────────────────────
+
+bool sql_run::hand(const std::shared_ptr<client_link>& c)
+{
+    const uint32_t to = static_cast<uint32_t>(c->hand_to);
+    if (!m_box)
+        return false;
+    const bool tls = c->ssl && c->handshaken;
+    writer w(handed_marker);
+    w.flag(tls);
+    w.bytes(std::string_view(reinterpret_cast<const char*>(&c->peer), sizeof c->peer));
+    w.bytes(tls ? c->certificate_user() : std::string());
+    w.bytes(tls ? c->channel_binding() : std::string_view{});
+    w.bytes(tls ? c->alpn() : std::string_view{});
+    std::string backlog = w.take();
+    backlog.append(c->in.view());
+    if (backlog.size() > socketley::net::handover_box::max_backlog)
+        return false;
+    if (!tls)
+    {
+        // The descriptor itself: nothing of this shard stands between the client and its database.
+        if (c->unsent() != 0 || c->in_held || !m_box->give(box_path(to), c->fd, backlog))
+            return false;
+        ++m_c.handed_out;
+        m_front.give_away(c);
+        return true;
+    }
+    // TLS stays here, where its keys are: the database's shard gets one end of a pair, and this one pumps the other.
+    int sv[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0)
+        return false;
+    const bool given = m_box->give(box_path(to), sv[0], backlog);
+    ::close(sv[0]);
+    if (!given)
+    {
+        ::close(sv[1]);
+        return false;
+    }
+    if (!m_pumps)
+        m_pumps = std::make_unique<http::conn_server>(m_loop, this, m_owner, m_pump_hooks,
+                                                      m_owner.get_max_connections() ? m_owner.get_max_connections()
+                                                                                    : 100000);
+    c->in.clear();
+    c->s.reset();
+    c->hand_to = -2;
+    c->relaying = true;
+    ++m_c.relayed;
+    m_binding = c.get();
+    m_pumps->adopt(sv[1], {});
+    m_binding = nullptr;
+    // The database's shard has the client's bytes and this one no pair to answer by: the connection cannot go on.
+    if (c->pump.expired())
+        end_client(*c);
+    return true;
+}
+
+void sql_run::take_handed(int fd, std::string backlog)
+{
+    reader r(backlog);
+    handed_meta m;
+    std::string peer;
+    if (!r.marker(handed_marker) || !r.flag(m.tls) || !r.bytes(peer, sizeof m.peer) || peer.size() != sizeof m.peer ||
+        !r.bytes(m.user, 4096) || !r.bytes(m.binding, 256) || !r.bytes(m.alpn, 256) || m_stopped)
+    {
+        ::close(fd);
+        return;
+    }
+    std::memcpy(&m.peer, peer.data(), sizeof m.peer);
+    m_incoming = &m;
+    m_front.adopt(fd, r.rest());
+    m_incoming = nullptr;
+}
+
+void sql_run::relay(client_link& c)
+{
+    auto p = c.pump.lock();
+    if (!p || p->dead)
+    {
+        c.in.clear();
+        return;
+    }
+    if (!c.in.empty())
+    {
+        p->out.append(c.in.view());
+        c.in.clear();
+        m_pumps->flush(p);
+    }
+    if (p->unsent() > relay_window)
+        c.waiting = true;
+}
+
+bool sql_run::front_hooks::written(const std::shared_ptr<http::server_conn>& c)
+{
+    // The client took what its database's shard answered: that shard's next answers are read again.
+    auto* l = static_cast<client_link*>(c.get());
+    if (!l->relaying || !run.m_pumps)
+        return false;
+    if (auto p = l->pump.lock(); p && !p->dead && p->waiting && c->unsent() <= relay_window)
+        run.m_pumps->resume(p);
+    return false;
+}
+
+std::shared_ptr<http::server_conn> sql_run::pump_hooks::make_conn()
+{
+    return std::make_shared<pump_conn>();
+}
+
+void sql_run::pump_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
+{
+    auto* p = static_cast<pump_conn*>(c.get());
+    if (client_link* f = std::exchange(run.m_binding, nullptr))
+        if (auto sp = run.shared_of(*f))
+        {
+            p->front = sp;
+            f->pump = c;
+        }
+}
+
+void sql_run::pump_hooks::serve(const std::shared_ptr<http::server_conn>& c)
+{
+    auto* p = static_cast<pump_conn*>(c.get());
+    auto f = p->front.lock();
+    if (!f || f->dead)
+    {
+        p->in.clear();
+        return;
+    }
+    f->out.append(p->in.view());
+    p->in.clear();
+    run.m_front.flush(f);
+    if (f->unsent() > relay_window)
+        p->waiting = true;
+}
+
+bool sql_run::pump_hooks::written(const std::shared_ptr<http::server_conn>& c)
+{
+    // The database's shard took what the client sent: the client is read again.
+    auto* p = static_cast<pump_conn*>(c.get());
+    if (auto f = p->front.lock(); f && !f->dead && f->waiting && c->unsent() <= relay_window)
+        run.m_front.resume(f);
+    return false;
+}
+
+void sql_run::pump_hooks::closing(const std::shared_ptr<http::server_conn>& c)
+{
+    // The database's shard ended it: so ends the client's connection, once what it answered is out.
+    auto* p = static_cast<pump_conn*>(c.get());
+    if (auto f = p->front.lock(); f && !f->dead)
+        run.end_client(*f);
+}
+
+}   // namespace socketley::sql

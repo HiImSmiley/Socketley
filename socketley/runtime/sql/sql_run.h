@@ -24,11 +24,13 @@
 #include "../../shared/loop/event_loop_definitions.h"
 #include "../../shared/loop/file_io.h"
 #include "../../shared/loop/hash_pool.h"
+#include "../../shared/net/conn_handover.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/persist/watched_file.h"
 #include "../../shared/sql/pg_server.h"
 
 class sql_instance;
+namespace socketley::ipc { class channel_transport; }
 
 namespace socketley::sql
 {
@@ -56,12 +58,19 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     std::string key_secret;       // the cancel key's secret, 32 bytes, of which a 3.0 client gets the first four
     mutable std::string binding;  // tls-server-end-point of the runtime's certificate, once the handshake is done
     clock::time_point since{};
+    // Shards (plan 8.1): the shard owning the database the startup packet named, when another; a TLS connection
+    // handed there goes through a socket pair this shard pumps, and one that came so carries the TLS it was had with.
+    int hand_to{-1};
+    std::weak_ptr<socketley::http::server_conn> pump;
+    bool relaying{false};
+    bool relayed_tls{false};
+    std::string relayed_user, relayed_alpn;
 
     // pg::server_io
     void send(std::string_view bytes) override;
     bool start_tls(std::string_view plain_answer) override;
     bool tls_available() const override;
-    bool is_tls() const override { return ssl && handshaken; }
+    bool is_tls() const override { return (ssl && handshaken) || relayed_tls; }
     bool is_local() const override { return local; }
     std::string_view alpn() const override;
     std::string certificate_user() const override;
@@ -75,6 +84,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     uint32_t process_id() const override { return number; }
     std::string_view secret() const override { return key_secret; }
     void cancel(uint32_t pid, std::string_view secret) override;
+    bool hand_over(std::string_view database) override;
     void wake() override;
     void close() override;
 
@@ -104,7 +114,7 @@ public:
     static bool is_verb(std::string_view v);
     static std::string verb_header(std::string_view v);
     std::string verb(const std::vector<std::string>& words);
-    // A call of socketley.sql; false for a payload that is not one.
+    // A call of socketley.sql or a sibling shard's word; false for a payload that is neither.
     bool serve_deferred(uint64_t ticket, std::string_view target, std::string_view payload);
 
     // What sessions share: the rules, the hooks, the statistics, the owner.
@@ -127,6 +137,7 @@ public:
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
         uint64_t cancels{0}, kills{0}, slow{0}, violations{0}, rule_refusals{0}, calls{0};
+        uint64_t handed_out{0}, handed_in{0}, relayed{0};
     };
     counters& counts() { return m_c; }
 
@@ -146,6 +157,20 @@ private:
         bool closes_idle(const socketley::http::server_conn& c) const override;
         void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
         bool exchange_of(const socketley::http::server_conn& c, bool& half_closed, bool& answer_owed) const override;
+        bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
+    };
+    // The shard's end of a TLS connection's socket pair to the database's shard: what comes back goes to the client.
+    struct pump_hooks final : socketley::http::conn_hooks
+    {
+        explicit pump_hooks(sql_run& r) : run(r) {}
+        sql_run& run;
+        std::shared_ptr<socketley::http::server_conn> make_conn() override;
+        void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
+        void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
+        bool written(const std::shared_ptr<socketley::http::server_conn>& c) override;
+        bool keeps_open(const socketley::http::server_conn&) const override { return true; }
+        bool closes_idle(const socketley::http::server_conn&) const override { return false; }
+        void closing(const std::shared_ptr<socketley::http::server_conn>& c) override;
     };
 
     bool listen_unix(uint16_t port, std::string& why);
@@ -158,6 +183,40 @@ private:
     void refresh_files();
     bool load_users(std::string& why);
     void next_call_step(core_call& c);
+    // `f` after `ms` on the ring, unless the runtime stops first.
+    void after(uint64_t ms, std::function<void()> f);
+
+    // ── shards (plan 8.1) ──
+    // The shard serving database `d`; this one with a single shard.
+    uint32_t owner_of(const db::database_desc& d) const;
+    bool sharded() const { return m_nshards > 1; }
+    // The mailbox and the shard calls; nothing with a single shard.
+    bool start_shards(std::string& why);
+    void stop_shards();
+    // A relayed client's bytes into its pair.
+    void relay(client_link& c);
+    // A request of the shard calls to shard `to`, its answer an error or none.
+    void ask_shard(uint32_t to, std::string payload, std::function<void(db::db_error)> done);
+    static std::string encode_create(const db::database_desc& d, const std::string& from, uint32_t pid);
+    static std::string encode_copy(const db::database_desc& d, const std::string& from, uint32_t pid);
+    static std::string encode_write(const std::vector<db::catalog_change>& changes);
+    static std::string encode_drop(const std::string& name, bool force, uint32_t pid);
+    // Shard 0: `changes` written to socketley_global, the databases this shard owns opened, and every other shard
+    // given the new rows before `done`.
+    void commit_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done);
+    void send_rows(std::function<void()> done);
+    // Another shard: socketley_global's rows as shard 0 sent them, taken when newer than the copy held.
+    bool take_rows(std::string_view encoded);
+    void ask_rows();
+    // The databases this shard owns opened, those not yet; clients taken once the first copy is here.
+    void open_owned();
+    void shard_call(uint64_t ticket, std::string_view payload);
+    void answer_ticket(uint64_t ticket, std::string reply);
+    void cancel_here(uint32_t pid, std::string_view secret);
+    // The connection whose startup packet named another shard's database given to it: false when it could not be.
+    bool hand(const std::shared_ptr<client_link>& c);
+    void take_handed(int fd, std::string backlog);
+    std::string box_path(uint32_t shard) const;
     // An engine on the runtime's ring and timers, opened and recovered.
     bool open_engine(db::db_engine& e, const db::engine_options& o, std::string& why);
     // Database `d`'s engine at <dir>/db/<oid>, made on first open; its files go when it is dropped and let go.
@@ -177,7 +236,8 @@ private:
     // 55006 with Postgres' DETAIL for `n` other sessions.
     static db::db_error in_use(std::string message, size_t n);
     // CREATE DATABASE ... TEMPLATE `from` once nobody else uses it, which waits for them as Postgres does.
-    void copy_attempt(db::database_desc d, const std::string& from, uint32_t pid, int tries,
+    // `finish`: the row written here after; without it the copy alone, for shard 0 to write the row.
+    void copy_attempt(db::database_desc d, const std::string& from, uint32_t pid, int tries, bool finish,
                       std::function<void(db::db_error)> done);
     // The new database's row written, its engine opened; `made` is a copied directory to remove on failure.
     void finish_create(db::database_desc d, bool made, std::function<void(db::db_error)> done);
@@ -192,6 +252,22 @@ private:
     hash_pool m_hash{1};
     front_hooks m_front_hooks{*this};
     socketley::http::conn_server m_front;
+    pump_hooks m_pump_hooks{*this};
+    std::unique_ptr<socketley::http::conn_server> m_pumps;
+    client_link* m_binding{nullptr};         // the client a pump adopted now belongs to
+    struct handed_meta
+    {
+        sockaddr_storage peer{};
+        bool tls{false};
+        std::string user, binding, alpn;
+    };
+    handed_meta* m_incoming{nullptr};        // what came with a connection being adopted now
+    uint32_t m_shard{0}, m_nshards{1};
+    std::unique_ptr<socketley::ipc::channel_transport> m_peers;
+    std::unique_ptr<socketley::net::handover_box> m_box;
+    // Another shard's copy of socketley_global, as of shard 0's commit `m_rows_ts`.
+    std::shared_ptr<const db::catalog_view> m_rows;
+    uint64_t m_rows_ts{0};
     std::unique_ptr<tls_context> m_tls;
     bool m_stopped{false};
     std::string m_unix_path;

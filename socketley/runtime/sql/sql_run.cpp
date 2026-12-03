@@ -17,6 +17,7 @@
 #include "../../shared/sql/pg_auth.h"
 #include "db_datetime.h"
 #include "../../shared/net/address_key.h"
+#include "../../shared/ipc/shard_call.h"
 #include "../../shared/net/unix_listener.h"
 #include "../../shared/persist/secret_file.h"
 #include "../../shared/util/logging.h"
@@ -105,6 +106,8 @@ bool client_link::start_tls(std::string_view plain_answer)
 
 std::string client_link::certificate_user() const
 {
+    if (relayed_tls)
+        return relayed_user;
     return ssl && handshaken ? tls_context::peer_principal(ssl) : std::string();
 }
 
@@ -117,6 +120,8 @@ std::string_view client_link::channel_binding() const
 
 std::string_view client_link::alpn() const
 {
+    if (relayed_tls)
+        return relayed_alpn;
     return ssl && handshaken ? tls_context::negotiated_alpn(ssl) : std::string_view{};
 }
 
@@ -396,15 +401,19 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
 void client_link::cancel(uint32_t pid, std::string_view sec)
 {
     ++run.m_c.cancels;
-    // A key is whole only at the length its session handed out, so a 3.2 session's is never guessed in four bytes.
-    const auto it = run.m_clients.find(pid);
-    if (it == run.m_clients.end() || !it->second->signed_in_ok || !it->second->s)
-        return;
-    const std::string& want = it->second->key_secret;
-    if (sec.size() != it->second->s->key_bytes(want.size()) ||
-        !socketley::crypto::secure_equal(want.data(), sec.data(), sec.size()))
-        return;
-    it->second->s->cancel();
+    run.cancel_here(pid, sec);
+}
+
+bool client_link::hand_over(std::string_view db)
+{
+    if (!run.sharded() || hand_to == -2 || db == "socketley")
+        return false;
+    const auto g = run.global_view();
+    const db::database_desc* d = g ? g->database(db) : nullptr;
+    if (!d || db::row_only(*d) || run.owner_of(*d) == run.m_shard)
+        return false;
+    hand_to = static_cast<int>(run.owner_of(*d));
+    return true;
 }
 
 void client_link::wake()
@@ -479,9 +488,10 @@ bool sql_run::start(std::string& why)
     const bool any = bind == "0.0.0.0";
     const bool lo = !m_owner.get_tls() && bind.empty();
     const uint16_t port = m_owner.get_port() ? m_owner.get_port() : default_port;
-    if (!m_front.listen_tcp(any ? std::string_view{} : std::string_view(bind), port, true, lo, why))
-        return false;
-    if (!m_owner.get_listen_path().empty() && !listen_unix(port, why))
+    // --listen unix: is the runtime's listener instead of the port, as on every runtime.
+    if (!m_owner.get_listen_path().empty() ? !listen_unix(port, why)
+                                            : !m_front.listen_tcp(any ? std::string_view{} : std::string_view(bind), port,
+                                                                  true, lo, why))
         return false;
     // The databases: socketley_global under <dir>/global names them, each under <dir>/db/<oid>; clients are taken
     // once every one is opened.
@@ -502,6 +512,15 @@ bool sql_run::start(std::string& why)
         why = "the database directory " + m_eo.dir + " could not be made: " + ec.message();
         return false;
     }
+    if (!start_shards(why))
+        return false;
+    arm_tick();
+    // Shard 0 alone keeps socketley_global; the others ask it for its rows and open the databases they own.
+    if (m_shard > 0)
+    {
+        ask_rows();
+        return true;
+    }
     db::engine_options go = m_eo;
     go.dir = m_eo.dir + "/global";
     go.cache_bytes = 4u << 20;
@@ -510,7 +529,6 @@ bool sql_run::start(std::string& why)
     if (!open_engine(*m_global, go, why))
         return false;
     m_global->when_ready([this] { databases_ready(); });
-    arm_tick();
     return true;
 }
 
@@ -531,26 +549,31 @@ bool sql_run::open_engine(db::db_engine& e, const db::engine_options& o, std::st
     auto token = std::make_shared<bool>(true);
     e.hold(token);
     e.set_timer([this, alive = std::weak_ptr<bool>(token)](uint64_t ms, std::function<void()> f) {
-        auto t = std::make_unique<timer>();
-        t->req.owner = this;
-        t->req.type = op_timeout;
-        t->ts.tv_sec = static_cast<long long>(ms / 1000);
-        t->ts.tv_nsec = static_cast<long long>((ms % 1000) * 1000000);
-        t->f = [alive, f = std::move(f)] {
+        after(ms, [alive, f = std::move(f)] {
             if (alive.lock())
                 f();
-        };
-        io_request* key = &t->req;
-        if (m_loop.submit_timeout(&t->ts, key))
-            m_timers.emplace(key, std::move(t));
-        else
-            t->f();
+        });
     });
     if (!e.open(o, &m_fio, why))
         return false;
     // Temporary schemas a killed run left go first, before any client's session asks for its own.
     e.when_ready([&e] { db::drop_leftover_temp_schemas(e); });
     return true;
+}
+
+void sql_run::after(uint64_t ms, std::function<void()> f)
+{
+    auto t = std::make_unique<timer>();
+    t->req.owner = this;
+    t->req.type = op_timeout;
+    t->ts.tv_sec = static_cast<long long>(ms / 1000);
+    t->ts.tv_nsec = static_cast<long long>((ms % 1000) * 1000000);
+    t->f = std::move(f);
+    io_request* key = &t->req;
+    if (m_loop.submit_timeout(&t->ts, key))
+        m_timers.emplace(key, std::move(t));
+    else
+        t->f();
 }
 
 std::shared_ptr<db::db_engine> sql_run::open_database(const db::database_desc& d, std::string& why)
@@ -621,17 +644,10 @@ void sql_run::databases_ready()
     }
     std::set<std::string> keep;
     for (const db::database_desc& d : v->databases())
-    {
         // template1 and template0 are rows alone: a database made from them starts empty.
-        if (d.id == 1 || d.id == 4)
-            continue;
-        keep.insert(std::to_string(d.id));
-        std::string why;
-        if (!m_dbs.count(d.name) && !open_database(d, why))
-            LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + d.name + " did not open: " + why)
-                          .c_str());
-    }
-    // A directory no row names is a database whose DROP or CREATE a stop cut short.
+        if (!db::row_only(d))
+            keep.insert(std::to_string(d.id));
+    // A directory no row names is a database whose DROP or CREATE a stop cut short; shard 0 knows every row.
     std::error_code ec;
     for (const auto& f : std::filesystem::directory_iterator(m_eo.dir + "/db", ec))
         if (!keep.count(f.path().filename().string()))
@@ -639,8 +655,29 @@ void sql_run::databases_ready()
             std::error_code rc;
             std::filesystem::remove_all(f.path(), rc);
         }
-    m_accepting = true;
-    m_front.start_accepting();
+    open_owned();
+    send_rows([] {});
+}
+
+void sql_run::open_owned()
+{
+    const auto v = global_view();
+    if (!v || m_stopped)
+        return;
+    for (const db::database_desc& d : v->databases())
+    {
+        if (db::row_only(d) || owner_of(d) != m_shard)
+            continue;
+        std::string why;
+        if (!m_dbs.count(d.name) && !open_database(d, why))
+            LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + d.name + " did not open: " + why)
+                          .c_str());
+    }
+    if (!m_accepting)
+    {
+        m_accepting = true;
+        m_front.start_accepting();
+    }
 }
 
 std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool superuser, pg::sql_error& out)
@@ -650,9 +687,10 @@ std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool su
         out = refusal("57P03", "the database system is starting up");
         return nullptr;
     }
+    const auto g = global_view();
     if (const auto it = m_dbs.find(name); it != m_dbs.end())
     {
-        const db::database_desc* d = m_global->catalog_now()->database(name);
+        const db::database_desc* d = g ? g->database(name) : nullptr;
         // The map holds one reference, each session one more.
         if (d && !superuser && d->connection_limit >= 0 && it->second.use_count() - 1 >= d->connection_limit)
         {
@@ -666,8 +704,11 @@ std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool su
         }
         return it->second;
     }
-    const db::database_desc* d = m_global->catalog_now()->database(name);
-    if (d && !m_making.count(name))
+    const db::database_desc* d = g ? g->database(name) : nullptr;
+    if (d && !db::row_only(*d) && owner_of(*d) != m_shard)
+        out = refusal("57P03", "database \"" + std::string(name) + "\" is served by shard " +
+                                   std::to_string(owner_of(*d)) + ", which could not take this connection");
+    else if (d && !m_making.count(name))
         out = refusal("55000", "database \"" + std::string(name) + "\" is not currently accepting connections");
     else
         out = refusal("3D000", "database \"" + std::string(name) + "\" does not exist");
@@ -676,13 +717,14 @@ std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool su
 
 std::shared_ptr<const db::catalog_view> sql_run::global_view() const
 {
-    return m_global ? m_global->catalog_now() : nullptr;
+    return m_global ? m_global->catalog_now() : m_rows;
 }
 
 std::vector<client_link*> sql_run::sessions_on(std::string_view name, uint32_t pid, bool& asker) const
 {
     std::vector<client_link*> out;
-    asker = false;
+    // A session of another shard asks through it and is still there to be answered.
+    asker = (pid >> 24) != m_shard;
     for (const auto& [num, c] : m_clients)
     {
         if (c->dead)
@@ -706,17 +748,44 @@ db::db_error sql_run::in_use(std::string message, size_t n)
 void sql_run::create_database(db::database_desc d, const std::string& from, uint32_t pid,
                               std::function<void(db::db_error)> done)
 {
+    if (m_shard > 0)
+        return ask_shard(0, encode_create(d, from, pid), std::move(done));
     const auto v = global_view();
     if (!v || m_making.count(d.name) || v->database(d.name))
         return done({"42P04", "database \"" + d.name + "\" already exists"});
     d.id = m_global->cat().new_oid();
+    // Its owner is the shard of its template, which copies it, or the one with the fewest databases, a hash of the
+    // name among those that tie.
+    const db::database_desc* src = from.empty() ? nullptr : v->database(from);
+    if (!from.empty() && !src)
+        return done({"3D000", "template database \"" + from + "\" does not exist"});
+    std::vector<uint32_t> owned(m_nshards, 0);
+    for (const db::database_desc& o : v->databases())
+        if (!db::row_only(o))
+            ++owned[owner_of(o)];
+    const uint32_t least = *std::min_element(owned.begin(), owned.end());
+    std::vector<uint32_t> tied;
+    for (uint32_t i = 0; i < m_nshards; ++i)
+        if (owned[i] == least)
+            tied.push_back(i);
+    d.shard = src ? owner_of(*src) : tied[std::hash<std::string>{}(d.name) % tied.size()];
     m_making.insert(d.name);
     if (from.empty())
         return finish_create(std::move(d), false, std::move(done));
-    copy_attempt(std::move(d), from, pid, 0, std::move(done));
+    if (owner_of(d) == m_shard)
+        return copy_attempt(std::move(d), from, pid, 0, true, std::move(done));
+    // The template's shard copies its files; the row is written here after.
+    ask_shard(owner_of(d), encode_copy(d, from, pid), [this, d, done = std::move(done)](db::db_error e) mutable {
+        if (!e.sqlstate.empty())
+        {
+            m_making.erase(d.name);
+            return done(e);
+        }
+        finish_create(std::move(d), true, std::move(done));
+    });
 }
 
-void sql_run::copy_attempt(db::database_desc d, const std::string& from, uint32_t pid, int tries,
+void sql_run::copy_attempt(db::database_desc d, const std::string& from, uint32_t pid, int tries, bool finish,
                            std::function<void(db::db_error)> done)
 {
     if (m_stopped)
@@ -733,11 +802,13 @@ void sql_run::copy_attempt(db::database_desc d, const std::string& from, uint32_
     if (!others.empty() || !st || st->checkpointing())
     {
         // Postgres gives the other sessions five seconds to go; a checkpoint under way or a recovery is waited out.
-        if (asker && (tries < 50 || others.empty()) && tries < 3000 &&
-            m_global->after(others.empty() ? 10 : 100, [this, d, from, pid, tries, done]() mutable {
-                copy_attempt(std::move(d), from, pid, tries + 1, std::move(done));
-            }))
+        if (asker && (tries < 50 || others.empty()) && tries < 3000)
+        {
+            after(others.empty() ? 10 : 100, [this, d, from, pid, tries, finish, done]() mutable {
+                copy_attempt(std::move(d), from, pid, tries + 1, finish, std::move(done));
+            });
             return;
+        }
         m_making.erase(d.name);
         if (!asker)
             return;
@@ -747,7 +818,7 @@ void sql_run::copy_attempt(db::database_desc d, const std::string& from, uint32_
     }
     // A checkpoint makes the files whole; nobody else uses the database, so they stay so while they are copied.
     const std::string src = it->second->options().dir;
-    st->checkpoint([this, keep = it->second, src, d, done = std::move(done)](bool ok) mutable {
+    st->checkpoint([this, keep = it->second, src, d, finish, done = std::move(done)](bool ok) mutable {
         const std::string dst = m_eo.dir + "/db/" + std::to_string(d.id);
         std::error_code ec;
         if (ok)
@@ -759,6 +830,8 @@ void sql_run::copy_attempt(db::database_desc d, const std::string& from, uint32_
             return done({"58030", "could not copy database \"" + d.name + "\" from its template" +
                                       (ok ? ": " + ec.message() : std::string())});
         }
+        if (!finish)
+            return done({});
         finish_create(std::move(d), true, std::move(done));
     });
 }
@@ -767,7 +840,7 @@ void sql_run::finish_create(db::database_desc d, bool made, std::function<void(d
 {
     std::vector<db::catalog_change> ch;
     db::catalog::put_database(d, ch);
-    m_global->write_catalog(std::move(ch), [this, d, made, done = std::move(done)](db::db_error e) {
+    commit_global(std::move(ch), [this, d, made, done = std::move(done)](db::db_error e) {
         m_making.erase(d.name);
         if (!e.sqlstate.empty())
         {
@@ -776,22 +849,28 @@ void sql_run::finish_create(db::database_desc d, bool made, std::function<void(d
                 std::filesystem::remove_all(m_eo.dir + "/db/" + std::to_string(d.id), ec);
             return done(e);
         }
-        std::string why;
-        if (!m_stopped && !open_database(d, why))
-            return done({"58000", "database \"" + d.name + "\" could not be made: " + why});
+        if (!m_stopped && owner_of(d) == m_shard && !m_dbs.count(d.name))
+            return done({"58000", "database \"" + d.name + "\" could not be made"});
         done({});
     });
 }
 
 void sql_run::write_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done)
 {
-    if (!m_global || m_stopped)
+    if (m_stopped)
         return done({"57P03", "the database system is shutting down"});
-    m_global->write_catalog(std::move(changes), std::move(done));
+    if (m_shard > 0)
+        return ask_shard(0, encode_write(changes), std::move(done));
+    commit_global(std::move(changes), std::move(done));
 }
 
 void sql_run::drop_database(const std::string& name, bool force, uint32_t pid, std::function<void(db::db_error)> done)
 {
+    const auto v = global_view();
+    const db::database_desc* d = v ? v->database(name) : nullptr;
+    // The shard that owns it counts its sessions and lets go of its files.
+    if (d && !db::row_only(*d) && owner_of(*d) != m_shard)
+        return ask_shard(owner_of(*d), encode_drop(name, force, pid), std::move(done));
     drop_attempt(name, force, pid, 0, std::move(done));
 }
 
@@ -813,16 +892,18 @@ void sql_run::drop_attempt(const std::string& name, bool force, uint32_t pid, in
                 if (c->s)
                     c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
         // Postgres gives them five seconds to go, while the session that asks is still there to be answered.
-        if (asker && tries < 50 &&
-            m_global->after(100, [this, name, force, pid, tries, done]() mutable {
+        if (asker && tries < 50)
+        {
+            after(100, [this, name, force, pid, tries, done]() mutable {
                 drop_attempt(name, force, pid, tries + 1, std::move(done));
-            }))
+            });
             return;
+        }
         return done(in_use("database \"" + name + "\" is being accessed by other users", others.size()));
     }
     std::vector<db::catalog_change> ch;
     db::catalog::drop_database(d->id, ch);
-    m_global->write_catalog(std::move(ch), [this, name, id = d->id, done = std::move(done)](db::db_error e) {
+    write_global(std::move(ch), [this, name, id = d->id, done = std::move(done)](db::db_error e) {
         if (!e.sqlstate.empty())
             return done(e);
         // Its files go once the last session lets go of its engine; one never opened goes now.
@@ -872,6 +953,9 @@ void sql_run::stop()
         if (c->s && !c->dead)
             c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
     m_front.stop();
+    if (m_pumps)
+        m_pumps->stop();
+    stop_shards();
     m_clients.clear();
     m_calls.clear();
     // The sessions are gone; what is committed is on the disk, the rest of their transactions with them.
@@ -894,6 +978,8 @@ void sql_run::on_loop_turn()
     if (!m_retired->empty())
         free_retired();
     m_front.on_loop_turn();
+    if (m_pumps)
+        m_pumps->on_loop_turn();
     std::vector<std::weak_ptr<client_link>> now;
     now.swap(m_resume);
     for (auto& w : now)
@@ -954,7 +1040,20 @@ std::shared_ptr<http::server_conn> sql_run::front_hooks::make_conn()
 void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
 {
     auto l = std::static_pointer_cast<client_link>(c);
-    ++run.m_c.accepted;
+    // One another shard handed over is its client's, as that shard took it: its address and its TLS.
+    handed_meta* const m = run.m_incoming;
+    if (m)
+    {
+        l->peer = m->peer;
+        l->relayed_tls = m->tls;
+        l->relayed_user = m->user;
+        l->binding = m->binding;
+        l->relayed_alpn = m->alpn;
+        l->hand_to = -2;
+        ++run.m_c.handed_in;
+    }
+    else
+        ++run.m_c.accepted;
     l->local = loopback(l->peer);
     l->net = l->peer.ss_family == AF_INET || l->peer.ss_family == AF_INET6 ? socketley::address_key(l->peer)
                                                                            : std::string();
@@ -972,8 +1071,8 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
             std::memcpy(l->key_secret.data() + i, &r, std::min<size_t>(8, l->key_secret.size() - i));
         }
     run.m_clients[l->number] = l;
-    // on_connect may turn it away before a byte is read.
-    if (!run.m_lua.connect(l->addr, l->local, false))
+    // on_connect may turn it away before a byte is read; a handed one it saw on the shard that took it.
+    if (!m && !run.m_lua.connect(l->addr, l->local, false))
     {
         run.close_client(*l);
         return;
@@ -984,12 +1083,23 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
 void sql_run::front_hooks::serve(const std::shared_ptr<http::server_conn>& c)
 {
     auto* l = static_cast<client_link*>(c.get());
+    if (l->relaying)
+        return run.relay(*l);
     if (!l->s || l->dead || l->ending)
         return;
     const size_t used = l->s->feed(c->in.view());
     if (l->dead)
         return;
     c->in.consume(std::min(used, c->in.size()));
+    if (l->hand_to >= 0)
+    {
+        if (run.hand(std::static_pointer_cast<client_link>(c)))
+            return;
+        // The owner could not take it: a session here answers, which refuses the database with 57P03.
+        l->hand_to = -2;
+        l->s = std::make_unique<pg::server_session>(*l);
+        return serve(c);
+    }
     if (l->tls_asked)
     {
         l->tls_asked = false;
@@ -1010,14 +1120,16 @@ bool sql_run::front_hooks::keeps_open(const http::server_conn& c) const
 
 bool sql_run::front_hooks::closes_idle(const http::server_conn& c) const
 {
-    // --idle-timeout ends a client with no statement running.
+    // --idle-timeout ends a client with no statement running; a relayed one's shard decides that.
     const auto& l = static_cast<const client_link&>(c);
-    return !l.s || !l.s->busy();
+    return !l.relaying && (!l.s || !l.s->busy());
 }
 
 bool sql_run::front_hooks::exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const
 {
     const auto& l = static_cast<const client_link&>(c);
+    if (l.relaying)
+        return false;
     half_closed = c.read_eof;
     answer_owed = l.s && l.s->busy();
     return true;
@@ -1032,6 +1144,8 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
     l->exec = nullptr;
     l->s.reset();
     run.m_clients.erase(l->number);
+    if (auto p = l->pump.lock(); p && run.m_pumps)
+        run.m_pumps->close_conn(p);
 }
 
 // ── verbs ───────────────────────────────────────────────────────────────────
@@ -1252,6 +1366,8 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
         m_fio.on_cqe(cqe);
         return;
     }
+    if (m_pumps && m_pumps->on_cqe(req, cqe))
+        return;
     m_front.on_cqe(req, cqe);
 }
 
@@ -1280,6 +1396,12 @@ std::string sql_run::stats() const
     line(o, "violations", m_c.violations);
     line(o, "rule_refusals", m_c.rule_refusals);
     line(o, "calls", m_c.calls);
+    if (sharded())
+    {
+        line(o, "handed_out", m_c.handed_out);
+        line(o, "handed_in", m_c.handed_in);
+        line(o, "relayed", m_c.relayed);
+    }
     line(o, "rules", m_rules.value().size());
     if (!m_rules_error.empty())
         o += "rules_error:" + m_rules_error + "\n";
@@ -1312,7 +1434,6 @@ std::string sql_run::stats() const
         if (broken.empty() && !st->broken().empty())
             broken = st->broken();
     });
-    if (m_global)
     {
         line(o, "databases", m_dbs.size());
         line(o, "db_pages_cached", cached);

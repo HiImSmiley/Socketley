@@ -7,6 +7,7 @@
 #include "../../shared/ipc/call_markers.h"
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
+#include "../../shared/ipc/shard_call.h"
 #include "../../shared/runtime/runtime_manager.h"
 #include "../../shared/sql/pg_types.h"
 
@@ -109,6 +110,11 @@ void core_call::finished()
 
 bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view payload)
 {
+    if (payload.starts_with(socketley::sql::shard_marker))
+    {
+        shard_call(ticket, payload);
+        return true;
+    }
     if (!payload.starts_with(socketley::sql::call_marker))
         return false;
     namespace js = socketley::json;
@@ -175,6 +181,20 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
     who.client = "local";
     if (const js::jvalue* mr = field_of(doc, "max_rows"); mr && mr->k == js::jvalue::kind::number)
         c->max_rows = static_cast<uint32_t>(std::min<double>(most_rows, std::max(0.0, std::stod(mr->s))));
+    // A database of another shard is that shard's to run the call on, and its answer this one's.
+    if (const auto g = global_view(); sharded() && m_peers && g)
+        if (const db::database_desc* d = g->database(who.database); d && !db::row_only(*d) && owner_of(*d) != m_shard)
+        {
+            m_peers->call(owner_of(*d), std::string(payload),
+                          [this, alive = m_alive, ticket](bool ok, std::string_view reply) {
+                              if (!*alive)
+                                  return;
+                              answer_ticket(ticket, ok ? std::string(reply)
+                                                       : std::string("{\"ok\":false,\"code\":\"57P03\",\"message\":"
+                                                                     "\"the database's shard did not answer\"}"));
+                          });
+            return true;
+        }
     pg::sql_error closed;
     auto engine = engine_of(who.database, who.admin, closed);
     if (!engine)

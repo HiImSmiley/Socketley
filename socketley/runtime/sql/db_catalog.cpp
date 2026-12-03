@@ -502,7 +502,7 @@ const table_stats* catalog_view::statistics(oid relation) const
 void catalog::put_database(const database_desc& d, std::vector<catalog_change>& out)
 {
     writer w;
-    w.u(1);
+    w.u(2);
     w.s(d.name);
     w.s(d.owner);
     w.i(d.encoding);
@@ -511,6 +511,7 @@ void catalog::put_database(const database_desc& d, std::vector<catalog_change>& 
     w.b(d.is_template);
     w.b(d.allow_connections);
     w.i(d.connection_limit);
+    w.u(d.shard);
     out.push_back({key_of(row_kind::database, d.id), w.out});
 }
 
@@ -721,7 +722,9 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         if (!row)
             return true;
         reader r{*row};
-        if (r.u() != 1)
+        // Version 2 adds the owning shard; a row of version 1 is shard 0's.
+        const uint64_t version = r.u();
+        if (version != 1 && version != 2)
             return false;
         database_desc d;
         d.id = id;
@@ -733,6 +736,8 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         d.is_template = r.b();
         d.allow_connections = r.b();
         d.connection_limit = static_cast<int32_t>(r.i());
+        if (version >= 2)
+            d.shard = static_cast<uint32_t>(r.u());
         if (!r.ok)
             return false;
         v.m_databases.push_back(std::move(d));
@@ -920,6 +925,20 @@ step catalog::view_at(const snapshot& s, std::shared_ptr<const catalog_view>& ou
     m_reading.reset();
     out = m_cached;
     return step::row;
+}
+
+std::vector<catalog_change> catalog::global_rows(const catalog_view& v)
+{
+    std::vector<catalog_change> out;
+    for (const database_desc& d : v.m_databases)
+        put_database(d, out);
+    for (const role_desc& r : v.m_roles)
+        put_role(r, out);
+    for (const privilege_desc& p : v.m_privileges)
+        put_privilege(p, out);
+    for (const comment_desc& c : v.m_comments)
+        put_comment(c, out);
+    return out;
 }
 
 std::shared_ptr<const catalog_view> catalog::with(const catalog_view& base, const std::vector<catalog_change>& changes)

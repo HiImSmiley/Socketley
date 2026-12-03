@@ -8,6 +8,7 @@
 #
 #   * the socket not named as libpq looks for it (.s.PGSQL.<port> in the directory), so psql -h <dir> finds nothing
 #   * a sharded runtime whose libpq name is not served (no shard bound it) or answered by only some connections
+#   * two shards opening one directory: a table made through one shard's socket missing through the other's
 #   * a socket connection not counted local (the console refused to it)
 #   * the socket left behind after the runtime stops, which the next start would trip over
 set -uo pipefail
@@ -35,12 +36,15 @@ trap 'daemon_stop' EXIT
 echo "=== Integration: sql on Unix sockets ==="
 sql_users "$T/users" app app-pw || { echo "  FAIL: no users line written"; exit 1; }
 chmod 600 "$T/users"
+# The two-shard runtime's app is an admin, which CREATE DATABASE needs.
+sed 's/^\(app:.*\)$/\1 admin/' "$T/users" > "$T/users2"
+chmod 600 "$T/users2"
 mkdir -p "$T/s1" "$T/s2"
 
 daemon_start "$BIN"
 "$BIN" create sql u1 -p "$P1" --listen "unix:$T/s1" --users "$T/users" -s >/dev/null 2>&1
 ok "$?" 0 "a runtime with --listen unix:<dir> starts"
-"$BIN" create sql u2 -p "$P2" --listen "unix:$T/s2" --shards 2 --users "$T/users" -s >/dev/null 2>&1
+"$BIN" create sql u2 -p "$P2" --listen "unix:$T/s2" --shards 2 --users "$T/users2" -s >/dev/null 2>&1
 ok "$?" 0 "and one with two shards"
 for _ in $(seq 1 100); do [ -S "$T/s1/.s.PGSQL.$P1" ] && [ -S "$T/s2/.s.PGSQL.$P2" ] && break; sleep 0.1; done
 ok "$([ -S "$T/s1/.s.PGSQL.$P1" ] && echo yes)" "yes" "the socket is <dir>/.s.PGSQL.<port>"
@@ -51,6 +55,19 @@ ok "$(PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$T/s1" -p "$P1" -U
 n=0
 for _ in $(seq 1 20); do [ "$(q "$T/s2" "$P2" "SELECT 1")" = in ] && n=$((n+1)); done
 ok "$n" "20" "twenty connections to the two-shard runtime's libpq name are all served"
+# Shard 1's own socket, reached through a directory where libpq looks: its connections are handed to the shard that
+# owns their database, so both shards' sockets see the same data, which two shards opening one directory would not.
+mkdir -p "$T/s2b"
+ln -sf "$T/s2/.s.PGSQL.$P2#1" "$T/s2b/.s.PGSQL.$P2"
+qa() { PGPASSWORD=app-pw timeout 20 "$(pg_bin)/psql" -XAtq -h "$1" -p "$P2" -U app -d "$2" -c "$3" 2>&1; }
+qa "$T/s2" postgres "CREATE DATABASE u2a" >/dev/null
+qa "$T/s2" postgres "CREATE DATABASE u2b" >/dev/null
+for d in postgres u2a u2b; do qa "$T/s2b" "$d" "CREATE TABLE t (v text); INSERT INTO t VALUES ('$d')" >/dev/null; done
+seen=""
+for d in postgres u2a u2b; do seen="$seen $(qa "$T/s2" "$d" "SELECT v FROM t")"; done
+ok "$seen" " postgres u2a u2b" "tables made through shard 1's socket are read through shard 0's, in each database"
+ok "$(qa "$T/s2b" postgres "SELECT string_agg(datname, ' ' ORDER BY datname) FROM pg_database")" \
+   "postgres template0 template1 u2a u2b" "and shard 1 lists the databases shard 0 made"
 
 "$BIN" stop u1 >/dev/null 2>&1
 for _ in $(seq 1 50); do [ -e "$T/s1/.s.PGSQL.$P1" ] || break; sleep 0.1; done

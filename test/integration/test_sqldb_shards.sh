@@ -1,0 +1,193 @@
+#!/bin/bash
+# suite: isolated -- its own daemon, socket and port window, so it runs beside the others
+# A sql runtime of four shards (sqldb_P61 6.7, 8.1) as psycopg drives it: each database is one shard's, made on the
+# shard with the fewest, and every connection to it -- whichever shard the kernel gave it, plaintext or TLS --
+# is served by that shard; socketley_global is shard 0's and every shard reads the same
+# pg_database and roles; a CancelRequest reaches its session's shard; DROP DATABASE of another shard's database ends
+# its sessions there; a copy of a template is made by the template's shard; and a restart keeps each database's data and shard.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * every shard opening the same directory: a connection on another shard misses the table or its rows
+#   * a connection not handed to its database's shard (its backend pid's top byte names the shard serving it)
+#   * the databases all made on one shard, or a restart moving one
+#   * another shard's copy of socketley_global stale: pg_database or a new role differs between shards
+#   * TLS lost on the way to the database's shard: ssl_in_use, channel binding over the relay
+#   * a cancel that only works when it lands on the session's own shard
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+PY=${SQL_PYTHON:-python3}
+"$PY" -c 'import psycopg' 2>/dev/null || { echo "  SKIP: psycopg is required (SQL_PYTHON names a python that has it)"; exit 0; }
+command -v openssl >/dev/null || { echo "  SKIP: openssl is required"; exit 0; }
+
+daemon_isolate sql_shards
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 1989))
+
+PASS=0; FAIL=0; TOTAL=0
+ok()  { TOTAL=$((TOTAL+1))
+        if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
+        else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
+trap 'daemon_stop' EXIT
+
+echo "=== Integration: a sql runtime of four shards ==="
+sql_users "$T/users" app app-pw || { echo "  FAIL: no users line written"; exit 1; }
+sed -i 's/^\(app:.*\)$/\1 admin/' "$T/users"
+chmod 600 "$T/users"
+openssl req -x509 -newkey rsa:2048 -nodes -keyout "$T/key.pem" -out "$T/cert.pem" -days 2 -subj "/CN=localhost" \
+    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" >/dev/null 2>&1
+daemon_start "$BIN"
+"$BIN" create sql sh -p "$P" --shards 4 --bind 127.0.0.1 --tls --cert "$T/cert.pem" \
+    --key "$T/key.pem" --users "$T/users" --dir "$T/db" --fsync never -s >/dev/null 2>&1
+ok "$?" 0 "a runtime of four shards starts"
+sql_ready "$P" >/dev/null 2>&1
+
+cat > "$T/drive.py" <<'PY'
+import sys, time, threading, psycopg
+port, sock, phase = int(sys.argv[1]), sys.argv[2], sys.argv[3]
+N = 8
+def say(name, value):
+    print(f"{name}|{value}", flush=True)
+def connect(db, user="app", pw=None, host="127.0.0.1", ssl="disable", extra=""):
+    pw = pw or user + "-pw"
+    return psycopg.connect(f"host={host} port={port} user={user} password={pw} dbname={db} sslmode={ssl} "
+                           f"connect_timeout=5 {extra}", autocommit=True)
+def one(c, sql):
+    return c.execute(sql).fetchone()[0]
+def shard(c):
+    return one(c, "SELECT pg_backend_pid()") >> 24
+def state(c, sql):
+    try:
+        c.execute(sql)
+        return "ok"
+    except psycopg.Error as e:
+        return e.diag.sqlstate
+dbs = [f"d{i}" for i in range(N)]
+
+if phase == "first":
+    pg = connect("postgres")
+    for d in dbs:
+        pg.execute(f"CREATE DATABASE {d}")
+    for d in dbs:
+        c = connect(d)
+        c.execute("CREATE TABLE t (v text)")
+        c.execute(f"INSERT INTO t VALUES ('{d}')")
+        c.close()
+
+# Every connection to a database, plaintext and TLS, is served by one shard and finds its rows.
+owners, served, found, tls_ok = {}, 0, 0, 0
+for d in dbs + ["postgres"]:
+    seen = set()
+    for i in range(12):
+        how = i % 3
+        c = connect(d, ssl="require" if how == 2 else "disable", extra="application_name=a%d" % how)
+        seen.add(shard(c))
+        if how == 2 and c.info.pgconn.ssl_in_use:
+            tls_ok += 1
+        if d != "postgres" and one(c, "SELECT string_agg(v, ',') FROM t") == d:
+            found += 1
+        c.close()
+    if len(seen) == 1:
+        served += 1
+    owners[d] = min(seen)
+say("one shard each", served)
+say("rows found", found)
+say("tls kept", tls_ok)
+say("postgres on", owners["postgres"])
+say("shards used", len({owners[d] for d in dbs}))
+with open(sys.argv[4], "a") as f:
+    f.write(phase + " " + " ".join(f"{d}:{owners[d]}" for d in dbs) + "\n")
+
+# socketley_global as every shard reads it.
+lists = set()
+for d in dbs:
+    c = connect(d, ssl="require")
+    lists.add(one(c, "SELECT string_agg(datname, ' ' ORDER BY datname) FROM pg_database"))
+    c.close()
+say("pg_database alike", len(lists))
+
+if phase == "first":
+    # CREATE DATABASE ... TEMPLATE from shard 0 of a database another shard owns: that shard copies it and owns the copy.
+    src = next(d for d in dbs if owners[d] != 0)
+    say("copied", state(pg, f"CREATE DATABASE dc TEMPLATE {src}"))
+    c = connect("dc")
+    say("copy rows", "same" if one(c, "SELECT string_agg(v, ',') FROM t") == src else "differ")
+    say("copy shard", "template's" if shard(c) == owners[src] else "another")
+    c.close()
+
+    # A role made on one shard signs in on every other, over TLS with its channel bound too.
+    a = next(d for d in dbs if owners[d] != 0)
+    connect(a).execute("CREATE ROLE carol LOGIN PASSWORD 'carol-pw'")
+    ins = 0
+    for d in dbs:
+        c = connect(d, user="carol", ssl="require", extra="channel_binding=require")
+        ins += one(c, "SELECT current_user") == "carol"
+        c.close()
+    say("role everywhere", ins)
+
+    # A cancel reaches its session's shard, whichever shard its own connection lands on.
+    cancelled = 0
+    for d in dbs:
+        c = connect(d)
+        threading.Timer(0.3, c.cancel).start()
+        t0 = time.monotonic()
+        try:
+            c.execute("SELECT pg_sleep(20)")
+        except psycopg.errors.QueryCanceled:
+            cancelled += time.monotonic() - t0 < 10
+        c.close()
+    say("cancelled", cancelled)
+
+    # DROP DATABASE from shard 0's postgres of a database another shard owns, a session there ended by FORCE.
+    pg.execute("CREATE DATABASE dv")
+    held = connect("dv")
+    say("dv elsewhere", "yes" if shard(held) != 0 else "no")
+    say("drop forced", state(pg, "DROP DATABASE dv WITH (FORCE)"))
+    try:
+        held.execute("SELECT 1")
+        say("its session", "still there")
+    except psycopg.Error as e:
+        say("its session", e.diag.sqlstate or "closed")
+PY
+
+declare -A want=(
+  ["one shard each"]="9"
+  ["rows found"]="96"
+  ["tls kept"]="36"
+  ["postgres on"]="0"
+  ["shards used"]="4"
+  ["pg_database alike"]="1"
+  ["role everywhere"]="8"
+  ["cancelled"]="8"
+  ["copied"]="ok"
+  ["copy rows"]="same"
+  ["copy shard"]="template's"
+  ["dv elsewhere"]="yes"
+  ["drop forced"]="ok"
+  ["its session"]="57P01"
+)
+seen=0
+run() {
+    while IFS='|' read -r name value; do
+        seen=$((seen+1))
+        ok "$value" "${want[$name]:-?}" "$1: $name"
+    done < <("$PY" "$T/drive.py" "$P" "$T/s" "$1" "$T/owners" 2>&1)
+}
+run first
+ok "$(ls "$T/db/db" | wc -l)" 10 "ten databases on the disk, the dropped one's directory gone"
+"$BIN" stop sh >/dev/null 2>&1 && "$BIN" start sh >/dev/null 2>&1
+sql_ready "$P" >/dev/null 2>&1
+run again
+ok "$(cut -d' ' -f2- "$T/owners" | sort -u | wc -l)" 1 "a restart keeps each database on its shard"
+ok "$seen" "$(( 14 + 6 ))" "every check ran"
+
+echo ""
+echo "  $PASS/$TOTAL passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

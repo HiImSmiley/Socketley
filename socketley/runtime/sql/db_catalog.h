@@ -220,7 +220,14 @@ struct database_desc
     std::string collate{"C"}, ctype{"C"};
     bool is_template{false}, allow_connections{true};
     int32_t connection_limit{-1};
+    uint32_t shard{0};                      // the shard that owns it, modulo the shards the runtime runs with (8.1)
 };
+
+// template1 and template0 are rows alone, with no engine: a database made from them starts empty.
+inline bool row_only(const database_desc& d)
+{
+    return d.id == 1 || d.id == 4;
+}
 
 // The descriptors of one catalog state, built once and shared by every statement that reads that state.
 class catalog_view
@@ -318,6 +325,8 @@ public:
     static void put_statistics(oid relation, const table_stats& d, std::vector<catalog_change>& out);
     // A view of `base` with `changes` applied: what a transaction's later statements see of its own DDL.
     static std::shared_ptr<const catalog_view> with(const catalog_view& base, const std::vector<catalog_change>& changes);
+    // socketley_global's rows of `v` (databases, roles, privileges, comments): what the other shards' copy is made of.
+    static std::vector<catalog_change> global_rows(const catalog_view& v);
 
     // The objects every database has: pg_catalog, public, information_schema.
     static void initial(std::vector<catalog_change>& out);
