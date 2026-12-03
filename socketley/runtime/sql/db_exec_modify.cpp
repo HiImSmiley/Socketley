@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <span>
 #include <unordered_set>
 
 #include "db_exec_internal.h"
@@ -725,6 +726,29 @@ task<bool> run_check(env& e, txn::deferred_check c)
     co_return true;
 }
 
+// An UPDATE of no key column takes FOR NO KEY UPDATE, so a foreign key's FOR KEY SHARE does not wait for it, as
+// Postgres' ExecUpdateLockMode decides from the columns set: the primary key's and those of a whole unique index.
+row_mode update_mode(const target_table& t, std::span<const uint16_t> set)
+{
+    const auto in = [&](const std::vector<uint16_t>& cols) {
+        return std::any_of(set.begin(), set.end(), [&](uint16_t c) { return std::find(cols.begin(), cols.end(), c) != cols.end(); });
+    };
+    if (in(t.key))
+        return row_mode::update;
+    for (const target_table::index& ix : t.indexes)
+        if (ix.unique && !ix.where && in(ix.columns))
+            return row_mode::update;
+    return row_mode::no_key_update;
+}
+
+row_mode update_mode(const target_table& t, const std::vector<std::pair<uint16_t, program>>& set)
+{
+    std::vector<uint16_t> cols;
+    for (const auto& [c, p] : set)
+        cols.push_back(c);
+    return update_mode(t, cols);
+}
+
 task<bool> lock_row(env& e, tree_id tree, const std::string& key, row_mode m, lock_wait w, txn::lock_outcome& out)
 {
     reply<txn::lock_outcome> rp;
@@ -797,8 +821,11 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
     batch db;
     for (const std::string& k : keys_)
     {
+        // A cascade's or SET NULL's update sets the foreign key's columns, a delete takes the whole row.
+        const bool sets = act == fk_action::cascade ? nw != nullptr : act == fk_action::set_null || act == fk_action::set_default;
         txn::lock_outcome lo;
-        if (!co_await lock_row(e, ct.tree, k, row_mode::update, lock_wait::block, lo))
+        if (!co_await lock_row(e, ct.tree, k, sets ? update_mode(ct, act == fk_action::set_null && !nw && !rf.set_columns.empty() ? rf.set_columns : rf.child_columns)
+                                                       : row_mode::update, lock_wait::block, lo))
             co_return false;
         if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
             continue;
@@ -1490,7 +1517,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         SQL_FAIL();
                     }
                     txn::lock_outcome lo;
-                    if (!co_await lock_row(e, t.tree, existing, row_mode::update, lock_wait::block, lo))
+                    if (!co_await lock_row(e, t.tree, existing, update_mode(t, n.on_conflict->set), lock_wait::block, lo))
                         SQL_FAIL();
                     if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
                     {
@@ -1560,7 +1587,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 if (cs.touched.contains(key) || e.t->changed_in_statement(t.tree, key))
                     continue;
                 txn::lock_outcome lo;
-                if (!co_await lock_row(e, t.tree, key, row_mode::update, lock_wait::block, lo))
+                if (!co_await lock_row(e, t.tree, key, is_update ? update_mode(t, n.set) : row_mode::update, lock_wait::block, lo))
                     SQL_FAIL();
                 if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
                     continue;
