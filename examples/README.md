@@ -21,6 +21,7 @@ examples/
 ├── search/         # Product search over the Meilisearch API: typos, facets, sorting, a browser's key;
 │                   # an InstantSearch front, Laravel Scout's settings, indexes declared with --schema,
 │                   # callbacks, an idp's accounts searching their own notes, four shards
+├── sql/            # A database that speaks Postgres: psql and the verbs, a database per tenant, Django, its rules, socketley.sql
 ├── mesh/           # A private WireGuard network: a coordination, a server that joins it, an ESP32 as a member
 ├── lua-config/     # Lua configuration and scripting
 ├── cluster/        # Several daemons discovering each other
