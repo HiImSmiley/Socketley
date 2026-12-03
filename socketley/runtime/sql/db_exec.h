@@ -59,6 +59,7 @@ struct batch
 
 // A register of a program: a column of the batch it runs over.
 using reg = uint16_t;
+constexpr reg no_bound = UINT16_MAX;   // a subscript's bound left out, as in a[:2]
 
 enum class opcode : uint8_t
 {
@@ -91,7 +92,8 @@ enum class opcode : uint8_t
     in_list,                              // r[a] = r[b] = ANY (args...) by `func`, or with d 1 <> ALL (NOT IN)
     any_op, all_op,                       // r[a] = r[b] op ANY/ALL (array r[c]), op in `func`
     array_build,                          // r[a] = ARRAY[args...] of `type`
-    subscript,                            // r[a] = r[b][r[c]] (slices: r[d] upper)
+    row_build,                            // r[a] = ROW(args...), a record with fields `names`
+    subscript,                            // r[a] = r[b][r[c]]; c = UINT32_MAX: args bound pairs, d the slice mask
     subplan_exists, subplan_scalar, subplan_any, subplan_array,   // subplan b of the root, args as its outer row
     row_compare,                          // (args) op (args), for row constructors
     current_setting,                      // a GUC by name, for current_setting() and SHOW
@@ -105,7 +107,8 @@ struct instruction
     const resolved* func{nullptr};        // call, any_op, all_op
     const cast_info* cast{nullptr};       // cast
     type_ref type;                        // the result's type
-    std::vector<reg> args;                // call, in_list, array_build, row_compare, subplans
+    std::vector<reg> args;                // call, in_list, array_build, row_build, row_compare, subplans
+    std::vector<std::string> names;       // row_build
 };
 
 // A compiled expression: its constants, its registers' types, its steps, and the register that holds the result.

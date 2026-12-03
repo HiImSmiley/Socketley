@@ -1,6 +1,7 @@
 #include "db_session.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <set>
 
@@ -737,6 +738,15 @@ backend_activity db_session::activity() const
     a.xact_start = m_txn ? m_xact_start : 0;
     a.application_name = setting("application_name");
     return a;
+}
+
+bool utf8_encoding(std::string_view name)
+{
+    std::string n;
+    for (const char c : name)
+        if (std::isalnum(static_cast<unsigned char>(c)))
+            n += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return n == "utf8" || n == "unicode";
 }
 
 std::string db_session::setting(std::string_view name) const
@@ -2375,8 +2385,12 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         if (!size_setting(value, b) || b < 64 * 1024)
             return db_error{"22023", "invalid value for parameter \"work_mem\": \"" + value + "\""};
     }
-    else if (name == "client_encoding" && lower(value) != "utf8" && lower(value) != "unicode")
-        return db_error{"0A000", "only the UTF8 client encoding is supported"};
+    else if (name == "client_encoding")
+    {
+        if (!utf8_encoding(value))
+            return db_error{"0A000", "only the UTF8 client encoding is supported"};
+        value = "UTF8";   // the encoding's own name, as SHOW gives it
+    }
     else if (name == "standard_conforming_strings" && lower(value) != "on")
         return db_error{"0A000", "standard_conforming_strings is always on"};
     else if (name == "default_transaction_isolation")

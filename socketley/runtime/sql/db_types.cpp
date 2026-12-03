@@ -1150,6 +1150,39 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     }
     if (info && info->cat == category::array)
         return array_to_text(info->element, d.s.view(), out, tz);
+    if (t.oid == types::record)
+    {
+        // record_out: (a,b,) with a NULL left empty, a value quoted where it is empty or holds a blank or one of "\(),.
+        arena a;
+        record_value r;
+        record_read(d.s, a, r);
+        out += '(';
+        for (size_t i = 0; i < r.values.size(); ++i)
+        {
+            if (i)
+                out += ',';
+            if (r.nulls[i])
+                continue;
+            std::string v;
+            to_text(r.types[i], r.values[i], v, tz);
+            const bool quote = v.empty() || v.find_first_of("\"\\(), \t\n\r\v\f") != std::string::npos;
+            if (!quote)
+            {
+                out += v;
+                continue;
+            }
+            out += '"';
+            for (const char c : v)
+            {
+                if (c == '"' || c == '\\')
+                    out += c;
+                out += c;
+            }
+            out += '"';
+        }
+        out += ')';
+        return;
+    }
     if (info && info->cat == category::enumeration)
     {
         if (const enum_values* l = enum_labels(t.oid))
@@ -1983,6 +2016,52 @@ bool array_read(bytes_view bytes, arena& a, array_value& out)
     for (size_t i = 0; i < out.items.size(); ++i)
         if (!h.nulls[i] && !get_value(h.elem, bytes.view(), at, a, out.items[i]))
             return false;
+    return true;
+}
+
+bytes_view record_write(const record_value& v, arena& a)
+{
+    std::string out;
+    put_varint(out, v.values.size());
+    for (size_t i = 0; i < v.values.size(); ++i)
+    {
+        const std::string& n = i < v.names.size() ? v.names[i] : std::string();
+        put_varint(out, n.size());
+        out += n;
+        put_varint(out, v.types[i].oid);
+        put_varint(out, static_cast<uint32_t>(v.types[i].typmod));
+        const bool null = i < v.nulls.size() && v.nulls[i];
+        out += static_cast<char>(null);
+        if (!null)
+            put_value(v.types[i].oid, v.values[i], out);
+    }
+    return a.own(std::move(out));
+}
+
+bool record_read(bytes_view bytes, arena& a, record_value& out)
+{
+    const std::string_view s = bytes.view();
+    size_t at = 0;
+    uint64_t n = 0;
+    out = record_value{};
+    if (!get_varint(s, at, n) || n > s.size())
+        return false;
+    for (uint64_t i = 0; i < n; ++i)
+    {
+        uint64_t len = 0, oid = 0, mod = 0;
+        if (!get_varint(s, at, len) || at + len > s.size())
+            return false;
+        out.names.emplace_back(s.substr(at, len));
+        at += len;
+        if (!get_varint(s, at, oid) || !get_varint(s, at, mod) || at >= s.size())
+            return false;
+        out.types.push_back({static_cast<type_oid>(oid), static_cast<int32_t>(static_cast<uint32_t>(mod))});
+        const bool null = s[at++] != 0;
+        out.nulls.push_back(null);
+        out.values.emplace_back();
+        if (!null && !get_value(out.types.back().oid, s, at, a, out.values.back()))
+            return false;
+    }
     return true;
 }
 

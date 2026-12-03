@@ -1031,6 +1031,31 @@ ROW_FN(to_json_fn)
     return true;
 }
 
+// row_to_json(record, pretty): with pretty, each field after the first on a line of its own.
+ROW_FN(row_to_json_pretty_fn)
+{
+    UNUSED_ROW;
+    if (!a[1].b)
+    {
+        o = bytes_out(cx, json_text(cx, 0, a[0], false, true));
+        return true;
+    }
+    jv v;
+    jsonb::from_datum(types::record, a[0], &session_zone(cx), v, true);
+    std::string s = "{";
+    for (size_t i = 0; i < v.members.size(); ++i)
+    {
+        jv one;
+        one.k = json::jvalue::kind::object;
+        one.members.push_back(std::move(v.members[i]));
+        std::string m;
+        jsonb::write_json(one, m);
+        s += (i ? ",\n " : "") + m.substr(1, m.size() - 2);
+    }
+    o = bytes_out(cx, s + "}");
+    return true;
+}
+
 // ── aggregates: the state is the text so far, the final step closes it ─────
 
 // json_agg: "[" a ", " b ... ; arrays and composites after the first on a line of their own.
@@ -1165,6 +1190,8 @@ void register_json(registry& g)
     add_fn(g, "to_jsonb", {anyelement}, jsonb, to_json_fn<false>, true, volatility::stable);
     add_fn(g, "to_json", {anyelement}, json, to_json_fn<true>, true, volatility::stable);
     add_fn(g, "array_to_json", {anyarray}, json, to_json_fn<true>, true, volatility::stable);
+    add_fn(g, "row_to_json", {types::record}, json, to_json_fn<true>, true, volatility::stable);
+    add_fn(g, "row_to_json", {types::record, types::bool_}, json, row_to_json_pretty_fn, true, volatility::stable);
     add_agg(g, "jsonb_agg", {anyelement}, jsonb, type_ref{text, -1}, agg_step<false>, agg_final, true, false);
     add_agg(g, "json_agg", {anyelement}, json, type_ref{text, -1}, agg_step<true>, agg_final, true, false);
     add_agg(g, "jsonb_agg_strict", {anyelement}, jsonb, type_ref{text, -1}, agg_step<false>, agg_final, true, true);

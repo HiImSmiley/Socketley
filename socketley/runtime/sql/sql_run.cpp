@@ -395,6 +395,14 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
 {
     user.assign(u);
     database.assign(db);
+    // Another client encoding is refused as SET refuses it: its bytes would be read as UTF8 all the same.
+    if (s)
+        for (const auto& [k, v] : startup_settings(s->startup_params()))
+            if (k == "client_encoding" && !db::utf8_encoding(v))
+            {
+                why = refusal("0A000", "only the UTF8 client encoding is supported");
+                return nullptr;
+            }
     // The console is for the accounts --users marks admin, or for this machine's connections.
     if (db == "socketley")
     {

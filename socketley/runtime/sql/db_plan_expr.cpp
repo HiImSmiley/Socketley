@@ -454,21 +454,38 @@ bool compiler::expr(const bound::expr& e, reg& out)
     case bound::kind::subscript:
     {
         const auto& s = static_cast<const bound::subscript&>(e);
-        reg base, lo = 0, hi = 0;
+        reg base, lo = 0;
         if (!expr(*s.base, base))
-            return false;
-        if (s.ranges.empty() || !s.ranges[0].first)
-            return fail("0A000", "a slice without a lower bound is not supported yet", e.loc);
-        if (!expr(*s.ranges[0].first, lo))
-            return false;
-        const bool slice = s.ranges[0].second != nullptr;
-        if (slice && !expr(*s.ranges[0].second, hi))
             return false;
         instruction i;
         i.op = opcode::subscript;
         i.b = base;
-        i.c = lo;
-        i.d = slice ? hi : UINT32_MAX;
+        i.d = UINT32_MAX;
+        if (s.ranges.size() == 1 && (s.slices.empty() || !s.slices[0]) && s.ranges[0].first)
+        {
+            // One index, the common case: c holds it.
+            if (!expr(*s.ranges[0].first, lo))
+                return false;
+            i.c = lo;
+        }
+        else
+        {
+            // Every other form: args hold each range's bounds in pairs (no_bound where one is left out), d the slices.
+            i.c = UINT32_MAX;
+            i.d = 0;
+            for (size_t k = 0; k < s.ranges.size(); ++k)
+            {
+                for (const bound::expr_ptr* x : {&s.ranges[k].first, &s.ranges[k].second})
+                {
+                    reg r = no_bound;
+                    if (*x && !expr(**x, r))
+                        return false;
+                    i.args.push_back(r);
+                }
+                if (k < s.slices.size() && s.slices[k])
+                    i.d |= 1u << k;
+            }
+        }
         i.a = new_reg(e.type);
         i.type = e.type;
         out = emit(std::move(i));
@@ -483,6 +500,23 @@ bool compiler::expr(const bound::expr& e, reg& out)
     case bound::kind::default_:
         return fail("XX000", "a DEFAULT the planner did not replace", e.loc);
     case bound::kind::row:
+    {
+        const auto& l = static_cast<const bound::list&>(e);
+        instruction i;
+        i.op = opcode::row_build;
+        for (const auto& x : l.args)
+        {
+            reg r;
+            if (!expr(*x, r))
+                return false;
+            i.args.push_back(r);
+        }
+        i.names = l.names;
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
     case bound::kind::field:
         return fail("0A000", "row values are not supported here yet", e.loc);
     }

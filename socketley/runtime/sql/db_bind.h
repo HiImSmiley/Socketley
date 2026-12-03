@@ -101,6 +101,7 @@ struct cast final : expr
 struct list final : expr   // and_, or_, not_, coalesce, nullif, greatest, least, array, row
 {
     std::vector<expr_ptr> args;
+    std::vector<std::string> names;   // row: its fields' names, f1, f2 ... for ROW(...), the columns' for a whole row
     explicit list(kind kk) : expr(kk) {}
 };
 
@@ -144,7 +145,8 @@ struct sublink final : expr
 struct subscript final : expr
 {
     expr_ptr base;
-    std::vector<std::pair<expr_ptr, expr_ptr>> ranges;   // [lower] or [lower:upper], second null for a single index
+    std::vector<std::pair<expr_ptr, expr_ptr>> ranges;   // [lower] or [lower:upper], a bound left out null
+    std::vector<bool> slices;                            // per range: written with a colon
     subscript() : expr(kind::subscript) {}
 };
 

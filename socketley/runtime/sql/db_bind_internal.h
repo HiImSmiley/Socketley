@@ -99,6 +99,8 @@ private:
     bool func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out);
     // 42P01 for a table name nothing in sight is called, with Postgres' hint or detail where one fits.
     bool missing_rte(scope& sc, const std::string& rel, ast::loc_t loc);
+    // `name`'s whole row as a record, the innermost range entry by that alias; false where none has it.
+    bool whole_row(scope& sc, const std::string& name, ast::loc_t loc, bound::expr_ptr& out);
     // `args` put in the order pg_proc's names give them, defaults for the parameters skipped; 42883 for none that fits.
     bool named_args(const ast::func_call& f, std::vector<bound::expr_ptr>& args);
     bool op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc, bound::expr_ptr& out);

@@ -270,6 +270,21 @@ bool array_read(bytes_view bytes, arena& a, array_value& out);
 // An array datum from its parts, put in `a`.
 bytes_view array_write(const array_value& v, arena& a);
 
+// ── records ─────────────────────────────────────────────────────────────────
+
+// An anonymous record (ROW(...), a whole-row reference): each field's name and type with its value, so the datum
+// says itself what it holds, as Postgres' blessed record types do.
+struct record_value
+{
+    std::vector<std::string> names;
+    std::vector<type_ref> types;
+    std::vector<datum> values;
+    std::vector<bool> nulls;
+};
+bytes_view record_write(const record_value& v, arena& a);
+// A record datum's parts; strings and numerics land in `a`.  False for bytes that are not a record.
+bool record_read(bytes_view bytes, arena& a, record_value& out);
+
 // ── casts ───────────────────────────────────────────────────────────────────
 
 // pg_cast's contexts: where a cast may be applied without being asked for.

@@ -743,6 +743,22 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             }
             break;
         }
+        case opcode::row_build:
+        {
+            each(m, rows, first_row, [&](uint16_t i) {
+                record_value v;
+                v.names = in.names;
+                for (const reg r : in.args)
+                {
+                    v.types.push_back(p.regs[r]);
+                    v.values.push_back(ev.regs[r].values[i]);
+                    v.nulls.push_back(ev.regs[r].null(i));
+                }
+                dst.values[i].s = record_write(v, ev.scratch);
+                dst.set_null(i, false);
+            });
+            break;
+        }
         case opcode::array_build:
         {
             const type_info* ti = type_of(in.type.oid);
@@ -824,11 +840,107 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
         }
         case opcode::subscript:
         {
+            if (in.c == UINT32_MAX)
+            {
+                // Several subscripts or a slice: Postgres' array_get_element and array_get_slice over every dimension.
+                const column& base = ev.regs[in.b];
+                const size_t nsub = in.args.size() / 2;
+                const type_oid elem = type_of(p.regs[in.b].oid) ? type_of(p.regs[in.b].oid)->element : 0;
+                const auto bound_at = [&](reg r, uint16_t i) {
+                    return p.regs[r].oid == types::int8 ? ev.regs[r].values[i].i64 : int64_t{ev.regs[r].values[i].i32};
+                };
+                each(m, rows, first_row, [&](uint16_t i) {
+                    if (base.null(i))
+                        return dst.set_null(i, true);
+                    for (const reg r : in.args)
+                        if (r != no_bound && ev.regs[r].null(i))
+                            return dst.set_null(i, true);
+                    arena a;
+                    array_value v;
+                    array_read(base.values[i].s, a, v);
+                    const size_t ndim = v.dims.size();
+                    const auto lb = [&](size_t k) { return int64_t{k < v.lbounds.size() ? v.lbounds[k] : 1}; };
+                    if (in.d == 0)
+                    {
+                        // An element: one index per dimension, NULL out of range.
+                        if (ndim != nsub)
+                            return dst.set_null(i, true);
+                        size_t at = 0;
+                        for (size_t k = 0; k < ndim; ++k)
+                        {
+                            const int64_t x = bound_at(in.args[2 * k], i);
+                            if (x < lb(k) || x >= lb(k) + v.dims[k])
+                                return dst.set_null(i, true);
+                            at = at * static_cast<size_t>(v.dims[k]) + static_cast<size_t>(x - lb(k));
+                        }
+                        if (v.nulls[at])
+                            return dst.set_null(i, true);
+                        copy_value(type_ref{elem, -1}, v.items[at], ev.scratch, dst.values[i]);
+                        dst.set_null(i, false);
+                        return;
+                    }
+                    // A slice: a single index n reads 1:n, a bound left out and a dimension not named the array's own.
+                    array_value r;
+                    r.elem = v.elem;
+                    std::vector<int64_t> from(ndim), to(ndim);
+                    bool empty = ndim == 0 || ndim < nsub;
+                    for (size_t k = 0; k < ndim && !empty; ++k)
+                    {
+                        from[k] = lb(k);
+                        to[k] = lb(k) + v.dims[k] - 1;
+                        if (k < nsub)
+                        {
+                            const reg l = in.args[2 * k], h = in.args[2 * k + 1];
+                            const bool sl = (in.d >> k) & 1u;
+                            if (sl)
+                            {
+                                if (l != no_bound)
+                                    from[k] = std::max(from[k], bound_at(l, i));
+                                if (h != no_bound)
+                                    to[k] = std::min(to[k], bound_at(h, i));
+                            }
+                            else
+                            {
+                                from[k] = std::max<int64_t>(from[k], 1);
+                                to[k] = std::min(to[k], bound_at(l, i));
+                            }
+                        }
+                        empty = from[k] > to[k];
+                    }
+                    if (!empty)
+                    {
+                        std::vector<int64_t> at(from);
+                        for (;;)
+                        {
+                            size_t off = 0;
+                            for (size_t k = 0; k < ndim; ++k)
+                                off = off * static_cast<size_t>(v.dims[k]) + static_cast<size_t>(at[k] - lb(k));
+                            r.items.push_back(v.items[off]);
+                            r.nulls.push_back(v.nulls[off]);
+                            size_t k = ndim;
+                            while (k > 0 && ++at[k - 1] > to[k - 1])
+                            {
+                                at[k - 1] = from[k - 1];
+                                --k;
+                            }
+                            if (k == 0)
+                                break;
+                        }
+                        for (size_t k = 0; k < ndim; ++k)
+                        {
+                            r.dims.push_back(static_cast<int32_t>(to[k] - from[k] + 1));
+                            r.lbounds.push_back(1);
+                        }
+                    }
+                    dst.values[i].s = array_write(r, ev.scratch);
+                    dst.set_null(i, false);
+                });
+                break;
+            }
             const column &base = ev.regs[in.b], &lo = ev.regs[in.c];
-            const bool slice = in.d != UINT32_MAX;
             const type_oid bt = p.regs[in.b].oid;
             each(m, rows, first_row, [&](uint16_t i) {
-                if (base.null(i) || lo.null(i) || (slice && ev.regs[in.d].null(i)))
+                if (base.null(i) || lo.null(i))
                     return dst.set_null(i, true);
                 if (bt == types::name)
                 {
@@ -879,31 +991,10 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 const int32_t n = v.dims.empty() ? 0 : v.dims[0];
                 const int64_t at = p.regs[in.c].oid == types::int8 ? lo.values[i].i64 : lo.values[i].i32;
                 const type_oid elem = type_of(bt) ? type_of(bt)->element : 0;
-                if (!slice)
-                {
-                    // One dimension: the element, NULL out of range.
-                    if (v.dims.size() != 1 || at < lb || at >= lb + n || v.nulls[static_cast<size_t>(at - lb)])
-                        return dst.set_null(i, true);
-                    copy_value(type_ref{elem, -1}, v.items[static_cast<size_t>(at - lb)], ev.scratch, dst.values[i]);
-                    dst.set_null(i, false);
-                    return;
-                }
-                const int64_t hi = p.regs[in.d].oid == types::int8 ? ev.regs[in.d].values[i].i64 : ev.regs[in.d].values[i].i32;
-                array_value r;
-                r.elem = v.elem;
-                const int64_t from = std::max<int64_t>(at, lb), to = std::min<int64_t>(hi, int64_t{lb} + n - 1);
-                if (v.dims.size() == 1)
-                    for (int64_t k = from; k <= to; ++k)
-                    {
-                        r.items.push_back(v.items[static_cast<size_t>(k - lb)]);
-                        r.nulls.push_back(v.nulls[static_cast<size_t>(k - lb)]);
-                    }
-                if (!r.items.empty())
-                {
-                    r.dims = {static_cast<int32_t>(r.items.size())};
-                    r.lbounds = {1};
-                }
-                dst.values[i].s = array_write(r, ev.scratch);
+                // One dimension: the element, NULL out of range.
+                if (v.dims.size() != 1 || at < lb || at >= lb + n || v.nulls[static_cast<size_t>(at - lb)])
+                    return dst.set_null(i, true);
+                copy_value(type_ref{elem, -1}, v.items[static_cast<size_t>(at - lb)], ev.scratch, dst.values[i]);
                 dst.set_null(i, false);
             });
             break;

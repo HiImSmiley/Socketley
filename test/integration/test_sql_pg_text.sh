@@ -1564,6 +1564,21 @@ LINE 1: INSERT INTO ptx_i1 VALUES (7, 'x', NULL)
 WANT
 )" 'CREATE TABLE ptx_i1 (id int PRIMARY KEY, a inet, c cidr)' 'INSERT INTO ptx_i1 VALUES (1, '\''10.1.0.0/16'\'', '\''10.1.0.0/16'\''), (2, '\''10.0.0.0/8'\'', '\''10.0.0.0/8'\''), (3, '\''10.0.0.0/16'\'', NULL), (4, '\''::1'\'', '\''::/0'\''), (5, '\''9.255.255.255'\'', '\''9.0.0.0/8'\''), (6, '\''10.0.0.5/8'\'', NULL)' 'SELECT id, a, c FROM ptx_i1 ORDER BY a' 'SELECT id FROM ptx_i1 WHERE a << '\''10.0.0.0/8'\'' ORDER BY id' 'CREATE INDEX ON ptx_i1 (a)' 'SELECT id FROM ptx_i1 WHERE a = '\''10.0.0.5/8'\''' 'SELECT min(a), max(a), count(DISTINCT c) FROM ptx_i1' 'UPDATE ptx_i1 SET c = a WHERE id = 6 RETURNING c' 'INSERT INTO ptx_i1 VALUES (7, '\''x'\'', NULL)' 'SELECT a::text, c::varchar, host(a) FROM ptx_i1 WHERE id = 1' 'SELECT to_regtype('\''integer'\'')::oid, to_regtype('\''int4[]'\'')::oid, to_regtype('\''nosuch'\'') IS NULL, to_regclass('\''ptx_i1'\'') = '\''ptx_i1'\''::regclass, to_regclass('\''public.nosuch'\'') IS NULL, to_regnamespace('\''public'\'')::oid'
 drop_ptx
+
+# Another client encoding is refused at the start, not answered in UTF8 under its name; UTF-8 by any spelling is UTF8.
+enc() {
+    local name=$1 want=$2 got; shift 2
+    got=$(PGPASSWORD=app-pw PGCLIENTENCODING=$name timeout 30 "$PSQL" -X -q -A -t "$@" \
+          "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" 2>&1)
+    TOTAL=$((TOTAL+1))
+    case "$got" in
+        *"$want"*) PASS=$((PASS+1)); echo "  PASS: client_encoding $name";;
+        *) FAIL=$((FAIL+1)); echo "  FAIL [client_encoding $name]: $got";;
+    esac
+}
+enc LATIN1 'only the UTF8 client encoding is supported' -c 'SHOW client_encoding'
+enc UTF8 'UTF8' -c "SET client_encoding = 'utf-8'" -c 'SHOW client_encoding'
+enc UTF8 'only the UTF8 client encoding is supported' -c "SET client_encoding = 'win1252'"
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

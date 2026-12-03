@@ -329,8 +329,13 @@ struct printer
         {
             const auto& s = static_cast<const bound::subscript&>(n);
             std::string out = s.base->k == kind::column ? expr(*s.base, false) : "(" + expr(*s.base, false) + ")";
-            for (const auto& [lo, hi] : s.ranges)
-                out += "[" + (lo ? expr(*lo, false) : std::string()) + (hi ? ":" + expr(*hi, false) : std::string()) + "]";
+            for (size_t k = 0; k < s.ranges.size(); ++k)
+            {
+                const auto& [lo, hi] = s.ranges[k];
+                const bool slice = k < s.slices.size() && s.slices[k];
+                out += "[" + (lo ? expr(*lo, false) : std::string()) + (slice ? ":" : "") +
+                       (hi ? expr(*hi, false) : std::string()) + "]";
+            }
             return out;
         }
         default: break;

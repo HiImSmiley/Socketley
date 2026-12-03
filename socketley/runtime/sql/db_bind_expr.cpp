@@ -597,6 +597,8 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
     const std::vector<std::string>& f = c.fields;
     if (p == place::column_default)
         return fail("0A000", "cannot use column reference in DEFAULT expression", c.loc);
+    if (f.size() == 2 && f.back() == "*")
+        return whole_row(sc, f[0], c.loc, out) ? true : fail("42601", "\"*\" is not allowed here", c.loc);
     if (f.empty() || f.back() == "*")
         return fail("42601", "\"*\" is not allowed here", c.loc);
     if (f.size() > 3)
@@ -698,7 +700,36 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
     }
     if (!rel.empty())
         return missing_rte(sc, rel, c.loc);
+    // A table's name alone, where no column has it, is its whole row (Postgres' transformColumnRef).
+    if (whole_row(sc, col, c.loc, out))
+        return true;
     return fail("42703", "column \"" + col + "\" does not exist", c.loc);
+}
+
+bool binder::whole_row(scope& sc, const std::string& name, ast::loc_t loc, bound::expr_ptr& out)
+{
+    uint16_t level = 0;
+    for (scope* s = &sc; s; s = s->outer, ++level)
+        for (const visible& v : s->names)
+        {
+            if (!v.by_alias || s->q->rtable[v.rte].alias != name)
+                continue;
+            auto r = make<bound::list>(bound::kind::row);
+            const range_entry& re = s->q->rtable[v.rte];
+            for (size_t i = 0; i < re.names.size(); ++i)
+                if (!re.names[i].empty())
+                {
+                    r->args.push_back(column_of(*s->q, v.rte, static_cast<uint16_t>(i + 1), level, loc));
+                    r->names.push_back(re.names[i]);
+                }
+            r->type = {types::record, -1};
+            r->loc = loc;
+            if (level > 0)
+                sc.q->has_sublinks = true;
+            out = std::move(r);
+            return true;
+        }
+    return false;
 }
 
 bool binder::missing_rte(scope& sc, const std::string& rel, ast::loc_t loc)
@@ -1492,6 +1523,31 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             return false;
         if (e.kind == K::bool_test && !boolean(x->arg, "IS TRUE", e.loc))
             return false;
+        if (e.kind == K::null_test && x->arg->k == bound::kind::row)
+        {
+            // A row IS [NOT] NULL where every field is [not] NULL.
+            auto& r = static_cast<bound::list&>(*x->arg);
+            auto all = make<bound::list>(bound::kind::and_);
+            all->loc = e.loc;
+            all->type = {types::bool_, -1};
+            for (bound::expr_ptr& f : r.args)
+            {
+                auto one = make<bound::test>(bound::kind::null_test);
+                one->loc = e.loc;
+                one->negated = t.negated;
+                one->w = x->w;
+                one->type = {types::bool_, -1};
+                one->arg = std::move(f);
+                all->args.push_back(std::move(one));
+            }
+            if (all->args.empty())
+                out = typed_constant("t", {types::bool_, -1}, e.loc);   // ROW() is both NULL and NOT NULL
+            else if (all->args.size() == 1)
+                out = std::move(all->args[0]);
+            else
+                out = std::move(all);
+            return true;
+        }
         out = std::move(x);
         return true;
     }
@@ -1659,6 +1715,7 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             if (is_unknown(*b))
                 b->type = {types::text, -1};
             r->args.push_back(std::move(b));
+            r->names.push_back("f" + std::to_string(r->args.size()));
         }
         r->type = {types::record, -1};
         out = std::move(r);
@@ -1666,48 +1723,86 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
     }
     case K::subscript:
     {
-        const auto& s = static_cast<const ast::subscript_expr&>(e);
-        auto x = make<bound::subscript>();
-        x->loc = e.loc;
-        if (!expr(*s.arg, sc, p, x->base))
-            return false;
-        if (x->base->type.oid == types::jsonb)
+        // The subscripts after one base, innermost first: an array takes them all at once, as Postgres' indirection.
+        std::vector<const ast::subscript_expr*> chain;
+        const ast::expr* inner = &e;
+        while (inner->kind == K::subscript)
         {
-            // jsonb[k] reads as jsonb_extract_path(jsonb, k): a key of an object, an element of an array.
-            if (s.slice)
-                return fail("42804", "jsonb subscript does not support slices", s.upper ? s.upper->loc : e.loc);
-            bound::expr_ptr k;
-            bool is_int = false;
-            if (!jsonb_key(*s.lower, sc, p, k, is_int))
-                return false;
-            std::vector<bound::expr_ptr> args;
-            args.push_back(std::move(x->base));
-            args.push_back(std::move(k));
-            return call_of("jsonb_extract_path", std::move(args), e.loc, out);
+            chain.push_back(static_cast<const ast::subscript_expr*>(inner));
+            inner = chain.back()->arg.get();
         }
-        const type_info* at = type_of(x->base->type.oid);
-        // name is a fixed array of "char" from 0 on, as pg_dump's typname[0] = '_' reads it.
-        if (x->base->type.oid == types::name && !s.slice && s.lower)
+        std::reverse(chain.begin(), chain.end());
+        bound::expr_ptr base;
+        if (!expr(*inner, sc, p, base))
+            return false;
+        for (size_t k = 0; k < chain.size(); ++k)
         {
-            bound::expr_ptr lo;
-            if (!expr(*s.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc))
-                return false;
-            x->ranges.emplace_back(std::move(lo), nullptr);
-            x->type = {types::char_, -1};
-            out = std::move(x);
-            return true;
+            const ast::subscript_expr& s = *chain[k];
+            if (base->type.oid == types::jsonb)
+            {
+                // jsonb[k] reads as jsonb_extract_path(jsonb, k): a key of an object, an element of an array.
+                if (s.slice)
+                    return fail("42804", "jsonb subscript does not support slices", s.upper ? s.upper->loc : e.loc);
+                bound::expr_ptr key;
+                bool is_int = false;
+                if (!jsonb_key(*s.lower, sc, p, key, is_int))
+                    return false;
+                std::vector<bound::expr_ptr> args;
+                args.push_back(std::move(base));
+                args.push_back(std::move(key));
+                if (!call_of("jsonb_extract_path", std::move(args), e.loc, base))
+                    return false;
+                continue;
+            }
+            auto x = make<bound::subscript>();
+            x->loc = e.loc;
+            const type_info* at = type_of(base->type.oid);
+            // name is a fixed array of "char" from 0 on, as pg_dump's typname[0] = '_' reads it.
+            if (base->type.oid == types::name && !s.slice && s.lower)
+            {
+                bound::expr_ptr lo;
+                if (!expr(*s.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc))
+                    return false;
+                x->base = std::move(base);
+                x->ranges.emplace_back(std::move(lo), nullptr);
+                x->slices.push_back(false);
+                x->type = {types::char_, -1};
+                base = std::move(x);
+                continue;
+            }
+            if (!at || !at->element)
+                return fail("42804", "cannot subscript type " + (at ? std::string(at->name) : "?") +
+                                         " because it does not support subscripting", start_of(*s.arg));
+            if (chain.size() - k > 6)
+                return fail("54000", "number of array dimensions (" + std::to_string(chain.size() - k) +
+                                         ") exceeds the maximum allowed (6)", e.loc);
+            bool any_slice = false;
+            for (size_t j = k; j < chain.size(); ++j)
+            {
+                const ast::subscript_expr& d = *chain[j];
+                bound::expr_ptr lo, hi;
+                if (d.lower && (!expr(*d.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc)))
+                    return false;
+                if (d.upper && (!expr(*d.upper, sc, p, hi) || !coerce(hi, {types::int4, -1}, cast_context::assignment, e.loc)))
+                    return false;
+                x->ranges.emplace_back(std::move(lo), std::move(hi));
+                x->slices.push_back(d.slice);
+                any_slice = any_slice || d.slice;
+            }
+            // Beside a slice a single index n is the slice 1:n, as Postgres' transformArraySubscripts writes it.
+            for (size_t j = 0; any_slice && j < x->ranges.size(); ++j)
+                if (!x->slices[j])
+                {
+                    x->ranges[j].second = std::move(x->ranges[j].first);
+                    x->ranges[j].first = typed_constant("1", {types::int4, -1}, e.loc);
+                    x->slices[j] = true;
+                }
+            x->type = any_slice ? base->type : type_ref{at->element, -1};
+            x->base = std::move(base);
+            base = std::move(x);
+            break;
         }
-        if (!at || !at->element)
-            return fail("42804", "cannot subscript type " + (at ? std::string(at->name) : "?") +
-                                     " because it does not support subscripting", start_of(*s.arg));
-        bound::expr_ptr lo, hi;
-        if (s.lower && (!expr(*s.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc)))
-            return false;
-        if (s.upper && (!expr(*s.upper, sc, p, hi) || !coerce(hi, {types::int4, -1}, cast_context::assignment, e.loc)))
-            return false;
-        x->ranges.emplace_back(std::move(lo), std::move(hi));
-        x->type = s.slice ? x->base->type : type_ref{at->element, -1};
-        out = std::move(x);
+        out = std::move(base);
         return true;
     }
     case K::collate:
@@ -1755,7 +1850,27 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         out->type = {types::unknown, -1};
         return true;
     case K::field:
+    {
+        // (row).f of a row the binder built itself (ROW(...), a whole-row reference) is that field's expression.
+        const auto& f = static_cast<const ast::field_expr&>(e);
+        bound::expr_ptr b;
+        if (f.field == "*")
+            return fail("0A000", "field selection from a composite value is not supported", e.loc);
+        if (!expr(*f.arg, sc, p, b))
+            return false;
+        if (b->k == bound::kind::row)
+        {
+            auto& r = static_cast<bound::list&>(*b);
+            for (size_t i = 0; i < r.names.size(); ++i)
+                if (r.names[i] == f.field)
+                {
+                    out = std::move(r.args[i]);
+                    return true;
+                }
+            return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
+        }
         return fail("0A000", "field selection from a composite value is not supported", e.loc);
+    }
     case K::star:
         return fail("42601", "\"*\" is not allowed here", e.loc);
     }
@@ -1824,6 +1939,10 @@ int figure_name(const ast::expr& e, std::string& name)
     case K::row: name = "row"; return 2;
     case K::collate: return figure_name(*static_cast<const ast::collate_expr&>(e).arg, name);
     case K::subscript: return figure_name(*static_cast<const ast::subscript_expr&>(e).arg, name);
+    case K::field:
+        if (const auto& f = static_cast<const ast::field_expr&>(e); f.field != "*")
+            return name = f.field, 2;
+        return 0;
     default: return 0;
     }
 }

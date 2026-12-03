@@ -353,6 +353,29 @@ void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, b
             build(0, out);
         return;
     }
+    if (t == types::record)
+    {
+        // A record is an object of its fields by name, as row_to_json makes it.
+        arena a;
+        record_value r;
+        record_read(d.s, a, r);
+        out.k = kind::object;
+        for (size_t i = 0; i < r.values.size(); ++i)
+        {
+            jv f;
+            const type_oid ft = r.types[i].oid;
+            if (!r.nulls[i] && as_json && (ft == types::json || ft == types::jsonb))
+            {
+                // json and jsonb keep their own text inside to_json's, which a number's text is written as.
+                f.k = kind::number;
+                to_text(r.types[i], r.values[i], f.s, tz);
+            }
+            else if (!r.nulls[i])
+                from_datum(ft, r.values[i], tz, f, as_json);
+            out.members.emplace_back(r.names[i], std::move(f));
+        }
+        return;
+    }
     std::string s;
     switch (t)
     {

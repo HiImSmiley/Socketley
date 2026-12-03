@@ -51,6 +51,9 @@ public:
 
 struct do_step;
 
+// Whether an encoding's name is UTF8, as pg_char_to_encoding reads it (case and anything not alphanumeric ignored).
+bool utf8_encoding(std::string_view name);
+
 class db_session final : public session_host
 {
 public:
