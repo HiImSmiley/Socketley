@@ -1255,7 +1255,7 @@ eval_status run_scalar(const program& p, const row_ref* outer, env& e, evaluator
 namespace socketley::sql::db
 {
 
-bool fold_constant(program& p, const zone* tz)
+bool fold_constant(program& p, const zone* tz, db_error* err)
 {
     if (p.volatile_ || p.code.size() < 2)
         return false;
@@ -1302,7 +1302,12 @@ bool fold_constant(program& p, const zone* tz)
     datum d{};
     bool n = false;
     if (exec::run_scalar(p, nullptr, e, ev, d, n) != exec::eval_status::ok || e.failed())
+    {
+        // Only a data exception (class 22) is the value's own; what needs the session is left to the run.
+        if (err && e.failed() && e.err.sqlstate.starts_with("22"))
+            *err = e.err;
         return false;
+    }
     program c;
     c.regs.push_back(p.type);
     c.constants.emplace_back(datum{}, n);

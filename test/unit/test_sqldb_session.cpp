@@ -1048,6 +1048,27 @@ TEST_CASE("a catalog that no longer reads lets the statements waiting for it go,
     CHECK(a.state == "58030");
 }
 
+TEST_CASE("what reads only constants fails while planned, as Postgres folds it, and what a constant skips is not read")
+{
+    // Every answer here is Postgres 18.7's: its eval_const_expressions errs before any row, even of an empty table.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE e (x int)").state.empty());
+    CHECK(f.run(s, "SELECT x + 1/0 FROM e").state == "22012");
+    CHECK(f.run(s, "SELECT CASE WHEN x > 0 THEN 1/0 ELSE 1 END FROM e").state == "22012");
+    CHECK(f.run(s, "SELECT coalesce(x, 1/0) FROM e").state == "22012");
+    CHECK(f.run(s, "SELECT coalesce(NULL, 1/0)").state == "22012");
+    CHECK(f.run(s, "SELECT x FROM e WHERE null AND 1/0 = 1").state == "22012");
+    CHECK(f.run(s, "SELECT 2147483647 + 1 FROM e").state == "22003");
+    CHECK(f.run(s, "SELECT CASE WHEN false THEN 1/0 ELSE 1 END").rows == rows{{"1"}});
+    CHECK(f.run(s, "SELECT CASE WHEN true THEN 2 ELSE 1/0 END FROM e").state.empty());
+    CHECK(f.run(s, "SELECT coalesce(1, 1/0)").rows == rows{{"1"}});
+    CHECK(f.run(s, "SELECT false AND 1/0 = 1").rows == rows{{"f"}});
+    CHECK(f.run(s, "SELECT x FROM e WHERE x > 0 AND false AND 1/0 = 1").state.empty());
+    CHECK(f.run(s, "SELECT true OR 1/0 = 1").rows == rows{{"t"}});
+}
+
 TEST_CASE("a view of one table is changed through: its WHERE, its names and order, its owner's rights on the table")
 {
     // Every answer here is Postgres 18.7's to the same statements.

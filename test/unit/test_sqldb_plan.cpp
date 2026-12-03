@@ -432,7 +432,8 @@ TEST_CASE("a view is its query; conditions on it and on a subquery go inside unl
     CHECK(l.find("Filter") < l.find("Limit"));
     db::plan p;
     std::string state;
-    CHECK_FALSE(f.plan("DELETE FROM big_view", p, state));
+    // A view of one table is changed through, as Postgres' automatically updatable views are.
+    CHECK(f.plan("DELETE FROM big_view", p, state));
 }
 
 TEST_CASE("WITH RECURSIVE is a recursive union over its worktable; a function's alias names its column; CAST cuts")

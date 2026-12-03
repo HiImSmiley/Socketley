@@ -855,7 +855,7 @@ TEST_CASE("COPY TO STDOUT sends CopyOutResponse, the data and its end")
 {
     signed_in c;
     const auto r = c.say(query("copy t to stdout"));
-    CHECK(types_of(r) == "HddCZ");
+    CHECK(types_of(r) == "HddcCZ");
     CHECK(r[1].body == "1\tone\n");
 }
 

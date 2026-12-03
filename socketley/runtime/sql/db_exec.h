@@ -149,7 +149,7 @@ struct domain_program
 // date or time type, which reads TimeZone and DateStyle), run once: its value, its bytes in `a`. False for any other
 // program, and for one that fails, whose error is left to the run (Postgres' eval_const_expressions).  True: `p` is
 // now the one constant.
-bool fold_constant(program& p, const zone* tz);
+bool fold_constant(program& p, const zone* tz, db_error* err = nullptr);
 
 // ── plans ───────────────────────────────────────────────────────────────────
 

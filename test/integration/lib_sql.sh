@@ -1,6 +1,6 @@
 # Helpers for the sql runtime's tests, and a real Postgres to compare its answers with -- only ever sourced.
 #
-#   pg_bin                 the newest installed server's bin directory (SQL_PG_VERSION picks one, PG_BIN names one)
+#   pg_bin                 Postgres 18's bin directory, else the newest installed (SQL_PG_VERSION picks one, PG_BIN names one)
 #   pg_start <port>        initdb under $SOCKETLEY_TMPD/pg, SCRAM for every user, listening on 127.0.0.1:<port> and a
 #                          socket directory of its own; returns 1 when no server is installed or it does not come up
 #   pg_stop                stops it by the pid it was started with
@@ -19,7 +19,9 @@ PG_PORT=""
 
 pg_bin() {
     if [ -n "${PG_BIN:-}" ]; then echo "$PG_BIN"; return 0; fi
+    # Postgres 18 is the plan's oracle and opponent: it when installed, else the newest.
     local d v=${SQL_PG_VERSION:-}
+    [ -z "$v" ] && [ -x /usr/lib/postgresql/18/bin/postgres ] && v=18
     if [ -n "$v" ]; then d=/usr/lib/postgresql/$v/bin; [ -x "$d/postgres" ] && echo "$d"; return 0; fi
     for d in $(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -t/ -k5 -n -r); do
         [ -x "$d/postgres" ] && { echo "$d"; return 0; }

@@ -1,5 +1,6 @@
 #include "pg_server.h"
 
+#include <algorithm>
 #include <cstring>
 
 #include "pg_format.h"
@@ -520,9 +521,20 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
     build_param_status(m_out, "integer_datetimes", "on");
     param("standard_conforming_strings", "on");
     param("application_name", "");
-    build_param_status(m_out, "is_superuser", "off");
     build_param_status(m_out, "session_authorization", m_user);
     build_param_status(m_out, "in_hot_standby", "off");
+    // The rest of what the executor reports (is_superuser, search_path ...); the startup's own settings stand.
+    std::vector<std::pair<std::string, std::string>> own;
+    if (m_exec)
+        m_exec->reported(own);
+    if (std::none_of(own.begin(), own.end(), [](const auto& x) { return x.first == "is_superuser"; }))
+        own.emplace_back("is_superuser", "off");
+    for (const auto& [name, value] : own)
+        if (!m_reported.count(name))
+        {
+            build_param_status(m_out, name, value);
+            m_reported[name] = value;
+        }
     std::string_view secret = m_io.secret();
     // 3.0 keys carry four bytes of secret, 3.2's up to 256.
     if (m_version < version_3_2)
@@ -1017,6 +1029,9 @@ void server_session::row(std::span<const text_value> values)
 void server_session::complete(std::string_view tag)
 {
     m_out.clear();
+    if (m_copy_out)
+        empty_message(m_out, 'c');
+    m_copy_out = false;
     build_command_complete(m_out, tag);
     m_io.send(m_out);
 }
@@ -1045,6 +1060,7 @@ void server_session::notice(const sql_error& n)
 void server_session::error(const sql_error& e)
 {
     sql_error sent = e;
+    m_copy_out = false;
     if (m_keep && m_phase == phase::running && m_io.redirect(sent))
     {
         m_phase = phase::moved;
@@ -1081,6 +1097,7 @@ void server_session::copy_out(uint16_t columns, bool binary)
         socketley::bytes::append_be16(m_out, binary ? 1 : 0);
     end_message(m_out, at);
     m_io.send(m_out);
+    m_copy_out = true;
 }
 
 void server_session::copy_data(std::string_view bytes)

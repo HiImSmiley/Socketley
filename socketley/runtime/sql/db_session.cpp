@@ -156,6 +156,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"lock_timeout", "0"},
         {"max_identifier_length", "63"},
         {"max_prepared_transactions", "0"},
+        {"scram_iterations", "4096"},
         {"search_path", "\"$user\", public"},
         {"server_encoding", "UTF8"},
         {"server_version", "18.0"},
@@ -796,8 +797,10 @@ std::string db_session::setting(std::string_view name) const
 
 void db_session::reported(std::vector<std::pair<std::string, std::string>>& out) const
 {
+    // Postgres 18's GUC_REPORT settings.
     for (const char* n : {"client_encoding", "DateStyle", "IntervalStyle", "TimeZone", "application_name",
-                          "standard_conforming_strings"})
+                          "standard_conforming_strings", "default_transaction_read_only", "is_superuser",
+                          "scram_iterations", "search_path"})
         out.emplace_back(n, setting(n));
 }
 
@@ -4168,7 +4171,12 @@ bool db_session::bind(std::string_view portal, std::string_view statement, std::
         return false;
     }
     if (!param_values(*ps->st, params, ps->args, ps->params, err))
+    {
+        if (!err.context.empty())
+            err.context = (portal.empty() ? std::string("unnamed portal ") : "portal \"" + std::string(portal) + "\" ") +
+                          err.context;
         return false;
+    }
     m_portals[std::string(portal)] = std::move(ps);
     return true;
 }
@@ -4214,6 +4222,8 @@ bool db_session::param_values(const prepared& p, std::span<const pg::text_value>
             if (!from_text({types[i], -1}, text, args, d, e, &m_zone))
             {
                 err = to_pg(e);
+                // The value itself shown as Postgres' log_parameter_max_length_on_error (0) shows it.
+                err.context = "parameter $" + std::to_string(i + 1) + " = '...'";
                 return false;
             }
         }

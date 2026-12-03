@@ -514,6 +514,7 @@ private:
         return false;
     }
     bool compile(const bound::expr& e, const layout& l, program& out);
+    bool constant_errors(const bound::expr& e, const layout& l);
     bool compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out);
     compiler::sublink_fn sublinks();
     bool plan_from(const query& q, const layout& outer, rel_plan& out, const std::vector<const bound::expr*>& extra = {});
@@ -591,12 +592,206 @@ private:
     uint32_t m_next_worktable{0};
 };
 
+namespace
+{
+
+// What reads only constants, immutable functions and casts Postgres would fold.
+bool foldable(const bound::expr& e)
+{
+    using K = bound::kind;
+    const auto all = [](const auto& v) {
+        for (const auto& x : v)
+            if (x && !foldable(*x))
+                return false;
+        return true;
+    };
+    const auto timely = [](type_oid t) {
+        const type_info* i = type_of(t);
+        return i && (i->cat == category::datetime || i->cat == category::timespan);
+    };
+    const auto immutable = [](const func_info* f) {
+        return !f || (f->vol == volatility::immutable && !f->agg && !f->window && !f->set_returning);
+    };
+    switch (e.k)
+    {
+    case K::constant: return true;
+    case K::call:
+    {
+        const auto& c = static_cast<const bound::call&>(e);
+        return c.func && immutable(c.func) && all(c.args);
+    }
+    case K::cast:
+    {
+        const auto& c = static_cast<const bound::cast&>(e);
+        return c.arg && !timely(c.type.oid) && !timely(c.arg->type.oid) && foldable(*c.arg);
+    }
+    case K::and_: case K::or_: case K::not_: case K::coalesce: case K::nullif: case K::greatest: case K::least:
+    case K::array: case K::row:
+        return all(static_cast<const bound::list&>(e).args);
+    case K::case_:
+    {
+        const auto& c = static_cast<const bound::case_&>(e);
+        for (const auto& [w, r] : c.whens)
+            if (!foldable(*w) || !foldable(*r))
+                return false;
+        return !c.otherwise || foldable(*c.otherwise);
+    }
+    case K::null_test: case K::bool_test: case K::distinct:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        return immutable(t.cmp) && foldable(*t.arg) && (!t.other || foldable(*t.other));
+    }
+    case K::in_list: case K::any_all:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        return immutable(q.cmp) && foldable(*q.left) && all(q.items) && (!q.array || foldable(*q.array));
+    }
+    case K::subscript:
+    {
+        const auto& s = static_cast<const bound::subscript&>(e);
+        for (const auto& [lo, hi] : s.ranges)
+            if ((lo && !foldable(*lo)) || (hi && !foldable(*hi)))
+                return false;
+        return foldable(*s.base);
+    }
+    case K::field: return foldable(*static_cast<const bound::field&>(e).base);
+    default: return false;
+    }
+}
+
+}   // namespace
+
+// Postgres folds what reads only constants while it plans (eval_const_expressions), so an error there is the
+// statement's before its first row, or Bind's: each foldable part is computed once here for its error alone. A
+// constant before it decides, as there, whether a CASE arm, a COALESCE argument or an AND/OR operand is reached.
+bool planner::constant_errors(const bound::expr& e, const layout& l)
+{
+    using K = bound::kind;
+    // -1 an error (m_err), 1 true, 3 NULL, 0 any other value, 2 not a constant.
+    const auto value = [&](const bound::expr& x) -> int {
+        if (!foldable(x))
+            return 2;
+        program p;
+        if (!detail::compile(x, l, m_o, m_err, p, sublinks()))
+            return -1;
+        db_error err;
+        if (!fold_constant(p, m_o.time_zone, &err))
+        {
+            if (!err.sqlstate.empty())
+            {
+                m_err.sqlstate = err.sqlstate;
+                m_err.message = err.message;
+                m_err.detail = err.detail;
+                m_err.hint = err.hint;
+                m_err.position = 0;
+                return -1;
+            }
+            return 2;
+        }
+        const auto& c = p.constants.front();
+        return c.second ? 3 : x.type.oid == types::bool_ && c.first.b ? 1 : 0;
+    };
+    const auto walk = [&](const bound::expr* x) { return !x || constant_errors(*x, l); };
+    if (e.k == K::constant || e.k == K::column || e.k == K::param)
+        return true;
+    if (foldable(e))
+        return value(e) != -1;
+    switch (e.k)
+    {
+    case K::case_:
+    {
+        const auto& c = static_cast<const bound::case_&>(e);
+        for (const auto& [w, r] : c.whens)
+        {
+            const int v = value(*w);
+            if (v == -1)
+                return false;
+            if (v == 0 || v == 3)
+                continue;
+            if ((v == 2 && !walk(w.get())) || !walk(r.get()))
+                return false;
+            if (v == 1)
+                return true;
+        }
+        return walk(c.otherwise.get());
+    }
+    case K::coalesce: case K::and_: case K::or_:
+        for (const auto& a : static_cast<const bound::list&>(e).args)
+        {
+            const int v = value(*a);
+            if (v == -1)
+                return false;
+            if (v == 2)
+            {
+                if (!walk(a.get()))
+                    return false;
+                continue;
+            }
+            // COALESCE stops at a constant that is not NULL, AND at false, OR at true.
+            if (e.k == K::coalesce ? v != 3 : e.k == K::and_ ? v == 0 : v == 1)
+                return true;
+        }
+        return true;
+    case K::call:
+        for (const auto& a : static_cast<const bound::call&>(e).args)
+            if (!walk(a.get()))
+                return false;
+        return true;
+    case K::cast: return walk(static_cast<const bound::cast&>(e).arg.get());
+    case K::not_: case K::nullif: case K::greatest: case K::least: case K::array: case K::row:
+        for (const auto& a : static_cast<const bound::list&>(e).args)
+            if (!walk(a.get()))
+                return false;
+        return true;
+    case K::null_test: case K::bool_test: case K::distinct:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        return walk(t.arg.get()) && walk(t.other.get());
+    }
+    case K::in_list: case K::any_all:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        if (!walk(q.left.get()) || !walk(q.array.get()))
+            return false;
+        for (const auto& i : q.items)
+            if (!walk(i.get()))
+                return false;
+        return true;
+    }
+    case K::sublink: return walk(static_cast<const bound::sublink&>(e).test.get());
+    case K::subscript:
+    {
+        const auto& s = static_cast<const bound::subscript&>(e);
+        if (!walk(s.base.get()))
+            return false;
+        for (const auto& [lo, hi] : s.ranges)
+            if (!walk(lo.get()) || !walk(hi.get()))
+                return false;
+        return true;
+    }
+    case K::field: return walk(static_cast<const bound::field&>(e).base.get());
+    default: return true;
+    }
+}
+
 bool planner::compile(const bound::expr& e, const layout& l, program& out)
 {
+    const bool whole = foldable(e);
+    if (!whole && !constant_errors(e, l))
+        return false;
     if (!detail::compile(e, l, m_o, m_err, out, sublinks()))
         return false;
     // Constant folding: what reads nothing but constants and immutable functions is computed once, here.
-    fold_constant(out, m_o.time_zone);
+    db_error err;
+    if (!fold_constant(out, m_o.time_zone, &err) && whole && !err.sqlstate.empty())
+    {
+        m_err.sqlstate = err.sqlstate;
+        m_err.message = err.message;
+        m_err.detail = err.detail;
+        m_err.hint = err.hint;
+        m_err.position = 0;
+        return false;
+    }
     return true;
 }
 

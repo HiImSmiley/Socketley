@@ -275,6 +275,7 @@ private:
     std::unordered_map<std::string, std::string> m_startup;
     std::unordered_map<std::string, std::string> m_reported;   // what ParameterStatus last said, by name
     uint32_t m_version{0};
+    bool m_copy_out{false};   // CopyOutResponse sent: CopyDone goes before the statement's CommandComplete
     bool m_direct_tls{false};
     bool m_handed{false};
     bool m_resuming{false};

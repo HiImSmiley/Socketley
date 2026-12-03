@@ -1226,6 +1226,25 @@ bool is_array_assignment(const bound::expr& e)
     return f == "array_assign" || f == "array_assign_slice" || f == "jsonb_subscript_assign";
 }
 
+// The table and column a RETURNING column names: through a view the view's, as Postgres reports its Var.
+void returning_source(const range_entry& re, uint16_t attno, target_entry& te)
+{
+    if (!re.through_view)
+    {
+        te.source_table = re.rel->id;
+        te.source_column = static_cast<int16_t>(attno);
+        return;
+    }
+    for (size_t k = 0; k < re.view_exprs.size(); ++k)
+        if (const bound::expr* v = re.view_exprs[k].get(); v && v->k == bound::kind::column &&
+                                                           static_cast<const bound::column*>(v)->attno == attno)
+        {
+            te.source_table = re.through_view->id;
+            te.source_column = static_cast<int16_t>(k + 1);
+            return;
+        }
+}
+
 }   // namespace
 
 bool binder::returning(const ast::returning_list& rl, query& q, scope& sc)
@@ -1258,6 +1277,10 @@ bool binder::returning(const ast::returning_list& rl, query& q, scope& sc)
         if (te.e->type.oid == types::unknown && !coerce(te.e, {types::text, -1}, cast_context::implicit, t.loc))
             return false;
         te.name = t.alias.empty() ? column_name(*t.value) : t.alias;
+        // A column of the target alone says where it comes from, as Postgres' RowDescription does.
+        if (te.e->k == bound::kind::column)
+            if (const auto& c = static_cast<const bound::column&>(*te.e); c.rte == q.result_rte && c.levels_up == 0)
+                returning_source(q.rtable[q.result_rte], c.attno, te);
         q.returning.push_back(std::move(te));
     }
     return true;
