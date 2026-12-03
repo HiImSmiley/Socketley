@@ -236,6 +236,7 @@ db_error txn::statement_begin()
 {
     if (db_error e = usable())
         return e;
+    m_began = true;
     // A snapshot a writing transaction keeps for its whole length is taken where it can write.
     if (m_mgr.mirror() && m_opt.level != isolation::read_committed && !m_opt.read_only)
         return fail(std::string(needs_owner_state), "a writing transaction's snapshot");

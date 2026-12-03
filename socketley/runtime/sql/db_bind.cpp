@@ -224,12 +224,19 @@ struct from_binder
                     return b.fail("0A000", "cross-database references are not implemented: " + t.name.parts[0], f.loc);
                 if (!r)
                     return b.fail("42P01", "relation \"" + name + "\" does not exist", t.name.loc ? t.name.loc : f.loc);
-                if (r->k == relation_desc::kind::view)
+                if (b.cx().on_relation && b.view_depth == 0)
+                    b.cx().on_relation(t, *r);
+                if (r->k == relation_desc::kind::view || r->k == relation_desc::kind::sequence)
                 {
-                    // A view is its query as a subquery under its name, as Postgres' rewriter expands it.
+                    // A view is its query as a subquery under its name, as Postgres' rewriter expands it; a sequence
+                    // is its one row of state.
                     std::vector<ast::statement_ptr> stmts;
                     ast::parse_error pe;
-                    if (!ast::parse(r->view_sql, stmts, pe) || stmts.size() != 1 || stmts[0]->kind != ast::stmt_kind::select)
+                    const std::string sql = r->k == relation_desc::kind::view
+                                                ? r->view_sql
+                                                : "SELECT last_value, 0::bigint AS log_cnt, is_called FROM "
+                                                  "pg_catalog.pg_get_sequence_data(" + std::to_string(r->id) + "::oid::regclass)";
+                    if (!ast::parse(sql, stmts, pe) || stmts.size() != 1 || stmts[0]->kind != ast::stmt_kind::select)
                         return b.fail("XX000", "the query of view \"" + name + "\" does not read: " + pe.message, f.loc);
                     e.t = range_entry::type::subquery;
                     e.alias = t.alias.present() ? t.alias.name : name;

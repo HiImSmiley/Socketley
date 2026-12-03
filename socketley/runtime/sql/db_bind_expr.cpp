@@ -227,6 +227,8 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
                 return false;
             if (to.oid == types::regtype && !k.null && !regtype_oid(k.text, loc))
                 return false;
+            if (to.oid == types::regnamespace && !k.null && !regnamespace_oid(k.text, loc))
+                return false;
             if ((to.oid == types::regproc || to.oid == types::regprocedure) && !k.null &&
                 !regproc_oid(k.text, to.oid == types::regprocedure, loc))
                 return false;
@@ -332,6 +334,25 @@ bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
     if (count > 1 && !signature)
         return fail("42725", "more than one function named \"" + text + "\"", loc);
     return fail("42883", "function \"" + text + "\" does not exist", loc);
+}
+
+bool binder::regnamespace_oid(std::string& text, ast::loc_t loc)
+{
+    if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return true;
+    // One identifier: quoted as written, else folded to lower case.
+    std::string name;
+    if (text.size() >= 2 && text.front() == '"' && text.back() == '"')
+        for (size_t i = 1; i + 1 < text.size(); ++i)
+            name += text[i] == '"' && text[i + 1] == '"' ? text[i++] : text[i];
+    else
+        for (const char c : text)
+            name += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const schema_desc* s = find_schema(m_cx, name);
+    if (!s)
+        return fail("3F000", "schema \"" + name + "\" does not exist", loc);
+    text = std::to_string(s->id);
+    return true;
 }
 
 bool binder::regclass_oid(std::string& text, ast::loc_t loc)
@@ -1565,6 +1586,17 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         if (!expr(*s.arg, sc, p, x->base))
             return false;
         const type_info* at = type_of(x->base->type.oid);
+        // name is a fixed array of "char" from 0 on, as pg_dump's typname[0] = '_' reads it.
+        if (x->base->type.oid == types::name && !s.slice && s.lower)
+        {
+            bound::expr_ptr lo;
+            if (!expr(*s.lower, sc, p, lo) || !coerce(lo, {types::int4, -1}, cast_context::assignment, e.loc))
+                return false;
+            x->ranges.emplace_back(std::move(lo), nullptr);
+            x->type = {types::char_, -1};
+            out = std::move(x);
+            return true;
+        }
         if (!at || !at->element)
             return fail("42804", "cannot subscript type " + (at ? std::string(at->name) : "?") +
                                      " because it does not support subscripting", e.loc);

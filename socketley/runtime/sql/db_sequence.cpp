@@ -192,6 +192,46 @@ block_allocator::answer block_allocator::set(tree_id state, const sequence_desc&
     return answer::ok;
 }
 
+block_allocator::answer block_allocator::peek(tree_id state, const sequence_desc& d, int64_t& next, db_error& err,
+                                              std::function<void()> ready)
+{
+    if (const auto it = m_slots.find(state); it != m_slots.end())
+    {
+        if (it->second.reserving)
+        {
+            it->second.waiters.push_back(std::move(ready));
+            return answer::wait;
+        }
+        if (it->second.left > 0)
+        {
+            next = it->second.next;
+            return answer::ok;
+        }
+    }
+    row_view rv;
+    const step st = m_store.get(m_store.latest(), state, "", rv, std::move(ready));
+    if (st == step::wait)
+        return answer::wait;
+    next = d.start;
+    if (st == step::error || (st == step::row && !read_sequence_state(rv.bytes, next)))
+    {
+        err = db_error{"XX000", "the state of a sequence could not be read"};
+        return answer::error;
+    }
+    return answer::ok;
+}
+
+bool block_allocator::peek_in(txn& t, tree_id state, const sequence_desc& d, int64_t& next, db_error& err)
+{
+    next = d.start;
+    if (const auto* own = t.own(state, ""); own && *own && !read_sequence_state(**own, next))
+    {
+        err = db_error{"XX001", "the state of a sequence does not decode"};
+        return false;
+    }
+    return true;
+}
+
 sequence_desc block_allocator::row_ids() { return rowid_sequence(); }
 
 bool block_allocator::next_in(txn& t, tree_id state, const sequence_desc& d, std::string_view name, int64_t& out,

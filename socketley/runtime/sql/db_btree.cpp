@@ -466,6 +466,44 @@ bool measure(page_source& s, page_no root, shape& out, page_no& missing)
     return true;
 }
 
+bool count_pages(page_source& s, page_no root, uint64_t& pages, page_no& missing)
+{
+    pages = 0;
+    // Every leaf is at the same depth: the leftmost path says how deep.
+    size_t height = 1;
+    for (page_no p = root;; ++height)
+    {
+        const char* bytes = s.page(p);
+        if (!bytes)
+            return missing = p, false;
+        const page_view v(bytes);
+        if (v.kind() != page_kind::inner)
+            break;
+        p = child_at(v, -1);
+    }
+    std::vector<std::pair<page_no, size_t>> todo{{root, 1}};
+    while (!todo.empty())
+    {
+        const auto [p, depth] = todo.back();
+        todo.pop_back();
+        ++pages;
+        if (depth == height)
+            continue;
+        const char* bytes = s.page(p);
+        if (!bytes)
+            return missing = p, false;
+        const page_view v(bytes);
+        if (depth + 1 == height)
+        {
+            pages += v.cells() + 1u;   // its children are leaves, counted unread
+            continue;
+        }
+        for (int k = -1; k < static_cast<int>(v.cells()); ++k)
+            todo.push_back({child_at(v, k), depth + 1});
+    }
+    return true;
+}
+
 // ── the cursor ──────────────────────────────────────────────────────────────
 
 step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_no& missing)

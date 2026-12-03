@@ -431,7 +431,7 @@ enum class stmt_kind : uint8_t
     transaction, set, reset, show, explain, prepare, execute, deallocate,
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
-    checkpoint,
+    checkpoint, lock,
 };
 
 struct statement
@@ -852,6 +852,16 @@ struct vacuum_statement final : statement
     bool full{false}, freeze{false}, analyze{false}, verbose{false};
     std::vector<std::pair<qname, std::vector<std::string>>> tables;
     vacuum_statement() : statement(stmt_kind::vacuum) {}
+};
+
+// LOCK [TABLE] [ONLY] name [*], ... [IN <mode> MODE] [NOWAIT]; mode as Postgres spells it, lower case
+// ("access exclusive" when none is given).
+struct lock_statement final : statement
+{
+    std::vector<qname> tables;
+    std::string mode{"access exclusive"};
+    bool nowait{false};
+    lock_statement() : statement(stmt_kind::lock) {}
 };
 
 // CHECKPOINT: the database's pages written now, as Postgres' forced checkpoint.

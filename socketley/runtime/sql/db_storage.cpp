@@ -476,6 +476,30 @@ step disk_store::get(const snapshot& s, tree_id t, std::string_view key, row_vie
     return st;
 }
 
+step disk_store::tree_pages(const snapshot& s, tree_id t, uint64_t& pages, std::function<void()> ready)
+{
+    pages = 0;
+    if (!m_broken.empty())
+        return step::error;
+    if (m_reader)
+        m_reader->reading(epoch_of(s));
+    page_no rt = s.at().catalog_page, missing = 0;
+    if (t != catalog_tree)
+    {
+        const step st = settled(root_of(s.at().catalog_page, t, rt, missing));
+        if (st == step::wait)
+            bring(missing, std::move(ready));
+        if (st != step::row)
+            return st;
+    }
+    if (btree::count_pages(src(), rt, pages, missing))
+        return step::row;
+    if (m_reader)
+        return step::error;
+    bring(missing, std::move(ready));
+    return step::wait;
+}
+
 std::unique_ptr<cursor> disk_store::scan(const snapshot& s, tree_id t, std::string_view from, bool reverse)
 {
     return std::make_unique<disk_cursor>(*this, s.at(), epoch_of(s), t, std::string(from), reverse);

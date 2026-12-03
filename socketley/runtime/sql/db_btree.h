@@ -66,6 +66,10 @@ struct shape
 };
 bool measure(page_source& s, page_no root, shape& out, page_no& missing);
 
+// The pages of the tree's inner levels and leaves, read from its inner pages alone (rows' overflow pages are not
+// counted); false with `missing`.
+bool count_pages(page_source& s, page_no root, uint64_t& pages, page_no& missing);
+
 // A scan of one tree from a key, ascending, or descending from the last key at or before it (empty: from the end).
 class cursor
 {

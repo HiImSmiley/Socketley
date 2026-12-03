@@ -387,6 +387,21 @@ public:
     virtual ~session_host() = default;
     virtual answer nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready) = 0;
     virtual answer setval(uint32_t seq, int64_t v, bool is_called, db_error& err, std::function<void()> ready) = 0;
+    // pg_relation_size (form 0), pg_total_relation_size (1), pg_table_size (2), pg_indexes_size (3) of `rel`, from the
+    // pages its trees hold now.
+    virtual answer relation_bytes(uint32_t rel, int form, uint64_t& bytes, db_error& err, std::function<void()> ready)
+    {
+        (void)rel, (void)form, (void)ready, (void)err;
+        bytes = 0;
+        return answer::ok;
+    }
+    // pg_get_sequence_data: the last value given and whether any was, read without taking one; none without the right.
+    virtual answer sequence_data(uint32_t seq, std::optional<int64_t>& last, bool& called, db_error& err,
+                                 std::function<void()> ready)
+    {
+        (void)seq, (void)last, (void)called, (void)err, (void)ready;
+        return answer::error;
+    }
     // 55000 when the session has not used the sequence (or any, for lastval).
     virtual bool currval(uint32_t seq, int64_t& out, db_error& err) = 0;
     virtual bool lastval(int64_t& out, db_error& err) = 0;

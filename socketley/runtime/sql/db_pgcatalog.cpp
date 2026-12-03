@@ -309,10 +309,29 @@ std::string format_type(type_oid ty, int32_t tm)
     return type_name(ty);
 }
 
+std::string format_type(const catalog_view& cat, type_oid ty, int32_t tm, const std::vector<std::string>& path)
+{
+    for (const enum_desc& en : cat.enums())
+        if (en.id == ty || en.array_id == ty)
+        {
+            bool visible = false;
+            for (const std::string& p : path)
+                if (const schema_desc* s = cat.schema(p); s && cat.enum_type(s->id, en.name))
+                {
+                    visible = s->id == en.schema;
+                    break;
+                }
+            const schema_desc* sc = visible ? nullptr : cat.schema(en.schema);
+            return (sc ? quote_ident(sc->name) + "." : std::string()) + quote_ident(en.name) + (en.id == ty ? "" : "[]");
+        }
+    return format_type(ty, tm);
+}
+
 namespace
 {
 
-std::string constraint_def(const catalog_view& cat, const relation_desc& r, const constraint_desc& c)
+std::string constraint_def(const catalog_view& cat, const relation_desc& r, const constraint_desc& c,
+                           const std::vector<std::string>& path)
 {
     const auto cols = [&](const relation_desc& rel, const std::vector<int16_t>& at) {
         std::string s = "(";
@@ -332,8 +351,11 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
     case constraint_desc::kind::foreign:
     {
         const relation_desc* ref = cat.relation(c.ref_relation);
+        // The referenced table qualified by its schema when the search path would not find it, as ruleutils does.
+        const relation_desc* seen = ref ? cat.resolve(ref->name, path) : nullptr;
+        const std::string qual = ref && seen != ref ? quote_ident(schema_name(cat, ref->schema)) + "." : std::string();
         s = "FOREIGN KEY " + cols(r, c.columns) + " REFERENCES " +
-            (ref ? quote_ident(ref->name) + cols(*ref, c.ref_columns) : std::string("?"));
+            (ref ? qual + quote_ident(ref->name) + cols(*ref, c.ref_columns) : std::string("?"));
         if (c.match_full)
             s += " MATCH FULL";
         const auto act = [](fk_action a) {
@@ -387,6 +409,57 @@ std::vector<std::string> name_parts(std::string_view text)
             out.back() += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
     return out;
+}
+
+// A column's pg_attrdef text: its generation expression or its DEFAULT; an identity's sequence is no default there.
+const std::string* attrdef_text(const column_desc& c)
+{
+    if (c.dropped || c.ident != column_desc::identity::none)
+        return nullptr;
+    return c.generated_sql ? &*c.generated_sql : c.default_sql ? &*c.default_sql : nullptr;
+}
+
+// public's ACL as pg_database_owner's, who owns it while the bootstrap role does here.
+std::string public_acl(std::vector<privilege_desc> items)
+{
+    for (privilege_desc& p : items)
+    {
+        if (p.grantee == bootstrap_role)
+            p.grantee = "pg_database_owner";
+        if (p.grantor == bootstrap_role)
+            p.grantor = "pg_database_owner";
+    }
+    return acl_items_text(items);
+}
+
+// The sequence a DEFAULT's nextval('...') names, looked up from the table's schema first as when it was written.
+const relation_desc* nextval_target(const catalog_view& cat, const relation_desc& r, const std::string& sql,
+                                    const std::vector<std::string>& path)
+{
+    const size_t at = sql.find("nextval('");
+    if (at == std::string::npos)
+        return nullptr;
+    std::string lit;
+    for (size_t i = at + 9; i < sql.size(); ++i)
+    {
+        if (sql[i] != '\'')
+            lit += sql[i];
+        else if (i + 1 < sql.size() && sql[i + 1] == '\'')
+            lit += sql[++i];
+        else
+            break;
+    }
+    const std::vector<std::string> parts = name_parts(lit);
+    const relation_desc* seq = nullptr;
+    if (parts.size() == 2)
+        seq = cat.schema(parts[0]) ? cat.relation(cat.schema(parts[0])->id, parts[1]) : nullptr;
+    else if (parts.size() == 1)
+    {
+        std::vector<std::string> from{schema_name(cat, r.schema)};
+        from.insert(from.end(), path.begin(), path.end());
+        seq = cat.resolve(parts[0], from);
+    }
+    return seq && seq->sequence ? seq : nullptr;
 }
 
 // has_*_privilege and pg_has_role: `kinds` names each argument's type (t text, n name, o oid, 2 int2).
@@ -845,7 +918,8 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     else if (name == "format_type")
     {
         if (!args.empty() && args[0])
-            out = format_type(static_cast<type_oid>(num(0)), args.size() > 1 && args[1] ? static_cast<int32_t>(num(1)) : -1);
+            out = format_type(cat, static_cast<type_oid>(num(0)),
+                              args.size() > 1 && args[1] ? static_cast<int32_t>(num(1)) : -1, cx.search_path);
     }
     else if (name == "pg_get_expr")
         out = args.empty() ? std::nullopt : args[0];
@@ -874,7 +948,7 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
             for (const constraint_desc& c : r->constraints)
                 if (c.id == id)
                 {
-                    out = constraint_def(cat, *r, c);
+                    out = constraint_def(cat, *r, c, cx.search_path);
                     // Pretty: a CHECK's expression loses the parentheses around it all, as ruleutils' PRETTY_PAREN.
                     const std::string& x = c.check_sql.value_or("");
                     if (c.k == constraint_desc::kind::check && args.size() > 1 && arg(1) == "t" && x.size() > 2 &&
@@ -913,6 +987,30 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         if (const std::optional<oid> id = reg_lookup(cat, cx, name, arg(0)))
             out = std::to_string(*id);
     }
+    else if (name == "acldefault")
+    {
+        // The ACL an object of the kind (pg_class' 'r', 's', a schema's 'n' ...) starts with under its owner.
+        const oid owner = static_cast<oid>(num(1));
+        std::string who = "unknown (OID=" + std::to_string(owner) + ")";
+        for (const role_row& r : all_roles(cat, cx))
+            if (r.id == owner)
+                who = r.name;
+        const std::string k = arg(0);
+        if (k == "r" || k == "s" || k == "n" || k == "d")
+            out = acl_items_text(default_acl(0, k == "r"   ? acl::object::table
+                                                : k == "s" ? acl::object::sequence
+                                                : k == "n" ? acl::object::schema
+                                                           : acl::object::database,
+                                             who));
+        else
+        {
+            // The kinds without objects of their own here, as Postgres' acldefault writes them.
+            const std::string o = who, rights = k == "f" ? "X" : k == "T" || k == "L" ? "U" : k == "l" ? "rw" : "U";
+            out = k == "f" || k == "T" || k == "L" ? "{=" + rights + "/" + o + "," + o + "=" + rights + "/" + o + "}"
+                  : k == "p"                       ? std::string("{}")
+                                                   : "{" + o + "=" + rights + "/" + o + "}";
+        }
+    }
     else if (name == "pg_get_userbyid")
     {
         const oid id = static_cast<oid>(num(0));
@@ -928,6 +1026,8 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         for (const comment_desc* c : cat.comments(id))
             if (c->sub == sub)
                 out = c->text;
+        if (!out && id == public_namespace && sub == 0 && name == "obj_description")
+            out = "standard public schema";
     }
     else if (name == "pg_get_viewdef")
     {
@@ -959,11 +1059,6 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         for (const auto& r : cat.relations())
             if (r->sequence && r->sequence->owned_by_relation == t->id && r->sequence->owned_by_column == c->attnum)
                 out = quote_identifier(schema_name(cat, r->schema)) + "." + quote_identifier(r->name);
-    }
-    else if (name == "pg_relation_size")
-    {
-        const relation_desc* r = relation_of(0);
-        out = std::to_string(r ? r->pages * 8192 : 0);
     }
     else
     {
@@ -1007,7 +1102,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const bool dbo = s.id == public_namespace && s.owner == bootstrap_role;
             out.push_back({n(s.id), t(s.name),
                            n(dbo ? pg_database_owner_oid : role_oid(role_catalog(cat, cx.global.get()), s.owner)),
-                           acl_text(cat, s.id, acl::object::schema, s.owner)});
+                           dbo ? t(public_acl(acl_of(cat, s.id, acl::object::schema, s.owner)))
+                               : acl_text(cat, s.id, acl::object::schema, s.owner)});
         }
     }
     else if (name == "pg_cursors")
@@ -1078,7 +1174,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const char* kind = relkind(*r);
             out.push_back({n(r->id), t(r->name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)),
                            n(r->k == relation_desc::kind::table ? 2 : 0), n(r->id), n(0),
-                           n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0),
+                           n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0), n(0),
                            b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
                            n(static_cast<int64_t>(r->columns.size())), n(checks), b(false), b(false), b(false),
                            b(false), b(false), b(true), t("d"), b(false), n(0), n(0), n(0),
@@ -1088,7 +1184,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            null, null});
             for (const index_desc& x : r->indexes)
                 out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(403), n(x.id),
-                               n(0), n(0), t("-1"), n(0), n(0), b(false), b(false), t("p"), t("i"),
+                               n(0), n(0), t("-1"), n(0), n(0), n(0), b(false), b(false), t("p"), t("i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
                                b(false), b(false), b(false), b(true), t("n"), b(false), n(0), n(0), n(0), null, null,
                                null});
@@ -1108,7 +1204,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                                                                   : 0;
                 out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : ty), n(len), n(c.attnum), n(c.type.typmod),
                                n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
-                               t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(c.default_sql.has_value()),
+                               t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(attrdef_text(c) != nullptr),
                                b(c.missing_text.has_value()), ch(ident), ch(c.generated_sql ? 's' : 0), b(c.dropped),
                                b(true), n(0), n(c.collation ? c.collation : texty(ty) ? 100 : 0), null, null, null, null,
                                c.missing_text ? t("{" + *c.missing_text + "}") : null});
@@ -1209,15 +1305,37 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     {
         for (const auto& r : cat.relations())
             for (const column_desc& c : r->columns)
-                if (c.default_sql && !c.dropped)
+                if (const std::string* text = attrdef_text(c))
                     out.push_back({n(static_cast<int64_t>(r->id) * 1000 + c.attnum), n(r->id), n(c.attnum),
-                                   t(*c.default_sql)});
+                                   t(*text)});
     }
     else if (name == "pg_description")
     {
         for (const auto& r : cat.relations())
             for (const comment_desc* c : cat.comments(r->id))
                 out.push_back({n(c->object), n(1259), n(c->sub), t(c->text)});
+        // public's comment from initdb, which pg_dump leaves out of a dump and writes as '' when it is missing.
+        bool public_noted = false;
+        for (const schema_desc& sc : cat.schemas())
+            for (const comment_desc* c : cat.comments(sc.id))
+                if (c->sub == 0)
+                {
+                    out.push_back({n(sc.id), n(2615), n(0), t(c->text)});
+                    public_noted = public_noted || sc.id == public_namespace;
+                }
+        if (!public_noted && cat.schema(public_namespace))
+            out.push_back({n(public_namespace), n(2615), n(0), t("standard public schema")});
+    }
+    else if (name == "pg_init_privs")
+    {
+        // The ACLs initdb writes, so pg_dump writes a GRANT or REVOKE only for what has changed since.
+        for (const schema_desc& sc : cat.schemas())
+            if (sc.id == public_namespace || sc.id == pg_catalog_namespace || sc.id == information_schema_namespace)
+            {
+                const std::vector<privilege_desc> init = default_acl(sc.id, acl::object::schema, sc.owner);
+                const bool dbo = sc.id == public_namespace && sc.owner == bootstrap_role;
+                out.push_back({n(sc.id), n(2615), n(0), t("i"), t(dbo ? public_acl(init) : acl_items_text(init))});
+            }
     }
     else if (name == "pg_depend")
     {
@@ -1231,12 +1349,39 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({n(1259), n(r->id), n(0), n(1259), n(r->sequence->owned_by_relation),
                                n(r->sequence->owned_by_column), t(ident ? "i" : "a")});
             }
+        // A DEFAULT on its column, and on the sequence its nextval names: pg_dump then sets a serial's default
+        // after the sequence it makes after the table.
+        for (const auto& r : cat.relations())
+            for (const column_desc& c : r->columns)
+            {
+                const std::string* text = attrdef_text(c);
+                if (!text)
+                    continue;
+                const int64_t def = static_cast<int64_t>(r->id) * 1000 + c.attnum;
+                out.push_back({n(2604), n(def), n(0), n(1259), n(r->id), n(c.attnum), t("a")});
+                if (const relation_desc* seq = nextval_target(cat, *r, *text, cx.search_path))
+                    out.push_back({n(2604), n(def), n(0), n(1259), n(seq->id), n(0), t("n")});
+            }
     }
     else if (name == "pg_opclass")
     {
         for (const opclass_row& o : btree_opclasses)
             out.push_back({n(o.id), n(403), t(o.name), n(pg_catalog_namespace), n(10), n(o.family), n(o.intype),
                            b(o.def), n(0)});
+    }
+    else if (name == "pg_language")
+    {
+        out.push_back({n(12), t("internal"), n(10), b(false), b(false), n(0), n(0), n(2246), null});
+        out.push_back({n(13), t("c"), n(10), b(false), b(false), n(0), n(0), n(2247), null});
+        out.push_back({n(14), t("sql"), n(10), b(false), b(true), n(0), n(0), n(2248), null});
+        out.push_back({n(13617), t("plpgsql"), n(10), b(true), b(true), n(13614), n(13615), n(13616), null});
+    }
+    else if (name == "pg_opfamily")
+    {
+        std::set<oid> seen;
+        for (const opclass_row& o : btree_opclasses)
+            if (seen.insert(o.family).second)
+                out.push_back({n(o.family), n(403), t(o.name), n(pg_catalog_namespace), n(10)});
     }
     else if (name == "pg_am")
     {
@@ -1288,6 +1433,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                b(d.is_template), b(d.allow_connections), b(false), n(d.connection_limit), n(0), n(1),
                                n(1663), t(d.collate), t(d.ctype), null, null, null,
                                acl_text(*cx.global, d.id, acl::object::database, d.owner)});
+    }
+    else if (name == "pg_db_role_setting")
+    {
+        // ALTER ROLE ... SET, for every database: what pg_dumpall writes back.
+        for (const role_row& r : all_roles(cat, cx))
+            if (!r.config.empty())
+                out.push_back({n(0), n(r.id), t(text_array(r.config))});
     }
     else if (name == "pg_roles" || name == "pg_user" || name == "pg_authid")
     {

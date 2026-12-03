@@ -65,6 +65,8 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
 
 // A type as format_type writes it: Postgres' SQL names, its typmod, [] for an array.
 std::string format_type(type_oid t, int32_t typmod);
+// The same with an enum qualified by its schema where the search path would not find it, as TypeIsVisible decides.
+std::string format_type(const catalog_view& cat, type_oid t, int32_t typmod, const std::vector<std::string>& path);
 
 // A role's OID as the system catalogs show it: 10 for the bootstrap superuser, a stable number for the others.
 oid role_oid(std::string_view name);

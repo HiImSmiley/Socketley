@@ -574,16 +574,33 @@ bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_o
     s.schema = r.schema;
     s.owner = r.owner;
     s.name = choose(r.schema, r.name + "_" + c.name, "seq");
+    // SEQUENCE NAME [schema.]name, as pg_dump writes an identity's sequence; the rest are the sequence's own options.
+    ast::sequence_options rest;
     for (const ast::option& x : o ? o->items : std::vector<ast::option>{})
-        if (x.name == "sequence name" && !x.list.empty())
-            s.name = x.list.back();
+    {
+        if (x.name != "sequence name" || x.list.empty())
+        {
+            rest.items.push_back(x);
+            continue;
+        }
+        if (x.list.size() > 2)
+            return fail("0A000", "cross-database references are not implemented: " + x.list[0]);
+        if (x.list.size() == 2)
+        {
+            const schema_desc* sc = m_cur->schema(x.list[0]);
+            if (!sc)
+                return fail("3F000", "schema \"" + x.list[0] + "\" does not exist");
+            s.schema = sc->id;
+        }
+        s.name = x.list.back();
+        if (name_taken(s.schema, s.name))
+            return fail("42P07", "relation \"" + s.name + "\" already exists");
+    }
     s.tree = m_env.create_tree();
     s.id = first_user_oid + s.tree;
     sequence_desc d;
     d.type = c.type;
-    if (o && !sequence_from(*o, d, false, nullptr))
-        return false;
-    if (!o && !sequence_from({}, d, false, nullptr))
+    if (!sequence_from(rest, d, false, nullptr))
         return false;
     if (like)
         d = *like;
@@ -592,7 +609,7 @@ bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_o
     d.state = s.tree;
     s.sequence = d;
     put(s);
-    const schema_desc* sc = m_cur->schema(r.schema);
+    const schema_desc* sc = m_cur->schema(s.schema);
     // The name as regclassout writes it: quoted where it must be, so a mixed-case table's sequence is found again.
     const std::string q = sc && sc->name != "public" ? quote_identifier(sc->name) + "." + quote_identifier(s.name)
                                                     : quote_identifier(s.name);

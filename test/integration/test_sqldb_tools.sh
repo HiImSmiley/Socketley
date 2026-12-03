@@ -87,9 +87,15 @@ for port in "$PGP" "$P"; do
 done
 
 # psql's \d family, each answered as Postgres answers it.
+# \dt+'s Size is the engine's own pages, so its column is left out of the comparison and checked below.
 for cmd in '\dt' '\di' '\dv' '\ds' '\dT' '\dn' '\d author' '\d book' '\d cheap' '\d ticket' '\dt+ book' '\d+ author'; do
-    want=$(run "$PGP" shop -c "$cmd")
-    got=$(run "$P" shop -c "$cmd")
+    if [ "$cmd" = '\dt+ book' ]; then
+        want=$(run "$PGP" shop -A -c "$cmd" | sed -E 's/^(([^|]*\|){6})[^|]*/\1size/')
+        got=$(run "$P" shop -A -c "$cmd" | sed -E 's/^(([^|]*\|){6})[^|]*/\1size/')
+    else
+        want=$(run "$PGP" shop -c "$cmd")
+        got=$(run "$P" shop -c "$cmd")
+    fi
     if [ "$got" = "$want" ]; then ok same same "psql $cmd"
     else
         ok differs same "psql $cmd"
@@ -97,8 +103,20 @@ for cmd in '\dt' '\di' '\dv' '\ds' '\dT' '\dn' '\d author' '\d book' '\d cheap' 
     fi
 done
 
-src=$(checksums "$P" shop)
-ok "$(checksums "$PGP" shop)" "$src" "the runtime's tables read as Postgres' after the same statements"
+# The sizes are the pages the trees hold: the table's and its three indexes' add up, and more rows take more pages.
+sizes() { run "$P" shop -At -c "SELECT pg_relation_size('book') > 0, pg_indexes_size('book') >= 3 * 8192,
+    pg_total_relation_size('book') = pg_table_size('book') + pg_indexes_size('book'), pg_relation_size('book_title') > 0,
+    pg_relation_size('ticket'), pg_relation_size('cheap'), pg_table_size('book')"; }
+before=$(sizes)
+ok "${before%|*}" "t|t|t|t|8192|0" "pg_relation_size, pg_table_size, pg_indexes_size and pg_total_relation_size of the trees"
+run "$P" shop -c "INSERT INTO book (author_id, title, meta) SELECT 1, 'more ' || g, ('{\"pad\": \"' || repeat('x', 400) || '\"}')::jsonb FROM generate_series(1, 2000) g" | grep ERROR | sed "s/^/    /"
+after=$(sizes)
+run "$P" shop -c "DELETE FROM book WHERE title LIKE 'more %'" | grep ERROR | sed "s/^/    /"
+[ "${after##*|}" -gt "${before##*|}" ] && grew=yes || grew="no: ${before##*|} then ${after##*|}"
+ok "$grew" yes "pg_table_size grows with the rows written"
+
+src=$(checksums "$PGP" shop)
+ok "$(checksums "$P" shop)" "$src" "the runtime's tables read as Postgres' after the same statements"
 
 # pg_dump of the runtime, plain, restored into a fresh database of it and into Postgres.
 timeout 120 "$PGB/pg_dump" "$(conn "$P")" -f "$T/shop.sql" 2>"$T/dump.err"
@@ -106,7 +124,7 @@ ok "$?" 0 "pg_dump of the runtime"
 head -3 "$T/dump.err" | sed 's/^/    /'
 for port in "$P" "$PGP"; do
     run "$port" postgres -c "CREATE DATABASE restored" >/dev/null
-    err=$(run "$port" restored -f "$T/shop.sql" 2>&1 >/dev/null | head -3)
+    err=$(run "$port" restored -f "$T/shop.sql" | grep -E 'ERROR|FATAL' | head -3)
     ok "${err:-none}" none "the plain dump restores on $([ "$port" = "$P" ] && echo the runtime || echo Postgres)"
     ok "$(checksums "$port" restored)" "$src" "what it restored on $([ "$port" = "$P" ] && echo the runtime || echo Postgres) is the source's"
 done

@@ -154,6 +154,14 @@ public:
     uint64_t bytes() const { return m_bytes; }
     uint64_t snapshot_ts() const { return m_snap.valid() ? m_snap.at().commit_ts : 0; }
     void set_lock_timeout(uint64_t ms) { m_opt.lock_timeout_ms = ms; }
+    // Whether a statement has run in it: SET TRANSACTION may change its level until then, as before Postgres' first
+    // snapshot.
+    bool began() const { return m_began; }
+    void set_access(isolation level, bool read_only)
+    {
+        m_opt.level = level;
+        m_opt.read_only = read_only;
+    }
 
     // A statement begins: READ COMMITTED takes a new snapshot, the first statement of REPEATABLE READ its only one.
     db_error statement_begin();
@@ -293,6 +301,7 @@ private:
     uint64_t m_snap_gen{0};   // a mirror: the schema generation of m_snap
     uint64_t m_depends_lsn{0};   // the newest bundle not yet durable whose rows this transaction read under a lock
     snapshot m_snap;
+    bool m_began{false};
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
     uint64_t m_bytes{0};

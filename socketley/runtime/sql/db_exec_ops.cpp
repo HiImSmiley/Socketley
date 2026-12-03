@@ -3313,6 +3313,65 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         }
         else if (f == "pg_partition_ancestors")
             emit({{args[0], false}});   // no table is a partition: the ancestors are the table itself
+        else if (f == "pg_options_to_table")
+        {
+            // reloptions' "name=value" items, each split at its first '='.
+            array_value v;
+            arena a;
+            array_read(args[0].s, a, v);
+            for (size_t i = 0; i < v.items.size(); ++i)
+            {
+                if (v.nulls[i])
+                    continue;
+                const std::string_view item = v.items[i].s.view();
+                const size_t eq = item.find('=');
+                datum k{}, val{};
+                k.s = out.values.copy(item.substr(0, eq));
+                if (eq != std::string_view::npos)
+                    val.s = out.values.copy(item.substr(eq + 1));
+                emit({{k, false}, {val, eq == std::string_view::npos}});
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        }
+        else if (f == "pg_get_sequence_data")
+        {
+            std::optional<int64_t> last;
+            bool called = false;
+            db_error err;
+            for (;;)
+            {
+                // The sequence's state may be on a page not yet read: the operator waits on the session for it.
+                e.host_wait->fired = false;
+                e.host_wait->wake = nullptr;
+                const auto a = e.cx.host ? e.cx.host->sequence_data(static_cast<uint32_t>(args[0].i32), last, called, err,
+                                                                    [slot = e.host_wait] {
+                                                                        if (slot->wake)
+                                                                            std::exchange(slot->wake, nullptr)();
+                                                                        else
+                                                                            slot->fired = true;
+                                                                    })
+                                         : session_host::answer::error;
+                if (a == session_host::answer::wait)
+                {
+                    co_await wait_awaiter{e, e.host_arm()};
+                    continue;
+                }
+                if (a == session_host::answer::error)
+                {
+                    e.fail(err.sqlstate.empty() ? db_error{"0A000", "pg_get_sequence_data needs a session"} : err);
+                    SQL_FAIL();
+                }
+                break;
+            }
+            datum l{}, c{};
+            l.i64 = last.value_or(0);
+            c.b = called;
+            emit({{l, !last}, {c, !last}, {datum{}, true}});
+        }
         else if (f == "unnest" || f == "generate_subscripts")
         {
             array_value v;

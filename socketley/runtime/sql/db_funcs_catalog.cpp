@@ -73,6 +73,8 @@ CATALOG_FN(f_backend_pid, "pg_backend_pid", int4)
 CATALOG_FN(f_cancel_backend, "pg_cancel_backend", bool_)
 CATALOG_FN(f_terminate_backend, "pg_terminate_backend", bool_)
 CATALOG_FN(f_table_visible, "pg_table_is_visible", bool_)
+CATALOG_FN(f_is_in_recovery, "pg_is_in_recovery", bool_)
+CATALOG_FN(f_acldefault, "acldefault", text_array)
 CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
 CATALOG_FN(f_format_type, "format_type", text)
 CATALOG_FN(f_to_regtype, "to_regtype", regtype)
@@ -142,9 +144,30 @@ CATALOG_FN(f_has_role_ont, "pg_has_role#ont", bool_)
 CATALOG_FN(f_has_role_oot, "pg_has_role#oot", bool_)
 CATALOG_FN(f_encoding_to_char, "pg_encoding_to_char", name)
 CATALOG_FN(f_get_serial_sequence, "pg_get_serial_sequence", text)
-CATALOG_FN(f_relation_size, "pg_relation_size", int8)
 CATALOG_FN(f_my_temp_schema, "pg_my_temp_schema", oid)
 CATALOG_FN(f_other_temp_schema, "pg_is_other_temp_schema", bool_)
+
+// pg_relation_size and its kin, F the form relation_bytes takes, from the pages the trees hold now.
+template <int F>
+ROW_FN(f_relation_bytes)
+{
+    UNUSED_ROW;
+    if (!cx.host)
+    {
+        e = db_error{"0A000", "relation sizes need a session"};
+        return false;
+    }
+    uint64_t bytes = 0;
+    const auto r = cx.host->relation_bytes(static_cast<uint32_t>(a[0].i32), F, bytes, e, cx.ready);
+    if (r == session_host::answer::wait)
+    {
+        e = db_error{"!wait", ""};
+        return false;
+    }
+    on = false;
+    o.i64 = static_cast<int64_t>(bytes);
+    return r == session_host::answer::ok;
+}
 
 ROW_FN(f_get_expr_none)
 {
@@ -206,6 +229,14 @@ void register_catalog(registry& g)
         add_fn(g, f, {}, name, f_session_user, true, S);
     add_fn(g, "version", {}, text, f_version, true, S);
     add_fn(g, "pg_backend_pid", {}, int4, f_backend_pid, true, S);
+    add_fn(g, "pg_is_in_recovery", {}, bool_, f_is_in_recovery, true, volatility::volatile_);
+    add_fn(g, "acldefault", {char_, oid}, text_array, f_acldefault, true, volatility::immutable);
+    add_srf(g, "pg_options_to_table", {text_array}, record);
+    const_cast<func_info&>(*g.by_name["pg_options_to_table"].back()).out_columns = {{"option_name", text},
+                                                                                    {"option_value", text}};
+    add_srf(g, "pg_get_sequence_data", {regclass}, record);
+    const_cast<func_info&>(*g.by_name["pg_get_sequence_data"].back()).out_columns = {
+        {"last_value", int8}, {"is_called", bool_}, {"page_lsn", text}};
     add_fn(g, "pg_cancel_backend", {int4}, bool_, f_cancel_backend, true, volatility::volatile_);
     add_fn(g, "pg_terminate_backend", {int4}, bool_, f_terminate_backend, true, volatility::volatile_);
     add_fn(g, "pg_terminate_backend", {int4, int8}, bool_, f_terminate_backend, true, volatility::volatile_);
@@ -290,8 +321,10 @@ void register_catalog(registry& g)
     add_fn(g, "pg_has_role", {oid, oid, text}, bool_, f_has_role_oot, true, S);
     add_fn(g, "pg_encoding_to_char", {int4}, name, f_encoding_to_char, true, S);
     add_fn(g, "pg_get_serial_sequence", {text, text}, text, f_get_serial_sequence, true, S);
-    for (const char* f : {"pg_relation_size", "pg_total_relation_size", "pg_table_size", "pg_indexes_size"})
-        add_fn(g, f, {regclass}, int8, f_relation_size, true, volatility::volatile_);
+    add_fn(g, "pg_relation_size", {regclass}, int8, f_relation_bytes<0>, true, volatility::volatile_);
+    add_fn(g, "pg_total_relation_size", {regclass}, int8, f_relation_bytes<1>, true, volatility::volatile_);
+    add_fn(g, "pg_table_size", {regclass}, int8, f_relation_bytes<2>, true, volatility::volatile_);
+    add_fn(g, "pg_indexes_size", {regclass}, int8, f_relation_bytes<3>, true, volatility::volatile_);
     add_fn(g, "pg_size_pretty", {int8}, text, size_pretty_fn);
     // No extended statistics, publications or triggers here: their catalogs are empty, these never see a row.
     add_fn(g, "pg_get_statisticsobjdef_columns", {oid}, text, f_get_expr_none, true, S);

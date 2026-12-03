@@ -7,6 +7,7 @@
 #include "db_bind_internal.h"
 #include "db_do.h"
 #include "db_pgcatalog.h"
+#include "db_ruleutils.h"
 #include "db_stats.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -85,8 +86,8 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
     if (t != types::regtype)
         return s;
     // regtypeout: format_type's name of a type there is, else the number.
-    if (const enum_desc* en = cat ? cat->enum_type(id) : nullptr)
-        return en->name;
+    if (cat && cat->enum_type(id))
+        return format_type(*cat, id, -1, path);
     return type_of(id) ? format_type(id, -1) : s;
 }
 
@@ -818,6 +819,78 @@ session_host::answer db_session::setval(uint32_t seq, int64_t v, bool is_called,
     return a;
 }
 
+session_host::answer db_session::relation_bytes(uint32_t rel, int form, uint64_t& bytes, db_error& err,
+                                                std::function<void()> ready)
+{
+    bytes = 0;
+    auto cat = catalog_for_statement();
+    std::vector<tree_id> trees;
+    for (const auto& r : cat->relations())
+    {
+        if (r->id == rel)
+        {
+            if (r->k == relation_desc::kind::sequence)
+                bytes = form == 3 ? 0 : 8192;   // a sequence is one page in Postgres
+            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::materialized_view)
+                return answer::ok;
+            if (form != 3)
+                trees.push_back(r->tree);
+            if (form == 1 || form == 3)
+                for (const index_desc& x : r->indexes)
+                    trees.push_back(x.tree);
+        }
+        for (const index_desc& x : r->indexes)
+            if (x.id == rel && form != 3)
+                trees.push_back(x.tree);
+    }
+    const snapshot s = m_engine.store().latest();
+    for (const tree_id t : trees)
+    {
+        uint64_t pages = 0;
+        const step st = m_engine.store().tree_pages(s, t, pages, ready);
+        if (st == step::wait)
+            return answer::wait;
+        if (st == step::error)
+        {
+            err = db_error{"58030", "the pages of a relation could not be read"};
+            return answer::error;
+        }
+        bytes += pages * 8192;
+    }
+    return answer::ok;
+}
+
+session_host::answer db_session::sequence_data(uint32_t seq, std::optional<int64_t>& last, bool& called, db_error& err,
+                                               std::function<void()> ready)
+{
+    auto cat = catalog_for_statement();
+    const relation_desc* r = cat->relation(seq);
+    if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
+    {
+        err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
+        return answer::error;
+    }
+    last.reset();
+    called = false;
+    // Without SELECT or USAGE the row is NULLs, as Postgres answers it.
+    if (db_error denied; !sequence_right(*cat, *r, acl::usage | acl::select, denied))
+        return answer::ok;
+    const sequence_desc& d = *r->sequence;
+    int64_t next = d.start;
+    if (m_txn && m_txn->created_here(d.state))
+    {
+        if (!block_allocator::peek_in(*m_txn, d.state, d, next, err))
+            return answer::error;
+    }
+    else if (const auto a = static_cast<answer>(m_engine.sequences().peek(d.state, d, next, err, std::move(ready)));
+             a != answer::ok)
+        return a;
+    // The value before the next is the last one given; a sequence at its start has given none.
+    called = next != d.start;
+    last = called ? next - (d.increment ? d.increment : 1) : d.start;
+    return answer::ok;
+}
+
 bool db_session::currval(uint32_t seq, int64_t& out, db_error& err)
 {
     auto cat = catalog_for_statement();
@@ -881,7 +954,123 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
             out = reg_name(t, *args[0], cat.get(), system().search_path);
         return true;
     }
+    if (name == "pg_get_viewdef" && !args.empty() && args[0])
+    {
+        out = view_definition(static_cast<oid>(std::strtoul(args[0]->c_str(), nullptr, 10)), *cat);
+        return true;
+    }
+    if ((name == "pg_get_expr" && args.size() >= 2 && args[0] && args[1]) ||
+        (name == "pg_get_constraintdef" && !args.empty() && args[0]))
+        if (rule_call(name, args, cat, out, err))
+            return !err;
+    // A mirror replays the owner's log, as a standby does.
+    if (name == "pg_is_in_recovery")
+    {
+        out = m_engine.mirror() ? "t" : "f";
+        return true;
+    }
     return db::catalog_call(name, args, *cat, system(), out, err);
+}
+
+bool db_session::rule_call(std::string_view name, std::span<const std::optional<std::string>> args,
+                           const std::shared_ptr<const catalog_view>& cat, std::optional<std::string>& out, db_error& err)
+{
+    const bool expr = name == "pg_get_expr";
+    const size_t flag = expr ? 2 : 1;
+    const bool pretty = args.size() > flag && args[flag] && (*args[flag] == "t" || *args[flag] == "true");
+    std::shared_ptr<const relation_desc> rel;
+    std::string sql;
+    std::optional<type_ref> want;
+    const constraint_desc* check = nullptr;
+    if (expr)
+    {
+        const auto relid = static_cast<oid>(std::strtoul(args[1]->c_str(), nullptr, 10));
+        for (const auto& r : cat->relations())
+            if (r->id == relid)
+                rel = r;
+        sql = *args[0];
+        // A column's DEFAULT binds as that column's, its literal typed by it and the assignment cast left unshown.
+        if (rel)
+            for (const column_desc& c : rel->columns)
+                if (c.default_sql && *c.default_sql == sql)
+                    want = c.type;
+    }
+    else
+    {
+        const auto id = static_cast<oid>(std::strtoul(args[0]->c_str(), nullptr, 10));
+        for (const auto& r : cat->relations())
+            for (const constraint_desc& c : r->constraints)
+                if (c.id == id && c.k == constraint_desc::kind::check && c.check_sql)
+                {
+                    rel = r;
+                    check = &c;
+                    sql = *c.check_sql;
+                }
+    }
+    if (!rel || sql.empty())
+        return false;
+    bind_context bcx = binding(*cat);
+    // The stored text names what the table's schema held when it was written, so that schema is searched first.
+    if (const schema_desc* sc = cat->schema(rel->schema))
+        bcx.search_path.insert(bcx.search_path.begin(), sc->name);
+    bound::expr_ptr b;
+    bind_error be;
+    if (!bind_expression(sql, rel, bcx, want, b, be, want ? expression_kind::column_default : expression_kind::check))
+        return false;
+    rule_context rc;
+    rc.catalog = cat.get();
+    rc.tz = bcx.time_zone;
+    rc.pretty = pretty;
+    const system_context sys = system();
+    rc.search_path = &sys.search_path;
+    rc.reg_out = [&](type_oid t, const std::string& s) { return reg_name(t, s, cat.get(), sys.search_path); };
+    const std::optional<std::string> text = rule_text(*b, *rel, rc);
+    if (!text)
+        return false;
+    if (!check)
+    {
+        out = *text;
+        return true;
+    }
+    // The rest of the definition (NOT VALID) as the catalog writes it after CHECK (<stored text>).
+    const std::optional<std::string> plain[] = {args[0], std::string("f")};
+    if (!db::catalog_call(name, plain, *cat, system(), out, err))
+        return true;
+    const size_t head = 8 + sql.size();
+    out = "CHECK (" + *text + ")" + (out && out->size() >= head ? out->substr(head) : std::string());
+    return true;
+}
+
+std::optional<std::string> db_session::view_definition(oid id, const catalog_view& cat)
+{
+    const relation_desc* view = cat.relation(id);
+    if (!view || view->k != relation_desc::kind::view)
+        return std::nullopt;
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    if (!ast::parse(view->view_sql, stmts, pe) || stmts.size() != 1)
+        return view->view_sql + ";";
+    // Each table named as ruleutils names it: qualified by its schema where the search path would not find it.
+    const system_context sys = system();
+    bind_context bcx = binding(cat);
+    bcx.superuser = true;
+    if (const schema_desc* sc = cat.schema(view->schema))
+        bcx.search_path.insert(bcx.search_path.begin(), sc->name);
+    bcx.on_relation = [&](const ast::table_ref& t, const relation_desc& r) {
+        if (r.schema == pg_catalog_namespace || r.schema == information_schema_namespace)
+            return;
+        const schema_desc* sc = cat.schema(r.schema);
+        auto& parts = const_cast<ast::table_ref&>(t).name.parts;
+        if (cat.resolve(r.name, sys.search_path) == &r || !sc)
+            parts = {r.name};
+        else
+            parts = {sc->name, r.name};
+    };
+    std::unique_ptr<query> q;
+    bind_error be;
+    if (!db::bind(*stmts[0], bcx, q, be))
+        return view->view_sql + ";";
+    return ast::to_sql(*stmts[0]) + ";";
 }
 
 bool db_session::system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
@@ -1001,8 +1190,17 @@ std::vector<std::string> db_session::listening_channels()
     return m_hub ? m_engine.notifications().channels(m_hub) : std::vector<std::string>{};
 }
 
+void db_session::sync_access()
+{
+    const isolation level = m_txn ? m_txn->level() : m_next_txn.level;
+    const bool read_only = m_txn ? m_txn->read_only() : m_next_txn.read_only;
+    m_gucs["transaction_isolation"] = level == isolation::repeatable_read ? "repeatable read" : "read committed";
+    m_gucs["transaction_read_only"] = read_only ? "on" : "off";
+}
+
 bool db_session::setting(std::string_view name, std::string& out)
 {
+    sync_access();
     const auto it = m_gucs.find(lower(name));
     if (it == m_gucs.end())
         return false;
@@ -1556,6 +1754,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::show: return run_show(s, std::move(done));
     case K::explain: return run_explain(s, std::move(done));
     case K::vacuum: return run_vacuum(s, std::move(done));
+    case K::lock: return run_lock(s, std::move(done));
     case K::checkpoint:
     {
         // ExecCheckpoint: a superuser's, as pg_checkpoint is no role here; the database's pages, as its shard owns them.
@@ -1960,8 +2159,27 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             return done(db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and "
                                           "REPEATABLE READ, never a weaker level silently"},
                         {});
-        if (!s.characteristics && m_txn && !t.isolation.empty())
-            return done(db_error{"25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query"}, {});
+        // Inside a transaction block it changes that transaction: its level until its first statement, as Postgres'
+        // first snapshot, and READ WRITE then too; READ ONLY at any time.
+        if (!s.characteristics && m_txn)
+        {
+            isolation level = m_txn->level();
+            bool read_only = m_txn->read_only();
+            if (t.isolation == "repeatable read")
+                level = isolation::repeatable_read;
+            else if (!t.isolation.empty())
+                level = isolation::read_committed;
+            if (t.access == ast::transaction_statement::rw::read_only)
+                read_only = true;
+            else if (t.access == ast::transaction_statement::rw::read_write)
+                read_only = false;
+            if (m_txn->began() && level != m_txn->level())
+                return done(db_error{"25001", "SET TRANSACTION ISOLATION LEVEL must be called before any query"}, {});
+            if (m_txn->began() && !read_only && m_txn->read_only())
+                return done(db_error{"25001", "transaction read-write mode must be set before any query"}, {});
+            m_txn->set_access(level, read_only);
+            return done({}, "SET");
+        }
         if (t.isolation == "repeatable read")
             o.level = isolation::repeatable_read;
         else if (!t.isolation.empty())
@@ -2119,6 +2337,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
 
 void db_session::run_show(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
+    sync_access();
     const auto& s = static_cast<const ast::show_statement&>(st);
     const std::string name = lower(s.name);
     if (name == "all")
@@ -2238,6 +2457,102 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     };
     auto sink_keep = std::make_shared<discard>();
     run_query(p, {}, *sink_keep, false, 0, [send, sink_keep](db_error e, std::string) mutable { send(e); });
+}
+
+void db_session::run_lock(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::lock_statement&>(st);
+    // LockTableCommand: its locks last to the block's end, so a transaction block (or a query string) is required.
+    const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
+    if (!m_explicit && !in_string)
+        return done(db_error{"25P01", "LOCK TABLE can only be used in transaction blocks"}, {});
+    static const char* const names[] = {"access share", "row share", "row exclusive", "share update exclusive",
+                                        "share", "share row exclusive", "exclusive", "access exclusive"};
+    table_mode mode = table_mode::access_exclusive;
+    for (size_t i = 0; i < std::size(names); ++i)
+        if (s.mode == names[i])
+            mode = static_cast<table_mode>(i);
+    // The rights each mode asks, as Postgres' LockTableAclCheck: a stronger right covers a weaker mode.
+    const uint32_t needs = mode == table_mode::access_share
+                               ? acl::select | acl::insert | acl::update | acl::delete_ | acl::truncate
+                           : mode == table_mode::row_exclusive ? acl::insert | acl::update | acl::delete_ | acl::truncate
+                                                               : acl::update | acl::delete_ | acl::truncate;
+    auto cat = catalog_for_statement();
+    const principal p = who(*cat);
+    const bind_context cx = binding(*cat);
+    std::vector<tree_id> trees;
+    std::function<db_error(const relation_desc&, int)> add = [&](const relation_desc& r, int depth) -> db_error {
+        if (!p.superuser && !(rights_of(*cat, r.id, acl::object::table, r.owner, p) & needs))
+            return db_error{"42501", "permission denied for " + relation_kind_name(r) + " " + r.name};
+        if (r.k == relation_desc::kind::table || r.k == relation_desc::kind::materialized_view)
+        {
+            trees.push_back(r.tree);
+            return {};
+        }
+        if (r.k != relation_desc::kind::view || depth > 32)
+            return db_error{"42809", "cannot lock relation \"" + r.name + "\"",
+                            "This operation is not supported for " + relation_kind_name(r) + "s."};
+        // A view locks the tables its query reads, as Postgres' LockViewRecurse.
+        std::vector<ast::statement_ptr> stmts;
+        ast::parse_error pe;
+        std::unique_ptr<query> q;
+        bind_error be;
+        if (!ast::parse(r.view_sql, stmts, pe) || stmts.size() != 1 || !db::bind(*stmts[0], cx, q, be))
+            return db_error{"XX000", "the query of view \"" + r.name + "\" does not bind"};
+        std::function<db_error(const query&)> walk = [&](const query& x) -> db_error {
+            for (const range_entry& e : x.rtable)
+            {
+                const relation_desc* base = e.rel ? e.rel.get() : e.view ? e.view.get() : nullptr;
+                if (base && base->k != relation_desc::kind::system)
+                    if (db_error err = add(*base, depth + 1); !err.sqlstate.empty())
+                        return err;
+                if (e.sub && !e.view)
+                    if (db_error err = walk(*e.sub); !err.sqlstate.empty())
+                        return err;
+            }
+            return {};
+        };
+        return walk(*q);
+    };
+    for (const ast::qname& n : s.tables)
+    {
+        const relation_desc* r = nullptr;
+        if (n.parts.size() == 1)
+            r = cat->resolve(n.parts[0], cx.search_path);
+        else if (n.parts.size() == 2)
+            if (const schema_desc* sc = find_schema(cx, n.parts[0]))
+                r = cat->relation(sc->id, n.parts[1]);
+        if (!r)
+            return done(db_error{"42P01", "relation \"" + n.parts.back() + "\" does not exist"}, {});
+        if (db_error e = add(*r, 0); !e.sqlstate.empty())
+            return done(e, {});
+    }
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    if (m_txn->read_only() && mode > table_mode::row_exclusive)
+        return done(db_error{"25006", "cannot execute LOCK TABLE in a read-only transaction"}, {});
+    const lock_wait wait = s.nowait ? lock_wait::nowait : lock_wait::block;
+    std::weak_ptr<bool> alive = m_alive;
+    auto step = std::make_shared<std::function<void(size_t)>>();
+    std::weak_ptr<std::function<void(size_t)>> weak_step = step;
+    *step = [this, alive, trees, mode, wait, weak_step, done](size_t i) {
+        if (alive.expired())
+            return;
+        if (i == trees.size())
+            return done({}, "LOCK TABLE");
+        auto keep = weak_step.lock();
+        m_txn->lock_table(trees[i], mode, wait, [this, alive, keep, i, done](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+            {
+                m_txn->abort_with(e);
+                return done(e, {});
+            }
+            (*keep)(i + 1);
+        });
+    };
+    (*step)(0);
 }
 
 void db_session::run_vacuum(const ast::statement& st, std::function<void(db_error, std::string)> done)

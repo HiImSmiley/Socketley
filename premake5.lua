@@ -1757,6 +1757,7 @@ project "test_sqldb_session"
         "socketley/runtime/sql/db_ddl.cpp",
         "socketley/runtime/sql/db_engine.cpp",
         "socketley/runtime/sql/db_session.cpp",
+        "socketley/runtime/sql/db_ruleutils.cpp",
         "socketley/runtime/sql/db_do.cpp",
         "socketley/runtime/sql/db_pgcatalog.cpp",
         "socketley/runtime/sql/db_notify.cpp"

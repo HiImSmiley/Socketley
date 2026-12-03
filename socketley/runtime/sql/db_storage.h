@@ -56,6 +56,8 @@ public:
     // ── store ────────────────────────────────────────────────────────────────
     snapshot latest() override;
     step get(const snapshot& s, tree_id t, std::string_view key, row_view& out, std::function<void()> ready) override;
+    // The pages tree `t` holds at `s` (btree::count_pages); `end` for a tree not made durable yet.
+    step tree_pages(const snapshot& s, tree_id t, uint64_t& pages, std::function<void()> ready);
     std::unique_ptr<cursor> scan(const snapshot& s, tree_id t, std::string_view from, bool reverse) override;
     step newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready) override;
     tree_id new_tree() override;

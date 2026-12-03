@@ -4,6 +4,7 @@
 // rules (db_types' resolve_*), aggregates and windows found, permissions checked.  The planner (db_plan) builds
 // db_exec's nodes from it.  Errors carry Postgres' SQLSTATE, message and position.
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -327,6 +328,8 @@ struct bind_context
     const zone* time_zone{nullptr};
     // The session's temporary schema (pg_temp_N), whether made yet or not; empty for a session that has none.
     std::string temp_schema;
+    // Each table a FROM of the statement itself names and what it found, for pg_get_viewdef to name it again.
+    std::function<void(const ast::table_ref&, const relation_desc&)> on_relation;
 };
 
 // What Postgres calls a relation of this kind in its messages: table, view, sequence ...

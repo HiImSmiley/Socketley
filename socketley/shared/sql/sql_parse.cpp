@@ -5058,6 +5058,51 @@ private:
         return s;
     }
 
+    statement_ptr lock_()
+    {
+        auto s = mk<lock_statement>(here());
+        expect("lock");
+        accept("table");
+        do
+        {
+            accept("only");
+            s->tables.push_back(qualified_name());
+            accept_op("*");
+        } while (accept(tk::comma));
+        if (accept("in"))
+        {
+            static const char* const modes[] = {"access share", "row share", "row exclusive", "share update exclusive",
+                                                "share row exclusive", "share", "exclusive", "access exclusive"};
+            bool found = false;
+            for (const char* m : modes)
+            {
+                std::vector<std::string> words;
+                for (std::string_view r = m; !r.empty();)
+                {
+                    const size_t sp = r.find(' ');
+                    words.emplace_back(r.substr(0, sp));
+                    r = sp == std::string_view::npos ? std::string_view() : r.substr(sp + 1);
+                }
+                size_t k = 0;
+                while (k < words.size() && kw(words[k], k))
+                    ++k;
+                if (k == words.size() && kw("mode", k))
+                {
+                    m_p += k;
+                    s->mode = m;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found)
+                fail();
+            expect("mode");
+        }
+        if (accept("nowait"))
+            s->nowait = true;
+        return s;
+    }
+
     // ── transactions, session, utilities ─────────────────────────────────────
 
     void transaction_modes(transaction_statement& t)
@@ -5988,6 +6033,8 @@ private:
             return drop_();
         if (w == "truncate")
             return truncate_();
+        if (w == "lock")
+            return lock_();
         if (w == "vacuum" || w == "analyze" || w == "analyse")
             return vacuum_();
         if (w == "begin" || w == "start" || w == "commit" || w == "end" || w == "rollback" || w == "abort" ||

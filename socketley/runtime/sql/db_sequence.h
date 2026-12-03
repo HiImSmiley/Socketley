@@ -37,6 +37,8 @@ public:
     // setval: the next value given is `v` (+ increment when `is_called`); written at once, the block forgotten.
     answer set(tree_id state, const sequence_desc& d, std::string_view name, int64_t v, bool is_called, db_error& err,
                std::function<void()> ready);
+    // The value nextval would give next, taking none: the block in hand, else the newest committed state.
+    answer peek(tree_id state, const sequence_desc& d, int64_t& next, db_error& err, std::function<void()> ready);
     // A state written by a transaction (RESTART, TRUNCATE): the block in memory is dropped, the next value read anew.
     void forget(tree_id state);
     // A sequence (or a table's row ids) whose state tree `t` created and has not committed: the values are handed
@@ -45,6 +47,7 @@ public:
                         db_error& err);
     static bool set_in(txn& t, tree_id state, const sequence_desc& d, std::string_view name, int64_t v, bool is_called,
                        db_error& err);
+    static bool peek_in(txn& t, tree_id state, const sequence_desc& d, int64_t& next, db_error& err);
     static sequence_desc row_ids();
 
 private:

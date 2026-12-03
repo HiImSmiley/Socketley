@@ -248,9 +248,14 @@ std::optional<std::string> acl_text(const catalog_view& cat, oid object, acl::ob
                                                         object == pg_catalog_namespace ||
                                                         object == information_schema_namespace)))
         return std::nullopt;
+    return acl_items_text(acl_of(cat, object, k, owner));
+}
+
+std::string acl_items_text(const std::vector<privilege_desc>& items)
+{
     std::string out = "{";
     bool first = true;
-    for (const privilege_desc& d : acl_of(cat, object, k, owner))
+    for (const privilege_desc& d : items)
     {
         if (d.rights == 0)
             continue;

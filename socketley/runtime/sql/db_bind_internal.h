@@ -71,6 +71,8 @@ public:
     bool regtype_oid(std::string& text, ast::loc_t loc);
     // regprocin and regprocedurein: a function's name, or its signature, made its OID.
     bool regproc_oid(std::string& text, bool signature, ast::loc_t loc);
+    // regnamespacein: a schema's name made its OID; 3F000 for one there is not.
+    bool regnamespace_oid(std::string& text, ast::loc_t loc);
     void note_param(const bound::expr& e);
     bool type_of_name(const ast::type_name& t, type_ref& out);
     // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).

@@ -1547,6 +1547,14 @@ public:
         }
         case stmt_kind::checkpoint:
             return "CHECKPOINT";
+        case stmt_kind::lock:
+        {
+            const auto& s = static_cast<const lock_statement&>(st);
+            std::string q = "LOCK TABLE ";
+            for (size_t i = 0; i < s.tables.size(); ++i)
+                q += (i ? ", " : "") + name(s.tables[i]);
+            return q + " IN " + upper(s.mode) + " MODE" + (s.nowait ? " NOWAIT" : "");
+        }
         case stmt_kind::discard:
         {
             std::string w = static_cast<const discard_statement&>(st).what;

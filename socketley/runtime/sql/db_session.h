@@ -101,6 +101,17 @@ public:
     // session_host: the sequences and settings the functions of a statement ask for.
     answer nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready) override;
     answer setval(uint32_t seq, int64_t v, bool is_called, db_error& err, std::function<void()> ready) override;
+    // pg_get_expr and pg_get_constraintdef of a DEFAULT or CHECK as ruleutils prints them; false to leave the call to
+    // the catalog's stored text.
+    // transaction_isolation and transaction_read_only as the transaction (or the next one) has them, for SHOW.
+    void sync_access();
+    // pg_get_viewdef: the view's query with its tables named against the session's search path.
+    std::optional<std::string> view_definition(oid id, const catalog_view& cat);
+    bool rule_call(std::string_view name, std::span<const std::optional<std::string>> args,
+                   const std::shared_ptr<const catalog_view>& cat, std::optional<std::string>& out, db_error& err);
+    answer relation_bytes(uint32_t rel, int form, uint64_t& bytes, db_error& err, std::function<void()> ready) override;
+    answer sequence_data(uint32_t seq, std::optional<int64_t>& last, bool& called, db_error& err,
+                         std::function<void()> ready) override;
     bool currval(uint32_t seq, int64_t& out, db_error& err) override;
     bool lastval(int64_t& out, db_error& err) override;
     answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) override;
@@ -170,6 +181,7 @@ private:
     void run_show(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_explain(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_lock(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_copy(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_set_constraints(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done);

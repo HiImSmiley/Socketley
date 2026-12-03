@@ -795,6 +795,18 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             each(m, rows, first_row, [&](uint16_t i) {
                 if (base.null(i) || lo.null(i) || (slice && ev.regs[in.d].null(i)))
                     return dst.set_null(i, true);
+                if (bt == types::name)
+                {
+                    // name[k]: its byte at k of its 64, from 0; a byte past the text is the NUL padding.
+                    const std::string_view v = base.values[i].s.view();
+                    const int32_t k = lo.values[i].i32;
+                    if (k < 0 || k >= 64)
+                        return dst.set_null(i, true);
+                    dst.values[i].s = ev.scratch.copy(static_cast<size_t>(k) < v.size() ? v.substr(static_cast<size_t>(k), 1)
+                                                                                         : std::string_view());
+                    dst.set_null(i, false);
+                    return;
+                }
                 if (bt == types::jsonb)
                 {
                     // jsonb[k]: a member by text, an element by number.

@@ -82,5 +82,7 @@ std::vector<privilege_desc> default_acl(oid object, acl::object k, std::string_v
 std::vector<privilege_desc> acl_of(const catalog_view& cat, oid object, acl::object k, std::string_view owner);
 // aclitem[]'s text, {owner=arwdDxtm/owner,=r/owner}; nullopt where Postgres shows NULL (an untouched default).
 std::optional<std::string> acl_text(const catalog_view& cat, oid object, acl::object k, std::string_view owner);
+// aclitem[]'s text of the items as they are.
+std::string acl_items_text(const std::vector<privilege_desc>& items);
 
 }   // namespace socketley::sql::db

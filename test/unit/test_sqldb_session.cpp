@@ -179,6 +179,130 @@ TEST_CASE("BEGIN, COMMIT, ROLLBACK, savepoints and a failed block, with the sess
     CHECK(f.run(s, "SELECT * FROM gone").state == "42P01");
     CHECK(f.run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE").state == "0A000");
     CHECK(f.run(s, "COMMIT").notices == std::vector<std::string>{"there is no transaction in progress"});
+    // SET TRANSACTION right after BEGIN changes that transaction (pg_dump's opening), and only until its first query.
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").state.empty());
+    CHECK(f.run(s, "SHOW transaction_isolation").rows == std::vector<std::vector<std::string>>{{"repeatable read"}});
+    CHECK(f.run(s, "INSERT INTO a VALUES (9, 'nine')").state == "25006");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "SELECT 1").state.empty());
+    CHECK(f.run(s, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").state.empty());   // the level it has
+    CHECK(f.run(s, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ").state == "25001");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    REQUIRE(f.run(s, "BEGIN READ ONLY").state.empty());
+    REQUIRE(f.run(s, "SELECT 1").state.empty());
+    CHECK(f.run(s, "SET TRANSACTION READ WRITE").state == "25001");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    // The next transaction is as the session's default again.
+    CHECK(f.run(s, "INSERT INTO a VALUES (9, 'nine')").state.empty());
+}
+
+TEST_CASE("what pg_dump 18 and psql's \\d ask: LOCK TABLE, a sequence's row, ruleutils' text, acldefault, name[k]")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    db::db_session other(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TYPE mood AS ENUM ('sad', 'ok')").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE b (id int PRIMARY KEY, price numeric(8,2) CHECK (price >= 0), m mood DEFAULT 'ok', "
+                     "at timestamptz DEFAULT '2026-01-01 00:00:00+00', n int DEFAULT 0 CHECK (n > 0 AND n < 10 OR n IS NULL))")
+                .state.empty());
+    // LOCK TABLE: in a block only; a conflicting NOWAIT refuses at once; a read-only block takes the weak modes alone.
+    CHECK(f.run(s, "LOCK TABLE b").state == "25P01");
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    CHECK(f.run(s, "LOCK TABLE b IN ACCESS EXCLUSIVE MODE").tags == std::vector<std::string>{"LOCK TABLE"});
+    REQUIRE(f.run(other, "BEGIN").state.empty());
+    CHECK(f.run(other, "LOCK b IN ACCESS SHARE MODE NOWAIT").state == "55P03");
+    REQUIRE(f.run(other, "ROLLBACK").state.empty());
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+    REQUIRE(f.run(s, "BEGIN READ ONLY").state.empty());
+    CHECK(f.run(s, "LOCK TABLE b IN ACCESS SHARE MODE").state.empty());
+    CHECK(f.run(s, "LOCK TABLE b IN SHARE MODE").state == "25006");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    CHECK(f.run(s, "BEGIN; LOCK TABLE nope; COMMIT").state == "42P01");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());   // the block BEGIN opened stays failed, as in Postgres
+    // A sequence reads as its one row, and pg_get_sequence_data as pg_dump 18 reads it.
+    REQUIRE(f.run(s, "CREATE SEQUENCE t START 100 INCREMENT 5").state.empty());
+    CHECK(f.run(s, "SELECT last_value, log_cnt, is_called FROM t").rows == rows{{"100", "0", "f"}});
+    REQUIRE(f.run(s, "SELECT nextval('t'), nextval('t')").state.empty());
+    CHECK(f.run(s, "SELECT last_value, is_called FROM t").rows == rows{{"105", "t"}});
+    CHECK(f.run(s, "SELECT d.last_value, d.is_called FROM pg_sequence s, pg_get_sequence_data(s.seqrelid) d").rows ==
+          rows{{"105", "t"}});
+    // Defaults and checks as ruleutils prints them: labelled constants, implicit casts under operators shown.
+    const std::string defs = "SELECT a.attname, pg_get_expr(d.adbin, d.adrelid), pg_get_expr(d.adbin, d.adrelid, true) "
+                             "FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+                             "WHERE d.adrelid = 'b'::regclass ORDER BY a.attnum";
+    CHECK(f.run(s, defs).rows == rows{{"m", "'ok'::mood", "'ok'::mood"},
+                                      {"at", "'2026-01-01 00:00:00+00'::timestamp with time zone",
+                                       "'2026-01-01 00:00:00+00'::timestamp with time zone"},
+                                      {"n", "0", "0"}});
+    CHECK(f.run(s, "SELECT pg_get_constraintdef(oid), pg_get_constraintdef(oid, true) FROM pg_constraint "
+                   "WHERE conrelid = 'b'::regclass AND contype = 'c' ORDER BY conname")
+              .rows == rows{{"CHECK ((((n > 0) AND (n < 10)) OR (n IS NULL)))", "CHECK (n > 0 AND n < 10 OR n IS NULL)"},
+                            {"CHECK ((price >= (0)::numeric))", "CHECK (price >= 0::numeric)"}});
+    // The rest of what pg_dump's catalog queries call.
+    CHECK(f.run(s, "SELECT 'pg_catalog'::regnamespace::oid, 'public'::regnamespace").rows == rows{{"11", "public"}});
+    CHECK(f.run(s, "SELECT 'nowhere'::regnamespace").state == "3F000");
+    CHECK(f.run(s, "SELECT (acldefault('r', 10))[1] LIKE '%=arwdDxtm/%', (acldefault('n', 10))[1] LIKE '%=UC/%', "
+                   "(acldefault('f', 10))[1] LIKE '=X/%', cardinality(acldefault('r', 10))")
+              .rows == rows{{"t", "t", "t", "1"}});
+    CHECK(f.run(s, "SELECT * FROM pg_options_to_table(ARRAY['fillfactor=70', 'x'])").rows ==
+          rows{{"fillfactor", "70"}, {"x", "<null>"}});
+    CHECK(f.run(s, "SELECT typname[0] = '_', typname[1] FROM pg_type WHERE typname = '_int4'").rows == rows{{"t", "i"}});
+    // initdb's ACLs of the schemas, the same text as their nspacl until a GRANT, so pg_dump writes no GRANT.
+    CHECK(f.run(s, "SELECT pg_is_in_recovery(), count(*), bool_and(p.initprivs = n.nspacl) FROM pg_init_privs p "
+                   "JOIN pg_namespace n ON n.oid = p.objoid")
+              .rows == rows{{"f", "3", "t"}});
+    // public is pg_database_owner's, so its ACL names that role as pg_dump's baseline for it does.
+    CHECK(f.run(s, "SELECT nspacl FROM pg_namespace WHERE nspname = 'public'").rows ==
+          rows{{"{pg_database_owner=UC/pg_database_owner,=UC/pg_database_owner}"}});
+    CHECK(f.run(s, "SELECT pg_table_size('b') > 0, pg_relation_size('t')").rows == rows{{"t", "8192"}});
+    CHECK(f.run(s, "SELECT obj_description(2200, 'pg_namespace'), description FROM pg_description WHERE objoid = 2200")
+              .rows == rows{{"standard public schema", "standard public schema"}});
+    // pg_dump reads with an empty search path: a user's type, table and sequence are named with their schema.
+    REQUIRE(f.run(s, "CREATE TABLE a (id serial PRIMARY KEY, m mood)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE r (a int REFERENCES a (id))").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW v AS SELECT id FROM b WHERE price < 10").state.empty());
+    const std::string named =
+        "SELECT format_type('public.mood'::regtype, -1), format_type('public.mood[]'::regtype, -1), "
+        "pg_get_expr(d.adbin, d.adrelid), "
+        "(SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.r'::regclass), "
+        "pg_get_viewdef('public.v'::regclass) FROM pg_attrdef d WHERE d.adrelid = 'public.a'::regclass";
+    CHECK(f.run(s, named).rows == rows{{"mood", "mood[]", "nextval('a_id_seq'::regclass)",
+                                        "FOREIGN KEY (a) REFERENCES a(id)", "SELECT id FROM b WHERE (price < 10);"}});
+    REQUIRE(f.run(s, "SET search_path = ''").state.empty());
+    CHECK(f.run(s, named).rows ==
+          rows{{"public.mood", "public.mood[]", "nextval('public.a_id_seq'::regclass)",
+                "FOREIGN KEY (a) REFERENCES public.a(id)", "SELECT id FROM public.b WHERE (price < 10);"}});
+    // A serial's default hangs on its sequence, so pg_dump sets it after the sequence it makes after the table.
+    CHECK(f.run(s, "SELECT d.refobjid::regclass, d.deptype FROM pg_catalog.pg_depend d JOIN pg_catalog.pg_attrdef a "
+                   "ON d.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND d.objid = a.oid "
+                   "WHERE a.adrelid = 'public.a'::pg_catalog.regclass ORDER BY 2")
+              .rows == rows{{"public.a", "a"}, {"public.a_id_seq", "n"}});
+    // An identity has no pg_attrdef row; a generated column's expression is there, as pg_dump reads both.
+    REQUIRE(f.run(s, "CREATE TABLE public.g (id int GENERATED BY DEFAULT AS IDENTITY, "
+                     "x int GENERATED ALWAYS AS (id * 2) STORED)")
+                .state.empty());
+    CHECK(f.run(s, "SELECT a.attname, a.atthasdef, pg_catalog.pg_get_expr(d.adbin, d.adrelid) "
+                   "FROM pg_catalog.pg_attribute a LEFT JOIN pg_catalog.pg_attrdef d "
+                   "ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+                   "WHERE a.attrelid = 'public.g'::pg_catalog.regclass AND a.attnum > 0 ORDER BY a.attnum")
+              .rows == rows{{"id", "f", "<null>"}, {"x", "t", "(id * 2)"}});
+    // An identity's sequence named as pg_dump names it; CREATE SEQUENCE takes no such option.
+    REQUIRE(f.run(s, "CREATE TABLE public.h (id int)").state.empty());
+    CHECK(f.run(s, "ALTER TABLE public.h ALTER COLUMN id ADD GENERATED BY DEFAULT AS IDENTITY ("
+                   "SEQUENCE NAME public.h_ids START WITH 5 INCREMENT BY 1 NO MINVALUE NO MAXVALUE CACHE 1)")
+              .state.empty());
+    CHECK(f.run(s, "SELECT pg_catalog.pg_get_serial_sequence('public.h', 'id'), pg_catalog.nextval('public.h_ids')")
+              .rows == rows{{"public.h_ids", "5"}});
+    CHECK(f.run(s, "CREATE SEQUENCE public.z SEQUENCE NAME public.y").state == "42601");
+    // pg_dump -Fc's database entry reads the shared catalogs' labels, comments and settings.
+    CHECK(f.run(s, "SELECT (SELECT count(*) FROM pg_catalog.pg_shseclabel), "
+                   "(SELECT count(*) FROM pg_catalog.pg_shdescription), "
+                   "(SELECT count(*) FROM pg_catalog.pg_db_role_setting)")
+              .rows == rows{{"0", "0", "0"}});
+    REQUIRE(f.run(s, "RESET search_path").state.empty());
 }
 
 TEST_CASE("prepared statements with parameters, a portal read in parts, and a plan made again after ALTER")
