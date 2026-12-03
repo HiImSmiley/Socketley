@@ -1387,7 +1387,8 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
 
 bool sql_run::is_verb(std::string_view v)
 {
-    return v == "sessions" || v == "kill-session" || v == "top" || v == "slow";
+    return v == "sessions" || v == "kill-session" || v == "top" || v == "slow" || v == "databases" || v == "checkpoint" ||
+           v == "locks";
 }
 
 std::string sql_run::verb_header(std::string_view v)
@@ -1398,6 +1399,10 @@ std::string sql_run::verb_header(std::string_view v)
         return "fingerprint\tcalls\ttotal_ms\tmean_us\tp99_us\tmax_us\trows\terrors\tstatement\n";
     if (v == "slow")
         return "at\ttook_ms\trows\tuser\tdatabase\tapplication\tclient\tfingerprint\tstatement\n";
+    if (v == "databases")
+        return "database\tshard\tsessions\tfile_bytes\tcached_bytes\tdirty_bytes\twal_bytes\tcommits\tcheckpoints\tstate\n";
+    if (v == "locks")
+        return "database\tsession\tkind\trelation\tmode\tstate\n";
     return {};
 }
 
@@ -1473,6 +1478,74 @@ std::string sql_run::verb(const std::vector<std::string>& words)
                  e.client + "\t" + fp + "\t" + e.text + "\n";
         }
         return o;
+    }
+    if (v == "databases")
+    {
+        // The databases this shard owns; each shard lists its own under one header.
+        for (const auto& [name, e] : m_dbs)
+        {
+            if (!e->store_if() || e->mirror())
+                continue;
+            const db::disk_store& st = *e->store_if();
+            size_t sessions = 0;
+            for (const auto& [id, c] : m_clients)
+                sessions += c->database == name;
+            const std::string state = !st.broken().empty()      ? "broken: " + st.broken()
+                                      : !st.read_only().empty() ? "read-only: " + st.read_only()
+                                                                : "ok";
+            o += name + "\t" + std::to_string(m_shard) + "\t" + std::to_string(sessions) + "\t" +
+                 std::to_string(uint64_t(st.pool().file_pages()) * db::page_size) + "\t" +
+                 std::to_string(uint64_t(st.pool().resident()) * db::page_size) + "\t" +
+                 std::to_string(uint64_t(st.pool().dirty_count()) * db::page_size) + "\t" +
+                 std::to_string(st.wal_end()) + "\t" + std::to_string(st.commits()) + "\t" +
+                 std::to_string(st.checkpoints()) + "\t" + state + "\n";
+        }
+        return o;
+    }
+    if (v == "locks")
+    {
+        // Every lock held or waited for, as pg_locks lists them, its session as `sessions` numbers it.
+        static constexpr const char* row_modes[] = {"ForKeyShare", "ForShare", "ForNoKeyUpdate", "ForUpdate"};
+        static constexpr const char* table_modes[] = {"AccessShare", "RowShare", "RowExclusive", "ShareUpdateExclusive",
+                                                      "Share", "ShareRowExclusive", "Exclusive", "AccessExclusive"};
+        static constexpr const char* advisory_modes[] = {"Share", "Exclusive"};
+        for (const auto& [name, e] : m_dbs)
+        {
+            const db::lock_manager* lm = e->locks_if();
+            if (!lm || e->mirror())
+                continue;
+            std::unordered_map<uint64_t, uint32_t> client_of;
+            for (const auto& [id, c] : m_clients)
+                if (c->exec && c->database == name)
+                    client_of[c->exec->database().id()] = id;
+            const auto cat = e->catalog_now();
+            for (const db::lock_manager::held_lock& l : lm->list())
+            {
+                const auto who = client_of.find(l.owner);
+                std::string rel = "-";
+                if (l.kind != db::lock_kind::advisory)
+                {
+                    const db::relation_desc* r = cat ? cat->by_tree(l.tree) : nullptr;
+                    rel = r ? r->name : "tree " + std::to_string(l.tree);
+                }
+                const char* mode = l.kind == db::lock_kind::row     ? (l.mode < 4 ? row_modes[l.mode] : "?")
+                                   : l.kind == db::lock_kind::table ? (l.mode < 8 ? table_modes[l.mode] : "?")
+                                                                    : (l.mode < 2 ? advisory_modes[l.mode] : "?");
+                o += name + "\t" + (who == client_of.end() ? "-" : std::to_string(who->second)) + "\t" +
+                     (l.kind == db::lock_kind::row ? "row" : l.kind == db::lock_kind::table ? "table" : "advisory") +
+                     "\t" + rel + "\t" + mode + "Lock\t" + (l.granted ? "granted" : "waiting") + "\n";
+            }
+        }
+        return o;
+    }
+    if (v == "checkpoint")
+    {
+        // checkpoint [database]: started on each database this shard owns (a name is the owner's to find), and
+        // CHECKPOINT over `query` waits for it.
+        for (auto& [name, e] : m_dbs)
+            if ((arg.empty() || name == arg) && e->store_if() && !e->mirror())
+                e->store().checkpoint_after([](bool) {});
+        return {};
     }
     if (v == "kill-session")
     {

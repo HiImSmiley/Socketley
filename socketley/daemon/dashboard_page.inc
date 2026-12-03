@@ -1147,7 +1147,7 @@ async function streamText(r, verb, title, empty) {
 }
 
 // ─── a sql runtime's sessions ───────────────────────────────────────────────
-// What socketley <sql> sessions, top and slow say, a tab each; the first line of each is its header.
+// What socketley <sql> sessions, databases, locks, top and slow say, a tab each; the first line of each is its header.
 async function sqlDlg(r) {
   const n = r.name, V = (...w) => run('verb', n, ...w);
   const body = el('div'), tabs = el('div', { style: 'display:flex;gap:6px;flex-wrap:wrap;margin-bottom:12px' });
@@ -1166,6 +1166,11 @@ async function sqlDlg(r) {
       const end = c => btn('stop', 'End', async () => { await V('kill-session', c[0]); toast('Session ended'); views.Sessions(); }, 'sm');
       body.replaceChildren(grid(await V('sessions'), 'No client is connected.', end));
     },
+    async Databases() {
+      const ckpt = c => btn(null, 'Checkpoint', async () => { await V('checkpoint', c[0]); toast('Checkpoint started'); views.Databases(); }, 'sm');
+      body.replaceChildren(grid(await V('databases'), 'No database is open.', ckpt));
+    },
+    async Locks() { body.replaceChildren(grid(await V('locks'), 'No lock is held.')); },
     async Statements() { body.replaceChildren(grid(await V('top', '50'), 'No statement has run yet.')); },
     async Slow() { body.replaceChildren(grid(await V('slow'), 'No statement took longer than --slow.')); },
   };

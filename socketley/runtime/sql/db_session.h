@@ -60,6 +60,8 @@ class db_session final : public session_host
 public:
     db_session(db_engine& e, std::string user, std::string database, bool superuser);
     ~db_session();
+    // The engine's number for the session, which its locks are held under.
+    uint64_t id() const { return m_id; }
     db_session(const db_session&) = delete;
     db_session& operator=(const db_session&) = delete;
 

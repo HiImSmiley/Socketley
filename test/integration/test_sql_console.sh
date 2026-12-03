@@ -13,6 +13,8 @@
 #   * a verb answering otherwise than the console it mirrors, or a verb missing
 #   * kill-session ending the wrong session, or none
 #   * a console statement handed to the engine (0A000) instead of answered by the runtime
+#   * databases missing a database or listing it on both shards; locks without the holder's row lock or the wait
+#     behind it, or under another session's id; checkpoint answered without a checkpoint run
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -89,6 +91,47 @@ ok "$(v found)" "True" "sessions lists a session by its application with an id"
 ok "$(v victim)" "closed" "kill-session ends the session it names"
 ok "$(v bystander)" "open" "and no other"
 grep -q Traceback "$T/kill.out" && tail -4 "$T/kill.out" | sed 's/^/    /'
+
+# databases, locks and checkpoint: each shard's own under one header
+DBS=$("$BIN" pc databases 2>&1)
+ok "$(head -1 <<<"$DBS" | cut -f1,10)" "$(printf 'database\tstate')" "databases answers under its header"
+ok "$(awk -F'\t' '$1 == "postgres" {print $10}' <<<"$DBS")" "ok" "databases lists postgres once, ok"
+q "CREATE TABLE lk (id int PRIMARY KEY, v int)" >/dev/null
+q "INSERT INTO lk VALUES (1, 0)" >/dev/null
+"$PY" - "$P" "$BIN" <<'PY' > "$T/locks.out" 2>&1
+import subprocess, sys, threading, time, psycopg
+port, bin_ = int(sys.argv[1]), sys.argv[2]
+dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=postgres sslmode=disable"
+a = psycopg.connect(dsn + " application_name=holder")
+b = psycopg.connect(dsn + " application_name=waiter")
+a.execute("SELECT * FROM lk WHERE id = 1 FOR UPDATE").fetchall()
+t = threading.Thread(target=lambda: (b.execute("UPDATE lk SET v = 1 WHERE id = 1"), b.commit()))
+t.start()
+time.sleep(0.5)
+sessions = subprocess.run([bin_, "pc", "sessions"], capture_output=True, text=True).stdout
+ids = {ln.split("\t")[3]: ln.split("\t")[0] for ln in sessions.splitlines()[1:] if len(ln.split("\t")) > 3}
+for ln in subprocess.run([bin_, "pc", "locks"], capture_output=True, text=True).stdout.splitlines()[1:]:
+    f = ln.split("\t")
+    if f[2] == "row" and f[3] == "lk":
+        who = "holder" if f[1] == ids.get("holder") else "waiter" if f[1] == ids.get("waiter") else "?"
+        print("row", who, f[4], f[5], flush=True)
+a.commit()
+t.join(5)
+print("waiter done", not t.is_alive(), flush=True)
+PY
+ok "$(grep -c '^row holder ForUpdateLock granted$' "$T/locks.out")" "1" "locks shows the holder's FOR UPDATE row lock, granted"
+ok "$(grep -c '^row waiter ForNoKeyUpdateLock waiting$' "$T/locks.out")" "1" "and the UPDATE waiting for it, by its session"
+ok "$(sed -n 's/^waiter done //p' "$T/locks.out")" "True" "the waiter goes on once the holder commits"
+grep -q Traceback "$T/locks.out" && tail -4 "$T/locks.out" | sed 's/^/    /'
+c0=$(awk -F'\t' '$1 == "postgres" {print $9}' <<<"$("$BIN" pc databases)")
+"$BIN" pc checkpoint postgres
+ok "$?" "0" "checkpoint is answered"
+c1=$c0
+for i in $(seq 1 50); do
+    c1=$(awk -F'\t' '$1 == "postgres" {print $9}' <<<"$("$BIN" pc databases)")
+    [ "${c1:-0}" -gt "${c0:-0}" ] && break; sleep 0.1
+done
+ok "$([ "${c1:-0}" -gt "${c0:-0}" ] && echo yes || echo "no ($c0 -> $c1)")" "yes" "checkpoint runs one on postgres"
 
 STATS=$("$BIN" stats pc 2>&1)
 for f in clients signed_in queries kills; do

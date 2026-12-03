@@ -28150,6 +28150,26 @@ p99, rows and errors.
 .BI "socketley " name " slow"
 The last hundred statements over
 .BR \-\-slow .
+.TP
+.BI "socketley " name " databases"
+Each database: the shard that owns it, its sessions, its page file's bytes,
+the bytes of its pages in the cache and of those not yet written, its WAL's
+end, its commits and checkpoints, and whether it is ok, read\-only (the disk
+full) or broken.
+.TP
+.BI "socketley " name " locks"
+Every lock held or waited for, as pg_locks has them: the database, the
+session as
+.B sessions
+numbers it, row, table or advisory, the table, the mode and whether it is
+granted or waiting.
+.TP
+.BI "socketley " name " checkpoint \fR[\fIdatabase\fR]"
+Starts a checkpoint of every database, or of the one named;
+.B CHECKPOINT
+through
+.B query
+waits for it.
 .PP
 The common flags
 .BR \-\-bind ,
