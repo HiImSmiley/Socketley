@@ -36760,10 +36760,17 @@ A view is read\-only: INSERT, UPDATE and DELETE through it are refused with
 42809, where Postgres writes through a simple view to its table.
 .IP \(bu 2
 Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE
-KEYS and RETURNING clauses; JSON_ARRAY of a query is refused with 0A000, and the
-queries (JSON_QUERY, JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates
-(JSON_OBJECTAGG, JSON_ARRAYAGG) are a syntax error; the jsonb operators,
-jsonb_path_query and json_agg do the same work.
+KEYS and RETURNING clauses, JSON_ARRAY of a query too; the queries (JSON_QUERY,
+JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates (JSON_OBJECTAGG,
+JSON_ARRAYAGG) are a syntax error, and the jsonpath type with its functions
+(jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators is not
+there (42704, 42883); the jsonb operators and json_agg do the same work.
+.IP \(bu 2
+CREATE FUNCTION and CREATE PROCEDURE, in SQL and PL/pgSQL alike, are a syntax
+error; a trigger language comes later.
+.IP \(bu 2
+A regular expression (~, regexp_replace ...) is matched in linear time, without
+back-references (\\1): one is refused with 2201B.
 .IP \(bu 2
 Range and multirange types (int4range, tstzrange ...), bit and varbit, timetz,
 tsvector and CREATE DOMAIN are not types here: their names are 42704 and CREATE
@@ -36771,8 +36778,10 @@ DOMAIN a syntax error.
 int[][] names the same type as int[], as in Postgres: an array type does not fix
 its number of dimensions.
 .IP \(bu 2
-Text compares byte by byte (the C collation); CREATE COLLATION is refused with
-0A000, since ICU collations, case\-insensitive ones among them, come later.
+Text compares byte by byte (the C collation); a column or an expression takes
+COLLATE "C", "POSIX" or "default", any other collation is 42704, and CREATE
+COLLATION is refused with 0A000, since ICU collations, case\-insensitive ones
+among them, come later.
 .IP \(bu 2
 A cursor's rows are made at DECLARE, as Postgres' snapshot fixes them, and held
 in memory, up to 256 MiB per session; past it the DECLARE ends with 54000.
