@@ -109,6 +109,24 @@ public:
     // than its snapshot means a concurrent commit changed it (40001 under REPEATABLE READ, re-read under READ COMMITTED).
     virtual step newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready) = 0;
 
+    // A row of a commit in the log but not yet durable and published, which a writer holding the lock its committer
+    // gave up at the log (early lock release) reads instead of the published state; `lsn` is the bundle's.
+    struct pending_row
+    {
+        std::string_view key;
+        const std::optional<std::string>* row{nullptr};
+        uint64_t commit_ts{0}, lsn{0};
+    };
+    // The pending rows of `t` under `prefix` (exactly `prefix` when `exact`), in key order, until `each` answers false.
+    virtual void pending(tree_id, std::string_view /*prefix*/, bool /*exact*/,
+                         const std::function<bool(const pending_row&)>& /*each*/)
+    {
+    }
+    // Whether a commit's rows are pending() once commit() returned without answering, so its locks may go then.
+    virtual bool pending_at_log() const { return false; }
+    // `then(ok)` once the log is durable through `lsn` (at once where it is).
+    virtual void when_durable(uint64_t /*lsn*/, std::function<void(bool)> then) { then(true); }
+
     // ── writing ──────────────────────────────────────────────────────────────
     // A new tree's number, made durable with the commit that creates it.
     virtual tree_id new_tree() = 0;

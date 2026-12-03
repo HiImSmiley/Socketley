@@ -60,6 +60,9 @@ public:
 
     uint64_t end() const { return m_end; }
     uint64_t durable() const { return m_durable; }
+    // Syncs the log ran and the microseconds they took together, so a commit's wait shows its share of the disk.
+    uint64_t syncs() const { return m_syncs; }
+    uint64_t sync_us() const { return m_sync_us; }
     bool broken() const { return m_broken; }
     // What broke it, for the log.
     const std::string& error() const { return m_error; }
@@ -81,6 +84,7 @@ private:
     uint64_t m_flushed{0};    // the LSN the file holds, which a sync begun now covers
     uint64_t m_durable{0};
     uint64_t m_gen{0};
+    uint64_t m_syncs{0}, m_sync_us{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};   // a sync in flight outlives a dropped database's log
     bool m_lazy{false}, m_broken{false};
     std::string m_error;

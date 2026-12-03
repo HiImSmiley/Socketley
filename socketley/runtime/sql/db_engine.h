@@ -105,6 +105,7 @@ public:
 
     disk_store& store() { return *m_store; }
     lock_manager& locks() { return *m_locks; }
+    const lock_manager* locks_if() const { return m_locks.get(); }
     txn_manager& txns() { return *m_txns; }
     catalog& cat() { return *m_catalog; }
     // Sequences' and row ids' blocks, shared by every session of the process.

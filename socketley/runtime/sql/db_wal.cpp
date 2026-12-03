@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -117,6 +118,12 @@ bool write_all(int fd, const char* p, size_t n, uint64_t at)
         at += static_cast<uint64_t>(w);
     }
     return true;
+}
+
+uint64_t now_us()
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
 bool sync_dir(const std::string& dir)
@@ -350,9 +357,12 @@ void wal::start_sync(std::function<void(bool)> done)
         done(ok);
         return;
     }
-    if (!m_io->sync(m_fd, true, [this, upto, gen, done, alive = std::weak_ptr<bool>(m_alive)](int64_t res) {
+    const uint64_t t0 = now_us();
+    if (!m_io->sync(m_fd, true, [this, upto, gen, done, t0, alive = std::weak_ptr<bool>(m_alive)](int64_t res) {
             if (!alive.lock())
                 return;
+            ++m_syncs;
+            m_sync_us += now_us() - t0;
             // A segment since rotated was synced whole before the next one began: what this sync covers is durable.
             if (gen != m_gen)
                 return done(true);

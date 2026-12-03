@@ -75,3 +75,24 @@ TEST_CASE("two readers of one version, unpinned in any order")
     v.unpin(b);   // once too often: nothing
     CHECK(v.pins() == 0);
 }
+
+TEST_CASE("a young page, made after every checkpoint begun, waits for the readers alone, and a checkpoint lists it")
+{
+    db::versions v(at(1));
+    v.publish(at(2), {10}, {20, 21});      // version 2 replaced page 10 (on the disk's path) and young pages 20, 21
+    CHECK(v.retained_pages() == 3);
+    CHECK(collected(v) == std::vector<db::page_no>{20, 21});   // no checkpoint needed for them
+    const uint64_t r = v.pin();            // a reader at version 2
+    v.publish(at(3), {}, {22});            // version 3 replaced young page 22, which the reader may read
+    CHECK(collected(v).empty());
+    std::vector<db::page_no> held;
+    v.held_upto(3, held);
+    std::sort(held.begin(), held.end());
+    CHECK(held == std::vector<db::page_no>{10, 22});   // free after a restart: the control lists both
+    CHECK(v.snapshot_pages() == 1);        // page 10 waits for the checkpoint, page 22 for the reader
+    v.unpin(r);
+    CHECK(collected(v) == std::vector<db::page_no>{22});
+    v.checkpointed(2);
+    CHECK(collected(v) == std::vector<db::page_no>{10});
+    CHECK(v.retained_pages() == 0);
+}

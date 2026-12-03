@@ -511,3 +511,70 @@ TEST_CASE("page 0 is never a page of a tree, so a chain whose next page it would
         CHECK(got.at(key(round)) == row);
     }
 }
+
+TEST_CASE("a page the running checkpoint reaches is not reused while it runs, though no checkpoint was durable before")
+{
+    // Pages made since the last durable checkpoint and replaced are freed without one (never written), except those
+    // the checkpoint under way writes: reused meanwhile, it would write another page's bytes where its root points.
+    struct rig : io_handler
+    {
+        event_loop loop{64};
+        std::unique_ptr<socketley::file_io> io;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (req && socketley::file_io::owns_type(req->type))
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir d;
+    auto s = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = d.path;
+    o.cache_bytes = 256u << 20;
+    o.checkpoint_bytes = 1ull << 40;
+    o.checkpoint_dirty_share = 0;
+    // Answers without the disk: each commit is applied and published inside the call, between the checkpoint's writes.
+    o.sync_each_commit = false;
+    std::string why;
+    REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
+    const db::tree_id t = s->new_tree();
+    std::map<std::string, std::string> want;
+    {
+        db::commit c;
+        c.created = {t};
+        for (int i = 0; i < 20000; ++i)
+        {
+            c.changes.push_back({t, key(i), std::string(400, 'a')});
+            want[key(i)] = std::string(400, 'a');
+        }
+        REQUIRE(commit(*s, std::move(c)));
+    }
+    bool written = false, ok = false;
+    s->checkpoint([&](bool r2) {
+        ok = r2;
+        written = true;
+    });
+    // Every other row rewritten twice while the checkpoint's writes wait in the ring: the second rewrite takes the
+    // pages the first one freed, when it frees them.  The rows left alone come from the checkpoint's pages alone.
+    for (const char v : {'b', 'c'})
+    {
+        db::commit c;
+        for (int i = 0; i < 20000; i += 2)
+        {
+            c.changes.push_back({t, key(i), std::string(300, v)});
+            want[key(i)] = std::string(300, v);
+        }
+        REQUIRE(commit(*s, std::move(c)));
+    }
+    for (int i = 0; i < 20000 && !written; ++i)
+        r.loop.poll_completions(1);
+    REQUIRE(written);
+    REQUIRE(ok);
+    // The process dies after the checkpoint: recovery starts from its root and replays the two rewrites.
+    s.reset();
+    auto back = open_store(d.path);
+    CHECK(scan(*back, back->latest(), t) == want);
+}

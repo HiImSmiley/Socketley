@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <set>
 #include <memory>
 #include <optional>
 #include <string>
@@ -236,7 +237,8 @@ private:
     // The checks one after the other; done gets the first error, or none after the last (not called once the txn is gone).
     void run_checks(std::vector<deferred_check> checks, std::function<void(db_error)> done);
     void recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
-                      size_t count, std::function<void(db_error)> done);
+                      size_t count, std::shared_ptr<std::set<std::string, std::less<>>> skip,
+                      std::function<void(db_error)> done);
 
     // An error that ends what the transaction may do; returned to the step that met it.
     db_error fail(std::string sqlstate, std::string message);
@@ -255,7 +257,13 @@ private:
     void check_row(tree_id t, std::string key, std::function<void(lock_outcome)> done);
     void read_at(snapshot& s, tree_id t, std::string key, std::function<void(step, std::string)> done);
     void unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
-                     std::function<void(db_error)> done, bool probe);
+                     std::shared_ptr<std::set<std::string, std::less<>>> skip, std::function<void(db_error)> done,
+                     bool probe);
+    // The row a commit still on its way to the disk left under `key`, if one is: read under the lock it gave up at
+    // the log, and remembered, so this transaction's end is answered only once that commit is durable.
+    bool pending_row(tree_id t, std::string_view key, std::optional<std::string>& row);
+    // The pending keys under `prefix`, each with whether a row stands there.
+    std::shared_ptr<std::set<std::string, std::less<>>> pending_under(tree_id t, std::string_view prefix, size_t& live);
     void commit_now(std::function<void(db_error, uint64_t)> done);
     db_error lock_error(lock_status st, bool row);
     // Ends the transaction from outside (72000): its snapshot goes at once, it cannot come back.
@@ -270,6 +278,7 @@ private:
     db_error m_unreported;
     mutable db_error m_read_error;
     uint64_t m_snap_gen{0};   // a mirror: the catalog generation of m_snap
+    uint64_t m_depends_lsn{0};   // the newest bundle not yet durable whose rows this transaction read under a lock
     snapshot m_snap;
     std::vector<layer> m_layers;
     uint64_t m_bytes{0};

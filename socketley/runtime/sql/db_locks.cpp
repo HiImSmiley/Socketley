@@ -1,12 +1,19 @@
 #include "db_locks.h"
 
 #include <algorithm>
+#include <chrono>
 
 namespace socketley::sql::db
 {
 
 namespace
 {
+
+uint64_t now_us()
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
 
 // For each mode, the modes it conflicts with, as one bit per mode (Postgres' tables 13.2, 13.3; advisory: share and
 // exclusive).
@@ -164,8 +171,9 @@ lock_status lock_manager::acquire(const lock_request& r, done_fn done)
             return lock_status::deadlock;
         }
     }
-    t.waiters.push_back({r.owner, r.mode, r.session, r.level, r.deadline_ms, std::move(done)});
+    t.waiters.push_back({r.owner, r.mode, r.session, r.level, r.deadline_ms, std::move(done), now_us()});
     m_waiting[r.owner] = name;
+    ++m_waits;
     return lock_status::waiting;
 }
 
@@ -195,6 +203,7 @@ void lock_manager::advance(const std::string& name, std::vector<std::pair<done_f
             continue;
         }
         grant(t, w.owner, w.mode, w.session, w.level);
+        m_wait_us += now_us() - w.since_us;
         m_waiting.erase(w.owner);
         wake.emplace_back(std::move(w.done), lock_status::granted);
         t.waiters.erase(t.waiters.begin() + static_cast<std::ptrdiff_t>(i));

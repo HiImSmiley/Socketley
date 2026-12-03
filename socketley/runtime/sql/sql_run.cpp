@@ -1656,13 +1656,26 @@ std::string sql_run::stats() const
     // The database's own state: what the cache holds and what is on its way, so a wait shows what it waits on.
     // Summed over the databases (socketley_global's own engine among them).
     uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
-             hits = 0, plans = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0;
+             hits = 0, plans = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0, lock_wait_us = 0;
+    db::disk_store::timing ct{};
     std::string broken;
     each_engine([&](db::db_engine& e) {
+        if (const db::lock_manager* lm = e.locks_if())
+        {
+            lock_waits += lm->waits();
+            lock_wait_us += lm->wait_us();
+        }
         const db::disk_store* st = e.store_if();
         // A mirror's pages are the owner's, counted there.
         if (!st || st->mirror())
             return;
+        const db::disk_store::timing t = st->commit_timing();
+        ct.bundles += t.bundles;
+        ct.log_to_durable_us += t.log_to_durable_us;
+        ct.log_to_answer_us += t.log_to_answer_us;
+        ct.apply_waits += t.apply_waits;
+        ct.syncs += t.syncs;
+        ct.sync_us += t.sync_us;
         cached += st->pool().resident();
         dirty += st->pool().dirty_count();
         reads += st->pool().reads();
@@ -1687,6 +1700,14 @@ std::string sql_run::stats() const
         line(o, "db_page_reads_waiting", reads_waiting);
         line(o, "db_commits", commits);
         line(o, "db_syncs", m_fio.syncs());
+        line(o, "db_bundles", ct.bundles);
+        line(o, "db_log_to_durable_us", ct.log_to_durable_us);
+        line(o, "db_log_to_answer_us", ct.log_to_answer_us);
+        line(o, "db_apply_waits", ct.apply_waits);
+        line(o, "db_wal_syncs", ct.syncs);
+        line(o, "db_wal_sync_us", ct.sync_us);
+        line(o, "db_lock_waits", lock_waits);
+        line(o, "db_lock_wait_us", lock_wait_us);
         line(o, "db_checkpoints", checkpoints);
         line(o, "db_auto_analyzes", analyzes);
         line(o, "db_plan_cache_hits", hits);

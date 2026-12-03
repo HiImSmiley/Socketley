@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <map>
 #include <optional>
@@ -15,6 +16,15 @@
 
 namespace socketley::sql::db
 {
+
+namespace
+{
+uint64_t now_us()
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+}   // namespace
 
 namespace
 {
@@ -357,8 +367,17 @@ void disk_store::collect()
         return;
     std::vector<page_no> freed;
     m_versions->collect(freed, m_shared ? m_shared->oldest_pin() : 0);
-    if (!freed.empty())
-        m_pool->release(freed);
+    release_pages(freed);
+}
+
+void disk_store::release_pages(const std::vector<page_no>& freed)
+{
+    if (freed.empty())
+        return;
+    // A young page freed is no longer made since the checkpoint: the control lists it as free once, from the pool.
+    for (const page_no p : freed)
+        m_born.erase(p);
+    m_pool->release(freed);
 }
 
 void disk_store::close()
@@ -382,8 +401,7 @@ void disk_store::release(uint64_t epoch)
     m_versions->unpin(epoch);
     std::vector<page_no> freed;
     m_versions->collect(freed, m_shared ? m_shared->oldest_pin() : 0);
-    if (!freed.empty())
-        m_pool->release(freed);
+    release_pages(freed);
 }
 
 snapshot disk_store::latest()
@@ -466,7 +484,7 @@ step disk_store::newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts,
         return step::error;   // a writer's question, which no mirror is asked
     if (const auto it = m_inflight.find(inflight_key(t, key)); it != m_inflight.end())
     {
-        commit_ts = it->second;
+        commit_ts = it->second.commit_ts;
         return step::row;
     }
     const root& at = m_versions->current();
@@ -506,6 +524,16 @@ void disk_store::note_born(page_no p, uint64_t version)
 bool disk_store::apply_bundle(const root& base, const std::vector<db::commit>& commits, const std::vector<uint64_t>& ts,
                               uint64_t lsn, root& out, std::vector<page_no>& missing, std::string& why)
 {
+    std::vector<const db::commit*> each;
+    for (const db::commit& c : commits)
+        each.push_back(&c);
+    return apply_bundle(base, each, ts, lsn, out, missing, why);
+}
+
+bool disk_store::apply_bundle(const root& base, const std::vector<const db::commit*>& commits,
+                              const std::vector<uint64_t>& ts, uint64_t lsn, root& out, std::vector<page_no>& missing,
+                              std::string& why)
+{
     // Every tree's changes in key order, a later commit's change of a key winning over an earlier one's.
     struct one
     {
@@ -516,10 +544,10 @@ bool disk_store::apply_bundle(const root& base, const std::vector<db::commit>& c
     std::set<tree_id> created, dropped;
     for (size_t i = 0; i < commits.size(); ++i)
     {
-        for (const change& x : commits[i].changes)
+        for (const change& x : commits[i]->changes)
             by_tree[x.tree][x.key] = one{x.row, ts[i]};
-        created.insert(commits[i].created.begin(), commits[i].created.end());
-        dropped.insert(commits[i].dropped.begin(), commits[i].dropped.end());
+        created.insert(commits[i]->created.begin(), commits[i]->created.end());
+        dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
     }
     for (const tree_id t : dropped)
         if (t != catalog_tree)
@@ -647,16 +675,17 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
         t = m_next_ts++;
     std::string why;
     j->lsn = m_wal.append(encode_bundle(commits, j->ts.front(), m_next_tree), why);
+    j->logged_us = now_us();
     if (!j->lsn)
     {
         m_broken = why;
         done(false, {});
         return;
     }
-    for (size_t i = 0; i < commits.size(); ++i)
-        for (const change& x : commits[i].changes)
-            m_inflight[inflight_key(x.tree, x.key)] = j->ts[i];
     j->commits = std::move(commits);
+    for (size_t i = 0; i < j->commits.size(); ++i)
+        for (const change& x : j->commits[i].changes)
+            m_inflight[inflight_key(x.tree, x.key)] = inflight{j->ts[i], j->lsn, &x.row};
     j->done = std::move(done);
     m_jobs.push_back(j);
     if (!m_opts.sync_each_commit)
@@ -671,9 +700,30 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
                 return;
             }
             j->durable = true;
+            m_log_to_durable_us += now_us() - j->logged_us;
             pump();
         });
     pump();
+}
+
+void disk_store::pending(tree_id t, std::string_view prefix, bool exact,
+                         const std::function<bool(const pending_row&)>& each)
+{
+    const std::string from = inflight_key(t, prefix);
+    for (auto it = m_inflight.lower_bound(from); it != m_inflight.end(); ++it)
+    {
+        if (exact ? it->first.size() != from.size() || it->first != from : !it->first.starts_with(from))
+            break;
+        if (!each(pending_row{std::string_view(it->first).substr(4), it->second.row, it->second.commit_ts, it->second.lsn}))
+            break;
+    }
+}
+
+void disk_store::when_durable(uint64_t lsn, std::function<void(bool)> then)
+{
+    if (!m_opts.sync_each_commit || !m_broken.empty() || m_wal.durable() >= lsn)
+        return then(m_broken.empty());
+    m_wal.when_durable(std::move(then));
 }
 
 void disk_store::fail_all(const std::string& why)
@@ -689,29 +739,51 @@ void disk_store::fail_all(const std::string& why)
 
 void disk_store::pump()
 {
-    // Applied in log order, each on the one before it; brought in first where pages are missing.
-    for (size_t i = 0; i < m_jobs.size(); ++i)
+    // The bundles on the disk and not yet applied, applied together in log order on the state before them, as one
+    // version: a page the batch changes many times is made once (a hot row's leaf and every root above it).
+    size_t first = 0, last = 0;
+    while (first < m_jobs.size() && m_jobs[first]->applied)
+        ++first;
+    for (last = first; last < m_jobs.size() && m_jobs[last]->durable; ++last) {}
+    // A bundle alone is applied at once, while its sync runs (one client waits for nothing else).
+    if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied)
+        last = 1;
+    if (first < last)
     {
-        auto& j = m_jobs[i];
-        if (j->applied)
-            continue;
+        std::vector<const db::commit*> commits;
+        std::vector<uint64_t> ts;
+        for (size_t i = first; i < last; ++i)
+            for (size_t k = 0; k < m_jobs[i]->commits.size(); ++k)
+            {
+                commits.push_back(&m_jobs[i]->commits[k]);
+                ts.push_back(m_jobs[i]->ts[k]);
+            }
+        auto& j = m_jobs[last - 1];
         root out;
         std::vector<page_no> missing;
         std::string why;
-        if (!apply_bundle(m_working, j->commits, j->ts, j->lsn, out, missing, why))
+        if (!apply_bundle(m_working, commits, ts, j->lsn, out, missing, why))
         {
             if (!why.empty())
             {
                 fail_all(why);
                 return;
             }
+            if (!j->waited)
+                ++m_apply_waits;
+            j->waited = true;
             auto left = std::make_shared<size_t>(missing.size());
             for (const page_no p : missing)
                 bring(p, [this, left] {
                     if (--*left == 0)
                         pump();
                 });
-            break;
+            return;
+        }
+        for (size_t i = first; i + 1 < last; ++i)
+        {
+            m_jobs[i]->applied = true;
+            m_jobs[i]->merged = true;
         }
         j->applied = true;
         j->after = out;
@@ -727,7 +799,19 @@ void disk_store::pump()
     {
         auto j = m_jobs.front();
         m_jobs.pop_front();
-        m_versions->publish(j->after, std::move(j->replaced));
+        // A page made after the last checkpoint and the running one is on no disk's path: it waits for readers alone
+        // -- where no other shard reads the pages, whose frames and file reads (8.3a) assume the checkpoint's delay.
+        std::vector<page_no> young;
+        std::erase_if(j->replaced, [&](page_no p) {
+            const auto b = m_born.find(p);
+            if (m_shared || b == m_born.end() || (m_ckpt_running && b->second <= m_ckpt_version))
+                return false;
+            young.push_back(p);
+            return true;
+        });
+        // A bundle applied with later ones is published with the last of them.
+        if (!j->merged)
+            m_versions->publish(j->after, std::move(j->replaced), std::move(young));
         // Another shard reads the catalog again when a bundle wrote its rows.
         for (const db::commit& cm : j->commits)
             if (std::any_of(cm.changes.begin(), cm.changes.end(), [](const change& x) { return x.tree == catalog_tree; }))
@@ -738,9 +822,11 @@ void disk_store::pump()
         for (size_t i = 0; i < j->commits.size(); ++i)
             for (const change& x : j->commits[i].changes)
                 if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
-                    it != m_inflight.end() && it->second == j->ts[i])
+                    it != m_inflight.end() && it->second.commit_ts == j->ts[i])
                     m_inflight.erase(it);
         m_commits += j->commits.size();
+        ++m_bundles;
+        m_log_to_answer_us += now_us() - j->logged_us;
         answered.push_back(std::move(j));
     }
     if (!answered.empty())
@@ -777,7 +863,9 @@ void disk_store::tick()
     if (!m_ckpt_running && m_broken.empty() &&
         (m_wal.end() - m_ckpt_lsn > m_opts.checkpoint_bytes ||
          (m_opts.checkpoint_dirty_share &&
-          m_pool->dirty_count() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share)))
+          m_pool->dirty_count() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share) ||
+         // Copy-on-write makes pages for small commits too, and only a checkpoint frees the ones they replaced.
+         (m_opts.checkpoint_dirty_share && m_born.size() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share)))
         checkpoint([](bool) {});
 }
 
@@ -799,6 +887,7 @@ void disk_store::checkpoint(std::function<void(bool)> done)
     }
     // The published state now; what bundles add meanwhile is written too, harmlessly, at places it does not reach.
     const uint64_t version = m_versions->current_version();
+    m_ckpt_version = version;
     const root at = m_versions->current();
     auto pages = std::make_shared<std::vector<page_no>>(m_pool->dirty());
     auto left = std::make_shared<size_t>(pages->size() + 1);

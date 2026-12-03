@@ -23,8 +23,10 @@ public:
     const root& current() const { return m_current; }
     uint64_t current_version() const { return m_version; }
 
-    // A new state; `replaced` are the pages the bundle took out of the tree (they stay readable for older versions).
-    uint64_t publish(root r, std::vector<page_no> replaced);
+    // A new state; `replaced` are the pages the bundle took out of the tree (they stay readable for older versions),
+    // `young` those of them made after every checkpoint begun so far, which no checkpoint reaches: free once no older
+    // version is pinned, never written.
+    uint64_t publish(root r, std::vector<page_no> replaced, std::vector<page_no> young = {});
 
     // A reader of the current state; unpin with the version pin() answered.
     uint64_t pin();
@@ -59,7 +61,7 @@ private:
     std::map<uint64_t, uint32_t> m_pinned;   // version -> readers
     std::map<uint64_t, uint64_t> m_ts;       // version -> its commit_ts, while pinned
     size_t m_pin_count{0};
-    std::deque<batch> m_held;
+    std::deque<batch> m_held, m_young;
     uint64_t m_retained{0};
 };
 

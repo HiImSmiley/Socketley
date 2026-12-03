@@ -124,7 +124,7 @@ private:
     std::unordered_map<page_no, slot> m_map;
     std::vector<page_no> m_clock;      // the resident pages in the order the hand walks them
     size_t m_hand{0};
-    std::vector<page_no> m_free;       // free page numbers, the lowest taken last (a stack)
+    std::vector<page_no> m_free;       // free page numbers, a min-heap: the lowest taken first
     std::vector<page_no> m_replaced, m_fresh;
     uint32_t m_file_pages{0};          // pages the file may hold; a fresh page past them extends it
     size_t m_dirty{0};

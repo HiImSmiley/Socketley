@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -36,7 +37,7 @@ public:
         size_t cache_bytes{256u << 20};
         bool sync_each_commit{true};            // --fsync always; else the answers do not wait for the disk
         uint64_t checkpoint_bytes{64u << 20};   // log written since the last checkpoint that begins the next
-        size_t checkpoint_dirty_share{2};       // or dirty pages over 1/share of the frames; 0 for the log alone
+        size_t checkpoint_dirty_share{2};       // or dirty or newly made pages over 1/share of the frames; 0: the log alone
         uint32_t shared_frames{0};              // frames in shared memory other shards read the pages in, 0 for none
     };
 
@@ -59,6 +60,11 @@ public:
     step newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready) override;
     tree_id new_tree() override;
     void commit(std::vector<db::commit> commits, std::function<void(bool, std::vector<uint64_t>)> done) override;
+    void pending(tree_id t, std::string_view prefix, bool exact,
+                 const std::function<bool(const pending_row&)>& each) override;
+    // A commit() that returned without answering wrote its bundle to the log, its rows in m_inflight.
+    bool pending_at_log() const override { return !m_reader; }
+    void when_durable(uint64_t lsn, std::function<void(bool)> then) override;
     // Pages waiting only for the next checkpoint are not the version store: no snapshot ended would free them.
     uint64_t retained_bytes() const override { return m_versions ? m_versions->snapshot_pages() * page_size : 0; }
     uint64_t retained_bound() const override { return m_opts.cache_bytes / 4; }
@@ -76,6 +82,16 @@ public:
     const std::string& broken() const { return m_broken; }
     uint64_t commits() const { return m_commits; }
     uint64_t checkpoints() const { return m_checkpoints; }
+    // Where a commit's answer waits, summed in microseconds over its bundles: from the log to the disk, and to the
+    // answer (published, in log order); applies that waited for a page read; the log's syncs and their time.
+    struct timing
+    {
+        uint64_t bundles, log_to_durable_us, log_to_answer_us, apply_waits, syncs, sync_us;
+    };
+    timing commit_timing() const
+    {
+        return {m_bundles, m_log_to_durable_us, m_log_to_answer_us, m_apply_waits, m_wal.syncs(), m_wal.sync_us()};
+    }
     uint64_t wal_end() const { return m_wal.end(); }
     // What the database takes on the disk: the page file and the log a recovery would read.
     uint64_t bytes() const { return (m_pool ? uint64_t(m_pool->file_pages()) * page_size : 0) + (m_wal.end() - m_ckpt_lsn); }
@@ -102,7 +118,8 @@ private:
         std::vector<db::commit> commits;
         std::vector<uint64_t> ts;
         uint64_t lsn{0};
-        bool applied{false}, durable{false}, failed{false};
+        bool applied{false}, durable{false}, failed{false}, waited{false}, merged{false};
+        uint64_t logged_us{0};
         root after{};
         uint64_t version{0};
         std::vector<page_no> replaced;
@@ -115,7 +132,11 @@ private:
     // then), or false with `why` for a failure.
     bool apply_bundle(const root& base, const std::vector<db::commit>& commits, const std::vector<uint64_t>& ts,
                       uint64_t lsn, root& out, std::vector<page_no>& missing, std::string& why);
+    bool apply_bundle(const root& base, const std::vector<const db::commit*>& commits, const std::vector<uint64_t>& ts,
+                      uint64_t lsn, root& out, std::vector<page_no>& missing, std::string& why);
     void pump();
+    // Pages free to reuse given to the pool.
+    void release_pages(const std::vector<page_no>& freed);
     void fail_all(const std::string& why);
     // `p` brought in, then `then`; a page that does not read breaks the database.
     void bring(page_no p, std::function<void()> then);
@@ -142,15 +163,22 @@ private:
     std::deque<std::shared_ptr<job>> m_jobs;
     root m_working{};              // the newest applied state, published or not
     uint64_t m_next_version{2};    // the version the next applied bundle will publish as
-    // For newest_ts: the commit_ts of keys whose commits are on their way, by tree and key.
-    std::unordered_map<std::string, uint64_t> m_inflight;
+    // The rows of commits on their way, by tree and key, for newest_ts and pending(); each points into its job.
+    struct inflight
+    {
+        uint64_t commit_ts{0}, lsn{0};
+        const std::optional<std::string>* row{nullptr};
+    };
+    std::map<std::string, inflight, std::less<>> m_inflight;
     // Pages made since the last checkpoint and the version that made them, for the free list `control` records.
     std::unordered_map<page_no, uint64_t> m_born;
     uint64_t m_ckpt_lsn{0};
     bool m_ckpt_running{false};
+    uint64_t m_ckpt_version{0};   // the version the running checkpoint writes
     std::string m_broken;
     std::string m_row;             // the bytes a get() answered, valid until the next call
     uint64_t m_commits{0}, m_checkpoints{0};
+    uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

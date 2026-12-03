@@ -480,6 +480,26 @@ void txn::check_row(tree_id t, std::string key, std::function<void(lock_outcome)
         return;
     }
     const bool newer = ts > m_snap.at().commit_ts;
+    std::optional<std::string> in_flight;
+    const bool pend = newer && pending_row(t, key, in_flight);
+    if (pend)
+    {
+        lock_outcome out;
+        if (m_opt.level == isolation::repeatable_read)
+        {
+            out.k = lock_outcome::kind::error;
+            out.err = fail("40001", in_flight ? "could not serialize access due to concurrent update"
+                                              : "could not serialize access due to concurrent delete");
+        }
+        else if (in_flight)
+        {
+            out.k = lock_outcome::kind::changed;
+            out.row = std::move(*in_flight);
+        }
+        else
+            out.k = lock_outcome::kind::gone;
+        return done(std::move(out));
+    }
     if (newer && m_opt.level == isolation::repeatable_read)
     {
         // Whether the newer commit changed or deleted it decides the message, as in Postgres.
@@ -564,7 +584,10 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
             st = lock_status::canceled;
         if (st != lock_status::granted)
             return done(p->m_state == state::active ? p->lock_error(st, true) : p->usable());
-        // A committed row under the key, at the newest state, makes it a duplicate.
+        // A committed row under the key, at the newest state, makes it a duplicate: a pending one first.
+        std::optional<std::string> in_flight;
+        if (p->pending_row(t, key, in_flight))
+            return done(in_flight ? duplicate(*p, probe) : p->write(t, key, std::move(row)));
         auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
         p->read_at(*latest, t, key, [self, latest, t, key, row = std::move(row), done, probe, duplicate](step s, std::string) mutable {
             auto q = self.lock();
@@ -612,9 +635,14 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
             st = lock_status::canceled;
         if (st != lock_status::granted)
             return done(p->m_state == state::active ? p->lock_error(st, true) : p->usable());
+        size_t live = 0;
+        auto skip = p->pending_under(index, prefix, live);
+        if (live)
+            return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
+                              : p->fail("23505", "duplicate key value violates unique constraint"));
         auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
         std::shared_ptr<cursor> c = p->m_mgr.m_store.scan(*latest, index, prefix, false);
-        p->unique_scan(c, latest, index, prefix, std::move(done), probe);
+        p->unique_scan(c, latest, index, prefix, std::move(skip), std::move(done), probe);
     };
     auto shared = std::make_shared<decltype(after)>(std::move(after));
     const lock_status st = m_mgr.m_locks.acquire(request(lock_kind::row, index, prefix,
@@ -625,7 +653,8 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
 }
 
 void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
-                      std::function<void(db_error)> done, bool probe)
+                      std::shared_ptr<std::set<std::string, std::less<>>> skip, std::function<void(db_error)> done,
+                      bool probe)
 {
     for (;;)
     {
@@ -636,17 +665,17 @@ void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tr
         if (st == step::wait)
         {
             std::weak_ptr<txn> self = weak_from_this();
-            c->when_ready([self, c, s, index, prefix, done, probe]() mutable {
+            c->when_ready([self, c, s, index, prefix, skip, done, probe]() mutable {
                 if (auto p = self.lock())
-                    p->unique_scan(c, s, index, std::move(prefix), std::move(done), probe);
+                    p->unique_scan(c, s, index, std::move(prefix), std::move(skip), std::move(done), probe);
             });
             return;
         }
         if (st != step::row || !k.starts_with(prefix))
             return done({});
-        // A committed entry this transaction deleted is no duplicate.
+        // A committed entry this transaction deleted is no duplicate; a pending one was judged before.
         const auto* o = own(index, k);
-        if (o && !*o)
+        if ((o && !*o) || skip->count(k))
             continue;
         return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
                           : fail("23505", "duplicate key value violates unique constraint"));
@@ -883,13 +912,18 @@ void txn::recheck_unique(tree_id index, std::string prefix, std::function<void(d
         return done(db_error{"23505", "duplicate key value violates unique constraint"});
     if (created_here(index))
         return done({});
+    size_t live = 0;
+    auto skip = pending_under(index, prefix, live);
+    if (n + live > 1)
+        return done(db_error{"23505", "duplicate key value violates unique constraint"});
     auto latest = std::make_shared<snapshot>(m_mgr.m_store.latest());
     std::shared_ptr<cursor> c = m_mgr.m_store.scan(*latest, index, prefix, false);
-    recheck_scan(c, latest, index, std::move(prefix), n, std::move(done));
+    recheck_scan(c, latest, index, std::move(prefix), n + live, std::move(skip), std::move(done));
 }
 
 void txn::recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
-                       size_t count, std::function<void(db_error)> done)
+                       size_t count, std::shared_ptr<std::set<std::string, std::less<>>> skip,
+                       std::function<void(db_error)> done)
 {
     for (;;)
     {
@@ -899,16 +933,16 @@ void txn::recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, t
         if (st == step::wait)
         {
             std::weak_ptr<txn> self = weak_from_this();
-            c->when_ready([self, c, s, index, prefix, count, done]() mutable {
+            c->when_ready([self, c, s, index, prefix, count, skip, done]() mutable {
                 if (auto p = self.lock())
-                    p->recheck_scan(c, s, index, std::move(prefix), count, std::move(done));
+                    p->recheck_scan(c, s, index, std::move(prefix), count, std::move(skip), std::move(done));
             });
             return;
         }
         if (st != step::row || !k.starts_with(prefix))
             return done({});
-        // An entry this transaction wrote or deleted was counted with its own.
-        if (own(index, k))
+        // An entry this transaction wrote or deleted was counted with its own, a pending one before the scan.
+        if (own(index, k) || skip->count(k))
             continue;
         if (++count > 1)
             return done(db_error{"23505", "duplicate key value violates unique constraint"});
@@ -994,6 +1028,13 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     {
         m_state = state::committed;
         locks.release_transaction(session);
+        // What it read under a lock given up at the log is answered for once it is on the disk.
+        if (m_depends_lsn)
+            return m_mgr.m_store.when_durable(m_depends_lsn, [done](bool ok) {
+                if (ok)
+                    return done({}, 0);
+                done(err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space"), 0);
+            });
         return done({}, 0);
     }
     m_state = state::committing;
@@ -1001,17 +1042,51 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     txn_manager& mgr = m_mgr;
     std::vector<db::commit> one;
     one.push_back(std::move(c));
-    m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done](bool ok, std::vector<uint64_t> ts) {
-        // The locks go once the changes are applied, so a waiter sees them committed; also when the session left.
+    auto early = std::make_shared<bool>(false);
+    m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done, early](bool ok, std::vector<uint64_t> ts) {
         if (auto p = self.lock())
             p->m_state = ok ? state::committed : state::rolled_back;
-        locks.release_transaction(session);
+        if (!*early)
+            locks.release_transaction(session);
         if (ok)
             done({}, ts.empty() ? 0 : ts[0]);
         else
             done(err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space"), 0);
         mgr.enforce_bound();
     });
+    // In the log now (early lock release): a waiter reads these rows as pending, and its own answer, coming after
+    // this bundle in the log, waits for the disk as this one's does.  The answer here still waits for the disk.
+    if (auto p = self.lock(); p && p->m_state == state::committing && m_mgr.m_store.pending_at_log())
+    {
+        *early = true;
+        locks.release_transaction(session);
+    }
+}
+
+bool txn::pending_row(tree_id t, std::string_view key, std::optional<std::string>& row)
+{
+    bool found = false;
+    m_mgr.m_store.pending(t, key, true, [&](const store::pending_row& r) {
+        row = *r.row;
+        m_depends_lsn = std::max(m_depends_lsn, r.lsn);
+        found = true;
+        return false;
+    });
+    return found;
+}
+
+std::shared_ptr<std::set<std::string, std::less<>>> txn::pending_under(tree_id t, std::string_view prefix, size_t& live)
+{
+    auto keys = std::make_shared<std::set<std::string, std::less<>>>();
+    m_mgr.m_store.pending(t, prefix, false, [&](const store::pending_row& r) {
+        keys->emplace(r.key);
+        m_depends_lsn = std::max(m_depends_lsn, r.lsn);
+        // An entry this transaction wrote or deleted since is its own, counted with its own.
+        if (r.row->has_value() && !own(t, r.key))
+            ++live;
+        return true;
+    });
+    return keys;
 }
 
 void txn::rollback()

@@ -71,6 +71,10 @@ if phase == "setup":
     c.execute("CREATE TABLE ticket (id int PRIMARY KEY, n bigint NOT NULL)")
     c.execute("INSERT INTO ticket VALUES (1, 0)")
     c.execute("CREATE SEQUENCE s")
+    # A connection on each shard asks for its mirror: the first is handed to the owner while the mirror opens.
+    for _ in range(24):
+        connect().execute("SELECT 1").fetchone()
+    time.sleep(0.5)
     say("setup", one(c, "SELECT count(*) FROM acct"))
 
 elif phase == "torn":

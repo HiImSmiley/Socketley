@@ -33,9 +33,9 @@ bool buffer_pool::open(const std::string& path, uint32_t pages, std::vector<page
     m_path = path;
     m_io = io;
     m_file_pages = pages;
-    // Taken from the back: the lowest numbers first, so the file stays short.
-    std::sort(free.begin(), free.end(), std::greater<>());
+    // A min-heap: the lowest numbers first, so the file stays short.
     m_free = std::move(free);
+    std::make_heap(m_free.begin(), m_free.end(), std::greater<>());
     return true;
 }
 
@@ -75,6 +75,7 @@ char* buffer_pool::fresh(page_no& p)
     {
         if (!m_free.empty())
         {
+            std::pop_heap(m_free.begin(), m_free.end(), std::greater<>());
             p = m_free.back();
             m_free.pop_back();
         }
@@ -166,8 +167,8 @@ void buffer_pool::release(const std::vector<page_no>& pages)
             m_map.erase(it);
         }
         m_free.push_back(p);
+        std::push_heap(m_free.begin(), m_free.end(), std::greater<>());
     }
-    std::sort(m_free.begin(), m_free.end(), std::greater<>());
 }
 
 bool buffer_pool::read_now(page_no p, std::string& why)

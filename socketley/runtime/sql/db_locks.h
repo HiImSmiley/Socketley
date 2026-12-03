@@ -89,6 +89,9 @@ public:
     bool waiting(uint64_t owner) const { return m_waiting.contains(owner); }
     size_t waiters() const { return m_waiting.size(); }
     size_t targets() const { return m_targets.size(); }
+    // Waits begun, and the microseconds the granted ones waited together.
+    uint64_t waits() const { return m_waits; }
+    uint64_t wait_us() const { return m_wait_us; }
     // The earliest deadline of any wait, 0 for none (for the owner's timer).
     uint64_t next_deadline() const;
 
@@ -122,6 +125,7 @@ private:
         uint32_t level;
         uint64_t deadline;
         done_fn done;
+        uint64_t since_us{0};
     };
     struct target
     {
@@ -146,6 +150,7 @@ private:
 
     std::unordered_map<std::string, target> m_targets;
     std::unordered_map<uint64_t, std::vector<std::string>> m_owned;   // the targets an owner holds a lock on
+    uint64_t m_waits{0}, m_wait_us{0};
     std::unordered_map<uint64_t, std::string> m_waiting;              // the target an owner waits for
 };
 

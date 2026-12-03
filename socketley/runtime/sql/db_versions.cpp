@@ -5,7 +5,7 @@ namespace socketley::sql::db
 
 versions::versions(root start) : m_current(start) {}
 
-uint64_t versions::publish(root r, std::vector<page_no> replaced)
+uint64_t versions::publish(root r, std::vector<page_no> replaced, std::vector<page_no> young)
 {
     m_current = r;
     ++m_version;
@@ -13,6 +13,11 @@ uint64_t versions::publish(root r, std::vector<page_no> replaced)
     {
         m_retained += replaced.size();
         m_held.push_back({m_version, std::move(replaced)});
+    }
+    if (!young.empty())
+    {
+        m_retained += young.size();
+        m_young.push_back({m_version, std::move(young)});
     }
     return m_version;
 }
@@ -59,6 +64,13 @@ void versions::collect(std::vector<page_no>& out, uint64_t remote)
     // A page replaced at version V is read by versions before V alone: free once none of them is pinned and the
     // durable checkpoint is at V or later.
     const uint64_t oldest = std::min(m_pinned.empty() ? UINT64_MAX : m_pinned.begin()->first, remote ? remote : UINT64_MAX);
+    while (!m_young.empty() && m_young.front().version <= oldest)
+    {
+        const batch& b = m_young.front();
+        out.insert(out.end(), b.pages.begin(), b.pages.end());
+        m_retained -= b.pages.size();
+        m_young.pop_front();
+    }
     while (!m_held.empty())
     {
         const batch& b = m_held.front();
@@ -83,17 +95,21 @@ uint64_t versions::snapshot_pages() const
         if (b.version > oldest)
             n += b.pages.size();
     }
+    for (const batch& b : m_young)
+        if (b.version > oldest)
+            n += b.pages.size();
     return n;
 }
 
 void versions::held_upto(uint64_t version, std::vector<page_no>& out) const
 {
-    for (const batch& b : m_held)
-    {
-        if (b.version > version)
-            break;
-        out.insert(out.end(), b.pages.begin(), b.pages.end());
-    }
+    for (const auto* q : {&m_held, &m_young})
+        for (const batch& b : *q)
+        {
+            if (b.version > version)
+                break;
+            out.insert(out.end(), b.pages.begin(), b.pages.end());
+        }
 }
 
 }   // namespace socketley::sql::db
