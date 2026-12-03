@@ -1510,6 +1510,17 @@ system_context db_session::system() const
     cx.who = std::move(p);
     cx.rule = [this, cat](const std::shared_ptr<const relation_desc>& rel, const std::string& sql, bool pretty,
                           bool domain_value) { return rule_of(rel, sql, std::nullopt, pretty, domain_value, cat); };
+    cx.expr_type = [this, cat](const std::shared_ptr<const relation_desc>& rel,
+                               const std::string& sql) -> std::optional<type_oid> {
+        bind_context bcx = binding(*cat);
+        if (const schema_desc* sc = cat->schema(rel->schema))
+            bcx.search_path.insert(bcx.search_path.begin(), sc->name);
+        bound::expr_ptr b;
+        bind_error be;
+        if (!bind_expression(sql, rel, bcx, std::nullopt, b, be, expression_kind::check))
+            return std::nullopt;
+        return b->type.oid;
+    };
     cx.cursors = [this] {
         std::vector<cursor_activity> out;
         for (const auto& [name, c] : m_cursors)

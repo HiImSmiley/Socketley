@@ -1420,9 +1420,14 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 {
                     const column_desc* c = key[k] > 0 ? &r->columns[static_cast<size_t>(key[k] - 1)] : nullptr;
                     coll.push_back(c && texty(c->type.oid) ? 100 : 0);
-                    cls.push_back(c && k < x.columns.size()
-                                      ? opclass_of(cat, k < x.opclass.size() ? x.opclass[k] : std::string(), c->type.oid)
-                                      : 0);
+                    const std::string named = k < x.opclass.size() ? x.opclass[k] : std::string();
+                    std::optional<type_oid> et;
+                    if (!c && k < x.columns.size() && k < x.exprs.size() && cx.expr_type)
+                        et = cx.expr_type(r, x.exprs[k]);
+                    cls.push_back(k >= x.columns.size() ? 0
+                                  : c                   ? opclass_of(cat, named, c->type.oid)
+                                  : et                  ? opclass_of(cat, named, *et)
+                                                        : 0);
                     const bool desc = k < x.desc.size() && x.desc[k];
                     opt.push_back(static_cast<int16_t>((desc ? 1 : 0) |
                                                        ((k < x.nulls_first.size() ? x.nulls_first[k] : desc) ? 2 : 0)));

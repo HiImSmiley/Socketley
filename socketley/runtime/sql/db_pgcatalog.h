@@ -56,6 +56,9 @@ struct system_context
     std::function<std::optional<std::string>(const std::shared_ptr<const relation_desc>& rel, const std::string& sql,
                                              bool pretty, bool domain_value)>
         rule;
+    // The type of a stored expression of `rel` (an index expression's, for its operator class), none where it binds not.
+    std::function<std::optional<type_oid>(const std::shared_ptr<const relation_desc>& rel, const std::string& sql)>
+        expr_type;
 };
 
 using system_row = std::vector<std::optional<std::string>>;
