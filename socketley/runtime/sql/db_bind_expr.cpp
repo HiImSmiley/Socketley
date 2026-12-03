@@ -512,8 +512,8 @@ bool binder::unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> s
         const type_info* a = type_of(pick.oid);
         const type_info* b = type_of(e->type.oid);
         if (a && b && a->cat != b->cat)
-            return fail("42804", std::string(what) + " types " + std::string(a->name) + " and " +
-                                     std::string(b->name) + " cannot be matched", e->loc ? e->loc : loc);
+            return fail("42804", std::string(what) + " types " + format_type(pick.oid, -1) + " and " +
+                                     format_type(e->type.oid, -1) + " cannot be matched", e->loc ? e->loc : loc);
         if (can_coerce(pick.oid, e->type.oid, cast_context::implicit) &&
             !(a && a->preferred && !can_coerce(e->type.oid, pick.oid, cast_context::implicit)))
         {
@@ -521,8 +521,8 @@ bool binder::unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> s
                 pick = e->type;
         }
         else if (!can_coerce(e->type.oid, pick.oid, cast_context::implicit))
-            return fail("42804", std::string(what) + " types " + (a ? std::string(a->name) : "?") + " and " +
-                                     (b ? std::string(b->name) : "?") + " cannot be matched", e->loc ? e->loc : loc);
+            return fail("42804", std::string(what) + " types " + format_type(pick.oid, -1) + " and " +
+                                     format_type(e->type.oid, -1) + " cannot be matched", e->loc ? e->loc : loc);
     }
     if (pick.oid == types::unknown)
         pick = {types::text, -1};

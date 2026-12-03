@@ -121,6 +121,7 @@ public:
     // The WITH RECURSIVE queries whose recursive term is being bound: a reference to one of them is its worktable.
     std::vector<const cte_entry*> m_recursive_terms;
     bool m_in_aggregate{false};
+    bool m_set_leaf{false};   // the next select() is a UNION's side: its unknown literals stay unknown for the UNION
     uint32_t m_volatile_calls{0};            // volatile functions bound so far
     uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments
 };

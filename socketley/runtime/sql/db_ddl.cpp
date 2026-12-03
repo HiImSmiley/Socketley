@@ -995,10 +995,32 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         d.columns = attnums(r, c.columns, c.loc, ok);
         if (!ok)
             return false;
-        // The referenced table: this one for a self-reference made with it.
+        // The referenced table: this one when its name finds it, which an unqualified name does when this table's
+        // schema is the first on the path to hold the name (the temporary schema first), as the lookup of a created
+        // table finds it.
         const relation_desc* ref = nullptr;
-        if (c.ref_table.last() == r.name && (c.ref_table.parts.size() == 1 || m_cur->relation(r.schema, r.name) == nullptr))
-            ref = &r;
+        if (c.ref_table.last() == r.name && c.ref_table.parts.size() == 2)
+        {
+            const schema_desc* sc = c.ref_table.parts[0] == "pg_temp" ? m_cur->schema(m_cx.temp_schema)
+                                                                       : m_cur->schema(c.ref_table.parts[0]);
+            if (sc && sc->id == r.schema)
+                ref = &r;
+        }
+        else if (c.ref_table.last() == r.name && c.ref_table.parts.size() == 1)
+        {
+            std::vector<std::string> path;
+            if (!m_cx.temp_schema.empty())
+                path.push_back(m_cx.temp_schema);
+            path.insert(path.end(), m_cx.search_path.begin(), m_cx.search_path.end());
+            for (const std::string& p : path)
+                if (const schema_desc* sc = m_cur->schema(p))
+                {
+                    if (sc->id == r.schema)
+                        ref = &r;
+                    if (sc->id == r.schema || m_cur->relation(sc->id, r.name))
+                        break;
+                }
+        }
         if (!ref)
             ref = lookup(c.ref_table, false, "relation");
         if (!ref)

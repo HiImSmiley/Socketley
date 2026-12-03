@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <functional>
 #include <set>
+#include <utility>
 
 #include "db_bind_internal.h"
 #include "db_plan_internal.h"
@@ -626,6 +627,7 @@ bool binder::with_clause(const ast::with_clause& w, scope& sc, query& q, bool to
 
 bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up)
 {
+    const bool set_leaf = std::exchange(m_set_leaf, false);
     auto q = std::make_unique<query>();
     scope sc;
     sc.q = q.get();
@@ -703,7 +705,12 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     {
         q->set_op = s.op;
         q->set_all = s.set_all;
-        if (!select(*s.left, outer, q->set_left, &sc) || !select(*s.right, outer, q->set_right, &sc))
+        // Each side's unknown literals stay unknown until the sides' common type, as transformSetOperationTree.
+        m_set_leaf = true;
+        if (!select(*s.left, outer, q->set_left, &sc))
+            return false;
+        m_set_leaf = true;
+        if (!select(*s.right, outer, q->set_right, &sc))
             return false;
         std::vector<target_entry*> lt, rt;
         for (auto& t : q->set_left->targets)
@@ -801,8 +808,9 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             target_entry te;
             if (!expr(*t.value, sc, place::target, te.e))
                 return false;
-            // An unknown literal in the output is text, as Postgres resolves it there.
-            if (te.e->type.oid == types::unknown && !coerce(te.e, {types::text, -1}, cast_context::implicit, t.loc))
+            // An unknown literal in the output is text, as Postgres resolves it there, but not yet in a UNION's side.
+            if (!set_leaf && te.e->type.oid == types::unknown &&
+                !coerce(te.e, {types::text, -1}, cast_context::implicit, t.loc))
                 return false;
             te.name = t.alias.empty() ? column_name(*t.value) : t.alias;
             if (te.e->k == bound::kind::column)
