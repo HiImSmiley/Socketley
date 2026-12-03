@@ -1260,13 +1260,15 @@ TEST_CASE("what Django's suite asks beyond the basics: trigonometry, pgcrypto's 
     using rows = std::vector<std::vector<std::string>>;
     fixture f;
     db::db_session s(*f.e, "app", "app", true);
-    // Values as Postgres 18 answers them.
+    // Values as Postgres 18 answers them; acosh and atanh within one ulp, which glibc 2.39 and 2.43 round apart.
     CHECK(f.run(s, "SELECT pi(), sin(1), cos(0.5::numeric), tan(1::int2), cot(1), asin(0.5), acos(0.5), atan(1), "
-                   "atan2(1::int2, 2), degrees(1), radians(180), sinh(1), acosh(2), atanh(0.5), cot(0)")
+                   "atan2(1::int2, 2), degrees(1), radians(180), sinh(1), "
+                   "abs(acosh(2) - 1.3169578969248166::float8) <= 2.3e-16, "
+                   "abs(atanh(0.5) - 0.5493061443340548::float8) <= 1.2e-16, cot(0)")
               .rows == rows{{"3.141592653589793", "0.8414709848078965", "0.8775825618903728", "1.5574077246549023",
                              "0.6420926159343306", "0.5235987755982989", "1.0471975511965979", "0.7853981633974483",
                              "0.4636476090008061", "57.29577951308232", "3.141592653589793", "1.1752011936438014",
-                             "1.3169578969248166", "0.5493061443340548", "Infinity"}});
+                             "t", "t", "Infinity"}});
     CHECK(f.run(s, "SELECT asin(2)").detail == "input is out of range");
     CHECK(f.run(s, "SELECT encode(digest('abc', 'sha256'), 'hex'), encode(digest('abc'::bytea, 'MD5'), 'hex'), "
                    "encode(hmac('msg'::text, 'key', 'sha1'), 'hex'), encode(digest('a'::varchar, 'sha1'), 'hex')")
