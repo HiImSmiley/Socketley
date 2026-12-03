@@ -2535,7 +2535,7 @@ registry& reg()
         add_cast(g, oid, int8, S, nullptr);
         add_cast(g, regproc, regprocedure, I, nullptr);
         add_cast(g, regprocedure, regproc, I, nullptr);
-        for (const type_oid r : {regclass, regtype, regproc, regprocedure})
+        for (const type_oid r : {regclass, regtype, regproc, regprocedure, regnamespace})
         {
             add_cast(g, oid, r, I, nullptr);
             add_cast(g, r, oid, I, nullptr);

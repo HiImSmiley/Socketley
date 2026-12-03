@@ -34,7 +34,7 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           regproc = 24, text = 25, oid = 26, json = 114, xml = 142, float4 = 700, float8 = 701,
                           unknown = 705, bpchar = 1042, varchar = 1043, date = 1082, time = 1083, timestamp = 1114,
                           timestamptz = 1184, interval = 1186, timetz = 1266, numeric = 1700, regclass = 2205,
-                          regtype = 2206, regprocedure = 2202, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
+                          regtype = 2206, regprocedure = 2202, regnamespace = 4089, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
                           anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776,
                           anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079,
                           tid = 27, inet = 869, cidr = 650, int2vector = 22,

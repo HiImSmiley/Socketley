@@ -162,6 +162,8 @@ std::string text_array(const std::vector<std::string>& v)
 
 // A role as pg_roles shows it: the bootstrap superuser, --users' accounts, the catalog's roles, and any other name
 // that owns something (an account since removed, a session of --anonymous).
+constexpr oid pg_database_owner_oid = 6171;
+
 struct role_row
 {
     std::string name;
@@ -187,6 +189,11 @@ std::vector<role_row> all_roles(const catalog_view& cat, const system_context& c
     boot.id = 10;
     boot.super = boot.createrole = boot.createdb = boot.replication = boot.bypassrls = true;
     add(boot);
+    // Postgres' predefined owner of the public schema, whose members are each database's owner.
+    role_row dbo;
+    dbo.name = "pg_database_owner";
+    dbo.id = pg_database_owner_oid;
+    add(dbo);
     for (const role_desc& d : role_catalog(cat, cx.global.get()).roles())
     {
         role_row r;
@@ -822,6 +829,11 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     else if (name == "pg_table_is_visible")
     {
         const relation_desc* r = relation_of(0);
+        // An index is in its table's schema.
+        for (const auto& t : cat.relations())
+            for (const index_desc& x : t->indexes)
+                if (!r && x.id == static_cast<oid>(num(0)))
+                    r = t.get();
         bool v = r && (r->schema == pg_catalog_namespace);
         for (const std::string& p : cx.search_path)
             if (const schema_desc* sc = cat.schema(p); r && sc && sc->id == r->schema)
@@ -990,8 +1002,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     if (name == "pg_namespace")
     {
         for (const schema_desc& s : cat.schemas())
-            out.push_back({n(s.id), t(s.name), n(role_oid(role_catalog(cat, cx.global.get()), s.owner)),
+        {
+            // public is pg_database_owner's while its owner is the bootstrap one, as Postgres 15 makes it.
+            const bool dbo = s.id == public_namespace && s.owner == bootstrap_role;
+            out.push_back({n(s.id), t(s.name),
+                           n(dbo ? pg_database_owner_oid : role_oid(role_catalog(cat, cx.global.get()), s.owner)),
                            acl_text(cat, s.id, acl::object::schema, s.owner)});
+        }
     }
     else if (name == "pg_cursors")
     {

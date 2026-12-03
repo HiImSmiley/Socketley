@@ -61,6 +61,7 @@ const type_info builtin[] = {
     {types::regclass, "regclass", C::numeric, false, phys::int32, 0, 2210, 4},
     {types::regtype, "regtype", C::numeric, false, phys::int32, 0, 2211, 4},
     {types::regprocedure, "regprocedure", C::numeric, false, phys::int32, 0, 2207, 4},
+    {types::regnamespace, "regnamespace", C::numeric, false, phys::int32, 0, 4090, 4},
     {types::uuid, "uuid", C::user, false, phys::uuid, 0, types::uuid_array, 16},
     {types::jsonb, "jsonb", C::user, false, phys::bytes, 0, types::jsonb_array, -1},
     {types::inet, "inet", C::network, true, phys::bytes, 0, types::inet_array, -1},
@@ -104,6 +105,7 @@ const type_info builtin[] = {
     {2210, "_regclass", C::array, false, phys::bytes, types::regclass, 0, -1},
     {2211, "_regtype", C::array, false, phys::bytes, types::regtype, 0, -1},
     {2207, "_regprocedure", C::array, false, phys::bytes, types::regprocedure, 0, -1},
+    {4090, "_regnamespace", C::array, false, phys::bytes, types::regnamespace, 0, -1},
     {types::uuid_array, "_uuid", C::array, false, phys::bytes, types::uuid, 0, -1},
     {types::json_array, "_json", C::array, false, phys::bytes, types::json, 0, -1},
     {types::jsonb_array, "_jsonb", C::array, false, phys::bytes, types::jsonb, 0, -1},
@@ -800,6 +802,7 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::regclass:
     case types::regtype:
     case types::regprocedure:
+    case types::regnamespace:
     case types::regproc: out += std::to_string(d.i32); return;
     case types::oid: out += std::to_string(static_cast<uint32_t>(d.i32)); return;
     case types::tid:
@@ -992,10 +995,11 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     case types::regprocedure:
     case types::regclass:
     case types::regtype:
+    case types::regnamespace:
     {
         int64_t v = 0;
         const type_oid as = t.oid == types::oid || t.oid == types::regclass || t.oid == types::regtype || t.oid == types::regproc ||
-                                    t.oid == types::regprocedure
+                                    t.oid == types::regprocedure || t.oid == types::regnamespace
                                 ? types::int8 : t.oid;
         if (!parse_int(text, as, v, e))
             return false;

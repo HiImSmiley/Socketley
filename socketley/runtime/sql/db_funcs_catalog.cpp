@@ -36,7 +36,7 @@ bool host_call(eval_context& cx, std::string_view name, type_oid result, A a, N 
 #define CATALOG_FN(id, nm, res)                                                                                        \
     ROW_FN(id) { return host_call(cx, nm, res, a, n, o, on, e); }
 
-// regclass, regtype, regproc and regprocedure to text: the name their output function gives, as the session knows it.
+// regclass, regtype, regproc, regprocedure and regnamespace to text: the name their out functions give, as the session knows it.
 template <type_oid FROM>
 ROW_FN(reg_to_text)
 {
@@ -51,10 +51,11 @@ ROW_FN(reg_to_text)
     args[0] = std::move(s);
     (void)n;
     std::optional<std::string> out;
-    const char* fn = FROM == types::regclass ? "regclassout"
-                     : FROM == types::regtype ? "regtypeout"
-                     : FROM == types::regproc ? "regprocout"
-                                              : "regprocedureout";
+    const char* fn = FROM == types::regclass       ? "regclassout"
+                     : FROM == types::regtype      ? "regtypeout"
+                     : FROM == types::regproc      ? "regprocout"
+                     : FROM == types::regprocedure ? "regprocedureout"
+                                                   : "regnamespaceout";
     if (!cx.host->catalog_call(fn, args, out, e))
         return false;
     on = false;
@@ -145,6 +146,51 @@ CATALOG_FN(f_relation_size, "pg_relation_size", int8)
 CATALOG_FN(f_my_temp_schema, "pg_my_temp_schema", oid)
 CATALOG_FN(f_other_temp_schema, "pg_is_other_temp_schema", bool_)
 
+ROW_FN(f_get_expr_none)
+{
+    UNUSED_ROW;
+    on = true;
+    o = {};
+    return true;
+}
+
+// Postgres' is_publishable_class: a user's table, as every table here is a plain one.
+ROW_FN(f_publishable)
+{
+    UNUSED_ROW;
+    o.b = a[0].i32 >= 16384;
+    return true;
+}
+
+// pg_size_pretty: bytes, then kB to PB, each unit up to 20 kB less one of it, halves rounded away from zero.
+ROW_FN(size_pretty_fn)
+{
+    UNUSED_ROW;
+    static constexpr struct
+    {
+        const char* name;
+        int64_t limit;
+        bool round;
+        int bits;
+    } units[] = {{"bytes", 10 * 1024, false, 0}, {"kB", 20 * 1024 - 1, true, 10}, {"MB", 20 * 1024 - 1, true, 20},
+                 {"GB", 20 * 1024 - 1, true, 30}, {"TB", 20 * 1024 - 1, true, 40}, {"PB", 20 * 1024 - 1, true, 50}};
+    int64_t size = a[0].i64;
+    constexpr size_t n_units = sizeof units / sizeof units[0];
+    for (size_t i = 0; i < n_units; ++i)
+    {
+        const uint64_t abs_size = size < 0 ? 0 - static_cast<uint64_t>(size) : static_cast<uint64_t>(size);
+        if (i + 1 == n_units || abs_size < static_cast<uint64_t>(units[i].limit))
+        {
+            if (units[i].round)
+                size = (size + (size < 0 ? -1 : 1)) / 2;
+            o = bytes_out(cx, std::to_string(size) + " " + units[i].name);
+            return true;
+        }
+        size /= int64_t{1} << (units[i + 1].bits - units[i].bits - (units[i + 1].round ? 1 : 0) + (units[i].round ? 1 : 0));
+    }
+    return true;
+}
+
 }   // namespace
 
 void register_catalog(registry& g)
@@ -180,6 +226,7 @@ void register_catalog(registry& g)
         add_cast(g, regtype, to, cast_context::assignment, reg_to_text<regtype>);
         add_cast(g, regproc, to, cast_context::assignment, reg_to_text<regproc>);
         add_cast(g, regprocedure, to, cast_context::assignment, reg_to_text<regprocedure>);
+        add_cast(g, regnamespace, to, cast_context::assignment, reg_to_text<regnamespace>);
     }
     add_fn(g, "to_regnamespace", {text}, oid, f_to_regnamespace, true, S);
     add_fn(g, "to_regrole", {text}, oid, f_to_regrole, true, S);
@@ -245,6 +292,13 @@ void register_catalog(registry& g)
     add_fn(g, "pg_get_serial_sequence", {text, text}, text, f_get_serial_sequence, true, S);
     for (const char* f : {"pg_relation_size", "pg_total_relation_size", "pg_table_size", "pg_indexes_size"})
         add_fn(g, f, {regclass}, int8, f_relation_size, true, volatility::volatile_);
+    add_fn(g, "pg_size_pretty", {int8}, text, size_pretty_fn);
+    // No extended statistics, publications or triggers here: their catalogs are empty, these never see a row.
+    add_fn(g, "pg_get_statisticsobjdef_columns", {oid}, text, f_get_expr_none, true, S);
+    add_fn(g, "pg_get_triggerdef", {oid, bool_}, text, f_get_expr_none, true, S);
+    add_fn(g, "pg_get_triggerdef", {oid}, text, f_get_expr_none, true, S);
+    add_fn(g, "pg_relation_is_publishable", {regclass}, bool_, f_publishable, true, S);
+    add_srf(g, "pg_partition_ancestors", {regclass}, regclass);
 }
 
 }   // namespace socketley::sql::db::fn

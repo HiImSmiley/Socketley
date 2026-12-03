@@ -77,6 +77,11 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
                 return t == types::regproc ? std::string(f->name) : s;
         return sig.empty() ? s : t == types::regproc ? std::string(sig.substr(0, sig.find('('))) : std::string(sig);
     }
+    if (t == types::regnamespace && cat)
+    {
+        const schema_desc* sc = cat->schema(id);
+        return sc ? quote_identifier(sc->name) : s;
+    }
     if (t != types::regtype)
         return s;
     // regtypeout: format_type's name of a type there is, else the number.
@@ -864,12 +869,14 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
                               std::optional<std::string>& out, db_error& err)
 {
     auto cat = catalog_for_statement();
-    if (name == "regclassout" || name == "regtypeout" || name == "regprocout" || name == "regprocedureout")
+    if (name == "regclassout" || name == "regtypeout" || name == "regprocout" || name == "regprocedureout" ||
+        name == "regnamespaceout")
     {
-        const type_oid t = name == "regclassout" ? types::regclass
-                           : name == "regtypeout" ? types::regtype
-                           : name == "regprocout" ? types::regproc
-                                                  : types::regprocedure;
+        const type_oid t = name == "regclassout"    ? types::regclass
+                           : name == "regtypeout"   ? types::regtype
+                           : name == "regprocout"   ? types::regproc
+                           : name == "regprocedureout" ? types::regprocedure
+                                                    : types::regnamespace;
         if (!args.empty() && args[0])
             out = reg_name(t, *args[0], cat.get(), system().search_path);
         return true;

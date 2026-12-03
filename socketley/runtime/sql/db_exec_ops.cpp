@@ -3311,6 +3311,8 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 }
             }
         }
+        else if (f == "pg_partition_ancestors")
+            emit({{args[0], false}});   // no table is a partition: the ancestors are the table itself
         else if (f == "unnest" || f == "generate_subscripts")
         {
             array_value v;
