@@ -36759,9 +36759,20 @@ deleted from; a write that would compute the column is refused with 0A000.
 A view is read\-only: INSERT, UPDATE and DELETE through it are refused with
 42809, where Postgres writes through a simple view to its table.
 .IP \(bu 2
-The SQL/JSON constructors and queries (JSON_OBJECT, JSON_ARRAY, JSON_QUERY,
-JSON_TABLE and the rest) are a syntax error; json_build_object, jsonb_build_array
-and the operators do the same work.
+Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE
+KEYS and RETURNING clauses; JSON_ARRAY of a query is refused with 0A000, and the
+queries (JSON_QUERY, JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates
+(JSON_OBJECTAGG, JSON_ARRAYAGG) are a syntax error; the jsonb operators,
+jsonb_path_query and json_agg do the same work.
+.IP \(bu 2
+Range and multirange types (int4range, tstzrange ...), bit and varbit, timetz,
+tsvector and CREATE DOMAIN are not types here: their names are 42704 and CREATE
+DOMAIN a syntax error.
+int[][] names the same type as int[], as in Postgres: an array type does not fix
+its number of dimensions.
+.IP \(bu 2
+Text compares byte by byte (the C collation); CREATE COLLATION is refused with
+0A000, since ICU collations, case\-insensitive ones among them, come later.
 .IP \(bu 2
 A cursor's rows are made at DECLARE, as Postgres' snapshot fixes them, and held
 in memory, up to 256 MiB per session; past it the DECLARE ends with 54000.
@@ -36778,6 +36789,10 @@ The runtime folds the strict calls, IN lists and NULL constants as Postgres
 does, and AND, OR, CASE and IN stop at the first part that decides; any other
 subexpression is computed per row as written, so an error in it (22003, 22012)
 can end a statement for which Postgres answers no row.
+The other way round, Postgres computes a constant subexpression once while it
+plans, even in a CASE branch or COALESCE argument no row reaches, and so ends
+with its error (22003, 22012) where the runtime, which computes such a part
+only when a row needs it, answers.
 Postgres does not promise an order of evaluation either.
 .SS WebSocket and other protocol upgrades
 A proxy in
