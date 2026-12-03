@@ -1446,11 +1446,12 @@ TEST_CASE("what Django's suite asks beyond the basics: trigonometry, pgcrypto's 
               .rows == rows{{"2", "y", "4.00", "8.00"}});
     CHECK(f.run(s, "SELECT o.v, count(*) FROM o GROUP BY o.id ORDER BY o.w DESC").rows == rows{{"b", "1"}, {"a", "1"}});
 
-    // A stored generated column is P2 to write, but its table takes an index and a DELETE.
+    // A stored generated column is computed from its row as it is written; its table takes an index and a DELETE.
     REQUIRE(f.run(s, "CREATE TABLE g (a int, b int GENERATED ALWAYS AS (a * 2) STORED)").state.empty());
     CHECK(f.run(s, "CREATE INDEX g_a ON g (a)").state.empty());
     CHECK(f.run(s, "DELETE FROM g").tags == std::vector<std::string>{"DELETE 0"});
-    CHECK(f.run(s, "INSERT INTO g (a) VALUES (1)").state == "0A000");
+    CHECK(f.run(s, "INSERT INTO g (a) VALUES (1)").state.empty());
+    CHECK(f.run(s, "SELECT a, b FROM g").rows == rows{{"1", "2"}});
 }
 
 TEST_CASE("a prepared INSERT run across DROP and CREATE of its table is planned against each new table, never the dropped one")
