@@ -176,6 +176,10 @@ public:
     void lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wait, std::function<void(lock_outcome)> done);
     // A table lock in one of Postgres' modes, held to the transaction's end.
     void lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<void(db_error)> done);
+    // An advisory lock under key `form`/`key`, for the session or to the transaction's end; `got` false when a
+    // lock_wait::nowait request found it taken.
+    void lock_advisory(uint32_t form, std::string_view key, advisory_mode mode, bool session, lock_wait wait,
+                       std::function<void(db_error, bool got)> done);
     // Inserts a row under a key that must be free: locks the key, 23505 when a committed or own row holds it.  A
     // `probe` (ON CONFLICT's arbiter) answers 23505 without ending the transaction and writes nothing then.
     void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe = false,

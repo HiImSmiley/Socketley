@@ -307,6 +307,11 @@ bool lock_manager::unlock_advisory(uint64_t owner, uint32_t form, std::string_vi
     return true;
 }
 
+void lock_manager::release_session_locks(uint64_t owner)
+{
+    release_where(owner, [](const holder& h) { return !h.session; });
+}
+
 void lock_manager::release_session(uint64_t owner)
 {
     cancel(owner);

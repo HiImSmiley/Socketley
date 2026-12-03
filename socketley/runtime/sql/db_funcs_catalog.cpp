@@ -36,7 +36,7 @@ bool host_call(eval_context& cx, std::string_view name, type_oid result, A a, N 
 #define CATALOG_FN(id, nm, res)                                                                                        \
     ROW_FN(id) { return host_call(cx, nm, res, a, n, o, on, e); }
 
-// regclass and regtype to text: the name regclassout and regtypeout give, which the session's catalog knows.
+// regclass, regtype, regproc and regprocedure to text: the name their output function gives, as the session knows it.
 template <type_oid FROM>
 ROW_FN(reg_to_text)
 {
@@ -51,7 +51,11 @@ ROW_FN(reg_to_text)
     args[0] = std::move(s);
     (void)n;
     std::optional<std::string> out;
-    if (!cx.host->catalog_call(FROM == types::regclass ? "regclassout" : "regtypeout", args, out, e))
+    const char* fn = FROM == types::regclass ? "regclassout"
+                     : FROM == types::regtype ? "regtypeout"
+                     : FROM == types::regproc ? "regprocout"
+                                              : "regprocedureout";
+    if (!cx.host->catalog_call(fn, args, out, e))
         return false;
     on = false;
     return from_text({types::text, -1}, out ? *out : *args[0], *cx.out, o, e, cx.tz);
@@ -73,6 +77,15 @@ CATALOG_FN(f_format_type, "format_type", text)
 CATALOG_FN(f_to_regtype, "to_regtype", regtype)
 CATALOG_FN(f_to_regclass, "to_regclass", regclass)
 CATALOG_FN(f_text_regclass, "text_regclass", regclass)
+
+// pg_get_partkeydef: NULL, as Postgres gives for a table that is not partitioned, and none is here.
+ROW_FN(f_partkeydef)
+{
+    UNUSED_ROW;
+    on = true;
+    o = datum{};
+    return true;
+}
 CATALOG_FN(f_to_regnamespace, "to_regnamespace", oid)
 CATALOG_FN(f_to_regrole, "to_regrole", oid)
 CATALOG_FN(f_get_expr, "pg_get_expr", text)
@@ -157,6 +170,7 @@ void register_catalog(registry& g)
     add_fn(g, "format_type", {oid, int4}, text, f_format_type, false, S);
     add_fn(g, "to_regtype", {text}, regtype, f_to_regtype, true, S);
     add_fn(g, "to_regclass", {text}, regclass, f_to_regclass, true, S);
+    add_fn(g, "pg_get_partkeydef", {oid}, text, f_partkeydef, true, S);
     // setval(pg_get_serial_sequence(...), n): text reaches regclass implicitly, as Postgres' text_regclass cast.
     add_cast(g, text, regclass, cast_context::implicit, f_text_regclass);
     add_cast(g, varchar, regclass, cast_context::implicit, f_text_regclass);
@@ -164,6 +178,8 @@ void register_catalog(registry& g)
     {
         add_cast(g, regclass, to, cast_context::assignment, reg_to_text<regclass>);
         add_cast(g, regtype, to, cast_context::assignment, reg_to_text<regtype>);
+        add_cast(g, regproc, to, cast_context::assignment, reg_to_text<regproc>);
+        add_cast(g, regprocedure, to, cast_context::assignment, reg_to_text<regprocedure>);
     }
     add_fn(g, "to_regnamespace", {text}, oid, f_to_regnamespace, true, S);
     add_fn(g, "to_regrole", {text}, oid, f_to_regrole, true, S);

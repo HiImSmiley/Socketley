@@ -992,6 +992,65 @@ ROW_FN(pg_notify_fn)
     return cx.host->notify(sv(a[0]), n[1] ? std::string_view() : sv(a[1]), e);
 }
 
+// An advisory lock's key: one bigint (form 1) or two ints (form 2), Postgres' two key spaces.
+uint32_t advisory_key(A a, char (&key)[8])
+{
+    if (a.size() == 1)
+    {
+        std::memcpy(key, &a[0].i64, 8);
+        return 1;
+    }
+    std::memcpy(key, &a[0].i32, 4);
+    std::memcpy(key + 4, &a[1].i32, 4);
+    return 2;
+}
+
+// pg_[try_]advisory_[xact_]lock[_shared]: TRY answers whether it got the lock, the others wait for it.
+template <bool SESSION, bool SHARED, bool TRY>
+ROW_FN(advisory_lock_fn)
+{
+    UNUSED_ROW;
+    if (!cx.host)
+    {
+        e = err("0A000", "advisory locks need a session");
+        return false;
+    }
+    char key[8];
+    const uint32_t form = advisory_key(a, key);
+    bool got = false;
+    switch (cx.host->advisory_lock(form, {key, 8}, SHARED, SESSION, !TRY, got, e, cx.ready))
+    {
+    case session_host::answer::wait: e = err("!wait", ""); return false;
+    case session_host::answer::error: return false;
+    case session_host::answer::ok: break;
+    }
+    o = datum{};
+    if (TRY)
+        o.b = got;
+    return true;
+}
+
+// pg_advisory_unlock[_shared]: whether the session held the lock; pg_advisory_unlock_all (no arguments): void.
+template <bool SHARED>
+ROW_FN(advisory_unlock_fn)
+{
+    UNUSED_ROW;
+    if (!cx.host)
+    {
+        e = err("0A000", "advisory locks need a session");
+        return false;
+    }
+    char key[8] = {};
+    const uint32_t form = a.empty() ? 0 : advisory_key(a, key);
+    bool got = false;
+    if (!cx.host->advisory_unlock(form, {key, 8}, SHARED, a.empty(), got, e))
+        return false;
+    o = datum{};
+    if (!a.empty())
+        o.b = got;
+    return true;
+}
+
 ROW_FN(current_setting_fn)
 {
     UNUSED_ROW;
@@ -2346,6 +2405,23 @@ registry& reg()
         add_fn(g, "set_config", {text, text, bool_}, text, set_config_fn, false, volatility::volatile_);
         add_fn(g, "pg_notify", {text, text}, void_, pg_notify_fn, false, volatility::volatile_);
         add_srf(g, "pg_listening_channels", {}, text);
+        {
+            const auto V = volatility::volatile_;
+            for (const std::vector<type_oid>& k : {std::vector<type_oid>{int8}, std::vector<type_oid>{int4, int4}})
+            {
+                add_fn(g, "pg_advisory_lock", k, void_, advisory_lock_fn<true, false, false>, true, V);
+                add_fn(g, "pg_advisory_lock_shared", k, void_, advisory_lock_fn<true, true, false>, true, V);
+                add_fn(g, "pg_try_advisory_lock", k, bool_, advisory_lock_fn<true, false, true>, true, V);
+                add_fn(g, "pg_try_advisory_lock_shared", k, bool_, advisory_lock_fn<true, true, true>, true, V);
+                add_fn(g, "pg_advisory_xact_lock", k, void_, advisory_lock_fn<false, false, false>, true, V);
+                add_fn(g, "pg_advisory_xact_lock_shared", k, void_, advisory_lock_fn<false, true, false>, true, V);
+                add_fn(g, "pg_try_advisory_xact_lock", k, bool_, advisory_lock_fn<false, false, true>, true, V);
+                add_fn(g, "pg_try_advisory_xact_lock_shared", k, bool_, advisory_lock_fn<false, true, true>, true, V);
+                add_fn(g, "pg_advisory_unlock", k, bool_, advisory_unlock_fn<false>, true, V);
+                add_fn(g, "pg_advisory_unlock_shared", k, bool_, advisory_unlock_fn<true>, true, V);
+            }
+            add_fn(g, "pg_advisory_unlock_all", {}, void_, advisory_unlock_fn<false>, true, V);
+        }
         add_fn(g, "current_setting", {text, bool_}, text, current_setting_fn, true, volatility::stable);
         add_fn(g, "similar_to_escape", {text, text}, text, similar_to_escape_fn);
         add_fn(g, "similar_to_escape", {text}, text, similar_to_escape_fn);
@@ -2457,7 +2533,9 @@ registry& reg()
         add_cast(g, int8, oid, I, int8_to_oid);
         add_cast(g, oid, int4, S, nullptr);
         add_cast(g, oid, int8, S, nullptr);
-        for (const type_oid r : {regclass, regtype, regproc})
+        add_cast(g, regproc, regprocedure, I, nullptr);
+        add_cast(g, regprocedure, regproc, I, nullptr);
+        for (const type_oid r : {regclass, regtype, regproc, regprocedure})
         {
             add_cast(g, oid, r, I, nullptr);
             add_cast(g, r, oid, I, nullptr);

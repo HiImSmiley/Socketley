@@ -69,6 +69,8 @@ public:
     bool regclass_oid(std::string& text, ast::loc_t loc);
     // A type's name as regtype, made its OID as Postgres' regtypein makes it; 42704 for a name that is no type.
     bool regtype_oid(std::string& text, ast::loc_t loc);
+    // regprocin and regprocedurein: a function's name, or its signature, made its OID.
+    bool regproc_oid(std::string& text, bool signature, ast::loc_t loc);
     void note_param(const bound::expr& e);
     bool type_of_name(const ast::type_name& t, type_ref& out);
     // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).

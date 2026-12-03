@@ -552,6 +552,32 @@ void txn::lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<v
         (*shared)(st == lock_status::granted ? db_error{} : lock_error(st, false));
 }
 
+void txn::lock_advisory(uint32_t form, std::string_view key, advisory_mode mode, bool session, lock_wait wait,
+                        std::function<void(db_error, bool)> done)
+{
+    if (db_error e = usable())
+        return done(std::move(e), false);
+    lock_request r = request(lock_kind::advisory, form, key, static_cast<uint8_t>(mode), wait);
+    r.session = session;
+    std::weak_ptr<txn> self = weak_from_this();
+    auto shared = std::make_shared<std::function<void(db_error, bool)>>(std::move(done));
+    const lock_status st = m_mgr.m_locks.acquire(r, [self, shared](lock_status s) {
+        if (auto p = self.lock())
+        {
+            if (s == lock_status::granted && p->m_state != state::active)
+                s = lock_status::canceled;
+            (*shared)(s == lock_status::granted ? db_error{}
+                      : p->m_state == state::active ? p->lock_error(s, false)
+                                                    : p->usable(),
+                      s == lock_status::granted);
+        }
+    });
+    if (st == lock_status::busy)
+        (*shared)({}, false);
+    else if (st != lock_status::waiting)
+        (*shared)(st == lock_status::granted ? db_error{} : lock_error(st, false), st == lock_status::granted);
+}
+
 void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe,
                  bool fresh)
 {

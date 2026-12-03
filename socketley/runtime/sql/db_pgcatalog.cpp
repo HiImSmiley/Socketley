@@ -271,7 +271,7 @@ std::string index_def(const catalog_view& cat, const relation_desc& r, const ind
 std::string format_type(type_oid ty, int32_t tm)
 {
     const type_info* i = info(ty);
-    if (i && i->element)
+    if (i && i->element && ty != types::int2vector && ty != types::oidvector)
         return format_type(i->element, tm) + "[]";
     const auto with = [&](const char* base, bool chars) {
         if (tm < 0)
@@ -861,7 +861,27 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         for (const auto& r : cat.relations())
             for (const constraint_desc& c : r->constraints)
                 if (c.id == id)
+                {
                     out = constraint_def(cat, *r, c);
+                    // Pretty: a CHECK's expression loses the parentheses around it all, as ruleutils' PRETTY_PAREN.
+                    const std::string& x = c.check_sql.value_or("");
+                    if (c.k == constraint_desc::kind::check && args.size() > 1 && arg(1) == "t" && x.size() > 2 &&
+                        x.front() == '(' && x.back() == ')')
+                    {
+                        int depth = 0;
+                        size_t close = 0;
+                        for (size_t i = 0; i < x.size(); ++i)
+                            if (x[i] == '(')
+                                ++depth;
+                            else if (x[i] == ')' && --depth == 0)
+                            {
+                                close = i;
+                                break;
+                            }
+                        if (close == x.size() - 1)
+                            out = "CHECK " + x + out->substr(7 + x.size() + 1);
+                    }
+                }
     }
     else if (name == "text_regclass")
     {
@@ -1097,20 +1117,23 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             if (!i)
                 continue;
             const bool pseudo = i->cat == category::pseudo;
+            const auto io = type_io_procs(o, false);
             out.push_back({n(o), t(std::string(i->name)), n(pg_catalog_namespace), n(10), n(i->length),
                            b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"), ch(static_cast<char>(i->cat)),
-                           b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(0), n(0), n(0),
-                           n(0), n(0), n(0), n(0), ch(type_align(o)), t(i->length > 0 ? "p" : "x"), b(false), n(0),
+                           b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(io[0]), n(io[1]),
+                           n(io[2]), n(io[3]), n(0), n(0), n(0), ch(type_align(o)), t(i->length > 0 ? "p" : "x"), b(false), n(0),
                            n(-1), n(0), n(texty(o) ? 100 : 0), null, null, null});
         }
         for (const enum_desc& e : cat.enums())
         {
+            const auto io = type_io_procs(e.id, true), aio = type_io_procs(types::int4_array, false);
             out.push_back({n(e.id), t(e.name), n(e.schema), n(10), n(4), b(true), t("e"), t("E"), b(false), b(true),
-                           t(","), n(0), n(0), n(0), n(e.array_id), n(0), n(0), n(0), n(0), n(0), n(0), n(0), t("i"),
+                           t(","), n(0), n(0), n(0), n(e.array_id), n(io[0]), n(io[1]), n(io[2]), n(io[3]), n(0), n(0),
+                           n(0), t("i"),
                            t("p"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
             out.push_back({n(e.array_id), t("_" + e.name), n(e.schema), n(10), n(-1), b(false), t("b"), t("A"),
-                           b(false), b(true), t(","), n(0), n(0), n(e.id), n(0), n(0), n(0), n(0), n(0), n(0), n(0),
-                           n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
+                           b(false), b(true), t(","), n(0), n(0), n(e.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),
+                           n(aio[3]), n(0), n(0), n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
         }
     }
     else if (name == "pg_index")

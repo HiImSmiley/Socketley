@@ -143,7 +143,7 @@ struct reader
 std::string encode(const relation_desc& d)
 {
     writer w;
-    w.u(2);   // the row format's version: 2 adds the indexes' collations
+    w.u(3);   // the row format's version: 2 adds the indexes' collations, 3 triggers_disabled
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -220,6 +220,7 @@ std::string encode(const relation_desc& d)
     std::memcpy(&rows_bits, &d.rows, 8);
     w.u(rows_bits);
     w.u(d.pages);
+    w.b(d.triggers_disabled);
     return w.out;
 }
 
@@ -227,7 +228,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version != 1 && version != 2)
+    if (version < 1 || version > 3)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -326,6 +327,8 @@ bool decode(std::string_view row, relation_desc& d)
     const uint64_t rows_bits = r.u();
     std::memcpy(&d.rows, &rows_bits, 8);
     d.pages = r.u();
+    if (version >= 3)
+        d.triggers_disabled = r.b();
     return r.ok && r.at == row.size();
 }
 
@@ -1090,15 +1093,17 @@ const std::vector<system_table>& system_tables()
         {1247, pc, "pg_type",
          {{"oid", O}, {"typname", N}, {"typnamespace", O}, {"typowner", O}, {"typlen", I2}, {"typbyval", B},
           {"typtype", C}, {"typcategory", C}, {"typispreferred", B}, {"typisdefined", B}, {"typdelim", C},
-          {"typrelid", O}, {"typsubscript", O}, {"typelem", O}, {"typarray", O}, {"typinput", O}, {"typoutput", O},
-          {"typreceive", O}, {"typsend", O}, {"typmodin", O}, {"typmodout", O}, {"typanalyze", O}, {"typalign", C},
+          {"typrelid", O}, {"typsubscript", O}, {"typelem", O}, {"typarray", O}, {"typinput", types::regproc},
+          {"typoutput", types::regproc}, {"typreceive", types::regproc}, {"typsend", types::regproc}, {"typmodin", O},
+          {"typmodout", O}, {"typanalyze", O}, {"typalign", C},
           {"typstorage", C}, {"typnotnull", B}, {"typbasetype", O}, {"typtypmod", I4}, {"typndims", I4},
           {"typcollation", O}, {"typdefaultbin", T}, {"typdefault", T}, {"typacl", TA}}},
         {2610, pc, "pg_index",
          {{"indexrelid", O}, {"indrelid", O}, {"indnatts", I2}, {"indnkeyatts", I2}, {"indisunique", B},
           {"indnullsnotdistinct", B}, {"indisprimary", B}, {"indisexclusion", B}, {"indimmediate", B},
           {"indisclustered", B}, {"indisvalid", B}, {"indcheckxmin", B}, {"indisready", B}, {"indislive", B},
-          {"indisreplident", B}, {"indkey", I2A}, {"indcollation", OA}, {"indclass", OA}, {"indoption", I2A},
+          {"indisreplident", B}, {"indkey", types::int2vector}, {"indcollation", types::oidvector},
+          {"indclass", types::oidvector}, {"indoption", types::int2vector},
           {"indexprs", T}, {"indpred", T}}},
         {2606, pc, "pg_constraint",
          {{"oid", O}, {"conname", N}, {"connamespace", O}, {"contype", C}, {"condeferrable", B}, {"condeferred", B},
@@ -1115,8 +1120,8 @@ const std::vector<system_table>& system_tables()
         {3501, pc, "pg_enum", {{"oid", O}, {"enumtypid", O}, {"enumsortorder", F4}, {"enumlabel", N}}},
         {2611, pc, "pg_inherits", {{"inhrelid", O}, {"inhparent", O}, {"inhseqno", I4}, {"inhdetachpending", B}}},
         {3350, pc, "pg_partitioned_table",
-         {{"partrelid", O}, {"partstrat", C}, {"partnatts", I2}, {"partdefid", O}, {"partattrs", I2A},
-          {"partclass", OA}, {"partcollation", OA}, {"partexprs", T}}},
+         {{"partrelid", O}, {"partstrat", C}, {"partnatts", I2}, {"partdefid", O}, {"partattrs", types::int2vector},
+          {"partclass", types::oidvector}, {"partcollation", types::oidvector}, {"partexprs", T}}},
         {2601, pc, "pg_am", {{"oid", O}, {"amname", N}, {"amhandler", O}, {"amtype", C}}},
         // The dependencies pg_dump and ORMs ask after: a sequence's owning column, 'i' for identity, 'a' for serial.
         {2608, pc, "pg_depend",
@@ -1144,7 +1149,7 @@ const std::vector<system_table>& system_tables()
          {{"oid", O}, {"proname", N}, {"pronamespace", O}, {"proowner", O}, {"prolang", O}, {"procost", F4},
           {"prorows", F4}, {"provariadic", O}, {"prosupport", O}, {"prokind", C}, {"prosecdef", B},
           {"proleakproof", B}, {"proisstrict", B}, {"proretset", B}, {"provolatile", C}, {"proparallel", C},
-          {"pronargs", I2}, {"pronargdefaults", I2}, {"prorettype", O}, {"proargtypes", OA}, {"proallargtypes", OA},
+          {"pronargs", I2}, {"pronargdefaults", I2}, {"prorettype", O}, {"proargtypes", types::oidvector}, {"proallargtypes", OA},
           {"proargmodes", T}, {"proargnames", TA}, {"proargdefaults", T}, {"protrftypes", OA}, {"prosrc", T},
           {"probin", T}, {"prosqlbody", T}, {"proconfig", TA}, {"proacl", TA}}},
         {12001, pc, "pg_roles",

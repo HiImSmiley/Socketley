@@ -2526,7 +2526,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
             t.checks.push_back(std::move(ck));
             continue;
         }
-        if (c.k != constraint_desc::kind::foreign || !cat)
+        if (c.k != constraint_desc::kind::foreign || !cat || r.triggers_disabled)
             continue;
         const relation_desc* ref = cat->relation(c.ref_relation);
         if (!ref)
@@ -2564,7 +2564,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     for (const relation_desc* child : cat->referencing(r.id))
         for (const constraint_desc& c : child->constraints)
         {
-            if (c.k != constraint_desc::kind::foreign || c.ref_relation != r.id)
+            if (c.k != constraint_desc::kind::foreign || c.ref_relation != r.id || r.triggers_disabled)
                 continue;
             target_table::referencing rf;
             rf.name = c.name;

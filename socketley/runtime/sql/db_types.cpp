@@ -60,6 +60,7 @@ const type_info builtin[] = {
     {types::numeric, "numeric", C::numeric, false, phys::numeric, 0, types::numeric_array, -1},
     {types::regclass, "regclass", C::numeric, false, phys::int32, 0, 2210, 4},
     {types::regtype, "regtype", C::numeric, false, phys::int32, 0, 2211, 4},
+    {types::regprocedure, "regprocedure", C::numeric, false, phys::int32, 0, 2207, 4},
     {types::uuid, "uuid", C::user, false, phys::uuid, 0, types::uuid_array, 16},
     {types::jsonb, "jsonb", C::user, false, phys::bytes, 0, types::jsonb_array, -1},
     {types::inet, "inet", C::network, true, phys::bytes, 0, types::inet_array, -1},
@@ -81,6 +82,9 @@ const type_info builtin[] = {
     {1002, "_char", C::array, false, phys::bytes, types::char_, 0, -1},
     {types::name_array, "_name", C::array, false, phys::bytes, types::name, 0, -1},
     {types::int2_array, "_int2", C::array, false, phys::bytes, types::int2, 0, -1},
+    // pg_index's indkey and pg_proc's proargtypes: arrays from 0, written as numbers apart by blanks.
+    {types::int2vector, "int2vector", C::array, false, phys::bytes, types::int2, 0, -1},
+    {types::oidvector, "oidvector", C::array, false, phys::bytes, types::oid, 0, -1},
     {types::int4_array, "_int4", C::array, false, phys::bytes, types::int4, 0, -1},
     {1008, "_regproc", C::array, false, phys::bytes, types::regproc, 0, -1},
     {types::text_array, "_text", C::array, false, phys::bytes, types::text, 0, -1},
@@ -99,6 +103,7 @@ const type_info builtin[] = {
     {types::numeric_array, "_numeric", C::array, false, phys::bytes, types::numeric, 0, -1},
     {2210, "_regclass", C::array, false, phys::bytes, types::regclass, 0, -1},
     {2211, "_regtype", C::array, false, phys::bytes, types::regtype, 0, -1},
+    {2207, "_regprocedure", C::array, false, phys::bytes, types::regprocedure, 0, -1},
     {types::uuid_array, "_uuid", C::array, false, phys::bytes, types::uuid, 0, -1},
     {types::json_array, "_json", C::array, false, phys::bytes, types::json, 0, -1},
     {types::jsonb_array, "_jsonb", C::array, false, phys::bytes, types::jsonb, 0, -1},
@@ -520,6 +525,136 @@ bool session_host::set_setting(std::string_view, std::optional<std::string_view>
     return false;
 }
 
+session_host::answer session_host::advisory_lock(uint32_t, std::string_view, bool, bool, bool, bool&, db_error& err,
+                                                  std::function<void()>)
+{
+    err = db_error{"0A000", "advisory locks need a session"};
+    return answer::error;
+}
+
+bool session_host::advisory_unlock(uint32_t, std::string_view, bool, bool, bool&, db_error& err)
+{
+    err = db_error{"0A000", "advisory locks need a session"};
+    return false;
+}
+
+namespace
+{
+
+// Each built-in type's typinput, typoutput, typreceive and typsend, as Postgres 18's pg_type has them.
+struct type_io
+{
+    type_oid type;
+    uint32_t procs[4];
+};
+constexpr type_io type_ios[] = {
+    {22, 40, 41, 2410, 2411}, {30, 54, 55, 2420, 2421},
+    {2202, 2212, 2213, 2446, 2447}, {2207, 750, 751, 2400, 2401},
+    {16, 1242, 1243, 2436, 2437}, {17, 1244, 31, 2412, 2413}, {18, 1245, 33, 2434, 2435}, {19, 34, 35, 2422, 2423},
+    {20, 460, 461, 2408, 2409}, {21, 38, 39, 2404, 2405}, {23, 42, 43, 2406, 2407}, {24, 44, 45, 2444, 2445},
+    {25, 46, 47, 2414, 2415}, {26, 1798, 1799, 2418, 2419}, {27, 48, 49, 2438, 2439}, {114, 321, 322, 323, 324},
+    {199, 750, 751, 2400, 2401}, {650, 1267, 1427, 2498, 2499}, {651, 750, 751, 2400, 2401},
+    {700, 200, 201, 2424, 2425}, {701, 214, 215, 2426, 2427}, {705, 109, 110, 2416, 2417},
+    {869, 910, 911, 2496, 2497}, {1000, 750, 751, 2400, 2401}, {1001, 750, 751, 2400, 2401},
+    {1002, 750, 751, 2400, 2401}, {1003, 750, 751, 2400, 2401}, {1005, 750, 751, 2400, 2401},
+    {1007, 750, 751, 2400, 2401}, {1008, 750, 751, 2400, 2401}, {1009, 750, 751, 2400, 2401},
+    {1010, 750, 751, 2400, 2401}, {1014, 750, 751, 2400, 2401}, {1015, 750, 751, 2400, 2401},
+    {1016, 750, 751, 2400, 2401}, {1021, 750, 751, 2400, 2401}, {1022, 750, 751, 2400, 2401},
+    {1028, 750, 751, 2400, 2401}, {1041, 750, 751, 2400, 2401}, {1042, 1044, 1045, 2430, 2431},
+    {1043, 1046, 1047, 2432, 2433}, {1082, 1084, 1085, 2468, 2469}, {1083, 1143, 1144, 2470, 2471},
+    {1114, 1312, 1313, 2474, 2475}, {1115, 750, 751, 2400, 2401}, {1182, 750, 751, 2400, 2401},
+    {1183, 750, 751, 2400, 2401}, {1184, 1150, 1151, 2476, 2477}, {1185, 750, 751, 2400, 2401},
+    {1186, 1160, 1161, 2478, 2479}, {1187, 750, 751, 2400, 2401}, {1231, 750, 751, 2400, 2401},
+    {1263, 750, 751, 2400, 2401}, {1700, 1701, 1702, 2460, 2461}, {2205, 2218, 2219, 2452, 2453},
+    {2206, 2220, 2221, 2454, 2455}, {2210, 750, 751, 2400, 2401}, {2211, 750, 751, 2400, 2401},
+    {2249, 2290, 2291, 2402, 2403}, {2275, 2292, 2293, 2500, 2501}, {2276, 2294, 2295, 0, 0},
+    {2277, 2296, 2297, 2502, 2503}, {2278, 2298, 2299, 3120, 3121}, {2283, 2312, 2313, 0, 0},
+    {2287, 750, 751, 2400, 2401}, {2776, 2777, 2778, 0, 0}, {2950, 2952, 2953, 2961, 2962},
+    {2951, 750, 751, 2400, 2401}, {3500, 3504, 3505, 0, 0}, {3802, 3806, 3804, 3805, 3803},
+    {3807, 750, 751, 2400, 2401},
+};
+
+// Those functions' pg_proc OIDs and their signatures as regprocedure prints them, by OID.
+constexpr std::pair<uint32_t, std::string_view> io_procs[] = {
+    {31, "byteaout(bytea)"}, {33, "charout(\"char\")"}, {34, "namein(cstring)"}, {35, "nameout(name)"},
+    {38, "int2in(cstring)"}, {39, "int2out(smallint)"}, {40, "int2vectorin(cstring)"},
+    {41, "int2vectorout(int2vector)"}, {42, "int4in(cstring)"}, {43, "int4out(integer)"}, {44, "regprocin(cstring)"},
+    {45, "regprocout(regproc)"}, {46, "textin(cstring)"}, {47, "textout(text)"}, {48, "tidin(cstring)"},
+    {49, "tidout(tid)"}, {54, "oidvectorin(cstring)"}, {55, "oidvectorout(oidvector)"}, {109, "unknownin(cstring)"},
+    {110, "unknownout(unknown)"}, {200, "float4in(cstring)"}, {201, "float4out(real)"}, {214, "float8in(cstring)"},
+    {215, "float8out(double"}, {321, "json_in(cstring)"}, {322, "json_out(json)"}, {323, "json_recv(internal)"},
+    {324, "json_send(json)"}, {460, "int8in(cstring)"}, {461, "int8out(bigint)"},
+    {750, "array_in(cstring,oid,integer)"}, {751, "array_out(anyarray)"}, {910, "inet_in(cstring)"},
+    {911, "inet_out(inet)"}, {1044, "bpcharin(cstring,oid,integer)"}, {1045, "bpcharout(character)"},
+    {1046, "varcharin(cstring,oid,integer)"}, {1047, "varcharout(character"}, {1084, "date_in(cstring)"},
+    {1085, "date_out(date)"}, {1143, "time_in(cstring,oid,integer)"}, {1144, "time_out(time"},
+    {1150, "timestamptz_in(cstring,oid,integer)"}, {1151, "timestamptz_out(timestamp"},
+    {1160, "interval_in(cstring,oid,integer)"}, {1161, "interval_out(interval)"}, {1242, "boolin(cstring)"},
+    {1243, "boolout(boolean)"}, {1244, "byteain(cstring)"}, {1245, "charin(cstring)"}, {1267, "cidr_in(cstring)"},
+    {1312, "timestamp_in(cstring,oid,integer)"}, {1313, "timestamp_out(timestamp"}, {1427, "cidr_out(cidr)"},
+    {1701, "numeric_in(cstring,oid,integer)"}, {1702, "numeric_out(numeric)"}, {1798, "oidin(cstring)"},
+    {1799, "oidout(oid)"}, {2212, "regprocedurein(cstring)"}, {2213, "regprocedureout(regprocedure)"},
+    {2218, "regclassin(cstring)"}, {2219, "regclassout(regclass)"}, {2220, "regtypein(cstring)"},
+    {2221, "regtypeout(regtype)"}, {2290, "record_in(cstring,oid,integer)"}, {2291, "record_out(record)"},
+    {2292, "cstring_in(cstring)"}, {2293, "cstring_out(cstring)"}, {2294, "any_in(cstring)"},
+    {2295, "any_out(\"any\")"}, {2296, "anyarray_in(cstring)"}, {2297, "anyarray_out(anyarray)"},
+    {2298, "void_in(cstring)"}, {2299, "void_out(void)"}, {2312, "anyelement_in(cstring)"},
+    {2313, "anyelement_out(anyelement)"}, {2400, "array_recv(internal,oid,integer)"}, {2401, "array_send(anyarray)"},
+    {2402, "record_recv(internal,oid,integer)"}, {2403, "record_send(record)"}, {2404, "int2recv(internal)"},
+    {2405, "int2send(smallint)"}, {2406, "int4recv(internal)"}, {2407, "int4send(integer)"},
+    {2408, "int8recv(internal)"}, {2409, "int8send(bigint)"}, {2410, "int2vectorrecv(internal)"},
+    {2411, "int2vectorsend(int2vector)"}, {2412, "bytearecv(internal)"}, {2413, "byteasend(bytea)"},
+    {2414, "textrecv(internal)"}, {2415, "textsend(text)"}, {2416, "unknownrecv(internal)"},
+    {2417, "unknownsend(unknown)"}, {2418, "oidrecv(internal)"}, {2419, "oidsend(oid)"},
+    {2420, "oidvectorrecv(internal)"}, {2421, "oidvectorsend(oidvector)"}, {2422, "namerecv(internal)"},
+    {2423, "namesend(name)"}, {2424, "float4recv(internal)"}, {2425, "float4send(real)"}, {2426, "precision)"},
+    {2427, "float8recv(internal)"}, {2430, "bpcharrecv(internal,oid,integer)"}, {2431, "bpcharsend(character)"},
+    {2432, "varying)"}, {2433, "varcharrecv(internal,oid,integer)"}, {2434, "charrecv(internal)"},
+    {2435, "charsend(\"char\")"}, {2436, "boolrecv(internal)"}, {2437, "boolsend(boolean)"},
+    {2438, "tidrecv(internal)"}, {2439, "tidsend(tid)"}, {2444, "regprocrecv(internal)"},
+    {2445, "regprocsend(regproc)"}, {2446, "regprocedurerecv(internal)"}, {2447, "regproceduresend(regprocedure)"},
+    {2452, "regclassrecv(internal)"}, {2453, "regclasssend(regclass)"}, {2454, "regtyperecv(internal)"},
+    {2455, "regtypesend(regtype)"}, {2460, "numeric_recv(internal,oid,integer)"}, {2461, "numeric_send(numeric)"},
+    {2468, "date_recv(internal)"}, {2469, "date_send(date)"}, {2470, "without"}, {2471, "time"}, {2474, "without"},
+    {2475, "time"}, {2476, "with"}, {2477, "time"}, {2478, "interval_recv(internal,oid,integer)"},
+    {2479, "interval_send(interval)"}, {2496, "inet_recv(internal)"}, {2497, "inet_send(inet)"},
+    {2498, "cidr_recv(internal)"}, {2499, "cidr_send(cidr)"}, {2500, "cstring_recv(internal)"},
+    {2501, "cstring_send(cstring)"}, {2502, "anyarray_recv(internal)"}, {2503, "anyarray_send(anyarray)"},
+    {2777, "anynonarray_in(cstring)"}, {2778, "anynonarray_out(anynonarray)"}, {2952, "uuid_in(cstring)"},
+    {2953, "uuid_out(uuid)"}, {2961, "uuid_recv(internal)"}, {2962, "uuid_send(uuid)"}, {3120, "void_recv(internal)"},
+    {3121, "void_send(void)"}, {3506, "enum_in(cstring,oid)"}, {3507, "enum_out(anyenum)"},
+    {3532, "enum_recv(internal,oid)"}, {3533, "enum_send(anyenum)"}, {3803, "jsonb_send(jsonb)"},
+    {3804, "jsonb_out(jsonb)"}, {3805, "jsonb_recv(internal)"}, {3806, "jsonb_in(cstring)"},
+};
+
+}   // namespace
+
+std::array<uint32_t, 4> type_io_procs(type_oid t, bool is_enum)
+{
+    if (is_enum)
+        return {3506, 3507, 3532, 3533};
+    for (const type_io& x : type_ios)
+        if (x.type == t)
+            return {x.procs[0], x.procs[1], x.procs[2], x.procs[3]};
+    return {};
+}
+
+std::string_view io_proc_signature(uint32_t proc)
+{
+    const auto* it = std::lower_bound(std::begin(io_procs), std::end(io_procs), proc,
+                                      [](const auto& p, uint32_t v) { return p.first < v; });
+    return it != std::end(io_procs) && it->first == proc ? it->second : std::string_view();
+}
+
+uint32_t io_proc_named(std::string_view text)
+{
+    // A signature matches whole; a bare name matches the one function of that name.
+    for (const auto& [oid, sig] : io_procs)
+        if (sig == text || (text.find('(') == std::string_view::npos && sig.substr(0, sig.find('(')) == text))
+            return oid;
+    return 0;
+}
+
 bool session_host::notify(std::string_view, std::string_view, db_error& err)
 {
     err = db_error{"0A000", "NOTIFY is not supported by this session"};
@@ -632,6 +767,19 @@ bool decode_inet(std::string_view s, pg::inet_value& v)
 void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
 {
     const type_info* info = type_of(t.oid);
+    if (t.oid == types::int2vector || t.oid == types::oidvector)
+    {
+        // int2vectorout: the elements apart by blanks, without braces or bounds.
+        std::string a;
+        array_to_text(info->element, d.s.view(), a, tz);
+        const size_t eq = a.empty() || a[0] != '[' ? std::string::npos : a.find('=');
+        std::string_view v = std::string_view(a).substr(eq == std::string::npos ? 0 : eq + 1);
+        if (v.size() >= 2 && v.front() == '{' && v.back() == '}')
+            v = v.substr(1, v.size() - 2);
+        for (const char c : v)
+            out += c == ',' ? ' ' : c;
+        return;
+    }
     if (info && info->cat == category::array)
         return array_to_text(info->element, d.s.view(), out, tz);
     if (info && info->cat == category::enumeration)
@@ -651,6 +799,7 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::int4:
     case types::regclass:
     case types::regtype:
+    case types::regprocedure:
     case types::regproc: out += std::to_string(d.i32); return;
     case types::oid: out += std::to_string(static_cast<uint32_t>(d.i32)); return;
     case types::tid:
@@ -758,6 +907,29 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         e = err("42704", "type with OID " + std::to_string(t.oid) + " does not exist");
         return false;
     }
+    if (t.oid == types::int2vector || t.oid == types::oidvector)
+    {
+        // int2vectorin: numbers apart by blanks (or an array's braces), held as an array from 0.
+        std::string_view v = text;
+        if (v.size() >= 2 && v.front() == '{' && v.back() == '}')
+            v = v.substr(1, v.size() - 2);
+        std::string items;
+        size_t n = 0;
+        for (size_t i = 0; i < v.size();)
+        {
+            while (i < v.size() && (v[i] == ' ' || v[i] == ','))
+                ++i;
+            const size_t from = i;
+            while (i < v.size() && v[i] != ' ' && v[i] != ',')
+                ++i;
+            if (i > from)
+            {
+                items += (n++ ? "," : "") + std::string(v.substr(from, i - from));
+            }
+        }
+        const std::string as_array = n ? "[0:" + std::to_string(n - 1) + "]={" + items + "}" : "{}";
+        return array_from_text(t, as_array, a, out, e, tz, explicit_cast);
+    }
     if (info->cat == category::array)
         return array_from_text(t, text, a, out, e, tz, explicit_cast);
     if (info->cat == category::enumeration)
@@ -817,11 +989,13 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     case types::int8:
     case types::oid:
     case types::regproc:
+    case types::regprocedure:
     case types::regclass:
     case types::regtype:
     {
         int64_t v = 0;
-        const type_oid as = t.oid == types::oid || t.oid == types::regclass || t.oid == types::regtype || t.oid == types::regproc
+        const type_oid as = t.oid == types::oid || t.oid == types::regclass || t.oid == types::regtype || t.oid == types::regproc ||
+                                    t.oid == types::regprocedure
                                 ? types::int8 : t.oid;
         if (!parse_int(text, as, v, e))
             return false;

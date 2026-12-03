@@ -3,6 +3,7 @@
 // value in a batch is a 16-byte datum, and casts, operators and functions come from one table each, with Postgres'
 // rules for which one a name and argument types resolve to.  The binder resolves through this file; the executor
 // runs what it resolved.  numeric's arithmetic lives in db_numeric.h.
+#include <array>
 #include <cstdint>
 #include <deque>
 #include <functional>
@@ -33,10 +34,11 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           regproc = 24, text = 25, oid = 26, json = 114, xml = 142, float4 = 700, float8 = 701,
                           unknown = 705, bpchar = 1042, varchar = 1043, date = 1082, time = 1083, timestamp = 1114,
                           timestamptz = 1184, interval = 1186, timetz = 1266, numeric = 1700, regclass = 2205,
-                          regtype = 2206, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
+                          regtype = 2206, regprocedure = 2202, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
                           anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776,
                           anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079,
-                          tid = 27, inet = 869, cidr = 650;
+                          tid = 27, inet = 869, cidr = 650, int2vector = 22,
+                          oidvector = 30;
 // The array types of the built-in ones.
 inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
                           text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
@@ -348,6 +350,12 @@ bool resolve_function(std::string_view name, std::span<const type_oid> args, res
 bool resolve_operator(std::string_view name, type_oid left, type_oid right, resolved& out, db_error& err);
 // A function by its OID (for a plan that stored it).
 const func_info* function_of(uint32_t oid);
+// pg_type's typinput, typoutput, typreceive and typsend of a built-in type, or of every enum (0 where none).
+std::array<uint32_t, 4> type_io_procs(type_oid t, bool is_enum);
+// A type I/O function's signature as regprocedure prints it ("array_in(cstring,oid,integer)"), empty for another.
+std::string_view io_proc_signature(uint32_t proc);
+// The type I/O function a regproc name or a regprocedure signature names, 0 for none.
+uint32_t io_proc_named(std::string_view text);
 // Every built-in function and operator, for pg_proc and pg_operator.
 std::span<const func_info> functions();
 std::span<const operator_info> operators();
@@ -403,6 +411,12 @@ public:
         (void)seconds, (void)ready;
         return answer::ok;
     }
+    // pg_advisory_lock and its kin under key `form`/`key`, for the session or the transaction: with `wait` it waits
+    // (`wait`, then `ready`), else answers at once in `got`.
+    virtual answer advisory_lock(uint32_t form, std::string_view key, bool shared, bool session, bool wait, bool& got,
+                                 db_error& err, std::function<void()> ready);
+    // pg_advisory_unlock[_shared]: one count of a session lock, `got` false when none was held; `all` drops every one.
+    virtual bool advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err);
     // A system catalog's rows (pg_class, information_schema.columns ...) as the statement's catalog makes them, each
     // value in its text form, NULL as none; 0A000 where the session keeps none.
     virtual bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,

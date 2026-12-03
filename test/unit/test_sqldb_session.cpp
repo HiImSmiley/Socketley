@@ -2129,3 +2129,160 @@ TEST_CASE("DECLARE through Parse and Bind takes its query's parameters, as psyco
     CHECK(f.run(s, "FETCH ALL FROM k").rows == rows{{"3", "v3"}, {"5", "v5"}, {"6", "v6"}});
     REQUIRE(f.run(s, "COMMIT").state.empty());
 }
+
+TEST_CASE("advisory locks: try and wait, session and transaction scope, unlock and the session's end, as Rails' and Prisma's migrations take them")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s1(*f.e, "app", "app", true);
+    CHECK(f.run(s1, "SELECT pg_try_advisory_lock(7), pg_try_advisory_lock(1, 2)").rows == rows{{"t", "t"}});
+    {
+        db::db_session s2(*f.e, "app", "app", true);
+        // The bigint key 7 and the int pair (7, 2) are apart; a shared request meets the exclusive holder.
+        CHECK(f.run(s2, "SELECT pg_try_advisory_lock(7), pg_try_advisory_lock(7, 2), pg_try_advisory_lock_shared(1, 2)")
+                  .rows == rows{{"f", "t", "f"}});
+        CHECK(f.run(s1, "SELECT pg_advisory_unlock(9), pg_advisory_unlock(7)").rows == rows{{"f", "t"}});
+        CHECK(f.run(s2, "SELECT pg_try_advisory_lock(7)").rows == rows{{"t"}});
+        // pg_advisory_lock waits for the holder's unlock.
+        answer w;
+        s1.run("SELECT pg_advisory_lock(7)", w);
+        f.pump([&] { return w.done; });
+        CHECK_FALSE(w.done);
+        CHECK(f.run(s2, "SELECT pg_advisory_unlock(7)").rows == rows{{"t"}});
+        f.pump([&] { return w.done; });
+        REQUIRE(w.done);
+        CHECK_MESSAGE(w.state.empty(), w.detail);
+        CHECK(f.run(s2, "SELECT pg_try_advisory_lock(7)").rows == rows{{"f"}});
+        // A transaction's lock goes at its end, a session's stays past it.
+        REQUIRE(f.run(s2, "BEGIN").state.empty());
+        REQUIRE(f.run(s2, "SELECT pg_advisory_xact_lock(42), pg_try_advisory_lock(43)").state.empty());
+        CHECK(f.run(s1, "SELECT pg_try_advisory_lock(42), pg_try_advisory_xact_lock(43)").rows == rows{{"f", "f"}});
+        REQUIRE(f.run(s2, "COMMIT").state.empty());
+        CHECK(f.run(s1, "SELECT pg_try_advisory_lock(42), pg_try_advisory_lock(43)").rows == rows{{"t", "f"}});
+        // unlock_all drops the session's locks, not what its transaction holds.
+        REQUIRE(f.run(s1, "BEGIN").state.empty());
+        REQUIRE(f.run(s1, "SELECT pg_advisory_xact_lock(50)").state.empty());
+        REQUIRE(f.run(s1, "SELECT pg_advisory_unlock_all()").state.empty());
+        CHECK(f.run(s2, "SELECT pg_try_advisory_lock(42), pg_try_advisory_lock(7), pg_try_advisory_xact_lock(50)").rows ==
+              rows{{"t", "t", "f"}});
+        REQUIRE(f.run(s1, "COMMIT").state.empty());
+    }
+    // s2 ended: its locks are free.
+    CHECK(f.run(s1, "SELECT pg_try_advisory_lock(42), pg_try_advisory_lock(7), pg_try_advisory_lock(43)").rows ==
+          rows{{"t", "t", "t"}});
+}
+
+TEST_CASE("pg_type's typinput and kin are regproc with Postgres' function names, and regprocedure reads a signature")
+{
+    // Rails' type map takes a type as an array when typinput reads "array_in", found by 'array_in(...)'::regprocedure:
+    // without it a varchar[] column's default was "can't quote Array".
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    auto a = f.run(s, "SELECT t.typname, t.typinput, t.typoutput, t.typreceive::text FROM pg_type t "
+                      "WHERE t.typinput = 'array_in(cstring,oid,integer)'::regprocedure AND t.oid IN (1015, 1007) ORDER BY 1");
+    CHECK_MESSAGE((a.rows == rows{{"_int4", "array_in", "array_out", "array_recv"},
+                                  {"_varchar", "array_in", "array_out", "array_recv"}}),
+                  a.detail);
+    a = f.run(s, "SELECT 'array_in'::regproc::oid, 'boolin'::regproc, 1242::regproc, 0::regproc, "
+                 "'array_in(cstring, oid, integer)'::regprocedure, typinput::regprocedure FROM pg_type WHERE oid = 16");
+    CHECK_MESSAGE((a.rows == rows{{"750", "boolin", "boolin", "-", "array_in(cstring,oid,integer)", "boolin(cstring)"}}),
+                  a.detail);
+    CHECK(f.run(s, "SELECT 'nosuch'::regproc").detail == "function \"nosuch\" does not exist");
+    REQUIRE(f.run(s, "CREATE TYPE mood AS ENUM ('a')").state.empty());
+    CHECK(f.run(s, "SELECT typinput, typsend FROM pg_type WHERE typname IN ('mood', '_mood') ORDER BY typname").rows ==
+          rows{{"array_in", "array_send"}, {"enum_in", "enum_send"}});
+}
+
+TEST_CASE("DO runs a block of SQL statements, PERFORM, NULL and IF / ELSIF / ELSE, as Rails' create_enum sends it")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    // Rails 8's create_enum, word for word.
+    const std::string create = "DO $$\nBEGIN\n    IF NOT EXISTS (\n      SELECT 1 FROM pg_type t\n      JOIN pg_namespace n ON "
+                               "t.typnamespace = n.oid\n      WHERE t.typname = 'dmood' AND n.nspname = 'public'\n    ) THEN\n"
+                               "        CREATE TYPE \"dmood\" AS ENUM ('a', 'b');\n    END IF;\nEND\n$$;\n";
+    auto a = f.run(s, create);
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(a.tags == std::vector<std::string>{"DO"});
+    REQUIRE(f.run(s, create).state.empty());   // the second time the type is there and nothing runs
+    a = f.run(s, "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_type WHERE typname = 'dmood') THEN CREATE TYPE dmood AS "
+                 "ENUM ('x'); ELSIF false THEN NULL; ELSE CREATE TABLE dt (m dmood); INSERT INTO dt VALUES ('b'); "
+                 "BEGIN INSERT INTO dt VALUES ('a'); END; END IF; PERFORM 1; NULL; END $$; SELECT m::text FROM dt ORDER BY m");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(a.rows == rows{{"a"}, {"b"}});
+    // An error inside ends the block and its transaction: nothing it did stays.
+    a = f.run(s, "DO $$ BEGIN INSERT INTO dt VALUES ('a'); INSERT INTO dt VALUES ('zz'); END $$");
+    CHECK(a.state == "22P02");
+    CHECK(f.run(s, "SELECT count(*) FROM dt").rows == rows{{"2"}});
+    CHECK(f.run(s, "DO $$ BEGIN RAISE NOTICE 'x'; END $$").state == "0A000");
+    CHECK(f.run(s, "DO LANGUAGE sql $$ SELECT 1 $$").state == "0A000");
+    CHECK(f.run(s, "DO $$ BEGIN SELECT 1; $$").state == "42601");
+}
+
+TEST_CASE("pg_index's indkey is an int2vector from 0, as Rails' index reflection reads it with generate_subscripts")
+{
+    // Rails split "{2,3}" and asked pg_get_indexdef for columns 2 and 3: remove_index found no index (ArgumentError).
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE posts (id bigserial PRIMARY KEY, author_id bigint, published_at timestamp, v int)")
+                .state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX ix_ap ON posts (author_id, published_at DESC)").state.empty());
+    auto a = f.run(s, "SELECT i.relname, d.indkey, d.indoption, "
+                      "ARRAY(SELECT pg_get_indexdef(d.indexrelid, k + 1, true) FROM generate_subscripts(d.indkey, 1) AS k "
+                      "ORDER BY k) AS columns, d.indkey[0], pg_typeof(d.indclass)::text "
+                      "FROM pg_class t JOIN pg_index d ON t.oid = d.indrelid JOIN pg_class i ON d.indexrelid = i.oid "
+                      "WHERE d.indisprimary = 'f' AND t.relname = 'posts'");
+    CHECK_MESSAGE((a.rows == rows{{"ix_ap", "2 3", "0 3", "{author_id,published_at}", "2", "oidvector"}}), a.detail);
+    CHECK(f.run(s, "SELECT ''::int2vector, '1  2'::int2vector, ('1 2'::int2vector)[1], '5 6'::oidvector").rows ==
+          rows{{"", "1 2", "2", "5 6"}});
+    CHECK(f.run(s, "SELECT pg_get_partkeydef('posts'::regclass) IS NULL").rows == rows{{"t"}});
+}
+
+TEST_CASE("ALTER TABLE ... DISABLE TRIGGER ALL leaves a table's foreign keys unchecked until ENABLE, as Rails' fixtures load")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY); CREATE TABLE p (id int PRIMARY KEY, a_id int REFERENCES a)")
+                .state.empty());
+    REQUIRE(f.run(s, "INSERT INTO a VALUES (1); INSERT INTO p VALUES (1, 1)").state.empty());
+    CHECK(f.run(s, "DELETE FROM a").state == "23503");
+    // As Rails sends it: every table in one string, then the deletes and inserts in table order.
+    REQUIRE(f.run(s, "ALTER TABLE \"a\" DISABLE TRIGGER ALL;ALTER TABLE \"p\" DISABLE TRIGGER ALL").state.empty());
+    auto r = f.run(s, "DELETE FROM a; DELETE FROM p; INSERT INTO p VALUES (2, 7); INSERT INTO a VALUES (7)");
+    CHECK_MESSAGE(r.state.empty(), r.detail);
+    REQUIRE(f.run(s, "ALTER TABLE a ENABLE TRIGGER ALL; ALTER TABLE p ENABLE TRIGGER ALL").state.empty());
+    CHECK(f.run(s, "INSERT INTO p VALUES (3, 8)").state == "23503");
+    CHECK(f.run(s, "ALTER TABLE a DISABLE TRIGGER USER").state.empty());
+    CHECK(f.run(s, "ALTER TABLE a DISABLE TRIGGER t1").state == "42704");
+    db::db_session plain(*f.e, "app", "app", false);
+    CHECK(f.run(plain, "ALTER TABLE a DISABLE TRIGGER ALL").state == "42501");
+    CHECK(f.run(s, "SELECT * FROM p").rows == rows{{"2", "7"}});
+}
+
+TEST_CASE("a DEFAULT's string literal carries its column's type and a pretty CHECK sheds its outer parentheses, as Rails' schema dump reads them")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TYPE mood AS ENUM ('happy', 'sad')").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE dflt (a bigint DEFAULT 0, d numeric DEFAULT 1, f boolean DEFAULT true, g text DEFAULT 'x', "
+                     "h date DEFAULT '2020-01-01', i varchar(5) DEFAULT 'ab', j int[] DEFAULT '{1}', m bpchar(3) DEFAULT 'a', "
+                     "o jsonb DEFAULT '{}', e mood DEFAULT 'happy', k timestamp DEFAULT now(), v int CHECK (v >= 0))")
+                .state.empty());
+    REQUIRE(f.run(s, "ALTER TABLE dflt ALTER COLUMN g SET DEFAULT 'y'").state.empty());
+    // Postgres 18's answers.
+    CHECK(f.run(s, "SELECT a.attname, pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d JOIN pg_attribute a "
+                   "ON a.attrelid = d.adrelid AND a.attnum = d.adnum WHERE d.adrelid = 'dflt'::regclass ORDER BY a.attnum")
+              .rows == rows{{"a", "0"}, {"d", "1"}, {"f", "true"}, {"g", "'y'::text"}, {"h", "'2020-01-01'::date"},
+                            {"i", "'ab'::character varying"}, {"j", "'{1}'::integer[]"}, {"m", "'a'::bpchar"},
+                            {"o", "'{}'::jsonb"}, {"e", "'happy'::mood"}, {"k", "now()"}});
+    CHECK(f.run(s, "SELECT pg_get_constraintdef(oid, true), pg_get_constraintdef(oid) FROM pg_constraint "
+                   "WHERE conrelid = 'dflt'::regclass AND contype = 'c'")
+              .rows == rows{{"CHECK (v >= 0)", "CHECK ((v >= 0))"}});
+    REQUIRE(f.run(s, "INSERT INTO dflt (v) VALUES (1)").state.empty());
+    CHECK(f.run(s, "SELECT g, i, e::text, j::text FROM dflt").rows == rows{{"y", "ab", "happy", "{1}"}});
+}

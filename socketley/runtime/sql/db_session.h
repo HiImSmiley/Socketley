@@ -49,6 +49,8 @@ public:
     virtual int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) = 0;
 };
 
+struct do_step;
+
 class db_session final : public session_host
 {
 public:
@@ -107,6 +109,9 @@ public:
                      db_error& err) override;
     bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
     answer sleep(double seconds, std::function<void()> ready) override;
+    answer advisory_lock(uint32_t form, std::string_view key, bool shared, bool session, bool wait, bool& got,
+                         db_error& err, std::function<void()> ready) override;
+    bool advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err) override;
     std::vector<std::string> listening_channels() override;
     void notice(const db_error& n) override;
     bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
@@ -136,6 +141,14 @@ private:
     void run_sql_execute(const ast::statement& st, std::function<void(db_error, std::string)> done);
     // DECLARE, FETCH/MOVE and CLOSE: a cursor's rows are read at DECLARE, as Postgres' snapshot of it, and kept here.
     void run_declare(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    // DO: its block's steps one after the other, each statement on a turn of its own, in the session's transaction.
+    void run_do(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    void run_do_steps(std::shared_ptr<const std::vector<do_step>> root, const std::vector<do_step>* steps, size_t i,
+                      std::function<void(db_error)> done);
+    void run_do_if(std::shared_ptr<const std::vector<do_step>> root, const do_step* st, size_t branch,
+                   std::function<void(db_error)> done);
+    // One statement of a DO block; `truth` whether a query's first value is true.
+    void run_do_sql(const std::string& sql, std::function<void(db_error, bool truth)> done);
     void run_fetch(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_close(const ast::statement& st, std::function<void(db_error, std::string)> done);
     // A transaction ended: cursors without HOLD go, and with a rollback those it declared.
@@ -235,6 +248,13 @@ private:
     std::map<tree_id, uint64_t> m_txn_changes;   // rows the open transaction changed per table, for auto-analyze
     std::shared_ptr<std::vector<ddl_effect::on_commit>> m_on_commit_running;
     // pg_sleep's timer: armed by the first ask, fired when its time is up.
+    // An advisory lock the statement waits for, its answer once the lock manager gave one.
+    struct advisory_wait
+    {
+        bool done{false}, got{false};
+        db_error err;
+    };
+    std::shared_ptr<advisory_wait> m_advisory;
     bool m_sleeping{false};
     std::shared_ptr<bool> m_slept;
     struct savepoint_mark

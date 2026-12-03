@@ -227,6 +227,9 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
                 return false;
             if (to.oid == types::regtype && !k.null && !regtype_oid(k.text, loc))
                 return false;
+            if ((to.oid == types::regproc || to.oid == types::regprocedure) && !k.null &&
+                !regproc_oid(k.text, to.oid == types::regprocedure, loc))
+                return false;
         }
         e->type = to;
         return true;
@@ -294,6 +297,41 @@ bool binder::regtype_oid(std::string& text, ast::loc_t loc)
         return false;
     text = std::to_string(t.oid);
     return true;
+}
+
+bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
+{
+    if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return true;
+    if (text == "-")
+    {
+        text = "0";
+        return true;
+    }
+    std::string flat;
+    for (const char c : text)
+        if (c != ' ')
+            flat += c;
+    if (const uint32_t io = io_proc_named(flat))
+    {
+        text = std::to_string(io);
+        return true;
+    }
+    // A built-in function by its name alone, when one function has it.
+    const std::string name = flat.substr(0, flat.find('('));
+    uint32_t found = 0;
+    size_t count = 0;
+    for (const func_info& f : functions())
+        if (f.name == name && f.oid)
+            found = f.oid, ++count;
+    if (count == 1 && !signature)
+    {
+        text = std::to_string(found);
+        return true;
+    }
+    if (count > 1 && !signature)
+        return fail("42725", "more than one function named \"" + text + "\"", loc);
+    return fail("42883", "function \"" + text + "\" does not exist", loc);
 }
 
 bool binder::regclass_oid(std::string& text, ast::loc_t loc)

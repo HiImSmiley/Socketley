@@ -5,6 +5,7 @@
 #include <set>
 
 #include "db_bind_internal.h"
+#include "db_do.h"
 #include "db_pgcatalog.h"
 #include "db_stats.h"
 #include "../../shared/util/logging.h"
@@ -65,6 +66,17 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
     const auto id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
     if (t == types::regclass && cat)
         return relation_name(*cat, id, std::move(s), path);
+    // regprocout and regprocedureout: a function's name or signature, "-" for none.
+    if (t == types::regproc || t == types::regprocedure)
+    {
+        if (id == 0)
+            return "-";
+        std::string_view sig = io_proc_signature(id);
+        if (sig.empty())
+            if (const func_info* f = function_of(id))
+                return t == types::regproc ? std::string(f->name) : s;
+        return sig.empty() ? s : t == types::regproc ? std::string(sig.substr(0, sig.find('('))) : std::string(sig);
+    }
     if (t != types::regtype)
         return s;
     // regtypeout: format_type's name of a type there is, else the number.
@@ -480,6 +492,9 @@ db_session::~db_session()
     m_portals.clear();
     if (m_txn && !m_txn->finished())
         m_txn->rollback();
+    // The session's advisory locks go with it, as a backend's do at its exit.
+    if (m_engine.locks_if())
+        m_engine.locks().release_session(m_id);
     // The temporary schema goes with the session, on a later turn and by a session of the engine's own.
     if (const auto v = m_engine.ready() ? m_engine.catalog_now() : nullptr; v && !m_temp_name.empty() && v->schema(m_temp_name))
     {
@@ -849,10 +864,14 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
                               std::optional<std::string>& out, db_error& err)
 {
     auto cat = catalog_for_statement();
-    if (name == "regclassout" || name == "regtypeout")
+    if (name == "regclassout" || name == "regtypeout" || name == "regprocout" || name == "regprocedureout")
     {
+        const type_oid t = name == "regclassout" ? types::regclass
+                           : name == "regtypeout" ? types::regtype
+                           : name == "regprocout" ? types::regproc
+                                                  : types::regprocedure;
         if (!args.empty() && args[0])
-            out = reg_name(name == "regclassout" ? types::regclass : types::regtype, *args[0], cat.get(), system().search_path);
+            out = reg_name(t, *args[0], cat.get(), system().search_path);
         return true;
     }
     return db::catalog_call(name, args, *cat, system(), out, err);
@@ -902,6 +921,67 @@ session_host::answer db_session::sleep(double seconds, std::function<void()> rea
     m_sleeping = true;
     m_slept = std::move(slept);
     return answer::wait;
+}
+
+session_host::answer db_session::advisory_lock(uint32_t form, std::string_view key, bool shared, bool session,
+                                                bool wait, bool& got, db_error& err, std::function<void()> ready)
+{
+    // Asked again once the wait ended: its answer.
+    if (m_advisory)
+    {
+        if (!m_advisory->done)
+            return answer::wait;
+        const auto w = std::move(m_advisory);
+        got = w->got;
+        if (!w->err.sqlstate.empty())
+        {
+            err = w->err;
+            return answer::error;
+        }
+        return answer::ok;
+    }
+    if (!m_txn || m_txn->finished())
+    {
+        err = db_error{"25000", "an advisory lock needs the statement's transaction"};
+        return answer::error;
+    }
+    auto w = std::make_shared<advisory_wait>();
+    auto inside = std::make_shared<bool>(true);
+    std::weak_ptr<bool> alive = m_alive;
+    m_txn->lock_advisory(form, key, shared ? advisory_mode::share : advisory_mode::exclusive, session,
+                         wait ? lock_wait::block : lock_wait::nowait,
+                         [w, inside, alive, ready = std::move(ready)](db_error e, bool g) {
+                             w->done = true;
+                             w->got = g;
+                             w->err = std::move(e);
+                             if (!*inside && !alive.expired() && ready)
+                                 ready();
+                         });
+    *inside = false;
+    if (!w->done)
+    {
+        m_advisory = std::move(w);
+        return answer::wait;
+    }
+    got = w->got;
+    if (!w->err.sqlstate.empty())
+    {
+        err = w->err;
+        return answer::error;
+    }
+    return answer::ok;
+}
+
+bool db_session::advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err)
+{
+    (void)err;
+    lock_manager& l = m_engine.locks();
+    got = true;
+    if (all)
+        l.release_session_locks(m_id);
+    else
+        got = l.unlock_advisory(m_id, form, key, shared ? advisory_mode::share : advisory_mode::exclusive);
+    return true;
 }
 
 bool db_session::notify(std::string_view channel, std::string_view payload, db_error& err)
@@ -1533,6 +1613,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::execute:
         return run_sql_execute(s, std::move(done));
     case K::declare_cursor: return run_declare(s, std::move(done));
+    case K::do_: return run_do(s, std::move(done));
     case K::fetch: return run_fetch(s, std::move(done));
     case K::close_cursor: return run_close(s, std::move(done));
     case K::deallocate:
@@ -1588,6 +1669,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
                            bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
                            std::function<void()> parked, std::function<void(work&)> prepare)
 {
+    m_advisory.reset();
     if (db_error e = ensure_txn(); !e.sqlstate.empty())
         return done(e, {});
     // A plan made before the catalog changed is made again (a prepared statement over a table altered since).
@@ -3777,7 +3859,122 @@ struct cursor_sink final : pg::result_sink
     void finished() override {}
 };
 
+// A DO block's condition: the first value of its query.
+struct first_value_sink final : pg::result_sink
+{
+    std::optional<std::string> first;
+    bool seen{false};
+    void columns(std::span<const pg::column>) override {}
+    void row(std::span<const pg::text_value> v) override
+    {
+        if (seen || v.empty())
+            return;
+        seen = true;
+        if (!v[0].null)
+            first = std::string(v[0].text);
+    }
+    void complete(std::string_view) override {}
+    void suspended() override {}
+    void empty() override {}
+    void notice(const pg::sql_error&) override {}
+    void error(const pg::sql_error&) override {}
+    void copy_in(uint16_t, bool) override {}
+    void copy_out(uint16_t, bool) override {}
+    void copy_data(std::string_view) override {}
+    void finished() override {}
+};
+
 }   // namespace
+
+void db_session::run_do(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::do_statement&>(st);
+    if (!s.language.empty() && s.language != "plpgsql")
+        return done(db_error{"0A000", "language \"" + s.language + "\" is not supported in DO"}, {});
+    auto steps = std::make_shared<std::vector<do_step>>();
+    db_error err;
+    if (!parse_do_block(s.code, *steps, err))
+        return done(err, {});
+    const std::vector<do_step>* first = steps.get();
+    // The query string's text, which its later statements read their own from, comes back after the block.
+    run_do_steps(std::move(steps), first, 0, [this, text = m_query_text, done = std::move(done)](db_error e) {
+        m_query_text = text;
+        done(e, e.sqlstate.empty() ? "DO" : std::string());
+    });
+}
+
+void db_session::run_do_steps(std::shared_ptr<const std::vector<do_step>> root, const std::vector<do_step>* steps,
+                              size_t i, std::function<void(db_error)> done)
+{
+    if (i == steps->size())
+        return done({});
+    std::weak_ptr<bool> alive = m_alive;
+    // The next step on a later turn, so a run never starts inside the callback of the one before.
+    auto next = [this, alive, root, steps, i, done](db_error e) {
+        m_engine.later([this, alive, root, steps, i, done, e] {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e);
+            if (m_cancel)
+                return done(db_error{"57014", "canceling statement due to user request"});
+            run_do_steps(root, steps, i + 1, done);
+        });
+    };
+    const do_step& st = (*steps)[i];
+    if (st.k == do_step::kind::if_)
+        return run_do_if(root, &st, 0, std::move(next));
+    run_do_sql(st.sql, [next](db_error e, bool) { next(std::move(e)); });
+}
+
+void db_session::run_do_if(std::shared_ptr<const std::vector<do_step>> root, const do_step* st, size_t branch,
+                           std::function<void(db_error)> done)
+{
+    if (branch == st->branches.size())
+        return run_do_steps(root, &st->otherwise, 0, std::move(done));
+    std::weak_ptr<bool> alive = m_alive;
+    run_do_sql("SELECT (" + st->branches[branch].first + ")::boolean",
+               [this, alive, root, st, branch, done](db_error e, bool truth) {
+                   m_engine.later([this, alive, root, st, branch, done, e, truth] {
+                       if (alive.expired())
+                           return;
+                       if (!e.sqlstate.empty())
+                           return done(e);
+                       if (truth)
+                           return run_do_steps(root, &st->branches[branch].second, 0, done);
+                       run_do_if(root, st, branch + 1, done);
+                   });
+               });
+}
+
+void db_session::run_do_sql(const std::string& sql, std::function<void(db_error, bool)> done)
+{
+    auto p = std::make_shared<prepared>();
+    p->sql = sql;
+    pg::sql_error perr;
+    if (!parse_one(p->sql, p->ast, perr) || p->ast.size() != 1)
+        return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, false);
+    const ast::stmt_kind k = p->ast[0]->kind;
+    if (k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
+        k == ast::stmt_kind::delete_)
+    {
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, false);
+        p->runs_plan = true;
+        if (!plan_prepared(*p, perr))
+        {
+            db_error e{perr.sqlstate, perr.message, perr.detail};
+            e.hint = perr.hint;
+            return done(e, false);
+        }
+        auto sink = std::make_shared<first_value_sink>();
+        return run_query(p, {}, *sink, true, 0, [p, sink, done](db_error e, std::string) {
+            done(std::move(e), sink->first && *sink->first == "t");
+        });
+    }
+    m_query_text = p->sql;
+    run_statement(*p->ast[0], [p, done](db_error e, std::string) { done(std::move(e), false); });
+}
 
 void db_session::run_declare(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {

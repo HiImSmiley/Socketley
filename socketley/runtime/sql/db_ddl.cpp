@@ -603,6 +603,40 @@ bool ddl::owned_sequence(relation_desc& r, column_desc& c, const ast::sequence_o
     return true;
 }
 
+namespace
+{
+
+// A DEFAULT's text as Postgres keeps it: a string literal carries its column's type, as ruleutils prints the
+// constant it was folded to ('x'::character varying, 'happy'::mood); a number or anything else stays as written.
+std::string default_text(const ast::expr& e, type_ref t, const catalog_view& cat)
+{
+    if (e.kind == ast::expr_kind::constant && static_cast<const ast::constant&>(e).t == ast::constant::type::boolean)
+        return static_cast<const ast::constant&>(e).value == "t" ? "true" : "false";
+    if (e.kind != ast::expr_kind::constant || static_cast<const ast::constant&>(e).t != ast::constant::type::string)
+        return ast::to_sql(e);
+    switch (t.oid)
+    {
+    case types::int2:
+    case types::int4:
+    case types::int8:
+    case types::float4:
+    case types::float8:
+    case types::numeric:
+    case types::bool_:
+    case types::unknown: return ast::to_sql(e);
+    default: break;
+    }
+    std::string name;
+    for (const enum_desc& en : cat.enums())
+        if (en.id == t.oid || en.array_id == t.oid)
+            name = en.name + (en.id == t.oid ? "" : "[]");
+    if (name.empty())
+        name = format_type(t.oid, -1);
+    return ast::to_sql(e) + "::" + name;
+}
+
+}   // namespace
+
 bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<ast::constraint>& table_constraints,
                      bool existing)
 {
@@ -631,7 +665,7 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
                 return fail("42601", "conflicting NULL/NOT NULL declarations for column \"" + c.name + "\" of table \"" +
                                          r.name + "\"", k.loc);
             break;
-        case ast::constraint::type::default_: c.default_sql = ast::to_sql(*k.e); break;
+        case ast::constraint::type::default_: c.default_sql = default_text(*k.e, c.type, *m_cur); break;
         case ast::constraint::type::generated: c.generated_sql = ast::to_sql(*k.e); break;
         case ast::constraint::type::identity:
             c.ident = k.always ? column_desc::identity::always : column_desc::identity::by_default;
@@ -2428,7 +2462,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 return false;
             if (col->ident != column_desc::identity::none)
                 return fail("42601", "column \"" + col->name + "\" of relation \"" + r.name + "\" is an identity column");
-            col->default_sql = ast::to_sql(*c.e);
+            col->default_sql = default_text(*c.e, col->type, *m_cur);
             if (!check_default(r, *col, *col->default_sql, c.e.get()))
                 return false;
             break;
@@ -2612,6 +2646,25 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             if (!owner_to(*t, c.owner, r))
                 return false;
             break;
+        case T::enable_trigger:
+        case T::disable_trigger:
+        {
+            // There are no user triggers: a named one does not exist, USER is none, ALL is the foreign keys' own.
+            if (!c.name.empty())
+                return fail("42704", "trigger \"" + c.name + "\" for table \"" + r.name + "\" does not exist");
+            if (c.text.find("all") == std::string::npos)
+                break;
+            bool has_fk = false;
+            for (const constraint_desc& k : r.constraints)
+                has_fk |= k.k == constraint_desc::kind::foreign;
+            for (const auto& other : m_cur->relations())
+                for (const constraint_desc& k : other->constraints)
+                    has_fk |= k.k == constraint_desc::kind::foreign && k.ref_relation == r.id;
+            if (has_fk && !m_cx.superuser)
+                return fail("42501", "permission denied: the foreign key triggers of \"" + r.name + "\" are system triggers");
+            r.triggers_disabled = c.t == T::disable_trigger;
+            break;
+        }
         // What only tunes how Postgres stores or plans the table: accepted, as pg_dump and ORMs write them.
         case T::set_statistics:
         case T::set_storage:
