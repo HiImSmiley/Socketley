@@ -28098,6 +28098,11 @@ Any runtime's script runs statements in a sql runtime with
 answering
 .B { rows = { ... }, columns = { ... }, count = n, command = "SELECT" }
 or nil, a SQLSTATE and a sentence;
+a row's values are numbers for the integer and float types (an int8 past 2^53
+as its digits in a string), strings for numeric, tables for json and jsonb,
+and a timestamp as Postgres'
+.B to_json
+writes it (2026\-01\-02T03:04:05+00:00);
 .BR socketley.sql.exec ,
 .BR socketley.sql.batch(rt ", { {sql, params}, ... })"
 (one transaction) and

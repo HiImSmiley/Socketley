@@ -1488,7 +1488,8 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
                 m_engine.note_changes(tree, n);
             for (const tree_id s : seqs)
                 m_engine.sequences().forget(s);
-            if (m_hub && !m_notes.empty())
+            // A session no client listens through (socketley.sql's) still notifies the others, as sender pid 0.
+            if (!m_notes.empty())
                 m_engine.notifications().commit(m_hub, m_notes);
         }
         m_notes = notify_pending{};

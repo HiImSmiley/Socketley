@@ -61,6 +61,28 @@ void core_call::copy_in(uint16_t, bool)
     session->copy_done(true, "socketley.sql sends no COPY data");
 }
 
+// A value as a script reads it: an int8 past 2^53 as its exact digits, a timestamp as Postgres' to_json writes it.
+static void lua_value_into(uint32_t type_oid, std::string_view text, std::string& out)
+{
+    namespace oid = pg::oid;
+    if (type_oid == oid::int8)
+    {
+        const std::string_view digits = !text.empty() && text[0] == '-' ? text.substr(1) : text;
+        if (digits.size() > 16 || (digits.size() == 16 && digits > "9007199254740992"))
+            return socketley::json::quote_into(out, text);
+    }
+    if ((type_oid == oid::timestamp || type_oid == oid::timestamptz) && text.size() >= 19 && text[10] == ' ')
+    {
+        std::string iso(text);
+        iso[10] = 'T';
+        // timestamptz's offset in whole hours (+00) as +00:00.
+        if (type_oid == oid::timestamptz && iso.size() >= 3 && (iso[iso.size() - 3] == '+' || iso[iso.size() - 3] == '-'))
+            iso += ":00";
+        return socketley::json::quote_into(out, iso);
+    }
+    pg::to_json(type_oid, text, out);
+}
+
 void core_call::row(std::span<const pg::text_value> values)
 {
     if (!rows_wanted || failed)
@@ -82,7 +104,7 @@ void core_call::row(std::span<const pg::text_value> values)
         if (values[i].null)
             rows += "null";
         else
-            pg::to_json(cols[i].type_oid, values[i].text, rows);
+            lua_value_into(cols[i].type_oid, values[i].text, rows);
     }
     rows += '}';
     ++row_count;
