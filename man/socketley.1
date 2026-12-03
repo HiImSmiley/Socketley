@@ -36769,6 +36769,19 @@ there (42704, 42883); the jsonb operators and json_agg do the same work.
 CREATE FUNCTION and CREATE PROCEDURE, in SQL and PL/pgSQL alike, are a syntax
 error; a trigger language comes later.
 .IP \(bu 2
+DO runs the part of PL/pgSQL that ORMs send: SQL statements, PERFORM, NULL,
+nested BEGIN ... END and IF ... ELSIF ... ELSE ... END IF; DECLARE, loops,
+EXECUTE, RAISE and EXCEPTION are refused with 0A000. The system catalogs are
+read only, so Rails' verify_foreign_keys_for_fixtures, which writes pg_constraint
+from such a loop, wants
+.B config.active_record.verify_foreign_keys_for_fixtures = false
+in its test environment; ALTER TABLE ... DISABLE TRIGGER ALL, which its fixtures
+use, is there.
+.IP \(bu 2
+The range and multirange types (int4range, tstzrange, datemultirange ...) are
+not there (42704), nor are GIN and GiST indexes (USING gin is 0A000; a btree
+index serves equality on an array column).
+.IP \(bu 2
 A regular expression (~, regexp_replace ...) is matched in linear time, without
 back-references (\\1): one is refused with 2201B.
 .IP \(bu 2
