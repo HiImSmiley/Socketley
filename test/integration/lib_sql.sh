@@ -6,7 +6,7 @@
 #   pg_stop                stops it by the pid it was started with
 #   pg_sql <sql> [db]      a statement as the superuser over the server's own socket, -XAt output
 #   pg_role <name> <pw>    a login role and a database of the same name it owns
-#   sql_users <file> <user> <pw>    a --users line (scrypt and SCRAM fields) written by socketley's own writer
+#   sql_users <file> <user> <pw> [--admin]  a --users line (scrypt and SCRAM fields) written by socketley's own writer
 #   sql_psql <port> <user> <pw> <db> <sql...>   psql to the runtime, -XAt, stops at the first error
 #   sql_ready <port>       the runtime answers a startup packet (pg_isready), 10 s at most
 #   sql_in <output>        "in" for psql output that shows a signed-in session's statement reached the engine
@@ -78,7 +78,10 @@ pg_role() {
 # read as a runtime's verb and start a daemon on the test's socket.
 sql_users() {
     local f=$1 u=$2 pw=$3
-    printf '%s\n' "$pw" | "$BIN" stream passwd "$f" "$u" >/dev/null 2>&1 && grep -q "^$u:" "$f"
+    printf '%s\n' "$pw" | "$BIN" stream passwd "$f" "$u" >/dev/null 2>&1 && grep -q "^$u:" "$f" || return 1
+    # --admin: the trailing word that makes the user a superuser.
+    [ "${4:-}" = --admin ] && sed -i "s/^\($u:.*\)$/\1 admin/" "$f"
+    return 0
 }
 
 sql_psql() {

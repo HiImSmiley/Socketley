@@ -43,6 +43,10 @@ public:
                                std::function<void(db_error)> done) = 0;
     // Rows of socketley_global a statement changes (roles, a database's ACL or owner), committed on their own.
     virtual void write_global(std::vector<catalog_change> changes, std::function<void(db_error)> done) = 0;
+    // This shard's signed-in sessions, for pg_stat_activity.
+    virtual std::vector<backend_activity> backends() const = 0;
+    // A cancel or an end of session `pid` asked by `user`: 1 done, 0 no such session, -1 not allowed.
+    virtual int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) = 0;
 };
 
 class db_session final : public session_host
@@ -68,6 +72,9 @@ public:
     void copy_data(std::string_view bytes);
     void copy_done(bool fail, std::string_view message);
     char tx_status() const;
+    // What pg_stat_activity shows of this session beside what the runtime knows: its query, its times, its
+    // application_name.
+    backend_activity activity() const;
     // The prepared point reads answered without the executor so far.
     uint64_t point_reads() const { return m_point_reads; }
     void cancel();
@@ -256,6 +263,8 @@ private:
     std::unique_ptr<work> m_work;        // the statement running now: its run, its sink, its arena
     bool m_cancel{false};
     uint64_t m_point_reads{0};
+    std::string m_query;                  // the last statement's text, for pg_stat_activity
+    int64_t m_query_start{0}, m_xact_start{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

@@ -963,6 +963,59 @@ void sql_run::finish_create(db::database_desc d, bool made, std::function<void(d
     });
 }
 
+std::vector<db::backend_activity> sql_run::backends() const
+{
+    using namespace std::chrono;
+    const int64_t wall = duration_cast<microseconds>(system_clock::now().time_since_epoch()).count() -
+                         int64_t{946684800} * 1000000;
+    const clock::time_point now = clock::now();
+    std::vector<db::backend_activity> out;
+    for (const auto& [number, c] : m_clients)
+    {
+        if (!c->signed_in_ok || !c->exec || !c->s)
+            continue;
+        db::backend_activity a = c->exec->database().activity();
+        a.pid = number;
+        a.user = c->user;
+        a.database = c->database;
+        if (c->peer.ss_family == AF_INET || c->peer.ss_family == AF_INET6)
+        {
+            a.client_addr = c->addr;
+            a.client_port = ntohs(c->peer.ss_family == AF_INET
+                                      ? reinterpret_cast<const sockaddr_in&>(c->peer).sin_port
+                                      : reinterpret_cast<const sockaddr_in6&>(c->peer).sin6_port);
+        }
+        a.backend_start = wall - duration_cast<microseconds>(now - c->since).count();
+        const char tx = c->exec->tx_status();
+        a.state = c->s->busy() ? "active"
+                  : tx == 'T'  ? "idle in transaction"
+                  : tx == 'E'  ? "idle in transaction (aborted)"
+                               : "idle";
+        out.push_back(std::move(a));
+    }
+    return out;
+}
+
+int sql_run::signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser)
+{
+    const auto it = m_clients.find(pid);
+    if (it == m_clients.end() || !it->second->signed_in_ok || !it->second->exec || !it->second->s)
+        return 0;
+    if (!superuser && it->second->user != user)
+        return -1;
+    // After this statement's answer, since the session signalled can be the one asking.
+    after(0, [this, pid, terminate] {
+        const auto c = m_clients.find(pid);
+        if (c == m_clients.end() || !c->second->s)
+            return;
+        if (terminate)
+            c->second->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+        else
+            c->second->s->cancel();
+    });
+    return 1;
+}
+
 void sql_run::write_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done)
 {
     if (m_stopped)

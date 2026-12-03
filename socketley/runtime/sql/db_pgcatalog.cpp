@@ -753,6 +753,23 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         out = "PostgreSQL 18.0 (socketley sql) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit";
     else if (name == "pg_backend_pid")
         out = std::to_string(cx.pid);
+    else if (name == "pg_cancel_backend" || name == "pg_terminate_backend")
+    {
+        const bool end = name == "pg_terminate_backend";
+        const int64_t pid = args.empty() || !args[0] ? -1 : std::strtoll(args[0]->c_str(), nullptr, 10);
+        const int r = cx.signal && pid >= 0 && pid <= UINT32_MAX ? cx.signal(static_cast<uint32_t>(pid), end) : 0;
+        if (r < 0)
+        {
+            err = end ? db_error{"42501", "permission denied to terminate process"}
+                      : db_error{"42501", "permission denied to cancel query"};
+            err.detail = std::string("Only roles with privileges of the role whose ") +
+                         (end ? "process is being terminated" : "query is being canceled") +
+                         " or with privileges of the \"pg_signal_backend\" role may " +
+                         (end ? "terminate this process." : "cancel this query.");
+            return false;
+        }
+        out = r > 0 ? "t" : "f";
+    }
     else if (name == "pg_table_is_visible")
     {
         const relation_desc* r = relation_of(0);
@@ -895,6 +912,32 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const schema_desc& s : cat.schemas())
             out.push_back({n(s.id), t(s.name), n(role_oid(role_catalog(cat, cx.global.get()), s.owner)),
                            acl_text(cat, s.id, acl::object::schema, s.owner)});
+    }
+    else if (name == "pg_stat_activity")
+    {
+        const auto when = [](int64_t us) {
+            if (!us)
+                return null;
+            datum d{};
+            d.i64 = us;
+            std::string s;
+            to_text({types::timestamptz, -1}, d, s, nullptr);
+            return t(std::move(s));
+        };
+        const catalog_view& rc = role_catalog(cat, cx.global.get());
+        std::vector<backend_activity> all = cx.backends ? cx.backends() : std::vector<backend_activity>{};
+        for (const backend_activity& a : all)
+        {
+            const database_desc* d = cx.global ? cx.global->database(a.database) : nullptr;
+            // Another role's session shows who and where, not what: Postgres' "<insufficient privilege>".
+            const bool see = cx.superuser || a.user == cx.user;
+            out.push_back({d ? n(d->id) : null, t(a.database), n(a.pid), null, n(role_oid(rc, a.user)), t(a.user),
+                           t(a.application_name), see && !a.client_addr.empty() ? t(a.client_addr) : null, null,
+                           see ? n(a.client_port) : null, see ? when(a.backend_start) : null,
+                           see ? when(a.xact_start) : null, see ? when(a.query_start) : null,
+                           see ? when(a.state_change) : null, null, null, see ? t(a.state) : null, null, null, null,
+                           t(see ? a.query : "<insufficient privilege>"), t("client backend")});
+        }
     }
     else if (name == "pg_extension")
     {

@@ -44,6 +44,8 @@ CATALOG_FN(f_current_user, "current_user", name)
 CATALOG_FN(f_session_user, "session_user", name)
 CATALOG_FN(f_version, "version", text)
 CATALOG_FN(f_backend_pid, "pg_backend_pid", int4)
+CATALOG_FN(f_cancel_backend, "pg_cancel_backend", bool_)
+CATALOG_FN(f_terminate_backend, "pg_terminate_backend", bool_)
 CATALOG_FN(f_table_visible, "pg_table_is_visible", bool_)
 CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
 CATALOG_FN(f_format_type, "format_type", text)
@@ -123,6 +125,9 @@ void register_catalog(registry& g)
         add_fn(g, f, {}, name, f_session_user, true, S);
     add_fn(g, "version", {}, text, f_version, true, S);
     add_fn(g, "pg_backend_pid", {}, int4, f_backend_pid, true, S);
+    add_fn(g, "pg_cancel_backend", {int4}, bool_, f_cancel_backend, true, volatility::volatile_);
+    add_fn(g, "pg_terminate_backend", {int4}, bool_, f_terminate_backend, true, volatility::volatile_);
+    add_fn(g, "pg_terminate_backend", {int4, int8}, bool_, f_terminate_backend, true, volatility::volatile_);
     add_fn(g, "pg_my_temp_schema", {}, oid, f_my_temp_schema, true, S);
     add_fn(g, "pg_is_other_temp_schema", {oid}, bool_, f_other_temp_schema, true, S);
     add_fn(g, "pg_table_is_visible", {oid}, bool_, f_table_visible, true, S);

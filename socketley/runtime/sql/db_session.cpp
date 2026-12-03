@@ -692,6 +692,17 @@ char db_session::tx_status() const
     return m_failed ? 'E' : 'T';
 }
 
+backend_activity db_session::activity() const
+{
+    backend_activity a;
+    a.query = m_query;
+    a.query_start = m_query_start;
+    a.state_change = m_query_start;
+    a.xact_start = m_txn ? m_xact_start : 0;
+    a.application_name = setting("application_name");
+    return a;
+}
+
 std::string db_session::setting(std::string_view name) const
 {
     const auto it = m_gucs.find(lower(name));
@@ -924,6 +935,7 @@ db_error db_session::ensure_txn()
     if (duration_ms(setting("lock_timeout"), lt))
         o.lock_timeout_ms = lt;
     m_txn = m_engine.txns().begin(m_id, o);
+    m_xact_start = pg_now_us();
     m_next_txn = m_default_txn;
     m_cat_changes.clear();
     m_cat_written = false;
@@ -1140,6 +1152,14 @@ system_context db_session::system() const
     cx.who = std::move(p);
     if (m_cluster)
         cx.global = m_cluster->global_view();
+    if (m_cluster)
+    {
+        cluster_host* c = m_cluster;
+        const bool su = p.superuser;
+        const std::string user = cx.user;
+        cx.backends = [c] { return c->backends(); };
+        cx.signal = [c, user, su](uint32_t pid, bool terminate) { return c->signal_backend(pid, terminate, user, su); };
+    }
     return cx;
 }
 
@@ -1268,6 +1288,8 @@ void db_session::run(std::string_view sql, pg::result_sink& out)
 {
     m_out = &out;
     m_cancel = false;
+    m_query.assign(sql);
+    m_query_start = pg_now_us();
     if (!m_engine.ready())
     {
         if (!m_engine.failure().empty())
@@ -3338,6 +3360,10 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
     auto ps = it->second;
     m_out = &out;
     m_cancel = false;
+    // The text is the prepared statement's, as Postgres shows it; the point read pays one compare for it.
+    if (m_query != ps->st->sql)
+        m_query = ps->st->sql;
+    m_query_start = pg_now_us();
     std::weak_ptr<bool> alive = m_alive;
     // An Execute ends: the implicit transaction is committed with it (the extended protocol's Sync then finds none).
     auto finish = [this, alive, ps, &out](db_error e, std::string tag) {

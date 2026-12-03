@@ -581,6 +581,18 @@ TEST_CASE("set-returning functions in the select list run in step per row as Pos
     CHECK(f.run(s, "SELECT jsonb_array_elements('[1, \"x\"]')").rows == rows{{"1"}, {"\"x\""}});
     CHECK(f.run(s, "SELECT * FROM ROWS FROM (generate_series(1, 3), generate_series(10, 11)) WITH ORDINALITY AS x(a, b, n)")
               .rows == rows{{"1", "10", "1"}, {"2", "11", "2"}, {"3", "<null>", "3"}});
+    // unnest of several arrays in FROM is ROWS FROM of one unnest each, as Django's bulk INSERT ... SELECT reads it.
+    auto multi = f.run(s, "SELECT * FROM UNNEST('{x,y,z}'::varchar[], '{1,2}'::int4[]) WITH ORDINALITY");
+    CHECK(multi.rows == rows{{"x", "1", "1"}, {"y", "2", "2"}, {"z", "<null>", "3"}});
+    CHECK(multi.cols == std::vector<std::string>{"unnest", "unnest", "ordinality"});
+    CHECK(f.run(s, "SELECT u.b FROM pg_catalog.unnest(ARRAY[1, 2], ARRAY['p', 'q']) AS u(a, b) WHERE a = 2").rows ==
+          rows{{"q"}});
+    REQUIRE(f.run(s, "CREATE TABLE z (a varchar, b int4)").state.empty());
+    CHECK(f.run(s, "INSERT INTO z (a, b) SELECT * FROM UNNEST(('{p,q}')::varchar[], ('{7,8}')::int4[])").tags ==
+          std::vector<std::string>{"INSERT 0 2"});
+    auto rf = f.run(s, "SELECT * FROM ROWS FROM (unnest(ARRAY[1], ARRAY[2]))");
+    CHECK(rf.state == "42601");
+    CHECK(rf.detail == "multi-argument UNNEST() is not allowed in ROWS FROM()");
     REQUIRE(f.run(s, "CREATE TABLE u (v int)").state.empty());
     CHECK(f.run(s, "INSERT INTO u SELECT generate_series(1, 5)").tags == std::vector<std::string>{"INSERT 0 5"});
     auto ex = f.run(s, "EXPLAIN SELECT id, generate_series(1, n) FROM t");
@@ -1162,7 +1174,7 @@ TEST_CASE("CREATE EXTENSION records the built-in ones in pg_extension, transacti
     fixture f;
     db::db_session s(*f.e, "app", "app", true);
     using rows = std::vector<std::vector<std::string>>;
-    const std::string list = "SELECT extname, extowner, extnamespace::regnamespace, extrelocatable, extversion, "
+    const std::string list = "SELECT extname, extowner, (SELECT nspname FROM pg_namespace WHERE oid = extnamespace), extrelocatable, extversion, "
                              "extconfig, extcondition FROM pg_extension ORDER BY 1";
     CHECK(f.run(s, list).rows == rows{{"plpgsql", "10", "pg_catalog", "f", "1.0", "<null>", "<null>"}});
     auto a = f.run(s, "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"");
@@ -1202,7 +1214,7 @@ TEST_CASE("CREATE EXTENSION records the built-in ones in pg_extension, transacti
     CHECK(f.run(s, "SELECT count(*) FROM pg_extension WHERE extname = 'pgcrypto'").rows == rows{{"0"}});
     REQUIRE(f.run(s, "CREATE SCHEMA ext").state.empty());
     REQUIRE(f.run(s, "CREATE EXTENSION pgcrypto SCHEMA ext").state.empty());
-    CHECK(f.run(s, "SELECT extname, extnamespace::regnamespace FROM pg_extension WHERE extname = 'pgcrypto'").rows ==
+    CHECK(f.run(s, "SELECT extname, (SELECT nspname FROM pg_namespace WHERE oid = extnamespace) FROM pg_extension WHERE extname = 'pgcrypto'").rows ==
           rows{{"pgcrypto", "ext"}});
     CHECK(f.run(s, "CREATE EXTENSION \"uuid-ossp\" SCHEMA nowhere").state == "42710");
     // It survives the database being opened again.

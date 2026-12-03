@@ -153,6 +153,9 @@ public:
     void drop_database(const std::string& name, bool force, uint32_t pid,
                        std::function<void(db::db_error)> done) override;
     void write_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done) override;
+    // pg_stat_activity and pg_cancel/terminate_backend: this shard's sessions, which are all of its databases'.
+    std::vector<db::backend_activity> backends() const override;
+    int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) override;
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};

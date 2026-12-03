@@ -1,6 +1,7 @@
 #pragma once
 // The system catalogs and information_schema (plan sqldb_P61 6.5): what psql's \d family, pg_dump, the drivers'
 // type lookups and the ORMs read, made from one catalog view when a statement reads them, in Postgres' text forms.
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -15,6 +16,15 @@
 namespace socketley::sql::db
 {
 
+// A signed-in session as pg_stat_activity shows it; times in µs since 2000-01-01 UTC, 0 for none.
+struct backend_activity
+{
+    uint32_t pid{0};
+    std::string database, user, application_name, client_addr, state, query;
+    int32_t client_port{-1};
+    int64_t backend_start{0}, xact_start{0}, query_start{0}, state_change{0};
+};
+
 struct system_context
 {
     std::string user, database;
@@ -27,6 +37,10 @@ struct system_context
     const std::vector<account_role>* accounts{nullptr};
     principal who;                          // the current role and what it inherits
     std::shared_ptr<const catalog_view> global;   // socketley_global's catalog: the databases pg_database lists
+    // The runtime's sessions (pg_stat_activity), and a cancel or an end of one (1 sent, 0 no such session, -1 not
+    // allowed); none for a session outside a runtime.
+    std::function<std::vector<backend_activity>()> backends;
+    std::function<int(uint32_t pid, bool terminate)> signal;
 };
 
 using system_row = std::vector<std::optional<std::string>>;

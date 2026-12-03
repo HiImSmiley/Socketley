@@ -2969,6 +2969,7 @@ private:
             if (!defs)
                 f->func_column_types.clear();
             expect(tk::rparen);
+            split_unnest(*f);
             function_tail(*f);
             return f;
         }
@@ -2984,6 +2985,7 @@ private:
             auto f = mk<function_ref>(at0);
             f->lateral = lateral;
             f->funcs.push_back(primary());
+            split_unnest(*f);
             function_tail(*f);
             return f;
         }
@@ -2993,6 +2995,38 @@ private:
         alias_(t->alias, nullptr);
         tablesample(static_cast<table_ref&>(*t));
         return t;
+    }
+
+    // unnest(a, b) in FROM reads as ROWS FROM (unnest(a), unnest(b)), as Postgres' transformRangeFunction has it.
+    void split_unnest(function_ref& f)
+    {
+        std::vector<expr_ptr> out;
+        for (expr_ptr& x : f.funcs)
+        {
+            auto* c = x->kind == expr_kind::func ? static_cast<func_call*>(x.get()) : nullptr;
+            const bool multi = c && c->args.size() > 1 && c->name.last() == "unnest" &&
+                               (c->name.parts.size() == 1 ||
+                                (c->name.parts.size() == 2 && c->name.parts[0] == "pg_catalog")) &&
+                               c->agg_order.empty() && !c->filter && !c->over && !c->agg_star && !c->agg_distinct &&
+                               !c->variadic && !c->within_group &&
+                               std::all_of(c->arg_names.begin(), c->arg_names.end(),
+                                           [](const std::string& n) { return n.empty(); });
+            if (!multi)
+            {
+                out.push_back(std::move(x));
+                continue;
+            }
+            if (f.rows_from)
+                fail(c->loc, "multi-argument UNNEST() is not allowed in ROWS FROM()");
+            for (expr_ptr& a : c->args)
+            {
+                auto u = mk<func_call>(c->loc);
+                u->name = c->name;
+                u->args.push_back(std::move(a));
+                out.push_back(std::move(u));
+            }
+        }
+        f.funcs = std::move(out);
     }
 
     void function_tail(function_ref& f)
