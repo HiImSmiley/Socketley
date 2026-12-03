@@ -10,6 +10,7 @@
 #include <set>
 
 #include "db_bind_internal.h"
+#include "db_plan_internal.h"
 #include "db_txn.h"
 #include "db_datetime.h"
 #include "../../shared/sql/pg_auth.h"
@@ -106,6 +107,8 @@ private:
     bool creation_schema(const ast::qname& n, oid& schema, std::string& name, bool& temp);
     const relation_desc* lookup(const ast::qname& n, bool missing_ok, const char* what);
     bool name_taken(oid schema, std::string_view name) const;
+    // An index by its (schema-qualified) name, found among its tables' entries; `owner` set to its table.
+    const index_desc* index_named(const ast::qname& n, const relation_desc*& owner) const;
     // Postgres' ChooseRelationName: base_suffix, cut to fit, numbered until free, also of the indexes `r` is given.
     std::string choose(oid schema, const std::string& base, const std::string& suffix,
                        const relation_desc* r = nullptr) const;
@@ -119,6 +122,7 @@ private:
     bool create_schema(const ast::create_schema_statement& s);
     bool create_extension(const ast::create_extension_statement& s);
     bool alter_table(const ast::alter_table_statement& s);
+    bool alter_index(const ast::alter_table_statement& s);
     bool alter_sequence(const ast::alter_sequence_statement& s);
     bool alter_rename(const ast::alter_rename_statement& s);
     bool drop(const ast::drop_statement& s);
@@ -161,6 +165,8 @@ private:
     bool add_column(relation_desc& r, const ast::column_def& c, std::vector<ast::constraint>& table_constraints,
                     bool existing);
     bool add_constraint(relation_desc& r, const ast::constraint& c, bool existing);
+    // The primary key dropped: the rows move to a hidden row id and the other indexes are filled again for it.
+    bool drop_primary_key(relation_desc& r);
     // ALTER COLUMN TYPE that changes stored values: the table's rows parked under a hidden relation for an INSERT to convert.
     bool convert_column(relation_desc& r, const column_desc& col, const ast::alter_table_cmd& c);
     bool sequence_from(const ast::sequence_options& o, sequence_desc& d, bool alter, std::optional<int64_t>* restart);
@@ -292,6 +298,22 @@ const relation_desc* ddl::lookup(const ast::qname& n, bool missing_ok, const cha
     if (!r && !missing_ok)
         fail("42P01", std::string(what) + " \"" + n.last() + "\" does not exist", n.loc);
     return r;
+}
+
+const index_desc* ddl::index_named(const ast::qname& n, const relation_desc*& owner) const
+{
+    oid schema = 0;
+    if (n.parts.size() == 2)
+        if (const schema_desc* sc = m_cur->schema(n.parts[0]))
+            schema = sc->id;
+    for (const auto& r : m_cur->relations())
+        for (const index_desc& i : r->indexes)
+            if (i.name == n.last() && (!schema || r->schema == schema))
+            {
+                owner = r.get();
+                return &i;
+            }
+    return nullptr;
 }
 
 bool ddl::name_taken(oid schema, std::string_view name) const
@@ -803,6 +825,16 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             m_err = be;
             return false;
         }
+        // The columns it reads in the order they first appear, as Postgres' conkey: DROP COLUMN takes the check along.
+        const std::function<void(const bound::expr&)> reads = [&](const bound::expr& x) {
+            if (x.k == bound::kind::column)
+                if (const auto& v = static_cast<const bound::column&>(x);
+                    !v.levels_up && v.attno > 0 &&
+                    std::find(d.columns.begin(), d.columns.end(), static_cast<int16_t>(v.attno)) == d.columns.end())
+                    d.columns.push_back(static_cast<int16_t>(v.attno));
+            detail::each_child(x, reads);
+        };
+        reads(*e);
         d.validated = !c.not_valid;
         r.constraints.push_back(d);
         if (existing && !c.not_valid)
@@ -1742,20 +1774,7 @@ bool ddl::drop(const ast::drop_statement& s)
         if (what == "index")
         {
             const relation_desc* owner_rel = nullptr;
-            const index_desc* x = nullptr;
-            oid schema = 0;
-            if (n.parts.size() == 2)
-            {
-                if (const schema_desc* sc = m_cur->schema(n.parts[0]))
-                    schema = sc->id;
-            }
-            for (const auto& r : m_cur->relations())
-                for (const index_desc& i : r->indexes)
-                    if (i.name == n.last() && (!schema || r->schema == schema) && !x)
-                    {
-                        owner_rel = r.get();
-                        x = &i;
-                    }
+            const index_desc* x = index_named(n, owner_rel);
             if (!x)
             {
                 if (s.if_exists)
@@ -1885,8 +1904,89 @@ bool ddl::truncate(const ast::truncate_statement& s)
     return true;
 }
 
+bool ddl::drop_primary_key(relation_desc& r)
+{
+    const index_desc* pk = r.primary();
+    if (!pk)
+        return true;
+    const auto key = std::find_if(r.constraints.begin(), r.constraints.end(),
+                                  [&](const constraint_desc& k) { return k.k == constraint_desc::kind::primary; });
+    const std::string name = key != r.constraints.end() ? key->name : pk->name;
+    // A foreign key over the key's columns depends on its index, as Postgres records it.
+    for (const auto& o : m_cur->relations())
+        for (const constraint_desc& k : o->constraints)
+            if (k.k == constraint_desc::kind::foreign && k.ref_relation == r.id && k.ref_columns == pk->columns)
+            {
+                fail("2BP01", "cannot drop constraint " + name + " on table " + r.name + " because other objects depend on it");
+                m_err.detail = "constraint " + k.name + " on table " + o->name + " depends on index " + pk->name;
+                m_err.hint = "Use DROP ... CASCADE to drop the dependent objects too.";
+                return false;
+            }
+    const oid pk_id = pk->id;
+    m_out.rewrites.push_back({nullptr, r.tree});
+    m_out.dropped.push_back(r.tree);
+    r.tree = m_env.create_tree();
+    r.hidden_key = true;
+    r.rowid_state = m_env.create_tree();
+    std::erase_if(r.indexes, [&](const index_desc& x) { return x.id == pk_id; });
+    std::erase_if(r.constraints, [&](const constraint_desc& k) { return k.index == pk_id; });
+    for (index_desc& ix : r.indexes)
+    {
+        m_out.dropped.push_back(ix.tree);
+        ix.tree = m_env.create_tree();
+        m_out.fills.push_back({nullptr, ix.id});
+    }
+    return true;
+}
+
+// ALTER INDEX: an index lives in its table's entry, so it is found among the tables' indexes, as DROP INDEX finds it.
+bool ddl::alter_index(const ast::alter_table_statement& s)
+{
+    m_out.tag = "ALTER INDEX";
+    const relation_desc* owner_rel = nullptr;
+    const index_desc* x = index_named(s.name, owner_rel);
+    if (!x)
+        return fail("42P01", "relation \"" + s.name.last() + "\" does not exist", s.name.loc);
+    if (!owner(*owner_rel))
+        return false;
+    relation_desc r = *owner_rel;
+    const oid id = x->id;
+    for (const ast::alter_table_cmd& c : s.cmds)
+    {
+        using T = ast::alter_table_cmd::type;
+        switch (c.t)
+        {
+        case T::rename_table:
+        {
+            if (name_taken(r.schema, c.new_name))
+                return fail("42P07", "relation \"" + c.new_name + "\" already exists");
+            for (index_desc& i : r.indexes)
+                if (i.id == id)
+                    i.name = c.new_name;
+            // The constraint the index holds is renamed with it, as RenameRelationInternal does.
+            for (constraint_desc& k : r.constraints)
+                if (k.index == id && (k.k == constraint_desc::kind::primary || k.k == constraint_desc::kind::unique))
+                    k.name = c.new_name;
+            break;
+        }
+        // What only tunes how Postgres stores the index: accepted, as pg_dump writes it.
+        case T::set_options:
+        case T::reset_options:
+        case T::set_tablespace:
+        case T::set_statistics: break;
+        default: return fail("0A000", "this form of ALTER INDEX is not supported yet");
+        }
+    }
+    put(r);
+    m_out.view = m_cur;
+    return true;
+}
+
 bool ddl::alter_table(const ast::alter_table_statement& s)
 {
+    const relation_desc* index_owner = nullptr;
+    if (s.obj == ast::alter_table_statement::object::index && index_named(s.name, index_owner))
+        return alter_index(s);
     m_out.tag = s.obj == ast::alter_table_statement::object::index      ? "ALTER INDEX"
                 : s.obj == ast::alter_table_statement::object::view     ? "ALTER VIEW"
                 : s.obj == ast::alter_table_statement::object::sequence ? "ALTER SEQUENCE"
@@ -1951,8 +2051,8 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             }
             const int16_t at = col->attnum;
             if (const index_desc* pk = r.primary();
-                pk && std::find(pk->columns.begin(), pk->columns.end(), at) != pk->columns.end())
-                return fail("0A000", "dropping a primary key column needs a table rewrite, which is not supported yet");
+                pk && std::find(pk->columns.begin(), pk->columns.end(), at) != pk->columns.end() && !drop_primary_key(r))
+                return false;
             // Indexes and constraints over it go with it, as Postgres' automatic dependencies.
             for (const index_desc& x : r.indexes)
                 if (std::find(x.columns.begin(), x.columns.end(), at) != x.columns.end())
@@ -2104,7 +2204,11 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
             }
             if (it->k == constraint_desc::kind::primary)
-                return fail("0A000", "dropping a primary key needs a table rewrite, which is not supported yet");
+            {
+                if (!drop_primary_key(r))
+                    return false;
+                break;
+            }
             if (it->k == constraint_desc::kind::not_null && !it->columns.empty())
             {
                 // Dropping it is ALTER COLUMN DROP NOT NULL, refused for a key's or an identity's column.

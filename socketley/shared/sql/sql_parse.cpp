@@ -2010,9 +2010,9 @@ private:
             c->arg = std::move(v);
             return c;
         };
+        if (!object && (kw("select") || kw("values") || kw("with")))
+            return json_array_query(at0, formatted);
         auto f = mk<func_call>(at0);
-        if (!object && (kw("select") || kw("values") || kw("with") || at(tk::lparen)) && !options())
-            fail(here(), "JSON_ARRAY of a query is not supported yet", "0A000");
         while (!options())
         {
             expr_ptr k = a_expr();
@@ -2071,6 +2071,51 @@ private:
         c->type = std::move(returning);
         c->arg = std::move(f);
         return c;
+    }
+
+    // JSON_ARRAY(query [FORMAT JSON] [RETURNING t]) as Postgres transforms it: the aggregate of the query's one column
+    // with its NULLs left out, (SELECT json_agg_strict(v) FROM (query) AS json_array_query(v)).
+    template <class Formatted>
+    expr_ptr json_array_query(loc_t at0, const Formatted& formatted)
+    {
+        select_ptr q = select_no_parens();
+        if (q->t == select_stmt::type::simple && q->targets.size() > 1)
+            fail(at0, "subquery must return only one column");
+        auto v = mk<column_ref>(at0);
+        v->fields = {"json_array_query", "v"};
+        expr_ptr arg = formatted(std::move(v));
+        type_name returning;
+        if (accept("returning"))
+        {
+            returning = type_();
+            if (accept("format"))
+                expect("json");
+        }
+        expect(tk::rparen);
+        const std::string t = returning.name.last();
+        auto agg = mk<func_call>(at0);
+        agg->name = sys_name(t == "jsonb" ? "jsonb_agg_strict" : "json_agg_strict", at0);
+        agg->args.push_back(std::move(arg));
+        auto from = mk<subselect_ref>(at0);
+        from->sub = std::move(q);
+        from->alias.name = "json_array_query";
+        from->alias.columns = {"v"};
+        auto s = std::make_unique<select_stmt>();
+        s->loc = at0;
+        target tg;
+        tg.loc = at0;
+        if (t.empty() || t == "json" || t == "jsonb")
+            tg.value = std::move(agg);
+        else
+        {
+            auto c = mk<cast_expr>(at0);
+            c->type = std::move(returning);
+            c->arg = std::move(agg);
+            tg.value = std::move(c);
+        }
+        s->targets.push_back(std::move(tg));
+        s->from.push_back(std::move(from));
+        return sublink(at0, sublink_expr::type::scalar, std::move(s));
     }
 
     // The arguments of EXTRACT, POSITION, SUBSTRING, TRIM, OVERLAY and NORMALIZE, inside their parentheses.
@@ -2579,7 +2624,8 @@ private:
                 m_label_ok = false;
                 if (accept("as"))
                     t.alias = col_label();
-                else if (at(tk::ident) || (at(tk::word) && bare_label(v())))
+                // FORMAT before JSON is no label, as Postgres' lexer makes it FORMAT_LA.
+                else if (at(tk::ident) || (at(tk::word) && bare_label(v()) && !(kw("format") && kw("json", 1))))
                     t.alias = m_v[m_p++];
             }
             out.push_back(std::move(t));

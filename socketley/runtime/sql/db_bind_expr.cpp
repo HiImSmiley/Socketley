@@ -385,8 +385,9 @@ bool binder::unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> s
     }
     if (pick.oid == types::unknown)
         pick = {types::text, -1};
+    // Each to the common type without a typmod, as coerce_to_common_type: 'nonexistent' IN a varchar(10) is no error.
     for (bound::expr_ptr* s : slots)
-        if (s && *s && !coerce(*s, pick, cast_context::implicit, (*s)->loc))
+        if (s && *s && !coerce(*s, type_ref{pick.oid, -1}, cast_context::implicit, (*s)->loc))
             return false;
     out = pick;
     return true;
@@ -1612,8 +1613,63 @@ bool same(const bound::expr& a, const bound::expr& b)
                 return false;
         return true;
     }
+    case bound::kind::case_:
+    {
+        const auto& x = static_cast<const bound::case_&>(a);
+        const auto& y = static_cast<const bound::case_&>(b);
+        if (x.whens.size() != y.whens.size() || !x.otherwise != !y.otherwise ||
+            (x.otherwise && !same(*x.otherwise, *y.otherwise)))
+            return false;
+        for (size_t i = 0; i < x.whens.size(); ++i)
+            if (!same(*x.whens[i].first, *y.whens[i].first) || !same(*x.whens[i].second, *y.whens[i].second))
+                return false;
+        return true;
+    }
+    case bound::kind::null_test:
+    case bound::kind::bool_test:
+    case bound::kind::distinct:
+    {
+        const auto& x = static_cast<const bound::test&>(a);
+        const auto& y = static_cast<const bound::test&>(b);
+        return x.negated == y.negated && x.w == y.w && x.cmp == y.cmp && same(*x.arg, *y.arg) && !x.other == !y.other &&
+               (!x.other || same(*x.other, *y.other));
+    }
+    case bound::kind::in_list:
+    case bound::kind::any_all:
+    {
+        const auto& x = static_cast<const bound::quantified&>(a);
+        const auto& y = static_cast<const bound::quantified&>(b);
+        if (x.cmp != y.cmp || x.all != y.all || x.items.size() != y.items.size() || !same(*x.left, *y.left) ||
+            !x.array != !y.array || (x.array && !same(*x.array, *y.array)))
+            return false;
+        for (size_t i = 0; i < x.items.size(); ++i)
+            if (!same(*x.items[i], *y.items[i]))
+                return false;
+        return true;
+    }
+    case bound::kind::field:
+    {
+        const auto& x = static_cast<const bound::field&>(a);
+        const auto& y = static_cast<const bound::field&>(b);
+        return x.attno == y.attno && same(*x.base, *y.base);
+    }
+    case bound::kind::aggregate:
+    {
+        const auto& x = static_cast<const bound::aggregate&>(a);
+        const auto& y = static_cast<const bound::aggregate&>(b);
+        if (x.func != y.func || x.star != y.star || x.distinct != y.distinct || x.args.size() != y.args.size() ||
+            x.order.size() != y.order.size() || !x.filter != !y.filter || (x.filter && !same(*x.filter, *y.filter)))
+            return false;
+        for (size_t i = 0; i < x.args.size(); ++i)
+            if (!same(*x.args[i], *y.args[i]))
+                return false;
+        for (size_t i = 0; i < x.order.size(); ++i)
+            if (x.order[i].second != y.order[i].second || !same(*x.order[i].first, *y.order[i].first))
+                return false;
+        return true;
+    }
     default:
-        // The rest (CASE, sublinks, aggregates ...) match only as the same node.
+        // The rest (sublinks, windows ...) match only as the same node.
         return &a == &b;
     }
 }

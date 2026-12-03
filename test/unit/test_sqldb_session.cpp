@@ -1682,3 +1682,217 @@ TEST_CASE("thousands of deferred foreign key checks run one after the other with
     REQUIRE(f.run(s, "COMMIT").state.empty());
     CHECK(f.run(s, "SELECT count(*) FROM c").rows == rows{{"60000"}});
 }
+
+TEST_CASE("EXPLAIN in FORMAT JSON, XML and YAML gives one document of the plan's tree, as Postgres 18 does")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE t (id int PRIMARY KEY, name text)").state.empty());
+    auto a = f.run(s, "EXPLAIN (FORMAT JSON, COSTS OFF) SELECT * FROM t WHERE id = 1 ORDER BY name");
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0][0] == R"X([
+  {
+    "Plan": {
+      "Node Type": "Sort",
+      "Parallel Aware": false,
+      "Async Capable": false,
+      "Disabled": false,
+      "Sort Key": ["name"],
+      "Plans": [
+        {
+          "Node Type": "Index Scan",
+          "Parent Relationship": "Outer",
+          "Parallel Aware": false,
+          "Async Capable": false,
+          "Scan Direction": "Forward",
+          "Index Name": "t_pkey",
+          "Relation Name": "t",
+          "Alias": "t",
+          "Disabled": false,
+          "Index Cond": "(id = 1)"
+        }
+      ]
+    }
+  }
+])X");
+    a = f.run(s, "EXPLAIN (FORMAT YAML, COSTS OFF) SELECT name, count(*) FROM t WHERE name <> 'a' GROUP BY name");
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0][0] == R"X(- Plan: 
+    Node Type: "Aggregate"
+    Strategy: "Hashed"
+    Partial Mode: "Simple"
+    Parallel Aware: false
+    Async Capable: false
+    Disabled: false
+    Group Key: 
+      - "name"
+    Plans: 
+      - Node Type: "Seq Scan"
+        Parent Relationship: "Outer"
+        Parallel Aware: false
+        Async Capable: false
+        Relation Name: "t"
+        Alias: "t"
+        Disabled: false
+        Filter: "(name <> 'a'::text)")X");
+    a = f.run(s, "EXPLAIN (FORMAT XML, COSTS OFF) SELECT * FROM t WHERE name < 'b'");
+    REQUIRE(a.rows.size() == 1);
+    CHECK(a.rows[0][0] == R"X(<explain xmlns="http://www.postgresql.org/2009/explain">
+  <Query>
+    <Plan>
+      <Node-Type>Seq Scan</Node-Type>
+      <Parallel-Aware>false</Parallel-Aware>
+      <Async-Capable>false</Async-Capable>
+      <Relation-Name>t</Relation-Name>
+      <Alias>t</Alias>
+      <Disabled>false</Disabled>
+      <Filter>(name &lt; 'b'::text)</Filter>
+    </Plan>
+  </Query>
+</explain>)X");
+    CHECK(f.run(s, "EXPLAIN (FORMAT TEXT, COSTS OFF) SELECT * FROM t").rows == rows{{"Seq Scan on t"}});
+    CHECK(f.run(s, "EXPLAIN (FORMAT CSV) SELECT * FROM t").state == "22023");
+}
+
+TEST_CASE("JSON_ARRAY of a query aggregates its one column, NULLs left out and the query's order kept, as Postgres 18 does")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT x FROM (VALUES (1), (NULL), (3)) v(x))").rows == rows{{"[1, 3]"}});
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT x FROM (VALUES ('a'), ('b')) v(x) RETURNING jsonb)").rows == rows{{"[\"a\", \"b\"]"}});
+    CHECK(f.run(s, "SELECT pg_typeof(JSON_ARRAY(SELECT 1))::text").rows == rows{{"json"}});
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT x FROM (VALUES (2), (1)) v(x) ORDER BY 1)").rows == rows{{"[1, 2]"}});
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT '{\"a\":1}' FORMAT JSON)").rows == rows{{"[{\"a\":1}]"}});
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT 1 WHERE false) IS NULL").rows == rows{{"t"}});
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT x::text FROM (VALUES ('a')) v(x) RETURNING text)").rows == rows{{"[\"a\"]"}});
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT 1, 2)").state == "42601");
+    // A value in parentheses is still a value, not a query.
+    CHECK(f.run(s, "SELECT JSON_ARRAY((SELECT 1), 2)").rows == rows{{"[1, 2]"}});
+}
+
+TEST_CASE("SELECT DISTINCT over window functions keys on the selected values, not on the windows' own sort columns")
+{
+    // Django's test_lead_default and test_nth_returns_null: one row per partition or per salary came back.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE e (d text, s int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO e VALUES ('a', 1), ('a', 2), ('b', 3)").state.empty());
+    CHECK(f.run(s, "SELECT DISTINCT lead(s, 5, 60000) OVER (PARTITION BY d ORDER BY d) FROM e").rows == rows{{"60000"}});
+    CHECK(f.run(s, "SELECT DISTINCT nth_value(s, 20) OVER (ORDER BY s) FROM e").rows == rows{{"<null>"}});
+    CHECK(f.run(s, "SELECT DISTINCT d, count(*) OVER (PARTITION BY d) AS n FROM e ORDER BY n DESC, d").rows ==
+          rows{{"a", "2"}, {"b", "1"}});
+}
+
+TEST_CASE("a check constraint lists the columns it reads, goes with a dropped one, and ALTER INDEX renames an index")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, h int, w int, CHECK (w > h AND h >= 0))").state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX a_w ON a (w)").state.empty());
+    REQUIRE(f.run(s, "ALTER INDEX a_w RENAME TO a_w2").state.empty());
+    // The constraint an index holds is renamed with it.
+    REQUIRE(f.run(s, "ALTER INDEX a_pkey RENAME TO a_pk2").state.empty());
+    CHECK(f.run(s, "SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 'a'::regclass ORDER BY 1").rows ==
+          rows{{"a_check", "{3,2}"}, {"a_id_not_null", "{1}"}, {"a_pk2", "{1}"}});
+    CHECK(f.run(s, "SELECT relname FROM pg_class WHERE relname LIKE 'a\\_%' ORDER BY 1").rows == rows{{"a_pk2"}, {"a_w2"}});
+    CHECK(f.run(s, "ALTER INDEX nope RENAME TO x").state == "42P01");
+    CHECK(f.run(s, "ALTER INDEX a_w2 RENAME TO a").state == "42P07");
+    REQUIRE(f.run(s, "ALTER TABLE a DROP COLUMN h").state.empty());
+    CHECK(f.run(s, "SELECT count(*) FROM pg_constraint WHERE conrelid = 'a'::regclass AND contype = 'c'").rows == rows{{"0"}});
+    CHECK(f.run(s, "INSERT INTO a VALUES (1, -5)").state.empty());
+}
+
+TEST_CASE("ORDER BY and GROUP BY find a CASE, a test or an aggregate of the select list as the same expression")
+{
+    // Django's distinct().order_by(RawSQL("CASE ...")) selects the CASE and orders by it: 42P10 came back.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE c (name text, n int, k int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c VALUES ('x', 5, 1), ('y', 2000, 2), ('x', 5, 3)").state.empty());
+    CHECK(f.run(s, "SELECT DISTINCT name, CASE WHEN n > 1000 THEN n ELSE 0 END FROM c "
+                   "ORDER BY CASE WHEN n > 1000 THEN n ELSE 0 END DESC").rows == rows{{"y", "2000"}, {"x", "0"}});
+    CHECK(f.run(s, "SELECT DISTINCT name, n IS NULL FROM c ORDER BY n IS NULL, name").rows == rows{{"x", "f"}, {"y", "f"}});
+    CHECK(f.run(s, "SELECT name, n IN (5, 6) FROM c GROUP BY name, n IN (5, 6) ORDER BY 1").rows ==
+          rows{{"x", "t"}, {"y", "f"}});
+    CHECK(f.run(s, "SELECT name, CASE WHEN n > 10 THEN 'big' END FROM c GROUP BY name, CASE WHEN n > 10 THEN 'big' END "
+                   "ORDER BY 1").rows == rows{{"x", "<null>"}, {"y", "big"}});
+    CHECK(f.run(s, "SELECT DISTINCT count(*) FROM c GROUP BY name ORDER BY count(*)").rows == rows{{"1"}, {"2"}});
+    // A grouped expression inside another is the group's value; its columns are not looked at one by one.
+    CHECK(f.run(s, "SELECT LEAST(MIN(k), GREATEST(n, 600)) AS l FROM c GROUP BY GREATEST(n, 600) ORDER BY l").rows ==
+          rows{{"1"}, {"2"}});
+    CHECK(f.run(s, "SELECT 1 + GREATEST(n, 600) FROM c GROUP BY GREATEST(n, 600) ORDER BY 1").rows == rows{{"601"}, {"2001"}});
+    CHECK(f.run(s, "SELECT n + k FROM c GROUP BY GREATEST(n, 600)").state == "42803");
+}
+
+TEST_CASE("an array's typmod holds each element: a cast cuts it, an assignment refuses one too long, as Postgres 18 does")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT ARRAY['0123456789abcdef', NULL]::varchar(15)[]").rows == rows{{"{0123456789abcde,NULL}"}});
+    CHECK(f.run(s, "SELECT ARRAY[1.25, 2.5]::numeric(3,1)[]").rows == rows{{"{1.3,2.5}"}});
+    REQUIRE(f.run(s, "CREATE TABLE z (a varchar(16)[])").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO z VALUES ('{0123456789abcdef}')").state.empty());
+    CHECK(f.run(s, "INSERT INTO z VALUES (ARRAY['0123456789abcdefg'])").state == "22001");
+    auto a = f.run(s, "ALTER TABLE z ALTER a TYPE varchar(15)[]");
+    CHECK(a.state == "22001");
+    CHECK(a.detail == "value too long for type character varying(15)");
+    CHECK(f.run(s, "ALTER TABLE z ALTER a TYPE varchar(20)[]").state.empty());
+    CHECK(f.run(s, "SELECT a FROM z").rows == rows{{"{0123456789abcdef}"}});
+    // A longer value compared with a varchar(n) column is compared whole, neither refused nor cut.
+    REQUIRE(f.run(s, "CREATE TABLE n (name varchar(10))").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO n VALUES ('nonexisten')").state.empty());
+    CHECK(f.run(s, "SELECT count(*) FROM n WHERE name IN ('nonexistent')").rows == rows{{"0"}});
+    CHECK(f.run(s, "SELECT count(*) FROM n WHERE name NOT IN ('nonexistent', 'b')").rows == rows{{"1"}});
+    CHECK(f.run(s, "SELECT count(*) FROM n WHERE name = 'nonexistent'").rows == rows{{"0"}});
+    CHECK(f.run(s, "SELECT CASE WHEN true THEN name ELSE 'a longer text' END FROM n").rows == rows{{"nonexisten"}});
+}
+
+TEST_CASE("SET ROLE of a role that does not exist is 22023, as a setting's bad value")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SET ROLE django_nonexistent_role").state == "22023");
+    CHECK(f.run(s, "SET SESSION AUTHORIZATION nope").state == "22023");
+}
+
+TEST_CASE("DROP CONSTRAINT of a primary key and DROP COLUMN of its column keep the rows under hidden row ids")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE p (id int PRIMARY KEY, v text UNIQUE)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO p VALUES (1, 'a'), (2, 'b')").state.empty());
+    auto a = f.run(s, "ALTER TABLE p DROP CONSTRAINT p_pkey");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(f.run(s, "SELECT conname, contype::text FROM pg_constraint WHERE conrelid = 'p'::regclass ORDER BY 1").rows ==
+          rows{{"p_id_not_null", "n"}, {"p_v_key", "u"}});
+    CHECK(f.run(s, "INSERT INTO p VALUES (1, 'c')").state.empty());
+    CHECK(f.run(s, "SELECT * FROM p ORDER BY v").rows == rows{{"1", "a"}, {"2", "b"}, {"1", "c"}});
+    // The unique index was filled again for the new keys: it still finds both what was there and what came after.
+    CHECK(f.run(s, "INSERT INTO p VALUES (3, 'a')").state == "23505");
+    CHECK(f.run(s, "SELECT id FROM p WHERE v = 'c'").rows == rows{{"1"}});
+    CHECK(f.run(s, "UPDATE p SET v = 'z' WHERE v = 'b'").state.empty());
+    CHECK(f.run(s, "SELECT id, v FROM p WHERE v = 'z'").rows == rows{{"2", "z"}});
+    // A foreign key on the key's index keeps it.
+    REQUIRE(f.run(s, "CREATE TABLE q (id int PRIMARY KEY)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE r (q_id int REFERENCES q)").state.empty());
+    a = f.run(s, "ALTER TABLE q DROP CONSTRAINT q_pkey");
+    CHECK(a.state == "2BP01");
+    CHECK(a.detail == "cannot drop constraint q_pkey on table q because other objects depend on it");
+    REQUIRE(f.run(s, "CREATE TABLE t (id int PRIMARY KEY, w int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (1, 2)").state.empty());
+    a = f.run(s, "ALTER TABLE t DROP COLUMN id");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (2), (2)").state.empty());
+    CHECK(f.run(s, "SELECT w, count(*) FROM t GROUP BY w ORDER BY w").rows == rows{{"2", "3"}});
+    // And a new primary key over the rows again.
+    a = f.run(s, "ALTER TABLE p ADD PRIMARY KEY (v)");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(f.run(s, "SELECT v FROM p WHERE v = 'c'").rows == rows{{"c"}});
+}

@@ -41,6 +41,17 @@ bool hold(type_ref t, datum& d, arena& a, bool explicit_cast, db_error& e)
 {
     if (t.typmod < 0)
         return true;
+    // An array's typmod is its elements': each held to it, as array_map applies the element's length coercion.
+    if (const type_info* info = type_of(t.oid); info && info->cat == category::array)
+    {
+        array_value v;
+        array_read(d.s, a, v);
+        for (size_t k = 0; k < v.items.size(); ++k)
+            if (!v.nulls[k] && !hold(type_ref{info->element, t.typmod}, v.items[k], a, explicit_cast, e))
+                return false;
+        d.s = array_write(v, a);
+        return true;
+    }
     switch (t.oid)
     {
     case types::varchar:

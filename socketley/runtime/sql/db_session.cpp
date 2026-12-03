@@ -1211,8 +1211,9 @@ db_error db_session::set_role(bool authorization, std::string value)
         bool exists = value == bootstrap_role || rc.role(value);
         for (const account_role& a : m_engine.accounts())
             exists = exists || a.name == value;
+        // A setting's value that names no role: 22023, as check_role does.
         if (!exists)
-            return db_error{"42704", "role \"" + value + "\" does not exist"};
+            return db_error{"22023", "role \"" + value + "\" does not exist"};
     }
     if (authorization)
     {
@@ -2030,6 +2031,7 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
 {
     const auto& s = static_cast<const ast::explain_statement&>(st);
     bool analyze = false, costs = true;
+    explain_format format = explain_format::text;
     for (const ast::option& o : s.options)
     {
         const bool off = lower(o.value) == "false" || lower(o.value) == "off" || o.value == "0";
@@ -2037,6 +2039,18 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
             analyze = !off;
         else if (o.name == "costs")
             costs = !off;
+        else if (o.name == "format")
+        {
+            const std::string v = lower(o.value);
+            if (v == "json")
+                format = explain_format::json;
+            else if (v == "xml")
+                format = explain_format::xml;
+            else if (v == "yaml")
+                format = explain_format::yaml;
+            else if (v != "text")
+                return done(db_error{"22023", "unrecognized value for EXPLAIN option \"format\": \"" + o.value + "\""}, {});
+        }
     }
     const ast::statement& inner = *s.stmt;
     if (inner.kind != ast::stmt_kind::select && inner.kind != ast::stmt_kind::insert &&
@@ -2054,13 +2068,24 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
         return done(failed(pe), {});
     p->made_at = cat;
-    auto send = [this, p, costs, analyze, done](db_error e) {
+    auto send = [this, p, costs, analyze, format, done](db_error e) {
         if (!e.sqlstate.empty())
             return done(e, {});
         std::vector<pg::column> cols(1);
         cols[0].name = "QUERY PLAN";
+        if (format == explain_format::json)
+            cols[0].type_oid = types::json;
+        else if (format == explain_format::xml)
+            cols[0].type_oid = types::xml;
         m_out->columns(cols);
-        const std::string text = explain(*p->p, costs, analyze);
+        const std::string text = explain(*p->p, costs, analyze, format);
+        if (format != explain_format::text)
+        {
+            // A structured format is one value, the whole document.
+            const pg::text_value row[1] = {{false, text}};
+            m_out->row(row);
+            return done({}, "EXPLAIN");
+        }
         size_t at = 0;
         while (at <= text.size())
         {
@@ -2672,7 +2697,9 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
     auto cat = catalog_for_statement();
     const relation_desc* r = table ? cat->relation(table->id) : nullptr;
     const index_desc* pk = r ? r->primary() : nullptr;
-    if (!r || !pk)
+    // Without a primary key (it was dropped) each row takes a hidden row id from the table's new allocator.
+    const bool hidden = r && !pk && r->hidden_key && m_txn->created_here(r->rowid_state);
+    if (!r || (!pk && !hidden))
         return done({});
     struct state
     {
@@ -2680,7 +2707,7 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
         std::vector<uint16_t> all, key_cols;
         std::vector<bool> key_desc;
         std::unique_ptr<txn_cursor> cur;
-        tree_id to{0};
+        tree_id to{0}, rowid_state{0};
         std::string relation, pk_name;
         std::vector<std::string> names;
         std::shared_ptr<const missing_values> missing;
@@ -2693,7 +2720,7 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
         st->all.push_back(static_cast<uint16_t>(i));
         st->names.push_back(r->columns[i].name);
     }
-    for (size_t k = 0; k < pk->columns.size(); ++k)
+    for (size_t k = 0; pk && k < pk->columns.size(); ++k)
     {
         st->key_cols.push_back(static_cast<uint16_t>(pk->columns[k] - 1));
         st->key_types.push_back(r->columns[static_cast<size_t>(pk->columns[k] - 1)].type);
@@ -2701,8 +2728,9 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
     }
     st->cur = m_txn->scan(from, {}, false);
     st->to = r->tree;
+    st->rowid_state = hidden ? r->rowid_state : 0;
     st->relation = r->name;
-    st->pk_name = pk->name;
+    st->pk_name = pk ? pk->name : std::string();
     std::weak_ptr<bool> alive = m_alive;
     auto loop = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_loop = loop;
@@ -2732,6 +2760,22 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
                 return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
             if (got == step::end)
                 return done({});
+            if (st->rowid_state)
+            {
+                int64_t id = 0;
+                db_error err;
+                if (!block_allocator::next_in(*m_txn, st->rowid_state, block_allocator::row_ids(), "row ids", id, err))
+                    return done(err);
+                datum d{};
+                d.i64 = id;
+                const type_ref i8{types::int8, -1};
+                const bool no[1] = {false};
+                std::string k;
+                encode_key(std::span<const type_ref>(&i8, 1), std::span<const datum>(&d, 1), no, no, k);
+                if (db_error e = m_txn->put(st->to, k, std::string(row)); !e.sqlstate.empty())
+                    return done(e);
+                continue;
+            }
             a.clear();
             std::span<bool> ns(nulls.get(), st->types.size());
             if (!decode_row(st->types, row, st->all, a, vals, ns, st->missing.get()))

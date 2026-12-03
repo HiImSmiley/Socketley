@@ -1077,6 +1077,8 @@ void register_json(registry& g)
     add_fn(g, "array_to_json", {anyarray}, json, to_json_fn<true>, true, volatility::stable);
     add_agg(g, "jsonb_agg", {anyelement}, jsonb, type_ref{text, -1}, agg_step<false>, agg_final, true, false);
     add_agg(g, "json_agg", {anyelement}, json, type_ref{text, -1}, agg_step<true>, agg_final, true, false);
+    add_agg(g, "jsonb_agg_strict", {anyelement}, jsonb, type_ref{text, -1}, agg_step<false>, agg_final, true, true);
+    add_agg(g, "json_agg_strict", {anyelement}, json, type_ref{text, -1}, agg_step<true>, agg_final, true, true);
     add_agg(g, "jsonb_object_agg", {any, any}, jsonb, type_ref{text, -1}, object_agg_step<false>, object_agg_final<false>,
             true, false);
     add_agg(g, "json_object_agg", {any, any}, json, type_ref{text, -1}, object_agg_step<true>, object_agg_final<true>,

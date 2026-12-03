@@ -2088,6 +2088,13 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             a->keys.push_back(std::move(p));
             above.computed.emplace_back(q.targets[g].e.get(), col++);
         }
+        if (!q.group_by.empty() && q.grouping_sets.empty())
+        {
+            std::string line = "Group Key: ";
+            for (size_t i = 0; i < q.group_by.size(); ++i)
+                line += (i ? ", " : "") + deparse(*q.targets[q.group_by[i]].e, q);
+            a->details.push_back(std::move(line));
+        }
         a->grouping_sets = q.grouping_sets;
         for (const bound::aggregate* ag : q.aggregates)
         {
@@ -2265,6 +2272,11 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
     pr->width = width_of(pr->out);
     pr->children.push_back(std::move(cur.n));
     cur.n = std::move(pr);
+    // Where each target's column is from here on: its own index until DISTINCT drops the junk ones.
+    std::vector<uint16_t> column_at(q.targets.size());
+    for (uint16_t i = 0; i < column_at.size(); ++i)
+        column_at[i] = i;
+    bool junk_gone = false;
     if (!q.distinct_on.empty())
     {
         // Sorted by the DISTINCT ON keys and then the rest of the ORDER BY, the first row of each run kept, as Postgres
@@ -2304,13 +2316,23 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
     }
     else if (q.distinct)
     {
-        // One row of each distinct output: a grouping by every target and no aggregates.
+        // One row of each distinct output: a grouping by every visible target and no aggregates.  The junk ones (a
+        // window's PARTITION BY and ORDER BY) are no part of the row and end here; ORDER BY names visible ones only.
         auto a = make<aggregate_node>(node_kind::hash_agg);
         for (uint16_t i = 0; i < q.targets.size(); ++i)
         {
+            if (q.targets[i].junk)
+                continue;
+            column_at[i] = static_cast<uint16_t>(a->out.size());
             a->keys.push_back(column_program(i, cur.n->out[i]));
             a->out.push_back(cur.n->out[i]);
         }
+        junk_gone = true;
+        std::string line = "Group Key: ";
+        for (uint16_t i = 0; i < q.targets.size(); ++i)
+            if (!q.targets[i].junk)
+                line += (line.size() > 11 ? ", " : "") + deparse(*q.targets[i].e, q);
+        a->details.push_back(std::move(line));
         a->rows = std::max(1.0, cur.rows / 2);
         a->width = cur.n->width;
         a->children.push_back(std::move(cur.n));
@@ -2327,7 +2349,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
         {
             const order_key& k = q.order_by[i];
             sort_key sk;
-            sk.expr = column_program(k.target, cur.n->out[k.target]);
+            sk.expr = column_program(column_at[k.target], cur.n->out[column_at[k.target]]);
             sk.desc = k.desc;
             sk.nulls_first = k.nulls_first;
             s->keys.push_back(std::move(sk));
@@ -2351,7 +2373,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
     if (!limit(q, outer, cur.n))
         return false;
     // The junk targets taken out again.
-    if (std::any_of(q.targets.begin(), q.targets.end(), [](const target_entry& t) { return t.junk; }))
+    if (!junk_gone && std::any_of(q.targets.begin(), q.targets.end(), [](const target_entry& t) { return t.junk; }))
     {
         auto pj = make<project_node>();
         for (uint16_t i = 0; i < q.targets.size(); ++i)
@@ -3064,6 +3086,315 @@ void explain_node(const node& n, int depth, bool costs, bool analyze, std::strin
         explain_node(*c, depth + 1, costs, analyze, out);
 }
 
+// The plan as Postgres' structured EXPLAIN formats give it: a tree of named fields, written as JSON, XML or YAML.
+struct ex_obj;
+struct ex_field
+{
+    enum class kind : uint8_t { text, number, list, plans };
+    std::string key;
+    kind k{kind::text};
+    std::string value;
+    std::vector<std::string> items;
+    std::vector<ex_obj> plans;
+};
+struct ex_obj
+{
+    std::vector<ex_field> fields;
+    void add(std::string key, std::string value, ex_field::kind k = ex_field::kind::text)
+    {
+        ex_field f;
+        f.key = std::move(key);
+        f.value = std::move(value);
+        f.k = k;
+        fields.push_back(std::move(f));
+    }
+};
+
+std::string fixed(double v, int places)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.*f", places, v);
+    return buf;
+}
+
+// A key's list split at its top-level commas, as the text format joined it.
+std::vector<std::string> split_list(std::string_view v)
+{
+    std::vector<std::string> out;
+    int depth = 0;
+    bool quoted = false;
+    size_t from = 0;
+    for (size_t i = 0; i < v.size(); ++i)
+    {
+        const char c = v[i];
+        if (c == '\'')
+            quoted = !quoted;
+        else if (!quoted && c == '(')
+            ++depth;
+        else if (!quoted && c == ')')
+            --depth;
+        else if (!quoted && depth == 0 && c == ',' && i + 1 < v.size() && v[i + 1] == ' ')
+        {
+            out.emplace_back(v.substr(from, i - from));
+            from = i + 2;
+        }
+    }
+    out.emplace_back(v.substr(from));
+    return out;
+}
+
+ex_obj structured(const node& top, const char* parent, bool costs, bool analyze)
+{
+    const node* np = &top;
+    while (np->kind == node_kind::project && np->children.size() == 1 && np->details.empty())
+        np = np->children[0].get();
+    const node& n = *np;
+    ex_obj o;
+    std::string type = name_of(n), join, strategy, operation, direction;
+    if (type.ends_with(" Backward"))
+    {
+        type.resize(type.size() - 9);
+        direction = "Backward";
+    }
+    else if (type == "Index Scan")
+        direction = "Forward";
+    if (type.starts_with("Nested Loop"))
+    {
+        join = type == "Nested Loop" ? "Inner" : type.substr(12, type.size() - 17);
+        type = "Nested Loop";
+    }
+    else if (type.ends_with(" Join"))
+    {
+        const size_t sp = type.find(' ');
+        join = sp + 5 == type.size() ? "Inner" : type.substr(sp + 1, type.size() - sp - 6);
+        type = type.substr(0, sp) + " Join";
+    }
+    else if (type == "Aggregate" || type == "HashAggregate" || type == "GroupAggregate")
+    {
+        strategy = type == "Aggregate" ? "Plain" : type == "HashAggregate" ? "Hashed" : "Sorted";
+        type = "Aggregate";
+    }
+    else if (type == "HashSetOp")
+    {
+        strategy = "Hashed";
+        type = "SetOp";
+    }
+    else if (n.kind == node_kind::insert || n.kind == node_kind::update || n.kind == node_kind::delete_)
+    {
+        operation = type;
+        type = "ModifyTable";
+    }
+    o.add("Node Type", type);
+    if (!strategy.empty())
+        o.add("Strategy", strategy);
+    if (type == "Aggregate")
+        o.add("Partial Mode", "Simple");
+    if (!operation.empty())
+        o.add("Operation", operation);
+    if (parent)
+        o.add("Parent Relationship", parent);
+    o.add("Parallel Aware", "false", ex_field::kind::number);
+    o.add("Async Capable", "false", ex_field::kind::number);
+    if (!join.empty())
+        o.add("Join Type", join);
+    if (!direction.empty())
+        o.add("Scan Direction", direction);
+    // The label's names: "using <index> on <relation> [<alias>]", "on <relation> [<alias>]".
+    std::string_view l = n.label;
+    while (l.starts_with(' '))
+        l.remove_prefix(1);
+    if (l.starts_with("using "))
+    {
+        l.remove_prefix(6);
+        const size_t on = l.find(" on ");
+        o.add("Index Name", std::string(l.substr(0, on)));
+        l = on == std::string_view::npos ? std::string_view() : l.substr(on + 1);
+    }
+    if (l.starts_with("on "))
+    {
+        l.remove_prefix(3);
+        const size_t sp = l.find(' ');
+        const std::string name(l.substr(0, sp)), alias(sp == std::string_view::npos ? name : std::string(l.substr(sp + 1)));
+        const bool function = n.kind == node_kind::function_scan || n.kind == node_kind::zip;
+        o.add(function ? "Function Name" : n.kind == node_kind::cte_scan ? "CTE Name" : "Relation Name", name);
+        o.add("Alias", alias);
+    }
+    else if (!l.empty() && (n.kind == node_kind::cte_scan || n.kind == node_kind::worktable_scan))
+        o.add("CTE Name", std::string(l));
+    if (costs)
+    {
+        o.add("Startup Cost", "0.00", ex_field::kind::number);
+        o.add("Total Cost", fixed(n.cost, 2), ex_field::kind::number);
+        o.add("Plan Rows", fixed(std::max(1.0, std::round(n.rows)), 0), ex_field::kind::number);
+        o.add("Plan Width", std::to_string(n.width), ex_field::kind::number);
+    }
+    if (analyze)
+    {
+        const double loops = std::max<double>(1, static_cast<double>(n.loops));
+        o.add("Actual Startup Time", "0.000", ex_field::kind::number);
+        o.add("Actual Total Time", fixed(n.actual_ms / loops, 3), ex_field::kind::number);
+        o.add("Actual Rows", fixed(std::round(static_cast<double>(n.actual_rows) / loops), 0), ex_field::kind::number);
+        o.add("Actual Loops", std::to_string(n.loops), ex_field::kind::number);
+    }
+    o.add("Disabled", "false", ex_field::kind::number);
+    for (const std::string& d : n.details)
+    {
+        const size_t c = d.find(": ");
+        if (c == std::string::npos)
+            continue;
+        std::string key = d.substr(0, c), value = d.substr(c + 2);
+        if (key.ends_with(" Key"))
+        {
+            ex_field f;
+            f.key = std::move(key);
+            f.k = ex_field::kind::list;
+            f.items = split_list(value);
+            o.fields.push_back(std::move(f));
+        }
+        else
+        {
+            const bool number = !value.empty() && std::all_of(value.begin(), value.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+            o.add(std::move(key), std::move(value), number ? ex_field::kind::number : ex_field::kind::text);
+        }
+    }
+    if (!n.children.empty())
+    {
+        ex_field f;
+        f.key = "Plans";
+        f.k = ex_field::kind::plans;
+        const bool join_node = n.kind == node_kind::nested_loop || n.kind == node_kind::hash_join || n.kind == node_kind::merge_join;
+        const bool members = n.kind == node_kind::append || n.kind == node_kind::set_op || n.kind == node_kind::recursive_union;
+        for (size_t i = 0; i < n.children.size(); ++i)
+            f.plans.push_back(structured(*n.children[i], members ? "Member" : join_node && i == 1 ? "Inner" : "Outer", costs, analyze));
+        o.fields.push_back(std::move(f));
+    }
+    return o;
+}
+
+std::string json_quote(std::string_view s)
+{
+    std::string out = "\"";
+    for (const char c : s)
+    {
+        if (c == '"' || c == '\\')
+            out += '\\', out += c;
+        else if (c == '\n')
+            out += "\\n";
+        else if (c == '\t')
+            out += "\\t";
+        else if (static_cast<unsigned char>(c) < 0x20)
+        {
+            char buf[8];
+            std::snprintf(buf, sizeof buf, "\\u%04x", static_cast<unsigned>(static_cast<unsigned char>(c)));
+            out += buf;
+        }
+        else
+            out += c;
+    }
+    return out + "\"";
+}
+
+std::string xml_escape(std::string_view s)
+{
+    std::string out;
+    for (const char c : s)
+        out += c == '&' ? std::string("&amp;") : c == '<' ? std::string("&lt;") : c == '>' ? std::string("&gt;") : std::string(1, c);
+    return out;
+}
+
+void write_json(const ex_obj& o, size_t ind, std::string& out)
+{
+    const std::string pad(ind + 2, ' ');
+    out += "{\n";
+    for (size_t i = 0; i < o.fields.size(); ++i)
+    {
+        const ex_field& f = o.fields[i];
+        out += pad + json_quote(f.key) + ": ";
+        if (f.k == ex_field::kind::text)
+            out += json_quote(f.value);
+        else if (f.k == ex_field::kind::number)
+            out += f.value;
+        else if (f.k == ex_field::kind::list)
+        {
+            out += "[";
+            for (size_t j = 0; j < f.items.size(); ++j)
+                out += (j ? ", " : "") + json_quote(f.items[j]);
+            out += "]";
+        }
+        else
+        {
+            out += "[\n";
+            for (size_t j = 0; j < f.plans.size(); ++j)
+            {
+                out += pad + "  ";
+                write_json(f.plans[j], ind + 4, out);
+                out += j + 1 < f.plans.size() ? ",\n" : "\n";
+            }
+            out += pad + "]";
+        }
+        out += i + 1 < o.fields.size() ? ",\n" : "\n";
+    }
+    out += std::string(ind, ' ') + "}";
+}
+
+void write_xml(const ex_obj& o, size_t ind, std::string& out)
+{
+    const std::string pad(ind, ' ');
+    for (const ex_field& f : o.fields)
+    {
+        std::string tag = f.key;
+        std::replace(tag.begin(), tag.end(), ' ', '-');
+        if (f.k == ex_field::kind::text || f.k == ex_field::kind::number)
+            out += pad + "<" + tag + ">" + xml_escape(f.value) + "</" + tag + ">\n";
+        else if (f.k == ex_field::kind::list)
+        {
+            out += pad + "<" + tag + ">\n";
+            for (const std::string& x : f.items)
+                out += pad + "  <Item>" + xml_escape(x) + "</Item>\n";
+            out += pad + "</" + tag + ">\n";
+        }
+        else
+        {
+            out += pad + "<Plans>\n";
+            for (const ex_obj& p : f.plans)
+            {
+                out += pad + "  <Plan>\n";
+                write_xml(p, ind + 4, out);
+                out += pad + "  </Plan>\n";
+            }
+            out += pad + "</Plans>\n";
+        }
+    }
+}
+
+// Fields of an object at `ind`; a list item puts "- " before its first field.
+void write_yaml(const ex_obj& o, size_t ind, bool item, std::string& out)
+{
+    const size_t base = ind + (item ? 2 : 0);
+    for (size_t i = 0; i < o.fields.size(); ++i)
+    {
+        const ex_field& f = o.fields[i];
+        out += item && i == 0 ? std::string(ind, ' ') + "- " : std::string(base, ' ');
+        out += f.key + ": ";
+        if (f.k == ex_field::kind::text)
+            out += json_quote(f.value) + "\n";
+        else if (f.k == ex_field::kind::number)
+            out += f.value + "\n";
+        else if (f.k == ex_field::kind::list)
+        {
+            out += "\n";
+            for (const std::string& x : f.items)
+                out += std::string(base + 2, ' ') + "- " + json_quote(x) + "\n";
+        }
+        else
+        {
+            out += "\n";
+            for (const ex_obj& p : f.plans)
+                write_yaml(p, base + 2, true, out);
+        }
+    }
+}
+
 }   // namespace
 
 }   // namespace detail
@@ -3123,8 +3454,48 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
     return true;
 }
 
-std::string explain(const plan& p, bool costs, bool analyze)
+std::string explain(const plan& p, bool costs, bool analyze, explain_format f)
 {
+    if (f != explain_format::text)
+    {
+        if (!p.root)
+            return {};
+        detail::ex_obj root = detail::structured(*p.root, nullptr, costs, analyze);
+        // Each subplan under the root, as Postgres hangs it under the node that runs it.
+        for (size_t i = 0; i < p.subplans.size(); ++i)
+        {
+            detail::ex_obj s = detail::structured(*p.subplans[i], "SubPlan", costs, analyze);
+            const auto rel = std::find_if(s.fields.begin(), s.fields.end(), [](const detail::ex_field& x) { return x.key == "Parent Relationship"; });
+            s.fields.insert(rel + 1, detail::ex_field{"Subplan Name", detail::ex_field::kind::text, "SubPlan " + std::to_string(i + 1), {}, {}});
+            auto it = std::find_if(root.fields.begin(), root.fields.end(), [](const detail::ex_field& x) { return x.key == "Plans"; });
+            if (it == root.fields.end())
+            {
+                root.fields.push_back(detail::ex_field{"Plans", detail::ex_field::kind::plans, {}, {}, {}});
+                it = std::prev(root.fields.end());
+            }
+            it->plans.push_back(std::move(s));
+        }
+        std::string out;
+        if (f == explain_format::json)
+        {
+            out = "[\n  {\n    \"Plan\": ";
+            detail::write_json(root, 4, out);
+            out += "\n  }\n]";
+        }
+        else if (f == explain_format::xml)
+        {
+            out = "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n    <Plan>\n";
+            detail::write_xml(root, 6, out);
+            out += "    </Plan>\n  </Query>\n</explain>";
+        }
+        else
+        {
+            out = "- Plan: \n";
+            detail::write_yaml(root, 4, false, out);
+            out.pop_back();
+        }
+        return out;
+    }
     std::string out;
     if (p.root)
         detail::explain_node(*p.root, 0, costs, analyze, out);

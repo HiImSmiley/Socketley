@@ -6,6 +6,7 @@
 #include <set>
 
 #include "db_bind_internal.h"
+#include "db_plan_internal.h"
 #include "db_pgcatalog.h"
 #include "db_txn.h"
 
@@ -965,7 +966,7 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             bool ok = true;
             std::string bad;
             // A grouped expression stands for itself; below it nothing more is looked at.
-            std::function<void(bound::expr&)> visit = [&](bound::expr& x) {
+            std::function<void(const bound::expr&)> visit = [&](const bound::expr& x) {
                 if (!ok)
                     return;
                 for (const uint16_t g : q->group_by)
@@ -986,10 +987,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                         dependent.insert({c.rte, c.attno});
                     return;
                 }
-                walk(x, [&](bound::expr& y) {
-                    if (&y != &x)
-                        visit(y);
-                });
+                // The direct children only: one that is grouped as a whole is not looked into.
+                detail::each_child(x, visit);
             };
             visit(e);
             if (!ok)
