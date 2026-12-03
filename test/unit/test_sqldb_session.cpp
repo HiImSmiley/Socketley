@@ -185,6 +185,14 @@ TEST_CASE("BEGIN, COMMIT, ROLLBACK, savepoints and a failed block, with the sess
     CHECK(f.run(s, "SHOW transaction_isolation").rows == std::vector<std::vector<std::string>>{{"repeatable read"}});
     CHECK(f.run(s, "INSERT INTO a VALUES (9, 'nine')").state == "25006");
     REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    // READ UNCOMMITTED runs as READ COMMITTED and SHOW names it as asked, in the block and as the default.
+    REQUIRE(f.run(s, "BEGIN ISOLATION LEVEL READ UNCOMMITTED").state.empty());
+    CHECK(f.run(s, "SHOW transaction_isolation").rows == std::vector<std::vector<std::string>>{{"read uncommitted"}});
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    CHECK(f.run(s, "SHOW transaction_isolation").rows == std::vector<std::vector<std::string>>{{"read committed"}});
+    REQUIRE(f.run(s, "SET default_transaction_isolation = 'read uncommitted'").state.empty());
+    CHECK(f.run(s, "SHOW transaction_isolation").rows == std::vector<std::vector<std::string>>{{"read uncommitted"}});
+    REQUIRE(f.run(s, "SET default_transaction_isolation = 'read committed'").state.empty());
     REQUIRE(f.run(s, "BEGIN").state.empty());
     REQUIRE(f.run(s, "SELECT 1").state.empty());
     CHECK(f.run(s, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED").state.empty());   // the level it has

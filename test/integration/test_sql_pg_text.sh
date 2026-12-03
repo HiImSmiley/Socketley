@@ -1571,14 +1571,15 @@ enc() {
     got=$(PGPASSWORD=app-pw PGCLIENTENCODING=$name timeout 30 "$PSQL" -X -q -A -t "$@" \
           "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" 2>&1)
     TOTAL=$((TOTAL+1))
+    # shellcheck disable=SC2254
     case "$got" in
-        *"$want"*) PASS=$((PASS+1)); echo "  PASS: client_encoding $name";;
+        $want) PASS=$((PASS+1)); echo "  PASS: client_encoding $name";;
         *) FAIL=$((FAIL+1)); echo "  FAIL [client_encoding $name]: $got";;
     esac
 }
-enc LATIN1 'only the UTF8 client encoding is supported' -c 'SHOW client_encoding'
+enc LATIN1 '*only the UTF8 client encoding is supported*' -c 'SHOW client_encoding'
 enc UTF8 'UTF8' -c "SET client_encoding = 'utf-8'" -c 'SHOW client_encoding'
-enc UTF8 'only the UTF8 client encoding is supported' -c "SET client_encoding = 'win1252'"
+enc UTF8 '*only the UTF8 client encoding is supported*' -c "SET client_encoding = 'win1252'"
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

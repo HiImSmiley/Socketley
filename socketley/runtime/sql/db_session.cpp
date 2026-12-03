@@ -1238,7 +1238,10 @@ void db_session::sync_access()
 {
     const isolation level = m_txn ? m_txn->level() : m_next_txn.level;
     const bool read_only = m_txn ? m_txn->read_only() : m_next_txn.read_only;
-    m_gucs["transaction_isolation"] = level == isolation::repeatable_read ? "repeatable read" : "read committed";
+    // READ UNCOMMITTED runs as READ COMMITTED and is shown as it was asked for, as in Postgres.
+    std::string& shown = m_gucs["transaction_isolation"];
+    if (level == isolation::repeatable_read || shown != "read uncommitted")
+        shown = level == isolation::repeatable_read ? "repeatable read" : "read committed";
     m_gucs["transaction_read_only"] = read_only ? "on" : "off";
 }
 
