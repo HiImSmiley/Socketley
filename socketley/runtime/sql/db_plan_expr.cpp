@@ -350,26 +350,72 @@ bool compiler::expr(const bound::expr& e, reg& out)
     case bound::kind::in_list:
     {
         const auto& q = static_cast<const bound::quantified&>(e);
+        // NULL IN (...) is NULL, as Postgres folds each of its comparisons; the items that read nothing still computed.
+        if (null_constant(*q.left))
+        {
+            for (const auto& x : q.items)
+                if (reg r; reads_nothing(*x) && !expr(*x, r))
+                    return false;
+            return null_of(e.type, out);
+        }
         reg l;
         if (!expr(*q.left, l))
             return false;
-        instruction i;
-        i.op = opcode::in_list;
-        i.b = l;
+        // As Postgres builds it: the items that read nothing in one comparison with the list, then each other item on
+        // its own, only for the rows still undecided (IN: not yet true, NOT IN: not yet false).
+        std::vector<const bound::expr*> fixed, varying;
         for (const auto& x : q.items)
+            (reads_nothing(*x) ? fixed : varying).push_back(x.get());
+        if (fixed.size() == 1 && !varying.empty())
         {
-            reg r;
-            if (!expr(*x, r))
-                return false;
-            i.args.push_back(r);
+            varying.insert(varying.begin(), fixed[0]);
+            fixed.clear();
         }
-        i.func = intern(q.cmp, {types::bool_, -1});
-        i.a = new_reg(e.type);
-        i.type = e.type;
-        out = emit(std::move(i));
-        // NOT IN is <> ALL: the list compares with <>, and every item must hold.
-        if (q.all)
-            m_p.code.back().d = 1;
+        const auto compare = [&](const std::vector<const bound::expr*>& items, reg& r) {
+            instruction i;
+            i.op = opcode::in_list;
+            i.b = l;
+            for (const bound::expr* x : items)
+            {
+                reg v;
+                if (!expr(*x, v))
+                    return false;
+                i.args.push_back(v);
+            }
+            i.func = intern(q.cmp, {types::bool_, -1});
+            i.a = new_reg(e.type);
+            i.type = e.type;
+            // NOT IN is <> ALL: the list compares with <>, and every item must hold.
+            i.d = q.all ? 1 : 0;
+            r = emit(std::move(i));
+            return true;
+        };
+        reg acc = 0;
+        bool have = false;
+        if (!fixed.empty())
+        {
+            if (!compare(fixed, acc))
+                return false;
+            have = true;
+        }
+        for (const bound::expr* x : varying)
+        {
+            if (!have)
+            {
+                if (!compare({x}, acc))
+                    return false;
+                have = true;
+                continue;
+            }
+            const reg undecided = unary(q.all ? opcode::is_not_false : opcode::is_not_true, acc, {types::bool_, -1});
+            push(opcode::mask_true, undecided);
+            reg next;
+            if (!compare({x}, next))
+                return false;
+            choose(acc, binary(q.all ? opcode::and_ : opcode::or_, acc, next, {types::bool_, -1}));
+            pop();
+        }
+        out = acc;
         return true;
     }
     case bound::kind::any_all:
@@ -469,10 +515,19 @@ reg compiler::binary(opcode op, reg a, reg b, type_ref t, type_ref operand)
 
 bool compiler::null_constant(const bound::expr& e)
 {
-    const bound::expr* x = &e;
-    while (x->k == bound::kind::cast)
-        x = static_cast<const bound::cast*>(x)->arg.get();
-    return x->k == bound::kind::constant && static_cast<const bound::constant*>(x)->null;
+    switch (e.k)
+    {
+    case bound::kind::constant: return static_cast<const bound::constant&>(e).null;
+    case bound::kind::cast: return null_constant(*static_cast<const bound::cast&>(e).arg);
+    case bound::kind::call:
+    {
+        // Folded from the bottom up, as Postgres folds: a strict call over a NULL constant is one.
+        const auto& c = static_cast<const bound::call&>(e);
+        return c.func->strict && !c.func->set_returning &&
+               std::any_of(c.args.begin(), c.args.end(), [](const bound::expr_ptr& a) { return null_constant(*a); });
+    }
+    default: return false;
+    }
 }
 
 bool compiler::reads_nothing(const bound::expr& e)

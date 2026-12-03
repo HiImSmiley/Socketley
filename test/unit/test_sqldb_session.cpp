@@ -1447,3 +1447,27 @@ TEST_CASE("a strict call with a NULL constant argument is NULL before its other 
     CHECK(f.run(s, "SELECT count(*) FROM (SELECT generate_series(NULL::int, 3)) g").rows == rows{{"0"}});
     CHECK(f.run(s, "SELECT a * 73 * 37 FROM t WHERE a > 1").state == "22003");
 }
+
+TEST_CASE("an IN list compares an item that reads the row only where the items before left it open, as Postgres builds it")
+{
+    // Postgres makes x IN (a, b) with column-reading items an OR of comparisons (NOT IN an AND), which stops at the
+    // first that decides; NULL IN (...) and a strict chain over a NULL constant fold to NULL from the bottom up.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE t (a int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO t VALUES (0), (1), (2), (NULL)").state.empty());
+    auto a = f.run(s, "SELECT count(*) FROM t WHERE a IN (0, 1/a)");
+    CHECK_MESSAGE((a.rows == rows{{"2"}}), a.detail);
+    a = f.run(s, "SELECT count(*) FROM t WHERE a NOT IN (0, 1/a)");
+    CHECK_MESSAGE((a.rows == rows{{"1"}}), a.detail);
+    CHECK(f.run(s, "SELECT count(*) FROM t WHERE a IN (5, 6, 1/a)").state == "22012");
+    a = f.run(s, "SELECT count(*) FROM t WHERE NULL IN (a * 2147483647, 1/a)");
+    CHECK_MESSAGE((a.rows == rows{{"0"}}), a.detail);
+    a = f.run(s, "SELECT count(*) FROM t WHERE CAST(NULL AS int) + a + a * 2147483647 * 9 IS NOT NULL");
+    CHECK_MESSAGE((a.rows == rows{{"0"}}), a.detail);
+    CHECK(f.run(s, "SELECT count(*) FROM t WHERE a IN (1, NULL)").rows == rows{{"1"}});
+    CHECK(f.run(s, "SELECT count(*) FROM t WHERE a NOT IN (1, NULL)").rows == rows{{"0"}});
+    a = f.run(s, "SELECT a, a IN (0, 2, a+1), a NOT IN (a-1, 7) FROM t ORDER BY a");
+    CHECK_MESSAGE((a.rows == rows{{"0", "t", "t"}, {"1", "f", "t"}, {"2", "t", "t"}, {"<null>", "<null>", "<null>"}}), a.detail);
+}
