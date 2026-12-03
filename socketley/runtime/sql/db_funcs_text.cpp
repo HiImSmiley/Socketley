@@ -305,6 +305,40 @@ ROW_FN(sha_fn)
     return true;
 }
 
+// pgcrypto's digest and hmac: the algorithm by its name as pgcrypto takes it, any case.
+const EVP_MD* pgcrypto_md(std::string_view name, db_error& e)
+{
+    std::string n(name);
+    for (char& c : n)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    const EVP_MD* md = n == "md5" ? EVP_md5() : n == "sha1" ? EVP_sha1() : n == "sha224" ? EVP_sha224()
+                       : n == "sha256" ? EVP_sha256() : n == "sha384" ? EVP_sha384() : n == "sha512" ? EVP_sha512()
+                                                                                       : nullptr;
+    if (!md)
+        e = err("39000", "Cannot use \"" + std::string(name) + "\": No such hash algorithm");
+    return md;
+}
+
+ROW_FN(digest_fn)
+{
+    UNUSED_ROW;
+    const EVP_MD* md = pgcrypto_md(sv(a[1]), e);
+    if (!md)
+        return false;
+    o = bytes_out(cx, crypto::digest(md, sv(a[0])));
+    return true;
+}
+
+ROW_FN(hmac_fn)
+{
+    UNUSED_ROW;
+    const EVP_MD* md = pgcrypto_md(sv(a[2]), e);
+    if (!md)
+        return false;
+    o = bytes_out(cx, crypto::hmac(md, sv(a[1]), sv(a[0])));
+    return true;
+}
+
 ROW_FN(encode_fn)
 {
     UNUSED_ROW;
@@ -1329,6 +1363,11 @@ void register_text(registry& g)
     add_fn(g, "sha256", {bytea}, bytea, sha_fn<256>);
     add_fn(g, "sha384", {bytea}, bytea, sha_fn<384>);
     add_fn(g, "sha512", {bytea}, bytea, sha_fn<512>);
+    for (const type_oid t : {text, bytea})
+    {
+        add_fn(g, "digest", {t, text}, bytea, digest_fn);
+        add_fn(g, "hmac", {t, t, text}, bytea, hmac_fn);
+    }
     add_fn(g, "encode", {bytea, text}, text, encode_fn);
     add_fn(g, "decode", {text, text}, bytea, decode_fn);
     add_fn(g, "initcap", {text}, text, initcap_fn);

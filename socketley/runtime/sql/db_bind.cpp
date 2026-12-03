@@ -912,7 +912,7 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     // is (Postgres' functional dependency).
     if (q->has_aggregates || !q->group_by.empty() || q->having)
     {
-        std::set<std::pair<uint16_t, uint16_t>> grouped_cols;
+        std::set<std::pair<uint16_t, uint16_t>> grouped_cols, dependent;
         std::set<uint16_t> grouped_by_pk;
         for (const uint16_t g : q->group_by)
             if (q->targets[g].e->k == bound::kind::column)
@@ -952,6 +952,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                         bad = q->rtable[c.rte].alias + "." +
                               (c.attno ? q->rtable[c.rte].names[c.attno - 1] : std::string("ctid"));
                     }
+                    else if (c.levels_up == 0 && !grouped_cols.count({c.rte, c.attno}))
+                        dependent.insert({c.rte, c.attno});
                     return;
                 }
                 walk(x, [&](bound::expr& y) {
@@ -970,6 +972,20 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                 return false;
         if (q->having && !check(*q->having, q->having->loc))
             return false;
+        // A column its table's grouped key decides is grouped too, which keeps the groups and carries it to the output.
+        if (q->grouping_sets.empty())
+            for (const auto& [rte, attno] : dependent)
+            {
+                if (!attno || attno > q->rtable[rte].types.size())
+                    continue;
+                auto c = std::make_unique<bound::column>();
+                c->rte = rte;
+                c->attno = attno;
+                c->type = q->rtable[rte].types[attno - 1];
+                const uint16_t at = target_of(*q, std::move(c), q->rtable[rte].names[attno - 1]);
+                if (std::find(q->group_by.begin(), q->group_by.end(), at) == q->group_by.end())
+                    q->group_by.push_back(at);
+            }
     }
     if (m_err.sqlstate.empty() && !outer)
         q->param_types = m_params;

@@ -1061,6 +1061,13 @@ const std::vector<system_table>& system_tables()
          {{"partrelid", O}, {"partstrat", C}, {"partnatts", I2}, {"partdefid", O}, {"partattrs", I2A},
           {"partclass", OA}, {"partcollation", OA}, {"partexprs", T}}},
         {2601, pc, "pg_am", {{"oid", O}, {"amname", N}, {"amhandler", O}, {"amtype", C}}},
+        // The dependencies pg_dump and ORMs ask after: a sequence's owning column, 'i' for identity, 'a' for serial.
+        {2608, pc, "pg_depend",
+         {{"classid", O}, {"objid", O}, {"objsubid", I4}, {"refclassid", O}, {"refobjid", O}, {"refobjsubid", I4},
+          {"deptype", C}}},
+        {2616, pc, "pg_opclass",
+         {{"oid", O}, {"opcmethod", O}, {"opcname", N}, {"opcnamespace", O}, {"opcowner", O}, {"opcfamily", O},
+          {"opcintype", O}, {"opcdefault", B}, {"opckeytype", O}}},
         {1213, pc, "pg_tablespace", {{"oid", O}, {"spcname", N}, {"spcowner", O}, {"spcacl", TA}, {"spcoptions", TA}}},
         {3541, pc, "pg_range",
          {{"rngtypid", O}, {"rngsubtype", O}, {"rngmultitypid", O}, {"rngcollation", O}, {"rngsubopc", O},

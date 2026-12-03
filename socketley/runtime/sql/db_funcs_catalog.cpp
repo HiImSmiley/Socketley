@@ -51,6 +51,7 @@ CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
 CATALOG_FN(f_format_type, "format_type", text)
 CATALOG_FN(f_to_regtype, "to_regtype", regtype)
 CATALOG_FN(f_to_regclass, "to_regclass", regclass)
+CATALOG_FN(f_text_regclass, "text_regclass", regclass)
 CATALOG_FN(f_to_regnamespace, "to_regnamespace", oid)
 CATALOG_FN(f_to_regrole, "to_regrole", oid)
 CATALOG_FN(f_get_expr, "pg_get_expr", text)
@@ -135,6 +136,9 @@ void register_catalog(registry& g)
     add_fn(g, "format_type", {oid, int4}, text, f_format_type, false, S);
     add_fn(g, "to_regtype", {text}, regtype, f_to_regtype, true, S);
     add_fn(g, "to_regclass", {text}, regclass, f_to_regclass, true, S);
+    // setval(pg_get_serial_sequence(...), n): text reaches regclass implicitly, as Postgres' text_regclass cast.
+    add_cast(g, text, regclass, cast_context::implicit, f_text_regclass);
+    add_cast(g, varchar, regclass, cast_context::implicit, f_text_regclass);
     add_fn(g, "to_regnamespace", {text}, oid, f_to_regnamespace, true, S);
     add_fn(g, "to_regrole", {text}, oid, f_to_regrole, true, S);
     add_fn(g, "pg_get_expr", {text, oid}, text, f_get_expr, true, S);

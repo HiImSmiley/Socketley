@@ -2546,9 +2546,6 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     for (size_t i = 0; i < r.columns.size(); ++i)
         row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
     table_shape(r, t);
-    for (const column_desc& c : r.columns)
-        if (c.generated_sql && !c.dropped)
-            return fail("0A000", "generated columns are not supported yet");
     if (!index_targets(r, t))
         return false;
     const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
@@ -2660,6 +2657,11 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     const node_kind k = q.cmd == query::command::insert   ? node_kind::insert
                         : q.cmd == query::command::update ? node_kind::update
                                                           : node_kind::delete_;
+    // Writing a stored generated column's value is P2; reading, deleting and indexing such a table are not.
+    if (k != node_kind::delete_)
+        for (const column_desc& c : r.columns)
+            if (c.generated_sql && !c.dropped)
+                return fail("0A000", "generated columns are not supported yet");
     auto m = make<modify_node>(k);
     if (!make_target(r, m->table))
         return false;
@@ -2827,6 +2829,9 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
 {
     if (r.k != relation_desc::kind::table)
         return fail("42809", "cannot copy to relation \"" + r.name + "\"");
+    for (const column_desc& c : r.columns)
+        if (c.generated_sql && !c.dropped)
+            return fail("0A000", "generated columns are not supported yet");
     auto m = make<modify_node>(node_kind::insert);
     if (!make_target(r, m->table))
         return false;

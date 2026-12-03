@@ -1228,11 +1228,75 @@ ROW_FN(inet_to_cidr_fn)
     return true;
 }
 
+// ── trigonometry ────────────────────────────────────────────────────────────
+
+// Which input a function refuses as Postgres' float.c does: an infinite angle, a sine outside [-1, 1], ...
+enum class trig : uint8_t { sin, cos, tan, cot, asin, acos, atan, degrees, radians };
+
+template <trig T>
+ROW_FN(trig_fn)
+{
+    UNUSED_ROW;
+    const double x = a[0].f64;
+    if (std::isnan(x))
+        return o.f64 = x, true;
+    const auto range = [&] {
+        e = err("22003", "input is out of range");
+        return false;
+    };
+    double r = 0;
+    switch (T)
+    {
+    case trig::sin: if (std::isinf(x)) return range(); r = std::sin(x); break;
+    case trig::cos: if (std::isinf(x)) return range(); r = std::cos(x); break;
+    case trig::tan: if (std::isinf(x)) return range(); r = std::tan(x); break;
+    case trig::cot: if (std::isinf(x)) return range(); r = 1.0 / std::tan(x); break;
+    case trig::asin: if (x < -1 || x > 1) return range(); r = std::asin(x); break;
+    case trig::acos: if (x < -1 || x > 1) return range(); r = std::acos(x); break;
+    case trig::atan: r = std::atan(x); break;
+    case trig::degrees: r = x / (M_PI / 180.0); break;
+    case trig::radians: r = x * (M_PI / 180.0); break;
+    }
+    // Only the unit conversions overflow with an error; cot(0) is infinite, as in float.c.
+    if (std::isinf(r) && !std::isinf(x) && (T == trig::degrees || T == trig::radians))
+    {
+        e = err("22003", "value out of range: overflow");
+        return false;
+    }
+    o.f64 = r;
+    return true;
+}
+
+ROW_FN(atan2_fn)
+{
+    UNUSED_ROW;
+    o.f64 = std::atan2(a[0].f64, a[1].f64);
+    return true;
+}
+
+ROW_FN(pi_fn)
+{
+    UNUSED_ROW;
+    o.f64 = M_PI;
+    return true;
+}
+
 }   // namespace
 
 void register_math(registry& g)
 {
     using namespace types;
+    add_fn(g, "pi", {}, float8, pi_fn);
+    add_fn(g, "sin", {float8}, float8, trig_fn<trig::sin>);
+    add_fn(g, "cos", {float8}, float8, trig_fn<trig::cos>);
+    add_fn(g, "tan", {float8}, float8, trig_fn<trig::tan>);
+    add_fn(g, "cot", {float8}, float8, trig_fn<trig::cot>);
+    add_fn(g, "asin", {float8}, float8, trig_fn<trig::asin>);
+    add_fn(g, "acos", {float8}, float8, trig_fn<trig::acos>);
+    add_fn(g, "atan", {float8}, float8, trig_fn<trig::atan>);
+    add_fn(g, "atan2", {float8, float8}, float8, atan2_fn);
+    add_fn(g, "degrees", {float8}, float8, trig_fn<trig::degrees>);
+    add_fn(g, "radians", {float8}, float8, trig_fn<trig::radians>);
     add_fn(g, "host", {inet}, text, inet_host_fn);
     add_fn(g, "text", {inet}, text, inet_text_fn);
     add_fn(g, "abbrev", {inet}, text, inet_abbrev_fn<false>);

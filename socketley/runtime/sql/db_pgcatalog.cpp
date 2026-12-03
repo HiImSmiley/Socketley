@@ -618,6 +618,54 @@ bool privilege_call(std::string_view fn, std::string_view kinds, std::span<const
 namespace
 {
 
+// Postgres 18's btree operator classes for the types the runtime has, at their OIDs.
+struct opclass_row
+{
+    oid id;
+    const char* name;
+    oid family, intype;
+    bool def;
+};
+constexpr opclass_row btree_opclasses[] = {
+    {1978, "int4_ops", 1976, 23, true},           {1979, "int2_ops", 1976, 21, true},
+    {1981, "oid_ops", 1989, 26, true},            {3122, "date_ops", 434, 1082, true},
+    {3123, "float8_ops", 1970, 701, true},        {3124, "int8_ops", 1976, 20, true},
+    {3125, "numeric_ops", 1988, 1700, true},      {3126, "text_ops", 1994, 25, true},
+    {3127, "timestamptz_ops", 434, 1184, true},   {3128, "timestamp_ops", 434, 1114, true},
+    {4217, "text_pattern_ops", 2095, 25, false},  {4218, "varchar_pattern_ops", 2095, 25, false},
+    {4219, "bpchar_pattern_ops", 2097, 1042, false}, {10000, "array_ops", 397, 2277, true},
+    {10003, "bool_ops", 424, 16, true},           {10004, "bpchar_ops", 426, 1042, true},
+    {10006, "bytea_ops", 428, 17, true},          {10007, "char_ops", 429, 18, true},
+    {10009, "cidr_ops", 1974, 869, false},        {10012, "float4_ops", 1970, 700, true},
+    {10015, "inet_ops", 1974, 869, true},         {10022, "interval_ops", 1982, 1186, true},
+    {10028, "name_ops", 1994, 19, true},          {10034, "record_ops", 2994, 2249, true},
+    {10038, "time_ops", 1996, 1083, true},        {10041, "timetz_ops", 2000, 1266, true},
+    {10044, "varchar_ops", 1994, 25, false},      {10065, "uuid_ops", 2968, 2950, true},
+    {10069, "enum_ops", 3522, 3500, true},        {10088, "jsonb_ops", 4033, 3802, true},
+};
+
+// An index part's operator class: the one it names, else its type's default as Postgres picks it.
+oid opclass_of(const catalog_view& cat, const std::string& named, type_oid t)
+{
+    if (!named.empty())
+    {
+        for (const opclass_row& o : btree_opclasses)
+            if (named == o.name)
+                return o.id;
+        return 0;
+    }
+    // varchar and cidr reach text's and inet's classes by binary coercion; arrays and enums take the generic ones.
+    type_oid in = t == types::varchar ? types::text : t == types::cidr ? types::inet : t;
+    if (const type_info* ti = type_of(t); ti && ti->cat == category::array)
+        in = 2277;
+    else if (!type_of(t) && cat.enum_type(t))
+        in = 3500;
+    for (const opclass_row& o : btree_opclasses)
+        if (o.def && o.intype == in)
+            return o.id;
+    return 0;
+}
+
 // to_regtype, to_regclass, to_regnamespace and to_regrole: the OID `text` names, or none.
 std::optional<oid> reg_lookup(const catalog_view& cat, const system_context& cx, std::string_view fn,
                               const std::string& text)
@@ -814,6 +862,19 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
                 if (c.id == id)
                     out = constraint_def(cat, *r, c);
     }
+    else if (name == "text_regclass")
+    {
+        const std::string s = arg(0);
+        const bool number = !s.empty() && std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; });
+        const std::optional<oid> id = number ? std::optional<oid>(static_cast<oid>(std::strtoull(s.c_str(), nullptr, 10)))
+                                             : reg_lookup(cat, cx, "to_regclass", s);
+        if (!id)
+        {
+            err = db_error{"42P01", "relation \"" + s + "\" does not exist"};
+            return false;
+        }
+        out = std::to_string(*id);
+    }
     else if (name == "to_regtype" || name == "to_regclass" || name == "to_regnamespace" || name == "to_regrole")
     {
         if (const std::optional<oid> id = reg_lookup(cat, cx, name, arg(0)))
@@ -844,18 +905,16 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         out = num(0) == 6 ? "UTF8" : num(0) == 0 ? "SQL_ASCII" : "";
     else if (name == "pg_get_serial_sequence")
     {
-        // The table as text, maybe qualified, and the column.
-        std::string tn = arg(0), sch;
-        if (const size_t dot = tn.find('.'); dot != std::string::npos)
-        {
-            sch = tn.substr(0, dot);
-            tn = tn.substr(dot + 1);
-        }
-        const relation_desc* t = sch.empty() ? cat.resolve(tn, cx.search_path)
-                                             : cat.schema(sch) ? cat.relation(cat.schema(sch)->id, tn) : nullptr;
+        // The table by the rules of an identifier, quotes kept and the rest folded; the column as written.
+        const std::vector<std::string> parts = name_parts(arg(0));
+        const std::string tn = parts.empty() ? std::string() : parts.back();
+        const std::string sch = parts.size() == 2 ? parts[0] : std::string();
+        const relation_desc* t = parts.size() == 1 ? cat.resolve(tn, cx.search_path)
+                                 : parts.size() == 2 && cat.schema(sch) ? cat.relation(cat.schema(sch)->id, tn)
+                                                                        : nullptr;
         if (!t)
         {
-            err = db_error{"42P01", "relation \"" + arg(0) + "\" does not exist"};
+            err = db_error{"42P01", "relation \"" + (sch.empty() ? tn : sch + "." + tn) + "\" does not exist"};
             return false;
         }
         const column_desc* c = t->column(arg(1));
@@ -866,7 +925,7 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         }
         for (const auto& r : cat.relations())
             if (r->sequence && r->sequence->owned_by_relation == t->id && r->sequence->owned_by_column == c->attnum)
-                out = schema_name(cat, r->schema) + "." + r->name;
+                out = quote_identifier(schema_name(cat, r->schema)) + "." + quote_identifier(r->name);
     }
     else if (name == "pg_relation_size")
     {
@@ -1041,7 +1100,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 {
                     const column_desc* c = key[k] > 0 ? &r->columns[static_cast<size_t>(key[k] - 1)] : nullptr;
                     coll.push_back(c && texty(c->type.oid) ? 100 : 0);
-                    cls.push_back(0);
+                    cls.push_back(c && k < x.columns.size()
+                                      ? opclass_of(cat, k < x.opclass.size() ? x.opclass[k] : std::string(), c->type.oid)
+                                      : 0);
                     opt.push_back(k < x.desc.size() && x.desc[k] ? 3 : 0);
                 }
                 bool deferrable = false;
@@ -1092,6 +1153,25 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const auto& r : cat.relations())
             for (const comment_desc* c : cat.comments(r->id))
                 out.push_back({n(c->object), n(1259), n(c->sub), t(c->text)});
+    }
+    else if (name == "pg_depend")
+    {
+        for (const auto& r : cat.relations())
+            if (r->sequence && r->sequence->owned_by_relation && r->sequence->owned_by_column > 0)
+            {
+                const relation_desc* tbl = cat.relation(r->sequence->owned_by_relation);
+                const auto col = static_cast<size_t>(r->sequence->owned_by_column);
+                const bool ident = tbl && col <= tbl->columns.size() &&
+                                   tbl->columns[col - 1].ident != column_desc::identity::none;
+                out.push_back({n(1259), n(r->id), n(0), n(1259), n(r->sequence->owned_by_relation),
+                               n(r->sequence->owned_by_column), t(ident ? "i" : "a")});
+            }
+    }
+    else if (name == "pg_opclass")
+    {
+        for (const opclass_row& o : btree_opclasses)
+            out.push_back({n(o.id), n(403), t(o.name), n(pg_catalog_namespace), n(10), n(o.family), n(o.intype),
+                           b(o.def), n(0)});
     }
     else if (name == "pg_am")
     {
