@@ -14,7 +14,8 @@
 #include "../../../shared/net/ssh_transport.h"
 #include "../../../shared/storage/fs_backing.h"
 
-namespace socketley::storage { class handover_box; }
+namespace socketley::net { class handover_box; }
+namespace socketley::storage { using net::handover_box; }
 
 namespace socketley::storage::sftp
 {

@@ -13,7 +13,8 @@
 #include "../../../shared/http/conn_server.h"
 
 namespace socketley::quic { class app; }
-namespace socketley::storage { class handover_box; }
+namespace socketley::net { class handover_box; }
+namespace socketley::storage { using net::handover_box; }
 
 namespace socketley::storage::smb
 {

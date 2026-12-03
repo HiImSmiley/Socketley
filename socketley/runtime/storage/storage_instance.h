@@ -139,7 +139,7 @@ public:
     // it from the entrance, which relays the stream to the node smb_relay_socket() names.
     bool smb_quic() const;
     static std::string smb_relay_socket(std::string_view runtime_name);
-    // The mailbox shard `shard` takes SMB connections other shards hand it on (conn_handover.h).
+    // The mailbox shard `shard` takes SMB connections other shards hand it on (shared/net/conn_handover.h).
     static std::string smb_shard_socket(std::string_view runtime_name, uint32_t shard);
     static std::string nfs_shard_socket(std::string_view runtime_name, uint32_t shard);
     static std::string sftp_shard_socket(std::string_view runtime_name, uint32_t shard);

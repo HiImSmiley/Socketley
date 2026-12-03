@@ -18,7 +18,8 @@
 #include "nfs4_server.h"
 #include "../../../shared/http/conn_server.h"
 
-namespace socketley::storage { class handover_box; }
+namespace socketley::net { class handover_box; }
+namespace socketley::storage { using net::handover_box; }
 
 namespace socketley::storage::nfs
 {

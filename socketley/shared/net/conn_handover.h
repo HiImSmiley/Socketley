@@ -1,9 +1,8 @@
 #pragma once
-// Connections handed between a storage runtime's shards: each shard listens on a mailbox of its own per protocol, a
-// unix SEQPACKET socket only this user reaches, and a shard that took a connection another shard should serve hands it
-// the descriptor (SCM_RIGHTS) with the bytes already read, in one message. The kernel spreads new connections over the
-// shards by their ports; SMB hands one to the shard of its client, so a client that comes back after a lost
-// connection finds its durable handles there (share_P76 6.4), and NFS to the shard that keeps its client's state.
+// Connections handed between a runtime's shards: each shard listens on a mailbox of its own, a unix SEQPACKET socket
+// only this user reaches, and a shard that took a connection another shard should serve hands it the descriptor
+// (SCM_RIGHTS) with the bytes already read, in one message. storage hands SMB and NFS to the shard of their client's
+// state (share_P76 6.4); sql hands a connection to the shard that owns its database (sqldb_P61 8.1).
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -12,11 +11,11 @@
 #include <string_view>
 #include <vector>
 
-#include "../../shared/loop/file_io.h"
+#include "../loop/file_io.h"
 
 class event_loop;
 
-namespace socketley::storage
+namespace socketley::net
 {
 
 class handover_box
@@ -57,4 +56,4 @@ private:
     std::string m_buf;
 };
 
-}   // namespace socketley::storage
+}   // namespace socketley::net

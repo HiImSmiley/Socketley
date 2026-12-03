@@ -10,10 +10,10 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include "../../shared/loop/event_loop.h"
-#include "../../shared/net/unix_listener.h"
+#include "../loop/event_loop.h"
+#include "unix_listener.h"
 
-namespace socketley::storage
+namespace socketley::net
 {
 
 // The mailbox's waits on the ring, under an owner of their own, so the runtime's dispatch never sees them.
@@ -248,4 +248,4 @@ bool handover_box::give(const std::string& path, int fd, std::string_view backlo
     return false;
 }
 
-}   // namespace socketley::storage
+}   // namespace socketley::net
