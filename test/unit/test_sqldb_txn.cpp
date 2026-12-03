@@ -443,6 +443,37 @@ TEST_CASE("past the version store's bound the oldest snapshot ends with 72000, a
     CHECK(f.lock(*ro, "a")->err.sqlstate == "25P02");
 }
 
+TEST_CASE("a scan whose snapshot ends at the bound reads no further: 72000 once, and no newer snapshot after")
+{
+    env e;
+    for (int i = 0; i < 20; ++i)
+        e.st.seed(T, "k" + std::to_string(10 + i), "0");
+    e.st.bound = 4000;
+    // A statement half way through its scan, as a reader of a large table waiting for its next page is.
+    auto r = e.begin(1);
+    auto c = r->scan(T, {}, false);
+    std::string_view k, row;
+    REQUIRE(c->next(k, row) == step::row);
+    REQUIRE(c->next(k, row) == step::row);
+    for (int i = 1; i <= 200 && e.mgr.snapshots_ended() == 0; ++i)
+    {
+        auto w = e.begin(2);
+        e.update(*w, "k" + std::to_string(10 + i % 20), std::string(100, static_cast<char>('a' + i % 26)));
+        REQUIRE_FALSE(e.commit(*w)->first);
+    }
+    REQUIRE(e.mgr.snapshots_ended() == 1);
+    // Its versions may be gone: the scan stops with 72000 rather than read a newer state or freed pages.
+    CHECK(c->next(k, row) == step::error);
+    CHECK(r->read_error().sqlstate == "72000");
+    // A second scan of the same statement (a subquery) takes no snapshot of its own.
+    auto again = r->scan(T, {}, false);
+    CHECK(again->next(k, row) == step::error);
+    CHECK(r->snapshot_ts() == 0);
+    // Heard once: the next statement is told the transaction is aborted.
+    CHECK(r->statement_begin().sqlstate == "25P02");
+    r->rollback();
+}
+
 TEST_CASE("a lock wait ends at lock_timeout with 55P03, a cycle of waits with 40P01")
 {
     env e;

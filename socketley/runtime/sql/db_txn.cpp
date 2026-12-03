@@ -87,6 +87,8 @@ void txn_manager::enforce_bound()
 
 step txn_cursor::next(std::string_view& key, std::string_view& row)
 {
+    if (m_gone && *m_gone)
+        return step::error;
     for (;;)
     {
         if (!m_have && !m_store_end && m_store)
@@ -208,9 +210,19 @@ db_error txn::writable()
     return {};
 }
 
-void txn::take_snapshot() { m_snap = m_mgr.m_store.latest(); }
+void txn::take_snapshot()
+{
+    m_snap = m_mgr.m_store.latest();
+    m_snap_gone = std::make_shared<bool>(false);
+}
 
-void txn::drop_snapshot() { m_snap = snapshot(); }
+void txn::drop_snapshot()
+{
+    m_snap = snapshot();
+    if (m_snap_gone)
+        *m_snap_gone = true;
+    m_snap_gone.reset();
+}
 
 db_error txn::statement_begin()
 {
@@ -314,9 +326,16 @@ std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool rev
             for (; it != end; ++it)
                 c->m_own[it->first] = it->second;
         }
-        if (!m_snap.valid())
-            take_snapshot();
-        c->m_store = m_mgr.m_store.scan(m_snap, t, from, reverse);
+        // A snapshot ended from outside is not taken again: the scan says what ended it.
+        if (m_fatal)
+            c->m_gone = std::make_shared<const bool>(true);
+        else
+        {
+            if (!m_snap.valid())
+                take_snapshot();
+            c->m_store = m_mgr.m_store.scan(m_snap, t, from, reverse);
+            c->m_gone = m_snap_gone;
+        }
     }
     const std::string f(from);
     if (!reverse)
@@ -362,6 +381,9 @@ db_error txn::lock_error(lock_status st, bool row)
 
 void txn::read_at(snapshot& s, tree_id t, std::string key, std::function<void(step, std::string)> done)
 {
+    // The snapshot ended while a page was on its way.
+    if (!s.valid())
+        return done(step::error, std::string());
     row_view rv;
     std::weak_ptr<txn> self = weak_from_this();
     snapshot* sp = &s;

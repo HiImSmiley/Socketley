@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "db_locks.h"
@@ -111,6 +112,8 @@ private:
     std::map<std::string, std::optional<std::string>>::const_iterator m_fwd;
     std::map<std::string, std::optional<std::string>>::const_reverse_iterator m_rev;
     std::unique_ptr<cursor> m_store;
+    // Set once the transaction lets the snapshot go: its pages may be freed and used again, so none is read after.
+    std::shared_ptr<const bool> m_gone;
     bool m_reverse{false};
     bool m_have{false}, m_store_end{false};
     std::string m_key, m_row;
@@ -164,6 +167,8 @@ public:
     // The store's own word on a failed read (a page another shard holds, a damaged one) where it has one.
     const db_error& read_error() const
     {
+        if (m_read_error.sqlstate.empty() && m_unreported)
+            m_read_error = std::exchange(m_unreported, {});
         if (m_read_error.sqlstate.empty())
             m_mgr.m_store.failure(m_read_error.sqlstate, m_read_error.message);
         return m_read_error;
@@ -279,11 +284,13 @@ private:
     txn_options m_opt;
     state m_state{state::active};
     bool m_fatal{false};
-    db_error m_unreported;
+    // The statement that hears it through a read error takes it, so the next one hears 25P02.
+    mutable db_error m_unreported;
     mutable db_error m_read_error;
     uint64_t m_snap_gen{0};   // a mirror: the catalog generation of m_snap
     uint64_t m_depends_lsn{0};   // the newest bundle not yet durable whose rows this transaction read under a lock
     snapshot m_snap;
+    std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
     uint64_t m_bytes{0};
 };
