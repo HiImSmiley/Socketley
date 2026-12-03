@@ -2021,3 +2021,44 @@ TEST_CASE("an enum's change rolled back, to the transaction's start or to a save
     CHECK(f.run(s, "ALTER TYPE nope ADD VALUE 'x'").state == "42704");
     CHECK(f.run(s, "CREATE TYPE pt AS (a int)").state == "0A000");
 }
+
+TEST_CASE("row constructors compare pair by pair, IN a list of rows too, with Postgres' NULL answers")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT (1,2) = (1,2), (1,'a') < (1,'b'), (1,2) <> (1,3), (1,NULL::int) = (1,2), "
+                   "(1,NULL::int) = (2,2), (2,1) <= (2,1), (3,1) > (2,9)").rows ==
+          rows{{"t", "t", "t", "<null>", "f", "t", "t"}});
+    CHECK(f.run(s, "SELECT (1,2) IN ((1,2),(3,4)), (1,2) NOT IN ((1,2)), (5,6) IN ((1,2),(3,4)), "
+                   "(1,NULL::int) IN ((1,2))").rows == rows{{"t", "f", "f", "<null>"}});
+    REQUIRE(f.run(s, "CREATE TABLE u (id int, n text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO u VALUES (1, 'a'), (2, 'b'), (3, 'c')").state.empty());
+    CHECK(f.run(s, "SELECT id FROM u WHERE (id, n) IN ((1, 'a'), (3, 'c')) ORDER BY 1").rows == rows{{"1"}, {"3"}});
+    CHECK(f.run(s, "SELECT id FROM u WHERE (id, n) > (1, 'z') ORDER BY 1").rows == rows{{"2"}, {"3"}});
+    const auto a = f.run(s, "SELECT (1,2) = (1,2,3)");
+    CHECK(a.state == "42601");
+    CHECK(a.detail == "unequal number of entries in row expressions");
+}
+
+TEST_CASE("RETURNING of UPDATE ... FROM and DELETE ... USING reads the other table's columns of the joined row")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE users (id int PRIMARY KEY, name text, age_int int)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE addresses (id int PRIMARY KEY, user_id int, email_address text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO users VALUES (1, 'jack', 30), (2, 'ed', 40), (3, 'wendy', 20)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO addresses VALUES (1, 1, 'j@x'), (2, 2, 'e@x'), (3, 2, 'e2@x')").state.empty());
+    // As SQLAlchemy's ORM sends it; ed has two addresses and is updated once, with the first.
+    auto a = f.run(s, "UPDATE users SET age_int = users.age_int - 1 FROM addresses WHERE users.id = addresses.user_id "
+                      "AND users.age_int > 25 RETURNING users.id, addresses.email_address, char_length(users.name), "
+                      "users.age_int");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(a.rows == rows{{"1", "j@x", "4", "29"}, {"2", "e@x", "2", "39"}});
+    a = f.run(s, "DELETE FROM users USING addresses a WHERE users.id = a.user_id AND a.email_address = 'j@x' "
+                 "RETURNING users.name, a.id, a.email_address || '!'");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(a.rows == rows{{"jack", "1", "j@x!"}});
+    CHECK(f.run(s, "UPDATE users SET name = upper(name) WHERE id = 2 RETURNING name, age_int").rows == rows{{"ED", "39"}});
+}

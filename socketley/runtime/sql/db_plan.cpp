@@ -2771,6 +2771,12 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         }
         m->rows = from.rows;
         m->children.push_back(std::move(from.n));
+        for (const target_entry& t : q.returning)
+            m->returning_joined = m->returning_joined || !reads_only(*t.e, self);
+        if (m->returning_joined)
+            for (const auto& [k, at] : from.l.cols)
+                if (k.first != q.result_rte)
+                    row.cols[k] = static_cast<uint16_t>(r.columns.size() + at);
     }
     for (const target_entry& t : q.returning)
     {

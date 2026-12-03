@@ -1417,6 +1417,18 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
             {
                 batch b;
                 give(result, b);
+                if (n.returning_joined)
+                {
+                    const size_t base = b.cols.size();
+                    b.cols.resize(base + in->cols.size());
+                    for (size_t c = 0; c < in->cols.size(); ++c)
+                    {
+                        column& to = b.cols[base + c];
+                        to.type = in->cols[c].type;
+                        to.values[0] = in->cols[c].values[r];
+                        to.set_null(0, in->cols[c].null(r));
+                    }
+                }
                 const uint16_t o = out.rows;
                 for (size_t k = 0; k < n.returning.size(); ++k)
                 {

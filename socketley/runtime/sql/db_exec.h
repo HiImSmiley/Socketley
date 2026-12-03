@@ -531,6 +531,8 @@ struct modify_node final : node
     };
     std::optional<conflict> on_conflict;
     std::vector<program> returning;
+    // UPDATE ... FROM or DELETE ... USING whose RETURNING reads another table: it runs over the row, then the child's.
+    bool returning_joined{false};
     explicit modify_node(node_kind k) : node(k) {}   // insert, update or delete_
 };
 

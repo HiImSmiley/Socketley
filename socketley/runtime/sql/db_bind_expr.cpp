@@ -611,6 +611,63 @@ bool binder::missing_rte(scope& sc, const std::string& rel, ast::loc_t loc)
     return fail("42P01", "missing FROM-clause entry for table \"" + rel + "\"", loc);
 }
 
+bool binder::row_compare(std::string_view name, const ast::list_expr& a, const ast::list_expr& b, scope& sc,
+                         place p, ast::loc_t loc, bound::expr_ptr& out)
+{
+    if (a.items.size() != b.items.size())
+        return fail("42601", "unequal number of entries in row expressions", loc);
+    if (a.items.empty())
+        return fail("0A000", "cannot compare rows of zero length", loc);
+    const bool ne = name == "<>" || name == "!=";
+    const bool ordered = name == "<" || name == "<=" || name == ">" || name == ">=";
+    if (name != "=" && !ne && !ordered)
+        return fail("42883", "could not determine interpretation of row comparison operator " + std::string(name), loc);
+    const auto pair = [&](size_t i, std::string_view o, bound::expr_ptr& r) {
+        bound::expr_ptr l, x;
+        return expr(*a.items[i], sc, p, l) && expr(*b.items[i], sc, p, x) &&
+               op(o, std::move(l), std::move(x), loc, r) && boolean(r, "row comparison", loc);
+    };
+    const auto list = [&](bound::kind k) {
+        auto l = make<bound::list>(k);
+        l->type = {types::bool_, -1};
+        l->loc = loc;
+        return l;
+    };
+    if (!ordered)
+    {
+        auto all = list(ne ? bound::kind::or_ : bound::kind::and_);
+        for (size_t i = 0; i < a.items.size(); ++i)
+        {
+            bound::expr_ptr c;
+            if (!pair(i, ne ? "<>" : "=", c))
+                return false;
+            all->args.push_back(std::move(c));
+        }
+        out = std::move(all);
+        return true;
+    }
+    // From the last pair back: a1 < b1 OR (a1 = b1 AND rest), the last pair with the operator itself.
+    const std::string_view strict = name.substr(0, 1);
+    bound::expr_ptr acc;
+    if (!pair(a.items.size() - 1, name, acc))
+        return false;
+    for (size_t i = a.items.size() - 1; i-- > 0;)
+    {
+        bound::expr_ptr lt, eq;
+        if (!pair(i, strict, lt) || !pair(i, "=", eq))
+            return false;
+        auto both = list(bound::kind::and_);
+        both->args.push_back(std::move(eq));
+        both->args.push_back(std::move(acc));
+        auto either = list(bound::kind::or_);
+        either->args.push_back(std::move(lt));
+        either->args.push_back(std::move(both));
+        acc = std::move(either);
+    }
+    out = std::move(acc);
+    return true;
+}
+
 bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
                 bound::expr_ptr& out)
 {
@@ -1104,6 +1161,9 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
     case K::op:
     {
         const auto& o = static_cast<const ast::op_expr&>(e);
+        if (o.left && o.left->kind == K::row && o.right->kind == K::row)
+            return row_compare(o.op, static_cast<const ast::list_expr&>(*o.left),
+                               static_cast<const ast::list_expr&>(*o.right), sc, p, e.loc, out);
         bound::expr_ptr l, r;
         if (o.left && !expr(*o.left, sc, p, l))
             return false;
@@ -1187,6 +1247,26 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
     case K::in_list:
     {
         const auto& in = static_cast<const ast::in_expr&>(e);
+        if (in.arg->kind == K::row)
+        {
+            // (a, b) IN ((x, y), ...) is a row equality per item, ORed; NOT IN is their <>, ANDed.
+            auto any = make<bound::list>(in.negated ? bound::kind::and_ : bound::kind::or_);
+            any->type = {types::bool_, -1};
+            any->loc = e.loc;
+            for (const auto& x : in.list)
+            {
+                if (x->kind != K::row)
+                    return fail("42883", std::string("operator does not exist: record ") + (in.negated ? "<>" : "=") +
+                                             " " + "record", x->loc);
+                bound::expr_ptr c;
+                if (!row_compare(in.negated ? "<>" : "=", static_cast<const ast::list_expr&>(*in.arg),
+                                 static_cast<const ast::list_expr&>(*x), sc, p, x->loc, c))
+                    return false;
+                any->args.push_back(std::move(c));
+            }
+            out = std::move(any);
+            return true;
+        }
         auto q = make<bound::quantified>(bound::kind::in_list);
         q->loc = e.loc;
         q->all = in.negated;
