@@ -24,8 +24,9 @@ int child_index(const page_view& v, std::string_view k)
     return exact ? at : static_cast<int>(at) - 1;
 }
 
-// A row whole, its overflow chain followed; false with `missing` for a page of the chain not in memory.
-bool read_row(page_source& s, const leaf_row& r, std::string& out, page_no& missing)
+// A row whole, its overflow chain followed; wait with `missing` for a page of the chain not in memory, and error for
+// a chain that ends before the row's length or reaches a page that is not an overflow page.
+step read_row(page_source& s, const leaf_row& r, std::string& out, page_no& missing)
 {
     out.assign(r.inline_bytes);
     page_no next = r.overflow;
@@ -33,12 +34,14 @@ bool read_row(page_source& s, const leaf_row& r, std::string& out, page_no& miss
     {
         const char* p = s.page(next);
         if (!p)
-            return missing = next, false;
+            return missing = next, step::wait;
         const page_view o(p);
+        if (o.kind() != page_kind::overflow)
+            return step::error;
         out.append(o.overflow_data().substr(0, r.total - out.size()));
         next = o.link();
     }
-    return true;
+    return out.size() == r.total ? step::row : step::error;
 }
 
 // One cell of a node being rebuilt: its key and its row, both viewing bytes that outlive the rebuild (the old page,
@@ -311,8 +314,8 @@ step get(page_source& s, page_no root, std::string_view key, std::string& row, u
         if (!exact)
             return step::end;
         const leaf_row r = v.row(at);
-        if (!read_row(s, r, row, missing))
-            return step::wait;
+        if (const step st = read_row(s, r, row, missing); st != step::row)
+            return st;
         commit_ts = r.commit_ts;
         return step::row;
     }
@@ -524,8 +527,8 @@ step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_
             continue;
         }
         const leaf_row r = v.row(static_cast<uint16_t>(top.index));
-        if (!read_row(m_s, r, row, missing))
-            return step::wait;
+        if (const step st = read_row(m_s, r, row, missing); st != step::row)
+            return st;
         key.assign(v.key(static_cast<uint16_t>(top.index)));
         commit_ts = r.commit_ts;
         top.index += dir;

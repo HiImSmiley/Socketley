@@ -310,6 +310,13 @@ snapshot disk_store::latest()
 
 void disk_store::bring(page_no p, std::function<void()> then)
 {
+    // Page 0 is no page of a tree: a cursor asked before it waited for anything has nothing to bring.
+    if (!p)
+    {
+        if (then)
+            then();
+        return;
+    }
     m_pool->fetch(p, [this, then = std::move(then), alive = std::weak_ptr<bool>(m_alive)](bool ok, const std::string& why) {
         if (!alive.lock())
             return;

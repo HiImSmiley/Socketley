@@ -96,6 +96,18 @@ void db_engine::read_catalog()
     {
         m_failure = "the catalog does not read: " +
                     (!m_store->broken().empty() ? m_store->broken() : m_catalog->error()) + " (the database's files are damaged)";
+        // Whoever waits for this read goes on, and every statement from here on is refused with the failure.
+        m_ready = false;
+        m_read_queued = false;
+        m_again = false;
+        auto a = std::move(m_after_read);
+        auto w = std::move(m_waiting);
+        m_after_read.clear();
+        m_waiting.clear();
+        for (auto& f : a)
+            f();
+        for (auto& f : w)
+            f();
         return;
     }
     if (!v->schema(public_namespace) && !m_initializing)

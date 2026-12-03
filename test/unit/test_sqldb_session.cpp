@@ -11,7 +11,10 @@
 #include <string>
 #include <vector>
 
+#include "runtime/sql/db_engine.h"
+#include "runtime/sql/db_keys.h"
 #include "runtime/sql/db_session.h"
+#include "runtime/sql/db_storage.h"
 
 namespace db = socketley::sql::db;
 namespace pg = socketley::sql::pg;
@@ -858,4 +861,26 @@ TEST_CASE("ANALYZE of the recovery test's table: its figures read back in the ne
     CHECK(a.state.empty());
     CHECK(f.run(s, "SELECT count(*) FROM acked").rows == rows{{"12000"}});
     CHECK(f.run(s, "SELECT reltuples FROM pg_class WHERE relname = 'acked'").rows == rows{{"12000"}});
+}
+
+TEST_CASE("a catalog that no longer reads lets the statements waiting for it go, and refuses the next with 58030")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    // A schema row whose bytes do not decode, written beside the engine as a damaged file would hold it.
+    std::string k;
+    db::keys::put_int(k, 1);
+    db::keys::put_int(k, 999999);
+    db::commit c;
+    c.changes.push_back({db::catalog_tree, k, std::string("\x7f", 1)});
+    std::vector<db::commit> v;
+    v.push_back(std::move(c));
+    bool called = false;
+    f.e->store().commit(std::move(v), [&](bool, std::vector<uint64_t>) { called = true; });
+    f.pump([&] { return called; });
+    REQUIRE(called);
+    // The DDL commits, then waits for the catalog to be read again; that read fails.
+    CHECK(f.run(s, "CREATE TABLE t (id int)").state.empty());
+    const auto a = f.run(s, "SELECT 1");
+    CHECK(a.state == "58030");
 }

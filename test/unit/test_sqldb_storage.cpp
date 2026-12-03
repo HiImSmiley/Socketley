@@ -482,3 +482,32 @@ TEST_CASE("a row of any length up to three pages reads back whole, also replaced
     INFO(first_bad);
     CHECK(wrong == 0);
 }
+
+TEST_CASE("page 0 is never a page of a tree, so a chain whose next page it would be is not cut there")
+{
+    // The new catalog's first root is page 0; once replaced and checkpointed it was the lowest free page, and a row's
+    // last overflow page written first took it, leaving the page before it with link 0, the chain's end.
+    tmpdir d;
+    auto s = open_store(d.path);
+    const db::tree_id t = s->new_tree();
+    db::commit c;
+    c.created = {t};
+    REQUIRE(commit(*s, std::move(c)));
+    for (int round = 0; round < 4; ++round)
+    {
+        bool ok = false;
+        s->checkpoint([&](bool r) { ok = r; });
+        REQUIRE(ok);
+        const size_t n = db::inline_max + db::overflow_capacity + 100 + static_cast<size_t>(round) * 700;
+        std::string row(n, '\0');
+        for (size_t i = 0; i < n; ++i)
+            row[i] = static_cast<char>('a' + (i * 7 + n) % 26);
+        db::commit u;
+        u.changes.push_back({t, key(round), row});
+        REQUIRE(commit(*s, std::move(u)));
+        const auto got = scan(*s, s->latest(), t);
+        REQUIRE(got.count(key(round)));
+        CHECK(got.at(key(round)).size() == n);
+        CHECK(got.at(key(round)) == row);
+    }
+}

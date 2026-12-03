@@ -70,13 +70,17 @@ const char* buffer_pool::page(page_no p)
 
 char* buffer_pool::fresh(page_no& p)
 {
-    if (!m_free.empty())
+    // Page 0 is the "none" of an overflow link and a row's first overflow page, so it is never handed out.
+    do
     {
-        p = m_free.back();
-        m_free.pop_back();
-    }
-    else
-        p = m_file_pages++;
+        if (!m_free.empty())
+        {
+            p = m_free.back();
+            m_free.pop_back();
+        }
+        else
+            p = m_file_pages++;
+    } while (p == 0);
     slot& s = m_map[p];
     if (!s.f)
         s.f = std::make_unique<frame>();
