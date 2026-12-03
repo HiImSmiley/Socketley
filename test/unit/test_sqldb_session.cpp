@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <memory>
+#include <regex>
 #include <string>
 #include <vector>
 
@@ -2780,4 +2781,52 @@ TEST_CASE("a table and a view have a row type in pg_type, typtype c, with its ar
                             {"rv", "t", "rv", "c", "C", "t", "_rv", "t", "record_in", "array_out"}});
     CHECK(f.run(s, "SELECT relname, reltype FROM pg_class WHERE relname IN ('rs', 'rt_pkey') ORDER BY 1").rows ==
           rows{{"rs", "0"}, {"rt_pkey", "0"}});
+}
+
+TEST_CASE("EXPLAIN ANALYZE shows what the run did: each node's rows, loops and times, and the statement's times")
+{
+    // The shape is Postgres 18's: rows with two decimals, startup..total per loop, "never executed", the summary lines.
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE ea (id int PRIMARY KEY, x int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO ea SELECT g, g % 10 FROM generate_series(1, 100) g").state.empty());
+    const auto text = [](const auto& r) {
+        std::string out;
+        for (const auto& row : r.rows)
+            out += row.at(0) + "\n";
+        return out;
+    };
+    const auto has = [](const std::string& t, const std::string& re) { return std::regex_search(t, std::regex(re)); };
+    const std::string a = text(f.run(s, "EXPLAIN (ANALYZE, COSTS OFF) SELECT count(*) FROM ea WHERE x < 3"));
+    MESSAGE(a);
+    CHECK(has(a, R"(^Aggregate \(actual time=\d+\.\d{3}\.\.\d+\.\d{3} rows=1\.00 loops=1\)\n)"));
+    CHECK(has(a, R"(Seq Scan on ea \(actual time=\d+\.\d{3}\.\.\d+\.\d{3} rows=30\.00 loops=1\)\n)"));
+    CHECK(has(a, R"(\n        Filter: \(x < 3\)\n        Rows Removed by Filter: 70\n)"));
+    CHECK(has(a, R"(\nPlanning Time: \d+\.\d{3} ms\nExecution Time: \d+\.\d{3} ms\n$)"));
+    const std::string b = text(f.run(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT * FROM ea WHERE x = 1"));
+    MESSAGE(b);
+    CHECK(has(b, R"(^Seq Scan on ea \(actual rows=10\.00 loops=1\)\n)"));
+    CHECK(!has(b, "Planning Time"));
+    // A node never pulled says so.
+    const std::string c = text(f.run(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT * FROM ea LIMIT 0"));
+    MESSAGE(c);
+    CHECK(has(c, R"(\(never executed\))"));
+    // A rescanned inner counts each scan as a loop, its rows averaged over them.
+    const std::string d = text(f.run(s, "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) SELECT (SELECT max(b.x) FROM ea b WHERE b.id = a.id + 1) "
+                                         "FROM ea a WHERE a.id <= 4"));
+    MESSAGE(d);
+    CHECK(has(d, R"(loops=4\))"));
+    const std::string j = text(f.run(s, "EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM ea WHERE x = 1"));
+    MESSAGE(j);
+    CHECK(has(j, R"("Actual Startup Time": \d+\.\d{3},)"));
+    CHECK(has(j, R"("Actual Rows": 10\.00,)"));
+    CHECK(has(j, R"re("Filter": "\(x = 1\)",\n      "Rows Removed by Filter": 90\n)re"));
+    CHECK(has(j, R"("Planning Time": \d+\.\d{3},\n    "Triggers": \[\n    \],\n    "Execution Time": \d+\.\d{3}\n  \}\n\]\n$)"));
+    CHECK(f.run(s, "EXPLAIN (TIMING) SELECT 1").state == "22023");
+    CHECK(f.run(s, "EXPLAIN (ANALYZE, TIMING maybe) SELECT 1").state == "22023");
+    CHECK(f.run(s, "EXPLAIN (ANALYZE, NOPE) SELECT 1").state == "42601");
+    CHECK(f.run(s, "EXPLAIN (ANALYZE, BUFFERS) SELECT 1").state.empty());
+    // An analyzed change is made, as Postgres makes it.
+    CHECK(f.run(s, "EXPLAIN ANALYZE DELETE FROM ea WHERE id > 90").state.empty());
+    CHECK(f.run(s, "SELECT count(*) FROM ea").rows == std::vector<std::vector<std::string>>{{"90"}});
 }

@@ -2,6 +2,7 @@
 // the set-returning functions, each a coroutine yielding batches of up to 256 rows.
 #include <algorithm>
 #include <cmath>
+#include <ctime>
 #include <deque>
 #include <numeric>
 #include <unordered_map>
@@ -47,11 +48,15 @@ void compact(batch& b, const column& keep)
 }
 
 // Runs a filter over `b` and keeps its rows; false on an error or a wait (env says which).
-eval_status filter_batch(const program& p, batch& b, const row_ref* outer, env& e, evaluator& ev)
+eval_status filter_batch(const node& n, const program& p, batch& b, const row_ref* outer, env& e, evaluator& ev)
 {
     const eval_status s = run_program(p, &b, b.rows, outer, e, ev);
     if (s == eval_status::ok)
+    {
+        const uint16_t before = b.rows;
         compact(b, ev.regs[p.result]);
+        n.removed += before - b.rows;
+    }
     return s;
 }
 
@@ -296,7 +301,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     SQL_FAIL();
                 }
                 if (n.filter)
-                    SQL_TRY_EVAL(filter_batch(*n.filter, out, outer, e, fev));
+                    SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                 if (out.rows)
                     co_yield &out;
             }
@@ -334,7 +339,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 if (out.rows == batch_rows)
                 {
                     if (n.filter)
-                        SQL_TRY_EVAL(filter_batch(*n.filter, out, outer, e, fev));
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                     if (out.rows)
                         co_yield &out;
                     shape(out, n.out);
@@ -342,7 +347,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 }
             }
             if (out.rows && n.filter)
-                SQL_TRY_EVAL(filter_batch(*n.filter, out, outer, e, fev));
+                SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
             if (out.rows)
                 co_yield &out;
         }
@@ -433,7 +438,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                 if (out.rows == batch_rows)
                 {
                     if (n.filter)
-                        SQL_TRY_EVAL(filter_batch(*n.filter, out, outer, e, fev));
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                     if (out.rows)
                         co_yield &out;
                     shape(out, n.out);
@@ -441,7 +446,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                 }
             }
             if (out.rows && n.filter)
-                SQL_TRY_EVAL(filter_batch(*n.filter, out, outer, e, fev));
+                SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
             if (out.rows)
                 co_yield &out;
         }
@@ -591,6 +596,7 @@ stream filter_op(const filter_node& n, env& e, const row_ref* outer)
                     }
                     ++out.rows;
                 }
+            n.removed += in->rows - out.rows;
             if (out.rows)
                 co_yield &out;
         }
@@ -3743,6 +3749,44 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
     }
 }
 
+stream build_op(const node& n, env& e, const row_ref* outer);
+
+double mono_ms()
+{
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<double>(ts.tv_sec) * 1e3 + static_cast<double>(ts.tv_nsec) / 1e6;
+}
+
+// EXPLAIN ANALYZE's figures, as InstrStartNode/InstrStopNode take them: a round is a loop, its first return the startup.
+stream instrumented(const node& n, stream s)
+{
+    for (;;)
+    {
+        ++n.loops;
+        double round = 0;
+        bool first = true;
+        for (;;)
+        {
+            const double t = mono_ms();
+            const batch* b = co_await s.next();
+            const double d = mono_ms() - t;
+            round += d;
+            n.actual_ms += d;
+            if (first)
+            {
+                n.actual_first_ms += round;
+                first = false;
+            }
+            if (!b)
+                break;
+            n.actual_rows += b->rows;
+            co_yield b;
+        }
+        co_yield nullptr;
+    }
+}
+
 }   // namespace
 
 namespace
@@ -3803,6 +3847,16 @@ stream changes_then_root(env& e)
 
 stream build(const node& n, env& e, const row_ref* outer)
 {
+    if (e.opt.analyze)
+        return instrumented(n, build_op(n, e, outer));
+    return build_op(n, e, outer);
+}
+
+namespace
+{
+
+stream build_op(const node& n, env& e, const row_ref* outer)
+{
     switch (n.kind)
     {
     case node_kind::scan: return scan_op(static_cast<const scan_node&>(n), e, outer);
@@ -3844,6 +3898,8 @@ stream build(const node& n, env& e, const row_ref* outer)
     }();
     return values_op(*one_row, e, outer);
 }
+
+}   // namespace
 
 void row_of(const batch& b, uint16_t row, row_ref& out)
 {

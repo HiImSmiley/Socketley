@@ -3473,12 +3473,12 @@ std::string name_of(const node& n)
     return "?";
 }
 
-void explain_node(const node& n, int depth, bool costs, bool analyze, std::string& out)
+void explain_node(const node& n, int depth, const explain_options& eo, std::string& out)
 {
     // A projection over a child is shown as Postgres folds it: into the child.
     if (n.kind == node_kind::project && n.children.size() == 1 && n.details.empty())
     {
-        explain_node(*n.children[0], depth, costs, analyze, out);
+        explain_node(*n.children[0], depth, eo, out);
         return;
     }
     std::string line;
@@ -3486,25 +3486,38 @@ void explain_node(const node& n, int depth, bool costs, bool analyze, std::strin
         line = std::string(static_cast<size_t>(depth * 6 - 4), ' ') + "->  ";
     line += name_of(n) + n.label;
     char buf[160];
-    if (costs)
+    if (eo.costs)
     {
         std::snprintf(buf, sizeof buf, "  (cost=0.00..%.2f rows=%.0f width=%u)", n.cost, std::max(1.0, std::round(n.rows)),
                       static_cast<unsigned>(n.width));
         line += buf;
     }
-    if (analyze)
+    if (eo.analyze)
     {
-        const double loops = std::max<double>(1, static_cast<double>(n.loops));
-        std::snprintf(buf, sizeof buf, " (actual time=0.000..%.3f rows=%.0f loops=%llu)", n.actual_ms / loops,
-                      std::round(static_cast<double>(n.actual_rows) / loops), static_cast<unsigned long long>(n.loops));
+        const double loops = static_cast<double>(n.loops);
+        if (!n.loops)
+            std::snprintf(buf, sizeof buf, " (never executed)");
+        else if (eo.timing)
+            std::snprintf(buf, sizeof buf, " (actual time=%.3f..%.3f rows=%.2f loops=%llu)", n.actual_first_ms / loops,
+                          n.actual_ms / loops, static_cast<double>(n.actual_rows) / loops, static_cast<unsigned long long>(n.loops));
+        else
+            std::snprintf(buf, sizeof buf, " (actual rows=%.2f loops=%llu)", static_cast<double>(n.actual_rows) / loops,
+                          static_cast<unsigned long long>(n.loops));
         line += buf;
     }
     out += line + "\n";
     const std::string pad(static_cast<size_t>(depth > 0 ? depth * 6 + 2 : 2), ' ');
     for (const std::string& d : n.details)
+    {
         out += pad + d + "\n";
+        if (eo.analyze && n.loops && n.removed && d.starts_with("Filter: "))
+        {
+            std::snprintf(buf, sizeof buf, "Rows Removed by Filter: %.0f", static_cast<double>(n.removed) / static_cast<double>(n.loops));
+            out += pad + buf + "\n";
+        }
+    }
     for (const auto& c : n.children)
-        explain_node(*c, depth + 1, costs, analyze, out);
+        explain_node(*c, depth + 1, eo, out);
 }
 
 // The plan as Postgres' structured EXPLAIN formats give it: a tree of named fields, written as JSON, XML or YAML.
@@ -3564,7 +3577,7 @@ std::vector<std::string> split_list(std::string_view v)
     return out;
 }
 
-ex_obj structured(const node& top, const char* parent, bool costs, bool analyze)
+ex_obj structured(const node& top, const char* parent, const explain_options& eo)
 {
     const node* np = &top;
     while (np->kind == node_kind::project && np->children.size() == 1 && np->details.empty())
@@ -3642,19 +3655,23 @@ ex_obj structured(const node& top, const char* parent, bool costs, bool analyze)
     }
     else if (!l.empty() && (n.kind == node_kind::cte_scan || n.kind == node_kind::worktable_scan))
         o.add("CTE Name", std::string(l));
-    if (costs)
+    if (eo.costs)
     {
         o.add("Startup Cost", "0.00", ex_field::kind::number);
         o.add("Total Cost", fixed(n.cost, 2), ex_field::kind::number);
         o.add("Plan Rows", fixed(std::max(1.0, std::round(n.rows)), 0), ex_field::kind::number);
         o.add("Plan Width", std::to_string(n.width), ex_field::kind::number);
     }
-    if (analyze)
+    if (eo.analyze)
     {
+        // A node never run shows zeros, its rows without decimals, as ExplainNode does.
         const double loops = std::max<double>(1, static_cast<double>(n.loops));
-        o.add("Actual Startup Time", "0.000", ex_field::kind::number);
-        o.add("Actual Total Time", fixed(n.actual_ms / loops, 3), ex_field::kind::number);
-        o.add("Actual Rows", fixed(std::round(static_cast<double>(n.actual_rows) / loops), 0), ex_field::kind::number);
+        if (eo.timing)
+        {
+            o.add("Actual Startup Time", fixed(n.actual_first_ms / loops, 3), ex_field::kind::number);
+            o.add("Actual Total Time", fixed(n.actual_ms / loops, 3), ex_field::kind::number);
+        }
+        o.add("Actual Rows", fixed(static_cast<double>(n.actual_rows) / loops, n.loops ? 2 : 0), ex_field::kind::number);
         o.add("Actual Loops", std::to_string(n.loops), ex_field::kind::number);
     }
     o.add("Disabled", "false", ex_field::kind::number);
@@ -3675,7 +3692,11 @@ ex_obj structured(const node& top, const char* parent, bool costs, bool analyze)
         else
         {
             const bool number = !value.empty() && std::all_of(value.begin(), value.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
+            const bool filter = key == "Filter";
             o.add(std::move(key), std::move(value), number ? ex_field::kind::number : ex_field::kind::text);
+            if (filter && eo.analyze)
+                o.add("Rows Removed by Filter",
+                      fixed(n.loops ? static_cast<double>(n.removed) / static_cast<double>(n.loops) : 0, 0), ex_field::kind::number);
         }
     }
     if (!n.children.empty())
@@ -3686,7 +3707,7 @@ ex_obj structured(const node& top, const char* parent, bool costs, bool analyze)
         const bool join_node = n.kind == node_kind::nested_loop || n.kind == node_kind::hash_join || n.kind == node_kind::merge_join;
         const bool members = n.kind == node_kind::append || n.kind == node_kind::set_op || n.kind == node_kind::recursive_union;
         for (size_t i = 0; i < n.children.size(); ++i)
-            f.plans.push_back(structured(*n.children[i], members ? "Member" : join_node && i == 1 ? "Inner" : "Outer", costs, analyze));
+            f.plans.push_back(structured(*n.children[i], members ? "Member" : join_node && i == 1 ? "Inner" : "Outer", eo));
         o.fields.push_back(std::move(f));
     }
     return o;
@@ -3878,17 +3899,18 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
     return true;
 }
 
-std::string explain(const plan& p, bool costs, bool analyze, explain_format f)
+std::string explain(const plan& p, const explain_options& eo)
 {
+    const explain_format f = eo.format;
     if (f != explain_format::text)
     {
         if (!p.root)
             return {};
-        detail::ex_obj root = detail::structured(*p.root, nullptr, costs, analyze);
+        detail::ex_obj root = detail::structured(*p.root, nullptr, eo);
         // Each subplan under the root, as Postgres hangs it under the node that runs it.
         for (size_t i = 0; i < p.subplans.size(); ++i)
         {
-            detail::ex_obj s = detail::structured(*p.subplans[i], "SubPlan", costs, analyze);
+            detail::ex_obj s = detail::structured(*p.subplans[i], "SubPlan", eo);
             const auto rel = std::find_if(s.fields.begin(), s.fields.end(), [](const detail::ex_field& x) { return x.key == "Parent Relationship"; });
             s.fields.insert(rel + 1, detail::ex_field{"Subplan Name", detail::ex_field::kind::text, "SubPlan " + std::to_string(i + 1), {}, {}});
             auto it = std::find_if(root.fields.begin(), root.fields.end(), [](const detail::ex_field& x) { return x.key == "Plans"; });
@@ -3904,33 +3926,67 @@ std::string explain(const plan& p, bool costs, bool analyze, explain_format f)
         {
             out = "[\n  {\n    \"Plan\": ";
             detail::write_json(root, 4, out);
+            if (eo.analyze && eo.summary)
+                out += ",\n    \"Planning Time\": " + detail::fixed(eo.planning_ms, 3);
+            if (eo.analyze)
+                out += ",\n    \"Triggers\": [\n    ]";
+            if (eo.analyze && eo.summary)
+                out += ",\n    \"Execution Time\": " + detail::fixed(eo.execution_ms, 3);
             out += "\n  }\n]";
         }
         else if (f == explain_format::xml)
         {
             out = "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n    <Plan>\n";
             detail::write_xml(root, 6, out);
-            out += "    </Plan>\n  </Query>\n</explain>";
+            out += "    </Plan>\n";
+            if (eo.analyze && eo.summary)
+                out += "    <Planning-Time>" + detail::fixed(eo.planning_ms, 3) + "</Planning-Time>\n";
+            if (eo.analyze)
+                out += "    <Triggers>\n    </Triggers>\n";
+            if (eo.analyze && eo.summary)
+                out += "    <Execution-Time>" + detail::fixed(eo.execution_ms, 3) + "</Execution-Time>\n";
+            out += "  </Query>\n</explain>";
         }
         else
         {
             out = "- Plan: \n";
             detail::write_yaml(root, 4, false, out);
+            if (eo.analyze && eo.summary)
+                out += "  Planning Time: " + detail::fixed(eo.planning_ms, 3) + "\n";
+            if (eo.analyze)
+                out += "  Triggers: \n";
+            if (eo.analyze && eo.summary)
+                out += "  Execution Time: " + detail::fixed(eo.execution_ms, 3) + "\n";
             out.pop_back();
         }
         return out;
     }
     std::string out;
     if (p.root)
-        detail::explain_node(*p.root, 0, costs, analyze, out);
+        detail::explain_node(*p.root, 0, eo, out);
     for (size_t i = 0; i < p.subplans.size(); ++i)
     {
         out += "  SubPlan " + std::to_string(i + 1) + "\n";
-        detail::explain_node(*p.subplans[i], 1, costs, analyze, out);
+        detail::explain_node(*p.subplans[i], 1, eo, out);
+    }
+    if (eo.analyze && eo.summary)
+    {
+        char buf[96];
+        std::snprintf(buf, sizeof buf, "Planning Time: %.3f ms\nExecution Time: %.3f ms\n", eo.planning_ms, eo.execution_ms);
+        out += buf;
     }
     if (!out.empty())
         out.pop_back();
     return out;
+}
+
+std::string explain(const plan& p, bool costs, bool analyze, explain_format f)
+{
+    explain_options eo;
+    eo.costs = costs;
+    eo.analyze = analyze;
+    eo.format = f;
+    return explain(p, eo);
 }
 
 }   // namespace socketley::sql::db

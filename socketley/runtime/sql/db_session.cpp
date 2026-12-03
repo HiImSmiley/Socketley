@@ -200,6 +200,12 @@ uint64_t mono_us()
     return static_cast<uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
+uint64_t mono_ns()
+{
+    using namespace std::chrono;
+    return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
 // A time setting's milliseconds ("5s", "200", "1min"); false for text that is none.
 bool duration_ms(std::string_view v, uint64_t& out)
 {
@@ -499,6 +505,7 @@ struct db_session::prepared
     bool runs_plan{false};             // SELECT, INSERT, UPDATE, DELETE, VALUES; the rest runs as a command
     std::unique_ptr<point_read> point; // the plan as a point read, when it is one
     const plan* point_of{nullptr};     // the plan `point` was taken from
+    bool analyze{false};               // EXPLAIN ANALYZE's run: the nodes count their rows and time
 };
 
 struct db_session::portal_state
@@ -2145,6 +2152,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         if (uint64_t wm = 0; size_setting(setting("work_mem"), wm) && wm)
             o.work_mem = wm;
         o.now_us = mono_us;
+        o.analyze = w.p->analyze;
         uint64_t timeout = 0;
         if (duration_ms(setting("statement_timeout"), timeout) && timeout)
             o.deadline_us = mono_us() + timeout * 1000;
@@ -2586,28 +2594,53 @@ void db_session::run_show(const ast::statement& st, std::function<void(db_error,
 void db_session::run_explain(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::explain_statement&>(st);
-    bool analyze = false, costs = true;
-    explain_format format = explain_format::text;
+    explain_options eo;
+    bool timing_set = false, summary_set = false;
     for (const ast::option& o : s.options)
     {
-        const bool off = lower(o.value) == "false" || lower(o.value) == "off" || o.value == "0";
+        const std::string v = lower(o.value);
+        bool on = true;
+        if (o.name != "format")
+        {
+            if (v == "false" || v == "off" || v == "0" || v == "no")
+                on = false;
+            else if (!v.empty() && v != "true" && v != "on" && v != "1" && v != "yes")
+                return done(db_error{"22023", o.name + " requires a Boolean value"}, {});
+        }
         if (o.name == "analyze")
-            analyze = !off;
+            eo.analyze = on;
         else if (o.name == "costs")
-            costs = !off;
+            eo.costs = on;
+        else if (o.name == "timing")
+        {
+            eo.timing = on;
+            timing_set = on;
+        }
+        else if (o.name == "summary")
+        {
+            eo.summary = on;
+            summary_set = true;
+        }
         else if (o.name == "format")
         {
-            const std::string v = lower(o.value);
             if (v == "json")
-                format = explain_format::json;
+                eo.format = explain_format::json;
             else if (v == "xml")
-                format = explain_format::xml;
+                eo.format = explain_format::xml;
             else if (v == "yaml")
-                format = explain_format::yaml;
+                eo.format = explain_format::yaml;
             else if (v != "text")
                 return done(db_error{"22023", "unrecognized value for EXPLAIN option \"format\": \"" + o.value + "\""}, {});
         }
+        // Options whose figures this engine does not keep are taken and add nothing (Buffers, WAL, Memory...).
+        else if (o.name != "verbose" && o.name != "buffers" && o.name != "settings" && o.name != "wal" &&
+                 o.name != "memory" && o.name != "serialize" && o.name != "generic_plan")
+            return done(db_error{"42601", "unrecognized EXPLAIN option \"" + o.name + "\""}, {});
     }
+    if (timing_set && !eo.analyze)
+        return done(db_error{"22023", "EXPLAIN option TIMING requires ANALYZE"}, {});
+    if (!summary_set)
+        eo.summary = eo.analyze;
     const ast::statement& inner = *s.stmt;
     if (inner.kind != ast::stmt_kind::select && inner.kind != ast::stmt_kind::insert &&
         inner.kind != ast::stmt_kind::update && inner.kind != ast::stmt_kind::delete_)
@@ -2621,21 +2654,27 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
         return done(failed(be), {});
     p->p = std::make_shared<plan>();
     plan_error pe;
+    const uint64_t plan_start = mono_ns();
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
         return done(failed(pe), {});
+    eo.planning_ms = static_cast<double>(mono_ns() - plan_start) / 1e6;
     p->made_at = cat;
-    auto send = [this, p, costs, analyze, format, done](db_error e) {
+    p->analyze = eo.analyze;
+    const uint64_t run_start = mono_ns();
+    auto send = [this, p, eo, run_start, done](db_error e) mutable {
         if (!e.sqlstate.empty())
             return done(e, {});
         std::vector<pg::column> cols(1);
         cols[0].name = "QUERY PLAN";
-        if (format == explain_format::json)
+        if (eo.format == explain_format::json)
             cols[0].type_oid = types::json;
-        else if (format == explain_format::xml)
+        else if (eo.format == explain_format::xml)
             cols[0].type_oid = types::xml;
         m_out->columns(cols);
-        const std::string text = explain(*p->p, costs, analyze, format);
-        if (format != explain_format::text)
+        if (eo.analyze)
+            eo.execution_ms = static_cast<double>(mono_ns() - run_start) / 1e6;
+        const std::string text = explain(*p->p, eo);
+        if (eo.format != explain_format::text)
         {
             // A structured format is one value, the whole document.
             const pg::text_value row[1] = {{false, text}};
@@ -2655,7 +2694,7 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
         }
         done({}, "EXPLAIN");
     };
-    if (!analyze)
+    if (!eo.analyze)
         return send({});
     // ANALYZE runs it, its rows counted and dropped, for the figures the nodes then hold.
     struct discard final : pg::result_sink

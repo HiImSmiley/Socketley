@@ -1683,6 +1683,7 @@ std::string sql_run::stats() const
         ct.log_to_durable_us += t.log_to_durable_us;
         ct.log_to_answer_us += t.log_to_answer_us;
         ct.apply_waits += t.apply_waits;
+        ct.apply_tries += t.apply_tries;
         ct.syncs += t.syncs;
         ct.sync_us += t.sync_us;
         cached += st->pool().resident();
@@ -1717,6 +1718,7 @@ std::string sql_run::stats() const
         line(o, "db_log_to_durable_us", ct.log_to_durable_us);
         line(o, "db_log_to_answer_us", ct.log_to_answer_us);
         line(o, "db_apply_waits", ct.apply_waits);
+        line(o, "db_apply_tries", ct.apply_tries);
         line(o, "db_wal_syncs", ct.syncs);
         line(o, "db_wal_sync_us", ct.sync_us);
         line(o, "db_lock_waits", lock_waits);

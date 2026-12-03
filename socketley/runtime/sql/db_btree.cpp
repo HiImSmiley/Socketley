@@ -396,17 +396,20 @@ bool apply(page_source& s, page_no root, std::span<const tree_change> changes, u
     return true;
 }
 
-bool drop(page_source& s, page_no root, page_no& missing)
+bool gather(page_source& s, std::vector<page_no>& todo, std::vector<page_no>& all, std::vector<page_no>& missing)
 {
-    // Checked whole before anything is freed, so a wait leaves the tree as it was.
-    std::vector<page_no> all, todo{root};
+    std::vector<page_no> later;
     while (!todo.empty())
     {
         const page_no p = todo.back();
         todo.pop_back();
         const char* bytes = s.page(p);
         if (!bytes)
-            return missing = p, false;
+        {
+            later.push_back(p);
+            missing.push_back(p);
+            continue;
+        }
         all.push_back(p);
         const page_view v(bytes);
         if (v.kind() == page_kind::inner)
@@ -423,9 +426,8 @@ bool drop(page_source& s, page_no root, page_no& missing)
         else if (v.kind() == page_kind::overflow && v.link())
             todo.push_back(v.link());
     }
-    for (const page_no p : all)
-        s.replaced(p);
-    return true;
+    todo = std::move(later);
+    return todo.empty();
 }
 
 bool measure(page_source& s, page_no root, shape& out, page_no& missing)

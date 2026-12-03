@@ -93,11 +93,11 @@ public:
     // answer (published, in log order); applies that waited for a page read; the log's syncs and their time.
     struct timing
     {
-        uint64_t bundles, log_to_durable_us, log_to_answer_us, apply_waits, syncs, sync_us;
+        uint64_t bundles, log_to_durable_us, log_to_answer_us, apply_waits, apply_tries, syncs, sync_us;
     };
     timing commit_timing() const
     {
-        return {m_bundles, m_log_to_durable_us, m_log_to_answer_us, m_apply_waits, m_wal.syncs(), m_wal.sync_us()};
+        return {m_bundles, m_log_to_durable_us, m_log_to_answer_us, m_apply_waits, m_apply_tries, m_wal.syncs(), m_wal.sync_us()};
     }
     uint64_t wal_end() const { return m_wal.end(); }
     // What the database takes on the disk: the page file and the log a recovery would read.
@@ -191,6 +191,14 @@ private:
     std::string m_row;             // the bytes a get() answered, valid until the next call
     uint64_t m_commits{0}, m_checkpoints{0};
     uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};
+    uint64_t m_apply_tries{0};             // applies that stopped for pages to read, each try counted
+    // A dropped tree's pages found so far, by its root, kept across the tries its reads take (btree::gather).
+    struct drop_walk
+    {
+        std::vector<page_no> todo, all;
+    };
+    std::map<page_no, drop_walk> m_drop_walks;
+    page_no m_drop_base{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

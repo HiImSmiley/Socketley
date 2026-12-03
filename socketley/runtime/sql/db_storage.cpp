@@ -561,6 +561,12 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
                               const std::vector<uint64_t>& ts, uint64_t lsn, root& out, std::vector<page_no>& missing,
                               std::string& why)
 {
+    // A walk of a dropped tree holds for the state it began in alone.
+    if (m_drop_base != base.catalog_page)
+    {
+        m_drop_walks.clear();
+        m_drop_base = base.catalog_page;
+    }
     // Every tree's changes in key order, a later commit's change of a key winning over an earlier one's.
     struct one
     {
@@ -617,9 +623,10 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         if (st != step::row)
             continue;   // dropped before it was ever made durable: nothing to free
         roots[t] = rt;
-        btree::shape sh;
-        if (!btree::measure(*m_pool, rt, sh, miss))
-            missing.push_back(miss);
+        drop_walk& w = m_drop_walks[rt];
+        if (w.all.empty() && w.todo.empty())
+            w.todo.push_back(rt);
+        btree::gather(*m_pool, w.todo, w.all, missing);
     }
     // The catalog's changes: each tree's root row, the catalog tree's own rows.
     std::vector<std::string> root_keys;
@@ -664,10 +671,12 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     for (const tree_id t : dropped)
     {
         if (const auto it = roots.find(t); it != roots.end() && !created.count(t))
-        {
-            page_no miss = 0;
-            btree::drop(*m_pool, it->second, miss);
-        }
+            if (const auto w = m_drop_walks.find(it->second); w != m_drop_walks.end())
+            {
+                for (const page_no p : w->second.all)
+                    m_pool->replaced(p);
+                m_drop_walks.erase(w);
+            }
         cat[root_key(t)] = std::nullopt;
     }
     // The catalog tree's own rows go with the root rows, all sorted together.
@@ -684,6 +693,7 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     if (!btree::apply(*m_pool, catalog, cv, lsn, new_catalog, why))
         return false;
     out = root{new_catalog, last_ts, lsn};
+    m_drop_walks.clear();
     return true;
 }
 
@@ -809,6 +819,7 @@ void disk_store::pump()
             }
             if (!j->waited)
                 ++m_apply_waits;
+            ++m_apply_tries;
             j->waited = true;
             auto left = std::make_shared<size_t>(missing.size());
             for (const page_no p : missing)

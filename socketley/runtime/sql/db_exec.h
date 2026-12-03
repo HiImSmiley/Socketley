@@ -169,9 +169,10 @@ struct node
     uint16_t width{0};                    // the planner's bytes per row, for EXPLAIN
     std::string label;                    // EXPLAIN's text after the node's name ("on t", "using t_pkey on t")
     std::vector<std::string> details;     // EXPLAIN's lines under it ("Filter: (a > 5)", "Hash Cond: ...")
-    // what the run did, for EXPLAIN ANALYZE: the rows given over all loops, the loops, the time inside
-    uint64_t actual_rows{0}, loops{0};
-    double actual_ms{0};
+    // what the run did, for EXPLAIN ANALYZE: the rows over all loops, the loops, the time inside and to the first batch
+    mutable uint64_t actual_rows{0}, loops{0};
+    mutable double actual_ms{0}, actual_first_ms{0};
+    mutable uint64_t removed{0};          // rows its Filter took out
     std::vector<std::unique_ptr<node>> children;
     explicit node(node_kind k) : kind(k) {}
     virtual ~node() = default;
@@ -643,6 +644,7 @@ struct exec_options
     uint64_t deadline_us{0};              // statement_timeout: 57014 past it, 0 for none
     std::function<void(std::function<void()>)> later;   // runs a parked statement again on a later loop turn
     socketley::file_io* io{nullptr};      // the spill files' reads and writes on the ring; none: plain calls
+    bool analyze{false};                  // EXPLAIN ANALYZE: each node counts its rows, loops and time
 };
 
 // A statement being run: start() runs it as far as it goes in this turn; `done` runs once, with the row count or the

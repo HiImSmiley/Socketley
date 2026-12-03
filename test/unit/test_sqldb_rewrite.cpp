@@ -251,17 +251,19 @@ TEST_CASE("constant expressions are folded into one constant; volatile, time and
     REQUIRE(s->range.lower);
     REQUIRE(s->range.lower->columns.size() == 1);
     CHECK(s->range.lower->columns[0].code.size() == 1);
-    // What reads the clock, the session, the row or a random number, and what fails, stays to run.
+    // What reads the clock, the session, the row or a random number stays to run.
     db::plan r;
-    REQUIRE(f.plan("SELECT random() * 2, now() + interval '1 day', '2024-01-01'::date + 1, id + 1, 1 / 0 FROM tiny", r,
-                   state));
+    REQUIRE(f.plan("SELECT random() * 2, now() + interval '1 day', '2024-01-01'::date + 1, id + 1 FROM tiny", r, state));
     const db::project_node* rp = projection(r);
     REQUIRE(rp);
-    REQUIRE(rp->exprs.size() == 5);
+    REQUIRE(rp->exprs.size() == 4);
     CHECK(rp->exprs[0].code.size() > 1);
     CHECK(rp->exprs[1].code.size() > 1);
     // A date literal is a constant already and date + integer immutable: folded, as Postgres folds it.
     CHECK(rp->exprs[2].code.size() == 1);
     CHECK(rp->exprs[3].code.size() > 1);
-    CHECK(rp->exprs[4].code.size() > 1);
+    // What fails over constants alone fails while planned, as eval_const_expressions makes it fail, rows or none.
+    db::plan z;
+    CHECK(!f.plan("SELECT 1 / 0 FROM tiny", z, state));
+    CHECK(state == "22012");
 }

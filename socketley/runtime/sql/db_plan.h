@@ -58,5 +58,13 @@ bool make_copy_plan(const relation_desc& r, const std::vector<uint16_t>& columns
 enum class explain_format : uint8_t { text, json, xml, yaml };
 // One line per node for text; the structured formats are one document, as EXPLAIN (FORMAT ...) gives them.
 std::string explain(const plan& p, bool costs, bool analyze, explain_format f = explain_format::text);
+// EXPLAIN's options; `summary` adds the planning and execution times, `timing` the actual times of each node.
+struct explain_options
+{
+    bool costs{true}, analyze{false}, timing{true}, summary{false};
+    double planning_ms{0}, execution_ms{0};
+    explain_format format{explain_format::text};
+};
+std::string explain(const plan& p, const explain_options& eo);
 
 }   // namespace socketley::sql::db

@@ -55,8 +55,9 @@ void missing(page_source& s, page_no root, std::span<const tree_change> changes,
 bool apply(page_source& s, page_no root, std::span<const tree_change> changes, uint64_t lsn, page_no& new_root,
            std::string& why);
 
-// Every page of the tree handed to replaced() (DROP TABLE, TRUNCATE); false with `missing` while one is not in memory.
-bool drop(page_source& s, page_no root, page_no& missing);
+// A dropped tree's pages (DROP TABLE, TRUNCATE) a level per try: in-memory ones of `todo` go to `all`, their children to
+// `todo`, the rest to `missing`; true once `todo` is empty.
+bool gather(page_source& s, std::vector<page_no>& todo, std::vector<page_no>& all, std::vector<page_no>& missing);
 
 // The depth and the pages of a tree, for tests and VACUUM's figures; false with `missing`.
 struct shape

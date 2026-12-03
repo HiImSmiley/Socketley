@@ -370,6 +370,40 @@ TEST_CASE("dropping a tree takes its root out of the catalog; later snapshots do
     CHECK(s->get(with, t, key(1), r, nullptr) == db::step::row);
 }
 
+TEST_CASE("a dropped tree not in memory is read a level per try, not a page per try, and its pages are freed")
+{
+    // DROP TABLE of a sysbench table (1M rows) took 100 s when each try of the apply brought one page and began again.
+    tmpdir d;
+    const db::tree_id t = [&] {
+        auto s = open_store(d.path);
+        const db::tree_id id = s->new_tree();
+        db::commit c;
+        c.created = {id};
+        for (int i = 0; i < 20000; ++i)
+            c.changes.push_back({id, key(i), std::string(300, static_cast<char>('a' + i % 26))});
+        REQUIRE(commit(*s, std::move(c)));
+        bool ok = false;
+        s->checkpoint([&](bool r) { ok = r; });
+        REQUIRE(ok);
+        return id;
+    }();
+    // Opened again with a cache of 64 frames: the tree's ~900 pages are on the disk alone.
+    auto s = open_store(d.path, 64u << 20, 512u << 10);
+    const size_t free_before = s->pool().free_count();
+    db::commit c;
+    c.dropped = {t};
+    REQUIRE(commit(*s, std::move(c)));
+    MESSAGE("apply tries ", s->commit_timing().apply_tries, ", pages read ", s->pool().reads());
+    CHECK(s->commit_timing().apply_tries <= 6);
+    bool ok = false;
+    s->checkpoint([&](bool r) { ok = r; });
+    REQUIRE(ok);
+    MESSAGE("free pages ", free_before, " -> ", s->pool().free_count());
+    CHECK(s->pool().free_count() >= free_before + 750);
+    db::row_view r;
+    CHECK(s->get(s->latest(), t, key(1), r, nullptr) == db::step::end);
+}
+
 TEST_CASE("a damaged page reached from control breaks the database with its number instead of reading it")
 {
     tmpdir d;
