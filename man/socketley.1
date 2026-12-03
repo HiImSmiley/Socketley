@@ -36769,11 +36769,6 @@ inner one.
 pg_get_viewdef gives a view's query on one line, in a form of its own that
 reads back to the same view, where Postgres prints it over several.
 .IP \(bu 2
-A data\-modifying statement in WITH (INSERT, UPDATE or DELETE ... RETURNING)
-runs before the main query, which sees its changes; in Postgres the main query
-reads the rows as they were before them and gets the changes only through
-RETURNING.
-.IP \(bu 2
 Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE
 KEYS and RETURNING clauses, JSON_ARRAY of a query too; the queries (JSON_QUERY,
 JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates (JSON_OBJECTAGG,
@@ -36808,9 +36803,13 @@ A label's stored value never changes: ADD VALUE BEFORE or AFTER is refused with
 0A000 once about sixteen labels have gone between the same two, where Postgres
 renumbers the type.
 .IP \(bu 2
-A domain's NOT NULL and CHECKs hold for its columns, on every write and in
-COPY; a cast to the domain (CAST(x AS d), x::d) checks neither, where Postgres
-refuses a value that fails them (23502, 23514).
+A domain's NOT NULL and CHECKs hold for its columns and for arrays of it, on
+every write and in COPY, and for a cast to it (x::d, x::d[]) and a parameter of
+PREPARE declared with it.
+A value cast to a domain has the domain's base type: pg_typeof and a result
+column's type OID name the base type where Postgres names the domain.
+A domain over a domain is refused with 0A000, and so is ALTER DOMAIN adding a
+NOT NULL or CHECK while a table has a column of an array of the domain.
 Under COPY's ON_ERROR ignore a row whose value fails a domain's CHECK ends the
 COPY, where Postgres skips it as it skips a NULL for a NOT NULL domain.
 information_schema has no domains or domain_constraints view (42P01); pg_type
