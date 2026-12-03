@@ -1533,11 +1533,19 @@ TEST_CASE("ALTER COLUMN TYPE that changes the stored values rewrites the table, 
     db::db_session s(*f.e, "app", "app", true);
     REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, code text UNIQUE, n int DEFAULT 5, v varchar(20))").state.empty());
     REQUIRE(f.run(s, "INSERT INTO a VALUES (1, '10', 1, 'short'), (2, '20', 2, 'a longer value')").state.empty());
+    const db::tree_id before = f.e->catalog_now()->resolve("a", {"public"})->tree;
     auto a = f.run(s, "ALTER TABLE a ALTER COLUMN id TYPE bigint");
     REQUIRE_MESSAGE(a.state.empty(), a.detail);
     CHECK(f.run(s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'a'::regclass AND attname = 'id'")
               .rows == rows{{"bigint"}});
-    // The primary key's index is the table's new tree: a conflict on it is found, a read by it finds the row.
+    // The primary key's index is the table's new tree, not an empty tree of its own beside it.
+    {
+        const db::relation_desc* r = f.e->catalog_now()->resolve("a", {"public"});
+        REQUIRE(r);
+        REQUIRE(r->primary());
+        CHECK(r->tree != before);
+        CHECK(r->primary()->tree == r->tree);
+    }
     CHECK(f.run(s, "INSERT INTO a (id, code) VALUES (1, '99') ON CONFLICT (id) DO NOTHING").state.empty());
     CHECK(f.run(s, "SELECT v FROM a WHERE id = 2").rows == rows{{"a longer value"}});
     CHECK(f.run(s, "SELECT v FROM a WHERE id > 1 ORDER BY id DESC").rows == rows{{"a longer value"}});
