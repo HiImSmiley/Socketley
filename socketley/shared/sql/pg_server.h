@@ -117,6 +117,14 @@ public:
     virtual void reported(std::vector<std::pair<std::string, std::string>>& out) const { (void)out; }
     // The client asked to stop the running statement (its cancel key matched).
     virtual void cancel() = 0;
+    // A type the binary format does not know whose binary form is its text (an enum, or an array of one with
+    // `element` set to it, else 0); false for any other.
+    virtual bool text_binary(uint32_t type_oid, uint32_t& element)
+    {
+        (void)type_oid;
+        (void)element;
+        return false;
+    }
 };
 
 // One account as the session checks a sign-in against it.

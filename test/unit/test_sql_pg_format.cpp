@@ -131,3 +131,22 @@ TEST_CASE("array types and their elements")
     CHECK(pg::array_of(25) == 1009);
     CHECK(pg::array_element(23) == 0);
 }
+
+TEST_CASE("an enum and an array of one: their binary form is their text, the array's header names the enum")
+{
+    std::string b;
+    REQUIRE(pg::text_type_to_binary(0, "happy", b));
+    CHECK(b == "happy");
+    b.clear();
+    REQUIRE(pg::text_type_to_binary(16390, "{sad,NULL,\"so so\"}", b));
+    // one dimension, a NULL in it, element 16390; three elements from 1: 3 bytes, NULL, 5 bytes
+    CHECK(b == "\0\0\0\1\0\0\0\1\0\0\x40\x06\0\0\0\3\0\0\0\1"
+               "\0\0\0\3sad\xff\xff\xff\xff\0\0\0\5so so"s);
+    std::string t;
+    REQUIRE(pg::text_type_to_text(16390, b, t));
+    CHECK(t == "{sad,NULL,\"so so\"}");
+    CHECK_FALSE(pg::text_type_to_text(16391, b, t));
+    REQUIRE(pg::text_type_to_text(0, "ok", t));
+    CHECK(t == "ok");
+    CHECK_FALSE(pg::text_to_binary(16390, "{sad}", b));
+}

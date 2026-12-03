@@ -105,6 +105,8 @@ public:
     // the catalog's stored text.
     // transaction_isolation and transaction_read_only as the transaction (or the next one) has them, for SHOW.
     void sync_access();
+    // An enum's OID (element 0) or its array's (element the enum): their binary form is their text, as Postgres'.
+    bool text_binary(uint32_t type_oid, uint32_t& element);
     // pg_get_viewdef: the view's query with its tables named against the session's search path.
     std::optional<std::string> view_definition(oid id, const catalog_view& cat);
     bool rule_call(std::string_view name, std::span<const std::optional<std::string>> args,

@@ -1041,6 +1041,18 @@ bool db_session::rule_call(std::string_view name, std::span<const std::optional<
     return true;
 }
 
+bool db_session::text_binary(uint32_t type_oid, uint32_t& element)
+{
+    const auto cat = catalog_for_statement();
+    for (const enum_desc& en : cat->enums())
+        if (en.id == type_oid || en.array_id == type_oid)
+        {
+            element = en.id == type_oid ? 0 : en.id;
+            return true;
+        }
+    return false;
+}
+
 std::optional<std::string> db_session::view_definition(oid id, const catalog_view& cat)
 {
     const relation_desc* view = cat.relation(id);

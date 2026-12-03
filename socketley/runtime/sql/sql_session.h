@@ -58,6 +58,10 @@ public:
             m_db->reported(out);
     }
     void cancel() override;
+    bool text_binary(uint32_t type_oid, uint32_t& element) override
+    {
+        return m_db && m_db->text_binary(type_oid, element);
+    }
 
     const session_who& who() const { return m_who; }
     // Reading on another shard's mirror of the database (plan 13.x), and what replays this session on its owner.

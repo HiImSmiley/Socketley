@@ -728,7 +728,10 @@ bool server_session::bind(std::string_view body)
             params[i] = {false, b.values[i]};
             continue;
         }
-        if (!binary_to_text(shape.param_types[i], b.values[i], owned[i]))
+        uint32_t element = 0;
+        if (!binary_to_text(shape.param_types[i], b.values[i], owned[i]) &&
+            !(m_exec->text_binary(shape.param_types[i], element) &&
+              text_type_to_text(element, b.values[i], owned[i])))
         {
             fail_extended(err("22P03", "incorrect binary data format in bind parameter " + std::to_string(i + 1)));
             return true;
@@ -971,7 +974,10 @@ void server_session::send_row(std::span<const text_value> values)
         {
             const size_t len_at = m_out.size();
             m_out.append(4, '\0');
-            if (!text_to_binary(m_cols[i].type_oid, values[i].text, m_out))
+            uint32_t element = 0;
+            if (!text_to_binary(m_cols[i].type_oid, values[i].text, m_out) &&
+                !(m_exec->text_binary(m_cols[i].type_oid, element) &&
+                  text_type_to_binary(element, values[i].text, m_out)))
             {
                 // A value the binary encoder cannot take goes as its text bytes, which is what text-typed columns are.
                 m_out.resize(len_at + 4);

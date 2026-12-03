@@ -595,7 +595,7 @@ bool parse_array(std::string_view s, size_t& i, int depth, array_text& a, std::v
     return true;
 }
 
-bool array_to_binary(uint32_t elem, std::string_view text, std::string& out)
+bool array_to_binary(uint32_t elem, std::string_view text, std::string& out, bool as_text = false)
 {
     text = trim(text);
     array_text a;
@@ -630,7 +630,9 @@ bool array_to_binary(uint32_t elem, std::string_view text, std::string& out)
         }
         const size_t at = out.size();
         out.append(4, '\0');
-        if (!text_to_binary(elem, a.values[k], out))
+        if (as_text)
+            out.append(a.values[k]);
+        else if (!text_to_binary(elem, a.values[k], out))
             return false;
         bc::store_be32(out.data() + at, static_cast<uint32_t>(out.size() - at - 4));
     }
@@ -655,7 +657,7 @@ void quote_element(std::string& out, std::string_view v)
     out += '"';
 }
 
-bool array_to_text(std::string_view b, std::string& out)
+bool array_to_text(std::string_view b, std::string& out, uint32_t as_text = 0)
 {
     uint32_t ndim = 0, flags = 0, elem = 0;
     if (!bc::load_be32(b, 0, ndim) || !bc::load_be32(b, 4, flags) || !bc::load_be32(b, 8, elem) || ndim > 6 || flags > 1)
@@ -691,7 +693,9 @@ bool array_to_text(std::string_view b, std::string& out)
         if (len > b.size() - at)
             return false;
         std::string t;
-        if (!binary_to_text(elem, b.substr(at, len), t))
+        if (elem == as_text && as_text)
+            t = b.substr(at, len);
+        else if (!binary_to_text(elem, b.substr(at, len), t))
             return false;
         values.push_back(std::move(t));
         nulls.push_back(false);
@@ -1208,6 +1212,31 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
     if (array_element(type))
         return array_to_text(b, out);
     return false;
+}
+
+bool text_type_to_binary(uint32_t element, std::string_view text, std::string& out)
+{
+    if (!element)
+    {
+        out.append(text);
+        return true;
+    }
+    const size_t mark = out.size();
+    if (array_to_binary(element, text, out, true))
+        return true;
+    out.resize(mark);
+    return false;
+}
+
+bool text_type_to_text(uint32_t element, std::string_view bytes, std::string& out)
+{
+    if (!element)
+    {
+        out.assign(bytes);
+        return true;
+    }
+    out.clear();
+    return array_to_text(bytes, out, element);
 }
 
 }   // namespace socketley::sql::pg
