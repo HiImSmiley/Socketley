@@ -820,6 +820,14 @@ ROW_FN(regex_match_fn)
 // ── numbers ─────────────────────────────────────────────────────────────────
 
 // i8tooid: an unsigned 32-bit value, kept in the int32's bits.
+// smallint to oid, implicit as in Postgres (psycopg sends a small Python int as int2): widened as int4 is.
+ROW_FN(int2_to_oid)
+{
+    UNUSED_ROW;
+    o.i32 = a[0].i16;
+    return true;
+}
+
 ROW_FN(int8_to_oid)
 {
     UNUSED_ROW;
@@ -2444,6 +2452,7 @@ registry& reg()
         add_cast(g, types::numeric, float8, I, numeric_to_float<float8>);
         add_cast(g, int4, bool_, E, int4_to_bool);
         add_cast(g, bool_, int4, E, bool_to_int4);
+        add_cast(g, int2, oid, I, int2_to_oid);
         add_cast(g, int4, oid, I, nullptr);
         add_cast(g, int8, oid, I, int8_to_oid);
         add_cast(g, oid, int4, S, nullptr);

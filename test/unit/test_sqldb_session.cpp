@@ -2062,3 +2062,12 @@ TEST_CASE("RETURNING of UPDATE ... FROM and DELETE ... USING reads the other tab
     CHECK(a.rows == rows{{"jack", "1", "j@x!"}});
     CHECK(f.run(s, "UPDATE users SET name = upper(name) WHERE id = 2 RETURNING name, age_int").rows == rows{{"ED", "39"}});
 }
+
+TEST_CASE("smallint goes to oid implicitly, as psycopg's small ints meet pg_catalog's oid columns in SQLAlchemy's reflection")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    CHECK(f.run(s, "SELECT 5::oid IN (5::int2, 6::int2), pg_typeof(COALESCE(1::oid, 2::int2))::text, (-1)::int2::oid")
+              .rows == rows{{"t", "oid", "4294967295"}});
+}
