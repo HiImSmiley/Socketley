@@ -4,6 +4,10 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -11,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "runtime/sql/db_buffer.h"
 #include "runtime/sql/db_keys.h"
 #include "runtime/sql/db_storage.h"
 #include "shared/loop/event_loop.h"
@@ -403,4 +408,77 @@ TEST_CASE("a damaged page reached from control breaks the database with its numb
         st = s->get(now, t, key(5), r, [] {});
     CHECK(st == db::step::error);
     CHECK(s->broken().find("damaged") != std::string::npos);
+}
+
+TEST_CASE("two writes of one page are never in the ring together, so the later bytes are the ones on the disk")
+{
+    struct rig : io_handler
+    {
+        event_loop loop{64};
+        std::unique_ptr<socketley::file_io> io;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (req && socketley::file_io::owns_type(req->type))
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir d;
+    fs::create_directories(d.path);
+    db::buffer_pool pool(16u << 20);
+    std::string why;
+    REQUIRE_MESSAGE(pool.open(d.path + "/data", 0, {}, r.io.get(), why), why);
+    // A fresh page written early, changed in place, then written again by a checkpoint.
+    db::page_no p = 0;
+    char* bytes = pool.fresh(p);
+    REQUIRE(bytes);
+    std::memset(bytes, 'A', db::page_size);
+    int done = 0;
+    pool.write(p, [&](bool ok) { done += ok; });
+    std::memset(bytes, 'B', db::page_size);
+    pool.write(p, [&](bool ok) { done += ok; });
+    CHECK(r.io->inflight() == 1);
+    for (int i = 0; i < 20000 && done < 2; ++i)
+        r.loop.poll_completions(1);
+    REQUIRE(done == 2);
+    pool.close();
+    std::string on_disk(db::page_size, '\0');
+    const int fd = ::open((d.path + "/data").c_str(), O_RDONLY);
+    REQUIRE(fd >= 0);
+    REQUIRE(::pread(fd, on_disk.data(), on_disk.size(), static_cast<off_t>(p) * db::page_size) ==
+            static_cast<ssize_t>(db::page_size));
+    ::close(fd);
+    CHECK(on_disk == std::string(db::page_size, 'B'));
+}
+
+TEST_CASE("a row of any length up to three pages reads back whole, also replaced by one of another length")
+{
+    tmpdir d;
+    auto s = open_store(d.path);
+    const db::tree_id t = s->new_tree();
+    db::commit c;
+    c.created = {t};
+    REQUIRE(commit(*s, std::move(c)));
+    int wrong = 0;
+    std::string first_bad;
+    for (size_t n = 7000; n < 26000 && wrong < 5; n += 13)
+    {
+        std::string row(n, '\0');
+        for (size_t i = 0; i < n; ++i)
+            row[i] = static_cast<char>('a' + (i * 7 + n) % 26);
+        db::commit u;
+        u.changes.push_back({t, key(1), row});
+        REQUIRE(commit(*s, std::move(u)));
+        const auto got = scan(*s, s->latest(), t);
+        if (got.size() != 1 || got.begin()->second != row)
+        {
+            ++wrong;
+            if (first_bad.empty())
+                first_bad = std::to_string(n) + " (got " + std::to_string(got.empty() ? 0 : got.begin()->second.size()) + ")";
+        }
+    }
+    INFO(first_bad);
+    CHECK(wrong == 0);
 }

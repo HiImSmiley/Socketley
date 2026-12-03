@@ -823,3 +823,39 @@ TEST_CASE("semi and anti joins answer as the subqueries do, NULLs and NOT IN's r
     CHECK(f.run(s, "SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.v = t.v AND u.k = 13)").rows ==
           rows{{"1"}});
 }
+
+TEST_CASE("ANALYZE of long values writes figures past a page, read back after the database is opened again")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    {
+        db::db_session s(*f.e, "app", "app", true);
+        REQUIRE(f.run(s, "CREATE TABLE w (id int PRIMARY KEY, pad text)").state.empty());
+        REQUIRE(f.run(s, "INSERT INTO w SELECT g, repeat(chr(65 + g % 26), 300) || g FROM generate_series(1, 2000) g")
+                    .state.empty());
+        REQUIRE(f.run(s, "ANALYZE w").state.empty());
+        CHECK(f.run(s, "SELECT reltuples FROM pg_class WHERE relname = 'w'").rows == rows{{"2000"}});
+        REQUIRE(f.run(s, "INSERT INTO w VALUES (5000, 'after')").state.empty());
+    }
+    f.e->close();
+    f.open();
+    db::db_session s2(*f.e, "app", "app", true);
+    CHECK(f.run(s2, "SELECT count(*) FROM w").rows == rows{{"2001"}});
+    CHECK(f.run(s2, "SELECT reltuples FROM pg_class WHERE relname = 'w'").rows == rows{{"2000"}});
+}
+
+TEST_CASE("ANALYZE of the recovery test's table: its figures read back in the next catalog")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE acked (id bigint PRIMARY KEY, writer int, pad text)").state.empty());
+    REQUIRE(f.run(s, "CREATE INDEX acked_writer ON acked (writer)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO acked SELECT 10000000 + w * 1000000 + i, w, repeat('x', i % 200) "
+                     "FROM generate_series(0, 3) w, generate_series(1, 3000) i")
+                .state.empty());
+    auto a = f.run(s, "ANALYZE acked");
+    CHECK(a.state.empty());
+    CHECK(f.run(s, "SELECT count(*) FROM acked").rows == rows{{"12000"}});
+    CHECK(f.run(s, "SELECT reltuples FROM pg_class WHERE relname = 'acked'").rows == rows{{"12000"}});
+}

@@ -735,10 +735,23 @@ step catalog::view_at(const snapshot& s, std::shared_ptr<const catalog_view>& ou
             return step::wait;
         }
         if (st == step::error)
+        {
+            m_error = "the catalog tree does not read";
+            m_building.reset();
+            m_reading.reset();
             return step::error;
+        }
         const std::string bytes(row.bytes);
         if (!apply_row(*m_building, key, &bytes))
         {
+            row_kind k{};
+            oid id = 0;
+            int64_t sub = 0;
+            std::string name;
+            m_error = key_parts(key, k, id, sub, name)
+                          ? "a catalog row of kind " + std::to_string(static_cast<int>(k)) + " for OID " +
+                                std::to_string(id) + " does not decode (" + std::to_string(bytes.size()) + " bytes)"
+                          : std::string("a catalog key does not decode");
             m_building.reset();
             m_reading.reset();
             return step::error;

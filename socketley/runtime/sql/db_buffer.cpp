@@ -45,6 +45,8 @@ void buffer_pool::close()
     m_clock.clear();
     m_loading.clear();
     m_write_wait.clear();
+    m_writing.clear();
+    m_page_after.clear();
     m_dirty = 0;
     if (m_fd >= 0)
         ::close(m_fd);
@@ -262,12 +264,21 @@ void buffer_pool::write(page_no p, std::function<void(bool)> done)
         done(ok);
     };
     // A checkpoint asks for every dirty page at once: the copies are taken now, the writes wait for room.
-    m_write_wait.push_back([this, p, copy, finish, alive = std::weak_ptr<bool>(m_alive)] {
+    m_write_wait.emplace_back(p, [this, p, copy, finish, alive = std::weak_ptr<bool>(m_alive)] {
         ++m_writes_out;
-        const auto ended = [this, finish, alive](int64_t res) {
+        const auto ended = [this, p, finish, alive](int64_t res) {
             if (!alive.lock())
                 return;
             --m_writes_out;
+            m_writing.erase(p);
+            // The next write of this page goes first, in the order it was asked for.
+            if (const auto it = m_page_after.find(p); it != m_page_after.end())
+            {
+                m_write_wait.emplace_front(p, std::move(it->second.front()));
+                it->second.pop_front();
+                if (it->second.empty())
+                    m_page_after.erase(it);
+            }
             finish(res);
             pump_writes();
         };
@@ -281,8 +292,13 @@ void buffer_pool::pump_writes()
 {
     while (m_writes_out < max_writes && !m_write_wait.empty())
     {
-        auto issue = std::move(m_write_wait.front());
+        auto [p, issue] = std::move(m_write_wait.front());
         m_write_wait.pop_front();
+        if (!m_writing.insert(p).second)
+        {
+            m_page_after[p].push_back(std::move(issue));
+            continue;
+        }
         issue();
     }
 }

@@ -1,6 +1,7 @@
 #include "db_wal.h"
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -12,6 +13,7 @@
 
 #include "../../shared/loop/file_io.h"
 #include "../../shared/persist/record_frames.h"
+#include "../../shared/util/byte_codec.h"
 
 namespace socketley::sql::db
 {
@@ -19,8 +21,13 @@ namespace socketley::sql::db
 namespace
 {
 
-// What a segment's header names as its writer, so a file of another kind at the name is refused.
-constexpr std::string_view owner = "socketley sql wal 1";
+// A segment's first bytes: what it is, then the LSN its first record begins at.
+constexpr char magic[8] = {'S', 'K', 'L', 'S', 'Q', 'L', 'W', '2'};
+constexpr size_t header = 16;
+// A record: the persist frame (u32 length | u32 CRC-32C) around the LSN it begins at and the bundle.
+constexpr size_t record_over = persist::frame_head + 8;
+// Spare segments kept for reuse, past which a dropped one is unlinked.
+constexpr size_t max_spares = 4;
 
 // The segments in `dir` by the LSN they begin at, oldest first.
 std::vector<uint64_t> segments(const std::string& dir)
@@ -54,6 +61,74 @@ std::vector<uint64_t> segments(const std::string& dir)
     return out;
 }
 
+// The spare segments in `dir`, by name.
+std::vector<std::string> spares(const std::string& dir)
+{
+    std::vector<std::string> out;
+    DIR* d = ::opendir(dir.c_str());
+    if (!d)
+        return out;
+    while (const dirent* e = ::readdir(d))
+        if (std::string_view(e->d_name).starts_with("spare."))
+            out.emplace_back(e->d_name);
+    ::closedir(d);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+bool read_file(const std::string& path, std::string& out)
+{
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    struct stat st{};
+    if (::fstat(fd, &st) != 0)
+    {
+        ::close(fd);
+        return false;
+    }
+    out.resize(static_cast<size_t>(st.st_size));
+    size_t got = 0;
+    while (got < out.size())
+    {
+        const ssize_t n = ::pread(fd, out.data() + got, out.size() - got, static_cast<off_t>(got));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        got += static_cast<size_t>(n);
+    }
+    ::close(fd);
+    out.resize(got);
+    return true;
+}
+
+bool write_all(int fd, const char* p, size_t n, uint64_t at)
+{
+    while (n)
+    {
+        const ssize_t w = ::pwrite(fd, p, n, static_cast<off_t>(at));
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            return false;
+        p += w;
+        n -= static_cast<size_t>(w);
+        at += static_cast<uint64_t>(w);
+    }
+    return true;
+}
+
+bool sync_dir(const std::string& dir)
+{
+    const int fd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    const bool ok = ::fsync(fd) == 0;
+    ::close(fd);
+    return ok;
+}
+
 }   // namespace
 
 wal::wal() = default;
@@ -75,6 +150,7 @@ bool wal::replay(const std::string& dir, uint64_t from,
 {
     const std::vector<uint64_t> segs = segments(dir);
     end = segs.empty() ? from : segs.front();
+    std::string data;
     for (size_t i = 0; i < segs.size(); ++i)
     {
         // A segment begins where the one before it ended; one that does not leaves a gap no replay can bridge.
@@ -84,28 +160,40 @@ bool wal::replay(const std::string& dir, uint64_t from,
                   "it ended at " + std::to_string(end);
             return false;
         }
-        uint64_t at = segs[i];
-        mutation_journal::replay_stats st;
         const std::string path = dir + "/" + segment_name(segs[i]);
-        const bool ok = mutation_journal::replay(
-            path,
-            [&](std::string_view rec) {
-                at += persist::frame_head + rec.size();
-                if (at > from)
-                    apply(at, rec);
-            },
-            st);
-        if (!ok)
+        if (!read_file(path, data))
         {
-            why = st.damaged ? mutation_journal::damage_text(path, st.damaged_at) : path + " could not be read";
+            why = path + " could not be read: " + std::strerror(errno);
             return false;
         }
-        // Only the newest segment may end torn: a cut older one lost records a later one builds on.
-        if ((st.dropped_bytes || st.hole) && i + 1 < segs.size())
+        uint64_t at = segs[i];
+        const bool headed = data.size() >= header && std::memcmp(data.data(), magic, sizeof magic) == 0;
+        if (!headed)
         {
-            why = path + " ends torn but a later segment follows it";
+            // The newest segment cut before its header was written holds nothing; any other is not this log's.
+            if (i + 1 == segs.size() && std::all_of(data.begin(), data.end(), [](char c) { return c == 0; }))
+            {
+                end = at;
+                continue;
+            }
+            why = path + " is not a segment of this log";
             return false;
         }
+        if (socketley::bytes::load64(data.data() + 8) != segs[i])
+        {
+            why = path + " names another start than its file name";
+            return false;
+        }
+        // Records until zeros, a torn one, or one a reused segment held before (its LSN is not the next one).
+        persist::walk_frames(std::string_view(data), header, persist::frame_crc::crc32c, persist::frame_limits{8, UINT32_MAX},
+                             [&](std::string_view payload, size_t) {
+                                 if (socketley::bytes::load64(payload.data()) != at)
+                                     return false;
+                                 at += record_over + payload.size() - 8;
+                                 if (at > from)
+                                     apply(at, payload.substr(8));
+                                 return true;
+                             });
         end = at;
     }
     if (end < from)
@@ -113,15 +201,57 @@ bool wal::replay(const std::string& dir, uint64_t from,
     return true;
 }
 
-bool wal::open_segment(uint64_t start, std::string& why)
+bool wal::open_segment(uint64_t start, uint64_t at, std::string& why)
 {
     const std::string path = m_dir + "/" + segment_name(start);
-    if (!m_journal.open_append(path, owner))
+    int fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    if (fd < 0 && errno == ENOENT)
     {
-        why = path + ": " + (m_journal.refusal().empty() ? std::string(std::strerror(errno)) : m_journal.refusal());
+        // A spare's blocks are written already: renamed and headed anew, its old records end where the new LSNs do
+        // not match. Without one the segment is made whole of zeros once, as Postgres' XLogFileInit makes it, so no
+        // sync after this one changes the file's size or blocks (an ext4 journal commit each, else).
+        const std::vector<std::string> sp = spares(m_dir);
+        if (!sp.empty() && ::rename((m_dir + "/" + sp.front()).c_str(), path.c_str()) == 0)
+            fd = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+        else
+        {
+            fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+            if (fd >= 0)
+            {
+                static const std::string zeros(1u << 20, '\0');
+                for (uint64_t o = 0; o < segment_bytes; o += zeros.size())
+                    if (!write_all(fd, zeros.data(), static_cast<size_t>(std::min<uint64_t>(zeros.size(), segment_bytes - o)), o))
+                    {
+                        why = path + ": " + std::strerror(errno);
+                        ::close(fd);
+                        ::unlink(path.c_str());
+                        return false;
+                    }
+            }
+        }
+        if (fd >= 0)
+        {
+            char h[header];
+            std::memcpy(h, magic, sizeof magic);
+            socketley::bytes::store64(h + 8, start);
+            if (!write_all(fd, h, header, 0) || ::fdatasync(fd) != 0 || !sync_dir(m_dir))
+            {
+                why = path + ": " + std::strerror(errno);
+                ::close(fd);
+                return false;
+            }
+        }
+    }
+    if (fd < 0)
+    {
+        why = path + ": " + std::strerror(errno);
         return false;
     }
+    struct stat st{};
+    m_room = ::fstat(fd, &st) == 0 ? static_cast<uint64_t>(st.st_size) : 0;
+    m_fd = fd;
     m_start = start;
+    m_offset = header + (at - start);
     return true;
 }
 
@@ -137,7 +267,7 @@ bool wal::open(const std::string& dir, uint64_t end, socketley::file_io* io, std
     }
     const std::vector<uint64_t> segs = segments(dir);
     // The newest segment goes on where replay found its end; with none, a first one begins there.
-    if (!open_segment(segs.empty() ? end : segs.back(), why))
+    if (!open_segment(segs.empty() || segs.back() > end ? end : segs.back(), end, why))
         return false;
     m_end = m_flushed = m_durable = end;
     m_broken = false;
@@ -147,34 +277,48 @@ bool wal::open(const std::string& dir, uint64_t end, socketley::file_io* io, std
 
 void wal::close()
 {
-    if (m_journal.is_open())
-        m_journal.close();
+    if (m_fd >= 0)
+        ::close(m_fd);
+    m_fd = -1;
+    for (const int fd : m_retired)
+        ::close(fd);
+    m_retired.clear();
     m_sync.reset();
     ++m_gen;
 }
 
 uint64_t wal::append(std::string_view bundle, std::string& why)
 {
-    if (m_broken || !m_journal.is_open())
+    if (m_broken || m_fd < 0)
     {
         why = "the log takes no more after the disk refused it";
         return 0;
     }
-    const uint64_t before = m_journal.bytes();
-    m_journal.append(bundle);
-    if (!m_journal.flush())
+    const size_t len = record_over + bundle.size();
+    // A record that would pass the segment's written blocks goes to the next segment, when this one holds any.
+    if (m_offset + len > m_room && m_end > m_start && len + header <= segment_bytes && !rotate(why))
+        return 0;
+    std::string rec;
+    rec.reserve(len);
+    char lsn[8];
+    socketley::bytes::store64(lsn, m_end);
+    std::string payload(lsn, 8);
+    payload.append(bundle);
+    persist::append_frame(rec, persist::frame_crc::crc32c, payload);
+    if (!write_all(m_fd, rec.data(), rec.size(), m_offset))
     {
-        if (!m_journal.rewind(before))
-            m_broken = true;
+        // What was written of it is no record: the next append writes over it.
         why = std::string("the log could not be written: ") + std::strerror(errno);
         return 0;
     }
-    m_end += persist::frame_head + bundle.size();
+    m_offset += rec.size();
+    m_room = std::max(m_room, m_offset);
+    m_end += len;
     m_flushed = m_end;
     m_sync.changed();
     if (!m_io && !m_lazy)
     {
-        const bool ok = ::fdatasync(m_journal.fd()) == 0;
+        const bool ok = ::fdatasync(m_fd) == 0;
         if (ok)
             m_durable = m_end;
         else
@@ -198,7 +342,7 @@ void wal::start_sync(std::function<void(bool)> done)
     if (!m_io)
     {
         // No ring (recovery, tests): the sync is done here.
-        const bool ok = ::fdatasync(m_journal.fd()) == 0;
+        const bool ok = ::fdatasync(m_fd) == 0;
         if (ok)
             m_durable = std::max(m_durable, upto);
         else
@@ -206,7 +350,7 @@ void wal::start_sync(std::function<void(bool)> done)
         done(ok);
         return;
     }
-    if (!m_io->sync(m_journal.fd(), true, [this, upto, gen, done](int64_t res) {
+    if (!m_io->sync(m_fd, true, [this, upto, gen, done](int64_t res) {
             // A segment since rotated was synced whole before the next one began: what this sync covers is durable.
             if (gen != m_gen)
                 return done(true);
@@ -221,7 +365,7 @@ void wal::start_sync(std::function<void(bool)> done)
         }))
     {
         // The ring has no room for it now: synced here, as without a ring, rather than given up.
-        const bool ok = ::fdatasync(m_journal.fd()) == 0;
+        const bool ok = ::fdatasync(m_fd) == 0;
         if (ok)
             m_durable = std::max(m_durable, upto);
         else
@@ -247,28 +391,40 @@ bool wal::rotate(std::string& why)
 {
     if (m_end == m_start)
         return true;   // the open segment holds nothing yet
-    // What the old segment holds is synced before the new one begins, so only the newest can end torn.
-    if (m_journal.is_open() && ::fdatasync(m_journal.fd()) != 0)
+    // What the old segment holds is synced before the new one begins, so a later segment never follows a lost record.
+    if (m_fd >= 0 && ::fdatasync(m_fd) != 0)
     {
         m_broken = true;
         why = std::string("the log could not be synced: ") + std::strerror(errno);
         return false;
     }
     m_durable = m_end;
-    m_journal.close();
+    // An in-flight sync of the old segment holds its descriptor until it completes, so its number is not reused.
+    m_retired.push_back(m_fd);
+    m_fd = -1;
     ++m_gen;
     // Every change so far is on the disk now: its waiters are answered so, not failed.
     m_sync.ran(true);
-    return open_segment(m_end, why);
+    return open_segment(m_end, m_end, why);
 }
 
 void wal::drop_before(uint64_t lsn)
 {
     const std::vector<uint64_t> segs = segments(m_dir);
-    // A segment is wholly before `lsn` when the next one begins at or before it.
+    size_t kept = spares(m_dir).size();
+    // A segment is wholly before `lsn` when the next one begins at or before it; it is kept as a spare to reuse.
     for (size_t i = 0; i + 1 < segs.size(); ++i)
         if (segs[i + 1] <= lsn && segs[i] != m_start)
-            if (::unlink((m_dir + "/" + segment_name(segs[i])).c_str()) != 0) {}
+        {
+            const std::string path = m_dir + "/" + segment_name(segs[i]);
+            if (kept < max_spares && ::rename(path.c_str(), (m_dir + "/spare." + segment_name(segs[i])).c_str()) == 0)
+                ++kept;
+            else if (::unlink(path.c_str()) != 0) {}
+        }
+    // The descriptors of rotated segments: their syncs are long done once a checkpoint passed them.
+    for (const int fd : m_retired)
+        ::close(fd);
+    m_retired.clear();
 }
 
 }   // namespace socketley::sql::db

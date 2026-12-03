@@ -230,6 +230,8 @@ public:
 
     // The view at `s`: `wait` with `ready` called while a page is read; `error` for rows that do not decode.
     step view_at(const snapshot& s, std::shared_ptr<const catalog_view>& out, std::function<void()> ready);
+    // Why the last view_at was `error`: a row that does not decode (its kind and OID), or the tree that does not read.
+    const std::string& error() const { return m_error; }
 
     // The rows a descriptor is kept as, written or deleted.
     static void put_schema(const schema_desc& d, std::vector<catalog_change>& out);
@@ -247,6 +249,7 @@ public:
     static void initial(std::vector<catalog_change>& out);
 
 private:
+    std::string m_error;
     // One catalog row into `v`, or out of it for none; false for a row that does not decode.
     static bool apply_row(catalog_view& v, std::string_view key, const std::string* row);
     // The lookups rebuilt after rows changed.

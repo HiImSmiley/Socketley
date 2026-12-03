@@ -11,6 +11,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "db_btree.h"
@@ -79,7 +80,13 @@ public:
     uint64_t evictions() const { return m_evictions; }
     // Writes in the ring now, and those waiting for one of them to end.
     size_t writes_out() const { return m_writes_out; }
-    size_t writes_waiting() const { return m_write_wait.size(); }
+    size_t writes_waiting() const
+    {
+        size_t n = m_write_wait.size();
+        for (const auto& [p, q] : m_page_after)
+            n += q.size();
+        return n;
+    }
     // At most this many page writes are in the ring at once, far below its completion queue.
     static constexpr size_t max_writes = 256;
 
@@ -112,7 +119,11 @@ private:
     size_t m_dirty{0};
     std::unordered_map<page_no, std::vector<std::function<void(bool, const std::string&)>>> m_loading;
     size_t m_writes_out{0};
-    std::deque<std::function<void()>> m_write_wait;
+    std::deque<std::pair<page_no, std::function<void()>>> m_write_wait;
+    // One write of a page in the ring at a time: the ring orders no writes, so a later one of the same page (a fresh
+    // page changed after an early write) waits here for the one before it, or the older bytes could land last.
+    std::unordered_set<page_no> m_writing;
+    std::unordered_map<page_no, std::deque<std::function<void()>>> m_page_after;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     uint64_t m_reads{0}, m_evictions{0};
 };

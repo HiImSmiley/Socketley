@@ -94,7 +94,8 @@ void db_engine::read_catalog()
     m_reading = snapshot{};
     if (st == step::error)
     {
-        m_failure = "the catalog does not read: the database's files are damaged";
+        m_failure = "the catalog does not read: " +
+                    (!m_store->broken().empty() ? m_store->broken() : m_catalog->error()) + " (the database's files are damaged)";
         return;
     }
     if (!v->schema(public_namespace) && !m_initializing)

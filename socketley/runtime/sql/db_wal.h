@@ -1,15 +1,17 @@
 #pragma once
-// A database's write-ahead log (plan sqldb_P61 8.5): its commit bundles as framed records in segments named by the
-// position they begin at, appended to the newest, made durable by a group sync through the ring.  A position (LSN) is
+// A database's write-ahead log (plan sqldb_P61 8.5): its commit bundles as framed records, each with the LSN it begins
+// at, in segments of 16 MiB named by the position they begin at, written into the newest, made durable by a group sync
+// through the ring.  A position (LSN) is
 // the byte after a record in the log's whole stream, so a bundle's LSN orders it and a checkpoint at LSN L needs only
-// the records after L.  A checkpoint begins a new segment and drops the ones wholly before its LSN.
+// the records after L.  A checkpoint begins a new segment; the ones wholly before its LSN are kept as spares to reuse
+// (four at most) or unlinked.
 #include <cstdint>
 #include <functional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "../../shared/persist/group_sync.h"
-#include "../../shared/persist/mutation_journal.h"
 
 namespace socketley
 {
@@ -37,7 +39,9 @@ public:
     // through the ring, else each append syncs at once.
     bool open(const std::string& dir, uint64_t end, socketley::file_io* io, std::string& why);
     void close();
-    bool is_open() const { return m_journal.is_open(); }
+    bool is_open() const { return m_fd >= 0; }
+    // A segment's size: made whole of zeros once (or a spare reused), so appends write into blocks already there.
+    static constexpr uint64_t segment_bytes = 16u << 20;
 
     // A bundle written to the newest segment; its LSN, or 0 with `why` when the disk refused it (53100 to the
     // commit, the database read-only until there is room).
@@ -61,13 +65,17 @@ public:
     static std::string segment_name(uint64_t start);
 
 private:
-    bool open_segment(uint64_t start, std::string& why);
+    // The segment beginning at `start`, its next record at `at`: the one there, a spare renamed, or a new one.
+    bool open_segment(uint64_t start, uint64_t at, std::string& why);
     void start_sync(std::function<void(bool)> done);
 
     std::string m_dir;
     socketley::file_io* m_io{nullptr};
-    mutation_journal m_journal;
+    int m_fd{-1};
+    std::vector<int> m_retired;   // rotated segments' descriptors, closed once a checkpoint passed them
     uint64_t m_start{0};      // the LSN the open segment begins at
+    uint64_t m_offset{0};     // where in its file the next record goes
+    uint64_t m_room{0};       // the file's size: written blocks up to here
     uint64_t m_end{0};        // the LSN after the last record appended
     uint64_t m_flushed{0};    // the LSN the file holds, which a sync begun now covers
     uint64_t m_durable{0};

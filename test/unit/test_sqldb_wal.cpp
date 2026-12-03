@@ -3,6 +3,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -30,6 +31,15 @@ struct tmpdir
     }
     ~tmpdir() { fs::remove_all(fs::path(path).parent_path()); }
 };
+
+// The segments in `dir`, spares left out.
+long segment_count(const std::string& dir)
+{
+    long n = 0;
+    for (const auto& e : fs::directory_iterator(dir))
+        n += e.path().extension() == ".seg" && !e.path().filename().string().starts_with("spare.");
+    return n;
+}
 
 std::vector<std::pair<uint64_t, std::string>> all(const std::string& dir, uint64_t from, uint64_t& end)
 {
@@ -84,12 +94,19 @@ TEST_CASE("a torn tail ends the log at the last whole bundle, and the next open 
     db::wal w;
     std::string why;
     REQUIRE(w.open(d.path, 0, nullptr, why));
+    uint64_t last = 0;
     for (int i = 0; i < 10; ++i)
-        REQUIRE(w.append(std::string(100, 'a' + i), why));
+        REQUIRE((last = w.append(std::string(100, 'a' + i), why)));
     w.close();
+    // The last bundle torn in its middle: bytes of it never reached the disk (its file is the whole segment's size).
     const std::string seg = d.path + "/" + db::wal::segment_name(0);
-    const auto size = fs::file_size(seg);
-    fs::resize_file(seg, size - 30);   // the last bundle cut in its middle
+    {
+        const int fd = ::open(seg.c_str(), O_WRONLY);
+        REQUIRE(fd >= 0);
+        const char junk[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+        REQUIRE(::pwrite(fd, junk, sizeof junk, static_cast<off_t>(16 + last - 30)) == 8);
+        ::close(fd);
+    }
     uint64_t end = 0;
     auto got = all(d.path, 0, end);
     REQUIRE(got.size() == 9);
@@ -119,12 +136,12 @@ TEST_CASE("a checkpoint's segment begins at the log's end; the ones before its L
                 mid = l;
         }
     }
-    CHECK(std::distance(fs::directory_iterator(d.path), fs::directory_iterator{}) == 3);
+    CHECK(segment_count(d.path) == 3);
     uint64_t end = 0;
     CHECK(all(d.path, 0, end).size() == 30);
     // A checkpoint at bundle 19's LSN: the segments wholly before it go, the records after it stay.
     w.drop_before(mid);
-    CHECK(std::distance(fs::directory_iterator(d.path), fs::directory_iterator{}) == 1);
+    CHECK(segment_count(d.path) == 1);
     auto got = all(d.path, mid, end);
     REQUIRE(got.size() == 10);
     CHECK(got.front().second == "b20");
@@ -152,4 +169,67 @@ TEST_CASE("a missing segment between two others is a gap the replay refuses")
     uint64_t end = 0;
     CHECK(!db::wal::replay(d.path, 0, [](uint64_t, std::string_view) {}, end, why));
     CHECK(why.find("begins at") != std::string::npos);
+}
+
+TEST_CASE("segments are made whole at their size and reused after a checkpoint, a reused one's old records never read")
+{
+    tmpdir d;
+    db::wal w;
+    std::string why;
+    REQUIRE(w.open(d.path, 0, nullptr, why));
+    const auto size_of = [&](uint64_t start) { return fs::file_size(d.path + "/" + db::wal::segment_name(start)); };
+    CHECK(size_of(0) == db::wal::segment_bytes);
+    for (int i = 0; i < 50; ++i)
+        REQUIRE(w.append("first " + std::to_string(i), why));
+    const uint64_t second = w.end();
+    REQUIRE(w.rotate(why));
+    // Appending writes into the made segment: its size stays.
+    REQUIRE(w.append("into the second", why));
+    CHECK(size_of(second) == db::wal::segment_bytes);
+    // A checkpoint past the first segment keeps it as a spare; the next segment is that spare, renamed.
+    w.drop_before(w.end());
+    CHECK(segment_count(d.path) == 1);
+    CHECK(fs::exists(d.path + "/spare." + db::wal::segment_name(0)));
+    const uint64_t third = w.end();
+    REQUIRE(w.rotate(why));
+    CHECK_FALSE(fs::exists(d.path + "/spare." + db::wal::segment_name(0)));
+    const uint64_t l = w.append("into the reused one", why);
+    REQUIRE(l);
+    w.close();
+    // The reused segment still holds the first segment's records after its own: they do not read.
+    uint64_t end = 0;
+    const auto got = all(d.path, third, end);
+    REQUIRE(got.size() == 1);
+    CHECK(got[0].second == "into the reused one");
+    CHECK(end == l);
+    // Appending goes on in the reused segment after a reopen, over the old records.
+    db::wal w2;
+    REQUIRE(w2.open(d.path, end, nullptr, why));
+    const uint64_t l2 = w2.append("after reopen", why);
+    w2.close();
+    const auto again = all(d.path, third, end);
+    REQUIRE(again.size() == 2);
+    CHECK(again[1].second == "after reopen");
+    CHECK(end == l2);
+}
+
+TEST_CASE("a bundle past the segment's room begins the next segment; a bundle larger than a segment fits one alone")
+{
+    tmpdir d;
+    db::wal w;
+    std::string why;
+    REQUIRE(w.open(d.path, 0, nullptr, why));
+    const std::string mb(1u << 20, 'm');
+    for (int i = 0; i < 20; ++i)
+        REQUIRE(w.append(mb, why));
+    CHECK(segment_count(d.path) == 2);
+    const std::string big(db::wal::segment_bytes + 4096, 'b');
+    const uint64_t l = w.append(big, why);
+    REQUIRE(l);
+    w.close();
+    uint64_t end = 0;
+    const auto got = all(d.path, 0, end);
+    REQUIRE(got.size() == 21);
+    CHECK(got.back().second.size() == big.size());
+    CHECK(end == l);
 }
