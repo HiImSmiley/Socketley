@@ -118,7 +118,8 @@ public:
     std::shared_ptr<db::db_engine> engine_of(std::string_view name, bool superuser, pg::sql_error& refusal);
     // db::cluster_host: socketley_global's view, CREATE and DROP DATABASE.
     std::shared_ptr<const db::catalog_view> global_view() const override;
-    void create_database(db::database_desc d, std::function<void(db::db_error)> done) override;
+    void create_database(db::database_desc d, const std::string& from, uint32_t pid,
+                         std::function<void(db::db_error)> done) override;
     void drop_database(const std::string& name, bool force, uint32_t pid,
                        std::function<void(db::db_error)> done) override;
     void write_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done) override;
@@ -171,6 +172,15 @@ private:
         for (auto& [name, e] : m_dbs)
             f(*e);
     }
+    // The live sessions on database `name` other than `pid`'s, and whether `pid`'s is still there to be answered.
+    std::vector<client_link*> sessions_on(std::string_view name, uint32_t pid, bool& asker) const;
+    // 55006 with Postgres' DETAIL for `n` other sessions.
+    static db::db_error in_use(std::string message, size_t n);
+    // CREATE DATABASE ... TEMPLATE `from` once nobody else uses it, which waits for them as Postgres does.
+    void copy_attempt(db::database_desc d, const std::string& from, uint32_t pid, int tries,
+                      std::function<void(db::db_error)> done);
+    // The new database's row written, its engine opened; `made` is a copied directory to remove on failure.
+    void finish_create(db::database_desc d, bool made, std::function<void(db::db_error)> done);
     // One look at who else uses the database DROP DATABASE is to remove, which waits for them as Postgres does.
     void drop_attempt(const std::string& name, bool force, uint32_t pid, int tries,
                       std::function<void(db::db_error)> done);

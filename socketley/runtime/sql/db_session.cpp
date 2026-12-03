@@ -3058,6 +3058,7 @@ void db_session::run_create_database(const ast::statement& st, std::function<voi
     d.owner = m_user;
     // The C collation and UTF8 are all there is: any other locale or encoding is refused, never taken silently.
     const auto g = m_cluster->global_view();
+    std::string from;
     const auto bad = [&](const ast::option& o, std::string why) {
         db_error e{"0A000", why};
         e.position = o.loc + 1;
@@ -3071,10 +3072,11 @@ void db_session::run_create_database(const ast::statement& st, std::function<voi
             d.owner = dflt ? m_user : o.value;
         else if (o.name == "template")
         {
+            // template0 and template1 hold nothing: a database made from them starts empty.
             if (!dflt && v != "template0" && v != "template1" && !(g && g->database(o.value)))
                 return done(db_error{"3D000", "template database \"" + o.value + "\" does not exist"}, {});
             if (!dflt && v != "template0" && v != "template1")
-                return bad(o, "a database is made from template0 or template1 only, not from \"" + o.value + "\"");
+                from = o.value;
         }
         else if (o.name == "encoding")
         {
@@ -3110,7 +3112,7 @@ void db_session::run_create_database(const ast::statement& st, std::function<voi
             return done(e, {});
         }
     }
-    m_cluster->create_database(std::move(d), [done = std::move(done)](db_error e) {
+    m_cluster->create_database(std::move(d), from, m_pid, [done = std::move(done)](db_error e) {
         done(e, e.sqlstate.empty() ? "CREATE DATABASE" : std::string());
     });
 }

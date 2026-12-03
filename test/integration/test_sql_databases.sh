@@ -1,5 +1,5 @@
 #!/bin/bash
-# CREATE DATABASE and DROP DATABASE through the sql runtime as psql and psycopg drive them, answered as Postgres 18
+# CREATE DATABASE (empty, or a copy of a database named as its TEMPLATE) and DROP DATABASE through the sql runtime as psql and psycopg drive them, answered as Postgres 18
 # answers: a connection picks its database by name and finds only that database's tables, an unknown name is 3D000,
 # pg_database lists template1, template0, postgres and what was made, DROP waits for other sessions and refuses with
 # 55006 or ends them WITH (FORCE), the dropped database's files go, and a restart keeps what was made.
@@ -106,6 +106,21 @@ if phase == "first":
     say("limit", "%s %s" % (lim, refused("d3", "bob")))
     say("limit superuser", refused("d3"))
     held.close()
+    pg.execute("CREATE DATABASE d5")
+    d5 = connect("d5")
+    d5.execute("CREATE TABLE s (v int); INSERT INTO s VALUES (7), (8)")
+    try:
+        pg.execute("CREATE DATABASE d6 TEMPLATE d5")
+        say("template in use", "made")
+    except psycopg.Error as e:
+        say("template in use", "%s %s" % (e.diag.sqlstate, e.diag.message_primary))
+    d5.close()
+    say("template", state(pg, "CREATE DATABASE d6 TEMPLATE d5"))
+    d6 = connect("d6")
+    d6.execute("INSERT INTO s VALUES (9)")
+    say("copied", one(d6, "SELECT string_agg(v::text, ',' ORDER BY v) FROM s"))
+    say("source kept", one(connect("d5"), "SELECT count(*) FROM s"))
+    d6.close()
     pg.execute("CREATE DATABASE d2")
     connect("d2").execute("CREATE TABLE kept (v text); INSERT INTO kept VALUES ('after a restart')")
 else:
@@ -114,6 +129,9 @@ else:
     say("restart kept", one(connect("d2"), "SELECT v FROM kept"))
     pg.execute("DROP DATABASE d2")
     pg.execute("DROP DATABASE d3")
+    say("restart copy", one(connect("d6"), "SELECT count(*) FROM s"))
+    pg.execute("DROP DATABASE d5")
+    pg.execute("DROP DATABASE d6")
 PY
 
 declare -A want=(
@@ -144,7 +162,12 @@ declare -A want=(
   ["empty again"]="0"
   [limit]='ok too many connections for database "d3"'
   ["limit superuser"]="connected"
-  ["restart pg_database"]="template1 template0 postgres d1 d3 d2"
+  ["template in use"]='55006 source database "d5" is being accessed by other users'
+  [template]="ok"
+  [copied]="7,8,9"
+  ["source kept"]="2"
+  ["restart copy"]="3"
+  ["restart pg_database"]="template1 template0 postgres d1 d3 d5 d6 d2"
   ["restart kept"]="after a restart"
 )
 seen=0
@@ -155,8 +178,8 @@ run() {
     done < <("$PY" "$T/drive.py" "$P" "$1" 2>&1)
 }
 run first
-# The files of a dropped database go with it: postgres, the new d1, d3 and d2 are left.
-ok "$(ls "$T/db/db" | wc -l)" 4 "a dropped database's directory is removed"
+# The files of a dropped database go with it: postgres, the new d1, d3, d5, d6 and d2 are left.
+ok "$(ls "$T/db/db" | wc -l)" 6 "a dropped database's directory is removed"
 "$BIN" stop db >/dev/null 2>&1 && "$BIN" start db >/dev/null 2>&1
 sql_ready "$P" app app-pw postgres >/dev/null 2>&1
 run again

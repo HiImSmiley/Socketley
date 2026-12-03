@@ -34,7 +34,9 @@ class cluster_host
 public:
     virtual ~cluster_host() = default;
     virtual std::shared_ptr<const catalog_view> global_view() const = 0;
-    virtual void create_database(database_desc d, std::function<void(db_error)> done) = 0;
+    // A copy of database `from` (a checkpoint of it, while nobody else uses it), or an empty one when it is empty.
+    virtual void create_database(database_desc d, const std::string& from, uint32_t pid,
+                                 std::function<void(db_error)> done) = 0;
     // The session `pid` asks; it is not one of those using the database.
     virtual void drop_database(const std::string& name, bool force, uint32_t pid,
                                std::function<void(db_error)> done) = 0;

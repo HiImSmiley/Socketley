@@ -622,7 +622,8 @@ void sql_run::databases_ready()
     std::set<std::string> keep;
     for (const db::database_desc& d : v->databases())
     {
-        if (d.is_template)
+        // template1 and template0 are rows alone: a database made from them starts empty.
+        if (d.id == 1 || d.id == 4)
             continue;
         keep.insert(std::to_string(d.id));
         std::string why;
@@ -678,21 +679,105 @@ std::shared_ptr<const db::catalog_view> sql_run::global_view() const
     return m_global ? m_global->catalog_now() : nullptr;
 }
 
-void sql_run::create_database(db::database_desc d, std::function<void(db::db_error)> done)
+std::vector<client_link*> sql_run::sessions_on(std::string_view name, uint32_t pid, bool& asker) const
+{
+    std::vector<client_link*> out;
+    asker = false;
+    for (const auto& [num, c] : m_clients)
+    {
+        if (c->dead)
+            continue;
+        if (c->number == pid)
+            asker = true;
+        else if (c->exec && c->database == name)
+            out.push_back(c.get());
+    }
+    return out;
+}
+
+db::db_error sql_run::in_use(std::string message, size_t n)
+{
+    db::db_error e{"55006", std::move(message)};
+    e.detail = n == 1 ? "There is 1 other session using the database."
+                      : "There are " + std::to_string(n) + " other sessions using the database.";
+    return e;
+}
+
+void sql_run::create_database(db::database_desc d, const std::string& from, uint32_t pid,
+                              std::function<void(db::db_error)> done)
 {
     const auto v = global_view();
     if (!v || m_making.count(d.name) || v->database(d.name))
         return done({"42P04", "database \"" + d.name + "\" already exists"});
     d.id = m_global->cat().new_oid();
+    m_making.insert(d.name);
+    if (from.empty())
+        return finish_create(std::move(d), false, std::move(done));
+    copy_attempt(std::move(d), from, pid, 0, std::move(done));
+}
+
+void sql_run::copy_attempt(db::database_desc d, const std::string& from, uint32_t pid, int tries,
+                           std::function<void(db::db_error)> done)
+{
+    if (m_stopped)
+        return;
+    const auto it = m_dbs.find(from);
+    if (it == m_dbs.end())
+    {
+        m_making.erase(d.name);
+        return done({"3D000", "template database \"" + from + "\" does not exist"});
+    }
+    bool asker = false;
+    const auto others = sessions_on(from, pid, asker);
+    db::disk_store* st = it->second->ready() ? &it->second->store() : nullptr;
+    if (!others.empty() || !st || st->checkpointing())
+    {
+        // Postgres gives the other sessions five seconds to go; a checkpoint under way or a recovery is waited out.
+        if (asker && (tries < 50 || others.empty()) && tries < 3000 &&
+            m_global->after(others.empty() ? 10 : 100, [this, d, from, pid, tries, done]() mutable {
+                copy_attempt(std::move(d), from, pid, tries + 1, std::move(done));
+            }))
+            return;
+        m_making.erase(d.name);
+        if (!asker)
+            return;
+        if (!others.empty())
+            return done(in_use("source database \"" + from + "\" is being accessed by other users", others.size()));
+        return done({"55000", "source database \"" + from + "\" is not ready to be copied"});
+    }
+    // A checkpoint makes the files whole; nobody else uses the database, so they stay so while they are copied.
+    const std::string src = it->second->options().dir;
+    st->checkpoint([this, keep = it->second, src, d, done = std::move(done)](bool ok) mutable {
+        const std::string dst = m_eo.dir + "/db/" + std::to_string(d.id);
+        std::error_code ec;
+        if (ok)
+            std::filesystem::copy(src, dst, std::filesystem::copy_options::recursive, ec);
+        if (!ok || ec)
+        {
+            std::filesystem::remove_all(dst, ec);
+            m_making.erase(d.name);
+            return done({"58030", "could not copy database \"" + d.name + "\" from its template" +
+                                      (ok ? ": " + ec.message() : std::string())});
+        }
+        finish_create(std::move(d), true, std::move(done));
+    });
+}
+
+void sql_run::finish_create(db::database_desc d, bool made, std::function<void(db::db_error)> done)
+{
     std::vector<db::catalog_change> ch;
     db::catalog::put_database(d, ch);
-    m_making.insert(d.name);
-    m_global->write_catalog(std::move(ch), [this, d, done = std::move(done)](db::db_error e) {
+    m_global->write_catalog(std::move(ch), [this, d, made, done = std::move(done)](db::db_error e) {
         m_making.erase(d.name);
         if (!e.sqlstate.empty())
+        {
+            std::error_code ec;
+            if (made)
+                std::filesystem::remove_all(m_eo.dir + "/db/" + std::to_string(d.id), ec);
             return done(e);
+        }
         std::string why;
-        if (!m_stopped && !d.is_template && !open_database(d, why))
+        if (!m_stopped && !open_database(d, why))
             return done({"58000", "database \"" + d.name + "\" could not be made: " + why});
         done({});
     });
@@ -719,17 +804,8 @@ void sql_run::drop_attempt(const std::string& name, bool force, uint32_t pid, in
     const db::database_desc* d = v ? v->database(name) : nullptr;
     if (!d)
         return done({"3D000", "database \"" + name + "\" does not exist"});
-    std::vector<client_link*> others;
     bool asker = false;
-    for (auto& [num, c] : m_clients)
-    {
-        if (c->dead)
-            continue;
-        if (c->number == pid)
-            asker = true;
-        else if (c->exec && c->database == name)
-            others.push_back(c.get());
-    }
+    const auto others = sessions_on(name, pid, asker);
     if (!others.empty())
     {
         if (force && tries == 0)
@@ -742,11 +818,7 @@ void sql_run::drop_attempt(const std::string& name, bool force, uint32_t pid, in
                 drop_attempt(name, force, pid, tries + 1, std::move(done));
             }))
             return;
-        db::db_error e{"55006", "database \"" + name + "\" is being accessed by other users"};
-        e.detail = others.size() == 1 ? "There is 1 other session using the database."
-                                      : "There are " + std::to_string(others.size()) +
-                                            " other sessions using the database.";
-        return done(e);
+        return done(in_use("database \"" + name + "\" is being accessed by other users", others.size()));
     }
     std::vector<db::catalog_change> ch;
     db::catalog::drop_database(d->id, ch);
