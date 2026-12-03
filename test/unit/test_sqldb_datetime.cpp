@@ -2,6 +2,7 @@
 #include "doctest.h"
 
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <string>
 
@@ -137,14 +138,29 @@ std::string answer(const datetime_case& c)
     return "";
 }
 
+// The cases were taken where PST8PDT was a zone of its own; tzdata 2024b made it a link to America/Los_Angeles, whose
+// times before 1883 are local mean time, and a Postgres on such a host answers so too.
+bool pst8pdt_linked()
+{
+    std::error_code ec;
+    return std::filesystem::equivalent("/usr/share/zoneinfo/PST8PDT", "/usr/share/zoneinfo/America/Los_Angeles", ec) ||
+           std::filesystem::canonical("/usr/share/zoneinfo/PST8PDT", ec).string().ends_with("America/Los_Angeles") ||
+           !std::filesystem::exists("/usr/share/zoneinfo/PST8PDT", ec);
+}
+
 }   // namespace
 
 TEST_CASE("date and time answer what Postgres answers")
 {
     std::map<std::string, std::pair<int, int>> by;
     int shown = 0;
+    const bool skip_pst = pst8pdt_linked();
+    if (skip_pst)
+        MESSAGE("PST8PDT is not the zone the cases were taken in here: its cases are left out");
     for (const datetime_case& c : datetime_cases)
     {
+        if (skip_pst && std::string_view(c.zone) == "PST8PDT")
+            continue;
         const std::string got = answer(c);
         auto& n = by[c.op];
         ++n.first;
