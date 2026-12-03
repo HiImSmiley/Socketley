@@ -3049,7 +3049,10 @@ void db_session::run_create_database(const ast::statement& st, std::function<voi
         return done(db_error{"25001", "CREATE DATABASE cannot run inside a transaction block"}, {});
     if (!m_cluster)
         return done(db_error{"0A000", "CREATE DATABASE is not supported here"}, {});
-    if (!m_superuser)
+    // A superuser, or a role with CREATEDB, as in Postgres.
+    const auto cat = m_engine.catalog_now();
+    const role_desc* role = cat ? cat->role(current_user()) : nullptr;
+    if (!(cat && who(*cat).superuser) && !(role && role->createdb))
         return done(db_error{"42501", "permission denied to create database"}, {});
     if (s.name == "socketley")
         return done(db_error{"42939", "database name \"socketley\" is the console's"}, {});

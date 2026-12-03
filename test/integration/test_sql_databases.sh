@@ -70,6 +70,12 @@ if phase == "first":
     say("in a transaction", state(pg, "BEGIN; CREATE DATABASE d9"))
     pg.execute("ROLLBACK")
     say("not superuser", state(connect("postgres", "bob"), "CREATE DATABASE d9"))
+    pg.execute("CREATE ROLE carol LOGIN CREATEDB PASSWORD 'carol-pw'")
+    carol = connect("postgres", "carol")
+    say("createdb", state(carol, "CREATE DATABASE d7"))
+    say("owner", one(pg, "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'd7'"))
+    say("owner drops", state(carol, "DROP DATABASE d7"))
+    carol.close()
     say("latin1", state(pg, "CREATE DATABASE d9 ENCODING 'LATIN1'"))
     say("bad template", state(pg, "CREATE DATABASE d9 TEMPLATE nosuch"))
     say("bad option", state(pg, "CREATE DATABASE d9 bogus 3"))
@@ -142,6 +148,9 @@ declare -A want=(
   ["create again"]="42P04"
   ["in a transaction"]="25001"
   ["not superuser"]="42501"
+  [createdb]="ok"
+  [owner]="carol"
+  ["owner drops"]="ok"
   [latin1]="0A000"
   ["bad template"]="3D000"
   ["bad option"]="42601"
