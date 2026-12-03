@@ -2552,3 +2552,32 @@ TEST_CASE("an identifier past 63 bytes is cut with a NOTICE, once per name, as P
     CHECK(r.cols == std::vector<std::string>{cut, cut});
     CHECK(f.run(s, "SELECT 1 AS short").notices.empty());
 }
+
+TEST_CASE("x = ANY ($1) takes $1 as an array of x's type, of text where x is unknown, as Prisma's schema engine asks")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    const uint32_t none[1] = {0};
+    // Postgres 18.7's ParameterDescription: name[] 1003, text[] 1009.
+    const std::pair<const char*, uint32_t> cases[] = {
+        {"SELECT 1 FROM pg_namespace WHERE nspname = ANY ($1)", 1003},
+        {"SELECT 1 WHERE 'x' = ANY ($1)", 1009},
+        {"SELECT 1 FROM pg_namespace WHERE oid <> ALL ($1)", 1028},
+    };
+    for (const auto& [sql, oid] : cases)
+    {
+        pg::statement_shape shape;
+        pg::sql_error err;
+        REQUIRE_MESSAGE(s.prepare("", sql, none, shape, err), err.message);
+        REQUIRE(shape.param_types.size() == 1);
+        CHECK_MESSAGE(shape.param_types[0] == oid, sql);
+    }
+    pg::statement_shape shape;
+    pg::sql_error err;
+    REQUIRE(s.prepare("ns", "SELECT nspname FROM pg_namespace WHERE nspname = ANY ($1) ORDER BY 1", none, shape, err));
+    const pg::text_value params[1] = {{false, "{public,pg_catalog}"}};
+    REQUIRE(s.bind("", "ns", params, err));
+    answer a;
+    s.execute("", 0, a);
+    CHECK(a.rows == std::vector<std::vector<std::string>>{{"pg_catalog"}, {"public"}});
+}

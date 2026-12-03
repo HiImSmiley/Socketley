@@ -1635,11 +1635,18 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         type_oid elem = types::unknown;
         if (is_unknown(*x->array))
         {
-            // An unknown literal on the right is an array of the left's type ('{1,2}').
+            // An unknown literal or parameter on the right is an array of the left's type ('{1,2}', $1), of text
+            // where the left is unknown too.
+            if (is_unknown(*x->left))
+            {
+                x->left->type = {types::text, -1};
+                note_param(*x->left);
+            }
             const type_info* lt = type_of(x->left->type.oid);
             if (!lt || !lt->array)
                 return fail("42809", "op ANY/ALL (array) requires array on right side", e.loc);
             x->array->type = {lt->array, -1};
+            note_param(*x->array);
         }
         const type_info* at = type_of(x->array->type.oid);
         if (!at || !at->element)
