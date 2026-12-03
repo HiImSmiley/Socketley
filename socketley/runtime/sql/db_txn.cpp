@@ -294,20 +294,25 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
     return st;
 }
 
-std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool reverse)
+std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool reverse, std::string_view stop)
 {
     auto c = std::make_unique<txn_cursor>();
     c->m_reverse = reverse;
     if (!dropped(t))
     {
-        // The own changes flattened, the newest layer winning.
+        // The own changes the scan can reach flattened, the newest layer winning: a probe copied them all, O(n) each.
+        const bool none = !stop.empty() && !from.empty() && (reverse ? stop > from : stop <= from);
         for (const layer& l : m_layers)
         {
             const auto tr = l.rows.find(t);
-            if (tr == l.rows.end())
+            if (none || tr == l.rows.end())
                 continue;
-            for (const auto& [k, v] : tr->second)
-                c->m_own[k] = v;
+            const auto& rows = tr->second;
+            auto it = reverse ? (stop.empty() ? rows.begin() : rows.lower_bound(stop)) : rows.lower_bound(from);
+            const auto end = reverse ? (from.empty() ? rows.end() : rows.upper_bound(from))
+                                     : (stop.empty() ? rows.end() : rows.lower_bound(stop));
+            for (; it != end; ++it)
+                c->m_own[it->first] = it->second;
         }
         if (!m_snap.valid())
             take_snapshot();
@@ -796,27 +801,65 @@ void txn::set_constraints(std::vector<std::string> names, bool deferred, std::fu
         }
         l.deferred.erase(keep, l.deferred.end());
     }
-    run_checks(std::move(now), 0, std::move(done));
-}
-
-void txn::run_checks(std::vector<deferred_check> checks, size_t at, std::function<void(db_error)> done)
-{
-    if (at == checks.size())
-        return done({});
     std::weak_ptr<txn> self = weak_from_this();
-    auto shared = std::make_shared<std::vector<deferred_check>>(std::move(checks));
-    (*shared)[at]([self, shared, at, done = std::move(done)](db_error e) mutable {
+    run_checks(std::move(now), [self, done = std::move(done)](db_error e) {
         auto p = self.lock();
         if (!p)
             return;
-        if (e)
-        {
-            db_error f = p->fail(e.sqlstate, e.message);
-            f.detail = std::move(e.detail);
-            return done(std::move(f));
-        }
-        p->run_checks(std::move(*shared), at + 1, std::move(done));
+        if (!e)
+            return done({});
+        db_error f = p->fail(e.sqlstate, e.message);
+        f.detail = std::move(e.detail);
+        done(std::move(f));
     });
+}
+
+void txn::run_checks(std::vector<deferred_check> checks, std::function<void(db_error)> done)
+{
+    struct run
+    {
+        std::vector<deferred_check> checks;
+        size_t at{0};
+        db_error err;
+        bool looping{false}, answered{false};
+        std::function<void(db_error)> done;
+    };
+    auto r = std::make_shared<run>();
+    r->checks = std::move(checks);
+    r->done = std::move(done);
+    // A check that answers at once is followed by the next in this loop, not a frame deeper: thousands overflowed the stack.
+    auto drive = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_drive = drive;
+    std::weak_ptr<txn> self = weak_from_this();
+    *drive = [r, self, weak_drive] {
+        auto keep = weak_drive.lock();
+        for (;;)
+        {
+            if (r->answered)
+            {
+                r->answered = false;
+                if (!self.lock())
+                    return;
+                if (r->err)
+                    return r->done(std::move(r->err));
+                ++r->at;
+            }
+            if (r->at == r->checks.size())
+                return r->done({});
+            r->looping = true;
+            // The answer holds the run alive while the check waits.
+            r->checks[r->at]([r, keep](db_error e) {
+                r->err = std::move(e);
+                r->answered = true;
+                if (!r->looping)
+                    (*keep)();
+            });
+            r->looping = false;
+            if (!r->answered)
+                return;
+        }
+    };
+    (*drive)();
 }
 
 void txn::recheck_unique(tree_id index, std::string prefix, std::function<void(db_error)> done)
@@ -888,18 +931,10 @@ void txn::commit(std::function<void(db_error, uint64_t)> done)
             checks.push_back(std::move(c.second));
     for (layer& l : m_layers)
         l.deferred.clear();
-    if (!checks.empty())
-        return run_deferred(std::move(checks), 0, std::move(done));
-    commit_now(std::move(done));
-}
-
-void txn::run_deferred(std::vector<deferred_check> checks, size_t at, std::function<void(db_error, uint64_t)> done)
-{
-    if (at == checks.size())
+    if (checks.empty())
         return commit_now(std::move(done));
     std::weak_ptr<txn> self = weak_from_this();
-    auto shared = std::make_shared<std::vector<deferred_check>>(std::move(checks));
-    (*shared)[at]([self, shared, at, done = std::move(done)](db_error e) mutable {
+    run_checks(std::move(checks), [self, done = std::move(done)](db_error e) {
         auto p = self.lock();
         if (!p)
             return;
@@ -908,7 +943,7 @@ void txn::run_deferred(std::vector<deferred_check> checks, size_t at, std::funct
             p->rollback();
             return done(std::move(e), 0);
         }
-        p->run_deferred(std::move(*shared), at + 1, std::move(done));
+        p->commit_now(std::move(done));
     });
 }
 

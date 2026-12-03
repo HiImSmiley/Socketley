@@ -392,7 +392,7 @@ eval_status check_row(const target_table& t, const table_row& r, env& e, std::ve
 void probe(std::shared_ptr<txn> t, tree_id tree, std::string prefix,
            std::function<bool(std::string_view, std::string_view)> pred, std::function<void(int, db_error)> done)
 {
-    auto cur = std::shared_ptr<txn_cursor>(t->scan(tree, prefix, false));
+    auto cur = std::shared_ptr<txn_cursor>(t->scan(tree, prefix, false, keys::prefix_end(prefix)));
     auto step_fn = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak = step_fn;
     *step_fn = [t, cur, prefix, pred, done, weak]() {
@@ -637,7 +637,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
 // The keys of the child rows referencing a key, as the transaction sees them.
 task<bool> child_keys(env& e, const target_table::referencing& rf, const referencing_rows& rr, std::vector<std::string>& out)
 {
-    auto cur = e.t->scan(rr.tree, rr.prefix, false);
+    auto cur = e.t->scan(rr.tree, rr.prefix, false, keys::prefix_end(rr.prefix));
     for (;;)
     {
         std::string_view k, row;
@@ -1193,7 +1193,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                             if (err)
                             {
                                 // The conflicting row's key from the first entry under the prefix.
-                                auto cur = e.t->scan(ix.tree, prefix, false);
+                                auto cur = e.t->scan(ix.tree, prefix, false, keys::prefix_end(prefix));
                                 for (;;)
                                 {
                                     std::string_view k, row;

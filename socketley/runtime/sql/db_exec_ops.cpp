@@ -303,7 +303,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
         }
         else if (!empty)
         {
-            auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse);
+            auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse));
             shape(out, n.out);
             for (;;)
             {
@@ -363,7 +363,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
         SQL_TRY_EVAL(open_range(n.range, outer, e, kev, rc, empty));
         if (!empty)
         {
-            auto cur = e.t->scan(n.index, start_key(rc, n.reverse), n.reverse);
+            auto cur = e.t->scan(n.index, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse));
             shape(out, n.out);
             for (;;)
             {

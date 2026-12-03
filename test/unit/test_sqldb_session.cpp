@@ -1650,3 +1650,27 @@ TEST_CASE("a deferred foreign key check passes over a row deleted or rekeyed sin
     CHECK(a.state == "23503");
     CHECK(a.detail == "insert or update on table \"c\" violates foreign key constraint \"c_p_id_fkey\"");
 }
+
+TEST_CASE("thousands of deferred foreign key checks run one after the other without growing the stack")
+{
+    // Each check answered at once called the next a frame deeper: ~3300 of them overflowed the worker's stack in
+    // Django's parallel run, at SET CONSTRAINTS ALL IMMEDIATE and at COMMIT alike.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE p (id int PRIMARY KEY)").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE c (id int PRIMARY KEY, p_id int REFERENCES p DEFERRABLE INITIALLY DEFERRED)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO p VALUES (1), (2)").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c SELECT g, 1 + g % 2 FROM generate_series(1, 30000) g").state.empty());
+    CHECK(f.run(s, "SET CONSTRAINTS ALL IMMEDIATE").state.empty());
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c SELECT g, 1 + g % 2 FROM generate_series(30001, 60000) g").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c VALUES (60001, 9)").state.empty());
+    CHECK(f.run(s, "COMMIT").state == "23503");
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO c SELECT g, 1 + g % 2 FROM generate_series(30001, 60000) g").state.empty());
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+    CHECK(f.run(s, "SELECT count(*) FROM c").rows == rows{{"60000"}});
+}

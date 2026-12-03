@@ -167,7 +167,8 @@ public:
             m_mgr.m_store.failure(m_read_error.sqlstate, m_read_error.message);
         return m_read_error;
     }
-    std::unique_ptr<txn_cursor> scan(tree_id t, std::string_view from, bool reverse);
+    // `stop` bounds the far end (exclusive forward, inclusive in reverse); empty for none.
+    std::unique_ptr<txn_cursor> scan(tree_id t, std::string_view from, bool reverse, std::string_view stop = {});
 
     // ── locking and writing ──────────────────────────────────────────────────
     // Locks a row the statement found, for FOR UPDATE/SHARE or before it changes or deletes it.
@@ -232,7 +233,8 @@ private:
     };
     std::optional<bool> m_all_deferred;              // SET CONSTRAINTS ALL
     std::map<std::string, bool, std::less<>> m_named_deferred;
-    void run_checks(std::vector<deferred_check> checks, size_t at, std::function<void(db_error)> done);
+    // The checks one after the other; done gets the first error, or none after the last (not called once the txn is gone).
+    void run_checks(std::vector<deferred_check> checks, std::function<void(db_error)> done);
     void recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
                       size_t count, std::function<void(db_error)> done);
 
@@ -254,7 +256,6 @@ private:
     void read_at(snapshot& s, tree_id t, std::string key, std::function<void(step, std::string)> done);
     void unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
                      std::function<void(db_error)> done, bool probe);
-    void run_deferred(std::vector<deferred_check> checks, size_t at, std::function<void(db_error, uint64_t)> done);
     void commit_now(std::function<void(db_error, uint64_t)> done);
     db_error lock_error(lock_status st, bool row);
     // Ends the transaction from outside (72000): its snapshot goes at once, it cannot come back.
