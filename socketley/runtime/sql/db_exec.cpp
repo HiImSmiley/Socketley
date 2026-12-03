@@ -281,4 +281,106 @@ void statement_run::cancel()
         m->e.wake();
 }
 
+std::unique_ptr<point_read> point_read_of(const plan& p)
+{
+    if (!p.root || !p.subplans.empty() || p.tag != "SELECT")
+        return nullptr;
+    const node* n = p.root.get();
+    const project_node* proj = nullptr;
+    if (n->kind == node_kind::project && n->children.size() == 1)
+    {
+        proj = static_cast<const project_node*>(n);
+        n = n->children[0].get();
+    }
+    if (n->kind != node_kind::scan)
+        return nullptr;
+    const auto& s = static_cast<const scan_node&>(*n);
+    if (!s.point || s.filter || !s.range.lower || s.range.lower->columns.size() > point_key_columns)
+        return nullptr;
+    auto r = std::make_unique<point_read>();
+    r->tree = s.tree;
+    for (const program& k : s.range.lower->columns)
+    {
+        if (k.code.size() != 1 || k.code[0].op != opcode::param || k.result != k.code[0].a)
+            return nullptr;
+        r->key_desc[r->key_types.size()] = r->key_types.size() < s.range.desc.size() && s.range.desc[r->key_types.size()];
+        r->key_types.push_back(k.type);
+        r->key_params.push_back(k.code[0].b);
+    }
+    r->table_columns = s.table_columns;
+    r->missing = s.missing;
+    for (const uint16_t c : s.columns)
+    {
+        if (c == hidden_row_id || c >= s.table_columns.size())
+            return nullptr;
+        r->stored.push_back(c);
+    }
+    const auto give = [&](size_t at, type_ref t) {
+        if (at >= r->stored.size() || t.oid != s.table_columns[r->stored[at]].oid || t.oid == types::regclass ||
+            t.oid == types::regtype)
+            return false;
+        r->pick.push_back(static_cast<uint16_t>(at));
+        r->types.push_back(t);
+        return true;
+    };
+    if (proj)
+    {
+        for (const program& x : proj->exprs)
+            if (x.code.size() != 1 || x.code[0].op != opcode::column || x.result != x.code[0].a ||
+                !give(x.code[0].b, x.type))
+                return nullptr;
+    }
+    else
+        for (size_t i = 0; i < s.out.size(); ++i)
+            if (!give(i, s.out[i]))
+                return nullptr;
+    return r;
+}
+
+point_step run_point_read(const point_read& r, txn& t, std::span<const std::pair<datum, bool>> params, const zone* tz,
+                          std::vector<std::string>& text, std::vector<bool>& null, db_error& err)
+{
+    const size_t nk = r.key_types.size();
+    datum kv[point_key_columns];
+    bool kn[point_key_columns]{};
+    for (size_t i = 0; i < nk; ++i)
+    {
+        // A NULL key column names no row, as the executor's range does.
+        const uint32_t at = r.key_params[i];
+        if (at >= params.size() || params[at].second)
+            return point_step::none;
+        kv[i] = params[at].first;
+    }
+    std::string key, row;
+    encode_key(r.key_types, std::span<const datum>(kv, nk), std::span<const bool>(kn, nk),
+               std::span<const bool>(r.key_desc, nk), key);
+    switch (t.get(r.tree, key, row, [] {}))
+    {
+    case step::wait: return point_step::wait;
+    case step::end: return point_step::none;
+    case step::error:
+        err = t.read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : t.read_error();
+        return point_step::error;
+    case step::row: break;
+    }
+    arena a;
+    std::vector<datum> vals(r.stored.size());
+    const std::unique_ptr<bool[]> nulls(new bool[r.stored.size() + 1]);
+    if (!decode_row(r.table_columns, row, r.stored, a, vals, std::span<bool>(nulls.get(), r.stored.size()), r.missing.get()))
+    {
+        err = db_error{"XX001", "a stored row that does not decode"};
+        return point_step::error;
+    }
+    text.resize(r.pick.size());
+    null.assign(r.pick.size(), false);
+    for (size_t i = 0; i < r.pick.size(); ++i)
+    {
+        null[i] = nulls[r.pick[i]];
+        text[i].clear();
+        if (!null[i])
+            to_text(r.types[i], vals[r.pick[i]], text[i], tz);
+    }
+    return point_step::row;
+}
+
 }   // namespace socketley::sql::db

@@ -81,8 +81,15 @@ eval_status bound_key(const key_bound& b, const std::vector<bool>& desc, const r
     {
         datum d{};
         bool n = false;
-        const eval_status s = run_scalar(p, outer, e, ev, d, n);
-        if (s != eval_status::ok)
+        if (p.code.size() == 1 && p.code[0].op == opcode::param && p.result == p.code[0].a)
+        {
+            // A bare $n, as a prepared point read has it, taken without a batch to run it over.
+            const uint32_t at = p.code[0].b;
+            n = at >= e.params.values.size() || e.params.nulls[at];
+            if (!n)
+                d = e.params.values[at];
+        }
+        else if (const eval_status s = run_scalar(p, outer, e, ev, d, n); s != eval_status::ok)
             return s;
         if (n)
         {
@@ -259,7 +266,42 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
         range_check rc;
         bool empty = false;
         SQL_TRY_EVAL(open_range(n.range, outer, e, kev, rc, empty));
-        if (!empty)
+        if (!empty && n.point)
+        {
+            shape(out, n.out);
+            std::string row;
+            step g;
+            for (;;)
+            {
+                auto ready = std::make_shared<std::function<void()>>();
+                g = e.t->get(n.tree, *rc.lo, row, [ready] {
+                    if (*ready)
+                        (*ready)();
+                });
+                if (g != step::wait)
+                    break;
+                co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+            }
+            if (g == step::error)
+            {
+                e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                SQL_FAIL();
+            }
+            if (g == step::row)
+            {
+                db_error err;
+                if (!decode_into(n.table_columns, n.columns, row, *rc.lo, out, err, n.missing.get()))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+                if (n.filter)
+                    SQL_TRY_EVAL(filter_batch(*n.filter, out, outer, e, fev));
+                if (out.rows)
+                    co_yield &out;
+            }
+        }
+        else if (!empty)
         {
             auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse);
             shape(out, n.out);

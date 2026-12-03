@@ -960,6 +960,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->missing = missing_values_of(r);
         s->columns = columns;
         const bool keyed = range.lower || range.upper;
+        s->point = pk && !best->key.empty() && best->eqs.size() == best->key.size() && !key_lo && !key_hi;
         s->range = std::move(range);
         s->filter = std::move(filter);
         s->label = keyed && pk ? " using " + pk->name + on : on;

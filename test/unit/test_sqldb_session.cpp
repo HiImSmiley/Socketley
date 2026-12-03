@@ -1008,3 +1008,151 @@ TEST_CASE("roles and privileges: GRANT, REVOKE, membership, views with their own
     CHECK(f.run(again, "SELECT relacl FROM pg_class WHERE relname = 't'").rows ==
           rows{{"{alice=arwdDxtm/alice,readers=r/alice,dan=r/alice}"}});
 }
+
+namespace
+{
+
+// A portal of `stmt` run whole (a point read where it is one) and with a row limit past any answer (the executor's
+// way, which a limit takes); both answers.
+std::pair<answer, answer> both_ways(fixture& f, db::db_session& s, const std::string& stmt,
+                                    const std::vector<pg::text_value>& params)
+{
+    std::pair<answer, answer> out;
+    for (int way = 0; way < 2; ++way)
+    {
+        answer& a = way ? out.second : out.first;
+        pg::sql_error err;
+        if (!s.bind("", stmt, params, err))
+        {
+            a.state = err.sqlstate;
+            a.detail = err.message;
+            a.done = true;
+            continue;
+        }
+        s.execute("", way ? 1000 : 0, a);
+        f.pump([&] { return a.done; });
+        REQUIRE(a.done);
+        s.sync();
+    }
+    return out;
+}
+
+void same(const std::pair<answer, answer>& ab, const char* what)
+{
+    INFO(what);
+    CHECK(ab.first.rows == ab.second.rows);
+    CHECK(ab.first.tags == ab.second.tags);
+    CHECK(ab.first.state == ab.second.state);
+    CHECK(ab.first.suspended_ == ab.second.suspended_);
+}
+
+}   // namespace
+
+TEST_CASE("a prepared point read by the primary key answers as the executor does, with no executor under it")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    db::db_session other(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE pt (id int PRIMARY KEY, a text, b numeric(10,2), c int[], d timestamptz, e bool)")
+                .state.empty());
+    REQUIRE(f.run(s, "INSERT INTO pt VALUES (1, 'one', 1.5, '{1,2}', '2026-01-02 03:04:05+00', true), "
+                     "(2, NULL, NULL, NULL, NULL, NULL), (3, 'drei', -7, '{}', '1999-12-31 23:59:59+00', false)")
+                .state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE ck (k1 text, k2 int, v text, PRIMARY KEY (k1, k2))").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO ck VALUES ('a', 1, 'a1'), ('a', 2, 'a2'), ('b', 1, 'b1')").state.empty());
+    REQUIRE(f.run(s, "CREATE TABLE nk (id int, v text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO nk VALUES (1, 'x')").state.empty());
+    pg::statement_shape shape;
+    pg::sql_error err;
+    const uint32_t none[2] = {0, 0};
+    const auto prep = [&](db::db_session& on, const char* name, const char* sql, size_t n) {
+        REQUIRE_MESSAGE(on.prepare(name, sql, std::span<const uint32_t>(none, n), shape, err), err.message);
+    };
+    prep(s, "all", "SELECT * FROM pt WHERE id = $1", 1);
+    prep(s, "some", "SELECT b, a, id, a FROM pt WHERE id = $1", 1);
+    prep(s, "ck", "SELECT v, k2 FROM ck WHERE k1 = $1 AND k2 = $2", 2);
+    prep(s, "nopk", "SELECT v FROM nk WHERE id = $1", 1);
+    prep(s, "filtered", "SELECT a FROM pt WHERE id = $1 AND e", 1);
+    prep(s, "cast", "SELECT a FROM pt WHERE id = $1::int8", 1);
+    const std::vector<pg::text_value> one{{false, "1"}}, two{{false, "2"}}, three{{false, "3"}}, gone{{false, "99"}},
+        null{{true, {}}};
+    const std::vector<pg::text_value> a2{{false, "a"}, {false, "2"}}, b2{{false, "b"}, {false, "2"}};
+
+    const uint64_t before = s.point_reads();
+    auto r = both_ways(f, s, "all", one);
+    same(r, "all columns");
+    CHECK(r.first.rows == std::vector<std::vector<std::string>>{{"1", "one", "1.50", "{1,2}", "2026-01-02 03:04:05+00", "t"}});
+    CHECK(r.first.tags == std::vector<std::string>{"SELECT 1"});
+    CHECK(s.point_reads() == before + 1);
+    same(both_ways(f, s, "all", two), "NULLs");
+    same(both_ways(f, s, "some", three), "columns picked, one twice");
+    r = both_ways(f, s, "all", gone);
+    same(r, "no row");
+    CHECK(r.first.tags == std::vector<std::string>{"SELECT 0"});
+    same(both_ways(f, s, "all", null), "a NULL key");
+    same(both_ways(f, s, "ck", a2), "a key of two columns");
+    same(both_ways(f, s, "ck", b2), "a key of two columns, no row");
+    CHECK(s.point_reads() == before + 7);
+    // Not point reads: no primary key, a filter beside the key.
+    const uint64_t mid = s.point_reads();
+    same(both_ways(f, s, "nopk", one), "no primary key");
+    CHECK(s.point_reads() == mid);
+    same(both_ways(f, s, "filtered", three), "a filter");
+    CHECK(s.point_reads() == mid);
+    // A parameter of another integer type: the planner's key, read either way.
+    r = both_ways(f, s, "cast", one);
+    same(r, "a cast key");
+    CHECK(r.first.rows == std::vector<std::vector<std::string>>{{"one"}});
+
+    // The session's time zone, as the executor writes a timestamptz.
+    REQUIRE(f.run(s, "SET TimeZone = 'Europe/Berlin'").state.empty());
+    r = both_ways(f, s, "all", one);
+    same(r, "TimeZone");
+    CHECK(r.first.rows[0][4] == "2026-01-02 04:04:05+01");
+
+    // The transaction's own changes, and another's it does not see yet.
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "UPDATE pt SET a = 'eins' WHERE id = 1").state.empty());
+    REQUIRE(f.run(s, "DELETE FROM pt WHERE id = 3").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO pt (id, a) VALUES (4, 'vier')").state.empty());
+    r = both_ways(f, s, "all", one);
+    same(r, "own update");
+    CHECK(r.first.rows[0][1] == "eins");
+    same(both_ways(f, s, "all", three), "own delete");
+    same(both_ways(f, s, "all", {{false, "4"}}), "own insert");
+    prep(other, "all", "SELECT * FROM pt WHERE id = $1", 1);
+    r = both_ways(f, other, "all", one);
+    same(r, "another's uncommitted update");
+    CHECK(r.first.rows[0][1] == "one");
+    same(both_ways(f, other, "all", {{false, "4"}}), "another's uncommitted insert");
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+
+    // REPEATABLE READ keeps its snapshot over a commit of another session.
+    REQUIRE(f.run(s, "BEGIN ISOLATION LEVEL REPEATABLE READ").state.empty());
+    same(both_ways(f, s, "all", two), "repeatable read, first");
+    REQUIRE(f.run(other, "UPDATE pt SET a = 'zwei' WHERE id = 2").state.empty());
+    r = both_ways(f, s, "all", two);
+    same(r, "repeatable read, after another's commit");
+    CHECK(r.first.rows[0][1] == "<null>");
+    REQUIRE(f.run(s, "COMMIT").state.empty());
+    r = both_ways(f, s, "all", two);
+    CHECK(r.first.rows[0][1] == "zwei");
+
+    // A column added since: its default for the rows stored before it, under a plan made again.
+    REQUIRE(f.run(s, "ALTER TABLE pt ADD COLUMN z int DEFAULT 5").state.empty());
+    r = both_ways(f, s, "all", one);
+    same(r, "a column added");
+    REQUIRE(r.first.rows.size() == 1);
+    CHECK(r.first.rows[0].back() == "5");
+    const uint64_t after_alter = s.point_reads();
+    same(both_ways(f, s, "all", one), "a column added, the plan made again");
+    CHECK(s.point_reads() == after_alter + 1);
+
+    // A table dropped in the transaction: the executor's error, not a row.
+    REQUIRE(f.run(s, "BEGIN").state.empty());
+    REQUIRE(f.run(s, "DROP TABLE ck").state.empty());
+    r = both_ways(f, s, "ck", a2);
+    CHECK(r.first.state == "42P01");
+    REQUIRE(f.run(s, "ROLLBACK").state.empty());
+    same(both_ways(f, s, "ck", a2), "after the rollback of the drop");
+}

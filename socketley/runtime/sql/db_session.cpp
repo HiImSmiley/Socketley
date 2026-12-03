@@ -429,6 +429,8 @@ struct db_session::prepared
     const catalog_view* made_at{nullptr};
     pg::statement_shape shape;
     bool runs_plan{false};             // SELECT, INSERT, UPDATE, DELETE, VALUES; the rest runs as a command
+    std::unique_ptr<point_read> point; // the plan as a point read, when it is one
+    const plan* point_of{nullptr};     // the plan `point` was taken from
 };
 
 struct db_session::portal_state
@@ -841,7 +843,7 @@ db_error db_session::ensure_txn()
     m_cat_changes.clear();
     m_cat_written = false;
     m_savepoints.clear();
-    m_gucs_at_begin = m_gucs;
+    m_gucs_at_begin.reset();
     m_local_saved.clear();
     return {};
 }
@@ -1002,7 +1004,7 @@ void db_session::end_implicit(bool ok, std::function<void(db_error)> done)
         return done({});
     if (!ok)
     {
-        restore_gucs(m_gucs_at_begin);
+        restore_gucs_at_begin();
         drop_txn();
         return done({});
     }
@@ -1066,6 +1068,7 @@ principal db_session::who(const catalog_view& cat) const
 
 db_error db_session::set_role(bool authorization, std::string value)
 {
+    keep_gucs_at_begin();
     if (value == "none" || value == "default" || value.empty())
         value.clear();
     auto cat = catalog_for_statement();
@@ -1593,7 +1596,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         }
         if (m_failed)
         {
-            restore_gucs(m_gucs_at_begin);
+            restore_gucs_at_begin();
             drop_txn();
             return done({}, "ROLLBACK");
         }
@@ -1614,7 +1617,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         if (!m_explicit)
             m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
         else
-            restore_gucs(m_gucs_at_begin);
+            restore_gucs_at_begin();
         drop_txn();
         return done({}, "ROLLBACK");
     case T::savepoint:
@@ -1674,6 +1677,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             for (const auto& [k, v] : m_reset)
                 if (!read_only_guc(k) && set_guc(k, v).sqlstate.empty())
                     continue;
+            keep_gucs_at_begin();
             m_gucs = m_reset;
         }
         else if (m_reset.count(r.name) && !read_only_guc(r.name))
@@ -1741,6 +1745,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
 
 void db_session::restore_gucs(const std::map<std::string, std::string>& to)
 {
+    keep_gucs_at_begin();
     for (const auto& [k, v] : to)
         if (const auto it = m_gucs.find(k); it == m_gucs.end() || it->second != v)
             if (!read_only_guc(k) && !set_guc(k, v).sqlstate.empty())
@@ -1751,6 +1756,7 @@ void db_session::restore_gucs(const std::map<std::string, std::string>& to)
 
 db_error db_session::set_guc(const std::string& name, std::string value)
 {
+    keep_gucs_at_begin();
     if (read_only_guc(name))
         return db_error{"55P02", "parameter \"" + name + "\" cannot be changed"};
     if (name == "role" || name == "session_authorization")
@@ -3315,14 +3321,73 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
     if (m_failed)
         return finish(db_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block"},
                       {});
-    auto params = ps->params;
-    run_query(ps->st, std::move(params), out, false, max_rows, finish, [this, alive, ps, &out] {
+    auto parked = [this, alive, ps, &out] {
         if (alive.expired())
             return;
         ps->running = std::move(m_work);
         out.suspended();
         out.finished();
-    });
+    };
+    // A point read without the executor; a row limit, which may suspend the portal, goes the executor's way.
+    prepared& st = *ps->st;
+    if (st.p && st.point_of != st.p.get())
+    {
+        st.point = point_read_of(*st.p);
+        st.point_of = st.p.get();
+    }
+    if (!max_rows && st.point)
+    {
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return finish(e, {});
+        if (st.made_at == catalog_for_statement().get())
+            return m_txn->lock_table(st.point->tree, table_mode::access_share, lock_wait::block,
+                                     [this, alive, ps, &out, finish, parked](db_error e) {
+                                         if (alive.expired())
+                                             return;
+                                         point_select(ps, e, out, finish, parked);
+                                     });
+    }
+    auto params = ps->params;
+    run_query(ps->st, std::move(params), out, false, max_rows, finish, parked);
+}
+
+void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
+                              std::function<void(db_error, std::string)> finish, std::function<void()> parked)
+{
+    // As statement_run ends a statement: an error aborts the transaction, the snapshot goes with the statement.
+    if (e.sqlstate.empty() && m_cancel)
+        e = db_error{"57014", "canceling statement due to user request"};
+    if (!e.sqlstate.empty())
+    {
+        m_txn->abort_with(e);
+        return finish(e, {});
+    }
+    if (db_error b = m_txn->statement_begin(); !b.sqlstate.empty())
+        return finish(b, {});
+    std::vector<std::string> text;
+    std::vector<bool> null;
+    const point_step st = run_point_read(*ps->st->point, *m_txn, ps->params, &m_zone, text, null, e);
+    if (st == point_step::error)
+        m_txn->abort_with(e);
+    m_txn->statement_end();
+    if (st == point_step::error)
+        return finish(e, {});
+    if (st == point_step::wait)
+    {
+        // Its page is read from disk by the executor, which waits on the ring for it.
+        auto params = ps->params;
+        return run_query(ps->st, std::move(params), out, false, 0, std::move(finish), std::move(parked));
+    }
+    ++m_point_reads;
+    if (st == point_step::row)
+    {
+        std::vector<pg::text_value> v(text.size());
+        for (size_t i = 0; i < text.size(); ++i)
+            if (!null[i])
+                v[i] = {false, text[i]};
+        out.row(v);
+    }
+    finish({}, tag_of(*ps->st->p, st == point_step::row ? 1 : 0));
 }
 
 void db_session::close(char kind, std::string_view name)

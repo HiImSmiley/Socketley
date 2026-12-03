@@ -186,6 +186,7 @@ struct scan_node final : node
     std::vector<uint16_t> columns;        // which of them it gives, in this order; hidden_row_id the row's key
     key_range range;
     bool reverse{false};
+    bool point{false};                    // the range is one whole primary key, read by a lookup, not a cursor
     std::optional<program> filter;
     scan_node() : node(node_kind::scan) {}
 };
@@ -609,5 +610,30 @@ private:
     struct state;
     std::unique_ptr<state> m;
 };
+
+// ── point reads ─────────────────────────────────────────────────────────────
+
+// A SELECT of plain columns WHERE the whole primary key = $n (plan sqldb_P61 4.5): one lookup in the table's tree,
+// without operators, batches or the statement's driver.
+inline constexpr size_t point_key_columns = 32;
+struct point_read
+{
+    tree_id tree{0};
+    std::vector<type_ref> key_types;
+    bool key_desc[point_key_columns]{};
+    std::vector<uint32_t> key_params;     // the parameter each key column is
+    std::vector<type_ref> table_columns;
+    std::shared_ptr<const missing_values> missing;
+    std::vector<uint16_t> stored;         // the table columns decoded
+    std::vector<uint16_t> pick;           // per output column, its place in `stored`
+    std::vector<type_ref> types;          // the output columns'
+};
+// The point read plan `p` is, or null for any other plan.
+std::unique_ptr<point_read> point_read_of(const plan& p);
+enum class point_step : uint8_t { row, none, wait, error };
+// The row the parameters' key names as `t` sees it within a statement begun: each output column's text, or NULL.  wait:
+// its page is not in memory, so nothing was read.
+point_step run_point_read(const point_read& r, txn& t, std::span<const std::pair<datum, bool>> params, const zone* tz,
+                          std::vector<std::string>& text, std::vector<bool>& null, db_error& err);
 
 }   // namespace socketley::sql::db

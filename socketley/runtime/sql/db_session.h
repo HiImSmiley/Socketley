@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -67,6 +68,8 @@ public:
     void copy_data(std::string_view bytes);
     void copy_done(bool fail, std::string_view message);
     char tx_status() const;
+    // The prepared point reads answered without the executor so far.
+    uint64_t point_reads() const { return m_point_reads; }
     void cancel();
 
     // A setting as SHOW gives it; empty for one that does not exist.
@@ -118,6 +121,9 @@ private:
     void run_create_database(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_drop_database(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_sql_execute(const ast::statement& st, std::function<void(db_error, std::string)> done);
+    // A prepared point read run without the executor, once its table lock answered `e`.
+    void point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
+                      std::function<void(db_error, std::string)> finish, std::function<void()> parked);
     void run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                    bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
                    std::function<void()> parked = {}, std::function<void(work&)> prepare = {});
@@ -218,7 +224,19 @@ private:
     txn_options m_default_txn;           // default_transaction_isolation and read_only
 
     // Settings by lower-case name; the session's, and those the open transaction changed (rolled back with it).
-    std::map<std::string, std::string> m_gucs, m_gucs_at_begin, m_reset;
+    std::map<std::string, std::string> m_gucs, m_reset;
+    // The settings as the transaction found them, taken at its first change of one (a rollback puts them back).
+    std::optional<std::map<std::string, std::string>> m_gucs_at_begin;
+    void keep_gucs_at_begin()
+    {
+        if (m_txn && !m_gucs_at_begin)
+            m_gucs_at_begin = m_gucs;
+    }
+    void restore_gucs_at_begin()
+    {
+        if (m_gucs_at_begin)
+            restore_gucs(*m_gucs_at_begin);
+    }
     std::map<std::string, std::string> m_local_saved;   // SET LOCAL: the values before, back at the end
     zone m_zone;
     std::vector<std::string> m_search_path{"public"};
@@ -233,6 +251,7 @@ private:
     pg::result_sink* m_out{nullptr};
     std::unique_ptr<work> m_work;        // the statement running now: its run, its sink, its arena
     bool m_cancel{false};
+    uint64_t m_point_reads{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 
