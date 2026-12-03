@@ -201,7 +201,8 @@ private:
     // A statement of ours over the transaction (a constraint's check): `found` when it gives a row.
     void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);
     // The same with its rows counted and its command tag, as the session's user unless `superuser`.
-    void run_internal_tag(const std::string& sql, bool superuser, std::function<void(db_error, uint64_t, std::string)> done);
+    void run_internal_tag(const std::string& sql, bool superuser, std::function<void(db_error, uint64_t, std::string)> done,
+                          std::shared_ptr<std::vector<std::optional<std::string>>> first = nullptr);
     // CREATE TABLE ... AS SELECT: the table made from the query's columns, then filled by it.
     void run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done);
     // 53100 when the database's files are past --max-bytes, for a statement that would add to them.

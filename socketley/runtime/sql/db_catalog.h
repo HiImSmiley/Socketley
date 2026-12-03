@@ -136,6 +136,7 @@ struct constraint_desc
     bool match_full{false};
     bool deferrable{false}, initially_deferred{false};
     bool validated{true};
+    bool enforced{true};                    // check, foreign: NOT ENFORCED is never checked, and never validated
 };
 
 struct sequence_desc

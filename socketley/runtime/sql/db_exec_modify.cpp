@@ -3,6 +3,7 @@
 // follow each row, foreign keys (checked at the statement's end or at commit when deferred, their actions on the
 // referencing rows), RETURNING, and SELECT ... FOR UPDATE's row locks.
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <unordered_set>
 
@@ -221,6 +222,67 @@ std::string key_of(std::span<const type_ref> types, std::span<const datum> v, st
     std::string k;
     encode_key(types, v, std::span<const bool>(nb.get(), types.size()), std::span<const bool>(db.get(), types.size()), k);
     return k;
+}
+
+// A key value as the type it is compared with in a foreign key whose two sides' types differ (int4 referencing int8 or
+// numeric, float4 float8, date timestamp): false when no value of `to` equals it, as no cross-type equality would hold.
+bool key_value_as(type_ref from, type_ref to, const datum& in, arena& a, datum& out, const zone* tz)
+{
+    out = datum{};
+    if (from.oid == to.oid || ((from.oid == types::text || from.oid == types::varchar) &&
+                               (to.oid == types::text || to.oid == types::varchar)))
+    {
+        out = in;
+        return true;
+    }
+    const bool int_in = from.oid == types::int2 || from.oid == types::int4 || from.oid == types::int8;
+    const int64_t v = from.oid == types::int2 ? in.i16 : from.oid == types::int4 ? in.i32 : in.i64;
+    if (int_in && to.oid == types::int8)
+    {
+        out.i64 = v;
+        return true;
+    }
+    if (int_in && to.oid == types::int4)
+    {
+        out.i32 = static_cast<int32_t>(v);
+        return v >= INT32_MIN && v <= INT32_MAX;
+    }
+    if (int_in && to.oid == types::int2)
+    {
+        out.i16 = static_cast<int16_t>(v);
+        return v >= INT16_MIN && v <= INT16_MAX;
+    }
+    if (from.oid == types::float4 && to.oid == types::float8)
+    {
+        out.f64 = in.f32;
+        return true;
+    }
+    if (from.oid == types::float8 && to.oid == types::float4)
+    {
+        out.f32 = static_cast<float>(in.f64);
+        return static_cast<double>(out.f32) == in.f64;
+    }
+    // Any other pair through the text form, kept only when it reads back as the value it was.
+    std::string s, back;
+    db_error err;
+    to_text(from, in, s, tz);
+    if (!from_text(to, s, a, out, err, tz))
+        return false;
+    to_text(to, out, back, tz);
+    datum rt{};
+    return from_text(from, back, a, rt, err, tz) && compare(from.oid, rt, in) == 0;
+}
+
+// A foreign key's columns of one side encoded as the other side's key; empty when a value has no equal there.
+std::string key_as(std::span<const type_ref> from, std::span<const type_ref> to, std::span<const datum> v,
+                   std::span<const bool> desc, const zone* tz)
+{
+    arena a;
+    std::vector<datum> kv(v.size());
+    for (size_t i = 0; i < v.size(); ++i)
+        if (!key_value_as(from[i], to[i], v[i], a, kv[i], tz))
+            return std::string();
+    return key_of(to, kv, desc);
 }
 
 std::string table_key_of(const target_table& t, const table_row& r)
@@ -457,6 +519,9 @@ void probe(std::shared_ptr<txn> t, tree_id tree, std::string prefix,
 void find_referenced(std::shared_ptr<txn> t, bool primary, tree_id tree, const std::string& key, const std::string& msg,
                      const std::string& det, std::function<void(db_error)> done)
 {
+    // No key: the value has no equal of the referenced key's type (key_as).
+    if (key.empty())
+        return done(db_error{"23503", msg, det});
     if (primary)
     {
         // Locked FOR KEY SHARE, so a concurrent delete of the referenced row waits on this transaction.
@@ -486,6 +551,7 @@ struct checked_row
     std::vector<uint16_t> columns;                   // the foreign key's
     std::vector<type_ref> types;
     std::vector<bool> desc;
+    const zone* tz{nullptr};
 };
 
 // A row's foreign key to check: the referenced key must be found (23503 otherwise).
@@ -509,16 +575,18 @@ txn::deferred_check child_check(std::weak_ptr<txn> wt, const target_table::forei
             if (!decode_all(*row->shape, bytes, r))
                 return false;
             std::vector<datum> kv;
+            std::vector<type_ref> from;
             for (const uint16_t c : row->columns)
             {
                 if (r.null[c])
                     return false;
                 kv.push_back(r.v[c]);
+                from.push_back(row->shape->columns[c]);
             }
             const std::unique_ptr<bool[]> rd(new bool[row->desc.size() + 1]);
             for (size_t i = 0; i < row->desc.size(); ++i)
                 rd[i] = row->desc[i];
-            return key_of(row->types, kv, std::span<const bool>(rd.get(), row->desc.size())) == key;
+            return key_as(from, row->types, kv, std::span<const bool>(rd.get(), row->desc.size()), row->tz) == key;
         };
         probe(t, row->tree, row->key, same, [t, primary, tree, key, msg, det, done](int r, db_error e) {
             if (r < 0)
@@ -538,34 +606,40 @@ struct referencing_rows
     std::function<bool(std::string_view, std::string_view)> pred;
 };
 
-referencing_rows referencing_of(const target_table::referencing& rf, const target_table& t, const table_row& r)
+referencing_rows referencing_of(const target_table::referencing& rf, const target_table& t, const table_row& r,
+                                const zone* tz)
 {
     referencing_rows out;
+    // The key as the child's columns hold it; a value no child column can equal is referenced by no row.
+    auto keep = std::make_shared<arena>();
+    auto vals = std::make_shared<std::vector<datum>>();
     std::vector<type_ref> kt;
-    std::vector<datum> kv;
-    for (const uint16_t c : rf.key)
+    bool found = true;
+    for (size_t i = 0; i < rf.key.size(); ++i)
     {
-        kt.push_back(t.columns[c]);
-        kv.push_back(r.v[c]);
+        const type_ref ct = rf.child->columns[rf.child_columns[i]];
+        datum d{}, kept{};
+        found = found && key_value_as(t.columns[rf.key[i]], ct, r.v[rf.key[i]], *keep, d, tz);
+        copy_value(ct, d, *keep, kept);
+        kt.push_back(ct);
+        vals->push_back(kept);
+    }
+    if (!found)
+    {
+        out.tree = rf.child->tree;
+        out.pred = [](std::string_view, std::string_view) { return false; };
+        return out;
     }
     if (rf.child_index)
     {
         out.tree = rf.child_index;
-        out.prefix = key_of(kt, kv, {});
+        out.prefix = key_of(kt, *vals, {});
         return out;
     }
     // No index over the child's columns: every child row is read and compared.
     out.tree = rf.child->tree;
     auto child = rf.child;
     auto cols = rf.child_columns;
-    auto vals = std::make_shared<std::vector<datum>>();
-    auto keep = std::make_shared<arena>();
-    for (size_t i = 0; i < kv.size(); ++i)
-    {
-        datum d{};
-        copy_value(kt[i], kv[i], *keep, d);
-        vals->push_back(d);
-    }
     out.pred = [child, cols, vals, keep](std::string_view, std::string_view row) {
         table_row cr;
         if (!decode_all(*child, row, cr))
@@ -579,11 +653,14 @@ referencing_rows referencing_of(const target_table::referencing& rf, const targe
 }
 
 txn::deferred_check parent_check(std::weak_ptr<txn> wt, const target_table::referencing& rf, referencing_rows rr,
-                                 std::string relation, std::string detail)
+                                 std::string relation, std::string detail, bool restrict)
 {
-    std::string msg = "update or delete on table \"" + relation + "\" violates foreign key constraint \"" + rf.name +
+    // ri_ReportViolation: RESTRICT names its setting.
+    std::string msg = "update or delete on table \"" + relation + "\" violates " +
+                      (restrict ? "RESTRICT setting of " : "") + "foreign key constraint \"" + rf.name +
                       "\" on table \"" + rf.child->relation + "\"";
-    std::string det = detail + " is still referenced from table \"" + rf.child->relation + "\".";
+    std::string det = detail + (restrict ? " is referenced from table \"" : " is still referenced from table \"") +
+                      rf.child->relation + "\".";
     return [wt, rr, msg, det](std::function<void(db_error)> done) {
         auto t = wt.lock();
         if (!t)
@@ -712,7 +789,7 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
                            const table_row* nw, change_state& cs)
 {
     std::vector<std::string> keys_;
-    if (!co_await child_keys(e, rf, referencing_of(rf, t, old), keys_))
+    if (!co_await child_keys(e, rf, referencing_of(rf, t, old, e.cx.tz), keys_))
         co_return false;
     const fk_action act = nw ? rf.on_update : rf.on_delete;
     const target_table& ct = *rf.child;
@@ -741,8 +818,20 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
             {
                 const uint16_t pc = rf.key[i], cc = rf.child_columns[i];
                 cnew.null[cc] = nw->null[pc];
+                datum d{};
+                if (!cnew.null[cc] && !key_value_as(t.columns[pc], ct.columns[cc], nw->v[pc], cnew.a, d, e.cx.tz))
+                {
+                    const type_oid to = ct.columns[cc].oid;
+                    e.fail(db_error{"22003", to == types::int2   ? std::string("smallint out of range")
+                                             : to == types::int4 ? std::string("integer out of range")
+                                             : to == types::int8 ? std::string("bigint out of range")
+                                                                 : "value out of range for the type of column \"" +
+                                                                       ct.names[cc] + "\" of relation \"" +
+                                                                       ct.relation + "\""});
+                    co_return false;
+                }
                 if (!cnew.null[cc])
-                    copy_value(ct.columns[cc], nw->v[pc], cnew.a, cnew.v[cc]);
+                    copy_value(ct.columns[cc], d, cnew.a, cnew.v[cc]);
             }
         else
         {
@@ -764,6 +853,21 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
                     if (!cnew.null[cc])
                         copy_value(ct.columns[cc], v.values[0], cnew.a, cnew.v[cc]);
                 }
+            // RI_FKey_setdefault: a default equal to the key that went leaves the row referencing it, which the
+            // child's own check would not see as a change.
+            const bool same = act == fk_action::set_default &&
+                              std::all_of(rf.child_columns.begin(), rf.child_columns.end(), [&](uint16_t cc) {
+                                  return !cnew.null[cc] && !cold.null[cc] &&
+                                         compare(ct.columns[cc].oid, cnew.v[cc], cold.v[cc]) == 0;
+                              });
+            if (same)
+            {
+                const std::string kd = key_detail(t, rf.key, old, e.cx.tz, "");
+                e.fail(db_error{"23503", "update or delete on table \"" + t.relation + "\" violates foreign key constraint \"" +
+                                             rf.name + "\" on table \"" + ct.relation + "\"",
+                                kd.substr(0, kd.size() - 1) + " is still referenced from table \"" + ct.relation + "\"."});
+                co_return false;
+            }
         }
         TASK_TRY_EVAL(check_row(ct, cnew, e, cs.cev));
         cnew.key = ct.key.empty() ? cold.key : table_key_of(ct, cnew);
@@ -791,12 +895,25 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
         }
         return false;
     };
+    // A referenced key changes when its image does, as Postgres' ri_KeysEqual sees it: -0 to 0 cascades.
+    const auto image_changed = [&](std::span<const uint16_t> cols) {
+        if (changed(cols))
+            return true;
+        for (const uint16_t c : cols)
+            if (!old->null[c] &&
+                ((t.columns[c].oid == types::float8 && std::signbit(old->v[c].f64) != std::signbit(nw->v[c].f64)) ||
+                 (t.columns[c].oid == types::float4 && std::signbit(old->v[c].f32) != std::signbit(nw->v[c].f32))))
+                return true;
+        return false;
+    };
     const std::weak_ptr<txn> wt = e.t;
-    // This row's foreign keys: the referenced key must exist, at the statement's end or at commit.
+    // This row's foreign keys, at the statement's end or at commit; a row that moved queues its deferred ones again,
+    // since a queued check reads the old key.
+    const bool moved = old && nw && old->key != nw->key;
     if (nw)
         for (const auto& fk : t.foreign_keys)
         {
-            if (!changed(fk.columns))
+            if (!changed(fk.columns) && !(moved && e.t->deferred(fk.name, fk.deferrable, fk.initially_deferred)))
                 continue;
             size_t nulls = 0;
             for (const uint16_t c : fk.columns)
@@ -812,10 +929,14 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 co_return false;
             }
             std::vector<datum> kv;
+            std::vector<type_ref> from;
             for (const uint16_t c : fk.columns)
+            {
                 kv.push_back(nw->v[c]);
+                from.push_back(t.columns[c]);
+            }
             const std::unique_ptr<bool[]> rd = flags(fk.ref_desc);
-            std::string key = key_of(fk.ref_types, kv, std::span<const bool>(rd.get(), fk.ref_desc.size()));
+            std::string key = key_as(from, fk.ref_types, kv, std::span<const bool>(rd.get(), fk.ref_desc.size()), e.cx.tz);
             std::string kd = key_detail(t, fk.columns, *nw, e.cx.tz, "");
             kd.pop_back();
             if (e.t->deferred(fk.name, fk.deferrable, fk.initially_deferred))
@@ -829,31 +950,42 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 row->columns = fk.columns;
                 row->types = fk.ref_types;
                 row->desc = fk.ref_desc;
-                e.t->defer(child_check(wt, fk, std::move(key), t.relation, std::move(kd), std::move(row)), fk.name);
+                row->tz = e.cx.tz;
+                e.t->defer(child_check(wt, fk, std::move(key), t.relation, std::move(kd), std::move(row)), fk.name,
+                           t.tree);
             }
             else
                 cs.at_end.push_back(child_check(wt, fk, std::move(key), t.relation, std::move(kd)));
         }
     // The rows that reference this one: RESTRICT now, NO ACTION at the end, the actions on them.
+    std::vector<const target_table::referencing*> own_actions;
     if (old)
         for (const auto& rf : t.referenced_by)
         {
-            if (nw && !changed(rf.key))
+            if (nw && !image_changed(rf.key))
                 continue;
             const fk_action act = nw ? rf.on_update : rf.on_delete;
             if (act == fk_action::restrict || act == fk_action::no_action)
             {
                 const std::string kd = key_detail(t, rf.key, *old, e.cx.tz, "");
-                auto check = parent_check(wt, rf, referencing_of(rf, t, *old), t.relation, kd.substr(0, kd.size() - 1));
+                auto check = parent_check(wt, rf, referencing_of(rf, t, *old, e.cx.tz), t.relation, kd.substr(0, kd.size() - 1),
+                                          act == fk_action::restrict);
                 if (act == fk_action::restrict)
                 {
                     if (!co_await run_check(e, std::move(check)))
                         co_return false;
                 }
                 else if (e.t->deferred(rf.name, rf.deferrable, rf.initially_deferred))
-                    e.t->defer(std::move(check), rf.name);
+                    e.t->defer(std::move(check), rf.name, t.tree);
                 else
                     cs.at_end.push_back(std::move(check));
+                continue;
+            }
+            // A table's own rows are acted on once this row is written, as Postgres' after trigger does: the row
+            // itself may be one of them.
+            if (rf.child->tree == t.tree)
+            {
+                own_actions.push_back(&rf);
                 continue;
             }
             if (!co_await act_on_children(e, rf, t, *old, nw, cs))
@@ -926,7 +1058,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                     });
                 };
                 if (e.t->deferred(ix.name, true, ix.initially_deferred))
-                    e.t->defer(std::move(check), ix.name);
+                    e.t->defer(std::move(check), ix.name, t.tree);
                 else
                     cs.at_end.push_back(std::move(check));
                 continue;
@@ -1005,6 +1137,9 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 co_return false;
             }
     }
+    for (const auto* rf : own_actions)
+        if (!co_await act_on_children(e, *rf, t, *old, nw, cs))
+            co_return false;
     co_return true;
 }
 
@@ -1077,6 +1212,10 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
     stream child = build(*n.children[0], e, outer);
     const target_table& t = n.table;
     std::vector<evaluator> dev(t.columns.size()), sev(n.set.size()), rev(n.returning.size()), cset;
+    // Row by row defaults (volatile ones of two columns): each column's value per row, kept in row_values.
+    std::vector<std::vector<std::optional<datum>>> dev_rows(t.columns.size());
+    arena row_values;
+    batch one;
     evaluator rcev, cwhere;
     change_state cs;
     batch out;
@@ -1118,9 +1257,48 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
         {
             for (const uint16_t c : n.columns)
                 given[c] = true;
+            // Volatile defaults of two columns (nextval and currval of one sequence) run row by row, each row's in
+            // column order, as Postgres computes a row's defaults.
+            size_t volatile_defaults = 0;
             for (size_t c = 0; c < t.columns.size(); ++c)
-                if (!given[c] && c < n.defaults.size() && n.defaults[c])
-                    SQL_TRY_EVAL(run_program(*n.defaults[c], in, in->rows, outer, e, dev[c]));
+                volatile_defaults += !given[c] && c < n.defaults.size() && n.defaults[c] && n.defaults[c]->volatile_;
+            if (volatile_defaults > 1 && in->rows > 1)
+            {
+                row_values.clear();
+                for (size_t c = 0; c < t.columns.size(); ++c)
+                    if (!given[c] && c < n.defaults.size() && n.defaults[c])
+                        dev_rows[c].assign(in->rows, std::nullopt);
+                for (uint16_t r = 0; r < in->rows; ++r)
+                {
+                    one.reset(in->cols.size());
+                    for (size_t i = 0; i < in->cols.size(); ++i)
+                    {
+                        one.cols[i].type = in->cols[i].type;
+                        one.cols[i].values[0] = in->cols[i].values[r];
+                        one.cols[i].set_null(0, in->cols[i].null(r));
+                    }
+                    one.rows = 1;
+                    for (size_t c = 0; c < t.columns.size(); ++c)
+                        if (!given[c] && c < n.defaults.size() && n.defaults[c])
+                        {
+                            SQL_TRY_EVAL(run_program(*n.defaults[c], &one, 1, outer, e, dev[c]));
+                            const column& d = dev[c].regs[n.defaults[c]->result];
+                            if (!d.null(0))
+                            {
+                                datum kept{};
+                                copy_value(t.columns[c], d.values[0], row_values, kept);
+                                dev_rows[c][r] = kept;
+                            }
+                        }
+                }
+            }
+            else
+            {
+                dev_rows.assign(dev_rows.size(), {});
+                for (size_t c = 0; c < t.columns.size(); ++c)
+                    if (!given[c] && c < n.defaults.size() && n.defaults[c])
+                        SQL_TRY_EVAL(run_program(*n.defaults[c], in, in->rows, outer, e, dev[c]));
+            }
         }
         if (is_update)
             for (size_t k = 0; k < n.set.size(); ++k)
@@ -1142,7 +1320,13 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         copy_value(t.columns[c], in->cols[i].values[r], nr.a, nr.v[c]);
                 }
                 for (size_t c = 0; c < t.columns.size(); ++c)
-                    if (!given[c] && c < n.defaults.size() && n.defaults[c])
+                    if (!given[c] && c < n.defaults.size() && n.defaults[c] && !dev_rows[c].empty())
+                    {
+                        nr.null[c] = !dev_rows[c][r];
+                        if (!nr.null[c])
+                            copy_value(t.columns[c], *dev_rows[c][r], nr.a, nr.v[c]);
+                    }
+                    else if (!given[c] && c < n.defaults.size() && n.defaults[c])
                     {
                         const column& d = dev[c].regs[n.defaults[c]->result];
                         nr.null[c] = d.null(r);

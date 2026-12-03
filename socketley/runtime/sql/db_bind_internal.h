@@ -85,6 +85,8 @@ public:
     bool call_of(std::string_view name, std::vector<bound::expr_ptr> args, ast::loc_t loc, bound::expr_ptr& out);
     // A regclass literal's relation name made its OID's digits; false with 42P01.
     bool regclass_oid(std::string& text, ast::loc_t loc);
+    // An array literal of a reg type with each element made its OID; other arrays as they are.
+    bool reg_array(std::string& text, type_oid element, ast::loc_t loc);
     // A type's name as regtype, made its OID as Postgres' regtypein makes it; 42704 for a name that is no type.
     bool regtype_oid(std::string& text, ast::loc_t loc);
     // regprocin and regprocedurein: a function's name, or its signature, made its OID.

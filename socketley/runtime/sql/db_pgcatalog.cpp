@@ -506,7 +506,9 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
     }
     if (c.deferrable)
         s += c.initially_deferred ? " DEFERRABLE INITIALLY DEFERRED" : " DEFERRABLE";
-    if (!c.validated)
+    if (!c.enforced)
+        s += " NOT ENFORCED";
+    else if (!c.validated)
         s += " NOT VALID";
     return s;
 }
@@ -1483,7 +1485,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                                                           : 'n';
                 const bool fk = c.k == constraint_desc::kind::foreign;
                 out.push_back({n(c.id), t(c.name), n(r->schema), ch(type), b(c.deferrable), b(c.initially_deferred),
-                               b(true), b(c.validated), n(r->id), n(0), n(c.index), n(0), n(fk ? c.ref_relation : 0),
+                               b(c.enforced), b(c.validated), n(r->id), n(0), n(c.index), n(0), n(fk ? c.ref_relation : 0),
                                fk ? ch(fk_char(c.on_update)) : t(" "), fk ? ch(fk_char(c.on_delete)) : t(" "),
                                fk ? t(c.match_full ? "f" : "s") : t(" "), b(true), n(0),
                                b(c.k != constraint_desc::kind::check && c.k != constraint_desc::kind::not_null), b(false),
@@ -1799,8 +1801,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                        : c.k == constraint_desc::kind::foreign ? "FOREIGN KEY"
                                                                                : "CHECK";
                     out.push_back({t(db), t(sch), t(c.name), t(db), t(sch), t(r->name), t(type),
-                                   t(c.deferrable ? "YES" : "NO"), t(c.initially_deferred ? "YES" : "NO"), t("YES"),
-                                   c.k == constraint_desc::kind::unique ? t("YES") : null});
+                                   t(c.deferrable ? "YES" : "NO"), t(c.initially_deferred ? "YES" : "NO"),
+                                   t(c.enforced ? "YES" : "NO"), c.k == constraint_desc::kind::unique ? t("YES") : null});
                     continue;
                 }
                 if (c.k == constraint_desc::kind::check || c.k == constraint_desc::kind::not_null)

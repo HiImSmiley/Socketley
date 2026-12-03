@@ -2616,8 +2616,10 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 {
                     if (!n.defaults[c])
                     {
-                        out.cols[c].set_null(o, true);
-                        continue;
+                        db_error x = where("unexpected default marker in COPY data", nullptr, rd.raw());
+                        x.detail = "Column \"" + n.names[c] + "\" has no default value.";
+                        e.fail(std::move(x));
+                        SQL_FAIL();
                     }
                     SQL_TRY_EVAL(run_program(*n.defaults[c], &none, 1, outer, e, dev));
                     const column& v = dev.regs[n.defaults[c]->result];
@@ -2626,13 +2628,17 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                         copy_value(n.out[c], v.values[0], out.values, out.cols[c].values[o]);
                     continue;
                 }
-                if (!f)
+                // A NOT NULL domain's input function refuses a NULL, softly under ON_ERROR IGNORE (domain_in).
+                const bool null_refused = !f && c < n.domain_not_null.size() && !n.domain_not_null[c].empty();
+                if (!f && !null_refused)
                 {
                     out.cols[c].set_null(o, true);
                     continue;
                 }
                 datum d{};
-                if (!from_text(n.out[c], *f, out.values, d, err, e.cx.tz))
+                if (null_refused)
+                    err = db_error{"23502", "domain " + n.domain_not_null[c] + " does not allow null values"};
+                if (null_refused || !from_text(n.out[c], *f, out.values, d, err, e.cx.tz))
                 {
                     if (n.options.on_error_ignore)
                     {
@@ -2642,7 +2648,8 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                         {
                             db_error note{"00000", "skipping row due to data type incompatibility at line " +
                                                        std::to_string(rd.line()) + " for column \"" + n.names[c] +
-                                                       "\": \"" + copy_printout(*f) + "\""};
+                                                       "\": " + (f ? "\"" + copy_printout(*f) + "\""
+                                                                    : std::string("null input"))};
                             note.context = "COPY " + n.relation;
                             e.cx.host->notice(note);
                         }
@@ -2659,7 +2666,10 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                         skip = true;
                         break;
                     }
-                    db_error x = where(std::move(err.message), &n.names[c], *f);
+                    db_error x = where(std::move(err.message), &n.names[c], f ? std::string_view(*f) : "");
+                    if (!f)
+                        x.context = "COPY " + n.relation + ", line " + std::to_string(rd.line()) + ", column " +
+                                    n.names[c] + ": null input";
                     x.sqlstate = err.sqlstate;
                     x.detail = std::move(err.detail);
                     x.hint = std::move(err.hint);

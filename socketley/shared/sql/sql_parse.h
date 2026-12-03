@@ -583,6 +583,7 @@ struct constraint
     sequence_options identity;
     qname collation;
     bool deferrable{false}, initially_deferred{false}, not_valid{false}, not_enforced{false};
+    loc_t enforced_loc{0};        // where NOT ENFORCED was written, for its refusal
     std::vector<option> with;     // WITH (fillfactor = 70) of an index constraint
     std::string tablespace;
     std::string using_index;      // PRIMARY KEY / UNIQUE USING INDEX name
@@ -698,6 +699,9 @@ struct alter_table_cmd
     qname target;              // ATTACH PARTITION, INHERIT, SET SCHEMA
     role_spec owner;           // OWNER TO
     std::string text;          // what a command keeps as written (a partition bound, a replica identity)
+    // ALTER CONSTRAINT: which clauses were written, as alter_attr bits.
+    unsigned attrs{0};
+    enum alter_attr : unsigned { deferrability = 1, enforceability = 2, not_valid = 4, inheritability = 8 };
 };
 
 struct alter_table_statement final : statement

@@ -849,6 +849,7 @@ db_error txn::rollback_to(std::string_view name)
     m_layers[i].rows.clear();
     m_layers[i].created.clear();
     m_layers[i].dropped.clear();
+    m_layers[i].deferred.clear();
     m_layers[i].bytes = 0;
     m_mgr.m_locks.release_from_level(m_session, static_cast<uint32_t>(i));
     m_state = state::active;
@@ -856,9 +857,18 @@ db_error txn::rollback_to(std::string_view name)
     return {};
 }
 
-void txn::defer(deferred_check check, std::string constraint)
+void txn::defer(deferred_check check, std::string constraint, tree_id table)
 {
-    m_layers.back().deferred.emplace_back(std::move(constraint), std::move(check));
+    m_layers.back().deferred.push_back({std::move(constraint), table, std::move(check)});
+}
+
+bool txn::pending_on(tree_id table) const
+{
+    for (const layer& l : m_layers)
+        for (const auto& p : l.deferred)
+            if (p.table == table)
+                return true;
+    return false;
 }
 
 bool txn::deferred(std::string_view constraint, bool deferrable, bool initially_deferred) const
@@ -889,8 +899,8 @@ void txn::set_constraints(std::vector<std::string> names, bool deferred, std::fu
         auto keep = l.deferred.begin();
         for (auto it = l.deferred.begin(); it != l.deferred.end(); ++it)
         {
-            if (names.empty() || std::find(names.begin(), names.end(), it->first) != names.end())
-                now.push_back(std::move(it->second));
+            if (names.empty() || std::find(names.begin(), names.end(), it->constraint) != names.end())
+                now.push_back(std::move(it->check));
             else
                 *keep++ = std::move(*it);
         }
@@ -1028,7 +1038,7 @@ void txn::commit(std::function<void(db_error, uint64_t)> done)
     std::vector<deferred_check> checks;
     for (layer& l : m_layers)
         for (auto& c : l.deferred)
-            checks.push_back(std::move(c.second));
+            checks.push_back(std::move(c.check));
     for (layer& l : m_layers)
         l.deferred.clear();
     if (checks.empty())

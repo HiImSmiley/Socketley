@@ -285,6 +285,8 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
             if ((to.oid == types::regproc || to.oid == types::regprocedure) && !k.null &&
                 !regproc_oid(k.text, to.oid == types::regprocedure, loc))
                 return false;
+            if (const type_info* ti = type_of(to.oid); ti && ti->element && !k.null && !reg_array(k.text, ti->element, e->loc ? e->loc : loc))
+                return false;
         }
         e->type = to;
         return true;
@@ -406,6 +408,60 @@ bool binder::regnamespace_oid(std::string& text, ast::loc_t loc)
     if (!s)
         return fail("3F000", "schema \"" + name + "\" does not exist", loc);
     text = std::to_string(s->id);
+    return true;
+}
+
+// A one-dimensional array literal of a reg type: each element's name made its OID, as the element's in function
+// reads it when array_in calls it.
+bool binder::reg_array(std::string& text, type_oid element, ast::loc_t loc)
+{
+    if (element != types::regclass && element != types::regtype && element != types::regnamespace &&
+        element != types::regproc && element != types::regprocedure)
+        return true;
+    const size_t a = text.find_first_not_of(" \t\n"), b = text.find_last_not_of(" \t\n");
+    if (a == std::string::npos || text[a] != '{' || text[b] != '}' || b == a + 1)
+        return true;
+    // The elements as array_in splits them; anything it would refuse is left for it to refuse.
+    std::vector<std::pair<std::string, bool>> items(1);
+    bool quoted = false;
+    for (size_t i = a + 1; i < b; ++i)
+    {
+        const char c = text[i];
+        if (c == '\\' && i + 1 < b)
+            items.back().first += text[++i];
+        else if (c == '"')
+        {
+            quoted = !quoted;
+            items.back().second = true;
+        }
+        else if (c == ',' && !quoted)
+            items.emplace_back();
+        else if (c == '{' && !quoted)
+            return true;
+        else if (quoted || (c != ' ' && c != '\t' && c != '\n'))
+            items.back().first += c;
+    }
+    std::string out = "{";
+    for (auto& [item, was_quoted] : items)
+    {
+        if (out.size() > 1)
+            out += ',';
+        if (!was_quoted && item.empty())
+            return true;
+        if (!was_quoted && (item == "NULL" || item == "null"))
+        {
+            out += "NULL";
+            continue;
+        }
+        const bool ok = element == types::regclass       ? regclass_oid(item, loc)
+                        : element == types::regtype      ? regtype_oid(item, loc)
+                        : element == types::regnamespace ? regnamespace_oid(item, loc)
+                                                         : regproc_oid(item, element == types::regprocedure, loc);
+        if (!ok)
+            return false;
+        out += item;
+    }
+    text = out + "}";
     return true;
 }
 
@@ -826,6 +882,8 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                     return fail("42702", "column reference \"" + col + "\" is ambiguous", c.loc);
                 at = v.rte;
             }
+            if (at >= 0 && col == "ctid" && p == place::check)
+                return fail("42P10", "system column \"ctid\" reference in check constraint is invalid", c.loc);
             if (at >= 0)
             {
                 range_entry& r = s->q->rtable[static_cast<size_t>(at)];

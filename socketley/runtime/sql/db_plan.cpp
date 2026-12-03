@@ -2617,19 +2617,25 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     if (!index_targets(r, t) || !generated_targets(r, t) || !domain_targets(r, t))
         return false;
     const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
+    // The table's checks in the order of their names, as ExecConstraints meets them; NOT ENFORCED ones never run.
+    std::vector<const constraint_desc*> checks;
+    for (const constraint_desc& c : r.constraints)
+        if (c.k == constraint_desc::kind::check && c.check_sql && c.enforced)
+            checks.push_back(&c);
+    std::sort(checks.begin(), checks.end(),
+              [](const constraint_desc* a, const constraint_desc* b) { return a->name < b->name; });
+    for (const constraint_desc* c : checks)
+    {
+        bound::expr_ptr e;
+        target_table::check ck;
+        if (!bind_text(*c->check_sql, r, type_ref{types::bool_, -1}, e) || !compile(*e, row, ck.expr))
+            return false;
+        ck.name = c->name;
+        t.checks.push_back(std::move(ck));
+    }
     for (const constraint_desc& c : r.constraints)
     {
-        if (c.k == constraint_desc::kind::check && c.check_sql)
-        {
-            bound::expr_ptr e;
-            target_table::check ck;
-            if (!bind_text(*c.check_sql, r, type_ref{types::bool_, -1}, e) || !compile(*e, row, ck.expr))
-                return false;
-            ck.name = c.name;
-            t.checks.push_back(std::move(ck));
-            continue;
-        }
-        if (c.k != constraint_desc::kind::foreign || !cat || r.triggers_disabled)
+        if (c.k != constraint_desc::kind::foreign || !c.enforced || !cat || r.triggers_disabled)
             continue;
         const relation_desc* ref = cat->relation(c.ref_relation);
         if (!ref)
@@ -2667,7 +2673,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     for (const relation_desc* child : cat->referencing(r.id))
         for (const constraint_desc& c : child->constraints)
         {
-            if (c.k != constraint_desc::kind::foreign || c.ref_relation != r.id || r.triggers_disabled)
+            if (c.k != constraint_desc::kind::foreign || !c.enforced || c.ref_relation != r.id || r.triggers_disabled)
                 continue;
             target_table::referencing rf;
             rf.name = c.name;
@@ -3004,6 +3010,8 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
         src->out.push_back(c.type);
         src->names.push_back(c.name);
         row.cols[{0, static_cast<uint16_t>(cols[i] + 1)}] = static_cast<uint16_t>(i);
+        const domain_desc* d = c.domain && m_o.bind && m_o.bind->catalog ? m_o.bind->catalog->domain(c.domain) : nullptr;
+        src->domain_not_null.push_back(d && d->not_null ? d->name : std::string());
     }
     // FORCE_NOT_NULL and FORCE_NULL name columns of the data, as Postgres checks them.
     const auto per_column = [&](const std::vector<std::string>& names, std::vector<bool>& into, const char* what,

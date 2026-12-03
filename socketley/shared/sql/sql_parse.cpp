@@ -3788,8 +3788,12 @@ private:
             c.not_valid = true;
         else if (accept2("no", "inherit"))
             c.no_inherit = true;
-        else if (accept2("not", "enforced"))
+        else if (kw("not") && kw("enforced", 1))
+        {
+            c.enforced_loc = here();
+            accept2("not", "enforced");
             c.not_enforced = true;
+        }
         else if (accept("enforced"))
             c.not_enforced = false;
         else
@@ -3798,25 +3802,30 @@ private:
     }
 
     // A run of constraint attributes, refused where two contradict each other as Postgres' grammar refuses them.
-    void constraint_attrs(constraint& c, bool& any)
+    void constraint_attrs(constraint& c, bool& any, unsigned* written = nullptr)
     {
         const loc_t start = here();
         unsigned seen = 0;
         for (;;)
         {
+            const loc_t at_attr = here();
             unsigned bit = kw("deferrable") ? 1u
                          : kw("not") && kw("deferrable", 1) ? 2u
                          : kw("initially") && kw("deferred", 1) ? 4u
                          : kw("initially") && kw("immediate", 1) ? 8u
                          : kw("not") && kw("enforced", 1) ? 64u
                          : kw("enforced") ? 128u
+                         : kw("not") && kw("valid", 1) ? 16u
+                         : kw("no") && kw("inherit", 1) ? 32u
                                           : 0u;
             if (!constraint_attr(c))
                 return;
             any = true;
             seen |= bit;
+            if (written)
+                *written |= (bit & 15u ? 1u : 0u) | (bit & 192u ? 2u : 0u) | (bit & 16u ? 4u : 0u) | (bit & 32u ? 8u : 0u);
             if ((seen & 3u) == 3u || (seen & 12u) == 12u || (seen & 192u) == 192u)
-                fail(start, "conflicting constraint properties");
+                fail(at_attr, "conflicting constraint properties");
             if ((seen & 6u) == 6u)
                 fail(start, "constraint declared INITIALLY DEFERRED must be DEFERRABLE");
             if ((seen & 4u) && !(seen & 2u))
@@ -3869,7 +3878,9 @@ private:
             if (at(tk::lparen) && (a == constraint::action::set_null || a == constraint::action::set_default))
             {
                 if (!del)
-                    fail(here(), "a column list with SET NULL or SET DEFAULT is only supported for ON DELETE actions", "0A000");
+                    fail(at0, std::string("a column list with ") +
+                                     (a == constraint::action::set_null ? "SET NULL" : "SET DEFAULT") +
+                                     " is only supported for ON DELETE actions", "0A000");
                 c.on_delete_columns = paren_names();
             }
             (del ? c.on_delete : c.on_update) = a;
@@ -3940,6 +3951,20 @@ private:
 
     void column_constraints(column_def& col)
     {
+        size_t deferrability_at = SIZE_MAX;   // the constraint a DEFERRABLE or NOT DEFERRABLE was written for
+        // transformConstraintAttrs: each kind of attribute once per constraint.
+        size_t seen_at = SIZE_MAX;
+        unsigned seen = 0;
+        const auto once = [&](unsigned bit, const char* message) {
+            if (seen_at != col.constraints.size() - 1)
+            {
+                seen_at = col.constraints.size() - 1;
+                seen = 0;
+            }
+            if (seen & bit)
+                fail(here(), message);
+            seen |= bit;
+        };
         for (;;)
         {
             constraint c;
@@ -3992,7 +4017,8 @@ private:
             {
                 if (col.constraints.empty() || (col.constraints.back().t != constraint::type::check &&
                                                 col.constraints.back().t != constraint::type::foreign_key))
-                    fail(here(), "misplaced ENFORCED clause");
+                    fail(here(), kw("not") ? "misplaced NOT ENFORCED clause" : "misplaced ENFORCED clause");
+                once(4u, "multiple ENFORCED/NOT ENFORCED clauses not allowed");
                 constraint_attr(col.constraints.back());
                 continue;
             }
@@ -4009,7 +4035,20 @@ private:
                 if (last.t != constraint::type::foreign_key && last.t != constraint::type::unique &&
                     last.t != constraint::type::primary_key)
                     fail(at0, what);
+                const bool deferred = kw("initially") && kw("deferred", 1);
+                if (kw("initially"))
+                    once(2u, "multiple INITIALLY IMMEDIATE/DEFERRED clauses not allowed");
+                else
+                {
+                    once(1u, "multiple DEFERRABLE/NOT DEFERRABLE clauses not allowed");
+                    deferrability_at = col.constraints.size() - 1;
+                }
                 constraint_attr(last);
+                // transformConstraintAttrs: INITIALLY DEFERRED alone makes the constraint DEFERRABLE.
+                if (deferred && deferrability_at != col.constraints.size() - 1)
+                    last.deferrable = true;
+                else if (deferred && !last.deferrable)
+                    fail(at0, "constraint declared INITIALLY DEFERRED must be DEFERRABLE");
                 continue;
             }
             else if (named)
@@ -4599,9 +4638,13 @@ private:
                 bool any = false;
                 for (;;)
                 {
-                    constraint_attrs(c.con, any);
+                    const loc_t at = here();
+                    constraint_attrs(c.con, any, &c.attrs);
+                    if (c.attrs & alter_table_cmd::not_valid)
+                        fail(at, "constraints cannot be altered to be NOT VALID");
                     if (!accept("inherit"))
                         break;
+                    c.attrs |= alter_table_cmd::inheritability;
                     any = true;
                 }
                 if (!any)
@@ -5656,6 +5699,8 @@ private:
             s->object = "constraint";
             s->constraint = col_id();
             expect("on");
+            if (accept("domain"))
+                s->object = "domain constraint";
         }
         else if (at(tk::word) && std::find(std::begin(plain), std::end(plain), v()) != std::end(plain))
         {

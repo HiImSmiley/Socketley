@@ -8,6 +8,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <map>
+#include <optional>
 #include <set>
 
 #include "db_bind_internal.h"
@@ -94,12 +95,25 @@ private:
     void sync_not_null(relation_desc& r);
     // A NOT NULL that names its constraint, or adds it NOT VALID: kept until the table is put.  42601 for two names.
     bool wish_not_null(const relation_desc& r, int16_t attnum, const std::string& name, bool not_valid);
+    // Whether a constraint of r, or a NOT NULL waiting to be named, has the name; `except` a column's own not-null.
+    bool constraint_named(const relation_desc& r, const std::string& name, int16_t except = 0) const;
+    // A table being created: whether the not-null declarations of a column so far say NO INHERIT (-1: none yet).
+    bool wish_inherit(const relation_desc& r, int16_t attnum, bool no_inherit, bool table_level);
+    // CheckTableNotInUse: 55006 while a change of the table queued a check that waits for the commit.
+    bool not_in_use(const relation_desc& r, std::string_view what)
+    {
+        return !m_env.pending_events(r.tree) ||
+               fail("55006", "cannot " + std::string(what) + " \"" + r.name + "\" because it has pending trigger events");
+    }
     struct nn_wish
     {
         std::string name;
         bool not_valid{false};
+        int8_t no_inherit{-1};
     };
     std::map<std::pair<oid, int16_t>, nn_wish> m_nn_wishes;
+    std::set<oid> m_dropping;   // DROP TABLE's named tables
+
 
     // ── names ───────────────────────────────────────────────────────────────
     // Where a new object goes: its schema's name, or the first schema of the search path that exists.
@@ -210,7 +224,8 @@ private:
                     std::vector<ast::constraint>& table_constraints, like_rest& rest);
     // A DEFAULT binds as Postgres binds it at CREATE, over `e` as written when there is one.
     bool check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e);
-    std::vector<int16_t> attnums(const relation_desc& r, const std::vector<std::string>& names, ast::loc_t loc, bool& ok);
+    std::vector<int16_t> attnums(const relation_desc& r, const std::vector<std::string>& names, ast::loc_t loc, bool& ok,
+                                 const char* missing = "named in key");
     // Drops a relation and, with `cascade`, what depends on it; without it 2BP01 for the first dependent.
     bool drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gone);
     // The views whose query no longer binds once `gone` are gone.
@@ -359,6 +374,20 @@ bool ddl::name_taken(oid schema, std::string_view name) const
 namespace
 {
 
+// The btree operator family of a type's default opclass, where its cross-type equalities live: integer_ops,
+// float_ops, datetime_ops, text_ops (varchar's too); any other type is a family of its own.
+type_oid btree_family(type_oid t)
+{
+    switch (t)
+    {
+    case types::int2: case types::int4: case types::int8: return types::int8;
+    case types::float4: case types::float8: return types::float8;
+    case types::date: case types::timestamp: case types::timestamptz: return types::timestamptz;
+    case types::text: case types::varchar: case types::name: return types::text;
+    default: return t;
+    }
+}
+
 // The first `n` bytes of `s`, less any UTF-8 character cut in two (pg_mbcliplen).
 std::string clip(const std::string& s, size_t n)
 {
@@ -425,7 +454,7 @@ bool ddl::owner(const relation_desc& r)
 }
 
 std::vector<int16_t> ddl::attnums(const relation_desc& r, const std::vector<std::string>& names, ast::loc_t loc,
-                                  bool& ok)
+                                  bool& ok, const char* missing)
 {
     std::vector<int16_t> out;
     ok = true;
@@ -434,7 +463,7 @@ std::vector<int16_t> ddl::attnums(const relation_desc& r, const std::vector<std:
         const column_desc* c = r.column(n);
         if (!c)
         {
-            ok = fail("42703", "column \"" + n + "\" named in key does not exist", loc);
+            ok = fail("42703", "column \"" + n + "\" " + missing + " does not exist", loc);
             return out;
         }
         out.push_back(c->attnum);
@@ -745,6 +774,20 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
         return false;
     if (const domain_desc* d = c.domain ? m_cur->domain(c.domain) : nullptr)
         c.collation = d->collation;
+    // transformColumnDefinition: a column's NOT NULL, PRIMARY KEY, identity and serial agree on NO INHERIT.
+    std::optional<bool> no_inherit;
+    if (serial)
+        no_inherit = false;
+    for (const ast::constraint& k : cd.constraints)
+        if (k.t == ast::constraint::type::not_null || k.t == ast::constraint::type::primary_key ||
+            k.t == ast::constraint::type::identity)
+        {
+            const bool v = k.t == ast::constraint::type::not_null && k.no_inherit;
+            if (no_inherit && *no_inherit != v)
+                return fail("42601", "conflicting NO INHERIT declarations for not-null constraints on column \"" + c.name +
+                                         "\"");
+            no_inherit = v;
+        }
     for (const ast::constraint& k : cd.constraints)
     {
         switch (k.t)
@@ -790,6 +833,8 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
             t.deferrable = k.deferrable;
             t.initially_deferred = k.initially_deferred;
             t.not_valid = k.not_valid;
+            t.not_enforced = k.not_enforced;
+            t.enforced_loc = k.enforced_loc;
             table_constraints.push_back(std::move(t));
         }
         }
@@ -859,6 +904,8 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
         if (c.generated_sql)
             m_out.column_fills.push_back({r.id, c.name});
     }
+    if (no_inherit && !existing)
+        m_nn_wishes[{r.id, c.attnum}].no_inherit = *no_inherit;
     r.columns.push_back(std::move(c));
     return true;
 }
@@ -874,6 +921,9 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         const bool pk = c.t == ast::constraint::type::primary_key;
         if (pk && r.primary())
             return fail("42P16", "multiple primary keys for table \"" + r.name + "\" are not allowed", c.loc);
+        if (c.not_enforced)
+            return fail("42601", std::string(pk ? "PRIMARY KEY" : "UNIQUE") + " constraints cannot be marked NOT ENFORCED",
+                        c.enforced_loc ? c.enforced_loc : c.loc);
         if (!c.using_index.empty())
             return fail("0A000", "USING INDEX is not supported yet", c.loc);
         index_desc x;
@@ -897,6 +947,8 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         if (name_taken(r.schema, x.name) ||
             std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.name == x.name; }))
             return fail("42P07", "relation \"" + x.name + "\" already exists", c.loc);
+        if (constraint_named(r, x.name))
+            return fail("42710", "constraint \"" + x.name + "\" for relation \"" + r.name + "\" already exists");
         if (pk && existing)
         {
             // The rows are kept by the new key in a tree of their own; the indexes, whose entries end with the
@@ -921,7 +973,11 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             r.hidden_key = false;
             r.rowid_state = 0;
             for (const int16_t a : x.columns)
+            {
+                if (!existing && !wish_inherit(r, a, false, true))
+                    return false;
                 r.columns[static_cast<size_t>(a - 1)].not_null = true;
+            }
             r.indexes.insert(r.indexes.begin(), x);
         }
         else
@@ -949,20 +1005,19 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         d.id = m_env.new_oid();
         d.k = constraint_desc::kind::check;
         d.check_sql = ast::to_sql(*c.e);
-        const std::string col = c.columns.size() == 1 ? c.columns[0] : std::string();
         d.name = c.name;
-        if (d.name.empty())
+        if (!d.name.empty() && constraint_named(r, d.name))
         {
-            // Postgres numbers a check's default name past those the table has.
-            d.name = object_name(r.name, col, "check");
-            for (int n = 1; std::any_of(r.constraints.begin(), r.constraints.end(),
-                                        [&](const constraint_desc& x) { return x.name == d.name; });
-                 ++n)
-                d.name = object_name(r.name, col, "check" + std::to_string(n));
+            // CREATE TABLE's two checks of a name meet in AddRelationNewConstraints, any other pair in the catalog.
+            const bool both_checks = !existing && std::any_of(r.constraints.begin(), r.constraints.end(),
+                                                              [&](const constraint_desc& x) {
+                                                                  return x.name == d.name &&
+                                                                         x.k == constraint_desc::kind::check;
+                                                              });
+            return fail("42710", both_checks ? "check constraint \"" + d.name + "\" already exists"
+                                             : "constraint \"" + d.name + "\" for relation \"" + r.name +
+                                                   "\" already exists");
         }
-        else if (std::any_of(r.constraints.begin(), r.constraints.end(),
-                             [&](const constraint_desc& x) { return x.name == d.name; }))
-            return fail("42710", "constraint \"" + d.name + "\" for relation \"" + r.name + "\" already exists", c.loc);
         auto rel = std::make_shared<relation_desc>(r);
         bound::expr_ptr e;
         bind_error be;
@@ -981,9 +1036,20 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             detail::each_child(x, reads);
         };
         reads(*e);
-        d.validated = !c.not_valid;
+        if (d.name.empty())
+        {
+            // AddRelationNewConstraints: the column's name when the check reads exactly one, numbered past the names
+            // the table has.
+            const std::string col = d.columns.size() == 1
+                                        ? r.columns[static_cast<size_t>(d.columns[0] - 1)].name : std::string();
+            d.name = object_name(r.name, col, "check");
+            for (int n = 1; constraint_named(r, d.name); ++n)
+                d.name = object_name(r.name, col, "check" + std::to_string(n));
+        }
+        d.enforced = !c.not_enforced;
+        d.validated = !c.not_valid && d.enforced;
         r.constraints.push_back(d);
-        if (existing && !c.not_valid)
+        if (existing && d.validated)
             m_out.validations.push_back({nullptr, ddl_effect::validation::kind::check, d.name});
         return true;
     }
@@ -992,7 +1058,13 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         constraint_desc d;
         d.id = m_env.new_oid();
         d.k = constraint_desc::kind::foreign;
-        d.columns = attnums(r, c.columns, c.loc, ok);
+        if (!c.name.empty() && constraint_named(r, c.name))
+            return fail("42710", "constraint \"" + c.name + "\" for relation \"" + r.name + "\" already exists");
+        for (const auto* names : {&c.columns, &c.ref_columns})
+            for (const std::string& n : *names)
+                if (n == "ctid" || n == "tableoid" || n == "xmin" || n == "xmax" || n == "cmin" || n == "cmax")
+                    return fail("0A000", "system columns cannot be used in foreign keys");
+        d.columns = attnums(r, c.columns, 0, ok, "referenced in foreign key constraint");
         if (!ok)
             return false;
         // The referenced table: this one when its name finds it, which an unqualified name does when this table's
@@ -1047,7 +1119,7 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         }
         else
         {
-            d.ref_columns = attnums(*ref, c.ref_columns, c.loc, ok);
+            d.ref_columns = attnums(*ref, c.ref_columns, 0, ok, "referenced in foreign key constraint");
             if (!ok)
                 return false;
         }
@@ -1060,15 +1132,31 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         if (!keyed)
             return fail("42830", "there is no unique constraint matching given keys for referenced table \"" +
                                      ref->name + "\"", c.loc);
-        // The columns must compare with an equality operator, as Postgres' ri_triggers need.
+        std::string cols;
+        for (const std::string& n : c.columns)
+            cols += (cols.empty() ? "" : "_") + n;
+        d.name = !c.name.empty() ? c.name : object_name(r.name, cols, "fkey");
+        for (int n = 1; c.name.empty() && constraint_named(r, d.name); ++n)
+            d.name = object_name(r.name, cols, "fkey" + std::to_string(n));
+        // ATAddForeignKeyConstraint: the referenced key's btree family compares the two types, or the referencing
+        // one is implicitly cast to the referenced one; and the engine must have the equality it probes with.
         for (size_t i = 0; i < d.columns.size(); ++i)
         {
-            const type_ref a = r.columns[static_cast<size_t>(d.columns[i] - 1)].type;
-            const type_ref b = ref->columns[static_cast<size_t>(d.ref_columns[i] - 1)].type;
+            const column_desc& fc = r.columns[static_cast<size_t>(d.columns[i] - 1)];
+            const column_desc& pc = ref->columns[static_cast<size_t>(d.ref_columns[i] - 1)];
             resolved res;
             db_error e;
-            if (!resolve_operator("=", a.oid, b.oid, res, e))
-                return fail("42804", "foreign key constraint cannot be implemented", c.loc);
+            if (!(btree_family(fc.type.oid) == btree_family(pc.type.oid) ||
+                  can_coerce(fc.type.oid, pc.type.oid, cast_context::implicit)) ||
+                !resolve_operator("=", fc.type.oid, pc.type.oid, res, e))
+            {
+                fail("42804", "foreign key constraint \"" + d.name + "\" cannot be implemented");
+                m_err.detail = "Key columns \"" + fc.name + "\" of the referencing table and \"" + pc.name +
+                               "\" of the referenced table are of incompatible types: " +
+                               format_type(fc.type.oid, -1) + " and " +
+                               format_type(pc.type.oid, -1) + ".";
+                return false;
+            }
         }
         const auto action = [](ast::constraint::action a) {
             return a == ast::constraint::action::restrict    ? fk_action::restrict
@@ -1084,7 +1172,8 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             return fail("0A000", "MATCH PARTIAL not yet implemented", c.loc);
         d.deferrable = c.deferrable;
         d.initially_deferred = c.initially_deferred;
-        d.validated = !c.not_valid;
+        d.enforced = !c.not_enforced;
+        d.validated = !c.not_valid && d.enforced;
         d.ref_relation = ref == &r ? r.id : ref->id;
         // A foreign key reads the table it references: REFERENCES on it, unless it is this table.
         if (ref != &r)
@@ -1093,16 +1182,8 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             if (!check_relation_rights(m_cx, *ref, acl::references, re))
                 return fail(re.sqlstate, re.message, c.loc);
         }
-        std::string cols;
-        for (const std::string& n : c.columns)
-            cols += (cols.empty() ? "" : "_") + n;
-        d.name = !c.name.empty() ? c.name : object_name(r.name, cols, "fkey");
-        for (int n = 1; c.name.empty() && std::any_of(r.constraints.begin(), r.constraints.end(),
-                                                      [&](const constraint_desc& x) { return x.name == d.name; });
-             ++n)
-            d.name = object_name(r.name, cols, "fkey" + std::to_string(n));
         r.constraints.push_back(d);
-        if (existing && !c.not_valid)
+        if (existing && d.validated)
             m_out.validations.push_back({nullptr, ddl_effect::validation::kind::foreign, d.name});
         return true;
     }
@@ -1135,6 +1216,8 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             if (!c.name.empty() &&
                 std::any_of(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& k) { return k.name == c.name; }))
                 return fail("42710", "constraint \"" + c.name + "\" for relation \"" + r.name + "\" already exists");
+            if (!existing && !wish_inherit(r, a, c.no_inherit, true))
+                return false;
             if (!wish_not_null(r, a, c.name, existing && c.not_valid))
                 return false;
             if (existing && !col.not_null && !c.not_valid)
@@ -1148,8 +1231,22 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
     }
 }
 
+bool ddl::constraint_named(const relation_desc& r, const std::string& name, int16_t except) const
+{
+    for (const constraint_desc& k : r.constraints)
+        if (k.name == name && !(except && k.k == constraint_desc::kind::not_null && !k.columns.empty() &&
+                                k.columns[0] == except))
+            return true;
+    for (const auto& [key, w] : m_nn_wishes)
+        if (key.first == r.id && key.second != except && w.name == name)
+            return true;
+    return false;
+}
+
 bool ddl::wish_not_null(const relation_desc& r, int16_t attnum, const std::string& name, bool not_valid)
 {
+    if (!name.empty() && constraint_named(r, name, attnum))
+        return fail("42710", "constraint \"" + name + "\" for relation \"" + r.name + "\" already exists");
     nn_wish& w = m_nn_wishes[{r.id, attnum}];
     if (!name.empty())
     {
@@ -1158,6 +1255,17 @@ bool ddl::wish_not_null(const relation_desc& r, int16_t attnum, const std::strin
         w.name = name;
     }
     w.not_valid = w.not_valid || not_valid;
+    return true;
+}
+
+bool ddl::wish_inherit(const relation_desc& r, int16_t attnum, bool no_inherit, bool table_level)
+{
+    nn_wish& w = m_nn_wishes[{r.id, attnum}];
+    if (w.no_inherit >= 0 && w.no_inherit != no_inherit)
+        return fail("42601", std::string(table_level ? "conflicting NO INHERIT declaration for not-null constraint"
+                                                     : "conflicting NO INHERIT declarations for not-null constraints") +
+                                 " on column \"" + r.columns[static_cast<size_t>(attnum - 1)].name + "\"");
+    w.no_inherit = no_inherit;
     return true;
 }
 
@@ -1294,12 +1402,18 @@ bool ddl::like_table(relation_desc& r, const ast::qname& src, const std::string&
     for (const index_desc& x : t->indexes)
     {
         // An index made by PRIMARY KEY or UNIQUE comes back as that constraint, with a name chosen for `r`.
-        const bool constraint = std::any_of(t->constraints.begin(), t->constraints.end(), [&](const constraint_desc& k) {
+        const auto made_by = std::find_if(t->constraints.begin(), t->constraints.end(), [&](const constraint_desc& k) {
             return k.index == x.id && (k.k == constraint_desc::kind::primary || k.k == constraint_desc::kind::unique);
         });
+        const bool constraint = made_by != t->constraints.end();
         if (constraint || x.primary)
         {
             ast::constraint k;
+            if (constraint)
+            {
+                k.deferrable = made_by->deferrable;
+                k.initially_deferred = made_by->initially_deferred;
+            }
             k.t = x.primary ? ast::constraint::type::primary_key : ast::constraint::type::unique;
             for (const int16_t a : x.columns)
                 k.columns.push_back(name_of(a));
@@ -2471,11 +2585,13 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
 {
     if (gone.count(r.id))
         return true;
+    if (r.k == relation_desc::kind::table && !not_in_use(r, "DROP TABLE"))
+        return false;
     gone.insert(r.id);
     // The foreign keys of other tables that reference this one.
     for (const relation_desc* child : m_cur->referencing(r.id))
     {
-        if (gone.count(child->id))
+        if (gone.count(child->id) || m_dropping.count(child->id))
             continue;
         for (const constraint_desc& c : child->constraints)
             if (c.k == constraint_desc::kind::foreign && c.ref_relation == r.id)
@@ -2483,7 +2599,7 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
                 if (!cascade)
                     return fail("2BP01", "cannot drop table " + r.name + " because other objects depend on it\nDETAIL:  "
                                          "constraint " + c.name + " on table " + child->name + " depends on table " +
-                                         r.name);
+                                         r.name + "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
                 notice("drop cascades to constraint " + c.name + " on table " + child->name);
             }
         relation_desc changed = *child;
@@ -2500,7 +2616,8 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
             gone.erase(r.id);
             return fail("2BP01", "cannot drop " + std::string(r.k == relation_desc::kind::view ? "view " : "table ") +
                                      r.name + " because other objects depend on it\nDETAIL:  view " + v->name +
-                                     " depends on " + (r.k == relation_desc::kind::view ? "view " : "table ") + r.name);
+                                     " depends on " + (r.k == relation_desc::kind::view ? "view " : "table ") + r.name +
+                                     "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
         }
         notice("drop cascades to view " + v->name);
         if (!drop_relation(*v, true, gone))
@@ -2548,6 +2665,14 @@ bool ddl::drop(const ast::drop_statement& s)
         c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     m_out.tag = "DROP " + upper;
     std::set<oid> gone;
+    // The tables the statement names all go: a foreign key between two of them needs no CASCADE.
+    if (what == "table")
+        for (const ast::qname& n : s.names)
+        {
+            if (const relation_desc* r = lookup(n, true, "table"))
+                m_dropping.insert(r->id);
+            m_err = {};
+        }
     for (const ast::qname& n : s.names)
     {
         if (what == "schema")
@@ -2731,6 +2856,8 @@ bool ddl::truncate(const ast::truncate_statement& s)
         bind_error re;
         if (!check_relation_rights(m_cx, *r, acl::truncate, re))
             return fail(re.sqlstate, re.message);
+        if (!not_in_use(*r, "TRUNCATE"))
+            return false;
         tables.push_back(r);
     }
     // A table another one references can only go with it (or with CASCADE, which takes the other along).
@@ -2905,6 +3032,15 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
     }
     if (!owner(*t))
         return false;
+    // CheckAlterTableIsSafe: the table, and what a dropped foreign key references.
+    if (!not_in_use(*t, "ALTER TABLE"))
+        return false;
+    for (const ast::alter_table_cmd& c : s.cmds)
+        if (c.t == ast::alter_table_cmd::type::drop_constraint)
+            for (const constraint_desc& k : t->constraints)
+                if (k.name == c.name && k.k == constraint_desc::kind::foreign)
+                    if (const relation_desc* ref = m_cur->relation(k.ref_relation); ref && !not_in_use(*ref, "ALTER TABLE"))
+                        return false;
     relation_desc r = *t;
     const auto column = [&](const std::string& name, bool if_exists, column_desc*& out) {
         out = nullptr;
@@ -3140,8 +3276,14 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                                                 it->columns.end()))
                         {
                             if (!c.cascade)
-                                return fail("2BP01", "cannot drop constraint " + it->name + " on table " + r.name +
-                                                         " because other objects depend on it");
+                            {
+                                fail("2BP01", "cannot drop constraint " + it->name + " on table " + r.name +
+                                                  " because other objects depend on it");
+                                m_err.detail = "constraint " + fk.name + " on table " + child->name +
+                                               " depends on index " + it->name;
+                                m_err.hint = "Use DROP ... CASCADE to drop the dependent objects too.";
+                                return false;
+                            }
                             relation_desc ch = *child;
                             std::erase_if(ch.constraints, [&](const constraint_desc& x) { return x.name == fk.name; });
                             put(ch);
@@ -3154,6 +3296,42 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             }
             r.constraints.erase(std::find_if(r.constraints.begin(), r.constraints.end(),
                                              [&](const constraint_desc& k) { return k.name == c.name; }));
+            break;
+        }
+        case T::alter_constraint:
+        {
+            // ATExecAlterConstraint: deferrability and enforcement for a foreign key, inheritance for a not-null.
+            const auto it = std::find_if(r.constraints.begin(), r.constraints.end(),
+                                         [&](const constraint_desc& k) { return k.name == c.name; });
+            if (it == r.constraints.end())
+                return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
+            const bool fk = it->k == constraint_desc::kind::foreign;
+            if ((c.attrs & ast::alter_table_cmd::enforceability) && !fk)
+                return fail("42809", "cannot alter enforceability of constraint \"" + c.name + "\" of relation \"" +
+                                         r.name + "\"");
+            if ((c.attrs & ast::alter_table_cmd::deferrability) && !fk)
+                return fail("42809", "constraint \"" + c.name + "\" of relation \"" + r.name +
+                                         "\" is not a foreign key constraint");
+            if (c.attrs & ast::alter_table_cmd::inheritability)
+            {
+                if (it->k != constraint_desc::kind::not_null)
+                    return fail("42809", "constraint \"" + c.name + "\" of relation \"" + r.name +
+                                             "\" is not a not-null constraint");
+                // Without inheritance a table's not-null has no child to reach.
+                break;
+            }
+            if (c.attrs & ast::alter_table_cmd::deferrability)
+            {
+                it->deferrable = c.con.deferrable;
+                it->initially_deferred = c.con.initially_deferred;
+            }
+            if ((c.attrs & ast::alter_table_cmd::enforceability) && it->enforced == c.con.not_enforced)
+            {
+                it->enforced = !c.con.not_enforced;
+                it->validated = it->enforced;
+                if (it->enforced)
+                    m_out.validations.push_back({nullptr, ddl_effect::validation::kind::foreign, it->name});
+            }
             break;
         }
         case T::validate_constraint:
@@ -3501,7 +3679,24 @@ bool ddl::comment(const ast::comment_statement& s)
                                      [&](const constraint_desc& k) { return k.name == s.constraint; });
         if (it == r->constraints.end())
             return fail("42704", "constraint \"" + s.constraint + "\" for table \"" + r->name + "\" does not exist");
+        if (!must_own(r->owner, "relation", r->name))
+            return false;
         d.object = it->id;
+    }
+    else if (s.object == "domain constraint")
+    {
+        const domain_desc* dom = domain_named(s.name);
+        if (!dom)
+            return fail("42704", "type \"" + s.name.last() + "\" does not exist");
+        oid id = s.constraint == dom->not_null_name ? dom->not_null_id : 0;
+        for (const domain_desc::check& k : dom->checks)
+            if (k.name == s.constraint)
+                id = k.id;
+        if (!id)
+            return fail("42704", "constraint \"" + s.constraint + "\" for domain " + dom->name + " does not exist");
+        if (!must_own(dom->owner, "type", dom->name))
+            return false;
+        d.object = id;
     }
     else if (s.object == "index")
     {

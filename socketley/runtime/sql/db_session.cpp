@@ -65,6 +65,43 @@ std::string relation_name(const catalog_view& cat, oid id, std::string number, c
 // regclassout and regtypeout: a value of either as the client reads it, given its number as text.
 std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const std::vector<std::string>& path)
 {
+    // An array of a reg type: each element by its out function, quoted as array_out quotes it.
+    if ((t == 1008 || t == 2207 || t == 2210 || t == 2211 || t == 4090) && s.size() >= 2 && s.front() == '{')
+    {
+        const type_info* ti = type_of(t);
+        std::string out = "{";
+        size_t at = 1;
+        while (at < s.size() - 1)
+        {
+            size_t end = s.find(',', at);
+            if (end == std::string::npos || end > s.size() - 1)
+                end = s.size() - 1;
+            std::string item = s.substr(at, end - at);
+            if (item != "NULL")
+            {
+                item = reg_name(ti->element, std::move(item), cat, path);
+                std::string lower = item;
+                for (char& c : lower)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                const bool quote = item.empty() || lower == "null" ||
+                                   item.find_first_of("{},\"\\ \t\n") != std::string::npos;
+                if (quote)
+                {
+                    std::string q = "\"";
+                    for (const char c : item)
+                    {
+                        if (c == '"' || c == '\\')
+                            q += '\\';
+                        q += c;
+                    }
+                    item = q + "\"";
+                }
+            }
+            out += (out.size() > 1 ? "," : "") + item;
+            at = end + 1;
+        }
+        return out + "}";
+    }
     const auto id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
     if (t == types::regclass && cat)
         return relation_name(*cat, id, std::move(s), path);
@@ -329,6 +366,7 @@ struct txn_env final : ddl_env
     txn_env(txn& tt, catalog& cc) : t(tt), c(cc) {}
     tree_id create_tree() override { return t.create_tree(); }
     oid new_oid() override { return c.new_oid(); }
+    bool pending_events(tree_id table) const override { return t.pending_on(table); }
 };
 
 // The trees a plan reads and changes, with the table lock each takes (AccessShare, RowExclusive).
@@ -3563,11 +3601,33 @@ void db_session::validate(const ddl_effect::validation& v, std::function<void(db
             cond += (i ? " AND " : "") + std::string("p.") + b + " = c." + a;
             notnull += (i ? (c->match_full ? " OR " : " AND ") : "") + std::string("c.") + a + " IS NOT NULL";
         }
-        sql = "SELECT 1 FROM " + table + " c WHERE (" + notnull + ") AND NOT EXISTS (SELECT 1 FROM " +
+        // The first row's key, for the DETAIL Postgres' RI_Initial_Check gives.
+        std::string keys, names;
+        for (size_t i = 0; i < c->columns.size(); ++i)
+        {
+            const std::string& n = r->columns[static_cast<size_t>(c->columns[i] - 1)].name;
+            keys += (i ? ", " : "") + std::string("c.") + quote(n) + "::text";
+            names += (i ? ", " : "") + n;
+        }
+        sql = "SELECT " + keys + " FROM " + table + " c WHERE (" + notnull + ") AND NOT EXISTS (SELECT 1 FROM " +
               (rs ? quote(rs->name) + "." : std::string()) + quote(ref->name) + " p WHERE " + cond + ") LIMIT 1";
-        state = "23503";
         message = "insert or update on table \"" + r->name + "\" violates foreign key constraint \"" + v.constraint + "\"";
-        break;
+        auto first = std::make_shared<std::vector<std::optional<std::string>>>();
+        return run_internal_tag(sql, true, [first, message, names, ref = ref->name, done](db_error e, uint64_t rows,
+                                                                                         std::string) {
+            if (!e.sqlstate.empty() || !rows)
+                return done(e);
+            std::string values;
+            bool any_null = false;
+            for (size_t i = 0; i < first->size(); ++i)
+            {
+                any_null |= !(*first)[i];
+                values += (i ? ", " : "") + ((*first)[i] ? *(*first)[i] : std::string("null"));
+            }
+            done(db_error{"23503", message,
+                          any_null ? std::string("MATCH FULL does not allow mixing of null and nonnull key values.")
+                                   : "Key (" + names + ")=(" + values + ") is not present in table \"" + ref + "\"."});
+        }, first);
     }
     }
     run_internal(sql, [state, message, done](db_error e, bool found) {
@@ -3583,7 +3643,8 @@ void db_session::run_internal(const std::string& sql, std::function<void(db_erro
 }
 
 void db_session::run_internal_tag(const std::string& sql, bool superuser,
-                                  std::function<void(db_error, uint64_t, std::string)> done)
+                                  std::function<void(db_error, uint64_t, std::string)> done,
+                                  std::shared_ptr<std::vector<std::optional<std::string>>> first)
 {
     std::vector<ast::statement_ptr> stmts;
     pg::sql_error perr;
@@ -3604,8 +3665,14 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
     struct counting final : pg::result_sink
     {
         uint64_t rows{0};
+        std::shared_ptr<std::vector<std::optional<std::string>>> first;
         void columns(std::span<const pg::column>) override {}
-        void row(std::span<const pg::text_value>) override { ++rows; }
+        void row(std::span<const pg::text_value> v) override
+        {
+            if (!rows++ && first)
+                for (const pg::text_value& x : v)
+                    first->push_back(x.null ? std::nullopt : std::optional<std::string>(std::string(x.text)));
+        }
         void complete(std::string_view) override {}
         void suspended() override {}
         void empty() override {}
@@ -3617,6 +3684,7 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
         void finished() override {}
     };
     auto c = std::make_shared<counting>();
+    c->first = std::move(first);
     // The DDL's own run is saved: the check runs as a statement of its own and the DDL goes on after it.
     auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
     run_query(p, {}, *c, false, 0, [this, c, saved, done, p](db_error e, std::string tag) {
@@ -4073,7 +4141,20 @@ bool db_session::param_values(const prepared& p, std::span<const pg::text_value>
             db_error e;
             // A relation's name as regclass is its OID, found by the search path as regclassin finds it.
             std::string text(params[i].text);
-            if (types[i] == types::regclass && !text.empty() &&
+            const type_info* pti = type_of(types[i]);
+            if (pti && pti->element && !text.empty() && text[0] == '{')
+            {
+                auto cat = catalog_for_statement();
+                bind_context cx = binding(*cat);
+                bind_error be;
+                detail::binder b(cx, be);
+                if (!b.reg_array(text, pti->element, 0))
+                {
+                    err = to_pg(be);
+                    return false;
+                }
+            }
+            else if (types[i] == types::regclass && !text.empty() &&
                 !std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
             {
                 auto cat = catalog_for_statement();

@@ -22,6 +22,8 @@ public:
     virtual tree_id create_tree() = 0;
     // An OID for what has no tree (a constraint, a schema, an enum), not transactional.
     virtual oid new_oid() = 0;
+    // Whether a change of the table queued a check that waits for the commit.
+    virtual bool pending_events(tree_id) const { return false; }
 };
 
 struct ddl_effect
