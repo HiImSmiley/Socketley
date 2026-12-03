@@ -9,6 +9,7 @@
 
 #include "../util/byte_codec.h"
 #include "../util/civil_time.h"
+#include "pg_inet.h"
 
 namespace socketley::sql::pg
 {
@@ -739,7 +740,7 @@ constexpr array_pair arrays[] = {
     {1000, 16},   {1001, 17},   {1003, 19},   {1005, 21},   {1007, 23},   {1009, 25},   {1028, 26},
     {1014, 1042}, {1015, 1043}, {1016, 20},   {1021, 700},  {1022, 701},  {1231, 1700}, {1182, 1082},
     {1183, 1083}, {1270, 1266}, {1115, 1114}, {1185, 1184}, {1187, 1186}, {2951, 2950}, {199, 114},
-    {3807, 3802},
+    {3807, 3802}, {1041, 869},  {651, 650},
 };
 
 }   // namespace
@@ -1006,6 +1007,15 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
     }
     case 1186:
         return interval_to_binary(text, out) || fail();
+    case 869:   // inet
+    case 650:   // cidr
+    {
+        inet_value v;
+        if (parse_inet(text, type == 650, v) != inet_parse::ok)
+            return fail();
+        inet_to_binary(v, type == 650, out);
+        return true;
+    }
     default:
         break;
     }
@@ -1019,6 +1029,15 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
     out.clear();
     switch (type)
     {
+    case 869:
+    case 650:
+    {
+        inet_value v;
+        if (!inet_from_binary(b, v) || (type == 650 && inet_host_bits_set(v)))
+            return false;
+        out = format_inet(v, type == 650);
+        return true;
+    }
     case 16:
         if (b.size() != 1 || static_cast<uint8_t>(b[0]) > 1)
             return false;

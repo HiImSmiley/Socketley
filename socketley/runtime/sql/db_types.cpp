@@ -62,6 +62,8 @@ const type_info builtin[] = {
     {types::regtype, "regtype", C::numeric, false, phys::int32, 0, 2211, 4},
     {types::uuid, "uuid", C::user, false, phys::uuid, 0, types::uuid_array, 16},
     {types::jsonb, "jsonb", C::user, false, phys::bytes, 0, types::jsonb_array, -1},
+    {types::inet, "inet", C::network, true, phys::bytes, 0, types::inet_array, -1},
+    {types::cidr, "cidr", C::network, false, phys::bytes, 0, types::cidr_array, -1},
     {types::record, "record", C::pseudo, false, phys::bytes, 0, 2287, -1},
     {types::cstring, "cstring", C::pseudo, false, phys::bytes, 0, 1263, -2},
     {types::any, "any", C::pseudo, false, phys::bytes, 0, 0, 4},
@@ -100,6 +102,8 @@ const type_info builtin[] = {
     {types::uuid_array, "_uuid", C::array, false, phys::bytes, types::uuid, 0, -1},
     {types::json_array, "_json", C::array, false, phys::bytes, types::json, 0, -1},
     {types::jsonb_array, "_jsonb", C::array, false, phys::bytes, types::jsonb, 0, -1},
+    {types::inet_array, "_inet", C::array, false, phys::bytes, types::inet, 0, -1},
+    {types::cidr_array, "_cidr", C::array, false, phys::bytes, types::cidr, 0, -1},
     {2287, "_record", C::pseudo, false, phys::bytes, types::record, 0, -1},
     {1263, "_cstring", C::array, false, phys::bytes, types::cstring, 0, -1},
 };
@@ -590,6 +594,35 @@ const zone& utc()
 
 }   // namespace
 
+std::string encode_inet(const pg::inet_value& v)
+{
+    std::string out;
+    out += static_cast<char>(v.family == 4 ? 0 : 1);
+    for (int i = 0; i < v.size(); ++i)
+    {
+        const int from = i * 8;
+        const uint8_t mask = v.bits >= from + 8 ? 0xff : v.bits <= from ? 0 : static_cast<uint8_t>(0xff << (8 - (v.bits - from)));
+        out += static_cast<char>(v.addr[i] & mask);
+    }
+    out += static_cast<char>(v.bits);
+    out.append(reinterpret_cast<const char*>(v.addr), static_cast<size_t>(v.size()));
+    return out;
+}
+
+bool decode_inet(std::string_view s, pg::inet_value& v)
+{
+    if (s.empty() || (s[0] != 0 && s[0] != 1))
+        return false;
+    v = pg::inet_value{};
+    v.family = s[0] == 0 ? 4 : 6;
+    const size_t n = static_cast<size_t>(v.size());
+    if (s.size() != 2 + 2 * n)
+        return false;
+    v.bits = static_cast<uint8_t>(s[1 + n]);
+    std::memcpy(v.addr, s.data() + 2 + n, n);
+    return true;
+}
+
 void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
 {
     const type_info* info = type_of(t.oid);
@@ -615,6 +648,14 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
         out += "(" + std::to_string(static_cast<uint64_t>(d.i64) >> 16) + "," + std::to_string(d.i64 & 0xffff) + ")";
         return;
     case types::int8: out += std::to_string(d.i64); return;
+    case types::inet:
+    case types::cidr:
+    {
+        pg::inet_value v;
+        if (decode_inet(d.s.view(), v))
+            out += pg::format_inet(v, t.oid == types::cidr);
+        return;
+    }
     case types::float4: out += float4_text(d.f32, tz ? tz->extra_float_digits : 1); return;
     case types::float8: out += float8_text(d.f64, tz ? tz->extra_float_digits : 1); return;
     case types::numeric: out += d.num->text(); return;
@@ -854,6 +895,27 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         return true;
     }
     case types::uuid: return parse_uuid(text, out.uuid, e);   // string_to_uuid takes no blanks around it
+    case types::inet:
+    case types::cidr:
+    {
+        pg::inet_value v;
+        const bool cidr = t.oid == types::cidr;
+        const pg::inet_parse r = pg::parse_inet(text, cidr, v);
+        if (r == pg::inet_parse::bits_right_of_mask)
+        {
+            e = err("22P02", "invalid cidr value: \"" + std::string(text) + "\"");
+            e.detail = "Value has bits set to right of mask.";
+            return false;
+        }
+        if (r != pg::inet_parse::ok)
+        {
+            e = err("22P02", std::string("invalid input syntax for type ") + (cidr ? "cidr" : "inet") + ": \"" +
+                                 std::string(text) + "\"");
+            return false;
+        }
+        out.s = a.own(encode_inet(v));
+        return true;
+    }
     case types::json:
     case types::jsonb:
     {

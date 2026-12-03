@@ -3051,7 +3051,8 @@ void db_session::run_create_database(const ast::statement& st, std::function<voi
         return done(db_error{"0A000", "CREATE DATABASE is not supported here"}, {});
     // A superuser, or a role with CREATEDB, as in Postgres.
     const auto cat = m_engine.catalog_now();
-    const role_desc* role = cat ? cat->role(current_user()) : nullptr;
+    const auto g = m_cluster->global_view();
+    const role_desc* role = cat ? role_catalog(*cat, g.get()).role(current_user()) : nullptr;
     if (!(cat && who(*cat).superuser) && !(role && role->createdb))
         return done(db_error{"42501", "permission denied to create database"}, {});
     if (s.name == "socketley")
@@ -3060,7 +3061,6 @@ void db_session::run_create_database(const ast::statement& st, std::function<voi
     d.name = s.name;
     d.owner = m_user;
     // The C collation and UTF8 are all there is: any other locale or encoding is refused, never taken silently.
-    const auto g = m_cluster->global_view();
     std::string from;
     const auto bad = [&](const ast::option& o, std::string why) {
         db_error e{"0A000", why};

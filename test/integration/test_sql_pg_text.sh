@@ -898,7 +898,8 @@ WANT
 drop_ptx
 
 # A violated constraint's failing row, deferrable UNIQUE, SET CONSTRAINTS, expression indexes, tid and ctid, named
-# not-null constraints, transaction warnings, set_config, SQL PREPARE/EXECUTE, ON CONFLICT arbiters, SET's forms.
+# not-null constraints, transaction warnings, set_config, SQL PREPARE/EXECUTE, ON CONFLICT arbiters, SET's forms,
+# inet and cidr, to_regtype and its kin.
 check_in iso $'' "$(cat <<'WANT'
 ERROR:  null value in column "b" of relation "ptx_k1" violates not-null constraint
 DETAIL:  Failing row contains (1, null, z).
@@ -1479,6 +1480,89 @@ LINE 1: UPDATE ptx_m1 SET (x, y) = (2, 'b', 3)
 ERROR:  multiple assignments to same column "x"
 WANT
 )" 'CREATE TABLE ptx_m1 (x int, y text)' 'INSERT INTO ptx_m1 VALUES (1, '\''a'\'')' 'UPDATE ptx_m1 SET (x, y) = (SELECT 2)' 'UPDATE ptx_m1 SET (x, y) = (SELECT 2, '\''b'\'', 3)' 'UPDATE ptx_m1 SET (x, y) = (2)' 'UPDATE ptx_m1 SET (x, y) = (2, '\''b'\'', 3)' 'UPDATE ptx_m1 SET (x, y) = ROW(2, '\''b'\'') RETURNING *' 'UPDATE ptx_m1 SET (y, x) = (SELECT '\''c'\'', x + 1 FROM ptx_m1 u WHERE u.x = ptx_m1.x) RETURNING *' 'UPDATE ptx_m1 SET (x, y) = (SELECT 3, '\''c'\'' FROM ptx_m1 WHERE false) RETURNING *' 'UPDATE ptx_m1 SET (x, y) = (SELECT 5, '\''e'\'' ORDER BY 1) RETURNING *' 'UPDATE ptx_m1 SET (y) = (SELECT '\''z'\'') RETURNING *' 'UPDATE ptx_m1 SET (x, x) = (1, 2)'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+    cidr    |    cidr     |     cidr     |      cidr      |    inet    |      inet      |     cidr      |    inet     
+------------+-------------+--------------+----------------+------------+----------------+---------------+-------------
+ 10.0.0.0/8 | 10.1.0.0/16 | 128.0.0.0/16 | 192.168.0.0/24 | 10.1.2.3/8 | ::ffff:1.2.3.4 | 2001:db8::/32 | 2001:db8::1
+(1 row)
+
+ERROR:  invalid input syntax for type inet: "10.1"
+LINE 1: SELECT '10.1'::inet
+               ^
+ERROR:  invalid cidr value: "10.1.2.3/8"
+LINE 1: SELECT '10.1.2.3/8'::cidr
+               ^
+DETAIL:  Value has bits set to right of mask.
+ERROR:  invalid input syntax for type inet: "1.2.3.4/33"
+LINE 1: SELECT '1.2.3.4/33'::inet
+               ^
+    text    |  host   | abbrev  | abbrev  |  network   |    netmask    |  hostmask  |   broadcast   | masklen | family | set_masklen | set_masklen 
+------------+---------+---------+---------+------------+---------------+------------+---------------+---------+--------+-------------+-------------
+ 1.2.3.4/32 | 1.2.3.4 | 10.1/16 | 1.2.3.4 | 1.2.3.0/24 | 255.255.240.0 | 0.0.15.255 | 1.2.15.255/20 |      64 |      6 | 1.2.3.4/16  | 1.2.0.0/16
+(1 row)
+
+ ?column? | ?column?  | ?column? | ?column? | ?column? | ?column? | ?column? 
+----------+-----------+----------+----------+----------+----------+----------
+ 1.2.4.48 | 1.2.2.255 |        4 | t        | t        | t        | t
+(1 row)
+
+    ?column?     | ?column? | ?column?  | inet_same_family | inet_merge  
+-----------------+----------+-----------+------------------+-------------
+ 254.253.252.251 | 1.0.0.0  | 1.2.3.255 | f                | 10.0.0.0/14
+(1 row)
+
+ERROR:  result is out of range
+ERROR:  invalid mask length: 40
+WANT
+)" 'SELECT '\''10'\''::cidr, '\''10.1'\''::cidr, '\''128'\''::cidr, '\''192.168'\''::cidr, '\''10.1.2.3/8'\''::inet, '\''::ffff:1.2.3.4'\''::inet, '\''2001:db8::/32'\''::cidr, '\''2001:0db8:0:0:0:0:0:1'\''::inet' 'SELECT '\''10.1'\''::inet' 'SELECT '\''10.1.2.3/8'\''::cidr' 'SELECT '\''1.2.3.4/33'\''::inet' 'SELECT '\''1.2.3.4'\''::inet::text, host('\''1.2.3.4/24'\''::inet), abbrev('\''10.1.0.0/16'\''::cidr), abbrev('\''1.2.3.4/32'\''::inet), network('\''1.2.3.4/24'\''), netmask('\''1.2.3.4/20'\''), hostmask('\''1.2.3.4/20'\''), broadcast('\''1.2.3.4/20'\''), masklen('\''::1/64'\''), family('\''::1'\''), set_masklen('\''1.2.3.4/24'\''::inet, 16), set_masklen('\''1.2.0.0/24'\''::cidr, 16)' 'SELECT '\''1.2.3.4'\''::inet + 300, '\''1.2.3.4'\''::inet - 5, '\''1.2.3.4'\''::inet - '\''1.2.3.0'\''::inet, '\''10.0.0.0/8'\''::inet >> '\''10.1.0.0/16'\'', '\''10.0.0.0/8'\''::inet >>= '\''10.0.0.0/8'\'', '\''10.1.0.0/16'\''::inet << '\''10.0.0.0/8'\'', '\''10.0.0.0/8'\''::inet && '\''10.1.0.0/16'\''' 'SELECT ~'\''1.2.3.4'\''::inet, '\''1.2.3.4'\''::inet & '\''255.0.0.0'\'', '\''1.2.3.4'\''::inet | '\''0.0.0.255'\'', inet_same_family('\''1.2.3.4'\'', '\''::1'\''), inet_merge('\''10.1.0.0/16'\'', '\''10.2.0.0/16'\'')' 'SELECT '\''255.255.255.255'\''::inet + 1' 'SELECT '\''1.2.3.4/24'\''::inet::cidr, '\''10.0.0.0/8'\''::cidr::inet, pg_typeof(network('\''1.2.3.4'\'')), '\''::1'\''::inet - '\''::'\''::inet, set_masklen('\''1.2.3.4'\''::inet, 40)'
+drop_ptx
+check_in iso $'' "$(cat <<'WANT'
+ id |       a       |      c      
+----+---------------+-------------
+  5 | 9.255.255.255 | 9.0.0.0/8
+  2 | 10.0.0.0/8    | 10.0.0.0/8
+  6 | 10.0.0.5/8    | 
+  3 | 10.0.0.0/16   | 
+  1 | 10.1.0.0/16   | 10.1.0.0/16
+  4 | ::1           | ::/0
+(6 rows)
+
+ id 
+----
+  1
+  3
+(2 rows)
+
+ id 
+----
+  6
+(1 row)
+
+      min      | max | count 
+---------------+-----+-------
+ 9.255.255.255 | ::1 |     4
+(1 row)
+
+     c      
+------------
+ 10.0.0.0/8
+(1 row)
+
+ERROR:  invalid input syntax for type inet: "x"
+LINE 1: INSERT INTO ptx_i1 VALUES (7, 'x', NULL)
+                                      ^
+      a      |      c      |   host   
+-------------+-------------+----------
+ 10.1.0.0/16 | 10.1.0.0/16 | 10.1.0.0
+(1 row)
+
+ to_regtype | to_regtype | ?column? | ?column? | ?column? | to_regnamespace 
+------------+------------+----------+----------+----------+-----------------
+         23 |       1007 | t        | t        | t        |            2200
+(1 row)
+WANT
+)" 'CREATE TABLE ptx_i1 (id int PRIMARY KEY, a inet, c cidr)' 'INSERT INTO ptx_i1 VALUES (1, '\''10.1.0.0/16'\'', '\''10.1.0.0/16'\''), (2, '\''10.0.0.0/8'\'', '\''10.0.0.0/8'\''), (3, '\''10.0.0.0/16'\'', NULL), (4, '\''::1'\'', '\''::/0'\''), (5, '\''9.255.255.255'\'', '\''9.0.0.0/8'\''), (6, '\''10.0.0.5/8'\'', NULL)' 'SELECT id, a, c FROM ptx_i1 ORDER BY a' 'SELECT id FROM ptx_i1 WHERE a << '\''10.0.0.0/8'\'' ORDER BY id' 'CREATE INDEX ON ptx_i1 (a)' 'SELECT id FROM ptx_i1 WHERE a = '\''10.0.0.5/8'\''' 'SELECT min(a), max(a), count(DISTINCT c) FROM ptx_i1' 'UPDATE ptx_i1 SET c = a WHERE id = 6 RETURNING c' 'INSERT INTO ptx_i1 VALUES (7, '\''x'\'', NULL)' 'SELECT a::text, c::varchar, host(a) FROM ptx_i1 WHERE id = 1' 'SELECT to_regtype('\''integer'\'')::oid, to_regtype('\''int4[]'\'')::oid, to_regtype('\''nosuch'\'') IS NULL, to_regclass('\''ptx_i1'\'') = '\''ptx_i1'\''::regclass, to_regclass('\''public.nosuch'\'') IS NULL, to_regnamespace('\''public'\'')::oid'
 drop_ptx
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

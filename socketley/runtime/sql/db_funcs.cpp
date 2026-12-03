@@ -2176,7 +2176,8 @@ registry& reg()
         add_fn(g, "cbrt", {float8}, float8, float_cbrt);
         add_op(g, "|/", 0, float8, float8, float_sqrt);
         add_op(g, "@", 0, float8, float8, float_abs);
-        for (const type_oid t : {bool_, text, bpchar, name, bytea, date, time, timestamp, timestamptz, interval, uuid, oid, char_, tid})
+        for (const type_oid t : {bool_, text, bpchar, name, bytea, date, time, timestamp, timestamptz, interval, uuid, oid, char_, tid,
+                                  inet})
         {
             switch (t)
             {
@@ -2194,6 +2195,7 @@ registry& reg()
             case oid: comparisons<oid>(g); break;
             case char_: comparisons<char_>(g); break;
             case tid: comparisons<tid>(g); break;
+            case inet: comparisons<inet>(g); break;
             default: break;
             }
         }

@@ -6,6 +6,7 @@
 #include <set>
 
 #include "db_types.h"
+#include "../../shared/sql/sql_parse.h"
 
 namespace socketley::sql::db
 {
@@ -614,6 +615,80 @@ bool privilege_call(std::string_view fn, std::string_view kinds, std::span<const
 
 }   // namespace
 
+namespace
+{
+
+// to_regtype, to_regclass, to_regnamespace and to_regrole: the OID `text` names, or none.
+std::optional<oid> reg_lookup(const catalog_view& cat, const system_context& cx, std::string_view fn,
+                              const std::string& text)
+{
+    std::vector<std::string> schemas;
+    std::string last;
+    if (fn == "to_regtype")
+    {
+        // The name through the grammar of a cast, so every spelling a column type takes is read the same way.
+        std::vector<ast::statement_ptr> st;
+        ast::parse_error pe;
+        if (!ast::parse("SELECT NULL::" + text, st, pe) || st.size() != 1 || st[0]->kind != ast::stmt_kind::select)
+            return std::nullopt;
+        const auto& sel = *static_cast<const ast::select_statement&>(*st[0]).select;
+        if (sel.t != ast::select_stmt::type::simple || sel.targets.size() != 1 ||
+            sel.targets[0].value->kind != ast::expr_kind::cast)
+            return std::nullopt;
+        const ast::type_name& tn = static_cast<const ast::cast_expr&>(*sel.targets[0].value).type;
+        if (tn.setof || tn.name.parts.size() > 2)
+            return std::nullopt;
+        const bool array = tn.array_dims > 0;
+        if (tn.name.parts.size() == 2)
+            schemas.push_back(tn.name.parts[0]);
+        if (tn.name.parts.size() == 1 || tn.name.parts[0] == "pg_catalog")
+            if (const type_info* ti = type_by_name(tn.name.last()))
+                return array ? (ti->array ? std::optional<oid>(ti->array) : std::nullopt) : std::optional<oid>(ti->oid);
+        if (schemas.empty())
+            schemas = cx.search_path;
+        for (const std::string& sn : schemas)
+            if (const schema_desc* sc = cat.schema(sn))
+                if (const enum_desc* en = cat.enum_type(sc->id, tn.name.last()))
+                    return array ? en->array_id : en->id;
+        return std::nullopt;
+    }
+    std::vector<std::string> parts = name_parts(text);
+    if (parts.empty() || parts.back().empty())
+        return std::nullopt;
+    if (fn == "to_regnamespace")
+    {
+        const schema_desc* sc = parts.size() == 1 ? cat.schema(parts[0]) : nullptr;
+        return sc ? std::optional<oid>(sc->id) : std::nullopt;
+    }
+    if (fn == "to_regrole")
+    {
+        if (parts.size() != 1)
+            return std::nullopt;
+        for (const role_row& r : all_roles(cat, cx))
+            if (r.name == parts[0])
+                return r.id;
+        return std::nullopt;
+    }
+    if (parts.size() > 2)
+        return std::nullopt;
+    if (parts.size() == 2)
+        schemas.push_back(parts[0]);
+    else
+    {
+        if (!cx.temp_schema.empty())
+            schemas.push_back(cx.temp_schema);
+        schemas.push_back("pg_catalog");
+        schemas.insert(schemas.end(), cx.search_path.begin(), cx.search_path.end());
+    }
+    for (const std::string& sn : schemas)
+        if (const schema_desc* sc = cat.schema(sn))
+            if (const relation_desc* r = cat.relation(sc->id, parts.back()))
+                return r->id;
+    return std::nullopt;
+}
+
+}   // namespace
+
 bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
                   const system_context& cx, std::optional<std::string>& out, db_error& err)
 {
@@ -721,6 +796,11 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
             for (const constraint_desc& c : r->constraints)
                 if (c.id == id)
                     out = constraint_def(cat, *r, c);
+    }
+    else if (name == "to_regtype" || name == "to_regclass" || name == "to_regnamespace" || name == "to_regrole")
+    {
+        if (const std::optional<oid> id = reg_lookup(cat, cx, name, arg(0)))
+            out = std::to_string(*id);
     }
     else if (name == "pg_get_userbyid")
     {

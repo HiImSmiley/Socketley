@@ -900,11 +900,295 @@ ROW_FN(boolne_fn)
     return true;
 }
 
+// ── inet and cidr ───────────────────────────────────────────────────────────
+
+__extension__ typedef unsigned __int128 u128;
+
+pg::inet_value inet_of(const datum& d)
+{
+    pg::inet_value v;
+    decode_inet(sv(d), v);
+    return v;
+}
+
+datum inet_datum(eval_context& cx, const pg::inet_value& v) { return bytes_out(cx, encode_inet(v)); }
+
+// The mask of `bits` over an address of `size` bytes, byte `i`.
+uint8_t mask_byte(int bits, int i)
+{
+    const int from = i * 8;
+    return bits >= from + 8 ? 0xff : bits <= from ? 0 : static_cast<uint8_t>(0xff << (8 - (bits - from)));
+}
+
+// Whether the first `bits` bits of both addresses are the same.
+bool same_prefix(const pg::inet_value& a, const pg::inet_value& b, int bits)
+{
+    for (int i = 0; i < a.size(); ++i)
+        if ((a.addr[i] ^ b.addr[i]) & mask_byte(bits, i))
+            return false;
+    return true;
+}
+
+pg::inet_value masked(pg::inet_value v)
+{
+    for (int i = 0; i < v.size(); ++i)
+        v.addr[i] &= mask_byte(v.bits, i);
+    return v;
+}
+
+u128 inet_number(const pg::inet_value& v)
+{
+    u128 n = 0;
+    for (int i = 0; i < v.size(); ++i)
+        n = (n << 8) | v.addr[i];
+    return n;
+}
+
+void set_number(pg::inet_value& v, u128 n)
+{
+    for (int i = v.size() - 1; i >= 0; --i, n >>= 8)
+        v.addr[i] = static_cast<uint8_t>(n & 0xff);
+}
+
+ROW_FN(inet_host_fn)
+{
+    UNUSED_ROW;
+    o = bytes_out(cx, pg::inet_host(inet_of(a[0])));
+    return true;
+}
+
+ROW_FN(inet_text_fn)
+{
+    UNUSED_ROW;
+    o = bytes_out(cx, pg::format_inet(inet_of(a[0]), false, true));
+    return true;
+}
+
+template <bool CIDR>
+ROW_FN(inet_abbrev_fn)
+{
+    UNUSED_ROW;
+    const pg::inet_value v = inet_of(a[0]);
+    o = bytes_out(cx, CIDR ? pg::abbrev_cidr(v) : pg::format_inet(v, false));
+    return true;
+}
+
+ROW_FN(inet_masklen_fn)
+{
+    UNUSED_ROW;
+    o.i32 = inet_of(a[0]).bits;
+    return true;
+}
+
+ROW_FN(inet_family_fn)
+{
+    UNUSED_ROW;
+    o.i32 = inet_of(a[0]).family;
+    return true;
+}
+
+ROW_FN(inet_network_fn)
+{
+    UNUSED_ROW;
+    o = inet_datum(cx, masked(inet_of(a[0])));
+    return true;
+}
+
+// netmask (0), hostmask (1), broadcast (2).
+template <int K>
+ROW_FN(inet_mask_fn)
+{
+    UNUSED_ROW;
+    pg::inet_value v = inet_of(a[0]);
+    for (int i = 0; i < v.size(); ++i)
+    {
+        const uint8_t m = mask_byte(v.bits, i);
+        v.addr[i] = K == 0 ? m : K == 1 ? static_cast<uint8_t>(~m) : static_cast<uint8_t>(v.addr[i] | ~m);
+    }
+    if (K != 2)
+        v.bits = static_cast<uint8_t>(v.max_bits());
+    o = inet_datum(cx, v);
+    return true;
+}
+
+template <bool CIDR>
+ROW_FN(inet_set_masklen_fn)
+{
+    UNUSED_ROW;
+    pg::inet_value v = inet_of(a[0]);
+    int32_t bits = a[1].i32;
+    if (bits == -1)
+        bits = v.max_bits();
+    if (bits < 0 || bits > v.max_bits())
+    {
+        e = err("22023", "invalid mask length: " + std::to_string(a[1].i32));
+        return false;
+    }
+    v.bits = static_cast<uint8_t>(bits);
+    o = inet_datum(cx, CIDR ? masked(v) : v);
+    return true;
+}
+
+// << (0), <<= (1), >> (2), >>= (3), && (4).
+template <int K>
+ROW_FN(inet_contain_fn)
+{
+    UNUSED_ROW;
+    const pg::inet_value x = inet_of(a[0]), y = inet_of(a[1]);
+    const pg::inet_value& inner = K >= 2 && K < 4 ? y : x;
+    const pg::inet_value& outer = K >= 2 && K < 4 ? x : y;
+    if (x.family != y.family)
+        o.b = false;
+    else if (K == 4)
+        o.b = same_prefix(x, y, std::min(x.bits, y.bits));
+    else if (K == 0 || K == 2 ? inner.bits > outer.bits : inner.bits >= outer.bits)
+        o.b = same_prefix(inner, outer, outer.bits);
+    else
+        o.b = false;
+    return true;
+}
+
+ROW_FN(inet_not_fn)
+{
+    UNUSED_ROW;
+    pg::inet_value v = inet_of(a[0]);
+    for (int i = 0; i < v.size(); ++i)
+        v.addr[i] = static_cast<uint8_t>(~v.addr[i]);
+    o = inet_datum(cx, v);
+    return true;
+}
+
+template <char OP>
+ROW_FN(inet_bit_fn)
+{
+    UNUSED_ROW;
+    pg::inet_value x = inet_of(a[0]);
+    const pg::inet_value y = inet_of(a[1]);
+    if (x.family != y.family)
+    {
+        e = err("22023", std::string("cannot ") + (OP == '&' ? "AND" : "OR") + " inet values of different sizes");
+        return false;
+    }
+    for (int i = 0; i < x.size(); ++i)
+        x.addr[i] = OP == '&' ? x.addr[i] & y.addr[i] : x.addr[i] | y.addr[i];
+    x.bits = std::max(x.bits, y.bits);
+    o = inet_datum(cx, x);
+    return true;
+}
+
+// inet + int8 (0), int8 + inet (1), inet - int8 (2).
+template <int K>
+ROW_FN(inet_add_fn)
+{
+    UNUSED_ROW;
+    pg::inet_value v = inet_of(a[K == 1 ? 1 : 0]);
+    const int64_t d = a[K == 1 ? 0 : 1].i64;
+    const u128 num = inet_number(v);
+    const u128 top = v.family == 4 ? u128(0xffffffffu) : ~u128(0);
+    const bool down = K == 2 ? d > 0 : d < 0;
+    const u128 step = d < 0 ? u128(-(d + 1)) + 1 : u128(d);
+    if (down ? step > num : step > top - num)
+    {
+        e = err("22003", "result is out of range");
+        return false;
+    }
+    set_number(v, down ? num - step : num + step);
+    o = inet_datum(cx, v);
+    return true;
+}
+
+ROW_FN(inet_sub_fn)
+{
+    UNUSED_ROW;
+    const pg::inet_value x = inet_of(a[0]), y = inet_of(a[1]);
+    if (x.family != y.family)
+    {
+        e = err("22023", "cannot subtract inet values of different sizes");
+        return false;
+    }
+    const u128 p = inet_number(x), q = inet_number(y);
+    const u128 m = p >= q ? p - q : q - p;
+    if (m > u128(std::numeric_limits<int64_t>::max()) + (p < q ? 1 : 0))
+    {
+        e = err("22003", "result is out of range");
+        return false;
+    }
+    o.i64 = p >= q ? static_cast<int64_t>(m) : static_cast<int64_t>(-static_cast<int64_t>(m - 1) - 1);
+    return true;
+}
+
+ROW_FN(inet_same_family_fn)
+{
+    UNUSED_ROW;
+    o.b = inet_of(a[0]).family == inet_of(a[1]).family;
+    return true;
+}
+
+ROW_FN(inet_merge_fn)
+{
+    UNUSED_ROW;
+    pg::inet_value x = inet_of(a[0]);
+    const pg::inet_value y = inet_of(a[1]);
+    if (x.family != y.family)
+    {
+        e = err("22023", "cannot merge addresses from different families");
+        return false;
+    }
+    int bits = std::min(x.bits, y.bits);
+    while (bits > 0 && !same_prefix(x, y, bits))
+        --bits;
+    x.bits = static_cast<uint8_t>(bits);
+    o = inet_datum(cx, masked(x));
+    return true;
+}
+
+ROW_FN(inet_to_cidr_fn)
+{
+    UNUSED_ROW;
+    o = inet_datum(cx, masked(inet_of(a[0])));
+    return true;
+}
+
 }   // namespace
 
 void register_math(registry& g)
 {
     using namespace types;
+    add_fn(g, "host", {inet}, text, inet_host_fn);
+    add_fn(g, "text", {inet}, text, inet_text_fn);
+    add_fn(g, "abbrev", {inet}, text, inet_abbrev_fn<false>);
+    add_fn(g, "abbrev", {cidr}, text, inet_abbrev_fn<true>);
+    add_fn(g, "masklen", {inet}, int4, inet_masklen_fn);
+    add_fn(g, "family", {inet}, int4, inet_family_fn);
+    add_fn(g, "network", {inet}, cidr, inet_network_fn);
+    add_fn(g, "netmask", {inet}, inet, inet_mask_fn<0>);
+    add_fn(g, "hostmask", {inet}, inet, inet_mask_fn<1>);
+    add_fn(g, "broadcast", {inet}, inet, inet_mask_fn<2>);
+    add_fn(g, "set_masklen", {inet, int4}, inet, inet_set_masklen_fn<false>);
+    add_fn(g, "set_masklen", {cidr, int4}, cidr, inet_set_masklen_fn<true>);
+    add_fn(g, "inet_same_family", {inet, inet}, bool_, inet_same_family_fn);
+    add_fn(g, "inet_merge", {inet, inet}, cidr, inet_merge_fn);
+    add_fn(g, "cidr", {inet}, cidr, inet_to_cidr_fn);
+    add_op(g, "<<", inet, inet, bool_, inet_contain_fn<0>, ">>");
+    add_op(g, "<<=", inet, inet, bool_, inet_contain_fn<1>, ">>=");
+    add_op(g, ">>", inet, inet, bool_, inet_contain_fn<2>, "<<");
+    add_op(g, ">>=", inet, inet, bool_, inet_contain_fn<3>, "<<=");
+    add_op(g, "&&", inet, inet, bool_, inet_contain_fn<4>, "&&");
+    add_op(g, "~", 0, inet, inet, inet_not_fn);
+    add_op(g, "&", inet, inet, inet, inet_bit_fn<'&'>);
+    add_op(g, "|", inet, inet, inet, inet_bit_fn<'|'>);
+    add_op(g, "+", inet, int8, inet, inet_add_fn<0>, "+");
+    add_op(g, "+", int8, inet, inet, inet_add_fn<1>, "+");
+    add_op(g, "-", inet, int8, inet, inet_add_fn<2>);
+    add_op(g, "-", inet, inet, int8, inet_sub_fn);
+    // cidr is binary-coercible to inet; inet to cidr masks; to text both write their mask length, as text() does.
+    add_cast(g, cidr, inet, cast_context::implicit, nullptr);
+    add_cast(g, inet, cidr, cast_context::assignment, inet_to_cidr_fn);
+    for (const type_oid t : {text, varchar, bpchar})
+    {
+        add_cast(g, inet, t, cast_context::assignment, inet_text_fn);
+        add_cast(g, cidr, t, cast_context::assignment, inet_text_fn);
+    }
     add_fn(g, "gcd", {int4, int4}, int4, gcd_int<int32_t>);
     add_fn(g, "gcd", {int8, int8}, int8, gcd_int<int64_t>);
     add_fn(g, "gcd", {types::numeric, types::numeric}, types::numeric, gcd_numeric);

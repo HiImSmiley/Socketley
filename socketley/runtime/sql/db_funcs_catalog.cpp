@@ -47,6 +47,10 @@ CATALOG_FN(f_backend_pid, "pg_backend_pid", int4)
 CATALOG_FN(f_table_visible, "pg_table_is_visible", bool_)
 CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
 CATALOG_FN(f_format_type, "format_type", text)
+CATALOG_FN(f_to_regtype, "to_regtype", regtype)
+CATALOG_FN(f_to_regclass, "to_regclass", regclass)
+CATALOG_FN(f_to_regnamespace, "to_regnamespace", oid)
+CATALOG_FN(f_to_regrole, "to_regrole", oid)
 CATALOG_FN(f_get_expr, "pg_get_expr", text)
 CATALOG_FN(f_get_indexdef, "pg_get_indexdef", text)
 CATALOG_FN(f_get_constraintdef, "pg_get_constraintdef", text)
@@ -124,6 +128,10 @@ void register_catalog(registry& g)
     add_fn(g, "pg_table_is_visible", {oid}, bool_, f_table_visible, true, S);
     add_fn(g, "pg_type_is_visible", {oid}, bool_, f_type_visible, true, S);
     add_fn(g, "format_type", {oid, int4}, text, f_format_type, false, S);
+    add_fn(g, "to_regtype", {text}, regtype, f_to_regtype, true, S);
+    add_fn(g, "to_regclass", {text}, regclass, f_to_regclass, true, S);
+    add_fn(g, "to_regnamespace", {text}, oid, f_to_regnamespace, true, S);
+    add_fn(g, "to_regrole", {text}, oid, f_to_regrole, true, S);
     add_fn(g, "pg_get_expr", {text, oid}, text, f_get_expr, true, S);
     add_fn(g, "pg_get_expr", {text, oid, bool_}, text, f_get_expr, true, S);
     add_fn(g, "pg_get_indexdef", {oid}, text, f_get_indexdef, true, S);
