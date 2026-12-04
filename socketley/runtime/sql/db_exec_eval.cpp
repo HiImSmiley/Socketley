@@ -812,6 +812,19 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             }
             break;
         }
+        case opcode::record_field:
+        {
+            const column& base = ev.regs[in.b];
+            each(m, rows, first_row, [&](uint16_t i) {
+                arena a;
+                record_value v;
+                if (base.null(i) || !record_read(base.values[i].s, a, v) || in.c >= v.values.size() || v.nulls[in.c])
+                    return dst.set_null(i, true);
+                copy_value(in.type, v.values[in.c], ev.scratch, dst.values[i]);
+                dst.set_null(i, false);
+            });
+            break;
+        }
         case opcode::row_build:
         {
             each(m, rows, first_row, [&](uint16_t i) {

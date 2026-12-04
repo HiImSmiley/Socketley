@@ -91,6 +91,8 @@ public:
     bool regtype_oid(std::string& text, ast::loc_t loc);
     // regprocin and regprocedurein: a function's name, or its signature, made its OID.
     bool regproc_oid(std::string& text, bool signature, ast::loc_t loc);
+    // A record column of a subquery: the fields of the ROW(...) or set-returning call that makes it.
+    bool record_fields(const bound::column& c, const scope& sc, std::vector<std::pair<std::string, type_ref>>& out);
     // regnamespacein: a schema's name made its OID; 3F000 for one there is not.
     bool regnamespace_oid(std::string& text, ast::loc_t loc);
     void note_param(const bound::expr& e);

@@ -92,6 +92,9 @@ struct call final : expr
     call() : expr(kind::call) {}
 };
 
+// Column i of a set-returning function of several columns, anyelement taken as its array argument's element.
+type_ref srf_column_type(const call& c, size_t i);
+
 // A domain's NOT NULL and CHECKs as a cast to it holds them, each CHECK bound over VALUE as column 1 of range entry 0.
 struct domain_rule
 {
@@ -170,7 +173,8 @@ struct subscript final : expr
 struct field final : expr
 {
     expr_ptr base;
-    uint16_t attno{0};
+    uint16_t attno{0};            // 0-based, among the record's fields
+    std::string name;             // for EXPLAIN
     field() : expr(kind::field) {}
 };
 

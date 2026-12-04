@@ -143,6 +143,7 @@ const std::map<std::string, std::string>& default_gucs()
 {
     static const std::map<std::string, std::string> d{
         {"application_name", ""},
+        {"block_size", "8192"},
         {"bytea_output", "hex"},
         {"client_encoding", "UTF8"},
         {"datestyle", "ISO, MDY"},
@@ -155,7 +156,9 @@ const std::map<std::string, std::string>& default_gucs()
         {"is_superuser", "off"},
         {"jit", "off"},
         {"lock_timeout", "0"},
+        {"max_function_args", "100"},
         {"max_identifier_length", "63"},
+        {"max_index_keys", "32"},
         {"max_prepared_transactions", "0"},
         {"scram_iterations", "4096"},
         {"search_path", "\"$user\", public"},
@@ -176,7 +179,8 @@ const std::map<std::string, std::string>& default_gucs()
 bool read_only_guc(std::string_view n)
 {
     return n == "server_version" || n == "server_version_num" || n == "server_encoding" || n == "integer_datetimes" ||
-           n == "max_identifier_length" || n == "max_prepared_transactions" || n == "is_superuser";
+           n == "max_identifier_length" || n == "max_prepared_transactions" || n == "is_superuser" ||
+           n == "max_index_keys" || n == "max_function_args" || n == "block_size";
 }
 
 std::string lower(std::string_view s)
@@ -2591,6 +2595,38 @@ db_error db_session::set_guc(const std::string& name, std::string value)
 }
 
 
+// The columns SHOW and EXPLAIN answer with, which Describe gives before they run (Postgres' UtilityTupleDescriptor).
+static std::vector<pg::column> utility_columns(const ast::statement& st)
+{
+    std::vector<pg::column> cols;
+    if (st.kind == ast::stmt_kind::explain)
+    {
+        cols.resize(1);
+        cols[0].name = "QUERY PLAN";
+        for (const ast::option& o : static_cast<const ast::explain_statement&>(st).options)
+            if (o.name == "format")
+            {
+                const std::string v = lower(o.value);
+                cols[0].type_oid = v == "json" ? types::json : v == "xml" ? types::xml : types::text;
+            }
+        return cols;
+    }
+    const std::string name = lower(static_cast<const ast::show_statement&>(st).name);
+    if (name == "all")
+    {
+        cols.resize(3);
+        cols[0].name = "name";
+        cols[1].name = "setting";
+        cols[2].name = "description";
+        return cols;
+    }
+    cols.resize(1);
+    // Postgres names the column as the parameter is spelled (TimeZone, DateStyle).
+    cols[0].name = name == "timezone" || name == "time zone" ? "TimeZone" : name == "datestyle" ? "DateStyle"
+                 : name == "intervalstyle" ? "IntervalStyle" : name;
+    return cols;
+}
+
 void db_session::run_show(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     sync_access();
@@ -2598,11 +2634,7 @@ void db_session::run_show(const ast::statement& st, std::function<void(db_error,
     const std::string name = lower(s.name);
     if (name == "all")
     {
-        std::vector<pg::column> cols(3);
-        cols[0].name = "name";
-        cols[1].name = "setting";
-        cols[2].name = "description";
-        m_out->columns(cols);
+        m_out->columns(utility_columns(st));
         for (const auto& [k, v] : m_gucs)
         {
             const pg::text_value row[3] = {{false, k}, {false, v}, {false, ""}};
@@ -2613,10 +2645,7 @@ void db_session::run_show(const ast::statement& st, std::function<void(db_error,
     const auto it = m_gucs.find(name == "time zone" ? "timezone" : name);
     if (it == m_gucs.end())
         return done(db_error{"42704", "unrecognized configuration parameter \"" + s.name + "\""}, {});
-    std::vector<pg::column> cols(1);
-    // Postgres names the column as the parameter is spelled (TimeZone, DateStyle).
-    cols[0].name = name == "timezone" ? "TimeZone" : name == "datestyle" ? "DateStyle" : name == "intervalstyle" ? "IntervalStyle" : name;
-    m_out->columns(cols);
+    m_out->columns(utility_columns(st));
     const pg::text_value row[1] = {{false, it->second}};
     m_out->row(row);
     return done({}, "SHOW");
@@ -2692,15 +2721,9 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     p->made_at = cat;
     p->analyze = eo.analyze;
     const uint64_t run_start = mono_ns();
-    auto send = [this, p, eo, run_start, done](db_error e) mutable {
+    auto send = [this, p, eo, run_start, done, cols = utility_columns(st)](db_error e) mutable {
         if (!e.sqlstate.empty())
             return done(e, {});
-        std::vector<pg::column> cols(1);
-        cols[0].name = "QUERY PLAN";
-        if (eo.format == explain_format::json)
-            cols[0].type_oid = types::json;
-        else if (eo.format == explain_format::xml)
-            cols[0].type_oid = types::xml;
         m_out->columns(cols);
         if (eo.analyze)
             eo.execution_ms = static_cast<double>(mono_ns() - run_start) / 1e6;
@@ -3996,8 +4019,15 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
         p->shape.param_types = inner.shape.param_types;
     }
     else
+    {
         for (const uint32_t t : param_types)
             p->shape.param_types.push_back(t);
+        if (!p->ast.empty() && (p->ast[0]->kind == ast::stmt_kind::show || p->ast[0]->kind == ast::stmt_kind::explain))
+        {
+            p->shape.columns = utility_columns(*p->ast[0]);
+            p->shape.rows = true;
+        }
+    }
     out = p->shape;
     m_prepared[std::string(name)] = std::move(p);
     return true;

@@ -670,6 +670,9 @@ void register_arrays(registry& g)
     add_agg(g, "array_agg", {anynonarray}, anyarray, type_ref{anyarray, -1}, array_agg_step, nullptr, true, false);
     add_agg(g, "array_agg", {anyarray}, anyarray, type_ref{anyarray, -1}, array_agg_array_step, nullptr, true, false);
     add_srf(g, "generate_subscripts", {anyarray, int4}, int4);
+    // information_schema's: each element with its place from 1, as pgjdbc's getPrimaryKeys and getIndexInfo read keys.
+    add_srf(g, "_pg_expandarray", {anyarray}, record);
+    const_cast<func_info&>(*g.by_name["_pg_expandarray"].back()).out_columns = {{"x", anyelement}, {"n", int4}};
 }
 
 }   // namespace socketley::sql::db::fn

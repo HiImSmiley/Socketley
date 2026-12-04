@@ -521,7 +521,20 @@ bool compiler::expr(const bound::expr& e, reg& out)
         return true;
     }
     case bound::kind::field:
-        return fail("0A000", "row values are not supported here yet", e.loc);
+    {
+        const auto& f = static_cast<const bound::field&>(e);
+        reg base;
+        if (!expr(*f.base, base))
+            return false;
+        instruction i;
+        i.op = opcode::record_field;
+        i.b = base;
+        i.c = f.attno;
+        i.a = new_reg(e.type);
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
     }
     return fail("XX000", "an expression the planner does not know", e.loc);
 }

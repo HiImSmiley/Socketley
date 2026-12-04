@@ -12,6 +12,7 @@
 #include "db_exec_internal.h"
 #include "db_json.h"
 #include "db_keys.h"
+#include "db_pg_keywords.h"
 
 namespace socketley::sql::db::exec
 {
@@ -3497,6 +3498,34 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         }
         else if (f == "pg_partition_ancestors")
             emit({{args[0], false}});   // no table is a partition: the ancestors are the table itself
+        else if (f == "pg_get_keywords")
+        {
+            for (size_t at = 0; at < pg_keywords.size();)
+            {
+                const size_t sp = pg_keywords.find(' ', at);
+                const std::string_view word = pg_keywords.substr(at, sp - at);
+                const char code = pg_keywords[sp + 1];
+                at = sp + 3;
+                const char cat = static_cast<char>(std::toupper(static_cast<unsigned char>(code)));
+                const bool bare = cat == code;
+                const std::string_view desc = cat == 'U'   ? "unreserved"
+                                              : cat == 'C' ? "unreserved (cannot be function or type name)"
+                                              : cat == 'T' ? "reserved (can be function or type name)"
+                                                           : "reserved";
+                datum w{}, c{}, b{}, d{}, bd{};
+                w.s = out.values.copy(word);
+                c.s = out.values.copy(std::string_view(&cat, 1));
+                b.b = bare;
+                d.s = out.values.copy(desc);
+                bd.s = out.values.copy(bare ? std::string_view("can be bare label") : std::string_view("requires AS"));
+                emit({{w, false}, {c, false}, {b, false}, {d, false}, {bd, false}});
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        }
         else if (f == "pg_options_to_table")
         {
             // reloptions' "name=value" items, each split at its first '='.
@@ -3556,12 +3585,24 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             c.b = called;
             emit({{l, !last}, {c, !last}});
         }
-        else if (f == "unnest" || f == "generate_subscripts")
+        else if (f == "unnest" || f == "generate_subscripts" || f == "_pg_expandarray")
         {
             array_value v;
             arena a;
             array_read(args[0].s, a, v);
-            if (f == "unnest")
+            if (f == "_pg_expandarray")
+                for (size_t i = 0; i < v.items.size(); ++i)
+                {
+                    datum at{};
+                    at.i32 = static_cast<int32_t>(i + 1);
+                    emit({{v.items[i], static_cast<bool>(v.nulls[i])}, {at, false}});
+                    if (out.rows == batch_rows)
+                    {
+                        co_yield &out;
+                        shape(out, n.out);
+                    }
+                }
+            else if (f == "unnest")
                 for (size_t i = 0; i < v.items.size(); ++i)
                 {
                     emit({{v.items[i], static_cast<bool>(v.nulls[i])}});

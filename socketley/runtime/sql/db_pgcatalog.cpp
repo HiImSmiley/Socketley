@@ -1223,6 +1223,28 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     return true;
 }
 
+// A foreign key's conindid: the referenced table's unique index over its columns, the lowest OID first, as Postgres
+// picks it (the drivers' getImportedKeys join on it).
+static oid referenced_index(const catalog_view& cat, const constraint_desc& c)
+{
+    const relation_desc* ref = cat.relation(c.ref_relation);
+    if (!ref)
+        return 0;
+    std::vector<int16_t> want = c.ref_columns;
+    std::sort(want.begin(), want.end());
+    oid best = 0;
+    for (const index_desc& ix : ref->indexes)
+    {
+        if (!ix.unique || ix.where_sql || !ix.valid || (best && ix.id > best))
+            continue;
+        std::vector<int16_t> have = ix.columns;
+        std::sort(have.begin(), have.end());
+        if (have == want)
+            best = ix.id;
+    }
+    return best;
+}
+
 oid role_oid(const catalog_view& cat, std::string_view name)
 {
     if (const role_desc* r = cat.role(name))
@@ -1232,7 +1254,8 @@ oid role_oid(const catalog_view& cat, std::string_view name)
 
 oid role_oid(std::string_view name)
 {
-    if (name == "socketley" || name == "postgres")
+    // Only the bootstrap role is 10: a second role there would make every join on an owner give two rows.
+    if (name == "socketley")
         return 10;
     // FNV-1a into the range Postgres gives roles a user makes.
     uint32_t h = 2166136261u;
@@ -1338,9 +1361,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                     r->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table,
                                     r->owner),
                            null, null});
+            // An index counts its table's rows, none before an ANALYZE, as CREATE INDEX leaves it; its metapage is one.
             for (const index_desc& x : r->indexes)
                 out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(403), n(x.id),
-                               n(0), n(0), t("-1"), n(0), n(0), n(0), b(false), b(false), t("p"), t("i"),
+                               n(0), n(1), t(r->rows < 0 ? "0" : std::to_string(r->rows)), n(0), n(0), n(0),
+                               b(false), b(false), t("p"), t("i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
                                b(false), b(false), b(false), b(true), t("n"), b(false), n(0), n(0), n(0), null,
                                x.options.empty() ? null : t(options_text(x.options)), null});
@@ -1492,7 +1517,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                                                           : 'n';
                 const bool fk = c.k == constraint_desc::kind::foreign;
                 out.push_back({n(c.id), t(c.name), n(r->schema), ch(type), b(c.deferrable), b(c.initially_deferred),
-                               b(c.enforced), b(c.validated), n(r->id), n(0), n(c.index), n(0), n(fk ? c.ref_relation : 0),
+                               b(c.enforced), b(c.validated), n(r->id), n(0),
+                               n(fk ? referenced_index(cat, c) : c.index), n(0), n(fk ? c.ref_relation : 0),
                                fk ? ch(fk_char(c.on_update)) : t(" "), fk ? ch(fk_char(c.on_delete)) : t(" "),
                                fk ? t(c.match_full ? "f" : "s") : t(" "), b(true), n(0),
                                b(c.k != constraint_desc::kind::check && c.k != constraint_desc::kind::not_null), b(false),
@@ -1860,8 +1886,48 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                t(std::to_string(s.increment)), t(s.cycle ? "YES" : "NO")});
             }
     }
-    // pg_inherits, pg_partitioned_table, pg_range and pg_proc are empty: there is no inheritance, partitioning, range
-    // type or function of a user's.
+    else if (name == "pg_proc")
+    {
+        // The built-ins with an OID, as pg_proc lists them in pg_catalog (pgjdbc's getFunctions, psql's \df).
+        std::set<uint32_t> seen;
+        for (const func_info& f : functions())
+        {
+            if (!f.oid || !seen.insert(f.oid).second)
+                continue;
+            std::string argtypes;
+            for (const type_oid a : f.args)
+                argtypes += (argtypes.empty() ? "" : " ") + std::to_string(a);
+            const type_info* last = f.variadic && !f.args.empty() ? info(f.args.back()) : nullptr;
+            cell all = null, modes = null, names = null;
+            if (!f.out_columns.empty())
+            {
+                std::vector<int64_t> types(f.args.begin(), f.args.end());
+                std::string m = "{";
+                std::vector<std::string> nm(f.args.size());
+                for (size_t i = 0; i < f.args.size(); ++i)
+                    m += i ? ",i" : "i";
+                for (const auto& [on, ot] : f.out_columns)
+                {
+                    types.push_back(ot);
+                    m += m.size() > 1 ? ",o" : "o";
+                    nm.emplace_back(on);
+                }
+                all = array(types);
+                modes = t(m + "}");
+                names = t(text_array(nm));
+            }
+            out.push_back({n(f.oid), t(std::string(f.name)), n(pg_catalog_namespace), n(10), n(12), n(1),
+                           n(f.set_returning ? 1000 : 0),
+                           n(last && last->element ? last->element : f.variadic ? 2276 : 0), n(0),
+                           ch(f.agg ? 'a' : f.window ? 'w' : 'f'), b(false), b(false),
+                           b(f.strict && !f.agg && !f.window),
+                           b(f.set_returning),
+                           ch(f.vol == volatility::immutable ? 'i' : f.vol == volatility::stable ? 's' : 'v'), ch('s'),
+                           n(static_cast<int64_t>(f.args.size())), n(0), n(f.result), t(argtypes), all, modes, names,
+                           null, null, t(std::string(f.name)), null, null, null, null});
+        }
+    }
+    // pg_inherits, pg_partitioned_table and pg_range are empty: there is no inheritance, partitioning or range type.
     return true;
 }
 

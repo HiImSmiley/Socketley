@@ -14,6 +14,15 @@ namespace bound
 {
 sublink::sublink() : expr(kind::sublink) {}
 sublink::~sublink() = default;
+
+type_ref srf_column_type(const call& c, size_t i)
+{
+    const type_oid t = c.func->out_columns[i].second;
+    if (t == types::anyelement && !c.args.empty())
+        if (const type_info* a = type_of(c.args[0]->type.oid); a && a->element)
+            return {a->element, -1};
+    return {t, -1};
+}
 }   // namespace bound
 
 namespace detail
@@ -434,6 +443,37 @@ bool binder::regtype_oid(std::string& text, ast::loc_t loc)
     return true;
 }
 
+bool binder::record_fields(const bound::column& c, const scope& sc, std::vector<std::pair<std::string, type_ref>>& out)
+{
+    const scope* s = &sc;
+    for (uint16_t up = c.levels_up; up > 0 && s; --up)
+        s = s->outer;
+    if (!s || !s->q || c.rte >= s->q->rtable.size() || c.attno == 0)
+        return false;
+    const range_entry& r = s->q->rtable[c.rte];
+    if (r.t != range_entry::type::subquery || !r.sub || c.attno > r.sub->targets.size() ||
+        !r.sub->targets[c.attno - 1].e)
+        return false;
+    const bound::expr* src = r.sub->targets[c.attno - 1].e.get();
+    if (src->k == bound::kind::row)
+    {
+        const auto& l = static_cast<const bound::list&>(*src);
+        for (size_t i = 0; i < l.args.size(); ++i)
+            out.emplace_back(i < l.names.size() ? l.names[i] : "f" + std::to_string(i + 1), l.args[i]->type);
+        return true;
+    }
+    if (src->k == bound::kind::call)
+    {
+        const auto& k = static_cast<const bound::call&>(*src);
+        if (!k.func || !k.func->set_returning || k.func->out_columns.size() < 2 || k.out_column >= 0)
+            return false;
+        for (size_t i = 0; i < k.func->out_columns.size(); ++i)
+            out.emplace_back(std::string(k.func->out_columns[i].first), bound::srf_column_type(k, i));
+        return true;
+    }
+    return false;
+}
+
 bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
 {
     if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
@@ -447,6 +487,9 @@ bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
     for (const char c : text)
         if (c != ' ')
             flat += c;
+    // Every built-in lives in pg_catalog, so a name qualified so is that function (pgjdbc's 'pg_catalog.array_in').
+    if (flat.starts_with("pg_catalog."))
+        flat.erase(0, 11);
     if (const uint32_t io = io_proc_named(flat))
     {
         text = std::to_string(io);
@@ -843,7 +886,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up)
     {
         const auto& f = static_cast<const bound::field&>(e);
         auto n = std::make_unique<bound::field>();
-        n->base = c(f.base), n->attno = f.attno;
+        n->base = c(f.base), n->attno = f.attno, n->name = f.name;
         ok = n->base != nullptr;
         out = std::move(n);
         break;
@@ -2229,12 +2272,33 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
                     if (c.func->out_columns[i].first == f.field)
                     {
                         c.out_column = static_cast<int>(i);
-                        c.type = {c.func->out_columns[i].second, -1};
+                        c.type = bound::srf_column_type(c, i);
                         out = std::move(b);
                         return true;
                     }
                 return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
             }
+        // (sub.col).f where the subquery's column is a record it built: its fields' names and types are known here.
+        if (b->k == bound::kind::column && b->type.oid == types::record)
+        {
+            std::vector<std::pair<std::string, type_ref>> fields;
+            if (record_fields(static_cast<const bound::column&>(*b), sc, fields))
+            {
+                for (size_t i = 0; i < fields.size(); ++i)
+                    if (fields[i].first == f.field)
+                    {
+                        auto x = make<bound::field>();
+                        x->type = fields[i].second;
+                        x->attno = static_cast<uint16_t>(i);
+                        x->name = f.field;
+                        x->loc = e.loc;
+                        x->base = std::move(b);
+                        out = std::move(x);
+                        return true;
+                    }
+                return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
+            }
+        }
         return fail("0A000", "field selection from a composite value is not supported", e.loc);
     }
     case K::star:

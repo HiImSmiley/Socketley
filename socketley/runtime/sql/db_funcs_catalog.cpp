@@ -241,6 +241,9 @@ void register_catalog(registry& g)
     add_srf(g, "pg_options_to_table", {text_array}, record);
     const_cast<func_info&>(*g.by_name["pg_options_to_table"].back()).out_columns = {{"option_name", text},
                                                                                     {"option_value", text}};
+    add_srf(g, "pg_get_keywords", {}, record);
+    const_cast<func_info&>(*g.by_name["pg_get_keywords"].back()).out_columns = {
+        {"word", text}, {"catcode", char_}, {"barelabel", bool_}, {"catdesc", text}, {"baredesc", text}};
     add_srf(g, "pg_get_sequence_data", {regclass}, record);
     const_cast<func_info&>(*g.by_name["pg_get_sequence_data"].back()).out_columns = {
         {"last_value", int8}, {"is_called", bool_}};

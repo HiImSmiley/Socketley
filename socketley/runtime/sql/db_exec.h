@@ -98,6 +98,7 @@ enum class opcode : uint8_t
     row_compare,                          // (args) op (args), for row constructors
     current_setting,                      // a GUC by name, for current_setting() and SHOW
     domain_check,                         // r[a] = r[b], held to the domain rule c of the program (CoerceToDomain)
+    record_field,                         // r[a] = field c of the record in r[b] (FieldSelect)
 };
 
 struct instruction

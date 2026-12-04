@@ -342,10 +342,10 @@ struct from_binder
                 // A function of several output columns (json_each's key and value) gives each as a column.
                 const func_info* fi = x->k == bound::kind::call ? static_cast<const bound::call&>(*x).func : nullptr;
                 if (fi && !fi->out_columns.empty())
-                    for (const auto& [n, t] : fi->out_columns)
+                    for (size_t k = 0; k < fi->out_columns.size(); ++k)
                     {
-                        e.names.emplace_back(n);
-                        e.types.push_back({t, -1});
+                        e.names.emplace_back(fi->out_columns[k].first);
+                        e.types.push_back(bound::srf_column_type(static_cast<const bound::call&>(*x), k));
                     }
                 else
                 {
@@ -815,9 +815,10 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                         target_entry te;
                         te.e = column_of(*q, v.rte, static_cast<uint16_t>(i + 1), 0, t.loc);
                         te.name = re.names[i];
-                        if (re.t == range_entry::type::relation)
+                        if (re.t == range_entry::type::relation || (re.t == range_entry::type::subquery && re.view))
                         {
-                            te.source_table = re.rel->id;
+                            // A view's column is the view's, as Postgres' RowDescription names it.
+                            te.source_table = re.view ? re.view->id : re.rel->id;
                             te.source_column = static_cast<int16_t>(i + 1);
                         }
                         q->targets.push_back(std::move(te));
@@ -842,10 +843,11 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             {
                 // Only a column of this level names its table: an outer one's range entry is the outer query's.
                 const auto& col = static_cast<const bound::column&>(*te.e);
-                if (col.levels_up == 0 && col.rte < q->rtable.size() &&
-                    q->rtable[col.rte].t == range_entry::type::relation)
+                const range_entry* re =
+                    col.levels_up == 0 && col.rte < q->rtable.size() ? &q->rtable[col.rte] : nullptr;
+                if (re && (re->t == range_entry::type::relation || (re->t == range_entry::type::subquery && re->view)))
                 {
-                    te.source_table = q->rtable[col.rte].rel->id;
+                    te.source_table = re->view ? re->view->id : re->rel->id;
                     te.source_column = static_cast<int16_t>(col.attno);
                 }
             }

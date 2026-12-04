@@ -367,6 +367,17 @@ bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<targ
         out = std::move(x);
         break;
     }
+    case bound::kind::field:
+    {
+        const auto& f = static_cast<const bound::field&>(e);
+        auto x = std::make_unique<bound::field>();
+        x->attno = f.attno;
+        x->name = f.name;
+        if (!one(f.base, x->base))
+            return nullptr;
+        out = std::move(x);
+        break;
+    }
     default:
         return nullptr;
     }
@@ -484,6 +495,34 @@ program column_program(uint16_t i, type_ref t)
     ins.b = i;
     ins.type = t;
     p.code.push_back(std::move(ins));
+    p.type = t;
+    return p;
+}
+
+// ROW(col 0, col 1 ...) of a function's columns, named as its OUT arguments.
+program record_program(const std::vector<type_ref>& cols,
+                       const std::vector<std::pair<std::string_view, type_oid>>& names, type_ref t)
+{
+    program p;
+    instruction row;
+    row.op = opcode::row_build;
+    for (size_t i = 0; i < cols.size(); ++i)
+    {
+        p.regs.push_back(cols[i]);
+        instruction ins;
+        ins.op = opcode::column;
+        ins.a = static_cast<reg>(i);
+        ins.b = static_cast<uint32_t>(i);
+        ins.type = cols[i];
+        p.code.push_back(std::move(ins));
+        row.args.push_back(static_cast<reg>(i));
+        row.names.emplace_back(names[i].first);
+    }
+    p.regs.push_back(t);
+    row.a = static_cast<reg>(cols.size());
+    row.type = t;
+    p.result = row.a;
+    p.code.push_back(std::move(row));
     p.type = t;
     return p;
 }
@@ -1864,7 +1903,12 @@ std::vector<const bound::expr*> planner::push_into(const query& sub, uint16_t rt
     for (const bound::expr* p : preds)
     {
         bound::expr_ptr c = substitute(*p, rte, &sub.targets, shift);
-        if (!c)
+        // A condition on a set-returning function's column stays above it: below, it would run before the rows exist.
+        std::vector<const bound::call*> srfs;
+        bool nested = false;
+        if (c)
+            srfs_in(*c, srfs, nested);
+        if (!c || !srfs.empty() || nested)
         {
             kept.push_back(p);
             continue;
@@ -2421,9 +2465,6 @@ bool planner::project_set(const std::vector<const bound::call*>& srfs, rel_plan&
     z->project_set = true;
     for (const bound::call* c : srfs)
     {
-        if (c->func->out_columns.size() > 1 && c->out_column < 0)
-            return fail("0A000", std::string("set-returning function ") + std::string(c->func->name) +
-                                     " gives several columns: in a select list it is not supported yet, put it in FROM");
         auto f = make<function_scan_node>();
         f->func = c->func;
         for (const auto& a : c->args)
@@ -2439,18 +2480,21 @@ bool planner::project_set(const std::vector<const bound::call*>& srfs, rel_plan&
         f->rows = default_rows;
         f->label = " on " + std::string(c->func->name);
         z->out.push_back(c->type);
-        if (c->out_column < 0)
+        if (c->out_column < 0 && c->func->out_columns.size() < 2)
         {
             f->out = {c->type};
             z->children.push_back(std::move(f));
             continue;
         }
-        // (srf(...)).col: the function's rows, of which a projection keeps that column.
-        for (const auto& [name, t] : c->func->out_columns)
-            f->out.push_back({t, -1});
+        // (srf(...)).col: a projection of the function's rows keeps that column; the whole call makes a record of them.
+        for (size_t k = 0; k < c->func->out_columns.size(); ++k)
+            f->out.push_back(bound::srf_column_type(*c, k));
         f->width = width_of(f->out);
         auto one = make<project_node>();
-        one->exprs.push_back(column_program(static_cast<uint16_t>(c->out_column), c->type));
+        if (c->out_column < 0)
+            one->exprs.push_back(record_program(f->out, c->func->out_columns, c->type));
+        else
+            one->exprs.push_back(column_program(static_cast<uint16_t>(c->out_column), c->type));
         one->out = {c->type};
         one->rows = f->rows;
         one->width = width_of(one->out);
@@ -3547,6 +3591,11 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
         return "(" + deparse(*x.left, q) + " " + x.op + (x.all ? " ALL (" : " ANY (") + deparse(*x.array, q) + "))";
     }
     case bound::kind::sublink: return "(SubPlan)";
+    case bound::kind::field:
+    {
+        const auto& f = static_cast<const bound::field&>(e);
+        return "(" + deparse(*f.base, q) + ")." + f.name;
+    }
     case bound::kind::aggregate:
     {
         const auto& a = static_cast<const bound::aggregate&>(e);
