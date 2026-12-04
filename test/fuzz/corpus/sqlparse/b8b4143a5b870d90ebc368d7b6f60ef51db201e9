@@ -1,0 +1,2 @@
+create temporary view vrgunwf_nc as
+  select * from rows from(get)

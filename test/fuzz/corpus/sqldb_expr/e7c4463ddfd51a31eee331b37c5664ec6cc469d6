@@ -1,0 +1,1 @@
+!sum(i!row_number() OVER< جRDER BY id)EDING)

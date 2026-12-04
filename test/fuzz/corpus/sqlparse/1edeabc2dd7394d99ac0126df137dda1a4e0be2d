@@ -1,0 +1,4 @@
+create temporary view vw_rngf    as
+  select * from rows from(getrngfunc9(1),
+                      getrngfufunc9(1),
+                      nc7(1) AS

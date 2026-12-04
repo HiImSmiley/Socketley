@@ -1,0 +1,5 @@
+create temporary view vw_rngf    as
+  select * from rows from(getrngfunc0L1),
+                     getrngfufunc9(1),
+                    nc7(1) AS (rngfunciesssssssngfuncsubid int,name text) ,
+            ty as t5(a,b,c,d,e,f,D,n)

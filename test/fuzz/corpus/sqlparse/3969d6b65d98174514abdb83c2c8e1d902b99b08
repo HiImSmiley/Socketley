@@ -1,0 +1,1 @@
+(select * from localtime except select * from localtime except select * from agg_h_3)

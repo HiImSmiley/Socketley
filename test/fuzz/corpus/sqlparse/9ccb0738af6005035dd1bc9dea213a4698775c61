@@ -1,0 +1,4 @@
+create temporary view vw_rngf    as
+  select * from rows from(getrngfunc1(1),
+              getrng2f(unc1))
+                with ordinality as t5(a,b,c,d,e,f,D,n2

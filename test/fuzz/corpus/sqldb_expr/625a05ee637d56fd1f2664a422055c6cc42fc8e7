@@ -1,0 +1,1 @@
+!sum(i) OVER (ORDER BY id ROWS 1 PREG)

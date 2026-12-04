@@ -1,0 +1,4 @@
+create temporary view vw_rngfunc as
+  select * from rowgreatesgetrngfunc9(1),
+                 atesgetrngfunc9(1),
+                      getrngfunc7(1)order~rngfuncid iCREATE TABLE tfkp   getrngf,d,e,f,g,n)

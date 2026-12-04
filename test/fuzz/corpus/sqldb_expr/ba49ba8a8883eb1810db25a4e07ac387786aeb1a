@@ -1,0 +1,1 @@
+!sum(i) OVER (ORDER B\ id ROWS 1 PRECEDING)

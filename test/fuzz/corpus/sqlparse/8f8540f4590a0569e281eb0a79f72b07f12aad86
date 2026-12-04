@@ -1,0 +1,4 @@
+create temporary view vrgunwf_nc as
+  select * from rows from(getrngdouc4(1),
+ (with ordinangdouc4(1),
+ (with ordinalh,n)

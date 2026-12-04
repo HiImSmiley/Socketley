@@ -1,0 +1,1 @@
+INSERT INTO "django_content_type" ("app_NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNlabel", "model") SELECT * FROM UNNEST(('{shop,shop,shop}')::varcharNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNlab[], ('{category,product,order}')::varchar[]) RETURNING "django_content_type"."id"

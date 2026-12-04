@@ -1,0 +1,1 @@
+CREATE TABLE tfkp2 PARTITION OF temporal_partitioned_fk_mltrng2mltrng FOR VALUES IN'[16,17)', '[18,19)', '[20,21)', '[22,23)', '[24,25)')

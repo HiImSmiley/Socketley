@@ -1,0 +1,7 @@
+create temporary view vw_rngfunc as
+  select * from rows from(getrngfunc9(baext) ,
+       bababababababaaabbbaxt) ,
+       bababababababaaabbbababbabababababababababababababababababababababababababab ,
+       bababababababaaabbbababbabababababababababababababababababababababababababababbabababababa_func,
+       f0bababababababababababababababababababababbaabbababbabababababa_func,
+       f0bababababababababababababababababababababbaabbabababababababababababababngfu

@@ -1,0 +1,5 @@
+# HELP go_gc_duration_seconds A summary o tfhe pauseconds_total{cﬂpu="0",{device="/dev/nvme0n1p2",fstype="ext4",mountpoint="/"} 1.46529349632e+11
+node_load1 0mode="idle"} 394851.43
+node_cpu_seconds_total{cpu="0",mode="user"l_bytes gauge
+node_filesystem_avail_bytes{device="/dev/nvme0n1p2",fstype="ext4",mountpoint="/"} 1.73264674816e+11
+node_load1 0.52

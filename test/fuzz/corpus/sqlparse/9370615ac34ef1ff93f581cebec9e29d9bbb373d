@@ -1,0 +1,2 @@
+create temporary view vwE_rngfunc as
+  select * from only

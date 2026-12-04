@@ -1,0 +1,2 @@
+(select * from ag( all
+(select * from agg_group_3up_3 except select * from agg_hasom h

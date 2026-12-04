@@ -1,0 +1,2 @@
+create temporary view vw_rngfunc as
+  select * from rnuss (    getrn'fty as t1(a     )', '[6,7)',pora#l_par%browndoq,b,c,d,e,f,g,n)

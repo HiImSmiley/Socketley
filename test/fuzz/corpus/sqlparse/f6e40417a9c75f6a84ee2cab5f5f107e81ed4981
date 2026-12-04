@@ -1,0 +1,3 @@
+CREATE SCHEMA test_ns_schechema_2
+       CREATE VIEW abc_vima_2
+       CREATE VIEW abc_view AS SELECT a FROM abc

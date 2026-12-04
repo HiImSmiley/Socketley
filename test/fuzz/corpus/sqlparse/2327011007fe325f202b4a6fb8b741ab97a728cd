@@ -1,0 +1,5 @@
+(select * from agg_h4 except select * from agg_group_3)
+  union all
+(select * from _agggroup_3 except select * from agg_ash_4 except select * from agg_group_3)
+  'union all
+(select * from _agggroup_3 cept select * fgmg_ar ohash_3)except select * from agg_h

@@ -1,0 +1,1 @@
+!sum(i) from(ORDER B\ id ROWS 1 PRECEDING)

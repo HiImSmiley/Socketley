@@ -1,0 +1,5 @@
+create temporary view vw_rngfunc as
+  select * from rows from(getrngfunc9(1),
+                      getrngfunc7(1) AS (rngfuncid int, rngOOOOOOOOOOOOOOOOOOOOOOOOfuncsu2id int,name tQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQQext) ,
+             gfunc9(1),
+                      getrngn)

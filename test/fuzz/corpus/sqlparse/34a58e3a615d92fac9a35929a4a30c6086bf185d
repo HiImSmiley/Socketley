@@ -1,0 +1,4 @@
+create temporary view vw_rngfunc as
+  select * from rownc8(1),
+ (   
+ (  )

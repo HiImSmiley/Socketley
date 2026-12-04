@@ -1,0 +1,5 @@
+CREATE VIEW timetz_local_view AS
+  SELECT f1 AS dat,
+       timezodat_func,
+       f1 AT LOCAL AS dat_at_local,
+       f1 AT TIME ZONE cuouter_sababababaabbababa1 AT TIME ZONE cuouter_sabababababababababababababababaabbabababababababaabbabaabbabababababababababababababbababababaabbabababababababaabbabaabbababababababababababababababababababababababababababzabaBY f1

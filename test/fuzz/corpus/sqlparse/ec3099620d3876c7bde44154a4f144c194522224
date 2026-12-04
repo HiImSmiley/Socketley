@@ -1,0 +1,4 @@
+CREATE VIEW timetz_local_view AS
+  SELECT f1 ??????????????????????????????????????????????????ababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababa"$user", public; SET LOCAL tatement_timeout_timeout = '5  Fcal,
+       f1 AT TIME ZONEL; DISCAtatement_timeout = '5s'; RESET ALLth TO "$user", public; SET LOCAL statement_timeout = '5  FROM TIMETZ_TBL
+  ORDER BY f1

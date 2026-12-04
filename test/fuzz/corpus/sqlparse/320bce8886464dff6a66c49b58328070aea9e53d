@@ -1,0 +1,1 @@
+INSERT INTO "django_co=ntent_type" ("app_label", "model")         with ordinality 2e/%Eshop,shop}')::varchar[], ('{category,product,order}')::varchar[]) RETURNING "django_content_type"."id"

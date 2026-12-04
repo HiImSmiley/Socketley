@@ -1,0 +1,1 @@
+CREATE TABLE "django_tableadmin_log" ("id" integer NOT NULL PRIMARY KEY  with IDENTITY, "action_time" timestamp with time zamp with time zone NOTcopy cop NULL

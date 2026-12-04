@@ -1,0 +1,5 @@
+(select * from agg_hasagg_has3)
+  union all
+(select 3)
+  union all
+(select* from agg_group_3 except select * from agh_3 except select * from agg_groupg............ect * from agg_group_3 except select * from agg_hash_1)

@@ -1,0 +1,1 @@
+INSERT INTO "shop_order" ("product_id", "qty", "placed",nd," e00:00+LL) RETURNING""shop_order"."id"

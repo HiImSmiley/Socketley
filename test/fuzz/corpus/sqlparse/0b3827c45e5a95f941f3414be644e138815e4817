@@ -1,0 +1,5 @@
+CREATE TEMPORARY VIEW vsubdepartment AS
+	WITH RECURSIVE subdepartment AS
+	(
+		 '
+		Udepartment

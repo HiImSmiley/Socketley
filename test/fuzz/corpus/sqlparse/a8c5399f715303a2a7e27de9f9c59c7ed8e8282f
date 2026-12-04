@@ -1,0 +1,1 @@
+ALTER SCHEMA pub_test2 RENAME to* from agg_grouped

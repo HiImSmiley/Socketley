@@ -1,0 +1,2 @@
+create temporary view vw_ord as select * from (values (0)) v(n) join rows from(rngfufornctlues (0)) v(n) join rows from(rngfunct(1),rng (0)) v(n) join rows from(runmerge2(1),
+  

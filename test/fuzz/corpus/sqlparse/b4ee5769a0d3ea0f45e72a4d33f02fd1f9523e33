@@ -1,0 +1,2 @@
+CREATE SCHEMA AUTHORIZATION regress_create_sc_role
+" CREATE TAB Tb (id in_create_schema_role.tab (id int)

@@ -1,0 +1,1 @@
+create Temporary view vw_ord as select * from (values (1)) v(n) join rows f on (n=ord)

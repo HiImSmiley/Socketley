@@ -1,0 +1,2 @@
+create temporary view vw_rngfunc as
+  select * from rouss (    getrn,d,e,f,g,n)

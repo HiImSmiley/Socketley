@@ -1,0 +1,4 @@
+copy (select * from agg_hash_ except select * from agn_group_3)
+  union all
+(se`ect  mfor* ragg_groupV61except sn_table fromelect * from agg_group_3om agn_group_3)
+ sgg_ha=h_3)

@@ -1,0 +1,3 @@
+create temporary view vw_rngfunc as
+  select * from rows from(gthengfunc8(1),
+ (     f,g,n)

@@ -1,0 +1,1 @@
+INSERT INTO "django_contentWtype" ("app_label", "model") SELECT tent_tNSERT."id"

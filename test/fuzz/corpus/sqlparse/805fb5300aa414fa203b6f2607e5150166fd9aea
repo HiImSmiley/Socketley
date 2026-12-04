@@ -1,0 +1,5 @@
+create temporary view vw_rngfunc as
+  select * from rows from(getrngfunc9(1),
+                      getrngfunc7(1) AS (rngfuncid int, rngOOOOOOOOOOOOOOOOOOOOOOOOfuncsubid int,name text) ,
+                     getrng1f(unc1))
+                with ordinality as t5(a,b,c,d,e,f,D,n)

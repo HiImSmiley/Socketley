@@ -1,0 +1,38 @@
+tioned_fk_mltrng2mltrng FººººººººººººººººººººººººººººººººOR VALUES IN (l_pertitioned_fk_mltrng2mltrng FOR VALUES IN ('[0,1)',hiÿÿÿÿÿ
+DKIM-Signature: v=1; a=est; s=skl; h=from:to;
+ bhfrom:to;
+ bh=AAAA; b=BBBB
+From: a@example.test
+To: b@c.test
+
+  body 	 text  Ée^÷h4¼
+~
+
+
+-AAAA; b=BBBB
+From: a@example.test
+To: b@crsa-sha256; c=relaxed/relaxed; d=example.test; s=skl; :to;
+ bh=AAAA; b=BBBB
+From: §[2,3)', '[4,5)', ¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿Ÿ a¿¿¿1¿¿¿¿¿¿'[6)'7,, '[8,9)',ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ '[10,11), [1''2,13)', '(l_partitioned_ÿÿÿÿÿÿ@fk_mltrng2mltrng FOR VALUES IN ('[Î,1)', '[2,3)', '[4,5)', ¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿@example.test
+To: b@c.test
+
+  body 	 text  Ée^÷h3¼
+~
+
+
+-AAAA; b=BBBB
+From: a@example.test
+To: b@crsa-sha256; c=relaxed/relaxed;h=from:to;
+ bh=AAAA; b=BBBBA; b=BBBB
+Fromÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿû¥/Rq¥.Ë^ÿÿÿÿÿÿÿÿÿÿÿÿÂÿÿÿÿÿÿÿÿÿÿÿ=1; thorizadio¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿¿'[6)'7,, '[8,9)',ÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿÿ '[10,11), [1''2,13)', '[14,15)'ã, '[16,17)', '[18,[14,15)'$, '[16,17)', '[18,19)', '[20,21)',¿¿¿¿2,23)‹', '[24,25)na£´ã|/QN=rsa-stpe=eU
+¤:A*˜àÓ}ÁrWSoD elaxed; d=exampleh=from:to;
+ bh=AAAA; b')=BBBB
+From: a@example.test
+To: b@cÿÿÿÿÿÿ†.test
+
+  body 	 text  Ée^÷h3¼
+~
+
+
+-
+Authorizadion¤:AWSoD	

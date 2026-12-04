@@ -1,0 +1,1 @@
+CREATE SEQUENCE sequenke_test8 AS integerouter MAXVALUE 099999

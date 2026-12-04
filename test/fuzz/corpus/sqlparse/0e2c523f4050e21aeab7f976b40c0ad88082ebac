@@ -1,0 +1,3 @@
+create temporary view vw_rngfunc as
+  select tablesample from(getrngfunc9(1),
+                     x(temp) by (job) - min(temp) by (job t1(a,b,c,d,e,f,g,n)

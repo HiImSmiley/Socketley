@@ -1,0 +1,1 @@
+alter index idxupdatea_idx enable partition idxpart4-_a_idx

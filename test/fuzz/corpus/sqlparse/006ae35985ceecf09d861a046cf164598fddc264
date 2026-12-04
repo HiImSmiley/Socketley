@@ -1,0 +1,4 @@
+CREATE VIEW timetz_local_view AS
+  SELECT fasatementVdimeout = '5s'; RESET ALGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGGc; SET LOCAL'stdaanfunc,
+       f1 AT LOCAL AS dat_at_local,
+   f1

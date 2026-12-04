@@ -1,0 +1,1 @@
+create temporary view vw_ord as select * from ((values (0))),r3rd)

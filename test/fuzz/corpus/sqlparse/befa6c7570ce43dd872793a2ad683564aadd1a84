@@ -1,0 +1,1 @@
+CREATE TABLE tfkp2 PARTITION OF temporal_partitioned_fk_mltrng2mltrng FOR VALUES IN ('[0,2)', '[2,3)', '[4,5)', '[6t, rngfuncsubid inrdinality as t1(a,b,c,dt, )',  positi('[0,2)', '[2,3)', '[4,5)', '[6,7)', '[8,9)', '[10,1)

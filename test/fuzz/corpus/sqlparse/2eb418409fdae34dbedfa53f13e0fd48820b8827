@@ -1,0 +1,4 @@
+create temporary view vw_rngfunc as
+  select * from rows from(getrngfunc9(baext) ,
+       bababababababagetrngfunc1(1))
+                with ordinalitast  y1(a,b,c,d,e,f,g,n)

@@ -1,0 +1,1 @@
+!(SELECT eax(i) FROM (SELECT max,i) FROM t t2 t t2 @HERE t1.id < t.id)

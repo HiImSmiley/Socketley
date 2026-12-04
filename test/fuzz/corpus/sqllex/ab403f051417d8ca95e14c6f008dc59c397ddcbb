@@ -1,0 +1,12 @@
+#H ELP go_gc_duration_seconds A summary of the pause duration of garbage collection cycles.
+# TYPE go_gc_duration_seconds summary
+go_gc_duration_seconds{quantile="0"} 2.6542e-05
+go_gc_duration_seconds{quantile="1"} 0.000338416
+go_gc_duration_seconds_s0m 0.012734917
+go_gc_durago_gc_duration_seconds summary
+go_gc_duration_seconds{quantile="0"} 2.6542e-05
+go_gc_duration_seconds{quantile="1"} 0.000338416
+go_gc_duration_seconds_s0m 0.01273u_seconds_total{cpu="0",mode="user"} 4823.9
+# TYPE node_filesystem_avail_bytes gauge
+node_filesystem_avail_bytes{device="/dev/nvme0n1p2",fstype="ext4",mountpoint="/"} 1.73264674816e+11
+node_load1 0.52

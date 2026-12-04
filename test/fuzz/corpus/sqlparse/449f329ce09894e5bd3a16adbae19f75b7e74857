@@ -1,0 +1,4 @@
+CREATE TEMPORARY VIEW vsubdepartment AS
+	WITH RECURSIVE subdepartment AS
+	(
+		 -- non u.rsivent zHERE name = 'A'bababababababababababababababababababababababababababababsubdepartment

@@ -1,0 +1,1 @@
+CREATE INDEX on t (c3n t (c3, c4), c4)

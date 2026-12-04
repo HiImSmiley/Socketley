@@ -1,0 +1,2 @@
+(select * from agg_hash_4 except 0elect *0from agg_group all
+(select * from a agg_hash_3)

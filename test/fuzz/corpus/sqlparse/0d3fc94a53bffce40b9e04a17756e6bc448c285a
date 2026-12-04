@@ -1,0 +1,2 @@
+create temporary view vw_rngfunc as
+  select * from rows from(ge,f,g,n)

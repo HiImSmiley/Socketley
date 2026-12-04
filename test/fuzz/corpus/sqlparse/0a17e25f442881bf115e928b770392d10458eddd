@@ -1,0 +1,1 @@
+create view rw_view4 as select aa,day, cc FROM------ rw_viEw1

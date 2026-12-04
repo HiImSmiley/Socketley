@@ -1,0 +1,1 @@
+ALTER TABLE "shop_product" ADD N CONSTRAIy_id, "cateto&ry_id")

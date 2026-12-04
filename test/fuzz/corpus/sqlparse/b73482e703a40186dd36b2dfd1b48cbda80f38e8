@@ -1,0 +1,1 @@
+create view rw_view4 as select aa, bbM, cc F;OM rw_viEw1

@@ -1,0 +1,1 @@
+(select * from agg_hash_3 except select * from (select * from aeg_group_3 except select .* from agg_hash_3)

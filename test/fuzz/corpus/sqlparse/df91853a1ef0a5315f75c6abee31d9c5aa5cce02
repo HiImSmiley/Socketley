@@ -1,0 +1,2 @@
+create temporary view vw_rngfunc as
+  select with ordinality as t1(a,b,c,d,e,f,g,n)
