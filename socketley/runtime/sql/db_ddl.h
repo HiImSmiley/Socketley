@@ -78,6 +78,13 @@ struct ddl_effect
         std::string column;
     };
     std::vector<column_fill> column_fills;
+    // CREATE MATERIALIZED VIEW and REFRESH: the view's rows put in by an INSERT of its query once the catalog holds it.
+    struct view_fill
+    {
+        oid relation{0};
+        bool concurrently{false};                      // REFRESH ... CONCURRENTLY: no two equal rows without a NULL
+    };
+    std::optional<view_fill> view_rows;
     // A temporary table made with ON COMMIT DELETE ROWS or DROP: what the session does to it at each commit.
     struct on_commit
     {

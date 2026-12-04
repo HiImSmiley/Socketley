@@ -47,6 +47,14 @@ char type_align(type_oid o)
     return l == 1 ? 'c' : l == 2 ? 's' : l == 8 ? 'd' : 'i';
 }
 
+// typstorage: fixed length plain, numeric and the network types main (kept inline, compressed), the rest extended.
+const char* type_storage(type_oid o)
+{
+    if (o == types::numeric || o == types::inet || o == types::cidr)
+        return "m";
+    return type_len(o) > 0 ? "p" : "x";
+}
+
 bool texty(type_oid o)
 {
     return o == types::text || o == types::varchar || o == types::bpchar || o == types::name;
@@ -1262,8 +1270,17 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
         out = std::nullopt;   // pg_proc holds no function of a user's, and Postgres gives NULL for an OID that is none
     else if (name == "pg_get_viewdef")
     {
-        if (const relation_desc* r = relation_of(0); r && r->k == relation_desc::kind::view)
+        if (const relation_desc* r = relation_of(0);
+            r && (r->k == relation_desc::kind::view || r->k == relation_desc::kind::materialized_view))
             out = r->view_sql;
+    }
+    else if (name == "pg_get_ruledef")
+    {
+        // The one rule a relation has: a view's _RETURN, as pg_rewrite lists it; NULL for an OID that is none.
+        if (num(0) % 1000 == 0)
+            if (const relation_desc* r = cat.relation(static_cast<oid>(num(0) / 1000)); r && has_rule(*r))
+                out = "CREATE RULE \"_RETURN\" AS\n    ON SELECT TO " + quote_identifier(r->name) + " DO INSTEAD  " +
+                      r->view_sql + ";";
     }
     else if (name == "pg_encoding_to_char")
         out = num(0) == 6 ? "UTF8" : num(0) == 0 ? "SQL_ASCII" : "";
@@ -1428,11 +1445,12 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const char* kind = relkind(*r);
             out.push_back({n(r->id), t(r->name), n(r->schema), n(has_row_type(*r) ? row_type_of(*r) : 0), n(0),
                            n(role_oid(role_catalog(cat, cx.global.get()), r->owner)),
-                           n(r->k == relation_desc::kind::table ? 2 : 0), n(r->id), n(0),
+                           n(r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view ? 2 : 0),
+                           n(r->id), n(0),
                            n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0), n(0),
                            b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
                            n(static_cast<int64_t>(r->columns.size())), n(checks), b(has_rule(*r)), b(false), b(false),
-                           b(false), b(false), b(true), t("d"), b(false), n(0), n(0), n(0),
+                           b(false), b(false), b(r->populated), t("d"), b(false), n(0), n(0), n(0),
                            acl_text(cat, r->id,
                                     r->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table,
                                     r->owner),
@@ -1465,7 +1483,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : declared), n(len), n(c.attnum),
                                n(c.domain ? -1 : c.type.typmod),
                                n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
-                               t(len > 0 ? "p" : "x"), ch(0), b(c.not_null), b(attrdef_text(c) != nullptr),
+                               t(type_storage(ty)), ch(0), b(c.not_null), b(attrdef_text(c) != nullptr),
                                b(c.missing_text.has_value()), ch(ident), ch(c.generated_sql ? 's' : 0), b(c.dropped),
                                b(true), n(0), n(c.collation ? c.collation : texty(ty) ? 100 : 0), null, null, null, null,
                                c.missing_text ? t("{" + *c.missing_text + "}") : null});
@@ -1496,7 +1514,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"),
                            ch(pseudo ? 'P' : static_cast<char>(i->cat)),
                            b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(io[0]), n(io[1]),
-                           n(io[2]), n(io[3]), n(0), n(0), n(0), ch(type_align(o)), t(i->length > 0 ? "p" : "x"), b(false), n(0),
+                           n(io[2]), n(io[3]), n(0), n(0), n(0), ch(type_align(o)), t(type_storage(o)), b(false), n(0),
                            n(-1), n(0), n(texty(o) ? 100 : 0), null, null, null});
         }
         for (const enum_desc& e : cat.enums())
@@ -1538,7 +1556,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({n(d.id), t(d.name), n(d.schema), n(owner), n(bi->length), b(bi->length > 0 && bi->length <= 8),
                            t("d"), ch(static_cast<char>(bi->cat)), b(false), b(true), t(","), n(0), n(0), n(0),
                            n(d.array_id), n(io[0]), n(io[1]), n(io[2]), n(io[3]), n(0), n(0), n(0),
-                           ch(type_align(d.base.oid)), t(bi->length > 0 ? "p" : "x"), b(d.not_null),
+                           ch(type_align(d.base.oid)), t(type_storage(d.base.oid)), b(d.not_null),
                            n(d.base_domain && cat.domain(d.base_domain) ? cat.domain(d.base_domain)->array_id : d.base.oid),
                            n(d.base.typmod), n(0), n(coll), null, d.default_sql ? t(*d.default_sql) : null, null});
             out.push_back({n(d.array_id), t("_" + d.name), n(d.schema), n(owner), n(-1), b(false), t("b"), t("A"),
@@ -1845,6 +1863,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const auto& r : cat.relations())
             if (r->k == relation_desc::kind::view)
                 out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(r->owner), t(r->view_sql)});
+    }
+    else if (name == "pg_matviews")
+    {
+        for (const auto& r : cat.relations())
+            if (r->k == relation_desc::kind::materialized_view)
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(r->owner), null, b(!r->indexes.empty()),
+                               b(r->populated), t(r->view_sql)});
     }
     else if (name == "pg_stats")
     {

@@ -1723,6 +1723,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             bool named = l.of.empty();
             for (const ast::qname& n : l.of)
                 named |= n.last() == re.alias;
+            if (named && re.rel && re.rel->k == relation_desc::kind::materialized_view)
+                return fail("42809", "cannot lock rows in materialized view \"" + re.rel->name + "\"", s.loc);
             if (named)
             {
                 q->locks.push_back({i, l.s, l.w});
@@ -1964,9 +1966,10 @@ const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared
         b.fail("42P01", "relation \"" + n.last() + "\" does not exist", n.loc);
         return nullptr;
     }
-    if (r->k != relation_desc::kind::table && !(views && r->k == relation_desc::kind::view))
+    if (r->k != relation_desc::kind::table && !(views && r->k == relation_desc::kind::view) &&
+        !(b.cx().fill_view && r->k == relation_desc::kind::materialized_view))
     {
-        b.fail("42809", "cannot change relation \"" + r->name + "\"", n.loc);
+        b.fail("42809", "cannot change " + std::string(r->k == relation_desc::kind::materialized_view ? "materialized view" : "relation") + " \"" + r->name + "\"", n.loc);
         return nullptr;
     }
     for (const auto& sp : b.cx().catalog->relations())
@@ -2050,7 +2053,7 @@ bool binder::dml_target(const ast::qname& n, char verb, query& q, bound::expr_pt
     const relation_desc* r = target_relation(*this, n, rel, true);
     if (!r)
         return false;
-    if (r->k == relation_desc::kind::table)
+    if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view)
     {
         range_entry target;
         target.t = range_entry::type::relation;

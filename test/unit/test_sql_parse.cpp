@@ -417,6 +417,9 @@ TEST_CASE("indexes, sequences, views, schemas, ALTER, DROP")
     // makeRecursiveViewSelect: the view's query is WITH RECURSIVE over its own name.
     CHECK(sql("CREATE RECURSIVE VIEW v (n) AS VALUES (1)") ==
           "CREATE VIEW v (n) AS WITH RECURSIVE v(n) AS (VALUES (1)) SELECT n FROM v");
+    CHECK(sql("REFRESH MATERIALIZED VIEW CONCURRENTLY s.m WITH NO DATA") ==
+          "REFRESH MATERIALIZED VIEW CONCURRENTLY s.m WITH NO DATA");
+    CHECK(sql("refresh materialized view m with data") == "REFRESH MATERIALIZED VIEW m");
     CHECK(sql("CREATE SCHEMA IF NOT EXISTS s AUTHORIZATION bob") == "CREATE SCHEMA IF NOT EXISTS s AUTHORIZATION bob");
     CHECK(sql("CREATE SCHEMA s CREATE TABLE t (a int) CREATE VIEW v AS SELECT 1") ==
           "CREATE SCHEMA s CREATE TABLE t (a pg_catalog.int4) CREATE VIEW v AS SELECT 1");

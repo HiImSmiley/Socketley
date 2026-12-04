@@ -1416,7 +1416,7 @@ std::optional<std::string> db_session::rule_of(const std::shared_ptr<const relat
 std::optional<std::string> db_session::view_definition(oid id, const catalog_view& cat)
 {
     const relation_desc* view = cat.relation(id);
-    if (!view || view->k != relation_desc::kind::view)
+    if (!view || (view->k != relation_desc::kind::view && view->k != relation_desc::kind::materialized_view))
         return std::nullopt;
     std::vector<ast::statement_ptr> stmts;
     ast::parse_error pe;
@@ -2891,6 +2891,32 @@ void db_session::run_show(const ast::statement& st, std::function<void(db_error,
     return done({}, "SHOW");
 }
 
+void db_session::send_explain(const plan& pl, const explain_options& eo, const std::vector<pg::column>& cols,
+                              const std::function<void(db_error, std::string)>& done)
+{
+    m_out->columns(cols);
+    const std::string text = explain(pl, eo);
+    if (eo.format != explain_format::text)
+    {
+        // A structured format is one value, the whole document.
+        const pg::text_value row[1] = {{false, text}};
+        m_out->row(row);
+        return done({}, "EXPLAIN");
+    }
+    size_t at = 0;
+    while (at <= text.size())
+    {
+        const size_t nl = text.find('\n', at);
+        const std::string line = text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
+        const pg::text_value row[1] = {{false, line}};
+        m_out->row(row);
+        if (nl == std::string::npos)
+            break;
+        at = nl + 1;
+    }
+    done({}, "EXPLAIN");
+}
+
 void db_session::run_explain(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::explain_statement&>(st);
@@ -2941,16 +2967,93 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
         return done(db_error{"22023", "EXPLAIN option TIMING requires ANALYZE"}, {});
     if (!summary_set)
         eo.summary = eo.analyze;
-    const ast::statement& inner = *s.stmt;
-    if (inner.kind != ast::stmt_kind::select && inner.kind != ast::stmt_kind::insert &&
-        inner.kind != ast::stmt_kind::update && inner.kind != ast::stmt_kind::delete_)
+    const ast::statement* inner = s.stmt.get();
+    // CREATE TABLE AS and CREATE MATERIALIZED VIEW explain their query; ANALYZE makes the relation, filled under it.
+    const ast::select_stmt* as_query = nullptr;
+    const ast::qname* as_name = nullptr;
+    bool as_ine = false;
+    if (inner->kind == ast::stmt_kind::create_view && static_cast<const ast::create_view_statement&>(*inner).materialized)
+    {
+        const auto& v = static_cast<const ast::create_view_statement&>(*inner);
+        as_query = v.query.get();
+        as_name = &v.name;
+        as_ine = v.if_not_exists;
+    }
+    else if (inner->kind == ast::stmt_kind::create_table && static_cast<const ast::create_table_statement&>(*inner).as_query)
+    {
+        const auto& t = static_cast<const ast::create_table_statement&>(*inner);
+        as_query = t.as_query.get();
+        as_name = &t.name;
+        as_ine = t.if_not_exists;
+    }
+    auto as_stmts = std::make_shared<std::vector<ast::statement_ptr>>();
+    if (as_query)
+    {
+        auto now = catalog_for_statement();
+        bind_context b = binding(*now);
+        const schema_desc* sc = as_name->parts.size() == 1 ? nullptr : find_schema(b, as_name->parts[0]);
+        const bool exists = as_name->parts.size() == 1 ? now->resolve(as_name->parts[0], b.search_path) != nullptr
+                                                       : sc && now->relation(sc->id, as_name->last());
+        if (exists)
+        {
+            if (!as_ine)
+                return done(db_error{"42P07", "relation \"" + as_name->last() + "\" already exists"}, {});
+            m_out->notice(pg::sql_error{"42P07", "relation \"" + as_name->last() + "\" already exists, skipping", "", "", 0});
+            m_out->columns(utility_columns(st));
+            return done({}, "EXPLAIN");
+        }
+        pg::sql_error perr;
+        if (!parse_one(ast::to_sql(*as_query), *as_stmts, perr) || as_stmts->size() != 1)
+            return done(db_error{"XX000", "EXPLAIN: its query does not parse again: " + perr.message}, {});
+        if (eo.analyze)
+        {
+            std::weak_ptr<bool> alive = m_alive;
+            auto after = [this, alive, cols = utility_columns(st), eo, as_stmts, done](db_error e, std::string) mutable {
+                if (alive.expired())
+                    return;
+                m_explain_fill = false;
+                auto p = std::exchange(m_explain_fill_plan, nullptr);
+                if (!e.sqlstate.empty())
+                    return done(e, {});
+                // The INSERT it was filled by shows as the query alone, as ExplainOnePlan shows CREATE TABLE AS.
+                if (p && p->p->root && p->p->root->kind == node_kind::insert && !p->p->root->children.empty())
+                {
+                    node_ptr top = std::move(p->p->root->children[0]);
+                    p->p->root = std::move(top);
+                }
+                else
+                {
+                    // WITH NO DATA: planned, never run.
+                    auto cat = catalog_for_statement();
+                    bind_context cx = binding(*cat);
+                    p = std::make_shared<prepared>();
+                    bind_error be;
+                    if (!db::bind(*(*as_stmts)[0], cx, p->q, be))
+                        return done(failed(be), {});
+                    p->p = std::make_shared<plan>();
+                    plan_error pe;
+                    if (!make_plan(*p->q, planning(cx), *p->p, pe))
+                        return done(failed(pe), {});
+                }
+                send_explain(*p->p, eo, cols, done);
+            };
+            m_explain_fill = true;
+            m_explain_fill_plan.reset();
+            if (inner->kind == ast::stmt_kind::create_table)
+                return run_ctas(static_cast<const ast::create_table_statement&>(*inner), std::move(after));
+            return run_ddl(*inner, std::move(after));
+        }
+        inner = (*as_stmts)[0].get();
+    }
+    if (inner->kind != ast::stmt_kind::select && inner->kind != ast::stmt_kind::insert &&
+        inner->kind != ast::stmt_kind::update && inner->kind != ast::stmt_kind::delete_)
         return done(db_error{"0A000", "EXPLAIN of this statement is not supported"}, {});
     auto cat = catalog_for_statement();
     bind_context cx = binding(*cat);
     auto p = std::make_shared<prepared>();
     p->runs_plan = true;
     bind_error be;
-    if (!db::bind(inner, cx, p->q, be))
+    if (!db::bind(*inner, cx, p->q, be))
         return done(failed(be), {});
     p->p = std::make_shared<plan>();
     plan_error pe;
@@ -2961,32 +3064,12 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     p->made_at = cat;
     p->analyze = eo.analyze;
     const uint64_t run_start = mono_ns();
-    auto send = [this, p, eo, run_start, done, cols = utility_columns(st)](db_error e) mutable {
+    auto send = [this, p, eo, run_start, done, as_stmts, cols = utility_columns(st)](db_error e) mutable {
         if (!e.sqlstate.empty())
             return done(e, {});
-        m_out->columns(cols);
         if (eo.analyze)
             eo.execution_ms = static_cast<double>(mono_ns() - run_start) / 1e6;
-        const std::string text = explain(*p->p, eo);
-        if (eo.format != explain_format::text)
-        {
-            // A structured format is one value, the whole document.
-            const pg::text_value row[1] = {{false, text}};
-            m_out->row(row);
-            return done({}, "EXPLAIN");
-        }
-        size_t at = 0;
-        while (at <= text.size())
-        {
-            const size_t nl = text.find('\n', at);
-            const std::string line = text.substr(at, nl == std::string::npos ? std::string::npos : nl - at);
-            const pg::text_value row[1] = {{false, line}};
-            m_out->row(row);
-            if (nl == std::string::npos)
-                break;
-            at = nl + 1;
-        }
-        done({}, "EXPLAIN");
+        send_explain(*p->p, eo, cols, done);
     };
     if (!eo.analyze)
         return send({});
@@ -3665,6 +3748,19 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                     (*finish)();
                 });
             }
+            if (eff->view_rows)
+            {
+                const ddl_effect::view_fill f = *eff->view_rows;
+                eff->view_rows.reset();
+                return fill_view(f, [eff, finish, fail](db_error e, uint64_t rows) mutable {
+                    if (!e.sqlstate.empty())
+                        return fail(e);
+                    // CREATE MATERIALIZED VIEW reports the rows it put in, as CREATE TABLE AS does.
+                    if (eff->tag == "CREATE MATERIALIZED VIEW")
+                        eff->tag = "SELECT " + std::to_string(rows);
+                    (*finish)();
+                });
+            }
             // The trees that go, last: a rewrite and the fills read them until here.
             for (const tree_id t : eff->dropped)
                 if (db_error e = m_txn->drop_tree(t); !e.sqlstate.empty())
@@ -3674,6 +3770,53 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
         (*finish)();
     };
     (*step)(0);
+}
+
+void db_session::fill_view(const ddl_effect::view_fill& f, std::function<void(db_error, uint64_t)> done)
+{
+    auto cat = catalog_for_statement();
+    const relation_desc* r = cat->relation(f.relation);
+    const schema_desc* sc = r ? cat->schema(r->schema) : nullptr;
+    if (!r || !sc)
+        return done({}, 0);
+    // The query runs with the rights CREATE checked it with, as Postgres runs it as the view's owner.
+    const std::string insert = "INSERT INTO " + quote_identifier(sc->name) + "." + quote_identifier(r->name) + " " + r->view_sql;
+    const std::string view = r->name;
+    const bool concurrently = f.concurrently;
+    std::weak_ptr<bool> alive = m_alive;
+    auto fill = [this, alive, insert, concurrently, done]() {
+        run_internal_tag(insert, true, [alive, concurrently, done](db_error e, uint64_t, std::string tag) {
+            if (alive.expired())
+                return;
+            // A plain REFRESH builds its unique indexes again, and refuses a duplicate as CREATE UNIQUE INDEX does.
+            if (e.sqlstate == "23505" && !concurrently)
+                if (const size_t a = e.message.find('"'), b = e.message.rfind('"'); a != b && b != std::string::npos)
+                {
+                    e.message = "could not create unique index " + e.message.substr(a, b - a + 1);
+                    if (const size_t d = e.detail.rfind(" already exists."); d != std::string::npos)
+                        e.detail = e.detail.substr(0, d) + " is duplicated.";
+                }
+            const size_t sp = tag.rfind(' ');
+            done(e, e.sqlstate.empty() && sp != std::string::npos ? std::strtoull(tag.c_str() + sp + 1, nullptr, 10) : 0);
+        }, nullptr, true);
+    };
+    if (!concurrently)
+        return fill();
+    // refresh_by_match_merge: the new rows may hold no two equal ones without a NULL.
+    auto first = std::make_shared<std::vector<std::optional<std::string>>>();
+    run_internal_tag("SELECT x::text FROM (" + r->view_sql + ") x WHERE x IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 1",
+                     true, [alive, first, view, fill, done](db_error e, uint64_t rows, std::string) {
+                         if (alive.expired())
+                             return;
+                         if (!e.sqlstate.empty())
+                             return done(e, 0);
+                         if (rows)
+                             return done(db_error{"23505", "new data for materialized view \"" + view +
+                                                               "\" contains duplicate rows without any null columns",
+                                                  "Row: " + (first->empty() ? std::string() : first->front().value_or(""))},
+                                         0);
+                         fill();
+                     }, first);
 }
 
 void db_session::convert_table(const ddl_effect::conversion& cv, std::function<void(db_error)> done)
@@ -4137,7 +4280,7 @@ void db_session::run_internal(const std::string& sql, std::function<void(db_erro
 
 void db_session::run_internal_tag(const std::string& sql, bool superuser,
                                   std::function<void(db_error, uint64_t, std::string)> done,
-                                  std::shared_ptr<std::vector<std::optional<std::string>>> first)
+                                  std::shared_ptr<std::vector<std::optional<std::string>>> first, bool fill_view)
 {
     std::vector<ast::statement_ptr> stmts;
     pg::sql_error perr;
@@ -4146,6 +4289,7 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
     auto cat = catalog_for_statement();
     bind_context cx = binding(*cat);
     cx.superuser = cx.superuser || superuser;
+    cx.fill_view = fill_view;
     auto p = std::make_shared<prepared>();
     bind_error be;
     if (!db::bind(*stmts[0], cx, p->q, be))
@@ -4155,6 +4299,11 @@ void db_session::run_internal_tag(const std::string& sql, bool superuser,
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
         return done(failed(pe), 0, {});
     p->made_at = cat;
+    if (m_explain_fill && stmts[0]->kind == ast::stmt_kind::insert)
+    {
+        p->analyze = true;
+        m_explain_fill_plan = p;
+    }
     struct counting final : pg::result_sink
     {
         uint64_t rows{0};

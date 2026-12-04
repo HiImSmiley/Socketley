@@ -5420,6 +5420,22 @@ private:
         return s;
     }
 
+    statement_ptr refresh_()
+    {
+        auto s = mk<refresh_statement>(here());
+        expect("refresh");
+        expect("materialized");
+        expect("view");
+        s->concurrently = accept("concurrently");
+        s->name = qualified_name();
+        if (accept("with"))
+        {
+            s->no_data = accept("no");
+            expect("data");
+        }
+        return s;
+    }
+
     statement_ptr lock_()
     {
         auto s = mk<lock_statement>(here());
@@ -6397,6 +6413,8 @@ private:
             return drop_();
         if (w == "truncate")
             return truncate_();
+        if (w == "refresh")
+            return refresh_();
         if (w == "lock")
             return lock_();
         if (w == "vacuum" || w == "analyze" || w == "analyse")

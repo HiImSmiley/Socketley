@@ -143,6 +143,8 @@ private:
     void follow_sequence(const relation_desc& before, const relation_desc& after);
     bool create_sequence(const ast::create_sequence_statement& s);
     bool create_view(const ast::create_view_statement& s);
+    bool create_matview(const ast::create_view_statement& s);
+    bool refresh(const ast::refresh_statement& s);
     bool create_schema(const ast::create_schema_statement& s);
     bool create_extension(const ast::create_extension_statement& s);
     bool create_type(const ast::create_type_statement& s);
@@ -211,6 +213,8 @@ private:
     std::string dependents_of(const std::string& role) const;
     bool owned_by(const ast::role_statement& s, std::vector<std::string>& roles);
     std::string schema_of(oid id) const;
+    // A relation's name as Postgres' messages give it: qualified when the search path would not find it by name.
+    std::string shown_name(const relation_desc& r) const;
 
     // ── parts ───────────────────────────────────────────────────────────────
     bool column_type(const ast::type_name& t, type_ref& out, bool& serial, type_oid& serial_type,
@@ -244,6 +248,9 @@ private:
     bool drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gone);
     // The views whose query no longer binds once `gone` are gone.
     std::vector<const relation_desc*> dependent_views(const std::set<oid>& gone);
+    // A relation (attnum 0) or one of its columns renamed, or moved to `schema`: the views and materialized views
+    // over it name the new name, as Postgres' stored query holds the OID and not the name.
+    void rename_in_views(oid rel, int16_t attnum, const std::string& new_name, oid schema = 0);
     std::shared_ptr<const relation_desc> shared(const relation_desc& r) const
     {
         for (const auto& sp : m_cur->relations())
@@ -463,7 +470,10 @@ static std::string index_column_name(std::string_view sql)
 
 bool ddl::owner(const relation_desc& r)
 {
-    const char* what = r.k == relation_desc::kind::view ? "view" : r.k == relation_desc::kind::sequence ? "sequence" : "table";
+    const char* what = r.k == relation_desc::kind::view                ? "view"
+                       : r.k == relation_desc::kind::materialized_view ? "materialized view"
+                       : r.k == relation_desc::kind::sequence          ? "sequence"
+                                                                       : "table";
     return must_own(r.owner, what, r.name);
 }
 
@@ -1640,7 +1650,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
     const relation_desc* t = lookup(s.table, false, "relation");
     if (!t)
         return false;
-    if (t->k != relation_desc::kind::table)
+    if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::materialized_view)
         return fail("42809", "cannot create index on relation \"" + t->name + "\"", s.table.loc);
     if (!owner(*t))
         return false;
@@ -1811,7 +1821,7 @@ bool ddl::create_view(const ast::create_view_statement& s)
 {
     m_out.tag = s.materialized ? "CREATE MATERIALIZED VIEW" : "CREATE VIEW";
     if (s.materialized)
-        return fail("0A000", "materialized views are not supported yet", s.loc);
+        return create_matview(s);
     if (s.recursive)
         return fail("0A000", "CREATE RECURSIVE VIEW is not supported yet", s.loc);
     // The query bound first: a view over a temporary relation is temporary itself, as Postgres makes it.
@@ -1890,6 +1900,104 @@ bool ddl::create_view(const ast::create_view_statement& s)
                         s.loc);
     }
     put(r);
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::create_matview(const ast::create_view_statement& s)
+{
+    relation_desc r;
+    bool temp = false;
+    if (!creation_schema(s.name, r.schema, r.name, temp))
+        return false;
+    // IF NOT EXISTS answers before the query is looked at, as CreateTableAsRelExists does.
+    if (s.if_not_exists && name_taken(r.schema, r.name))
+    {
+        notice("relation \"" + r.name + "\" already exists, skipping");
+        m_out.view = m_cur;
+        return true;
+    }
+    std::unique_ptr<query> q;
+    if (!m_binder.select(*s.query, nullptr, q))
+        return false;
+    if (reads_temporary(*q))
+        return fail("0A000", "materialized views must not use temporary tables or views", s.loc);
+    if (name_taken(r.schema, r.name))
+        return fail("42P07", "relation \"" + r.name + "\" already exists");
+    size_t i = 0;
+    for (const target_entry& t : q->targets)
+    {
+        if (t.junk)
+            continue;
+        column_desc c;
+        c.name = i < s.columns.size() ? s.columns[i] : t.name;
+        c.attnum = static_cast<int16_t>(r.columns.size() + 1);
+        c.type = t.e->type.oid == types::unknown ? type_ref{types::text, -1} : t.e->type;
+        if (r.column(c.name))
+            return fail("42701", "column \"" + c.name + "\" specified more than once", s.loc);
+        r.columns.push_back(std::move(c));
+        ++i;
+    }
+    if (s.columns.size() > r.columns.size())
+        return fail("42601", "too many column names were specified", s.loc);
+    // Stored as a table without a primary key is, its rows put in by the INSERT the session runs after.
+    r.k = relation_desc::kind::materialized_view;
+    r.owner = m_cx.user;
+    r.tree = m_env.create_tree();
+    r.id = first_user_oid + r.tree;
+    r.rows = -1;
+    r.hidden_key = true;
+    r.rowid_state = m_env.create_tree();
+    r.view_sql = ast::to_sql(*s.query);
+    r.populated = !s.with_no_data;
+    put(r);
+    if (r.populated)
+        m_out.view_rows = ddl_effect::view_fill{r.id, false};
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::refresh(const ast::refresh_statement& s)
+{
+    m_out.tag = "REFRESH MATERIALIZED VIEW";
+    const relation_desc* r = lookup(s.name, false, "relation");
+    if (!r)
+        return false;
+    if (r->k != relation_desc::kind::materialized_view)
+        return fail("42809", "\"" + r->name + "\" is not a materialized view", s.name.loc);
+    // REFRESH is MAINTAIN's, as in Postgres 17 on, which the owner holds.
+    bind_error re;
+    if (!check_relation_rights(m_cx, *r, acl::maintain, re))
+        return fail(re.sqlstate, re.message);
+    if (s.concurrently && s.no_data)
+        return fail("42601", "CONCURRENTLY and WITH NO DATA options cannot be used together");
+    if (s.concurrently && !r->populated)
+        return fail("0A000", "CONCURRENTLY cannot be used when the materialized view is not populated");
+    if (s.concurrently && std::none_of(r->indexes.begin(), r->indexes.end(), [](const index_desc& x) {
+            return x.unique && !x.where_sql && x.valid &&
+                   std::none_of(x.columns.begin(), x.columns.end(), [](int16_t a) { return a == 0; });
+        }))
+    {
+        fail("55000", "cannot refresh materialized view \"" + schema_of(r->schema) + "." + r->name + "\" concurrently");
+        m_err.hint = "Create a unique index with no WHERE clause on one or more columns of the materialized view.";
+        return false;
+    }
+    if (!not_in_use(*r, "REFRESH MATERIALIZED VIEW"))
+        return false;
+    // New, empty trees as TRUNCATE makes them; the old ones go with the commit.
+    relation_desc n = *r;
+    m_out.dropped.push_back(n.tree);
+    n.tree = m_env.create_tree();
+    for (index_desc& x : n.indexes)
+    {
+        m_out.dropped.push_back(x.tree);
+        x.tree = m_env.create_tree();
+    }
+    n.rows = -1;
+    n.populated = !s.no_data;
+    put(n);
+    if (n.populated)
+        m_out.view_rows = ddl_effect::view_fill{n.id, s.concurrently};
     m_out.view = m_cur;
     return true;
 }
@@ -2847,7 +2955,7 @@ std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone
     std::vector<const relation_desc*> out;
     for (const auto& v : m_cur->relations())
     {
-        if (v->k != relation_desc::kind::view || gone.count(v->id))
+        if ((v->k != relation_desc::kind::view && v->k != relation_desc::kind::materialized_view) || gone.count(v->id))
             continue;
         std::vector<ast::statement_ptr> stmts;
         ast::parse_error pe;
@@ -2862,11 +2970,73 @@ std::vector<const relation_desc*> ddl::dependent_views(const std::set<oid>& gone
     return out;
 }
 
+void ddl::rename_in_views(oid rel, int16_t attnum, const std::string& new_name, oid schema)
+{
+    const relation_desc* target = m_cur->relation(rel);
+    if (!target)
+        return;
+    const std::string old_name = attnum ? std::string() : target->name;
+    std::vector<relation_desc> changed;
+    for (const auto& v : m_cur->relations())
+    {
+        if ((v->k != relation_desc::kind::view && v->k != relation_desc::kind::materialized_view) || v->id == rel)
+            continue;
+        std::vector<ast::statement_ptr> stmts;
+        ast::parse_error pe;
+        if (!ast::parse(v->view_sql, stmts, pe) || stmts.size() != 1 || stmts[0]->kind != ast::stmt_kind::select)
+            continue;
+        // The references are found by binding against the catalog as it is, and renamed after.
+        std::set<ast::table_ref*> tables;
+        std::set<ast::column_ref*> columns;
+        bind_context cx = m_cx;
+        cx.superuser = true;
+        cx.on_relation = [&](const ast::table_ref& t, const relation_desc& r) {
+            if (!attnum && r.id == rel)
+                tables.insert(const_cast<ast::table_ref*>(&t));
+        };
+        cx.on_column = [&](const ast::column_ref& c, const relation_desc& r, int16_t a) {
+            if (attnum && r.id == rel && a == attnum && !c.fields.empty())
+                columns.insert(const_cast<ast::column_ref*>(&c));
+        };
+        std::unique_ptr<query> q;
+        bind_error be;
+        if (!db::bind(*stmts[0], cx, q, be) || (tables.empty() && columns.empty()))
+            continue;
+        for (ast::table_ref* t : tables)
+        {
+            // Its columns qualified by the old name still mean it: the old name stays as its alias.
+            if (!t->alias.present() && new_name != old_name)
+                t->alias.name = old_name;
+            if (schema)
+                t->name.parts = {schema_of(schema), new_name};
+            else
+                t->name.parts.back() = new_name;
+        }
+        // A column the view's own output is named by keeps that name, as the view's columns do.
+        ast::select_stmt* top = static_cast<ast::select_statement&>(*stmts[0]).select.get();
+        while (top && top->t == ast::select_stmt::type::set_op)
+            top = top->left.get();
+        if (top)
+            for (ast::target& t : top->targets)
+                if (t.alias.empty() && t.value && t.value->kind == ast::expr_kind::column &&
+                    columns.count(static_cast<ast::column_ref*>(t.value.get())))
+                    t.alias = static_cast<ast::column_ref&>(*t.value).fields.back();
+        for (ast::column_ref* c : columns)
+            c->fields.back() = new_name;
+        relation_desc copy = *v;
+        copy.view_sql = ast::to_sql(*static_cast<ast::select_statement&>(*stmts[0]).select);
+        changed.push_back(std::move(copy));
+    }
+    for (const relation_desc& v : changed)
+        put(v);
+}
+
 bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gone)
 {
     if (gone.count(r.id))
         return true;
-    if (r.k == relation_desc::kind::table && !not_in_use(r, "DROP TABLE"))
+    if ((r.k == relation_desc::kind::table || r.k == relation_desc::kind::materialized_view) &&
+        !not_in_use(r, r.k == relation_desc::kind::table ? "DROP TABLE" : "DROP MATERIALIZED VIEW"))
         return false;
     if (has_row_type(r) && r.k != relation_desc::kind::composite &&
         !drop_type_users(row_type_of(r), row_array_of(r), relation_kind_name(r) + " " + r.name, r.name, cascade,
@@ -2896,15 +3066,18 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
     // Views over it.
     for (const relation_desc* v : dependent_views(gone))
     {
+        // One a drop before it in this loop took along already.
+        if (gone.count(v->id))
+            continue;
         if (!cascade)
         {
             gone.erase(r.id);
-            return fail("2BP01", "cannot drop " + std::string(r.k == relation_desc::kind::view ? "view " : "table ") +
-                                     r.name + " because other objects depend on it\nDETAIL:  view " + v->name +
-                                     " depends on " + (r.k == relation_desc::kind::view ? "view " : "table ") + r.name +
+            return fail("2BP01", "cannot drop " + relation_kind_name(r) + " " + r.name +
+                                     " because other objects depend on it\nDETAIL:  " + relation_kind_name(*v) + " " +
+                                     shown_name(*v) + " depends on " + relation_kind_name(r) + " " + shown_name(r) +
                                      "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
         }
-        notice("drop cascades to view " + v->name);
+        notice("drop cascades to " + relation_kind_name(*v) + " " + shown_name(*v));
         if (!drop_relation(*v, true, gone))
             return false;
     }
@@ -2921,7 +3094,7 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
             apply(std::move(ch));
             drop_acl(seq);
         }
-    if (r.k == relation_desc::kind::table)
+    if (r.k == relation_desc::kind::table || r.k == relation_desc::kind::materialized_view)
     {
         m_out.dropped.push_back(r.tree);
         if (r.rowid_state)
@@ -2984,17 +3157,24 @@ bool ddl::drop(const ast::drop_statement& s)
             for (const enum_desc& e : m_cur->enums())
                 if (e.schema == sc->id)
                     types.push_back(e.name);
+            // A sequence a table owns goes with the table, and Postgres names only the table.
+            std::erase_if(inside, [](const relation_desc* r) {
+                return r->k == relation_desc::kind::sequence && r->sequence && r->sequence->owned_by_relation;
+            });
+            const auto kind_of = [](const relation_desc& r) {
+                return r.k == relation_desc::kind::composite ? std::string("type") : relation_kind_name(r);
+            };
             if ((!inside.empty() || !types.empty()) && !s.cascade)
                 return fail("2BP01", "cannot drop schema " + sc->name + " because other objects depend on it\nDETAIL:  " +
                                          (inside.empty() ? "type " + sc->name + "." + types[0]
-                                                         : std::string(inside[0]->k == relation_desc::kind::view
-                                                                           ? "view " : "table ") + inside[0]->name) +
+                                                         : kind_of(*inside[0]) + " " + inside[0]->name) +
                                          " depends on schema " + sc->name);
             const oid id = sc->id;
             const std::string name = sc->name;
             for (const relation_desc* r : inside)
-                if (const relation_desc* still = m_cur->relation(r->id))
+                if (const relation_desc* still = m_cur->relation(r->id); still && !gone.count(still->id))
                 {
+                    notice("drop cascades to " + kind_of(*still) + " " + shown_name(*still));
                     const relation_desc copy = *still;
                     if (!drop_relation(copy, true, gone))
                         return false;
@@ -3076,12 +3256,13 @@ bool ddl::drop(const ast::drop_statement& s)
                 return false;
             continue;
         }
-        if (what != "table" && what != "view" && what != "sequence")
+        if (what != "table" && what != "view" && what != "sequence" && what != "materialized view")
             return fail("0A000", "DROP " + upper + " is not supported yet", s.loc);
         const relation_desc* r = lookup(n, true, what.c_str());
-        const relation_desc::kind want = what == "table"  ? relation_desc::kind::table
-                                         : what == "view" ? relation_desc::kind::view
-                                                          : relation_desc::kind::sequence;
+        const relation_desc::kind want = what == "table"               ? relation_desc::kind::table
+                                         : what == "view"              ? relation_desc::kind::view
+                                         : what == "materialized view" ? relation_desc::kind::materialized_view
+                                                                       : relation_desc::kind::sequence;
         if (!r)
         {
             if (!m_err.sqlstate.empty())
@@ -3318,6 +3499,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
     const bool of_type = s.obj == ast::alter_table_statement::object::type;
     m_out.tag = s.obj == ast::alter_table_statement::object::index      ? "ALTER INDEX"
                 : s.obj == ast::alter_table_statement::object::view     ? "ALTER VIEW"
+                : s.obj == ast::alter_table_statement::object::materialized_view ? "ALTER MATERIALIZED VIEW"
                 : s.obj == ast::alter_table_statement::object::sequence ? "ALTER SEQUENCE"
                 : of_type                                               ? "ALTER TYPE"
                                                                         : "ALTER TABLE";
@@ -3692,6 +3874,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 return false;
             if (r.column(c.new_name))
                 return fail("42701", "column \"" + c.new_name + "\" of relation \"" + r.name + "\" already exists");
+            rename_in_views(r.id, col->attnum, c.new_name);
             col->name = c.new_name;
             break;
         case T::rename_constraint:
@@ -3709,6 +3892,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         case T::rename_table:
             if (name_taken(r.schema, c.new_name))
                 return fail("42P07", "relation \"" + c.new_name + "\" already exists");
+            rename_in_views(r.id, 0, c.new_name);
             if (r.k == relation_desc::kind::sequence)
             {
                 const relation_desc before = r;
@@ -3730,6 +3914,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 return fail("0A000", "cannot move an owned sequence into another schema\nDETAIL:  Sequence \"" + r.name +
                                          "\" is linked to table \"" + (by ? by->name : std::string("?")) + "\".");
             }
+            rename_in_views(r.id, 0, r.name, sc->id);
             if (r.k == relation_desc::kind::sequence)
             {
                 const relation_desc before = r;
@@ -4044,7 +4229,7 @@ bool ddl::comment(const ast::comment_statement& s)
         if (!d.object)
             return fail("42704", "index \"" + s.name.last() + "\" does not exist", s.name.loc);
     }
-    else if (s.object == "table" || s.object == "view" || s.object == "sequence")
+    else if (s.object == "table" || s.object == "view" || s.object == "sequence" || s.object == "materialized view")
     {
         const relation_desc* r = lookup(s.name, false, "relation");
         if (!r)
@@ -4953,8 +5138,8 @@ bool ddl::drop_owned(const ast::role_statement& s)
             std::sort(items.begin(), items.end(), [](const auto& a, const auto& b) { return a.order < b.order; });
             write_acl(d.id, d.owner, std::move(items), true);
         }
-    for (const relation_desc::kind k : {relation_desc::kind::view, relation_desc::kind::table,
-                                        relation_desc::kind::sequence})
+    for (const relation_desc::kind k : {relation_desc::kind::view, relation_desc::kind::materialized_view,
+                                        relation_desc::kind::table, relation_desc::kind::sequence})
     {
         std::vector<ast::qname> names;
         for (const auto& r : m_cur->relations())
@@ -4967,7 +5152,10 @@ bool ddl::drop_owned(const ast::role_statement& s)
         if (names.empty())
             continue;
         ast::drop_statement d;
-        d.object = k == relation_desc::kind::view ? "view" : k == relation_desc::kind::table ? "table" : "sequence";
+        d.object = k == relation_desc::kind::view                ? "view"
+                   : k == relation_desc::kind::materialized_view ? "materialized view"
+                   : k == relation_desc::kind::table             ? "table"
+                                                                 : "sequence";
         d.names = std::move(names);
         d.if_exists = true;
         d.cascade = cascade;
@@ -5099,6 +5287,11 @@ bool ddl::reassign_owned(const ast::role_statement& s)
     return true;
 }
 
+std::string ddl::shown_name(const relation_desc& r) const
+{
+    return m_cur->resolve(r.name, m_cx.search_path) == m_cur->relation(r.id) ? r.name : schema_of(r.schema) + "." + r.name;
+}
+
 std::string ddl::schema_of(oid id) const
 {
     const schema_desc* s = m_cur->schema(id);
@@ -5133,6 +5326,7 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::alter_rename: return alter_rename(static_cast<const ast::alter_rename_statement&>(s));
     case ast::stmt_kind::drop: return drop(static_cast<const ast::drop_statement&>(s));
     case ast::stmt_kind::truncate: return truncate(static_cast<const ast::truncate_statement&>(s));
+    case ast::stmt_kind::refresh_matview: return refresh(static_cast<const ast::refresh_statement&>(s));
     case ast::stmt_kind::comment: return comment(static_cast<const ast::comment_statement&>(s));
     case ast::stmt_kind::grant: return grant(static_cast<const ast::grant_statement&>(s));
     case ast::stmt_kind::grant_role: return grant_role(static_cast<const ast::grant_role_statement&>(s));
@@ -5162,6 +5356,7 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::alter_rename:
     case ast::stmt_kind::drop:
     case ast::stmt_kind::truncate:
+    case ast::stmt_kind::refresh_matview:
     case ast::stmt_kind::comment:
     case ast::stmt_kind::grant:
     case ast::stmt_kind::grant_role:
@@ -5205,6 +5400,7 @@ std::string ddl_command(const ast::statement& s)
     case ast::stmt_kind::alter_rename: return "ALTER " + upper(static_cast<const ast::alter_rename_statement&>(s).object);
     case ast::stmt_kind::drop: return "DROP " + upper(static_cast<const ast::drop_statement&>(s).object);
     case ast::stmt_kind::truncate: return "TRUNCATE TABLE";
+    case ast::stmt_kind::refresh_matview: return "REFRESH MATERIALIZED VIEW";
     case ast::stmt_kind::comment: return "COMMENT";
     case ast::stmt_kind::grant: return static_cast<const ast::grant_statement&>(s).grant ? "GRANT" : "REVOKE";
     case ast::stmt_kind::grant_role:

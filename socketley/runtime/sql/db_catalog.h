@@ -172,6 +172,7 @@ struct relation_desc
     std::string view_sql;                   // a view's query, as deparsed (sql_deparse)
     enum class check : uint8_t { none, local, cascaded } check_option{check::none};   // a view's WITH CHECK OPTION
     bool temporary{false};
+    bool populated{true};                   // a materialized view's rows are its query's (relispopulated)
     // ALTER TABLE ... DISABLE TRIGGER ALL: its foreign keys go unchecked, as Postgres' RI triggers on it then are.
     bool triggers_disabled{false};
     // What ANALYZE found (db_stats): rows and pages, for the planner and pg_class.reltuples.

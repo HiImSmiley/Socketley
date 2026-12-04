@@ -1559,6 +1559,12 @@ public:
                 q += (s.d == D::backward ? "BACKWARD " : "FORWARD ") + (s.all ? std::string("ALL") : std::to_string(s.count));
             return q + " FROM " + ident(s.name);
         }
+        case stmt_kind::refresh_matview:
+        {
+            const auto& s = static_cast<const refresh_statement&>(st);
+            return std::string("REFRESH MATERIALIZED VIEW ") + (s.concurrently ? "CONCURRENTLY " : "") + name(s.name) +
+                   (s.no_data ? " WITH NO DATA" : "");
+        }
         case stmt_kind::create_domain:
         {
             const auto& s = static_cast<const create_domain_statement&>(st);

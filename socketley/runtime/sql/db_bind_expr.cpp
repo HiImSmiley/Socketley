@@ -1369,6 +1369,9 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
         }
         if (found_rte >= 0)
         {
+            if (const range_entry& fr = s->q->rtable[static_cast<size_t>(found_rte)];
+                cx().on_column && view_depth == 0 && fr.t == range_entry::type::relation && fr.rel && !fr.through_view)
+                cx().on_column(c, *fr.rel, static_cast<int16_t>(found_att + 1));
             out = visible_column(*s->q, static_cast<uint16_t>(found_rte), static_cast<uint16_t>(found_att + 1), level,
                                  c.loc);
             if (!out)

@@ -621,6 +621,7 @@ struct plan
     std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
     bool writes{false};                   // changes a table that is not temporary (in WITH too)
     bool writes_temp{false};              // changes a temporary table
+    std::string unpopulated;              // a materialized view it reads that has no rows yet: 55000 when run
 };
 
 // The bytes every statement of the process spilled to temp files so far (metrics, EXPLAIN ANALYZE).

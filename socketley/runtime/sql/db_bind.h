@@ -385,6 +385,9 @@ struct bind_context
     std::string temp_schema;
     // Each table a FROM of the statement itself names and what it found, for pg_get_viewdef to name it again.
     std::function<void(const ast::table_ref&, const relation_desc&)> on_relation;
+    // Each column reference of the statement itself that names a relation's column, with that column's attnum.
+    std::function<void(const ast::column_ref&, const relation_desc&, int16_t)> on_column;
+    bool fill_view{false};                   // the INSERT CREATE MATERIALIZED VIEW and REFRESH fill one with
 };
 
 // What Postgres calls a relation of this kind in its messages: table, view, sequence ...

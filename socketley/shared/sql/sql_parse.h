@@ -455,7 +455,7 @@ enum class stmt_kind : uint8_t
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock,
-    create_domain, alter_domain,
+    create_domain, alter_domain, refresh_matview,
 };
 
 struct statement
@@ -770,6 +770,14 @@ struct truncate_statement final : statement
     std::vector<qname> tables;
     bool only{false}, restart_identity{false}, cascade{false};
     truncate_statement() : statement(stmt_kind::truncate) {}
+};
+
+// REFRESH MATERIALIZED VIEW [CONCURRENTLY] name [WITH [NO] DATA].
+struct refresh_statement final : statement
+{
+    qname name;
+    bool concurrently{false}, no_data{false};
+    refresh_statement() : statement(stmt_kind::refresh_matview) {}
 };
 
 struct transaction_statement final : statement

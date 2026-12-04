@@ -235,6 +235,13 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     }
     if (!m->e.p->root)
         return m->finish(db_error{"XX000", "a plan without a root"});
+    // ExecCheckRelationsScannable: when it runs, not when it is planned (EXPLAIN without ANALYZE reads nothing).
+    if (!m->e.p->unpopulated.empty())
+    {
+        db_error e{"55000", "materialized view \"" + m->e.p->unpopulated + "\" has not been populated"};
+        e.hint = "Use the REFRESH MATERIALIZED VIEW command.";
+        return m->finish(std::move(e));
+    }
     // Before any row, as Postgres' ExecCheckXactReadOnly: a change that would change nothing is refused too.
     if (m->e.p->writes && m->e.t->read_only())
         return m->finish(db_error{"25006", "cannot execute " + (m->e.p->tag == "COPY" ? std::string("COPY FROM") : m->e.p->tag) +
@@ -289,7 +296,7 @@ void statement_run::cancel(bool deadline)
 
 std::unique_ptr<point_read> point_read_of(const plan& p)
 {
-    if (!p.root || !p.subplans.empty() || p.tag != "SELECT")
+    if (!p.root || !p.subplans.empty() || p.tag != "SELECT" || !p.unpopulated.empty())
         return nullptr;
     const node* n = p.root.get();
     const project_node* proj = nullptr;

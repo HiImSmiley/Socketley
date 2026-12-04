@@ -148,8 +148,8 @@ std::string encode(const relation_desc& d)
     writer w;
     // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
-    // enforcement, 7 the indexes' access method, 8 the row type's OID.
-    w.u(8);
+    // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated.
+    w.u(9);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -239,6 +239,7 @@ std::string encode(const relation_desc& d)
     w.list(d.constraints, [&](const constraint_desc& c) { w.b(c.enforced); });
     w.list(d.indexes, [&](const index_desc& x) { w.s(x.method); });
     w.u(d.row_type);
+    w.b(d.populated);
     return w.out;
 }
 
@@ -246,7 +247,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 8)
+    if (version < 1 || version > 9)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -399,6 +400,8 @@ bool decode(std::string_view row, relation_desc& d)
     }
     if (version >= 8)
         d.row_type = static_cast<oid>(r.u());
+    if (version >= 9)
+        d.populated = r.b();
     return r.ok && r.at == row.size();
 }
 
@@ -1607,6 +1610,9 @@ const std::vector<system_table>& system_tables()
         {12004, pc, "pg_indexes",
          {{"schemaname", N}, {"tablename", N}, {"indexname", N}, {"tablespace", N}, {"indexdef", T}}},
         {12005, pc, "pg_views", {{"schemaname", N}, {"viewname", N}, {"viewowner", N}, {"definition", T}}},
+        {12012, pc, "pg_matviews",
+         {{"schemaname", N}, {"matviewname", N}, {"matviewowner", N}, {"tablespace", N}, {"hasindexes", B},
+          {"ispopulated", B}, {"definition", T}}},
         // anyarray's columns as text[], as their values' text forms are.
         {12011, pc, "pg_stats",
          {{"schemaname", N}, {"tablename", N}, {"attname", N}, {"inherited", B}, {"null_frac", F4}, {"avg_width", I4},

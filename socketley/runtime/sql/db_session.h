@@ -201,6 +201,9 @@ private:
     void run_set(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_show(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_explain(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    // A plan's EXPLAIN as rows of `cols`: one per line of text, or the whole document in a structured format.
+    void send_explain(const plan& pl, const explain_options& eo, const std::vector<pg::column>& cols,
+                      const std::function<void(db_error, std::string)>& done);
     void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_lock(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_copy(const ast::statement& s, std::function<void(db_error, std::string)> done);
@@ -213,7 +216,10 @@ private:
     void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);
     // The same with its rows counted and its command tag, as the session's user unless `superuser`.
     void run_internal_tag(const std::string& sql, bool superuser, std::function<void(db_error, uint64_t, std::string)> done,
-                          std::shared_ptr<std::vector<std::optional<std::string>>> first = nullptr);
+                          std::shared_ptr<std::vector<std::optional<std::string>>> first = nullptr,
+                          bool fill_view = false);
+    // A materialized view's rows, by an INSERT of its query (CREATE MATERIALIZED VIEW, REFRESH); `done` with their count.
+    void fill_view(const ddl_effect::view_fill& f, std::function<void(db_error, uint64_t)> done);
     // CREATE TABLE ... AS SELECT: the table made from the query's columns, then filled by it.
     void run_ctas(const ast::create_table_statement& s, std::function<void(db_error, std::string)> done);
     // 53100 when the database's files are past --max-bytes, for a statement that would add to them.
@@ -271,6 +277,9 @@ private:
 
     std::shared_ptr<txn> m_txn;
     bool m_explicit{false};              // inside BEGIN ... COMMIT
+    // EXPLAIN ANALYZE of CREATE TABLE AS or MATERIALIZED VIEW: the INSERT that fills it runs instrumented, kept here.
+    bool m_explain_fill{false};
+    std::shared_ptr<prepared> m_explain_fill_plan;
     bool m_failed{false};                // a statement failed in the block: 25P02 until ROLLBACK
     std::vector<catalog_change> m_cat_changes;   // the transaction's own DDL
     // Labels ADD VALUE gave an enum older than the transaction, with m_cat_changes' size before each: input refuses them.

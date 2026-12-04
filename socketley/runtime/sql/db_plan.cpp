@@ -1673,6 +1673,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     std::vector<const bound::expr*> rest, key_conds;
     for (size_t i = 0; i < preds.size(); ++i)
         (used.count(i) ? key_conds : rest).push_back(preds[i]);
+    if (r.k == relation_desc::kind::materialized_view && !r.populated && m_root.unpopulated.empty())
+        m_root.unpopulated = r.name;
     // The scan gives every column of the stored row, and the row id when a change needs it as its key.
     std::vector<type_ref> table_columns;
     std::vector<uint16_t> columns;
@@ -3691,7 +3693,7 @@ bool planner::plan_dml(const query& q, node_ptr& out)
 {
     const range_entry& target = q.rtable[q.result_rte];
     const relation_desc& r = *target.rel;
-    if (r.k != relation_desc::kind::table)
+    if (r.k != relation_desc::kind::table && r.k != relation_desc::kind::materialized_view)
         return fail("42809", "cannot change relation \"" + r.name + "\"");
     (r.temporary ? m_root.writes_temp : m_root.writes) = true;
     const node_kind k = q.cmd == query::command::insert   ? node_kind::insert
