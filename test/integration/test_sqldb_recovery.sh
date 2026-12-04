@@ -1,7 +1,8 @@
 #!/bin/bash
 # The sql runtime's database after kill -9 under load, eight times: every transaction a client saw committed is
 # there after the restart, none is there twice, and transfers between two accounts keep their sum (a transaction
-# is whole or gone).  Writers run through psycopg (SQL_PYTHON names a python that has it).
+# is whole or gone).  Then kill -9 inside one commit of 200k rows over a table four times the cache, five times:
+# whole or gone, whole once answered.  Writers run through psycopg (SQL_PYTHON names a python that has it).
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -118,6 +119,52 @@ for r in $(seq 1 "$ROUNDS"); do
     fi
 done
 ok "$all_ok" 1 "$ROUNDS kills under load: every acknowledged row is there once, the sum holds, the index has them all"
+
+# kill -9 in the middle of one large commit, an UPDATE of 200k rows over a table four times the cache, whose pages
+# are applied a span at a time: after the restart the commit is whole or gone, whole once it was answered, and
+# recovery replays it within the cache too.
+"$BIN" create sql big -p "$((P + 1))" --users "$T/users" --dir "$T/big" --fsync always --cache 64M -s >/dev/null 2>&1
+sql_ready "$((P + 1))" || { echo "  FAIL: the second runtime does not answer"; exit 1; }
+bq() { PGPASSWORD=app-pw timeout "${2:-120}" "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
+         "host=127.0.0.1 port=$((P + 1)) user=app dbname=postgres sslmode=disable" -c "$1" 2>&1; }
+bq "CREATE TABLE w (a int PRIMARY KEY, b int, c text)" >/dev/null
+for i in 0 1 2 3; do
+    bq "INSERT INTO w SELECT g, 0, repeat('x', 300) FROM generate_series($((i * 200000 + 1)), $(((i + 1) * 200000))) g" >/dev/null
+done
+s=$(date +%s%N)
+bq "UPDATE w SET b = b + 1 WHERE a % 4 = 2" 300 >/dev/null
+D=$(( ($(date +%s%N) - s) / 1000000 ))
+echo "    an UPDATE of 200k rows over 800k at --cache 64M takes ${D} ms"
+whole=1
+for k in 1 2 3 4 5; do
+    L=$(echo defgh | cut -c"$k")   # this round's letter
+    before=$(bq "SELECT sum(b) FROM w")
+    bq "UPDATE w SET b = b + 1, c = repeat('$L', 281) WHERE a % 4 = 1" 300 >"$T/big.out" 2>&1 &
+    U=$!
+    if [ "$k" -lt 5 ]; then
+        sleep "$(awk -v d="$D" -v k="$k" 'BEGIN { printf "%.3f", d * k / 5 / 1000 }')"
+    else
+        wait "$U"; answered=$?   # the last round kills once the commit was answered
+    fi
+    WPID=$("$BIN" stats big 2>/dev/null | sed -n 's/^pid://p')
+    [ -n "$WPID" ] && kill -9 "$WPID"
+    [ "$k" -lt 5 ] && { wait "$U"; answered=$?; }
+    "$BIN" stop big >/dev/null 2>&1
+    "$BIN" start big >/dev/null 2>&1
+    sql_ready "$((P + 1))" || { whole=0; echo "  round $k: the runtime does not answer after the restart"; continue; }
+    WPID=$("$BIN" stats big 2>/dev/null | sed -n 's/^pid://p')
+    rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$WPID/status" 2>/dev/null || echo 0) / 1024 ))
+    read -r n changed sum < <(bq "SELECT count(*), count(*) FILTER (WHERE c = repeat('$L', 281)), sum(b) FROM w" | tr '|' ' ')
+    state=gone
+    [ "${changed:-x}" = 200000 ] && state=whole
+    echo "  round $k: killed $([ "$k" -lt 5 ] && echo "at $((k * 20)) % of the UPDATE" || echo "after its answer"), answered $([ "$answered" = 0 ] && echo yes || echo no), the commit $state ($changed rows), recovered at RSS ${rss} MB"
+    if [ "${n:-x}" != 800000 ] || { [ "$changed" != 0 ] && [ "$changed" != 200000 ]; } ||
+       [ "${sum:-x}" != "$(( ${before:-0} + (${changed:-0} == 200000 ? 200000 : 0) ))" ] ||
+       { [ "$answered" = 0 ] && [ "$state" != whole ]; } || [ "$rss" -ge $((64 + 256)) ]; then
+        whole=0
+    fi
+done
+ok "$whole" 1 "kill -9 inside a commit of 200k rows over four times the cache: whole or gone, whole once answered, recovered within the cache"
 
 echo "  $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

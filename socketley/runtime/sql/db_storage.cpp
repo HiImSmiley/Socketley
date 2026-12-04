@@ -241,6 +241,31 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     // Recovery: every bundle after the checkpoint applied in order, the pages read at once (the ring comes after).
     uint64_t end = 0;
     std::string fail;
+    // Recovery stays within the cache as tick() keeps a running store: dirty pages over the bound written early,
+    // clean ones evicted, between spans and bundles only, as a span needs the pages its tries read.  Without it a
+    // commit of 200k rows replayed at --cache 64M held 823 MB.
+    const auto spans_done = [&] {
+        size_t n = 0;
+        if (m_partial)
+            for (const auto& [t, d] : m_partial->done)
+                n += d;
+        return n;
+    };
+    const auto within_bound = [&] {
+        if (m_pool->resident() <= m_pool->frames_bound())
+            return;
+        // An eighth of the bound written beyond what is over, so the dirty pages are walked once per that many.
+        if (const size_t over = m_pool->trim())
+        {
+            const std::vector<page_no> d = m_pool->dirty();
+            for (size_t i = 0; i < over + m_pool->frames_bound() / 8 && i < d.size() && fail.empty(); ++i)
+                m_pool->write(d[i], [&](bool ok) {
+                    if (!ok)
+                        fail = std::string("a page written early failed: ") + std::strerror(errno);
+                });
+            m_pool->trim();
+        }
+    };
     const bool replayed = wal::replay(
         o.dir + "/wal", c.at.lsn,
         [&](uint64_t lsn, std::string_view bundle) {
@@ -257,6 +282,7 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
             std::vector<uint64_t> ts(commits.size());
             for (size_t i = 0; i < ts.size(); ++i)
                 ts[i] = first + i;
+            size_t done = 0;
             for (int tries = 0;; ++tries)
             {
                 root out;
@@ -272,6 +298,11 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
                     fail = w.empty() ? std::string("recovery found no end of pages to read") : w;
                     return;
                 }
+                if (const size_t now = spans_done(); now != done)
+                {
+                    done = now;
+                    within_bound();
+                }
                 for (const page_no p : missing)
                     m_pool->fetch(p, [&](bool ok, const std::string& e) {
                         if (!ok)
@@ -280,9 +311,20 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
                 if (!fail.empty())
                     return;
             }
-            m_versions->publish(m_working, m_pool->take_replaced());
+            // As pump() publishes: pages made since the checkpoint and replaced again are free at once, no one reads them.
+            const uint64_t version = m_versions->current_version() + 1;
             for (const page_no p : m_pool->take_fresh())
-                note_born(p, m_versions->current_version());
+                note_born(p, version);
+            std::vector<page_no> replaced = m_pool->take_replaced(), young;
+            std::erase_if(replaced, [&](page_no p) {
+                if (!m_born.count(p))
+                    return false;
+                young.push_back(p);
+                return true;
+            });
+            m_versions->publish(m_working, std::move(replaced), std::move(young));
+            collect();
+            within_bound();
             m_next_version = m_versions->current_version() + 1;
             m_next_ts = std::max(m_next_ts, ts.empty() ? m_next_ts : ts.back() + 1);
             m_next_tree = std::max(m_next_tree, next);
