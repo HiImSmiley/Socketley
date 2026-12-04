@@ -992,6 +992,48 @@ task<bool> advance(env& e, spill_file& f, run_reader& r, const std::vector<type_
     }
 }
 
+// A top-n's rows cut to the first `count` of the order, earlier rows first on ties; `worst` the last of them.
+void keep_first(const sort_node& n, const std::vector<column>& cols, size_t count, row_buffer& buf, keyed& keys,
+                std::vector<datum>& worst, std::vector<bool>& worst_n, arena& worst_a)
+{
+    std::vector<size_t> order(buf.rows.size());
+    std::iota(order.begin(), order.end(), size_t{0});
+    const auto less = [&](size_t x, size_t y) {
+        const int c = compare_keys(n.keys, keys.k[x], keys.kn[x], keys.k[y], keys.kn[y]);
+        return c < 0 || (c == 0 && x < y);
+    };
+    std::nth_element(order.begin(), order.begin() + static_cast<ptrdiff_t>(count - 1), order.end(), less);
+    const size_t last = order[count - 1];
+    order.resize(count);
+    std::sort(order.begin(), order.end());
+    row_buffer nb;
+    nb.types = buf.types;
+    keyed nk;
+    for (const size_t i : order)
+    {
+        std::vector<datum> v(buf.rows[i].size());
+        for (size_t c = 0; c < v.size(); ++c)
+            if (!buf.nulls[i][c])
+                copy_value(cols[c].type, buf.rows[i][c], nb.a, v[c]);
+        nb.rows.push_back(std::move(v));
+        nb.nulls.push_back(buf.nulls[i]);
+        std::vector<datum> k(n.keys.size());
+        for (size_t j = 0; j < k.size(); ++j)
+            if (!keys.kn[i][j])
+                copy_value(n.keys[j].expr.type, keys.k[i][j], nk.a, k[j]);
+        nk.k.push_back(std::move(k));
+        nk.kn.push_back(keys.kn[i]);
+    }
+    worst_a.clear();
+    worst.assign(n.keys.size(), datum{});
+    worst_n = keys.kn[last];
+    for (size_t j = 0; j < worst.size(); ++j)
+        if (!worst_n[j])
+            copy_value(n.keys[j].expr.type, keys.k[last][j], worst_a, worst[j]);
+    buf = std::move(nb);
+    keys = std::move(nk);
+}
+
 stream sort_op(const sort_node& n, env& e, const row_ref* outer)
 {
     stream child = build(*n.children[0], e, outer);
@@ -1008,6 +1050,10 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
         keyed keys;
         std::unique_ptr<spill_file> file;
         std::vector<sort_run> runs;
+        keyed kb;
+        std::vector<datum> worst;
+        std::vector<bool> worst_n;
+        arena worst_a;
         int64_t limit = -1;
         if (n.count)
         {
@@ -1023,9 +1069,36 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
                 SQL_FAIL();
             if (!in)
                 break;
-            SQL_TRY_EVAL(key_batch(n.keys, *in, outer, e, evs, keys));
-            for (uint16_t r = 0; r < in->rows; ++r)
-                buf.add(*in, r);
+            if (limit == 0)
+                continue;
+            if (limit < 0 || worst.empty())
+            {
+                SQL_TRY_EVAL(key_batch(n.keys, *in, outer, e, evs, keys));
+                for (uint16_t r = 0; r < in->rows; ++r)
+                    buf.add(*in, r);
+            }
+            else
+            {
+                // A top-n holds at most twice its count, and a row not before the worst one kept is not taken at all.
+                kb.k.clear();
+                kb.kn.clear();
+                kb.a.clear();
+                SQL_TRY_EVAL(key_batch(n.keys, *in, outer, e, evs, kb));
+                for (uint16_t r = 0; r < in->rows; ++r)
+                {
+                    if (!worst.empty() && compare_keys(n.keys, kb.k[r], kb.kn[r], worst, worst_n) >= 0)
+                        continue;
+                    buf.add(*in, r);
+                    std::vector<datum> k(n.keys.size());
+                    for (size_t j = 0; j < n.keys.size(); ++j)
+                        if (!kb.kn[r][j])
+                            copy_value(n.keys[j].expr.type, kb.k[r][j], keys.a, k[j]);
+                    keys.k.push_back(std::move(k));
+                    keys.kn.push_back(kb.kn[r]);
+                }
+            }
+            if (limit > 0 && buf.rows.size() >= 2 * static_cast<size_t>(limit) + batch_rows)
+                keep_first(n, in->cols, static_cast<size_t>(limit), buf, keys, worst, worst_n, worst_a);
             // Past work_mem the rows so far go to a sorted run of the spill file (a top-n keeps only its first rows).
             if (limit < 0 && e.opt.work_mem && held(buf, keys) > e.opt.work_mem)
             {
