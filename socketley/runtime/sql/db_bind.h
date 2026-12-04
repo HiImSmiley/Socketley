@@ -185,6 +185,7 @@ struct aggregate final : expr
     bool star{false}, distinct{false};
     expr_ptr filter;
     std::vector<std::pair<expr_ptr, bool>> order;   // ORDER BY inside the call, desc
+    std::vector<bool> order_nulls_first;            // per key: NULLS FIRST, as given or DESC's default
     uint16_t index{0};             // its place in the query's aggregates
     aggregate() : expr(kind::aggregate) {}
 };

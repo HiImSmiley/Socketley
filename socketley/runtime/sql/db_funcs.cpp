@@ -593,7 +593,7 @@ ROW_FN(regex_substring_fn)
     std::string why;
     if (!re.compile(sv(a[1]), why, regex::syntax::re2, true))
     {
-        e = err("2201B", "invalid regular expression: " + why);
+        e = regex_error(why);
         return false;
     }
     std::vector<int> g;
@@ -615,6 +615,7 @@ bool similar_regex(std::string_view p, std::string_view esc, bool pg, std::strin
     if (chars(esc) > 1)
     {
         e = err("22025", "invalid escape string");
+        e.hint = "Escape string must be empty or one character.";
         return false;
     }
     re = "^(?:";
@@ -722,12 +723,16 @@ ROW_FN(similar_substring_fn)
     std::string re;
     int separators = 0;
     if (!similar_regex(sv(a[1]), sv(a[2]), false, re, separators, e))
+    {
+        // Postgres' substring(... SIMILAR ...) is an SQL function, which its errors name.
+        e.context = "SQL function \"substring\" statement 1";
         return false;
+    }
     regex rx;
     std::string why;
     if (!rx.compile(re, why, regex::syntax::re2, false))
     {
-        e = err("2201B", "invalid regular expression: " + why);
+        e = regex_error(why);
         return false;
     }
     std::vector<int> g;
@@ -758,6 +763,7 @@ ROW_FN(like_escape_fn)
     if (chars(esc) > 1)
     {
         e = err("22025", "invalid escape string");
+        e.hint = "Escape string must be empty or one character.";
         return false;
     }
     std::string r;
@@ -816,7 +822,7 @@ ROW_FN(regex_match_fn)
     }
     if (!ok)
     {
-        e = err("2201B", "invalid regular expression: " + why);
+        e = regex_error(why);
         return false;
     }
     o.b = re.matches(sv(a[0])) != NOT;
@@ -937,6 +943,9 @@ ROW_FN(numeric_math)
     if (!ok)
     {
         e = err(std::move(state), std::move(msg));
+        // Postgres' log(numeric) is the SQL function log(10, $1), which its errors name.
+        if (F == 4 && e.sqlstate != "57014")
+            e.context = "SQL function \"log\" statement 1";
         return false;
     }
     o.num = cx.out->own(std::move(r));
@@ -947,6 +956,27 @@ ROW_FN(float_cbrt)
 {
     UNUSED_ROW;
     o.f64 = std::cbrt(a[0].f64);
+    return true;
+}
+
+// float8send and float4send: the IEEE bits, most significant byte first, as the binary protocol sends them.
+template <bool DOUBLE>
+ROW_FN(float_send)
+{
+    UNUSED_ROW;
+    uint64_t bits = 0;
+    if constexpr (DOUBLE)
+        std::memcpy(&bits, &a[0].f64, 8);
+    else
+    {
+        uint32_t b32 = 0;
+        std::memcpy(&b32, &a[0].f32, 4);
+        bits = uint64_t{b32} << 32;
+    }
+    std::string s;
+    for (int i = 0; i < (DOUBLE ? 8 : 4); ++i)
+        s += static_cast<char>(bits >> (56 - 8 * i));
+    o = bytes_out(cx, std::move(s));
     return true;
 }
 
@@ -1523,6 +1553,24 @@ ROW_FN(timezone_fn)
             utc = secs + unix_shift - east;
         o.i64 = (utc - unix_shift) * dt::usecs_per_sec + (us - secs * dt::usecs_per_sec);
     }
+    return true;
+}
+
+// timezone(x), x AT LOCAL: timezone() in the session's zone.
+template <bool FROM_TZ>
+ROW_FN(timezone_local_fn)
+{
+    UNUSED_ROW;
+    const int64_t us = a[0].i64;
+    if (us == dt::ts_pos_inf || us == dt::ts_neg_inf)
+        return o.i64 = us, true;
+    const zone& z = session_zone(cx);
+    const int64_t secs = us >= 0 ? us / dt::usecs_per_sec : (us - dt::usecs_per_sec + 1) / dt::usecs_per_sec;
+    constexpr int64_t unix_shift = 10957LL * 86400;
+    if constexpr (FROM_TZ)
+        o.i64 = us + static_cast<int64_t>(dt::utc_offset(z, secs + unix_shift)) * dt::usecs_per_sec;
+    else
+        o.i64 = (dt::local_to_utc(z, secs + unix_shift) - unix_shift) * dt::usecs_per_sec + (us - secs * dt::usecs_per_sec);
     return true;
 }
 
@@ -2326,10 +2374,12 @@ registry& reg()
         add_fn(g, "log10", {types::numeric}, types::numeric, numeric_math<4>);
         add_fn(g, "log", {types::numeric, types::numeric}, types::numeric, numeric_math<5>);
         add_fn(g, "cbrt", {float8}, float8, float_cbrt);
+        add_fn(g, "float8send", {float8}, bytea, float_send<true>);
+        add_fn(g, "float4send", {float4}, bytea, float_send<false>);
         add_op(g, "|/", 0, float8, float8, float_sqrt);
         add_op(g, "@", 0, float8, float8, float_abs);
         for (const type_oid t : {bool_, text, bpchar, name, bytea, date, time, timestamp, timestamptz, interval, uuid, oid, char_, tid,
-                                  inet, money, macaddr, macaddr8, bit, varbit, timetz})
+                                  inet, money, macaddr, macaddr8, bit, varbit, timetz, pg_lsn})
         {
             switch (t)
             {
@@ -2354,6 +2404,7 @@ registry& reg()
             case bit: comparisons<bit>(g); break;
             case varbit: comparisons<varbit>(g); break;
             case timetz: comparisons<timetz>(g); break;
+            case pg_lsn: comparisons<pg_lsn>(g); break;
             default: break;
             }
         }
@@ -2487,6 +2538,7 @@ registry& reg()
         add_fn(g, "substring", {text, text, text}, text, similar_substring_fn);
         add_fn(g, "sign", {float8}, float8, float_sign);
         add_fn(g, "like_escape", {text, text}, text, like_escape_fn);
+        add_fn(g, "like_escape", {bytea, bytea}, bytea, like_escape_fn);
         add_fn(g, "nextval", {regclass}, int8, sequence_fn<0>, true, volatility::volatile_);
         add_fn(g, "setval", {regclass, int8}, int8, sequence_fn<1>, true, volatility::volatile_);
         add_fn(g, "setval", {regclass, int8, bool_}, int8, sequence_fn<2>, true, volatility::volatile_);
@@ -2533,6 +2585,8 @@ registry& reg()
         add_fn(g, "date_trunc", {text, interval}, interval, date_trunc_interval_fn);
         add_fn(g, "date_trunc", {text, timestamptz, text}, timestamptz, date_trunc_zone_fn);
         add_fn(g, "interval_hash", {interval}, int4, interval_hash_fn);
+        add_fn(g, "timezone", {timestamptz}, timestamp, timezone_local_fn<true>, true, volatility::stable);
+        add_fn(g, "timezone", {timestamp}, timestamptz, timezone_local_fn<false>, true, volatility::stable);
         add_fn(g, "date_add", {timestamptz, interval}, timestamptz, date_add_fn<1>, true, volatility::stable);
         add_fn(g, "date_add", {timestamptz, interval, text}, timestamptz, date_add_fn<1>);
         add_fn(g, "date_subtract", {timestamptz, interval}, timestamptz, date_add_fn<-1>, true, volatility::stable);

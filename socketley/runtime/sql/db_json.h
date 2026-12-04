@@ -2,6 +2,7 @@
 // jsonb's values as Postgres orders, compares, searches and builds them (plan sqldb_P61 6.3): a jsonb datum is its
 // canonical text (keys shorter first, the last duplicate kept, numbers as numeric writes them), read back into a
 // json::jvalue for each operation.
+#include <functional>
 #include <string>
 #include <string_view>
 
@@ -22,9 +23,14 @@ void write_json(const json::jvalue& v, std::string& out);
 // jsonb's order, Postgres' compareJsonbContainers: Null < String < Number < Boolean < Array < Object, containers by
 // their size first, a top-level scalar before any array.
 int compare(const json::jvalue& a, const json::jvalue& b);
+// Bytes whose memcmp order is compare()'s, equal for equal values (25 and 25.0): what a key holds of a jsonb column.
+void key_bytes(const json::jvalue& v, std::string& out);
 // a @> b, Postgres' JsonbDeepContains.
 bool contains(const json::jvalue& a, const json::jvalue& b);
+// A reg type's name as the session writes it (regclassout ...), for what to_json makes of one; false for none.
+using reg_namer = std::function<bool(type_oid, const datum&, std::string&)>;
 // The JSON of a SQL value of type `t`, as to_jsonb (and to_json, `json` true) make it.
-void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, bool json = false);
+void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, bool json = false,
+                const reg_namer* names = nullptr);
 
 }   // namespace socketley::sql::db::jsonb

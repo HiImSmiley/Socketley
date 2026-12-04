@@ -146,8 +146,8 @@ std::string encode(const relation_desc& d)
     writer w;
     // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
-    // enforcement.
-    w.u(6);
+    // enforcement, 7 the indexes' access method.
+    w.u(7);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -235,6 +235,7 @@ std::string encode(const relation_desc& d)
     w.list(d.constraints, [&](const constraint_desc& c) { w.list(c.set_columns, [&](int16_t x) { w.i(x); }); });
     w.u(static_cast<uint8_t>(d.check_option));
     w.list(d.constraints, [&](const constraint_desc& c) { w.b(c.enforced); });
+    w.list(d.indexes, [&](const index_desc& x) { w.s(x.method); });
     return w.out;
 }
 
@@ -242,7 +243,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 6)
+    if (version < 1 || version > 7)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -385,6 +386,13 @@ bool decode(std::string_view row, relation_desc& d)
             return false;
         for (constraint_desc& c : d.constraints)
             c.enforced = r.b();
+    }
+    if (version >= 7)
+    {
+        if (r.count() != d.indexes.size())
+            return false;
+        for (index_desc& x : d.indexes)
+            x.method = r.s();
     }
     return r.ok && r.at == row.size();
 }

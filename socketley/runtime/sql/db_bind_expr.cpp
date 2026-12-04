@@ -1310,6 +1310,8 @@ const std::vector<named_signature>& named_signatures()
         {"make_timestamptz", {"year", "month", "mday", "hour", "min", "sec", "timezone"}, {}},
         {"jsonb_set", {"jsonb_in", "path", "replacement", "create_if_missing"}, {{"true", bool_}}},
         {"jsonb_insert", {"jsonb_in", "path", "replacement", "insert_after"}, {{"false", bool_}}},
+        {"jsonb_set_lax", {"jsonb_in", "path", "replacement", "create_if_missing", "null_value_treatment"},
+         {{"true", bool_}, {"use_json_null", text}}},
         {"regexp_count", {"string", "pattern", "start", "flags"}, {}},
         {"regexp_instr", {"string", "pattern", "start", "N", "endoption", "flags", "subexpr"}, {}},
         {"regexp_like", {"string", "pattern", "flags"}, {}},
@@ -1548,6 +1550,8 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             if (!expr(*o.e, sc, place::having, k))
                 return m_in_aggregate = false, false;
             a->order.emplace_back(std::move(k), o.d == ast::sort_by::dir::desc);
+            a->order_nulls_first.push_back(o.n == ast::sort_by::nulls::none ? o.d == ast::sort_by::dir::desc
+                                                                            : o.n == ast::sort_by::nulls::first);
         }
         m_in_aggregate = false;
         a->index = static_cast<uint16_t>(sc.q->aggregates.size());
@@ -2107,6 +2111,17 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             bound::expr_ptr b;
             if (!expr(*x, sc, p, b))
                 return false;
+            // t.* in ROW() is t's columns, one field each, as Postgres expands it.
+            if (x->kind == K::column && !static_cast<const ast::column_ref&>(*x).fields.empty() &&
+                static_cast<const ast::column_ref&>(*x).fields.back() == "*" && b->k == bound::kind::row)
+            {
+                for (auto& c : static_cast<bound::list&>(*b).args)
+                {
+                    r->args.push_back(std::move(c));
+                    r->names.push_back("f" + std::to_string(r->args.size()));
+                }
+                continue;
+            }
             if (is_unknown(*b))
                 b->type = {types::text, -1};
             r->args.push_back(std::move(b));

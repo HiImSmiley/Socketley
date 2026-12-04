@@ -120,7 +120,8 @@ bool hold(type_ref t, datum& d, arena& a, bool explicit_cast, db_error& e)
     }
 }
 
-bool cast_value(const instruction& in, type_oid from, datum& d, eval_context& cx, db_error& e)
+// `null` set where the cast answers NULL for a value (a JSON null cast to a scalar).
+bool cast_value(const instruction& in, type_oid from, datum& d, eval_context& cx, db_error& e, bool* null = nullptr)
 {
     const cast_info* c = in.cast;
     if (c && c->how == cast_info::method::function)
@@ -132,6 +133,12 @@ bool cast_value(const instruction& in, type_oid from, datum& d, eval_context& cx
         cx.types = types1;
         if (!c->fn(cx, std::span<const datum>(&d, 1), std::span<const bool>(nulls, 1), out, out_null, e))
             return false;
+        if (out_null)
+        {
+            if (null)
+                *null = true;
+            return true;
+        }
         d = out;
     }
     else if (const type_info *tf = type_of(from), *tt = type_of(in.type.oid);
@@ -495,12 +502,14 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 if (src.null(i))
                     return;
                 datum d = src.values[i];
-                if (!cast_value(in, from, d, cx, err))
+                bool null = false;
+                if (!cast_value(in, from, d, cx, err, &null))
                 {
                     failed = true;
                     return;
                 }
-                dst.values[i] = d;
+                dst.values[i] = null ? datum{} : d;
+                dst.set_null(i, null);
             });
             if (failed)
             {

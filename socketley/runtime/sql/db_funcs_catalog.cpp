@@ -74,6 +74,11 @@ CATALOG_FN(f_cancel_backend, "pg_cancel_backend", bool_)
 CATALOG_FN(f_terminate_backend, "pg_terminate_backend", bool_)
 CATALOG_FN(f_table_visible, "pg_table_is_visible", bool_)
 CATALOG_FN(f_is_in_recovery, "pg_is_in_recovery", bool_)
+CATALOG_FN(f_current_wal_lsn, "pg_current_wal_lsn", pg_lsn)
+CATALOG_FN(f_current_wal_insert_lsn, "pg_current_wal_insert_lsn", pg_lsn)
+CATALOG_FN(f_current_wal_flush_lsn, "pg_current_wal_flush_lsn", pg_lsn)
+CATALOG_FN(f_last_wal_receive_lsn, "pg_last_wal_receive_lsn", pg_lsn)
+CATALOG_FN(f_last_wal_replay_lsn, "pg_last_wal_replay_lsn", pg_lsn)
 CATALOG_FN(f_acldefault, "acldefault", text_array)
 CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
 CATALOG_FN(f_format_type, "format_type", text)
@@ -237,6 +242,11 @@ void register_catalog(registry& g)
     add_fn(g, "version", {}, text, f_version, true, S);
     add_fn(g, "pg_backend_pid", {}, int4, f_backend_pid, true, S);
     add_fn(g, "pg_is_in_recovery", {}, bool_, f_is_in_recovery, true, volatility::volatile_);
+    add_fn(g, "pg_current_wal_lsn", {}, pg_lsn, f_current_wal_lsn, true, volatility::volatile_);
+    add_fn(g, "pg_current_wal_insert_lsn", {}, pg_lsn, f_current_wal_insert_lsn, true, volatility::volatile_);
+    add_fn(g, "pg_current_wal_flush_lsn", {}, pg_lsn, f_current_wal_flush_lsn, true, volatility::volatile_);
+    add_fn(g, "pg_last_wal_receive_lsn", {}, pg_lsn, f_last_wal_receive_lsn, true, volatility::volatile_);
+    add_fn(g, "pg_last_wal_replay_lsn", {}, pg_lsn, f_last_wal_replay_lsn, true, volatility::volatile_);
     add_fn(g, "acldefault", {char_, oid}, text_array, f_acldefault, true, volatility::immutable);
     add_srf(g, "pg_options_to_table", {text_array}, record);
     const_cast<func_info&>(*g.by_name["pg_options_to_table"].back()).out_columns = {{"option_name", text},

@@ -17,6 +17,25 @@ namespace socketley::sql::db::fn
 
 inline db_error err(std::string state, std::string msg) { return db_error{std::move(state), std::move(msg)}; }
 
+// A pattern the regex engine refused, in the words of Postgres' regerror where it has them.
+inline db_error regex_error(const std::string& why)
+{
+    static const std::pair<const char*, const char*> words[] = {
+        {"missing closing )", "parentheses () not balanced"}, {"unexpected )", "parentheses () not balanced"},
+        {"missing closing ]", "brackets [] not balanced"}, {"invalid repeat count", "invalid repetition count(s)"},
+        {"missing argument to repetition operator", "quantifier operand invalid"},
+        {"bad repetition operator", "quantifier operand invalid"}, {"invalid escape sequence", "invalid escape \\ sequence"},
+        {"invalid character class range", "invalid character range"}};
+    // The engine runs in time linear in the string, which a back reference cannot (plan 6.3: util/regex).
+    for (size_t i = why.find("invalid escape sequence"); i != std::string::npos && i + 1 < why.size(); ++i)
+        if (why[i] == '\\' && why[i + 1] >= '1' && why[i + 1] <= '9')
+            return err("0A000", "back references in regular expressions are not supported");
+    for (const auto& [from, to] : words)
+        if (why.find(from) != std::string::npos)
+            return err("2201B", std::string("invalid regular expression: ") + to);
+    return err("2201B", "invalid regular expression: " + why);
+}
+
 using A = std::span<const datum>;
 using N = std::span<const bool>;
 #define ROW_FN(name) bool name(eval_context& cx, A a, N n, datum& o, bool& on, db_error& e)
@@ -48,6 +67,8 @@ void add_cast(registry& r, type_oid from, type_oid to, cast_context ctx, row_fn 
 void register_json(registry& r);
 void register_arrays(registry& r);
 void register_text(registry& r);
+// The text of a json object's member (the last of a duplicate) or an array's element as written; none where absent.
+std::optional<std::string_view> json_step(std::string_view s, const std::string* key, int64_t index);
 // regexp_matches: each match's groups as a text[] (the whole match where there are none), all of them with 'g'.
 bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
                          std::vector<datum>& out, db_error& e);

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <malloc.h>
 #include <set>
 
@@ -13,6 +14,7 @@
 #include "db_pgcatalog.h"
 #include "db_ruleutils.h"
 #include "db_stats.h"
+#include "../../shared/sql/pg_format.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -771,6 +773,7 @@ db_error failed(const plan_error& pe)
 {
     db_error e{pe.sqlstate, pe.message, pe.detail};
     e.hint = pe.hint;
+    e.context = pe.context;
     e.position = pe.position;
     return e;
 }
@@ -1177,6 +1180,20 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
     if (name == "pg_is_in_recovery")
     {
         out = m_engine.mirror() ? "t" : "f";
+        return true;
+    }
+    // The log's position after the newest published commit: the owner's write position, a mirror's replay position.
+    if (name.starts_with("pg_current_wal_") || name.starts_with("pg_last_wal_"))
+    {
+        const bool replay = name.starts_with("pg_last_wal_");
+        if (!replay && m_engine.mirror())
+        {
+            err = db_error{"55000", "recovery is in progress"};
+            err.hint = "WAL control functions cannot be executed during recovery.";
+            return false;
+        }
+        if (replay == m_engine.mirror())
+            out = pg::pg_lsn_text(m_engine.store().latest().at().lsn);
         return true;
     }
     return db::catalog_call(name, args, *cat, system(), out, err);
@@ -2545,7 +2562,24 @@ db_error db_session::set_guc(const std::string& name, std::string value)
     if (name == "timezone")
     {
         zone z;
-        if (!zone_of(value, z))
+        // A number is hours east of UTC (SET TIME ZONE 10.5), named as Postgres' pg_tzset_offset names it.
+        char* end = nullptr;
+        const double hours = value.empty() ? 0 : std::strtod(value.c_str(), &end);
+        if (end && end != value.c_str() && *end == '\0' && std::isfinite(hours) && std::fabs(hours) < 24 * 7)
+        {
+            const auto west = static_cast<long>(std::llround(-hours * 3600));
+            long a = west < 0 ? -west : west;
+            std::string off = (a / 3600 < 10 ? "0" : "") + std::to_string(a / 3600);
+            a %= 3600;
+            const auto two = [](long v) { return (v < 10 ? ":0" : ":") + std::to_string(v); };
+            if (a)
+                off += two(a / 60) + (a % 60 ? two(a % 60) : std::string());
+            zone_of("UTC", z);
+            z.name = west > 0 ? "<-" + off + ">+" + off : "<+" + off + ">-" + off;
+            z.fixed_offset = static_cast<int32_t>(-west);
+            value = z.name;
+        }
+        else if (!zone_of(value, z))
             return db_error{"22023", "invalid value for parameter \"TimeZone\": \"" + value + "\""};
         // The other settings the zone carries stay as they are.
         z.dates = m_zone.dates;
@@ -4366,7 +4400,7 @@ bool db_session::bind_portal(std::string_view portal, std::string_view statement
     if (!it->second->fold_error.sqlstate.empty())
     {
         const plan_error& f = it->second->fold_error;
-        err = pg::sql_error{f.sqlstate, f.message, f.detail, f.hint, 0};
+        err = pg::sql_error{f.sqlstate, f.message, f.detail, f.hint, 0, f.context};
         return false;
     }
     auto ps = std::make_shared<portal_state>();

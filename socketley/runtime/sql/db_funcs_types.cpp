@@ -1,5 +1,6 @@
 // money, macaddr, macaddr8, bit, varbit and timetz past their input and output (db_types.cpp), as Postgres 18's
 // cash.c, mac.c, mac8.c, varbit.c and date.c answer them: arithmetic, casts, bit operations and the time zone's part.
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -142,6 +143,77 @@ ROW_FN(cash_to_numeric)
     numeric r;
     numeric::div(numeric::from_int(a[0].i64), numeric::from_int(100), r);
     o.num = cx.out->own(r.round(2));
+    return true;
+}
+
+// ── pg_lsn ──────────────────────────────────────────────────────────────────
+
+numeric lsn_numeric(int64_t v)
+{
+    numeric n;
+    numeric::parse(std::to_string(static_cast<uint64_t>(v)), n);
+    return n;
+}
+
+// numeric_pg_lsn: rounded to an integer, refused past 0 .. 2^64-1, NaN and the infinities by name.
+bool numeric_lsn(const numeric& x, int64_t& out, db_error& e)
+{
+    if (!x.finite())
+    {
+        e = err("0A000", std::string("cannot convert ") + (x.what() == numeric::kind::nan ? "NaN" : "infinity") + " to pg_lsn");
+        return false;
+    }
+    const numeric r = x.round(0);
+    const std::string t = r.text();
+    uint64_t v = 0;
+    const bool neg = !t.empty() && t[0] == '-';
+    const auto [end, ec] = std::from_chars(t.data() + neg, t.data() + t.size(), v);
+    if (ec != std::errc() || end != t.data() + t.size() || (neg && v != 0))
+    {
+        e = err("22003", "pg_lsn out of range");
+        return false;
+    }
+    out = static_cast<int64_t>(v);
+    return true;
+}
+
+ROW_FN(lsn_from_numeric)
+{
+    UNUSED_ROW;
+    return numeric_lsn(*a[0].num, o.i64, e);
+}
+
+// pg_lsn - pg_lsn and pg_wal_lsn_diff: the bytes between them as numeric.
+ROW_FN(lsn_diff)
+{
+    UNUSED_ROW;
+    o.num = cx.out->own(numeric::sub(lsn_numeric(a[0].i64), lsn_numeric(a[1].i64)));
+    return true;
+}
+
+// pg_lsn + numeric, numeric + pg_lsn (LSN_FIRST false) and pg_lsn - numeric.
+template <char OP, bool LSN_FIRST>
+ROW_FN(lsn_shift)
+{
+    UNUSED_ROW;
+    const numeric& by = *a[LSN_FIRST ? 1 : 0].num;
+    const int64_t at = a[LSN_FIRST ? 0 : 1].i64;
+    if (by.what() == numeric::kind::nan)
+    {
+        e = err("0A000", OP == '+' ? "cannot add NaN to pg_lsn" : "cannot subtract NaN from pg_lsn");
+        return false;
+    }
+    const numeric r = OP == '+' ? numeric::add(lsn_numeric(at), by) : numeric::sub(lsn_numeric(at), by);
+    return numeric_lsn(r, o.i64, e);
+}
+
+template <bool LARGER>
+ROW_FN(lsn_pick)
+{
+    UNUSED_ROW;
+    const bool first = LARGER ? static_cast<uint64_t>(a[0].i64) >= static_cast<uint64_t>(a[1].i64)
+                              : static_cast<uint64_t>(a[0].i64) <= static_cast<uint64_t>(a[1].i64);
+    o.i64 = first ? a[0].i64 : a[1].i64;
     return true;
 }
 
@@ -668,6 +740,15 @@ void register_types(registry& g)
     add_fn(g, "timezone", {interval, timetz}, timetz, timezone_interval_fn<2>);
     add_fn(g, "current_time", {}, timetz, current_time_fn, true, volatility::stable);
     add_fn(g, "current_time", {int4}, timetz, current_time_fn, true, volatility::stable);
+    // pg_lsn
+    add_fn(g, "pg_lsn", {types::numeric}, pg_lsn, lsn_from_numeric);
+    add_op(g, "-", pg_lsn, pg_lsn, types::numeric, lsn_diff);
+    add_fn(g, "pg_wal_lsn_diff", {pg_lsn, pg_lsn}, types::numeric, lsn_diff);
+    add_op(g, "+", pg_lsn, types::numeric, pg_lsn, lsn_shift<'+', true>, "+");
+    add_op(g, "+", types::numeric, pg_lsn, pg_lsn, lsn_shift<'+', false>, "+");
+    add_op(g, "-", pg_lsn, types::numeric, pg_lsn, lsn_shift<'-', true>);
+    add_fn(g, "pg_lsn_larger", {pg_lsn, pg_lsn}, pg_lsn, lsn_pick<true>);
+    add_fn(g, "pg_lsn_smaller", {pg_lsn, pg_lsn}, pg_lsn, lsn_pick<false>);
 }
 
 }   // namespace socketley::sql::db::fn

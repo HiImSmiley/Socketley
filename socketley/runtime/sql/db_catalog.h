@@ -88,6 +88,7 @@ struct index_desc
     bool unique{false}, primary{false}, nulls_not_distinct{false};
     std::optional<std::string> where_sql;   // a partial index
     bool valid{true};                       // false while CREATE INDEX builds it
+    std::string method;                     // "hash" for USING hash, which the same B+-tree serves; empty for btree
 };
 
 enum class fk_action : uint8_t { no_action, restrict, cascade, set_null, set_default };

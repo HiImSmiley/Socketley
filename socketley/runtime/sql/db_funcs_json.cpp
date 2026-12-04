@@ -187,7 +187,8 @@ std::string unescape(std::string_view quoted)
     return std::string(quoted);
 }
 
-// The text of an object's member (the last of a duplicate) or an array's element, as written.
+}   // namespace
+
 std::optional<std::string_view> json_step(std::string_view s, const std::string* key, int64_t index)
 {
     size_t i = 0;
@@ -244,6 +245,9 @@ std::optional<std::string_view> json_step(std::string_view s, const std::string*
     }
     return std::nullopt;
 }
+
+namespace
+{
 
 bool json_text_of(eval_context& cx, std::string_view v, datum& o, bool& on)
 {
@@ -575,6 +579,7 @@ bool set_path(jv& v, const std::vector<std::optional<std::string>>& path, size_t
                 if (op == set_op::insert_before || op == set_op::insert_after)
                 {
                     e = err("22023", "cannot replace existing key");
+                    e.hint = "Try using the function jsonb_set to replace key value.";
                     return false;
                 }
                 x = nv;
@@ -747,26 +752,43 @@ ROW_FN(subscript_assign_fn)
     return true;
 }
 
-void strip_nulls(jv& v)
+// An object's null members gone, with `in_arrays` an array's null elements too (PG 18's strip_in_arrays).
+void strip_nulls(jv& v, bool in_arrays)
 {
     if (v.k == jkind::object)
     {
         std::erase_if(v.members, [](const auto& m) { return m.second.k == jkind::null; });
         for (auto& [k, x] : v.members)
-            strip_nulls(x);
+            strip_nulls(x, in_arrays);
     }
     else if (v.k == jkind::array)
+    {
+        if (in_arrays)
+            std::erase_if(v.items, [](const jv& x) { return x.k == jkind::null; });
         for (jv& x : v.items)
-            strip_nulls(x);
+            strip_nulls(x, in_arrays);
+    }
 }
 
+// jsonb_strip_nulls and json_strip_nulls (json written again without blanks, its members as they stand).
+template <bool JSON>
 ROW_FN(strip_nulls_fn)
 {
     UNUSED_ROW;
     jv v;
     read_arg(a[0], v);
-    strip_nulls(v);
-    o = jsonb_out(cx, v);
+    const bool in_arrays = a.size() > 1 && a[1].b;
+    // A top-level null stays: it is no member and no element.
+    if (v.k == jkind::object || v.k == jkind::array)
+        strip_nulls(v, in_arrays);
+    if (!JSON)
+    {
+        o = jsonb_out(cx, v);
+        return true;
+    }
+    std::string s;
+    jsonb::write_json(v, s);
+    o = bytes_out(cx, std::move(s));
     return true;
 }
 
@@ -918,7 +940,24 @@ std::string json_text(eval_context& cx, size_t i, const datum& d, bool null, boo
     if (as_json && (t == types::json || t == types::jsonb))
         return std::string(d.s.view());
     jv v;
-    jsonb::from_datum(t, d, &session_zone(cx), v, as_json);
+    // A reg type by its name, as the session's out functions write it.
+    const jsonb::reg_namer names = [&cx](type_oid rt, const datum& rd, std::string& out) {
+        if (!cx.host)
+            return false;
+        std::string id;
+        to_text(type_ref{rt, -1}, rd, id);
+        const std::optional<std::string> args[1] = {id};
+        std::optional<std::string> name;
+        db_error ignored;
+        const char* fn = rt == types::regclass ? "regclassout" : rt == types::regtype ? "regtypeout"
+                         : rt == types::regproc ? "regprocout" : rt == types::regprocedure ? "regprocedureout"
+                         : "regnamespaceout";
+        if (!cx.host->catalog_call(fn, args, name, ignored) || !name)
+            return false;
+        out = *name;
+        return true;
+    };
+    jsonb::from_datum(t, d, &session_zone(cx), v, as_json, &names);
     std::string s;
     if (as_json)
         jsonb::write_json(v, s);
@@ -955,6 +994,8 @@ ROW_FN(build_object_fn)
     if (a.size() % 2)
     {
         e = err("22023", "argument list must have even number of elements");
+        e.hint = std::string("The arguments of ") + (JSON ? "json" : "jsonb") +
+                 "_build_object() must consist of alternating keys and values.";
         return false;
     }
     std::set<std::string> seen;
@@ -970,6 +1011,12 @@ ROW_FN(build_object_fn)
         for (size_t i = 0; i < a.size(); i += 2)
         {
             std::string k;
+            // json_build_object's own words for a NULL key; jsonb's name the argument.
+            if (n[i])
+            {
+                e = err("22004", "null value not allowed for object key");
+                return false;
+            }
             if (!key_text(cx, i, a[i], n[i], k, e))
                 return false;
             if (ABSENT && n[i + 1])
@@ -1083,19 +1130,38 @@ ROW_FN(agg_final)
     return true;
 }
 
-template <bool JSON>
+// STRICT: a NULL value leaves its pair out (*_object_agg_strict); UNIQUE: a key twice is 22030 (*_object_agg_unique).
+template <bool JSON, bool STRICT = false, bool UNIQUE = false>
 ROW_FN(object_agg_step)
 {
     UNUSED_ROW;
     std::string k;
     if (n[1])
     {
-        e = err("22023", "field name must not be null");
+        e = JSON ? err("22004", "null value not allowed for object key") : err("22023", "field name must not be null");
         return false;
     }
     if (!key_text(cx, 0, a[1], false, k, e))
         return false;
     std::string s = n[0] ? std::string(JSON ? "{ " : "{") : std::string(sv(a[0]));
+    if (STRICT && n[2])
+    {
+        o = bytes_out(cx, std::move(s));
+        return true;
+    }
+    if (UNIQUE && s.size() > (JSON ? 2u : 1u))
+    {
+        jv so_far;
+        jsonb::read(s + "}", so_far);
+        for (const auto& [key, x] : so_far.members)
+            if (key == k)
+            {
+                std::string q = "\"";
+                json::escape_into(q, k);
+                e = err("22030", "duplicate JSON object key value: " + q + "\"");
+                return false;
+            }
+    }
     if (s.size() > (JSON ? 2u : 1u))
         s += ", ";
     s += '"';
@@ -1119,6 +1185,220 @@ ROW_FN(object_agg_final)
     jv v;
     jsonb::read(std::string(sv(a[0])) + "}", v);
     o = jsonb_out(cx, v);
+    return true;
+}
+
+// json_object(text[]) and json_object(keys, values), as Postgres' json_object and jsonb_object: a flat array of
+// pairs or a two-column one, every value a string or null.
+template <bool JSON>
+ROW_FN(object_from_arrays_fn)
+{
+    UNUSED_ROW;
+    arena ar;
+    array_value k, v;
+    array_read(a[0].s, ar, k);
+    std::vector<std::pair<std::optional<std::string>, std::optional<std::string>>> pairs;
+    const auto str = [](const array_value& x, size_t i) {
+        return x.nulls[i] ? std::nullopt : std::optional<std::string>(std::string(x.items[i].s.view()));
+    };
+    const auto fail = [&](const char* m) {
+        e = err("2202E", m);
+        return false;
+    };
+    if (a.size() == 1)
+    {
+        if (k.dims.size() == 1)
+        {
+            if (k.items.size() % 2)
+                return fail("array must have even number of elements");
+        }
+        else if (k.dims.size() == 2)
+        {
+            if (k.dims[1] != 2)
+                return fail("array must have two columns");
+        }
+        else if (!k.dims.empty())
+            return fail("wrong number of array subscripts");
+        for (size_t i = 0; i + 1 < k.items.size(); i += 2)
+            pairs.emplace_back(str(k, i), str(k, i + 1));
+    }
+    else
+    {
+        array_read(a[1].s, ar, v);
+        if (k.dims.size() > 1 || v.dims.size() > 1)
+            return fail("wrong number of array subscripts");
+        if (k.items.size() != v.items.size())
+            return fail("mismatched array dimensions");
+        for (size_t i = 0; i < k.items.size(); ++i)
+            pairs.emplace_back(str(k, i), str(v, i));
+    }
+    jv obj;
+    obj.k = jkind::object;
+    std::string s = "{";
+    for (const auto& [key, val] : pairs)
+    {
+        if (!key)
+        {
+            e = err("22004", "null value not allowed for object key");
+            return false;
+        }
+        if (JSON)
+        {
+            s += s.size() > 1 ? ", \"" : "\"";
+            json::escape_into(s, *key);
+            s += "\" : ";
+            if (val)
+            {
+                s += '"';
+                json::escape_into(s, *val);
+                s += '"';
+            }
+            else
+                s += "null";
+            continue;
+        }
+        jv x;
+        if (val)
+        {
+            x.k = jkind::string;
+            x.s = *val;
+        }
+        set_member(obj, *key, x);
+    }
+    if (JSON)
+    {
+        o = bytes_out(cx, s + "}");
+        return true;
+    }
+    o = jsonb_out(cx, obj);
+    return true;
+}
+
+// jsonb_set_lax: jsonb_set, but a NULL replacement does what null_value_treatment says.
+ROW_FN(set_lax_fn)
+{
+    UNUSED_ROW;
+    if (n[0] || n[1])
+        return on = true, true;
+    const auto bad = [&] {
+        e = err("22023", "null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"");
+        return false;
+    };
+    if (a.size() > 4 && n[4])
+        return bad();
+    if (!n[2])
+        return set_fn<false>(cx, a.first(std::min<size_t>(a.size(), 4)), n.first(std::min<size_t>(n.size(), 4)), o, on, e);
+    const std::string how = a.size() > 4 ? std::string(sv(a[4])) : "use_json_null";
+    if (how == "raise_exception")
+    {
+        e = err("22023", "JSON value must not be null");
+        e.detail = "Exception was raised because null_value_treatment is \"raise_exception\".";
+        e.hint = "To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.";
+        return false;
+    }
+    if (how == "use_json_null")
+    {
+        std::string nul;
+        jsonb::write(jv{}, nul);
+        std::vector<datum> args(a.begin(), a.end());
+        std::vector<bool> nulls(n.begin(), n.end());
+        args[2] = bytes_out(cx, std::move(nul));
+        nulls[2] = false;
+        const size_t k = std::min<size_t>(args.size(), 4);
+        const std::unique_ptr<bool[]> nb(new bool[k]);
+        for (size_t i = 0; i < k; ++i)
+            nb[i] = nulls[i];
+        return set_fn<false>(cx, std::span<const datum>(args.data(), k), std::span<const bool>(nb.get(), k), o, on, e);
+    }
+    if (how == "delete_key")
+        return delete_path_fn(cx, a.first(2), n.first(2), o, on, e);
+    if (how == "return_target")
+    {
+        o = a[0];
+        return true;
+    }
+    return bad();
+}
+
+// jsonb::bool, ::numeric and the integer and float types: a JSON null is NULL, a value of another kind refused.
+template <type_oid T>
+ROW_FN(jsonb_to_scalar)
+{
+    UNUSED_ROW;
+    jv v;
+    read_arg(a[0], v);
+    // A top-level scalar is kept as one.
+    if (v.k == jkind::null)
+        return on = true, true;
+    const char* what = v.k == jkind::object ? "object" : v.k == jkind::array ? "array" : v.k == jkind::string ? "string"
+                       : v.k == jkind::boolean ? "boolean" : "numeric";
+    const bool fits = T == types::bool_ ? v.k == jkind::boolean : v.k == jkind::number;
+    if (!fits)
+    {
+        const char* type = T == types::bool_ ? "boolean" : T == types::int2 ? "smallint" : T == types::int4 ? "integer"
+                           : T == types::int8 ? "bigint" : T == types::float4 ? "real" : T == types::float8 ? "double precision"
+                           : "numeric";
+        e = err("22023", std::string("cannot cast jsonb ") + what + " to type " + type);
+        return false;
+    }
+    if (T == types::bool_)
+    {
+        o.b = v.b;
+        return true;
+    }
+    numeric x;
+    numeric::parse(v.s, x);
+    if (T == types::numeric)
+    {
+        o.num = cx.out->own(std::move(x));
+        return true;
+    }
+    datum d{};
+    d.num = cx.out->own(std::move(x));
+    const cast_info* c = find_cast(types::numeric, T);
+    const datum args[1] = {d};
+    const bool nulls[1] = {false};
+    return c && c->fn && c->fn(cx, std::span<const datum>(args, 1), std::span<const bool>(nulls, 1), o, on, e);
+}
+
+// pg_column_size: the bytes a value takes, its type's length or its stored bytes with a varlena header.
+ROW_FN(column_size_fn)
+{
+    UNUSED_ROW;
+    const type_info* info = type_of(arg_type(cx, 0));
+    if (info && info->length > 0)
+        o.i32 = info->length;
+    else
+    {
+        std::string s;
+        if (info && info->rep == phys::bytes)
+            s.assign(a[0].s.view());
+        else
+            to_text({arg_type(cx, 0), -1}, a[0], s, &session_zone(cx));
+        o.i32 = static_cast<int32_t>(s.size() + (s.size() < 127 ? 1 : 4));
+    }
+    return true;
+}
+
+// array_to_json(a, pretty): with pretty, the outer dimension's elements each on a line of their own.
+ROW_FN(array_to_json_pretty_fn)
+{
+    UNUSED_ROW;
+    std::string s = json_text(cx, 0, a[0], false, true);
+    if (!a[1].b)
+    {
+        o = bytes_out(cx, std::move(s));
+        return true;
+    }
+    jv v;
+    jsonb::read(s, v);
+    std::string r = "[";
+    for (size_t i = 0; i < v.items.size(); ++i)
+    {
+        r += i ? ",\n " : "";
+        jsonb::write_json(v.items[i], r);
+    }
+    o = bytes_out(cx, r + "]");
     return true;
 }
 
@@ -1162,7 +1442,36 @@ void register_json(registry& g)
     // What an UPDATE's SET j['a'][0] = v is bound to.
     add_fn(g, "jsonb_subscript_assign", {jsonb, jsonb, bool_, text}, jsonb, subscript_assign_fn, false,
            volatility::immutable, true);
-    add_fn(g, "jsonb_strip_nulls", {jsonb}, jsonb, strip_nulls_fn);
+    add_fn(g, "jsonb_strip_nulls", {jsonb}, jsonb, strip_nulls_fn<false>);
+    add_fn(g, "jsonb_strip_nulls", {jsonb, bool_}, jsonb, strip_nulls_fn<false>);
+    add_fn(g, "json_strip_nulls", {json}, json, strip_nulls_fn<true>);
+    add_fn(g, "json_strip_nulls", {json, bool_}, json, strip_nulls_fn<true>);
+    add_fn(g, "json_object", {text_array}, json, object_from_arrays_fn<true>);
+    add_fn(g, "json_object", {text_array, text_array}, json, object_from_arrays_fn<true>);
+    add_fn(g, "jsonb_object", {text_array}, jsonb, object_from_arrays_fn<false>);
+    add_fn(g, "jsonb_object", {text_array, text_array}, jsonb, object_from_arrays_fn<false>);
+    add_fn(g, "jsonb_set_lax", {jsonb, text_array, jsonb}, jsonb, set_lax_fn, false);
+    add_fn(g, "jsonb_set_lax", {jsonb, text_array, jsonb, bool_}, jsonb, set_lax_fn, false);
+    add_fn(g, "jsonb_set_lax", {jsonb, text_array, jsonb, bool_, text}, jsonb, set_lax_fn, false);
+    // The operators' functions by their pg_proc names.
+    add_fn(g, "jsonb_contains", {jsonb, jsonb}, bool_, contains_fn<true>);
+    add_fn(g, "jsonb_contained", {jsonb, jsonb}, bool_, contains_fn<false>);
+    add_fn(g, "jsonb_exists", {jsonb, text}, bool_, exists_fn);
+    add_fn(g, "jsonb_exists_any", {jsonb, text_array}, bool_, exists_many_fn<false>);
+    add_fn(g, "jsonb_exists_all", {jsonb, text_array}, bool_, exists_many_fn<true>);
+    add_fn(g, "jsonb_concat", {jsonb, jsonb}, jsonb, concat_fn);
+    add_fn(g, "jsonb_delete", {jsonb, text}, jsonb, delete_key_fn);
+    add_fn(g, "jsonb_delete", {jsonb, int4}, jsonb, delete_index_fn);
+    add_fn(g, "jsonb_delete", {jsonb, text_array}, jsonb, delete_keys_fn);
+    add_fn(g, "jsonb_delete_path", {jsonb, text_array}, jsonb, delete_path_fn);
+    add_fn(g, "pg_column_size", {any}, int4, column_size_fn, true, volatility::stable);
+    add_cast(g, jsonb, bool_, cast_context::explicit_, jsonb_to_scalar<bool_>);
+    add_cast(g, jsonb, int2, cast_context::explicit_, jsonb_to_scalar<int2>);
+    add_cast(g, jsonb, int4, cast_context::explicit_, jsonb_to_scalar<int4>);
+    add_cast(g, jsonb, int8, cast_context::explicit_, jsonb_to_scalar<int8>);
+    add_cast(g, jsonb, float4, cast_context::explicit_, jsonb_to_scalar<float4>);
+    add_cast(g, jsonb, float8, cast_context::explicit_, jsonb_to_scalar<float8>);
+    add_cast(g, jsonb, types::numeric, cast_context::explicit_, jsonb_to_scalar<types::numeric>);
     add_fn(g, "jsonb_pretty", {jsonb}, text, pretty_fn);
     add_fn(g, "jsonb_typeof", {jsonb}, text, typeof_fn);
     add_fn(g, "json_typeof", {json}, text, typeof_fn);
@@ -1190,6 +1499,7 @@ void register_json(registry& g)
     add_fn(g, "to_jsonb", {anyelement}, jsonb, to_json_fn<false>, true, volatility::stable);
     add_fn(g, "to_json", {anyelement}, json, to_json_fn<true>, true, volatility::stable);
     add_fn(g, "array_to_json", {anyarray}, json, to_json_fn<true>, true, volatility::stable);
+    add_fn(g, "array_to_json", {anyarray, bool_}, json, array_to_json_pretty_fn, true, volatility::stable);
     add_fn(g, "row_to_json", {types::record}, json, to_json_fn<true>, true, volatility::stable);
     add_fn(g, "row_to_json", {types::record, types::bool_}, json, row_to_json_pretty_fn, true, volatility::stable);
     add_agg(g, "jsonb_agg", {anyelement}, jsonb, type_ref{text, -1}, agg_step<false>, agg_final, true, false);
@@ -1200,6 +1510,18 @@ void register_json(registry& g)
             true, false);
     add_agg(g, "json_object_agg", {any, any}, json, type_ref{text, -1}, object_agg_step<true>, object_agg_final<true>,
             true, false);
+    add_agg(g, "json_object_agg_strict", {any, any}, json, type_ref{text, -1}, object_agg_step<true, true>,
+            object_agg_final<true>, true, false);
+    add_agg(g, "jsonb_object_agg_strict", {any, any}, jsonb, type_ref{text, -1}, object_agg_step<false, true>,
+            object_agg_final<false>, true, false);
+    add_agg(g, "json_object_agg_unique", {any, any}, json, type_ref{text, -1}, object_agg_step<true, false, true>,
+            object_agg_final<true>, true, false);
+    add_agg(g, "jsonb_object_agg_unique", {any, any}, jsonb, type_ref{text, -1}, object_agg_step<false, false, true>,
+            object_agg_final<false>, true, false);
+    add_agg(g, "json_object_agg_unique_strict", {any, any}, json, type_ref{text, -1}, object_agg_step<true, true, true>,
+            object_agg_final<true>, true, false);
+    add_agg(g, "jsonb_object_agg_unique_strict", {any, any}, jsonb, type_ref{text, -1},
+            object_agg_step<false, true, true>, object_agg_final<false>, true, false);
     for (const char* f : {"jsonb_object_keys", "json_object_keys"})
         add_srf(g, f, {std::string_view(f).starts_with("jsonb") ? jsonb : json}, text);
     for (const char* f : {"json_to_record", "json_to_recordset", "jsonb_to_record", "jsonb_to_recordset"})

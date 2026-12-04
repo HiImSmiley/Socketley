@@ -804,7 +804,7 @@ constexpr array_pair arrays[] = {
     {1014, 1042}, {1015, 1043}, {1016, 20},   {1021, 700},  {1022, 701},  {1231, 1700}, {1182, 1082},
     {1183, 1083}, {1270, 1266}, {1115, 1114}, {1185, 1184}, {1187, 1186}, {2951, 2950}, {199, 114},
     {3807, 3802}, {1041, 869},  {651, 650},   {791, 790},   {1040, 829},  {775, 774},   {1561, 1560},
-    {1563, 1562},
+    {1563, 1562}, {3221, 3220},
 };
 
 }   // namespace
@@ -877,6 +877,14 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
         if (!parse_int(text, v))
             return fail();
         bc::append_be64(out, static_cast<uint64_t>(v));
+        return true;
+    }
+    case 3220:   // pg_lsn
+    {
+        uint64_t v = 0;
+        if (!parse_pg_lsn(text, v))
+            return fail();
+        bc::append_be64(out, v);
         return true;
     }
     case 700:
@@ -1241,6 +1249,11 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
         if (b.size() != 8)
             return false;
         append_int(out, static_cast<int64_t>(bc::load_be64(b.data())));
+        return true;
+    case 3220:
+        if (b.size() != 8)
+            return false;
+        out = pg_lsn_text(bc::load_be64(b.data()));
         return true;
     case 700:
     case 701:

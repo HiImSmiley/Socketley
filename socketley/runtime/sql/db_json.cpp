@@ -7,6 +7,7 @@
 
 #include "../../shared/json/json_escape.h"
 #include "db_datetime.h"
+#include "db_keys.h"
 #include "db_numeric.h"
 
 namespace socketley::sql::db::jsonb
@@ -309,6 +310,83 @@ int compare(const json::jvalue& a, const json::jvalue& b)
     return compare_impl(a, b);
 }
 
+namespace
+{
+
+void key_count(std::string& out, size_t n)
+{
+    for (int i = 7; i >= 0; --i)
+        out += static_cast<char>(static_cast<uint64_t>(n) >> (8 * i));
+}
+
+// A string that ends itself and keeps byte order: 0x00 as 0x00 0xff, the end 0x00 0x01.
+void key_string(std::string& out, std::string_view s)
+{
+    for (const char c : s)
+    {
+        out += c;
+        if (c == '\0')
+            out += '\xff';
+    }
+    out += '\0';
+    out += '\x01';
+}
+
+// compare_impl's order: the kind's rank, then a container's size, its members (keys in stored order) or elements.
+void key_value(const jv& v, std::string& out)
+{
+    out += static_cast<char>(1 + rank(v.k));
+    switch (v.k)
+    {
+    case kind::null: break;
+    case kind::boolean: out += v.b ? '\x01' : '\0'; break;
+    case kind::number:
+        if (!keys::put_numeric(out, v.s))
+            key_string(out, v.s);
+        break;
+    case kind::string: key_string(out, v.s); break;
+    case kind::array:
+        key_count(out, v.items.size());
+        for (const jv& x : v.items)
+            key_value(x, out);
+        break;
+    case kind::object:
+    {
+        const auto m = members(v);
+        key_count(out, m.size());
+        for (const auto* p : m)
+        {
+            key_string(out, p->first);
+            key_value(p->second, out);
+        }
+        break;
+    }
+    }
+}
+
+}   // namespace
+
+void key_bytes(const json::jvalue& v, std::string& out)
+{
+    // compare()'s top level: an object after every array and scalar; a scalar is an array of one, and among those of
+    // one count the scalar first.
+    if (v.k == kind::object)
+    {
+        out += '\x02';
+        key_value(v, out);
+        return;
+    }
+    out += '\x01';
+    const bool raw = scalar(v);
+    key_count(out, raw ? 1 : v.items.size());
+    out += raw ? '\0' : '\x01';
+    if (raw)
+        key_value(v, out);
+    else
+        for (const jv& x : v.items)
+            key_value(x, out);
+}
+
 bool contains(const json::jvalue& a, const json::jvalue& b)
 {
     // A top-level array contains a scalar it holds; a top-level scalar contains only itself.
@@ -319,7 +397,7 @@ bool contains(const json::jvalue& a, const json::jvalue& b)
     return contains_impl(a, b);
 }
 
-void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, bool as_json)
+void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, bool as_json, const reg_namer* names)
 {
     out = jv{};
     const type_info* info = type_of(t);
@@ -340,8 +418,14 @@ void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, b
                     build(dim + 1, item);
                 else
                 {
-                    if (!v.nulls[at])
-                        from_datum(v.elem, v.items[at], tz, item, as_json);
+                    if (!v.nulls[at] && as_json && (v.elem == types::json || v.elem == types::jsonb))
+                    {
+                        // json and jsonb keep their own text inside to_json's, as a record's fields do.
+                        item.k = kind::number;
+                        to_text(type_ref{v.elem, -1}, v.items[at], item.s, tz);
+                    }
+                    else if (!v.nulls[at])
+                        from_datum(v.elem, v.items[at], tz, item, as_json, names);
                     ++at;
                 }
                 into.items.push_back(std::move(item));
@@ -371,12 +455,18 @@ void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, b
                 to_text(r.types[i], r.values[i], f.s, tz);
             }
             else if (!r.nulls[i])
-                from_datum(ft, r.values[i], tz, f, as_json);
+                from_datum(ft, r.values[i], tz, f, as_json, names);
             out.members.emplace_back(r.names[i], std::move(f));
         }
         return;
     }
     std::string s;
+    if (names && (t == types::regclass || t == types::regtype || t == types::regproc || t == types::regprocedure ||
+                  t == types::regnamespace) && (*names)(t, d, s))
+    {
+        out = string_value(std::move(s));
+        return;
+    }
     switch (t)
     {
     case types::bool_:

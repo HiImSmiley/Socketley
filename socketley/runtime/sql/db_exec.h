@@ -311,6 +311,7 @@ struct agg_call
     std::optional<program> filter;        // FILTER (WHERE ...)
     std::vector<program> order;           // ORDER BY inside the call (string_agg, array_agg)
     std::vector<bool> order_desc;
+    std::vector<bool> order_nulls_first;
     type_ref result;
 };
 

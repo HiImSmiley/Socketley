@@ -1630,10 +1630,36 @@ bool ddl::create_index(const ast::create_index_statement& s)
         return fail("42809", "cannot create index on relation \"" + t->name + "\"", s.table.loc);
     if (!owner(*t))
         return false;
-    if (!s.method.empty() && s.method != "btree")
+    const bool hash = s.method == "hash";
+    if (!s.method.empty() && s.method != "btree" && !hash)
         return fail("0A000", "access method \"" + s.method + "\" is not supported yet", s.loc);
+    // A hash index is a B+-tree here, held to what Postgres' hash access method takes: one key, equality alone.
+    if (hash)
+    {
+        const auto refuse = [&](const char* what) {
+            return fail("0A000", std::string("access method \"hash\" does not support ") + what, s.loc);
+        };
+        if (s.unique)
+            return refuse("unique indexes");
+        if (s.elems.size() > 1)
+            return refuse("multicolumn indexes");
+        if (!s.include.empty())
+            return refuse("included columns");
+        for (const ast::index_elem& e : s.elems)
+        {
+            if (e.d != ast::sort_by::dir::none)
+                return refuse("ASC/DESC options");
+            if (e.n != ast::sort_by::nulls::none)
+                return refuse("NULLS FIRST/LAST options");
+        }
+        for (const ast::option& o : s.with)
+            if (o.name != "fillfactor")
+                return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+    }
     relation_desc r = *t;
     index_desc x;
+    if (hash)
+        x.method = "hash";
     bool ok = true;
     std::string cols;
     for (const ast::index_elem& e : s.elems)

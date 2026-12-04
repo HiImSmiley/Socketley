@@ -406,8 +406,8 @@ catch (const stopped&)
 
 numeric numeric::variance(const numeric& n, const numeric& sum_x, const numeric& sum_x2, bool sample, bool root)
 {
-    const int32_t rscale = sum_x.m_scale * 2;
-    const numeric num = sub(mul_exact(n, sum_x2).round(rscale), mul_exact(sum_x, sum_x).round(rscale));
+    // Both products carry at most sum_x's scale twice, the scale numeric_stddev_internal multiplies at: exact.
+    const numeric num = sub(mul_exact(n, sum_x2), mul_exact(sum_x, sum_x));
     if (num.compare(from_int(0)) <= 0)
         return from_int(0);
     const numeric den = sample ? mul(n, sub(n, from_int(1))) : mul(n, n);

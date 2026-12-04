@@ -319,7 +319,8 @@ std::string index_def(const catalog_view& cat, const system_context& cx, const s
 {
     const relation_desc& r = *rp;
     std::string s = std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + quote_ident(x.name) + " ON " +
-                    quote_ident(schema_name(cat, r.schema)) + "." + quote_ident(r.name) + " USING btree (";
+                    quote_ident(schema_name(cat, r.schema)) + "." + quote_ident(r.name) + " USING " +
+                    (x.method.empty() ? "btree" : x.method) + " (";
     for (size_t i = 0; i < x.columns.size(); ++i)
     {
         s += i ? ", " : "";
@@ -346,6 +347,26 @@ std::string index_def(const catalog_view& cat, const system_context& cx, const s
             s += (i ? ", " : "") + quote_ident(r.columns[static_cast<size_t>(x.include[i] - 1)].name);
         s += ")";
     }
+    if (x.nulls_not_distinct)
+        s += " NULLS NOT DISTINCT";
+    // flatten_reloptions: each name=value, the value quoted unless it reads as an identifier.
+    for (size_t i = 0; i < x.options.size(); ++i)
+    {
+        const size_t eq = x.options[i].find('=');
+        const std::string v = eq == std::string::npos ? std::string() : x.options[i].substr(eq + 1);
+        s += (i ? ", " : " WITH (") + x.options[i].substr(0, eq) + "=";
+        if (!v.empty() && quote_ident(v) == v)
+            s += v;
+        else
+        {
+            s += "'";
+            for (const char c : v)
+                s += c == '\'' ? std::string("''") : std::string(1, c);
+            s += "'";
+        }
+    }
+    if (!x.options.empty())
+        s += ")";
     if (x.where_sql)
         s += " WHERE " + index_expr(cx, rp, *x.where_sql, pretty, true);
     return s;
@@ -1396,7 +1417,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            null, null});
             // An index counts its table's rows, none before an ANALYZE, as CREATE INDEX leaves it; its metapage is one.
             for (const index_desc& x : r->indexes)
-                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(403), n(x.id),
+                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : 403), n(x.id),
                                n(0), n(1), t(r->rows < 0 ? "0" : std::to_string(r->rows)), n(0), n(0), n(0),
                                b(false), b(false), t("p"), t("i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
@@ -1447,10 +1468,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const type_info* i = info(o);
             if (!i)
                 continue;
-            const bool pseudo = i->cat == category::pseudo;
+            const bool pseudo = i->cat == category::pseudo || o == 2287;
             const auto io = type_io_procs(o, false);
             out.push_back({n(o), t(std::string(i->name)), n(pg_catalog_namespace), n(10), n(i->length),
-                           b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"), ch(static_cast<char>(i->cat)),
+                           b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"),
+                           ch(pseudo ? 'P' : static_cast<char>(i->cat)),
                            b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(io[0]), n(io[1]),
                            n(io[2]), n(io[3]), n(0), n(0), n(0), ch(type_align(o)), t(i->length > 0 ? "p" : "x"), b(false), n(0),
                            n(-1), n(0), n(texty(o) ? 100 : 0), null, null, null});
@@ -1672,6 +1694,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     {
         out.push_back({n(2), t("heap"), n(3), t("t")});
         out.push_back({n(403), t("btree"), n(330), t("i")});
+        out.push_back({n(405), t("hash"), n(331), t("i")});
     }
     else if (name == "pg_tablespace")
     {

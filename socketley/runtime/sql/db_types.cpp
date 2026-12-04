@@ -18,6 +18,7 @@
 
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
+#include "../../shared/sql/pg_format.h"
 #include "../../shared/util/utf8.h"
 #include "db_datetime.h"
 #include "db_json.h"
@@ -70,6 +71,7 @@ const type_info builtin[] = {
     {types::inet, "inet", C::network, true, phys::bytes, 0, types::inet_array, -1},
     {types::cidr, "cidr", C::network, false, phys::bytes, 0, types::cidr_array, -1},
     {types::money, "money", C::numeric, false, phys::int64, 0, types::money_array, 8},
+    {types::pg_lsn, "pg_lsn", C::user, false, phys::int64, 0, types::pg_lsn_array, 8},
     {types::macaddr, "macaddr", C::user, false, phys::bytes, 0, types::macaddr_array, 6},
     {types::macaddr8, "macaddr8", C::user, false, phys::bytes, 0, types::macaddr8_array, 8},
     {types::bit, "bit", C::bitstring, false, phys::bytes, 0, types::bit_array, -1},
@@ -121,12 +123,14 @@ const type_info builtin[] = {
     {types::inet_array, "_inet", C::array, false, phys::bytes, types::inet, 0, -1},
     {types::cidr_array, "_cidr", C::array, false, phys::bytes, types::cidr, 0, -1},
     {types::money_array, "_money", C::array, false, phys::bytes, types::money, 0, -1},
+    {types::pg_lsn_array, "_pg_lsn", C::array, false, phys::bytes, types::pg_lsn, 0, -1},
     {types::macaddr_array, "_macaddr", C::array, false, phys::bytes, types::macaddr, 0, -1},
     {types::macaddr8_array, "_macaddr8", C::array, false, phys::bytes, types::macaddr8, 0, -1},
     {types::bit_array, "_bit", C::array, false, phys::bytes, types::bit, 0, -1},
     {types::varbit_array, "_varbit", C::array, false, phys::bytes, types::varbit, 0, -1},
     {types::timetz_array, "_timetz", C::array, false, phys::bytes, types::timetz, 0, -1},
-    {2287, "_record", C::pseudo, false, phys::bytes, types::record, 0, -1},
+    // An array of records (array_agg over rows) is an array here; pg_type lists it as the pseudo-type it is.
+    {2287, "_record", C::array, false, phys::bytes, types::record, 0, -1},
     {1263, "_cstring", C::array, false, phys::bytes, types::cstring, 0, -1},
 };
 
@@ -1246,6 +1250,7 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
         return;
     case types::int8: out += std::to_string(d.i64); return;
     case types::money: out += money_text(d.i64); return;
+    case types::pg_lsn: out += pg::pg_lsn_text(static_cast<uint64_t>(d.i64)); return;
     case types::macaddr:
     case types::macaddr8:
     {
@@ -1569,6 +1574,17 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     }
     case types::uuid: return parse_uuid(text, out.uuid, e);   // string_to_uuid takes no blanks around it
     case types::money: return money_from_text(text, out.i64, e);
+    case types::pg_lsn:
+    {
+        uint64_t v = 0;
+        if (!pg::parse_pg_lsn(text, v))
+        {
+            e = err("22P02", "invalid input syntax for type pg_lsn: \"" + std::string(text) + "\"");
+            return false;
+        }
+        out.i64 = static_cast<int64_t>(v);
+        return true;
+    }
     case types::macaddr:
     case types::macaddr8:
     {
@@ -2249,7 +2265,10 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
         case phys::int32:
             keys::put_int(out, types[i].oid == types::oid ? static_cast<int64_t>(static_cast<uint32_t>(v.i32)) : v.i32, d);
             break;
-        case phys::int64: keys::put_int(out, v.i64, d); break;
+        case phys::int64:
+            // pg_lsn is unsigned: its top bit flipped, it orders as a signed key.
+            keys::put_int(out, types[i].oid == types::pg_lsn ? static_cast<int64_t>(static_cast<uint64_t>(v.i64) ^ (uint64_t{1} << 63)) : v.i64, d);
+            break;
         case phys::float32: keys::put_float(out, v.f32, d); break;
         case phys::float64: keys::put_float(out, v.f64, d); break;
         case phys::numeric: keys::put_numeric(out, v.num->text(), d); break;
@@ -2263,6 +2282,15 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
                 while (!s.empty() && s.back() == ' ')
                     s.remove_suffix(1);
                 keys::put_bytes(out, s, d);
+            }
+            else if (types[i].oid == types::jsonb)
+            {
+                // jsonb's order and equality, not its text's: 25 and 25.0 are one key.
+                json::jvalue j;
+                jsonb::read(v.s.view(), j);
+                std::string k;
+                jsonb::key_bytes(j, k);
+                keys::put_bytes(out, k, d);
             }
             else
                 keys::put_bytes(out, v.s.view(), d);
@@ -2331,6 +2359,8 @@ int compare(type_oid t, const datum& a, const datum& b)
     }
     if (t == types::oid)
         return cmp3(static_cast<uint32_t>(a.i32), static_cast<uint32_t>(b.i32));
+    if (t == types::pg_lsn)
+        return cmp3(static_cast<uint64_t>(a.i64), static_cast<uint64_t>(b.i64));
     const type_info* info = type_of(t);
     if (info && info->cat == category::array)
     {

@@ -1537,7 +1537,8 @@ eval_status finish_group(const aggregate_node& n, group& g, const std::vector<st
         agg_state& s = g.aggs[a];
         std::vector<sort_key> sk;
         for (size_t j = 0; j < c.order.size(); ++j)
-            sk.push_back(sort_key{c.order[j], j < c.order_desc.size() && c.order_desc[j], false});
+            sk.push_back(sort_key{c.order[j], j < c.order_desc.size() && c.order_desc[j],
+                                  j < c.order_nulls_first.size() && c.order_nulls_first[j]});
         std::vector<size_t> order(s.ordered.rows.size());
         std::iota(order.begin(), order.end(), size_t{0});
         std::vector<std::vector<datum>> kv(order.size());
@@ -3740,6 +3741,55 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         }
         else if (f.ends_with("_to_record") || f.ends_with("_to_recordset"))
         {
+            // A JSON array for an array column as populate_array makes it: an array literal of its elements, its
+            // nesting the dimensions, each level's lengths alike.
+            const std::function<bool(const json::jvalue&, size_t, std::vector<int64_t>&, std::string&, const std::string&,
+                                     std::string&)>
+                array_literal = [&](const json::jvalue& x, size_t depth, std::vector<int64_t>& dims, std::string& lit,
+                                    const std::string& path, std::string& why) -> bool {
+                if (depth == dims.size())
+                    dims.push_back(static_cast<int64_t>(x.items.size()));
+                else if (dims[depth] != static_cast<int64_t>(x.items.size()))
+                    return why = "malformed", false;
+                lit += '{';
+                for (size_t i = 0; i < x.items.size(); ++i)
+                {
+                    const json::jvalue& el = x.items[i];
+                    lit += i ? "," : "";
+                    const bool nested = el.k == json::jvalue::kind::array;
+                    // The first element sets whether this level holds arrays.
+                    if (i > 0 && nested != (dims.size() > depth + 1))
+                        return why = nested ? "malformed" : path + "[" + std::to_string(i) + "]", false;
+                    if (nested)
+                    {
+                        if (!array_literal(el, depth + 1, dims, lit, path + "[" + std::to_string(i) + "]", why))
+                            return false;
+                        continue;
+                    }
+                    if (el.k == json::jvalue::kind::null)
+                    {
+                        lit += "NULL";
+                        continue;
+                    }
+                    std::string t;
+                    if (el.k == json::jvalue::kind::string || el.k == json::jvalue::kind::number)
+                        t = el.s;
+                    else if (el.k == json::jvalue::kind::boolean)
+                        t = el.b ? "true" : "false";
+                    else
+                        jsonb::write_json(el, t);
+                    lit += '"';
+                    for (const char ch : t)
+                    {
+                        if (ch == '"' || ch == '\\')
+                            lit += '\\';
+                        lit += ch;
+                    }
+                    lit += '"';
+                }
+                lit += '}';
+                return true;
+            };
             // populate_record: each object's members by the column names, NULL where one is missing or JSON null.
             json::jvalue v;
             jsonb::read(args[0].s.view(), v);
@@ -3789,10 +3839,50 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                         continue;
                     }
                     std::string text;
+                    const type_info* ti = type_of(t.oid);
                     if (t.oid == types::jsonb)
                         jsonb::write(*x, text);
                     else if (t.oid == types::json)
-                        jsonb::write_json(*x, text);
+                    {
+                        // json keeps a json source's own text; a jsonb source writes its value as jsonb does.
+                        std::optional<std::string_view> raw;
+                        if (!f.starts_with("jsonb"))
+                        {
+                            const std::string_view src = args[0].s.view();
+                            const std::optional<std::string_view> obj =
+                                set ? fn::json_step(src, nullptr, static_cast<int64_t>(o - objs.front())) : std::optional<std::string_view>(src);
+                            if (obj)
+                                raw = fn::json_step(*obj, &n.record_names[c], 0);
+                        }
+                        if (raw)
+                            text.assign(*raw);
+                        else if (f.starts_with("jsonb"))
+                            jsonb::write(*x, text);
+                        else
+                            jsonb::write_json(*x, text);
+                    }
+                    else if (ti && ti->cat == category::array)
+                    {
+                        const std::string key = "of key \"" + n.record_names[c] + "\"";
+                        std::vector<int64_t> dims;
+                        std::string why;
+                        if (x->k != json::jvalue::kind::array || !array_literal(*x, 0, dims, text, "", why))
+                        {
+                            db_error ae;
+                            if (why == "malformed")
+                            {
+                                ae = db_error{"22P02", "malformed JSON array"};
+                                ae.detail = "Multidimensional arrays must have sub-arrays with matching dimensions.";
+                            }
+                            else
+                            {
+                                ae = db_error{"22023", "expected JSON array"};
+                                ae.hint = why.empty() ? "See the value " + key + "." : "See the array element " + why + " " + key + ".";
+                            }
+                            e.fail(ae);
+                            SQL_FAIL();
+                        }
+                    }
                     else if (x->k == json::jvalue::kind::string || x->k == json::jvalue::kind::number)
                         text = x->s;
                     else if (x->k == json::jvalue::kind::boolean)
@@ -3838,8 +3928,10 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                         return false;
                     if (x.k == json::jvalue::kind::string)
                         s = x.s;
-                    else
+                    else if (binary)
                         jsonb::write(x, s);
+                    else
+                        jsonb::write_json(x, s);
                 }
                 else if (binary)
                     jsonb::write(x, s);
@@ -3852,7 +3944,7 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             {
                 if (v.k != json::jvalue::kind::object)
                 {
-                    e.fail("22023", std::string("cannot call ") + std::string(f) + " on a " +
+                    e.fail("22023", std::string("cannot call ") + std::string(f) + " on " +
                                         (v.k == json::jvalue::kind::array ? "an array" : "a scalar"));
                     SQL_FAIL();
                 }

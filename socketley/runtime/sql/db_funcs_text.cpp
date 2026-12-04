@@ -703,7 +703,7 @@ bool compile(std::string_view pat, const re_flags& fl, regex& re, db_error& e)
     std::string why;
     if (!re.compile(effective_pattern(pat, fl), why, regex::syntax::re2, true, fl.fold))
     {
-        e = err("2201B", "invalid regular expression: " + why);
+        e = regex_error(why);
         return false;
     }
     return true;
@@ -856,14 +856,18 @@ ROW_FN(regexp_split_fn)
         return false;
     const std::string_view s = sv(a[0]);
     std::vector<std::optional<std::string>> parts;
-    size_t last = 0;
+    size_t last = 0, prev_end = 0;
     for (const auto& g : all_matches(re, s, true))
     {
-        // An empty match at the very start or end splits nothing, as Postgres' regexp_split skips it.
-        if (g[0] == g[1] && (static_cast<size_t>(g[0]) == 0 || static_cast<size_t>(g[0]) >= s.size()))
+        // A match splits only where it starts inside the string and ends past the last one, as Postgres'
+        // ignore_degenerate keeps it.
+        const auto so = static_cast<size_t>(g[0]), eo = static_cast<size_t>(g[1]);
+        const bool keep = so < s.size() && eo > prev_end;
+        prev_end = eo;
+        if (!keep)
             continue;
-        parts.emplace_back(std::string(s.substr(last, static_cast<size_t>(g[0]) - last)));
-        last = static_cast<size_t>(g[1]);
+        parts.emplace_back(std::string(s.substr(last, so - last)));
+        last = eo;
     }
     parts.emplace_back(std::string(s.substr(last)));
     o = make_text_array(cx, parts);

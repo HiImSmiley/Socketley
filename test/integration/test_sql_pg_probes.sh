@@ -4,7 +4,7 @@
 # read-only transactions, CTEs and changes in WITH, EXPLAIN, set-returning functions of a record in a select list
 # and the catalog rows pgjdbc reads (pg_proc, pg_get_keywords, a foreign key's index), enum labels in an open
 # transaction (55P04), the newer types, and pg_regress' date, time and numeric finds ('now' read at the transaction's
-# start, zones by name and interval, variance's digits).  The expected text is Postgres 18.7's for the same script.
+# start, zones by name and interval, variance's digits, every regexp match over the whole string).  The expected text is Postgres 18.7's for the same script.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -3187,6 +3187,675 @@ WANT
     'SELECT * FROM (TABLE ntm) AS s (a, b, c)' \
     'CREATE TABLE gu (u uuid)' \
     'EXPLAIN (COSTS OFF) SELECT * FROM gu WHERE u = '\''11111111111111111111111111111111'\'''
+
+probe pr_rg2 "$(cat <<'WANT'
+ regexp_matches 
+----------------
+ {bar,beque}
+ {bazil,barf}
+(2 rows)
+
+ regexp_matches 
+----------------
+ {""}
+ {""}
+ {""}
+ {""}
+(4 rows)
+
+ regexp_matches 
+----------------
+ {1}
+ {2}
+ {3}
+ {4}
+ {""}
+(5 rows)
+
+ regexp_matches 
+----------------
+ {""}
+ {1}
+ {""}
+ {2}
+ {""}
+ {3}
+ {""}
+ {4}
+ {""}
+(9 rows)
+
+ foo | length 
+-----+--------
+ t   |      1
+ h   |      1
+ e   |      1
+ q   |      1
+ u   |      1
+ i   |      1
+ c   |      1
+ k   |      1
+ b   |      1
+ r   |      1
+ o   |      1
+ w   |      1
+ n   |      1
+(13 rows)
+
+       regexp_split_to_array       
+-----------------------------------
+ {t,h,e,q,u,i,c,k,b,r,o,w,n,f,o,x}
+(1 row)
+
+ERROR:  regexp_split_to_table() does not support the "global" option
+ERROR:  invalid regular expression: parentheses () not balanced
+ERROR:  invalid regular expression: invalid repetition count(s)
+ abcdefg 
+---------
+ abcdefg
+(1 row)
+
+ bcdef 
+-------
+ bcdef
+(1 row)
+
+ERROR:  cannot take logarithm of a negative number
+CONTEXT:  SQL function "log" statement 1
+      timezone       |        timezone        
+---------------------+------------------------
+ 1978-07-08 01:38:00 | 1978-07-07 19:38:00+02
+(1 row)
+WANT
+)" \
+    'SELECT regexp_matches('\''foobarbequebazilbarfbonk'\'', $re$(b[^b]+)(b[^b]+)$re$, '\''g'\'')' \
+    'SELECT regexp_matches('\''foo'\'' || chr(10) || '\''bar'\'' || chr(10) || '\''bequq'\'' || chr(10) || '\''baz'\'', '\''^'\'', '\''mg'\'')' \
+    'SELECT regexp_matches('\''1'\'' || chr(10) || '\''2'\'' || chr(10) || '\''3'\'' || chr(10) || '\''4'\'' || chr(10), '\''^.?'\'', '\''mg'\'')' \
+    'SELECT regexp_matches(chr(10) || '\''1'\'' || chr(10) || '\''2'\'' || chr(10) || '\''3'\'' || chr(10) || '\''4'\'', '\''.?$'\'', '\''mg'\'')' \
+    'SELECT foo, length(foo) FROM regexp_split_to_table('\''the quick brown'\'', $re$\s*$re$) AS foo' \
+    'SELECT regexp_split_to_array('\''the quick brown fox'\'', $re$\s*$re$)' \
+    'SELECT foo FROM regexp_split_to_table('\''thE QUick'\'', '\''e'\'', '\''g'\'') AS foo' \
+    'SELECT regexp_matches('\''foobarbequebaz'\'', $re$(barbeque$re$)' \
+    'SELECT regexp_matches('\''foobarbequebaz'\'', $re$(bar)(beque){2,1}$re$)' \
+    'SELECT SUBSTRING('\''abcdefg'\'' SIMILAR '\''a*#"%#"g*'\'' ESCAPE '\''#'\'') AS "abcdefg"' \
+    'SELECT SUBSTRING('\''abcdefg'\'' SIMILAR '\''a#"%#"g'\'' ESCAPE '\''#'\'') AS "bcdef"' \
+    'SELECT log(-12.34)' \
+    'SET TimeZone = '\''Europe/Paris'\''' \
+    'SELECT timezone(timestamptz '\''1978-07-07 19:38 America/New_York'\''), timezone(timestamp '\''1978-07-07 19:38'\'')'
+
+probe pr_lsn "$(cat <<'WANT'
+ERROR:  invalid input syntax for type pg_lsn: "G/0"
+LINE 1: INSERT INTO pg_lsn_tbl VALUES ('G/0')
+                                       ^
+ERROR:  invalid input syntax for type pg_lsn: "-1/0"
+LINE 1: INSERT INTO pg_lsn_tbl VALUES ('-1/0')
+                                       ^
+ERROR:  invalid input syntax for type pg_lsn: " 0/12345678"
+LINE 1: INSERT INTO pg_lsn_tbl VALUES (' 0/12345678')
+                                       ^
+ERROR:  invalid input syntax for type pg_lsn: "ABCD/"
+LINE 1: INSERT INTO pg_lsn_tbl VALUES ('ABCD/')
+                                       ^
+ERROR:  invalid input syntax for type pg_lsn: "/ABCD"
+LINE 1: INSERT INTO pg_lsn_tbl VALUES ('/ABCD')
+                                       ^
+ERROR:  invalid input syntax for type pg_lsn: "123456789/0"
+LINE 1: INSERT INTO pg_lsn_tbl VALUES ('123456789/0')
+                                       ^
+ pg_input_is_valid 
+-------------------
+ f
+(1 row)
+
+                     message                     | detail | hint | sql_error_code 
+-------------------------------------------------+--------+------+----------------
+ invalid input syntax for type pg_lsn: "16AE7F7" |        |      | 22P02
+(1 row)
+
+ min |        max        
+-----+-------------------
+ 0/0 | FFFFFFFF/FFFFFFFF
+(1 row)
+
+        f1         
+-------------------
+ 0/0
+ ABC/DEF
+ 7FFFFFFF/FFFFFFFF
+ 80000000/1
+ FFFFFFFF/FFFFFFFF
+(5 rows)
+
+        f1         
+-------------------
+ FFFFFFFF/FFFFFFFF
+ 80000000/1
+ 7FFFFFFF/FFFFFFFF
+(3 rows)
+
+        f1         
+-------------------
+ ABC/DEF
+ 7FFFFFFF/FFFFFFFF
+ 80000000/1
+(3 rows)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+       -1
+(1 row)
+
+ ?column? 
+----------
+        1
+(1 row)
+
+ ?column?  
+-----------
+ 0/16AE807
+(1 row)
+
+ ?column?  
+-----------
+ 0/16AE807
+(1 row)
+
+ ?column?  
+-----------
+ 0/16AE7E7
+(1 row)
+
+     ?column?      
+-------------------
+ FFFFFFFF/FFFFFFFF
+(1 row)
+
+ERROR:  pg_lsn out of range
+ ?column? 
+----------
+ 0/0
+(1 row)
+
+ERROR:  pg_lsn out of range
+     ?column?      
+-------------------
+ FFFFFFFF/FFFFFFFF
+(1 row)
+
+ ?column? 
+----------
+ 0/0
+(1 row)
+
+ERROR:  cannot add NaN to pg_lsn
+ERROR:  cannot subtract NaN from pg_lsn
+ ?column? 
+----------
+ 0/13
+(1 row)
+
+ pg_lsn |      pg_lsn       | pg_lsn 
+--------+-------------------+--------
+ 0/0    | FFFFFFFF/FFFFFFFF | 0/0
+(1 row)
+
+ERROR:  pg_lsn out of range
+ERROR:  pg_lsn out of range
+ERROR:  cannot convert NaN to pg_lsn
+ERROR:  cannot convert infinity to pg_lsn
+ pg_wal_lsn_diff |    pg_wal_lsn_diff    
+-----------------+-----------------------
+               1 | -18446744073709551615
+(1 row)
+
+ pg_lsn_larger | pg_lsn_smaller 
+---------------+----------------
+ 80000000/0    | 1/0
+(1 row)
+
+  f  
+-----
+ 1/1
+ 1/2
+ 1/3
+ 2/1
+ 2/2
+ 2/3
+ 3/1
+ 3/2
+ 3/3
+ 4/1
+ 4/2
+ 4/3
+(12 rows)
+
+   array   | pg_typeof | format_type 
+-----------+-----------+-------------
+ {0/1,A/B} | pg_lsn    | pg_lsn
+(1 row)
+
+ ?column? | ?column? | ?column? 
+----------+----------+----------
+ t        | t        | t
+(1 row)
+
+ pg_last_wal_receive_lsn | pg_last_wal_replay_lsn 
+-------------------------+------------------------
+                         | 
+(1 row)
+WANT
+)" \
+    'CREATE TABLE pg_lsn_tbl (f1 pg_lsn)' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''0/0'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''FFFFFFFF/FFFFFFFF'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''G/0'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''-1/0'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\'' 0/12345678'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''ABCD/'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''/ABCD'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''123456789/0'\'')' \
+    'INSERT INTO pg_lsn_tbl VALUES ('\''80000000/1'\''), ('\''7FFFFFFF/FFFFFFFF'\''), ('\''abc/def'\'')' \
+    'SELECT pg_input_is_valid('\''16AE7F7'\'', '\''pg_lsn'\'')' \
+    'SELECT * FROM pg_input_error_info('\''16AE7F7'\'', '\''pg_lsn'\'')' \
+    'SELECT MIN(f1), MAX(f1) FROM pg_lsn_tbl' \
+    'SELECT f1 FROM pg_lsn_tbl ORDER BY f1' \
+    'CREATE INDEX pg_lsn_i ON pg_lsn_tbl (f1)' \
+    'SELECT f1 FROM pg_lsn_tbl WHERE f1 > '\''7FFFFFFF/0'\'' ORDER BY f1 DESC' \
+    'SELECT f1 FROM pg_lsn_tbl WHERE f1 BETWEEN '\''0/1'\'' AND '\''90000000/0'\'' ORDER BY f1' \
+    'SELECT '\''0/16AE7F8'\'' = '\''0/16AE7F8'\''::pg_lsn' \
+    'SELECT '\''0/16AE7F8'\''::pg_lsn != '\''0/16AE7F7'\''' \
+    'SELECT '\''0/16AE7F7'\'' < '\''0/16AE7F8'\''::pg_lsn' \
+    'SELECT '\''0/16AE7F8'\'' > pg_lsn '\''0/16AE7F7'\''' \
+    'SELECT '\''0/16AE7F7'\''::pg_lsn - '\''0/16AE7F8'\''::pg_lsn' \
+    'SELECT '\''0/16AE7F8'\''::pg_lsn - '\''0/16AE7F7'\''::pg_lsn' \
+    'SELECT '\''0/16AE7F7'\''::pg_lsn + 16::numeric' \
+    'SELECT 16::numeric + '\''0/16AE7F7'\''::pg_lsn' \
+    'SELECT '\''0/16AE7F7'\''::pg_lsn - 16::numeric' \
+    'SELECT '\''FFFFFFFF/FFFFFFFE'\''::pg_lsn + 1::numeric' \
+    'SELECT '\''FFFFFFFF/FFFFFFFE'\''::pg_lsn + 2::numeric' \
+    'SELECT '\''0/1'\''::pg_lsn - 1::numeric' \
+    'SELECT '\''0/1'\''::pg_lsn - 2::numeric' \
+    'SELECT '\''0/0'\''::pg_lsn + ('\''FFFFFFFF/FFFFFFFF'\''::pg_lsn - '\''0/0'\''::pg_lsn)' \
+    'SELECT '\''FFFFFFFF/FFFFFFFF'\''::pg_lsn - ('\''FFFFFFFF/FFFFFFFF'\''::pg_lsn - '\''0/0'\''::pg_lsn)' \
+    'SELECT '\''0/16AE7F7'\''::pg_lsn + '\''NaN'\''::numeric' \
+    'SELECT '\''0/16AE7F7'\''::pg_lsn - '\''NaN'\''::numeric' \
+    'SELECT '\''0/10'\''::pg_lsn + 2.5' \
+    'SELECT pg_lsn(0::numeric), pg_lsn(18446744073709551615::numeric), pg_lsn(-0.4)' \
+    'SELECT pg_lsn(-1::numeric)' \
+    'SELECT pg_lsn(18446744073709551616::numeric)' \
+    'SELECT pg_lsn('\''NaN'\''::numeric)' \
+    'SELECT pg_lsn('\''Infinity'\''::numeric)' \
+    'SELECT pg_wal_lsn_diff('\''1/0'\'', '\''0/FFFFFFFF'\''), pg_wal_lsn_diff('\''0/0'\'', '\''FFFFFFFF/FFFFFFFF'\'')' \
+    'SELECT pg_lsn_larger('\''80000000/0'\'', '\''1/0'\''), pg_lsn_smaller('\''80000000/0'\'', '\''1/0'\'')' \
+    'SELECT DISTINCT (i || '\''/'\'' || j)::pg_lsn f FROM generate_series(1, 4) i, generate_series(1, 3) j, generate_series(1, 2) k WHERE i <= 10 AND j > 0 AND j <= 10 ORDER BY f' \
+    'SELECT ARRAY['\''0/1'\'', '\''A/B'\'']::pg_lsn[], pg_typeof('\''0/1'\''::pg_lsn), format_type('\''pg_lsn'\''::regtype, -1)' \
+    'SELECT pg_current_wal_lsn() > '\''0/0'\'', pg_current_wal_insert_lsn() >= pg_current_wal_lsn(), pg_current_wal_flush_lsn() IS NOT NULL' \
+    'SELECT pg_last_wal_receive_lsn(), pg_last_wal_replay_lsn()' \
+    'DROP TABLE pg_lsn_tbl'
+
+probe pr_hix "$(cat <<'WANT'
+ERROR:  access method "hash" does not support unique indexes
+ERROR:  access method "hash" does not support multicolumn indexes
+ERROR:  access method "hash" does not support included columns
+ERROR:  access method "hash" does not support ASC/DESC options
+ERROR:  access method "hash" does not support ASC/DESC options
+ERROR:  access method "hash" does not support NULLS FIRST/LAST options
+ERROR:  unrecognized parameter "deduplicate_items"
+ indexname |                                                 indexdef                                                 
+-----------+----------------------------------------------------------------------------------------------------------
+ hx_ff     | CREATE INDEX hx_ff ON public.hx USING btree (n) WITH (fillfactor='80', deduplicate_items=off)
+ hx_low    | CREATE INDEX hx_low ON public.hx USING hash (lower(t)) WHERE (n > 0)
+ hx_nnd    | CREATE UNIQUE INDEX hx_nnd ON public.hx USING btree (id, n) INCLUDE (t) NULLS NOT DISTINCT WHERE (n < 5)
+ hx_pkey   | CREATE UNIQUE INDEX hx_pkey ON public.hx USING btree (id)
+ hx_t_hash | CREATE INDEX hx_t_hash ON public.hx USING hash (t) WITH (fillfactor='70')
+ hx_u_hash | CREATE INDEX hx_u_hash ON public.hx USING hash (u)
+(6 rows)
+
+  relname  | amname 
+-----------+--------
+ hx        | heap
+ hx_ff     | btree
+ hx_low    | hash
+ hx_nnd    | btree
+ hx_pkey   | btree
+ hx_t_hash | hash
+ hx_u_hash | hash
+(7 rows)
+
+                              pg_get_indexdef                              
+---------------------------------------------------------------------------
+ CREATE INDEX hx_t_hash ON public.hx USING hash (t) WITH (fillfactor='70')
+(1 row)
+
+   reloptions    
+-----------------
+ {fillfactor=70}
+(1 row)
+
+ amname | amtype 
+--------+--------
+ heap   | t
+ btree  | i
+ hash   | i
+(3 rows)
+
+ id 
+----
+ 42
+(1 row)
+
+ count 
+-------
+     7
+(1 row)
+
+ count 
+-------
+     4
+(1 row)
+
+ id 
+----
+  3
+(1 row)
+
+ count 
+-------
+     5
+(1 row)
+
+ count 
+-------
+     5
+(1 row)
+WANT
+)" \
+    'CREATE TABLE hx (id int PRIMARY KEY, u uuid, t text, n int)' \
+    'INSERT INTO hx SELECT g, ('\''00000000-0000-0000-0000-'\'' || lpad(g::text, 12, '\''0'\''))::uuid, '\''v'\'' || (g % 7), g % 3 FROM generate_series(1, 50) g' \
+    'CREATE INDEX hx_u_hash ON hx USING HASH (u)' \
+    'CREATE INDEX hx_t_hash ON hx USING hash (t) WITH (fillfactor = 70)' \
+    'CREATE INDEX hx_low ON hx USING hash (lower(t)) WHERE n > 0' \
+    'CREATE INDEX hx_ff ON hx (n) WITH (fillfactor = 80, deduplicate_items = off)' \
+    'CREATE UNIQUE INDEX hx_nnd ON hx (id, n) INCLUDE (t) NULLS NOT DISTINCT WHERE n < 5' \
+    'CREATE UNIQUE INDEX hx_bad1 ON hx USING hash (u)' \
+    'CREATE INDEX hx_bad2 ON hx USING hash (u, t)' \
+    'CREATE INDEX hx_bad3 ON hx USING hash (u) INCLUDE (t)' \
+    'CREATE INDEX hx_bad4 ON hx USING hash (u DESC)' \
+    'CREATE INDEX hx_bad5 ON hx USING hash (u ASC)' \
+    'CREATE INDEX hx_bad6 ON hx USING hash (u NULLS FIRST)' \
+    'CREATE INDEX hx_bad7 ON hx USING hash (u) WITH (deduplicate_items = off)' \
+    'SELECT indexname, indexdef FROM pg_indexes WHERE tablename = '\''hx'\'' ORDER BY 1' \
+    'SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname LIKE '\''hx%'\'' ORDER BY 1' \
+    'SELECT pg_get_indexdef('\''hx_t_hash'\''::regclass)' \
+    'SELECT reloptions FROM pg_class WHERE relname = '\''hx_t_hash'\''' \
+    'SELECT amname, amtype FROM pg_am WHERE amname IN ('\''heap'\'', '\''btree'\'', '\''hash'\'') ORDER BY oid' \
+    'SELECT id FROM hx WHERE u = '\''00000000-0000-0000-0000-000000000042'\''' \
+    'SELECT count(*) FROM hx WHERE t = '\''v3'\''' \
+    'SELECT count(*) FROM hx WHERE lower(t) = '\''v3'\'' AND n > 0' \
+    'UPDATE hx SET t = '\''w'\'' WHERE id = 3' \
+    'DELETE FROM hx WHERE id = 10' \
+    'SELECT id FROM hx WHERE t = '\''w'\''' \
+    'SELECT count(*) FROM hx WHERE t = '\''v3'\''' \
+    'DROP INDEX hx_t_hash' \
+    'SELECT count(*) FROM pg_class WHERE relname LIKE '\''hx%'\'' AND relkind = '\''i'\''' \
+    'DROP TABLE hx'
+
+probe pr_js2 "$(cat <<'WANT'
+              row_to_json               
+----------------------------------------
+ {"b":"a1","z":[{"f1":1,"f2":[1,2,3]}]}
+ {"b":"a2","z":[{"f1":2,"f2":[1,2,3]}]}
+(2 rows)
+
+   row_to_json   
+-----------------
+ {"f1":1,"f2":5}
+ {"f1":2,"f2":5}
+(2 rows)
+
+     row     
+-------------
+ (1,"{1,2}")
+(1 row)
+
+ array_to_json 
+---------------
+ [{"b":1},    +
+  {"b":2}]
+(1 row)
+
+      array_to_json       
+--------------------------
+ [{"a": 1},{"b": [2, 3]}]
+(1 row)
+
+      json_build_object      
+-----------------------------
+ {"f" : {"name":"pg_class"}}
+(1 row)
+
+    TimeZone    
+----------------
+ <+10:30>-10:30
+(1 row)
+
+        timestamptz        
+---------------------------
+ 2000-01-01 10:30:00+10:30
+(1 row)
+
+ TimeZone 
+----------
+ <-08>+08
+(1 row)
+
+ int4 | numeric | bool | int8 | numeric  
+------+---------+------+------+----------
+      |         |      |   13 | 12345.05
+(1 row)
+
+ERROR:  cannot cast jsonb string to type double precision
+ERROR:  cannot cast jsonb array to type boolean
+  jsonb_agg   |  jsonb_agg   | string_agg 
+--------------+--------------+------------
+ [null, 1, 2] | [null, 2, 1] | 2,1
+(1 row)
+
+      ia       |     o     
+---------------+-----------
+ {{1,2},{3,4}} | {"k" : 1}
+(1 row)
+
+ERROR:  expected JSON array
+HINT:  See the array element [1] of key "ia".
+ERROR:  expected JSON array
+HINT:  See the value of key "ia".
+ERROR:  malformed JSON array
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+   row   |    row_to_json    | f3 
+---------+-------------------+----
+ (1,x,9) | {"f1":1,"f2":"x"} |  9
+(1 row)
+
+ array_agg 
+-----------
+ {"(1,x)"}
+(1 row)
+
+ count | count 
+-------+-------
+    13 |    14
+(1 row)
+
+        j         | count 
+------------------+-------
+ []               |     1
+ null             |     1
+ "s"              |     1
+ 3                |     1
+ [3]              |     1
+ [1, 2]           |     1
+ {}               |     1
+ {"aa": 1}        |     1
+ {"age": 25}      |     2
+ {"b": 1}         |     1
+ {"p": 1}         |     1
+ {"p": 2}         |     1
+ {"a": 1, "b": 2} |     1
+(13 rows)
+
+        j         
+------------------
+ {"p": 2}
+ {"a": 1, "b": 2}
+(2 rows)
+
+  j   
+------
+ 3
+ "s"
+ null
+ []
+(4 rows)
+
+                      json_object                      |     jsonb_object     |      json_object       
+-------------------------------------------------------+----------------------+------------------------
+ {"a" : "1", "b" : "2", "3" : null, "d e f" : "a b c"} | {"a": "1", "b": "2"} | {"a" : "1", "b" : "2"}
+(1 row)
+
+ERROR:  array must have even number of elements
+ERROR:  array must have two columns
+ERROR:  null value not allowed for object key
+    json_strip_nulls    | json_strip_nulls | jsonb_strip_nulls 
+------------------------+------------------+-------------------
+ {"a":1,"c":[2,null,3]} | [1,{}]           | [1]
+(1 row)
+
+ jsonb_set_lax |  jsonb_set_lax   |    jsonb_set_lax    
+---------------+------------------+---------------------
+ {"a": 1}      | {"a": 1, "b": 2} | {"a": 1, "b": null}
+(1 row)
+
+ERROR:  JSON value must not be null
+DETAIL:  Exception was raised because null_value_treatment is "raise_exception".
+HINT:  To avoid, either change the null_value_treatment argument or ensure that an SQL NULL is not passed.
+ jsonb_contains | jsonb_contained | jsonb_exists | jsonb_exists_any | jsonb_exists_all 
+----------------+-----------------+--------------+------------------+------------------
+ t              | t               | t            | t                | f
+(1 row)
+
+ jsonb_delete | jsonb_delete | jsonb_delete_path |   jsonb_concat   
+--------------+--------------+-------------------+------------------
+ {"b": 2}     | [1, 3]       | {"a": {"c": 2}}   | {"a": 1, "b": 2}
+(1 row)
+
+ERROR:  duplicate JSON object key value: "a"
+ json_object_agg_strict | jsonb_object_agg_strict 
+------------------------+-------------------------
+ { "a" : 1 }            | {"a": 1}
+(1 row)
+
+ERROR:  argument list must have even number of elements
+HINT:  The arguments of json_build_object() must consist of alternating keys and values.
+ERROR:  null value not allowed for object key
+ERROR:  cannot replace existing key
+HINT:  Try using the function jsonb_set to replace key value.
+  json_each_text   
+-------------------
+ (f1,"[1,2,3]")
+ (f2,"{""f3"":1}")
+(2 rows)
+
+    out     
+------------
+ {"key": 1}
+(1 row)
+
+    out     
+------------
+ {"key": 1}
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+     float8send     | float4send 
+--------------------+------------
+ \x0010000000000000 | \x3fc00000
+(1 row)
+WANT
+)" \
+    'SELECT row_to_json(q) FROM (SELECT '\''a'\'' || x AS b, ARRAY[ROW(x.*,ARRAY[1,2,3])] AS z FROM generate_series(1,2) x) q' \
+    'SELECT row_to_json(ROW(x.*, 5)) FROM generate_series(1,2) x' \
+    'SELECT ROW(x.*, ARRAY[1,2]) FROM generate_series(1,1) x' \
+    'SELECT array_to_json(array_agg(q), true) FROM (SELECT x AS b FROM generate_series(1,2) x) q' \
+    'SELECT array_to_json(ARRAY[jsonb '\''{"a":1}'\'', jsonb '\''{"b":[2,3]}'\''])' \
+    'SELECT json_build_object('\''f'\'', (SELECT row_to_json(r) FROM (SELECT oid::regclass AS name FROM pg_class WHERE relname = '\''pg_class'\'') r))' \
+    'SET TIME ZONE 10.5' \
+    'SHOW timezone' \
+    'SELECT '\''2000-01-01 00:00 UTC'\''::timestamptz' \
+    'SET TIME ZONE -8' \
+    'SHOW timezone' \
+    'SELECT '\''null'\''::jsonb::int4, '\''null'\''::jsonb::numeric, '\''null'\''::jsonb::bool, '\''12.5'\''::jsonb::int8, '\''12345.05'\''::jsonb::numeric' \
+    'SELECT '\''"x"'\''::jsonb::float8' \
+    'SELECT '\''[]'\''::jsonb::bool' \
+    'SELECT jsonb_agg(x ORDER BY x NULLS FIRST), jsonb_agg(x ORDER BY x DESC), string_agg(x::text, '\'','\'' ORDER BY x DESC NULLS LAST) FROM (VALUES (1),(NULL),(2)) v(x)' \
+    'SELECT * FROM json_to_record('\''{"ia": [[1, 2], [3, 4]], "o": {"k" : 1}}'\'') AS x(ia int[], o json)' \
+    'SELECT * FROM jsonb_to_record('\''{"ia": [[1], 2]}'\'') AS x(ia int[])' \
+    'SELECT * FROM json_to_record('\''{"ia": 123}'\'') AS x(ia int[])' \
+    'SELECT * FROM json_to_record('\''{"ia": [[1], [2, 3]]}'\'') AS x(ia int[])' \
+    'CREATE TABLE rt (a int, b text)' \
+    'INSERT INTO rt VALUES (1, '\''x'\'')' \
+    'SELECT ROW(rt.*, 9), row_to_json(ROW(rt.*)), (ROW(rt.*, 9)).f3 FROM rt' \
+    'SELECT array_agg(rt) FROM rt' \
+    'CREATE TABLE jt (j jsonb)' \
+    'INSERT INTO jt VALUES ('\''{"age": 25}'\''), ('\''{"age": 25.0}'\''), ('\''{"p": 1}'\''), ('\''{"p": 2}'\''), ('\''{"a": 1, "b": 2}'\''), ('\''[1, 2]'\''), ('\''[3]'\''), ('\''3'\''), ('\''"s"'\''), ('\''null'\''), ('\''{}'\''), ('\''[]'\''), ('\''{"aa": 1}'\''), ('\''{"b": 1}'\'')' \
+    'SELECT count(DISTINCT j), count(*) FROM jt' \
+    'SELECT j, count(*) FROM jt GROUP BY j ORDER BY j' \
+    'CREATE INDEX jt_j ON jt (j)' \
+    'SELECT j FROM jt WHERE j > '\''{"p": 1}'\'' ORDER BY j' \
+    'SELECT j FROM jt WHERE j < '\''[3]'\'' ORDER BY j DESC' \
+    'SELECT json_object('\''{a,1,b,2,3,NULL,"d e f","a b c"}'\''), jsonb_object('\''{{a,1},{b,2}}'\''), json_object('\''{a,b}'\'', '\''{1,2}'\'')' \
+    'SELECT json_object('\''{a,b,c}'\'')' \
+    'SELECT json_object('\''{{a,b,c},{b,c,d}}'\'')' \
+    'SELECT json_object('\''{a,b,NULL}'\'', '\''{1,2,3}'\'')' \
+    'SELECT json_strip_nulls('\''{"a":1,"b":null,"c":[2,null,3]}'\''), json_strip_nulls('\''[1,null,{"x":null}]'\'', true), jsonb_strip_nulls('\''[1,null]'\'', true)' \
+    'SELECT jsonb_set_lax('\''{"a":1,"b":2}'\'', '\''{b}'\'', null, true, '\''delete_key'\''), jsonb_set_lax('\''{"a":1,"b":2}'\'', '\''{b}'\'', null, true, '\''return_target'\''), jsonb_set_lax('\''{"a":1,"b":2}'\'', '\''{b}'\'', null)' \
+    'SELECT jsonb_set_lax('\''{"a":1,"b":2}'\'', '\''{b}'\'', null, null_value_treatment => '\''raise_exception'\'')' \
+    'SELECT jsonb_contains('\''{"a":1,"b":2}'\'', '\''{"a":1}'\''), jsonb_contained('\''{"a":1}'\'', '\''{"a":1,"b":2}'\''), jsonb_exists('\''{"a":1}'\'', '\''a'\''), jsonb_exists_any('\''{"a":1}'\'', '\''{b,a}'\''), jsonb_exists_all('\''{"a":1}'\'', '\''{b,a}'\'')' \
+    'SELECT jsonb_delete('\''{"a":1,"b":2}'\'', '\''a'\''), jsonb_delete('\''[1,2,3]'\'', 1), jsonb_delete_path('\''{"a":{"b":1,"c":2}}'\'', '\''{a,b}'\''), jsonb_concat('\''{"a":1}'\'', '\''{"b":2}'\'')' \
+    'SELECT json_object_agg_unique(k, v) FROM (VALUES ('\''a'\'', 1), ('\''a'\'', 2)) t(k, v)' \
+    'SELECT json_object_agg_strict(k, v), jsonb_object_agg_strict(k, v) FROM (VALUES ('\''a'\'', 1), ('\''b'\'', NULL)) t(k, v)' \
+    'SELECT json_build_object('\''a'\'', '\''b'\'', '\''c'\'')' \
+    'SELECT json_build_object(NULL, 1)' \
+    'SELECT jsonb_insert('\''{"a": {"b": "value"}}'\'', '\''{a, b}'\'', '\''"new_value"'\'')' \
+    'SELECT json_each_text('\''{"f1":[1,2,3],"f2":{"f3":1}}'\'')' \
+    'SELECT * FROM json_to_record('\''{"out": {"key": 1}}'\'') AS x(out json)' \
+    'SELECT * FROM jsonb_to_record('\''{"out": {"key": 1}}'\'') AS x(out json)' \
+    'SELECT pg_column_size('\''{"aa":1}'\''::jsonb || '\''{"b":2}'\''::jsonb) = pg_column_size('\''{"aa":1, "b":2}'\''::jsonb)' \
+    'SELECT float8send(2.2250738585072014E-308::float8), float4send(1.5::float4)'
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

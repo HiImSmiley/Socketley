@@ -38,7 +38,8 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776,
                           anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079,
                           tid = 27, inet = 869, cidr = 650, int2vector = 22,
-                          oidvector = 30, money = 790, macaddr = 829, macaddr8 = 774, bit = 1560, varbit = 1562;
+                          oidvector = 30, money = 790, macaddr = 829, macaddr8 = 774, bit = 1560, varbit = 1562,
+                          pg_lsn = 3220;
 // The array types of the built-in ones.
 inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 1005, int4_array = 1007,
                           text_array = 1009, varchar_array = 1015, int8_array = 1016, float4_array = 1021,
@@ -47,7 +48,7 @@ inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 10
                           interval_array = 1187, numeric_array = 1231, uuid_array = 2951, json_array = 199,
                           jsonb_array = 3807, name_array = 1003, tid_array = 1010, inet_array = 1041,
                           cidr_array = 651, money_array = 791, macaddr_array = 1040, macaddr8_array = 775,
-                          bit_array = 1561, varbit_array = 1563, timetz_array = 1270;
+                          bit_array = 1561, varbit_array = 1563, timetz_array = 1270, pg_lsn_array = 3221;
 }   // namespace types
 
 // A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.

@@ -829,6 +829,7 @@ bool planner::fold_failed(const db_error& err)
         to.message = err.message;
         to.detail = err.detail;
         to.hint = err.hint;
+        to.context = err.context;
         to.position = 0;
     }
     return m_o.fold_error != nullptr;
@@ -2598,6 +2599,9 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
                     return false;
                 c.order.push_back(std::move(p));
                 c.order_desc.push_back(desc);
+                c.order_nulls_first.push_back(c.order_nulls_first.size() < ag->order_nulls_first.size()
+                                                  ? ag->order_nulls_first[c.order_nulls_first.size()]
+                                                  : desc);
             }
             a->out.push_back(ag->type);
             a->aggs.push_back(std::move(c));

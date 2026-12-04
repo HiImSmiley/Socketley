@@ -2037,6 +2037,16 @@ private:
         while (!options())
         {
             expr_ptr k = a_expr();
+            // json_object(text[]) and json_object(keys, values): a plain call, which Postgres' grammar keeps apart.
+            if (object && f->args.empty() && !at_op(":") && !kw("value"))
+            {
+                f->args.push_back(std::move(k));
+                while (accept(tk::comma))
+                    f->args.push_back(a_expr());
+                expect(tk::rparen);
+                f->name = sys_name("json_object", at0);
+                return f;
+            }
             if (object)
             {
                 if (!accept_op(":"))
