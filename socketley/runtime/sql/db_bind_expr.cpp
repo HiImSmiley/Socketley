@@ -1639,6 +1639,24 @@ bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr
         auto& call = static_cast<bound::call&>(*cmp);
         if (call.type.oid != types::bool_)
             return fail("42809", "op ANY/ALL (array) requires operator to yield boolean", s.loc);
+        // An operator that takes the column as another type (numeric >= ALL (SELECT int)) gets its rows as that type.
+        const type_ref want = call.args[1]->type;
+        const auto coerce_out = [&](auto& self, query& q) -> bool {
+            if (q.set_op && !(self(self, *q.set_left) && self(self, *q.set_right)))
+                return false;
+            for (target_entry& t : q.targets)
+                if (!t.junk)
+                {
+                    if (q.set_op)
+                        t.e->type = want;
+                    else if (!coerce(t.e, want, cast_context::implicit, s.loc))
+                        return false;
+                    break;
+                }
+            return true;
+        };
+        if (want.oid != l->sub->targets.front().e->type.oid && !coerce_out(coerce_out, *l->sub))
+            return false;
         l->t = s.t == ast::sublink_expr::type::any ? bound::sublink::form::any : bound::sublink::form::all;
         l->cmp = call.func;
         l->op = s.op.empty() ? "=" : s.op;
