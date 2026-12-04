@@ -22,6 +22,9 @@
 #     or the index read answering other rows than Postgres: a NULL, another case, a range, a join or a changed row
 #   * an OR whose every branch an index or the primary key serves (id = 42 OR g1m = 777) read by a scan of the whole
 #     table where Postgres' BitmapOr reads the branches' ranges, or a row both branches find given twice
+#   * `s ~ '^abc'` and `s LIKE 'abc%'` read as a scan of the whole table where the index's range [abc, abd) is due;
+#     a prefix taken too long (a quantified last letter, an alternative at the top, an escape, a multibyte letter)
+#     losing rows, a bound that is not UTF-8, or a pattern that does not compile answering no error over that range
 #   * ANALYZE counting only committed rows: the schema's own query string analyzed 0 rows, and W7 planned as without
 #     statistics until autovacuum's turn; pg_stats missing, or showing a table's values to a role without SELECT
 set -uo pipefail
@@ -284,6 +287,31 @@ done
 e=$(run "$P" -At -c "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ${Q[or_pk_index]}")
 ok "$(echo "$e" | grep -oE '((Heap|Index) Scan on [a-z0-9_]+|BitmapOr) \(actual rows=[0-9.]+' | sed 's/ (actual rows=/=/' | paste -sd' ' -)" \
    "Heap Scan on w8=3.00 BitmapOr=0.00 Index Scan on w8_pkey=1.00 Index Scan on w8_g1m=2.00" "or_analyze: each arm's rows counted, the bitmap's none, as Postgres"
+
+# A pattern's fixed start as a range of its column's index, the pattern itself still the filter (Postgres'
+# match_pattern_prefix under the C collation, which every text of the runtime compares in).
+RX="CREATE TABLE rx (id int PRIMARY KEY, s text, v varchar(40));
+INSERT INTO rx SELECT g, 'k' || lpad((g % 5000)::text, 4, '0') || '-' || g,
+  CASE WHEN g % 7 = 0 THEN NULL WHEN g % 2 = 0 THEN 'é' || (g % 300) ELSE 'x_' || (g % 300) END FROM generate_series(1, 50000) g;
+CREATE INDEX rx_s ON rx (s); CREATE INDEX rx_v ON rx (v); ANALYZE rx;"
+run "$P" -c "$RX" >/dev/null
+run "$PGP" -c "$RX" >/dev/null
+plan rx_regex "SELECT id, s FROM rx WHERE s ~ '^k0042'" '^Index Scan using rx_s' \
+    "Index Cond: \(\(s >= 'k0042'::text\) AND \(s < 'k0043'::text\)\)" 'Filter: .*~' '!Seq Scan'
+plan rx_like "SELECT id FROM rx WHERE s LIKE 'k0042-%'" '^Index Scan using rx_s' "s >= 'k0042-'::text" "s < 'k0042\.'::text" '!Seq Scan'
+plan rx_quantified "SELECT id FROM rx WHERE s ~ '^k00421*-'" "s >= 'k0042'::text" "s < 'k0043'::text"
+plan rx_varchar "SELECT id FROM rx WHERE v ~ '^é12'" '^Index Scan using rx_v' "v\)::text >= 'é12'::text" "< 'é13'::text"
+plan rx_alternative "SELECT id FROM rx WHERE s ~ '^k0042|^k0043'" '!Index Cond'
+plan rx_unanchored "SELECT id FROM rx WHERE s ~ 'k0042'" '!Index Cond'
+for q in "s ~ '^k0042'" "s ~ '^k004[2-3]'" "s ~ '^k0042?'" "s ~ '^k00421*-'" "s ~ '^k0042{1,2}'" "s ~ '^k00(4|5)2-'" \
+         "s ~ '^k0042|^k0043'" "s ~ '^k0042-1.*\$'" "s ~ '^k0\\\\0'" "s ~ '^k00[[:digit:]]2'" "s ~ '^k00[]4]2'" \
+         "s LIKE 'k0042-%'" "s LIKE 'k004_-%'" "s LIKE 'k0042-1'" "s LIKE 'k0042-1%' AND id > 4000" \
+         "v ~ '^é12'" "v ~ '^é'" "v ~ '^éé*'" "v LIKE 'é29%'" "v LIKE 'x\\_1%'" "v LIKE 'x_1%'" "v ~ '^x_1'"; do
+    same_rows "rx where $q" "SELECT id FROM rx WHERE $q"
+done
+a=$(run "$P" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*')
+ok "$a" "$(run "$PGP" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*')" \
+    "a pattern that does not compile keeps its error ($a)"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"

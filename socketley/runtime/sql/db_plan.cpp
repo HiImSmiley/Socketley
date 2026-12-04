@@ -7,12 +7,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <set>
 
 #include "db_jsonpath.h"
 #include "db_pgcatalog.h"
 #include "db_plan_internal.h"
 #include "db_plpgsql.h"
+#include "db_regex.h"
 #include "db_stats.h"
 #include "db_trigger.h"
 
@@ -377,6 +379,127 @@ bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::s
         }
     }
     return false;
+}
+
+// The fixed start of a LIKE pattern: its characters up to the first wildcard, a backslash taking the next one as
+// itself; false for a pattern that ends in a lone backslash, which LIKE refuses.
+bool like_prefix(std::string_view pat, std::string& out)
+{
+    for (size_t i = 0; i < pat.size(); ++i)
+    {
+        if (pat[i] == '%' || pat[i] == '_')
+            return true;
+        if (pat[i] == '\\' && ++i == pat.size())
+            return false;
+        out += pat[i];
+    }
+    return true;
+}
+
+// The fixed start of an anchored regular expression ('^abc...'), as Postgres' regex_fixed_prefix takes it: the
+// characters after ^ up to the first operator, the last one dropped when a quantifier that allows none follows; none
+// when an alternative at the top (^ab|cd) lets a match start elsewhere.
+bool regex_prefix(std::string_view pat, std::string& out)
+{
+    if (pat.size() < 2 || pat[0] != '^')
+        return false;
+    int depth = 0;
+    for (size_t i = 0; i < pat.size(); ++i)
+    {
+        const char ch = pat[i];
+        if (ch == '\\')
+            ++i;
+        else if (ch == '[')
+        {
+            // A bracket expression to its closing ], which may come first in it ([]a] or [^]a]) or be named ([:x:]).
+            size_t j = i + 1;
+            if (j < pat.size() && pat[j] == '^')
+                ++j;
+            if (j < pat.size() && pat[j] == ']')
+                ++j;
+            while (j < pat.size() && pat[j] != ']')
+            {
+                if (pat[j] == '[' && j + 1 < pat.size() && (pat[j + 1] == ':' || pat[j + 1] == '.' || pat[j + 1] == '='))
+                {
+                    const size_t end = pat.find(std::string{pat[j + 1], ']'}, j + 2);
+                    if (end == std::string_view::npos)
+                        return false;
+                    j = end + 2;
+                    continue;
+                }
+                ++j;
+            }
+            i = j;
+        }
+        else if (ch == '(')
+            ++depth;
+        else if (ch == ')')
+            --depth;
+        else if (ch == '|' && depth == 0)
+            return false;
+    }
+    size_t i = 1;
+    while (i < pat.size() && !std::strchr("^$.[]()*+?{}|\\", pat[i]))
+        ++i;
+    out.assign(pat.substr(1, i - 1));
+    if (i < pat.size() && std::strchr("*?{", pat[i]) && !out.empty())
+    {
+        // The last character, all its bytes, is optional.
+        while (!out.empty() && (static_cast<uint8_t>(out.back()) & 0xC0) == 0x80)
+            out.pop_back();
+        if (!out.empty())
+            out.pop_back();
+    }
+    return true;
+}
+
+// `col LIKE 'abc%'` or `col ~ '^abc'` on a text or varchar column of `rte` with a constant pattern: the column as
+// written and the pattern's fixed prefix, which bounds the column's range under the C collation every text here
+// compares in (Postgres' match_pattern_prefix).
+struct prefix_pred
+{
+    uint16_t attno{0};
+    type_ref type;
+    const bound::expr* col{nullptr};
+    std::string prefix;
+};
+
+bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
+{
+    if (e.k != bound::kind::call)
+        return false;
+    const auto& c = static_cast<const bound::call&>(e);
+    if (c.args.size() != 2 || (c.op != "~" && c.op != "~~") || c.args[1]->k != bound::kind::constant)
+        return false;
+    const auto& pat = static_cast<const bound::constant&>(*c.args[1]);
+    if (pat.null || (pat.type.oid != types::text && pat.type.oid != types::varchar))
+        return false;
+    const bound::expr* col = c.args[0].get();
+    if (col->k == bound::kind::cast && !static_cast<const bound::cast&>(*col).how &&
+        !static_cast<const bound::cast&>(*col).domain)
+        col = static_cast<const bound::cast&>(*col).arg.get();
+    if (col->k != bound::kind::column || (col->type.oid != types::text && col->type.oid != types::varchar))
+        return false;
+    const auto& cc = static_cast<const bound::column&>(*col);
+    if (cc.levels_up != 0 || cc.rte != rte)
+        return false;
+    out.prefix.clear();
+    if (c.op == "~~" ? !like_prefix(pat.text, out.prefix) : !regex_prefix(pat.text, out.prefix))
+        return false;
+    if (out.prefix.empty())
+        return false;
+    if (c.op == "~")
+    {
+        // A pattern that does not compile keeps its error for the scan, which no empty range may skip.
+        std::shared_ptr<const are::program> prog;
+        std::string why;
+        if (!are::compile(pat.text, are::flags{}, prog, why))
+            return false;
+    }
+    out.attno = cc.attno;
+    out.type = {col->type.oid, -1};
+    out.col = c.args[0].get();
+    return true;
 }
 
 // A copy of `e` with each column of `rte` at this level replaced by a copy of that target's expression, and the
@@ -1590,6 +1713,9 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     };
     std::vector<key_pred> kp;
     std::vector<list_pred> lp;
+    // A pattern's range bounds (their constants and, for EXPLAIN, their conditions); the pattern stays the filter.
+    std::vector<bound::expr_ptr> derived;
+    std::vector<const bound::expr*> derived_conds;
     for (size_t i = 0; i < preds.size(); ++i)
     {
         key_pred p;
@@ -1599,6 +1725,43 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                 continue;
             p.pred = i;
             kp.push_back(p);
+            continue;
+        }
+        prefix_pred pp;
+        if (as_prefix_pred(*preds[i], rte, pp))
+        {
+            // [prefix, prefix with its last byte one up): the bytes past a last ASCII one dropped, so the bound
+            // stays UTF-8 (a looser bound, as the pattern stays the filter); none past a prefix of no ASCII.
+            std::string up = pp.prefix;
+            while (!up.empty() && static_cast<uint8_t>(up.back()) >= 0x7f)
+                up.pop_back();
+            if (!up.empty())
+                ++up.back();
+            const auto add_bound = [&](const char* op, std::string v) {
+                auto k = std::make_unique<bound::constant>();
+                k->type = pp.type;
+                k->text = v;
+                auto shown = std::make_unique<bound::constant>();
+                shown->type = {types::text, -1};
+                shown->text = std::move(v);
+                auto cond = std::make_unique<bound::call>();
+                cond->op = op;
+                cond->type = {types::bool_, -1};
+                cond->args.push_back(substitute(*pp.col, -1, nullptr, 0));
+                cond->args.push_back(std::move(shown));
+                key_pred d;
+                d.pred = preds.size() + derived_conds.size();
+                d.attno = pp.attno;
+                d.op = op;
+                d.value = k.get();
+                kp.push_back(d);
+                derived_conds.push_back(cond.get());
+                derived.push_back(std::move(k));
+                derived.push_back(std::move(cond));
+            };
+            add_bound(">=", pp.prefix);
+            if (!up.empty())
+                add_bound("<", std::move(up));
             continue;
         }
         list_pred l;
@@ -1997,9 +2160,10 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                 return false;
             kb.columns.push_back(std::move(pr));
             kb.inclusive = last->op == ">=" || last->op == "<=";
-            // A range on a column that can be NULL is tested again: NULLs sort after every value.
+            // A range on a column that can be NULL is tested again (NULLs sort after every value); a pattern's bound is no
+            // condition of the query and goes to EXPLAIN alone.
             if ((last->attno < first_expr && r.columns[static_cast<size_t>(last->attno - 1)].not_null) ||
-                (!best->idx && pk))
+                (!best->idx && pk) || last->pred >= preds.size())
                 used.insert(last->pred);
         }
         into = std::move(kb);
@@ -2048,6 +2212,9 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     }
     if (r.k == relation_desc::kind::materialized_view && !r.populated && m_root.unpopulated.empty())
         m_root.unpopulated = r.name;
+    for (const size_t u : used)
+        if (u >= preds.size())
+            key_conds.push_back(derived_conds[u - preds.size()]);
     // The scan gives every column of the stored row, and the row id when a change needs it as its key.
     std::vector<type_ref> table_columns;
     std::vector<uint16_t> columns;
