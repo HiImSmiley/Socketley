@@ -8,6 +8,8 @@
 #include <string_view>
 #include <vector>
 
+#include "../../shared/util/small_vector.h"
+
 namespace socketley::sql::db
 {
 
@@ -23,6 +25,7 @@ public:
     static bool parse(std::string_view text, numeric& out, bool* overflow = nullptr);
     // numeric_out: exactly the display scale's digits after the point.
     std::string text() const;
+    void append_text(std::string& out) const;
 
     static numeric from_int(int64_t v);
     // float8_numeric and float4_numeric: the double's text with 15 (or 6) significant digits.
@@ -103,7 +106,7 @@ public:
     size_t varlena_size() const;
 
 private:
-    using limbs = std::vector<uint32_t>;   // base 1e9, least significant first
+    using limbs = socketley::small_vector<uint32_t, 6>;   // base 1e9, least significant first; 54 digits inline
     static limbs from_digits(std::string_view d);
     static std::string to_digits(const limbs& m);
     static int cmp_mag(const limbs& a, const limbs& b);
@@ -112,6 +115,12 @@ private:
     static limbs mul_mag(const limbs& a, const limbs& b);
     static limbs scale_up(const limbs& a, int32_t digits);   // times 10^digits
     static void trim(limbs& a);
+    // Decimal digits of a magnitude, the digit at position p (0 the units), and floor(a / 10^k).
+    static int64_t digits_of(const limbs& a);
+    static int digit_at(const limbs& a, int64_t p);
+    static limbs drop_digits(const limbs& a, int64_t k);
+    // The digits most significant first into `p`, which has room for digits_of; their count.
+    static size_t write_digits(const limbs& a, char* p);
     // The quotient of a / b, truncated, with whether a remainder was left.
     static limbs div_mag(const limbs& a, const limbs& b, bool& rest);
     static numeric make(bool neg, limbs mag, int32_t scale);

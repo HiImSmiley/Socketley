@@ -22,6 +22,16 @@ constexpr int32_t max_weight_digits = 131072;
 constexpr int32_t min_sig_digits = 16;
 constexpr int32_t max_display_scale = 1000;
 
+constexpr uint32_t pow10[10] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000, 100000000, 1000000000};
+
+int limb_digits(uint32_t v)
+{
+    int n = 1;
+    while (n < 9 && v >= pow10[n])
+        ++n;
+    return n;
+}
+
 bool lower_is(std::string_view s, std::string_view w)
 {
     if (s.size() != w.size())
@@ -42,6 +52,75 @@ void numeric::trim(limbs& a)
         a.pop_back();
 }
 
+int64_t numeric::digits_of(const limbs& a)
+{
+    size_t n = a.size();
+    while (n && a[n - 1] == 0)
+        --n;
+    return n == 0 ? 0 : static_cast<int64_t>(n - 1) * base_digits + limb_digits(a[n - 1]);
+}
+
+int numeric::digit_at(const limbs& a, int64_t p)
+{
+    if (p < 0 || static_cast<uint64_t>(p / base_digits) >= a.size())
+        return 0;
+    return static_cast<int>(a[static_cast<size_t>(p / base_digits)] / pow10[p % base_digits] % 10);
+}
+
+numeric::limbs numeric::drop_digits(const limbs& a, int64_t k)
+{
+    if (k <= 0)
+        return a;
+    const auto whole = static_cast<uint64_t>(k / base_digits);
+    if (whole >= a.size())
+        return {};
+    limbs out(a.begin() + whole, a.end());
+    if (const uint32_t d = pow10[k % base_digits]; d > 1)
+    {
+        uint64_t r = 0;
+        for (size_t i = out.size(); i-- > 0;)
+        {
+            const uint64_t cur = r * base + out[i];
+            out[i] = static_cast<uint32_t>(cur / d);
+            r = cur % d;
+        }
+    }
+    trim(out);
+    return out;
+}
+
+size_t numeric::write_digits(const limbs& a, char* p)
+{
+    size_t n = a.size();
+    while (n && a[n - 1] == 0)
+        --n;
+    if (n == 0)
+    {
+        *p = '0';
+        return 1;
+    }
+    char* w = p;
+    uint32_t top = a[n - 1];
+    const int td = limb_digits(top);
+    for (int i = td; i-- > 0;)
+    {
+        w[i] = static_cast<char>('0' + top % 10);
+        top /= 10;
+    }
+    w += td;
+    for (size_t i = n - 1; i-- > 0;)
+    {
+        uint32_t v = a[i];
+        for (int k = base_digits; k-- > 0;)
+        {
+            w[k] = static_cast<char>('0' + v % 10);
+            v /= 10;
+        }
+        w += base_digits;
+    }
+    return static_cast<size_t>(w - p);
+}
+
 numeric::limbs numeric::from_digits(std::string_view d)
 {
     limbs out;
@@ -60,15 +139,8 @@ numeric::limbs numeric::from_digits(std::string_view d)
 
 std::string numeric::to_digits(const limbs& m)
 {
-    if (m.empty())
-        return "0";
-    std::string out = std::to_string(m.back());
-    char buf[16];
-    for (size_t i = m.size() - 1; i-- > 0;)
-    {
-        std::snprintf(buf, sizeof buf, "%09u", m[i]);
-        out += buf;
-    }
+    std::string out(static_cast<size_t>(std::max<int64_t>(digits_of(m), 1)), '0');
+    out.resize(write_digits(m, out.data()));
     return out;
 }
 
@@ -116,7 +188,7 @@ numeric::limbs numeric::mul_mag(const limbs& a, const limbs& b)
 {
     if (a.empty() || b.empty())
         return {};
-    std::vector<uint64_t> acc(a.size() + b.size() + 1, 0);
+    socketley::small_vector<uint64_t, 14> acc(a.size() + b.size() + 1, 0);
     for (size_t i = 0; i < a.size(); ++i)
     {
         uint64_t carry = 0;
@@ -165,26 +237,99 @@ numeric::limbs numeric::scale_up(const limbs& a, int32_t digits)
 
 numeric::limbs numeric::div_mag(const limbs& a, const limbs& b, bool& rest)
 {
-    // Long division by decimal digit: the remainder grows a digit at a time, and b fits it at most nine times.
-    const std::string d = to_digits(a);
-    std::string q;
-    q.reserve(d.size());
-    limbs r;
-    for (const char c : d)
+    // Knuth's algorithm D in base 1e9: the divisor scaled so its top limb is at least half the base, then one
+    // quotient limb per step, estimated from the top two limbs and corrected at most twice.
+    size_t n = b.size(), m = a.size();
+    while (n && b[n - 1] == 0)
+        --n;
+    while (m && a[m - 1] == 0)
+        --m;
+    if (m < n || n == 0)
     {
-        r = scale_up(r, 1);
-        if (c != '0')
-            r = add_mag(r, limbs{static_cast<uint32_t>(c - '0')});
-        int n = 0;
-        while (cmp_mag(r, b) >= 0)
-        {
-            r = sub_mag(r, b);
-            ++n;
-        }
-        q += static_cast<char>('0' + n);
+        rest = m > 0;
+        return {};
     }
-    rest = !r.empty();
-    return from_digits(q);
+    if (n == 1)
+    {
+        const uint64_t d = b[0];
+        limbs q(m, 0);
+        uint64_t r = 0;
+        for (size_t i = m; i-- > 0;)
+        {
+            const uint64_t cur = r * base + a[i];
+            q[i] = static_cast<uint32_t>(cur / d);
+            r = cur % d;
+        }
+        rest = r != 0;
+        trim(q);
+        return q;
+    }
+    const uint64_t f = base / (uint64_t{b[n - 1]} + 1);
+    limbs u(m + 1, 0), v(n, 0);
+    uint64_t carry = 0;
+    for (size_t i = 0; i < m; ++i)
+    {
+        const uint64_t x = a[i] * f + carry;
+        u[i] = static_cast<uint32_t>(x % base);
+        carry = x / base;
+    }
+    u[m] = static_cast<uint32_t>(carry);
+    carry = 0;
+    for (size_t i = 0; i < n; ++i)
+    {
+        const uint64_t x = b[i] * f + carry;
+        v[i] = static_cast<uint32_t>(x % base);
+        carry = x / base;
+    }
+    limbs q(m - n + 1, 0);
+    const uint64_t vt = v[n - 1], vs = v[n - 2];
+    for (size_t j = m - n + 1; j-- > 0;)
+    {
+        const uint64_t num = uint64_t{u[j + n]} * base + u[j + n - 1];
+        uint64_t qhat = num / vt, rhat = num % vt;
+        while (qhat >= base || qhat * vs > rhat * base + u[j + n - 2])
+        {
+            --qhat;
+            rhat += vt;
+            if (rhat >= base)
+                break;
+        }
+        int64_t borrow = 0;
+        carry = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            const uint64_t p = qhat * v[i] + carry;
+            carry = p / base;
+            int64_t s = int64_t{u[i + j]} - static_cast<int64_t>(p % base) - borrow;
+            borrow = s < 0;
+            if (s < 0)
+                s += base;
+            u[i + j] = static_cast<uint32_t>(s);
+        }
+        int64_t s = int64_t{u[j + n]} - static_cast<int64_t>(carry) - borrow;
+        borrow = s < 0;
+        if (s < 0)
+            s += base;
+        u[j + n] = static_cast<uint32_t>(s);
+        if (borrow)
+        {
+            --qhat;
+            uint64_t c = 0;
+            for (size_t i = 0; i < n; ++i)
+            {
+                const uint64_t t = uint64_t{u[i + j]} + v[i] + c;
+                u[i + j] = static_cast<uint32_t>(t % base);
+                c = t / base;
+            }
+            u[j + n] = static_cast<uint32_t>((u[j + n] + c) % base);
+        }
+        q[j] = static_cast<uint32_t>(qhat);
+    }
+    rest = false;
+    for (size_t i = 0; i < n; ++i)
+        rest = rest || u[i] != 0;
+    trim(q);
+    return q;
 }
 
 numeric numeric::make(bool neg, limbs mag, int32_t scale)
@@ -293,7 +438,8 @@ bool numeric::parse(std::string_view s, numeric& out, bool* overflow)
         out = make(neg, std::move(mag), 0);
         return true;
     }
-    std::string digits;
+    // The digits are counted first and put into limbs after, from their position counted from the last one.
+    int64_t ndigits = 0, first_nonzero = -1;
     int32_t frac = 0;
     size_t i = 0;
     bool any = false, point = false;
@@ -302,7 +448,9 @@ bool numeric::parse(std::string_view s, numeric& out, bool* overflow)
         const char c = body[i];
         if (std::isdigit(static_cast<unsigned char>(c)))
         {
-            digits += c;
+            if (c != '0' && first_nonzero < 0)
+                first_nonzero = ndigits;
+            ++ndigits;
             any = true;
             if (point)
                 ++frac;
@@ -355,15 +503,22 @@ bool numeric::parse(std::string_view s, numeric& out, bool* overflow)
         return false;
     int64_t scale = static_cast<int64_t>(frac) - exp;
     // Digits before the point past Postgres' bound overflow, as do too many after it.
-    const int64_t lead = static_cast<int64_t>(digits.size()) - scale;
-    const size_t first = digits.find_first_not_of('0');
-    if (first != std::string::npos && (lead - static_cast<int64_t>(first) > max_weight_digits || scale > max_dscale))
+    const int64_t lead = ndigits - scale;
+    if (first_nonzero >= 0 && (lead - first_nonzero > max_weight_digits || scale > max_dscale))
     {
         if (overflow)
             *overflow = true;
         return false;
     }
-    limbs mag = from_digits(digits);
+    limbs mag(static_cast<size_t>((ndigits + base_digits - 1) / base_digits), 0);
+    for (int64_t k = 0, pos = ndigits - 1; pos >= 0; ++k)
+        if (const char c = body[static_cast<size_t>(k)]; c >= '0' && c <= '9')
+        {
+            if (c != '0')
+                mag[static_cast<size_t>(pos / base_digits)] += static_cast<uint32_t>(c - '0') * pow10[pos % base_digits];
+            --pos;
+        }
+    trim(mag);
     if (scale < 0)
     {
         mag = scale_up(mag, static_cast<int32_t>(-scale));
@@ -375,19 +530,46 @@ bool numeric::parse(std::string_view s, numeric& out, bool* overflow)
 
 std::string numeric::text() const
 {
+    std::string out;
+    append_text(out);
+    return out;
+}
+
+void numeric::append_text(std::string& out) const
+{
     switch (m_kind)
     {
-    case kind::nan: return "NaN";
-    case kind::pos_inf: return "Infinity";
-    case kind::neg_inf: return "-Infinity";
+    case kind::nan: out += "NaN"; return;
+    case kind::pos_inf: out += "Infinity"; return;
+    case kind::neg_inf: out += "-Infinity"; return;
     case kind::finite: break;
     }
-    std::string d = to_digits(m_mag);
-    if (static_cast<int64_t>(d.size()) <= m_scale)
-        d.insert(0, static_cast<size_t>(m_scale) + 1 - d.size(), '0');
-    if (m_scale > 0)
-        d.insert(d.size() - static_cast<size_t>(m_scale), 1, '.');
-    return m_neg ? "-" + d : d;
+    const auto nd = static_cast<size_t>(std::max<int64_t>(digits_of(m_mag), 1));
+    const auto sc = static_cast<size_t>(m_scale);
+    // sign, "0." and the zeros between the point and the first digit, then the digits with the point among them.
+    const size_t lead_zeros = nd <= sc ? sc - nd : 0;
+    const size_t at = out.size();
+    out.resize(at + (m_neg ? 1 : 0) + (nd <= sc ? 2 + lead_zeros : 0) + nd + (nd > sc && sc > 0 ? 1 : 0));
+    char* w = out.data() + at;
+    if (m_neg)
+        *w++ = '-';
+    if (nd <= sc)
+    {
+        *w++ = '0';
+        if (sc > 0)
+            *w++ = '.';
+        else
+            out.pop_back();
+        std::memset(w, '0', lead_zeros);
+        write_digits(m_mag, w + lead_zeros);
+        return;
+    }
+    write_digits(m_mag, w);
+    if (sc > 0)
+    {
+        std::memmove(w + nd - sc + 1, w + nd - sc, sc);
+        w[nd - sc] = '.';
+    }
 }
 
 numeric numeric::from_int(int64_t v)
@@ -465,8 +647,13 @@ int numeric::compare(const numeric& o) const
         return rank(m_kind) < rank(o.m_kind) ? -1 : rank(m_kind) > rank(o.m_kind) ? 1 : 0;
     if (m_neg != o.m_neg)
         return m_neg ? -1 : 1;
-    const int32_t s = std::max(m_scale, o.m_scale);
-    const int c = cmp_mag(scale_up(m_mag, s - m_scale), scale_up(o.m_mag, s - o.m_scale));
+    int c = 0;
+    if (m_scale == o.m_scale)
+        c = cmp_mag(m_mag, o.m_mag);
+    else if (m_scale < o.m_scale)
+        c = cmp_mag(scale_up(m_mag, o.m_scale - m_scale), o.m_mag);
+    else
+        c = cmp_mag(m_mag, scale_up(o.m_mag, m_scale - o.m_scale));
     return m_neg ? -c : c;
 }
 
@@ -541,13 +728,13 @@ void numeric::weight10000(int& weight, int& first) const
     first = 0;
     if (m_mag.empty())
         return;
-    const std::string d = to_digits(m_mag);
-    const int e = static_cast<int>(d.size()) - 1 - m_scale;   // the decimal exponent of the leading digit
+    const auto nd = static_cast<int>(digits_of(m_mag));
+    const int e = nd - 1 - m_scale;   // the decimal exponent of the leading digit
     weight = e >= 0 ? e / 4 : -((-e + 3) / 4);
     const int span = e - weight * 4;                          // digits of the leading group, less one
     first = 0;
     for (int i = 0; i <= span; ++i)
-        first = first * 10 + (i < static_cast<int>(d.size()) ? d[static_cast<size_t>(i)] - '0' : 0);
+        first = first * 10 + (i < nd ? digit_at(m_mag, nd - 1 - i) : 0);
 }
 
 bool numeric::div_trunc(const numeric& a, const numeric& b, int32_t scale, numeric& out)
@@ -619,14 +806,9 @@ numeric numeric::rescale(int32_t scale, bool round) const
     if (scale >= m_scale)
         return make(m_neg, scale_up(m_mag, scale - m_scale), scale);
     // Drop m_scale - scale digits, rounding on the first of them.
-    std::string d = to_digits(m_mag);
     const int64_t drop = static_cast<int64_t>(m_scale) - scale;
-    if (static_cast<int64_t>(d.size()) < drop)
-        d.insert(0, static_cast<size_t>(drop - static_cast<int64_t>(d.size())), '0');
-    const char next = d[d.size() - static_cast<size_t>(drop)];
-    std::string kept = d.substr(0, d.size() - static_cast<size_t>(drop));
-    limbs mag = from_digits(kept.empty() ? std::string("0") : kept);
-    if (round && next >= '5')
+    limbs mag = drop_digits(m_mag, drop);
+    if (round && digit_at(m_mag, drop - 1) >= 5)
         mag = add_mag(mag, limbs{1});
     // A negative scale rounds left of the point: the dropped integer digits come back as zeros.
     if (scale < 0)
@@ -642,8 +824,7 @@ bool numeric::overflows() const
 {
     if (!finite() || zero() || static_cast<int64_t>(m_mag.size()) * 9 - m_scale <= max_weight_digits)
         return false;
-    const std::string d = to_digits(m_mag);
-    return static_cast<int64_t>(d.size()) - m_scale > max_weight_digits;
+    return digits_of(m_mag) - m_scale > max_weight_digits;
 }
 
 numeric numeric::trunc(int32_t scale) const { return rescale(std::clamp(scale, -max_weight_digits - 1, max_dscale), false); }
@@ -682,8 +863,7 @@ bool numeric::apply_typmod(int precision, int scale, std::string& why)
     const int maxdigits = precision - scale;
     if (!r.m_mag.empty())
     {
-        const std::string d = to_digits(r.m_mag);
-        const int ddigits = static_cast<int>(d.size()) - std::max(scale, 0);
+        const int ddigits = static_cast<int>(digits_of(r.m_mag)) - std::max(scale, 0);
         if (ddigits > maxdigits)
         {
             why = "A field with precision " + std::to_string(precision) + ", scale " + std::to_string(scale) +
@@ -701,16 +881,17 @@ numeric numeric::canonical() const
 {
     if (!finite())
         return *this;
-    std::string d = to_digits(m_mag);
+    const int64_t nd = digits_of(m_mag);
     int32_t s = m_scale;
-    while (s > 0 && d.size() > 1 && d.back() == '0')
+    int64_t zeros = 0;
+    while (s > 0 && nd - zeros > 1 && digit_at(m_mag, zeros) == 0)
     {
-        d.pop_back();
+        ++zeros;
         --s;
     }
-    if (m_mag.empty())
+    if (nd == 0)
         s = 0;
-    return make(m_neg, from_digits(d), s);
+    return make(m_neg, drop_digits(m_mag, zeros), s);
 }
 
 }   // namespace socketley::sql::db

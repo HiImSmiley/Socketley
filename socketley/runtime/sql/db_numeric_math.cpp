@@ -95,7 +95,7 @@ numeric numeric::sqrt_at(const numeric& x, int32_t scale)
     trim(n);
     if (n.empty())
         return make(false, {}, scale);
-    const size_t digits = to_digits(n).size();
+    const auto digits = static_cast<size_t>(std::max<int64_t>(digits_of(n), 1));
     limbs y = scale_up(limbs{1}, static_cast<int32_t>((digits + 1) / 2));
     for (;;)
     {
@@ -190,8 +190,7 @@ numeric numeric::ln_at(const numeric& x, int32_t scale)
     const int32_t ws = scale + 10;
     if (near_one(x))
         return reduced(x, ws).round(scale);
-    const std::string d = to_digits(x.m_mag);
-    const int64_t k = static_cast<int64_t>(d.size()) - 1 - x.m_scale;
+    const int64_t k = digits_of(x.m_mag) - 1 - x.m_scale;
     numeric m = x;
     if (k >= 0)
         m.m_scale += static_cast<int32_t>(k);
@@ -204,7 +203,18 @@ numeric numeric::ln_at(const numeric& x, int32_t scale)
     if (k != 0)
     {
         const int32_t kd = static_cast<int32_t>(std::log10(static_cast<double>(k < 0 ? -k : k))) + 1;
-        r = add(r, mul(reduced(from_int(10), ws + kd), from_int(k)));
+        // ln(10) at a working scale is the same every time: computed once per scale on this thread.
+        thread_local std::vector<std::pair<int32_t, numeric>> ln10;
+        const int32_t at = ws + kd;
+        auto it = std::find_if(ln10.begin(), ln10.end(), [&](const auto& p) { return p.first == at; });
+        if (it == ln10.end())
+        {
+            if (ln10.size() >= 16)
+                ln10.erase(ln10.begin());
+            ln10.emplace_back(at, reduced(from_int(10), at));
+            it = ln10.end() - 1;
+        }
+        r = add(r, mul(it->second, from_int(k)));
     }
     return r.round(scale);
 }
@@ -324,8 +334,7 @@ try
 {
     const numeric one = from_int(1);
     const auto odd = [](const numeric& v) {
-        const std::string d = to_digits(v.trunc(0).m_mag);
-        return !d.empty() && ((d.back() - '0') & 1);
+        return (digit_at(v.trunc(0).m_mag, 0) & 1) != 0;
     };
     const auto integral = [](const numeric& v) {
         if (v.m_kind == kind::nan)
