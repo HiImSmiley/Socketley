@@ -6,6 +6,7 @@
 #include <map>
 #include <mutex>
 
+#include "db_datetime.h"
 #include "db_plan_internal.h"
 
 namespace socketley::sql::db::detail
@@ -49,6 +50,48 @@ bool compiler::fail(std::string_view sqlstate, std::string message, ast::loc_t l
     return false;
 }
 
+// Whether a date or time literal reads the transaction's start ('now', 'today'): it then reads two starts apart.
+bool compiler::reads_now(type_ref t, std::string_view text)
+{
+    const type_info* info = type_of(t.oid);
+    if (!info || info->cat != category::datetime)
+        return false;
+    zone z = m_tz ? *m_tz : zone{};
+    arena a;
+    datum d1{}, d2{};
+    db_error e;
+    z.xact_ts = 1;
+    if (!from_text(t, text, a, d1, e, &z))
+        return false;
+    z.xact_ts = 3 * dt::usecs_per_day + 3661 * dt::usecs_per_sec + 1;
+    return from_text(t, text, a, d2, e, &z) && compare(t.oid, d1, d2) != 0;
+}
+
+// Such a literal is its text cast when the statement runs, so a cached plan reads each transaction's own start.
+bool compiler::now_constant(const bound::constant& c, type_ref t, reg& out)
+{
+    datum d{};
+    db_error e;
+    if (!from_text({types::text, -1}, c.text, m_p.constant_values, d, e, m_tz))
+        return fail(e.sqlstate, e.message, c.loc);
+    m_p.constants.emplace_back(d, false);
+    instruction k;
+    k.op = opcode::constant;
+    k.a = new_reg({types::text, -1});
+    k.b = static_cast<uint32_t>(m_p.constants.size() - 1);
+    k.type = {types::text, -1};
+    const reg r = emit(std::move(k));
+    instruction i;
+    i.op = opcode::cast;
+    i.b = r;
+    i.cast = find_cast(types::text, t.oid);
+    i.d = c.explicit_cast ? 1 : 0;
+    i.a = new_reg(t);
+    i.type = t;
+    out = emit(std::move(i));
+    return true;
+}
+
 bool compiler::constant(const bound::constant& c, reg& out)
 {
     type_ref t = c.type.oid == types::unknown ? type_ref{types::text, -1} : c.type;
@@ -70,6 +113,8 @@ bool compiler::constant(const bound::constant& c, reg& out)
             m_err.hint = e.hint;
             return false;
         }
+        if (reads_now(t, c.text))
+            return now_constant(c, t, out);
     }
     m_p.constants.emplace_back(d, null);
     instruction i;

@@ -1314,7 +1314,7 @@ bool fold_constant(program& p, const zone* tz, db_error* err)
     exec::env e;
     e.cx.out = &a;
     e.cx.tz = tz;
-    e.cx.statement_ts = 0;
+    e.cx.xact_ts = 0;
     e.cx.session = 0;
     exec::evaluator ev;
     datum d{};

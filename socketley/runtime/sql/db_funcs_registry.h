@@ -48,6 +48,9 @@ void add_cast(registry& r, type_oid from, type_oid to, cast_context ctx, row_fn 
 void register_json(registry& r);
 void register_arrays(registry& r);
 void register_text(registry& r);
+// regexp_matches: each match's groups as a text[] (the whole match where there are none), all of them with 'g'.
+bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
+                         std::vector<datum>& out, db_error& e);
 void register_time(registry& r);
 void register_catalog(registry& r);
 void register_numfmt(registry& r);

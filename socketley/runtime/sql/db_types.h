@@ -231,6 +231,7 @@ struct zone
     interval_style intervals{interval_style::postgres};
     int extra_float_digits{1};
     bool bytea_escape{false};   // bytea_output escape, else hex
+    int64_t xact_ts{0};         // the open transaction's start, which 'now' and 'today' read (0: none, the clock)
 };
 // The zone a TimeZone setting names; false for one Postgres would refuse (22023).
 bool zone_of(std::string_view name, zone& out);
@@ -400,7 +401,7 @@ struct eval_context
 {
     arena* out;                // where a bytes or numeric result is put
     const zone* tz;            // TimeZone
-    int64_t statement_ts;      // now() and CURRENT_TIMESTAMP of this transaction, µs since 2000-01-01 UTC
+    int64_t xact_ts;           // now() and CURRENT_TIMESTAMP of this transaction, µs since 2000-01-01 UTC
     uint64_t session;          // for pg_backend_pid and the advisory locks' owner
     // The argument types of the call running (its resolved.args; an aggregate's arguments, not its state), which a
     // polymorphic or "any" function reads its values by.
@@ -412,6 +413,7 @@ struct eval_context
     // statement_timeout and its clock, for the numeric math whose one call can outlast it (0 and null: none).
     uint64_t deadline_us{0};
     const std::function<uint64_t()>* now_us{nullptr};
+    int64_t statement_ts{0};   // statement_timestamp(): the statement's start
 };
 
 // What a function asks of the session it runs in.  A step that waits (a sequence's block being reserved) answers

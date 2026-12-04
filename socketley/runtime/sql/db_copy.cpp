@@ -582,11 +582,7 @@ copy_reader::result copy_reader::csv_row(std::vector<std::optional<std::string>>
     if (!rec.empty() && rec.back() == '\r')
         rec.remove_suffix(1);
     m_raw = rec;
-    if (rec == "\\.")
-    {
-        m_ended = true;
-        return result::end;
-    }
+    // A line \. is data in CSV, as in Postgres 18: only the text format ends at it.
     size_t k = 0;
     for (;;)
     {

@@ -3562,8 +3562,21 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
         const type_oid t = c.type.oid;
         if (integer_family(t) || t == types::numeric || t == types::float8 || t == types::float4)
             return c.text;
+        // A typed literal shows its value as the type writes it ('1111...'::uuid with its dashes).
+        std::string shown = c.text;
+        if (t != types::unknown && t != types::text)
+        {
+            arena a;
+            datum d{};
+            db_error de;
+            if (from_text(c.type, c.text, a, d, de, m_o.time_zone))
+            {
+                shown.clear();
+                to_text(c.type, d, shown, m_o.time_zone);
+            }
+        }
         std::string s = "'";
-        for (const char ch : c.text)
+        for (const char ch : shown)
             s += ch == '\'' ? std::string("''") : std::string(1, ch);
         return s + "'::" + type_name(c.type);
     }

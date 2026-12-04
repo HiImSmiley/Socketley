@@ -152,7 +152,13 @@ ROW_FN(lcm_numeric)
     }
     numeric q;
     numeric::div_trunc(x, gcd_num(x, y), 0, q);
-    o.num = cx.out->own(numeric::mul(y, q).round(y.scale()).abs().round(sc));
+    numeric r = numeric::mul(y, q).round(y.scale()).abs().round(sc);
+    if (r.overflows())
+    {
+        e = err("22003", "value overflows numeric format");
+        return false;
+    }
+    o.num = cx.out->own(std::move(r));
     return true;
 }
 
@@ -595,7 +601,7 @@ ROW_FN(float_var_final)
     return true;
 }
 
-// do_numeric_accum's state: N, the NaN and infinity counts, then sum(x) and sum(x*x) as numeric text.
+// do_numeric_accum's state: N, the NaN and infinity counts, then sum(x) and sum(x*x) with all their digits.
 struct num_var_state
 {
     int64_t n{0}, nan{0}, pinf{0}, ninf{0};
@@ -611,8 +617,8 @@ num_var_state read_state(const datum& d)
     std::memcpy(&s.ninf, d.s.p + 24, 8);
     uint32_t l = 0;
     std::memcpy(&l, d.s.p + 32, 4);
-    numeric::parse(std::string_view(d.s.p + 36, l), s.sx);
-    numeric::parse(std::string_view(d.s.p + 36 + l, d.s.n - 36 - l), s.sx2);
+    numeric::load(std::string_view(d.s.p + 36, l), s.sx);
+    numeric::load(std::string_view(d.s.p + 36 + l, d.s.n - 36 - l), s.sx2);
     return s;
 }
 
@@ -635,7 +641,7 @@ ROW_FN(num_var_step)
     case numeric::kind::finite:
         ++s.n;
         s.sx = numeric::add(s.sx, x);
-        s.sx2 = numeric::add(s.sx2, numeric::mul(x, x));
+        s.sx2 = numeric::add(s.sx2, numeric::mul_exact(x, x));
         break;
     }
     std::string out(36, '\0');
@@ -643,11 +649,10 @@ ROW_FN(num_var_step)
     std::memcpy(out.data() + 8, &s.nan, 8);
     std::memcpy(out.data() + 16, &s.pinf, 8);
     std::memcpy(out.data() + 24, &s.ninf, 8);
-    const std::string a1 = s.sx.text();
-    const auto l = static_cast<uint32_t>(a1.size());
+    s.sx.save(out);
+    const auto l = static_cast<uint32_t>(out.size() - 36);
     std::memcpy(out.data() + 32, &l, 4);
-    out += a1;
-    out += s.sx2.text();
+    s.sx2.save(out);
     o.s = cx.out->own(std::move(out));
     return true;
 }

@@ -1471,6 +1471,7 @@ db_error db_session::ensure_txn()
         o.lock_timeout_ms = lt;
     m_txn = m_engine.txns().begin(m_id, o);
     m_xact_start = pg_now_us();
+    m_zone.xact_ts = m_xact_start;
     m_gucs["transaction_isolation"] = level_name(o);
     m_next_txn = m_default_txn;
     m_cat_changes.clear();
@@ -1511,6 +1512,7 @@ void db_session::drop_txn()
         m_txn->rollback();
     m_txn.reset();
     give_back(m_engine, written);
+    m_zone.xact_ts = 0;
     m_gucs["transaction_isolation"] = level_name(m_next_txn);
     m_explicit = false;
     m_failed = false;
@@ -1588,6 +1590,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         m_txn_changes.clear();
         end_cursors(!rolled && e.sqlstate.empty());
         m_txn.reset();
+        m_zone.xact_ts = 0;
         m_gucs["transaction_isolation"] = level_name(m_next_txn);
         m_explicit = false;
         m_failed = false;
@@ -2259,7 +2262,8 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
                     f();
             });
         };
-        eval_context cx{&w.eval, &m_zone, pg_now_us(), m_id};
+        eval_context cx{&w.eval, &m_zone, m_xact_start, m_id};
+        cx.statement_ts = pg_now_us();
         cx.host = this;
         w.run = std::make_unique<statement_run>(*w.keep, *m_txn, std::move(*params_held), cx, o, w.out);
         if (m_cancel)
@@ -2549,6 +2553,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         z.intervals = m_zone.intervals;
         z.extra_float_digits = m_zone.extra_float_digits;
         z.bytea_escape = m_zone.bytea_escape;
+        z.xact_ts = m_zone.xact_ts;
         m_zone = z;
     }
     else if (name == "datestyle")
@@ -3701,7 +3706,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                 bool takes = false, unique = false;
                 std::string prefix, k, entry;
                 db_error err;
-                eval_context cx{nullptr, &m_zone, pg_now_us(), m_id};
+                eval_context cx{nullptr, &m_zone, m_xact_start, m_id};
                 cx.host = this;
                 if (!stored_index_entry(fs->tt, fs->ix, key, row, cx, m_txn, takes, unique, prefix, k, entry, err))
                     return done(err);
@@ -3729,7 +3734,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                     std::string prefix = unique_prefix(ix, fs->types, vals, ns);
                     if (!fs->seen.insert(std::move(prefix)).second)
                     {
-                        eval_context cx{nullptr, &m_zone, pg_now_us(), m_id};
+                        eval_context cx{nullptr, &m_zone, m_xact_start, m_id};
                         return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
                                              stored_key_detail(fs->tt, fs->ix, key, row, cx, m_txn, "is duplicated.")});
                     }

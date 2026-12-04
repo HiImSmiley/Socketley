@@ -2220,7 +2220,20 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
                 return false;
         }
         else
-            zone = typed_constant("", {types::text, -1}, e.loc);   // AT LOCAL: the session's zone, the planner fills it
+        {
+            // AT LOCAL: timezone(current_setting('TimeZone'), x), as Postgres expands it.
+            resolved s;
+            db_error serr;
+            const type_oid text_arg[1] = {types::text};
+            if (!resolve_function("current_setting", text_arg, s, serr))
+                return fail("42883", serr.message, e.loc);
+            auto cs = make<bound::call>();
+            cs->func = s.func;
+            cs->args.push_back(typed_constant("TimeZone", {types::text, -1}, e.loc));
+            cs->type = s.result;
+            cs->loc = e.loc;
+            zone = std::move(cs);
+        }
         std::vector<type_oid> ts{is_unknown(*zone) ? types::text : zone->type.oid, v->type.oid};
         resolved r;
         db_error err;
@@ -2230,6 +2243,9 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         c->func = r.func;
         if (is_unknown(*zone))
             zone->type = {types::text, -1};
+        // An unknown literal becomes the type the chosen timezone() takes ('19970210 173201' as timestamptz).
+        if (r.args.size() == 2 && is_unknown(*v) && !coerce(v, {r.args[1], -1}, cast_context::implicit, z.arg->loc))
+            return false;
         c->args.push_back(std::move(zone));
         c->args.push_back(std::move(v));
         c->type = r.result;

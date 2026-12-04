@@ -45,6 +45,11 @@ public:
     static numeric add(const numeric& a, const numeric& b);
     static numeric sub(const numeric& a, const numeric& b);
     static numeric mul(const numeric& a, const numeric& b);
+    // a * b with every digit, past the bound on the scale, as an aggregate's sum of squares keeps it.
+    static numeric mul_exact(const numeric& a, const numeric& b);
+    // The value as bytes with no bound on its digits, for an aggregate's state.
+    void save(std::string& out) const;
+    static bool load(std::string_view in, numeric& out);
     static bool div(const numeric& a, const numeric& b, numeric& out);
     static bool mod(const numeric& a, const numeric& b, numeric& out);
     // a / b truncated to `scale` digits (div_var with round false).

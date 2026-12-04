@@ -3644,6 +3644,8 @@ bool trunc_interval(std::string_view field, const interval_v& iv, interval_v& ou
     if (at < 0)
     {
         e = err("0A000", "unit \"" + lower(field) + "\" not supported for type interval");
+        if (f == "week")
+            e.detail = "Months usually have fractional weeks.";
         return false;
     }
     if (interval_infinite(iv))
@@ -3963,7 +3965,7 @@ bool extract_interval(std::string_view field, const interval_v& iv, std::string&
     else if (f == "month")
         out = std::to_string(iv.months % 12);
     else if (f == "quarter")
-        out = std::to_string(iv.months / 12 >= 0 ? (iv.months % 12) / 3 + 1 : -((-(iv.months % 12)) / 3 + 1));
+        out = std::to_string(iv.months >= 0 ? (iv.months % 12) / 3 + 1 : -((-int64_t{iv.months} % 12) / 3 + 1));
     else if (f == "year")
         out = std::to_string(iv.months / 12);
     else if (f == "decade")

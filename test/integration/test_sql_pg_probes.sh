@@ -3,7 +3,8 @@
 # domains and casts to them, catalog reflection, updatable views and their check options, cascades, sequences and
 # read-only transactions, CTEs and changes in WITH, EXPLAIN, set-returning functions of a record in a select list
 # and the catalog rows pgjdbc reads (pg_proc, pg_get_keywords, a foreign key's index), enum labels in an open
-# transaction (55P04) and the newer types.  The expected text is Postgres 18.7's for the same script.
+# transaction (55P04), the newer types, and pg_regress' date, time and numeric finds ('now' read at the transaction's
+# start, zones by name and interval, variance's digits).  The expected text is Postgres 18.7's for the same script.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -2972,6 +2973,220 @@ WANT
     'SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('\''pk1_pkey'\'', '\''pk1_ba'\'') ORDER BY 1' \
     'SELECT a.attname FROM pg_index i, pg_attribute a, (SELECT information_schema._pg_expandarray(indkey) AS k, indexrelid FROM pg_index) e WHERE e.indexrelid = i.indexrelid AND i.indexrelid = '\''pk1_ba'\''::regclass AND a.attrelid = i.indrelid AND a.attnum = (e.k).x ORDER BY (e.k).n' \
     'SELECT proname, prorettype::regtype, proretset, proisstrict, provolatile, pronargs, prokind FROM pg_proc WHERE proname IN ('\''lower'\'', '\''now'\'', '\''count'\'', '\''row_number'\'') AND pronargs < 2 AND prorettype <> '\''anyelement'\''::regtype ORDER BY 1, 6'
+
+probe pr_rg1 "$(cat <<'WANT'
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ pg_sleep 
+----------
+ 
+(1 row)
+
+ two 
+-----
+   2
+(1 row)
+
+ two 
+-----
+   2
+(1 row)
+
+ three | two | two_tz 
+-------+-----+--------
+     3 |   2 |      2
+(1 row)
+
+ today | two_days 
+-------+----------
+ t     |        2
+(1 row)
+
+ same | later | clock 
+------+-------+-------
+ t    | t     | t
+(1 row)
+
+ fresh 
+-------
+ t
+(1 row)
+
+ a | b | c 
+---+---+---
+ t | t | t
+(1 row)
+
+ERROR:  step size cannot be infinite
+ERROR:  step size cannot be infinite
+      timezone       
+---------------------
+ 1997-02-10 20:32:01
+(1 row)
+
+      sydney_trunc      
+------------------------
+ 2001-02-16 05:00:00-08
+(1 row)
+
+       vet_trunc        
+------------------------
+ 2001-02-15 20:00:00-08
+(1 row)
+
+ERROR:  unit "ago" not recognized for type timestamp with time zone
+        date_add        
+------------------------
+ 2021-10-31 16:00:00-07
+(1 row)
+
+     date_subtract      
+------------------------
+ 2022-10-28 16:00:00-07
+(1 row)
+
+    generate_series     
+------------------------
+ 2021-12-31 15:00:00-08
+ 2021-11-30 15:00:00-08
+ 2021-10-31 16:00:00-07
+(3 rows)
+
+       column1       
+---------------------
+ 1978-07-08 01:38:00
+(1 row)
+
+        column1         
+------------------------
+ 1978-07-07 19:38:00+02
+(1 row)
+
+ q1 | q2 | q3 
+----+----+----
+ -2 | -1 |  2
+(1 row)
+
+ERROR:  value out of range: overflow
+ t 
+---
+ t
+(1 row)
+
+ERROR:  cannot add infinite interval to time
+ERROR:  cannot subtract infinite interval from time
+ERROR:  cannot convert infinite interval to time
+ empty 
+-------
+ t
+(1 row)
+
+ERROR:  unit "week" not supported for type interval
+DETAIL:  Months usually have fractional weeks.
+ERROR:  interval time zone "infinity" must be finite
+ERROR:  interval time zone "1 day" must not include months or days
+      timezone       |        timezone        
+---------------------+------------------------
+ 1995-08-06 06:42:12 | 1995-08-06 03:12:12-07
+(1 row)
+
+  timezone   
+-------------
+ 14:12:12+02
+(1 row)
+
+  format_type  
+---------------
+ numeric(3,-6)
+ numeric(3,0)
+(2 rows)
+
+ v  | vp 
+----+----
+ 12 | 10
+(1 row)
+
+      variance      |       stddev       
+--------------------+--------------------
+ 2.5000000000000000 | 1.5811388300841897
+(1 row)
+
+ERROR:  value overflows numeric format
+ y 
+---
+ 1
+ 2
+(2 rows)
+
+ERROR:  table "f" has 2 columns available but 3 columns specified
+ERROR:  table "s" has 2 columns available but 3 columns specified
+                          QUERY PLAN                          
+--------------------------------------------------------------
+ Seq Scan on gu
+   Filter: (u = '11111111-1111-1111-1111-111111111111'::uuid)
+(2 rows)
+WANT
+)" \
+    'SET TimeZone = '\''PST8PDT'\''' \
+    'CREATE TABLE tt (d1 timestamp(2) without time zone, d2 timestamptz(3), d3 date)' \
+    'INSERT INTO tt VALUES ('\''now'\'', '\''now'\'', '\''today'\'')' \
+    'SELECT pg_sleep(0.05)' \
+    'BEGIN' \
+    'INSERT INTO tt VALUES ('\''now'\'', '\''now'\'', '\''today'\'')' \
+    'SELECT pg_sleep(0.05)' \
+    'INSERT INTO tt VALUES ('\''now'\'', '\''now'\'', '\''today'\'')' \
+    'SELECT count(*) AS two FROM tt WHERE d1 = timestamp(2) without time zone '\''now'\''' \
+    'SELECT count(*) AS two FROM tt WHERE d2 = timestamptz(3) '\''now'\''' \
+    'SELECT count(d1) AS three, count(DISTINCT d1) AS two, count(DISTINCT d2) AS two_tz FROM tt' \
+    'SELECT d3 = current_date AS today, '\''tomorrow'\''::date - '\''yesterday'\''::date AS two_days FROM tt LIMIT 1' \
+    'SELECT now() = transaction_timestamp() AS same, statement_timestamp() > now() AS later, clock_timestamp() > now() AS clock' \
+    'COMMIT' \
+    'PREPARE p(timestamptz) AS SELECT $1 > '\''2026-01-01'\''::timestamptz AS fresh' \
+    'EXECUTE p('\''now'\'')' \
+    'SELECT '\''now'\''::timestamp > '\''2026-01-01'\'' AS a, '\''now'\''::timestamptz(2) > '\''2026-01-01'\'' AS b, '\''today'\''::date > '\''2026-01-01'\'' AS c' \
+    'select generate_series(timestamp '\''1995-08-06 12:12:12'\'', timestamp '\''1996-08-06 12:12:12'\'', interval '\''infinity'\'')' \
+    'select generate_series(timestamptz '\''1995-08-06 12:12:12'\'', timestamptz '\''1996-08-06 12:12:12'\'', interval '\''-infinity'\'')' \
+    'SELECT '\''19970210 173201'\'' AT TIME ZONE '\''America/New_York'\''' \
+    'SELECT date_trunc('\''day'\'', timestamp with time zone '\''2001-02-16 20:38:40+00'\'', '\''Australia/Sydney'\'') as sydney_trunc' \
+    'SELECT date_trunc('\''day'\'', timestamp with time zone '\''2001-02-16 20:38:40+00'\'', '\''VET'\'') as vet_trunc' \
+    'SELECT date_trunc('\''ago'\'', timestamp with time zone '\''infinity'\'', '\''GMT'\'')' \
+    'SELECT date_add('\''2021-10-31 00:00:00+02'\''::timestamptz, '\''1 day'\''::interval, '\''Europe/Warsaw'\'')' \
+    'SELECT date_subtract('\''2022-10-30 00:00:00+01'\''::timestamptz, '\''1 day'\''::interval)' \
+    'SELECT * FROM generate_series('\''2021-12-31 23:00:00+00'\''::timestamptz, '\''2021-09-30 23:00:00+00'\''::timestamptz, '\''-1 month'\''::interval, '\''Europe/Warsaw'\'')' \
+    'BEGIN' \
+    'SET LOCAL TIME ZONE '\''Europe/Paris'\''' \
+    'VALUES (CAST('\''1978-07-07 19:38 America/New_York'\'' AS TIMESTAMP WITH TIME ZONE) AT LOCAL)' \
+    'VALUES (TIMESTAMP '\''1978-07-07 19:38'\'' AT LOCAL)' \
+    'COMMIT' \
+    'SELECT EXTRACT(QUARTER FROM interval '\''-3 months'\'') AS q1, EXTRACT(QUARTER FROM interval '\''-34 years'\'') AS q2, EXTRACT(QUARTER FROM interval '\''5 months'\'') AS q3' \
+    'select make_interval(secs := 1e308)' \
+    'select interval_hash('\''30 days'\''::interval) = interval_hash('\''1 month'\''::interval) as t' \
+    'SELECT timetz '\''11:27:42'\'' + interval '\''infinity'\''' \
+    'SELECT timetz '\''11:27:42'\'' - interval '\''-infinity'\''' \
+    'SELECT '\''infinity'\''::interval::time' \
+    'SELECT to_char('\''infinity'\''::interval, '\''YYYY'\'') IS NULL AS empty' \
+    'SELECT date_trunc('\''week'\'', interval '\''infinity'\'')' \
+    'SELECT timezone('\''infinity'\''::interval, '\''1995-08-06 12:12:12'\''::timestamp)' \
+    'SELECT timezone('\''1 day'\''::interval, '\''1995-08-06 12:12:12'\''::timestamptz)' \
+    'SELECT timezone('\''-05:30'\''::interval, '\''1995-08-06 12:12:12+00'\''::timestamptz), timezone('\''+02:00'\''::interval, '\''1995-08-06 12:12:12'\''::timestamp)' \
+    'SELECT timezone('\''+02:00'\''::interval, '\''12:12:12+00'\''::timetz)' \
+    'CREATE TABLE ntm (millions numeric(3, -6), units numeric(3, 0))' \
+    'SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = '\''ntm'\''::regclass AND attnum > 0 ORDER BY attnum' \
+    'CREATE TABLE nv (a numeric)' \
+    'INSERT INTO nv VALUES (0), (3e-500), (-3e-500), (4e-500 - 1e-16383), (-4e-500 + 1e-16383)' \
+    'SELECT trim_scale(variance(a) * 1e1000) AS v, trim_scale(var_pop(a) * 1e1000) AS vp FROM nv' \
+    'CREATE TABLE nv2 (a numeric)' \
+    'INSERT INTO nv2 SELECT 9e131071 + x FROM generate_series(1, 5) x' \
+    'SELECT variance(a), stddev(a) FROM nv2' \
+    'SELECT lcm(9999 * (10::numeric)^131068 + (10::numeric^131068 - 1), 2)' \
+    'SELECT y FROM (SELECT 1 AS y UNION ALL SELECT 2) ORDER BY y' \
+    'SELECT * FROM ntm AS f(a, b, c)' \
+    'SELECT * FROM (TABLE ntm) AS s (a, b, c)' \
+    'CREATE TABLE gu (u uuid)' \
+    'EXPLAIN (COSTS OFF) SELECT * FROM gu WHERE u = '\''11111111111111111111111111111111'\'''
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

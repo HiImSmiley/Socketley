@@ -1,6 +1,7 @@
 #include "db_numeric.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -194,6 +195,34 @@ numeric numeric::make(bool neg, limbs mag, int32_t scale)
     n.m_neg = neg && !n.m_mag.empty();
     n.m_scale = scale;
     return n;
+}
+
+void numeric::save(std::string& out) const
+{
+    const auto put = [&](uint32_t v) { out.append(reinterpret_cast<const char*>(&v), 4); };
+    out += static_cast<char>(m_kind);
+    out += static_cast<char>(m_neg);
+    put(static_cast<uint32_t>(m_scale));
+    put(static_cast<uint32_t>(m_mag.size()));
+    for (const uint32_t l : m_mag)
+        put(l);
+}
+
+bool numeric::load(std::string_view in, numeric& out)
+{
+    if (in.size() < 10)
+        return false;
+    uint32_t scale = 0, n = 0;
+    std::memcpy(&scale, in.data() + 2, 4);
+    std::memcpy(&n, in.data() + 6, 4);
+    if (in.size() != 10 + size_t{n} * 4)
+        return false;
+    limbs mag(n);
+    if (n)
+        std::memcpy(mag.data(), in.data() + 10, size_t{n} * 4);
+    out = make(in[1] != 0, std::move(mag), static_cast<int32_t>(scale));
+    out.m_kind = static_cast<kind>(in[0]);
+    return true;
 }
 
 numeric numeric::special(kind k)
@@ -497,6 +526,13 @@ numeric numeric::mul(const numeric& a, const numeric& b)
     if (r.m_scale > max_dscale)
         r = r.rescale(max_dscale, true);
     return r;
+}
+
+numeric numeric::mul_exact(const numeric& a, const numeric& b)
+{
+    if (a.m_kind != kind::finite || b.m_kind != kind::finite)
+        return mul(a, b);
+    return make(a.m_neg != b.m_neg, mul_mag(a.m_mag, b.m_mag), a.m_scale + b.m_scale);
 }
 
 void numeric::weight10000(int& weight, int& first) const

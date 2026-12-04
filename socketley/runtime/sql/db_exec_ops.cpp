@@ -12,6 +12,7 @@
 
 #include "db_datetime.h"
 #include "db_exec_internal.h"
+#include "db_funcs_registry.h"
 #include "db_json.h"
 #include "db_keys.h"
 #include "db_pg_keywords.h"
@@ -3565,8 +3566,24 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                     e.fail("22023", "step size cannot equal zero");
                     SQL_FAIL();
                 }
+                if (dt::interval_infinite(stepv))
+                {
+                    e.fail("22023", "step size cannot be infinite");
+                    SQL_FAIL();
+                }
                 const bool up = dt::interval_compare(stepv, interval_v{0, 0, 0}) > 0;
                 const zone* tz = t == types::timestamptz ? (e.cx.tz ? e.cx.tz : nullptr) : nullptr;
+                zone named;
+                if (n.args.size() > 3)
+                {
+                    db_error ze;
+                    if (!dt::zone_by_name(args[3].s.view(), e.cx.tz, named, ze))
+                    {
+                        e.fail(ze.sqlstate, ze.message);
+                        SQL_FAIL();
+                    }
+                    tz = &named;
+                }
                 int64_t v = args[0].i64;
                 for (int64_t k = 1; up ? v <= args[1].i64 : v >= args[1].i64; ++k)
                 {
@@ -3934,9 +3951,12 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 e.fail(re);
                 SQL_FAIL();
             }
-            const bool global = matches && n.args.size() > 2 && args[2].s.view().find('g') != std::string_view::npos;
-            std::string flags = n.args.size() > 2 ? std::string(args[2].s.view()) : std::string();
-            std::erase(flags, 'g');
+            if (!matches && n.args.size() > 2 && args[2].s.view().find('g') != std::string_view::npos)
+            {
+                e.fail("22023", "regexp_split_to_table() does not support the \"global\" option");
+                SQL_FAIL();
+            }
+            const std::string flags = n.args.size() > 2 ? std::string(args[2].s.view()) : std::string();
             eval_context cx = e.cx;
             cx.out = &out.values;
             if (!matches)
@@ -3969,44 +3989,22 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             }
             else
             {
-                // Each match from where the last one ended.
-                std::string_view rest = args[0].s.view();
-                while (true)
+                // Every match over the whole string, so ^ and $ and an empty match read it as Postgres does.
+                std::vector<datum> rows;
+                if (!fn::regexp_matches_rows(cx, args[0].s.view(), args[1].s.view(),
+                                             n.args.size() > 2 ? args[2].s.view() : std::string_view(), rows, re))
                 {
-                    datum res{};
-                    bool null = false;
-                    datum av[3] = {args[0], args[1], datum{}};
-                    av[0].s = keep.copy(rest);
-                    av[2].s = keep.copy(flags);
-                    const bool an[3] = {false, false, false};
-                    const type_oid tt[3] = {types::text, types::text, types::text};
-                    cx.types = std::span<const type_oid>(tt, 3);
-                    if (!r.func->fn(cx, std::span<const datum>(av, 3), std::span<const bool>(an, 3), res, null, re))
-                    {
-                        e.fail(re);
-                        SQL_FAIL();
-                    }
-                    if (null)
-                        break;
-                    emit({{res, false}});
+                    e.fail(re);
+                    SQL_FAIL();
+                }
+                for (const datum& d : rows)
+                {
+                    emit({{d, false}});
                     if (out.rows == batch_rows)
                     {
                         co_yield &out;
                         shape(out, n.out);
                     }
-                    if (!global)
-                        break;
-                    // The rest of the string after the match: found again by searching for the matched text.
-                    array_value g;
-                    arena a;
-                    array_read(res.s, a, g);
-                    const std::string whole = g.items.empty() || g.nulls[0] ? std::string() : std::string(g.items[0].s.view());
-                    const size_t at = rest.find(whole);
-                    if (at == std::string_view::npos || (whole.empty() && at >= rest.size()))
-                        break;
-                    rest = rest.substr(at + std::max<size_t>(whole.size(), 1));
-                    if (rest.empty() && !whole.empty())
-                        break;
                 }
             }
         }

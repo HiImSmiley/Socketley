@@ -1345,6 +1345,20 @@ ROW_FN(unistr_fn)
 
 }   // namespace
 
+bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
+                         std::vector<datum>& out, db_error& e)
+{
+    re_flags fl;
+    if (!read_flags(flags, fl, e))
+        return false;
+    regex re;
+    if (!compile(pattern, fl, re, e))
+        return false;
+    for (const auto& g : all_matches(re, s, fl.global))
+        out.push_back(make_text_array(cx, groups_of(s, g)));
+    return true;
+}
+
 void register_text(registry& g)
 {
     using namespace types;

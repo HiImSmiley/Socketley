@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -1365,6 +1366,16 @@ bool hold_string(type_ref t, std::string& s, db_error& e, bool explicit_cast)
     return true;
 }
 
+// What 'now', 'today' and the like read: the open transaction's start, else the clock.
+static int64_t input_now(const zone* tz)
+{
+    if (tz && tz->xact_ts)
+        return tz->xact_ts;
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    return us - 946684800LL * 1000000;
+}
+
 bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz)
 {
     return from_text(t, text, a, out, e, tz, false);
@@ -1539,7 +1550,7 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         const dt::what w = t.oid == types::date ? dt::what::date : t.oid == types::time ? dt::what::time
                          : t.oid == types::timestamp ? dt::what::timestamp : dt::what::timestamptz;
         int64_t v = 0;
-        if (!dt::parse(text, w, tz ? tz : &utc(), 0, t.oid == types::date ? -1 : t.typmod, v, e))
+        if (!dt::parse(text, w, tz ? tz : &utc(), input_now(tz), t.oid == types::date ? -1 : t.typmod, v, e))
             return false;
         if (t.oid == types::date)
             out.i32 = static_cast<int32_t>(v);
@@ -1588,8 +1599,7 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     {
         int64_t us = 0;
         int32_t west = 0;
-        const int64_t now = (static_cast<int64_t>(std::time(nullptr)) - 946684800) * 1000000;
-        if (!dt::parse_timetz(text, tz ? tz : &utc(), now, t.typmod, us, west, e))
+        if (!dt::parse_timetz(text, tz ? tz : &utc(), input_now(tz), t.typmod, us, west, e))
             return false;
         out.s = a.own(encode_timetz(us, west));
         return true;

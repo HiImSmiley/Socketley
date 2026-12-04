@@ -279,7 +279,7 @@ struct from_binder
                 if (t.alias.columns.size() > e.names.size())
                     return b.fail("42P10", "table \"" + e.alias + "\" has " + std::to_string(e.names.size()) +
                                                " columns available but " + std::to_string(t.alias.columns.size()) +
-                                               " columns specified", f.loc);
+                                               " columns specified", 0);
                 for (size_t i = 0, j = 0; i < t.alias.columns.size(); ++j)
                     if (!e.names[j].empty())
                         e.names[j] = t.alias.columns[i++];
@@ -291,11 +291,10 @@ struct from_binder
         case ast::from_kind::subselect:
         {
             const auto& s = static_cast<const ast::subselect_ref&>(f);
-            if (!s.alias.present())
-                return b.fail("42601", "subquery in FROM must have an alias", f.loc, "For example, FROM (SELECT ...) [AS] foo.");
+            // Without an alias (allowed since Postgres 16) its columns are reached unqualified only.
             range_entry e;
             e.t = range_entry::type::subquery;
-            e.alias = s.alias.name;
+            e.alias = s.alias.present() ? s.alias.name : std::string();
             e.lateral = f.lateral;
             // A LATERAL subquery sees the items before it; the others only the outer levels.
             scope inner;
@@ -319,7 +318,7 @@ struct from_binder
             if (s.alias.columns.size() > e.names.size())
                 return b.fail("42P10", "table \"" + (s.alias.present() ? s.alias.name : std::string("unnamed_subquery")) +
                                            "\" has " + std::to_string(e.names.size()) + " columns available but " +
-                                           std::to_string(s.alias.columns.size()) + " columns specified", f.loc);
+                                           std::to_string(s.alias.columns.size()) + " columns specified", 0);
             for (size_t i = 0; i < s.alias.columns.size() && i < e.names.size(); ++i)
                 e.names[i] = s.alias.columns[i];
             out = add(std::move(e));

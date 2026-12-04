@@ -377,7 +377,9 @@ std::string format_type(type_oid ty, int32_t tm)
     case types::numeric:
         if (tm < 4)
             return "numeric";
-        return "numeric(" + std::to_string(((tm - 4) >> 16) & 0xffff) + "," + std::to_string((tm - 4) & 0xffff) + ")";
+        // The scale in eleven bits with its sign, as make_numeric_typmod packs it (numeric(3,-6)).
+        return "numeric(" + std::to_string(((tm - 4) >> 16) & 0xffff) + "," +
+               std::to_string((((tm - 4) & 0x7ff) ^ 1024) - 1024) + ")";
     case types::timestamp: return tm < 0 ? "timestamp without time zone" : "timestamp(" + std::to_string(tm) + ") without time zone";
     case types::timestamptz: return tm < 0 ? "timestamp with time zone" : "timestamp(" + std::to_string(tm) + ") with time zone";
     case types::time: return tm < 0 ? "time without time zone" : "time(" + std::to_string(tm) + ") without time zone";

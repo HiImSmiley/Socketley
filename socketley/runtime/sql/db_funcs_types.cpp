@@ -480,7 +480,7 @@ ROW_FN(timetz_to_time)
 ROW_FN(time_to_timetz)
 {
     UNUSED_ROW;
-    const int32_t east = dt::utc_offset(session_zone(cx), cx.statement_ts / dt::usecs_per_sec + 10957LL * 86400);
+    const int32_t east = dt::utc_offset(session_zone(cx), cx.xact_ts / dt::usecs_per_sec + 10957LL * 86400);
     o = bytes_out(cx, encode_timetz(a[0].i64, -east));
     return true;
 }
@@ -504,10 +504,53 @@ template <int K>   // 0 timetz + interval, 1 interval + timetz, 2 timetz - inter
 ROW_FN(timetz_interval)
 {
     UNUSED_ROW;
+    if (dt::interval_infinite(a[K == 1 ? 0 : 1].iv))
+    {
+        e = err("22008", K == 2 ? "cannot subtract infinite interval from time" : "cannot add infinite interval to time");
+        return false;
+    }
     const tz_value v = tz_of(a[K == 1 ? 1 : 0]);
     const int64_t m = a[K == 1 ? 0 : 1].iv.micros;
     const int64_t d = K == 2 ? -(m % dt::usecs_per_day) : m % dt::usecs_per_day;
     o = bytes_out(cx, encode_timetz(wrap_day(v.us + d), v.west));
+    return true;
+}
+
+// timezone(interval, x), AT TIME ZONE INTERVAL: a fixed offset east of UTC, refused infinite or with days or months.
+bool interval_zone(eval_context& cx, const interval_v& iv, int64_t& east_us, db_error& e)
+{
+    if (dt::interval_infinite(iv) || iv.days || iv.months)
+    {
+        std::string s;
+        datum d{};
+        d.iv = iv;
+        to_text({types::interval, -1}, d, s, cx.tz);
+        e = err("22023", "interval time zone \"" + s + "\" must " +
+                             (dt::interval_infinite(iv) ? "be finite" : "not include months or days"));
+        return false;
+    }
+    east_us = iv.micros;
+    return true;
+}
+
+template <int W>   // 0 timestamptz to timestamp, 1 timestamp to timestamptz, 2 timetz
+ROW_FN(timezone_interval_fn)
+{
+    UNUSED_ROW;
+    int64_t east = 0;
+    if (!interval_zone(cx, a[0].iv, east, e))
+        return false;
+    if (W == 2)
+    {
+        const tz_value v = tz_of(a[1]);
+        const int64_t utc = v.us + static_cast<int64_t>(v.west) * dt::usecs_per_sec;
+        o = bytes_out(cx, encode_timetz(wrap_day(utc + east), static_cast<int32_t>(-east / dt::usecs_per_sec)));
+        return true;
+    }
+    const int64_t us = a[1].i64;
+    if (us == dt::ts_pos_inf || us == dt::ts_neg_inf)
+        return o.i64 = us, true;
+    o.i64 = W == 0 ? us + east : us - east;
     return true;
 }
 
@@ -534,8 +577,8 @@ ROW_FN(current_time_fn)
 {
     UNUSED_ROW;
     const int32_t p = a.empty() ? -1 : a[0].i32;
-    const int32_t east = dt::utc_offset(session_zone(cx), cx.statement_ts / dt::usecs_per_sec + 10957LL * 86400);
-    const int64_t local = wrap_day(cx.statement_ts + static_cast<int64_t>(east) * dt::usecs_per_sec);
+    const int32_t east = dt::utc_offset(session_zone(cx), cx.xact_ts / dt::usecs_per_sec + 10957LL * 86400);
+    const int64_t local = wrap_day(cx.xact_ts + static_cast<int64_t>(east) * dt::usecs_per_sec);
     o = bytes_out(cx, encode_timetz(dt::round_precision(local, std::min(p, 6)) % dt::usecs_per_day, -east));
     return true;
 }
@@ -620,6 +663,9 @@ void register_types(registry& g)
     add_op(g, "-", timetz, interval, timetz, timetz_interval<2>);
     add_op(g, "+", date, timetz, timestamptz, date_timetz<true>, "+");
     add_op(g, "+", timetz, date, timestamptz, date_timetz<false>, "+");
+    add_fn(g, "timezone", {interval, timestamptz}, timestamp, timezone_interval_fn<0>);
+    add_fn(g, "timezone", {interval, timestamp}, timestamptz, timezone_interval_fn<1>);
+    add_fn(g, "timezone", {interval, timetz}, timetz, timezone_interval_fn<2>);
     add_fn(g, "current_time", {}, timetz, current_time_fn, true, volatility::stable);
     add_fn(g, "current_time", {int4}, timetz, current_time_fn, true, volatility::stable);
 }

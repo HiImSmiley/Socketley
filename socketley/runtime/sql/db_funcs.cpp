@@ -702,6 +702,12 @@ bool similar_regex(std::string_view p, std::string_view esc, bool pg, std::strin
             re += '\\';
             re += pc;
         }
+        else if (split && separators == 0 && (pc == '*' || pc == '+' || pc == '?' || pc == '}'))
+        {
+            // The part before the first separator matches as little as it can, as Postgres' {1,1}? makes it.
+            re += pc;
+            re += '?';
+        }
         else
             re += pc;
     }
@@ -1236,7 +1242,14 @@ ROW_FN(gen_uuid_fn)
 ROW_FN(now_fn)
 {
     UNUSED_ROW;
-    o.i64 = cx.statement_ts;
+    o.i64 = cx.xact_ts;
+    return true;
+}
+
+ROW_FN(statement_timestamp_fn)
+{
+    UNUSED_ROW;
+    o.i64 = cx.statement_ts ? cx.statement_ts : cx.xact_ts;
     return true;
 }
 
@@ -1393,7 +1406,7 @@ ROW_FN(age1_fn)
     const zone& z = session_zone(cx);
     constexpr int64_t unix_shift = 10957LL * 86400;   // 1970 to 2000 in seconds
     const auto fdiv = [](int64_t x, int64_t y) { return x / y - ((x % y != 0) && ((x < 0) != (y < 0))); };
-    const int64_t now_s = fdiv(cx.statement_ts, dt::usecs_per_sec);
+    const int64_t now_s = fdiv(cx.xact_ts, dt::usecs_per_sec);
     const int64_t local_day = fdiv(now_s + dt::utc_offset(z, now_s + unix_shift), 86400);
     int64_t midnight = local_day * dt::usecs_per_day;
     if (TZ)
@@ -1510,6 +1523,49 @@ ROW_FN(timezone_fn)
             utc = secs + unix_shift - east;
         o.i64 = (utc - unix_shift) * dt::usecs_per_sec + (us - secs * dt::usecs_per_sec);
     }
+    return true;
+}
+
+// date_trunc(unit, timestamptz, zone): truncated as a local time of that zone.
+ROW_FN(date_trunc_zone_fn)
+{
+    UNUSED_ROW;
+    const named_zone* nz = zone_named(sv(a[2]), session_zone(cx), e);
+    return nz && dt::trunc(sv(a[0]), a[1].i64, &nz->z, o.i64, e);
+}
+
+// date_add and date_subtract (timestamptz, interval [, zone]): the interval's days and months in that zone.
+template <int SIGN>
+ROW_FN(date_add_fn)
+{
+    UNUSED_ROW;
+    const zone* z = &session_zone(cx);
+    if (a.size() > 2)
+    {
+        const named_zone* nz = zone_named(sv(a[2]), session_zone(cx), e);
+        if (!nz)
+            return false;
+        z = &nz->z;
+    }
+    interval_v iv = a[1].iv;
+    if (SIGN < 0 && !dt::interval_negate(a[1].iv, iv))
+    {
+        e = err("22008", "interval out of range");
+        return false;
+    }
+    if (!dt::add_interval(a[0].i64, iv, z, o.i64))
+    {
+        e = err("22008", "timestamp out of range");
+        return false;
+    }
+    return true;
+}
+
+// interval_hash: the hash equal intervals share (30 days and 1 month), as the hash join uses it.
+ROW_FN(interval_hash_fn)
+{
+    UNUSED_ROW;
+    o.i32 = static_cast<int32_t>(hash(types::interval, a[0]));
     return true;
 }
 
@@ -1755,6 +1811,11 @@ ROW_FN(time_to_interval)
 ROW_FN(interval_to_time)
 {
     UNUSED_ROW;
+    if (dt::interval_infinite(a[0].iv))
+    {
+        e = err("22008", "cannot convert infinite interval to time");
+        return false;
+    }
     o.i64 = ((a[0].iv.micros % dt::usecs_per_day) + dt::usecs_per_day) % dt::usecs_per_day;
     return true;
 }
@@ -2378,7 +2439,7 @@ registry& reg()
         // time
         add_fn(g, "now", {}, timestamptz, now_fn, true, volatility::stable);
         add_fn(g, "transaction_timestamp", {}, timestamptz, now_fn, true, volatility::stable);
-        add_fn(g, "statement_timestamp", {}, timestamptz, now_fn, true, volatility::stable);
+        add_fn(g, "statement_timestamp", {}, timestamptz, statement_timestamp_fn, true, volatility::stable);
         add_fn(g, "current_timestamp", {}, timestamptz, now_fn, true, volatility::stable);
         add_op(g, "+", timestamp, interval, timestamp, ts_interval<false, 1>);
         add_op(g, "-", timestamp, interval, timestamp, ts_interval<false, -1>);
@@ -2470,6 +2531,12 @@ registry& reg()
         add_fn(g, "timezone", {text, timestamptz}, timestamp, timezone_fn<true>);
         add_fn(g, "timezone", {text, timestamp}, timestamptz, timezone_fn<false>);
         add_fn(g, "date_trunc", {text, interval}, interval, date_trunc_interval_fn);
+        add_fn(g, "date_trunc", {text, timestamptz, text}, timestamptz, date_trunc_zone_fn);
+        add_fn(g, "interval_hash", {interval}, int4, interval_hash_fn);
+        add_fn(g, "date_add", {timestamptz, interval}, timestamptz, date_add_fn<1>, true, volatility::stable);
+        add_fn(g, "date_add", {timestamptz, interval, text}, timestamptz, date_add_fn<1>);
+        add_fn(g, "date_subtract", {timestamptz, interval}, timestamptz, date_add_fn<-1>, true, volatility::stable);
+        add_fn(g, "date_subtract", {timestamptz, interval, text}, timestamptz, date_add_fn<-1>);
         add_fn(g, "age", {timestamp, timestamp}, interval, age_fn<false>);
         add_fn(g, "age", {timestamptz, timestamptz}, interval, age_fn<true>, true, volatility::stable);
         add_fn(g, "age", {timestamp}, interval, age1_fn<false>, true, volatility::stable);
@@ -2522,6 +2589,7 @@ registry& reg()
         add_srf(g, "generate_series", {types::numeric, types::numeric, types::numeric}, types::numeric);
         add_srf(g, "generate_series", {timestamp, timestamp, interval}, timestamp);
         add_srf(g, "generate_series", {timestamptz, timestamptz, interval}, timestamptz);
+        add_srf(g, "generate_series", {timestamptz, timestamptz, interval, text}, timestamptz);
         add_srf(g, "unnest", {anyarray}, anyelement);
 
         // casts, as pg_cast lists them for these types

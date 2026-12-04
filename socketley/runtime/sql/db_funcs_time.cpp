@@ -779,7 +779,11 @@ ROW_FN(to_char_ts)
     UNUSED_ROW;
     fields f;
     if (W == 2)
+    {
+        if (dt::interval_infinite(a[0].iv))
+            return on = true, true;
         f = of_interval(a[0].iv);
+    }
     else
     {
         if (W == 3 && (a[0].i32 == dt::date_pos_inf || a[0].i32 == dt::date_neg_inf))
@@ -935,7 +939,7 @@ template <int W>   // 0 current_date, 1 localtime, 2 localtimestamp, 3 current_t
 ROW_FN(sql_value_fn)
 {
     UNUSED_ROW;
-    const int64_t now = cx.statement_ts;
+    const int64_t now = cx.xact_ts;
     const int32_t p = a.empty() ? -1 : a[0].i32;
     if (p < 0 && !a.empty())
     {
@@ -970,6 +974,11 @@ ROW_FN(make_interval_fn)
     }
     const __int128 months = static_cast<__int128>(i(0)) * 12 + i(1);
     const __int128 days = static_cast<__int128>(i(2)) * 7 + i(3);
+    if (std::isinf(secs * 1e6))
+    {
+        e = err("22003", "value out of range: overflow");
+        return false;
+    }
     const double us = (static_cast<double>(i(4)) * 3600 + static_cast<double>(i(5)) * 60) * 1e6 + std::rint(secs * 1e6);
     if (months > INT32_MAX || months < INT32_MIN || days > INT32_MAX || days < INT32_MIN || std::fabs(us) > 9.2e18)
     {

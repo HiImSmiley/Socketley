@@ -42,6 +42,8 @@ public:
 
 private:
     bool constant(const bound::constant& c, reg& out);
+    bool reads_now(type_ref t, std::string_view text);
+    bool now_constant(const bound::constant& c, type_ref t, reg& out);
     bool null_of(type_ref t, reg& out);
     static bool null_constant(const bound::expr& e);   // NULL, under casts and strict calls
     bool domain_check(const bound::cast& c, reg value, reg& out);
