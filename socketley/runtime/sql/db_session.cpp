@@ -1079,6 +1079,22 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
         out = view_definition(static_cast<oid>(std::strtoul(args[0]->c_str(), nullptr, 10)), *cat);
         return true;
     }
+    // pg_get_viewdef(text) reads its argument as a relation's name, never as an OID.
+    if (name == "pg_get_viewdef#t" && !args.empty() && args[0])
+    {
+        const std::string& s = *args[0];
+        if (s.empty())
+        {
+            err = db_error{"42602", "invalid name syntax"};
+            return false;
+        }
+        std::optional<std::string> id;
+        if (std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            err = db_error{"42P01", "relation \"" + s + "\" does not exist"};
+        else if (db::catalog_call("text_regclass", args.first(1), *cat, system(), id, err) && id)
+            out = view_definition(static_cast<oid>(std::strtoul(id->c_str(), nullptr, 10)), *cat);
+        return !err;
+    }
     if ((name == "pg_get_expr" && args.size() >= 2 && args[0] && args[1]) ||
         (name == "pg_get_constraintdef" && !args.empty() && args[0]))
         if (rule_call(name, args, cat, out, err))
@@ -3166,7 +3182,7 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
     if (db_error e = ensure_txn(); !e.sqlstate.empty())
         return done(e, {});
     if (m_txn->read_only())
-        return done(db_error{"25006", "cannot execute DDL in a read-only transaction"}, {});
+        return done(db_error{"25006", "cannot execute " + ddl_command(s) + " in a read-only transaction"}, {});
     // What frees room (DROP, TRUNCATE) and a comment run past --max-bytes; what makes or changes does not.
     if (s.kind != ast::stmt_kind::drop && s.kind != ast::stmt_kind::truncate && s.kind != ast::stmt_kind::comment)
         if (db_error e = room_to_write(); !e.sqlstate.empty())

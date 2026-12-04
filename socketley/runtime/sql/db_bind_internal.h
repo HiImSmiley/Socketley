@@ -100,6 +100,8 @@ public:
     // `e` held to domain `d`'s constraints (each element's with `elements`), as Postgres' CoerceToDomain; a domain
     // without any leaves it as it is.
     bool domain_cast(bound::expr_ptr& e, oid d, bool elements, ast::loc_t loc, uint32_t position = 0);
+    // The domain (or array of one) `b`, bound from `a` in `q`, is declared as -- a cast, a column, a parameter -- or 0.
+    oid declared_domain(const ast::expr* a, const bound::expr& b, const query* q);
     // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).
     const func_info* ordering(type_oid t, std::string_view op, ast::loc_t loc);
     const func_info* equality(type_oid t, ast::loc_t loc);

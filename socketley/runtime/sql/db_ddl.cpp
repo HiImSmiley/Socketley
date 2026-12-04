@@ -4799,6 +4799,58 @@ bool is_ddl(ast::stmt_kind k)
     }
 }
 
+std::string ddl_command(const ast::statement& s)
+{
+    const auto upper = [](std::string w) {
+        for (char& c : w)
+            c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return w;
+    };
+    switch (s.kind)
+    {
+    case ast::stmt_kind::create_table: return "CREATE TABLE";
+    case ast::stmt_kind::create_index: return "CREATE INDEX";
+    case ast::stmt_kind::create_sequence: return "CREATE SEQUENCE";
+    case ast::stmt_kind::create_view:
+        return static_cast<const ast::create_view_statement&>(s).materialized ? "CREATE MATERIALIZED VIEW" : "CREATE VIEW";
+    case ast::stmt_kind::create_schema: return "CREATE SCHEMA";
+    case ast::stmt_kind::create_extension: return "CREATE EXTENSION";
+    case ast::stmt_kind::create_type: return "CREATE TYPE";
+    case ast::stmt_kind::alter_type: return "ALTER TYPE";
+    case ast::stmt_kind::create_domain: return "CREATE DOMAIN";
+    case ast::stmt_kind::alter_domain: return "ALTER DOMAIN";
+    case ast::stmt_kind::alter_table:
+        switch (static_cast<const ast::alter_table_statement&>(s).obj)
+        {
+        case ast::alter_table_statement::object::index: return "ALTER INDEX";
+        case ast::alter_table_statement::object::view: return "ALTER VIEW";
+        case ast::alter_table_statement::object::materialized_view: return "ALTER MATERIALIZED VIEW";
+        case ast::alter_table_statement::object::sequence: return "ALTER SEQUENCE";
+        case ast::alter_table_statement::object::foreign_table: return "ALTER FOREIGN TABLE";
+        default: return "ALTER TABLE";
+        }
+    case ast::stmt_kind::alter_sequence: return "ALTER SEQUENCE";
+    case ast::stmt_kind::alter_rename: return "ALTER " + upper(static_cast<const ast::alter_rename_statement&>(s).object);
+    case ast::stmt_kind::drop: return "DROP " + upper(static_cast<const ast::drop_statement&>(s).object);
+    case ast::stmt_kind::truncate: return "TRUNCATE TABLE";
+    case ast::stmt_kind::comment: return "COMMENT";
+    case ast::stmt_kind::grant: return static_cast<const ast::grant_statement&>(s).grant ? "GRANT" : "REVOKE";
+    case ast::stmt_kind::grant_role:
+        return static_cast<const ast::grant_role_statement&>(s).grant ? "GRANT ROLE" : "REVOKE ROLE";
+    case ast::stmt_kind::role:
+        switch (static_cast<const ast::role_statement&>(s).t)
+        {
+        case ast::role_statement::type::create: return "CREATE ROLE";
+        case ast::role_statement::type::alter: return "ALTER ROLE";
+        case ast::role_statement::type::drop: return "DROP ROLE";
+        case ast::role_statement::type::drop_owned: return "DROP OWNED";
+        case ast::role_statement::type::reassign_owned: return "REASSIGN OWNED";
+        }
+        return "ALTER ROLE";
+    default: return "DDL";
+    }
+}
+
 bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, ddl_effect& out, bind_error& err)
 {
     out = ddl_effect{};

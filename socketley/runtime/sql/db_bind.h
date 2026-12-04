@@ -88,6 +88,7 @@ struct call final : expr
     std::string op;               // the operator's name when it was one, for EXPLAIN and deparse
     bool variadic_array{false};   // the last argument is VARIADIC arr: its elements are the variadic arguments
     int out_column{-1};           // (srf(...)).col of a set-returning function of several columns: that column
+    oid arg_domain{0};            // pg_typeof: the domain its argument was declared with, whose base type it carries
     call() : expr(kind::call) {}
 };
 

@@ -96,5 +96,7 @@ bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, 
 
 // The statement kinds execute_ddl takes.
 bool is_ddl(ast::stmt_kind k);
+// The command a DDL statement is, as Postgres names it in its refusals (CREATE TABLE, DROP VIEW ...).
+std::string ddl_command(const ast::statement& s);
 
 }   // namespace socketley::sql::db

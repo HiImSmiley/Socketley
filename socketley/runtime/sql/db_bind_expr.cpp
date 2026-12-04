@@ -363,6 +363,49 @@ bool binder::domain_cast(bound::expr_ptr& e, oid d, bool elements, ast::loc_t lo
     return true;
 }
 
+oid binder::declared_domain(const ast::expr* a, const bound::expr& b, const query* q)
+{
+    if (!m_cx.catalog)
+        return 0;
+    const auto of = [&](oid d, bool array) -> oid {
+        const domain_desc* dd = d ? m_cx.catalog->domain(d) : nullptr;
+        return !dd ? 0 : array ? dd->array_id : dd->id;
+    };
+    // A cast to a domain without constraints leaves no node of its own: its name is read from the statement.
+    if (a && a->kind == ast::expr_kind::cast)
+    {
+        type_ref t;
+        oid dom = 0, array_dom = 0;
+        if (!type_of_name(static_cast<const ast::cast_expr&>(*a).type, t, &dom, &array_dom))
+            return 0;
+        return dom ? of(dom, false) : of(array_dom, true);
+    }
+    if (b.k == bound::kind::cast && static_cast<const bound::cast&>(b).domain)
+    {
+        const auto& c = static_cast<const bound::cast&>(b);
+        return of(c.domain->domain, c.domain_elements);
+    }
+    if (b.k == bound::kind::param)
+    {
+        const size_t n = static_cast<size_t>(static_cast<const bound::param&>(b).number) - 1;
+        return n < m_cx.param_types.size() ? of(m_cx.param_types[n], false) : 0;
+    }
+    if (b.k != bound::kind::column || !q)
+        return 0;
+    const auto& c = static_cast<const bound::column&>(b);
+    if (c.levels_up != 0 || c.rte >= q->rtable.size() || c.attno == 0)
+        return 0;
+    const range_entry& r = q->rtable[c.rte];
+    // A subquery's or WITH query's column is its output expression's.
+    if (r.sub && c.attno <= r.sub->targets.size() && r.sub->targets[c.attno - 1].e)
+        return declared_domain(nullptr, *r.sub->targets[c.attno - 1].e, r.sub.get());
+    if (r.t != range_entry::type::relation || !r.rel || c.attno > r.rel->columns.size())
+        return 0;
+    const column_desc& col = r.rel->columns[c.attno - 1];
+    const domain_desc* d = col.domain ? m_cx.catalog->domain(col.domain) : nullptr;
+    return !d ? 0 : of(d->id, d->base.oid != col.type.oid);
+}
+
 bool binder::regtype_oid(std::string& text, ast::loc_t loc)
 {
     if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
@@ -1508,6 +1551,8 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     c->variadic_array = variadic_array;
     c->type = r.result;
     c->loc = f.loc;
+    if (r.func->name == "pg_typeof" && f.args.size() == 1 && c->args.size() == 1)
+        c->arg_domain = declared_domain(f.args[0].get(), *c->args[0], sc.q);
     out = std::move(c);
     return true;
 }

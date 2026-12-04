@@ -161,6 +161,7 @@ bool compiler::expr(const bound::expr& e, reg& out)
         i.a = new_reg(e.type);
         i.type = e.type;
         i.c = c.variadic_array ? 1 : 0;   // the last argument's elements are the variadic arguments
+        i.d = c.arg_domain;               // pg_typeof's argument's domain, which its register names by the base type
         if (c.func->vol == volatility::volatile_)
             m_p.volatile_ = true;
         out = emit(std::move(i));

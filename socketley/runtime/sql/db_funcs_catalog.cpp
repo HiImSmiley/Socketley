@@ -98,6 +98,7 @@ CATALOG_FN(f_get_userbyid, "pg_get_userbyid", name)
 CATALOG_FN(f_obj_description, "obj_description", text)
 CATALOG_FN(f_col_description, "col_description", text)
 CATALOG_FN(f_get_viewdef, "pg_get_viewdef", text)
+CATALOG_FN(f_get_viewdef_t, "pg_get_viewdef#t", text)
 CATALOG_FN(f_relation_is_updatable, "pg_relation_is_updatable", int4)
 CATALOG_FN(f_column_is_updatable, "pg_column_is_updatable", bool_)
 CATALOG_FN(f_get_functiondef, "pg_get_functiondef", text)
@@ -282,6 +283,8 @@ void register_catalog(registry& g)
     add_fn(g, "col_description", {oid, int4}, text, f_col_description, true, S);
     add_fn(g, "pg_get_viewdef", {oid}, text, f_get_viewdef, true, S);
     add_fn(g, "pg_get_viewdef", {oid, bool_}, text, f_get_viewdef, true, S);
+    add_fn(g, "pg_get_viewdef", {text}, text, f_get_viewdef_t, true, S);
+    add_fn(g, "pg_get_viewdef", {text, bool_}, text, f_get_viewdef_t, true, S);
     add_fn(g, "pg_get_functiondef", {oid}, text, f_get_functiondef, true, S);
     add_fn(g, "pg_get_function_arguments", {oid}, text, f_get_function_arguments, true, S);
     add_fn(g, "pg_get_function_identity_arguments", {oid}, text, f_get_function_identity_arguments, true, S);

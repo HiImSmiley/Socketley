@@ -403,6 +403,8 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
             atypes.clear();
             for (const reg a : in.args)
                 atypes.push_back(p.regs[a].oid);
+            if (in.d && !atypes.empty())
+                atypes[0] = in.d;
             const bool variadic = in.c == 1 && !in.args.empty();
             const type_info* vt = variadic ? type_of(atypes.back()) : nullptr;
             const size_t fixed = variadic ? in.args.size() - 1 : in.args.size();
