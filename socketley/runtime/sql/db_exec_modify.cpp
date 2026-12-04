@@ -2399,6 +2399,7 @@ stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer)
     stream child = build(*n.children[0], e, outer);
     evaluator rev;
     batch out;
+    uint64_t kept = 0;
     for (;;)
     {
         for (;;)
@@ -2408,9 +2409,12 @@ stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer)
                 SQL_FAIL();
             if (!in)
                 break;
-            out.reset(in->cols.size());
-            for (size_t c = 0; c < in->cols.size(); ++c)
-                out.cols[c].type = in->cols[c].type;
+            const auto fresh = [&] {
+                out.reset(in->cols.size());
+                for (size_t c = 0; c < in->cols.size(); ++c)
+                    out.cols[c].type = in->cols[c].type;
+            };
+            fresh();
             for (uint16_t r = 0; r < in->rows; ++r)
             {
                 // The row as the child gave it, then the newer rows of its targets put in.
@@ -2484,6 +2488,11 @@ stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer)
                     const column& c = rev.regs[n.recheck->result];
                     if (c.null(0) || !c.values[0].b)
                         out.rows = o;
+                }
+                if (out.rows > o && ++kept == n.budget)
+                {
+                    co_yield &out;
+                    fresh();
                 }
             }
             if (out.rows)

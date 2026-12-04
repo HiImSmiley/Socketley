@@ -3405,8 +3405,8 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
         lk->width = cur.n->width;
         lk->children.push_back(std::move(cur.n));
         cur.n = std::move(lk);
-        cur.reverse = nullptr;
-        cur.order.clear();
+        // The rows keep their order, so ORDER BY over an index needs no sort above, as in Postgres (where a newer
+        // row under READ COMMITTED may then come out of order).
     }
     return true;
 }
@@ -3443,8 +3443,26 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
     lim->out = n->out;
     lim->width = n->width;
     lim->rows = n->rows;
-    if (q.limit && q.limit->k == bound::kind::constant && !static_cast<const bound::constant&>(*q.limit).null)
-        lim->rows = std::min(lim->rows, std::atof(static_cast<const bound::constant&>(*q.limit).text.c_str()));
+    // A constant count, also under the cast to bigint the binder puts over LIMIT 1; -1 for any other.
+    const auto count = [](const bound::expr* x) -> int64_t {
+        if (!x)
+            return 0;
+        while (x->k == bound::kind::cast && static_cast<const bound::cast&>(*x).arg &&
+               integer_family(x->type.oid) && integer_family(static_cast<const bound::cast&>(*x).arg->type.oid))
+            x = static_cast<const bound::cast&>(*x).arg.get();
+        if (x->k != bound::kind::constant || static_cast<const bound::constant&>(*x).null)
+            return -1;
+        return std::strtoll(static_cast<const bound::constant&>(*x).text.c_str(), nullptr, 10);
+    };
+    if (const int64_t l = count(q.limit.get()); q.limit && l >= 0)
+        lim->rows = std::min(lim->rows, static_cast<double>(l));
+    // FOR UPDATE under a constant LIMIT locks only the rows the limit takes.
+    node* below = n.get();
+    if (below->kind == node_kind::project && !below->children.empty())
+        below = below->children[0].get();
+    if (const int64_t l = count(q.limit.get()), o = count(q.offset.get());
+        below->kind == node_kind::lock_rows && !q.with_ties && l > 0 && o >= 0)
+        static_cast<lock_rows_node*>(below)->budget = static_cast<uint64_t>(l + o);
     lim->children.push_back(std::move(n));
     n = std::move(lim);
     return true;

@@ -25,6 +25,9 @@
 #   * `s ~ '^abc'` and `s LIKE 'abc%'` read as a scan of the whole table where the index's range [abc, abd) is due;
 #     a prefix taken too long (a quantified last letter, an alternative at the top, an escape, a multibyte letter)
 #     losing rows, a bound that is not UTF-8, or a pattern that does not compile answering no error over that range
+#   * W4 Delivery's `ORDER BY no_o_id LIMIT 1 FOR UPDATE` locking every row of the district and sorting them, where
+#     the index gives the first and LockRows locks that one alone: another session's SKIP LOCKED gets the next row
+#     and its NOWAIT on the second row does not fail, as on Postgres
 #   * a varchar column compared with text (W4's c_last = $3, bound as (c_last)::text) read through the primary key
 #     with a filter over the district's 3,000 customers where the name's index gives the rows in c_first's order
 #   * ANALYZE counting only committed rows: the schema's own query string analyzed 0 rows, and W7 planned as without
@@ -324,6 +327,25 @@ run "$PGP" -c "$RC" >/dev/null
 plan w4_customer_by_name "SELECT id FROM rc WHERE w = 2 AND d = 5 AND last = 'l42' ORDER BY first" \
     '^Index Scan using rc_name' 'last\)::text = .l42' '!Sort|Seq Scan|Filter'
 same_order w4_customer_by_name "SELECT id, first FROM rc WHERE w = 2 AND d = 5 AND last = 'l42' ORDER BY first"
+LQ="CREATE TABLE lq (w int, d int, o int, PRIMARY KEY (w, d, o));
+INSERT INTO lq SELECT 1, d, o FROM generate_series(1, 3) d, generate_series(1, 900) o; ANALYZE lq;"
+run "$P" -c "$LQ" >/dev/null
+run "$PGP" -c "$LQ" >/dev/null
+plan w4_delivery_lock "SELECT o FROM lq WHERE w = 1 AND d = 2 ORDER BY o LIMIT 1 FOR UPDATE" '^Limit' 'LockRows' \
+    'Index Scan using lq_pkey' '!Sort'
+locked_next() {   # locked_next <port>: one session holds LIMIT 1 FOR UPDATE, another takes what is left unlocked
+    local port=$1 bg a b
+    run "$port" -At -c "BEGIN" -c "SELECT o FROM lq WHERE w = 1 AND d = 2 ORDER BY o LIMIT 1 FOR UPDATE" \
+        -c "SELECT pg_sleep(2)" -c "COMMIT" >/dev/null &
+    bg=$!
+    sleep 0.7
+    a=$(run "$port" -At -c "SELECT o FROM lq WHERE w = 1 AND d = 2 ORDER BY o LIMIT 1 FOR UPDATE SKIP LOCKED")
+    b=$(run "$port" -At -c "SELECT o FROM lq WHERE w = 1 AND d = 2 AND o = 2 FOR UPDATE NOWAIT" | head -1)
+    wait "$bg"
+    echo "$a $b"
+}
+l=$(locked_next "$P")
+ok "$l" "$(locked_next "$PGP")" "w4_delivery_lock: LIMIT 1 FOR UPDATE locks the one row it gives ($l)"
 a=$(run "$P" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*')
 ok "$a" "$(run "$PGP" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*')" \
     "a pattern that does not compile keeps its error ($a)"

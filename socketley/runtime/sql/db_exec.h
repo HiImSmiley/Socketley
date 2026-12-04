@@ -522,6 +522,9 @@ struct lock_rows_node final : node
     row_mode mode{row_mode::update};
     lock_wait wait{lock_wait::block};
     std::optional<program> recheck;
+    // The rows a LIMIT above takes at most: given as soon as that many are kept, so the rest is not locked unless
+    // asked for, as Postgres' LockRows is pulled a row at a time (0: no bound).
+    uint64_t budget{0};
     lock_rows_node() : node(node_kind::lock_rows) {}
 };
 
