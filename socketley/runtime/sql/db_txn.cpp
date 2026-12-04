@@ -93,6 +93,10 @@ void txn_manager::enforce_bound()
             mine += t->m_snap.valid() && t->m_snap.at().commit_ts == ts;
         if (ts > m_store.oldest_snapshot_ts() || m_store.oldest_snapshot_pins() > mine)
             return;
+        // A snapshot younger than min_snapshot_ms stays: ending the oldest at once under a fast writer would let
+        // no statement longer than a few commits finish.
+        if (now() - oldest->m_snap_ms < min_snapshot_ms)
+            return;
         oldest->end_snapshot();
         ++m_ended;
     }
@@ -238,6 +242,7 @@ db_error txn::writable()
 void txn::take_snapshot()
 {
     m_snap = m_mgr.m_store.latest();
+    m_snap_ms = m_mgr.now();
     m_snap_gone = std::make_shared<bool>(false);
 }
 

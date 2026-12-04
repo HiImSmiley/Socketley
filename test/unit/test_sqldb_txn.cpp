@@ -426,6 +426,16 @@ TEST_CASE("past the version store's bound the oldest snapshot ends with 72000, a
     CHECK(e.read(*old, "a") == "0");
     auto newer = e.begin(2, isolation::repeatable_read);
     CHECK(e.read(*newer, "a") == "0");
+    // Younger than min_snapshot_ms, no snapshot is ended however far the store is past its bound.
+    for (int i = 1; i <= 50; ++i)
+    {
+        auto w = e.begin(3);
+        e.update(*w, "a", std::string(100, static_cast<char>('a' + i % 26)));
+        REQUIRE_FALSE(e.commit(*w)->first);
+    }
+    REQUIRE(e.st.retained_bytes() > e.st.bound);
+    CHECK(e.mgr.snapshots_ended() == 0);
+    e.clock += txn_manager::min_snapshot_ms;
     // A writer commits against the long snapshots until the versions they hold pass the bound.
     for (int i = 1; i <= 200 && e.mgr.snapshots_ended() == 0; ++i)
     {
@@ -452,6 +462,7 @@ TEST_CASE("past the version store's bound the oldest snapshot ends with 72000, a
     f.st.bound = 1000;
     auto ro = f.begin(1, isolation::repeatable_read);
     CHECK(f.read(*ro, "a") == "0");
+    f.clock += txn_manager::min_snapshot_ms;
     for (int i = 0; i < 50 && f.mgr.snapshots_ended() == 0; ++i)
     {
         auto w = f.begin(2);
@@ -473,6 +484,7 @@ TEST_CASE("past the bound a reader outside the transactions holding the oldest v
     std::optional<snapshot> reader(e.st.latest());
     auto t = e.begin(1, isolation::repeatable_read);
     CHECK(e.read(*t, "a") == "0");
+    e.clock += txn_manager::min_snapshot_ms;
     for (int i = 0; i < 50; ++i)
     {
         auto w = e.begin(2);
@@ -501,6 +513,7 @@ TEST_CASE("a scan whose snapshot ends at the bound reads no further: 72000 once,
     std::string_view k, row;
     REQUIRE(c->next(k, row) == step::row);
     REQUIRE(c->next(k, row) == step::row);
+    e.clock += txn_manager::min_snapshot_ms;
     for (int i = 1; i <= 200 && e.mgr.snapshots_ended() == 0; ++i)
     {
         auto w = e.begin(2);

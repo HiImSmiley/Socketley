@@ -75,7 +75,9 @@ public:
 
     // Lock waits past their deadline end, and the version store's bound is kept; the owner calls it from its timer.
     void tick();
-    // The oldest snapshot past the bound ends with 72000, then the next, until the store is within it.
+    // The oldest snapshot past the bound ends with 72000, then the next, until the store is within it; one younger
+    // than min_snapshot_ms stays, as one a reader outside the transactions holds as well.
+    static constexpr uint64_t min_snapshot_ms = 100;
     void enforce_bound();
 
     store& storage() { return m_store; }
@@ -332,6 +334,7 @@ private:
     uint64_t m_snap_gen{0};   // a mirror: the schema generation of m_snap
     uint64_t m_depends_lsn{0};   // the newest bundle not yet durable whose rows this transaction read under a lock
     snapshot m_snap;
+    uint64_t m_snap_ms{0};   // when m_snap was taken, by the manager's clock
     bool m_began{false};
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
