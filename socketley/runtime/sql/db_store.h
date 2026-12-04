@@ -73,7 +73,8 @@ class cursor
 {
 public:
     virtual ~cursor() = default;
-    // The next key and row; on `wait` the caller returns to the loop and calls next() again after `ready` ran.
+    // The next key and row, good until the next call; on `wait` the caller returns to the loop and calls next() again
+    // after `ready` ran.
     virtual step next(std::string_view& key, row_view& row) = 0;
     virtual void when_ready(std::function<void()> ready) = 0;
 };

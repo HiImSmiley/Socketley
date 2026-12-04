@@ -320,8 +320,8 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
                 m_store_end = true;
             else
             {
-                m_key.assign(k);
-                m_row.assign(r.bytes);
+                m_key = k;
+                m_row = r.bytes;
                 m_have = true;
             }
         }

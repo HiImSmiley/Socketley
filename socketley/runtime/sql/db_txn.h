@@ -209,7 +209,7 @@ private:
     std::shared_ptr<const bool> m_gone;
     bool m_reverse{false};
     bool m_have{false}, m_store_end{false};
-    std::string m_key, m_row;
+    std::string_view m_key, m_row;   // the store's row not given yet, in its cursor until the next call
 };
 
 class txn : public std::enable_shared_from_this<txn>
