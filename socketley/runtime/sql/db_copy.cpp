@@ -308,7 +308,9 @@ copy_reader::result copy_reader::next(std::vector<std::optional<std::string>>& f
     {
         if (m_ended)
             return result::end;
-        fields.clear();
+        // Text keeps the fields' strings from row to row and reuses their room; CSV builds them anew.
+        if (m_o.fmt == copy_options::format::csv)
+            fields.clear();
         quoted.clear();
         m_defaulted.clear();
         const result r = m_o.fmt == copy_options::format::csv ? csv_row(fields, quoted, final, err) : text_row(fields, final, err);
@@ -465,14 +467,29 @@ copy_reader::result copy_reader::text_row(std::vector<std::optional<std::string>
     ++m_line;
     // Fields split at unescaped delimiters; a field equal (as written) to the NULL string is NULL.
     i = 0;
+    size_t nf = 0;
     for (;;)
     {
         const size_t start = i;
-        std::string value;
+        if (nf == fields.size())
+            fields.emplace_back(std::string());
+        else if (!fields[nf])
+            fields[nf].emplace();
+        std::string& value = *fields[nf];
+        value.clear();
+        ++nf;
         while (i < line.size() && line[i] != m_o.delimiter)
         {
+            // The plain run up to the next backslash or delimiter at once.
+            size_t j = i;
+            while (j < line.size() && line[j] != m_o.delimiter && line[j] != '\\')
+                ++j;
+            value.append(line.data() + i, j - i);
+            i = j;
+            if (i >= line.size() || line[i] == m_o.delimiter)
+                break;
             const char c = line[i++];
-            if (c != '\\' || i >= line.size())
+            if (i >= line.size())
             {
                 value += c;
                 continue;
@@ -521,17 +538,16 @@ copy_reader::result copy_reader::text_row(std::vector<std::optional<std::string>
         const bool marker = m_o.default_string && raw == *m_o.default_string;
         if (marker)
         {
-            m_defaulted.resize(fields.size() + 1, false);
+            m_defaulted.resize(nf, false);
             m_defaulted.back() = true;
         }
         if (raw == m_o.null_string || marker)
-            fields.emplace_back(std::nullopt);
-        else
-            fields.emplace_back(std::move(value));
+            fields[nf - 1].reset();
         if (i >= line.size())
             break;
         ++i;   // the delimiter
     }
+    fields.resize(nf);
     return result::row;
 }
 

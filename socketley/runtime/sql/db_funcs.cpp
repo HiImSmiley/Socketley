@@ -532,11 +532,29 @@ ROW_FN(strpos_fn) { return position_fn(cx, a, n, o, on, e); }
 // LIKE with % and _ by characters, the escape `\` unless another is given.
 bool like_match(std::string_view s, std::string_view p, char esc, bool fold, bool bytes = false)
 {
-    const auto lower = [fold](std::string_view c) {
-        std::string out;
-        if (fold && unicode::fold(c, out))
-            return out;
-        return std::string(c);
+    // A pattern of one literal between optional %s is a search for it (a literal of whole characters can only
+    // match at a character's start).
+    if (!fold && p.find('_') == std::string_view::npos &&
+        (esc == 0 || p.find(esc) == std::string_view::npos))
+    {
+        const bool lead = !p.empty() && p.front() == '%', trail = p.size() > 1 && p.back() == '%';
+        const std::string_view lit = p.substr(lead ? 1 : 0, p.size() - (lead ? 1 : 0) - (trail ? 1 : 0));
+        if (lit.find('%') == std::string_view::npos)
+        {
+            if (lead && trail)
+                return s.find(lit) != std::string_view::npos;
+            if (lead)
+                return s.ends_with(lit);
+            if (trail)
+                return s.starts_with(lit);
+            return s == lit;
+        }
+    }
+    const auto same = [fold](std::string_view x, std::string_view y) {
+        if (!fold)
+            return x == y;
+        std::string fx, fy;
+        return (unicode::fold(x, fx) ? std::string_view(fx) : x) == (unicode::fold(y, fy) ? std::string_view(fy) : y);
     };
     const auto clen = [bytes](std::string_view x, size_t i) -> size_t {
         if (bytes)
@@ -570,7 +588,7 @@ bool like_match(std::string_view s, std::string_view p, char esc, bool fold, boo
                 from = pi + 1;
                 pl = clen(p, from);
             }
-            if (lower(s.substr(si, sl)) == lower(p.substr(from, pl)))
+            if (same(s.substr(si, sl), p.substr(from, pl)))
             {
                 si += sl;
                 pi = from + pl;

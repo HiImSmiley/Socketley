@@ -1,5 +1,6 @@
 // db_exec's statement driver (plan sqldb_P61 8.7.4): a plan's operators run in the loop until the statement ends,
 // waits for a page or a lock, spends its turn's budget, or meets a client that does not read, then go on from there.
+#include "../../shared/util/small_vector.h"
 #include "db_exec.h"
 
 #include "db_exec_internal.h"
@@ -388,9 +389,10 @@ point_step run_point_read(const point_read& r, txn& t, std::span<const std::pair
     case step::row: break;
     }
     arena a;
-    std::vector<datum> vals(r.stored.size());
-    const std::unique_ptr<bool[]> nulls(new bool[r.stored.size() + 1]);
-    if (!decode_row(r.table_columns, row, r.stored, a, vals, std::span<bool>(nulls.get(), r.stored.size()), r.missing.get()))
+    socketley::small_vector<datum, 32> vals(r.stored.size());
+    socketley::small_vector<bool, 32> nulls(r.stored.size());
+    if (!decode_row(r.table_columns, row, r.stored, a, std::span<datum>(vals.data(), vals.size()),
+                    std::span<bool>(nulls.data(), nulls.size()), r.missing.get()))
     {
         err = db_error{"XX001", "a stored row that does not decode"};
         return point_step::error;

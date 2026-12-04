@@ -10,6 +10,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "../../shared/util/small_vector.h"
 #include "db_datetime.h"
 #include "db_exec_internal.h"
 #include "db_funcs_registry.h"
@@ -65,17 +66,25 @@ eval_status filter_batch(const node& n, const program& p, batch& b, const row_re
     return s;
 }
 
+// The key of `v` into `k`, which it replaces.
+void encode_values_to(std::span<const type_ref> types, std::span<const datum> v, const std::vector<bool>& nulls,
+                      std::string& k, std::span<const bool> desc = {})
+{
+    socketley::small_vector<bool, 32> n(nulls.size());
+    for (size_t i = 0; i < nulls.size(); ++i)
+        n[i] = nulls[i];
+    socketley::small_vector<bool, 32> dd(types.size());
+    for (size_t i = 0; i < types.size(); ++i)
+        dd[i] = i < desc.size() && desc[i];
+    k.clear();
+    encode_key(types, v, std::span<const bool>(n.data(), n.size()), std::span<const bool>(dd.data(), dd.size()), k);
+}
+
 std::string encode_values(std::span<const type_ref> types, std::span<const datum> v, const std::vector<bool>& nulls,
                           std::span<const bool> desc = {})
 {
-    const std::unique_ptr<bool[]> n(new bool[nulls.size() + 1]);
-    for (size_t i = 0; i < nulls.size(); ++i)
-        n[i] = nulls[i];
     std::string k;
-    const std::unique_ptr<bool[]> dd(new bool[types.size() + 1]);
-    for (size_t i = 0; i < types.size(); ++i)
-        dd[i] = i < desc.size() && desc[i];
-    encode_key(types, v, std::span<const bool>(n.get(), nulls.size()), std::span<const bool>(dd.get(), types.size()), k);
+    encode_values_to(types, v, nulls, k, desc);
     return k;
 }
 
@@ -319,13 +328,14 @@ std::string start_key(const range_check& rc, bool reverse)
 bool decode_into(const std::vector<type_ref>& table_columns, const std::vector<uint16_t>& want, std::string_view row,
                  std::string_view key, batch& out, db_error& err, const missing_values* missing = nullptr)
 {
-    std::vector<uint16_t> stored;
+    socketley::small_vector<uint16_t, 32> stored;
     for (const uint16_t c : want)
         if (c != hidden_row_id)
             stored.push_back(c);
-    std::vector<datum> vals(stored.size());
-    const std::unique_ptr<bool[]> nulls(new bool[stored.size() + 1]);
-    if (!decode_row(table_columns, row, stored, out.values, vals, std::span<bool>(nulls.get(), stored.size()), missing))
+    socketley::small_vector<datum, 32> vals(stored.size());
+    socketley::small_vector<bool, 32> nulls(stored.size());
+    if (!decode_row(table_columns, row, std::span<const uint16_t>(stored.data(), stored.size()), out.values,
+                    std::span<datum>(vals.data(), vals.size()), std::span<bool>(nulls.data(), nulls.size()), missing))
     {
         err = db_error{"XX001", "a stored row that does not decode"};
         return false;
@@ -1130,33 +1140,67 @@ stream filter_op(const filter_node& n, env& e, const row_ref* outer)
 
 // ── buffered rows ───────────────────────────────────────────────────────────
 
+// Rows of one width side by side in one array, rows[i] the i-th as a span: no allocation per row.  A span is
+// good until the next row is added.
+template <class T>
+struct flat_rows
+{
+    size_t width{0}, count{0};
+    std::vector<T> cells;
+    size_t size() const { return count; }
+    bool empty() const { return count == 0; }
+    std::span<T> operator[](size_t i) { return {cells.data() + i * width, width}; }
+    std::span<const T> operator[](size_t i) const { return {cells.data() + i * width, width}; }
+    std::span<const T> front() const { return (*this)[0]; }
+    // A new row of `w` value-made cells; every row of a buffer has the first one's width.
+    std::span<T> add(size_t w)
+    {
+        if (count == 0)
+            width = w;
+        cells.resize(cells.size() + width);
+        return (*this)[count++];
+    }
+    void push_back(std::span<const T> r)
+    {
+        const std::span<T> d = add(r.size());
+        std::copy_n(r.begin(), std::min(r.size(), d.size()), d.begin());
+    }
+    void clear()
+    {
+        cells.clear();
+        count = 0;
+    }
+};
+
+using null_flags = std::span<const uint8_t>;
+
 // Rows kept past their batch: each value copied into the buffer's own arena.
 struct row_buffer
 {
     std::vector<type_ref> types;
-    std::deque<std::vector<datum>> rows;
-    std::deque<std::vector<bool>> nulls;
+    flat_rows<datum> rows;
+    flat_rows<uint8_t> nulls;
     arena a;
     void add(const batch& b, uint16_t r)
     {
-        std::vector<datum> v(b.cols.size());
-        std::vector<bool> n(b.cols.size());
+        const std::span<datum> v = rows.add(b.cols.size());
+        const std::span<uint8_t> n = nulls.add(b.cols.size());
         for (size_t c = 0; c < b.cols.size(); ++c)
         {
             n[c] = b.cols[c].null(r);
             if (!n[c])
                 copy_value(b.cols[c].type, b.cols[c].values[r], a, v[c]);
         }
-        rows.push_back(std::move(v));
-        nulls.push_back(std::move(n));
     }
     void put(size_t i, batch& out) const
     {
         const uint16_t r = out.rows++;
-        for (size_t c = 0; c < out.cols.size() && c < rows[i].size(); ++c)
+        const std::span<const datum> v = rows[i];
+        const std::span<const uint8_t> n = nulls[i];
+        for (size_t c = 0; c < out.cols.size() && c < v.size(); ++c)
         {
-            out.cols[c].values[r] = rows[i][c];
-            out.cols[c].set_null(r, nulls[i][c]);
+            out.cols[c].values[r] = v[c];
+            out.cols[c].set_null(r, n[c]);
         }
     }
     void clear()
@@ -1175,8 +1219,8 @@ struct cte_rows
     bool done{false};
 };
 
-int compare_keys(const std::vector<sort_key>& keys, const std::vector<datum>& a, const std::vector<bool>& an,
-                 const std::vector<datum>& b, const std::vector<bool>& bn)
+int compare_keys(const std::vector<sort_key>& keys, std::span<const datum> a, null_flags an, std::span<const datum> b,
+                 null_flags bn)
 {
     for (size_t k = 0; k < keys.size(); ++k)
     {
@@ -1205,24 +1249,35 @@ int compare_keys(const std::vector<sort_key>& keys, const std::vector<datum>& a,
 // Sort keys of each buffered row, evaluated over its batch.
 struct keyed
 {
-    std::vector<std::vector<datum>> k;
-    std::vector<std::vector<bool>> kn;
+    flat_rows<datum> k;
+    flat_rows<uint8_t> kn;
     arena a;
+    void clear()
+    {
+        k.clear();
+        kn.clear();
+        a.clear();
+    }
 };
 
 eval_status key_batch(const std::vector<sort_key>& keys, const batch& b, const row_ref* outer, env& e,
                       std::vector<evaluator>& evs, keyed& out)
 {
     const size_t base = out.k.size();
-    out.k.resize(base + b.rows, std::vector<datum>(keys.size()));
-    out.kn.resize(base + b.rows, std::vector<bool>(keys.size()));
+    for (uint16_t i = 0; i < b.rows; ++i)
+    {
+        out.k.add(keys.size());
+        out.kn.add(keys.size());
+    }
     for (size_t j = 0; j < keys.size(); ++j)
     {
         const eval_status s = run_program(keys[j].expr, &b, b.rows, outer, e, evs[j]);
         if (s != eval_status::ok)
         {
-            out.k.resize(base);
-            out.kn.resize(base);
+            out.k.count = base;
+            out.k.cells.resize(base * out.k.width);
+            out.kn.count = base;
+            out.kn.cells.resize(base * out.kn.width);
             return s;
         }
         const column& r = evs[j].regs[keys[j].expr.result];
@@ -1239,7 +1294,7 @@ eval_status key_batch(const std::vector<sort_key>& keys, const batch& b, const r
 // The bytes a buffer of rows takes, its values and their vectors.
 size_t held(const row_buffer& b, const keyed& k)
 {
-    const size_t cols = b.rows.empty() ? 0 : b.rows.front().size() + (k.k.empty() ? 0 : k.k.front().size());
+    const size_t cols = b.rows.empty() ? 0 : b.rows.width + (k.k.empty() ? 0 : k.k.width);
     return b.a.bytes() + k.a.bytes() + b.rows.size() * (cols * 24 + 96);
 }
 
@@ -1314,9 +1369,7 @@ task<bool> write_run(spill_file& f, const std::vector<sort_key>& keys, const std
     run.bytes = f.size() - run.at;
     runs.push_back(run);
     buf.clear();
-    kk.k.clear();
-    kk.kn.clear();
-    kk.a.clear();
+    kk.clear();
     co_return true;
 }
 
@@ -1328,7 +1381,7 @@ struct run_reader
     std::string block;
     size_t pos{0};
     std::vector<datum> vals;
-    std::vector<bool> nulls;
+    std::vector<uint8_t> nulls;
     arena a;
     bool has{false};
 };
@@ -1387,7 +1440,7 @@ task<bool> advance(env& e, spill_file& f, run_reader& r, const std::vector<type_
 
 // A top-n's rows cut to the first `count` of the order, earlier rows first on ties; `worst` the last of them.
 void keep_first(const sort_node& n, const std::vector<column>& cols, size_t count, row_buffer& buf, keyed& keys,
-                std::vector<datum>& worst, std::vector<bool>& worst_n, arena& worst_a)
+                std::vector<datum>& worst, std::vector<uint8_t>& worst_n, arena& worst_a)
 {
     std::vector<size_t> order(buf.rows.size());
     std::iota(order.begin(), order.end(), size_t{0});
@@ -1404,22 +1457,20 @@ void keep_first(const sort_node& n, const std::vector<column>& cols, size_t coun
     keyed nk;
     for (const size_t i : order)
     {
-        std::vector<datum> v(buf.rows[i].size());
+        const std::span<datum> v = nb.rows.add(buf.rows.width);
         for (size_t c = 0; c < v.size(); ++c)
             if (!buf.nulls[i][c])
                 copy_value(cols[c].type, buf.rows[i][c], nb.a, v[c]);
-        nb.rows.push_back(std::move(v));
         nb.nulls.push_back(buf.nulls[i]);
-        std::vector<datum> k(n.keys.size());
+        const std::span<datum> k = nk.k.add(n.keys.size());
         for (size_t j = 0; j < k.size(); ++j)
             if (!keys.kn[i][j])
                 copy_value(n.keys[j].expr.type, keys.k[i][j], nk.a, k[j]);
-        nk.k.push_back(std::move(k));
         nk.kn.push_back(keys.kn[i]);
     }
     worst_a.clear();
     worst.assign(n.keys.size(), datum{});
-    worst_n = keys.kn[last];
+    worst_n.assign(keys.kn[last].begin(), keys.kn[last].end());
     for (size_t j = 0; j < worst.size(); ++j)
         if (!worst_n[j])
             copy_value(n.keys[j].expr.type, keys.k[last][j], worst_a, worst[j]);
@@ -1445,7 +1496,7 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
         std::vector<sort_run> runs;
         keyed kb;
         std::vector<datum> worst;
-        std::vector<bool> worst_n;
+        std::vector<uint8_t> worst_n;
         arena worst_a;
         size_t peak = 0;
         int64_t limit = -1;
@@ -1482,20 +1533,17 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
             else
             {
                 // A top-n holds at most twice its count, and a row not before the worst one kept is not taken at all.
-                kb.k.clear();
-                kb.kn.clear();
-                kb.a.clear();
+                kb.clear();
                 SQL_TRY_EVAL(key_batch(n.keys, *in, outer, e, evs, kb));
                 for (uint16_t r = 0; r < in->rows; ++r)
                 {
                     if (!worst.empty() && compare_keys(n.keys, kb.k[r], kb.kn[r], worst, worst_n) >= 0)
                         continue;
                     buf.add(*in, r);
-                    std::vector<datum> k(n.keys.size());
+                    const std::span<datum> k = keys.k.add(n.keys.size());
                     for (size_t j = 0; j < n.keys.size(); ++j)
                         if (!kb.kn[r][j])
                             copy_value(n.keys[j].expr.type, kb.k[r][j], keys.a, k[j]);
-                    keys.k.push_back(std::move(k));
                     keys.kn.push_back(kb.kn[r]);
                 }
             }
@@ -1557,11 +1605,8 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
             }
             const size_t nk = n.keys.size();
             const auto key_less = [&](const run_reader& x, const run_reader& y) {
-                std::vector<datum> xa(x.vals.begin(), x.vals.begin() + static_cast<ptrdiff_t>(nk));
-                std::vector<bool> xn(x.nulls.begin(), x.nulls.begin() + static_cast<ptrdiff_t>(nk));
-                std::vector<datum> ya(y.vals.begin(), y.vals.begin() + static_cast<ptrdiff_t>(nk));
-                std::vector<bool> yn(y.nulls.begin(), y.nulls.begin() + static_cast<ptrdiff_t>(nk));
-                return compare_keys(n.keys, xa, xn, ya, yn) < 0;
+                return compare_keys(n.keys, std::span<const datum>(x.vals).first(nk), null_flags(x.nulls).first(nk),
+                                    std::span<const datum>(y.vals).first(nk), null_flags(y.nulls).first(nk)) < 0;
             };
             for (;;)
             {
@@ -1679,8 +1724,10 @@ stream limit_op(const limit_node& n, env& e, const row_ref* outer)
                 ++given;
                 if (n.with_ties && count >= 0 && given == count)
                 {
-                    last.k = {kk.k[r]};
-                    last.kn = {kk.kn[r]};
+                    last.k.clear();
+                    last.kn.clear();
+                    last.k.push_back(kk.k[r]);
+                    last.kn.push_back(kk.kn[r]);
                     // The kept key's values live in kk's arena, which `last` takes over.
                     std::swap(last.a, kk.a);
                 }
@@ -1734,8 +1781,10 @@ stream unique_op(const unique_node& n, env& e, const row_ref* outer)
             if (in->rows)
             {
                 // The batch's last key lives in kk's arena, which `last` takes over.
-                last.k = {kk.k[in->rows - 1]};
-                last.kn = {kk.kn[in->rows - 1]};
+                last.k.clear();
+                last.kn.clear();
+                last.k.push_back(kk.k[in->rows - 1]);
+                last.kn.push_back(kk.kn[in->rows - 1]);
                 std::swap(last.a, kk.a);
             }
             if (out.rows)
@@ -1754,9 +1803,20 @@ struct agg_state
     bool null{true};
     std::string bytes;
     numeric num;
-    std::unordered_set<std::string> seen;       // DISTINCT: the arguments already stepped
-    row_buffer ordered;                         // ORDER BY inside the call: the arguments, stepped at the end
-    keyed ordered_keys;
+    // DISTINCT's arguments already stepped, and ORDER BY's arguments stepped at the end: made for a call that has
+    // either, so a plain aggregate's state stays small.
+    struct extra
+    {
+        std::unordered_set<std::string> seen;
+        row_buffer ordered;
+    };
+    std::unique_ptr<extra> more;
+    extra& kept()
+    {
+        if (!more)
+            more = std::make_unique<extra>();
+        return *more;
+    }
 };
 
 struct group
@@ -1800,19 +1860,16 @@ bool step_agg(const agg_call& c, agg_state& s, std::span<const datum> args, std:
         err = db_error{"0A000", "aggregate " + std::string(c.func->name) + " is not supported here"};
         return false;
     }
-    std::vector<datum> av{s.v};
-    std::vector<char> an{static_cast<char>(s.null)};
+    socketley::small_vector<datum, 8> av{s.v};
     av.insert(av.end(), args.begin(), args.end());
-    for (const bool b : nulls)
-        an.push_back(b);
-    const std::unique_ptr<bool[]> nb(new bool[an.size()]);
-    for (size_t i = 0; i < an.size(); ++i)
-        nb[i] = an[i];
+    socketley::small_vector<bool, 8> nb{s.null};
+    nb.insert(nb.end(), nulls.begin(), nulls.end());
     datum out{};
     bool out_null = false;
     cx.types = types;
     cx.agg_state = &s.bytes;
-    const bool ok = ai->step(cx, av, std::span<const bool>(nb.get(), an.size()), out, out_null, err);
+    const bool ok = ai->step(cx, std::span<const datum>(av.data(), av.size()), std::span<const bool>(nb.data(), nb.size()),
+                             out, out_null, err);
     cx.agg_state = nullptr;
     if (!ok)
         return false;
@@ -1884,7 +1941,7 @@ bool feed(const agg_call& c, agg_state& s, const std::vector<datum>& av, const s
         const std::vector<bool> n0(an.begin(), an.begin() + static_cast<ptrdiff_t>(c.args.size()));
         std::string k = encode_values(at, a0, n0);
         state_bytes += k.size() + 32;
-        if (!s.seen.insert(std::move(k)).second)
+        if (!s.kept().seen.insert(std::move(k)).second)
             return true;
     }
     if (!c.order.empty())
@@ -1900,16 +1957,17 @@ bool feed(const agg_call& c, agg_state& s, const std::vector<datum>& av, const s
             one.cols[j].set_null(0, an[j]);
         }
         one.rows = 1;
-        const size_t before = s.ordered.a.bytes();
-        s.ordered.add(one, 0);
-        state_bytes += s.ordered.a.bytes() - before + width * 24 + 64;
+        row_buffer& ordered = s.kept().ordered;
+        const size_t before = ordered.a.bytes();
+        ordered.add(one, 0);
+        state_bytes += ordered.a.bytes() - before + width * 24 + 64;
         return true;
     }
-    const std::unique_ptr<bool[]> nb(new bool[an.size() + 1]);
+    socketley::small_vector<bool, 8> nb(an.size());
     for (size_t j = 0; j < an.size(); ++j)
         nb[j] = an[j];
     const size_t before = s.bytes.size();
-    if (!step_agg(c, s, av, std::span<const bool>(nb.get(), an.size()), types, cx, err))
+    if (!step_agg(c, s, av, std::span<const bool>(nb.data(), nb.size()), types, cx, err))
         return false;
     if (s.bytes.size() > before)
         state_bytes += s.bytes.size() - before;
@@ -1934,22 +1992,20 @@ eval_status finish_group(const aggregate_node& n, group& g, const std::vector<st
         for (size_t j = 0; j < c.order.size(); ++j)
             sk.push_back(sort_key{c.order[j], j < c.order_desc.size() && c.order_desc[j],
                                   j < c.order_nulls_first.size() && c.order_nulls_first[j]});
-        std::vector<size_t> order(s.ordered.rows.size());
+        const row_buffer& ordered = s.kept().ordered;
+        std::vector<size_t> order(ordered.rows.size());
         std::iota(order.begin(), order.end(), size_t{0});
-        std::vector<std::vector<datum>> kv(order.size());
-        std::vector<std::vector<bool>> kn(order.size());
-        for (size_t i = 0; i < order.size(); ++i)
-        {
-            kv[i].assign(s.ordered.rows[i].begin() + static_cast<ptrdiff_t>(c.args.size()), s.ordered.rows[i].end());
-            kn[i].assign(s.ordered.nulls[i].begin() + static_cast<ptrdiff_t>(c.args.size()), s.ordered.nulls[i].end());
-        }
-        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return compare_keys(sk, kv[x], kn[x], kv[y], kn[y]) < 0; });
+        const size_t na = c.args.size();
+        std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+            return compare_keys(sk, ordered.rows[x].subspan(na), ordered.nulls[x].subspan(na), ordered.rows[y].subspan(na),
+                                ordered.nulls[y].subspan(na)) < 0;
+        });
         for (const size_t i : order)
         {
             const std::unique_ptr<bool[]> nb(new bool[c.args.size() + 1]);
             for (size_t j = 0; j < c.args.size(); ++j)
-                nb[j] = s.ordered.nulls[i][j];
-            if (!step_agg(c, s, std::span<const datum>(s.ordered.rows[i]).first(c.args.size()),
+                nb[j] = ordered.nulls[i][j];
+            if (!step_agg(c, s, std::span<const datum>(ordered.rows[i]).first(c.args.size()),
                           std::span<const bool>(nb.get(), c.args.size()), arg_types[a], cx, err))
             {
                 e.fail(err);
@@ -2089,6 +2145,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
             agg_input in_row;
             std::vector<datum> row_keys;
             std::vector<bool> row_nulls;
+            std::string key_buf;   // the row's group key, its room kept from row to row
             bool have_row = false;
             const batch* in = nullptr;
             uint16_t r = 0;
@@ -2139,11 +2196,13 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                             if (!c.null(r))
                                 in_row.keys[k] = c.values[r];
                         }
-                        in_row.args.assign(n.aggs.size(), {});
-                        in_row.arg_nulls.assign(n.aggs.size(), {});
+                        in_row.args.resize(n.aggs.size());
+                        in_row.arg_nulls.resize(n.aggs.size());
                         in_row.skip.assign(n.aggs.size(), false);
                         for (size_t a = 0; a < n.aggs.size(); ++a)
                         {
+                            in_row.args[a].clear();
+                            in_row.arg_nulls[a].clear();
                             if (n.aggs[a].filter)
                             {
                                 const column& f = fev[a].regs[n.aggs[a].filter->result];
@@ -2205,7 +2264,8 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                     if (nkeys)
                     {
                         // GROUP BY's equality is the key encoding's: NULLs form one group, 12.5 and 12.50 one.
-                        const std::string key = encode_values(ktypes, in_row.keys, in_row.key_nulls);
+                        encode_values_to(ktypes, in_row.keys, in_row.key_nulls, key_buf);
+                        const std::string& key = key_buf;
                         const auto it = p.index.find(key);
                         if (it != p.index.end())
                             gi = it->second;
@@ -2606,6 +2666,9 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
         // The right side built: its rows, and the keys to the rows of each.
         row_buffer build_rows;
         std::unordered_map<std::string, std::vector<size_t>> table;
+        std::vector<datum> kv;   // a row's key, its room kept from row to row
+        std::vector<bool> kn;
+        std::string key_buf;
         bool right_has_null = false;
         for (;;)
         {
@@ -2618,8 +2681,8 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                 SQL_TRY_EVAL(run_program(n.right_keys[k], r, r->rows, outer, e, rev[k]));
             for (uint16_t i = 0; i < r->rows; ++i)
             {
-                std::vector<datum> kv(n.right_keys.size());
-                std::vector<bool> kn(n.right_keys.size());
+                kv.assign(n.right_keys.size(), datum{});
+                kn.assign(n.right_keys.size(), false);
                 bool any_null = false;
                 for (size_t k = 0; k < n.right_keys.size(); ++k)
                 {
@@ -2635,7 +2698,8 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                     right_has_null = true;
                     continue;   // a NULL key matches nothing, though an outer join still keeps its row
                 }
-                table[encode_values(ktypes, kv, kn)].push_back(build_rows.rows.size() - 1);
+                encode_values_to(ktypes, kv, kn, key_buf);
+                table[key_buf].push_back(build_rows.rows.size() - 1);
             }
         }
         std::vector<bool> right_matched(build_rows.rows.size(), false);
@@ -2652,8 +2716,8 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                 SQL_TRY_EVAL(run_program(n.left_keys[k], l, l->rows, outer, e, lev[k]));
             for (uint16_t lr = 0; lr < l->rows; ++lr)
             {
-                std::vector<datum> kv(n.left_keys.size());
-                std::vector<bool> kn(n.left_keys.size());
+                kv.assign(n.left_keys.size(), datum{});
+                kn.assign(n.left_keys.size(), false);
                 bool any_null = false;
                 for (size_t k = 0; k < n.left_keys.size(); ++k)
                 {
@@ -2666,7 +2730,8 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                 bool matched = false;
                 if (!any_null)
                 {
-                    const auto it = table.find(encode_values(ktypes, kv, kn));
+                    encode_values_to(ktypes, kv, kn, key_buf);
+                    const auto it = table.find(key_buf);
                     if (it != table.end())
                     {
                         // The candidates in batches, for the rest of the ON clause.
@@ -2770,6 +2835,9 @@ stream merge_join_op(const merge_join_node& n, env& e, const row_ref* outer)
     {
         row_buffer build_rows;
         std::unordered_map<std::string, std::vector<size_t>> table;
+        std::vector<datum> kv;   // a row's key, its room kept from row to row
+        std::vector<bool> kn;
+        std::string key_buf;
         for (;;)
         {
             const batch* r = co_await right.next();
@@ -2781,8 +2849,8 @@ stream merge_join_op(const merge_join_node& n, env& e, const row_ref* outer)
                 SQL_TRY_EVAL(run_program(n.right_keys[k], r, r->rows, outer, e, rev[k]));
             for (uint16_t i = 0; i < r->rows; ++i)
             {
-                std::vector<datum> kv(n.right_keys.size());
-                std::vector<bool> kn(n.right_keys.size());
+                kv.assign(n.right_keys.size(), datum{});
+                kn.assign(n.right_keys.size(), false);
                 bool any_null = false;
                 for (size_t k = 0; k < n.right_keys.size(); ++k)
                 {
@@ -2794,7 +2862,10 @@ stream merge_join_op(const merge_join_node& n, env& e, const row_ref* outer)
                 }
                 build_rows.add(*r, i);
                 if (!any_null)
-                    table[encode_values(ktypes, kv, kn)].push_back(build_rows.rows.size() - 1);
+                {
+                    encode_values_to(ktypes, kv, kn, key_buf);
+                    table[key_buf].push_back(build_rows.rows.size() - 1);
+                }
             }
         }
         std::vector<bool> right_matched(build_rows.rows.size(), false);
@@ -2810,8 +2881,8 @@ stream merge_join_op(const merge_join_node& n, env& e, const row_ref* outer)
                 SQL_TRY_EVAL(run_program(n.left_keys[k], l, l->rows, outer, e, lev[k]));
             for (uint16_t lr = 0; lr < l->rows; ++lr)
             {
-                std::vector<datum> kv(n.left_keys.size());
-                std::vector<bool> kn(n.left_keys.size());
+                kv.assign(n.left_keys.size(), datum{});
+                kn.assign(n.left_keys.size(), false);
                 bool any_null = false;
                 for (size_t k = 0; k < n.left_keys.size(); ++k)
                 {
