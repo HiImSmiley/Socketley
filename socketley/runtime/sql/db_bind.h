@@ -409,6 +409,9 @@ enum class expression_kind : uint8_t { check, column_default, index_expression, 
 // it is a column of the table under it (pg_relation_is_updatable, information_schema's is_updatable).
 bool view_updatability(const std::shared_ptr<const relation_desc>& v, const bind_context& cx, std::vector<bool>& columns,
                        std::string* why = nullptr);
+// The tables and views a view's query names, not what those views read in turn: what Postgres records its _RETURN
+// rule as depending on, and pg_dump orders views by. Empty when it no longer binds.
+std::vector<oid> view_references(const relation_desc& v, const bind_context& cx);
 bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err,
                      expression_kind kind = expression_kind::check);

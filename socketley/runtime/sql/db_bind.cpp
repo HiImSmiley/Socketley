@@ -2689,6 +2689,42 @@ const schema_desc* find_schema(const bind_context& cx, std::string_view name)
     return cx.catalog->schema(name);
 }
 
+std::vector<oid> view_references(const relation_desc& v, const bind_context& cx)
+{
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    std::unique_ptr<query> q;
+    bind_error err;
+    if (!ast::parse(v.view_sql, stmts, pe) || stmts.size() != 1 || !db::bind(*stmts[0], cx, q, err))
+        return {};
+    std::set<oid> seen;
+    std::vector<oid> out;
+    const auto add = [&](oid id) {
+        if (seen.insert(id).second)
+            out.push_back(id);
+    };
+    const auto walk = [&](auto& self, const query& x) -> void {
+        for (const range_entry& e : x.rtable)
+            if (e.view)
+                add(e.view->id);
+            else if (e.t == range_entry::type::relation && e.rel)
+                add(e.rel->id);
+            else if (e.sub && e.t != range_entry::type::cte)
+                self(self, *e.sub);
+        for (const cte_entry& c : x.ctes)
+            if (c.q)
+                self(self, *c.q);
+        for (const query* s : x.sublinks)
+            self(self, *s);
+        if (x.set_left)
+            self(self, *x.set_left);
+        if (x.set_right)
+            self(self, *x.set_right);
+    };
+    walk(walk, *q);
+    return out;
+}
+
 bool other_temp_schema(const bind_context& cx, std::string_view name)
 {
     return name.starts_with("pg_temp_") && name != cx.temp_schema;

@@ -61,6 +61,8 @@ struct system_context
         expr_type;
     // Whether a view is automatically updatable, and which of its columns are (db_bind's view_updatability).
     std::function<bool(const std::shared_ptr<const relation_desc>& view, std::vector<bool>& columns)> view_updatable;
+    // The relations a view's query names (db_bind's view_references): its _RETURN rule's dependencies in pg_depend.
+    std::function<std::vector<oid>(const std::shared_ptr<const relation_desc>& view)> view_refs;
 };
 
 using system_row = std::vector<std::optional<std::string>>;

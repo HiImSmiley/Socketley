@@ -1877,6 +1877,13 @@ system_context db_session::system() const
             bcx.search_path.insert(bcx.search_path.begin(), sc->name);
         return view_updatability(v, bcx, columns);
     };
+    cx.view_refs = [this, cat](const std::shared_ptr<const relation_desc>& v) {
+        bind_context bcx = binding(*cat);
+        bcx.superuser = true;   // what the view reads, whoever reads pg_depend
+        if (const schema_desc* sc = cat->schema(v->schema))
+            bcx.search_path.insert(bcx.search_path.begin(), sc->name);
+        return view_references(*v, bcx);
+    };
     cx.cursors = [this] {
         std::vector<cursor_activity> out;
         for (const auto& [name, c] : m_cursors)
