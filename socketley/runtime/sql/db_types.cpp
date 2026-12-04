@@ -878,30 +878,6 @@ std::optional<std::string> enum_pending(type_oid t, std::string_view label)
     return std::nullopt;
 }
 
-bytes_view arena::copy(std::string_view s) { return own(std::string(s)); }
-
-bytes_view arena::own(std::string&& s)
-{
-    m_bytes += s.size();
-    m_strings.push_back(std::move(s));
-    const std::string& r = m_strings.back();
-    return bytes_view{r.data(), static_cast<uint32_t>(r.size())};
-}
-
-const numeric* arena::own(numeric&& n)
-{
-    m_numerics.push_back(std::move(n));
-    m_bytes += 32;
-    return &m_numerics.back();
-}
-
-void arena::clear()
-{
-    m_strings.clear();
-    m_numerics.clear();
-    m_bytes = 0;
-}
-
 bool zone_of(std::string_view name, zone& out) { return dt::load_zone(name, out); }
 
 // ── text ────────────────────────────────────────────────────────────────────
@@ -2543,7 +2519,15 @@ bool decode_row(std::span<const type_ref> types, std::string_view row, std::span
     const auto is_null = [&](size_t i) { return (static_cast<uint8_t>(row[bits_at + i / 8]) >> (i % 8)) & 1; };
     // The stored columns in order; a column added after the row was written reads as NULL here (its missing value is
     // the caller's).
-    std::vector<int> slot(types.size(), -1);
+    int inline_slot[64];
+    std::vector<int> heap_slot;
+    int* slot = inline_slot;
+    if (types.size() > std::size(inline_slot))
+    {
+        heap_slot.resize(types.size());
+        slot = heap_slot.data();
+    }
+    std::fill(slot, slot + types.size(), -1);
     for (size_t w = 0; w < want.size(); ++w)
         if (want[w] < types.size())
             slot[want[w]] = static_cast<int>(w);

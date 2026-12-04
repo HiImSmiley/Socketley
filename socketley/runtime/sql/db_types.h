@@ -5,6 +5,7 @@
 // runs what it resolved.  numeric's arithmetic lives in db_numeric.h.
 #include <array>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <memory>
@@ -12,9 +13,11 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "db_numeric.h"
+#include "../../shared/util/arena.h"
 #include "../../shared/sql/pg_inet.h"
 
 namespace socketley::sql::db
@@ -154,7 +157,8 @@ union datum
 };
 static_assert(sizeof(datum) == 16);
 
-// What a batch's values point at while it lives: copied strings and the numerics computed for it.
+// What a batch's values point at while it lives: copied strings and the numerics computed for it, bumped into
+// blocks that clear() keeps for the next batch.
 class arena
 {
 public:
@@ -162,17 +166,64 @@ public:
     arena() = default;
     arena(const arena&) = delete;
     arena& operator=(const arena&) = delete;
-    arena(arena&&) = default;
-    arena& operator=(arena&&) = default;
-    bytes_view copy(std::string_view s);
-    bytes_view own(std::string&& s);
-    const numeric* own(numeric&& n);
-    void clear();
+    arena(arena&& o) noexcept
+        : m_mem(std::move(o.m_mem)), m_numerics(std::move(o.m_numerics)), m_bytes(std::exchange(o.m_bytes, 0))
+    {
+    }
+    arena& operator=(arena&& o) noexcept
+    {
+        if (this != &o)
+        {
+            clear();
+            m_mem = std::move(o.m_mem);
+            m_numerics = std::move(o.m_numerics);
+            m_bytes = std::exchange(o.m_bytes, 0);
+        }
+        return *this;
+    }
+    ~arena() { drop_numerics(); }
+
+    bytes_view copy(std::string_view s)
+    {
+        m_bytes += s.size();
+        if (s.empty())
+            return bytes_view{"", 0};
+        char* p = static_cast<char*>(m_mem.alloc(s.size(), 1));
+        std::memcpy(p, s.data(), s.size());
+        return bytes_view{p, static_cast<uint32_t>(s.size())};
+    }
+    bytes_view own(std::string&& s) { return copy(s); }
+    // `n` bytes to write a value into, which then lives as a copied one does.
+    char* reserve(size_t n)
+    {
+        m_bytes += n;
+        return static_cast<char*>(m_mem.alloc(n ? n : 1, 1));
+    }
+    const numeric* own(numeric&& n)
+    {
+        m_bytes += 32;
+        numeric* p = new (m_mem.alloc(sizeof(numeric), alignof(numeric))) numeric(std::move(n));
+        m_numerics.push_back(p);
+        return p;
+    }
+    void clear()
+    {
+        drop_numerics();
+        m_mem.reset();
+        m_bytes = 0;
+    }
     size_t bytes() const { return m_bytes; }
 
 private:
-    std::deque<std::string> m_strings;
-    std::deque<numeric> m_numerics;
+    void drop_numerics()
+    {
+        for (numeric* p : m_numerics)
+            p->~numeric();
+        m_numerics.clear();
+    }
+
+    socketley::arena m_mem{1u << 10, 64u << 10};
+    std::vector<numeric*> m_numerics;   // run down at clear(), as a numeric holds its digits on the heap
     size_t m_bytes{0};
 };
 
