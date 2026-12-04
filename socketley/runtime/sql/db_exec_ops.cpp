@@ -1831,6 +1831,12 @@ void keep_state(const type_ref& t, agg_state& s, const datum& v, bool null)
     s.null = null;
     if (null)
         return;
+    // count's, sum's and avg's usual states are held in the datum itself: no look at the type per row.
+    if (t.oid == types::int8 || t.oid == types::int4 || t.oid == types::float8 || t.oid == types::bool_)
+    {
+        s.v = v;
+        return;
+    }
     const type_info* i = type_of(t.oid);
     const phys rep = i ? i->rep : phys::bytes;
     if (rep == phys::bytes)
