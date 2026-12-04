@@ -1054,6 +1054,7 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
         std::vector<datum> worst;
         std::vector<bool> worst_n;
         arena worst_a;
+        size_t peak = 0;
         int64_t limit = -1;
         if (n.count)
         {
@@ -1097,6 +1098,7 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
                     keys.kn.push_back(kb.kn[r]);
                 }
             }
+            peak = std::max(peak, held(buf, keys));
             if (limit > 0 && buf.rows.size() >= 2 * static_cast<size_t>(limit) + batch_rows)
                 keep_first(n, in->cols, static_cast<size_t>(limit), buf, keys, worst, worst_n, worst_a);
             // Past work_mem the rows so far go to a sorted run of the spill file (a top-n keeps only its first rows).
@@ -1109,6 +1111,9 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
             }
         }
         shape(out, n.out);
+        n.used = !runs.empty() ? sort_node::method::external_merge
+                 : worst.empty() ? sort_node::method::quicksort : sort_node::method::top_n;
+        n.space_kb = (!runs.empty() ? file->size() + 1023 : peak + 1023) / 1024;
         if (runs.empty())
         {
             std::vector<size_t> order(buf.rows.size());
@@ -1116,9 +1121,12 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
             const auto less = [&](size_t x, size_t y) { return compare_keys(n.keys, keys.k[x], keys.kn[x], keys.k[y], keys.kn[y]) < 0; };
             if (limit >= 0 && static_cast<size_t>(limit) < order.size())
             {
-                std::partial_sort(order.begin(), order.begin() + limit, order.end(), less);
+                // Earlier rows win ties at the cut, as keep_first lets them win.
+                std::partial_sort(order.begin(), order.begin() + limit, order.end(), [&](size_t x, size_t y) {
+                    const int c = compare_keys(n.keys, keys.k[x], keys.kn[x], keys.k[y], keys.kn[y]);
+                    return c < 0 || (c == 0 && x < y);
+                });
                 order.resize(static_cast<size_t>(limit));
-                std::stable_sort(order.begin(), order.end(), less);
             }
             else
                 std::stable_sort(order.begin(), order.end(), less);

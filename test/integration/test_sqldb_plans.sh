@@ -11,6 +11,8 @@
 #     the point join not reaching orders through the new index once there is one, and the join of every customer
 #     probing that index 7,500 times where one hash of orders reads it once (the probe costed past its filter)
 #   * W8: GROUP BY planned as a sort of 200,000 rows where a hash aggregate is due, ORDER BY ... LIMIT as a full sort
+#   * a top-n that holds every row of its input (EXPLAIN ANALYZE's Sort Method not top-N heapsort, or megabytes), or
+#     answers other rows or another order than Postgres at ties, NULLs, DESC, LIMIT 0/NULL/past the rows or $1
 #   * W4: NewOrder's `i_id IN (...)`, `(s_w_id, s_i_id) IN ((..), ..) FOR UPDATE` and a driver's `= ANY ($1)` planned
 #     as a scan of the whole table where one probe of the key per item is due (Postgres' ScalarArrayOp index scan);
 #     a list's repeats or NULLs giving a row twice or a row for NULL, a reverse ORDER BY over it sorting again
@@ -141,6 +143,51 @@ for k in w5_point w6_range w6_order_limit w7_join2 w7_join3 w7_join2_point w8_gr
          w4_item_in w4_item_any w4_stock_row_in w4_stock_row_in_swapped w4_stock_in_eq w4_item_in_desc w4_accounts_bid_in; do
     same_rows "$k" "${Q[$k]}"
 done
+
+# ORDER BY ... LIMIT as a top-n: EXPLAIN ANALYZE names the method as Postgres does, and a top-n of 10 rows over
+# 200,000 holds little, where a sort holding every row needs megabytes (quicksort in memory, or runs on disk).
+method() {   # method <query>: its Sort Method line, the memory as a number
+    run "$P" -At -c "SET work_mem = '${WM:-4MB}'" -c "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $1" |
+        sed -n 's/^ *Sort Method: \(.*\)  \(Memory\|Disk\): \([0-9]*\)kB$/\1 \2 \3/p' | head -1
+}
+m=$(method "${Q[w8_order_limit]}")
+ok "$(echo "$m" | awk '{$NF = ($NF < 1024 ? "small" : $NF "kB"); print}')" "top-N heapsort Memory small" \
+    "w8_order_limit: EXPLAIN ANALYZE says top-N heapsort in under 1 MB ($m)"
+m=$(method "SELECT * FROM w8 WHERE g10 = 3 ORDER BY v LIMIT 5")
+ok "$(echo "$m" | awk '{print $1, $2}')" "top-N heapsort" "a top-n over a scan with a filter is bounded too ($m)"
+m=$(method "SELECT * FROM w8 WHERE id <= 300 ORDER BY v")
+ok "$(echo "$m" | awk '{print $1, $2}')" "quicksort Memory" "a sort of 300 rows: quicksort in memory ($m)"
+m=$(WM=64kB method "SELECT * FROM w8 ORDER BY v")
+ok "$(echo "$m" | awk '{print $1, $2, $3}')" "external merge Disk" "a sort past work_mem: external merge on disk ($m)"
+j=$(run "$P" -At -c "EXPLAIN (ANALYZE, COSTS OFF, FORMAT JSON) ${Q[w8_order_limit]}" | tr -d '\n' | sed 's/"[[:space:]]*:[[:space:]]*/":/g; s/,[[:space:]]*"/,"/g')
+ok "$(echo "$j" | grep -o '"Sort Method":"[^"]*","Sort Space Used":[0-9]*,"Sort Space Type":"[A-Za-z]*"' |
+      sed 's/Used":[0-9]*/Used":N/')" '"Sort Method":"top-N heapsort","Sort Space Used":N,"Sort Space Type":"Memory"' \
+    "EXPLAIN (ANALYZE, FORMAT JSON) has the top-n's Sort Method, Space Used and Space Type"
+
+# A top-n's rows in their order against Postgres': ties at the cut, NULLs either end, DESC, LIMIT 0, NULL, past the
+# rows, and a parameter.  Only the sort keys are compared where ties could take either row.
+TN="CREATE TABLE tn (g int PRIMARY KEY, v int); INSERT INTO tn SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE (g * 37) % 1001 END FROM generate_series(1, 50000) g; ANALYZE tn;"
+run "$P" -c "$TN" >/dev/null
+run "$PGP" -c "$TN" >/dev/null
+same_order() {   # same_order <name> <query>: both sides' rows in the order given
+    local a b n
+    a=$(run "$P" -At -c "$2" | md5sum | cut -c1-12)
+    b=$(run "$PGP" -At -c "SET max_parallel_workers_per_gather = 0" -c "$2" | md5sum | cut -c1-12)
+    n=$(run "$PGP" -At -c "$2" | wc -l)
+    ok "$a" "$b" "$1: its $n rows in Postgres' order"
+}
+same_order topn_ties "SELECT g10 FROM w8 ORDER BY g10 LIMIT 25000"
+same_order topn_ties_desc "SELECT g10k FROM w8 ORDER BY g10k DESC LIMIT 777"
+same_order topn_nulls_last "SELECT v FROM tn ORDER BY v LIMIT 20"
+same_order topn_nulls_first "SELECT v FROM tn ORDER BY v NULLS FIRST LIMIT 7500"
+same_order topn_desc_nulls "SELECT v FROM tn ORDER BY v DESC LIMIT 7200"
+same_order topn_desc_nulls_last "SELECT v, g FROM tn ORDER BY v DESC NULLS LAST, g LIMIT 50"
+same_order topn_two_keys "SELECT g, v FROM tn ORDER BY v, g DESC LIMIT 300"
+same_order topn_limit_0 "SELECT g FROM tn ORDER BY v LIMIT 0"
+same_order topn_limit_null "SELECT g FROM tn ORDER BY v, g LIMIT NULL"
+same_order topn_past_rows "SELECT g FROM tn ORDER BY v, g LIMIT 100000"
+same_order topn_filter "SELECT g, v FROM tn WHERE g % 3 = 1 ORDER BY v DESC NULLS LAST, g LIMIT 40"
+same_order topn_param "PREPARE p(bigint) AS SELECT g, v FROM tn ORDER BY v, g LIMIT \$1; EXECUTE p(33); EXECUTE p(0); EXECUTE p(70000)"
 
 # W7 with its index on the join key: a point join reaches orders through it, a join of every customer still hashes.
 run "$P" -c "CREATE INDEX w7_o_cust ON w7_orders (o_custkey)" -c "ANALYZE w7_orders" >/dev/null

@@ -3711,6 +3711,16 @@ std::string name_of(const node& n)
 // A node's costs and what its run did, as the line after its name gives them.
 std::string measures(const node& n, const explain_options& eo);
 
+const char* sort_method_name(sort_node::method m)
+{
+    switch (m)
+    {
+    case sort_node::method::top_n: return "top-N heapsort";
+    case sort_node::method::external_merge: return "external merge";
+    default: return "quicksort";
+    }
+}
+
 void explain_node(const node& n, int depth, const explain_options& eo, std::string& out)
 {
     // A projection over a child is shown as Postgres folds it: into the child.
@@ -3735,6 +3745,14 @@ void explain_node(const node& n, int depth, const explain_options& eo, std::stri
             out += pad + buf + "\n";
         }
     }
+    if (eo.analyze && n.loops)
+        if (const auto* s = dynamic_cast<const sort_node*>(&n); s && s->used != sort_node::method::none)
+        {
+            std::snprintf(buf, sizeof buf, "Sort Method: %s  %s: %llukB", sort_method_name(s->used),
+                          s->used == sort_node::method::external_merge ? "Disk" : "Memory",
+                          static_cast<unsigned long long>(s->space_kb));
+            out += pad + buf + "\n";
+        }
     for (size_t i = 0; i < n.children.size(); ++i)
     {
         // Postgres shows the hash a hash join builds as a Hash node over its inner side.
@@ -3989,6 +4007,13 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
                       fixed(n.loops ? static_cast<double>(n.removed) / static_cast<double>(n.loops) : 0, 0), ex_field::kind::number);
         }
     }
+    if (eo.analyze && n.loops)
+        if (const auto* s = dynamic_cast<const sort_node*>(&n); s && s->used != sort_node::method::none)
+        {
+            o.add("Sort Method", sort_method_name(s->used));
+            o.add("Sort Space Used", std::to_string(s->space_kb), ex_field::kind::number);
+            o.add("Sort Space Type", s->used == sort_node::method::external_merge ? "Disk" : "Memory");
+        }
     if (!n.children.empty())
     {
         ex_field f;

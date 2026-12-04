@@ -335,6 +335,10 @@ struct sort_node final : node
 {
     std::vector<sort_key> keys;
     std::optional<program> count;         // top_n
+    // EXPLAIN ANALYZE's "Sort Method" of the last run: a top-n that dropped rows, all rows in memory, or spilled runs
+    enum class method : uint8_t { none, top_n, quicksort, external_merge };
+    mutable method used{method::none};
+    mutable uint64_t space_kb{0};         // the most it held in memory, or what it wrote to disk
     explicit sort_node(node_kind k) : node(k) {}
 };
 
