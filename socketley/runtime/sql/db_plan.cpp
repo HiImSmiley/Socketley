@@ -248,6 +248,33 @@ bool integer_family(type_oid t)
     return t == types::int2 || t == types::int4 || t == types::int8 || t == types::oid;
 }
 
+// text and varchar: the same bytes in a key and the same order (bpchar's trailing blanks set it apart).
+bool text_family(type_oid t)
+{
+    return t == types::text || t == types::varchar;
+}
+
+// A value the key of column `col` may be built from: the same type, or two integers or two of text and varchar
+// (db_keys writes them alike).
+bool key_compatible(type_oid value, type_oid col)
+{
+    return value == col || (integer_family(value) && integer_family(col)) || (text_family(value) && text_family(col));
+}
+
+// The column under a relabel between text and varchar (varchar_col = 'x' binds as (varchar_col)::text = 'x'), as
+// Postgres' binary-coercible RelabelType leaves an index usable; else `e` itself.
+const bound::expr& under_relabel(const bound::expr& e)
+{
+    if (e.k != bound::kind::cast)
+        return e;
+    const auto& c = static_cast<const bound::cast&>(e);
+    // Only to text without a typmod: a cast to varchar(n) may cut the value.
+    if (c.domain || !c.arg || c.arg->k != bound::kind::column || c.type.oid != types::text || c.type.typmod >= 0 ||
+        !text_family(c.arg->type.oid))
+        return e;
+    return *c.arg;
+}
+
 // `col op value` with a bare column of `rte` on one side and nothing of `rte` on the other: the column, the operator
 // as seen from the column, the other side.
 struct key_pred
@@ -269,7 +296,7 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out, std::span<co
         return false;
     for (size_t side = 0; side < 2; ++side)
     {
-        const bound::expr& col = *c.args[side];
+        const bound::expr& col = under_relabel(*c.args[side]);
         const bound::expr& other = *c.args[1 - side];
         uint16_t attno = 0;
         if (col.k == bound::kind::column)
@@ -290,8 +317,7 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out, std::span<co
         rtes_of(other, used, opaque);
         if (used.count(rte) || opaque)
             continue;
-        // The value's key must order as the column's: the same type, or two integers (db_keys writes them alike).
-        if (other.type.oid != col.type.oid && !(integer_family(other.type.oid) && integer_family(col.type.oid)))
+        if (!key_compatible(other.type.oid, col.type.oid))
             continue;
         out.attno = attno;
         out.value = &other;
@@ -472,13 +498,10 @@ bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
     if (c.args.size() != 2 || (c.op != "~" && c.op != "~~") || c.args[1]->k != bound::kind::constant)
         return false;
     const auto& pat = static_cast<const bound::constant&>(*c.args[1]);
-    if (pat.null || (pat.type.oid != types::text && pat.type.oid != types::varchar))
+    if (pat.null || !text_family(pat.type.oid))
         return false;
-    const bound::expr* col = c.args[0].get();
-    if (col->k == bound::kind::cast && !static_cast<const bound::cast&>(*col).how &&
-        !static_cast<const bound::cast&>(*col).domain)
-        col = static_cast<const bound::cast&>(*col).arg.get();
-    if (col->k != bound::kind::column || (col->type.oid != types::text && col->type.oid != types::varchar))
+    const bound::expr* col = &under_relabel(*c.args[0]);
+    if (col->k != bound::kind::column || !text_family(col->type.oid))
         return false;
     const auto& cc = static_cast<const bound::column&>(*col);
     if (cc.levels_up != 0 || cc.rte != rte)
@@ -1574,12 +1597,6 @@ double planner::estimate(const query& q, uint16_t rte) const
     return default_rows;
 }
 
-// A value the key of column `col` may be built from: the same type, or two integers (db_keys writes them alike).
-bool key_compatible(type_oid value, type_oid col)
-{
-    return value == col || (integer_family(value) && integer_family(col));
-}
-
 // Whether `e` reads nothing of range entry `rte` and no sublink.
 bool free_of(const bound::expr& e, uint16_t rte)
 {
@@ -1601,7 +1618,8 @@ struct list_pred
 
 bool as_list_pred(const bound::expr& e, uint16_t rte, list_pred& out)
 {
-    const auto bare = [&](const bound::expr& x) -> const bound::column* {
+    const auto bare = [&](const bound::expr& y) -> const bound::column* {
+        const bound::expr& x = under_relabel(y);
         if (x.k != bound::kind::column)
             return nullptr;
         const auto& c = static_cast<const bound::column&>(x);

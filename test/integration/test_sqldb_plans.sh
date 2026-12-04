@@ -25,6 +25,8 @@
 #   * `s ~ '^abc'` and `s LIKE 'abc%'` read as a scan of the whole table where the index's range [abc, abd) is due;
 #     a prefix taken too long (a quantified last letter, an alternative at the top, an escape, a multibyte letter)
 #     losing rows, a bound that is not UTF-8, or a pattern that does not compile answering no error over that range
+#   * a varchar column compared with text (W4's c_last = $3, bound as (c_last)::text) read through the primary key
+#     with a filter over the district's 3,000 customers where the name's index gives the rows in c_first's order
 #   * ANALYZE counting only committed rows: the schema's own query string analyzed 0 rows, and W7 planned as without
 #     statistics until autovacuum's turn; pg_stats missing, or showing a table's values to a role without SELECT
 set -uo pipefail
@@ -309,6 +311,19 @@ for q in "s ~ '^k0042'" "s ~ '^k004[2-3]'" "s ~ '^k0042?'" "s ~ '^k00421*-'" "s 
          "v ~ '^é12'" "v ~ '^é'" "v ~ '^éé*'" "v LIKE 'é29%'" "v LIKE 'x\\_1%'" "v LIKE 'x_1%'" "v ~ '^x_1'"; do
     same_rows "rx where $q" "SELECT id FROM rx WHERE $q"
 done
+plan rx_varchar_eq "SELECT id FROM rx WHERE v = 'é12'" '^Index Scan using rx_v' '!Seq Scan|Filter'
+plan rx_varchar_in "SELECT id FROM rx WHERE v IN ('é12', 'x_3')" 'using rx_v' '!Seq Scan'
+same_rows "rx where v = text" "SELECT id FROM rx WHERE v = 'é12'::text"
+same_rows "rx where v in" "SELECT id FROM rx WHERE v IN ('é12', 'x_3', NULL)"
+RC="CREATE TABLE rc (w int, d int, id int, last varchar(16), first varchar(16), PRIMARY KEY (w, d, id));
+INSERT INTO rc SELECT w, d, i, 'l' || (i % 100), 'f' || lpad(((i * 7919) % 3000)::text, 4, '0')
+  FROM generate_series(1, 2) w, generate_series(1, 10) d, generate_series(1, 3000) i;
+CREATE INDEX rc_name ON rc (w, d, last, first); ANALYZE rc;"
+run "$P" -c "$RC" >/dev/null
+run "$PGP" -c "$RC" >/dev/null
+plan w4_customer_by_name "SELECT id FROM rc WHERE w = 2 AND d = 5 AND last = 'l42' ORDER BY first" \
+    '^Index Scan using rc_name' 'last\)::text = .l42' '!Sort|Seq Scan|Filter'
+same_order w4_customer_by_name "SELECT id, first FROM rc WHERE w = 2 AND d = 5 AND last = 'l42' ORDER BY first"
 a=$(run "$P" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*')
 ok "$a" "$(run "$PGP" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*')" \
     "a pattern that does not compile keeps its error ($a)"
