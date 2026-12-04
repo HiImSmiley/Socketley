@@ -174,6 +174,11 @@ void page_builder::copy(const page_view& from, page_no number)
     compact();
 }
 
+void page_builder::set_number(page_no p)
+{
+    put32(8, p);
+}
+
 void page_builder::set_link(page_no p)
 {
     put32(12, p);

@@ -108,6 +108,14 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
 {
     if (m_gone && *m_gone)
         return step::error;
+    if (m_load && !m_store)
+    {
+        auto p = m_txn.lock();
+        if (!p)
+            return step::error;
+        if (const step st = p->load_cursor(*this); st != step::row)
+            return st;
+    }
     for (;;)
     {
         if (!m_have && !m_store_end && m_store)
@@ -164,6 +172,13 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
 
 void txn_cursor::when_ready(std::function<void()> ready)
 {
+    if (m_load && !m_store)
+    {
+        auto p = m_txn.lock();
+        if (!p || p->load_ready(m_load, ready))
+            ready();
+        return;
+    }
     if (m_store)
         m_store->when_ready(std::move(ready));
 }
@@ -198,6 +213,7 @@ db_error txn::fail(std::string sqlstate, std::string message)
 void txn::abort_level()
 {
     statement_view(false);
+    drop_loads(depth());
     layer& top = m_layers.back();
     set_bytes(m_bytes - top.bytes);
     top.rows.clear();
@@ -308,6 +324,8 @@ bool txn::created_here(tree_id t) const
 
 bool txn::changed(tree_id t) const
 {
+    if (m_loads.count(t))
+        return true;
     for (const layer& l : m_layers)
         if (l.rows.count(t))
             return true;
@@ -349,6 +367,22 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
             return step::end;
         row = **o;
         return step::row;
+    }
+    // A loaded tree's base is its load, as the table was empty under this transaction's lock.
+    if (const auto l = m_loads.find(t); l != m_loads.end())
+    {
+        if (!load_ready(t, ready))
+            return step::wait;
+        if (!l->second.failed.empty())
+        {
+            m_read_error = err_of(l->second.dup ? "23505" : "XX000", l->second.failed);
+            return step::error;
+        }
+        row_view rv;
+        const step st = m_mgr.m_store.get_at(l->second.load->root(), key, rv, std::move(ready));
+        if (st == step::row)
+            row.assign(rv.bytes);
+        return st;
     }
     if (!m_snap.valid())
         take_snapshot();
@@ -395,6 +429,12 @@ std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool rev
         // A snapshot ended from outside is not taken again: the scan says what ended it.
         if (m_fatal)
             c->m_gone = std::make_shared<const bool>(true);
+        else if (m_loads.count(t))
+        {
+            c->m_txn = weak_from_this();
+            c->m_load = t;
+            c->m_from.assign(from);
+        }
         else
         {
             if (!m_snap.valid())
@@ -497,6 +537,14 @@ void txn::lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wai
             out.row = **o;
         return done(std::move(out));
     }
+    // So is a row of a tree it loads, which no one else writes.
+    if (m_loads.count(t))
+        return read_own(t, std::string(key), [done](step s, std::string row) {
+            lock_outcome o;
+            o.k = s == step::row ? lock_outcome::kind::ok : lock_outcome::kind::gone;
+            o.row = std::move(row);
+            done(std::move(o));
+        });
     std::weak_ptr<txn> self = weak_from_this();
     std::string k(key);
     auto shared = std::make_shared<std::function<void(lock_outcome)>>(std::move(done));
@@ -667,10 +715,30 @@ void txn::lock_advisory(uint32_t form, std::string_view key, advisory_mode mode,
 }
 
 void txn::insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe,
-                 bool fresh)
+                 bool fresh, const load_hint* hint)
 {
     if (db_error e = writable())
         return done(std::move(e));
+    // A key past the load's last goes into it; any other is written over it.
+    if (const auto l = m_loads.find(t); l != m_loads.end())
+    {
+        if (!probe && takes_load(l->second) && l->second.load->kind() == bulk_load::order::ascending &&
+            key > l->second.load->last() && key.size() <= max_key)
+        {
+            l->second.load->add(key, &row);
+            return after_load(std::move(done));
+        }
+        l->second.open = false;
+        return insert_over_load(t, std::move(key), std::move(row), std::move(done), probe);
+    }
+    if (hint && !probe && wants_load(t, *hint))
+    {
+        std::weak_ptr<txn> self = weak_from_this();
+        return try_load(t, *hint, [self, t, key = std::move(key), row = std::move(row), done = std::move(done), fresh]() mutable {
+            if (auto p = self.lock())
+                p->insert(t, std::move(key), std::move(row), std::move(done), false, fresh);
+        });
+    }
     // A key no one else can have (a new row id) needs no lock and no look for a committed row, as Postgres takes no
     // lock on an inserted tuple.
     if (fresh)
@@ -832,6 +900,15 @@ db_error txn::put(tree_id t, std::string_view key, std::string row)
     if (db_error e = writable())
         return e;
     m_schema_written = m_schema_written || t == catalog_tree;
+    if (const auto l = m_loads.find(t); l != m_loads.end())
+    {
+        if (takes_load(l->second) && l->second.load->kind() == bulk_load::order::any && key.size() <= max_key)
+        {
+            l->second.load->add(key, &row);
+            return {};
+        }
+        l->second.open = false;
+    }
     return write(t, key, std::move(row));
 }
 
@@ -840,6 +917,15 @@ db_error txn::erase(tree_id t, std::string_view key)
     if (db_error e = writable())
         return e;
     m_schema_written = m_schema_written || t == catalog_tree;
+    if (const auto l = m_loads.find(t); l != m_loads.end())
+    {
+        if (takes_load(l->second) && l->second.load->kind() == bulk_load::order::any)
+        {
+            l->second.load->add(key, nullptr);
+            return {};
+        }
+        l->second.open = false;
+    }
     return write(t, key, std::nullopt);
 }
 
@@ -897,6 +983,9 @@ db_error txn::release(std::string_view name)
             below.deferred.push_back(std::move(c));
     }
     m_layers.resize(i);
+    for (auto& [t, l] : m_loads)
+        if (l.level >= i)
+            l.level = static_cast<uint32_t>(i - 1);
     m_mgr.m_locks.relevel(m_session, static_cast<uint32_t>(i), static_cast<uint32_t>(i - 1));
     return {};
 }
@@ -916,6 +1005,7 @@ db_error txn::rollback_to(std::string_view name)
     for (size_t k = i; k < m_layers.size(); ++k)
         set_bytes(m_bytes - m_layers[k].bytes);
     statement_view(false);
+    drop_loads(static_cast<uint32_t>(i));
     m_layers.resize(i + 1);
     m_layers[i].rows.clear();
     m_layers[i].created.clear();
@@ -1132,6 +1222,9 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state != state::active)
         return done(usable(), 0);
+    if (!m_loads.empty() && !m_loads_ready)
+        return seal_loads(std::move(done));
+    m_loads_ready = false;
     db::commit c;
     c.txid = m_id;
     c.statistics_only = !m_schema_written;
@@ -1167,6 +1260,25 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             c.changes.push_back(change{t, std::move(node.key()), std::move(node.mapped())});
         }
     }
+    // The loads, sealed and synced by now; one of a tree dropped again gives its pages back as it goes.
+    std::vector<std::shared_ptr<bulk_load>> kept;
+    for (auto& [t, l] : m_loads)
+    {
+        if (in(dropped_trees, t))
+            continue;
+        c.loaded.push_back(loaded_tree{t, l.load->root(), l.load->pages(), l.load->id()});
+        kept.push_back(l.load);
+    }
+    m_loads.clear();
+    // A load's rows and a catalog change are not pending ones: a waiter for its locks reads the published state.
+    const bool late_locks = !c.loaded.empty() ||
+                            std::any_of(c.changes.begin(), c.changes.end(), [](const change& x) { return x.tree == catalog_tree; });
+    for (const loaded_tree& l : c.loaded)
+        if (m_mgr.m_gone.count(l.tree))
+        {
+            rollback();
+            return done(err_of("40001", "could not serialize access: a table this transaction changed has been dropped"), 0);
+        }
     // A change of a tree an earlier commit dropped would reach the log and break the store; this commit fails alone.
     for (const change& x : c.changes)
         if (m_mgr.m_gone.count(x.tree))
@@ -1181,7 +1293,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     drop_snapshot();
     lock_manager& locks = m_mgr.m_locks;
     const uint64_t session = m_session;
-    if (c.changes.empty() && c.created.empty() && c.dropped.empty())
+    if (c.changes.empty() && c.created.empty() && c.dropped.empty() && c.loaded.empty())
     {
         m_state = state::committed;
         locks.release_transaction(session);
@@ -1200,7 +1312,11 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     std::vector<db::commit> one;
     one.push_back(std::move(c));
     auto early = std::make_shared<bool>(false);
-    m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done, early](bool ok, std::vector<uint64_t> ts) {
+    m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done, early, kept](bool ok, std::vector<uint64_t> ts) {
+        // A load its commit carries keeps its pages; one whose commit failed gives them back.
+        if (ok)
+            for (const auto& l : kept)
+                l->keep();
         if (auto p = self.lock())
             p->m_state = ok ? state::committed : state::rolled_back;
         if (!*early)
@@ -1213,7 +1329,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     });
     // In the log now (early lock release): a waiter reads these rows as pending, and its own answer, coming after
     // this bundle in the log, waits for the disk as this one's does.  The answer here still waits for the disk.
-    if (auto p = self.lock(); p && p->m_state == state::committing && m_mgr.m_store.pending_at_log())
+    if (auto p = self.lock(); p && !late_locks && p->m_state == state::committing && m_mgr.m_store.pending_at_log())
     {
         *early = true;
         locks.release_transaction(session);
@@ -1250,6 +1366,7 @@ void txn::rollback()
 {
     if (finished() || m_state == state::committing)
         return;
+    m_loads.clear();
     m_layers.clear();
     m_layers.emplace_back();
     set_bytes(0);
@@ -1268,11 +1385,400 @@ void txn::end_snapshot()
     // A statement waiting for a lock hears it now; then, as at any error, the changes and locks go.
     m_mgr.m_locks.cancel(m_session);
     m_state = state::aborted;
+    m_loads.clear();
     while (m_layers.size() > 1)
         m_layers.pop_back();
     m_layers[0] = layer{};
     set_bytes(0);
     m_mgr.m_locks.release_transaction(m_session);
+}
+
+// ── loads (db_bulk.h) ───────────────────────────────────────────────────────
+
+bool txn::load_ready(tree_id t, std::function<void()> then)
+{
+    const auto it = m_loads.find(t);
+    if (it == m_loads.end())
+        return true;
+    loaded& l = it->second;
+    if (l.load->sealed() || !l.failed.empty())
+        return true;
+    l.open = false;
+    if (!l.sealing)
+    {
+        l.sealing = true;
+        std::weak_ptr<txn> self = weak_from_this();
+        std::weak_ptr<bulk_load> wl = l.load;
+        auto sync = std::make_shared<bool>(true);
+        l.load->seal([self, t, wl, sync](std::string why, std::optional<bulk_load::duplicate> dup) {
+            auto p = self.lock();
+            auto load = wl.lock();
+            if (!p || !load)
+                return;
+            const auto at = p->m_loads.find(t);
+            if (at == p->m_loads.end() || at->second.load != load)
+                return;
+            loaded& x = at->second;
+            x.sealing = false;
+            if (dup)
+            {
+                x.dup = std::move(dup);
+                x.failed = "duplicate key value violates unique constraint";
+            }
+            else if (!why.empty())
+                x.failed = std::move(why);
+            if (*sync)
+                return;
+            for (auto& w : std::exchange(x.waiting, {}))
+                w();
+        });
+        *sync = false;
+        if (l.load->sealed() || !l.failed.empty())
+            return true;
+    }
+    if (then)
+        l.waiting.push_back(std::move(then));
+    return false;
+}
+
+step txn::load_cursor(txn_cursor& c)
+{
+    const auto it = m_loads.find(c.m_load);
+    if (it == m_loads.end())
+        return step::error;
+    if (!load_ready(c.m_load, {}))
+        return step::wait;
+    if (!it->second.failed.empty())
+    {
+        m_read_error = err_of(it->second.dup ? "23505" : "XX000", it->second.failed);
+        return step::error;
+    }
+    c.m_store = m_mgr.m_store.scan_at(it->second.load->root(), c.m_from, c.m_reverse);
+    return c.m_store ? step::row : step::error;
+}
+
+void txn::drop_loads(uint32_t from_level)
+{
+    std::erase_if(m_loads, [from_level](const auto& l) { return l.second.level >= from_level; });
+}
+
+bool txn::wants_load(tree_id t, const load_hint& hint) const
+{
+    if (m_stmt_view || m_mgr.mirror() || dropped(t))
+        return false;
+    const auto& top = m_layers.back().rows;
+    const auto rows = top.find(t);
+    const size_t n = rows == top.end() ? 0 : rows->second.size();
+    if (n < load_after)
+        return false;
+    if (const auto r = m_load_refused.find(t); r != m_load_refused.end() && n < 2 * r->second)
+        return false;
+    return hint.copy || created_here(t);
+}
+
+void txn::try_load(tree_id t, load_hint hint, std::function<void()> then)
+{
+    auto trees = std::make_shared<std::vector<tree_id>>();
+    trees->push_back(t);
+    for (const tree_id x : hint.indexes)
+        trees->push_back(x);
+    const auto refuse = [this, t, &then] {
+        const auto& top = m_layers.back().rows;
+        const auto rows = top.find(t);
+        m_load_refused[t] = rows == top.end() ? load_after : rows->second.size();
+        then();
+    };
+    // Every own row of the trees is in the newest layer, which the loads then belong to; no key is too long for one.
+    for (const tree_id x : *trees)
+    {
+        if (m_loads.count(x) || dropped(x))
+            return refuse();
+        for (size_t k = 0; k + 1 < m_layers.size(); ++k)
+            if (m_layers[k].rows.count(x))
+                return refuse();
+        if (const auto r = m_layers.back().rows.find(x); r != m_layers.back().rows.end())
+            for (const auto& [k, v] : r->second)
+                if (k.size() > max_key)
+                    return refuse();
+    }
+    // A table made here is this transaction's alone, its indexes too.
+    if (created_here(t))
+    {
+        for (const tree_id x : *trees)
+            if (!created_here(x))
+                return refuse();
+        start_loads(*trees);
+        return then();
+    }
+    // Another table must be empty, and stay so: a lock that lets readers in and no other writer, taken only if no
+    // writer holds the table now, so a load never waits.  Empty before the lock and again under it.
+    std::weak_ptr<txn> self = weak_from_this();
+    empty_trees(trees, 0, [self, t, trees, then](bool empty) {
+        auto p = self.lock();
+        if (!p)
+            return;
+        const auto no = [&] {
+            const auto& top = p->m_layers.back().rows;
+            const auto rows = top.find(t);
+            p->m_load_refused[t] = rows == top.end() ? load_after : rows->second.size();
+            then();
+        };
+        if (!empty || p->m_state != state::active)
+            return no();
+        const lock_status st = p->m_mgr.m_locks.acquire(
+            p->request(lock_kind::table, t, {}, static_cast<uint8_t>(table_mode::share_row_exclusive), lock_wait::nowait),
+            [](lock_status) {});
+        if (st != lock_status::granted)
+            return no();
+        p->empty_trees(trees, 0, [self, trees, then, t](bool still) {
+            auto q = self.lock();
+            if (!q)
+                return;
+            if (!still || q->m_state != state::active)
+            {
+                const auto& top = q->m_layers.back().rows;
+                const auto rows = top.find(t);
+                q->m_load_refused[t] = rows == top.end() ? load_after : rows->second.size();
+                return then();
+            }
+            q->start_loads(*trees);
+            then();
+        });
+    });
+}
+
+void txn::empty_trees(std::shared_ptr<std::vector<tree_id>> trees, size_t i, std::function<void(bool)> done)
+{
+    for (; i < trees->size(); ++i)
+    {
+        const tree_id x = (*trees)[i];
+        bool pending = false;
+        m_mgr.m_store.pending(x, {}, false, [&](const store::pending_row&) {
+            pending = true;
+            return false;
+        });
+        if (pending)
+            return done(false);
+        // No row at the newest state, nor at this transaction's snapshot, which its reads of the tree would show.
+        auto latest = std::make_shared<snapshot>(m_mgr.m_store.latest());
+        for (snapshot* s : {latest.get(), m_snap.valid() ? &m_snap : nullptr})
+        {
+            if (!s)
+                continue;
+            std::shared_ptr<cursor> c = m_mgr.m_store.scan(*s, x, {}, false);
+            std::string_view k;
+            row_view r;
+            const step st = c->next(k, r);
+            if (st == step::wait)
+            {
+                std::weak_ptr<txn> self = weak_from_this();
+                return c->when_ready([self, c, latest, trees, i, done]() mutable {
+                    if (auto p = self.lock())
+                        p->empty_trees(std::move(trees), i, std::move(done));
+                });
+            }
+            if (st != step::end)
+                return done(false);
+        }
+    }
+    done(true);
+}
+
+void txn::start_loads(const std::vector<tree_id>& trees)
+{
+    std::vector<std::shared_ptr<bulk_load>> loads;
+    for (size_t k = 0; k < trees.size(); ++k)
+    {
+        // The table's keys come in order; its index entries in any.
+        auto l = m_mgr.m_store.load(k == 0);
+        if (!l)
+            return;
+        loads.push_back(std::move(l));
+    }
+    constexpr uint64_t entry_cost = 448;
+    layer& top = m_layers.back();
+    for (size_t k = 0; k < trees.size(); ++k)
+    {
+        // The own rows so far go first, in their order; a deletion of one leaves nothing, as the tree was empty.
+        if (const auto r = top.rows.find(trees[k]); r != top.rows.end())
+        {
+            uint64_t freed = 0;
+            for (const auto& [key, row] : r->second)
+            {
+                freed += entry_cost + key.size() + (row ? row->size() : 0);
+                if (row)
+                    loads[k]->add(key, &*row);
+            }
+            top.rows.erase(r);
+            freed = std::min(freed, top.bytes);
+            top.bytes -= freed;
+            set_bytes(m_bytes - std::min(freed, m_bytes));
+        }
+        loaded l;
+        l.load = std::move(loads[k]);
+        l.level = depth();
+        m_loads[trees[k]] = std::move(l);
+    }
+}
+
+void txn::read_own(tree_id t, std::string key, std::function<void(step, std::string)> done)
+{
+    std::weak_ptr<txn> self = weak_from_this();
+    std::string row;
+    const step st = get(t, key, row, [self, t, key, done]() mutable {
+        if (auto p = self.lock())
+            p->read_own(t, std::move(key), std::move(done));
+    });
+    if (st != step::wait)
+        done(st, std::move(row));
+}
+
+void txn::insert_over_load(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe)
+{
+    std::weak_ptr<txn> self = weak_from_this();
+    read_own(t, key, [self, t, key, row = std::move(row), done, probe](step s, std::string) mutable {
+        auto p = self.lock();
+        if (!p)
+            return;
+        if (s == step::error)
+            return done(p->m_state == state::active ? p->fail(p->read_error().sqlstate.empty() ? "XX000" : p->read_error().sqlstate,
+                                                            p->read_error().message)
+                                                    : p->usable());
+        if (s == step::row)
+            return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
+                              : p->fail("23505", "duplicate key value violates unique constraint"));
+        done(p->write(t, key, std::move(row)));
+    });
+}
+
+void txn::after_load(std::function<void(db_error)> done)
+{
+    if (!load_behind([self = weak_from_this(), done]() mutable {
+            if (auto p = self.lock())
+                p->after_load(std::move(done));
+        }))
+        done({});
+}
+
+bool txn::load_behind(std::function<void()> then)
+{
+    for (auto& [t, l] : m_loads)
+        if (l.load->busy())
+        {
+            l.load->when_idle(std::move(then));
+            return true;
+        }
+    return false;
+}
+
+bool txn::load_tree(tree_id t, bool ascending)
+{
+    if (m_state != state::active || m_stmt_view || m_mgr.mirror() || !created_here(t) || m_loads.count(t) ||
+        std::ranges::any_of(m_layers, [t](const layer& l) { return l.rows.count(t) != 0; }))
+        return false;
+    auto l = m_mgr.m_store.load(ascending);
+    if (!l)
+        return false;
+    loaded x;
+    x.load = std::move(l);
+    x.level = depth();
+    m_loads[t] = std::move(x);
+    return true;
+}
+
+db_error txn::load_put(tree_id t, std::string_view key, std::string row, uint32_t unique)
+{
+    if (db_error e = writable())
+        return e;
+    if (const auto l = m_loads.find(t); l != m_loads.end())
+    {
+        bulk_load& b = *l->second.load;
+        if (takes_load(l->second) && key.size() <= max_key &&
+            (b.kind() == bulk_load::order::any || b.rows() == 0 || key > b.last()))
+        {
+            b.add(key, &row, unique);
+            return {};
+        }
+        l->second.open = false;
+    }
+    return write(t, key, std::move(row));
+}
+
+void txn::finish_load(tree_id t, std::function<void(db_error, std::optional<bulk_load::duplicate>)> done)
+{
+    const auto it = m_loads.find(t);
+    if (it == m_loads.end())
+        return done({}, std::nullopt);
+    std::weak_ptr<txn> self = weak_from_this();
+    if (!load_ready(t, [self, t, done] {
+            if (auto p = self.lock())
+                p->finish_load(t, done);
+        }))
+        return;
+    if (it->second.dup)
+    {
+        // Not failed yet: the caller reads the rows the duplicate names for its message first.
+        auto dup = it->second.dup;
+        return done(err_of("23505", it->second.failed), std::move(dup));
+    }
+    if (!it->second.failed.empty())
+        return done(fail("XX000", it->second.failed), std::nullopt);
+    done({}, std::nullopt);
+}
+
+void txn::seal_loads(std::function<void(db_error, uint64_t)> done)
+{
+    std::weak_ptr<txn> self = weak_from_this();
+    for (auto& [t, l] : m_loads)
+    {
+        if (!load_ready(t, [self, done] {
+                if (auto p = self.lock())
+                    p->seal_loads(done);
+            }))
+            return;
+        if (!l.failed.empty())
+        {
+            db_error e = err_of(l.dup ? "23505" : "XX000", l.failed);
+            rollback();
+            return done(std::move(e), 0);
+        }
+    }
+    // Every page on the disk and synced before the commit that names them goes into the log.
+    auto left = std::make_shared<size_t>(m_loads.size() + 1);
+    auto good = std::make_shared<bool>(true);
+    const auto full = [] {
+        return err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space");
+    };
+    auto all = [self, done, left, good, full](bool ok) {
+        *good = *good && ok;
+        if (--*left != 0)
+            return;
+        auto p = self.lock();
+        if (!p)
+            return;
+        if (!*good || p->m_state != state::active)
+        {
+            db_error e = p->m_state == state::active ? full() : p->usable();
+            p->rollback();
+            return done(std::move(e), 0);
+        }
+        p->m_mgr.m_store.sync_loads([self, done, full](bool synced) {
+            auto q = self.lock();
+            if (!q)
+                return;
+            if (!synced || q->m_state != state::active)
+            {
+                db_error e = q->m_state == state::active ? full() : q->usable();
+                q->rollback();
+                return done(std::move(e), 0);
+            }
+            q->m_loads_ready = true;
+            q->commit_now(done);
+        });
+    };
+    for (auto& [t, l] : m_loads)
+        l.load->when_written(all);
+    all(true);
 }
 
 }   // namespace socketley::sql::db

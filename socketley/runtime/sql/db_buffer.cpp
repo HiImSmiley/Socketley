@@ -76,6 +76,31 @@ const char* buffer_pool::page(page_no p)
 
 char* buffer_pool::fresh(page_no& p)
 {
+    char* f = take(p);
+    m_fresh.push_back(p);
+    return f;
+}
+
+char* buffer_pool::fresh_load(page_no& p)
+{
+    return take(p);
+}
+
+void buffer_pool::reserve(const std::vector<page_no>& pages)
+{
+    if (pages.empty())
+        return;
+    const std::unordered_set<page_no> held(pages.begin(), pages.end());
+    std::erase_if(m_free, [&](page_no p) { return held.count(p) != 0; });
+    const page_no top = *std::max_element(pages.begin(), pages.end());
+    for (; m_file_pages <= top; ++m_file_pages)
+        if (m_file_pages != 0 && !held.count(m_file_pages))
+            m_free.push_back(m_file_pages);
+    std::make_heap(m_free.begin(), m_free.end(), std::greater<>());
+}
+
+char* buffer_pool::take(page_no& p)
+{
     // Page 0 is the "none" of an overflow link and a row's first overflow page, so it is never handed out.
     do
     {
@@ -100,7 +125,6 @@ char* buffer_pool::fresh(page_no& p)
     s.dirty = true;
     s.referenced = true;
     m_clock.push_back(p);
-    m_fresh.push_back(p);
     return s.bytes;
 }
 

@@ -81,6 +81,8 @@ public:
     // A copy of `from` at number `number`, compacted, to change.
     void copy(const page_view& from, page_no number);
     void set_link(page_no p);
+    // The page's number in its header, for a page built outside its frame.
+    void set_number(page_no p);
 
     // The bytes a cell takes: a leaf's with `inline_len` bytes of row (plus the overflow pointer when `overflow`),
     // an inner page's.

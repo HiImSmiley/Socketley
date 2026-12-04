@@ -4,6 +4,7 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include "doctest.h"
 
+#include <cstring>
 #include <map>
 #include <optional>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <vector>
 
 #include "runtime/sql/db_btree.h"
+#include "runtime/sql/db_bulk.h"
 
 namespace db = socketley::sql::db;
 namespace bt = socketley::sql::db::btree;
@@ -68,6 +70,58 @@ std::string key_of(uint32_t i)
         k[static_cast<size_t>(3 - b)] = static_cast<char>(i >> (8 * b));
     return "t" + k;
 }
+
+// A load's pages over a mem_source: writes answered at once, given-back pages counted.  A pool writes and evicts a
+// dirty frame whenever it trims, so a taken frame is held only until its own write, and is the same after it.
+struct mem_load final : db::load_pages
+{
+    mem_source& s;
+    std::set<db::page_no> taken, given;
+    std::map<db::page_no, std::string> disk;
+    db::page_no open{0};
+    size_t writes{0};
+    explicit mem_load(mem_source& src) : s(src) {}
+    char* take(uint64_t, db::page_no& p) override
+    {
+        REQUIRE(open == 0);
+        char* f = s.fresh(p);
+        taken.insert(p);
+        open = p;
+        return f;
+    }
+    void write(db::page_no p, std::function<void(bool)> done) override
+    {
+        REQUIRE(open == p);
+        open = 0;
+        disk[p].assign(s.page(p), db::page_size);
+        ++writes;
+        done(true);
+    }
+    // Pages changed after their write.
+    size_t changed() const
+    {
+        size_t n = 0;
+        for (const auto& [p, bytes] : disk)
+            if (const auto it = s.pages.find(p); it != s.pages.end() && !given.count(p))
+                n += std::memcmp(it->second->b, bytes.data(), db::page_size) != 0;
+        return n;
+    }
+    db::page_source& source() override { return s; }
+    void fetch(db::page_no p, std::function<void()> then) override
+    {
+        s.hidden.erase(p);
+        then();
+    }
+    void give_back(uint64_t, const std::vector<db::page_no>& pages) override
+    {
+        for (const db::page_no p : pages)
+        {
+            REQUIRE(taken.count(p));
+            REQUIRE(!given.count(p));
+            given.insert(p);
+        }
+    }
+};
 
 // The tree's whole content through a forward cursor.
 std::map<std::string, std::string> scan(db::page_source& s, db::page_no root)
@@ -402,4 +456,254 @@ TEST_CASE("leaves stay filled: keys in order fill them whole, random keys half o
     }
     CHECK(scan(s, root).size() == 2000);
     CHECK(fill(s, root) >= 25);
+}
+
+TEST_CASE("a load in key order fills leaves from the bottom: every row read back, long rows too, the tree's pages its own")
+{
+    mem_source s;
+    mem_load lp(s);
+    auto alive = std::make_shared<const bool>(true);
+    for (const size_t n : {size_t{0}, size_t{1}, size_t{7}, size_t{300}, size_t{60000}})
+    {
+        auto l = std::make_shared<db::bulk_load>(lp, alive, 1, db::bulk_load::order::ascending, 5);
+        std::map<std::string, std::string> want;
+        for (size_t i = 0; i < n; ++i)
+        {
+            // Every 97th row is past inline_max, into an overflow chain.
+            const std::string row = i % 97 == 3 ? std::string(5000 + i % 13, char('a' + i % 26)) : "row " + std::to_string(i);
+            l->add(key_of(static_cast<uint32_t>(i * 3 + 1)), &row);
+            want[key_of(static_cast<uint32_t>(i * 3 + 1))] = row;
+        }
+        bool sealed = false;
+        l->seal([&](std::string why, std::optional<db::bulk_load::duplicate> dup) {
+            CHECK(why.empty());
+            CHECK(!dup);
+            sealed = true;
+        });
+        REQUIRE(sealed);
+        CHECK(scan(s, l->root()) == want);
+        std::string row;
+        uint64_t ts = 0;
+        db::page_no miss = 0;
+        if (n)
+        {
+            CHECK(bt::get(s, l->root(), key_of(static_cast<uint32_t>((n / 2) * 3 + 1)), row, ts, miss) == db::step::row);
+            CHECK(row == want[key_of(static_cast<uint32_t>((n / 2) * 3 + 1))]);
+            CHECK(ts == 5);
+            CHECK(bt::get(s, l->root(), key_of(2), row, ts, miss) == db::step::end);
+        }
+        // The tree's pages are those the load lists, each once; nothing given back while it is kept.
+        std::set<db::page_no> listed(l->pages().begin(), l->pages().end());
+        CHECK(listed.size() == l->pages().size());
+        bt::shape sh;
+        REQUIRE(bt::measure(s, l->root(), sh, miss));
+        CHECK(sh.leaves + sh.inners + sh.overflow == listed.size());
+        if (n == 60000)
+            CHECK(sh.height == 2);
+        CHECK(lp.changed() == 0);
+        l->keep();
+        l.reset();
+        CHECK(lp.given.empty());
+    }
+}
+
+TEST_CASE("a load of long keys closes inner pages at every level and its root reaches each row")
+{
+    mem_source s;
+    mem_load lp(s);
+    auto alive = std::make_shared<const bool>(true);
+    auto l = std::make_shared<db::bulk_load>(lp, alive, 5, db::bulk_load::order::ascending, 2);
+    std::map<std::string, std::string> want;
+    for (uint32_t i = 0; i < 3000; ++i)
+    {
+        const std::string k = key_of(i) + std::string(900, 'k');
+        const std::string row = std::to_string(i);
+        l->add(k, &row);
+        want[k] = row;
+    }
+    l->seal([](std::string why, std::optional<db::bulk_load::duplicate>) { CHECK(why.empty()); });
+    REQUIRE(l->sealed());
+    CHECK(scan(s, l->root()) == want);
+    bt::shape sh;
+    db::page_no miss = 0;
+    REQUIRE(bt::measure(s, l->root(), sh, miss));
+    CHECK(sh.height >= 4);
+    CHECK(lp.changed() == 0);
+    std::string row;
+    uint64_t ts = 0;
+    for (const uint32_t i : {0u, 1u, 1234u, 2999u})
+    {
+        CHECK(bt::get(s, l->root(), key_of(i) + std::string(900, 'k'), row, ts, miss) == db::step::row);
+        CHECK(row == std::to_string(i));
+    }
+}
+
+TEST_CASE("a load in any order: runs spilled and merged, the last add of a key winning, deletions, a repeated unique prefix")
+{
+    mem_source s;
+    mem_load lp(s);
+    auto alive = std::make_shared<const bool>(true);
+    std::mt19937 rng(7);
+    // A budget of 4 KiB makes a run every hundred rows or so.
+    auto l = std::make_shared<db::bulk_load>(lp, alive, 2, db::bulk_load::order::any, 9, 4096);
+    std::map<std::string, std::string> want;
+    for (int i = 0; i < 30000; ++i)
+    {
+        const uint32_t k = rng() % 20000;
+        if (i % 11 == 0 && want.count(key_of(k)))
+        {
+            l->add(key_of(k), nullptr);
+            want.erase(key_of(k));
+            continue;
+        }
+        const std::string row = i % 501 == 0 ? std::string(3000, 'z') : "v" + std::to_string(i);
+        l->add(key_of(k), &row);
+        want[key_of(k)] = row;
+    }
+    bool sealed = false;
+    l->seal([&](std::string why, std::optional<db::bulk_load::duplicate> dup) {
+        CHECK(why.empty());
+        CHECK(!dup);
+        sealed = true;
+    });
+    // Run pages out of memory make the merge wait for them, then go on.
+    REQUIRE(sealed);
+    CHECK(scan(s, l->root()) == want);
+    // The runs went back once merged; the tree keeps the rest.
+    std::set<db::page_no> listed(l->pages().begin(), l->pages().end());
+    for (const db::page_no p : listed)
+        CHECK(!lp.given.count(p));
+    CHECK(lp.given.size() + listed.size() == lp.taken.size());
+    CHECK(lp.changed() == 0);
+    l.reset();
+    CHECK(lp.given.size() == lp.taken.size());
+
+    // Unique prefixes: the first two bytes may not repeat among the rows that stay.
+    mem_source s2;
+    mem_load lp2(s2);
+    auto u = std::make_shared<db::bulk_load>(lp2, alive, 3, db::bulk_load::order::any, 9, 256);
+    const std::string r = "r";
+    for (uint32_t i = 0; i < 500; ++i)
+        u->add(key_of(i * 65536 + 1), &r, 3);   // "t" and the high bytes: distinct prefixes
+    u->add(key_of(42 * 65536 + 9), &r, 3);      // the same prefix as row 42
+    std::optional<db::bulk_load::duplicate> got;
+    u->seal([&](std::string why, std::optional<db::bulk_load::duplicate> dup) {
+        CHECK(why.empty());
+        got = std::move(dup);
+    });
+    REQUIRE(got);
+    CHECK(((got->key == key_of(42 * 65536 + 9) && got->other_key == key_of(42 * 65536 + 1)) ||
+           (got->other_key == key_of(42 * 65536 + 9) && got->key == key_of(42 * 65536 + 1))));
+}
+
+TEST_CASE("a load's merge waits for run pages not in memory and goes on after they came")
+{
+    mem_source s;
+    mem_load lp(s);
+    auto alive = std::make_shared<const bool>(true);
+    auto l = std::make_shared<db::bulk_load>(lp, alive, 4, db::bulk_load::order::any, 1, 2048);
+    std::map<std::string, std::string> want;
+    for (uint32_t i = 0; i < 5000; ++i)
+    {
+        const uint32_t k = (i * 7919) % 5000;
+        const std::string row = std::to_string(i);
+        l->add(key_of(k), &row);
+        want[key_of(k)] = row;
+    }
+    // Every page so far out of memory: each read of a run asks for its page first.
+    for (const auto& [p, f] : s.pages)
+        s.hidden.insert(p);
+    bool sealed = false;
+    l->seal([&](std::string why, std::optional<db::bulk_load::duplicate>) {
+        CHECK(why.empty());
+        sealed = true;
+    });
+    REQUIRE(sealed);
+    CHECK(scan(s, l->root()) == want);
+    CHECK(lp.changed() == 0);
+}
+
+TEST_CASE("a load in any order past its budget: a run and the sorter's rest merged into one tree of every row")
+{
+    mem_source s;
+    mem_load lp(s);
+    auto alive = std::make_shared<const bool>(true);
+    auto l = std::make_shared<db::bulk_load>(lp, alive, 6, db::bulk_load::order::any, 3);
+    // W9's ADD PRIMARY KEY (k, id): keys that repeat their first column, rows of ~45 bytes, past the 32 MiB budget.
+    const uint32_t n = 1000000;
+    for (uint32_t i = 1; i <= n; ++i)
+    {
+        const std::string row = "name " + std::to_string(i) + " of the load, a row of some length";
+        const std::string k = key_of((i * 7919u) % 100003u) + key_of(i);
+        l->add(k, &row, static_cast<uint32_t>(k.size()));
+    }
+    bool sealed = false;
+    l->seal([&](std::string why, std::optional<db::bulk_load::duplicate> dup) {
+        CHECK(why.empty());
+        CHECK(!dup);
+        sealed = true;
+    });
+    REQUIRE(sealed);
+    size_t rows = 0;
+    std::string prev, k, r;
+    uint64_t ts = 0;
+    db::page_no miss = 0;
+    bt::cursor c(s, l->root(), {}, false);
+    bool ordered = true;
+    while (c.next(k, r, ts, miss) == db::step::row)
+    {
+        ordered = ordered && (rows == 0 || prev < k);
+        prev = k;
+        ++rows;
+    }
+    CHECK(rows == n);
+    CHECK(ordered);
+    bt::shape sh;
+    REQUIRE(bt::measure(s, l->root(), sh, miss));
+    CHECK(sh.leaves + sh.inners + sh.overflow == l->pages().size());
+    CHECK(lp.changed() == 0);
+}
+
+TEST_CASE("a load in any order: one key added twice whose unique part is the whole key is a duplicate, in a run or not")
+{
+    for (const size_t budget : {size_t{1} << 20, size_t{256}})
+    {
+        mem_source s;
+        mem_load lp(s);
+        auto alive = std::make_shared<const bool>(true);
+        auto l = std::make_shared<db::bulk_load>(lp, alive, 7, db::bulk_load::order::any, 1, budget);
+        const std::string a = "first", b = "second";
+        for (uint32_t i = 0; i < 300; ++i)
+            l->add(key_of(i), &a, 5);
+        l->add(key_of(123), &b, 5);   // ADD PRIMARY KEY over a value that repeats
+        std::optional<db::bulk_load::duplicate> got;
+        l->seal([&](std::string why, std::optional<db::bulk_load::duplicate> dup) {
+            CHECK(why.empty());
+            got = std::move(dup);
+        });
+        REQUIRE(got);
+        CHECK(got->key == key_of(123));
+        CHECK(((got->row == b && got->other_row == a) || (got->row == a && got->other_row == b)));
+    }
+    // Without a unique part the later add replaces the earlier one, as an update of a row the load holds does.
+    mem_source s;
+    mem_load lp(s);
+    auto alive = std::make_shared<const bool>(true);
+    auto l = std::make_shared<db::bulk_load>(lp, alive, 8, db::bulk_load::order::any, 1, 256);
+    const std::string a = "first", b = "second";
+    for (uint32_t i = 0; i < 300; ++i)
+        l->add(key_of(i), &a);
+    l->add(key_of(123), &b);
+    bool sealed = false;
+    l->seal([&](std::string why, std::optional<db::bulk_load::duplicate> dup) {
+        CHECK(why.empty());
+        CHECK(!dup);
+        sealed = true;
+    });
+    REQUIRE(sealed);
+    std::string row;
+    uint64_t ts = 0;
+    db::page_no miss = 0;
+    CHECK(bt::get(s, l->root(), key_of(123), row, ts, miss) == db::step::row);
+    CHECK(row == b);
 }

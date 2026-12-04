@@ -3490,6 +3490,7 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
     if (!make_target(r, m->table))
         return false;
     m->label = " on " + r.name;
+    m->copy = true;
     // The columns the data leaves out take their defaults, as an INSERT naming the others does.
     std::vector<bool> given(r.columns.size(), false);
     for (const uint16_t c : cols)

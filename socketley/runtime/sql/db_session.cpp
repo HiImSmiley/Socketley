@@ -15,6 +15,7 @@
 #include "db_ruleutils.h"
 #include "db_stats.h"
 #include "../../shared/sql/pg_format.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
 
@@ -3118,6 +3119,7 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
     struct reading
     {
         std::unique_ptr<analyze_run> run;
+        tree_id locked{0};
     };
     auto cur = std::make_shared<reading>();
     auto at = std::make_shared<size_t>(0);
@@ -3133,6 +3135,36 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             if (*at >= tables->size())
                 return done({}, tag);
             const auto& r = (*tables)[*at];
+            // Postgres' ShareUpdateExclusiveLock: no DDL changes the table while it is read, and the table is taken
+            // again once the lock is held, as a DDL that held it may have committed meanwhile (its row is rewritten).
+            if (!cur->run && cur->locked != r->tree)
+            {
+                const tree_id t = r->tree;
+                return m_txn->lock_table(t, table_mode::share_update_exclusive, lock_wait::block,
+                                         [this, alive, go, cur, tables, at, t, done](db_error e) {
+                                             if (alive.expired())
+                                                 return;
+                                             if (!e.sqlstate.empty())
+                                                 return done(e, {});
+                                             cur->locked = t;
+                                             // A lock given up at a commit comes before the engine read its catalog.
+                                             m_engine.catalog_changed([this, alive, go, tables, at] {
+                                                 if (alive.expired())
+                                                     return;
+                                                 const oid id = (*tables)[*at]->id;
+                                                 std::shared_ptr<const relation_desc> now;
+                                                 if (const auto v = catalog_for_statement())
+                                                     for (const auto& sp : v->relations())
+                                                         if (sp->id == id)
+                                                             now = sp;
+                                                 if (!now)
+                                                     ++*at;
+                                                 else
+                                                     (*tables)[*at] = std::move(now);
+                                                 (*go)();
+                                             });
+                                         });
+            }
             if (!cur->run)
             {
                 // Postgres' ANALYZE counts the rows its own transaction inserted, as a query string's INSERT before it.
@@ -3697,21 +3729,32 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
     st->cur = m_txn->scan(from, {}, false);
     st->to = r->tree;
     st->rowid_state = hidden ? r->rowid_state : 0;
+    // New row ids come in order; a primary key's values in any, a repeated one found as the load is sealed.
+    const bool load = m_txn->load_tree(st->to, hidden);
     st->relation = r->name;
     st->pk_name = pk ? pk->name : std::string();
     std::weak_ptr<bool> alive = m_alive;
     auto loop = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_loop = loop;
-    *loop = [this, alive, st, weak_loop, done]() {
+    *loop = [this, alive, st, weak_loop, done, load]() {
         if (alive.expired())
             return;
         auto loop = weak_loop.lock();
+        const auto again = [this, alive, loop] {
+            m_engine.later([alive, loop] {
+                if (!alive.expired())
+                    (*loop)();
+            });
+        };
         arena a;
         std::vector<datum> vals(st->types.size()), kv(st->key_cols.size());
         auto nulls = std::make_unique<bool[]>(st->types.size());
         auto knulls = std::make_unique<bool[]>(st->key_cols.size());
         for (;;)
         {
+            // Before the next row is taken, which a wait would drop.
+            if (load && m_txn->load_behind(again))
+                return;
             std::string_view key, row;
             const step got = st->cur->next(key, row);
             if (got == step::wait)
@@ -3727,7 +3770,15 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
             if (got == step::error)
                 return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
             if (got == step::end)
-                return done({});
+            {
+                if (!load)
+                    return done({});
+                return m_txn->finish_load(st->to, [st, done](db_error e, std::optional<bulk_load::duplicate> dup) {
+                    if (dup)
+                        return done(db_error{"23505", "could not create unique index \"" + st->pk_name + "\"", "Key is duplicated."});
+                    done(std::move(e));
+                });
+            }
             if (st->rowid_state)
             {
                 int64_t id = 0;
@@ -3740,7 +3791,7 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
                 const bool no[1] = {false};
                 std::string k;
                 encode_key(std::span<const type_ref>(&i8, 1), std::span<const datum>(&d, 1), no, no, k);
-                if (db_error e = m_txn->put(st->to, k, std::string(row)); !e.sqlstate.empty())
+                if (db_error e = m_txn->load_put(st->to, k, std::string(row)); !e.sqlstate.empty())
                     return done(e);
                 continue;
             }
@@ -3762,6 +3813,13 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
                 descs[i] = st->key_desc[i];
             encode_key(st->key_types, kv, std::span<const bool>(knulls.get(), st->key_cols.size()),
                        std::span<const bool>(descs.get(), st->key_desc.size()), k);
+            if (load)
+            {
+                if (db_error e = m_txn->load_put(st->to, k, std::string(row), static_cast<uint32_t>(k.size()));
+                    !e.sqlstate.empty())
+                    return done(e);
+                continue;
+            }
             // The new tree is this transaction's own: a key it already holds is a duplicate.
             std::string seen;
             const step dup = m_txn->get(st->to, k, seen, [] {});
@@ -3804,6 +3862,8 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
         std::set<std::string> seen;
         std::vector<uint16_t> all;
         std::string name, relation;
+        bool load{false};
+        tree_id table{0};
     };
     auto fs = std::make_shared<fill_state>();
     fs->tt = std::move(tt);
@@ -3816,6 +3876,9 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
     fs->cur = m_txn->scan(r->tree, {}, false);
     fs->name = desc->name;
     fs->relation = r->name;
+    // The entries in any order, sorted as the load is sealed, which finds a repeated unique value then.
+    fs->load = m_txn->load_tree(desc->tree, false);
+    fs->table = r->tree;
     std::weak_ptr<bool> alive = m_alive;
     auto loop = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_loop = loop;
@@ -3823,11 +3886,20 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
         if (alive.expired())
             return;
         auto loop = weak_loop.lock();
+        const auto again = [this, alive, loop] {
+            m_engine.later([alive, loop] {
+                if (!alive.expired())
+                    (*loop)();
+            });
+        };
         arena a;
         std::vector<datum> vals(fs->types.size());
         auto nulls = std::make_unique<bool[]>(fs->types.size());
         for (;;)
         {
+            // Before the next row is taken, which a wait would drop.
+            if (fs->load && m_txn->load_behind(again))
+                return;
             std::string_view key, row;
             const step st = fs->cur->next(key, row);
             if (st == step::wait)
@@ -3843,7 +3915,45 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             if (st == step::error)
                 return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
             if (st == step::end)
-                return done({});
+            {
+                if (!fs->load)
+                    return done({});
+                return m_txn->finish_load(fs->tt.indexes[fs->ix].tree, [this, alive, fs, done](db_error e,
+                                                                                            std::optional<bulk_load::duplicate> dup) {
+                    if (alive.expired())
+                        return;
+                    if (!dup)
+                        return done(std::move(e));
+                    // The message names the values of one of the two rows, read by the table key its entry holds.
+                    size_t at = 0;
+                    uint64_t len = 0;
+                    if (!socketley::bytes::load_uvarint(dup->row.data(), dup->row.size(), at, len) || len > dup->row.size() - at)
+                        return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"", "Key is duplicated."});
+                    auto key = std::make_shared<std::string>(dup->row.substr(at, len));
+                    auto read = std::make_shared<std::function<void()>>();
+                    std::weak_ptr<std::function<void()>> weak_read = read;
+                    *read = [this, alive, fs, done, key, weak_read] {
+                        if (alive.expired())
+                            return;
+                        auto self = weak_read.lock();
+                        std::string row;
+                        const step got = m_txn->get(fs->table, *key, row, [this, alive, self] {
+                            m_engine.later([alive, self] {
+                                if (!alive.expired() && self)
+                                    (*self)();
+                            });
+                        });
+                        if (got == step::wait)
+                            return;
+                        eval_context cx{nullptr, &m_zone, m_xact_start, m_id};
+                        cx.host = this;
+                        done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
+                                      got == step::row ? stored_key_detail(fs->tt, fs->ix, *key, row, cx, m_txn, "is duplicated.")
+                                                       : std::string("Key is duplicated.")});
+                    };
+                    (*read)();
+                });
+            }
             if (computed)
             {
                 bool takes = false, unique = false;
@@ -3855,10 +3965,13 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                     return done(err);
                 if (!takes)
                     continue;
-                if (fs->tt.indexes[fs->ix].unique && unique && !fs->seen.insert(prefix).second)
+                const bool checks = fs->tt.indexes[fs->ix].unique && unique;
+                if (checks && !fs->load && !fs->seen.insert(prefix).second)
                     return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
                                          stored_key_detail(fs->tt, fs->ix, key, row, cx, m_txn, "is duplicated.")});
-                if (db_error e = m_txn->put(fs->tt.indexes[fs->ix].tree, k, std::move(entry)); !e.sqlstate.empty())
+                if (db_error e = m_txn->load_put(fs->tt.indexes[fs->ix].tree, k, std::move(entry),
+                                                 checks ? static_cast<uint32_t>(prefix.size()) : 0);
+                    !e.sqlstate.empty())
                     return done(e);
                 continue;
             }
@@ -3867,6 +3980,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             if (!decode_row(fs->types, row, fs->all, a, vals, ns, fs->tt.missing.get()))
                 return done(db_error{"XX001", "a row of \"" + fs->relation + "\" does not decode"});
             const target_table::index& ix = fs->tt.indexes[fs->ix];
+            uint32_t unique = 0;
             if (ix.unique)
             {
                 bool has_null = false;
@@ -3875,7 +3989,8 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                 if (!has_null || ix.nulls_not_distinct)
                 {
                     std::string prefix = unique_prefix(ix, fs->types, vals, ns);
-                    if (!fs->seen.insert(std::move(prefix)).second)
+                    unique = static_cast<uint32_t>(prefix.size());
+                    if (!fs->load && !fs->seen.insert(std::move(prefix)).second)
                     {
                         eval_context cx{nullptr, &m_zone, m_xact_start, m_id};
                         return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
@@ -3885,7 +4000,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             }
             std::string k, entry;
             index_entry(ix, fs->types, vals, ns, fs->tt.key, key, k, entry);
-            if (db_error e = m_txn->put(ix.tree, k, std::move(entry)); !e.sqlstate.empty())
+            if (db_error e = m_txn->load_put(ix.tree, k, std::move(entry), unique); !e.sqlstate.empty())
                 return done(e);
         }
     };

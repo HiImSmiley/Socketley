@@ -56,6 +56,8 @@ private:
         int64_t next{0};        // the next value of the block in hand
         int64_t left{0};        // how many of it are left
         bool reserving{false};
+        bool row_ids{false};
+        uint8_t blocks{0};      // row ids: blocks reserved so far, each twice the last, so a COPY commits a few
         std::vector<std::function<void()>> waiters;
         db_error failed;        // the reservation's error, handed to the next caller once
     };

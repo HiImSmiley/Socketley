@@ -585,6 +585,8 @@ struct modify_node final : node
     std::vector<program> returning;
     // UPDATE ... FROM or DELETE ... USING whose RETURNING reads another table: it runs over the row, then the child's.
     bool returning_joined{false};
+    // COPY's: an empty table it fills may be loaded from the bottom under a lock that keeps other writers out.
+    bool copy{false};
     explicit modify_node(node_kind k) : node(k) {}   // insert, update or delete_
 };
 

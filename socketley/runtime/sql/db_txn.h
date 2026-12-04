@@ -17,6 +17,7 @@
 #include <utility>
 #include <vector>
 
+#include "db_bulk.h"
 #include "db_locks.h"
 #include "db_store.h"
 
@@ -115,6 +116,10 @@ public:
 
 private:
     friend class txn;
+    // A tree this transaction loads (db_bulk.h): its store cursor is made once the load is sealed.
+    std::weak_ptr<txn> m_txn;
+    tree_id m_load{0};
+    std::string m_from;
     std::map<std::string, std::optional<std::string>> m_own;
     std::map<std::string, std::optional<std::string>>::const_iterator m_fwd;
     std::map<std::string, std::optional<std::string>>::const_reverse_iterator m_rev;
@@ -221,10 +226,29 @@ public:
     // lock_wait::nowait request found it taken.
     void lock_advisory(uint32_t form, std::string_view key, advisory_mode mode, bool session, lock_wait wait,
                        std::function<void(db_error, bool got)> done);
+    // What an insert says of its statement for a load: whether it is a COPY, and the table's index trees a load may
+    // take with it (not the unique ones, whose check reads them row by row).
+    struct load_hint
+    {
+        bool copy{false};
+        std::vector<tree_id> indexes;
+    };
     // Inserts a row under a key that must be free: locks the key, 23505 when a committed or own row holds it.  A
-    // `probe` (ON CONFLICT's arbiter) answers 23505 without ending the transaction and writes nothing then.
+    // `probe` (ON CONFLICT's arbiter) answers 23505 without ending the transaction and writes nothing then.  Past
+    // load_after own rows of a tree made here, or of an empty table a COPY fills, the tree and the hint's indexes are
+    // loaded from the bottom instead of kept in the write set (db_bulk.h).
     void insert(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe = false,
-                bool fresh = false);
+                bool fresh = false, const load_hint* hint = nullptr);
+    static constexpr size_t load_after = 4096;
+    // A tree this transaction made, filled whole (CREATE INDEX, a table's rewrite): true once a load takes its rows.
+    bool load_tree(tree_id t, bool ascending);
+    // A row into the tree's load, or put() where it has none; `unique`: the key's first bytes no other row may share.
+    db_error load_put(tree_id t, std::string_view key, std::string row, uint32_t unique = 0);
+    // The tree's load sealed: `done(err, dup)`, 23505 with the two rows whose unique prefixes are equal; the caller
+    // fails the transaction once it has read them.
+    void finish_load(tree_id t, std::function<void(db_error, std::optional<bulk_load::duplicate>)> done);
+    // True with `then` called later while a load's page writes are behind; a loader waits for them.
+    bool load_behind(std::function<void()> then);
     // A unique index's check before its entry goes in: no entry with `prefix` (its key columns) is committed or own.
     void check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done, bool probe = false);
     // A check that runs at commit (a deferred foreign key): its error ends the commit, which rolls back then.  One
@@ -274,6 +298,7 @@ public:
 
 private:
     friend class txn_manager;
+    friend class txn_cursor;
     enum class state : uint8_t { active, aborted, committing, committed, rolled_back };
     struct layer
     {
@@ -296,6 +321,35 @@ private:
     void recheck_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tree_id index, std::string prefix,
                       size_t count, std::shared_ptr<std::set<std::string, std::less<>>> skip,
                       std::function<void(db_error)> done);
+
+    // The trees this transaction loads: each in the layer that began it, taking rows while `open`; its rows are the
+    // base its own writes go over, as the snapshot's are for any other tree.
+    struct loaded
+    {
+        std::shared_ptr<bulk_load> load;
+        uint32_t level{0};
+        bool open{true}, sealing{false};
+        std::string failed;
+        std::optional<bulk_load::duplicate> dup;
+        std::vector<std::function<void()>> waiting;
+    };
+    std::map<tree_id, loaded> m_loads;
+    std::map<tree_id, size_t> m_load_refused;   // own rows when a load was refused, tried again at twice as many
+    bool m_loads_ready{false};
+    bool takes_load(const loaded& l) const { return l.open && !l.failed.size() && l.level == depth() && !m_stmt_view; }
+    // Whether the load of `t` is sealed (or failed); else it is being sealed and `then` runs once it is.
+    bool load_ready(tree_id t, std::function<void()> then);
+    step load_cursor(txn_cursor& c);
+    void drop_loads(uint32_t from_level);
+    bool wants_load(tree_id t, const load_hint& hint) const;
+    void try_load(tree_id t, load_hint hint, std::function<void()> then);
+    void empty_trees(std::shared_ptr<std::vector<tree_id>> trees, size_t i, std::function<void(bool)> done);
+    void start_loads(const std::vector<tree_id>& trees);
+    void insert_over_load(tree_id t, std::string key, std::string row, std::function<void(db_error)> done, bool probe);
+    // The row under `key` as this transaction sees it, waiting for pages and a load's seal as it must.
+    void read_own(tree_id t, std::string key, std::function<void(step, std::string)> done);
+    void after_load(std::function<void(db_error)> done);
+    void seal_loads(std::function<void(db_error, uint64_t)> done);
 
     // An error that ends what the transaction may do; returned to the step that met it.
     db_error fail(std::string sqlstate, std::string message);

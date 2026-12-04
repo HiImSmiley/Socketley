@@ -12,10 +12,12 @@
 #include <set>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "db_btree.h"
 #include "db_buffer.h"
+#include "db_bulk.h"
 #include "db_checkpoint.h"
 #include "db_store.h"
 #include "db_versions.h"
@@ -29,7 +31,7 @@ class file_io;
 namespace socketley::sql::db
 {
 
-class disk_store final : public store
+class disk_store final : public store, private load_pages
 {
 public:
     struct options
@@ -65,6 +67,12 @@ public:
     void commit(std::vector<db::commit> commits, std::function<void(bool, std::vector<uint64_t>)> done) override;
     void pending(tree_id t, std::string_view prefix, bool exact,
                  const std::function<bool(const pending_row&)>& each) override;
+    std::shared_ptr<bulk_load> load(bool ascending) override;
+    step get_at(uint32_t root, std::string_view key, row_view& out, std::function<void()> ready) override;
+    std::unique_ptr<cursor> scan_at(uint32_t root, std::string_view from, bool reverse) override;
+    void sync_loads(std::function<void(bool)> then) override;
+    // Pages of loads not yet carried by a checkpoint's root.
+    size_t load_pages_open() const;
     // A commit() that returned without answering wrote its bundle to the log, its rows in m_inflight.
     bool pending_at_log() const override { return !m_reader; }
     void when_durable(uint64_t lsn, std::function<void(bool)> then) override;
@@ -155,6 +163,12 @@ private:
     // `p` brought in, then `then`; a page that does not read breaks the database.
     void bring(page_no p, std::function<void()> then);
     void note_born(page_no p, uint64_t version);
+    // ── load_pages ───────────────────────────────────────────────────────────
+    char* take(uint64_t load, page_no& p) override;
+    void write(page_no p, std::function<void(bool)> done) override;
+    page_source& source() override { return *m_pool; }
+    void fetch(page_no p, std::function<void()> then) override { bring(p, std::move(then)); }
+    void give_back(uint64_t load, const std::vector<page_no>& pages) override;
 
     options m_opts;
     socketley::file_io* m_io{nullptr};
@@ -214,10 +228,16 @@ private:
         page_no base_catalog{0};
         std::map<tree_id, std::vector<tree_change>> changes;
         std::set<tree_id> created, dropped;
+        std::map<tree_id, const loaded_tree*> loaded;
         std::map<tree_id, page_no> roots;
         std::map<tree_id, size_t> done;
     };
     std::unique_ptr<partial> m_partial;
+    // The pages of each open load; a commit's are kept by the version that published it until a checkpoint holds
+    // that version, and `control` counts both as free, since no root it records reaches them.
+    uint64_t m_next_load{0};
+    std::unordered_map<uint64_t, std::unordered_set<page_no>> m_load_pages;
+    std::vector<std::pair<uint64_t, std::vector<page_no>>> m_loads_published;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

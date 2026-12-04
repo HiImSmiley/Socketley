@@ -679,6 +679,9 @@ struct change_state
 {
     std::vector<txn::deferred_check> at_end;
     std::unordered_set<std::string> touched;
+    // An insert's rows of `load_table` may be loaded from the bottom (txn::insert).
+    std::optional<txn::load_hint> load;
+    tree_id load_table{0};
     std::vector<evaluator> cev, wev;
 };
 
@@ -1128,7 +1131,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             }
         reply<db_error> rp;
         // A table without a primary key is keyed by a new row id here, which no other transaction holds.
-        e.t->insert(t.tree, nw->key, encode_table_row(t, *nw), rp.sink(), false, !old && t.rowid_state != 0);
+        e.t->insert(t.tree, nw->key, encode_table_row(t, *nw), rp.sink(), false, !old && t.rowid_state != 0,
+                    !old && cs.load && cs.load_table == t.tree ? &*cs.load : nullptr);
         SQL_AWAIT_REPLY(rp);
         db_error err = **rp.v;
         if (err)
@@ -1253,6 +1257,17 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
     };
     fresh();
     const bool is_insert = n.kind == node_kind::insert, is_update = n.kind == node_kind::update;
+    // The index trees a load takes with the table; a unique one's check reads its entries row by row, so it keeps them
+    // in the write set.
+    if (is_insert && !n.on_conflict)
+    {
+        cs.load.emplace();
+        cs.load->copy = n.copy;
+        cs.load_table = t.tree;
+        for (const auto& ix : t.indexes)
+            if (!ix.unique)
+                cs.load->indexes.push_back(ix.tree);
+    }
     // Without a primary key the rows' key is their row id (int8), which an insert takes from the session.
     const bool hidden = t.key.empty();
     if (hidden && !e.cx.host)
@@ -1521,7 +1536,9 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 {
                     if (!co_await write_change(e, t, nullptr, &nr, cs, row_written))
                         SQL_FAIL();
-                    cs.touched.insert(nr.key);
+                    // Only ON CONFLICT DO UPDATE asks whether a row was touched before: a COPY of 10M rows held them all.
+                    if (n.on_conflict)
+                        cs.touched.insert(nr.key);
                     ++e.affected;
                     result.copy_from(t, nr);
                     gave = true;

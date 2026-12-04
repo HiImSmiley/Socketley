@@ -15,6 +15,8 @@
 namespace socketley::sql::db
 {
 
+class bulk_load;
+
 // The sqlstate of a statement that must run on the database's owning shard (plan sqldb_P61 13.x): another shard reads
 // published pages alone, so a write, a lock or a sequence moves the connection there and never reaches a client.
 inline constexpr std::string_view needs_owner_state = "SKLMV";
@@ -84,11 +86,23 @@ struct change
     std::optional<std::string> row;   // without the commit_ts, which the store writes
 };
 
+// A tree a commit's load built from the bottom (db_bulk.h): its root and every page of it, on the disk and synced
+// before the commit goes into the log, which names them so recovery keeps them out of the free pages.
+struct loaded_tree
+{
+    tree_id tree{0};
+    uint32_t root{0};
+    std::vector<uint32_t> pages;
+    uint64_t load{0};   // the store's number of the load, not in the log
+};
+
 // A commit as the transaction layer hands it over: its changes in any order, and what it allocated.
 struct commit
 {
     uint64_t txid{0};
     std::vector<change> changes;
+    // Trees loaded whole, the changes of the same tree applied over them.
+    std::vector<loaded_tree> loaded;
     // Trees made or dropped by DDL in this commit (their pages come and go with the commit).
     std::vector<tree_id> created, dropped;
     // Its catalog rows are ANALYZE's figures alone, which bind no statement otherwise (not in the log).
@@ -137,6 +151,22 @@ public:
     // loop share a bundle (group commit).  ok false: the disk refused (53100), nothing of them is committed.
     virtual void commit(std::vector<commit> commits,
                         std::function<void(bool ok, std::vector<uint64_t> commit_ts)> done) = 0;
+
+    // ── loading (db_bulk.h) ──────────────────────────────────────────────────
+    // A new load whose pages no root reaches until a commit carries it; null where the store builds no trees so.
+    // `ascending`: its keys come in order, else any order.
+    virtual std::shared_ptr<bulk_load> load(bool /*ascending*/) { return nullptr; }
+    // A load's tree read before its commit, by its root: as get() and scan() read a snapshot's tree.
+    virtual step get_at(uint32_t /*root*/, std::string_view /*key*/, row_view& /*out*/, std::function<void()> /*ready*/)
+    {
+        return step::error;
+    }
+    virtual std::unique_ptr<cursor> scan_at(uint32_t /*root*/, std::string_view /*from*/, bool /*reverse*/)
+    {
+        return nullptr;
+    }
+    // The pages written so far synced, for a commit carrying loads: `then(ok)`.
+    virtual void sync_loads(std::function<void(bool)> then) { then(false); }
 
     // ── state ────────────────────────────────────────────────────────────────
     // Bytes the pages of older roots hold for open snapshots (the version store of 8.4); the transaction layer ends the

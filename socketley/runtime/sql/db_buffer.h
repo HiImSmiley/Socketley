@@ -50,6 +50,11 @@ public:
     char* fresh(page_no& p) override;
     void replaced(page_no p) override;
 
+    // A frame for a load's page (db_bulk.h): as fresh(), but no bundle's, so take_fresh() leaves it out.
+    char* fresh_load(page_no& p);
+    // Pages a recovered log says a load's commit holds, taken out of the free ones (the file grown to reach them).
+    void reserve(const std::vector<page_no>& pages);
+
     // A page brought in: `done(ok)` once it is in memory and checked, false with the reason for a page that does not
     // read or check (a disk error, which refuses the database).  Several asks for one page share one read.
     void fetch(page_no p, std::function<void(bool ok, const std::string& why)> done);
@@ -115,6 +120,7 @@ private:
         bool referenced{false};
     };
     slot* find(page_no p);
+    char* take(page_no& p);
     // A frame for a page, the shared region's while it has one; shown() maps it there once its bytes are in.
     void give_frame(slot& s);
     void shown(page_no p, const slot& s);

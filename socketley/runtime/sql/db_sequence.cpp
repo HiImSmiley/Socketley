@@ -93,6 +93,7 @@ block_allocator::answer block_allocator::next(tree_id state, const sequence_desc
 
 block_allocator::answer block_allocator::next_row_id(tree_id state, int64_t& out, db_error& err, std::function<void()> ready)
 {
+    m_slots[state].row_ids = true;
     return next(state, rowid_sequence(), "row ids", out, err, std::move(ready));
 }
 
@@ -132,7 +133,15 @@ void block_allocator::reserve(tree_id state, sequence_desc d, std::string name)
     // As many as the block holds, up to the bound.
     const __int128 room = inc > 0 ? (static_cast<__int128>(d.max) - first) / inc + 1
                                   : (static_cast<__int128>(first) - d.min) / -inc + 1;
-    const int64_t count = static_cast<int64_t>(std::min<__int128>(std::max<int64_t>(d.cache, min_block), room));
+    // Row ids, of which gaps cost nothing, come in growing blocks: a block's commit replaces pages that a long
+    // statement's snapshot keeps (1M rows of a keyless COPY in blocks of 1024 passed the version store's bound).
+    int64_t block = std::max<int64_t>(d.cache, min_block);
+    if (slot& s = m_slots[state]; s.row_ids)
+    {
+        block <<= std::min<uint8_t>(s.blocks, 10);
+        s.blocks = static_cast<uint8_t>(std::min(s.blocks + 1, 10));
+    }
+    const int64_t count = static_cast<int64_t>(std::min<__int128>(block, room));
     const __int128 after = static_cast<__int128>(first) + static_cast<__int128>(inc) * count;
     const int64_t next = after > INT64_MAX ? INT64_MAX : after < INT64_MIN ? INT64_MIN : static_cast<int64_t>(after);
     commit c;

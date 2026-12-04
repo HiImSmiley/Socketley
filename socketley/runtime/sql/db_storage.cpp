@@ -79,6 +79,35 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
     }
     // The next tree number, since ids are handed out as object ids too (a database's, a type's) that no commit creates.
     socketley::bytes::append_uvarint(out, next_tree);
+    // The trees loaded whole, each with its commit, root and pages as runs of numbers.
+    size_t loaded = 0;
+    for (const db::commit& c : commits)
+        loaded += c.loaded.size();
+    if (loaded)
+    {
+        socketley::bytes::append_uvarint(out, loaded);
+        for (size_t i = 0; i < commits.size(); ++i)
+            for (const loaded_tree& l : commits[i].loaded)
+            {
+                socketley::bytes::append_uvarint(out, i);
+                socketley::bytes::append_uvarint(out, l.tree);
+                socketley::bytes::append_uvarint(out, l.root);
+                std::vector<page_no> pages = l.pages;
+                std::sort(pages.begin(), pages.end());
+                std::vector<std::pair<page_no, uint64_t>> runs;
+                for (const page_no p : pages)
+                    if (!runs.empty() && runs.back().first + runs.back().second == p)
+                        ++runs.back().second;
+                    else
+                        runs.emplace_back(p, 1);
+                socketley::bytes::append_uvarint(out, runs.size());
+                for (const auto& [first, n] : runs)
+                {
+                    socketley::bytes::append_uvarint(out, first);
+                    socketley::bytes::append_uvarint(out, n);
+                }
+            }
+    }
     return out;
 }
 
@@ -138,6 +167,31 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
     if (at < b.size() && (!num(nt) || nt > UINT32_MAX))
         return false;
     next_tree = static_cast<tree_id>(nt);
+    if (at < b.size())
+    {
+        uint64_t loaded = 0;
+        if (!num(loaded) || loaded > b.size())
+            return false;
+        for (uint64_t k = 0; k < loaded; ++k)
+        {
+            uint64_t i = 0, t = 0, rt = 0, runs = 0;
+            if (!num(i) || i >= out.size() || !num(t) || t > UINT32_MAX || !num(rt) || rt > UINT32_MAX || !num(runs) ||
+                runs > b.size())
+                return false;
+            loaded_tree l;
+            l.tree = static_cast<tree_id>(t);
+            l.root = static_cast<page_no>(rt);
+            for (uint64_t r = 0; r < runs; ++r)
+            {
+                uint64_t first = 0, n = 0;
+                if (!num(first) || !num(n) || first > UINT32_MAX || n > UINT32_MAX - first)
+                    return false;
+                for (uint64_t p = first; p < first + n; ++p)
+                    l.pages.push_back(static_cast<page_no>(p));
+            }
+            out[i].loaded.push_back(std::move(l));
+        }
+    }
     return at == b.size();
 }
 
@@ -267,6 +321,28 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
             m_pool->trim();
         }
     };
+    // The pages of the loads the log's commits carry, on the disk before their commits were: none is handed out by
+    // the bundles replayed before them.
+    {
+        std::vector<page_no> held;
+        uint64_t scanned = 0;
+        std::string scan_why;
+        const bool ok = wal::replay(
+            o.dir + "/wal", c.at.lsn,
+            [&](uint64_t, std::string_view bundle) {
+                std::vector<db::commit> commits;
+                uint64_t first = 0;
+                tree_id next = 0;
+                if (!decode_bundle(bundle, commits, first, next))
+                    return;
+                for (const db::commit& cm : commits)
+                    for (const loaded_tree& l : cm.loaded)
+                        held.insert(held.end(), l.pages.begin(), l.pages.end());
+            },
+            scanned, scan_why);
+        if (ok)
+            m_pool->reserve(held);
+    }
     const bool replayed = wal::replay(
         o.dir + "/wal", c.at.lsn,
         [&](uint64_t lsn, std::string_view bundle) {
@@ -630,6 +706,8 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
                 by_tree[x.tree][x.key] = one{&x.row, ts[i]};
             m_partial->created.insert(commits[i]->created.begin(), commits[i]->created.end());
             m_partial->dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
+            for (const loaded_tree& l : commits[i]->loaded)
+                m_partial->loaded[l.tree] = &l;
         }
         for (const tree_id t : m_partial->dropped)
             if (t != catalog_tree)
@@ -643,8 +721,15 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         }
         // A tree made in the batch starts empty: nothing to read.
         for (const tree_id t : m_partial->created)
-            if (!m_partial->dropped.count(t))
+            if (!m_partial->dropped.count(t) && !m_partial->loaded.count(t))
                 m_partial->roots[t] = btree::create(*m_pool, lsn);
+        // A loaded tree starts from its load's root; one dropped again gives its pages back.
+        for (const auto& [t, l] : m_partial->loaded)
+            if (m_partial->dropped.count(t))
+                for (const page_no p : l->pages)
+                    m_pool->replaced(p);
+            else
+                m_partial->roots[t] = l->root;
     }
     partial& ps = *m_partial;
     const auto failed = [&](std::string w) {
@@ -704,7 +789,12 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     // Paused with no page to read: false with `missing` and `why` empty.
     if (paused && missing.empty())
         return false;
-    for (const tree_id t : ps.dropped)
+    // The trees dropped, and the empty trees a load replaced, walked for their pages.
+    std::vector<tree_id> walked(ps.dropped.begin(), ps.dropped.end());
+    for (const auto& [t, l] : ps.loaded)
+        if (!ps.created.count(t) && !ps.dropped.count(t))
+            walked.push_back(t);
+    for (const tree_id t : walked)
     {
         page_no rt = 0, miss = 0;
         const step st = root_of(catalog, t, rt, miss);
@@ -728,6 +818,8 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
             mapped.insert(t);
     mapped.insert(ps.created.begin(), ps.created.end());
     mapped.insert(ps.dropped.begin(), ps.dropped.end());
+    for (const auto& [t, l] : ps.loaded)
+        mapped.insert(t);
     std::vector<tree_change> probe;
     for (const tree_id t : mapped)
         root_keys.push_back(root_key(t));
@@ -752,6 +844,19 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     for (const auto& [t, v] : ps.changes)
         if (t != catalog_tree)
             cat[root_key(t)] = root_row(ps.roots[t]);
+    for (const auto& [t, l] : ps.loaded)
+        if (!ps.dropped.count(t))
+        {
+            cat[root_key(t)] = root_row(ps.roots[t]);
+            page_no rt = 0, miss = 0;
+            if (!ps.created.count(t) && root_of(catalog, t, rt, miss) == step::row)
+                if (const auto w = m_drop_walks.find(rt); w != m_drop_walks.end())
+                {
+                    for (const page_no p : w->second.all)
+                        m_pool->replaced(p);
+                    m_drop_walks.erase(w);
+                }
+        }
     for (const tree_id t : ps.dropped)
     {
         page_no rt = 0, miss = 0;
@@ -840,6 +945,83 @@ void disk_store::pending(tree_id t, std::string_view prefix, bool exact,
         if (!each(pending_row{std::string_view(it->first).substr(4), it->second.row, it->second.commit_ts, it->second.lsn}))
             break;
     }
+}
+
+std::shared_ptr<bulk_load> disk_store::load(bool ascending)
+{
+    if (m_reader || !m_pool)
+        return nullptr;
+    // Its rows carry the newest commit_ts now, older than the commit's own: no snapshot without that commit sees them.
+    const uint64_t id = ++m_next_load;
+    m_load_pages[id];
+    return std::make_shared<bulk_load>(static_cast<load_pages&>(*this), m_alive, id,
+                                       ascending ? bulk_load::order::ascending : bulk_load::order::any,
+                                       std::max<uint64_t>(1, m_versions->current().commit_ts));
+}
+
+char* disk_store::take(uint64_t load, page_no& p)
+{
+    char* f = m_pool->fresh_load(p);
+    m_load_pages[load].insert(p);
+    return f;
+}
+
+void disk_store::write(page_no p, std::function<void(bool)> done)
+{
+    m_pool->write(p, std::move(done));
+}
+
+void disk_store::give_back(uint64_t load, const std::vector<page_no>& pages)
+{
+    if (const auto it = m_load_pages.find(load); it != m_load_pages.end())
+    {
+        for (const page_no p : pages)
+            it->second.erase(p);
+        if (it->second.empty())
+            m_load_pages.erase(it);
+    }
+    m_pool->release(pages);
+}
+
+size_t disk_store::load_pages_open() const
+{
+    size_t n = 0;
+    for (const auto& [id, pages] : m_load_pages)
+        n += pages.size();
+    return n;
+}
+
+step disk_store::get_at(uint32_t rt, std::string_view key, row_view& out, std::function<void()> ready)
+{
+    if (!m_broken.empty() || m_reader)
+        return step::error;
+    page_no missing = 0;
+    uint64_t ts = 0;
+    const step st = btree::get(*m_pool, rt, key, m_row, ts, missing);
+    if (st == step::wait)
+        bring(missing, std::move(ready));
+    if (st == step::row)
+        out = {m_row, ts};
+    return st;
+}
+
+std::unique_ptr<cursor> disk_store::scan_at(uint32_t rt, std::string_view from, bool reverse)
+{
+    // The catalog tree's cursor reads the root it is given as the tree itself.
+    return std::make_unique<disk_cursor>(*this, root{rt, 0, 0}, 0, catalog_tree, std::string(from), reverse);
+}
+
+void disk_store::sync_loads(std::function<void(bool)> then)
+{
+    if (!m_broken.empty() || !m_full.empty())
+        return then(false);
+    m_pool->sync([this, then = std::move(then), alive = std::weak_ptr<bool>(m_alive)](bool ok) {
+        if (!alive.lock())
+            return;
+        if (!ok && m_broken.empty())
+            m_broken = "a load's pages could not be synced";
+        then(ok);
+    });
 }
 
 void disk_store::when_durable(uint64_t lsn, std::function<void(bool)> then)
@@ -964,6 +1146,15 @@ void disk_store::pump()
         m_working = out;
         j->replaced = m_pool->take_replaced();
         j->version = m_next_version++;
+        // A load's pages are the batch's version's now: free in `control` until a checkpoint holds that version.
+        for (size_t i = first; i < last; ++i)
+            for (const db::commit& cm : m_jobs[i]->commits)
+                for (const loaded_tree& l : cm.loaded)
+                    if (const auto it = m_load_pages.find(l.load); it != m_load_pages.end())
+                    {
+                        m_loads_published.emplace_back(j->version, std::vector<page_no>(it->second.begin(), it->second.end()));
+                        m_load_pages.erase(it);
+                    }
         for (const page_no p : m_pool->take_fresh())
             note_born(p, j->version);
     }
@@ -1113,11 +1304,21 @@ void disk_store::checkpoint(std::function<void(bool)> done)
                     if (born > version)
                         c.free.push_back(p);
                 m_versions->held_upto(version, c.free);
+                // A load's pages, until a version this checkpoint holds carries them: recovery takes back those of a
+                // commit in the log after it.
+                for (const auto& [id, pages] : m_load_pages)
+                    c.free.insert(c.free.end(), pages.begin(), pages.end());
+                for (const auto& [v, pages] : m_loads_published)
+                    if (v > version)
+                        c.free.insert(c.free.end(), pages.begin(), pages.end());
+                std::sort(c.free.begin(), c.free.end());
+                c.free.erase(std::unique(c.free.begin(), c.free.end()), c.free.end());
                 good = write_control(m_control_path, c, w);
             }
             if (good)
             {
                 m_versions->checkpointed(version);
+                std::erase_if(m_loads_published, [version](const auto& l) { return l.first <= version; });
                 m_wal.drop_before(at.lsn);
                 m_ckpt_lsn = at.lsn;
                 for (auto it = m_born.begin(); it != m_born.end();)
