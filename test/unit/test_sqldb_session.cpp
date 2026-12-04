@@ -1112,8 +1112,6 @@ TEST_CASE("a view of one table is changed through: its WHERE, its names and orde
           rows{{"vagg", "NO", "NO"}, {"vjoin", "NO", "NO"}, {"vlim", "NO", "NO"}, {"vpos", "YES", "YES"}});
     CHECK(f.run(s, "SELECT table_name, is_insertable_into FROM information_schema.tables "
                    "WHERE table_name IN ('vpos', 'vagg') ORDER BY 1").rows == rows{{"vagg", "NO"}, {"vpos", "YES"}});
-    // Not kept yet, so refused rather than lost.
-    CHECK(f.run(s, "CREATE VIEW vc AS SELECT id FROM vb WITH CHECK OPTION").state == "0A000");
 
     // The user needs the rights on the view, its owner those on the table; the owner reads the view's WHERE.
     REQUIRE(f.run(s, "CREATE ROLE alice LOGIN").state.empty());

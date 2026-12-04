@@ -1728,10 +1728,16 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     {
         for (const auto& r : cat.relations())
             if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::view)
+            {
+                // A view takes INSERT when Postgres updates it by itself and one of its columns is a table's.
+                std::vector<bool> cols;
+                const bool insertable = r->k == relation_desc::kind::table ||
+                                        (cx.view_updatable && cx.view_updatable(r, cols) &&
+                                         std::ranges::find(cols, true) != cols.end());
                 out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name),
                                t(r->k == relation_desc::kind::view ? "VIEW" : r->temporary ? "LOCAL TEMPORARY" : "BASE TABLE"),
-                               null, null, null, null, null, t(r->k == relation_desc::kind::table ? "YES" : "NO"), t("NO"),
-                               null});
+                               null, null, null, null, null, t(insertable ? "YES" : "NO"), t("NO"), null});
+            }
     }
     else if (name == "columns")
     {
