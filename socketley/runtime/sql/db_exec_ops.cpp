@@ -2650,10 +2650,12 @@ stream cte_scan_op(const cte_scan_node& n, env& e, const row_ref* outer)
             while (i >= slot->rows.rows.size() && !slot->done)
             {
                 // What is here goes out before the subplan runs on: a reader that stops early stops it.
+                // Another reader may have run the subplan on, or to its end, while this one was yielded: checked again.
                 if (out.rows)
                 {
                     co_yield &out;
                     shape(out, n.out);
+                    continue;
                 }
                 const batch* b = co_await slot->child.next();
                 if (e.failed())

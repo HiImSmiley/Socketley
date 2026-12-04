@@ -8,6 +8,7 @@
 #
 #   * a CTE computed whole before its first row is read: an endless recursion under LIMIT never answers
 #   * a CTE scan filling a batch before it hands rows on: the recursion runs rounds past the LIMIT (integer overflow)
+#   * a CTE reader that pulls the subplan another reader has run to its end (a crash)
 #   * a WITH query inside a recursive term kept from the first round, though it reads the outer worktable
 #   * SEARCH BREADTH FIRST's depth read from the record of the round before ("could not identify column")
 #   * the CYCLE mark not visible to the recursive term's WHERE, or * expanding the added columns there
@@ -55,6 +56,8 @@ q "CREATE TABLE graph0 (f int, t int, label text)" \
   "CREATE TABLE z (k int PRIMARY KEY, v text)" "INSERT INTO z VALUES (1, 'a')" >/dev/null
 
 # ── read as far as the reader reads ──────────────────────────────────────────
+ok "$(q "WITH a(x) AS (VALUES (1), (2)) SELECT x, (SELECT max(x) FROM a) FROM a ORDER BY x")" "1|2 2|2" \
+   "a WITH query read at its level and from a sublink: the second reader ends it while the first is between rows"
 ok "$(q "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n+1 FROM t) SELECT * FROM t LIMIT 10")" \
    "1 2 3 4 5 6 7 8 9 10" "an endless recursion under LIMIT 10 gives ten rows"
 ok "$(q "WITH RECURSIVE q(n) AS (SELECT 1 UNION ALL (WITH RECURSIVE x(m, k) AS (SELECT n, 0 FROM q UNION ALL SELECT m+1, k+1 FROM x WHERE k < 2) SELECT m * 10 FROM x WHERE k = 2)) SELECT * FROM q LIMIT 4")" \
