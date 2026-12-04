@@ -2816,8 +2816,8 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
     }
     if (!q.order_by.empty() && !sorted_by_scan)
     {
-        // With LIMIT and no OFFSET a top-n keeps only the first rows of the order.
-        const bool top = q.limit && !q.offset && !q.with_ties;
+        // With LIMIT a top-n keeps only the first rows of the order, as many more as OFFSET skips.
+        const bool top = q.limit && !q.with_ties;
         auto s = make<sort_node>(top ? node_kind::top_n : node_kind::sort);
         std::string line = "Sort Key: ";
         for (size_t i = 0; i < q.order_by.size(); ++i)
@@ -2837,6 +2837,13 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             if (!compile(*q.limit, outer, c))
                 return false;
             s->count = std::move(c);
+            if (q.offset)
+            {
+                program o;
+                if (!compile(*q.offset, outer, o))
+                    return false;
+                s->offset = std::move(o);
+            }
         }
         s->out = cur.n->out;
         s->rows = cur.rows;

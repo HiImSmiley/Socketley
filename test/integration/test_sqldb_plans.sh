@@ -12,7 +12,7 @@
 #     probing that index 7,500 times where one hash of orders reads it once (the probe costed past its filter)
 #   * W8: GROUP BY planned as a sort of 200,000 rows where a hash aggregate is due, ORDER BY ... LIMIT as a full sort
 #   * a top-n that holds every row of its input (EXPLAIN ANALYZE's Sort Method not top-N heapsort, or megabytes), or
-#     answers other rows or another order than Postgres at ties, NULLs, DESC, LIMIT 0/NULL/past the rows or $1
+#     answers other rows or another order than Postgres at ties, NULLs, DESC, LIMIT 0/NULL/past the rows, OFFSET or $1
 #   * W4: NewOrder's `i_id IN (...)`, `(s_w_id, s_i_id) IN ((..), ..) FOR UPDATE` and a driver's `= ANY ($1)` planned
 #     as a scan of the whole table where one probe of the key per item is due (Postgres' ScalarArrayOp index scan);
 #     a list's repeats or NULLs giving a row twice or a row for NULL, a reverse ORDER BY over it sorting again
@@ -155,6 +155,9 @@ ok "$(echo "$m" | awk '{$NF = ($NF < 1024 ? "small" : $NF "kB"); print}')" "top-
     "w8_order_limit: EXPLAIN ANALYZE says top-N heapsort in under 1 MB ($m)"
 m=$(method "SELECT * FROM w8 WHERE g10 = 3 ORDER BY v LIMIT 5")
 ok "$(echo "$m" | awk '{print $1, $2}')" "top-N heapsort" "a top-n over a scan with a filter is bounded too ($m)"
+m=$(method "SELECT * FROM w8 ORDER BY v DESC LIMIT 10 OFFSET 30")
+ok "$(echo "$m" | awk '{$NF = ($NF < 1024 ? "small" : $NF "kB"); print}')" "top-N heapsort Memory small" \
+    "ORDER BY ... LIMIT ... OFFSET: a top-n of the limit and the offset, as Postgres bounds it ($m)"
 m=$(method "SELECT * FROM w8 WHERE id <= 300 ORDER BY v")
 ok "$(echo "$m" | awk '{print $1, $2}')" "quicksort Memory" "a sort of 300 rows: quicksort in memory ($m)"
 m=$(WM=64kB method "SELECT * FROM w8 ORDER BY v")
@@ -187,6 +190,12 @@ same_order topn_limit_0 "SELECT g FROM tn ORDER BY v LIMIT 0"
 same_order topn_limit_null "SELECT g FROM tn ORDER BY v, g LIMIT NULL"
 same_order topn_past_rows "SELECT g FROM tn ORDER BY v, g LIMIT 100000"
 same_order topn_filter "SELECT g, v FROM tn WHERE g % 3 = 1 ORDER BY v DESC NULLS LAST, g LIMIT 40"
+same_order topn_offset "SELECT g, v FROM tn ORDER BY v, g LIMIT 25 OFFSET 7000"
+same_order topn_offset_ties "SELECT v FROM tn ORDER BY v DESC LIMIT 300 OFFSET 7000"
+same_order topn_offset_end "SELECT g FROM tn ORDER BY v, g LIMIT 10 OFFSET 49995"
+same_order topn_offset_past "SELECT g FROM tn ORDER BY v, g LIMIT 10 OFFSET 60000"
+same_order topn_offset_null "SELECT g FROM tn ORDER BY v DESC, g LIMIT 12 OFFSET NULL"
+same_order topn_offset_param "PREPARE q(bigint, bigint) AS SELECT g, v FROM tn ORDER BY v, g LIMIT \$1 OFFSET \$2; EXECUTE q(5, 100); EXECUTE q(0, 3); EXECUTE q(NULL, 49990); EXECUTE q(3, NULL)"
 same_order topn_param "PREPARE p(bigint) AS SELECT g, v FROM tn ORDER BY v, g LIMIT \$1; EXECUTE p(33); EXECUTE p(0); EXECUTE p(70000)"
 
 # W7 with its index on the join key: a point join reaches orders through it, a join of every customer still hashes.

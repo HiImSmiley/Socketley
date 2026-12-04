@@ -335,6 +335,7 @@ struct sort_node final : node
 {
     std::vector<sort_key> keys;
     std::optional<program> count;         // top_n
+    std::optional<program> offset;        // top_n under OFFSET: the rows skipped are among those it keeps
     // EXPLAIN ANALYZE's "Sort Method" of the last run: a top-n that dropped rows, all rows in memory, or spilled runs
     enum class method : uint8_t { none, top_n, quicksort, external_merge };
     mutable method used{method::none};

@@ -5,6 +5,7 @@
 #include <cstring>
 #include <ctime>
 #include <deque>
+#include <limits>
 #include <numeric>
 #include <unordered_map>
 #include <unordered_set>
@@ -1063,6 +1064,14 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
             bool null = false;
             SQL_TRY_EVAL(run_scalar(*n.count, outer, e, cev, d, null));
             limit = null ? -1 : (n.count->type.oid == types::int4 ? d.i32 : d.i64);
+            // A negative or NULL OFFSET keeps nothing more; the limit above refuses the negative one.
+            if (n.offset && limit >= 0)
+            {
+                SQL_TRY_EVAL(run_scalar(*n.offset, outer, e, cev, d, null));
+                const int64_t skip = null ? 0 : (n.offset->type.oid == types::int4 ? d.i32 : d.i64);
+                if (skip > 0)
+                    limit = skip > std::numeric_limits<int64_t>::max() - limit ? -1 : limit + skip;
+            }
         }
         for (;;)
         {
