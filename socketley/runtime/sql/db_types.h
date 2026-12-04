@@ -465,6 +465,8 @@ struct eval_context
     const std::function<uint64_t()>* now_us{nullptr};
     int64_t statement_ts{0};   // statement_timestamp(): the statement's start
     const domain_checker* domains{nullptr};   // the call running's, where it builds values of domains
+    // An aggregate's own state bytes while its step runs, which a step that only appends grows in place.
+    std::string* agg_state{nullptr};
 };
 
 // What a function asks of the session it runs in.  A step that waits (a sequence's block being reserved) answers

@@ -2202,11 +2202,12 @@ ROW_FN(string_agg_step)
             o = a[0];
         return true;
     }
-    std::string s = n[0] ? std::string() : std::string(sv(a[0]));
+    std::string scratch;
+    std::string& s = agg_target(cx, a[0], n[0], {}, scratch);
     if (!n[0] && !n[2])
         s.append(sv(a[2]));
     s.append(sv(a[1]));
-    o.s = cx.out->own(std::move(s));
+    o = agg_out(cx, s, scratch);
     return true;
 }
 

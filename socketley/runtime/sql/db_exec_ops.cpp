@@ -1386,7 +1386,9 @@ void keep_state(const type_ref& t, agg_state& s, const datum& v, bool null)
     const phys rep = i ? i->rep : phys::bytes;
     if (rep == phys::bytes)
     {
-        s.bytes.assign(v.s.p, v.s.n);
+        // A step that appended in place (agg_target) left the state where it is.
+        if (v.s.p != s.bytes.data() || v.s.n != s.bytes.size())
+            s.bytes.assign(v.s.p, v.s.n);
         s.v.s = bytes_view{s.bytes.data(), static_cast<uint32_t>(s.bytes.size())};
     }
     else if (rep == phys::numeric)
@@ -1420,7 +1422,10 @@ bool step_agg(const agg_call& c, agg_state& s, std::span<const datum> args, std:
     datum out{};
     bool out_null = false;
     cx.types = types;
-    if (!ai->step(cx, av, std::span<const bool>(nb.get(), an.size()), out, out_null, err))
+    cx.agg_state = &s.bytes;
+    const bool ok = ai->step(cx, av, std::span<const bool>(nb.get(), an.size()), out, out_null, err);
+    cx.agg_state = nullptr;
+    if (!ok)
         return false;
     keep_state(ai->state, s, out, out_null);
     return true;

@@ -119,6 +119,25 @@ inline datum bytes_out(eval_context& cx, std::string s)
     return d;
 }
 
+// What an appending aggregate step adds to: the aggregate's own bytes when `state` is them, so a step costs its new
+// bytes and not the state's (string_agg over 1M rows copied terabytes), else `scratch` holding `state` or `start`.
+inline std::string& agg_target(eval_context& cx, const datum& state, bool null, std::string_view start, std::string& scratch)
+{
+    if (!null && cx.agg_state && state.s.p == cx.agg_state->data() && state.s.n == cx.agg_state->size())
+        return *cx.agg_state;
+    scratch.assign(null ? start : sv(state));
+    return scratch;
+}
+
+inline datum agg_out(eval_context& cx, std::string& target, std::string& scratch)
+{
+    if (&target == &scratch)
+        return bytes_out(cx, std::move(scratch));
+    datum d{};
+    d.s = bytes_view{target.data(), static_cast<uint32_t>(target.size())};
+    return d;
+}
+
 // The characters of UTF-8 text.
 inline size_t chars(std::string_view s)
 {

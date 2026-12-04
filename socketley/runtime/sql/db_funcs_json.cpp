@@ -1112,7 +1112,8 @@ template <bool JSON>
 ROW_FN(agg_step)
 {
     UNUSED_ROW;
-    std::string s = n[0] ? std::string("[") : std::string(sv(a[0]));
+    std::string scratch;
+    std::string& s = agg_target(cx, a[0], n[0], "[", scratch);
     if (s.size() > 1)
     {
         s += ", ";
@@ -1121,7 +1122,7 @@ ROW_FN(agg_step)
             s += "\n ";
     }
     s += json_text(cx, 0, a[1], n[1], JSON);
-    o = bytes_out(cx, std::move(s));
+    o = agg_out(cx, s, scratch);
     return true;
 }
 
@@ -1145,10 +1146,11 @@ ROW_FN(object_agg_step)
     }
     if (!key_text(cx, 0, a[1], false, k, e))
         return false;
-    std::string s = n[0] ? std::string(JSON ? "{ " : "{") : std::string(sv(a[0]));
+    std::string scratch;
+    std::string& s = agg_target(cx, a[0], n[0], JSON ? "{ " : "{", scratch);
     if (STRICT && n[2])
     {
-        o = bytes_out(cx, std::move(s));
+        o = agg_out(cx, s, scratch);
         return true;
     }
     if (UNIQUE && s.size() > (JSON ? 2u : 1u))
@@ -1170,7 +1172,7 @@ ROW_FN(object_agg_step)
     json::escape_into(s, k);
     s += JSON ? "\" : " : "\": ";
     s += json_text(cx, 1, a[2], n[2], JSON);
-    o = bytes_out(cx, std::move(s));
+    o = agg_out(cx, s, scratch);
     return true;
 }
 
