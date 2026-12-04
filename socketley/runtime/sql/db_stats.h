@@ -57,11 +57,13 @@ private:
     std::unique_ptr<bool[]> m_null_flags;
 };
 
-// ANALYZE of a table at a snapshot: every row read through the store.
+// ANALYZE of a table: its rows up to its last key at the start, at a newer snapshot every renew_rows rows so that a
+// long run holds no old version the bound would have to end transactions for.
 class analyze_run
 {
 public:
-    analyze_run(store& st, const snapshot& s, std::shared_ptr<const relation_desc> r);
+    static constexpr uint32_t renew_rows = 4096;
+    analyze_run(store& st, std::shared_ptr<const relation_desc> r);
     // row: done, result() holds the figures; wait: `ready` runs when a page is read, then run() again; error: a row
     // that does not decode.
     step run(std::function<void()> ready);
@@ -69,10 +71,14 @@ public:
 
 private:
     store& m_store;
-    const snapshot& m_snap;   // the caller keeps it for the run
+    snapshot m_snap;
     std::shared_ptr<const relation_desc> m_r;
     analyzer m_an;
     std::unique_ptr<cursor> m_cur;
+    std::optional<std::string> m_end;   // the table's last key when the run began
+    std::string m_after;      // the last key read, where the scan goes on at the next snapshot
+    bool m_skip{false};       // the scan begins at m_after, which was counted already
+    uint32_t m_since{0};
     uint64_t m_bytes{0};
     table_stats m_result;
 };

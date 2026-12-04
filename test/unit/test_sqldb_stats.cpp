@@ -153,13 +153,14 @@ TEST_CASE("ANALYZE reads the table through the store, and its figures go through
         bool ok = false;
         st.commit(std::move(v), [&](bool x, std::vector<uint64_t>) { ok = x; });
         REQUIRE(ok);
-        db::snapshot at = st.latest();
-        db::analyze_run run(st, at, r);
+        // 5000 rows: the run goes on at a newer snapshot after 4096, the row it read last not counted twice.
+        db::analyze_run run(st, r);
         db::step s = db::step::wait;
-        for (int i = 0; i < 1000 && s == db::step::wait; ++i)
+        for (int i = 0; i < 10000 && s == db::step::wait; ++i)
             s = run.run([] {});
         REQUIRE(s == db::step::row);
         CHECK(run.result().rows == 5000);
+        CHECK(st.snapshot_pins() == 0);
         CHECK(run.result().pages >= 1);
 
         std::vector<db::catalog_change> ch;

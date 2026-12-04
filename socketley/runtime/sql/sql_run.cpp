@@ -1771,7 +1771,7 @@ std::string sql_run::stats() const
     // Summed over the databases (socketley_global's own engine among them).
     uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
              hits = 0, plans = 0, plan_text = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0,
-             lock_wait_us = 0, file_pages = 0, free_pages = 0;
+             lock_wait_us = 0, file_pages = 0, free_pages = 0, retained = 0, ended = 0, pins = 0, open_snaps = 0;
     db::disk_store::timing ct{};
     std::string broken, read_only;
     each_engine([&](db::db_engine& e) {
@@ -1793,6 +1793,10 @@ std::string sql_run::stats() const
         ct.syncs += t.syncs;
         ct.sync_us += t.sync_us;
         cached += st->pool().resident();
+        retained += st->retained_bytes();
+        ended += e.txns().snapshots_ended();
+        pins += st->snapshot_pins();
+        open_snaps += e.txns().snapshots_open();
         dirty += st->pool().dirty_count();
         reads += st->pool().reads();
         reads_waiting += st->pool().loading();
@@ -1831,6 +1835,10 @@ std::string sql_run::stats() const
         line(o, "db_lock_waits", lock_waits);
         line(o, "db_lock_wait_us", lock_wait_us);
         line(o, "db_checkpoints", checkpoints);
+        line(o, "db_versions_retained_bytes", retained);
+        line(o, "db_snapshots_ended", ended);
+        line(o, "db_snapshot_pins", pins);
+        line(o, "db_snapshots_open", open_snaps);
         line(o, "db_auto_analyzes", analyzes);
         line(o, "db_plan_cache_hits", hits);
         line(o, "db_plan_cache_entries", plans);

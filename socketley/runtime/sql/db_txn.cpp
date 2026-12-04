@@ -68,6 +68,14 @@ void txn_manager::tick()
     enforce_bound();
 }
 
+size_t txn_manager::snapshots_open() const
+{
+    size_t n = 0;
+    for (const auto& [id, t] : m_live)
+        n += t->m_snap.valid();
+    return n;
+}
+
 void txn_manager::enforce_bound()
 {
     while (m_store.retained_bytes() > m_store.retained_bound())
@@ -77,6 +85,13 @@ void txn_manager::enforce_bound()
             if (t->m_snap.valid() && (!oldest || t->m_snap.at().commit_ts < oldest->m_snap.at().commit_ts))
                 oldest = t;
         if (!oldest)
+            return;
+        // A reader outside the transactions holding the oldest state as well: ending these would free nothing.
+        const uint64_t ts = oldest->m_snap.at().commit_ts;
+        size_t mine = 0;
+        for (const auto& [id, t] : m_live)
+            mine += t->m_snap.valid() && t->m_snap.at().commit_ts == ts;
+        if (ts > m_store.oldest_snapshot_ts() || m_store.oldest_snapshot_pins() > mine)
             return;
         oldest->end_snapshot();
         ++m_ended;

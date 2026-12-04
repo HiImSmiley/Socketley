@@ -5,6 +5,7 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <memory>
 #include <string>
@@ -132,7 +133,11 @@ public:
     void note_changes(tree_id t, uint64_t n) { m_changes[t] += n; }
     // The tables past 50 + 10 % of their rows changed since their last analyze (autovacuum_analyze_threshold and
     // _scale_factor), their counts taken back to zero; temporary ones are the sessions' own, as autovacuum skips them.
+    // A table being analyzed is not due again before analysis_done(), and at most max_auto_analyses run at once
+    // (autovacuum_max_workers): a load's tables would otherwise be scanned many times over, side by side.
     std::vector<oid> due_analyses();
+    void analysis_done(oid table) { m_analyzing.erase(table); }
+    static constexpr size_t max_auto_analyses = 3;
     uint64_t auto_analyses() const { return m_auto_analyses; }
     // The plans of the simple protocol's statements, by their full text and what their binding read (the session's
     // key); one holds for the catalog it was made under alone, so DDL and new statistics leave it behind.
@@ -176,6 +181,7 @@ private:
     timer_fn m_timer;
     uint64_t m_sessions{0}, m_temps{0}, m_auto_analyses{0};
     std::map<tree_id, uint64_t> m_changes;
+    std::set<oid> m_analyzing;
     struct cached
     {
         std::shared_ptr<const catalog_view> at;     // held, so a later view never reuses its address

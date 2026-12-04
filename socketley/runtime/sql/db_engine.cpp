@@ -311,8 +311,10 @@ std::vector<oid> db_engine::due_analyses()
             continue;
         }
         const double rows = std::max(0.0, r->second->rows);
-        if (static_cast<double>(it->second) > 50 + 0.1 * rows)
+        if (static_cast<double>(it->second) > 50 + 0.1 * rows && !m_analyzing.contains(r->second->id) &&
+            m_analyzing.size() < max_auto_analyses)
         {
+            m_analyzing.insert(r->second->id);
             out.push_back(r->second->id);
             ++m_auto_analyses;
             it = m_changes.erase(it);

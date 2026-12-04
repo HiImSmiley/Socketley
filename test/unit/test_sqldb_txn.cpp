@@ -465,6 +465,30 @@ TEST_CASE("past the version store's bound the oldest snapshot ends with 72000, a
     CHECK(f.lock(*ro, "a")->err.sqlstate == "25P02");
 }
 
+TEST_CASE("past the bound a reader outside the transactions holding the oldest version ends no transaction")
+{
+    env e;
+    e.st.seed(T, "a", "0");
+    e.st.bound = 1000;
+    std::optional<snapshot> reader(e.st.latest());
+    auto t = e.begin(1, isolation::repeatable_read);
+    CHECK(e.read(*t, "a") == "0");
+    for (int i = 0; i < 50; ++i)
+    {
+        auto w = e.begin(2);
+        e.update(*w, "a", std::string(100, 'x'));
+        REQUIRE_FALSE(e.commit(*w)->first);
+    }
+    REQUIRE(e.st.retained_bytes() > e.st.bound);
+    // Ending the transaction would free nothing the reader does not hold as well.
+    CHECK(e.mgr.snapshots_ended() == 0);
+    CHECK(e.read(*t, "a") == "0");
+    // Once the reader goes, the transaction holds the oldest version and the bound ends it.
+    reader.reset();
+    e.mgr.tick();
+    CHECK(e.mgr.snapshots_ended() == 1);
+}
+
 TEST_CASE("a scan whose snapshot ends at the bound reads no further: 72000 once, and no newer snapshot after")
 {
     env e;

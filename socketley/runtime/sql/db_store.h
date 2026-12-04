@@ -142,6 +142,9 @@ public:
     // Bytes the pages of older roots hold for open snapshots (the version store of 8.4); the transaction layer ends the
     // oldest snapshot with 72000 past the bound this returns as well.
     virtual uint64_t retained_bytes() const = 0;
+    // The readers pinning a version of this store, and those holding the oldest state (0 where versions are not kept).
+    virtual uint64_t snapshot_pins() const { return 0; }
+    virtual size_t oldest_snapshot_pins() const { return 0; }
     virtual uint64_t retained_bound() const = 0;
     virtual uint64_t oldest_snapshot_ts() const = 0;
     // Why the last read answered error, where the store says more than "a read failed".

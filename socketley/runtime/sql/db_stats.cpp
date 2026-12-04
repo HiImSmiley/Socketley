@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <utility>
 
 #include "db_txn.h"
 
@@ -185,17 +186,19 @@ table_stats analyzer::finish(double pages) const
     return out;
 }
 
-analyze_run::analyze_run(store& st, const snapshot& s, std::shared_ptr<const relation_desc> r)
-    : m_store(st), m_snap(s), m_r(r), m_an(r)
-{
-}
+analyze_run::analyze_run(store& st, std::shared_ptr<const relation_desc> r) : m_store(st), m_r(r), m_an(r) {}
 
 step analyze_run::run(std::function<void()> ready)
 {
-    if (!m_cur)
-        m_cur = m_store.scan(m_snap, m_r->tree, {}, false);
     for (;;)
     {
+        if (!m_cur)
+        {
+            if (!m_snap.valid())
+                m_snap = m_store.latest();
+            // The table's last key first: rows inserted past it while the run goes on are not chased.
+            m_cur = m_store.scan(m_snap, m_r->tree, m_end ? m_after : std::string(), !m_end);
+        }
         std::string_view key;
         row_view row;
         const step st = m_cur->next(key, row);
@@ -206,12 +209,32 @@ step analyze_run::run(std::function<void()> ready)
         }
         if (st == step::error)
             return step::error;
-        if (st == step::end)
+        if (!m_end)
+        {
+            if (st == step::end)
+                break;
+            m_end = std::string(key);
+            m_cur.reset();
+            continue;
+        }
+        if (st == step::end || key > *m_end)
             break;
+        if (std::exchange(m_skip, false) && key == m_after)
+            continue;
         m_bytes += key.size() + row.bytes.size() + 16;
         if (!m_an.add(row.bytes))
             return step::error;
+        if (++m_since == renew_rows)
+        {
+            m_after.assign(key);
+            m_since = 0;
+            m_skip = true;
+            m_cur.reset();
+            m_snap = snapshot();
+        }
     }
+    m_cur.reset();
+    m_snap = snapshot();
     m_result = m_an.finish(std::ceil(static_cast<double>(m_bytes) / 8192));
     return step::row;
 }

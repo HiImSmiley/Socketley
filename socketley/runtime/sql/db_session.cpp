@@ -576,6 +576,7 @@ struct engine_statement final : pg::result_sink
 {
     db_engine& e;
     db_session s;
+    std::function<void()> on_done;
     explicit engine_statement(db_engine& en) : e(en), s(en, "postgres", "", true) {}
     void columns(std::span<const pg::column>) override {}
     void row(std::span<const pg::text_value>) override {}
@@ -592,6 +593,8 @@ struct engine_statement final : pg::result_sink
     void copy_data(std::string_view) override {}
     void finished() override
     {
+        if (on_done)
+            on_done();
         db_engine& en = e;
         const void* self = this;
         en.later([&en, self] { en.let_go(self); });
@@ -628,8 +631,12 @@ void run_due_analyses(db_engine& e)
         const relation_desc* r = v ? v->relation(id) : nullptr;
         const schema_desc* s = r ? v->schema(r->schema) : nullptr;
         if (!r || !s)
+        {
+            e.analysis_done(id);
             continue;
+        }
         auto st = std::make_shared<engine_statement>(e);
+        st->on_done = [&e, id] { e.analysis_done(id); };
         e.hold(st);
         st->s.run("ANALYZE " + quote_identifier(s->name) + "." + quote_identifier(r->name), *st);
     }
@@ -2868,10 +2875,9 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
                 if (sp.get() == r)
                     tables->push_back(sp);
         }
-    // Each table read at the latest committed state, its figures and row count then written as the DDL writes.
+    // Each table read at the latest committed states, its figures and row count then written as the DDL writes.
     struct reading
     {
-        snapshot at;
         std::unique_ptr<analyze_run> run;
     };
     auto cur = std::make_shared<reading>();
@@ -2890,8 +2896,7 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             const auto& r = (*tables)[*at];
             if (!cur->run)
             {
-                cur->at = m_engine.store().latest();
-                cur->run = std::make_unique<analyze_run>(m_engine.store(), cur->at, r);
+                cur->run = std::make_unique<analyze_run>(m_engine.store(), r);
             }
             const step got = cur->run->run([this, alive, go] {
                 m_engine.later([alive, go] {
@@ -2916,7 +2921,6 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             m_cat_written = true;
             m_cat_view.reset();
             cur->run.reset();
-            cur->at = snapshot{};
             ++*at;
         }
     };

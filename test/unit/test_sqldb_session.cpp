@@ -862,6 +862,26 @@ TEST_CASE("auto-analyze: a table changed past 50 + 10 % of its rows is analyzed 
     CHECK(f.e->auto_analyses() == 2);
 }
 
+TEST_CASE("auto-analyze: at most three tables at once, the others when those are done")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    for (int i = 0; i < 5; ++i)
+    {
+        const std::string t = "t" + std::to_string(i);
+        REQUIRE(f.run(s, "CREATE TABLE " + t + " (id int PRIMARY KEY)").state.empty());
+        REQUIRE(f.run(s, "INSERT INTO " + t + " SELECT generate_series(1, 1000)").state.empty());
+    }
+    db::run_due_analyses(*f.e);
+    CHECK(f.e->auto_analyses() == db::db_engine::max_auto_analyses);
+    f.pump([] { return false; });
+    db::run_due_analyses(*f.e);
+    f.pump([] { return false; });
+    CHECK(f.e->auto_analyses() == 5);
+    db::run_due_analyses(*f.e);
+    CHECK(f.e->auto_analyses() == 5);
+}
+
 TEST_CASE("joins of three and four tables give the same rows in every order FROM writes them")
 {
     using rows = std::vector<std::vector<std::string>>;

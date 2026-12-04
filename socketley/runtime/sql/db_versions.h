@@ -48,6 +48,8 @@ public:
     uint64_t oldest_pinned_ts() const;
     uint64_t oldest_pinned_version() const;
     size_t pins() const { return m_pin_count; }
+    // The readers of the versions that carry the oldest pinned commit_ts.
+    size_t oldest_pins() const;
 
 private:
     struct batch

@@ -86,6 +86,8 @@ public:
     uint64_t now() const { return m_opt.now_ms ? m_opt.now_ms() : 0; }
     size_t live() const { return m_live.size(); }
     uint64_t snapshots_ended() const { return m_ended; }
+    // The open transactions holding a snapshot.
+    size_t snapshots_open() const;
 
 private:
     friend class txn;

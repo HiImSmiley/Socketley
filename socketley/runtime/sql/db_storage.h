@@ -68,6 +68,8 @@ public:
     bool pending_at_log() const override { return !m_reader; }
     void when_durable(uint64_t lsn, std::function<void(bool)> then) override;
     // Pages waiting only for the next checkpoint are not the version store: no snapshot ended would free them.
+    uint64_t snapshot_pins() const override { return m_versions ? m_versions->pins() : 0; }
+    size_t oldest_snapshot_pins() const override { return m_versions ? m_versions->oldest_pins() : 0; }
     uint64_t retained_bytes() const override { return m_versions ? m_versions->snapshot_pages() * page_size : 0; }
     uint64_t retained_bound() const override { return m_opts.cache_bytes / 4; }
     uint64_t oldest_snapshot_ts() const override { return m_versions ? m_versions->oldest_pinned_ts() : 0; }

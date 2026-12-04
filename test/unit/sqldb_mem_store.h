@@ -141,6 +141,14 @@ public:
     // ── for the tests ────────────────────────────────────────────────────────
     uint64_t commit_ts() const { return m_ts; }
     size_t open_snapshots() const { return m_open.size(); }
+    size_t oldest_snapshot_pins() const override
+    {
+        const uint64_t o = oldest_snapshot_ts();
+        size_t n = 0;
+        for (const auto& [e, ts] : m_open)
+            n += ts == o;
+        return n;
+    }
     size_t bundles() const { return m_bundles; }
     const std::vector<db::commit>& commits() const { return m_commits; }
     // The committed row under `key` now, as a test reads the outcome.

@@ -101,6 +101,15 @@ uint64_t versions::snapshot_pages() const
     return n;
 }
 
+size_t versions::oldest_pins() const
+{
+    size_t n = 0;
+    const uint64_t ts = oldest_pinned_ts();
+    for (auto it = m_ts.begin(); it != m_ts.end() && it->second == ts; ++it)
+        n += m_pinned.at(it->first);
+    return n;
+}
+
 void versions::held_upto(uint64_t version, std::vector<page_no>& out) const
 {
     for (const auto* q : {&m_held, &m_young})
