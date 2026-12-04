@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <climits>
+#include <cmath>
 #include <malloc.h>
 #include <set>
 
@@ -211,15 +213,15 @@ uint64_t mono_ns()
     return static_cast<uint64_t>(duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count());
 }
 
-// A time setting's milliseconds ("5s", "200", "1min"); false for text that is none.
-bool duration_ms(std::string_view v, uint64_t& out)
+// A time setting's milliseconds as Postgres' parse_int reads them ("5s", "200", "1.5min"), unrounded and unchecked.
+bool duration_value(std::string_view v, double& out)
 {
     std::string s = lower(v);
     while (!s.empty() && s.back() == ' ')
         s.pop_back();
     char* end = nullptr;
     const double n = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || n < 0)
+    if (end == s.c_str())
         return false;
     std::string unit(end);
     while (!unit.empty() && unit.front() == ' ')
@@ -230,17 +232,56 @@ bool duration_ms(std::string_view v, uint64_t& out)
                                                                     : -1;
     if (mul < 0)
         return false;
-    out = static_cast<uint64_t>(n * mul);
+    out = n * mul;
     return true;
 }
 
-// A memory setting's bytes ("4MB", "64kB", "1GB", or kB alone as Postgres reads a bare number).
-bool size_setting(std::string_view v, uint64_t& out)
+// The whole milliseconds a stored time setting holds; false for text that is none.
+bool duration_ms(std::string_view v, uint64_t& out)
+{
+    double ms = 0;
+    if (!duration_value(v, ms) || ms < 0)
+        return false;
+    out = static_cast<uint64_t>(std::rint(ms));
+    return true;
+}
+
+// An integer setting rounded to its unit and refused where Postgres refuses it: past int, or below `least`.
+db_error integer_setting(const std::string& name, const std::string& value, double v, int64_t least, const char* unit,
+                         int64_t& out)
+{
+    if (!(v <= INT_MAX && v >= INT_MIN))
+    {
+        db_error e{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""};
+        e.hint = "Value exceeds integer range.";
+        return e;
+    }
+    out = std::llrint(v);
+    if (out < least)
+        return db_error{"22023", std::to_string(out) + " " + unit + " is outside the valid range for parameter \"" + name +
+                                     "\" (" + std::to_string(least) + " " + unit + " .. " + std::to_string(INT_MAX) + " " +
+                                     unit + ")"};
+    return {};
+}
+
+// An integer setting as SHOW writes it: in the largest of `units` (largest first, the last of size 1) dividing it.
+std::string unit_text(int64_t n, std::initializer_list<std::pair<int64_t, const char*>> units)
+{
+    if (n == 0)
+        return "0";
+    for (const auto& [size, name] : units)
+        if (n % size == 0)
+            return std::to_string(n / size) + name;
+    return std::to_string(n);
+}
+
+// A memory setting's bytes ("4MB", "64kB", "1GB", or kB alone as Postgres reads a bare number), unchecked.
+bool size_value(std::string_view v, double& out)
 {
     std::string s = lower(v);
     char* end = nullptr;
     const double n = std::strtod(s.c_str(), &end);
-    if (end == s.c_str() || n < 0)
+    if (end == s.c_str())
         return false;
     std::string unit(end);
     while (!unit.empty() && unit.front() == ' ')
@@ -251,7 +292,17 @@ bool size_setting(std::string_view v, uint64_t& out)
                                                     : -1;
     if (mul < 0)
         return false;
-    out = static_cast<uint64_t>(n * mul);
+    out = n * mul;
+    return true;
+}
+
+// The bytes a stored memory setting holds; false for text that is none.
+bool size_setting(std::string_view v, uint64_t& out)
+{
+    double b = 0;
+    if (!size_value(v, b) || !(b >= 0 && b < 9e18))
+        return false;
+    out = static_cast<uint64_t>(b);
     return true;
 }
 
@@ -2538,17 +2589,25 @@ db_error db_session::set_guc(const std::string& name, std::string value)
     }
     else if (name == "statement_timeout" || name == "lock_timeout" || name == "idle_in_transaction_session_timeout")
     {
-        uint64_t ms = 0;
-        if (!duration_ms(value, ms))
+        double v = 0;
+        int64_t ms = 0;
+        if (!duration_value(value, v))
             return db_error{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""};
+        if (db_error e = integer_setting(name, value, v, 0, "ms", ms); !e.sqlstate.empty())
+            return e;
         if (name == "lock_timeout" && m_txn)
-            m_txn->set_lock_timeout(ms);
+            m_txn->set_lock_timeout(static_cast<uint64_t>(ms));
+        value = unit_text(ms, {{86400000, "d"}, {3600000, "h"}, {60000, "min"}, {1000, "s"}, {1, "ms"}});
     }
     else if (name == "work_mem")
     {
-        uint64_t b = 0;
-        if (!size_setting(value, b) || b < 64 * 1024)
+        double b = 0;
+        int64_t kb = 0;
+        if (!size_value(value, b))
             return db_error{"22023", "invalid value for parameter \"work_mem\": \"" + value + "\""};
+        if (db_error e = integer_setting(name, value, b / 1024, 64, "kB", kb); !e.sqlstate.empty())
+            return e;
+        value = unit_text(kb, {{1 << 30, "TB"}, {1 << 20, "GB"}, {1024, "MB"}, {1, "kB"}});
     }
     else if (name == "client_encoding")
     {

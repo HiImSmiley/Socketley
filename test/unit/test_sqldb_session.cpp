@@ -386,6 +386,25 @@ TEST_CASE("SET and SHOW, and the database read back from its files")
         CHECK(f.run(s, "SHOW server_version").rows == std::vector<std::vector<std::string>>{{"18.0"}});
         REQUIRE(f.run(s, "SET statement_timeout = '5s'").state.empty());
         CHECK(f.run(s, "SHOW statement_timeout").rows == std::vector<std::vector<std::string>>{{"5s"}});
+        // An integer setting is kept in its unit, rounded, and shown in the largest unit dividing it, as Postgres.
+        const auto shown = [&](const char* set, const char* name) {
+            const auto r = f.run(s, set);
+            return r.state.empty() ? f.run(s, std::string("SHOW ") + name).rows.at(0).at(0) : "ERROR " + r.state;
+        };
+        CHECK(shown("SET statement_timeout = '120s'", "statement_timeout") == "2min");
+        CHECK(shown("SET statement_timeout = 1500", "statement_timeout") == "1500ms");
+        CHECK(shown("SET statement_timeout = '1.9ms'", "statement_timeout") == "2ms");
+        CHECK(shown("SET statement_timeout = '1.5min'", "statement_timeout") == "90s");
+        CHECK(shown("SET statement_timeout = '100us'", "statement_timeout") == "0");
+        CHECK(shown("SET lock_timeout = '86400s'", "lock_timeout") == "1d");
+        CHECK(shown("SET statement_timeout = 9999999999", "statement_timeout") == "ERROR 22023");
+        CHECK(f.run(s, "SET statement_timeout = -1").detail ==
+              "-1 ms is outside the valid range for parameter \"statement_timeout\" (0 ms .. 2147483647 ms)");
+        CHECK(shown("SET work_mem = '65536'", "work_mem") == "64MB");
+        CHECK(shown("SET work_mem = '1536kB'", "work_mem") == "1536kB");
+        CHECK(shown("SET work_mem = '1kB'", "work_mem") == "ERROR 22023");
+        CHECK(shown("SET work_mem = '1e30'", "work_mem") == "ERROR 22023");
+        CHECK(shown("SET statement_timeout = '5s'", "statement_timeout") == "5s");
         CHECK(f.run(s, "SET server_version = '1'").state == "55P02");
         CHECK(f.run(s, "SET TimeZone = 'Nowhere/Land'").state == "22023");
         CHECK(f.run(s, "SHOW no_such_thing").state == "42704");
