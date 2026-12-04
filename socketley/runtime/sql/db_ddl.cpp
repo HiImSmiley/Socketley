@@ -2151,6 +2151,7 @@ bool ddl::create_type(const ast::create_type_statement& s)
     if (s.composite)
         return create_composite(s);
     enum_desc d;
+    d.owner = m_cx.user;
     std::string name;
     bool temp = false;
     if (!creation_schema(s.name, d.schema, name, temp))
@@ -2253,12 +2254,24 @@ bool ddl::alter_type(const ast::alter_type_statement& s)
         break;
     case A::owner:
     {
-        // An enum keeps no owner of its own here: the role is checked and nothing changes.
         std::string to;
         if (!role_name(*s.owner, to, false))
             return false;
-        m_out.view = m_cur;
-        return true;
+        if (to == d.owner)
+        {
+            m_out.view = m_cur;
+            return true;
+        }
+        const principal p = who();
+        if (!p.superuser)
+        {
+            if (!must_own(d.owner, "type", d.name))
+                return false;
+            if (!member_of(rcat(), p.user, to, false))
+                return fail("42501", "must be able to SET ROLE \"" + to + "\"");
+        }
+        d.owner = to;
+        break;
     }
     case A::set_schema:
     {
@@ -4757,6 +4770,12 @@ std::string ddl::dependents_of(const std::string& role) const
     for (const auto& r : m_cur->relations())
         if (r->owner == role)
             add("owner of " + relation_kind_name(*r) + " " + named(*r));
+    for (const enum_desc& e : m_cur->enums())
+        if (e.owner == role)
+            add("owner of type " + (e.schema == public_namespace ? e.name : schema_of(e.schema) + "." + e.name));
+    for (const domain_desc& d : m_cur->domains())
+        if (d.owner == role)
+            add("owner of type " + (d.schema == public_namespace ? d.name : schema_of(d.schema) + "." + d.name));
     for (const privilege_desc& p : m_cur->all_privileges())
         if ((p.grantee == role || p.grantor == role) && p.rights)
         {
@@ -4919,6 +4938,40 @@ bool ddl::drop_owned(const ast::role_statement& s)
                                            [](const std::string& n) { return n.find("does not exist, skipping") != std::string::npos; }),
                             m_out.notices.end());
     }
+    // Domains before the types they may stand on, both before their schemas.
+    for (const char* what : {"domain", "type"})
+    {
+        std::vector<ast::qname> names;
+        const auto take = [&](oid schema, const std::string& name) {
+            ast::qname q;
+            q.parts = {schema_of(schema), name};
+            names.push_back(q);
+        };
+        if (what[0] == 'd')
+        {
+            for (const domain_desc& d : m_cur->domains())
+                if (owned(d.owner))
+                    take(d.schema, d.name);
+        }
+        else
+        {
+            for (const enum_desc& e : m_cur->enums())
+                if (owned(e.owner))
+                    take(e.schema, e.name);
+            for (const auto& r : m_cur->relations())
+                if (r->k == relation_desc::kind::composite && owned(r->owner))
+                    take(r->schema, r->name);
+        }
+        if (names.empty())
+            continue;
+        ast::drop_statement d;
+        d.object = what;
+        d.names = std::move(names);
+        d.if_exists = true;
+        d.cascade = cascade;
+        if (!drop(d))
+            return false;
+    }
     std::vector<ast::qname> schemas;
     for (const schema_desc& sc : m_cur->schemas())
         if (owned(sc.owner))
@@ -4970,6 +5023,24 @@ bool ddl::reassign_owned(const ast::role_statement& s)
             d.owner = to;
             std::vector<catalog_change> ch;
             catalog::put_schema(d, ch);
+            apply(std::move(ch));
+        }
+    for (const enum_desc& e : std::vector<enum_desc>(m_cur->enums()))
+        if (owned(e.owner))
+        {
+            enum_desc d = e;
+            d.owner = to;
+            std::vector<catalog_change> ch;
+            catalog::put_enum(d, ch);
+            apply(std::move(ch));
+        }
+    for (const domain_desc& dd : std::vector<domain_desc>(m_cur->domains()))
+        if (owned(dd.owner))
+        {
+            domain_desc d = dd;
+            d.owner = to;
+            std::vector<catalog_change> ch;
+            catalog::put_domain(d, ch);
             apply(std::move(ch));
         }
     // The databases they own, as Postgres' REASSIGN OWNED moves shared objects.

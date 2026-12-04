@@ -134,7 +134,7 @@ TEST_CASE("descriptors go into catalog rows and come back whole in the view of t
     db::catalog::initial(ch);
     const db::relation_desc u = users_table(cat);
     db::catalog::put_relation(u, ch);
-    db::catalog::put_enum({cat.new_oid(), 777, db::public_namespace, "mood", {"sad", "ok", "happy"}, {}}, ch);
+    db::catalog::put_enum({cat.new_oid(), 777, db::public_namespace, "mood", {"sad", "ok", "happy"}, {}, "app"}, ch);
     db::catalog::put_comment({u.id, 2, "the address"}, ch);
     db::catalog::put_privilege({u.id, "reader", "app", 1, 0, 1}, ch);
     db::role_desc role;

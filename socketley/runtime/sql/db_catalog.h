@@ -194,6 +194,7 @@ struct enum_desc
     std::vector<std::string> labels;        // in sort order
     // Each label's datum, rising: stored rows and index keys hold it, so ADD VALUE BEFORE or AFTER changes no row.
     std::vector<int32_t> positions;
+    std::string owner{"socketley"};         // db_acl.h's bootstrap_role, who owned the types made before owners were kept
 };
 
 // The datum of an enum's k-th label as CREATE TYPE makes it: a gap of 65536 on either side for ADD VALUE.

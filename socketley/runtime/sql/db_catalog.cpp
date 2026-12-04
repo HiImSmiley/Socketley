@@ -674,10 +674,11 @@ void catalog::put_statistics(oid relation, const table_stats& d, std::vector<cat
 void catalog::put_enum(const enum_desc& d, std::vector<catalog_change>& out)
 {
     writer w;
-    w.u(2);
+    w.u(3);
     w.u(d.array_id);
     w.u(d.schema);
     w.s(d.name);
+    w.s(d.owner);
     w.list(d.labels, [&](const std::string& l) { w.s(l); });
     // A descriptor made without positions takes those CREATE TYPE gives.
     std::vector<int32_t> pos = d.positions;
@@ -1011,18 +1012,20 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         enum_desc d;
         d.id = id;
         const uint64_t version = r.u();
-        if (version != 1 && version != 2)
+        if (version < 1 || version > 3)
             return false;
         d.array_id = static_cast<oid>(r.u());
         d.schema = static_cast<oid>(r.u());
         d.name = r.s();
+        if (version == 3)
+            d.owner = r.s();
         d.labels.resize(r.count());
         for (std::string& l : d.labels)
             l = r.s();
         // Version 1 kept no positions: its labels sit where CREATE TYPE puts them.
-        d.positions.resize(version == 2 ? r.count() : d.labels.size());
+        d.positions.resize(version >= 2 ? r.count() : d.labels.size());
         for (size_t k = 0; k < d.positions.size(); ++k)
-            d.positions[k] = version == 2 ? static_cast<int32_t>(r.i()) : enum_position(k);
+            d.positions[k] = version >= 2 ? static_cast<int32_t>(r.i()) : enum_position(k);
         if (!r.ok || d.positions.size() != d.labels.size())
             return false;
         register_enum(d);

@@ -132,6 +132,12 @@ step bob "SET ROLE readers" "RESET ROLE" "SELECT current_user"
 step alice "ALTER TABLE t OWNER TO bob"
 step postgres "ALTER TABLE t OWNER TO bob" '\dp t'
 step postgres "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname IN ('t', 't_id_seq') ORDER BY relname"
+# A type's owner is its maker's, then OWNER TO's, in pg_type as in what pg_dump writes from it.
+step postgres "CREATE TYPE feel AS ENUM ('a')" "CREATE DOMAIN pos AS int CHECK (VALUE > 0)" "CREATE TYPE pair AS (a int)" \
+    "SELECT typname, pg_get_userbyid(typowner) FROM pg_type WHERE typname IN ('feel', '_feel', 'pos', 'pair') ORDER BY 1"
+step postgres "ALTER TYPE feel OWNER TO bob" "ALTER DOMAIN pos OWNER TO bob" \
+    "SELECT typname, pg_get_userbyid(typowner) FROM pg_type WHERE typname IN ('feel', '_feel', 'pos', '_pos') ORDER BY 1"
+step alice "ALTER TYPE feel OWNER TO alice"
 
 # Membership.
 step postgres "GRANT readers TO carol WITH ADMIN OPTION"
@@ -149,6 +155,7 @@ got=$(run_as "$P" postgres "DROP ROLE bob" | sed 's/^DETAIL:  //' | sort)
 TOTAL=$((TOTAL+1))
 if [ "$got" = "$want" ]; then PASS=$((PASS+1)); echo "  PASS: DROP ROLE of a role that owns"; else FAIL=$((FAIL+1)); echo "  FAIL: DROP ROLE of a role that owns"; diff <(echo "$want") <(echo "$got") | sed 's/^/    /'; fi
 step postgres "REASSIGN OWNED BY bob TO alice" "DROP OWNED BY bob" "DROP ROLE bob"
+step postgres "SELECT typname, pg_get_userbyid(typowner) FROM pg_type WHERE typname IN ('feel', 'pos') ORDER BY 1"
 step postgres "DROP ROLE IF EXISTS bob" "DROP ROLE bob"
 step postgres "SELECT count(*) FROM t"
 

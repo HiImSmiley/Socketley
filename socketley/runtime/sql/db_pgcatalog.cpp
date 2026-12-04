@@ -1494,11 +1494,12 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const enum_desc& e : cat.enums())
         {
             const auto io = type_io_procs(e.id, true), aio = type_io_procs(types::int4_array, false);
-            out.push_back({n(e.id), t(e.name), n(e.schema), n(10), n(4), b(true), t("e"), t("E"), b(false), b(true),
+            const oid owner = role_oid(role_catalog(cat, cx.global.get()), e.owner);
+            out.push_back({n(e.id), t(e.name), n(e.schema), n(owner), n(4), b(true), t("e"), t("E"), b(false), b(true),
                            t(","), n(0), n(0), n(0), n(e.array_id), n(io[0]), n(io[1]), n(io[2]), n(io[3]), n(0), n(0),
                            n(0), t("i"),
                            t("p"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
-            out.push_back({n(e.array_id), t("_" + e.name), n(e.schema), n(10), n(-1), b(false), t("b"), t("A"),
+            out.push_back({n(e.array_id), t("_" + e.name), n(e.schema), n(owner), n(-1), b(false), t("b"), t("A"),
                            b(false), b(true), t(","), n(0), n(0), n(e.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),
                            n(aio[3]), n(0), n(0), n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
         }
@@ -1509,10 +1510,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 continue;
             const auto aio = type_io_procs(types::int4_array, false);
             const oid row = row_type_of(*r), arr = row_array_of(*r);
-            out.push_back({n(row), t(r->name), n(r->schema), n(10), n(-1), b(false), t("c"), t("C"), b(false), b(true),
+            const oid owner = role_oid(role_catalog(cat, cx.global.get()), r->owner);
+            out.push_back({n(row), t(r->name), n(r->schema), n(owner), n(-1), b(false), t("c"), t("C"), b(false), b(true),
                            t(","), n(r->id), n(0), n(0), n(arr), n(2290), n(2291), n(2402), n(2403), n(0), n(0), n(0),
                            t("d"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
-            out.push_back({n(arr), t("_" + r->name), n(r->schema), n(10), n(-1), b(false), t("b"), t("A"), b(false),
+            out.push_back({n(arr), t("_" + r->name), n(r->schema), n(owner), n(-1), b(false), t("b"), t("A"), b(false),
                            b(true), t(","), n(0), n(0), n(row), n(0), n(aio[0]), n(aio[1]), n(aio[2]), n(aio[3]), n(0),
                            n(0), n(0), t("d"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});
         }
@@ -1524,12 +1526,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 continue;
             const auto io = type_io_procs(d.base.oid, false), aio = type_io_procs(types::int4_array, false);
             const oid coll = d.collation ? d.collation : texty(d.base.oid) ? 100 : 0;
-            out.push_back({n(d.id), t(d.name), n(d.schema), n(10), n(bi->length), b(bi->length > 0 && bi->length <= 8),
+            const oid owner = role_oid(role_catalog(cat, cx.global.get()), d.owner);
+            out.push_back({n(d.id), t(d.name), n(d.schema), n(owner), n(bi->length), b(bi->length > 0 && bi->length <= 8),
                            t("d"), ch(static_cast<char>(bi->cat)), b(false), b(true), t(","), n(0), n(0), n(0),
                            n(d.array_id), n(io[0]), n(io[1]), n(io[2]), n(io[3]), n(0), n(0), n(0),
                            ch(type_align(d.base.oid)), t(bi->length > 0 ? "p" : "x"), b(d.not_null), n(d.base.oid),
                            n(d.base.typmod), n(0), n(coll), null, d.default_sql ? t(*d.default_sql) : null, null});
-            out.push_back({n(d.array_id), t("_" + d.name), n(d.schema), n(10), n(-1), b(false), t("b"), t("A"),
+            out.push_back({n(d.array_id), t("_" + d.name), n(d.schema), n(owner), n(-1), b(false), t("b"), t("A"),
                            b(false), b(true), t(","), n(0), n(0), n(d.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),
                            n(aio[3]), n(0), n(0), n(0), t("i"), t("x"), b(false), n(0), n(-1), n(0), n(coll), null, null,
                            null});
