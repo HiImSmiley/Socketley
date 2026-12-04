@@ -1,8 +1,9 @@
 #!/bin/bash
 # sqllogictest's corpus (SQLite's select1-5, evidence, index, random) against the sql runtime with Postgres as the
 # oracle: every record runs on both, and the runtime must answer what Postgres answers.  SLT_DIR names the corpus's
-# test directory, SLT_ORACLE a Postgres 18 DSN (else a local Postgres is started), SLT_FILES the files to run
-# relative to SLT_DIR (default: select1-5 and evidence).
+# test directory (default ~/.local/share/socketley-test/sqllogictest/test, beside run_all.sh's other corpora),
+# SLT_ORACLE a Postgres 18 DSN (else a local Postgres is started), SLT_FILES the files to run relative to SLT_DIR
+# (default: select1-5 and evidence).
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -14,7 +15,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 PY=${SQL_PYTHON:-python3}
 "$PY" -c 'import psycopg' 2>/dev/null || { echo "  SKIP: psycopg is required (SQL_PYTHON names a python that has it)"; exit 0; }
-[ -d "${SLT_DIR:-}" ] || { echo "  SKIP: SLT_DIR names no sqllogictest corpus"; exit 0; }
+SLT_DIR=${SLT_DIR:-$HOME/.local/share/socketley-test/sqllogictest/test}
+[ -d "$SLT_DIR" ] || { echo "  SKIP: SLT_DIR names no sqllogictest corpus"; exit 0; }
 
 daemon_isolate sqldb_sqllogic
 T="$SOCKETLEY_TMPD"

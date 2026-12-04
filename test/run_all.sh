@@ -43,6 +43,7 @@ echo "Port window:    $SL_PORT_BASE-$((SL_PORT_BASE + 1999))"
 # default to, the compatibility clients -- since the private HOME below is for socketley's state alone.
 export PYTHONUSERBASE="${PYTHONUSERBASE:-$HOME/.local}"
 export PEBBLE_DIR="${PEBBLE_DIR:-$HOME/.local/share/socketley-test/acme}"
+export SLT_DIR="${SLT_DIR:-$HOME/.local/share/socketley-test/sqllogictest/test}"
 export SOCKETLEY_COMPAT_BIN="${SOCKETLEY_COMPAT_BIN:-$HOME/.local/share/socketley-test/compat/bin}"
 SUITE_HOME=$(mktemp -d "${TMPDIR:-/tmp}/socketley-suite-home.XXXXXX") || {
     echo "ERROR: could not create a private HOME for this run"; exit 1; }

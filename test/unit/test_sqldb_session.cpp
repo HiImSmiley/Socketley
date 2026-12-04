@@ -1048,6 +1048,71 @@ TEST_CASE("a catalog that no longer reads lets the statements waiting for it go,
     CHECK(a.state == "58030");
 }
 
+TEST_CASE("a view of one table is changed through: its WHERE, its names and order, its owner's rights on the table")
+{
+    // Every answer here is Postgres 18.7's to the same statements.
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE vb (id int PRIMARY KEY, x int, note text DEFAULT 'none')").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO vb VALUES (1, -1, 'a'), (2, 1, 'b'), (3, 5, 'c'), (4, 7, 'd')").state.empty());
+    REQUIRE(f.run(s, "CREATE VIEW vpos AS SELECT x AS val, id FROM vb WHERE x > 0").state.empty());
+    auto up = f.run(s, "UPDATE vpos SET val = val * 10 WHERE id >= 3 RETURNING *");
+    CHECK(up.cols == std::vector<std::string>{"val", "id"});
+    CHECK(up.rows == rows{{"50", "3"}, {"70", "4"}});
+    CHECK(up.tags == std::vector<std::string>{"UPDATE 2"});
+    // The view's WHERE bounds the change: row 1 is not in it.
+    CHECK(f.run(s, "UPDATE vpos SET val = 2").tags == std::vector<std::string>{"UPDATE 3"});
+    CHECK(f.run(s, "DELETE FROM vpos WHERE id = 1").tags == std::vector<std::string>{"DELETE 0"});
+    auto del = f.run(s, "DELETE FROM vpos WHERE id = 4 RETURNING val, id");
+    CHECK(del.rows == rows{{"2", "4"}});
+    CHECK(del.tags == std::vector<std::string>{"DELETE 1"});
+    // INSERT fills the view's columns in its order, the table's others take their defaults; without CHECK OPTION a
+    // row outside the WHERE goes in.
+    CHECK(f.run(s, "INSERT INTO vpos VALUES (9, 10) RETURNING *").rows == rows{{"9", "10"}});
+    CHECK(f.run(s, "INSERT INTO vpos (id, val) VALUES (11, -3)").tags == std::vector<std::string>{"INSERT 0 1"});
+    CHECK(f.run(s, "UPDATE vpos v SET val = v.val + 1 WHERE v.id = 2").tags == std::vector<std::string>{"UPDATE 1"});
+    CHECK(f.run(s, "SELECT * FROM vb ORDER BY id").rows ==
+          rows{{"1", "-1", "a"}, {"2", "3", "b"}, {"3", "2", "c"}, {"10", "9", "none"}, {"11", "-3", "none"}});
+    CHECK(f.run(s, "SELECT count(*) FROM vpos").rows == rows{{"3"}});
+    // The table's columns the view does not show are not its.
+    CHECK(f.run(s, "UPDATE vpos SET note = 'z'").state == "42703");
+    CHECK(f.run(s, "INSERT INTO vpos (note) VALUES ('z')").state == "42703");
+    // Grouping, a join, LIMIT: Postgres' refusals.
+    REQUIRE(f.run(s, "CREATE VIEW vagg AS SELECT x, count(*) FROM vb GROUP BY x").state.empty());
+    CHECK(f.run(s, "DELETE FROM vagg").state == "55000");
+    REQUIRE(f.run(s, "CREATE VIEW vjoin AS SELECT a.id, b.x FROM vb a JOIN vb b ON a.id = b.id").state.empty());
+    CHECK(f.run(s, "UPDATE vjoin SET x = 1").state == "55000");
+    REQUIRE(f.run(s, "CREATE VIEW vlim AS SELECT id FROM vb LIMIT 2").state.empty());
+    CHECK(f.run(s, "INSERT INTO vlim VALUES (50)").state == "55000");
+    CHECK(f.run(s, "SELECT table_name, is_updatable, is_insertable_into FROM information_schema.views "
+                   "WHERE table_name IN ('vpos', 'vagg', 'vjoin', 'vlim') ORDER BY 1").rows ==
+          rows{{"vagg", "NO", "NO"}, {"vjoin", "NO", "NO"}, {"vlim", "NO", "NO"}, {"vpos", "YES", "YES"}});
+    CHECK(f.run(s, "SELECT table_name, is_insertable_into FROM information_schema.tables "
+                   "WHERE table_name IN ('vpos', 'vagg') ORDER BY 1").rows == rows{{"vagg", "NO"}, {"vpos", "YES"}});
+    // Not kept yet, so refused rather than lost.
+    CHECK(f.run(s, "CREATE VIEW vc AS SELECT id FROM vb WITH CHECK OPTION").state == "0A000");
+
+    // The user needs the rights on the view, its owner those on the table; the owner reads the view's WHERE.
+    REQUIRE(f.run(s, "CREATE ROLE alice LOGIN").state.empty());
+    REQUIRE(f.run(s, "CREATE ROLE carol LOGIN").state.empty());
+    REQUIRE(f.run(s, "GRANT CREATE ON SCHEMA public TO alice").state.empty());
+    db::db_session a(*f.e, "alice", "app", false), c(*f.e, "carol", "app", false);
+    REQUIRE(f.run(a, "CREATE TABLE ow (id int PRIMARY KEY, x int)").state.empty());
+    REQUIRE(f.run(a, "INSERT INTO ow VALUES (1, 1), (2, -2), (3, 3)").state.empty());
+    REQUIRE(f.run(a, "CREATE VIEW owv AS SELECT id, x FROM ow WHERE x > 0").state.empty());
+    CHECK(f.run(c, "DELETE FROM owv").state == "42501");
+    REQUIRE(f.run(a, "GRANT DELETE ON owv TO carol").state.empty());
+    CHECK(f.run(c, "DELETE FROM owv WHERE id = 1").state == "42501");
+    CHECK(f.run(c, "DELETE FROM owv").tags == std::vector<std::string>{"DELETE 2"});
+    CHECK(f.run(c, "DELETE FROM ow").state == "42501");
+    REQUIRE(f.run(a, "GRANT SELECT, UPDATE, INSERT ON owv TO carol").state.empty());
+    REQUIRE(f.run(a, "INSERT INTO ow VALUES (1, 1)").state.empty());
+    CHECK(f.run(c, "UPDATE owv SET x = 4 WHERE id = 1 RETURNING *").rows == rows{{"1", "4"}});
+    CHECK(f.run(c, "INSERT INTO owv VALUES (5, 5)").tags == std::vector<std::string>{"INSERT 0 1"});
+    CHECK(f.run(s, "SELECT * FROM ow ORDER BY id").rows == rows{{"1", "4"}, {"2", "-2"}, {"5", "5"}});
+}
+
 TEST_CASE("roles and privileges: GRANT, REVOKE, membership, views with their owner's rights, OWNER TO, DROP OWNED")
 {
     using rows = std::vector<std::vector<std::string>>;
