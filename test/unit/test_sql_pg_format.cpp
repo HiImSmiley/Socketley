@@ -114,13 +114,22 @@ TEST_CASE("bytes that are no value of their type are refused, and so is a type t
     CHECK(!pg::binary_to_text(1007, "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x17\x00\x00\x00\x05\x00\x00\x00\x01"s,
                               out));
     CHECK(!pg::binary_to_text(600, "\x00", out));   // point: not one of the core types
+    // a timestamp before 4714-11-24 BC, which Postgres' timestamp_recv refuses as out of range
+    CHECK(!pg::binary_to_text(1114, "\xc2\x25\x00\x30\x50\x00\x00\x0e"s, out));
+    CHECK(!pg::binary_to_text(1184, "\x7f\xff\xff\x00\x00\x00\x00\x00"s, out));
     // A refused text leaves what the binary output already held, as text_to_binary promises.
     out = "kept";
     CHECK(!pg::text_to_binary(23, "4x2", out));
     CHECK(!pg::text_to_binary(23, "99999999999", out));
     CHECK(!pg::text_to_binary(1082, "2026-13-40", out));
+    CHECK(!pg::text_to_binary(1114, "294277-01-01 00:00:00", out));
+    CHECK(!pg::text_to_binary(1114, "9999999-01-01", out));
+    CHECK(!pg::text_to_binary(1114, "4714-11-23 23:59:59 BC", out));
     CHECK(!pg::text_to_binary(2950, "not-a-uuid", out));
     CHECK(out == "kept");
+    // the first and the last microsecond Postgres' timestamp holds are taken
+    CHECK(pg::text_to_binary(1114, "4714-11-24 00:00:00 BC", out));
+    CHECK(pg::text_to_binary(1184, "294276-12-31 23:59:59.999999+00", out));
 }
 
 TEST_CASE("array types and their elements")

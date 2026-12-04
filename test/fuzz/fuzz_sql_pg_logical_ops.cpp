@@ -68,7 +68,13 @@ void as_change(const pg::logical_decoder& d, const pg::logical_msg& m)
     sql::write_json(c, line);
     sql::change_record r;
     std::string why;
-    FUZZ_CHECK(sql::read_json(line, r, why), "a change line written does not read back");
+    const bool read = sql::read_json(line, r, why);
+    if (!read)
+    {
+        fuzz::dump("line", reinterpret_cast<const uint8_t*>(line.data()), line.size());
+        fuzz::dump("why", reinterpret_cast<const uint8_t*>(why.data()), why.size());
+    }
+    FUZZ_CHECK(read, "a change line written does not read back");
     FUZZ_CHECK(r.o == op && r.pos == pos && r.xid == m.xid && r.ts_us == m.ts, "a change line's head came back other");
     FUZZ_CHECK(r.columns.size() == rel.columns.size(), "a change line's columns came back other");
     const auto& row = after.empty() ? before : after;

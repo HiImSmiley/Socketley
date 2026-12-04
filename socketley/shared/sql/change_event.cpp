@@ -200,10 +200,12 @@ bool read_json(std::string_view line, change_record& out, std::string& why)
         for (const auto& c : cols->items)
         {
             change_column col;
+            const auto* name = socketley::json::member(c, "name");
             col.name = std::string(socketley::json::string_of(c, "name"));
             col.type_name = std::string(socketley::json::string_of(c, "type"));
             uint64_t o = 0;
-            if (col.name.empty() || !unsigned_of(socketley::json::member(c, "oid"), o) || o > UINT32_MAX)
+            // A source may name a column with the empty string, so only a missing name is refused.
+            if (!name || name->k != socketley::json::jvalue::kind::string || !unsigned_of(socketley::json::member(c, "oid"), o) || o > UINT32_MAX)
                 return fail(why, "a column without its name or oid");
             col.type_oid = static_cast<uint32_t>(o);
             const jvalue* k = socketley::json::member(c, "key");

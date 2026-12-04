@@ -73,9 +73,7 @@ void write_side(std::string_view in)
             break;
         std::string name = take(static_cast<size_t>(nl % 16));
         // Two names that quote alike (an invalid byte and its code point in UTF-8) are one name to a reader.
-        std::string quoted;
-        socketley::json::quote_bytes_into(quoted, name);
-        if (name.empty() || !names.insert(quoted).second)
+        if (name.empty() || !names.insert(socketley::json::bytes_as_read(name)).second)
             continue;
         const int vl = byte();
         rel.columns.push_back({name, types[static_cast<size_t>(t) % std::size(types)], {}, (t & 0x80) != 0});
@@ -101,7 +99,13 @@ void write_side(std::string_view in)
     sql::write_json(c, line);
     sql::change_record r;
     std::string why;
-    FUZZ_CHECK(sql::read_json(line, r, why), "a change line written from any bytes does not read back");
+    const bool read = sql::read_json(line, r, why);
+    if (!read)
+    {
+        fuzz::dump("line", reinterpret_cast<const uint8_t*>(line.data()), line.size());
+        fuzz::dump("why", reinterpret_cast<const uint8_t*>(why.data()), why.size());
+    }
+    FUZZ_CHECK(read, "a change line written from any bytes does not read back");
     FUZZ_CHECK(r.o == c.o && r.pos == pos && r.xid == 7 && r.ts_us == -3, "a change line's head came back other");
     size_t want = 0, unchanged = 0;
     for (const auto& v : after)

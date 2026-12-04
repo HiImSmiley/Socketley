@@ -323,6 +323,14 @@ TEST_CASE("pgoutput: refusals")
     CHECK_FALSE(d.read(rel(3), m, why));
     CHECK(d.read(rel(2), m, why));
     CHECK(d.relations() == 2);
+    // The byte 0xF4 and the UTF-8 of U+00F4 read back as one key of a change line, so one relation cannot name both.
+    pg::logical_decoder e;
+    const auto two = [](std::string_view a, std::string_view b) {
+        return "R"s + be32(7) + cstr("s") + cstr("t") + "d" + be16(2) + "\x01" + cstr(a) + be32(23) + be32(0) +
+               "\x00"s + cstr(b) + be32(23) + be32(0);
+    };
+    CHECK_FALSE(e.read(two("\xf4", "\xc3\xb4"), m, why));
+    CHECK(e.read(two("\xf4", "\xc3\xb5"), m, why));
 }
 
 TEST_CASE("replication: LSN text, XLogData, keepalive, standby status, commands")
@@ -509,4 +517,16 @@ TEST_CASE("change_event: refusals")
                      "{\"op\":\"c\",\"pos\":\"0/1\",\"xid\":1,\"ts\":1,\"table\":\"t\",\"columns\":[{\"name\":\"a\"}]}",
                      "{\"op\":\"c\",\"pos\":\"0/1\",\"xid\":1,\"ts\":1,\"table\":\"t\",\"op\":\"d\"}"})
         CHECK_MESSAGE(!sql::read_json(bad, r, why), bad);
+}
+
+TEST_CASE("change_event: a column named with the empty string reads back, a column without a name does not")
+{
+    sql::change_record r;
+    std::string why;
+    const std::string head = R"({"op":"c","pos":"0/0","xid":0,"ts":0,"db":"db","schema":"s","table":"t",)";
+    CHECK_MESSAGE(sql::read_json(head + R"("after":{"":"1"},"columns":[{"name":"","type":"int4","oid":23}]})", r, why),
+                  why);
+    REQUIRE(r.columns.size() == 1);
+    CHECK(r.columns[0].name.empty());
+    CHECK_FALSE(sql::read_json(head + R"("after":{"":"1"},"columns":[{"type":"int4","oid":23}]})", r, why));
 }

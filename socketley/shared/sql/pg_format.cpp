@@ -20,6 +20,9 @@ namespace
 namespace bc = socketley::bytes;
 
 constexpr int64_t us_per_day = 86400LL * 1000000;
+// Postgres's timestamp range in microseconds from 2000-01-01: 4714-11-24 BC up to, not including, 294277-01-01.
+constexpr int64_t ts_min = -211813488000000000LL;
+constexpr int64_t ts_end = 9223371331200000000LL;
 // Days from 1970-01-01 to 2000-01-01, Postgres' epoch.
 constexpr int64_t pg_epoch_days = 10957;
 
@@ -1006,7 +1009,11 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
             if (type != 1184 || !parse_zone(rest, east, zu) || !trim(rest.substr(zu)).empty())
                 return fail();
         }
+        if (days < ts_min / us_per_day || days > ts_end / us_per_day)
+            return fail();
         const int64_t v = days * us_per_day + clock - static_cast<int64_t>(east) * 1000000;
+        if (v < ts_min || v >= ts_end)
+            return fail();
         bc::append_be64(out, static_cast<uint64_t>(v));
         return true;
     }
@@ -1305,6 +1312,8 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
             return out = "infinity", true;
         if (v == std::numeric_limits<int64_t>::min())
             return out = "-infinity", true;
+        if (v < ts_min || v >= ts_end)
+            return false;
         int64_t days = v / us_per_day, clock = v % us_per_day;
         if (clock < 0)
         {

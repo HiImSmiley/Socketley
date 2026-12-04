@@ -566,6 +566,9 @@ TEST_CASE("roles, GRANT and REVOKE, owners")
     CHECK(bad("GRANT frobnicate ON t TO r").message == "unrecognized privilege type \"frobnicate\"");
     CHECK(bad("CREATE ROLE r FLYING").message == "unrecognized role option \"flying\"");
     CHECK(bad("CREATE ROLE r UNENCRYPTED PASSWORD 'x'").sqlstate == "0A000");
+    // An option list cut off by the end of the text is a syntax error, not a read past the last token.
+    CHECK(bad("VACUUM (").sqlstate == "42601");
+    CHECK(bad("ANALYZE (FULL").sqlstate == "42601");
     bad("GRANT a (x) TO b");
     bad("REVOKE GRANT OPTION FOR a FROM b");
 }

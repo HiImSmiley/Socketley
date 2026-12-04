@@ -92,6 +92,28 @@ inline size_t utf8_sequence(std::string_view s, size_t p)
     return 0;
 }
 
+// The text a reader takes back from quote_bytes_into(s): well-formed UTF-8 as it is, any other byte as its code point.
+inline std::string bytes_as_read(std::string_view s)
+{
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size();)
+    {
+        const auto u = static_cast<unsigned char>(s[i]);
+        const size_t n = u >= 0x80 ? utf8_sequence(s, i) : 1;
+        if (n)
+        {
+            out.append(s.data() + i, n);
+            i += n;
+            continue;
+        }
+        out += static_cast<char>(0xc0 | (u >> 6));
+        out += static_cast<char>(0x80 | (u & 0x3f));
+        ++i;
+    }
+    return out;
+}
+
 // Any bytes as a valid JSON string between quotes: well-formed UTF-8 as it is, each byte of anything else as the code
 // point of its value (Latin-1's reading), so a strict reader always takes the line back.
 inline void quote_bytes_into(std::string& out, std::string_view s)

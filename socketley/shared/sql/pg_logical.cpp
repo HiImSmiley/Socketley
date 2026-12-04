@@ -151,10 +151,10 @@ bool logical_decoder::read(std::string_view body, logical_msg& out, std::string&
         }
         if (!c.ok)
             return fail(why, "a Relation message cut short");
-        // Names compared as a change line writes them, where an invalid byte and its code point are one name.
+        // Names compared as a change line's reader gets them, where an invalid byte and its code point are one name.
         std::vector<std::string> names(r.columns.size());
         for (size_t i = 0; i < r.columns.size(); ++i)
-            socketley::json::quote_bytes_into(names[i], r.columns[i].name);
+            names[i] = socketley::json::bytes_as_read(r.columns[i].name);
         std::sort(names.begin(), names.end());
         if (std::adjacent_find(names.begin(), names.end()) != names.end())
             return fail(why, "a Relation naming one column twice, which no table has");

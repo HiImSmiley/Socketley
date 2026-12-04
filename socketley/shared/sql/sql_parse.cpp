@@ -774,7 +774,12 @@ private:
     }
 
     std::string raw(size_t i) const { return std::string(m_t.substr(m_k[i].off, m_k[i].len)); }
-    const std::string& v(size_t ahead = 0) const { return m_v[m_p + ahead]; }
+    // Past the last token the text is empty, so a rule that reads before it checks fails at expect().
+    const std::string& v(size_t ahead = 0) const
+    {
+        static const std::string none;
+        return m_p + ahead < m_v.size() ? m_v[m_p + ahead] : none;
+    }
     loc_t here() { const ptok* t = peek(); return t ? t->off : static_cast<loc_t>(m_t.size()); }
 
     bool at(tk k, size_t ahead = 0)
