@@ -448,7 +448,10 @@ qname sys_name(std::string n, loc_t at = 0)
 class parser
 {
 public:
-    explicit parser(std::string_view text) : m_t(text) { scan(); }
+    explicit parser(std::string_view text, const parse_options& o = {}) : m_t(text), m_o(o) { scan(); }
+
+    // The scanner's warnings, each with its literal's offset.
+    std::vector<std::pair<size_t, parse_error::warning>> m_warnings;
 
     void statements(std::vector<statement_ptr>& out)
     {
@@ -476,6 +479,7 @@ private:
     void scan()
     {
         lex::lexer lx(m_t, dialect::postgres);
+        lx.backslash_strings(!m_o.standard_strings);
         std::vector<lex::tok> raw;
         lex::tok x{};
         while (lx.next(x))
@@ -650,7 +654,7 @@ private:
                 return state = "22021", why = bad_utf8(v), false;
             return true;
         }
-        const char c0 = lex::lower(text[0]);
+        char c0 = lex::lower(text[0]);
         const size_t pre = text[0] == '\'' ? 0 : c0 == 'u' ? 2 : 1;
         // Where the closing quote is: a backslash escapes it inside E''.
         const auto closed = [&](std::string_view piece, bool esc) {
@@ -673,7 +677,9 @@ private:
             }
             return false;
         };
-        const bool esc = c0 == 'e';
+        // With standard_conforming_strings off '' and N'' read backslashes as E'' does.
+        const bool plain_esc = !m_o.standard_strings && (text[0] == '\'' || c0 == 'n');
+        const bool esc = c0 == 'e' || plain_esc;
         const char* unterminated = c0 == 'b' ? "unterminated bit string literal"
                                  : c0 == 'x' ? "unterminated hexadecimal string literal"
                                              : "unterminated quoted string";
@@ -695,6 +701,25 @@ private:
             ++i;
             p.end = raw[i].off + raw[i].len;
         }
+        if (plain_esc)
+        {
+            // Postgres' check_string_escape_warning: the first backslash of the literal names the warning.
+            if (const size_t b = body.find('\\'); b != std::string::npos && b + 1 < body.size() && m_o.escape_warning)
+            {
+                const char n = body[b + 1];
+                parse_error::warning w;
+                w.message = n == '\'' ? "nonstandard use of \\' in a string literal"
+                          : n == '\\' ? "nonstandard use of \\\\ in a string literal"
+                                       : "nonstandard use of escape in a string literal";
+                w.hint = n == '\'' ? "Use '' to write quotes in strings, or use the escape string syntax (E'...')."
+                       : n == '\\' ? "Use the escape string syntax for backslashes, e.g., E'\\\\'."
+                                    : "Use the escape string syntax for escapes, e.g., E'\\r\\n'.";
+                m_warnings.emplace_back(r.off + pre, std::move(w));
+            }
+            if (c0 == 'n')
+                p.sub = str_national;
+            c0 = 'e';
+        }
         switch (c0)
         {
         case 'e':
@@ -707,7 +732,7 @@ private:
                     state = "22025";
                     m_pending_hint = "Unicode escapes must be \\uXXXX or \\UXXXXXXXX.";
                 }
-                p.err = r.off + 2 + static_cast<uint32_t>(at);
+                p.err = r.off + pre + 1 + static_cast<uint32_t>(at);
                 p.err_len = static_cast<uint32_t>(near);
                 return false;
             }
@@ -6338,6 +6363,7 @@ private:
     }
 
     std::string_view m_t;
+    parse_options m_o;
     std::vector<ptok> m_k;
     std::vector<std::string> m_v;
     size_t m_p = 0;
@@ -6366,7 +6392,13 @@ uint32_t char_position(std::string_view t, size_t off)
 
 bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& err)
 {
+    return parse(text, out, err, parse_options{});
+}
+
+bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& err, const parse_options& o)
+{
     out.clear();
+    err.warnings.clear();
     // Postgres checks a query's encoding before it parses it, and names no position.
     if (!utf8::valid(text))
     {
@@ -6381,14 +6413,27 @@ bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& 
     {
         ~reset() { g_truncated = nullptr; }
     } r;
+    std::optional<parser> p;
+    // The scanner warns of what it read before the parser stops, as Postgres' scanner runs one token ahead.
+    const auto warn = [&](size_t upto) {
+        if (p)
+            for (auto& [off, w] : p->m_warnings)
+                if (off <= upto)
+                {
+                    w.position = char_position(text, off);
+                    err.warnings.push_back(std::move(w));
+                }
+    };
     try
     {
-        parser p(text);
-        p.statements(out);
+        p.emplace(text, o);
+        p->statements(out);
+        warn(npos);
         return true;
     }
     catch (const failure& f)
     {
+        warn(f.off);
         out.clear();
         err.sqlstate = f.sqlstate;
         err.message = f.message;

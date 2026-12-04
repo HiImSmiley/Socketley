@@ -1028,10 +1028,25 @@ struct parse_error
     std::string hint;      // the HINT Postgres gives with it, if any
     // An identifier past 63 bytes, cut as Postgres' scanner cuts it: each with the name it became (NOTICE 42622).
     std::vector<std::pair<std::string, std::string>> truncated;
+    // The scanner's WARNINGs (22P06, a backslash in '' with standard_conforming_strings off), each at its literal.
+    struct warning
+    {
+        std::string message, hint;
+        uint32_t position{0};
+    };
+    std::vector<warning> warnings;
+};
+
+// The session's settings the scanner reads.
+struct parse_options
+{
+    bool standard_strings{true};   // standard_conforming_strings
+    bool escape_warning{true};     // escape_string_warning
 };
 
 // Every statement of `text`, separated by semicolons; false with `err` at the first that is not SQL.
 bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& err);
+bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& err, const parse_options& o);
 
 // The statement written back as SQL, in one canonical spelling: what it parses back to is the same tree.
 std::string to_sql(const statement& s);

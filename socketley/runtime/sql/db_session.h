@@ -321,6 +321,7 @@ private:
     }
     std::map<std::string, std::string> m_local_saved;   // SET LOCAL: the values before, back at the end
     zone m_zone;
+    ast::parse_options m_parse;   // standard_conforming_strings and escape_string_warning, as the scanner reads them
     std::vector<std::string> m_search_path{"public"};
 
     std::map<std::string, std::shared_ptr<prepared>, std::less<>> m_prepared;

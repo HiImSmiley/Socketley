@@ -101,6 +101,8 @@ public:
     }
 
     bool in_exec() const { return m_exec; }
+    // standard_conforming_strings off: a backslash escapes in '' and N'' as in E''.
+    void backslash_strings(bool on) { m_backslash = on; }
 
     bool next(tok& out)
     {
@@ -113,7 +115,7 @@ public:
         tk k = tk::op;
         if (c == '\'')
         {
-            quoted(s + 1, '\'', m_d == dialect::mysql);
+            quoted(s + 1, '\'', m_d == dialect::mysql || m_backslash);
             k = tk::string;
         }
         else if (c == '"')
@@ -154,7 +156,7 @@ public:
             // A prefixed string: E'' U&'' B'' X'' N'' (postgres), X'' B'' N'' _charset'' (mysql).
             if (at(m_at) == '\'' && n == 1 && (c1 == 'x' || c1 == 'b' || c1 == 'n' || (c1 == 'e' && m_d == dialect::postgres)))
             {
-                quoted(m_at + 1, '\'', m_d == dialect::mysql || c1 == 'e');
+                quoted(m_at + 1, '\'', m_d == dialect::mysql || c1 == 'e' || (c1 == 'n' && m_backslash));
                 k = tk::string;
             }
             else if (at(m_at) == '\'' && c == '_' && m_d == dialect::mysql)
@@ -407,6 +409,7 @@ private:
     dialect m_d;
     size_t m_at;
     bool m_exec = false;
+    bool m_backslash = false;
     bool m_too_deep = false;
     std::string_view m_hint, m_last;
     size_t m_last_end = 0;

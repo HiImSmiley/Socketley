@@ -170,6 +170,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"server_version", "18.0"},
         {"server_version_num", "180000"},
         {"standard_conforming_strings", "on"},
+        {"escape_string_warning", "on"},
         {"statement_timeout", "0"},
         {"timezone", "UTC"},
         {"transaction_isolation", "read committed"},
@@ -193,6 +194,23 @@ std::string lower(std::string_view s)
     for (char& c : out)
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return out;
+}
+
+// A Boolean setting's value as Postgres' parse_bool reads it (a prefix of true/yes, on, 1 ...), named on or off.
+db_error bool_setting(std::string_view name, std::string& value, bool& on)
+{
+    const std::string v = lower(value);
+    const auto starts = [&](std::string_view word, size_t least) {
+        return v.size() >= least && v.size() <= word.size() && word.substr(0, v.size()) == v;
+    };
+    if (v == "1" || starts("true", 1) || starts("yes", 1) || starts("on", 2))
+        on = true;
+    else if (v == "0" || starts("false", 1) || starts("no", 1) || starts("off", 2))
+        on = false;
+    else
+        return db_error{"22023", "parameter \"" + std::string(name) + "\" requires a Boolean value"};
+    value = on ? "on" : "off";
+    return {};
 }
 
 // Microseconds since 2000-01-01 UTC, Postgres' epoch for now().
@@ -1898,7 +1916,10 @@ bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>
     if (!m_role_settings_done)
         apply_role_settings();
     ast::parse_error pe;
-    const bool ok = ast::parse(sql, out, pe);
+    const bool ok = ast::parse(sql, out, pe, m_parse);
+    for (const auto& w : pe.warnings)
+        if (m_out)
+            m_out->notice(pg::sql_error{"22P06", w.message, "", w.hint, w.position, {}, true});
     for (const auto& [name, cut] : pe.truncated)
         notice(db_error{"42622", "identifier \"" + name + "\" will be truncated to \"" + cut + "\""});
     if (!ok)
@@ -2665,8 +2686,13 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             return db_error{"0A000", "only the UTF8 client encoding is supported"};
         value = "UTF8";   // the encoding's own name, as SHOW gives it
     }
-    else if (name == "standard_conforming_strings" && lower(value) != "on")
-        return db_error{"0A000", "standard_conforming_strings is always on"};
+    else if (name == "standard_conforming_strings" || name == "escape_string_warning")
+    {
+        bool on = false;
+        if (db_error e = bool_setting(name, value, on); e)
+            return e;
+        (name == "standard_conforming_strings" ? m_parse.standard_strings : m_parse.escape_warning) = on;
+    }
     else if (name == "default_transaction_isolation")
     {
         const std::string v = lower(value);
@@ -2685,19 +2711,12 @@ db_error db_session::set_guc(const std::string& name, std::string value)
     else if (name == "default_transaction_read_only")
     {
         // Postgres' parse_bool: on, off, true, false, yes, no, 1, 0, and a word's unambiguous start.
-        const std::string v = lower(value);
-        const auto starts = [&](std::string_view word, size_t least) {
-            return v.size() >= least && v.size() <= word.size() && word.substr(0, v.size()) == v;
-        };
         bool on = false;
-        if (v == "1" || starts("true", 1) || starts("yes", 1) || starts("on", 2))
-            on = true;
-        else if (!(v == "0" || starts("false", 1) || starts("no", 1) || starts("off", 2)))
-            return db_error{"22023", "parameter \"default_transaction_read_only\" requires a Boolean value"};
+        if (db_error e = bool_setting("default_transaction_read_only", value, on); e)
+            return e;
         m_default_txn.read_only = on;
         if (!m_txn && !in_string())
             m_next_txn.read_only = on;
-        value = on ? "on" : "off";
     }
     m_gucs[name] = value;
     return {};

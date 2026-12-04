@@ -3903,6 +3903,131 @@ WANT
     'SELECT id, name, mail, tag FROM ux ORDER BY id' \
     'INSERT INTO ux (name, mail, tag) VALUES ('\''n1'\'', '\''m5'\'', '\''unique_name'\'') ON CONFLICT (name, tag) WHERE tag = '\''other'\''::varchar DO NOTHING'
 
+probe pr_scs "$(cat <<'WANT'
+ standard_conforming_strings 
+-----------------------------
+ on
+(1 row)
+
+ standard_conforming_strings 
+-----------------------------
+ off
+(1 row)
+
+WARNING:  nonstandard use of escape in a string literal
+LINE 1: SELECT 'a\tb' AS x, 'a\\b' AS y, E'c\td' AS z, 'plain' AS w
+               ^
+HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
+WARNING:  nonstandard use of \\ in a string literal
+LINE 1: SELECT 'a\tb' AS x, 'a\\b' AS y, E'c\td' AS z, 'plain' AS w
+                            ^
+HINT:  Use the escape string syntax for backslashes, e.g., E'\\'.
+     x     |  y  |     z     |   w   
+-----------+-----+-----------+-------
+ a       b | a\b | c       d | plain
+(1 row)
+
+WARNING:  nonstandard use of \' in a string literal
+LINE 1: SELECT 'it\'s', 'x''y'
+               ^
+HINT:  Use '' to write quotes in strings, or use the escape string syntax (E'...').
+ ?column? | ?column? 
+----------+----------
+ it's     | x'y
+(1 row)
+
+WARNING:  nonstandard use of \\ in a string literal
+LINE 1: SELECT N'n\\m'
+                ^
+HINT:  Use the escape string syntax for backslashes, e.g., E'\\'.
+ bpchar 
+--------
+ n\m
+(1 row)
+
+WARNING:  nonstandard use of escape in a string literal
+LINE 1: SELECT length('a\
+                      ^
+HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
+ length 
+--------
+      3
+(1 row)
+
+ ?column?  
+-----------
+ q       r
+(1 row)
+
+ERROR:  parameter "standard_conforming_strings" requires a Boolean value
+ standard_conforming_strings 
+-----------------------------
+ on
+(1 row)
+
+ ?column? 
+----------
+ a\tb
+(1 row)
+
+WARNING:  nonstandard use of escape in a string literal
+LINE 1: SELECT 'a\x41b', 'a\101b'
+               ^
+HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
+WARNING:  nonstandard use of escape in a string literal
+LINE 1: SELECT 'a\x41b', 'a\101b'
+                         ^
+HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
+ ?column? | ?column? 
+----------+----------
+ aAb      | aAb
+(1 row)
+
+ ?column? 
+----------
+ in\tx
+(1 row)
+
+WARNING:  nonstandard use of escape in a string literal
+LINE 1: SELECT 'out\tx'
+               ^
+HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
+ ?column?  
+-----------
+ out     x
+(1 row)
+
+ ?column? 
+----------
+ r\tx
+(1 row)
+WANT
+)" \
+    'SHOW standard_conforming_strings' \
+    'SET standard_conforming_strings = off' \
+    'SHOW standard_conforming_strings' \
+    'SELECT '\''a\tb'\'' AS x, '\''a\\b'\'' AS y, E'\''c\td'\'' AS z, '\''plain'\'' AS w' \
+    'SELECT '\''it\'\''s'\'', '\''x'\'''\''y'\''' \
+    'SELECT N'\''n\\m'\''' \
+    'SELECT length('\''a\
+b'\'')' \
+    'SET escape_string_warning = off' \
+    'SELECT '\''q\tr'\''' \
+    'RESET escape_string_warning' \
+    'SET standard_conforming_strings = '\''nope'\''' \
+    'SET standard_conforming_strings = true' \
+    'SHOW standard_conforming_strings' \
+    'SELECT '\''a\tb'\''' \
+    'SET standard_conforming_strings = 0' \
+    'SELECT '\''a\x41b'\'', '\''a\101b'\''' \
+    'BEGIN' \
+    'SET LOCAL standard_conforming_strings = on' \
+    'SELECT '\''in\tx'\''' \
+    'COMMIT' \
+    'SELECT '\''out\tx'\''' \
+    'RESET standard_conforming_strings' \
+    'SELECT '\''r\tx'\'''
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
