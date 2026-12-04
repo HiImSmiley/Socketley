@@ -8,6 +8,7 @@
 #include <span>
 #include <unordered_set>
 
+#include "../../shared/util/small_vector.h"
 #include "db_exec_internal.h"
 #include "db_plpgsql.h"
 #include "db_trigger.h"
@@ -232,12 +233,13 @@ struct table_row
 
 bool decode_all(const target_table& t, std::string_view bytes, table_row& r)
 {
-    std::vector<uint16_t> all(t.columns.size());
+    socketley::small_vector<uint16_t, 32> all(t.columns.size());
     for (size_t i = 0; i < all.size(); ++i)
         all[i] = static_cast<uint16_t>(i);
     r.v.assign(t.columns.size(), datum{});
-    const std::unique_ptr<bool[]> nb(new bool[t.columns.size() + 1]);
-    if (!decode_row(t.columns, bytes, all, r.a, r.v, std::span<bool>(nb.get(), t.columns.size()), t.missing.get()))
+    socketley::small_vector<bool, 32> nb(t.columns.size());
+    if (!decode_row(t.columns, bytes, std::span<const uint16_t>(all.data(), all.size()), r.a, r.v,
+                    std::span<bool>(nb.data(), nb.size()), t.missing.get()))
         return false;
     r.null.assign(t.columns.size(), false);
     for (size_t i = 0; i < t.columns.size(); ++i)
@@ -247,26 +249,22 @@ bool decode_all(const target_table& t, std::string_view bytes, table_row& r)
 
 std::string encode_table_row(const target_table& t, const table_row& r)
 {
-    std::vector<bool> n(r.null.begin(), r.null.end());
-    const std::unique_ptr<bool[]> nb(new bool[n.size() + 1]);
-    for (size_t i = 0; i < n.size(); ++i)
-        nb[i] = n[i];
+    socketley::small_vector<bool, 32> nb(r.null.size());
+    for (size_t i = 0; i < nb.size(); ++i)
+        nb[i] = r.null[i];
     std::string s;
-    encode_row(t.columns, r.v, std::span<const bool>(nb.get(), n.size()), s);
+    encode_row(t.columns, r.v, std::span<const bool>(nb.data(), nb.size()), s);
     return s;
 }
 
 std::string key_of(std::span<const type_ref> types, std::span<const datum> v, std::span<const bool> desc)
 {
-    const std::unique_ptr<bool[]> nb(new bool[types.size() + 1]);
-    const std::unique_ptr<bool[]> db(new bool[types.size() + 1]);
+    socketley::small_vector<bool, 16> nb(types.size(), false);
+    socketley::small_vector<bool, 16> db(types.size());
     for (size_t i = 0; i < types.size(); ++i)
-    {
-        nb[i] = false;
         db[i] = i < desc.size() && desc[i];
-    }
     std::string k;
-    encode_key(types, v, std::span<const bool>(nb.get(), types.size()), std::span<const bool>(db.get(), types.size()), k);
+    encode_key(types, v, std::span<const bool>(nb.data(), nb.size()), std::span<const bool>(db.data(), db.size()), k);
     return k;
 }
 
@@ -333,18 +331,17 @@ std::string key_as(std::span<const type_ref> from, std::span<const type_ref> to,
 
 std::string table_key_of(const target_table& t, const table_row& r)
 {
-    std::vector<type_ref> kt;
-    std::vector<datum> kv;
-    std::vector<char> kd;
+    socketley::small_vector<type_ref, 16> kt;
+    socketley::small_vector<datum, 16> kv;
+    socketley::small_vector<bool, 16> db;
     for (size_t i = 0; i < t.key.size(); ++i)
     {
         kt.push_back(t.columns[t.key[i]]);
         kv.push_back(r.v[t.key[i]]);
+        db.push_back(i < t.key_desc.size() && t.key_desc[i]);
     }
-    const std::unique_ptr<bool[]> db(new bool[t.key.size() + 1]);
-    for (size_t i = 0; i < t.key.size(); ++i)
-        db[i] = i < t.key_desc.size() && t.key_desc[i];
-    return key_of(kt, kv, std::span<const bool>(db.get(), t.key.size()));
+    return key_of(std::span<const type_ref>(kt.data(), kt.size()), std::span<const datum>(kv.data(), kv.size()),
+                  std::span<const bool>(db.data(), db.size()));
 }
 
 std::span<const bool> nulls_of(const table_row& r, std::unique_ptr<bool[]>& keep)
