@@ -5,6 +5,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <utility>
 
 #include "db_datetime.h"
 #include "db_plan_internal.h"
@@ -129,6 +130,7 @@ bool compiler::constant(const bound::constant& c, reg& out)
 
 bool compiler::expr(const bound::expr& e, reg& out)
 {
+    const bool qual = std::exchange(m_qual, false);
     // An expression a node below already computed (a group key, an aggregate, a window call) is that column.
     for (const auto& [x, col] : m_l.computed)
         if (same(*x, e))
@@ -276,15 +278,22 @@ bool compiler::expr(const bound::expr& e, reg& out)
     {
         // a AND b: b only where a is not false; a OR b: b only where a is not true; NULL takes part as SQL says.
         const auto& l = static_cast<const bound::list&>(e);
+        const bool is_and = e.k == bound::kind::and_;
+        // A qual's AND is its list: each conjunct a qual itself, read only where all before it were true.
+        const bool list = qual && is_and;
         reg acc;
+        m_qual = list;
         if (!expr(*l.args[0], acc))
             return false;
-        const bool is_and = e.k == bound::kind::and_;
         for (size_t k = 1; k < l.args.size(); ++k)
         {
-            const reg undecided = unary(is_and ? opcode::is_not_false : opcode::is_not_true, acc, {types::bool_, -1});
+            const reg undecided = unary(list     ? opcode::is_true
+                                        : is_and ? opcode::is_not_false
+                                                 : opcode::is_not_true,
+                                        acc, {types::bool_, -1});
             push(opcode::mask_true, undecided);
             reg next;
+            m_qual = list;
             if (!expr(*l.args[k], next))
                 return false;
             const reg both = binary(is_and ? opcode::and_ : opcode::or_, acc, next, {types::bool_, -1});
@@ -487,7 +496,9 @@ bool compiler::expr(const bound::expr& e, reg& out)
                 have = true;
                 continue;
             }
-            const reg undecided = unary(q.all ? opcode::is_not_false : opcode::is_not_true, acc, {types::bool_, -1});
+            // NOT IN as a qual is Postgres' AND of its comparisons, flattened into the list.
+            const reg undecided = unary(q.all ? (qual ? opcode::is_true : opcode::is_not_false) : opcode::is_not_true,
+                                        acc, {types::bool_, -1});
             push(opcode::mask_true, undecided);
             reg next;
             if (!compare({x}, next))
@@ -769,12 +780,12 @@ void compiler::choose(reg into, reg from)
 }
 
 bool compile(const bound::expr& e, const layout& l, const plan_options& o, plan_error& err, program& out,
-             const compiler::sublink_fn& sublinks)
+             const compiler::sublink_fn& sublinks, bool qual)
 {
     out = program{};
     compiler c(out, l, o.time_zone, err, sublinks);
     reg r;
-    if (!c.expr(e, r))
+    if (!(qual ? c.qual(e, r) : c.expr(e, r)))
         return false;
     out.result = r;
     out.type = e.type.oid == types::unknown ? type_ref{types::text, -1} : e.type;

@@ -1137,10 +1137,12 @@ bound::expr_ptr binder::column_of(const query& q, uint16_t rte, uint16_t attno, 
 
 // A copy of a target view's column expression, its columns moved `up` levels out; null where it holds what has no
 // copy (a sub-select, an aggregate), which the view's check has refused before.
-bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up)
+bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up, bool aggregates)
 {
     using K = bound::kind;
-    const auto c = [up](const bound::expr_ptr& x) -> bound::expr_ptr { return x ? clone_shifted(*x, up) : nullptr; };
+    const auto c = [up, aggregates](const bound::expr_ptr& x) -> bound::expr_ptr {
+        return x ? clone_shifted(*x, up, aggregates) : nullptr;
+    };
     const auto all = [&](const std::vector<bound::expr_ptr>& from, std::vector<bound::expr_ptr>& to) {
         for (const auto& x : from)
             if (!(to.emplace_back(c(x))))
@@ -1258,7 +1260,26 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up)
         out = std::move(n);
         break;
     }
-    case K::sublink: case K::aggregate: case K::window: case K::default_:
+    case K::aggregate:
+    {
+        if (!aggregates)
+            return nullptr;
+        const auto& f = static_cast<const bound::aggregate&>(e);
+        auto n = std::make_unique<bound::aggregate>();
+        n->func = f.func, n->star = f.star, n->distinct = f.distinct, n->index = f.index;
+        n->order_nulls_first = f.order_nulls_first;
+        ok = all(f.args, n->args);
+        n->filter = c(f.filter);
+        ok = ok && (n->filter || !f.filter);
+        for (const auto& [x, desc] : f.order)
+        {
+            n->order.emplace_back(c(x), desc);
+            ok = ok && n->order.back().first;
+        }
+        out = std::move(n);
+        break;
+    }
+    case K::sublink: case K::window: case K::default_:
         return nullptr;
     }
     if (!ok || !out)

@@ -26,9 +26,9 @@ struct visible
 };
 
 // A query being bound and the queries around it, for correlated references.
-// A copy of a bound expression with its columns `up` levels further out; null for one holding a sub-select or an
-// aggregate, which have no copy.
-bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up);
+// A copy of a bound expression with its columns `up` levels further out; null for one holding a sub-select, a window
+// or, unless `aggregates`, an aggregate (the planner's copies match aggregates by their shape).
+bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up, bool aggregates = false);
 
 struct scope
 {

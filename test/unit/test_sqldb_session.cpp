@@ -2867,3 +2867,48 @@ TEST_CASE("EXPLAIN ANALYZE shows what the run did: each node's rows, loops and t
     CHECK(f.run(s, "EXPLAIN ANALYZE DELETE FROM ea WHERE id > 90").state.empty());
     CHECK(f.run(s, "SELECT count(*) FROM ea").rows == std::vector<std::vector<std::string>>{{"90"}});
 }
+
+TEST_CASE("constants decide COALESCE, CASE and a WHERE before any row is read, as Postgres' eval_const_expressions")
+{
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    using rows = std::vector<std::vector<std::string>>;
+    const auto answers = [&](const char* sql) {
+        auto r = f.run(s, sql);
+        CHECK_MESSAGE(r.state.empty(), sql);
+        return r.rows;
+    };
+    REQUIRE(f.run(s, "CREATE TABLE cf (a int, b int)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO cf VALUES (1, 2), (3, 4)").state.empty());
+    // COALESCE ends at its first constant that is not NULL; what follows is not computed.
+    CHECK(answers("SELECT COALESCE(3, 48 / 0 + a) FROM cf") == rows{{"3"}, {"3"}});
+    CHECK(answers("SELECT COALESCE(3, NULLIF(67, -48 / 0) + max(a)) FROM cf") == rows{{"3"}});
+    CHECK(answers("SELECT COALESCE(NULL, 5, a / 0) FROM cf") == rows{{"5"}, {"5"}});
+    // A CASE arm whose condition is a constant false is dropped unread.
+    CHECK(answers("SELECT CASE -COALESCE(24, sum(a)) WHEN 62 THEN 20 / 0 END FROM cf") == rows{{"<null>"}});
+    // From the bottom up: a part that became constant is computed, its error the statement's.
+    CHECK(f.run(s, "SELECT 62 / - COALESCE(- 0, 85 + count(*)) * CAST(NULL AS real) FROM cf").state == "22012");
+    // A condition that can never be true reads no row.
+    CHECK(answers("SELECT * FROM cf WHERE a / 0 BETWEEN a AND NULL").empty());
+    CHECK(answers("SELECT * FROM cf WHERE NOT a NOT BETWEEN NULL AND a / 0").empty());
+    CHECK(answers("SELECT * FROM cf WHERE a * 2000000000 BETWEEN NULL AND b").empty());
+    CHECK(answers("SELECT * FROM cf WHERE a / 0 = 1 AND NULL").empty());
+    // NOT IN in a WHERE is Postgres' conjuncts: the list of what reads nothing first, the rest only where it held.
+    CHECK(answers("SELECT * FROM cf WHERE (b / b * a) NOT IN (b + - a / 0, - 1, - CAST(NULL AS integer))").empty());
+    CHECK(answers("SELECT a FROM cf WHERE a NOT IN (b, 7) ORDER BY a") == rows{{"1"}, {"3"}});
+    CHECK(answers("SELECT a FROM cf WHERE a NOT IN (b - 1, 7)").empty());
+    // Inside an expression NOT IN keeps SQL's three values: NULL by the list, false by b - 1.
+    CHECK(answers("SELECT a FROM cf WHERE (a NOT IN (b - 1, 7, NULL)) IS NULL").empty());
+    CHECK(answers("SELECT a FROM cf WHERE (a NOT IN (b, 7, NULL)) IS NULL ORDER BY a") == rows{{"1"}, {"3"}});
+    // A HAVING that is never true reads no row, as Postgres' One-Time Filter over the query.
+    CHECK(answers("SELECT a FROM cf WHERE a / (b - 2) > 0 GROUP BY a HAVING NULL IS NOT NULL").empty());
+    CHECK(answers("SELECT a FROM cf WHERE a / (b - 2) > 0 GROUP BY a HAVING NOT NULL BETWEEN NULL AND avg(b)").empty());
+    // An aggregate that folding took out is not computed.
+    CHECK(answers("SELECT COALESCE(7, count(CASE 1 WHEN a THEN 45 / 0 END)) FROM cf") == rows{{"7"}});
+    CHECK(answers("SELECT CASE 2 WHEN 3 THEN avg(NULLIF(-11, 89 / 0)) END FROM cf") == rows{{"<null>"}});
+    // The cheaper conjunct first, as order_qual_clauses: its NULL ends the row before the costly one overflows.
+    CHECK(answers("SELECT max(a) FROM cf WHERE a * a * a * a * 2000000000 IS NOT NULL AND NOT a BETWEEN -b AND NULL") == rows{{"<null>"}});
+    // A NULL that does not decide leaves the row to the rest.
+    CHECK(answers("SELECT a FROM cf WHERE a > 2 OR NULL") == rows{{"3"}});
+    CHECK(f.run(s, "SELECT a / 0 FROM cf WHERE a > 0 OR NULL").state == "22012");
+}

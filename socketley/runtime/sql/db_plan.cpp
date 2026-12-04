@@ -553,7 +553,8 @@ private:
         m_err.position = 0;
         return false;
     }
-    bool compile(const bound::expr& e, const layout& l, program& out);
+    // `qual`: a condition that keeps a row only where true (compiler::qual).
+    bool compile(const bound::expr& e, const layout& l, program& out, bool qual = false);
     // json_populate_recordset's domain rules, compiled into its scan.
     bool call_domains(const bound::call& c, const layout& l, function_scan_node& f)
     {
@@ -570,6 +571,17 @@ private:
         return true;
     }
     bool constant_errors(const bound::expr& e, const layout& l);
+    // A foldable expression's value: -1 an error (m_err), 1 true, 3 NULL, 0 any other value, 2 not computed here.
+    int const_value(const bound::expr& x, const layout& l);
+    // Postgres' eval_const_expressions over `x`, in place (see its definition).
+    bool simplify(bound::expr_ptr& x, const layout& l);
+    // Whether condition `e` can never be `truth` by its constants alone (see compile_all); `failed` on a constant's
+    // error, which m_err holds.
+    bool never(const bound::expr& e, bool truth, const layout& l, bool& failed);
+    // The aggregates `q`'s targets and HAVING still read once simplified, as Postgres finds them after folding; some
+    // point into the simplified copies, which `keep` holds.
+    bool aggregates_read(const query& q, const layout& l, std::vector<bound::expr_ptr>& keep,
+                         std::vector<const bound::aggregate*>& out);
     // A constant that does not compute: the plan's error (false), or Parse's to keep while the plan goes on (true).
     bool fold_failed(const db_error& err);
     bool compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out);
@@ -718,25 +730,30 @@ bool foldable(const bound::expr& e)
 
 }   // namespace
 
+int planner::const_value(const bound::expr& x, const layout& l)
+{
+    if (!foldable(x))
+        return 2;
+    program p;
+    if (!detail::compile(x, l, m_o, m_err, p, sublinks()))
+        return -1;
+    db_error err;
+    // A program of one step is its constant already, which fold_constant leaves as it is.
+    if (p.code.size() >= 2 && !fold_constant(p, m_o.time_zone, &err))
+        return !err.sqlstate.empty() && !fold_failed(err) ? -1 : 2;
+    if (p.constants.empty())
+        return 2;
+    const auto& c = p.constants.front();
+    return c.second ? 3 : x.type.oid == types::bool_ && c.first.b ? 1 : 0;
+}
+
 // Postgres folds what reads only constants while it plans (eval_const_expressions), so an error there is the
 // statement's before its first row, or Bind's: each foldable part is computed once here for its error alone. A
 // constant before it decides, as there, whether a CASE arm, a COALESCE argument or an AND/OR operand is reached.
 bool planner::constant_errors(const bound::expr& e, const layout& l)
 {
     using K = bound::kind;
-    // -1 an error (m_err), 1 true, 3 NULL, 0 any other value, 2 not a constant.
-    const auto value = [&](const bound::expr& x) -> int {
-        if (!foldable(x))
-            return 2;
-        program p;
-        if (!detail::compile(x, l, m_o, m_err, p, sublinks()))
-            return -1;
-        db_error err;
-        if (!fold_constant(p, m_o.time_zone, &err))
-            return !err.sqlstate.empty() && !fold_failed(err) ? -1 : 2;
-        const auto& c = p.constants.front();
-        return c.second ? 3 : x.type.oid == types::bool_ && c.first.b ? 1 : 0;
-    };
+    const auto value = [&](const bound::expr& x) { return const_value(x, l); };
     const auto walk = [&](const bound::expr* x) { return !x || constant_errors(*x, l); };
     if (e.k == K::constant || e.k == K::column || e.k == K::param)
         return true;
@@ -820,12 +837,250 @@ bool planner::constant_errors(const bound::expr& e, const layout& l)
     }
 }
 
-bool planner::compile(const bound::expr& e, const layout& l, program& out)
+namespace
 {
-    const bool whole = foldable(e);
-    if (!whole && !constant_errors(e, l))
+
+// Whether simplify() can change `e`: a COALESCE or a CASE in it, and no sublink, whose query is not copied.
+bool decided_by_constants(const bound::expr& e)
+{
+    bool found = e.k == bound::kind::coalesce || e.k == bound::kind::case_, sub = e.k == bound::kind::sublink;
+    if (!sub)
+        detail::each_child(e, [&](const bound::expr& x) {
+            if (decided_by_constants(x))
+                found = true;
+            else if (x.k == bound::kind::sublink)
+                sub = true;
+        });
+    return found && !sub;
+}
+
+bound::expr_ptr constant_of(type_ref t, ast::loc_t loc, const char* text)
+{
+    auto c = std::make_unique<bound::constant>();
+    c->type = t;
+    c->loc = loc;
+    c->null = text == nullptr;
+    if (text)
+        c->text = text;
+    return c;
+}
+
+bool same_type(const bound::expr& a, const bound::expr& b)
+{
+    return a.type.oid == b.type.oid && a.type.typmod == b.type.typmod;
+}
+
+}   // namespace
+
+// Postgres' eval_const_expressions on what is not one constant, from the bottom up: a part that became constant is
+// computed (its error the statement's), a strict call over a NULL constant is NULL, COALESCE ends at its first
+// constant that is not NULL, a CASE arm whose condition is a constant false or NULL is dropped unread and one that is
+// true ends it, AND and OR drop the constants that do not decide them and end at one that does.
+bool planner::simplify(bound::expr_ptr& x, const layout& l)
+{
+    using K = bound::kind;
+    if (!x || x->k == K::constant || x->k == K::column || x->k == K::param || x->k == K::sublink)
+        return true;
+    // What a node below computed (a group key, an aggregate) stays as it is, so it is still found.
+    for (const auto& [c, col] : l.computed)
+        if (same(*c, *x))
+            return true;
+    if (foldable(*x))
+        return const_value(*x, l) != -1;
+    const auto each = [&](std::vector<bound::expr_ptr>& v) {
+        for (auto& a : v)
+            if (!simplify(a, l))
+                return false;
+        return true;
+    };
+    switch (x->k)
+    {
+    case K::call:
+    {
+        auto& c = static_cast<bound::call&>(*x);
+        if (!each(c.args))
+            return false;
+        if (c.func && c.func->strict && !c.func->set_returning && c.domains.empty() &&
+            std::any_of(c.args.begin(), c.args.end(), [&](const bound::expr_ptr& a) { return a && const_value(*a, l) == 3; }))
+            x = constant_of(x->type, x->loc, nullptr);
+        else if (foldable(*x) && const_value(*x, l) == -1)
+            return false;
+        return true;
+    }
+    case K::cast:
+    {
+        auto& c = static_cast<bound::cast&>(*x);
+        if (!simplify(c.arg, l))
+            return false;
+        return !foldable(*x) || const_value(*x, l) != -1;
+    }
+    case K::and_: case K::or_:
+    {
+        auto& li = static_cast<bound::list&>(*x);
+        const bool conj = x->k == K::and_;
+        std::vector<bound::expr_ptr> kept;
+        bool null = false;
+        for (auto& a : li.args)
+        {
+            if (!simplify(a, l))
+                return false;
+            const int v = const_value(*a, l);
+            if (v == -1)
+                return false;
+            if (v == 3)
+            {
+                if (!std::exchange(null, true))
+                    kept.push_back(constant_of(x->type, a->loc, nullptr));
+                continue;
+            }
+            if (v == 0 || v == 1)
+            {
+                // false ends an AND, true an OR; the other drops out.
+                if ((v == 1) != conj)
+                {
+                    x = constant_of(x->type, x->loc, conj ? "false" : "true");
+                    return true;
+                }
+                continue;
+            }
+            kept.push_back(std::move(a));
+        }
+        if (kept.empty())
+            x = constant_of(x->type, x->loc, conj ? "true" : "false");
+        else if (kept.size() == 1)
+            x = std::move(kept[0]);
+        else
+            li.args = std::move(kept);
+        return true;
+    }
+    case K::coalesce:
+    {
+        auto& li = static_cast<bound::list&>(*x);
+        std::vector<bound::expr_ptr> kept;
+        for (auto& a : li.args)
+        {
+            if (!simplify(a, l))
+                return false;
+            const int v = const_value(*a, l);
+            if (v == -1)
+                return false;
+            if (v == 3)
+                continue;
+            const bool last = v == 0 || v == 1;
+            kept.push_back(std::move(a));
+            if (last)
+                break;
+        }
+        if (kept.empty())
+            x = constant_of(x->type, x->loc, nullptr);
+        else if (kept.size() == 1 && same_type(*kept[0], *x))
+            x = std::move(kept[0]);
+        else
+            li.args = std::move(kept);
+        return true;
+    }
+    case K::case_:
+    {
+        auto& c = static_cast<bound::case_&>(*x);
+        std::vector<std::pair<bound::expr_ptr, bound::expr_ptr>> kept;
+        bool ended = false;
+        for (auto& [w, r] : c.whens)
+        {
+            if (!simplify(w, l))
+                return false;
+            const int v = const_value(*w, l);
+            if (v == -1)
+                return false;
+            if (v == 0 || v == 3)
+                continue;
+            if (!simplify(r, l))
+                return false;
+            if (v == 1)
+            {
+                c.otherwise = std::move(r);
+                ended = true;
+                break;
+            }
+            kept.emplace_back(std::move(w), std::move(r));
+        }
+        if (!ended && !simplify(c.otherwise, l))
+            return false;
+        c.whens = std::move(kept);
+        if (c.whens.empty() && !c.otherwise)
+            x = constant_of(x->type, x->loc, nullptr);
+        else if (c.whens.empty() && same_type(*c.otherwise, *x))
+            x = std::move(c.otherwise);
+        return true;
+    }
+    case K::not_: case K::nullif: case K::greatest: case K::least: case K::array: case K::row:
+        return each(static_cast<bound::list&>(*x).args);
+    case K::null_test: case K::bool_test: case K::distinct:
+    {
+        auto& t = static_cast<bound::test&>(*x);
+        return simplify(t.arg, l) && simplify(t.other, l);
+    }
+    case K::in_list: case K::any_all:
+    {
+        auto& q = static_cast<bound::quantified&>(*x);
+        return simplify(q.left, l) && each(q.items) && simplify(q.array, l);
+    }
+    default: return true;
+    }
+}
+
+bool planner::aggregates_read(const query& q, const layout& l, std::vector<bound::expr_ptr>& keep,
+                              std::vector<const bound::aggregate*>& out)
+{
+    bool sublink = false;
+    std::function<void(const bound::expr&)> find = [&](const bound::expr& e) {
+        if (e.k == bound::kind::aggregate)
+        {
+            out.push_back(static_cast<const bound::aggregate*>(&e));
+            return;
+        }
+        sublink = sublink || e.k == bound::kind::sublink;
+        detail::each_child(e, find);
+    };
+    const auto one = [&](const bound::expr* e) {
+        if (!e)
+            return true;
+        if (!foldable(*e) && decided_by_constants(*e))
+            if (bound::expr_ptr s = clone_shifted(*e, 0, true))
+            {
+                if (!simplify(s, l))
+                    return false;
+                find(*s);
+                keep.push_back(std::move(s));
+                return true;
+            }
+        find(*e);
+        return true;
+    };
+    for (const target_entry& t : q.targets)
+        if (!one(t.e.get()))
+            return false;
+    if (!one(q.having.get()))
         return false;
-    if (!detail::compile(e, l, m_o, m_err, out, sublinks()))
+    // A subquery may read this level's aggregates inside, where no walk here reaches: all of them stay.
+    if (sublink)
+        out.assign(q.aggregates.begin(), q.aggregates.end());
+    return true;
+}
+
+bool planner::compile(const bound::expr& e, const layout& l, program& out, bool qual)
+{
+    bound::expr_ptr simplified;
+    if (!foldable(e) && decided_by_constants(e))
+    {
+        simplified = clone_shifted(e, 0, true);
+        if (!simplify(simplified, l))
+            return false;
+    }
+    const bound::expr& x = simplified ? *simplified : e;
+    const bool whole = foldable(x);
+    if (!whole && !constant_errors(x, l))
+        return false;
+    if (!detail::compile(x, l, m_o, m_err, out, sublinks(), qual))
         return false;
     // Constant folding: what reads nothing but constants and immutable functions is computed once, here.
     db_error err;
@@ -850,16 +1105,118 @@ bool planner::fold_failed(const db_error& err)
     return m_o.fold_error != nullptr;
 }
 
-bool planner::compile_all(const std::vector<const bound::expr*>& v, const layout& l, program& out)
+bool planner::never(const bound::expr& e, bool truth, const layout& l, bool& failed)
 {
+    using K = bound::kind;
+    // -1 an error, 1 true, 3 NULL, 0 another constant value, 2 not a constant; a strict call over a NULL is NULL.
+    std::function<int(const bound::expr&)> state = [&](const bound::expr& x) -> int {
+        if (x.k == K::constant && (static_cast<const bound::constant&>(x).null || x.type.oid != types::bool_))
+            return static_cast<const bound::constant&>(x).null ? 3 : 0;
+        if (foldable(x))
+        {
+            const int v = const_value(x, l);
+            failed = failed || v == -1;
+            return v;
+        }
+        if (x.k == K::call)
+        {
+            const auto& c = static_cast<const bound::call&>(x);
+            if (c.func && c.func->strict && !c.func->set_returning && c.domains.empty())
+                for (const auto& a : c.args)
+                    if (a && state(*a) == 3)
+                        return 3;
+        }
+        return 2;
+    };
+    const int v = state(e);
+    if (v == 3 || v == (truth ? 0 : 1))
+        return true;
+    if (e.k != K::not_ && e.k != K::and_ && e.k != K::or_)
+        return false;
+    const auto& args = static_cast<const bound::list&>(e).args;
+    if (e.k == K::not_)
+        return never(*args[0], !truth, l, failed);
+    // The connective that one such operand decides, or that needs all of them as constants.
+    if ((e.k == K::and_) == truth)
+        return std::any_of(args.begin(), args.end(), [&](const bound::expr_ptr& a) { return never(*a, truth, l, failed); });
+    return std::all_of(args.begin(), args.end(), [&](const bound::expr_ptr& a) {
+        const int w = state(*a);
+        return w == 3 || w == (truth ? 0 : 1);
+    });
+}
+
+namespace
+{
+
+// What Postgres' cost_qual_eval charges a condition, in operator calls: each function, operator or cast function
+// one, an IN list half a comparison per item, a subquery far more; AND, OR, NOT, CASE and tests nothing of their own.
+double qual_cost(const bound::expr& e)
+{
+    using K = bound::kind;
+    double c = 0;
+    switch (e.k)
+    {
+    case K::call: c = 1; break;
+    case K::cast: c = static_cast<const bound::cast&>(e).how ? 1 : 0; break;
+    case K::in_list: case K::any_all:
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        c = 0.5 * static_cast<double>(std::max<size_t>(q.items.size(), q.array ? 100 : 1));
+        break;
+    }
+    case K::sublink: return 1e6;
+    default: break;
+    }
+    detail::each_child(e, [&](const bound::expr& x) { c += qual_cost(x); });
+    return c;
+}
+
+}   // namespace
+
+bool planner::compile_all(const std::vector<const bound::expr*>& given, const layout& l, program& out)
+{
+    // A condition that can never be true by its constants alone ends the list unread, as Postgres makes it a One-Time
+    // Filter: a NULL or false conjunct, an OR of them, NOT of what is never false, with NOT moved in as negate_clause.
+    bool failed = false;
+    for (const bound::expr* e : given)
+        if (never(*e, true, l, failed))
+        {
+            // Postgres folds the conjuncts in their order first, to the first constant false.
+            for (const bound::expr* c : given)
+            {
+                if (!constant_errors(*c, l))
+                    return false;
+                if (foldable(*c) && const_value(*c, l) == 0)
+                    break;
+            }
+            if (failed)
+                return false;
+            bound::constant no;
+            no.type = {types::bool_, -1};
+            no.text = "false";
+            return compile(no, l, out);
+        }
+    if (failed)
+        return false;
+    // The cheapest first, as order_qual_clauses sorts them; equal ones keep their order.
+    std::vector<const bound::expr*> v = given;
+    if (v.size() > 1)
+    {
+        std::vector<std::pair<double, const bound::expr*>> by;
+        for (const bound::expr* e : v)
+            by.emplace_back(qual_cost(*e), e);
+        std::stable_sort(by.begin(), by.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t k = 0; k < v.size(); ++k)
+            v[k] = by[k].second;
+    }
     if (v.size() == 1)
-        return compile(*v[0], l, out);
+        return compile(*v[0], l, out, true);
     // The conjuncts are borrowed into one AND for the compiler and given back after it.
     bound::list all(bound::kind::and_);
     all.type = {types::bool_, -1};
     for (const bound::expr* e : v)
         all.args.emplace_back(const_cast<bound::expr*>(e));
-    const bool ok = compile(all, l, out);
+    const bool ok = compile(all, l, out, true);
     for (auto& a : all.args)
     {
         bound::expr* given_back = a.release();
@@ -2208,6 +2565,14 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
     // A semi join's correlations are its keys, not conditions of the subquery's own FROM.
     std::erase_if(pending, [&](const bound::expr* p) { return m_skip.count(p) > 0; });
     pending.insert(pending.end(), extra.begin(), extra.end());
+    // A condition that can never be true gates the whole FROM, as Postgres' One-Time Filter: no item reads one of
+    // them, and the filter over the joined rows takes them all (compile_all makes it false).
+    std::vector<const bound::expr*> gate;
+    bool failed = false;
+    if (std::any_of(pending.begin(), pending.end(), [&](const bound::expr* p) { return never(*p, true, outer, failed); }))
+        gate.swap(pending);
+    if (failed)
+        return false;
     if (q.from.items.empty())
     {
         // No FROM: one row of no columns.
@@ -2307,6 +2672,7 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
             return false;
         it = joined ? pending.erase(it) : std::next(it);
     }
+    pending.insert(pending.end(), gate.begin(), gate.end());
     // What no item took (constant conditions, sublinks) filters the joined rows.
     if (!pending.empty())
     {
@@ -2468,7 +2834,23 @@ bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, dou
         return true;
     }
     rel_plan cur;
-    if (!plan_from(q, outer, cur, extra))
+    // A HAVING that can never be true is Postgres' One-Time Filter over the whole query: no row is read.
+    std::vector<const bound::expr*> conds = extra;
+    if (q.having)
+    {
+        bool failed = false;
+        static const std::unique_ptr<bound::constant> no = [] {
+            auto c = std::make_unique<bound::constant>();
+            c->type = {types::bool_, -1};
+            c->text = "false";
+            return c;
+        }();
+        if (never(*q.having, true, outer, failed))
+            conds.push_back(no.get());
+        if (failed)
+            return false;
+    }
+    if (!plan_from(q, outer, cur, conds))
         return false;
     return finish(q, std::move(cur), outer, out, rows);
 }
@@ -2594,8 +2976,15 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             a->details.push_back(std::move(line));
         }
         a->grouping_sets = q.grouping_sets;
+        std::vector<bound::expr_ptr> copies;
+        std::vector<const bound::aggregate*> read;
+        if (!aggregates_read(q, l, copies, read))
+            return false;
         for (const bound::aggregate* ag : q.aggregates)
         {
+            // One that folding took out of every target and HAVING is not computed, so its arguments raise nothing.
+            if (std::none_of(read.begin(), read.end(), [&](const bound::aggregate* r) { return same(*r, *ag); }))
+                continue;
             agg_call c;
             c.func = ag->func;
             c.distinct = ag->distinct;
@@ -2638,7 +3027,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
         if (q.having)
         {
             auto f = make<filter_node>();
-            if (!compile(*q.having, l, f->predicate))
+            if (!compile_all({q.having.get()}, l, f->predicate))
                 return false;
             f->details.push_back("Filter: " + deparse(*q.having, q));
             f->out = cur.n->out;

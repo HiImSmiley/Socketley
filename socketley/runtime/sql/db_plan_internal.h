@@ -35,6 +35,13 @@ public:
         : m_p(p), m_l(l), m_tz(tz), m_err(err), m_sublink(std::move(s)) {}
 
     bool expr(const bound::expr& e, reg& out);
+    // `e` as a condition that keeps a row only where true: an AND, and a NOT IN, go on only over the rows still true,
+    // as Postgres' qual list ends at a NULL or false conjunct.
+    bool qual(const bound::expr& e, reg& out)
+    {
+        m_qual = true;
+        return expr(e, out);
+    }
     reg new_reg(type_ref t);
     reg emit(instruction i);
     bool fail(std::string_view sqlstate, std::string message, ast::loc_t loc);
@@ -64,6 +71,7 @@ private:
     const zone* m_tz;
     plan_error& m_err;
     sublink_fn m_sublink;
+    bool m_qual{false};        // the node expr() takes next is a qual list's (see qual())
 };
 
 // Each direct subexpression of `e` (not into a sublink's query).
@@ -160,8 +168,8 @@ void each_child(const bound::expr& e, F&& f)
     }
 }
 
-// `e` as a program over `l`.
+// `e` as a program over `l`; a `qual` keeps a row only where true (compiler::qual).
 bool compile(const bound::expr& e, const layout& l, const plan_options& o, plan_error& err, program& out,
-             const compiler::sublink_fn& sublinks = {});
+             const compiler::sublink_fn& sublinks = {}, bool qual = false);
 
 }   // namespace socketley::sql::db::detail
