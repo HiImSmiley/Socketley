@@ -102,6 +102,23 @@ for words in "balance --bogus" "balance --throttle 0" "balance --throttle x" "dr
 done
 S st remove >/dev/null 2>&1
 
+# ── a sql runtime's query ───────────────────────────────────────────────────
+# query is forwarded to the daemon, which reads the runtime's answer strictly: a table, the command and its count.
+S create sql pg -p $((P+7)) -s >/dev/null
+for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$((P+7)) " && break; sleep 0.1; done
+out=$(S pg query 'SELECT 1 AS a, NULL::int AS b' 2>&1); rc=$?
+expect "a sql runtime's query answers a table" "$rc $out" "0 a	b
+1	NULL
+SELECT 1"
+out=$(S pg query 'CREATE DATABASE shop' 2>&1); rc=$?
+expect "and runs DDL" "$rc $out" "0 CREATE 0"
+out=$(S pg query 'CREATE TABLE t (a int)' --db shop 2>&1)
+out=$(S pg query 'INSERT INTO t VALUES (1), (2) RETURNING a' --db shop --json 2>&1); rc=$?
+has "--db and --json: the answer as JSON, count named once" "$rc $out" '^0 \{"count":2,"command":"INSERT","columns":\[\{"name":"a","type":"int4"\}\],"rows":\[\{"a":1\},\{"a":2\}\]\}$'
+out=$(S pg query 'SELECT * FROM nosuch' 2>&1); rc=$?
+expect "an error is its SQLSTATE and sentence" "$rc $out" '1 42P01: relation "nosuch" does not exist'
+S pg remove >/dev/null 2>&1
+
 echo
 echo "=== Results: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]

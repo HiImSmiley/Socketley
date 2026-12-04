@@ -296,7 +296,10 @@ void sql_run::next_call_step(core_call& c)
     }
     else
     {
-        reply = "{\"ok\":true,\"result\":{\"count\":" + std::to_string(c.count) + ",\"command\":";
+        // count is the rows answered where rows are wanted, else the rows the command touched; named once, as a strict
+        // reader (the daemon's `query` verb) refuses a member named twice.
+        reply = "{\"ok\":true,\"result\":{\"count\":" + std::to_string(c.rows_wanted ? c.row_count : c.count) +
+                ",\"command\":";
         js::quote_into(reply, c.tag.substr(0, c.tag.find(' ')));
         if (c.rows_wanted)
         {
@@ -310,7 +313,6 @@ void sql_run::next_call_step(core_call& c)
                 reply += '}';
             }
             reply += "],\"rows\":[" + c.rows + "]";
-            reply += ",\"count\":" + std::to_string(c.row_count);
         }
         reply += "}}";
     }
