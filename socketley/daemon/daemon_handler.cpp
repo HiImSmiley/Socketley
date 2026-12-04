@@ -7602,8 +7602,9 @@ int daemon_handler::cmd_edit(ipc_connection* conn,
                     break;
                 }
                 case runtime_sql:
-                    // A sql runtime reads its flags when it starts; its files it reads again when they change.
-                    if (refused_at_start("a sql runtime", pa.args[i]))
+                    // A sql runtime reads its flags when it starts, but --max-bytes each second; its files it reads
+                    // again when they change.
+                    if (pa.hashes[i] != fnv1a("--max-bytes") && refused_at_start("a sql runtime", pa.args[i]))
                         return 1;
                     result = parse_sql_flags(static_cast<sql_instance*>(instance), pa, i, name);
                     break;
