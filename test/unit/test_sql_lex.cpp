@@ -278,6 +278,10 @@ TEST_CASE("normalising: literals become placeholders, words lower case, one spac
     CHECK(sql::normalize("SELECT a FROM t WHERE b = $1 AND c = 5", dialect::postgres) ==
           "select a from t where b = $1 and c = $2");
     CHECK(sql::normalize("SELECT a FROM t WHERE b = ? AND c = 'z'", dialect::mysql) == "select a from t where b = ? and c = ?");
+    // A dot after a MySQL variable keeps its space, or the next reading takes it into the variable's name.
+    CHECK(sql::normalize("SELECT @v.\nf(1), @@s.\nx", dialect::mysql) == "select @v .f(?), @@s .x");
+    CHECK(sql::normalize(sql::normalize("SELECT @v.\nf(1)", dialect::mysql), dialect::mysql) == "select @v .f(?)");
+    CHECK(sql::normalize("SELECT @v.f(1)", dialect::mysql) == "select @v.f (?)");
     CHECK(sql::normalize("SELECT x::int, f(a, 2), -3, a - 4 FROM s.t", dialect::postgres) ==
           "select x::int, f(a, $1), -$2, a - $3 from s.t");
     CHECK(sql::normalize("SELECT E'a\\'b', $q$x$q$, B'101', 1.5e-3", dialect::postgres) == "select $1, $2, $3, $4");

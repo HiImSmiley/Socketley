@@ -227,6 +227,12 @@ private:
     {
         if (!m_have_prev)
             return;
+        // A dot written against a MySQL variable would lengthen its name when the text is read again.
+        if (k == tk::dot && (m_prev == tk::uservar || m_prev == tk::sysvar))
+        {
+            m_s.put(' ');
+            return;
+        }
         if (k == tk::comma || k == tk::rparen || k == tk::dot || k == tk::rbracket || k == tk::semicolon || k == tk::cast)
             return;
         if (m_prev == tk::lparen || m_prev == tk::dot || m_prev == tk::cast || m_prev == tk::lbracket)
