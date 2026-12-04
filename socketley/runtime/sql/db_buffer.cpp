@@ -160,6 +160,8 @@ void buffer_pool::shown(page_no p, const slot& s)
 
 void buffer_pool::drop_frame(page_no p, const slot& s)
 {
+    if (s.f)
+        m_heap_freed += sizeof(frame);
     if (s.own != no_frame)
         m_region_free.push_back(s.own);
     if (!m_shared)

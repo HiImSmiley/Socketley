@@ -12,6 +12,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "db_btree.h"
@@ -84,6 +85,8 @@ public:
     // Pages whose read is on its way, each with what waits for it.
     size_t loading() const { return m_loading.size(); }
     uint64_t evictions() const { return m_evictions; }
+    // The bytes of heap frames (those past the region) given back since the last call.
+    uint64_t take_heap_freed() { return std::exchange(m_heap_freed, 0); }
     // Writes in the ring now, and those waiting for one of them to end.
     size_t writes_out() const { return m_writes_out; }
     size_t writes_waiting() const
@@ -122,6 +125,7 @@ private:
     void pump_writes();
 
     size_t m_bound;
+    uint64_t m_heap_freed{0};
     int m_fd{-1};
     std::string m_path;
     socketley::file_io* m_io{nullptr};

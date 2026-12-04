@@ -18,6 +18,9 @@
 #   * a commit applied only once all its pages were in memory: an UPDATE of 200k rows over a table four times the
 #     cache took 6 min, each try walking the whole bundle while the pool evicted what the last one read, and the
 #     pool held every page of it at once
+#   * that apply running ahead of a slower disk: 25k dirty pages over a bound of 8k when the UPDATE answered (the
+#     laptop's 411 MB), and the heap frames evicted after it never given back (434 MB, 149 MB after a malloc_trim)
+#   * a refused write set kept by the heap (the refused INSERT)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -158,10 +161,14 @@ out=$(PGPASSWORD=app-pw timeout 300 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$((
       -c "UPDATE w SET b = b + 1, c = repeat('y', 281) WHERE a % 4 = 1" 2>&1)
 secs=$(( $(date +%s) - s ))
 rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$WIPID/status") / 1024 ))
-echo "    UPDATE of 200k rows over 800k at --cache 64M: ${secs} s, RSS ${rss} MB${out:+, $out}"
+cached=$("$BIN" stats wide 2>/dev/null | sed -n 's/^db_pages_cached://p')
+echo "    UPDATE of 200k rows over 800k at --cache 64M: ${secs} s, RSS ${rss} MB, ${cached} pages cached${out:+, $out}"
 ok "$([ "$secs" -lt 60 ] && echo soon || echo "${secs} s")" soon "an UPDATE of 200k rows over a table four times the cache ends within a minute"
 ok "$([ "$rss" -lt $((64 + 256)) ] && echo within || echo "${rss} MB")" within \
    "the worker stays within the cache and 256 MB, the update's own rows among them"
+# The apply waits for its dirty pages to be written where the disk is slower than it: 25k of 8k pages on the laptop.
+ok "$([ "${cached:-99999}" -le $((8192 * 3 / 2)) ] && echo near || echo "${cached} pages")" near \
+   "when the UPDATE answers, the pool holds at most half again its 8,192 pages, however slow the disk"
 ok "$(sql_psql "$((P + 3))" app app-pw postgres "SELECT count(*) FILTER (WHERE c = repeat('y', 281)), sum(b) FROM w")" \
    "200000|$(( (800000 / 97) * (96 * 97 / 2) + (800000 % 97) * (800000 % 97 + 1) / 2 + 200000 ))" \
    "the update changed each of its rows once and no other"

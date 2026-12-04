@@ -18,6 +18,8 @@
 #     a list's repeats or NULLs giving a row twice or a row for NULL, a reverse ORDER BY over it sorting again
 #   * EXPLAIN without the Hash node Postgres shows over a hash join's inner side (tools draw the plan from it)
 #   * any of them answering other rows than Postgres (the plan is wrong, not just slow)
+#   * ANALYZE counting only committed rows: the schema's own query string analyzed 0 rows, and W7 planned as without
+#     statistics until autovacuum's turn; pg_stats missing, or showing a table's values to a role without SELECT
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"

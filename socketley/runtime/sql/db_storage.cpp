@@ -1,6 +1,7 @@
 #include "db_storage.h"
 
 #include <fcntl.h>
+#include <malloc.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -654,10 +655,18 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     // Each tree a span at a time: a span's pages read, then the span applied; the first span whose pages are out
     // stops that tree, and the others go on, so one round of reads serves them all.
     const size_t span = std::max<size_t>(16, m_pool->frames_bound() / 8);
+    // A running store stops between spans while the pool stands a quarter over its bound, for pump() to write first.
+    const size_t bound = m_pool->frames_bound();
+    bool paused = false;
+    const auto over_bound = [&] {
+        return m_io && !m_pause_off && m_pool->resident() > bound + bound / 4 && m_pool->trim() > bound / 8;
+    };
     for (auto& [t, v] : ps.changes)
     {
         if (t == catalog_tree)
             continue;
+        if (paused)
+            break;
         if (!ps.roots.count(t))
         {
             page_no rt = 0, miss = 0;
@@ -674,6 +683,11 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         size_t& done = ps.done[t];
         while (done < v.size())
         {
+            if (over_bound())
+            {
+                paused = true;
+                break;
+            }
             const std::span<const tree_change> s(v.data() + done, std::min(span, v.size() - done));
             const size_t before = missing.size();
             btree::missing(*m_pool, ps.roots[t], s, missing);
@@ -687,6 +701,9 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
             done += s.size();
         }
     }
+    // Paused with no page to read: false with `missing` and `why` empty.
+    if (paused && missing.empty())
+        return false;
     for (const tree_id t : ps.dropped)
     {
         page_no rt = 0, miss = 0;
@@ -901,7 +918,30 @@ void disk_store::pump()
                 ++m_apply_waits;
             ++m_apply_tries;
             j->waited = true;
-            m_apply_reading = !missing.empty();
+            if (missing.empty())
+            {
+                // Paused over the bound: what stands over it and an eighth more written, then the apply goes on.
+                m_apply_reading = true;
+                const std::vector<page_no> d = m_pool->dirty();
+                const size_t n = std::min(d.size(), m_pool->trim() + m_pool->frames_bound() / 8);
+                auto left = std::make_shared<size_t>(n + 1);
+                auto failed = std::make_shared<bool>(false);
+                const auto one = [this, left, failed, alive = std::weak_ptr<bool>(m_alive)](bool ok) {
+                    *failed = *failed || !ok;
+                    if (!alive.lock() || --*left != 0)
+                        return;
+                    m_apply_reading = false;
+                    // A write the disk refused (full) leaves its page dirty, as tick()'s do: this apply goes on unpaused.
+                    m_pause_off = *failed;
+                    m_pool->trim();
+                    pump();
+                };
+                for (size_t i = 0; i < n; ++i)
+                    m_pool->write(d[i], one);
+                one(true);
+                return;
+            }
+            m_apply_reading = true;
             auto left = std::make_shared<size_t>(missing.size());
             for (const page_no p : missing)
                 bring(p, [this, left] {
@@ -918,6 +958,7 @@ void disk_store::pump()
             m_jobs[i]->applied = true;
             m_jobs[i]->merged = true;
         }
+        m_pause_off = false;
         j->applied = true;
         j->after = out;
         m_working = out;
@@ -993,6 +1034,13 @@ void disk_store::tick()
         for (size_t i = 0; i < over && i < d.size(); ++i)
             m_pool->write(d[i], one);
         one(true);
+    }
+    // Frames past the bound come from the heap: once 16 MB of them are evicted, the heap goes back to the system.
+    m_heap_owed += m_pool->take_heap_freed();
+    if (m_heap_owed >= (16u << 20))
+    {
+        malloc_trim(0);
+        m_heap_owed = 0;
     }
     if (!m_opts.sync_each_commit)
         m_wal.sync_soon();
