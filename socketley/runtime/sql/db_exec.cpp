@@ -42,18 +42,21 @@ namespace exec
 
 bool wait_awaiter::await_suspend(std::coroutine_handle<> h)
 {
-    auto fired = std::make_shared<bool>(false);
-    auto armed = std::make_shared<bool>(false);
+    struct flags
+    {
+        bool fired{false}, armed{false};
+    };
+    auto f = std::make_shared<flags>();
     e.resume_at = h;
     std::weak_ptr<bool> alive = e.alive;
     env* ep = &e;
-    arm([fired, armed, alive, ep] {
-        *fired = true;
-        if (*armed && !alive.expired())
+    arm([f, alive, ep] {
+        f->fired = true;
+        if (f->armed && !alive.expired())
             ep->wake();
     });
-    *armed = true;
-    if (*fired)
+    f->armed = true;
+    if (f->fired)
     {
         // Answered while it was armed: no suspension, and no resume to come.
         e.resume_at = nullptr;
