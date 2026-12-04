@@ -489,6 +489,16 @@ public:
             else if (c.materialized == cte::mat::no)
                 s += "NOT MATERIALIZED ";
             s += "(" + stmt(*c.query) + ")";
+            if (c.search)
+                s += std::string(" SEARCH ") + (c.search->breadth ? "BREADTH" : "DEPTH") + " FIRST BY " +
+                     names(c.search->by) + " SET " + ident(c.search->set);
+            if (c.cycle)
+            {
+                s += " CYCLE " + names(c.cycle->cols) + " SET " + ident(c.cycle->mark);
+                if (c.cycle->to)
+                    s += " TO " + e(*c.cycle->to) + " DEFAULT " + e(*c.cycle->dflt);
+                s += " USING " + ident(c.cycle->path);
+            }
         }
         return s + " ";
     }

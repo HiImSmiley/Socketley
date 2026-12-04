@@ -59,6 +59,9 @@ public:
     bool remove(const ast::delete_statement& s, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
     // WITH's queries into `q.ctes`, each seeing those before it; a change among them only at the statement's top.
     bool with_clause(const ast::with_clause& w, scope& sc, query& q, bool top);
+    // A recursive query's SEARCH and CYCLE clauses written into it as rewriteSearchAndCycle does: `out` is the query
+    // with its added columns, `names` the columns the query has without them.
+    bool search_cycle(const ast::cte& c, const std::vector<std::string>& names, const ast::cte*& out);
     // SET's assignments over the target (range entry 0 of `sc`), as UPDATE and ON CONFLICT DO UPDATE take them.
     bool set_list(const std::vector<ast::set_clause>& set, const relation_desc& r, const std::string& refname, scope& sc,
                   std::vector<std::pair<uint16_t, bound::expr_ptr>>& out);
@@ -133,7 +136,8 @@ public:
     static std::string column_name(const ast::expr& e);
 
     bool fail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string hint = {});
-    bool fail_detail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string detail);
+    bool fail_detail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string detail,
+                     std::string hint = {});
     const bind_context& cx() const { return m_cx; }
     int view_depth{0};                       // inside a view's query, whose names its owner's rights cover
 
@@ -171,6 +175,18 @@ public:
     std::vector<const ast::window_def*> m_pending_windows;
     // The WITH RECURSIVE queries whose recursive term is being bound: a reference to one of them is its worktable.
     std::vector<const cte_entry*> m_recursive_terms;
+    std::vector<ast::statement_ptr> m_rewritten;   // the statements SEARCH and CYCLE were written into, bound from
+    std::string m_cycle_type;
+    type_ref m_cycle_mark;
+    std::vector<std::pair<std::string, type_ref>> m_written_added;   // for the next recursive query bound as written
+    std::vector<std::vector<std::string>> m_future_ctes;   // per WITH being bound, the items after the one bound now
+    bool future_cte(std::string_view n) const
+    {
+        for (const auto& v : m_future_ctes)
+            if (std::find(v.begin(), v.end(), n) != v.end())
+                return true;
+        return false;
+    }   // the CYCLE mark's type, as the rewritten query casts its values
     bool m_in_aggregate{false};
     bool m_set_leaf{false};   // the next select() is a UNION's side: its unknown literals stay unknown for the UNION
     uint32_t m_volatile_calls{0};            // volatile functions bound so far

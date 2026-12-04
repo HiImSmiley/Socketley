@@ -360,6 +360,24 @@ struct join_ref final : from_item
     join_ref() : from_item(from_kind::join) {}
 };
 
+// SEARCH {DEPTH | BREADTH} FIRST BY cols SET column, after a recursive query.
+struct cte_search
+{
+    bool breadth{false};
+    std::vector<std::string> by;
+    std::string set;
+    loc_t loc{0};
+};
+
+// CYCLE cols SET mark [TO value DEFAULT value] USING path; the values are true and false when left out.
+struct cte_cycle
+{
+    std::vector<std::string> cols;
+    std::string mark, path;
+    expr_ptr to, dflt;   // null when left out
+    loc_t loc{0};
+};
+
 struct cte
 {
     std::string name;
@@ -367,6 +385,8 @@ struct cte
     enum class mat : uint8_t { none, yes, no } materialized{mat::none};
     statement_ptr query;   // SELECT, or INSERT/UPDATE/DELETE with RETURNING
     loc_t loc{0};
+    std::unique_ptr<cte_search> search;
+    std::unique_ptr<cte_cycle> cycle;
 };
 
 struct with_clause

@@ -2954,8 +2954,40 @@ private:
                 c.query = preparable();
             }
             expect(tk::rparen);
-            if (kw("search") || kw("cycle"))
-                fail(here(), "SEARCH and CYCLE clauses are not supported", "0A000");
+            if (kw("search"))
+            {
+                auto sc = std::make_unique<cte_search>();
+                sc->loc = here();
+                expect("search");
+                if (accept("breadth"))
+                    sc->breadth = true;
+                else
+                    expect("depth");
+                expect("first");
+                expect("by");
+                sc->by = name_list();
+                expect("set");
+                sc->set = col_id();
+                c.search = std::move(sc);
+            }
+            if (kw("cycle"))
+            {
+                auto cy = std::make_unique<cte_cycle>();
+                cy->loc = here();
+                expect("cycle");
+                cy->cols = name_list();
+                expect("set");
+                cy->mark = col_id();
+                if (accept("to"))
+                {
+                    cy->to = b_expr();
+                    expect("default");
+                    cy->dflt = b_expr();
+                }
+                expect("using");
+                cy->path = col_id();
+                c.cycle = std::move(cy);
+            }
             w->ctes.push_back(std::move(c));
         } while (accept(tk::comma));
         return w;
@@ -4434,6 +4466,39 @@ private:
         s->query = select_no_parens();
         if (s->recursive && s->columns.empty())
             fail(at0, "missing list of column names for recursive view");
+        if (s->recursive)
+        {
+            // makeRecursiveViewSelect: WITH RECURSIVE name (columns) AS (query) SELECT columns FROM name.
+            auto inner = std::make_unique<select_statement>();
+            inner->loc = s->query->loc;
+            inner->select = std::move(s->query);
+            cte c;
+            c.name = s->name.last();
+            c.columns = s->columns;
+            c.loc = at0;
+            c.query = std::move(inner);
+            auto outer = std::make_unique<select_stmt>();
+            outer->loc = at0;
+            outer->with = std::make_unique<with_clause>();
+            outer->with->recursive = true;
+            outer->with->ctes.push_back(std::move(c));
+            for (const std::string& col : s->columns)
+            {
+                auto r = std::make_unique<column_ref>();
+                r->loc = at0;
+                r->fields = {col};
+                target t;
+                t.value = std::move(r);
+                t.loc = at0;
+                outer->targets.push_back(std::move(t));
+            }
+            auto from = std::make_unique<table_ref>();
+            from->loc = at0;
+            from->name.parts = {s->name.last()};
+            outer->from.push_back(std::move(from));
+            s->query = std::move(outer);
+            s->recursive = false;
+        }
         if (!materialized && kw("with") && (kw("check", 1) || kw("local", 1) || kw("cascaded", 1)))
         {
             advance();

@@ -21,6 +21,31 @@ namespace detail
 namespace
 {
 
+// Whether Postgres has a hash opclass for `t`, an array's or a composite's by its parts.
+bool hashable(type_oid t)
+{
+    switch (t)
+    {
+    case types::bit:
+    case types::varbit:
+    case types::money:
+    case types::json:
+    case types::xml:
+    case types::jsonpath:
+    case types::cstring:
+        return false;
+    default:
+        break;
+    }
+    if (const type_info* ti = type_of(t); ti && ti->element)
+        return hashable(ti->element);
+    if (const auto sh = composite_of(t))
+        for (const type_ref& f : sh->types)
+            if (!hashable(f.oid))
+                return false;
+    return true;
+}
+
 template <class T, class... A>
 std::unique_ptr<T> make(A&&... a)
 {
@@ -1869,7 +1894,7 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
             w->id = it->second;
             w->out = e.types;
             w->rows = default_rows / 10;
-            w->label = " " + e.cte_name;
+            w->label = " on " + e.cte_name + (e.alias != e.cte_name ? " " + e.alias : "");
             out.rows = w->rows;
             out.n = std::move(w);
             add_columns(out, rte, e.types);
@@ -1918,6 +1943,15 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
                         m_worktables.erase(ce.name);
                     if (!ok)
                         return false;
+                    // UNION without ALL keeps the rows seen in a hash table, as Postgres does, so every column is hashed.
+                    if (!ce.q->set_all)
+                        for (const type_ref& t : l->out)
+                            if (!hashable(t.oid))
+                            {
+                                fail("0A000", "could not implement recursive UNION");
+                                m_err.detail = "All column datatypes must be hashable.";
+                                return false;
+                            }
                     auto ru = make<recursive_union_node>();
                     ru->all = ce.q->set_all;
                     ru->id = id;
@@ -4172,21 +4206,29 @@ const char* sort_method_name(sort_node::method m)
     }
 }
 
-void explain_node(const node& n, int depth, const explain_options& eo, std::string& out)
+// A WITH query's subplan, kept as a Materialize over the query, which EXPLAIN shows as Postgres' "CTE name".
+bool cte_subplan(const node& s)
+{
+    return s.kind == node_kind::materialize && !s.label.empty() && s.children.size() == 1;
+}
+
+// `shift` indents a subplan's nodes below its label; `ctes`, given for the root, are shown under it as initplans.
+void explain_node(const node& n, int depth, const explain_options& eo, std::string& out, int shift = 0,
+                  const plan* ctes = nullptr)
 {
     // A projection over a child is shown as Postgres folds it: into the child.
     if (n.kind == node_kind::project && n.children.size() == 1 && n.details.empty())
     {
-        explain_node(*n.children[0], depth, eo, out);
+        explain_node(*n.children[0], depth, eo, out, shift, ctes);
         return;
     }
     std::string line;
     if (depth > 0)
-        line = std::string(static_cast<size_t>(depth * 6 - 4), ' ') + "->  ";
+        line = std::string(static_cast<size_t>(depth * 6 - 4 + shift), ' ') + "->  ";
     line += name_of(n) + n.label + measures(n, eo);
     out += line + "\n";
     char buf[160];
-    const std::string pad(static_cast<size_t>(depth > 0 ? depth * 6 + 2 : 2), ' ');
+    const std::string pad(static_cast<size_t>((depth > 0 ? depth * 6 + 2 : 2) + shift), ' ');
     for (const std::string& d : n.details)
     {
         out += pad + d + "\n";
@@ -4204,16 +4246,24 @@ void explain_node(const node& n, int depth, const explain_options& eo, std::stri
                           static_cast<unsigned long long>(s->space_kb));
             out += pad + buf + "\n";
         }
+    if (ctes)
+        for (const node_ptr& sp : ctes->subplans)
+            if (cte_subplan(*sp))
+            {
+                out += pad + "CTE" + sp->label + "\n";
+                explain_node(*sp->children[0], depth + 1, eo, out, shift + 2);
+            }
     for (size_t i = 0; i < n.children.size(); ++i)
     {
         // Postgres shows the hash a hash join builds as a Hash node over its inner side.
         if (n.kind == node_kind::hash_join && i == 1)
         {
-            out += std::string(static_cast<size_t>((depth + 1) * 6 - 4), ' ') + "->  Hash" + measures(*n.children[i], eo) + "\n";
-            explain_node(*n.children[i], depth + 2, eo, out);
+            out += std::string(static_cast<size_t>((depth + 1) * 6 - 4 + shift), ' ') + "->  Hash" +
+                   measures(*n.children[i], eo) + "\n";
+            explain_node(*n.children[i], depth + 2, eo, out, shift);
         }
         else
-            explain_node(*n.children[i], depth + 1, eo, out);
+            explain_node(*n.children[i], depth + 1, eo, out, shift);
     }
 }
 
@@ -4409,7 +4459,10 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         const size_t sp = l.find(' ');
         const std::string name(l.substr(0, sp)), alias(sp == std::string_view::npos ? name : std::string(l.substr(sp + 1)));
         const bool function = n.kind == node_kind::function_scan || n.kind == node_kind::zip;
-        o.add(function ? "Function Name" : n.kind == node_kind::cte_scan ? "CTE Name" : "Relation Name", name);
+        o.add(function ? "Function Name"
+              : n.kind == node_kind::cte_scan || n.kind == node_kind::worktable_scan ? "CTE Name"
+                                                                                    : "Relation Name",
+              name);
         o.add("Alias", alias);
     }
     else if (!l.empty() && (n.kind == node_kind::cte_scan || n.kind == node_kind::worktable_scan))
@@ -4679,18 +4732,27 @@ std::string explain(const plan& p, const explain_options& eo)
             return {};
         detail::ex_obj root = detail::structured(*p.root, nullptr, eo);
         // Each subplan under the root, as Postgres hangs it under the node that runs it.
+        size_t initplans = 0;
         for (size_t i = 0; i < p.subplans.size(); ++i)
         {
-            detail::ex_obj s = detail::structured(*p.subplans[i], "SubPlan", eo);
+            // A WITH query is an InitPlan named "CTE name", before the root's children; any other a SubPlan after.
+            const bool cte = detail::cte_subplan(*p.subplans[i]);
+            detail::ex_obj s = detail::structured(cte ? *p.subplans[i]->children[0] : *p.subplans[i],
+                                                  cte ? "InitPlan" : "SubPlan", eo);
             const auto rel = std::find_if(s.fields.begin(), s.fields.end(), [](const detail::ex_field& x) { return x.key == "Parent Relationship"; });
-            s.fields.insert(rel + 1, detail::ex_field{"Subplan Name", detail::ex_field::kind::text, "SubPlan " + std::to_string(i + 1), {}, {}});
+            s.fields.insert(rel + 1, detail::ex_field{"Subplan Name", detail::ex_field::kind::text,
+                                                      cte ? "CTE" + p.subplans[i]->label : "SubPlan " + std::to_string(i + 1),
+                                                      {}, {}});
             auto it = std::find_if(root.fields.begin(), root.fields.end(), [](const detail::ex_field& x) { return x.key == "Plans"; });
             if (it == root.fields.end())
             {
                 root.fields.push_back(detail::ex_field{"Plans", detail::ex_field::kind::plans, {}, {}, {}});
                 it = std::prev(root.fields.end());
             }
-            it->plans.push_back(std::move(s));
+            if (cte)
+                it->plans.insert(it->plans.begin() + static_cast<std::ptrdiff_t>(initplans++), std::move(s));
+            else
+                it->plans.push_back(std::move(s));
         }
         std::string out;
         if (f == explain_format::json)
@@ -4734,9 +4796,11 @@ std::string explain(const plan& p, const explain_options& eo)
     }
     std::string out;
     if (p.root)
-        detail::explain_node(*p.root, 0, eo, out);
+        detail::explain_node(*p.root, 0, eo, out, 0, &p);
     for (size_t i = 0; i < p.subplans.size(); ++i)
     {
+        if (detail::cte_subplan(*p.subplans[i]))
+            continue;
         out += "  SubPlan " + std::to_string(i + 1) + "\n";
         detail::explain_node(*p.subplans[i], 1, eo, out);
     }

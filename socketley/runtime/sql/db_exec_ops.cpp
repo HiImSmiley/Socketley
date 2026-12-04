@@ -786,6 +786,14 @@ struct row_buffer
     }
 };
 
+// A CTE's rows as far as its readers have pulled them, and its subplan to pull more from.
+struct cte_rows
+{
+    row_buffer rows;
+    stream child;
+    bool done{false};
+};
+
 int compare_keys(const std::vector<sort_key>& keys, const std::vector<datum>& a, const std::vector<bool>& an,
                  const std::vector<datum>& b, const std::vector<bool>& bn)
 {
@@ -2625,30 +2633,43 @@ stream cte_scan_op(const cte_scan_node& n, env& e, const row_ref* outer)
     batch out;
     for (;;)
     {
-        // The subplan's rows are computed at the statement's first read of it, then read by every reference.
+        // The subplan runs only as far as its readers read, as Postgres' CteScan pulls its tuplestore.
         auto& any = e.ctes[n.subplan];
-        std::shared_ptr<row_buffer> slot = std::static_pointer_cast<row_buffer>(any);
+        std::shared_ptr<cte_rows> slot = std::static_pointer_cast<cte_rows>(any);
         if (!slot)
         {
-            auto rows = std::make_shared<row_buffer>();
-            stream child = build(*e.p->subplans[n.subplan], e, nullptr);
-            for (;;)
+            slot = std::make_shared<cte_rows>();
+            // The rows are kept here, so the Materialize the planner put over the query is passed over.
+            const node& sub = *e.p->subplans[n.subplan];
+            slot->child = build(sub.kind == node_kind::materialize ? *sub.children[0] : sub, e, nullptr);
+            any = slot;
+        }
+        shape(out, n.out);
+        for (size_t i = 0;; ++i)
+        {
+            while (i >= slot->rows.rows.size() && !slot->done)
             {
-                const batch* b = co_await child.next();
+                // What is here goes out before the subplan runs on: a reader that stops early stops it.
+                if (out.rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+                const batch* b = co_await slot->child.next();
                 if (e.failed())
                     SQL_FAIL();
                 if (!b)
+                {
+                    slot->done = true;
+                    slot->child = stream();
                     break;
-                for (uint16_t i = 0; i < b->rows; ++i)
-                    rows->add(*b, i);
+                }
+                for (uint16_t r = 0; r < b->rows; ++r)
+                    slot->rows.add(*b, r);
             }
-            slot = rows;
-            any = rows;
-        }
-        shape(out, n.out);
-        for (size_t i = 0; i < slot->rows.size(); ++i)
-        {
-            slot->put(i, out);
+            if (i >= slot->rows.rows.size())
+                break;
+            slot->rows.put(i, out);
             if (out.rows == batch_rows)
             {
                 co_yield &out;
@@ -2663,18 +2684,49 @@ stream cte_scan_op(const cte_scan_node& n, env& e, const row_ref* outer)
 
 // ── WITH RECURSIVE ──────────────────────────────────────────────────────────
 
-// The first child's rows, then the second's over the rows the round before gave, until a round gives none.
+// Whether `n` reads the worktable `id`, itself or through a WITH query it scans.
+bool reads_worktable(const node& n, uint32_t id, const plan& p)
+{
+    if (n.kind == node_kind::worktable_scan && static_cast<const worktable_scan_node&>(n).id == id)
+        return true;
+    if (n.kind == node_kind::cte_scan && reads_worktable(*p.subplans[static_cast<const cte_scan_node&>(n).subplan], id, p))
+        return true;
+    for (const node_ptr& c : n.children)
+        if (reads_worktable(*c, id, p))
+            return true;
+    return false;
+}
+
+// The WITH queries `n` scans that read the worktable `id`, which each round of its recursive term computes again.
+void per_round_ctes(const node& n, uint32_t id, const plan& p, std::vector<uint32_t>& out)
+{
+    if (n.kind == node_kind::cte_scan)
+    {
+        const uint32_t sp = static_cast<const cte_scan_node&>(n).subplan;
+        if (std::find(out.begin(), out.end(), sp) == out.end() && reads_worktable(*p.subplans[sp], id, p))
+        {
+            out.push_back(sp);
+            per_round_ctes(*p.subplans[sp], id, p, out);
+        }
+    }
+    for (const node_ptr& c : n.children)
+        per_round_ctes(*c, id, p, out);
+}
+
+// The first child's rows, then the second's over the rows the round before gave, until a round gives none; each
+// row goes out as it comes, as Postgres' RecursiveUnion returns it, so a reader that stops early stops the recursion.
 stream recursive_union_op(const recursive_union_node& n, env& e, const row_ref* outer)
 {
     stream first = build(*n.children[0], e, outer);
     stream rest = build(*n.children[1], e, outer);
+    std::vector<uint32_t> per_round;
+    per_round_ctes(*n.children[1], n.id, *e.p, per_round);
     batch out;
     for (;;)
     {
         std::unordered_set<std::string> seen;
-        std::vector<std::shared_ptr<row_buffer>> kept;   // every round's rows, alive until the end of this one
-        auto next = std::make_shared<row_buffer>();
-        kept.push_back(next);
+        // This round's new rows, the next round's worktable; the one before lives on only while a reader holds it.
+        auto cur = std::make_shared<row_buffer>();
         // A row new to the output (always with UNION ALL) goes out and into the next round's worktable.
         const auto take = [&](const batch& b, uint16_t r) {
             if (!n.all)
@@ -2690,14 +2742,12 @@ stream recursive_union_op(const recursive_union_node& n, env& e, const row_ref* 
                         v[c] = b.cols[c].values[r];
                 }
                 if (!seen.insert(encode_values(t, v, nn)).second)
-                    return false;
+                    return;
             }
-            next->add(b, r);
-            return true;
+            cur->add(b, r);
         };
         for (stream* s = &first;;)
         {
-            const size_t from = next->rows.size();
             for (;;)
             {
                 const batch* b = co_await s->next();
@@ -2705,34 +2755,27 @@ stream recursive_union_op(const recursive_union_node& n, env& e, const row_ref* 
                     SQL_FAIL();
                 if (!b)
                     break;
+                const size_t had = cur->rows.size();
                 for (uint16_t r = 0; r < b->rows; ++r)
                     take(*b, r);
-            }
-            shape(out, n.out);
-            for (size_t i = from; i < next->rows.size(); ++i)
-            {
-                next->put(i, out);
-                if (out.rows == batch_rows)
+                shape(out, n.out);
+                for (size_t i = had; i < cur->rows.size(); ++i)
                 {
-                    co_yield &out;
-                    shape(out, n.out);
+                    cur->put(i, out);
+                    if (out.rows == batch_rows)
+                    {
+                        co_yield &out;
+                        shape(out, n.out);
+                    }
                 }
+                if (out.rows)
+                    co_yield &out;
             }
-            if (out.rows)
-                co_yield &out;
-            if (next->rows.size() == from && s == &rest)
+            if (cur->rows.empty())
                 break;
-            // This round's new rows are the worktable of the next.
-            auto work = std::make_shared<row_buffer>();
-            for (size_t i = from; i < next->rows.size(); ++i)
-            {
-                work->rows.push_back(next->rows[i]);
-                work->nulls.push_back(next->nulls[i]);
-            }
-            if (work->rows.empty())
-                break;
-            e.ctes_work[n.id] = work;
-            kept.push_back(work);
+            e.ctes_work[n.id] = std::exchange(cur, std::make_shared<row_buffer>());
+            for (const uint32_t sp : per_round)
+                e.ctes.erase(sp);
             s = &rest;
             co_await checkpoint_awaiter{e};
         }
@@ -4201,7 +4244,7 @@ stream run_changes(env& e, const std::vector<uint32_t>& which)
     const uint64_t affected = e.affected;
     for (const uint32_t s : which)
     {
-        auto rows = std::make_shared<row_buffer>();
+        auto rows = std::make_shared<cte_rows>();
         stream child = build(*e.p->subplans[s], e, nullptr);
         for (;;)
         {
@@ -4211,8 +4254,9 @@ stream run_changes(env& e, const std::vector<uint32_t>& which)
             if (!b)
                 break;
             for (uint16_t i = 0; i < b->rows; ++i)
-                rows->add(*b, i);
+                rows->rows.add(*b, i);
         }
+        rows->done = true;
         e.ctes[s] = rows;
     }
     e.affected = affected;

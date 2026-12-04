@@ -240,6 +240,7 @@ struct range_entry
     const query* cte_owner{nullptr};         // cte: the query whose WITH holds it, this one or one around it
     // cte: the recursive term's reference to its own WITH RECURSIVE query, which reads the last round's rows
     bool worktable{false};
+    uint16_t hidden{0};           // trailing columns * passes over (a WITH query's SEARCH/CYCLE ones, in its own term)
     std::string cte_name;
     std::vector<std::vector<bound::expr_ptr>> values;   // values: its rows
     std::vector<bound::expr_ptr> functions;  // function: ROWS FROM's calls
@@ -306,6 +307,10 @@ struct cte_entry
     bool materialize{false};                 // MATERIALIZED, several references, or DML: computed once
     bool recursive{false};                   // WITH RECURSIVE's non-recursive UNION [ALL] recursive term
     uint16_t references{0};
+    // SEARCH/CYCLE: the columns they add, which its own term sees by name but not through *; `added` is for the
+    // binding as written, where the query does not make them yet, `hidden` counts them where it does.
+    std::vector<std::pair<std::string, type_ref>> added;
+    uint16_t hidden{0};
 };
 
 struct conflict_clause

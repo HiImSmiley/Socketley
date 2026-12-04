@@ -115,9 +115,10 @@ bool binder::assign(bound::expr_ptr& v, const column_desc& col, ast::loc_t loc)
     return false;
 }
 
-bool binder::fail_detail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string detail)
+bool binder::fail_detail(std::string_view sqlstate, std::string message, ast::loc_t loc, std::string detail,
+                         std::string hint)
 {
-    fail(sqlstate, std::move(message), loc);
+    fail(sqlstate, std::move(message), loc, std::move(hint));
     m_err.detail = std::move(detail);
     return false;
 }
@@ -2628,7 +2629,9 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             {
                 // jsonb[k] reads as jsonb_extract_path(jsonb, k): a key of an object, an element of an array.
                 if (s.slice)
-                    return fail("42804", "jsonb subscript does not support slices", s.upper ? s.upper->loc : e.loc);
+                    // Postgres points at the upper bound, else the lower, else nowhere.
+                    return fail("42804", "jsonb subscript does not support slices",
+                                s.upper ? s.upper->loc : s.lower ? s.lower->loc : 0);
                 bound::expr_ptr key;
                 bool is_int = false;
                 if (!jsonb_key(*s.lower, sc, p, key, is_int))

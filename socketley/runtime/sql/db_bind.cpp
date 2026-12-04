@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <numeric>
 #include <set>
 #include <utility>
 
@@ -184,13 +185,19 @@ struct from_binder
                 const_cast<cte_entry*>(cte)->references++;
                 e.cte_name = cte->name;
                 const auto& rt = b.m_recursive_terms;
-                if (std::find(rt.begin(), rt.end(), cte) != rt.end())
-                    e.worktable = true;
-                else
+                // A worktable's owner and index lead record_fields to its non-recursive term.
+                e.worktable = std::find(rt.begin(), rt.end(), cte) != rt.end();
+                if (e.worktable)
                 {
-                    e.cte_owner = owner;
-                    e.cte_index = static_cast<int>(cte - owner->ctes.data());
+                    for (const auto& [an, at] : cte->added)
+                    {
+                        e.names.push_back(an);
+                        e.types.push_back(at);
+                    }
+                    e.hidden = static_cast<uint16_t>(cte->hidden + cte->added.size());
                 }
+                e.cte_owner = owner;
+                e.cte_index = static_cast<int>(cte - owner->ctes.data());
             }
             else
             {
@@ -228,6 +235,12 @@ struct from_binder
                 }
                 else
                     return b.fail("0A000", "cross-database references are not implemented: " + t.name.parts[0], f.loc);
+                if (!r && t.name.parts.size() == 1 && b.future_cte(name))
+                    return b.fail_detail("42P01", "relation \"" + name + "\" does not exist",
+                                         t.name.loc ? t.name.loc : f.loc,
+                                         "There is a WITH item named \"" + name +
+                                             "\", but it cannot be referenced from this part of the query.",
+                                         "Use WITH RECURSIVE, or re-order the WITH items to remove forward references.");
                 if (!r)
                     return b.fail("42P01", "relation \"" + name + "\" does not exist", t.name.loc ? t.name.loc : f.loc);
                 if (r->k == relation_desc::kind::composite)
@@ -590,6 +603,358 @@ uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
     return static_cast<uint16_t>(q.targets.size() - 1);
 }
 
+// A WITH RECURSIVE's names as its queries read them, walked as Postgres' makeDependencyGraph and
+// checkWellFormedRecursion walk the raw tree: which item reads which, and where an item reads itself.
+struct recursion_walk
+{
+    enum class context : uint8_t { ok, nonrecursive, sublink, outer_join, intersect, except_ };
+
+    const std::vector<ast::cte>& items;
+    size_t cur{0};
+    bool checking{false};
+    std::vector<std::vector<std::string>> inner;   // the names of the WITHs inside, which hide an item's
+    std::vector<std::vector<size_t>> deps;
+    std::vector<bool> self;
+    context ctx{context::ok};
+    int refs{0};
+    std::string error;
+    ast::loc_t error_loc{0};
+
+    explicit recursion_walk(const std::vector<ast::cte>& c) : items(c), deps(c.size()), self(c.size(), false) {}
+
+    bool table(const ast::table_ref& t)
+    {
+        for (const ast::expr_ptr& a : t.sample_args)
+            if (!expr(a.get()))
+                return false;
+        if (t.name.parts.size() != 1)
+            return true;
+        const std::string& n = t.name.parts[0];
+        for (const auto& names : inner)
+            if (std::find(names.begin(), names.end(), n) != names.end())
+                return true;
+        if (checking)
+        {
+            if (n != items[cur].name)
+                return true;
+            static constexpr const char* where[] = {nullptr, "its non-recursive term", "a subquery", "an outer join",
+                                                    "INTERSECT", "EXCEPT"};
+            if (ctx != context::ok)
+                error = "recursive reference to query \"" + n + "\" must not appear within " +
+                        where[static_cast<int>(ctx)];
+            else if (++refs > 1)
+                error = "recursive reference to query \"" + n + "\" must not appear more than once";
+            error_loc = t.loc;
+            return error.empty();
+        }
+        for (size_t i = 0; i < items.size(); ++i)
+            if (items[i].name == n)
+            {
+                if (i == cur)
+                    self[i] = true;
+                else if (std::find(deps[cur].begin(), deps[cur].end(), i) == deps[cur].end())
+                    deps[cur].push_back(i);
+                break;
+            }
+        return true;
+    }
+
+    bool exprs(const std::vector<ast::expr_ptr>& v)
+    {
+        for (const ast::expr_ptr& e : v)
+            if (!expr(e.get()))
+                return false;
+        return true;
+    }
+
+    bool sorts(const std::vector<ast::sort_by>& v)
+    {
+        for (const ast::sort_by& o : v)
+            if (!expr(o.e.get()))
+                return false;
+        return true;
+    }
+
+    bool window(const ast::window_def& w)
+    {
+        return exprs(w.partition) && sorts(w.order) && expr(w.start.offset.get()) && expr(w.end.offset.get());
+    }
+
+    bool expr(const ast::expr* e)
+    {
+        if (!e)
+            return true;
+        using K = ast::expr_kind;
+        switch (e->kind)
+        {
+        case K::op:
+        {
+            const auto& o = static_cast<const ast::op_expr&>(*e);
+            return expr(o.left.get()) && expr(o.right.get());
+        }
+        case K::and_:
+        case K::or_:
+        case K::not_: return exprs(static_cast<const ast::bool_expr&>(*e).args);
+        case K::func:
+        {
+            const auto& f = static_cast<const ast::func_call&>(*e);
+            return exprs(f.args) && sorts(f.agg_order) && expr(f.filter.get()) && (!f.over || window(*f.over));
+        }
+        case K::cast: return expr(static_cast<const ast::cast_expr&>(*e).arg.get());
+        case K::case_:
+        {
+            const auto& c = static_cast<const ast::case_expr&>(*e);
+            if (!expr(c.arg.get()))
+                return false;
+            for (const auto& [w, t] : c.whens)
+                if (!expr(w.get()) || !expr(t.get()))
+                    return false;
+            return expr(c.otherwise.get());
+        }
+        case K::sublink:
+        {
+            // A subquery stands apart from the query around it, whatever that one's context.
+            const auto& l = static_cast<const ast::sublink_expr&>(*e);
+            const context saved = ctx;
+            ctx = context::sublink;
+            const bool ok = !l.sub || select(*l.sub);
+            ctx = saved;
+            return ok && expr(l.test.get());
+        }
+        case K::in_list:
+        {
+            const auto& i = static_cast<const ast::in_expr&>(*e);
+            return expr(i.arg.get()) && exprs(i.list);
+        }
+        case K::between:
+        {
+            const auto& b = static_cast<const ast::between_expr&>(*e);
+            return expr(b.arg.get()) && expr(b.low.get()) && expr(b.high.get());
+        }
+        case K::null_test:
+        case K::bool_test: return expr(static_cast<const ast::test_expr&>(*e).arg.get());
+        case K::distinct:
+        {
+            const auto& d = static_cast<const ast::distinct_expr&>(*e);
+            return expr(d.left.get()) && expr(d.right.get());
+        }
+        case K::like:
+        {
+            const auto& l = static_cast<const ast::like_expr&>(*e);
+            return expr(l.arg.get()) && expr(l.pattern.get()) && expr(l.escape.get());
+        }
+        case K::any_all:
+        {
+            const auto& a = static_cast<const ast::any_all_expr&>(*e);
+            return expr(a.left.get()) && expr(a.right.get());
+        }
+        case K::array:
+        case K::row: return exprs(static_cast<const ast::list_expr&>(*e).items);
+        case K::subscript:
+        {
+            const auto& s = static_cast<const ast::subscript_expr&>(*e);
+            return expr(s.arg.get()) && expr(s.lower.get()) && expr(s.upper.get());
+        }
+        case K::field: return expr(static_cast<const ast::field_expr&>(*e).arg.get());
+        case K::collate: return expr(static_cast<const ast::collate_expr&>(*e).arg.get());
+        case K::at_time_zone:
+        {
+            const auto& z = static_cast<const ast::zone_expr&>(*e);
+            return expr(z.arg.get()) && expr(z.zone.get());
+        }
+        default: return true;
+        }
+    }
+
+    bool from(const ast::from_item& f)
+    {
+        switch (f.kind)
+        {
+        case ast::from_kind::table: return table(static_cast<const ast::table_ref&>(f));
+        case ast::from_kind::subselect:
+        {
+            const auto& s = static_cast<const ast::subselect_ref&>(f);
+            return !s.sub || select(*s.sub);
+        }
+        case ast::from_kind::function: return exprs(static_cast<const ast::function_ref&>(f).funcs);
+        case ast::from_kind::join: break;
+        }
+        const auto& j = static_cast<const ast::join_ref&>(f);
+        const context saved = ctx;
+        const auto outer = [&] {
+            if (saved == context::ok)
+                ctx = context::outer_join;
+        };
+        bool ok = true;
+        switch (j.t)
+        {
+        case ast::join_ref::type::inner:
+        case ast::join_ref::type::cross: ok = from(*j.left) && from(*j.right); break;
+        case ast::join_ref::type::left:
+            ok = from(*j.left);
+            outer();
+            ok = ok && from(*j.right);
+            break;
+        case ast::join_ref::type::full:
+            outer();
+            ok = from(*j.left) && from(*j.right);
+            break;
+        case ast::join_ref::type::right:
+            outer();
+            ok = from(*j.left);
+            ctx = saved;
+            ok = ok && from(*j.right);
+            break;
+        }
+        ctx = saved;
+        return ok && expr(j.on.get());
+    }
+
+    bool targets(const std::vector<ast::target>& v)
+    {
+        for (const ast::target& t : v)
+            if (!expr(t.value.get()))
+                return false;
+        return true;
+    }
+
+    bool groups(const std::vector<ast::grouping>& v)
+    {
+        for (const ast::grouping& g : v)
+            if (!expr(g.e.get()) || !groups(g.items))
+                return false;
+        return true;
+    }
+
+    // A SELECT's parts, without its WITH.
+    bool body(const ast::select_stmt& s)
+    {
+        if (!exprs(s.distinct_on) || !targets(s.targets))
+            return false;
+        for (const ast::from_ptr& f : s.from)
+            if (!from(*f))
+                return false;
+        if (!expr(s.where.get()) || !groups(s.group_by) || !expr(s.having.get()))
+            return false;
+        for (const ast::window_def& w : s.windows)
+            if (!window(w))
+                return false;
+        for (const auto& row : s.values)
+            if (!exprs(row))
+                return false;
+        if (!sorts(s.order_by) || !expr(s.limit.get()) || !expr(s.offset.get()))
+            return false;
+        return (!s.left || select(*s.left)) && (!s.right || select(*s.right));
+    }
+
+    // checkWellFormedSelectStmt: below INTERSECT ALL or EXCEPT a reference cannot be read round by round.
+    bool set_operands(const ast::select_stmt& s)
+    {
+        const context saved = ctx;
+        if (saved != context::ok || s.t != ast::select_stmt::type::set_op || s.op == ast::select_stmt::set_op::union_)
+            return body(s);
+        const bool except_ = s.op == ast::select_stmt::set_op::except;
+        if (s.set_all)
+            ctx = except_ ? context::except_ : context::intersect;
+        bool ok = !s.left || select(*s.left);
+        if (except_)
+            ctx = context::except_;
+        ok = ok && (!s.right || select(*s.right));
+        ctx = saved;
+        return ok && sorts(s.order_by) && expr(s.limit.get()) && expr(s.offset.get());
+    }
+
+    // A WITH inside: its names hide the items' for what they cover, all at once when recursive, else one by one.
+    template <class F>
+    bool with(const ast::with_clause& w, F&& then)
+    {
+        inner.emplace_back();
+        if (w.recursive)
+            for (const ast::cte& c : w.ctes)
+                inner.back().push_back(c.name);
+        for (const ast::cte& c : w.ctes)
+        {
+            if (c.query && !statement(*c.query))
+            {
+                inner.pop_back();
+                return false;
+            }
+            if (!w.recursive)
+                inner.back().push_back(c.name);
+        }
+        const bool ok = then();
+        inner.pop_back();
+        return ok;
+    }
+
+    bool select(const ast::select_stmt& s)
+    {
+        const auto rest = [&] { return checking ? set_operands(s) : body(s); };
+        return s.with ? with(*s.with, rest) : rest();
+    }
+
+    bool returning(const ast::returning_list& r) { return targets(r.targets); }
+
+    bool sets(const std::vector<ast::set_clause>& v)
+    {
+        for (const ast::set_clause& c : v)
+        {
+            for (const auto& ind : c.indirection)
+                if (!exprs(ind))
+                    return false;
+            if (!expr(c.value.get()))
+                return false;
+        }
+        return true;
+    }
+
+    bool statement(const ast::statement& st)
+    {
+        switch (st.kind)
+        {
+        case ast::stmt_kind::select:
+        {
+            const auto& s = static_cast<const ast::select_statement&>(st);
+            return !s.select || select(*s.select);
+        }
+        case ast::stmt_kind::insert:
+        {
+            const auto& i = static_cast<const ast::insert_statement&>(st);
+            const auto rest = [&] {
+                if ((i.source && !select(*i.source)) || !returning(i.returning))
+                    return false;
+                return !i.conflict || (expr(i.conflict->target_where.get()) && sets(i.conflict->set) &&
+                                       expr(i.conflict->where.get()));
+            };
+            return i.with ? with(*i.with, rest) : rest();
+        }
+        case ast::stmt_kind::update:
+        {
+            const auto& u = static_cast<const ast::update_statement&>(st);
+            const auto rest = [&] {
+                for (const ast::from_ptr& f : u.from)
+                    if (!from(*f))
+                        return false;
+                return sets(u.set) && expr(u.where.get()) && returning(u.returning);
+            };
+            return u.with ? with(*u.with, rest) : rest();
+        }
+        case ast::stmt_kind::delete_:
+        {
+            const auto& d = static_cast<const ast::delete_statement&>(st);
+            const auto rest = [&] {
+                for (const ast::from_ptr& f : d.using_)
+                    if (!from(*f))
+                        return false;
+                return expr(d.where.get()) && returning(d.returning);
+            };
+            return d.with ? with(*d.with, rest) : rest();
+        }
+        default: return true;
+        }
+    }
+};
+
 }   // namespace
 
 // ── SELECT ──────────────────────────────────────────────────────────────────
@@ -597,6 +962,12 @@ uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
 bool binder::with_clause(const ast::with_clause& w, scope& sc, query& q, bool top)
 {
     const auto rename = [&](const ast::cte& c, query& cq) {
+        const size_t have = static_cast<size_t>(
+            std::count_if(cq.targets.begin(), cq.targets.end(), [](const target_entry& t) { return !t.junk; }));
+        if (c.columns.size() > have)
+            return fail("42P10", "WITH query \"" + c.name + "\" has " + std::to_string(have) +
+                                     " columns available but " + std::to_string(c.columns.size()) + " columns specified",
+                        c.loc);
         for (size_t i = 0; i < c.columns.size(); ++i)
         {
             size_t seen = 0;
@@ -604,9 +975,160 @@ bool binder::with_clause(const ast::with_clause& w, scope& sc, query& q, bool to
                 if (!t.junk && seen++ == i)
                     t.name = c.columns[i];
         }
+        return true;
     };
-    for (const ast::cte& c : w.ctes)
+    // WITH RECURSIVE: which items read themselves, an order with no forward reference, and each recursion's form.
+    const size_t n = w.ctes.size();
+    std::vector<size_t> order(n);
+    std::iota(order.begin(), order.end(), size_t{0});
+    std::vector<bool> self(n, false);
+    if (w.recursive)
     {
+        recursion_walk rw(w.ctes);
+        for (rw.cur = 0; rw.cur < n; ++rw.cur)
+            if (w.ctes[rw.cur].query)
+                rw.statement(*w.ctes[rw.cur].query);
+        std::vector<std::vector<size_t>> deps = rw.deps;
+        for (size_t i = 0; i < n; ++i)
+        {
+            size_t j = i;
+            while (j < n && !deps[order[j]].empty())
+                ++j;
+            if (j >= n)
+                return fail("0A000", "mutual recursion between WITH items is not implemented", w.ctes[order[i]].loc);
+            std::swap(order[i], order[j]);
+            for (size_t k = i + 1; k < n; ++k)
+                std::erase(deps[order[k]], order[i]);
+        }
+        self = rw.self;
+        rw.checking = true;
+        for (const size_t k : order)
+        {
+            if (!self[k])
+                continue;
+            const ast::cte& c = w.ctes[k];
+            if (c.query->kind != ast::stmt_kind::select)
+                return fail("42P19", "recursive query \"" + c.name + "\" must not contain data-modifying statements",
+                            c.loc);
+            const ast::select_stmt& rs = *static_cast<const ast::select_statement&>(*c.query).select;
+            if (rs.t != ast::select_stmt::type::set_op || rs.op != ast::select_stmt::set_op::union_)
+                return fail("42P19", "recursive query \"" + c.name +
+                                         "\" does not have the form non-recursive-term UNION [ALL] recursive-term",
+                            c.loc);
+            rw.cur = k;
+            rw.inner.clear();
+            rw.refs = 0;
+            if (rs.with)
+            {
+                rw.ctx = recursion_walk::context::sublink;
+                for (const ast::cte& ic : rs.with->ctes)
+                    if (ic.query && !rw.statement(*ic.query))
+                        return fail("42P19", rw.error, rw.error_loc);
+            }
+            if (!rs.order_by.empty())
+                return fail("0A000", "ORDER BY in a recursive query is not implemented", rs.order_by[0].e->loc);
+            if (rs.offset)
+                return fail("0A000", "OFFSET in a recursive query is not implemented", rs.offset->loc);
+            if (rs.limit)
+                return fail("0A000", "LIMIT in a recursive query is not implemented", rs.limit->loc);
+            if (!rs.locks.empty())
+                return fail("0A000", "FOR UPDATE/SHARE in a recursive query is not implemented", 0);
+            rw.ctx = recursion_walk::context::nonrecursive;
+            if (!rw.select(*rs.left))
+                return fail("42P19", rw.error, rw.error_loc);
+            rw.ctx = recursion_walk::context::ok;
+            rw.refs = 0;
+            if (!rw.select(*rs.right))
+                return fail("42P19", rw.error, rw.error_loc);
+        }
+    }
+    // Without RECURSIVE a WITH item reads only those before it; itself and the later ones, for the message.
+    m_future_ctes.emplace_back();
+    struct pop_future
+    {
+        std::vector<std::vector<std::string>>& v;
+        ~pop_future() { v.pop_back(); }
+    } pop{m_future_ctes};
+    for (const size_t at : order)
+    {
+        const ast::cte& written = w.ctes[at];
+        const ast::cte* cp = &written;
+        m_future_ctes.back().clear();
+        if (!w.recursive)
+            for (size_t k = at; k < n; ++k)
+                m_future_ctes.back().push_back(w.ctes[k].name);
+        if (written.cycle)
+        {
+            // The cycle mark's type comes first, as analyzeCTE takes it: the values' common type, with = and <>.
+            bound::expr_ptr to, dflt;
+            query dq;
+            scope es;
+            es.q = &dq;
+            ast::constant t_true, t_false;
+            t_true.t = t_false.t = ast::constant::type::boolean;
+            t_true.value = "t";
+            t_false.value = "f";
+            if (!expr(written.cycle->to ? *written.cycle->to : t_true, es, place::target, to) ||
+                !expr(written.cycle->dflt ? *written.cycle->dflt : t_false, es, place::target, dflt))
+                return false;
+            type_ref mt;
+            if (!unify({to.get(), dflt.get()}, {&to, &dflt}, mt, "CYCLE", written.cycle->loc) || !equality(mt.oid, 0))
+                return false;
+            resolved r;
+            db_error e;
+            if (!resolve_operator("<>", mt.oid, mt.oid, r, e))
+                return fail("42883", "could not identify an inequality operator for type " + format_type(mt.oid, -1), 0);
+            m_cycle_type = format_type(mt.oid, -1);
+            m_cycle_mark = mt;
+        }
+        // The columns SEARCH and CYCLE add, in Postgres' order.
+        std::vector<std::pair<std::string, type_ref>> added;
+        if (written.search)
+            added.emplace_back(written.search->set,
+                               type_ref{written.search->breadth ? types::record : type_oid{2287}, -1});
+        if (written.cycle)
+        {
+            added.emplace_back(written.cycle->mark, m_cycle_mark);
+            added.emplace_back(written.cycle->path, type_ref{type_oid{2287}, -1});
+        }
+        if (written.search || written.cycle)
+        {
+            // Bound as written first, for its errors at their places and its columns' names; then again rewritten.
+            const ast::select_stmt* cs = written.query->kind == ast::stmt_kind::select
+                                             ? static_cast<const ast::select_statement&>(*written.query).select.get()
+                                             : nullptr;
+            ast::with_clause one;
+            one.recursive = w.recursive;
+            one.ctes.emplace_back();
+            ast::cte& alone = one.ctes.back();
+            alone.name = written.name;
+            alone.columns = written.columns;
+            alone.loc = written.loc;
+            // Borrowed for the first binding and given back after it.
+            alone.query = std::move(const_cast<ast::cte&>(written).query);
+            const size_t before = q.ctes.size();
+            m_written_added = added;
+            const bool bound_ok = with_clause(one, sc, q, top);
+            m_written_added.clear();
+            const_cast<ast::cte&>(written).query = std::move(alone.query);
+            if (!bound_ok)
+                return false;
+            std::vector<std::string> names;
+            for (const target_entry& t : q.ctes.back().q->targets)
+                if (!t.junk)
+                    names.push_back(t.name);
+            q.ctes.resize(before);
+            sc.ctes = &q.ctes;
+            if (!self[at])
+                return fail("42601", "WITH query is not recursive", written.loc);
+            if (cs->left->t == ast::select_stmt::type::set_op)
+                return fail("0A000", "with a SEARCH or CYCLE clause, the left side of the UNION must be a SELECT", 0);
+            if (cs->right->t == ast::select_stmt::type::set_op)
+                return fail("42601", "with a SEARCH or CYCLE clause, the right side of the UNION must be a SELECT", 0);
+            if (!search_cycle(written, names, cp))
+                return false;
+        }
+        const ast::cte& c = *cp;
         cte_entry ce;
         ce.name = c.name;
         ce.materialize = c.materialized == ast::cte::mat::yes;
@@ -634,13 +1156,23 @@ bool binder::with_clause(const ast::with_clause& w, scope& sc, query& q, bool to
             continue;
         }
         const ast::select_stmt& cs = *static_cast<const ast::select_statement&>(*c.query).select;
-        if (w.recursive && cs.t == ast::select_stmt::type::set_op && cs.op == ast::select_stmt::set_op::union_ &&
-            cs.left && cs.order_by.empty() && !cs.limit)
+        if (self[at])
         {
-            // The non-recursive term first: its columns are what the recursive term reads of the CTE.
-            if (!select(*cs.left, &sc, ce.q))
+            ce.added = std::exchange(m_written_added, {});
+            if (cp != &written)
+                ce.hidden = static_cast<uint16_t>(added.size());
+            // The non-recursive term first: its columns are what the recursive term reads of the CTE. The UNION's
+            // own WITH covers it too, bound here for it alone and again with the whole.
+            query wq;
+            scope ws;
+            ws.q = &wq;
+            ws.outer = &sc;
+            if (cs.with && !with_clause(*cs.with, ws, wq, false))
                 return false;
-            rename(c, *ce.q);
+            if (!select(*cs.left, &sc, ce.q, cs.with ? &ws : nullptr))
+                return false;
+            if (!rename(c, *ce.q))
+                return false;
             ce.recursive = true;
             ce.materialize = true;
             q.ctes.push_back(std::move(ce));
@@ -651,27 +1183,192 @@ bool binder::with_clause(const ast::with_clause& w, scope& sc, query& q, bool to
             m_recursive_terms.pop_back();
             if (!bound)
                 return false;
-            rename(c, *whole);
+            if (!rename(c, *whole))
+                return false;
             const query& first = *q.ctes.back().q;
             for (size_t i = 0, j = 0; i < whole->targets.size() && j < first.targets.size(); ++i, ++j)
             {
                 const type_ref a = first.targets[j].e->type, b = whole->targets[i].e->type;
-                if (a.oid != b.oid)
+                if (a != b)
                     return fail("42804", "recursive query \"" + c.name + "\" column " + std::to_string(i + 1) +
-                                             " has type " + std::string(type_of(a.oid) ? type_of(a.oid)->name : "?") +
-                                             " in non-recursive term but type " +
-                                             std::string(type_of(b.oid) ? type_of(b.oid)->name : "?") + " overall",
-                                c.loc, "Cast the output of the non-recursive term to the correct type.");
+                                             " has type " + format_type(a.oid, a.typmod) +
+                                             " in non-recursive term but type " + format_type(b.oid, b.typmod) +
+                                             " overall",
+                                first.targets[j].e->loc, "Cast the output of the non-recursive term to the correct type.");
             }
             q.ctes.back().q = std::move(whole);
             continue;
         }
         if (!select(cs, &sc, ce.q))
             return false;
-        rename(c, *ce.q);
+        if (!rename(c, *ce.q))
+            return false;
         q.ctes.push_back(std::move(ce));
     }
     sc.ctes = &q.ctes;
+    return true;
+}
+
+namespace
+{
+
+std::string quoted(std::string_view n)
+{
+    std::string o = "\"";
+    for (const char ch : n)
+        o += ch == '"' ? std::string("\"\"") : std::string(1, ch);
+    return o + "\"";
+}
+
+std::string quoted_list(const std::vector<std::string>& v)
+{
+    std::string o;
+    for (const std::string& n : v)
+        o += (o.empty() ? "" : ", ") + quoted(n);
+    return o;
+}
+
+// The name the recursive term reads its own query by, in its FROM: the alias, or the name itself.
+const std::string* self_reference(const ast::from_item& f, const std::string& name)
+{
+    if (f.kind == ast::from_kind::table)
+    {
+        const auto& t = static_cast<const ast::table_ref&>(f);
+        if (t.name.parts.size() == 1 && t.name.parts[0] == name)
+            return t.alias.present() ? &t.alias.name : &t.name.parts[0];
+    }
+    else if (f.kind == ast::from_kind::join)
+    {
+        const auto& j = static_cast<const ast::join_ref&>(f);
+        if (const std::string* r = self_reference(*j.left, name))
+            return r;
+        return self_reference(*j.right, name);
+    }
+    return nullptr;
+}
+
+}   // namespace
+
+bool binder::search_cycle(const ast::cte& c, const std::vector<std::string>& names, const ast::cte*& out)
+{
+    const auto has = [&](const std::string& n) { return std::find(names.begin(), names.end(), n) != names.end(); };
+    if (const ast::cte_search* s = c.search.get())
+    {
+        std::vector<std::string> seen;
+        for (const std::string& n : s->by)
+        {
+            if (!has(n))
+                return fail("42601", "search column \"" + n + "\" not in WITH query column list", s->loc);
+            if (std::find(seen.begin(), seen.end(), n) != seen.end())
+                return fail("42701", "search column \"" + n + "\" specified more than once", s->loc);
+            seen.push_back(n);
+        }
+        if (has(s->set))
+            return fail("42601", "search sequence column name \"" + s->set + "\" already used in WITH query column list",
+                        s->loc);
+    }
+    if (const ast::cte_cycle* y = c.cycle.get())
+    {
+        std::vector<std::string> seen;
+        for (const std::string& n : y->cols)
+        {
+            if (!has(n))
+                return fail("42601", "cycle column \"" + n + "\" not in WITH query column list", y->loc);
+            if (std::find(seen.begin(), seen.end(), n) != seen.end())
+                return fail("42701", "cycle column \"" + n + "\" specified more than once", y->loc);
+            seen.push_back(n);
+        }
+        if (has(y->mark))
+            return fail("42601", "cycle mark column name \"" + y->mark + "\" already used in WITH query column list",
+                        y->loc);
+        if (has(y->path))
+            return fail("42601", "cycle path column name \"" + y->path + "\" already used in WITH query column list",
+                        y->loc);
+        if (y->mark == y->path)
+            return fail("42601", "cycle mark column name and cycle path column name are the same", y->loc);
+    }
+    if (c.search && c.cycle)
+    {
+        if (c.search->set == c.cycle->mark)
+            return fail("42601", "search sequence column name and cycle mark column name are the same", c.search->loc);
+        if (c.search->set == c.cycle->path)
+            return fail("42601", "search sequence column name and cycle path column name are the same", c.search->loc);
+    }
+    const ast::select_stmt& cs = *static_cast<const ast::select_statement&>(*c.query).select;
+    // The recursive term with the added columns of the round before beside its own targets.
+    std::vector<ast::statement_ptr> parsed;
+    ast::parse_error pe;
+    if (!ast::parse(ast::to_sql(*cs.right), parsed, pe) || parsed.size() != 1 ||
+        parsed[0]->kind != ast::stmt_kind::select)
+        return fail("XX000", "the recursive term of \"" + c.name + "\" did not read back", c.loc);
+    ast::select_stmt& right = *static_cast<ast::select_statement&>(*parsed[0]).select;
+    // A WITH of the recursive term's own that takes the name hides the query from it.
+    const bool hidden = right.with && std::any_of(right.with->ctes.begin(), right.with->ctes.end(),
+                                                  [&](const ast::cte& w) { return w.name == c.name; });
+    const std::string* self = nullptr;
+    for (const ast::from_ptr& f : right.from)
+        if (!self && f && !hidden)
+            self = self_reference(*f, c.name);
+    if (!self)
+        return fail("0A000", "with a SEARCH or CYCLE clause, the recursive reference to WITH query \"" + c.name +
+                                 "\" must be at the top level of its right-hand SELECT", 0);
+    std::vector<std::string> added;
+    if (c.search)
+        added.push_back(c.search->set);
+    if (c.cycle)
+    {
+        added.push_back(c.cycle->mark);
+        added.push_back(c.cycle->path);
+    }
+    std::string extra;
+    for (const std::string& a : added)
+        extra += (extra.empty() ? "SELECT " : ", ") + quoted(*self) + "." + quoted(a);
+    std::vector<ast::statement_ptr> extra_parsed;
+    if (!ast::parse(extra, extra_parsed, pe) || extra_parsed.size() != 1)
+        return fail("XX000", "the recursive term of \"" + c.name + "\" did not read back", c.loc);
+    for (ast::target& t : static_cast<ast::select_statement&>(*extra_parsed[0]).select->targets)
+        right.targets.push_back(std::move(t));
+    const std::string cols = quoted_list(names);
+    std::vector<std::string> all = names;
+    all.insert(all.end(), added.begin(), added.end());
+    std::string first = "SELECT " + cols, next = "SELECT " + cols;
+    if (const ast::cte_search* s = c.search.get())
+    {
+        const std::string row = "ROW(" + quoted_list(s->by) + ")";
+        if (s->breadth)
+        {
+            first += ", ROW(0::int8, " + quoted_list(s->by) + ")";
+            next += ", ROW((" + quoted(s->set) + ").f1 + 1, " + quoted_list(s->by) + ")";
+        }
+        else
+        {
+            first += ", ARRAY[" + row + "]";
+            next += ", " + quoted(s->set) + " || ARRAY[" + row + "]";
+        }
+    }
+    std::string where;
+    if (const ast::cte_cycle* y = c.cycle.get())
+    {
+        const std::string to = y->to ? "CAST((" + ast::to_sql(*y->to) + ") AS " + m_cycle_type + ")" : "true";
+        const std::string dflt = y->dflt ? "CAST((" + ast::to_sql(*y->dflt) + ") AS " + m_cycle_type + ")" : "false";
+        const std::string row = "ROW(" + quoted_list(y->cols) + ")";
+        first += ", " + dflt + ", ARRAY[" + row + "]";
+        next += ", CASE WHEN " + row + " = ANY (" + quoted(y->path) + ") THEN " + to + " ELSE " + dflt + " END, " +
+                quoted(y->path) + " || ARRAY[" + row + "]";
+        where = " WHERE " + quoted(y->mark) + " <> " + to;
+    }
+    const std::string text = "WITH RECURSIVE " + quoted(c.name) + "(" + quoted_list(all) + ") AS (" + first +
+                             " FROM (" + ast::to_sql(*cs.left) + ") AS \"*TLOCRN*\"(" + cols + ") UNION " +
+                             (cs.set_all ? "ALL " : "") + next + " FROM (" + ast::to_sql(right) + ") AS \"*TROCRN*\"(" +
+                             quoted_list(all) + ")" + where + ") SELECT 1";
+    std::vector<ast::statement_ptr> whole;
+    if (!ast::parse(text, whole, pe) || whole.size() != 1 || whole[0]->kind != ast::stmt_kind::select)
+        return fail("XX000", "the SEARCH or CYCLE clause of \"" + c.name + "\" did not read back", c.loc);
+    ast::cte& r = static_cast<ast::select_statement&>(*whole[0]).select->with->ctes.front();
+    r.loc = c.loc;
+    r.materialized = c.materialized;
+    m_rewritten.push_back(std::move(whole[0]));
+    out = &r;
     return true;
 }
 
@@ -782,6 +1479,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             type_ref t;
             if (!unify({lt[i]->e.get(), rt[i]->e.get()}, {&lt[i]->e, &rt[i]->e}, t, what, s.loc))
                 return false;
+            // A typmod both sides share stays, any other is dropped (select_common_typmod).
+            t.typmod = lt[i]->e->type.typmod == rt[i]->e->type.typmod ? lt[i]->e->type.typmod : -1;
             e.names.push_back(lt[i]->name);
             e.types.push_back(t);
         }
@@ -816,9 +1515,7 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             sc.names.insert(sc.names.end(), names.begin(), names.end());
             q->from.items.push_back(rte);
         }
-        if (s.where && (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc)))
-            return false;
-        // The target list, * expanded in the FROM's order.
+        // The target list, * expanded in the FROM's order, then WHERE, in Postgres' order (transformSelectStmt).
         for (const ast::target& t : s.targets)
         {
             const auto* c = t.value->kind == ast::expr_kind::column ? static_cast<const ast::column_ref*>(t.value.get())
@@ -833,7 +1530,7 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                         continue;
                     // A join's columns stand for its sides': * over a join gives its columns once.
                     const range_entry& re = q->rtable[v.rte];
-                    for (size_t i = 0; i < re.names.size(); ++i)
+                    for (size_t i = 0; i + re.hidden < re.names.size(); ++i)
                     {
                         if (re.names[i].empty())
                             continue;
@@ -903,6 +1600,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             }
             q->targets.push_back(std::move(te));
         }
+        if (s.where && (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc)))
+            return false;
         // GROUP BY: an output name or ordinal, else an expression; ROLLUP, CUBE and GROUPING SETS as sets.
         for (const ast::grouping& g : s.group_by)
         {
@@ -1083,6 +1782,12 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             }
         q->windows.push_back(std::move(wc));
     }
+    // A recursive term reads its own rows a round at a time, which no aggregate over them can.
+    if (!q->aggregates.empty())
+        for (const range_entry& r : q->rtable)
+            if (r.worktable)
+                return fail("42P19", "aggregate functions are not allowed in a recursive query's recursive term",
+                            q->aggregates[0]->loc);
     // A query with aggregates or GROUP BY: every column outside an aggregate is grouped, or its table's primary key
     // is (Postgres' functional dependency).
     if (q->has_aggregates || !q->group_by.empty() || q->having)
@@ -1962,6 +2667,8 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             q->rtable[0].required_rights |= acl_update;
             scope us;
             us.q = q.get();
+            us.ctes = sc.ctes;
+            us.cte_up = sc.cte_up;
             us.names = {{0, true, true}, {cc.excluded, true, false}};
             if (!set_list(s.conflict->set, *r, q->rtable[0].alias, us, cc.set))
                 return false;
@@ -2070,7 +2777,7 @@ bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_de
                     const auto& sub = static_cast<const ast::subscript_expr&>(*ind[i]);
                     if (sub.slice)
                         return fail("42804", "jsonb subscript does not support slices",
-                                    sub.upper ? sub.upper->loc : c.loc);
+                                    sub.upper ? sub.upper->loc : sub.lower ? sub.lower->loc : 0);
                     bound::expr_ptr key;
                     bool is_int = false;
                     if (!jsonb_key(*sub.lower, sc, place::set, key, is_int))
