@@ -349,6 +349,12 @@ constexpr row rows[] = {
     {"--rules", "Q", "path", "Rules", "Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes.", "SQL", {}, "/etc/socketley/pg.rules"},
     {"--query-timeout", "Q", "duration", "Query timeout", "The longest a statement may run, its waits for locks and pages included; 0 for no bound.", "SQL", {}, "30s"},
     {"--slow", "Q", "duration", "Slow log", "Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none.", "SQL", {}, "1s"},
+    {"--anonymous", "Q", "switch", "Anonymous", "Let clients on the unix socket or the loopback in without a password; only where no one else reaches them.", "SQL"},
+    {"--dir", "Q", "path", "Directory", "Where the databases live; <state>/sql/<name> unless given.", "Database", {}, "/var/lib/socketley/sql/app"},
+    {"--cache", "Q", "size", "Cache", "The pages kept in memory; 256M unless given.", "Database", {}, "256M"},
+    {"--max-tx-bytes", "Q", "size", "Transaction memory", "The memory the open transactions' changes may hold together before a write is refused; half the machine's unless given.", "Database", {}, "4G"},
+    {"--max-bytes", "Q", "size", "Quota", "The disk the databases may take before a write is refused; no bound unless given.", "Database", {}, "100G"},
+    {"--fsync", "Q", "choice", "Sync to disk", "always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones.", "Durability", "always,interval,never"},
 
     // ── mqtt ────────────────────────────────────────────────────────────────
     {"--users", "M", "path", "Users", "Password accounts, one user:hash per line, as `socketley mqtt passwd` writes them.", "MQTT", {}, "/etc/socketley/mqtt.users"},
@@ -530,6 +536,7 @@ constexpr state_key_row state_keys[] = {
     {"--website-domain", "website_domain"},
     {"--tls-offloaded", "tls_offloaded"},
     {"--max-bytes", "max_bytes"},
+    {"--max-tx-bytes", "max_tx_bytes"},
     {"--fsync", "fsync"},
     {"--sync", "sync"},
     {"--fsync-interval", "fsync_interval"},
@@ -677,7 +684,8 @@ std::string_view state_key(const row& r)
 {
     if (r.flag == "--mode" && r.types == "K")
         return "cache_mode";
-    if ((r.types == "B" && (r.flag == "--cache" || r.flag == "--replicate")) || (r.types == "H" && r.flag == "--replicate"))
+    if (((r.types == "B" || r.types == "Q") && r.flag == "--cache") || (r.types == "B" && r.flag == "--replicate") ||
+        (r.types == "H" && r.flag == "--replicate"))
         return r.flag.substr(2);
     if (r.types == "L" && r.flag == "--cache")
         return "tier_cache";
