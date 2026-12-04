@@ -175,7 +175,8 @@ TEST_CASE("DROP refuses what others depend on unless CASCADE, which takes them a
     CHECK(f.rel("child")->constraints.size() == 2);
     CHECK(std::none_of(f.rel("child")->constraints.begin(), f.rel("child")->constraints.end(),
                        [](const db::constraint_desc& c) { return c.k == db::constraint_desc::kind::foreign; }));
-    CHECK(f.last.notices.size() == 2);
+    // What CASCADE took, in one NOTICE with a DETAIL list as Postgres reports it.
+    CHECK(f.last.notices.size() == 1);
     CHECK(f.last.tag == "DROP TABLE");
     // A dropped table's trees and its owned sequence go with it.
     const db::relation_desc copy = *f.rel("child");

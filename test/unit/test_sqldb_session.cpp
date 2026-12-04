@@ -2327,7 +2327,7 @@ TEST_CASE("an enum's change rolled back, to the transaction's start or to a save
     CHECK(f.run(s, "ALTER TYPE c SET SCHEMA nope").state == "3F000");
     CHECK(f.run(s, "ALTER TYPE int4 ADD VALUE 'x'").state == "42809");
     CHECK(f.run(s, "ALTER TYPE nope ADD VALUE 'x'").state == "42704");
-    CHECK(f.run(s, "CREATE TYPE pt AS (a int)").state == "0A000");
+    CHECK(f.run(s, "CREATE TYPE pt AS (a int)").state.empty());
 }
 
 TEST_CASE("INSERT, UPDATE and DELETE through an automatically updatable view, its CHECK OPTION and what reports it")
