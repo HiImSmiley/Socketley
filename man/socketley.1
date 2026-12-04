@@ -36831,8 +36831,6 @@ renumbers the type.
 A domain's NOT NULL and CHECKs hold for its columns and for arrays of it, on
 every write and in COPY, and for a cast to it (x::d, x::d[]) and a parameter of
 PREPARE declared with it.
-A value cast to a domain has the domain's base type: pg_typeof and a result
-column's type OID name the base type where Postgres names the domain.
 A domain over a domain is refused with 0A000, and so is ALTER DOMAIN adding a
 NOT NULL or CHECK while a table has a column of an array of the domain.
 Under COPY's ON_ERROR ignore a row whose value fails a domain's CHECK ends the
