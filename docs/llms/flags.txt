@@ -6,30 +6,30 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
-| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
+| `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream, mesh. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream, mesh, sql. |
 | `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search, stream. |
 
 **Network**
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
-| `--listen` | text | Unix socket: Listen on a unix socket instead of a port. Types: server, proxy, cache, storage. |
-| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream, mesh. |
-| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh. |
-| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, metrics, mcp, web, stream, search, mesh. |
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `--listen` | text | Unix socket: Listen on a unix socket instead of a port. Types: server, proxy, cache, storage, sql. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream, mesh, sql. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh, sql. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, metrics, mcp, web, stream, search, mesh, sql. |
 
 **TLS**
 
 | flag | value | what it does |
 |---|---|---|
-| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
-| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
-| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
-| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream. |
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
+| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
+| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream, sql. |
 | `--acme` | list | ACME names: Names to get a Let's Encrypt certificate for, renewed by itself. Types: server, proxy, cache, storage. |
 | `--acme-email` | text | ACME e-mail: The address the CA writes to about the certificate. Types: server, proxy, cache, storage. |
 
@@ -37,23 +37,23 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. Types: server, proxy, cache, dns, web, idp, db, metrics, mcp, search. |
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh, sql. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. Types: server, proxy, cache, dns, web, idp, db, metrics, mcp, search, sql. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. Types: server, proxy, cache, web, idp, db, metrics, mcp, search. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. Types: server, proxy, cache, storage, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
-| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. Types: server, proxy, cache, storage, stream, dns. |
-| `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. Types: server, client, proxy, cache, storage. |
-| `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. Types: server, client, proxy, cache, storage, mqtt. |
-| `--drain` |  | Drain on stop: Finish what is in flight before stopping. Types: server, proxy, cache, storage. |
+| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. Types: server, proxy, cache, storage, stream, dns, sql. |
+| `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. Types: server, client, proxy, cache, storage, sql. |
+| `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. Types: server, client, proxy, cache, storage, mqtt, sql. |
+| `--drain` |  | Drain on stop: Finish what is in flight before stopping. Types: server, proxy, cache, storage, sql. |
 | `--reconnect` | int | Reconnect: Reconnect with backoff when the connection drops: the most attempts, 0 for no limit. Types: client. |
 
 **Output**
 
 | flag | value | what it does |
 |---|---|---|
-| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
+| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
 | `-w` | path | Message file: A file every received message is written to. Types: server, client. |
 | `-b` |  | Print messages: Print every received message. Types: server, client. |
 | `-bp` |  | …with name: Print them with the runtime's name before each. Types: server, client. |
@@ -522,6 +522,18 @@ Every flag of every runtime type, with the types that take it.
 |---|---|---|
 | `--archive` | text | Archive: An S3 bucket every finished block is copied to, so it outlives --keep. Types: metrics. |
 | `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. Types: metrics. |
+
+**SQL**
+
+| flag | value | what it does |
+|---|---|---|
+| `--protocol` | one of postgres | Protocol: What the port speaks; postgres alone for now. Types: sql. |
+| `--users` | path | Users: The client accounts, as `socketley sql passwd` writes them: a scrypt hash and the SCRAM fields. Types: sql. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket. Types: sql. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes. Types: sql. |
+| `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. Types: sql. |
+| `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. Types: sql. |
+| `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. Types: sql. |
 
 **MQTT**
 

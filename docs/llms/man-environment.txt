@@ -116,6 +116,12 @@ A test aid: 0 keeps a storage runtime from making and reading its name indexes, 
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_SQL_STATEMENT_HASH`
+
+A test hook: a number other than 0 is the hash of every prepared statement's name on a server, so two statements of different text get the same name **sk_***hash* and the pooler must tell them apart by their text (**sk_***hash***_1**...). Unset or 0 by default.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_STORAGE_DOC_FAULT`
 
 A test hook that makes a sharded storage runtime drop one phase of a bucket document change. The value is a directory. While a file named *shard***.***phase* (**prepare**, **commit** or **abort**) exists in it, that shard answers the message for that phase as an unreachable sibling would, without acting on it. A test can thus lose a message at each step of the change. Unset by default.

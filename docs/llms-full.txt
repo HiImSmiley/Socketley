@@ -2,7 +2,7 @@
 
 > One Linux daemon and CLI that runs your servers, proxies, caches, storage, databases, DNS, sign-in, MQTT, mail, metrics, tunnels and MCP: each a runtime made with one command.
 
-socketley is a single Linux binary. `socketley daemon` supervises runtimes; every other invocation is the CLI that talks to the daemon over a unix socket. A runtime is a network service of one of 18 types, made with `socketley create <type> <name> [flags]`, each in its own worker process on an io_uring event loop, scriptable in Lua. The manual page man/socketley.1 is the source of truth; these files are generated from it and from the site's own pages (https://hiimsmiley.github.io/Socketley/).
+socketley is a single Linux binary. `socketley daemon` supervises runtimes; every other invocation is the CLI that talks to the daemon over a unix socket. A runtime is a network service of one of 19 types, made with `socketley create <type> <name> [flags]`, each in its own worker process on an io_uring event loop, scriptable in Lua. The manual page man/socketley.1 is the source of truth; these files are generated from it and from the site's own pages (https://hiimsmiley.github.io/Socketley/).
 
 Every page below is plain Markdown. llms-full.txt is all of them in one file (large).
 
@@ -47,6 +47,7 @@ A runtime has a type, which decides what it speaks, and a name, by which others 
 - [sync](rt-sync.txt): One job that carries a directory to a storage, from it, or both ways (compared with rclone, mc)
 - [tunnel](rt-tunnel.txt): Makes a machine without an address of its own reachable through an edge it dials (compared with frp)
 - [web](rt-web.txt): Website of files for browsers, with .lua pages and PHP through php-fpm; caching and compression built in (compared with nginx)
+- [sql](rt-sql.txt): A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18.
 
 ## Built in: the pages people use
 
@@ -1002,6 +1003,8 @@ Only one runtime can hold 443 on an address, so for several sites the entrance i
 - More in the manual: **Where state lives** (man-files.txt): The two directories above are where a daemon's runtimes live when the daemon serves the default socket.
 - More in the manual: **Daemon Configuration** (man-files.txt): The daemon configuration file is a Lua script that sets a daemon table: daemon = { name = "node1", -- this daemon's name in a cluster cluster = "/shared/dir", -- cluster directory; needs name log_leve
 
+- More in the manual: **sql: no SERIALIZABLE yet** (man-limitations.txt): A sql database runs READ COMMITTED, its default, and REPEATABLE READ (snapshot isolation) as Postgres runs them.
+- More in the manual: **sql: what Postgres 18 does that the runtime does not** (man-limitations.txt): The sql runtime answers as Postgres 18 answers; where it does not, it refuses with the SQLSTATE named here rather than answering differently.
 - More in the manual: **WebSocket and other protocol upgrades** (man-limitations.txt): A proxy in http mode relays a connection that has switched protocols.
 - More in the manual: **The stream and Kafka's ecosystem** (man-limitations.txt): A stream speaks Kafka's protocol and keeps Kafka's files, and leaves out what lives in the JVM: no JMX (its figures are in stats and /metrics ), no broker plugins (an authorizer, a principal builder o
 - More in the manual: **What can stop the event loop** (man-limitations.txt): A process serves its runtimes on one thread: a worker serves its one runtime, and the daemon serves the runtimes that scripts make in it.
@@ -2361,6 +2364,12 @@ Inherited by worker processes, which have no command line of their own.
 #### `SOCKETLEY_STORAGE_SEARCH_INDEX`
 
 A test aid: 0 keeps a storage runtime from making and reading its name indexes, so the web interface's search lists every library whole, as it did before them. Default: 1, the indexes on.
+
+Inherited by worker processes, which have no command line of their own.
+
+#### `SOCKETLEY_SQL_STATEMENT_HASH`
+
+A test hook: a number other than 0 is the hash of every prepared statement's name on a server, so two statements of different text get the same name **sk_***hash* and the pooler must tell them apart by their text (**sk_***hash***_1**...). Unset or 0 by default.
 
 Inherited by worker processes, which have no command line of their own.
 
@@ -5656,6 +5665,92 @@ Every flag in full, and the rest: man-web-flags.txt
 
 ---
 
+# sql runtime
+
+A sql runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18.
+
+A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused with SQLSTATE 0A000 rather than run as something weaker.
+
+```
+socketley sql passwd /etc/socketley/pg.users alice
+socketley create sql pg --users /etc/socketley/pg.users \
+    --listen unix:/run/socketley -s
+psql -h /run/socketley -U alice postgres
+```
+
+Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
+
+## Flags
+
+Every flag a sql runtime takes, by group.
+
+**Basics**
+
+| flag | value | what it does |
+|---|---|---|
+| `-p` | int | Port: The port it listens on (a client: the port of its target). |
+| `-s` |  | Start now: Start it as soon as it is made. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. |
+
+**Network**
+
+| flag | value | what it does |
+|---|---|---|
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. |
+| `--listen` | text | Unix socket: Listen on a unix socket instead of a port. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. |
+
+**TLS**
+
+| flag | value | what it does |
+|---|---|---|
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. |
+| `--key` | path | Key: The PEM key of the certificate. |
+| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. |
+
+**Limits**
+
+| flag | value | what it does |
+|---|---|---|
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. |
+| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. |
+| `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. |
+| `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. |
+| `--drain` |  | Drain on stop: Finish what is in flight before stopping. |
+
+**Output**
+
+| flag | value | what it does |
+|---|---|---|
+| `--log` | path | State log: A file it appends each state change to. |
+
+**SQL**
+
+| flag | value | what it does |
+|---|---|---|
+| `--protocol` | one of postgres | Protocol: What the port speaks; postgres alone for now. |
+| `--users` | path | Users: The client accounts, as `socketley sql passwd` writes them: a scrypt hash and the SCRAM fields. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes. |
+| `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. |
+| `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. |
+| `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. |
+
+## Benchmarks
+
+No benchmark. 
+
+## In the manual
+
+Every flag in full, and the rest: man-sql-flags.txt
+
+
+---
+
 # All flags
 
 Every flag of every runtime type, with the types that take it.
@@ -5664,30 +5759,30 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
-| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
+| `-p` | int | Port: The port it listens on (a client: the port of its target). Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `-s` |  | Start now: Start it as soon as it is made. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
 | `-g` (--group) | text | Group: Puts it in a group; a proxy with --backend @group reaches every member. Types: server, client, proxy, cache, storage, dns, mqtt, mail. |
-| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream, mesh. |
+| `--lua` | path | Lua script: A script with the runtime's callbacks, run at start. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, dns, search, stream, mesh, sql. |
 | `--lua-ffi` |  | Lua FFI: Let the script require("ffi"): LuaJIT's calls into C and raw memory, where a wrong pointer ends the runtime's process. Types: server, client, proxy, cache, storage, mqtt, mail, mcp, web, search, stream. |
 
 **Network**
 
 | flag | value | what it does |
 |---|---|---|
-| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
-| `--listen` | text | Unix socket: Listen on a unix socket instead of a port. Types: server, proxy, cache, storage. |
-| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream, mesh. |
-| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh. |
-| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, metrics, mcp, web, stream, search, mesh. |
+| `--bind` | text | Bind address: Bind the port to this address only, such as 127.0.0.1 when only a proxy on this machine should reach it. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
+| `--listen` | text | Unix socket: Listen on a unix socket instead of a port. Types: server, proxy, cache, storage, sql. |
+| `--shards` | int | Shards: Worker processes sharing the port: the way one runtime uses more than one core. Types: server, proxy, cache, storage, dns, idp, db, mqtt, mail, mcp, web, stream, mesh, sql. |
+| `--domain` | list | Names: The names it is reached by through the entrance; empty for its own name. Types: server, proxy, cache, storage, idp, db, mail, tunnel, metrics, mcp, web, stream, dns, search, mesh, sql. |
+| `--cpus` | text | CPUs: The CPUs its I/O may run on, as 0-3,6. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, metrics, mcp, web, stream, search, mesh, sql. |
 
 **TLS**
 
 | flag | value | what it does |
 |---|---|---|
-| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
-| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
-| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh. |
-| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream. |
+| `--tls` |  | TLS: Encrypt its transport: terminate TLS on its port, or dial over it. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
+| `--cert` | path | Certificate: The PEM certificate (chain allowed) a listener presents. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
+| `--key` | path | Key: The PEM key of the certificate. Types: server, client, proxy, cache, storage, mqtt, mail, dns, stream, mesh, sql. |
+| `--ca` | path | CA: On a listener: require client certificates from this CA (mutual TLS). On a client or proxy: the CA its servers are checked against. Types: server, client, proxy, cache, storage, mqtt, stream, sql. |
 | `--acme` | list | ACME names: Names to get a Let's Encrypt certificate for, renewed by itself. Types: server, proxy, cache, storage. |
 | `--acme-email` | text | ACME e-mail: The address the CA writes to about the certificate. Types: server, proxy, cache, storage. |
 
@@ -5695,23 +5790,23 @@ Every flag of every runtime type, with the types that take it.
 
 | flag | value | what it does |
 |---|---|---|
-| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh. |
-| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. Types: server, proxy, cache, dns, web, idp, db, metrics, mcp, search. |
+| `--max-connections` (--max-conn) | int | Max connections: The most clients at once. Types: server, proxy, cache, storage, idp, db, mqtt, mail, mcp, web, stream, search, mesh, sql. |
+| `--rate-limit` | int | Rate limit: Messages a second per connection; a resolver's questions and an HTTP runtime's requests a second per client address, answered 429. Types: server, proxy, cache, dns, web, idp, db, metrics, mcp, search, sql. |
 | `--global-rate-limit` | int | Global rate limit: Messages a second over all connections; an HTTP runtime's requests. Types: server, proxy, cache, web, idp, db, metrics, mcp, search. |
 | `--memory` | size | Memory limit: The most memory its processes may hold, held by its cgroup; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--cpu` | text | CPU limit: The cores its processes may use, held by its cgroup, as 0.5; max for none. Types: server, client, proxy, cache, storage, dns, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
 | `--congestion` | text | Congestion control: The kernel's congestion control for its connections, such as bbr, which keeps its rate up under packet loss. Types: server, proxy, cache, storage, idp, db, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
-| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. Types: server, proxy, cache, storage, stream, dns. |
-| `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. Types: server, client, proxy, cache, storage. |
-| `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. Types: server, client, proxy, cache, storage, mqtt. |
-| `--drain` |  | Drain on stop: Finish what is in flight before stopping. Types: server, proxy, cache, storage. |
+| `--idle-timeout` | duration | Idle timeout: Close a connection that has received nothing for this long; off unless given. Types: server, proxy, cache, storage, stream, dns, sql. |
+| `--read-buffer` | size | Read buffer: How much data may pile up from one connection before it is refused; 1M unless given. Types: server, client, proxy, cache, storage, sql. |
+| `--write-buffer` | size | Write buffer: How much unsent data may queue up for one connection before it is dropped; 8M unless given. Types: server, client, proxy, cache, storage, mqtt, sql. |
+| `--drain` |  | Drain on stop: Finish what is in flight before stopping. Types: server, proxy, cache, storage, sql. |
 | `--reconnect` | int | Reconnect: Reconnect with backoff when the connection drops: the most attempts, 0 for no limit. Types: client. |
 
 **Output**
 
 | flag | value | what it does |
 |---|---|---|
-| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh. |
+| `--log` | path | State log: A file it appends each state change to. Types: server, client, proxy, cache, storage, dns, mqtt, mail, tunnel, metrics, mcp, web, stream, search, mesh, sql. |
 | `-w` | path | Message file: A file every received message is written to. Types: server, client. |
 | `-b` |  | Print messages: Print every received message. Types: server, client. |
 | `-bp` |  | …with name: Print them with the runtime's name before each. Types: server, client. |
@@ -6180,6 +6275,18 @@ Every flag of every runtime type, with the types that take it.
 |---|---|---|
 | `--archive` | text | Archive: An S3 bucket every finished block is copied to, so it outlives --keep. Types: metrics. |
 | `--archive-credentials` | path | Archive keys: A file with the bucket's access_key and secret_key, in the form sync reads. Types: metrics. |
+
+**SQL**
+
+| flag | value | what it does |
+|---|---|---|
+| `--protocol` | one of postgres | Protocol: What the port speaks; postgres alone for now. Types: sql. |
+| `--users` | path | Users: The client accounts, as `socketley sql passwd` writes them: a scrypt hash and the SCRAM fields. Types: sql. |
+| `--idp` | text | Identity provider: The idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket. Types: sql. |
+| `--idp-audience` | list | Token clients: The idp's clients whose access tokens it takes. Types: sql. |
+| `--rules` | path | Rules: Rules by statement: refuse, route, timeout, log; the first that matches wins, read again when it changes. Types: sql. |
+| `--query-timeout` | duration | Query timeout: The longest a statement may run, its waits for locks and pages included; 0 for no bound. Types: sql. |
+| `--slow` | duration | Slow log: Statements that take longer are logged with their fingerprint; 1s unless given, 0 for none. Types: sql. |
 
 **MQTT**
 
@@ -6949,6 +7056,11 @@ Every script and program in the repository's examples/, sdk/examples/, sdk/rust/
 - `examples/server-client/echo-server.sh`: Echo Server Pattern -- Creates a server that echoes messages back. This is implemented using Lua callbacks to intercept and respond to incoming messages.
 - `examples/server-client/modes.sh`: Message Mode Examples -- Demonstrates the three message modes: inout, in, out
 - `examples/server-client/tls-client.sh`: A client runtime that dials its target over TLS -- The mirror of examples/server/tls-server.sh. A server terminates TLS on a port it owns; a client dials one to a port somebody else owns, which is the harder half -- because the client is the end that has to decide whether the thing that answered is the thing it meant to reach.
+- `examples/sql/django.sh`: A Django project against the runtime: Django's own Postgres backend, migrations, the admin's tables, a query. -- bash django.sh needs python3 with django and psycopg (pip install django 'psycopg[binary]'); run start.sh first
+- `examples/sql/orders.lua`: A server's script writing through a sql runtime named `app` (start.sh): socketley.sql waits inside a handler, -- and answers nil, a SQLSTATE and a sentence where Postgres would answer an error.
+- `examples/sql/rules.lua`: The sql runtime's own script (--lua): it sees each statement before the engine does. -- socketley create sql app -p 5432 --users /etc/socketley/app.users --dir /var/lib/socketley/app --lua rules.lua -s
+- `examples/sql/start.sh`: A sql runtime on 5432: its users from a file (SCRAM for psql and the drivers), its data in /var/lib/socketley/app. -- bash start.sh needs psql (postgresql-client 18 or older)
+- `examples/sql/tenants.sh`: A database per customer: four shards each own some of them, a connection lands on the shard of the database it -- names, and each tenant's role reaches its own database alone.
 - `examples/storage/drive-hooks.lua`: A storage runtime's script deciding who signs in to its network drives and what they open -- socketley create storage nas -p 9000 --dir /var/lib/socketley/nas --smb 445 \ --shares /etc/socketley/shares --lua drive-hooks.lua -s smbclient //nas/dokumente -U kasse -c 'put rechnung.pdf' # allowed smbclient //nas/dokumente -U kasse -c 'put setup.exe' # NT_STATUS_ACCESS_DENIED
 - `examples/storage/storage-from-a-script.lua`: A server that keeps its messages in object storage -- socketley create storage media -p 9000 --dir /srv/objects --anonymous -s curl -X PUT localhost:9000/notes socketley create server notes -p 8000 --lua examples/storage/storage-from-a-script.lua -s
 - `examples/storage/storage-hooks.lua`: Policy and an audit trail on a storage runtime -- socketley create storage policy -p 9001 --dir /srv/policy --anonymous -s socketley create storage media -p 9000 --dir /srv/objects --anonymous \ --lua examples/storage/storage-hooks.lua -s curl -X PUT localhost:9001/rules; curl -X PUT localhost:9001/audit curl -X PUT --data-binary x localhost:9001/rules/secret.txt
@@ -7027,6 +7139,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Stream flags](man-stream-flags.txt) (59 entries)
 - [Search flags](man-search-flags.txt) (20 entries)
 - [Mesh flags](man-mesh-flags.txt) (57 entries)
+- [Sql flags](man-sql-flags.txt) (24 entries)
 - [Registered types](man-registered-types.txt)
 - [Lua configuration](man-lua-configuration.txt)
 - [Dashboard](man-dashboard.txt) (5 entries)
@@ -7036,7 +7149,7 @@ The manual page socketley(1), the source of truth for everything here, one file 
 - [Cluster mode](man-cluster-mode.txt)
 - [Installation](man-installation.txt)
 - [State persistence](man-state-persistence.txt)
-- [Environment](man-environment.txt) (146 entries)
+- [Environment](man-environment.txt) (147 entries)
 - [Files](man-files.txt)
 - [SDK](man-sdk.txt) (3 entries)
 - [Limitations](man-limitations.txt)
@@ -8204,6 +8317,10 @@ The same as *db* **restore** *file*.
 #### `db-query db collection`
 
 The same as *db* **query** *collection*.
+
+#### `sql-query sql statement`
+
+The same as *sql* **query** *statement*, with its **--db**, **--user** and **--json**.
 
 #### `mqtt-pub mqtt`
 
@@ -15165,11 +15282,137 @@ An HTTPS certificate for the node's name, as above.
 
 ---
 
+# Sql flags
+
+From the manual page socketley(1).
+
+A **sql** runtime is a SQL database of its own that speaks Postgres' protocol: psql, libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them connect to it as to Postgres 18. It runs no Postgres; its tables, indexes and transactions are its own, kept in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused with SQLSTATE 0A000 rather than run as something weaker.
+
+```
+socketley sql passwd /etc/socketley/pg.users alice
+socketley create sql pg --users /etc/socketley/pg.users \
+    --listen unix:/run/socketley -s
+psql -h /run/socketley -U alice postgres
+```
+
+Without **--tls** the port answers on 127.0.0.1 alone, since statements and passwords then go in the clear; **--bind** opens it to other machines.
+
+### `--protocol postgres`
+
+What the port speaks; postgres, the only one for now.
+
+### `-p port`
+
+The port clients connect to; 5432 unless given.
+
+### `--listen unix:dir`
+
+A Unix socket instead of the TCP port, as on every runtime: a directory takes Postgres' own name in it, the port's number in the name, *dir***/.s.PGSQL.***port*, so **psql -h** *dir* finds it; with shards, shard *i* binds that name followed by **#***i*. A connection there, from 127.0.0.1 or from ::1 counts as local.
+
+### `--dir path`
+
+Where the database's files are kept: its pages, its log, its control file. An absolute path; the state directory's **sql/***name* unless given.
+
+### `--fsync always|interval|never`
+
+**always** (the default) answers a commit once it is on the disk; **interval** and **never** answer it once it is written, so a power loss can take the last ones.
+
+### `--cache size`
+
+The pages kept in memory, 256M unless given.
+
+### `--max-tx-bytes size`
+
+The most a transaction may write; past it the statement ends with SQLSTATE 54000. 1G unless given.
+
+### `--max-bytes size`
+
+The disk the database may take, its page file and the log since the last checkpoint. Past it INSERT, UPDATE, COPY FROM and DDL that makes or changes end with SQLSTATE 53100; SELECT, DELETE, TRUNCATE and DROP still run, and the room comes back with the next checkpoint. No bound unless given. A disk that fills before the bound does the same to every commit: it ends with 53100 and the database is read-only, its reads still answered and **stats** saying **db_read_only**, until the disk has room again, when commits are taken without a restart. A start on a full disk serves what its log holds, read-only.
+
+### `--anonymous`
+
+A connection over the unix socket or loopback signs in by the user name it sends, with no password, as Postgres' trust method lets it in; remote connections still sign in with a password from **--users**. Without **--users** the local sessions are all superusers.
+
+### `--users file`
+
+The accounts, as **socketley sql passwd** *file user* [**--admin**|**--delete**] writes them, the password from stdin: a scrypt hash and the SCRAM fields after it; read again when it changes, so an account added to a running runtime signs in at once, and a file that no longer parses keeps the accounts before it. A client signs in with SCRAM-SHA-256, over TLS with SCRAM-SHA-256-PLUS too; an account without a SCRAM credential only with a cleartext password over TLS, the unix socket or loopback. Ten failed sign-ins from one address in fifteen minutes bar it for the rest of them; a local connection is never barred.
+
+### `--idp runtime --idp-audience clients`
+
+An idp runtime whose access tokens sign clients in, given as the password over TLS or the unix socket, and the clients whose tokens it takes.
+
+### `--rules file`
+
+Rules by statement, a line each, the first that matches winning.
+
+### `--query-timeout duration`
+
+The longest a statement may run, its waits for locks and pages included; the client then gets SQLSTATE 57014. 0, the default, sets no bound.
+
+### `--slow duration`
+
+A statement that takes longer is logged with its fingerprint; 1s unless given, as 250ms or 1s, and 0 for none.
+
+**The console** is the database **socketley** on the same port, for an account **--users** marks admin or a local connection: psql to it and **SHOW SESSIONS**, **STATS**, **STATEMENTS**, **SLOW**, **VERSION** and **CONFIG** answer for the shard the connection reached; **KILL_SESSION** *id* and **RELOAD** act as the verbs below do.
+
+**The rules file** (**--rules**) holds a rule a line, a selection and its actions, the first that matches a statement deciding: **fingerprint** *hex***,** **statement** *"normalized text"***,** **regex** *re***,** **table** *name***,** **kind** **select**|**insert**|**update**|**delete**|**ddl**|**copy**|**other**, **user** *name***,** **db** *name***,** **app** *name***,** **client** *network***;** then **refuse**[**="text"**], **timeout=***duration* and **log=**slow**|**all**|**full**|**none**.** A fingerprint rule takes only **log=** and **timeout=**: a fingerprint is a hash anyone can make two statements share, so what is refused is decided by the text. **profile strict** refuses several statements in one query, COPY to or from a file or a program, pg_read_file, lo_import, lo_export, ALTER SYSTEM, CREATE EXTENSION, DO, LOAD and functions in untrusted languages. **on_hook_error refuse** refuses a statement the script's on_query gave no answer for. A refused statement gets SQLSTATE 42501 and the rule's text, before the database sees it; a prepared statement is judged when it is parsed. The file is read again within a second of a change; one that cannot be read keeps the rules before it, and **stats** says why.
+
+**Lua.** The script of a sql runtime may define **on_query(***q***)**, shown *q*.fingerprint, *q*.text, *q*.normalized, *q*.kind, *q .tables* (a list), *q*.user, *q*.db, *q*.app, *q .client* and *q*.in_tx, and answering nil (pass), false (refuse) or a table of **refuse**, **timeout_ms**, **log** and **per_call**; its answer is kept for the statement's normalized text with the user, the database and the application, unless **per_call** is set. **on_connect(***c***)** (*c*.address, *c*["local"] (a word Lua reserves, so not *c*.local), *c*.tls) may turn a connection away and **on_auth(***user***,** *method***,** *c***)** has the last word on a sign-in. Each runs under the script's **callback_timeout_ms**; one that waits decides from when it answers, and a hook that raises takes **on_hook_error**.
+
+Any runtime's script runs statements in a sql runtime with **socketley.sql.query(**rt, sql [, params] [, options]**)**, answering **{ rows = { ... }, columns = { ... }, count = n, command = SELECT }** or nil, a SQLSTATE and a sentence; a row's values are numbers for the integer and float types (an int8 past 2^53 as its digits in a string), strings for numeric, tables for json and jsonb, and a timestamp as Postgres' **to_json** writes it (2026-01-02T03:04:05+00:00); **socketley.sql.exec**, **socketley.sql.batch(rt**, { {sql, params}, ... }) (one transaction) and **socketley.sql.notify(rt, channel, payload)** alike. The options are **db**, **user**, **timeout_ms** and **max_rows**; a call waits for its answer in a callback that can wait (**on_message**, **on_client_message**, a storage's **on_request**, an mcp tool, a web page) and anywhere else, such as **on_start**, takes a function as its last argument, called with what it would have returned; without a **user** a call runs as the runtime itself, which may do what an admin may, and an answer holds at most 10000 rows and 16 MiB.
+
+Verbs, each answered by every shard together:
+
+### `socketley sql passwd file user [--admin] [--delete]`
+
+A **--users** line written without a daemon, the password from stdin or a terminal: its scrypt hash, which a cleartext password is checked against, and its SCRAM-SHA-256 credential, which psql and the drivers sign in with; the line **socketley mqtt passwd** writes.
+
+### `socketley name query 'statement' [--db database] [--user user] [--json]`
+
+One statement as socketley.sql runs it, printed as a table or as its JSON.
+
+### `socketley name psql [database] [user]`
+
+psql at the runtime's own address: its unix socket's directory when it has one, else its port on loopback.
+
+### `socketley name sessions`
+
+Every connection: its id, user, database, application, state, address, whether it is TLS and its age.
+
+### `socketley name kill-session id`
+
+End the session *id* as **sessions** lists it, with SQLSTATE 57P01.
+
+### `socketley name top [--by time|calls|p99|errors] [n]`
+
+The statements that took the most, by normalized text: calls, time, mean, p99, rows and errors.
+
+### `socketley name slow`
+
+The last hundred statements over **--slow**.
+
+### `socketley name databases`
+
+Each database: the shard that owns it, its sessions, its page file's bytes, the bytes of its pages in the cache and of those not yet written, its WAL's end, its commits and checkpoints, and whether it is ok, read-only (the disk full) or broken.
+
+### `socketley name locks`
+
+Every lock held or waited for, as pg_locks has them: the database, the session as **sessions** numbers it, row, table or advisory, the table, the mode and whether it is granted or waiting.
+
+### `socketley name checkpoint [database]`
+
+Starts a checkpoint of every database, or of the one named; **CHECKPOINT** through **query** waits for it.
+
+The common flags **--bind**, **--shards**, **--tls**, **--cert**, **--key**, **--ca**, **--max-connections**, **--idle-timeout**, **--rate-limit**, **--read-buffer**, **--write-buffer**, **--drain**, **--lua**, **--log**, **--cpus** and **--domain** mean what they mean everywhere. With **--tls** and **--domain** the entrance on 443 passes a ClientHello offering ALPN **postgresql** for that name to the runtime (libpq 17's **sslnegotiation=direct**).
+
+
+---
+
 # Registered types
 
 From the manual page socketley(1).
 
-A runtime type beyond the built-in eighteen is delivered as a manifest plus a worker binary. The manifest is a declarative file, never code. From it, the daemon learns the type's name, its worker executable and the schema of its configuration keys. The behaviour lives in the binary, which the daemon forks and execs exactly as it does its own workers. No third-party code ever runs in the daemon's process.
+A runtime type beyond the built-in nineteen is delivered as a manifest plus a worker binary. The manifest is a declarative file, never code. From it, the daemon learns the type's name, its worker executable and the schema of its configuration keys. The behaviour lives in the binary, which the daemon forks and execs exactly as it does its own workers. No third-party code ever runs in the daemon's process.
 
 The daemon reads manifests at startup. A system daemon reads **/etc/socketley/types/*.toml**, and a development daemon reads **~/.config/socketley/types/*.toml**:
 
@@ -17815,6 +18058,12 @@ A test aid: 0 keeps a storage runtime from making and reading its name indexes, 
 
 Inherited by worker processes, which have no command line of their own.
 
+### `SOCKETLEY_SQL_STATEMENT_HASH`
+
+A test hook: a number other than 0 is the hash of every prepared statement's name on a server, so two statements of different text get the same name **sk_***hash* and the pooler must tell them apart by their text (**sk_***hash***_1**...). Unset or 0 by default.
+
+Inherited by worker processes, which have no command line of their own.
+
 ### `SOCKETLEY_STORAGE_DOC_FAULT`
 
 A test hook that makes a sharded storage runtime drop one phase of a bucket document change. The value is a directory. While a file named *shard***.***phase* (**prepare**, **commit** or **abort**) exists in it, that shard answers the message for that phase as an unreachable sibling would, without acting on it. A test can thus lose a message at each step of the change. Unset by default.
@@ -19334,6 +19583,34 @@ Use it for an embedded engine with daemon monitoring: maximum performance with f
 # Limitations
 
 From the manual page socketley(1).
+
+## sql: no SERIALIZABLE yet
+
+A **sql** database runs READ COMMITTED, its default, and REPEATABLE READ (snapshot isolation) as Postgres runs them. SERIALIZABLE is refused with SQLSTATE 0A000, "SERIALIZABLE is not supported yet; use REPEATABLE READ or READ COMMITTED", in each form a client can ask for it: BEGIN or START TRANSACTION ISOLATION LEVEL SERIALIZABLE, SET TRANSACTION, SET default_transaction_isolation and the startup parameter of that name. It is never run as REPEATABLE READ instead, since that lets write skew through that a client choosing SERIALIZABLE relies on not happening.
+
+Older versions of the rows are kept for the snapshots that still read them, up to a bound; past it the transaction holding the oldest snapshot ends with SQLSTATE 72000 ("snapshot too old"), and its next statement says so. A transaction's own changes are held in memory until its commit, up to 1 GiB; past it the statement ends with SQLSTATE 54000.
+
+## sql: what Postgres 18 does that the runtime does not
+
+The **sql** runtime answers as Postgres 18 answers; where it does not, it refuses with the SQLSTATE named here rather than answering differently.
+
+- Extensions: plpgsql, pgcrypto and uuid-ossp are built in and recorded by CREATE EXTENSION; any other name is refused with 0A000. citext comes later; hstore, bloom, pg_trgm, btree_gist and unaccent are not planned. The uuid-ossp functions answer without CREATE EXTENSION, and DROP EXTENSION plpgsql is refused with 2BP01, since the built-in functions cannot be taken away.
+- INSERT, UPDATE and DELETE go through a view as through Postgres' automatically updatable one, WITH LOCAL and CASCADED CHECK OPTION included; ON CONFLICT on a view is refused with 0A000, and MERGE is a syntax error. When a view over a view sets a column the inner view computes, the refusal (0A000, cannot update column) names the outer view where Postgres names the inner one. pg_get_viewdef gives a view's query on one line, in a form of its own that reads back to the same view, where Postgres prints it over several.
+- Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE KEYS and RETURNING clauses, JSON_ARRAY of a query too; the queries (JSON_QUERY, JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates (JSON_OBJECTAGG, JSON_ARRAYAGG) are a syntax error, and the jsonpath type with its functions (jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators is not there (42704, 42883); the jsonb operators and json_agg do the same work.
+- CREATE FUNCTION and CREATE PROCEDURE, in SQL and PL/pgSQL alike, are a syntax error; a trigger language comes later.
+- DO runs the part of PL/pgSQL that ORMs send: SQL statements, PERFORM, NULL, nested BEGIN ... END and IF ... ELSIF ... ELSE ... END IF; DECLARE, loops, EXECUTE, RAISE and EXCEPTION are refused with 0A000. The system catalogs are read only, so Rails' verify_foreign_keys_for_fixtures, which writes pg_constraint from such a loop, wants **config.active_record.verify_foreign_keys_for_fixtures = false** in its test environment; ALTER TABLE ... DISABLE TRIGGER ALL, which its fixtures use, is there.
+- The range and multirange types (int4range, tstzrange, datemultirange ...) are not there (42704), nor are GIN and GiST indexes (USING gin is 0A000; a btree index serves equality on an array column).
+- A regular expression (~, regexp_replace ...) is matched in linear time, without back-references (\1): one is refused with 2201B.
+- Range and multirange types (int4range, tstzrange ...) and tsvector are not types here: their names are 42704. CREATE TYPE makes enums alone; a composite, range, base or shell type is refused with 0A000. A label's stored value never changes: ADD VALUE BEFORE or AFTER is refused with 0A000 once about sixteen labels have gone between the same two, where Postgres renumbers the type.
+- A domain's NOT NULL and CHECKs hold for its columns and for arrays of it, on every write and in COPY, and for a cast to it (x::d, x::d[]) and a parameter of PREPARE declared with it. A domain over a domain is refused with 0A000, and so is ALTER DOMAIN adding a NOT NULL or CHECK while a table has a column of an array of the domain. Under COPY's ON_ERROR ignore a row whose value fails a domain's CHECK ends the COPY, where Postgres skips it as it skips a NULL for a NOT NULL domain. information_schema has no domains or domain_constraints view (42P01); pg_type and pg_constraint list the domains and their constraints. int[][] names the same type as int[], as in Postgres: an array type does not fix its number of dimensions.
+- Text compares byte by byte (the C collation); a column or an expression takes COLLATE "C", "POSIX" or "default", any other collation is 42704, and CREATE COLLATION is refused with 0A000, since ICU collations, case-insensitive ones among them, come later.
+- A cursor's rows are made at DECLARE, as Postgres' snapshot fixes them, and held in memory, up to 256 MiB per session; past it the DECLARE ends with 54000. DECLARE BINARY is refused with 0A000.
+- Rows a query does not order come in a table's primary-key order, not in Postgres' heap order, and an UPDATE goes through them in that order too: one that moves a unique key onto its neighbour's (SET k = k + 1) can end with 23505 where Postgres, going in its order, gets through, and the other way round.
+- An error raised inside a foreign key's action (a CHECK of the child table, a key out of the child column's range) or by a constraint during COPY has no CONTEXT line naming the statement or the COPY line it came from. A CHECK constraint that reads a system column (tableoid) beside one column of its table is named after that column, <table>_<column>_check, where Postgres, counting the system column, names it <table>_check.
+- A sequence hands out its values from blocks the session keeps, so what pg_get_sequence_data shows is the last value given, not Postgres' cached maximum, and log_cnt is 0; pg_sequences has no last_value column (42703), pg_sequence_parameters is not there (42883), and UNLOGGED SEQUENCE makes an ordinary sequence. OWNED BY a system catalog's column names a relation the runtime does not have (42P01).
+- pg_stat_activity lists the sessions of the shard that answers, which holds every session of its databases; backend_xid, backend_xmin and wait_event are NULL.
+- Postgres' planner proves some subexpressions unneeded before a row is read: a WHERE that folds to NULL or false reads no row at all, and a strict call with a NULL constant argument is NULL. The runtime folds the strict calls, IN lists and NULL constants as Postgres does, and AND, OR, CASE and IN stop at the first part that decides; any other subexpression is computed per row as written, so an error in it (22003, 22012) can end a statement for which Postgres answers no row. A subexpression of constants alone is computed while the statement is planned, as Postgres' eval_const_expressions does, so SELECT 1/0 FROM t ends with 22012 even when t has no rows; a CASE branch after a constant true test and a COALESCE argument after a non-NULL constant are not computed. Postgres does not promise an order of evaluation either.
+- EXPLAIN ANALYZE gives each node's actual time, rows and loops, "Rows Removed by Filter" and the planning and execution times as Postgres 18 prints them; there are no Buffers lines (BUFFERS, WAL, MEMORY, SETTINGS and SERIALIZE are taken and add nothing) and no "Rows Removed by Join Filter".
 
 ## WebSocket and other protocol upgrades
 

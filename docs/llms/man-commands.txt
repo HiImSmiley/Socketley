@@ -1092,6 +1092,10 @@ The same as *db* **restore** *file*.
 
 The same as *db* **query** *collection*.
 
+#### `sql-query sql statement`
+
+The same as *sql* **query** *statement*, with its **--db**, **--user** and **--json**.
+
 #### `mqtt-pub mqtt`
 
 The same as *mqtt* **pub**. Likewise, **mqtt-sub**, **mqtt-sessions**, **mqtt-kick** and **mqtt-retained** are its **sub**, **sessions**, **kick** and **retained**, and **mqtt-passwd** is **mqtt passwd**.

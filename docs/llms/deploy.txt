@@ -99,6 +99,8 @@ Only one runtime can hold 443 on an address, so for several sites the entrance i
 - More in the manual: **Where state lives** (man-files.txt): The two directories above are where a daemon's runtimes live when the daemon serves the default socket.
 - More in the manual: **Daemon Configuration** (man-files.txt): The daemon configuration file is a Lua script that sets a daemon table: daemon = { name = "node1", -- this daemon's name in a cluster cluster = "/shared/dir", -- cluster directory; needs name log_leve
 
+- More in the manual: **sql: no SERIALIZABLE yet** (man-limitations.txt): A sql database runs READ COMMITTED, its default, and REPEATABLE READ (snapshot isolation) as Postgres runs them.
+- More in the manual: **sql: what Postgres 18 does that the runtime does not** (man-limitations.txt): The sql runtime answers as Postgres 18 answers; where it does not, it refuses with the SQLSTATE named here rather than answering differently.
 - More in the manual: **WebSocket and other protocol upgrades** (man-limitations.txt): A proxy in http mode relays a connection that has switched protocols.
 - More in the manual: **The stream and Kafka's ecosystem** (man-limitations.txt): A stream speaks Kafka's protocol and keeps Kafka's files, and leaves out what lives in the JVM: no JMX (its figures are in stats and /metrics ), no broker plugins (an authorizer, a principal builder o
 - More in the manual: **What can stop the event loop** (man-limitations.txt): A process serves its runtimes on one thread: a worker serves its one runtime, and the daemon serves the runtimes that scripts make in it.
