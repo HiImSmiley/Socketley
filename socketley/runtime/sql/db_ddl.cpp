@@ -2825,32 +2825,45 @@ bool ddl::drop(const ast::drop_statement& s)
                 notice(what + " \"" + n.last() + "\" does not exist, skipping");
                 continue;
             }
-            return fail("42P01", what + " \"" + n.last() + "\" does not exist", n.loc);
+            return fail("42P01", what + " \"" + n.last() + "\" does not exist");   // without a place, as in Postgres
         }
         if (r->k != want)
             return fail("42809", "\"" + r->name + "\" is not a " + what, n.loc);
         if (!owner(*r))
             return false;
-        if (want == relation_desc::kind::sequence && !s.cascade)
+        if (want == relation_desc::kind::sequence)
         {
-            // A column's default that calls it depends on it.
+            // A column's default that names it as a regclass depends on it (one through text binds late, as in
+            // Postgres); CASCADE drops the default, an owning column's too.
+            const std::string call = nextval_text(r->schema, r->name);
+            const std::string key = call.substr(8, call.size() - 9);
+            const std::string bare = "'" + quote_identifier(r->name) + "'::regclass";
+            const std::string qualified =
+                "'" + quote_identifier(schema_of(r->schema)) + "." + quote_identifier(r->name) + "'::regclass";
+            // nextval('s') as written reads its literal as regclass too; nextval('s'::text) does not.
+            const std::vector<std::string> forms{key, bare, qualified, "(" + bare.substr(0, bare.size() - 10) + ")",
+                                                 "(" + qualified.substr(0, qualified.size() - 10) + ")"};
+            std::vector<relation_desc> changed;
             for (const auto& t : m_cur->relations())
                 for (const column_desc& c : t->columns)
-                    if (c.default_sql && c.default_sql->find("'" + r->name + "'") != std::string::npos &&
-                        !(r->sequence && r->sequence->owned_by_relation == t->id))
-                        return fail("2BP01", "cannot drop sequence " + r->name + " because other objects depend on it\n"
-                                             "DETAIL:  default value for column " + c.name + " of table " + t->name +
-                                             " depends on sequence " + r->name);
-        }
-        if (want == relation_desc::kind::sequence && r->sequence && r->sequence->owned_by_relation &&
-            m_cur->relation(r->sequence->owned_by_relation))
-        {
-            // The owning column's default goes with an owned sequence.
-            relation_desc t = *m_cur->relation(r->sequence->owned_by_relation);
-            for (column_desc& c : t.columns)
-                if (c.attnum == r->sequence->owned_by_column)
-                    c.default_sql.reset();
-            put(t);
+                    if (!c.dropped && c.default_sql &&
+                        std::any_of(forms.begin(), forms.end(), [&](const std::string& f) {
+                            return c.default_sql->find(f) != std::string::npos;
+                        }))
+                    {
+                        const std::string what = "default value for column " + c.name + " of table " + t->name;
+                        if (!s.cascade)
+                            return fail("2BP01", "cannot drop sequence " + r->name +
+                                                     " because other objects depend on it\nDETAIL:  " + what +
+                                                     " depends on sequence " + r->name +
+                                                     "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
+                        notice("drop cascades to " + what);
+                        if (changed.empty() || changed.back().id != t->id)
+                            changed.push_back(*t);
+                        changed.back().columns[static_cast<size_t>(c.attnum - 1)].default_sql.reset();
+                    }
+            for (const relation_desc& t : changed)
+                put(t);
         }
         const relation_desc copy = *r;
         if (!drop_relation(copy, s.cascade, gone))

@@ -3406,7 +3406,7 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             datum l{}, c{};
             l.i64 = last.value_or(0);
             c.b = called;
-            emit({{l, !last}, {c, !last}, {datum{}, true}});
+            emit({{l, !last}, {c, !last}});
         }
         else if (f == "unnest" || f == "generate_subscripts")
         {

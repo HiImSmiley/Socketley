@@ -2,6 +2,7 @@
 // windows, ORDER BY, DISTINCT, LIMIT, VALUES, set operations, WITH, and the three changes with RETURNING and ON
 // CONFLICT; the rights each relation needs, checked last.
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <set>
 #include <utility>
@@ -2232,10 +2233,69 @@ void conjunct_texts(const ast::expr& e, std::vector<std::string>& out)
     out.push_back(ast::to_sql(e));
 }
 
+void conjuncts(const ast::expr& e, std::vector<const ast::expr*>& out)
+{
+    if (e.kind == ast::expr_kind::and_)
+    {
+        for (const auto& a : static_cast<const ast::bool_expr&>(e).args)
+            conjuncts(*a, out);
+        return;
+    }
+    out.push_back(&e);
+}
+
+// `x op n` with a number n: x's text, the operator and n; false for any other form.
+bool bound_of(const ast::expr& e, std::string& x, std::string& op, double& n)
+{
+    if (e.kind != ast::expr_kind::op)
+        return false;
+    const auto& o = static_cast<const ast::op_expr&>(e);
+    if (!o.left || !o.right || !o.op_schema.parts.empty() ||
+        (o.op != "<" && o.op != "<=" && o.op != ">" && o.op != ">=" && o.op != "="))
+        return false;
+    const ast::expr* r = o.right.get();
+    double sign = 1;
+    if (r->kind == ast::expr_kind::op && static_cast<const ast::op_expr&>(*r).op == "-" &&
+        !static_cast<const ast::op_expr&>(*r).left)
+    {
+        sign = -1;
+        r = static_cast<const ast::op_expr&>(*r).right.get();
+    }
+    if (r->kind != ast::expr_kind::constant)
+        return false;
+    const auto& c = static_cast<const ast::constant&>(*r);
+    if (c.t != ast::constant::type::integer && c.t != ast::constant::type::numeric)
+        return false;
+    char* end = nullptr;
+    n = sign * std::strtod(c.value.c_str(), &end);
+    if (!end || *end)
+        return false;
+    x = ast::to_sql(*o.left);
+    op = o.op;
+    return true;
+}
+
+// Whether `have` (x op1 a) implies `need` (x op2 b), as predicate_implied_by's btree rules over one expression.
+bool bound_implies(const ast::expr& have, const ast::expr& need)
+{
+    std::string hx, ho, nx, no;
+    double a = 0, b = 0;
+    if (!bound_of(have, hx, ho, a) || !bound_of(need, nx, no, b) || hx != nx)
+        return false;
+    const bool lo = no == ">" || no == ">=", hi = no == "<" || no == "<=";
+    if (ho == "=")
+        return no == "=" ? a == b : no == ">" ? a > b : no == ">=" ? a >= b : no == "<" ? a < b : a <= b;
+    if (lo && (ho == ">" || ho == ">="))
+        return a > b || (a == b && (no == ">=" || ho == ">"));
+    if (hi && (ho == "<" || ho == "<="))
+        return a < b || (a == b && (no == "<=" || ho == "<"));
+    return false;
+}
+
 }   // namespace
 
-// A partial index's predicate (its catalog text) implied by a WHERE: each of its conjuncts is one of the WHERE's, the
-// part of Postgres' predicate_implied_by that ON CONFLICT's inference needs.
+// A partial index's predicate (its catalog text) implied by a WHERE: each of its conjuncts is one of the WHERE's or
+// follows from one by a bound (x > 1 gives x > 0), the part of Postgres' predicate_implied_by ON CONFLICT needs.
 bool implies(const ast::expr& where, const std::string& predicate_sql)
 {
     std::vector<ast::statement_ptr> stmts;
@@ -2246,11 +2306,15 @@ bool implies(const ast::expr& where, const std::string& predicate_sql)
     const auto& sel = *static_cast<const ast::select_statement&>(*stmts[0]).select;
     if (sel.targets.size() != 1)
         return false;
-    std::vector<std::string> have, need;
-    conjunct_texts(where, have);
-    conjunct_texts(*sel.targets[0].value, need);
-    return std::all_of(need.begin(), need.end(),
-                       [&](const std::string& n) { return std::find(have.begin(), have.end(), n) != have.end(); });
+    std::vector<const ast::expr*> have, need;
+    conjuncts(where, have);
+    conjuncts(*sel.targets[0].value, need);
+    std::vector<std::string> texts;
+    conjunct_texts(where, texts);
+    return std::all_of(need.begin(), need.end(), [&](const ast::expr* n) {
+        return std::find(texts.begin(), texts.end(), ast::to_sql(*n)) != texts.end() ||
+               std::any_of(have.begin(), have.end(), [&](const ast::expr* h) { return bound_implies(*h, *n); });
+    });
 }
 
 std::string relation_kind_name(const relation_desc& r)

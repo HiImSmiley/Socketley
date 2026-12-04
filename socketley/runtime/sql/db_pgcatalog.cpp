@@ -1778,8 +1778,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                          ty == types::timetz || ty == types::date || ty == types::interval)
                     dtprec = n(ty == types::date ? 0 : tm >= 0 ? tm & 0xffff : 6);
                 const bool identity = c.ident != column_desc::identity::none;
+                // pg_get_expr(adbin, adrelid), as the view defines it, not the text as written.
+                std::optional<std::string> def;
+                if (c.default_sql && !identity)
+                    def = cx.rule ? cx.rule(r, *c.default_sql, false, false) : std::nullopt;
                 out.push_back({t(db), t(schema_name(cat, r->schema)), t(r->name), t(c.name), n(pos),
-                               c.default_sql && !identity ? t(*c.default_sql) : null, t(c.not_null ? "NO" : "YES"),
+                               c.default_sql && !identity ? t(def ? *def : *c.default_sql) : null,
+                               t(c.not_null ? "NO" : "YES"),
                                t(sql_type_name(c.type)), len, octets, prec, radix, scale, dtprec, null, null, t(db),
                                t("pg_catalog"), t(type_name(ty)), t(identity ? "YES" : "NO"),
                                identity ? t(c.ident == column_desc::identity::always ? "ALWAYS" : "BY DEFAULT") : null,

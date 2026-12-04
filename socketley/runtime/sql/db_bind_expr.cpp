@@ -1577,6 +1577,35 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             return false;
         if (!expr(*o.right, sc, p, r))
             return false;
+        // Two whole rows (t.* = excluded.*) compare as Postgres' record_eq: field by field, NULL equal to NULL.
+        const bool ne = o.op == "<>" || o.op == "!=";
+        if (l && l->k == bound::kind::row && r->k == bound::kind::row && (o.op == "=" || ne) &&
+            static_cast<bound::list&>(*l).args.size() == static_cast<bound::list&>(*r).args.size() &&
+            !static_cast<bound::list&>(*l).args.empty())
+        {
+            auto& la = static_cast<bound::list&>(*l).args;
+            auto& ra = static_cast<bound::list&>(*r).args;
+            auto all = make<bound::list>(ne ? bound::kind::or_ : bound::kind::and_);
+            all->type = {types::bool_, -1};
+            all->loc = e.loc;
+            for (size_t i = 0; i < la.size(); ++i)
+            {
+                bound::expr_ptr eq;
+                if (!op("=", std::move(la[i]), std::move(ra[i]), e.loc, eq))
+                    return false;
+                auto& call = static_cast<bound::call&>(*eq);
+                auto x = make<bound::test>(bound::kind::distinct);
+                x->loc = e.loc;
+                x->negated = !ne;
+                x->type = {types::bool_, -1};
+                x->arg = std::move(call.args[0]);
+                x->other = std::move(call.args[1]);
+                x->cmp = call.func;
+                all->args.push_back(std::move(x));
+            }
+            out = std::move(all);
+            return true;
+        }
         return op(o.op, std::move(l), std::move(r), e.loc, out);
     }
     case K::and_:

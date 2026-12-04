@@ -988,8 +988,14 @@ bool db_session::lastval(int64_t& out, db_error& err)
         return false;
     }
     auto cat = catalog_for_statement();
-    if (const relation_desc* r = cat->relation(m_seqs.last_used);
-        r && !sequence_right(*cat, *r, acl::usage | acl::select, err))
+    const relation_desc* r = cat->relation(m_seqs.last_used);
+    // A sequence dropped since leaves it undefined again, as Postgres' lastval finds no relation.
+    if (!r || r->k != relation_desc::kind::sequence)
+    {
+        err = db_error{"55000", "lastval is not yet defined in this session"};
+        return false;
+    }
+    if (!sequence_right(*cat, *r, acl::usage | acl::select, err))
         return false;
     out = m_seqs.last[m_seqs.last_used];
     return true;
@@ -1157,7 +1163,10 @@ std::optional<std::string> db_session::rule_of(const std::shared_ptr<const relat
     rc.tz = bcx.time_zone;
     rc.pretty = pretty;
     rc.domain_value = domain_value;
-    const std::vector<std::string> path = path_as_set();
+    std::vector<std::string> path = path_as_set();
+    // The session's temporary schema is searched first where the path does not name it, so its relations print bare.
+    if (!m_temp_name.empty() && std::find(path.begin(), path.end(), m_temp_name) == path.end())
+        path.insert(path.begin(), m_temp_name);
     rc.search_path = &path;
     rc.reg_out = [&](type_oid t, const std::string& s) { return reg_name(t, s, cat.get(), path); };
     return rule_text(*b, *rel, rc);

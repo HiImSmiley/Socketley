@@ -3387,6 +3387,7 @@ private:
             s->source = select_no_parens();
         if (kw("on") && kw("conflict", 1))
         {
+            const loc_t clause = here();
             m_p += 2;
             s->conflict = std::make_unique<on_conflict>();
             on_conflict& c = *s->conflict;
@@ -3408,7 +3409,8 @@ private:
             {
                 expect("update");
                 if (c.target.empty() && c.constraint.empty())
-                    fail(here(), "ON CONFLICT DO UPDATE requires inference specification or constraint name");
+                    throw failure{clause, "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                                  "42601", "For example, ON CONFLICT (column_name)."};
                 expect("set");
                 c.do_update = true;
                 set_clauses(c.set);

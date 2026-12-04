@@ -242,7 +242,7 @@ void register_catalog(registry& g)
                                                                                     {"option_value", text}};
     add_srf(g, "pg_get_sequence_data", {regclass}, record);
     const_cast<func_info&>(*g.by_name["pg_get_sequence_data"].back()).out_columns = {
-        {"last_value", int8}, {"is_called", bool_}, {"page_lsn", text}};
+        {"last_value", int8}, {"is_called", bool_}};
     add_fn(g, "pg_cancel_backend", {int4}, bool_, f_cancel_backend, true, volatility::volatile_);
     add_fn(g, "pg_terminate_backend", {int4}, bool_, f_terminate_backend, true, volatility::volatile_);
     add_fn(g, "pg_terminate_backend", {int4, int8}, bool_, f_terminate_backend, true, volatility::volatile_);
