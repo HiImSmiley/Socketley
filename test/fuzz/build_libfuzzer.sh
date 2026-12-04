@@ -611,6 +611,8 @@ if want fuzz_http_request || want fuzz_server_ops || want fuzz_client_ops || \
    want fuzz_resp_dispatch || want fuzz_sqldb_wal_ops || want fuzz_sqldb_expr_ops; then
 SDK_OBJ="$OUT/sdk-obj"
 mkdir -p "$SDK_OBJ"
+# What a build cut off mid-compile left under its temporary names.
+rm -f "$SDK_OBJ"/*.tmp.*
 
 SDK_INC=(-I"$ROOT" -I"$ROOT/socketley" -I"$ROOT/sdk/include/linux" -I"$ROOT/test/fuzz"
          -isystem "$ROOT/thirdparty/sol2" -isystem "$ROOT/thirdparty/luajit")
@@ -658,27 +660,50 @@ else
     else
         echo "  runtime targets: ${#SDK_SRCS[@]} SDK sources"
         sdk_objs=()
-        sdk_fail=0
+        sdk_stale=()
         for src in "${SDK_SRCS[@]}"; do
             obj="$SDK_OBJ/$(echo "${src#"$ROOT/"}" | tr '/' '_').o"
             sdk_objs+=("$obj")
-            if sdk_object_current "$obj" "$src"; then
-                continue
-            fi
+            sdk_object_current "$obj" "$src" || sdk_stale+=("$src")
+        done
+        # In parallel, JOBS at once: each object and its record land under a name of their own and are moved into
+        # place whole, so a build cut off midway never leaves half an object behind.
+        sdk_compile() {
+            local src=$1 obj=$2 tmp="$2.tmp.$BASHPID"
             # -MD rather than -MMD, because the record has to name every header
             # the compiler opened and a bump to sol2 or luajit changes the
             # layout just as surely as one of ours.
-            if ! "$CLANG" -std=c++23 -g -O1 \
+            if "$CLANG" -std=c++23 -g -O1 \
                     -fsanitize=fuzzer-no-link,address,undefined \
                     -fno-sanitize-recover=all -fno-omit-frame-pointer \
-                    -MD -MF "${obj%.o}.d" \
+                    -MD -MF "$tmp.d" \
                     "${SDK_DEF[@]}" "${SDK_INC[@]}" \
-                    -c "$src" -o "$obj" 2>"$probe/sdk.err"; then
-                echo "  FAILED (SDK): ${src#"$ROOT/"}"
-                sed 's/^/    /' "$probe/sdk.err" | head -20
-                sdk_fail=1
-                break
+                    -c "$src" -o "$tmp" 2>"$tmp.err" &&
+               mv "$tmp.d" "${obj%.o}.d" && mv "$tmp" "$obj"; then
+                rm -f "$tmp.err"
+                return 0
             fi
+            echo "  FAILED (SDK): ${src#"$ROOT/"}"
+            sed 's/^/    /' "$tmp.err" | head -20
+            rm -f "$tmp" "$tmp.d" "$tmp.err"
+            return 1
+        }
+        JOBS="${JOBS:-$(nproc)}"
+        echo "  runtime targets: ${#sdk_stale[@]} to compile, $JOBS at once"
+        sdk_fail=0
+        running=0
+        for src in "${sdk_stale[@]}"; do
+            if [ "$running" -ge "$JOBS" ]; then
+                wait -n || sdk_fail=1
+                running=$((running - 1))
+            fi
+            [ "$sdk_fail" -eq 0 ] || break
+            sdk_compile "$src" "$SDK_OBJ/$(echo "${src#"$ROOT/"}" | tr '/' '_').o" &
+            running=$((running + 1))
+        done
+        while [ "$running" -gt 0 ]; do
+            wait -n || sdk_fail=1
+            running=$((running - 1))
         done
 
         if [ "$sdk_fail" -ne 0 ]; then
