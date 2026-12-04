@@ -111,6 +111,7 @@ bool compiler::constant(const bound::constant& c, reg& out)
             fail(e.sqlstate.empty() ? "22P02" : e.sqlstate, e.message, typmod_only ? 0 : c.loc);
             m_err.detail = e.detail;
             m_err.hint = e.hint;
+            m_err.context = e.context;
             return false;
         }
         if (reads_now(t, c.text))

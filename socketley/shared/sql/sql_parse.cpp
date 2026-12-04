@@ -37,6 +37,7 @@ struct failure
     std::string message;
     const char* sqlstate;
     std::string hint{};
+    std::string detail{};
 };
 
 // A token as the parser reads it: adjacent string pieces and a UESCAPE joined into one, its text decoded.
@@ -556,6 +557,7 @@ private:
                 m_bad_msg = std::move(why);
                 m_bad_state = state;
                 m_bad_hint = std::move(m_pending_hint);
+                m_bad_detail = std::move(m_pending_detail);
                 return;
             }
         }
@@ -740,6 +742,14 @@ private:
             break;
         case 'u':
         {
+            if (!m_o.standard_strings)
+            {
+                state = "0A000";
+                m_pending_detail = "String constants with Unicode escapes cannot be used when \"standard_conforming_strings\" is off.";
+                p.err = r.off;
+                p.err_len = 0;
+                return why = "unsafe use of string constant with Unicode escapes", false;
+            }
             const char e = uescape(raw, i, p, why);
             size_t at = 0;
             if (!e)
@@ -781,10 +791,10 @@ private:
                 throw failure{npos, m_bad_msg, m_bad_state};
             // Escapes inside a string are reported at the escape, with no token quoted, as Postgres reports them.
             if (b.err && !b.err_len)
-                throw failure{b.err, m_bad_msg, m_bad_state, m_bad_hint};
+                throw failure{b.err, m_bad_msg, m_bad_state, m_bad_hint, m_bad_detail};
             const uint32_t off = b.err ? b.err : b.off, len = b.err ? b.err_len : b.len;
             throw failure{off, m_bad_msg + " at or near \"" + std::string(m_t.substr(off, len)) + "\"", m_bad_state,
-                          m_bad_hint};
+                          m_bad_hint, m_bad_detail};
         }
         if (i >= m_k.size())
         {
@@ -6371,6 +6381,7 @@ private:
     std::string m_bad_msg;
     const char* m_bad_state = "42601";
     std::string m_bad_hint, m_pending_hint;   // a lexer error's hint, and the one its token is being read with
+    std::string m_bad_detail, m_pending_detail;
     size_t m_open = npos;
     int m_depth = 0;
     int m_nest = 0;
@@ -6438,6 +6449,7 @@ bool parse(std::string_view text, std::vector<statement_ptr>& out, parse_error& 
         err.sqlstate = f.sqlstate;
         err.message = f.message;
         err.hint = f.hint;
+        err.detail = f.detail;
         err.position = f.off == npos ? 0 : char_position(text, f.off);
         return false;
     }

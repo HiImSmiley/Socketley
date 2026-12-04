@@ -1026,6 +1026,7 @@ struct parse_error
     std::string message;   // "syntax error at or near \"FROM\"", "syntax error at end of input", ...
     uint32_t position{0};  // the character (not byte) where it was found, from 1, as Postgres' error position
     std::string hint;      // the HINT Postgres gives with it, if any
+    std::string detail;
     // An identifier past 63 bytes, cut as Postgres' scanner cuts it: each with the name it became (NOTICE 42622).
     std::vector<std::pair<std::string, std::string>> truncated;
     // The scanner's WARNINGs (22P06, a backslash in '' with standard_conforming_strings off), each at its literal.

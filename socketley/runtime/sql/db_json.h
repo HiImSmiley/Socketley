@@ -14,8 +14,17 @@ namespace socketley::sql::db::jsonb
 
 // The text of a json or jsonb value read back; false for text that is not JSON.
 bool read(std::string_view text, json::jvalue& out);
+// What Postgres' JSON parser makes of text: valid, a syntax error (22P02), \u0000 for jsonb (22P05), or nesting
+// past max_json_depth.
+enum class json_check { valid, invalid, untranslatable, too_deep };
+inline constexpr int max_json_depth = 6400;
+// The check as json_in (`binary` false: escapes kept as written) or jsonb_in runs it, with the DETAIL and CONTEXT
+// ("JSON data, line 1: ...") of a refusal.
+json_check check(std::string_view text, bool binary, std::string& detail, std::string& context);
 // The canonical jsonb text of a value.
 void write(const json::jvalue& v, std::string& out);
+// The same for jsonb_in, false for a number past numeric's range, which jsonb converts and Postgres refuses.
+bool write_input(const json::jvalue& v, std::string& out);
 // The same with each number written without trailing zeros, which equal values share (for hashing).
 void write_normal(const json::jvalue& v, std::string& out);
 // to_json's text: no blanks, `[1,2]` and `{"a":1}`, as array_to_json and row_to_json write them.

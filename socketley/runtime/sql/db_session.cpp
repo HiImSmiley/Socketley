@@ -1928,6 +1928,7 @@ bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>
         err.sqlstate = pe.sqlstate.empty() ? "42601" : pe.sqlstate;
         err.message = pe.message;
         err.hint = pe.hint;
+        err.detail = pe.detail;
         err.position = pe.position;
         return false;
     }
@@ -4179,7 +4180,7 @@ bool db_session::plan_prepared(prepared& p, pg::sql_error& err)
     po.fold_error = &p.fold_error;
     if (!make_plan(*p.q, po, *p.p, pe))
     {
-        err = pg::sql_error{pe.sqlstate, pe.message, pe.detail, pe.hint, pe.position};
+        err = pg::sql_error{pe.sqlstate, pe.message, pe.detail, pe.hint, pe.position, pe.context};
         return false;
     }
     p.made_at = cat;

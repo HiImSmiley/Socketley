@@ -4028,6 +4028,183 @@ b'\'')' \
     'RESET standard_conforming_strings' \
     'SELECT '\''r\tx'\'''
 
+probe pr_jse "$(cat <<'WANT'
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT 'true false'::json
+               ^
+DETAIL:  Expected end of input, but found "false".
+CONTEXT:  JSON data, line 1: true false
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '[1,2,3x]'::jsonb
+               ^
+DETAIL:  Token "3x" is invalid.
+CONTEXT:  JSON data, line 1: [1,2,3x...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '{"a":1,}'::json
+               ^
+DETAIL:  Expected string, but found "}".
+CONTEXT:  JSON data, line 1: {"a":1,}
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '{"a" 1}'::jsonb
+               ^
+DETAIL:  Expected ":", but found "1".
+CONTEXT:  JSON data, line 1: {"a" 1...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '{1:2}'::json
+               ^
+DETAIL:  Expected string or "}", but found "1".
+CONTEXT:  JSON data, line 1: {1...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '[1,]'::jsonb
+               ^
+DETAIL:  Expected JSON value, but found "]".
+CONTEXT:  JSON data, line 1: [1,]
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '["abc'::json
+               ^
+DETAIL:  Token ""abc" is invalid.
+CONTEXT:  JSON data, line 1: ["abc
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '"\v"'::jsonb
+               ^
+DETAIL:  Escape sequence "\v" is invalid.
+CONTEXT:  JSON data, line 1: "\v...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '"\u00zz"'::json
+               ^
+DETAIL:  "\u" must be followed by four hexadecimal digits.
+CONTEXT:  JSON data, line 1: "\u00z...
+      json      
+----------------
+ "\ud83d\ud83d"
+(1 row)
+
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '"\ud83d\ud83d"'::jsonb
+               ^
+DETAIL:  Unicode high surrogate must not follow a high surrogate.
+CONTEXT:  JSON data, line 1: "\ud83d\ud83d...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '"\ud83d"'::jsonb
+               ^
+DETAIL:  Unicode low surrogate must follow a high surrogate.
+CONTEXT:  JSON data, line 1: "\ud83d"
+   json   
+----------
+ "\u0000"
+(1 row)
+
+ERROR:  unsupported Unicode escape sequence
+LINE 1: SELECT '"\u0000"'::jsonb
+               ^
+DETAIL:  \u0000 cannot be converted to text.
+CONTEXT:  JSON data, line 1: "\u0000...
+ jsonb 
+-------
+ "😀"
+(1 row)
+
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '{"a":true,"b":nul}'::jsonb
+               ^
+DETAIL:  Token "nul" is invalid.
+CONTEXT:  JSON data, line 1: {"a":true,"b":nul...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '   '::json
+               ^
+DETAIL:  The input string ended unexpectedly.
+CONTEXT:  JSON data, line 1:    
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT E'{\n"a":1,\n"b" 2}'::jsonb
+               ^
+DETAIL:  Expected ":", but found "2".
+CONTEXT:  JSON data, line 3: "b" 2...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT '{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa...
+               ^
+DETAIL:  Token "x" is invalid.
+CONTEXT:  JSON data, line 1: ...aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":1,"b":x...
+ERROR:  invalid input syntax for type json
+LINE 1: SELECT E'"a\tb"'::json
+               ^
+DETAIL:  Character with value 0x09 must be escaped.
+CONTEXT:  JSON data, line 1: "a...
+ pg_input_is_valid | pg_input_is_valid 
+-------------------+-------------------
+ f                 | t
+(1 row)
+
+              message               |             detail              | hint | sql_error_code 
+------------------------------------+---------------------------------+------+----------------
+ invalid input syntax for type json | Expected string, but found "}". |      | 22P02
+(1 row)
+
+ERROR:  value overflows numeric format
+LINE 1: SELECT '{"a":1e1000000}'::jsonb
+               ^
+   json    
+-----------
+ 1e1000000
+(1 row)
+
+            message             | detail | hint | sql_error_code 
+--------------------------------+--------+------+----------------
+ value overflows numeric format |        |      | 22003
+(1 row)
+WANT
+)" \
+    'SELECT '\''true false'\''::json' \
+    'SELECT '\''[1,2,3x]'\''::jsonb' \
+    'SELECT '\''{"a":1,}'\''::json' \
+    'SELECT '\''{"a" 1}'\''::jsonb' \
+    'SELECT '\''{1:2}'\''::json' \
+    'SELECT '\''[1,]'\''::jsonb' \
+    'SELECT '\''["abc'\''::json' \
+    'SELECT '\''"\v"'\''::jsonb' \
+    'SELECT '\''"\u00zz"'\''::json' \
+    'SELECT '\''"\ud83d\ud83d"'\''::json' \
+    'SELECT '\''"\ud83d\ud83d"'\''::jsonb' \
+    'SELECT '\''"\ud83d"'\''::jsonb' \
+    'SELECT '\''"\u0000"'\''::json' \
+    'SELECT '\''"\u0000"'\''::jsonb' \
+    'SELECT '\''"😀"'\''::jsonb' \
+    'SELECT '\''{"a":true,"b":nul}'\''::jsonb' \
+    'SELECT '\''   '\''::json' \
+    'SELECT E'\''{\n"a":1,\n"b" 2}'\''::jsonb' \
+    'SELECT '\''{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":1,"b":x}'\''::json' \
+    'SELECT E'\''"a\tb"'\''::json' \
+    'SELECT pg_input_is_valid('\''{"a":1,}'\'', '\''json'\''), pg_input_is_valid('\''[1]'\'', '\''jsonb'\'')' \
+    'SELECT * FROM pg_input_error_info('\''{"a":1,}'\'', '\''jsonb'\'')' \
+    'SELECT '\''{"a":1e1000000}'\''::jsonb' \
+    'SELECT '\''1e1000000'\''::json' \
+    'SELECT * FROM pg_input_error_info('\''{"a":1e1000000}'\'', '\''jsonb'\'')'
+probe pr_scs2 "$(cat <<'WANT'
+ERROR:  unsafe use of string constant with Unicode escapes
+LINE 1: SELECT U&'d\0061t'
+               ^
+DETAIL:  String constants with Unicode escapes cannot be used when "standard_conforming_strings" is off.
+ dat 
+-----
+   1
+(1 row)
+
+ERROR:  unsafe use of string constant with Unicode escapes
+LINE 1: SELECT 'x', U&'d!0061t' UESCAPE '!'
+                    ^
+DETAIL:  String constants with Unicode escapes cannot be used when "standard_conforming_strings" is off.
+ ?column? 
+----------
+ dat
+(1 row)
+WANT
+)" \
+    'SET standard_conforming_strings = off' \
+    'SELECT U&'\''d\0061t'\''' \
+    'SELECT 1 AS U&"d\0061t"' \
+    'SELECT '\''x'\'', U&'\''d!0061t'\'' UESCAPE '\''!'\''' \
+    'RESET standard_conforming_strings' \
+    'SELECT U&'\''d\0061t'\'''
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

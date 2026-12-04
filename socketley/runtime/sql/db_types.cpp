@@ -387,16 +387,46 @@ bad:
 
 bool parse_json(std::string_view s, bool binary, std::string& out, db_error& e)
 {
+    // Postgres' refusal, jsonb's too, says json; json is checked by its rules alone, jsonb also where an escape
+    // could be one its reader keeps.
+    const auto refused = [&] {
+        std::string detail, context;
+        switch (jsonb::check(s, binary, detail, context))
+        {
+        case jsonb::json_check::valid: e = err("22P02", "invalid input syntax for type json"); break;
+        case jsonb::json_check::invalid: e = db_error{"22P02", "invalid input syntax for type json", detail}; break;
+        case jsonb::json_check::untranslatable: e = db_error{"22P05", "unsupported Unicode escape sequence", detail}; break;
+        case jsonb::json_check::too_deep:
+            e = err("54001", "stack depth limit exceeded");
+            e.hint = "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the "
+                     "platform's stack depth limit is adequate.";
+            return false;
+        }
+        e.context = context;
+        return false;
+    };
+    if (!binary)
+    {
+        std::string detail, context;
+        if (jsonb::check(s, false, detail, context) != jsonb::json_check::valid)
+            return refused();
+        out.assign(s);
+        return true;
+    }
+    if (s.find("\\u") != std::string_view::npos)
+    {
+        std::string detail, context;
+        if (jsonb::check(s, true, detail, context) != jsonb::json_check::valid)
+            return refused();
+    }
     json::jvalue v;
     if (!jsonb::read(s, v))
+        return refused();
+    if (!jsonb::write_input(v, out))
     {
-        e = err("22P02", std::string("invalid input syntax for type ") + (binary ? "jsonb" : "json"));
+        e = err("22003", "value overflows numeric format");
         return false;
     }
-    if (!binary)
-        out.assign(s);
-    else
-        jsonb::write(v, out);
     return true;
 }
 
