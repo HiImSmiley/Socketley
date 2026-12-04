@@ -534,7 +534,7 @@ want fuzz_sieve_budget && build fuzz_sieve_budget "$ROOT/test/fuzz/fuzz_sieve_bu
     "$ROOT/socketley/runtime/mail/mail_mime.cpp" "$ROOT/socketley/runtime/mail/mail_html.cpp" "$ROOT/socketley/runtime/mail/smtp_session.cpp" \
     "$ROOT/socketley/shared/util/base64.cpp" -lssl -lcrypto
 want fuzz_fastcgi && build fuzz_fastcgi "$ROOT/test/fuzz/fuzz_fastcgi.cpp" "$ROOT/socketley/shared/http/fastcgi.cpp"
-want fuzz_lua_json && build fuzz_lua_json "$ROOT/test/fuzz/fuzz_lua_json.cpp" -std=c++23 \
+want fuzz_lua_json && build fuzz_lua_json "$ROOT/test/fuzz/fuzz_lua_json.cpp" -std=c++23 -DSOL_NO_LUA_HPP=1 \
     -isystem "$ROOT/thirdparty/sol2" -isystem "$ROOT/thirdparty/luajit" -L"$ROOT/thirdparty/luajit" -lluajit -ldl
 want fuzz_mail_sessions && build fuzz_mail_sessions "$ROOT/test/fuzz/fuzz_mail_sessions.cpp" \
     "$ROOT/socketley/runtime/mail/imap_session.cpp" "$ROOT/socketley/runtime/mail/jmap_session.cpp" \
@@ -617,7 +617,8 @@ rm -f "$SDK_OBJ"/*.tmp.*
 
 SDK_INC=(-I"$ROOT" -I"$ROOT/socketley" -I"$ROOT/sdk/include/linux" -I"$ROOT/test/fuzz"
          -isystem "$ROOT/thirdparty/sol2" -isystem "$ROOT/thirdparty/luajit")
-SDK_DEF=(-DSOCKETLEY_LINUX -DDEBUG -DSOCKETLEY_INVARIANTS)
+# premake's SOL_NO_LUA_HPP: sol2 includes luajit's headers itself, not a <lua.hpp> the system's Lua may provide.
+SDK_DEF=(-DSOCKETLEY_LINUX -DDEBUG -DSOCKETLEY_INVARIANTS -DSOL_NO_LUA_HPP=1)
 
 # The cache is keyed on mtime, which says nothing about flags, so the flag set
 # is recorded next to the objects and a change to it empties the cache.
