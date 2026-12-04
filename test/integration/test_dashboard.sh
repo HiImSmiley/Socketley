@@ -21,6 +21,8 @@
 #                its stderr still gets them, and a reader asks for what is new
 #   stream P3    a stream's Tier, Mirrors, Share groups and Nodes panels run
 #                its tier, mirror, share-groups and nodes verbs, the CLI's text
+#   sql          a sql runtime's Sessions, Databases and Locks tabs run its sessions, databases and locks verbs
+#                and get each one's header; its Checkpoint button runs checkpoint
 #   domains      the entrance's routes, a certificate's names and days, a zone
 #                read, edited (served at once), refused when it does not parse
 #                or is no dns runtime's, and only from the page
@@ -307,6 +309,15 @@ expect "and lists the rule" "$(run '{"args":["verb","dres","block"]}' | j "'deny
 expect "a resolver's refusal comes back with its words" "$(run '{"args":["verb","dres","frobnicate"]}' | j "d['code'] != 0 and 'no verb' in d['out']")" True
 has "the page has the Resolver dialog" "$(curl -s "$U/")" "async function resolverDlg("
 run '{"args":["remove","dres"]}' >/dev/null
+# A sql runtime's tabs -- Sessions, Databases, Locks, its Checkpoint button -- run `verb <name> ...` as the page does.
+run "{\"args\":[\"create\",\"sql\",\"dsql\",\"-p\",\"$((P+10))\",\"--anonymous\",\"--dir\",\"$T/dsql\",\"--fsync\",\"never\",\"-s\"]}" >/dev/null
+for _ in $(seq 1 50); do [ "$(run '{"args":["verb","dsql","databases"]}' | j "d['code']")" = 0 ] && break; sleep 0.2; done
+expect "the page's Databases tab lists postgres under its header" "$(run '{"args":["verb","dsql","databases"]}' | j "[l.split('\t')[0] for l in d['out'].splitlines()][0] + ' ' + str([l.split('\t')[0] for l in d['out'].splitlines()[1:]].count('postgres'))")" "database 1"
+expect "its Sessions tab answers under a header" "$(run '{"args":["verb","dsql","sessions"]}' | j "d['code'] == 0 and len(d['out'].splitlines()) >= 1")" True
+expect "its Locks tab answers under a header" "$(run '{"args":["verb","dsql","locks"]}' | j "d['code'] == 0 and len(d['out'].splitlines()) >= 1")" True
+expect "its Checkpoint button runs one" "$(run '{"args":["verb","dsql","checkpoint","postgres"]}' | j "d['code']")" 0
+has "the page has the sql tabs" "$(curl -s "$U/")" "async Databases()"
+run '{"args":["remove","dsql"]}' >/dev/null
 # A stream's P3 panels -- Tier, Mirrors, Share groups, Nodes -- each show one verb's text, read only, through
 # `stream <name> <verb>`: the page names the verb, and what the page's command answers is the CLI's text.
 run "{\"args\":[\"create\",\"stream\",\"dstr\",\"-p\",\"$((P+8))\",\"--anonymous\",\"-s\"]}" >/dev/null
