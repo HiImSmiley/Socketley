@@ -70,6 +70,16 @@ void numeric::nbase_digits(int& weight, std::vector<int>& digits) const
         digits.pop_back();
 }
 
+size_t numeric::varlena_size() const
+{
+    int weight = 0;
+    std::vector<int> digits;
+    nbase_digits(weight, digits);
+    // NUMERIC_CAN_BE_SHORT: a 2-byte header for a display scale to 63 and a weight within -64..63.
+    const bool short_form = m_scale <= 63 && weight <= 63 && weight >= -64;
+    return 4 + (short_form ? 2 : 4) + 2 * digits.size();
+}
+
 numeric numeric::sqrt_at(const numeric& x, int32_t scale)
 {
     // The integer square root of x 10^(2 (scale + 1)) by Newton's method from above, then the last digit rounded.

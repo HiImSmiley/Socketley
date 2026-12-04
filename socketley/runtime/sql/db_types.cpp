@@ -73,6 +73,7 @@ const type_info builtin[] = {
     {types::cidr, "cidr", C::network, false, phys::bytes, 0, types::cidr_array, -1},
     {types::money, "money", C::numeric, false, phys::int64, 0, types::money_array, 8},
     {types::pg_lsn, "pg_lsn", C::user, false, phys::int64, 0, types::pg_lsn_array, 8},
+    {types::jsonpath, "jsonpath", C::user, false, phys::bytes, 0, types::jsonpath_array, -1},
     {types::macaddr, "macaddr", C::user, false, phys::bytes, 0, types::macaddr_array, 6},
     {types::macaddr8, "macaddr8", C::user, false, phys::bytes, 0, types::macaddr8_array, 8},
     {types::bit, "bit", C::bitstring, false, phys::bytes, 0, types::bit_array, -1},
@@ -125,6 +126,7 @@ const type_info builtin[] = {
     {types::cidr_array, "_cidr", C::array, false, phys::bytes, types::cidr, 0, -1},
     {types::money_array, "_money", C::array, false, phys::bytes, types::money, 0, -1},
     {types::pg_lsn_array, "_pg_lsn", C::array, false, phys::bytes, types::pg_lsn, 0, -1},
+    {types::jsonpath_array, "_jsonpath", C::array, false, phys::bytes, types::jsonpath, 0, -1},
     {types::macaddr_array, "_macaddr", C::array, false, phys::bytes, types::macaddr, 0, -1},
     {types::macaddr8_array, "_macaddr8", C::array, false, phys::bytes, types::macaddr8, 0, -1},
     {types::bit_array, "_bit", C::array, false, phys::bytes, types::bit, 0, -1},
@@ -1544,6 +1546,13 @@ static bool record_from_text(const composite_shape& sh, std::string_view text, a
     return true;
 }
 
+namespace
+{
+text_input g_jsonpath_input = nullptr;
+}
+
+void set_jsonpath_input(text_input f) { g_jsonpath_input = f; }
+
 bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz)
 {
     return from_text(t, text, a, out, e, tz, false);
@@ -1817,6 +1826,19 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
             return false;
         }
         out.s = a.own(encode_inet(v));
+        return true;
+    }
+    case types::jsonpath:
+    {
+        std::string p;
+        if (!g_jsonpath_input)
+        {
+            e = err("0A000", "jsonpath is not available here");
+            return false;
+        }
+        if (!g_jsonpath_input(text, p, e))
+            return false;
+        out.s = a.own(std::move(p));
         return true;
     }
     case types::json:

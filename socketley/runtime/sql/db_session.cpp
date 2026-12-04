@@ -893,6 +893,7 @@ pg::sql_error db_session::to_pg(const db_error& e)
     out.hint = e.hint;
     out.position = e.position;
     out.context = e.context;
+    out.warning = e.warning;
     return out;
 }
 

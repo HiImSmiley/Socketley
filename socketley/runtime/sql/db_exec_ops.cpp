@@ -14,6 +14,7 @@
 #include "db_exec_internal.h"
 #include "db_funcs_registry.h"
 #include "db_json.h"
+#include "db_jsonpath.h"
 #include "db_keys.h"
 #include "db_pg_keywords.h"
 
@@ -3906,6 +3907,39 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                         out.cols[vcols].set_null(r, false);
                     }
                 }
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        }
+        else if (f.starts_with("jsonb_path_query"))
+        {
+            jsonpath::run_options o;
+            o.throw_errors = !(args.size() > 3 && args[3].b);
+            o.use_tz = f.ends_with("_tz");
+            o.tz = e.cx.tz;
+            o.now_us = e.cx.xact_ts;
+            if (e.cx.host)
+            {
+                session_host* h = e.cx.host;
+                o.notice = [h](const db_error& w) { h->notice(w); };
+            }
+            const std::string_view vars = args.size() > 2 ? args[2].s.view() : std::string_view("{}");
+            std::vector<std::string> found;
+            db_error pe;
+            jsonpath::run(args[1].s.view(), args[0].s.view(), &vars, o, &found, pe);
+            if (pe)
+            {
+                e.fail(pe);
+                SQL_FAIL();
+            }
+            for (std::string& s : found)
+            {
+                datum d{};
+                d.s = out.values.own(std::move(s));
+                emit({{d, false}});
                 if (out.rows == batch_rows)
                 {
                     co_yield &out;

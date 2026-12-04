@@ -4517,6 +4517,114 @@ WANT
     'alter type wd drop attribute ss;' \
     'select * from tout;'
 
+# jsonpath: its text form, the @? and @@ operators, jsonb_path_* with vars and silent, keyvalue ids, datetime, errors.
+probe pr_jsonpath "$(cat <<'WANT'
+                     jsonpath                      |              jsonpath              
+---------------------------------------------------+------------------------------------
+ $."a"[*]?(@ > $"x" && @ like_regex "^1" flag "i") | strict $."x"[1 to last].keyvalue()
+(1 row)
+
+ e | m | s 
+---+---+---
+ t | t | 
+(1 row)
+
+ jsonb_path_query 
+------------------
+ 12
+ 3
+(2 rows)
+
+                              jsonb_path_query_array                              
+----------------------------------------------------------------------------------
+ [{"id": 16, "key": "b", "value": 1}, {"id": 16, "key": "c", "value": [2, true]}]
+(1 row)
+
+   jsonb_path_query_first    
+-----------------------------
+ "2017-03-10T12:34:56+05:20"
+(1 row)
+
+ERROR:  argument "a" of jsonpath item method .double() is invalid for type double precision
+ jsonb_path_query 
+------------------
+ 1
+(1 row)
+
+ERROR:  single boolean result is expected
+ jsonb_path_match | jsonb_path_exists 
+------------------+-------------------
+ f                | 
+(1 row)
+
+ERROR:  cannot convert value from time to timetz without time zone usage
+HINT:  Use *_tz() function for time zone support.
+ERROR:  jsonpath item method .timestamp_tz() can only be applied to a string
+      jsonb_path_query       
+-----------------------------
+ "2017-03-10T12:34:00+03:00"
+(1 row)
+
+WARNING:  TIME(8) precision reduced to maximum allowed, 6
+ jsonb_path_query  
+-------------------
+ "12:34:56.123456"
+(1 row)
+
+ jsonb_path_query 
+------------------
+ 6
+(1 row)
+
+ERROR:  LAST is allowed only in array subscripts
+LINE 1: select 'last'::jsonpath;
+               ^
+     jsonpath      | jsonpath 
+-------------------+----------
+ $?(@."a" < -0.01) | $[0.5]
+(1 row)
+
+ERROR:  syntax error at end of jsonpath input
+LINE 1: select '$ ? (@.a == 1'::jsonpath;
+               ^
+ jsonb_path_query 
+------------------
+ 1
+ 22
+(2 rows)
+
+ jsonb_path_query | to_jsonb 
+------------------+----------
+ "\b\f"           | "\b\f"
+(1 row)
+
+ERROR:  could not find jsonpath variable "x"
+ERROR:  "vars" argument is not an object
+DETAIL:  Jsonpath parameters should be encoded as key-value pairs of "vars" object.
+WANT
+)" \
+    'select '\''$.a[*] ? (@ > $x && @ like_regex "^1" flag "i")'\''::jsonpath, '\''strict $.x[1 to last].keyvalue()'\''::jsonpath;' \
+    'select '\''{"a":[1,12,3]}'\''::jsonb @? '\''$.a[*] ? (@ > 2)'\'' as e, '\''{"a":[1,12,3]}'\''::jsonb @@ '\''$.a[0] == 1'\'' as m, '\''1'\''::jsonb @? '\''strict $.a'\'' as s;' \
+    'select jsonb_path_query('\''{"a":[1,12,3,"x"]}'\'', '\''$.a[*] ? (@ >= $min)'\'', '\''{"min": 3}'\'');' \
+    'select jsonb_path_query_array('\''{"a":{"b":1,"c":[2,true]}}'\'', '\''$.a.keyvalue()'\'');' \
+    'select jsonb_path_query_first('\''[{"t":"2017-03-10 12:34:56+05:20"}]'\'', '\''$[0].t.datetime()'\'');' \
+    'select jsonb_path_query('\''[1, "a", null]'\'', '\''strict $[*].double()'\'');' \
+    'select jsonb_path_query('\''[1, "a", null]'\'', '\''strict $[*].double()'\'', silent => true);' \
+    'select jsonb_path_match('\''{"a":1}'\'', '\''$.a'\'');' \
+    'select jsonb_path_match('\''{"a":1}'\'', '\''exists($.b)'\''), jsonb_path_exists('\''{"a":1}'\'', '\''strict $.b'\'', '\''{}'\'', true);' \
+    'select jsonb_path_query('\''"12:34:56"'\'', '\''$.time_tz()'\'');' \
+    'select jsonb_path_query_tz('\''"2017-03-10 12:34:56"'\'', '\''$.datetime().timestamp_tz()'\'');' \
+    'select jsonb_path_query('\''"10-03-2017 12:34 MSK"'\'', '\''$.datetime("dd-mm-yyyy HH24:MI TZ")'\'');' \
+    'select jsonb_path_query('\''"12:34:56.123456"'\'', '\''$.time(8)'\'');' \
+    'select jsonb_path_query('\''{"x":[1,2,3]}'\'', '\''lax $.x.size() + $.x[last]'\'');' \
+    'select '\''last'\''::jsonpath;' \
+    'select '\''$ ? (@.a < -.1e-1)'\''::jsonpath, '\''$[.5]'\''::jsonpath;' \
+    'select '\''$ ? (@.a == 1'\''::jsonpath;' \
+    'select jsonb_path_query('\''[1.5, "2.25e1"]'\'', '\''$[*].number().floor()'\'');' \
+    'select jsonb_path_query('\''{"a":"\b\f"}'\'', '\''$.a'\''), to_jsonb(E'\''\b\f'\''::text);' \
+    'select '\''{}'\''::jsonb @? '\''$x'\'';' \
+    'select jsonb_path_query('\''{}'\'', '\''$'\'', '\''[1]'\'');'
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

@@ -21,10 +21,19 @@ namespace
 using jv = json::jvalue;
 using kind = json::jvalue::kind;
 
+// escape_json: \b and \f by name, the rest as json's escaping writes it.
 void string_into(std::string_view s, std::string& out)
 {
     out += '"';
-    json::escape_into(out, s);
+    size_t from = 0;
+    for (size_t i = 0; i < s.size(); ++i)
+        if (s[i] == '\b' || s[i] == '\f')
+        {
+            json::escape_into(out, s.substr(from, i - from));
+            out += s[i] == '\b' ? "\\b" : "\\f";
+            from = i + 1;
+        }
+    json::escape_into(out, s.substr(from));
     out += '"';
 }
 
@@ -634,6 +643,8 @@ bool read(std::string_view text, json::jvalue& out)
     json::json_reader r(text, p);
     return r.document(out);
 }
+
+void quote(std::string_view s, std::string& out) { string_into(s, out); }
 
 void write(const json::jvalue& v, std::string& out) { write_impl(v, out, false); }
 

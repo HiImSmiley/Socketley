@@ -1349,6 +1349,17 @@ ROW_FN(unistr_fn)
 
 }   // namespace
 
+bool compile_like_regex(std::string_view pattern, bool fold, bool dot_nl, bool line_anchors, bool quote, regex& re,
+                        db_error& e)
+{
+    re_flags fl;
+    fl.fold = fold;
+    fl.quote = quote;
+    fl.dot_nl = dot_nl || quote;
+    fl.line_anchors = line_anchors && !quote;
+    return compile(pattern, fl, re, e);
+}
+
 bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
                          std::vector<datum>& out, db_error& e)
 {

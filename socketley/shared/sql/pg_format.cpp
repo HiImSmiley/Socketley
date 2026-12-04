@@ -804,7 +804,7 @@ constexpr array_pair arrays[] = {
     {1014, 1042}, {1015, 1043}, {1016, 20},   {1021, 700},  {1022, 701},  {1231, 1700}, {1182, 1082},
     {1183, 1083}, {1270, 1266}, {1115, 1114}, {1185, 1184}, {1187, 1186}, {2951, 2950}, {199, 114},
     {3807, 3802}, {1041, 869},  {651, 650},   {791, 790},   {1040, 829},  {775, 774},   {1561, 1560},
-    {1563, 1562}, {3221, 3220},
+    {1563, 1562}, {3221, 3220}, {4073, 4072},
 };
 
 }   // namespace
@@ -931,6 +931,7 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
         out.append(text);
         return true;
     case 3802:
+    case 4072:
         out += '\1';
         out.append(text);
         return true;
@@ -1299,6 +1300,7 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
         out.assign(b);
         return true;
     case 3802:
+    case 4072:
         if (b.empty() || b[0] != 1)
             return false;
         out.assign(b.substr(1));

@@ -11,6 +11,7 @@
 #include "../../shared/json/json_escape.h"
 #include "db_funcs_registry.h"
 #include "db_json.h"
+#include "db_jsonpath.h"
 
 namespace socketley::sql::db::fn
 {
@@ -1694,6 +1695,65 @@ ROW_FN(populate_record_fn)
     return true;
 }
 
+// jsonb_path_exists, _match, _query_array and _query_first (jsonpath_exec.c), with their _tz twins and the @? and @@
+// operators, which pass no vars and run silent.
+enum class path_fn : uint8_t { exists, match, array, first };
+
+template <path_fn F, bool TZ, bool OPR>
+ROW_FN(path_row_fn)
+{
+    UNUSED_ROW;
+    jsonpath::run_options opt;
+    opt.throw_errors = OPR ? false : !(a.size() > 3 && a[3].b);
+    opt.use_tz = TZ;
+    opt.tz = &session_zone(cx);
+    opt.now_us = cx.xact_ts;
+    if (cx.host)
+    {
+        session_host* h = cx.host;
+        opt.notice = [h](const db_error& w) { h->notice(w); };
+    }
+    const std::string_view vars = a.size() > 2 ? a[2].s.view() : std::string_view("{}");
+    std::vector<std::string> found;
+    db_error pe;
+    const jsonpath::outcome r =
+        jsonpath::run(a[1].s.view(), a[0].s.view(), &vars, opt, F == path_fn::exists ? nullptr : &found, pe);
+    if (pe)
+        return e = std::move(pe), false;
+    if constexpr (F == path_fn::exists)
+    {
+        if (r == jsonpath::outcome::error)
+            return on = true, true;
+        return o.b = r == jsonpath::outcome::ok, true;
+    }
+    else if constexpr (F == path_fn::match)
+    {
+        if (found.size() == 1 && (found[0] == "true" || found[0] == "false"))
+            return o.b = found[0] == "true", true;
+        if (found.size() == 1 && found[0] == "null")
+            return on = true, true;
+        if (opt.throw_errors)
+            return e = db_error{"22038", "single boolean result is expected"}, false;
+        return on = true, true;
+    }
+    else if constexpr (F == path_fn::array)
+    {
+        std::string s = "[";
+        for (size_t i = 0; i < found.size(); ++i)
+            s.append(i ? ", " : "").append(found[i]);
+        s += ']';
+        o = bytes_out(cx, std::move(s));
+        return true;
+    }
+    else
+    {
+        if (found.empty())
+            return on = true, true;
+        o = bytes_out(cx, std::move(found[0]));
+        return true;
+    }
+}
+
 }   // namespace
 
 void register_json(registry& g)
@@ -1723,6 +1783,41 @@ void register_json(registry& g)
     add_op(g, "-", jsonb, int4, jsonb, delete_index_fn);
     add_op(g, "-", jsonb, text_array, jsonb, delete_keys_fn);
     add_op(g, "#-", jsonb, text_array, jsonb, delete_path_fn);
+    set_jsonpath_input(&jsonpath::parse);
+    add_op(g, "@?", jsonb, types::jsonpath, bool_, path_row_fn<path_fn::exists, false, true>);
+    add_op(g, "@@", jsonb, types::jsonpath, bool_, path_row_fn<path_fn::match, false, true>);
+    add_fn(g, "jsonb_path_exists_opr", {jsonb, types::jsonpath}, bool_, path_row_fn<path_fn::exists, false, true>);
+    add_fn(g, "jsonb_path_match_opr", {jsonb, types::jsonpath}, bool_, path_row_fn<path_fn::match, false, true>);
+    {
+        using rf = row_fn;
+        // The names are literals: the registry keeps a view of them.
+        struct entry { const char* name; type_oid ret; rf fn; volatility v; };
+        const entry list[] = {
+            {"jsonb_path_exists", bool_, path_row_fn<path_fn::exists, false, false>, volatility::immutable},
+            {"jsonb_path_exists_tz", bool_, path_row_fn<path_fn::exists, true, false>, volatility::stable},
+            {"jsonb_path_match", bool_, path_row_fn<path_fn::match, false, false>, volatility::immutable},
+            {"jsonb_path_match_tz", bool_, path_row_fn<path_fn::match, true, false>, volatility::stable},
+            {"jsonb_path_query_array", jsonb, path_row_fn<path_fn::array, false, false>, volatility::immutable},
+            {"jsonb_path_query_array_tz", jsonb, path_row_fn<path_fn::array, true, false>, volatility::stable},
+            {"jsonb_path_query_first", jsonb, path_row_fn<path_fn::first, false, false>, volatility::immutable},
+            {"jsonb_path_query_first_tz", jsonb, path_row_fn<path_fn::first, true, false>, volatility::stable},
+        };
+        for (const entry& x : list)
+        {
+            add_fn(g, x.name, {jsonb, types::jsonpath}, x.ret, x.fn, true, x.v);
+            add_fn(g, x.name, {jsonb, types::jsonpath, jsonb}, x.ret, x.fn, true, x.v);
+            add_fn(g, x.name, {jsonb, types::jsonpath, jsonb, bool_}, x.ret, x.fn, true, x.v);
+        }
+        for (const char* name : {"jsonb_path_query", "jsonb_path_query_tz"})
+        {
+            add_srf(g, name, {jsonb, types::jsonpath}, jsonb);
+            add_srf(g, name, {jsonb, types::jsonpath, jsonb}, jsonb);
+            add_srf(g, name, {jsonb, types::jsonpath, jsonb, bool_}, jsonb);
+            if (std::string_view(name).ends_with("_tz"))
+                for (const func_info* f : g.by_name[name])
+                    const_cast<func_info*>(f)->vol = volatility::stable;
+        }
+    }
     add_fn(g, "jsonb_extract_path", {jsonb, text}, jsonb, extract_path_fn<false, false>, false, volatility::immutable, true);
     add_fn(g, "jsonb_extract_path_text", {jsonb, text}, text, extract_path_fn<true, false>, false, volatility::immutable, true);
     add_fn(g, "json_extract_path", {json, text}, json, extract_path_fn<false, true>, false, volatility::immutable, true);

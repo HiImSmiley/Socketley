@@ -21,6 +21,8 @@ inline constexpr int max_json_depth = 6400;
 // The check as json_in (`binary` false: escapes kept as written) or jsonb_in runs it, with the DETAIL and CONTEXT
 // ("JSON data, line 1: ...") of a refusal.
 json_check check(std::string_view text, bool binary, std::string& detail, std::string& context);
+// A string as jsonb and json write one, quotes included.
+void quote(std::string_view s, std::string& out);
 // The canonical jsonb text of a value.
 void write(const json::jvalue& v, std::string& out);
 // The same for jsonb_in, false for a number past numeric's range, which jsonb converts and Postgres refuses.

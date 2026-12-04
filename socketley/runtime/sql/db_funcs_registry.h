@@ -14,6 +14,11 @@
 #include "db_txn.h"
 #include "db_types.h"
 
+namespace socketley
+{
+class regex;
+}
+
 namespace socketley::sql::db::fn
 {
 
@@ -92,6 +97,10 @@ bool json_populate_fields(const json::jvalue& obj, std::optional<std::string_vie
                           const std::vector<std::string>& names, const std::vector<type_ref>& types,
                           std::span<const type_oid> domains, const record_value* base, const populate_context& pc,
                           record_value& out, db_error& e);
+// jsonpath's like_regex (jspConvertRegexFlags): ARE syntax with its flags -- i, s for a dot that takes a newline,
+// m for ^ and $ at lines, q for a literal pattern.
+bool compile_like_regex(std::string_view pattern, bool fold, bool dot_nl, bool line_anchors, bool quote, regex& re,
+                        db_error& e);
 // regexp_matches: each match's groups as a text[] (the whole match where there are none), all of them with 'g'.
 bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
                          std::vector<datum>& out, db_error& e);

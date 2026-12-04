@@ -39,6 +39,7 @@ struct db_error
     std::string hint;     // the H field
     uint32_t position{0}; // the P field, 1-based in the statement's text, 0 for none
     std::string context;  // the W field
+    bool warning{false};  // a notice sent as WARNING
     explicit operator bool() const { return !sqlstate.empty(); }
 };
 

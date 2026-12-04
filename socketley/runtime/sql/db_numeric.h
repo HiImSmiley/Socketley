@@ -99,6 +99,8 @@ public:
 
     // The same value written with no trailing zeros, for hashing and grouping (12.5 and 12.50 are one value).
     numeric canonical() const;
+    // The bytes Postgres' numeric datum takes with its 4-byte header, as a jsonb document lays one out.
+    size_t varlena_size() const;
 
 private:
     using limbs = std::vector<uint32_t>;   // base 1e9, least significant first
