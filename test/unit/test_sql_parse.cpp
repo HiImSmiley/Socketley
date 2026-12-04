@@ -506,6 +506,7 @@ TEST_CASE("transactions, settings, prepared statements, the rest")
     CHECK(sql("SHOW ALL") == "SHOW ALL");
     // A quoted setting name with an empty part is written back as one identifier, which reads the same.
     CHECK(sql("SHOW \"a..b\"") == "SHOW \"a..b\"");
+    CHECK(sql("SHOW \"*\"") == "SHOW \"*\"");
     CHECK(sql(sql("SET \".x\" = 1")) == sql("SET \".x\" = 1"));
 
     CHECK(sql("EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) SELECT 1") ==

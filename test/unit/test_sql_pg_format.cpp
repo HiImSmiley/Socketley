@@ -117,6 +117,9 @@ TEST_CASE("bytes that are no value of their type are refused, and so is a type t
     CHECK(!pg::binary_to_text(1007, "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x17\x00\x00\x00\x05\x00\x00\x00\x01"s,
                               out));
     CHECK(!pg::binary_to_text(600, "\x00", out));   // point: not one of the core types
+    // a timetz whose zone lies 16 hours or more from UTC
+    CHECK(!pg::binary_to_text(1266, "\x00\x00\x00\x00\x00\x00\x00\x00\x32\x70\x65\x88"s, out));
+    CHECK(!pg::binary_to_text(1266, "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xe1\x00"s, out));
     // a timestamp before 4714-11-24 BC, which Postgres' timestamp_recv refuses as out of range
     CHECK(!pg::binary_to_text(1114, "\xc2\x25\x00\x30\x50\x00\x00\x0e"s, out));
     CHECK(!pg::binary_to_text(1184, "\x7f\xff\xff\xff\x00\x00\x00\x00"s, out));

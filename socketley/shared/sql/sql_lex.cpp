@@ -108,7 +108,8 @@ public:
         }
     }
 
-    void feed(const tok& t)
+    // `exec`: whether the lexer that gave `t` reads inside MySQL's /*! ... */ just after it.
+    void feed(const tok& t, bool exec = false)
     {
         if (m_group)
         {
@@ -153,7 +154,7 @@ public:
             m_pending_comma = false;
             if (t.k == tk::lparen)
             {
-                open_group(t, true);
+                open_group(t, true, exec);
                 return;
             }
             emit_raw(tk::comma, ",");
@@ -169,7 +170,7 @@ public:
         if (t.k == tk::lparen && m_have_prev && m_prev == tk::word && m_prev_in)
         {
             m_prev_in = false;
-            open_group(t, false);
+            open_group(t, false, exec);
             return;
         }
         if (t.k == tk::lparen && m_values_depth == m_depth && m_values_pending)
@@ -195,9 +196,10 @@ public:
     }
 
 private:
-    void open_group(const tok& t, bool row)
+    void open_group(const tok& t, bool row, bool exec)
     {
         m_group = true;
+        m_group_exec = exec;
         m_group_row = row;
         m_group_literals = false;
         m_group_items = 0;
@@ -217,7 +219,7 @@ private:
         }
         const tok lp{tk::lparen, static_cast<uint32_t>(m_group_open), 1};
         emit(lp);
-        lexer l(m_t, m_d, m_group_from, upto);
+        lexer l(m_t, m_d, m_group_from, upto, m_group_exec);
         tok t;
         while (l.next(t))
             emit(t);
@@ -356,6 +358,7 @@ private:
     bool m_have_prev = false;
     bool m_prev_spaced = false;
     bool m_prev_colon = false;
+    bool m_group_exec = false;
     bool m_prev_in = false;
     bool m_prev_sign = false;
     bool m_semi = false;
@@ -1096,7 +1099,7 @@ bool analyze(std::string_view text, dialect d, statement_info& out)
     while (l.next(t))
     {
         a.feed(t);
-        n.feed(t);
+        n.feed(t, l.in_exec());
     }
     n.finish();
     a.finish(l);
@@ -1119,7 +1122,7 @@ std::string normalize(std::string_view text, dialect d)
     lexer l(text, d);
     tok t;
     while (l.next(t))
-        n.feed(t);
+        n.feed(t, l.in_exec());
     n.finish();
     return out;
 }
@@ -1131,7 +1134,7 @@ uint64_t fingerprint(std::string_view text, dialect d)
     lexer l(text, d);
     tok t;
     while (l.next(t))
-        n.feed(t);
+        n.feed(t, l.in_exec());
     n.finish();
     return h.h.digest();
 }

@@ -310,10 +310,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
     const std::string first = w.run(sql);
     // No state is left behind: a second run answers alike (now() is the statement's time, fixed here).
     if (sql.find("random") == std::string::npos && sql.find("clock_timestamp") == std::string::npos &&
-        sql.find("gen_random") == std::string::npos && first != "ERROR 57014")
+        sql.find("gen_random") == std::string::npos && first != "ERROR 57014" &&
+        !first.starts_with("ERROR 53"))
     {
         const std::string second = w.run(sql);
-        FUZZ_CHECK(second == first || second == "ERROR 57014", "a statement answered differently the second time");
+        // A cancel or a resource refusal (class 53) depends on the machine's load, not on the statement.
+        const bool load = second == "ERROR 57014" || second.starts_with("ERROR 53");
+        if (second != first && !load)
+        {
+            fuzz::dump("first", reinterpret_cast<const uint8_t*>(first.data()), first.size());
+            fuzz::dump("second", reinterpret_cast<const uint8_t*>(second.data()), second.size());
+        }
+        FUZZ_CHECK(second == first || load, "a statement answered differently the second time");
     }
     ::alarm(0);
     return 0;

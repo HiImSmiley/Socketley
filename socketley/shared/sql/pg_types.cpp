@@ -1,5 +1,6 @@
 #include "pg_types.h"
 
+#include "../json/json_doc.h"
 #include "../json/json_escape.h"
 
 namespace socketley::sql::pg
@@ -79,11 +80,15 @@ void to_json(uint32_t type_oid, std::string_view text, std::string& out)
         break;
     case oid::json:
     case oid::jsonb:
-        // The server wrote valid JSON; an empty text would make the line invalid, so it goes as a string.
-        if (!text.empty())
+        // A source's text goes in as JSON only where a change line's reader takes it back, two levels down.
         {
-            out += text;
-            return;
+            socketley::json::jvalue v;
+            socketley::json::json_reader r(text, {.max_depth = socketley::json::document_depth - 2, .object_root = false});
+            if (r.document(v))
+            {
+                out += text;
+                return;
+            }
         }
         break;
     default: break;

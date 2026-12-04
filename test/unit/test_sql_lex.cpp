@@ -282,6 +282,8 @@ TEST_CASE("normalising: literals become placeholders, words lower case, one spac
     CHECK(sql::normalize("SELECT @v.\nf(1), @@s.\nx", dialect::mysql) == "select @v .f(?), @@s .x");
     CHECK(sql::normalize(sql::normalize("SELECT @v.\nf(1)", dialect::mysql), dialect::mysql) == "select @v .f(?)");
     CHECK(sql::normalize("SELECT @v.f(1)", dialect::mysql) == "select @v.f (?)");
+    // A list re-read from inside MySQL's /*! ... */ knows its end, so the comment's */ is no operator.
+    CHECK(sql::normalize("/*!5 a IN (1, */ 2, b)", dialect::mysql) == "a in (?, ?, b)");
     // A : before a :: keeps its space, or the next reading splits the colons the other way.
     CHECK(sql::normalize("SELECT a : ::int", dialect::postgres) == "select a : ::int");
     CHECK(sql::normalize(sql::normalize("SELECT a ::: :: 1", dialect::postgres), dialect::postgres) ==

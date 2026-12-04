@@ -1326,7 +1326,11 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
         put_clock(out, us);
         if (type == 1266)
         {
-            const int32_t east = -static_cast<int32_t>(bc::load_be32(b.data() + 8));
+            const auto west = static_cast<int32_t>(bc::load_be32(b.data() + 8));
+            // A displacement of 16 hours or more, which timetz_recv refuses.
+            if (west <= -16 * 3600 || west >= 16 * 3600)
+                return false;
+            const int32_t east = -west;
             out += east < 0 ? '-' : '+';
             const int32_t a = east < 0 ? -east : east;
             two(out, static_cast<unsigned>(a / 3600));

@@ -94,10 +94,13 @@ inline std::string_view trim(std::string_view s)
 class lexer
 {
 public:
-    lexer(std::string_view text, dialect d, size_t from = 0, size_t to = std::string_view::npos)
-        : m_t(text.substr(0, to)), m_d(d), m_at(from)
+    // `exec` starts inside MySQL's executable /*! ... */, as a lexer that stopped there had been.
+    lexer(std::string_view text, dialect d, size_t from = 0, size_t to = std::string_view::npos, bool exec = false)
+        : m_t(text.substr(0, to)), m_d(d), m_at(from), m_exec(exec)
     {
     }
+
+    bool in_exec() const { return m_exec; }
 
     bool next(tok& out)
     {

@@ -111,7 +111,11 @@ std::string dotted_text(std::string_view s)
             break;
         from = dot + 1;
     }
-    return dotted(parts);
+    // A setting's part spelled * is a quoted name, never the star of a column list.
+    std::string out;
+    for (const auto& p : parts)
+        out += (out.empty() ? ident(p) : "." + label(p));
+    return out;
 }
 
 std::string names(const std::vector<std::string>& v)
