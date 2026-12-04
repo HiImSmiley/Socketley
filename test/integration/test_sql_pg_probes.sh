@@ -4435,6 +4435,119 @@ WANT
     'select row(11,1)::dwd;' \
     'select row(5,1)::dwd;'
 
+probe pr_cdom_arrays "$(cat <<'WANT'
+     c1      |     c2      
+-------------+-------------
+ ("{1,2}",3) | ("{1,2}",3)
+(1 row)
+
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: select '("{1,-2}",3)'::c1;
+               ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: select '("{1,-2}",3)'::c2;
+               ^
+ERROR:  value for domain dposarr2 violates check constraint "dposarr2_check"
+LINE 1: select '("{1,2,3}")'::c3;
+               ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: select '("{1,-3}")'::c3;
+               ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: select '{1,-2}'::dposarr;
+               ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: select '("(""{1,2}"",3)","{""(\\""{-5}\\"",1)""}")'::c4;
+               ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: insert into t (b) values ('{-1}');
+                                  ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+    v    |  a  |   b   
+---------+-----+-------
+ ({4},1) | {1} | {2,3}
+(1 row)
+
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+ x |     y      
+---+------------
+   | {"({7},)"}
+(1 row)
+
+ format_type 
+-------------
+ dpos[]
+(1 row)
+
+ERROR:  cannot drop type dpos because other objects depend on it
+DETAIL:  type dposarr depends on type dpos[]
+column a of composite type c2 depends on type dposarr
+column b of table t depends on type dposarr
+type dposarr2 depends on type dpos[]
+column a of composite type c3 depends on type dposarr2
+column a of composite type c1 depends on type dpos[]
+column a of table t depends on type dpos[]
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+NOTICE:  drop cascades to 7 other objects
+DETAIL:  drop cascades to type dposarr
+drop cascades to column a of composite type c2
+drop cascades to column b of table t
+drop cascades to type dposarr2
+drop cascades to column a of composite type c3
+drop cascades to column a of composite type c1
+drop cascades to column a of table t
+  v  
+-----
+ (1)
+(1 row)
+
+ typname 
+---------
+(0 rows)
+
+ attname 
+---------
+ b
+(1 row)
+WANT
+)" \
+    'create domain dpos as int check (value > 0);' \
+    'create domain dposarr as dpos[];' \
+    'create domain dposarr2 as dpos[] check (cardinality(value) < 3);' \
+    'create type c1 as (a dpos[], b int);' \
+    'create type c2 as (a dposarr, b int);' \
+    'create type c3 as (a dposarr2);' \
+    'create type c4 as (x c1, y c2[]);' \
+    'select '\''("{1,2}",3)'\''::c1, '\''("{1,2}",3)'\''::c2;' \
+    'select '\''("{1,-2}",3)'\''::c1;' \
+    'select '\''("{1,-2}",3)'\''::c2;' \
+    'select '\''("{1,2,3}")'\''::c3;' \
+    'select '\''("{1,-3}")'\''::c3;' \
+    'select row(array[1,-1], 2)::c1;' \
+    'select '\''{1,-2}'\''::dposarr;' \
+    'select '\''("(""{1,2}"",3)","{""(\\""{-5}\\"",1)""}")'\''::c4;' \
+    'create table t (v c2, a dpos[], b dposarr);' \
+    'insert into t values ('\''("{1}",1)'\'', '\''{1}'\'', '\''{2}'\'');' \
+    'insert into t (b) values ('\''{-1}'\'');' \
+    'update t set v.a = array[-1];' \
+    'update t set b[1] = -5;' \
+    'update t set v.a = array[4], b[2] = 3;' \
+    'select * from t;' \
+    'select * from json_populate_record(null::t, '\''{"b":[-1]}'\'');' \
+    'select * from json_populate_record(null::c1, '\''{"a":[1,-1],"b":2}'\'');' \
+    'select * from json_populate_record(null::c4, '\''{"y":[{"a":[-1]}]}'\'');' \
+    'select * from json_populate_record(null::c4, '\''{"y":[{"a":[7]}]}'\'');' \
+    'select format_type(typbasetype, null) from pg_type where typname = '\''dposarr'\'';' \
+    'drop domain dpos;' \
+    'drop domain dpos cascade;' \
+    'select * from t;' \
+    'select typname from pg_type where typtype = '\''d'\'' and typnamespace = '\''public'\''::regnamespace order by 1;' \
+    'select attname from pg_attribute where attrelid = '\''c1'\''::regclass and attnum > 0 and not attisdropped order by attnum;'
+
 probe pr_alttype "$(cat <<'WANT'
    x    |     y      
 --------+------------

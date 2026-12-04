@@ -2477,7 +2477,7 @@ bool ddl::create_domain(const ast::create_domain_statement& s)
     d.name = name;
     d.owner = m_cx.user;
     oid inner = 0;
-    if (!m_binder.type_of_name(s.type, d.base, &inner))
+    if (!m_binder.type_of_name(s.type, d.base, &inner, &d.base_domain))
         return false;
     if (inner)
         return fail("0A000", "a domain over a domain is not supported yet", s.type.loc);
@@ -2749,43 +2749,82 @@ bool ddl::drop_domain(const ast::qname& n, bool if_exists, bool cascade)
     if (!must_own(found->owner, "type", found->name))
         return false;
     const domain_desc d = *found;
-    const auto users = domain_columns(d.id);
+    // As Postgres reports them: each domain AS d[] followed by what depends on it, then the columns; `order` has the
+    // domains to drop, those over another's array first.
+    std::vector<std::string> users;
+    std::vector<oid> order;
+    const std::function<void(const domain_desc&)> walk = [&](const domain_desc& x) {
+        for (const domain_desc& y : m_cur->domains())
+            if (y.base_domain == x.id && y.id != x.id)
+            {
+                users.push_back("type " + y.name + " depends on type " + x.name + "[]");
+                walk(y);
+            }
+        for (const auto& [r, c] : domain_columns(x.id))
+            users.push_back("column " + c->name + " of " + relation_kind_name(*r) + " " + r->name + " depends on type " +
+                            x.name + (c->type.oid != x.base.oid ? "[]" : ""));
+        order.push_back(x.id);
+    };
+    walk(d);
     if (!users.empty() && !cascade)
     {
         std::string detail;
-        for (const auto& [r, c] : users)
-            detail += (detail.empty() ? "" : "\n") + std::string("column ") + c->name + " of " + relation_kind_name(*r) +
-                      " " + r->name + " depends on type " + d.name;
+        for (const std::string& u : users)
+            detail += (detail.empty() ? "" : "\n") + u;
         return fail("2BP01", "cannot drop type " + d.name + " because other objects depend on it\nDETAIL:  " + detail +
                                  "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
     }
-    std::set<oid> done;
-    for (const auto& [r, c0] : users)
+    for (const std::string& u : users)
+        notice("drop cascades to " + u.substr(0, u.find(" depends on ")));
+    for (const oid id : order)
     {
-        if (!done.insert(r->id).second)
-            continue;
-        const relation_desc* now = m_cur->relation(r->id);
-        if (!now)
-            continue;
-        // A table loses the columns, as ALTER TABLE ... DROP COLUMN ... CASCADE takes them.
-        ast::alter_table_statement a;
-        a.loc = n.loc;
-        a.name.parts = {schema_of(now->schema), now->name};
-        a.name.loc = n.loc;
-        for (const column_desc& c : now->columns)
-            if (!c.dropped && c.domain == d.id)
+        std::set<oid> done;
+        for (const auto& [r, c0] : domain_columns(id))
+        {
+            if (!done.insert(r->id).second)
+                continue;
+            const relation_desc* now = m_cur->relation(r->id);
+            if (!now)
+                continue;
+            if (now->k == relation_desc::kind::composite)
             {
-                notice("drop cascades to column " + c.name + " of " + relation_kind_name(*now) + " " + now->name);
-                ast::alter_table_cmd cmd;
-                cmd.t = ast::alter_table_cmd::type::drop_column;
-                cmd.name = c.name;
-                cmd.cascade = true;
-                a.cmds.push_back(std::move(cmd));
+                // A composite type loses the attributes, as ALTER TYPE ... DROP ATTRIBUTE does.
+                relation_desc c = *now;
+                for (column_desc& col : c.columns)
+                    if (!col.dropped && col.domain == id)
+                    {
+                        col.dropped = true;
+                        col.name = "........pg.dropped." + std::to_string(col.attnum) + "........";
+                    }
+                std::vector<catalog_change> cch;
+                catalog::put_relation(c, cch);
+                apply(std::move(cch));
+                continue;
             }
-        const std::string tag = m_out.tag;
-        if (!alter_table(a))
-            return false;
-        m_out.tag = tag;
+            // A table loses the columns, as ALTER TABLE ... DROP COLUMN ... CASCADE takes them.
+            ast::alter_table_statement a;
+            a.loc = n.loc;
+            a.name.parts = {schema_of(now->schema), now->name};
+            a.name.loc = n.loc;
+            for (const column_desc& c : now->columns)
+                if (!c.dropped && c.domain == id)
+                {
+                    ast::alter_table_cmd cmd;
+                    cmd.t = ast::alter_table_cmd::type::drop_column;
+                    cmd.name = c.name;
+                    cmd.cascade = true;
+                    a.cmds.push_back(std::move(cmd));
+                }
+            const std::string tag = m_out.tag;
+            if (!alter_table(a))
+                return false;
+            m_out.tag = tag;
+        }
+        if (id == d.id)
+            break;
+        std::vector<catalog_change> ych;
+        catalog::drop_domain(id, ych);
+        apply(std::move(ych));
     }
     std::vector<catalog_change> ch;
     catalog::drop_domain(d.id, ch);

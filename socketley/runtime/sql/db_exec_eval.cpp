@@ -261,62 +261,6 @@ void copy_value(const type_ref& t, const datum& d, arena& a, datum& out)
         out.num = a.own(numeric(*d.num));
 }
 
-// The values of `src` the mask selects (each element with `elements`) against the domain's NOT NULL, then its CHECKs in
-// order, value by value, as Postgres' ExecEvalConstraintNotNull and ExecEvalConstraintCheck; false once e failed.
-static bool check_domain(const domain_program& d, const column& src, const mask& m, uint16_t rows, uint16_t first_row,
-                  env& e)
-{
-    std::vector<std::pair<datum, bool>> values;
-    arena scratch;
-    each(m, rows, first_row, [&](uint16_t i) {
-        if (!d.elements || src.null(i))
-        {
-            if (!d.elements)
-                values.emplace_back(src.values[i], src.null(i));
-            return;
-        }
-        array_value v;
-        array_read(src.values[i].s, scratch, v);
-        for (size_t k = 0; k < v.items.size(); ++k)
-            values.emplace_back(v.items[k], v.nulls[k]);
-    });
-    batch b;
-    b.reset(1);
-    b.cols[0].type = d.base;
-    evaluator ev;
-    for (const auto& [v, null] : values)
-    {
-        if (null && d.not_null)
-        {
-            db_error err{"23502", "domain " + d.name + " does not allow null values"};
-            err.position = d.position;
-            e.fail(std::move(err));
-            return false;
-        }
-        b.cols[0].values[0] = v;
-        b.cols[0].set_null(0, null);
-        b.rows = 1;
-        for (const auto& [name, check] : d.checks)
-        {
-            if (run_program(check, &b, 1, nullptr, e, ev) != eval_status::ok || e.failed())
-            {
-                if (!e.failed())
-                    e.fail(db_error{"0A000", "a domain's CHECK that waits is not supported"});
-                return false;
-            }
-            const column& r = ev.regs[check.result];
-            if (!r.null(0) && !r.values[0].b)
-            {
-                db_error err{"23514", "value for domain " + d.name + " violates check constraint \"" + name + "\""};
-                err.position = d.position;
-                e.fail(std::move(err));
-                return false;
-            }
-        }
-    }
-    return true;
-}
-
 bool check_domain_value(const domain_program& d, const datum& v, bool null, env& e, db_error& err)
 {
     if (null && d.not_null)
@@ -353,7 +297,37 @@ bool check_domain_value(const domain_program& d, const datum& v, bool null, env&
             return false;
         }
     }
+    return null || !d.each || check_domain_elements(*d.each, v, e, err);
+}
+
+bool check_domain_elements(const domain_program& d, const datum& v, env& e, db_error& err)
+{
+    arena scratch;
+    array_value items;
+    if (!array_read(v.s, scratch, items))
+        return true;
+    for (size_t k = 0; k < items.items.size(); ++k)
+        if (!check_domain_value(d, items.items[k], items.nulls[k], e, err))
+            return false;
     return true;
+}
+
+// The values of `src` the mask selects (each element with `elements`) against the domain, as Postgres'
+// ExecEvalConstraintNotNull and ExecEvalConstraintCheck; false once e failed.
+static bool check_domain(const domain_program& d, const column& src, const mask& m, uint16_t rows, uint16_t first_row,
+                  env& e)
+{
+    bool ok = true;
+    db_error err;
+    each(m, rows, first_row, [&](uint16_t i) {
+        if (!ok || (d.elements && src.null(i)))
+            return;
+        ok = d.elements ? check_domain_elements(d, src.values[i], e, err)
+                        : check_domain_value(d, src.values[i], src.null(i), e, err);
+    });
+    if (!ok)
+        e.fail(std::move(err));
+    return ok;
 }
 
 bool check_field_domains(type_ref t, const datum& v, const domain_checker& ds, db_error& err)
@@ -378,7 +352,7 @@ bool check_field_domains(type_ref t, const datum& v, const domain_checker& ds, d
         return true;
     for (size_t i = 0; i < r.values.size() && i < sh->types.size(); ++i)
     {
-        if (i < sh->domains.size() && sh->domains[i] && !ds.check(sh->domains[i], r.values[i], r.nulls[i], err))
+        if (i < sh->domains.size() && sh->domains[i] && !ds.check(sh->domains[i], sh->types[i], r.values[i], r.nulls[i], err))
             return false;
         if (!r.nulls[i] && !check_field_domains(sh->types[i], r.values[i], ds, err))
             return false;
@@ -386,11 +360,17 @@ bool check_field_domains(type_ref t, const datum& v, const domain_checker& ds, d
     return true;
 }
 
-bool domain_set::check(type_oid domain, const datum& v, bool null, db_error& err) const
+bool domain_set::check(type_oid domain, type_ref t, const datum& v, bool null, db_error& err) const
 {
     for (const auto& d : rules)
         if (d->id == domain)
+        {
+            // A field of the domain's array: each element is the domain's.
+            const type_info* ti = type_of(t.oid);
+            if (ti && ti->cat == category::array && d->base.oid != t.oid)
+                return null || check_domain_elements(*d, v, *e, err);
             return check_domain_value(*d, v, null, *e, err);
+        }
     return true;
 }
 

@@ -3891,7 +3891,7 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                     }
                     datum d{};
                     d.s = record_write(rv, keep);
-                    if (ds.result && !ds.check(ds.result, d, false, ce))
+                    if (ds.result && !ds.check(ds.result, type_ref{}, d, false, ce))
                     {
                         e.fail(ce);
                         SQL_FAIL();

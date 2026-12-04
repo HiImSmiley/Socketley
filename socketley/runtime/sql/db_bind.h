@@ -109,6 +109,7 @@ struct domain_rule
     type_ref base;
     bool not_null{false};
     std::vector<std::pair<std::string, expr_ptr>> checks;   // constraint name, condition
+    std::shared_ptr<const domain_rule> elements;   // a domain AS d[]: d's rule, held by each element after these
 };
 
 struct cast final : expr

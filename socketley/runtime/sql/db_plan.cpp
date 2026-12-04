@@ -3024,9 +3024,10 @@ bool planner::domain_targets(const relation_desc& r, target_table& t)
             continue;
         layout row;
         row.cols[{0, 1}] = static_cast<uint16_t>(i);
-        if (d->base.oid != c.type.oid)
+        if (d->base.oid != c.type.oid || d->base_domain)
         {
-            // An array of the domain: each element held to it by a domain cast, which fails itself.
+            // An array of the domain, or a domain AS d[]: held by a domain cast, which fails itself, element by
+            // element for the first.
             std::shared_ptr<const bound::domain_rule> rule;
             bind_error be;
             if (!domain_rule_of(*d, *m_o.bind, rule, be))
@@ -3040,7 +3041,7 @@ bool planner::domain_targets(const relation_desc& r, target_table& t)
             cast->type = c.type;
             cast->explicit_ = true;
             cast->domain = std::move(rule);
-            cast->domain_elements = true;
+            cast->domain_elements = d->base.oid != c.type.oid;
             cast->arg = std::move(col);
             auto is_null = std::make_unique<bound::test>(bound::kind::null_test);
             is_null->type = {types::bool_, -1};

@@ -1538,7 +1538,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({n(d.id), t(d.name), n(d.schema), n(owner), n(bi->length), b(bi->length > 0 && bi->length <= 8),
                            t("d"), ch(static_cast<char>(bi->cat)), b(false), b(true), t(","), n(0), n(0), n(0),
                            n(d.array_id), n(io[0]), n(io[1]), n(io[2]), n(io[3]), n(0), n(0), n(0),
-                           ch(type_align(d.base.oid)), t(bi->length > 0 ? "p" : "x"), b(d.not_null), n(d.base.oid),
+                           ch(type_align(d.base.oid)), t(bi->length > 0 ? "p" : "x"), b(d.not_null),
+                           n(d.base_domain && cat.domain(d.base_domain) ? cat.domain(d.base_domain)->array_id : d.base.oid),
                            n(d.base.typmod), n(0), n(coll), null, d.default_sql ? t(*d.default_sql) : null, null});
             out.push_back({n(d.array_id), t("_" + d.name), n(d.schema), n(owner), n(-1), b(false), t("b"), t("A"),
                            b(false), b(true), t(","), n(0), n(0), n(d.id), n(0), n(aio[0]), n(aio[1]), n(aio[2]),

@@ -663,6 +663,14 @@ bool compiler::domain_program_of(const bound::domain_rule& rule, bool elements, 
         p.type = {types::bool_, -1};
         d->checks.emplace_back(name, std::move(p));
     }
+    if (rule.elements)
+    {
+        std::shared_ptr<domain_program> each;
+        if (!domain_program_of(*rule.elements, true, position, each))
+            return false;
+        each->base = rule.elements->base;
+        d->each = std::move(each);
+    }
     out = std::move(d);
     return true;
 }
@@ -672,6 +680,9 @@ bool compiler::domain_check(const bound::cast& c, reg value, reg& out)
     std::shared_ptr<domain_program> d;
     if (!domain_program_of(*c.domain, c.domain_elements, c.domain_position, d))
         return false;
+    // A literal's place is for what the array's input checks, its elements; the domain's own checks run after it.
+    if (!c.domain_elements && d->each)
+        d->position = 0;
     const type_info* ti = type_of(c.type.oid);
     d->base = c.domain_elements && ti && ti->element ? type_ref{ti->element, -1} : c.type;
     m_p.domains.push_back(std::move(d));

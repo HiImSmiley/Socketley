@@ -215,6 +215,7 @@ struct domain_desc
     oid schema{public_namespace};
     std::string name, owner;
     type_ref base;
+    oid base_domain{0};                     // AS d[]: the domain each element of `base` is held to as well
     oid collation{0};
     bool not_null{false};
     oid not_null_id{0};                     // NOT NULL's pg_constraint row, named not_null_name

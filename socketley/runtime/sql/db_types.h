@@ -441,7 +441,8 @@ class domain_checker
 {
 public:
     type_oid result{0};   // the domain the call's own result is declared as
-    virtual bool check(type_oid domain, const datum& v, bool null, db_error& err) const = 0;
+    // `v` is of type `t`: an array of the domain's base type when a field is declared as the domain's array.
+    virtual bool check(type_oid domain, type_ref t, const datum& v, bool null, db_error& err) const = 0;
 
 protected:
     ~domain_checker() = default;

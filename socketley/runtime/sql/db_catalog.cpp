@@ -699,7 +699,7 @@ void catalog::drop_enum(oid id, std::vector<catalog_change>& out)
 void catalog::put_domain(const domain_desc& d, std::vector<catalog_change>& out)
 {
     writer w;
-    w.u(1);
+    w.u(d.base_domain ? 2 : 1);
     w.u(d.array_id);
     w.u(d.schema);
     w.s(d.name);
@@ -716,6 +716,8 @@ void catalog::put_domain(const domain_desc& d, std::vector<catalog_change>& out)
         w.s(c.sql);
         w.b(c.validated);
     });
+    if (d.base_domain)
+        w.u(d.base_domain);
     out.push_back({key_of(row_kind::domain, d.id), w.out});
 }
 
@@ -1091,7 +1093,8 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         reader r{*row};
         domain_desc d;
         d.id = id;
-        if (r.u() != 1)
+        const uint64_t version = r.u();
+        if (version != 1 && version != 2)
             return false;
         d.array_id = static_cast<oid>(r.u());
         d.schema = static_cast<oid>(r.u());
@@ -1111,6 +1114,8 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
             c.sql = r.s();
             c.validated = r.b();
         }
+        if (version >= 2)
+            d.base_domain = static_cast<oid>(r.u());
         if (!r.ok)
             return false;
         register_domain(d);

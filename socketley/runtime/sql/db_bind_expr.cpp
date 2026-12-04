@@ -106,7 +106,8 @@ bool binder::assign(bound::expr_ptr& v, const column_desc& col, ast::loc_t loc)
     if (coerce(v, col.type, cast_context::assignment, loc))
     {
         const domain_desc* d = literal && col.domain && m_cx.catalog ? m_cx.catalog->domain(col.domain) : nullptr;
-        return !d || d->base.oid == col.type.oid || domain_cast(v, d->id, true, loc, loc + 1);
+        return !d || (d->base.oid == col.type.oid && !d->base_domain) ||
+               domain_cast(v, d->id, d->base.oid != col.type.oid, loc, loc + 1);
     }
     if (m_err.sqlstate == "42804")
         m_err.message = "column \"" + col.name + "\" is of type " + format_type(col.type.oid, -1) +
@@ -436,6 +437,12 @@ bool binder::reachable_domains(oid top, type_ref root, std::vector<std::shared_p
     return visit(top, root);
 }
 
+bool binder::of_elements(oid d, type_ref t) const
+{
+    const domain_desc* dd = m_cx.catalog ? m_cx.catalog->domain(d) : nullptr;
+    return dd && dd->base.oid != t.oid;
+}
+
 bool binder::domain_cast(bound::expr_ptr& e, oid d, bool elements, ast::loc_t loc, uint32_t position)
 {
     const domain_desc* dd = m_cx.catalog ? m_cx.catalog->domain(d) : nullptr;
@@ -757,7 +764,7 @@ bool binder::row_to_composite(bound::expr_ptr& e, type_ref to, cast_context ctx,
                                    format_type(fields[i].second.oid, fields[i].second.typmod) + " in column " +
                                    std::to_string(i + 1) + ".");
         }
-        if (const type_oid d = field_domain(to.oid, i); d && !domain_cast(r.args[i], d, false, loc))
+        if (const type_oid d = field_domain(to.oid, i); d && !domain_cast(r.args[i], d, of_elements(d, fields[i].second), loc))
             return false;
         if (i < r.names.size())
             r.names[i] = fields[i].first;
@@ -824,7 +831,7 @@ bool binder::assign_field(bound::expr_ptr base, type_ref t, const std::vector<st
                 m_err.hint = "You will need to rewrite or cast the expression.";
                 return false;
             }
-            if (const type_oid d = field_domain(t.oid, j); d && !domain_cast(x, d, false, loc))
+            if (const type_oid d = field_domain(t.oid, j); d && !domain_cast(x, d, of_elements(d, fields[j].second), loc))
                 return false;
         }
         r->args.push_back(std::move(x));
@@ -2179,8 +2186,10 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         const bool literal = out->k == bound::kind::constant && out->type.oid == types::unknown;
         if (!coerce(out, t, cast_context::explicit_, e.loc))
             return false;
+        const domain_desc* dd = dom && m_cx.catalog ? m_cx.catalog->domain(dom) : nullptr;
         return !(dom || array_dom) ||
-               domain_cast(out, dom ? dom : array_dom, !dom, e.loc, literal && !dom ? c.arg->loc + 1 : 0);
+               domain_cast(out, dom ? dom : array_dom, !dom, e.loc,
+                           literal && (!dom || (dd && dd->base_domain)) ? c.arg->loc + 1 : 0);
     }
     case K::case_:
     {
@@ -2939,9 +2948,15 @@ bool domain_rule_of(const domain_desc& d, const bind_context& cx, std::shared_pt
                     bind_error& err)
 {
     out.reset();
-    if (!d.not_null && d.checks.empty())
+    std::shared_ptr<const bound::domain_rule> elements;
+    if (d.base_domain)
+        if (const domain_desc* e = cx.catalog ? cx.catalog->domain(d.base_domain) : nullptr; e && e->id != d.id)
+            if (!domain_rule_of(*e, cx, elements, err))
+                return false;
+    if (!d.not_null && d.checks.empty() && !elements)
         return true;
     auto rule = std::make_shared<bound::domain_rule>();
+    rule->elements = std::move(elements);
     rule->domain = d.id;
     rule->name = d.name;
     rule->base = d.base;

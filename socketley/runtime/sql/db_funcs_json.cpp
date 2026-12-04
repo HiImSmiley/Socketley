@@ -1580,7 +1580,7 @@ bool json_populate(const jv& x, std::optional<std::string_view> raw, type_ref t,
 {
     if (!populate_value(x, raw, t, key, pc, d, null, e, base))
         return false;
-    return !domain || !pc.domains || pc.domains->check(domain, d, null, e);
+    return !domain || !pc.domains || pc.domains->check(domain, t, d, null, e);
 }
 
 bool json_populate_fields(const jv& obj, std::optional<std::string_view> raw, const std::vector<std::string>& names,
@@ -1607,7 +1607,7 @@ bool json_populate_fields(const jv& obj, std::optional<std::string_view> raw, co
         }
         else if (!x)
         {
-            if (domain && pc.domains && !pc.domains->check(domain, d, true, e))
+            if (domain && pc.domains && !pc.domains->check(domain, types[c], d, true, e))
                 return false;
         }
         else
@@ -1688,7 +1688,7 @@ ROW_FN(populate_record_fn)
         o.s = record_write(r, *cx.out);
         // The record as a whole is held to the domain the base was declared as.
         if (cx.domains && cx.domains->result)
-            ok = cx.domains->check(cx.domains->result, o, false, pe);
+            ok = cx.domains->check(cx.domains->result, type_ref{}, o, false, pe);
     }
     if (VALID)
         return o.b = ok, true;

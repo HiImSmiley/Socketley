@@ -148,6 +148,7 @@ struct domain_program
     uint32_t position{0};                 // the error's place in the statement, for a string literal's
     type_ref base;
     std::vector<std::pair<std::string, program>> checks;
+    std::shared_ptr<const domain_program> each;   // a domain AS d[]: d's, held by each element after these checks
 };
 
 // A program that reads no row, parameter, subplan or setting and calls only immutable functions (no cast through a

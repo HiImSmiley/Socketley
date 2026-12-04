@@ -339,6 +339,8 @@ struct env
 eval_status run_program(const program& p, const batch* in, uint16_t rows, const row_ref* outer, env& e, evaluator& ev);
 // One value against a domain's NOT NULL and CHECKs: false with `err` for one it refuses.
 bool check_domain_value(const domain_program& d, const datum& v, bool null, env& e, db_error& err);
+// Each element of array `v` against `d`, a NULL element too.
+bool check_domain_elements(const domain_program& d, const datum& v, env& e, db_error& err);
 // The fields of record `v` of type `t` (or of each record of an array of them) held to their domains, nested ones too.
 bool check_field_domains(type_ref t, const datum& v, const domain_checker& ds, db_error& err);
 // The domain rules of a call (json_populate_record's), as the function asks them.
@@ -346,7 +348,7 @@ struct domain_set final : domain_checker
 {
     std::span<const std::shared_ptr<const domain_program>> rules;
     env* e{nullptr};
-    bool check(type_oid domain, const datum& v, bool null, db_error& err) const override;
+    bool check(type_oid domain, type_ref t, const datum& v, bool null, db_error& err) const override;
 };
 // A program of no input (a key bound, LIMIT's count, VALUES): one row.
 eval_status run_scalar(const program& p, const row_ref* outer, env& e, evaluator& ev, datum& out, bool& null);
