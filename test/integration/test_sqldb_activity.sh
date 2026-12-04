@@ -11,6 +11,7 @@
 #   * pg_terminate_backend answering t while the session stays open (SQLAlchemy's drop of its test database waits)
 #   * pg_cancel_backend not reaching a statement that runs
 #   * a role cancelling or terminating another role's session
+#   * a long statement holding its shard's loop: another session's short statement answering only after it
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -79,6 +80,23 @@ ok "$(alice "SELECT pg_cancel_backend(pid) $others AND state = 'active'")" "t" "
 wait "$cpid"
 ok "$(grep -o 'canceling statement due to user request' "$T/c.out")" "canceling statement due to user request" \
    "the cancelled statement ends with 57014"
+
+# A long statement spends its turn's 2 ms and parks: another session's statement on the same database answers
+# meanwhile, not after it.
+PGPASSWORD=pw-a timeout 60 "$PSQL" -XAtq -c 'SELECT count(*) FROM generate_series(1, 400000000)' \
+    "host=127.0.0.1 port=$P user=alice dbname=postgres sslmode=disable" > "$T/d.out" 2>&1 &
+dpid=$!
+for _ in $(seq 1 50); do [ "$(alice "SELECT count(*) $others AND state = 'active'")" = 1 ] && break; sleep 0.1; done
+worst=0
+for _ in $(seq 1 10); do
+    t0=$(date +%s%N); bob "SELECT 1" >/dev/null; ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    [ "$ms" -gt "$worst" ] && worst=$ms
+done
+ok "$(alice "SELECT count(*) $others AND state = 'active'")" "1" "the long statement still runs after ten short ones"
+ok "$([ "$worst" -lt 500 ] && echo fast || echo "slow: ${worst} ms")" "fast" \
+   "a short statement beside a long one answers at once (slowest of ten under 500 ms)"
+alice "SELECT pg_cancel_backend(pid) $others AND state = 'active'" >/dev/null
+wait "$dpid"
 
 # SQLAlchemy's teardown: every other session of the role ended, then none is left.
 ok "$(alice "SELECT pg_terminate_backend(pid) $others AND datname = 'postgres'")" "t" "pg_terminate_backend answers t"
