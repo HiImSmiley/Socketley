@@ -17,7 +17,7 @@ REQUIRE="${REQUIRE_LIBFUZZER:-0}"
 # because the SDK-linking targets drag in fifteen translation units -- and
 # narrowing is always the caller's explicit decision, never a target dropped
 # because building it failed.
-ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_link_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_tls_hello fuzz_mesh_relay_note fuzz_wireguard fuzz_mesh_ts2021 fuzz_derp fuzz_portmap fuzz_mesh_policy fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_ftp_session fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft fuzz_search_edit fuzz_body_coding fuzz_search_rank_diff fuzz_search_cdc fuzz_search_documents fuzz_search_index_files fuzz_search_es_bulk fuzz_search_template fuzz_amqp fuzz_stream_cluster fuzz_metrics_otlp fuzz_nats fuzz_sasl_scram fuzz_sql_pg_auth_ops fuzz_sql_pg_server_ops fuzz_sqldb_page_ops fuzz_sqldb_wal_ops fuzz_sql_pg_wire_ops fuzz_sql_lex_ops fuzz_sql_parse_ops fuzz_sql_my_wire_ops fuzz_sql_my_auth_ops fuzz_sql_my_binlog_ops fuzz_sql_pg_logical_ops fuzz_sql_change_event_ops fuzz_segment_recover fuzz_overload fuzz_cluster_ops fuzz_oncrpc fuzz_wsd fuzz_smb_sd fuzz_krb5 fuzz_nfs4 fuzz_xpress fuzz_ftp fuzz_ssh fuzz_sftp fuzz_rsync fuzz_shard_wire"
+ALL_TARGETS="fuzz_resp fuzz_ws_frame fuzz_cache_ops fuzz_http_response fuzz_event_loop fuzz_http_request fuzz_server_ops fuzz_client_ops fuzz_proxy_ops fuzz_raft_msg fuzz_s3_sigv4 fuzz_bucket_policy fuzz_dns fuzz_dns_resolver fuzz_dns_cache fuzz_dns_filter fuzz_dns_validator fuzz_mdns fuzz_dns_xfr fuzz_db fuzz_metrics_text fuzz_metrics_query fuzz_metrics_rules fuzz_metrics_remote fuzz_mqtt fuzz_mail fuzz_proxy_tunnel fuzz_link_mux fuzz_noise fuzz_netlink fuzz_wg_config fuzz_mesh_netmap fuzz_tls_hello fuzz_mesh_relay_note fuzz_wireguard fuzz_mesh_ts2021 fuzz_derp fuzz_portmap fuzz_mesh_policy fuzz_ssh_cert fuzz_metrics_chunk fuzz_mcp fuzz_http_codecs fuzz_fastcgi fuzz_lua_json fuzz_storage_parsers fuzz_ftp_session fuzz_mail_sessions fuzz_h2_session fuzz_sieve_budget fuzz_state_json fuzz_edit_merge fuzz_ws_reassembly fuzz_resp_dispatch fuzz_decoders fuzz_kafka_request fuzz_stream_config fuzz_stream_web fuzz_stream_routes fuzz_decompress fuzz_smb2 fuzz_smb_server fuzz_ndr_srvsvc fuzz_ntlmssp fuzz_shares_file fuzz_fs_names fuzz_dav_xml fuzz_spnego fuzz_protobuf_wire fuzz_worker_chan fuzz_quic_endpoint fuzz_doq fuzz_doh fuzz_h2_client fuzz_search_tokenizer fuzz_search_filter fuzz_search_query fuzz_search_segment fuzz_search_fst fuzz_search_cjk_dict fuzz_search_ts_filter fuzz_search_es_dsl fuzz_search_raft fuzz_search_edit fuzz_body_coding fuzz_search_rank_diff fuzz_search_cdc fuzz_search_documents fuzz_search_index_files fuzz_search_es_bulk fuzz_search_template fuzz_amqp fuzz_stream_cluster fuzz_metrics_otlp fuzz_nats fuzz_sasl_scram fuzz_sql_pg_auth_ops fuzz_sql_pg_server_ops fuzz_sqldb_page_ops fuzz_sqldb_wal_ops fuzz_sqldb_copy_ops fuzz_sqldb_expr_ops fuzz_sql_pg_wire_ops fuzz_sql_lex_ops fuzz_sql_parse_ops fuzz_sql_my_wire_ops fuzz_sql_my_auth_ops fuzz_sql_my_binlog_ops fuzz_sql_pg_logical_ops fuzz_sql_change_event_ops fuzz_segment_recover fuzz_overload fuzz_cluster_ops fuzz_oncrpc fuzz_wsd fuzz_smb_sd fuzz_krb5 fuzz_nfs4 fuzz_xpress fuzz_ftp fuzz_ssh fuzz_sftp fuzz_rsync fuzz_shard_wire"
 WANT="${LIBFUZZER_TARGETS:-$ALL_TARGETS}"
 
 # Every target premake builds is built here, from the same sources (check_libfuzzer_sources.py).
@@ -93,6 +93,11 @@ build() {
 }
 
 want fuzz_resp     && build fuzz_resp "$ROOT/test/fuzz/fuzz_resp.cpp"
+want fuzz_sqldb_copy_ops && build fuzz_sqldb_copy_ops "$ROOT/test/fuzz/fuzz_sqldb_copy_ops.cpp" \
+    "$ROOT/socketley/runtime/sql/db_copy.cpp" "$ROOT/socketley/runtime/sql/db_numeric.cpp" \
+    "$ROOT/socketley/runtime/sql/db_numeric_math.cpp" "$ROOT/socketley/runtime/sql/db_types.cpp" \
+    "$ROOT/socketley/runtime/sql/db_json.cpp" "$ROOT/socketley/runtime/sql/db_datetime.cpp" \
+    "$ROOT/socketley/runtime/sql/db_keys.cpp"
 want fuzz_link_mux && build fuzz_link_mux "$ROOT/test/fuzz/fuzz_link_mux.cpp" "$ROOT/socketley/shared/net/link_mux.cpp"
 want fuzz_noise && build fuzz_noise "$ROOT/test/fuzz/fuzz_noise.cpp" "$ROOT/socketley/shared/crypto/noise_primitives.cpp" \
     "$ROOT/socketley/shared/crypto/noise_handshake.cpp" "$ROOT/socketley/shared/crypto/noise_transport.cpp" -lcrypto
@@ -603,7 +608,7 @@ want fuzz_event_loop && build fuzz_event_loop \
 # targets exist to assert.
 if want fuzz_http_request || want fuzz_server_ops || want fuzz_client_ops || \
    want fuzz_proxy_ops || want fuzz_storage_parsers || want fuzz_ftp_session || want fuzz_state_json || want fuzz_edit_merge || want fuzz_ws_reassembly || \
-   want fuzz_resp_dispatch || want fuzz_sqldb_wal_ops; then
+   want fuzz_resp_dispatch || want fuzz_sqldb_wal_ops || want fuzz_sqldb_expr_ops; then
 SDK_OBJ="$OUT/sdk-obj"
 mkdir -p "$SDK_OBJ"
 
@@ -702,11 +707,46 @@ else
                 "$ROOT/test/fuzz/fuzz_ws_reassembly.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
             want fuzz_resp_dispatch && build fuzz_resp_dispatch \
                 "$ROOT/test/fuzz/fuzz_resp_dispatch.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
-            SQLDB="$ROOT/socketley/runtime/sql"
             want fuzz_sqldb_wal_ops && build fuzz_sqldb_wal_ops \
-                "$ROOT/test/fuzz/fuzz_sqldb_wal_ops.cpp" "$SQLDB/db_storage.cpp" "$SQLDB/db_store.cpp" \
-                "$SQLDB/db_buffer.cpp" "$SQLDB/db_btree.cpp" "$SQLDB/db_pages.cpp" "$SQLDB/db_versions.cpp" \
-                "$SQLDB/db_wal.cpp" "$SQLDB/db_checkpoint.cpp" "$SQLDB/db_keys.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
+                "$ROOT/test/fuzz/fuzz_sqldb_wal_ops.cpp" "$ROOT/socketley/runtime/sql/db_storage.cpp" \
+                "$ROOT/socketley/runtime/sql/db_store.cpp" "$ROOT/socketley/runtime/sql/db_buffer.cpp" \
+                "$ROOT/socketley/runtime/sql/db_btree.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" \
+                "$ROOT/socketley/runtime/sql/db_versions.cpp" "$ROOT/socketley/runtime/sql/db_wal.cpp" \
+                "$ROOT/socketley/runtime/sql/db_checkpoint.cpp" "$ROOT/socketley/runtime/sql/db_keys.cpp" \
+                "${sdk_objs[@]}" "${RT_LINK[@]}"
+            # The engine's own copies of crc, base64, unicode and regex, as premake links them before the SDK's.
+            expr_sdk=()
+            for o in "${sdk_objs[@]}"; do
+                case "$o" in *_util_crc.cpp.o|*_util_base64.cpp.o|*_util_unicode.cpp.o|*_util_regex.cpp.o) ;;
+                    *) expr_sdk+=("$o") ;; esac
+            done
+            want fuzz_sqldb_expr_ops && build fuzz_sqldb_expr_ops \
+                -I"$ROOT/test/unit" "$ROOT/test/fuzz/fuzz_sqldb_expr_ops.cpp" \
+                "$ROOT/socketley/runtime/sql/db_exec.cpp" "$ROOT/socketley/runtime/sql/db_exec_eval.cpp" \
+                "$ROOT/socketley/runtime/sql/db_exec_ops.cpp" "$ROOT/socketley/runtime/sql/db_exec_modify.cpp" \
+                "$ROOT/socketley/runtime/sql/db_copy.cpp" "$ROOT/socketley/runtime/sql/db_exec_spill.cpp" \
+                "$ROOT/socketley/runtime/sql/db_sequence.cpp" "$ROOT/socketley/runtime/sql/db_txn.cpp" \
+                "$ROOT/socketley/runtime/sql/db_locks.cpp" "$ROOT/socketley/runtime/sql/db_json.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_json.cpp" "$ROOT/socketley/runtime/sql/db_funcs_array.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_time.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_catalog.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_numfmt.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_math.cpp" "$ROOT/socketley/runtime/sql/db_funcs_types.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_text.cpp" "$ROOT/socketley/runtime/sql/db_bind.cpp" \
+                "$ROOT/socketley/runtime/sql/db_acl.cpp" "$ROOT/socketley/runtime/sql/db_bind_expr.cpp" \
+                "$ROOT/socketley/runtime/sql/db_plan.cpp" "$ROOT/socketley/runtime/sql/db_plan_expr.cpp" \
+                "$ROOT/socketley/runtime/sql/db_catalog.cpp" "$ROOT/socketley/runtime/sql/db_storage.cpp" \
+                "$ROOT/socketley/runtime/sql/db_store.cpp" "$ROOT/socketley/runtime/sql/db_buffer.cpp" \
+                "$ROOT/socketley/runtime/sql/db_btree.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" \
+                "$ROOT/socketley/runtime/sql/db_versions.cpp" "$ROOT/socketley/runtime/sql/db_wal.cpp" \
+                "$ROOT/socketley/runtime/sql/db_checkpoint.cpp" "$ROOT/socketley/runtime/sql/db_keys.cpp" \
+                "$ROOT/socketley/runtime/sql/db_numeric.cpp" "$ROOT/socketley/runtime/sql/db_numeric_math.cpp" \
+                "$ROOT/socketley/runtime/sql/db_types.cpp" "$ROOT/socketley/runtime/sql/db_datetime.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs.cpp" "$ROOT/socketley/runtime/sql/db_stats.cpp" \
+                "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
+                "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/regex.cpp" \
+                "$ROOT/socketley/shared/sql/sql_parse.cpp" "$ROOT/socketley/shared/sql/sql_deparse.cpp" \
+                "${expr_sdk[@]}" "${RT_LINK[@]}"
         fi
     fi
 fi
