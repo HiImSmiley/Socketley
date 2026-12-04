@@ -9,7 +9,7 @@ function on_query(q)
         return { refuse = "ledger is append-only" }
     end
     if q.app == "reports" and q.kind == "select" then
-        return { timeout = "30s" }
+        return { timeout_ms = 30000 }
     end
     return nil
 end

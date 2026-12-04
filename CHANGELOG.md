@@ -122,6 +122,22 @@ where it took `typo=off`, `stemming=on` and `decompound=on`. The old forms are r
 file holding one keeps the lines read before it, as any refused file does.
 ### Added
 
+- A `sql` runtime: a SQL database of its own that speaks Postgres 18's protocol, so psql, libpq, pgjdbc, psycopg,
+  asyncpg, pgx, node-postgres and the ORMs on them (Django, Rails, Prisma, SQLAlchemy) connect to it as to Postgres.
+  It runs no Postgres: tables and indexes are its own copy-on-write B+-trees under a write-ahead log (`--dir`,
+  `--fsync`, `--cache`), with READ COMMITTED and REPEATABLE READ; SERIALIZABLE is refused with `0A000` rather than
+  run as something weaker. Constraints, deferrable foreign keys, sequences and identity columns, `ON CONFLICT`,
+  `RETURNING`, views, domains, enums, `COPY`, LISTEN/NOTIFY, window functions, `CREATE DATABASE`, roles and `GRANT`,
+  and the pg_catalog and information_schema that psql's `\d` and the ORMs read. `--shards` answers reads on every
+  core. Accounts come from `socketley sql passwd` (SCRAM-SHA-256, -PLUS over TLS; the file is read again when it
+  changes) or an idp's tokens (`--idp`); `--rules` and a script's `on_query`, `on_connect` and `on_auth` decide what
+  runs. `--query-timeout` and `--slow` bound a statement, `--max-bytes` the data, and `--max-tx-bytes` the memory the
+  open transactions' changes may hold together, half the machine's unless given (`54000`). Its verbs are `query`,
+  `psql`, `sessions`, `kill-session`, `top`, `slow`, `databases`, `locks` and `checkpoint`, its console the database
+  `socketley` on the same port, and any runtime's script reaches it through `socketley.sql.query`, `exec`, `batch`
+  and `notify`. The man page lists under LIMITATIONS what Postgres does that it does not; `examples/sql/` has a
+  runtime with its users, a database per customer on four shards, a Django project, the runtime's own script and a
+  server's script writing through it.
 - A storage's `--smb mesh:<node>:<port>` serves the network drives on the two addresses a mesh node of this machine
   has in its network, and nowhere else, as `--bind mesh:<node>` does for a runtime's own port; bound before the node's
   interface is up, and refused at the start when the node never joined.

@@ -27894,7 +27894,7 @@ with SQLSTATE 0A000 rather than run as something weaker.
 socketley sql passwd /etc/socketley/pg.users alice
 socketley create sql pg \-\-users /etc/socketley/pg.users \e
     \-\-listen unix:/run/socketley \-s
-psql "host=127.0.0.1 port=5432 dbname=postgres user=alice"
+psql \-h /run/socketley \-U alice postgres
 .RE
 .fi
 .PP
@@ -27912,7 +27912,8 @@ What the port speaks; postgres, the only one for now.
 The port clients connect to; 5432 unless given.
 .TP
 .BI \-\-listen " unix:dir"
-A Unix socket as well: a directory takes Postgres' own name in it,
+A Unix socket instead of the TCP port, as on every runtime: a directory takes
+Postgres' own name in it, the port's number in the name,
 .IB dir /.s.PGSQL. port\fR,
 so
 .B psql \-h
@@ -27975,7 +27976,8 @@ The accounts, as
 .I file user
 .RB [ \-\-admin | \-\-delete ]
 writes them, the password from stdin: a scrypt hash and the SCRAM fields after
-it.
+it; read again when it changes, so an account added to a running runtime signs
+in at once, and a file that no longer parses keeps the accounts before it.
 A client signs in with SCRAM-SHA-256, over TLS with SCRAM-SHA-256-PLUS too;
 an account without a SCRAM credential only with a cleartext password over TLS,
 the unix socket or loopback.
@@ -28083,7 +28085,9 @@ database and the application, unless
 is set.
 .BI on_connect( c )
 .RI ( c .address,
-.IR c .local,
+.IR c "[\(dqlocal\(dq]"
+(a word Lua reserves, so not
+.IR c .local),
 .IR c .tls)
 may turn a connection away and
 .BI on_auth( user ", " method ", " c )
@@ -28114,6 +28118,15 @@ The options are
 .B timeout_ms
 and
 .BR max_rows ;
+a call waits for its answer in a callback that can wait
+.RB ( on_message ,
+.BR on_client_message ,
+a storage's
+.BR on_request ,
+an mcp tool, a web page) and anywhere else, such as
+.BR on_start ,
+takes a function as its last argument, called with what it would have
+returned;
 without a
 .B user
 a call runs as the runtime itself, which may do what an admin may, and an
