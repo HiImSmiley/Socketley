@@ -3205,6 +3205,7 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
                         const size_t row = idx[ps + i];
                         datum v{};
                         bool null = true;
+                        agg_state s;   // an aggregate's value without a final step points into it until it is copied
                         const auto arg_at = [&](size_t r, size_t k, datum& d) {
                             d = args[c].k[idx[ps + r]][k];
                             return !args[c].kn[idx[ps + r]][k];
@@ -3217,7 +3218,6 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
                             agg_call ac;
                             ac.func = call.func;
                             ac.args = call.args;
-                            agg_state s;
                             init_state(ac, s);
                             for (size_t r = fb; r < fe; ++r)
                             {
