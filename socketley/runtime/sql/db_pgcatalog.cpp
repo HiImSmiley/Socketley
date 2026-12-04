@@ -103,17 +103,12 @@ const char* relkind(const relation_desc& r)
     case relation_desc::kind::view: return "v";
     case relation_desc::kind::materialized_view: return "m";
     case relation_desc::kind::sequence: return "S";
+    case relation_desc::kind::composite: return "c";
     case relation_desc::kind::system: return r.schema == information_schema_namespace || r.id >= 12000 ? "v" : "r";
     }
     return "r";
 }
 
-// A user's table or view has a row type; a sequence and the system's relations here do not.
-bool has_row_type(const relation_desc& r)
-{
-    return r.k == relation_desc::kind::table || r.k == relation_desc::kind::view ||
-           r.k == relation_desc::kind::materialized_view;
-}
 
 char fk_char(fk_action a)
 {
@@ -440,6 +435,20 @@ std::string format_type(const catalog_view& cat, type_oid ty, int32_t tm, const 
                 }
             const schema_desc* sc = visible ? nullptr : cat.schema(d.schema);
             return (sc ? quote_ident(sc->name) + "." : std::string()) + quote_ident(d.name) + (d.id == ty ? "" : "[]");
+        }
+    // A relation's row type or its array, qualified where the search path does not find it by its name.
+    if (const relation_desc* r = cat.by_row_type(ty))
+        {
+            bool visible = false;
+            for (const std::string& p : path)
+                if (const schema_desc* s = cat.schema(p); s && cat.relation(s->id, r->name))
+                {
+                    visible = s->id == r->schema;
+                    break;
+                }
+            const schema_desc* sc = visible ? nullptr : cat.schema(r->schema);
+            return (sc ? quote_ident(sc->name) + "." : std::string()) + quote_ident(r->name) +
+                   (ty == row_type_of(*r) ? "" : "[]");
         }
     return format_type(ty, tm);
 }
@@ -970,6 +979,11 @@ std::optional<oid> reg_lookup(const catalog_view& cat, const system_context& cx,
                     return array ? en->array_id : en->id;
                 if (const domain_desc* d = cat.domain(sc->id, tn.name.last()))
                     return array ? d->array_id : d->id;
+                if (const relation_desc* r = cat.relation(sc->id, tn.name.last()); r && has_row_type(*r))
+                {
+                    register_row_type(*r);
+                    return array ? row_array_of(*r) : row_type_of(*r);
+                }
             }
         return std::nullopt;
     }
@@ -1404,7 +1418,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             for (const constraint_desc& c : r->constraints)
                 checks += c.k == constraint_desc::kind::check;
             const char* kind = relkind(*r);
-            out.push_back({n(r->id), t(r->name), n(r->schema), n(has_row_type(*r) ? row_type_of(r->id) : 0), n(0),
+            out.push_back({n(r->id), t(r->name), n(r->schema), n(has_row_type(*r) ? row_type_of(*r) : 0), n(0),
                            n(role_oid(role_catalog(cat, cx.global.get()), r->owner)),
                            n(r->k == relation_desc::kind::table ? 2 : 0), n(r->id), n(0),
                            n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0), n(0),
@@ -1494,7 +1508,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             if (!has_row_type(*r))
                 continue;
             const auto aio = type_io_procs(types::int4_array, false);
-            const oid row = row_type_of(r->id), arr = row_array_of(r->id);
+            const oid row = row_type_of(*r), arr = row_array_of(*r);
             out.push_back({n(row), t(r->name), n(r->schema), n(10), n(-1), b(false), t("c"), t("C"), b(false), b(true),
                            t(","), n(r->id), n(0), n(0), n(arr), n(2290), n(2291), n(2402), n(2403), n(0), n(0), n(0),
                            t("d"), t("x"), b(false), n(0), n(-1), n(0), n(0), null, null, null});

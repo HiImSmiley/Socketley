@@ -93,10 +93,13 @@ struct index_desc
 
 enum class fk_action : uint8_t { no_action, restrict, cascade, set_null, set_default };
 
-// A table's or view's row type and its array, as pg_class.reltype and pg_type list them: OIDs from its own, above
-// the range the catalog hands out (2^31 on), so no other object ever has them.
-inline oid row_type_of(oid relation) { return 0x80000000u + 2 * relation; }
-inline oid row_array_of(oid relation) { return row_type_of(relation) + 1; }
+// A table's or view's row type and its array, as pg_class.reltype and pg_type list them: above the range the catalog
+// hands out (2^31 on), even, its array the odd one after it.
+struct relation_desc;
+oid row_type_of(const relation_desc& r);
+inline oid row_array_of(const relation_desc& r) { return row_type_of(r) + 1; }
+// A new relation's row type in database `db`: 0x80000000 | the database's 14 bits << 17 | a slot of 16 bits << 1.
+inline oid row_type_in(oid db, uint32_t slot) { return 0x80000000u | ((db % 16383 + 1) << 17) | ((slot & 0xffffu) << 1); }
 
 // pg_get_indexdef's text of an index expression: a call as it is, anything else in parentheses.
 inline std::string index_expression_text(const std::string& sql)
@@ -156,7 +159,8 @@ struct relation_desc
     oid schema{public_namespace};
     std::string name;
     // system: a catalog of Postgres' made from the descriptors when read (db_pgcatalog), never stored.
-    enum class kind : uint8_t { table, view, materialized_view, sequence, system } k{kind::table};
+    // composite: CREATE TYPE AS, a row type with no rows (relkind c).
+    enum class kind : uint8_t { table, view, materialized_view, sequence, system, composite } k{kind::table};
     std::string owner;
     tree_id tree{0};                        // a table's rows by its primary key, or by its hidden row id without one
     bool hidden_key{false};                 // no PRIMARY KEY: the rows' key is a 64-bit row id ctid is made from
@@ -173,6 +177,9 @@ struct relation_desc
     // What ANALYZE found (db_stats): rows and pages, for the planner and pg_class.reltuples.
     double rows{-1};
     uint64_t pages{0};
+    // Its row type's OID (pg_class.reltype), the database's own in its bits, as db_types knows a type for every
+    // database of the process; 0 for a relation stored before row format 8, whose row type is 0x80000000 + 2 * id.
+    oid row_type{0};
 
     const column_desc* column(std::string_view name) const;
     const index_desc* primary() const;
@@ -193,6 +200,10 @@ struct enum_desc
 inline int32_t enum_position(size_t k) { return static_cast<int32_t>((k + 1) * 65536); }
 // Registers the enum and its array type with db_types, for this process; every view that holds it does so.
 void register_enum(const enum_desc& e);
+// Whether a relation has a row type: a table, a view, a materialized view, a composite type.
+bool has_row_type(const relation_desc& r);
+// Registers a relation's row type and its array with db_types, its fields the columns not dropped.
+void register_row_type(const relation_desc& r);
 
 // A domain (CREATE DOMAIN): a column declared with it stores its base type and is held to its NOT NULL and CHECKs,
 // and takes its default when it has none of its own.
@@ -302,6 +313,8 @@ public:
     // `name` by the search path, as Postgres resolves an unqualified name (pg_catalog first unless the path names it).
     const relation_desc* resolve(std::string_view name, const std::vector<std::string>& search_path) const;
     const relation_desc* by_tree(tree_id t) const;
+    // The relation whose row type, or its array, `t` is; null for another type.
+    const relation_desc* by_row_type(oid t) const;
     const enum_desc* enum_type(oid id) const;
     const enum_desc* enum_type(oid schema, std::string_view name) const;
     const domain_desc* domain(oid id) const;
@@ -343,6 +356,7 @@ private:
     std::unordered_map<oid, table_stats> m_stats;
     std::unordered_map<oid, size_t> m_by_oid;
     std::unordered_map<tree_id, size_t> m_by_tree;
+    std::unordered_map<oid, size_t> m_by_row_type;
     oid m_next_oid{first_user_oid};
 };
 

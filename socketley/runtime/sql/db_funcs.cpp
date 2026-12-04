@@ -17,6 +17,7 @@
 #include "../../shared/util/unicode.h"
 #include "db_datetime.h"
 #include "db_funcs_registry.h"
+#include <tuple>
 #include "db_txn.h"
 #include "db_types.h"
 
@@ -253,6 +254,29 @@ ROW_FN(compare_fn)
     (void)cx;
     const int c = compare(T, a[0], a[1]);
     o.b = OP == 0 ? c == 0 : OP == 1 ? c != 0 : OP == 2 ? c < 0 : OP == 3 ? c <= 0 : OP == 4 ? c > 0 : c >= 0;
+    return true;
+}
+
+// record_eq, record_lt ... and the *= family of record_image_eq: field by field, NULL after any value, 42804 for
+// fields of dissimilar types.
+template <bool IMAGE, int OP>
+ROW_FN(record_cmp_fn)
+{
+    UNUSED_ROW;
+    int c = 0;
+    if (!(IMAGE ? record_image_compare(a[0].s, a[1].s, c, e) : record_compare(a[0].s, a[1].s, c, e)))
+        return false;
+    o.b = OP == 0 ? c == 0 : OP == 1 ? c != 0 : OP == 2 ? c < 0 : OP == 3 ? c <= 0 : OP == 4 ? c > 0 : c >= 0;
+    return true;
+}
+
+ROW_FN(btrecordcmp_fn)
+{
+    UNUSED_ROW;
+    int c = 0;
+    if (!record_compare(a[0].s, a[1].s, c, e))
+        return false;
+    o.i32 = c;
     return true;
 }
 
@@ -2408,6 +2432,41 @@ registry& reg()
             default: break;
             }
         }
+        // records
+        {
+            constexpr type_oid rec = types::record;
+            add_op(g, "=", rec, rec, bool_, record_cmp_fn<false, 0>, "=", "<>");
+            add_op(g, "<>", rec, rec, bool_, record_cmp_fn<false, 1>, "<>", "=");
+            add_op(g, "<", rec, rec, bool_, record_cmp_fn<false, 2>, ">", ">=");
+            add_op(g, "<=", rec, rec, bool_, record_cmp_fn<false, 3>, ">=", ">");
+            add_op(g, ">", rec, rec, bool_, record_cmp_fn<false, 4>, "<", "<=");
+            add_op(g, ">=", rec, rec, bool_, record_cmp_fn<false, 5>, "<=", "<");
+            add_op(g, "*=", rec, rec, bool_, record_cmp_fn<true, 0>, "*=", "*<>");
+            add_op(g, "*<>", rec, rec, bool_, record_cmp_fn<true, 1>, "*<>", "*=");
+            add_op(g, "*<", rec, rec, bool_, record_cmp_fn<true, 2>, "*>", "*>=");
+            add_op(g, "*<=", rec, rec, bool_, record_cmp_fn<true, 3>, "*>=", "*>");
+            add_op(g, "*>", rec, rec, bool_, record_cmp_fn<true, 4>, "*<", "*<=");
+            add_op(g, "*>=", rec, rec, bool_, record_cmp_fn<true, 5>, "*<=", "*<");
+            add_fn(g, "btrecordcmp", {rec, rec}, int4, btrecordcmp_fn);
+            add_fn(g, "record_eq", {rec, rec}, bool_, record_cmp_fn<false, 0>);
+            add_fn(g, "record_ne", {rec, rec}, bool_, record_cmp_fn<false, 1>);
+            add_fn(g, "record_lt", {rec, rec}, bool_, record_cmp_fn<false, 2>);
+            add_fn(g, "record_le", {rec, rec}, bool_, record_cmp_fn<false, 3>);
+            add_fn(g, "record_gt", {rec, rec}, bool_, record_cmp_fn<false, 4>);
+            add_fn(g, "record_ge", {rec, rec}, bool_, record_cmp_fn<false, 5>);
+        }
+        // text_pattern_ops' operators, which the C collation makes the byte order the others have.
+        for (const auto& [o, cm, ng] : {std::tuple{"~<~", "~>~", "~>=~"}, {"~<=~", "~>=~", "~>~"}, {"~>=~", "~<=~", "~<~"},
+                                        {"~>~", "~<~", "~<=~"}})
+        {
+            const std::string_view op = o;
+            add_op(g, op, text, text, bool_,
+                   op == "~<~" ? compare_fn<text, 2> : op == "~<=~" ? compare_fn<text, 3> : op == "~>~" ? compare_fn<text, 4> : compare_fn<text, 5>,
+                   cm, ng);
+            add_op(g, op, bpchar, bpchar, bool_,
+                   op == "~<~" ? compare_fn<bpchar, 2> : op == "~<=~" ? compare_fn<bpchar, 3> : op == "~>~" ? compare_fn<bpchar, 4> : compare_fn<bpchar, 5>,
+                   cm, ng);
+        }
         // text
         add_op(g, "||", text, text, text, text_cat);
         add_op(g, "||", bytea, bytea, bytea, bytea_cat);
@@ -2775,7 +2834,15 @@ const cast_info* find_cast(type_oid from, type_oid to)
     if (!tf || !tt || from == to)
         return nullptr;
     cast_context ctx;
-    if (from == types::unknown)
+    cast_info::method how = cast_info::method::io;
+    // A composite type is a record, and its array a record[], as Postgres' IsBinaryCoercible takes them.
+    if ((to == types::record && tf->cat == category::composite) ||
+        (to == 2287 && tf->cat == category::array && is_row_type(tf->element) && tf->element != types::record))
+    {
+        ctx = cast_context::implicit;
+        how = cast_info::method::binary;
+    }
+    else if (from == types::unknown)
         ctx = cast_context::implicit;
     else if (is_string(to))
         ctx = cast_context::assignment;
@@ -2795,7 +2862,7 @@ const cast_info* find_cast(type_oid from, type_oid to)
     for (const cast_info& c : io)
         if (c.from == from && c.to == to)
             return &c;
-    io.push_back(cast_info{from, to, ctx, cast_info::method::io, nullptr});
+    io.push_back(cast_info{from, to, ctx, how, nullptr});
     return &io.back();
 }
 
@@ -2983,27 +3050,7 @@ bool concrete(const func_info& f, std::span<const type_oid> args, std::vector<ty
     return true;
 }
 
-const char* type_name_of(type_oid t)
-{
-    const type_info* i = type_of(t);
-    if (!i)
-        return "unknown";
-    switch (t)
-    {
-    case types::int2: return "smallint";
-    case types::int4: return "integer";
-    case types::int8: return "bigint";
-    case types::float4: return "real";
-    case types::float8: return "double precision";
-    case types::bool_: return "boolean";
-    case types::varchar: return "character varying";
-    case types::bpchar: return "character";
-    case types::timestamp: return "timestamp without time zone";
-    case types::timestamptz: return "timestamp with time zone";
-    case types::time: return "time without time zone";
-    default: return i->name.data();
-    }
-}
+const char* type_name_of(type_oid t) { return message_type_name(t); }
 
 std::string signature(std::string_view name, std::span<const type_oid> args, bool op, type_oid left)
 {
@@ -3172,11 +3219,6 @@ std::vector<candidate> coercible(const std::vector<candidate>& cs, std::span<con
 }
 
 }   // namespace
-
-const char* message_type_name(type_oid t)
-{
-    return type_name_of(t);
-}
 
 bool resolve_function(std::string_view name, std::span<const type_oid> args, resolved& out, db_error& e)
 {

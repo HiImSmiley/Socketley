@@ -72,6 +72,7 @@ struct constant final : expr
     bool null{false};
     std::string text;         // the value's text form, read by db_types::from_text when planned
     bool explicit_cast{false};   // made its type by CAST or ::, so varchar(n) cuts it instead of refusing
+    bool from_unknown{false};    // an unknown literal ROW() made text, which a cast of the row to a composite retypes
     constant() : expr(kind::constant) {}
 };
 
@@ -81,6 +82,8 @@ struct param final : expr
     param() : expr(kind::param) {}
 };
 
+struct domain_rule;
+
 struct call final : expr
 {
     const func_info* func{nullptr};
@@ -89,6 +92,9 @@ struct call final : expr
     bool variadic_array{false};   // the last argument is VARIADIC arr: its elements are the variadic arguments
     int out_column{-1};           // (srf(...)).col of a set-returning function of several columns: that column
     oid arg_domain{0};            // pg_typeof: the domain its argument was declared with, whose base type it carries
+    // json_populate_record: the rules of the domains its result's fields reach, which it checks as it builds them;
+    // `arg_domain` the domain of its result.
+    std::vector<std::shared_ptr<const domain_rule>> domains;
     call() : expr(kind::call) {}
 };
 
@@ -100,6 +106,7 @@ struct domain_rule
 {
     oid domain{0};
     std::string name;
+    type_ref base;
     bool not_null{false};
     std::vector<std::pair<std::string, expr_ptr>> checks;   // constraint name, condition
 };
@@ -112,6 +119,9 @@ struct cast final : expr
     // A cast to a domain with constraints (CoerceToDomain): its value, or with `domain_elements` each element of the
     // array, checked against them; `type` stays the base type.
     std::shared_ptr<const domain_rule> domain;
+    // A record whose fields (or theirs, through arrays) are of domains: each held to its rule, as record_in's input
+    // functions hold them; the value itself unchanged.
+    std::vector<std::shared_ptr<const domain_rule>> field_domains;
     bool domain_elements{false};
     uint32_t domain_position{0};   // a string literal's, where Postgres' domain_in reports a failure (1-based)
     cast() : expr(kind::cast) {}
@@ -234,6 +244,7 @@ struct range_entry
     std::vector<bound::expr_ptr> functions;  // function: ROWS FROM's calls
     bool ordinality{false};
     bool record_columns{false};   // its names and types are a column definition list's, json_to_record's keys
+    bool expand_row{false};       // function: its one value is a record whose fields are the columns
     bool lateral{false};
     bool in_from{true};                      // false for the target of UPDATE/DELETE when not also in FROM
     bool wants_row_id{false};                // relation: ctid is read, so its scan gives the row id

@@ -4550,9 +4550,29 @@ private:
         {
             auto s = mk<create_type_statement>(at0);
             s->name = qualified_name();
-            if (!accept("as") || !accept("enum"))
-                fail(here(), "CREATE TYPE makes enums alone: composite, range, base and shell types are not supported "
-                             "yet", "0A000");
+            const bool as = accept("as");
+            if (as && at(tk::lparen))
+            {
+                s->composite = true;
+                expect(tk::lparen);
+                if (!accept(tk::rparen))
+                {
+                    do
+                    {
+                        column_def c;
+                        c.loc = here();
+                        c.name = col_id();
+                        c.type = type_();
+                        column_constraints(c);
+                        s->attributes.push_back(std::move(c));
+                    } while (accept(tk::comma));
+                    expect(tk::rparen);
+                }
+                return s;
+            }
+            if (!as || !accept("enum"))
+                fail(here(), "CREATE TYPE makes enums and composite types alone: range, base and shell types are not "
+                             "supported yet", "0A000");
             expect(tk::lparen);
             if (!accept(tk::rparen))
             {
@@ -4606,10 +4626,11 @@ private:
         using A = alter_type_statement::action;
         auto s = mk<alter_type_statement>(at0);
         s->name = qualified_name();
+        if ((kw("add") || kw("drop") || kw("alter") || kw("rename")) && kw("attribute", 1))
+            return alter_type_attributes(at0, s->name);
         if (accept("add"))
         {
-            if (!accept("value"))
-                fail(here(), "ALTER TYPE changes enums alone: composite types are not supported yet", "0A000");
+            expect("value");
             s->act = A::add_value;
             s->if_not_exists = if_not_exists();
             s->value = sconst();
@@ -4625,8 +4646,6 @@ private:
                 expect("to");
                 s->new_name = sconst();
             }
-            else if (accept("attribute"))
-                fail(here(), "ALTER TYPE changes enums alone: composite types are not supported yet", "0A000");
             else
             {
                 s->act = A::rename;
@@ -4645,10 +4664,77 @@ private:
             s->act = A::set_schema;
             s->new_name = col_id();
         }
-        else if (kw("drop") || kw("alter"))
-            fail(here(), "ALTER TYPE changes enums alone: composite types are not supported yet", "0A000");
         else
             fail();
+        return s;
+    }
+
+    // ALTER TYPE t ADD | DROP | ALTER ATTRIBUTE ..., or RENAME ATTRIBUTE: commands on the composite type's columns.
+    statement_ptr alter_type_attributes(loc_t at0, qname name)
+    {
+        using T = alter_table_cmd::type;
+        auto s = mk<alter_table_statement>(at0);
+        s->obj = alter_table_statement::object::type;
+        s->name = std::move(name);
+        const auto behavior = [&](alter_table_cmd& c) {
+            if (accept("cascade"))
+                c.cascade = true;
+            else
+                accept("restrict");
+        };
+        if (accept("rename"))
+        {
+            expect("attribute");
+            alter_table_cmd c;
+            c.t = T::rename_column;
+            c.name = col_id();
+            expect("to");
+            c.new_name = col_id();
+            behavior(c);
+            s->cmds.push_back(std::move(c));
+            return s;
+        }
+        do
+        {
+            alter_table_cmd c;
+            if (accept("add"))
+            {
+                expect("attribute");
+                c.t = T::add_column;
+                c.column.loc = here();
+                c.column.name = col_id();
+                c.column.type = type_();
+                if (accept("collate"))
+                {
+                    constraint k;
+                    k.t = constraint::type::collate;
+                    k.collation = any_name();
+                    c.column.constraints.push_back(std::move(k));
+                }
+            }
+            else if (accept("drop"))
+            {
+                expect("attribute");
+                c.t = T::drop_column;
+                c.if_exists = if_exists();
+                c.name = col_id();
+            }
+            else
+            {
+                expect("alter");
+                expect("attribute");
+                c.t = T::alter_type;
+                c.name = col_id();
+                if (accept("set"))
+                    expect("data");
+                expect("type");
+                c.new_type = type_();
+                if (accept("collate"))
+                    c.collation = any_name();
+            }
+            behavior(c);
+            s->cmds.push_back(std::move(c));
+        } while (accept(tk::comma));
         return s;
     }
 

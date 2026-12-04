@@ -47,6 +47,11 @@ private:
     bool null_of(type_ref t, reg& out);
     static bool null_constant(const bound::expr& e);   // NULL, under casts and strict calls
     bool domain_check(const bound::cast& c, reg value, reg& out);
+public:
+    // A domain's rule as domain_check runs it.
+    bool domain_program_of(const bound::domain_rule& rule, bool elements, uint32_t position,
+                           std::shared_ptr<domain_program>& out);
+private:
     static bool reads_nothing(const bound::expr& e);   // no column, parameter, sublink, aggregate or non-immutable call
     reg unary(opcode op, reg r, type_ref t);
     reg binary(opcode op, reg a, reg b, type_ref t, type_ref operand = {});

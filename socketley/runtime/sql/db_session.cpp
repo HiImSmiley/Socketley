@@ -108,6 +108,9 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
         return out + "}";
     }
     const auto id = static_cast<oid>(std::strtoul(s.c_str(), nullptr, 10));
+    // regclassout, regtypeout and regnamespaceout write InvalidOid as "-".
+    if (id == 0 && s == "0" && (t == types::regclass || t == types::regtype || t == types::regnamespace))
+        return "-";
     if (t == types::regclass && cat)
         return relation_name(*cat, id, std::move(s), path);
     // regprocout and regprocedureout: a function's name or signature, "-" for none.
@@ -129,7 +132,7 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
     if (t != types::regtype)
         return s;
     // regtypeout: format_type's name of a type there is, else the number.
-    if (cat && cat->enum_type(id))
+    if (cat && (cat->enum_type(id) || cat->by_row_type(id)))
         return format_type(*cat, id, -1, path);
     return type_of(id) ? format_type(id, -1) : s;
 }
@@ -348,7 +351,76 @@ std::vector<std::string> split_path(std::string_view v)
     return out;
 }
 
-// The rows of a plan as the protocol sends them: each value in its text form.
+void put_be32(std::string& out, uint32_t v)
+{
+    for (int s = 24; s >= 0; s -= 8)
+        out += static_cast<char>((v >> s) & 0xff);
+}
+
+// record_send, and array_send of records: the binary forms pg_format cannot make from a record's text, which names
+// no field types.  A field pg_format does not know (an enum) goes as its text, as its own send does.
+bool record_binary(type_ref t, const datum& d, const zone* tz, std::string& out)
+{
+    const type_info* ti = type_of(t.oid);
+    if (!ti)
+        return false;
+    arena a;
+    const auto field = [&](type_ref ft, const datum& v, std::string& to) {
+        if (record_binary(ft, v, tz, to))
+            return;
+        std::string s;
+        to_text(ft, v, s, tz);
+        if (!pg::text_to_binary(ft.oid, s, to))
+            to = std::move(s);
+    };
+    if (ti->cat == category::array)
+    {
+        array_value v;
+        if (!is_row_type(ti->element) || !array_read(d.s, a, v))
+            return false;
+        put_be32(out, static_cast<uint32_t>(v.dims.size()));
+        put_be32(out, std::any_of(v.nulls.begin(), v.nulls.end(), [](bool n) { return n; }) ? 1 : 0);
+        put_be32(out, ti->element);
+        for (size_t k = 0; k < v.dims.size(); ++k)
+        {
+            put_be32(out, static_cast<uint32_t>(v.dims[k]));
+            put_be32(out, static_cast<uint32_t>(k < v.lbounds.size() ? v.lbounds[k] : 1));
+        }
+        for (size_t k = 0; k < v.items.size(); ++k)
+        {
+            if (v.nulls[k])
+            {
+                put_be32(out, 0xffffffffu);
+                continue;
+            }
+            std::string e;
+            field({ti->element, -1}, v.items[k], e);
+            put_be32(out, static_cast<uint32_t>(e.size()));
+            out += e;
+        }
+        return true;
+    }
+    record_value r;
+    if (!is_row_type(t.oid) || !record_read(d.s, a, r))
+        return false;
+    put_be32(out, static_cast<uint32_t>(r.values.size()));
+    for (size_t i = 0; i < r.values.size(); ++i)
+    {
+        put_be32(out, r.types[i].oid);
+        if (r.nulls[i])
+        {
+            put_be32(out, 0xffffffffu);
+            continue;
+        }
+        std::string e;
+        field(r.types[i], r.values[i], e);
+        put_be32(out, static_cast<uint32_t>(e.size()));
+        out += e;
+    }
+    return true;
+}
+
+// The rows of a plan as the protocol sends them: each value in its text form, a record's in its binary form too.
 struct row_out final : sink
 {
     pg::result_sink* to{nullptr};
@@ -357,7 +429,9 @@ struct row_out final : sink
     std::vector<std::string> path;       // the search path that name is visible by
     uint32_t limit{0};                 // an Execute's row limit, 0 for all
     uint64_t sent{0};
-    std::vector<std::vector<std::optional<std::string>>> held;   // rows past the limit, for the next Execute
+    // A value's text and, for a record, its binary form.
+    using value_out = std::pair<std::optional<std::string>, std::string>;
+    std::vector<std::vector<value_out>> held;   // rows past the limit, for the next Execute
     std::function<void()> resume;      // the parked run, when the limit stopped it
     std::function<void()> parked;      // told when the limit stopped it
     std::vector<type_ref> types;
@@ -365,13 +439,23 @@ struct row_out final : sink
     const copy_options* copy{nullptr};
     std::vector<bool> force_quote;
 
-    void columns(const std::vector<std::string>&, const std::vector<type_ref>& t) override { types = t; }
-    void emit(const std::vector<std::optional<std::string>>& r)
+    std::vector<bool> records;   // the columns whose values are records or arrays of them
+    void columns(const std::vector<std::string>&, const std::vector<type_ref>& t) override
+    {
+        types = t;
+        records.assign(t.size(), false);
+        for (size_t c = 0; c < t.size(); ++c)
+        {
+            const type_info* ti = type_of(t[c].oid);
+            records[c] = is_row_type(t[c].oid) || (ti && ti->cat == category::array && is_row_type(ti->element));
+        }
+    }
+    void emit(const std::vector<value_out>& r)
     {
         std::vector<pg::text_value> v(r.size());
         for (size_t i = 0; i < r.size(); ++i)
-            if (r[i])
-                v[i] = {false, *r[i]};
+            if (r[i].first)
+                v[i] = {false, *r[i].first, r[i].second};
         to->row(v);
         ++sent;
     }
@@ -406,14 +490,16 @@ struct row_out final : sink
         }
         for (uint16_t r = 0; r < b.rows; ++r)
         {
-            std::vector<std::optional<std::string>> row(b.cols.size());
+            std::vector<value_out> row(b.cols.size());
             for (size_t c = 0; c < b.cols.size(); ++c)
                 if (!b.cols[c].null(r))
                 {
                     std::string s;
                     to_text(b.cols[c].type, b.cols[c].values[r], s, tz);
                     s = reg_name(b.cols[c].type.oid, std::move(s), cat, path);
-                    row[c] = std::move(s);
+                    row[c].first = std::move(s);
+                    if (c < records.size() && records[c])
+                        record_binary(b.cols[c].type, b.cols[c].values[r], tz, row[c].second);
                 }
             if (full())
                 held.push_back(std::move(row));
@@ -3366,6 +3452,8 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         constexpr std::string_view w = "WARNING:  ";
         if (n.starts_with(w))
             m_out->notice(pg::sql_error{"01007", n.substr(w.size()), "", "", 0, {}, true});
+        else if (const size_t d = n.find("\nDETAIL:  "); d != std::string::npos)
+            m_out->notice(pg::sql_error{"00000", n.substr(0, d), n.substr(d + 10), "", 0});
         else
             m_out->notice(pg::sql_error{"00000", n, "", "", 0});
     }

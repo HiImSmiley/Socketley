@@ -98,6 +98,7 @@ enum class opcode : uint8_t
     row_compare,                          // (args) op (args), for row constructors
     current_setting,                      // a GUC by name, for current_setting() and SHOW
     domain_check,                         // r[a] = r[b], held to the domain rule c of the program (CoerceToDomain)
+    field_domains,                        // r[a] = r[b], a record whose fields are held to the call's domain rules
     record_field,                         // r[a] = field c of the record in r[b] (FieldSelect)
 };
 
@@ -111,6 +112,8 @@ struct instruction
     type_ref type;                        // the result's type
     std::vector<reg> args;                // call, in_list, array_build, row_build, row_compare, subplans
     std::vector<std::string> names;       // row_build
+    // call: the program's domain rules the function checks the values it builds by, `b` its result's domain
+    uint32_t domains_from{0}, domains_to{0};
 };
 
 struct domain_program;
@@ -138,6 +141,7 @@ struct program
 // A domain's constraints as domain_check runs them: each CHECK a program over a batch whose column 0 is the value.
 struct domain_program
 {
+    type_oid id{0};
     std::string name;
     bool not_null{false};
     bool elements{false};                 // the value is an array of the domain: each element is checked
@@ -242,6 +246,9 @@ struct function_scan_node final : node
     std::vector<program> args;
     bool ordinality{false};
     std::vector<std::string> record_names;   // a record function's columns by name (json_to_record's keys)
+    bool expand_row{false};                  // the function's one value is a record, its fields the columns
+    std::vector<std::shared_ptr<const domain_program>> domains;   // json_populate_recordset's, as a call's
+    type_oid result_domain{0};
     function_scan_node() : node(node_kind::function_scan) {}
 };
 

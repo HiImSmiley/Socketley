@@ -146,8 +146,8 @@ std::string encode(const relation_desc& d)
     writer w;
     // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
-    // enforcement, 7 the indexes' access method.
-    w.u(7);
+    // enforcement, 7 the indexes' access method, 8 the row type's OID.
+    w.u(8);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -236,6 +236,7 @@ std::string encode(const relation_desc& d)
     w.u(static_cast<uint8_t>(d.check_option));
     w.list(d.constraints, [&](const constraint_desc& c) { w.b(c.enforced); });
     w.list(d.indexes, [&](const index_desc& x) { w.s(x.method); });
+    w.u(d.row_type);
     return w.out;
 }
 
@@ -243,7 +244,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 7)
+    if (version < 1 || version > 8)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -394,6 +395,8 @@ bool decode(std::string_view row, relation_desc& d)
         for (index_desc& x : d.indexes)
             x.method = r.s();
     }
+    if (version >= 8)
+        d.row_type = static_cast<oid>(r.u());
     return r.ok && r.at == row.size();
 }
 
@@ -493,6 +496,14 @@ const relation_desc* catalog_view::by_tree(tree_id t) const
 {
     const auto it = m_by_tree.find(t);
     return it == m_by_tree.end() ? nullptr : m_relations[it->second].get();
+}
+
+const relation_desc* catalog_view::by_row_type(oid t) const
+{
+    if (t < 0x80000000u)
+        return nullptr;
+    const auto it = m_by_row_type.find(t & ~1u);
+    return it == m_by_row_type.end() ? nullptr : m_relations[it->second].get();
 }
 
 const enum_desc* catalog_view::enum_type(oid id) const
@@ -806,6 +817,32 @@ void register_domain(const domain_desc& d)
     register_type(a);
 }
 
+oid row_type_of(const relation_desc& r) { return r.row_type ? r.row_type : 0x80000000u + 2 * r.id; }
+
+bool has_row_type(const relation_desc& r)
+{
+    return r.k == relation_desc::kind::table || r.k == relation_desc::kind::view ||
+           r.k == relation_desc::kind::materialized_view || r.k == relation_desc::kind::composite;
+}
+
+void register_row_type(const relation_desc& r)
+{
+    if (!has_row_type(r))
+        return;
+    auto sh = std::make_shared<composite_shape>();
+    sh->oid = row_type_of(r);
+    sh->name = r.name;
+    for (const column_desc& c : r.columns)
+        if (!c.dropped)
+        {
+            sh->names.push_back(c.name);
+            sh->types.push_back(c.type);
+            sh->domains.push_back(c.domain);
+            sh->attnums.push_back(c.attnum);
+        }
+    register_composite(std::move(sh), row_array_of(r));
+}
+
 void register_enum(const enum_desc& e)
 {
     type_info t{};
@@ -961,6 +998,7 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         auto d = std::make_shared<relation_desc>();
         if (!decode(*row, *d) || d->id != id)
             return false;
+        register_row_type(*d);
         v.m_relations.push_back(std::move(d));
         return true;
     }
@@ -1197,10 +1235,13 @@ void catalog::reindex(catalog_view& v)
               [](const auto& a, const auto& b) { return a->id < b->id; });
     v.m_by_oid.clear();
     v.m_by_tree.clear();
+    v.m_by_row_type.clear();
     for (size_t i = 0; i < v.m_relations.size(); ++i)
     {
         const relation_desc& r = *v.m_relations[i];
         v.m_by_oid[r.id] = i;
+        if (has_row_type(r))
+            v.m_by_row_type[row_type_of(r)] = i;
         if (r.tree)
             v.m_by_tree[r.tree] = i;
         v.m_next_oid = std::max<oid>(v.m_next_oid, r.id + 1);

@@ -554,6 +554,21 @@ private:
         return false;
     }
     bool compile(const bound::expr& e, const layout& l, program& out);
+    // json_populate_recordset's domain rules, compiled into its scan.
+    bool call_domains(const bound::call& c, const layout& l, function_scan_node& f)
+    {
+        program scratch;
+        compiler dc(scratch, l, m_o.time_zone, m_err, {});
+        for (const auto& rule : c.domains)
+        {
+            std::shared_ptr<domain_program> d;
+            if (!dc.domain_program_of(*rule, false, 0, d))
+                return false;
+            f.domains.push_back(std::move(d));
+        }
+        f.result_domain = c.domains.empty() ? 0 : c.arg_domain;
+        return true;
+    }
     bool constant_errors(const bound::expr& e, const layout& l);
     // A constant that does not compute: the plan's error (false), or Parse's to keep while the plan goes on (true).
     bool fold_failed(const db_error& err);
@@ -1444,6 +1459,8 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
                         return false;
                     f->args.push_back(std::move(p));
                 }
+                if (!call_domains(c, outer, *f))
+                    return false;
                 const size_t w = c.func && c.func->out_columns.size() > 1 ? c.func->out_columns.size() : 1;
                 f->out.assign(e.types.begin() + static_cast<std::ptrdiff_t>(at),
                               e.types.begin() + static_cast<std::ptrdiff_t>(at + w));
@@ -1472,8 +1489,11 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         }
         f->ordinality = e.ordinality;
         f->out = e.types;
+        if (!call_domains(c, outer, *f))
+            return false;
         if (e.record_columns)
             f->record_names.assign(e.names.begin(), e.names.end() - (e.ordinality ? 1 : 0));
+        f->expand_row = e.expand_row;
         f->rows = default_rows;
         f->label = " on " + std::string(c.func ? c.func->name : "function") + " " + e.alias;
         out.n = std::move(f);
@@ -2478,6 +2498,8 @@ bool planner::project_set(const std::vector<const bound::call*>& srfs, rel_plan&
             pr->out.push_back(p.type);
             pr->exprs.push_back(std::move(p));
         }
+        if (!call_domains(*c, l, *f))
+            return false;
         f->rows = default_rows;
         f->label = " on " + std::string(c->func->name);
         z->out.push_back(c->type);

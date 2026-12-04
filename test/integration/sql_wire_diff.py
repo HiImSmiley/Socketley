@@ -182,6 +182,10 @@ SCENARIOS = {
                   E(''), S], 1),
     'extended_inferred': ([P('', 'SELECT $1 = 1 AS eq, $2::text || $1 AS cat'), D(b'S', ''), S], 1),
     'extended_binary': ([P('', 'SELECT $1::int8 * 2 AS d'), B('', '', [b'21'], [1]), D(b'P', ''), E(''), S], 1),
+    # record_send of anonymous records (field types in the binary form) and array_send of them, nested.
+    'extended_binary_record': ([P('', "SELECT ROW(1, 'a'::text, NULL::int4, ARRAY[ROW(2, 'b'::text)]) AS r, "
+                                      "ARRAY[ROW(3, 4.5::numeric), NULL] AS a, ROW(true, '2024-01-02'::date) AS d"),
+                                B('', '', [], [1]), D(b'P', ''), E(''), S], 1),
     'extended_nodata': ([P('', 'SET search_path = public'), D(b'S', ''), B('', ''), D(b'P', ''), E(''), S], 1),
     'extended_empty': ([P('', ''), B('', ''), D(b'P', ''), E(''), S], 1),
     'portal_suspended': ([P('', 'SELECT g FROM generate_series(1, 5) g'), B('p', ''), E('p', 2), E('p', 2), E('p', 2),

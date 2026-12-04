@@ -316,6 +316,83 @@ static bool check_domain(const domain_program& d, const column& src, const mask&
     return true;
 }
 
+bool check_domain_value(const domain_program& d, const datum& v, bool null, env& e, db_error& err)
+{
+    if (null && d.not_null)
+    {
+        err = db_error{"23502", "domain " + d.name + " does not allow null values"};
+        err.position = d.position;
+        return false;
+    }
+    batch b;
+    b.reset(1);
+    b.cols[0].type = d.base;
+    b.cols[0].values[0] = v;
+    b.cols[0].set_null(0, null);
+    b.rows = 1;
+    evaluator ev;
+    for (const auto& [name, check] : d.checks)
+    {
+        // The check's own failure is the caller's to report, not the statement's yet.
+        db_error before = std::move(e.err);
+        e.err = db_error{};
+        const bool ran = run_program(check, &b, 1, nullptr, e, ev) == eval_status::ok && !e.failed();
+        db_error got = std::move(e.err);
+        e.err = std::move(before);
+        if (!ran)
+        {
+            err = got.sqlstate.empty() ? db_error{"0A000", "a domain's CHECK that waits is not supported"} : got;
+            return false;
+        }
+        const column& r = ev.regs[check.result];
+        if (!r.null(0) && !r.values[0].b)
+        {
+            err = db_error{"23514", "value for domain " + d.name + " violates check constraint \"" + name + "\""};
+            err.position = d.position;
+            return false;
+        }
+    }
+    return true;
+}
+
+bool check_field_domains(type_ref t, const datum& v, const domain_checker& ds, db_error& err)
+{
+    const type_info* ti = type_of(t.oid);
+    arena a;
+    if (ti && ti->cat == category::array)
+    {
+        if (!composite_of(ti->element))
+            return true;
+        array_value av;
+        if (!array_read(v.s, a, av))
+            return true;
+        for (size_t k = 0; k < av.items.size(); ++k)
+            if (!av.nulls[k] && !check_field_domains({ti->element, -1}, av.items[k], ds, err))
+                return false;
+        return true;
+    }
+    const std::shared_ptr<const composite_shape> sh = composite_of(t.oid);
+    record_value r;
+    if (!sh || !record_read(v.s, a, r))
+        return true;
+    for (size_t i = 0; i < r.values.size() && i < sh->types.size(); ++i)
+    {
+        if (i < sh->domains.size() && sh->domains[i] && !ds.check(sh->domains[i], r.values[i], r.nulls[i], err))
+            return false;
+        if (!r.nulls[i] && !check_field_domains(sh->types[i], r.values[i], ds, err))
+            return false;
+    }
+    return true;
+}
+
+bool domain_set::check(type_oid domain, const datum& v, bool null, db_error& err) const
+{
+    for (const auto& d : rules)
+        if (d->id == domain)
+            return check_domain_value(*d, v, null, *e, err);
+    return true;
+}
+
 eval_status run_program(const program& p, const batch* input, uint16_t rows, const row_ref* outer, env& e, evaluator& ev)
 {
     if (ev.regs.size() < p.regs.size())
@@ -467,9 +544,21 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                     nb[k] = anulls[k];
                 datum out{};
                 bool null = false;
-                if (!call_fn(in.func, args, std::span<const bool>(nb, anulls.size()),
-                             variadic ? std::span<const type_oid>(vtypes) : std::span<const type_oid>(atypes), cx, out,
-                             null, err))
+                domain_set ds;
+                const domain_checker* was = cx.domains;
+                if (in.domains_to > in.domains_from)
+                {
+                    ds.result = in.b;
+                    ds.e = &e;
+                    ds.rules = std::span<const std::shared_ptr<const domain_program>>(p.domains).subspan(
+                        in.domains_from, in.domains_to - in.domains_from);
+                    cx.domains = &ds;
+                }
+                const bool called = call_fn(in.func, args, std::span<const bool>(nb, anulls.size()),
+                                            variadic ? std::span<const type_oid>(vtypes) : std::span<const type_oid>(atypes),
+                                            cx, out, null, err);
+                cx.domains = was;
+                if (!called)
                 {
                     failed = true;
                     return;
@@ -510,6 +599,27 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 }
                 dst.values[i] = null ? datum{} : d;
                 dst.set_null(i, null);
+            });
+            if (failed)
+            {
+                e.fail(err);
+                return eval_status::error;
+            }
+            break;
+        }
+        case opcode::field_domains:
+        {
+            const column& src = ev.regs[in.b];
+            domain_set ds;
+            ds.e = &e;
+            ds.rules = std::span<const std::shared_ptr<const domain_program>>(p.domains).subspan(
+                in.domains_from, in.domains_to - in.domains_from);
+            bool failed = false;
+            each(m, rows, first_row, [&](uint16_t i) {
+                dst.values[i] = src.values[i];
+                dst.set_null(i, src.null(i));
+                if (!failed && !src.null(i) && !check_field_domains(in.type, src.values[i], ds, err))
+                    failed = true;
             });
             if (failed)
             {
@@ -1302,6 +1412,7 @@ bool fold_constant(program& p, const zone* tz, db_error* err)
         case opcode::subplan_array:
         case opcode::current_setting:
         case opcode::domain_check:   // ALTER DOMAIN may change what a cached plan's value must pass
+        case opcode::field_domains:
             return false;
         case opcode::call:
         case opcode::any_op:

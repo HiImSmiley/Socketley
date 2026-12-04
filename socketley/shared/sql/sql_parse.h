@@ -709,7 +709,8 @@ struct alter_table_cmd
 
 struct alter_table_statement final : statement
 {
-    enum class object : uint8_t { table, index, view, materialized_view, sequence, foreign_table } obj{object::table};
+    // `type`: ALTER TYPE's ADD, DROP, ALTER and RENAME ATTRIBUTE, a composite type's columns.
+    enum class object : uint8_t { table, index, view, materialized_view, sequence, foreign_table, type } obj{object::table};
     qname name;
     bool if_exists{false}, only{false};
     std::vector<alter_table_cmd> cmds;
@@ -913,11 +914,13 @@ struct create_extension_statement final : statement
     create_extension_statement() : statement(stmt_kind::create_extension) {}
 };
 
-// CREATE TYPE name AS ENUM ('label', ...): the one kind of CREATE TYPE there is; the parser refuses the others.
+// CREATE TYPE name AS ENUM ('label', ...) or AS (attribute type [COLLATE c], ...); the parser refuses the others.
 struct create_type_statement final : statement
 {
     qname name;
+    bool composite{false};
     std::vector<std::string> labels;
+    std::vector<column_def> attributes;   // a composite type's, COLLATE their one constraint
     create_type_statement() : statement(stmt_kind::create_type) {}
 };
 

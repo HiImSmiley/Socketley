@@ -4,7 +4,8 @@
 # read-only transactions, CTEs and changes in WITH, EXPLAIN, set-returning functions of a record in a select list
 # and the catalog rows pgjdbc reads (pg_proc, pg_get_keywords, a foreign key's index), enum labels in an open
 # transaction (55P04), the newer types, and pg_regress' date, time and numeric finds ('now' read at the transaction's
-# start, zones by name and interval, variance's digits, every regexp match over the whole string).  The expected text is Postgres 18.7's for the same script.
+# start, zones by name and interval, variance's digits, every regexp match over the whole string), named row types,
+# json_populate_record, domains inside composites and ALTER TYPE on a composite whose records are stored.  The expected text is Postgres 18.7's for the same script.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -4204,6 +4205,317 @@ WANT
     'SELECT '\''x'\'', U&'\''d!0061t'\'' UESCAPE '\''!'\''' \
     'RESET standard_conforming_strings' \
     'SELECT U&'\''d\0061t'\'''
+
+probe pr_rowtype "$(cat <<'WANT'
+    row    |          row           
+-----------+------------------------
+ (1.1,2.2) | ("(3.3,4.4)","(5.5,)")
+(1 row)
+
+    row     |  fullname  |    fullname     | fullname 
+------------+------------+-----------------+----------
+ (Joe,Blow) | (Joe,Blow) | (Joe,"Blow,Jr") | (Joe,)
+(1 row)
+
+ERROR:  malformed record literal: "(Joe)"
+LINE 1: select '(Joe)'::fullname;
+               ^
+DETAIL:  Too few columns.
+ERROR:  malformed record literal: "(Joe,Blow) /"
+LINE 1: select '(Joe,Blow) /'::fullname;
+               ^
+DETAIL:  Junk after right parenthesis.
+                        message                        | detail | hint | sql_error_code 
+-------------------------------------------------------+--------+------+----------------
+ invalid input syntax for type double precision: "zed" |        |      | 22P02
+(1 row)
+
+ f1 |    c1     |  i  
+----+-----------+-----
+  1 | (3.3,4.4) | 4.4
+  2 | (12,4.4)  | 4.4
+(2 rows)
+
+ERROR:  could not identify column "nosuch" in record data type
+LINE 1: select (row(1, 2.0)).nosuch;
+                ^
+ f1 | f2  
+----+-----
+  1 | 2.0
+(1 row)
+
+ ?column? | ?column? 
+----------+----------
+ t        | f
+(1 row)
+
+ERROR:  cannot compare dissimilar column types integer and text at record column 2
+ERROR:  function text(record) does not exist
+LINE 1: select row_to_json(row(1,2)::testtype1), text(row('Jim', 'Be...
+                                                 ^
+HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+ f1 
+----
+  3
+(1 row)
+
+ERROR:  cannot open relation "complex"
+LINE 1: select * from complex;
+                      ^
+DETAIL:  This operation is not supported for composite types.
+ERROR:  cannot drop type complex because other objects depend on it
+DETAIL:  column c2 of composite type quad depends on type complex
+column c1 of composite type quad depends on type complex
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to column c2 of composite type quad
+drop cascades to column c1 of composite type quad
+ typname  | typtype 
+----------+---------
+ _quad    | b
+ fullname | c
+ quad     | c
+(3 rows)
+WANT
+)" \
+    'create type complex as (r float8, i float8);' \
+    'create type quad as (c1 complex, c2 complex);' \
+    'select (1.1,2.2)::complex, row((3.3,4.4),(5.5,null))::quad;' \
+    'create table fullname (first text, last text);' \
+    'select row('\''Joe'\'', '\''Blow'\'')::fullname, '\''(Joe,Blow)'\''::fullname, '\''(Joe,"Blow,Jr")'\''::fullname, '\''(Joe,)'\''::fullname;' \
+    'select '\''(Joe)'\''::fullname;' \
+    'select '\''(Joe,Blow) /'\''::fullname;' \
+    'SELECT * FROM pg_input_error_info('\''(1,zed)'\'', '\''complex'\'');' \
+    'create table quadtable(f1 int, q quad);' \
+    'insert into quadtable values (1, ((3.3,4.4),(5.5,6.6))), (2, ((null,4.4),(5.5,6.6)));' \
+    'update quadtable set q.c1.r = 12 where f1 = 2;' \
+    'select f1, (q).c1, (qq.q).c1.i from quadtable qq order by f1;' \
+    'select (row(1, 2.0)).nosuch;' \
+    'select (r).* from (select row(1, 2.0) as r) ss;' \
+    'create type testtype1 as (a int, b int);' \
+    'create type testtype3 as (a int, b text);' \
+    'select row(1, 2)::testtype1 < row(1, 3)::testtype1, row(1, -2)::testtype1 *< row(1, -3)::testtype1;' \
+    'select row(1, 2)::testtype1 < row(1, '\''abc'\'')::testtype3;' \
+    'select row_to_json(row(1,2)::testtype1), text(row('\''Jim'\'', '\''Beam'\''));' \
+    'select (select (c1).f1 from (select r as c1) s) from (select row(3,4) as r) x;' \
+    'select * from complex;' \
+    'drop type complex;' \
+    'drop type complex cascade;' \
+    'select typname, typtype from pg_type where typname in ('\''quad'\'','\''_quad'\'','\''fullname'\'') order by 1;'
+
+probe pr_populate "$(cat <<'WANT'
+   a    | b | c 
+--------+---+---
+ blurfl |   | 
+(1 row)
+
+        a        | b |          c          
+-----------------+---+---------------------
+ [100,200,false] | 3 | 2012-12-31 15:30:56
+(1 row)
+
+ p | q |   j   
+---+---+-------
+   | 1 | (,7,)
+(1 row)
+
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+ p | q | j 
+---+---+---
+   | 1 | 
+(1 row)
+
+ jsonb_populate_record_valid | jsonb_populate_record_valid 
+-----------------------------+-----------------------------
+ f                           | t
+(1 row)
+
+ a | b | c 
+---+---+---
+ x | 1 | 
+   | 2 | 
+(2 rows)
+
+ a | b | c 
+---+---+---
+ x | 9 | 
+ d | 2 | 
+(2 rows)
+
+  x  | y 
+-----+---
+ 776 |  
+(1 row)
+
+ERROR:  could not determine row type for result of json_populate_record
+HINT:  Provide a non-null record argument, or call the function in the FROM clause using a column definition list.
+ json_populate_recordset 
+-------------------------
+ (0,1)
+(1 row)
+
+ERROR:  function return row and query-specified return row do not match
+DETAIL:  Returned row contains 1 attribute, but query expects 2.
+       a       | b | c 
+---------------+---+---
+ [[1, 2], [3]] |   | 
+(1 row)
+
+ERROR:  malformed JSON array
+DETAIL:  Multidimensional arrays must have sub-arrays with matching dimensions.
+       x       
+---------------
+ {{1,2},{3,4}}
+(1 row)
+
+ERROR:  expected JSON array
+HINT:  See the value of key "x".
+ERROR:  cannot call populate_composite on an array
+WANT
+)" \
+    'create domain dpos as int check (value > 0);' \
+    'create type jpop as (a text, b int, c timestamp);' \
+    'create type wd as (p dpos, q int, j jpop);' \
+    'select * from json_populate_record(null::jpop, '\''{"a":"blurfl","x":43.2}'\'');' \
+    'select * from json_populate_record(row('\''x'\'',3,'\''2012-12-31 15:30:56'\'')::jpop, '\''{"a":[100,200,false]}'\'');' \
+    'select * from jsonb_populate_record(null::wd, '\''{"q": 1, "j": {"b": "7"}}'\'');' \
+    'select * from json_populate_record(null::wd, '\''{"p": -1}'\'');' \
+    'select * from json_populate_record(null::wd, '\''{"q": 1}'\'');' \
+    'select jsonb_populate_record_valid(null::wd, '\''{"p": -1}'\''), jsonb_populate_record_valid(null::wd, '\''{"p": 3}'\'');' \
+    'select * from jsonb_populate_recordset(null::jpop, '\''[{"a": "x", "b": 1}, {"b": 2}]'\'');' \
+    'select * from json_populate_recordset(row('\''d'\'',9,null)::jpop, '\''[{"a": "x"}, {"b": 2}]'\'');' \
+    'select * from json_populate_record(null::record, '\''{"x": 776}'\'') AS (x int, y int);' \
+    'select json_populate_record(null::record, '\''{"x": 0}'\'');' \
+    'select json_populate_recordset(row(1,2), '\''[{"f1": 0, "f2": 1}]'\'');' \
+    'select * from json_populate_recordset(row(0::int),'\''[{"a":"1"}]'\'') q (a text, b text);' \
+    'select * from jsonb_populate_record(null::jpop, '\''{"a": [[1,2],[3]]}'\'');' \
+    'create type ia as (x int[]);' \
+    'select * from json_populate_record(null::ia, '\''{"x": [[1,2],[3]]}'\'');' \
+    'select * from json_populate_record(null::ia, '\''{"x": [[1,2],[3,4]]}'\'');' \
+    'select * from json_populate_record(null::ia, '\''{"x": 5}'\'');' \
+    'select * from json_populate_record(null::jpop, '\''[1]'\'');'
+
+probe pr_cdom "$(cat <<'WANT'
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: select '(-1,2)'::wd;
+               ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+  row  |  wd   
+-------+-------
+ (1,2) | (3,4)
+(1 row)
+
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+LINE 1: insert into twd values ('(-3,1)');
+                                ^
+ERROR:  value for domain dpos violates check constraint "dpos_check"
+   x   
+-------
+ (3,1)
+(1 row)
+
+ERROR:  value for domain dwd violates check constraint "dwd_check"
+  row  
+-------
+ (5,1)
+(1 row)
+WANT
+)" \
+    'create domain dpos as int check (value > 0);' \
+    'create type wd as (p dpos, q int);' \
+    'select '\''(-1,2)'\''::wd;' \
+    'select row(-1,2)::wd;' \
+    'select row(1,2)::wd, '\''(3,4)'\''::wd;' \
+    'create table twd (x wd);' \
+    'insert into twd values ('\''(-3,1)'\'');' \
+    'insert into twd values (row(3,1));' \
+    'update twd set x.p = -5;' \
+    'select * from twd;' \
+    'create domain dwd as wd check ((value).p < 10);' \
+    'select row(11,1)::dwd;' \
+    'select row(5,1)::dwd;'
+
+probe pr_alttype "$(cat <<'WANT'
+   x    |     y      
+--------+------------
+ (1,a,) | {"(3,b,)"}
+(1 row)
+
+ ss | ss 
+----+----
+ a  | b
+(1 row)
+
+ count 
+-------
+     1
+(1 row)
+
+ERROR:  cannot alter type "wd" because column "twd.y" uses it
+NOTICE:  column "nope" of relation "wd" does not exist, skipping
+ERROR:  column "p" of relation "wd" already exists
+ERROR:  "wd" is a composite type
+HINT:  Use ALTER TYPE instead.
+ERROR:  "twd" is not a composite type
+ERROR:  column "a" of relation "cc" already exists
+ attname | atttypid 
+---------+----------
+ a       | text
+ bb      | integer
+(2 rows)
+
+    x    |     y      
+---------+------------
+ (1,a,9) | {"(3,b,)"}
+(1 row)
+
+   h    | c 
+--------+---
+ (1,2,) | 2
+(1 row)
+
+ERROR:  cannot alter table "base" because column "holder.h" uses its row type
+      o      
+-------------
+ ("(1,2)",3)
+(1 row)
+WANT
+)" \
+    'create type wd as (p int, q int, s text);' \
+    'create table twd (x wd, y wd[]);' \
+    'insert into twd values (row(1,2,'\''a'\''), array[row(3,4,'\''b'\'')::wd]);' \
+    'alter type wd add attribute r text;' \
+    'alter type wd drop attribute q;' \
+    'select * from twd;' \
+    'alter type wd rename attribute s to ss;' \
+    'select (x).ss, (y[1]).ss from twd;' \
+    'select count(*) from twd where x = row(1,'\''a'\'',null)::wd;' \
+    'alter type wd alter attribute p type bigint;' \
+    'alter type wd add attribute z int, drop attribute r;' \
+    'alter type wd drop attribute if exists nope;' \
+    'alter type wd add attribute p int;' \
+    'alter table wd add column k int;' \
+    'alter type twd add attribute k int;' \
+    'create type cc as (a int, b int);' \
+    'alter type cc alter attribute a set data type text;' \
+    'alter type cc rename attribute b to a;' \
+    'alter type cc rename attribute b to bb cascade;' \
+    'select attname, atttypid::regtype from pg_attribute where attrelid = '\''cc'\''::regclass and attnum > 0 and not attisdropped order by attnum;' \
+    'update twd set x.z = 9;' \
+    'select * from twd;' \
+    'create table base (a int, b text, c int);' \
+    'create table holder (h base);' \
+    'insert into base values (1,'\''x'\'',2);' \
+    'insert into holder select base from base;' \
+    'alter table base drop column b;' \
+    'alter table base add column d int;' \
+    'select h, (h).c from holder;' \
+    'alter table base alter column a type bigint;' \
+    'create type outer_t as (i wd, n int);' \
+    'create table tout (o outer_t);' \
+    'insert into tout values (row(row(1,'\''q'\'',2)::wd, 3));' \
+    'alter type wd drop attribute ss;' \
+    'select * from tout;'
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

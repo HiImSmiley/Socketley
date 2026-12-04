@@ -207,7 +207,19 @@ bool compiler::expr(const bound::expr& e, reg& out)
         i.a = new_reg(e.type);
         i.type = e.type;
         i.c = c.variadic_array ? 1 : 0;   // the last argument's elements are the variadic arguments
-        i.d = c.arg_domain;               // pg_typeof's argument's domain, which its register names by the base type
+        i.d = c.domains.empty() ? c.arg_domain : 0;   // pg_typeof's argument's domain, its register the base type
+        i.domains_from = static_cast<uint32_t>(m_p.domains.size());
+        for (const auto& rule : c.domains)
+        {
+            std::shared_ptr<domain_program> d;
+            if (!domain_program_of(*rule, false, 0, d))
+                return false;
+            m_p.domains.push_back(std::move(d));
+        }
+        i.domains_to = static_cast<uint32_t>(m_p.domains.size());
+        if (!c.domains.empty())
+            i.b = c.arg_domain;
+
         if (c.func->vol == volatility::volatile_)
             m_p.volatile_ = true;
         out = emit(std::move(i));
@@ -221,6 +233,25 @@ bool compiler::expr(const bound::expr& e, reg& out)
             return false;
         if (c.domain)
             return domain_check(c, r, out);
+        if (!c.field_domains.empty())
+        {
+            instruction i;
+            i.op = opcode::field_domains;
+            i.b = r;
+            i.domains_from = static_cast<uint32_t>(m_p.domains.size());
+            for (const auto& rule : c.field_domains)
+            {
+                std::shared_ptr<domain_program> d;
+                if (!domain_program_of(*rule, false, c.domain_position, d))
+                    return false;
+                m_p.domains.push_back(std::move(d));
+            }
+            i.domains_to = static_cast<uint32_t>(m_p.domains.size());
+            i.a = new_reg(e.type);
+            i.type = e.type;
+            out = emit(std::move(i));
+            return true;
+        }
         instruction i;
         i.op = opcode::cast;
         i.b = r;
@@ -609,18 +640,19 @@ reg compiler::binary(opcode op, reg a, reg b, type_ref t, type_ref operand)
     return emit(std::move(i));
 }
 
-bool compiler::domain_check(const bound::cast& c, reg value, reg& out)
+bool compiler::domain_program_of(const bound::domain_rule& rule, bool elements, uint32_t position,
+                                 std::shared_ptr<domain_program>& out)
 {
     auto d = std::make_shared<domain_program>();
-    d->name = c.domain->name;
-    d->not_null = c.domain->not_null;
-    d->elements = c.domain_elements;
-    d->position = c.domain_position;
-    const type_info* ti = type_of(c.type.oid);
-    d->base = c.domain_elements && ti && ti->element ? type_ref{ti->element, -1} : c.type;
+    d->id = rule.domain;
+    d->name = rule.name;
+    d->base = rule.base;
+    d->not_null = rule.not_null;
+    d->elements = elements;
+    d->position = position;
     layout one;
     one.cols[{0, 1}] = 0;
-    for (const auto& [name, check] : c.domain->checks)
+    for (const auto& [name, check] : rule.checks)
     {
         program p;
         compiler sub(p, one, m_tz, m_err, nullptr);
@@ -631,6 +663,17 @@ bool compiler::domain_check(const bound::cast& c, reg value, reg& out)
         p.type = {types::bool_, -1};
         d->checks.emplace_back(name, std::move(p));
     }
+    out = std::move(d);
+    return true;
+}
+
+bool compiler::domain_check(const bound::cast& c, reg value, reg& out)
+{
+    std::shared_ptr<domain_program> d;
+    if (!domain_program_of(*c.domain, c.domain_elements, c.domain_position, d))
+        return false;
+    const type_info* ti = type_of(c.type.oid);
+    d->base = c.domain_elements && ti && ti->element ? type_ref{ti->element, -1} : c.type;
     m_p.domains.push_back(std::move(d));
     instruction i;
     i.op = opcode::domain_check;

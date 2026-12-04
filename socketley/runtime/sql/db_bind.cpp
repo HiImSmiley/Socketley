@@ -230,6 +230,9 @@ struct from_binder
                     return b.fail("0A000", "cross-database references are not implemented: " + t.name.parts[0], f.loc);
                 if (!r)
                     return b.fail("42P01", "relation \"" + name + "\" does not exist", t.name.loc ? t.name.loc : f.loc);
+                if (r->k == relation_desc::kind::composite)
+                    return b.fail_detail("42809", "cannot open relation \"" + name + "\"", t.name.loc ? t.name.loc : f.loc,
+                                         "This operation is not supported for composite types.");
                 if (b.cx().on_relation && b.view_depth == 0)
                     b.cx().on_relation(t, *r);
                 if (r->k == relation_desc::kind::view || r->k == relation_desc::kind::sequence)
@@ -354,8 +357,26 @@ struct from_binder
                 }
                 e.functions.push_back(std::move(x));
             }
+            // A function of a composite type gives the type's fields as its columns, as Postgres expands it.
+            if (fn.funcs.size() == 1 && e.types.size() == 1 && e.types[0].oid != types::record &&
+                is_row_type(e.types[0].oid) && fn.column_types.empty())
+            {
+                std::vector<std::pair<std::string, type_ref>> fields;
+                if (b.composite_fields(e.types[0].oid, fields))
+                {
+                    e.names.clear();
+                    e.types.clear();
+                    for (const auto& [fname, ftype] : fields)
+                    {
+                        e.names.push_back(fname);
+                        e.types.push_back(ftype);
+                    }
+                    e.expand_row = true;
+                    named_out = true;
+                }
+            }
             // A function of type record takes its columns from the definition list AS t(a int, b text).
-            const bool record = e.types.size() == 1 && e.types[0].oid == types::record;
+            const bool record = e.types.size() == 1 && e.types[0].oid == types::record && !e.expand_row;
             if (!fn.column_types.empty())
             {
                 if (fn.funcs.size() != 1 || !record)
@@ -372,6 +393,11 @@ struct from_binder
                     e.types.push_back(t);
                 }
                 e.record_columns = true;
+                // json_to_record makes its columns from the keys; any other gives one record to take apart.
+                const auto* call0 = e.functions[0]->k == bound::kind::call
+                                        ? static_cast<const bound::call*>(e.functions[0].get()) : nullptr;
+                const std::string_view fname = call0 && call0->func ? call0->func->name : std::string_view();
+                e.expand_row = !fname.ends_with("_to_record") && !fname.ends_with("_to_recordset");
             }
             else if (record)
                 return b.fail("42601", "a column definition list is required for functions returning \"record\"", f.loc);
@@ -828,6 +854,31 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                     return missing_rte(sc, rel, t.loc);
                 if (!any && s.from.empty())
                     return fail("42601", "SELECT * with no tables specified is not valid", t.loc);
+                continue;
+            }
+            // (x).*: one column per field of x, each bound from x anew.
+            if (t.value->kind == ast::expr_kind::field && static_cast<const ast::field_expr&>(*t.value).field == "*")
+            {
+                const ast::expr& arg = *static_cast<const ast::field_expr&>(*t.value).arg;
+                bound::expr_ptr whole;
+                if (!expr(arg, sc, place::target, whole))
+                    return false;
+                std::vector<std::pair<std::string, type_ref>> fields;
+                if (!fields_of(*whole, sc, fields))
+                {
+                    if (whole->type.oid == types::record)
+                        return fail("42809", "record type has not been registered", t.value->loc);
+                    return fail("42809", "type " + format_type(whole->type.oid, -1) + " is not composite", t.value->loc);
+                }
+                for (const auto& [fname, ftype] : fields)
+                {
+                    target_entry te;
+                    bound::expr_ptr b;
+                    if (!expr(arg, sc, place::target, b) || !select_field(std::move(b), fname, sc, t.value->loc, te.e))
+                        return false;
+                    te.name = fname;
+                    q->targets.push_back(std::move(te));
+                }
                 continue;
             }
             target_entry te;
@@ -1539,13 +1590,23 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             if (!r->columns[i].dropped)
                 q->insert_columns.push_back(static_cast<uint16_t>(i));
     }
-    else
+    // INSERT INTO t (c.f, c.g): each listed entry's column slot and field path; entries of one column share its slot.
+    std::vector<size_t> entry_slot;
+    std::vector<std::vector<std::string>> entry_path;
+    bool paths = false;
+    if (!s.columns.empty())
         for (const std::string& c : s.columns)
         {
             const size_t ci = static_cast<size_t>(&c - s.columns.data());
-            if (ci < s.column_indirection.size() && !s.column_indirection[ci].empty())
-                return fail("0A000", "INSERT into an array element or a field of column \"" + c + "\" is not supported",
-                            s.loc);
+            std::vector<std::string> path;
+            if (ci < s.column_indirection.size())
+                for (const ast::expr_ptr& x : s.column_indirection[ci])
+                {
+                    if (x->kind == ast::expr_kind::subscript)
+                        return fail("0A000", "INSERT into an array element of column \"" + c + "\" is not supported",
+                                    s.loc);
+                    path.push_back(static_cast<const ast::constant&>(*x).value);
+                }
             int at = -1;
             if (view)
             {
@@ -1559,11 +1620,56 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                     at = static_cast<int>(i);
             if (at < 0)
                 return fail("42703", "column \"" + c + "\" of relation \"" + r->name + "\" does not exist", s.loc);
-            if (std::find(q->insert_columns.begin(), q->insert_columns.end(), static_cast<uint16_t>(at)) !=
-                q->insert_columns.end())
-                return fail("42701", "column \"" + c + "\" specified more than once", s.loc);
-            q->insert_columns.push_back(static_cast<uint16_t>(at));
+            const auto seen = std::find(q->insert_columns.begin(), q->insert_columns.end(), static_cast<uint16_t>(at));
+            if (seen != q->insert_columns.end())
+            {
+                const size_t slot = static_cast<size_t>(seen - q->insert_columns.begin());
+                bool earlier_path = false;
+                for (size_t k = 0; k < entry_slot.size(); ++k)
+                    earlier_path = earlier_path || (entry_slot[k] == slot && !entry_path[k].empty());
+                if (path.empty() || !earlier_path)
+                    return fail("42701", "column \"" + c + "\" specified more than once", s.loc);
+                entry_slot.push_back(slot);
+            }
+            else
+            {
+                entry_slot.push_back(q->insert_columns.size());
+                q->insert_columns.push_back(static_cast<uint16_t>(at));
+            }
+            paths = paths || !path.empty();
+            entry_path.push_back(std::move(path));
         }
+    if (!paths)
+    {
+        entry_slot.clear();
+        entry_path.clear();
+    }
+    // One entry's value into its slot: the column's own, or its field set on what the slot holds so far.
+    const auto into_slot = [&](size_t i, bound::expr_ptr b, std::vector<bound::expr_ptr>& slots, ast::loc_t loc) {
+        const size_t slot = entry_slot[i];
+        const column_desc& col = r->columns[q->insert_columns[slot]];
+        if (entry_path[i].empty())
+        {
+            if (b->k == bound::kind::default_)
+                b->type = col.type;
+            else if (!assign(b, col, loc))
+                return false;
+            slots[slot] = std::move(b);
+            return true;
+        }
+        if (b->k == bound::kind::default_)
+            return fail("0A000", "DEFAULT for a field of a composite column is not supported", loc);
+        bound::expr_ptr base = std::move(slots[slot]);
+        if (!base)
+        {
+            auto n = make<bound::constant>();
+            n->null = true;
+            n->type = col.type;
+            n->loc = loc;
+            base = std::move(n);
+        }
+        return assign_field(std::move(base), col.type, entry_path[i], 0, std::move(b), col.name, loc, slots[slot]);
+    };
     // The source: VALUES rows coerced to the columns, or a query whose targets are.
     if (s.default_values)
         q->insert_columns.clear();
@@ -1586,11 +1692,24 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 if (row.size() != s.source->values.front().size())
                     return fail("42601", "VALUES lists must all be the same length",
                                 row.empty() || row[0]->loc == 0 ? s.loc : row[0]->loc - 1);
-                if (row.size() > q->insert_columns.size())
+                const size_t entries = paths ? entry_slot.size() : q->insert_columns.size();
+                if (row.size() > entries)
                     return fail("42601", "INSERT has more expressions than target columns", s.loc);
-                if (row.size() < q->insert_columns.size())
+                if (row.size() < entries)
                     return fail("42601", "INSERT has more target columns than expressions", s.loc);
                 std::vector<bound::expr_ptr> brow;
+                if (paths)
+                {
+                    brow.resize(q->insert_columns.size());
+                    for (size_t i = 0; i < row.size(); ++i)
+                    {
+                        bound::expr_ptr b;
+                        if (!expr(*row[i], sc, place::values, b) || !into_slot(i, std::move(b), brow, start_of(*row[i])))
+                            return false;
+                    }
+                    e.values.push_back(std::move(brow));
+                    continue;
+                }
                 for (size_t i = 0; i < row.size(); ++i)
                 {
                     bound::expr_ptr b;
@@ -1646,31 +1765,58 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             for (auto& t : e.sub->targets)
                 if (!t.junk)
                     ts.push_back(&t);
-            if (ts.size() > q->insert_columns.size())
+            const size_t entries = paths ? entry_slot.size() : q->insert_columns.size();
+            if (ts.size() > entries)
                 return fail("42601", "INSERT has more expressions than target columns", s.loc);
             if (s.columns.empty() && ts.size() < q->insert_columns.size())
                 q->insert_columns.resize(ts.size());
             if (!view_columns_reached())
                 return false;
-            if (ts.size() < q->insert_columns.size())
+            if (ts.size() < entries)
                 return fail("42601", "INSERT has more target columns than expressions", s.loc);
-            for (size_t i = 0; i < ts.size(); ++i)
+            if (paths)
             {
-                const column_desc& col = r->columns[q->insert_columns[i]];
-                if (!assign(ts[i]->e, col, s.loc))
-                    return false;
-                e.names.push_back(col.name);
-                e.types.push_back(col.type);
+                // The query's columns as they are, put together into the slots by the targets above them.
+                for (size_t i = 0; i < ts.size(); ++i)
+                {
+                    e.names.push_back(s.columns[i]);
+                    e.types.push_back(ts[i]->e->type);
+                }
+                const uint16_t rte = static_cast<uint16_t>(q->rtable.size());
+                q->rtable.push_back(std::move(e));
+                q->from.items.push_back(rte);
+                std::vector<bound::expr_ptr> slots(q->insert_columns.size());
+                for (size_t i = 0; i < ts.size(); ++i)
+                    if (!into_slot(i, column_of(*q, rte, static_cast<uint16_t>(i + 1), 0, s.loc), slots, s.loc))
+                        return false;
+                for (size_t k = 0; k < slots.size(); ++k)
+                {
+                    target_entry t;
+                    t.e = std::move(slots[k]);
+                    t.name = r->columns[q->insert_columns[k]].name;
+                    q->targets.push_back(std::move(t));
+                }
             }
-            const uint16_t rte = static_cast<uint16_t>(q->rtable.size());
-            q->rtable.push_back(std::move(e));
-            q->from.items.push_back(rte);
-            for (size_t i = 0; i < ts.size(); ++i)
+            else
             {
-                target_entry t;
-                t.e = column_of(*q, rte, static_cast<uint16_t>(i + 1), 0, s.loc);
-                t.name = q->rtable[rte].names[i];
-                q->targets.push_back(std::move(t));
+                for (size_t i = 0; i < ts.size(); ++i)
+                {
+                    const column_desc& col = r->columns[q->insert_columns[i]];
+                    if (!assign(ts[i]->e, col, s.loc))
+                        return false;
+                    e.names.push_back(col.name);
+                    e.types.push_back(col.type);
+                }
+                const uint16_t rte = static_cast<uint16_t>(q->rtable.size());
+                q->rtable.push_back(std::move(e));
+                q->from.items.push_back(rte);
+                for (size_t i = 0; i < ts.size(); ++i)
+                {
+                    target_entry t;
+                    t.e = column_of(*q, rte, static_cast<uint16_t>(i + 1), 0, s.loc);
+                    t.name = q->rtable[rte].names[i];
+                    q->targets.push_back(std::move(t));
+                }
             }
         }
     }
@@ -1945,6 +2091,33 @@ bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_de
                     prior->second = std::move(call);
                 else
                     out.emplace_back(at, std::move(call));
+                continue;
+            }
+            // c.f = x: c rebuilt with that field replaced, a second one to the same column applied to the first's.
+            if (ind[0]->kind != ast::expr_kind::subscript && is_row_type(col->type.oid) &&
+                col->type.oid != types::record)
+            {
+                if (to_default)
+                    return fail("0A000", "DEFAULT for a field of a composite column is not supported", c.loc);
+                std::vector<std::string> path;
+                for (const ast::expr_ptr& x : ind)
+                {
+                    if (x->kind == ast::expr_kind::subscript)
+                        return fail("0A000", "an assignment to a subscript of a field is not supported", c.loc);
+                    path.push_back(static_cast<const ast::constant&>(*x).value);
+                }
+                if (prior != out.end() && prior->second->k != bound::kind::row)
+                    return fail("42601", "multiple assignments to same column \"" + col->name + "\"", 0);
+                bound::expr_ptr base = prior != out.end()
+                                           ? std::move(prior->second)
+                                           : column_of(*sc.q, 0, static_cast<uint16_t>(col->attnum), 0, c.loc);
+                bound::expr_ptr result;
+                if (!assign_field(std::move(base), col->type, path, 0, std::move(v), name, c.loc, result))
+                    return false;
+                if (prior != out.end())
+                    prior->second = std::move(result);
+                else
+                    out.emplace_back(at, std::move(result));
                 continue;
             }
             // a[i] = x and a[i:j] = b: the array with that part replaced, a second one to the same column applied
@@ -2412,6 +2585,7 @@ std::string relation_kind_name(const relation_desc& r)
     case relation_desc::kind::view: return "view";
     case relation_desc::kind::materialized_view: return "materialized view";
     case relation_desc::kind::sequence: return "sequence";
+    case relation_desc::kind::composite: return "composite type";
     default: return "table";
     }
 }

@@ -678,7 +678,7 @@ ROW_FN(pg_input_is_valid_fn)
 {
     UNUSED_ROW;
     db_error input_err;
-    if (!input_check(sv(a[0]), sv(a[1]), &session_zone(cx), input_err, e))
+    if (!input_check(sv(a[0]), sv(a[1]), &session_zone(cx), input_err, e, cx.host))
         return false;
     o.b = !input_err;
     return true;
@@ -1437,7 +1437,8 @@ void register_math(registry& g)
 namespace socketley::sql::db
 {
 
-bool input_check(std::string_view text, std::string_view type_text, const zone* tz, db_error& input_err, db_error& err)
+bool input_check(std::string_view text, std::string_view type_text, const zone* tz, db_error& input_err, db_error& err,
+                 session_host* host)
 {
     // The name through the grammar of a cast, so every spelling a column type takes is read the same way.
     std::vector<ast::statement_ptr> st;
@@ -1457,6 +1458,22 @@ bool input_check(std::string_view text, std::string_view type_text, const zone* 
         return false;
     }
     const type_info* ti = type_by_name(tn->name.last());
+    // A type of the catalog (an enum, a domain, a row type) by the session's search path.
+    if (!ti || tn->name.parts.size() > 2 || (tn->name.parts.size() == 2 && tn->name.parts[0] != "pg_catalog"))
+        if (std::optional<std::string> found; host && !tn->array_dims && tn->mods.empty())
+        {
+            const std::optional<std::string> args[1] = {std::string(type_text)};
+            db_error ignored;
+            if (host->catalog_call("to_regtype", args, found, ignored) && found)
+            {
+                arena a;
+                datum d{};
+                input_err = {};
+                from_text(type_ref{static_cast<type_oid>(std::strtoul(found->c_str(), nullptr, 10)), -1}, text, a, d,
+                          input_err, tz);
+                return true;
+            }
+        }
     if (!ti || tn->name.parts.size() > 2 || (tn->name.parts.size() == 2 && tn->name.parts[0] != "pg_catalog"))
     {
         err = fn::err("42704", "type \"" + tn->name.last() + "\" does not exist");

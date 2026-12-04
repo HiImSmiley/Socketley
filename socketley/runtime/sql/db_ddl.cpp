@@ -80,16 +80,21 @@ private:
     void put(const relation_desc& r)
     {
         std::vector<catalog_change> ch;
-        if (r.k == relation_desc::kind::table)
+        if (r.k == relation_desc::kind::table || (has_row_type(r) && !r.row_type))
         {
             relation_desc named = r;
-            sync_not_null(named);
+            if (r.k == relation_desc::kind::table)
+                sync_not_null(named);
+            if (has_row_type(named) && !named.row_type)
+                named.row_type = row_type_oid();
             catalog::put_relation(named, ch);
         }
         else
             catalog::put_relation(r, ch);
         apply(std::move(ch));
     }
+    // A new relation's row type OID: the database's, in a slot no relation of it holds.
+    oid row_type_oid();
     // Postgres 18's not-null constraints: one per NOT NULL column, by the name asked for or <table>_<column>_not_null,
     // made and dropped with the column's flag, which stays what enforces it.
     void sync_not_null(relation_desc& r);
@@ -157,8 +162,17 @@ private:
     std::pair<oid, oid> enum_oids();
     // 42602 for a label longer than Postgres' NAMEDATALEN allows.
     bool enum_label_fits(const std::string& label, ast::loc_t loc);
-    // The columns of tables and views whose type is the enum or its array, as Postgres' DETAIL names each.
-    std::vector<std::pair<const relation_desc*, std::string>> enum_users(const enum_desc& e) const;
+    // The columns, composite types' attributes and domains made of a type or its array, as Postgres' DETAIL names each.
+    std::vector<std::pair<const relation_desc*, std::string>> type_users(oid id, oid array, const std::string& name) const;
+    // A table or materialized view column that stores values of the type, itself or inside a composite; false for none.
+    bool stored_user(oid id, oid array, const relation_desc*& rel, const column_desc*& col) const;
+    // CREATE TYPE name AS (...): a composite type, a relation of kind composite whose columns are its attributes.
+    bool create_composite(const ast::create_type_statement& s);
+    // The users of a type (type_users) refused without CASCADE, with it dropped: columns, attributes, domains, views.
+    bool drop_type_users(oid id, oid array, const std::string& what, const std::string& name, bool cascade,
+                         ast::loc_t loc);
+    // A composite type by its name, by its schema or the search path.
+    const relation_desc* composite_named(const ast::qname& n) const;
     bool alter_table(const ast::alter_table_statement& s);
     bool alter_index(const ast::alter_table_statement& s);
     bool alter_sequence(const ast::alter_sequence_statement& s);
@@ -1991,6 +2005,19 @@ const enum_desc* ddl::enum_named(const ast::qname& n) const
     return nullptr;
 }
 
+oid ddl::row_type_oid()
+{
+    oid db = 0;
+    if (m_cx.global)
+        if (const database_desc* d = m_cx.global->database(m_cx.database_name))
+            db = d->id;
+    uint32_t n = static_cast<uint32_t>(m_env.new_oid() % 65535 + 1);
+    for (int tries = 0; tries < 65535; ++tries, n = n % 65535 + 1)
+        if (!m_cur->by_row_type(row_type_in(db, n)))
+            return row_type_in(db, n);
+    return 0;
+}
+
 std::pair<oid, oid> ddl::enum_oids()
 {
     // db_types knows a type by its OID alone, for every database of the process: the database's OID is part of it.
@@ -2013,20 +2040,116 @@ bool ddl::enum_label_fits(const std::string& label, ast::loc_t loc)
     return fail("42602", "invalid enum label \"" + label + "\"\nDETAIL:  Labels must be 63 bytes or less.", loc);
 }
 
-std::vector<std::pair<const relation_desc*, std::string>> ddl::enum_users(const enum_desc& e) const
+bool ddl::stored_user(oid id, oid array, const relation_desc*& rel, const column_desc*& col) const
+{
+    // find_composite_type_dependencies: a column of a relation with rows, or of a composite type one of them holds;
+    // the array type's users first, as pg_depend lists the array (made with the type) before any column.
+    std::vector<oid> seen;
+    const std::function<bool(oid, oid)> walk = [&](oid t, oid a) {
+        if (std::find(seen.begin(), seen.end(), t) != seen.end())
+            return false;
+        seen.push_back(t);
+        // A column of a relation with rows, or one of a composite type that some such column holds.
+        const auto user = [&](const relation_desc& r, const column_desc& c) {
+            if (r.k == relation_desc::kind::table || r.k == relation_desc::kind::materialized_view)
+            {
+                rel = &r;
+                col = &c;
+                return true;
+            }
+            return r.k == relation_desc::kind::composite && walk(row_type_of(r), row_array_of(r));
+        };
+        for (const oid want : {a, t})
+            for (const auto& r : m_cur->relations())
+                for (const column_desc& c : r->columns)
+                    if (!c.dropped && c.type.oid == want && user(*r, c))
+                        return true;
+        return false;
+    };
+    return walk(id, array);
+}
+
+std::vector<std::pair<const relation_desc*, std::string>> ddl::type_users(oid id, oid array, const std::string& name) const
 {
     std::vector<std::pair<const relation_desc*, std::string>> out;
     for (const auto& r : m_cur->relations())
         for (const column_desc& c : r->columns)
-            if (!c.dropped && (c.type.oid == e.id || c.type.oid == e.array_id))
+            if (!c.dropped && (c.type.oid == id || c.type.oid == array))
                 out.emplace_back(r.get(), "column " + c.name + " of " + relation_kind_name(*r) + " " + r->name +
-                                              " depends on type " + e.name + (c.type.oid == e.id ? "" : "[]"));
+                                              " depends on type " + name + (c.type.oid == id ? "" : "[]"));
+    for (const domain_desc& d : m_cur->domains())
+        if (d.base.oid == id || d.base.oid == array)
+            out.emplace_back(nullptr, "type " + d.name + " depends on type " + name + (d.base.oid == id ? "" : "[]"));
     return out;
+}
+
+const relation_desc* ddl::composite_named(const ast::qname& n) const
+{
+    const auto in = [&](const schema_desc* sd) -> const relation_desc* {
+        const relation_desc* r = sd ? m_cur->relation(sd->id, n.last()) : nullptr;
+        return r && r->k == relation_desc::kind::composite ? r : nullptr;
+    };
+    if (n.parts.size() == 2)
+        return in(find_schema(m_cx, n.parts[0]));
+    if (n.parts.size() != 1)
+        return nullptr;
+    for (const std::string& p : m_cx.search_path)
+        if (const schema_desc* sd = find_schema(m_cx, p))
+            if (m_cur->relation(sd->id, n.last()))
+                return in(sd);
+    return nullptr;
+}
+
+bool ddl::create_composite(const ast::create_type_statement& s)
+{
+    relation_desc r;
+    bool temp = false;
+    if (!creation_schema(s.name, r.schema, r.name, temp))
+        return false;
+    if (m_cur->enum_type(r.schema, r.name) || m_cur->domain(r.schema, r.name) || name_taken(r.schema, r.name))
+        return fail("42710", "type \"" + r.name + "\" already exists", s.loc);
+    r.k = relation_desc::kind::composite;
+    r.owner = m_cx.user;
+    r.temporary = temp;
+    r.id = m_env.new_oid();
+    for (const ast::column_def& a : s.attributes)
+    {
+        if (r.column(a.name))
+            return fail("42701", "column \"" + a.name + "\" specified more than once", a.loc);
+        column_desc c;
+        c.name = a.name.substr(0, std::min(a.name.size(), name_max));
+        c.attnum = static_cast<int16_t>(r.columns.size() + 1);
+        bool serial = false;
+        type_oid st = 0;
+        if (!column_type(a.type, c.type, serial, st, &c.domain))
+            return false;
+        if (serial)
+            return fail("42704", "type \"" + a.type.name.last() + "\" does not exist", a.type.loc);
+        if (const domain_desc* d = c.domain ? m_cur->domain(c.domain) : nullptr)
+            c.collation = d->collation;
+        for (const ast::constraint& k : a.constraints)
+        {
+            if (k.t != ast::constraint::type::collate)
+                return fail("42601", "syntax error at or near \"" + std::string(k.t == ast::constraint::type::not_null
+                                                                                    ? "NOT" : "CONSTRAINT") + "\"", k.loc);
+            if (!column_collation(k.collation, c.type, c.collation))
+                return false;
+        }
+        r.columns.push_back(std::move(c));
+    }
+    r.row_type = row_type_oid();
+    std::vector<catalog_change> ch;
+    catalog::put_relation(r, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
 }
 
 bool ddl::create_type(const ast::create_type_statement& s)
 {
     m_out.tag = "CREATE TYPE";
+    if (s.composite)
+        return create_composite(s);
     enum_desc d;
     std::string name;
     bool temp = false;
@@ -2162,40 +2285,57 @@ bool ddl::alter_type(const ast::alter_type_statement& s)
     return true;
 }
 
-bool ddl::drop_type(const ast::qname& n, bool if_exists, bool cascade)
+bool ddl::drop_type_users(oid id, oid array, const std::string& what, const std::string& name, bool cascade,
+                          ast::loc_t loc)
 {
-    const enum_desc* e = enum_named(n);
-    if (!e)
-    {
-        if (if_exists)
-        {
-            notice("type \"" + n.last() + "\" does not exist, skipping");
-            return true;
-        }
-        if (const type_info* t = n.parts.size() == 1 ? type_by_name(n.last()) : nullptr)
-            return fail("2BP01", "cannot drop type " + format_type(t->oid, -1) +
-                                     " because it is required by the database system", n.loc);
-        return fail("42704", "type \"" + n.last() + "\" does not exist", n.loc);
-    }
-    const enum_desc d = *e;
-    const auto users = enum_users(d);
+    // Postgres reports what depends on the type last found first.
+    auto users = type_users(id, array, name);
+    std::reverse(users.begin(), users.end());
     if (!users.empty() && !cascade)
     {
         std::string detail;
         for (const auto& u : users)
             detail += (detail.empty() ? "" : "\n") + u.second;
-        return fail("2BP01", "cannot drop type " + d.name + " because other objects depend on it\nDETAIL:  " + detail +
-                                 "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.", n.loc);
+        return fail("2BP01", "cannot drop " + what + " because other objects depend on it\nDETAIL:  " + detail +
+                                 "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.", loc);
     }
     std::set<oid> done;
     for (const auto& u : users)
     {
         notice("drop cascades to " + u.second.substr(0, u.second.find(" depends on ")));
+        if (!u.first)
+        {
+            const std::string dn = u.second.substr(5, u.second.find(" depends on ") - 5);
+            for (const domain_desc& dd : m_cur->domains())
+                if (dd.name == dn && (dd.base.oid == id || dd.base.oid == array))
+                {
+                    std::vector<catalog_change> dch;
+                    catalog::drop_domain(dd.id, dch);
+                    apply(std::move(dch));
+                    break;
+                }
+            continue;
+        }
         if (!done.insert(u.first->id).second)
             continue;
         const relation_desc* now = m_cur->relation(u.first->id);
         if (!now)
             continue;
+        if (now->k == relation_desc::kind::composite)
+        {
+            // A composite type loses the attributes, as ALTER TYPE ... DROP ATTRIBUTE does.
+            relation_desc c = *now;
+            for (column_desc& col : c.columns)
+                if (!col.dropped && (col.type.oid == id || col.type.oid == array))
+                {
+                    col.dropped = true;
+                    col.name = "........pg.dropped." + std::to_string(col.attnum) + "........";
+                }
+            std::vector<catalog_change> cch;
+            catalog::put_relation(c, cch);
+            apply(std::move(cch));
+            continue;
+        }
         if (now->k != relation_desc::kind::table)
         {
             std::set<oid> gone;
@@ -2206,11 +2346,11 @@ bool ddl::drop_type(const ast::qname& n, bool if_exists, bool cascade)
         }
         // A table loses the columns, as ALTER TABLE ... DROP COLUMN ... CASCADE takes them.
         ast::alter_table_statement a;
-        a.loc = n.loc;
+        a.loc = loc;
         a.name.parts = {schema_of(now->schema), now->name};
-        a.name.loc = n.loc;
+        a.name.loc = loc;
         for (const column_desc& c : now->columns)
-            if (!c.dropped && (c.type.oid == d.id || c.type.oid == d.array_id))
+            if (!c.dropped && (c.type.oid == id || c.type.oid == array))
             {
                 ast::alter_table_cmd cmd;
                 cmd.t = ast::alter_table_cmd::type::drop_column;
@@ -2223,8 +2363,52 @@ bool ddl::drop_type(const ast::qname& n, bool if_exists, bool cascade)
             return false;
         m_out.tag = tag;
     }
+    return true;
+}
+
+bool ddl::drop_type(const ast::qname& n, bool if_exists, bool cascade)
+{
+    const enum_desc* e = enum_named(n);
+    const relation_desc* comp = e ? nullptr : composite_named(n);
+    if (!e && !comp)
+    {
+        // A table's or a view's row type goes with its relation alone.
+        const relation_desc* owner = nullptr;
+        for (const std::string& p : n.parts.size() == 2 ? std::vector<std::string>{n.parts[0]} : m_cx.search_path)
+            if (const schema_desc* sd = find_schema(m_cx, p))
+                if ((owner = m_cur->relation(sd->id, n.last())))
+                    break;
+        if (owner && has_row_type(*owner))
+            return fail("2BP01", "cannot drop type " + owner->name + " because " + relation_kind_name(*owner) + " " +
+                                     owner->name + " requires it\nHINT:  You can drop " + relation_kind_name(*owner) +
+                                     " " + owner->name + " instead.", n.loc);
+        if (if_exists)
+        {
+            notice("type \"" + n.last() + "\" does not exist, skipping");
+            return true;
+        }
+        if (const type_info* t = n.parts.size() == 1 ? type_by_name(n.last()) : nullptr)
+            return fail("2BP01", "cannot drop type " + format_type(t->oid, -1) +
+                                     " because it is required by the database system", n.loc);
+        return fail("42704", "type \"" + n.last() + "\" does not exist", n.loc);
+    }
+    enum_desc d;
+    if (e)
+        d = *e;
+    else
+    {
+        d.id = row_type_of(*comp);
+        d.array_id = row_array_of(*comp);
+        d.name = comp->name;
+    }
+    const relation_desc comp_copy = comp ? *comp : relation_desc{};
+    if (!drop_type_users(d.id, d.array_id, "type " + d.name, d.name, cascade, 0))
+        return false;
     std::vector<catalog_change> ch;
-    catalog::drop_enum(d.id, ch);
+    if (comp)
+        catalog::drop_relation(comp_copy, ch);
+    else
+        catalog::drop_enum(d.id, ch);
     apply(std::move(ch));
     return true;
 }
@@ -2631,6 +2815,10 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
     if (gone.count(r.id))
         return true;
     if (r.k == relation_desc::kind::table && !not_in_use(r, "DROP TABLE"))
+        return false;
+    if (has_row_type(r) && r.k != relation_desc::kind::composite &&
+        !drop_type_users(row_type_of(r), row_array_of(r), relation_kind_name(r) + " " + r.name, r.name, cascade,
+                         0))
         return false;
     gone.insert(r.id);
     // The foreign keys of other tables that reference this one.
@@ -3075,9 +3263,11 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
     const relation_desc* index_owner = nullptr;
     if (s.obj == ast::alter_table_statement::object::index && index_named(s.name, index_owner))
         return alter_index(s);
+    const bool of_type = s.obj == ast::alter_table_statement::object::type;
     m_out.tag = s.obj == ast::alter_table_statement::object::index      ? "ALTER INDEX"
                 : s.obj == ast::alter_table_statement::object::view     ? "ALTER VIEW"
                 : s.obj == ast::alter_table_statement::object::sequence ? "ALTER SEQUENCE"
+                : of_type                                               ? "ALTER TYPE"
                                                                         : "ALTER TABLE";
     const relation_desc* t = lookup(s.name, s.if_exists, "relation");
     if (!t)
@@ -3087,6 +3277,14 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         notice("relation \"" + s.name.last() + "\" does not exist, skipping");
         m_out.view = m_cur;
         return true;
+    }
+    // A composite type's columns change through ALTER TYPE alone, and ALTER TYPE changes no other relation's.
+    if (of_type != (t->k == relation_desc::kind::composite))
+    {
+        fail("42809", "\"" + t->name + (of_type ? "\" is not a composite type" : "\" is a composite type"));
+        if (!of_type)
+            m_err.hint = "Use ALTER TYPE instead.";
+        return false;
     }
     if (!owner(*t))
         return false;
@@ -3099,6 +3297,32 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 if (k.name == c.name && k.k == constraint_desc::kind::foreign)
                     if (const relation_desc* ref = m_cur->relation(k.ref_relation); ref && !not_in_use(*ref, "ALTER TABLE"))
                         return false;
+    // find_composite_type_dependencies: a column of another relation holding this one's rows keeps its shape.
+    for (const ast::alter_table_cmd& c : s.cmds)
+    {
+        using T = ast::alter_table_cmd::type;
+        // An added column that reads NULL in the rows there are changes no stored value of the type.
+        const auto rewrites = [&] {
+            for (const ast::constraint& k : c.column.constraints)
+                if (k.t == ast::constraint::type::not_null || k.t == ast::constraint::type::identity ||
+                    k.t == ast::constraint::type::generated ||
+                    (k.t == ast::constraint::type::default_ && k.e &&
+                     !(k.e->kind == ast::expr_kind::constant &&
+                       static_cast<const ast::constant&>(*k.e).t == ast::constant::type::null)))
+                    return true;
+            return false;
+        };
+        // A stored record keeps its fields by attribute number: a column dropped or added NULL changes none.
+        if (!(c.t == T::add_column && rewrites()) && c.t != T::alter_type)
+            continue;
+        const relation_desc* u = nullptr;
+        const column_desc* uc = nullptr;
+        if (stored_user(row_type_of(*t), row_array_of(*t), u, uc))
+            return fail("0A000", of_type ? "cannot alter type \"" + t->name + "\" because column \"" + u->name + "." +
+                                               uc->name + "\" uses it"
+                                         : "cannot alter table \"" + t->name + "\" because column \"" + u->name + "." +
+                                               uc->name + "\" uses its row type");
+    }
     relation_desc r = *t;
     const auto column = [&](const std::string& name, bool if_exists, column_desc*& out) {
         out = nullptr;
@@ -3194,10 +3418,12 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             const bool keyed = std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& x) {
                 return std::find(x.columns.begin(), x.columns.end(), col->attnum) != x.columns.end();
             });
+            // A composite type has no rows to convert.
             const bool in_place =
-                !c.e && !(keyed && col->type.oid != to.oid) &&
+                r.k == relation_desc::kind::composite ||
+                (!c.e && !(keyed && col->type.oid != to.oid) &&
                 (wider || (texty && (to.typmod < 0 || to.oid == types::varchar) && col->type.typmod < 0 && to.typmod < 0) ||
-                 (texty && col->type.oid == types::varchar && to.oid == types::text));
+                 (texty && col->type.oid == types::varchar && to.oid == types::text)));
             if (!in_place)
             {
                 if (!c.e && col->type.oid != to.oid)
@@ -3539,6 +3765,7 @@ bool ddl::convert_column(relation_desc& r, const column_desc& col, const ast::al
         // The table as stored, under a name of its own, keeps the old trees for the INSERT to read.
         relation_desc h = r;
         h.id = m_env.new_oid();
+        h.row_type = 0;
         h.name = "pg_alter_" + std::to_string(r.id);
         // A table kept by its primary key is read by that key, so the copy keeps the key alone, under a name of its own.
         std::erase_if(h.indexes, [](const index_desc& x) { return !x.primary; });
@@ -4783,7 +5010,15 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::create_domain: return create_domain(static_cast<const ast::create_domain_statement&>(s));
     case ast::stmt_kind::alter_domain: return alter_domain(static_cast<const ast::alter_domain_statement&>(s));
     case ast::stmt_kind::alter_type: return alter_type(static_cast<const ast::alter_type_statement&>(s));
-    case ast::stmt_kind::alter_table: return alter_table(static_cast<const ast::alter_table_statement&>(s));
+    case ast::stmt_kind::alter_table:
+    {
+        const auto& a = static_cast<const ast::alter_table_statement&>(s);
+        // ALTER TYPE's refusals point at nothing, as AlterTable's for a type.
+        const bool ok = alter_table(a);
+        if (!ok && a.obj == ast::alter_table_statement::object::type)
+            m_err.position = 0;
+        return ok;
+    }
     case ast::stmt_kind::alter_sequence: return alter_sequence(static_cast<const ast::alter_sequence_statement&>(s));
     case ast::stmt_kind::alter_rename: return alter_rename(static_cast<const ast::alter_rename_statement&>(s));
     case ast::stmt_kind::drop: return drop(static_cast<const ast::drop_statement&>(s));
@@ -4853,6 +5088,7 @@ std::string ddl_command(const ast::statement& s)
         case ast::alter_table_statement::object::materialized_view: return "ALTER MATERIALIZED VIEW";
         case ast::alter_table_statement::object::sequence: return "ALTER SEQUENCE";
         case ast::alter_table_statement::object::foreign_table: return "ALTER FOREIGN TABLE";
+        case ast::alter_table_statement::object::type: return "ALTER TYPE";
         default: return "ALTER TABLE";
         }
     case ast::stmt_kind::alter_sequence: return "ALTER SEQUENCE";
@@ -4883,6 +5119,24 @@ bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, 
     ddl d(cx, env, out, err);
     if (!d.run(s))
         return false;
+    // reportDependentObjects: what a DROP ... CASCADE took along in one notice, each object a line of its DETAIL.
+    const std::string_view cascades = "drop cascades to ";
+    std::vector<std::string> took;
+    std::erase_if(out.notices, [&](const std::string& n) {
+        if (!n.starts_with(cascades))
+            return false;
+        took.push_back(n);
+        return true;
+    });
+    if (took.size() == 1)
+        out.notices.push_back(took[0]);
+    else if (took.size() > 1)
+    {
+        std::string n = std::string(cascades) + std::to_string(took.size()) + " other objects\nDETAIL:  ";
+        for (size_t i = 0; i < took.size(); ++i)
+            n += (i ? "\n" : "") + took[i];
+        out.notices.push_back(std::move(n));
+    }
     // The statement's own view borrows the caller's catalog until it changes: the caller gets one it owns.
     if (!out.view || out.view.get() == cx.catalog)
         out.view = catalog::with(*cx.catalog, out.changes);

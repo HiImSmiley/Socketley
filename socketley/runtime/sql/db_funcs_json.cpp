@@ -6,6 +6,7 @@
 #include <climits>
 #include <optional>
 #include <set>
+#include <tuple>
 
 #include "../../shared/json/json_escape.h"
 #include "db_funcs_registry.h"
@@ -971,7 +972,7 @@ bool key_text(eval_context& cx, size_t i, const datum& d, bool null, std::string
 {
     const type_oid t = arg_type(cx, i);
     const type_info* info = type_of(t);
-    if ((info && info->cat == category::array) || t == types::json || t == types::jsonb || t == types::record)
+    if ((info && info->cat == category::array) || t == types::json || t == types::jsonb || is_row_type(t))
     {
         e = err("22023", "key value must be scalar, not array, composite, or json");
         return false;
@@ -1115,7 +1116,7 @@ ROW_FN(agg_step)
     {
         s += ", ";
         const type_info* info = type_of(arg_type(cx, 0));
-        if (JSON && !n[1] && info && (info->cat == category::array || arg_type(cx, 0) == types::record))
+        if (JSON && !n[1] && info && (info->cat == category::array || is_row_type(arg_type(cx, 0))))
             s += "\n ";
     }
     s += json_text(cx, 0, a[1], n[1], JSON);
@@ -1404,6 +1405,297 @@ ROW_FN(array_to_json_pretty_fn)
 
 }   // namespace
 
+namespace
+{
+
+const char* json_kind_words(const jv& x)
+{
+    return x.k == jkind::object ? "an object" : x.k == jkind::array ? "an array" : "a scalar";
+}
+
+// A JSON value's text as a scalar's input reads it: a string's characters, a number's digits, any other its JSON.
+std::string scalar_text(const jv& x, std::optional<std::string_view> raw, bool jsonb_src)
+{
+    if (x.k == jkind::string || x.k == jkind::number)
+        return x.s;
+    if (x.k == jkind::boolean)
+        return x.b ? "true" : "false";
+    if (raw)
+        return std::string(*raw);
+    std::string t;
+    if (jsonb_src)
+        jsonb::write(x, t);
+    else
+        jsonb::write_json(x, t);
+    return t;
+}
+
+struct array_walk
+{
+    type_ref elem;
+    const std::string& key;
+    const populate_context& pc;
+    int ndims{0};
+    std::vector<int32_t> dims;
+    std::vector<datum> items;
+    std::vector<bool> nulls;
+
+    bool expected(const std::string& path, db_error& e) const
+    {
+        e = db_error{"22023", "expected JSON array"};
+        e.hint = "See the array element " + path + " of key \"" + key + "\".";
+        return false;
+    }
+    bool malformed(db_error& e) const
+    {
+        e = db_error{"22P02", "malformed JSON array"};
+        e.detail = "Multidimensional arrays must have sub-arrays with matching dimensions.";
+        return false;
+    }
+    // populate_array_json: the first value that is no array fixes the dimensions; every level's length alike.
+    bool walk(const jv& x, std::optional<std::string_view> raw, int depth, const std::string& path, db_error& e)
+    {
+        for (size_t i = 0; i < x.items.size(); ++i)
+        {
+            const jv& el = x.items[i];
+            const std::string at = path + "[" + std::to_string(i) + "]";
+            const std::optional<std::string_view> el_raw =
+                raw ? json_step(*raw, nullptr, static_cast<int64_t>(i)) : std::nullopt;
+            if (el.k == jkind::array && (ndims == 0 || depth < ndims))
+            {
+                if (!walk(el, el_raw, depth + 1, at, e))
+                    return false;
+                continue;
+            }
+            if (ndims == 0)
+                ndims = depth;
+            else if (depth < ndims)
+                return expected(at, e);
+            datum d{};
+            bool null = el.k == jkind::null;
+            if (!json_populate(el, el_raw, elem, 0, key, pc, d, null, e))
+                return false;
+            items.push_back(d);
+            nulls.push_back(null);
+        }
+        // An array closed before any value fixed the dimensions holds them at its depth.
+        if (ndims == 0)
+            ndims = depth;
+        if (depth <= ndims)
+        {
+            if (dims.size() < static_cast<size_t>(depth))
+                dims.resize(static_cast<size_t>(depth), -1);
+            int32_t& want = dims[static_cast<size_t>(depth - 1)];
+            if (want < 0)
+                want = static_cast<int32_t>(x.items.size());
+            else if (want != static_cast<int32_t>(x.items.size()))
+                return malformed(e);
+        }
+        return true;
+    }
+};
+
+}   // namespace
+
+namespace
+{
+
+bool populate_value(const jv& x, std::optional<std::string_view> raw, type_ref t, const std::string& key,
+                    const populate_context& pc, datum& d, bool& null, db_error& e, const datum* base)
+{
+    const bool jsonb_src = pc.jsonb_src;
+    arena& a = pc.a;
+    null = false;
+    if (x.k == jkind::null)
+        return null = true, true;
+    if (t.oid == types::json || t.oid == types::jsonb)
+    {
+        std::string text;
+        if (t.oid == types::jsonb)
+            jsonb::write(x, text);
+        else if (raw)
+            text.assign(*raw);
+        else if (jsonb_src)
+            jsonb::write(x, text);
+        else
+            jsonb::write_json(x, text);
+        d.s = a.own(std::move(text));
+        return true;
+    }
+    const type_info* ti = type_of(t.oid);
+    if (ti && ti->cat == category::array && x.k != jkind::string)
+    {
+        if (x.k != jkind::array)
+        {
+            e = db_error{"22023", "expected JSON array"};
+            e.hint = "See the value of key \"" + key + "\".";
+            return false;
+        }
+        array_walk w{{ti->element, t.typmod}, key, pc, 0, {}, {}, {}};
+        if (!w.walk(x, raw, 1, "", e))
+            return false;
+        array_value v;
+        v.elem = ti->element;
+        const bool empty = std::any_of(w.dims.begin(), w.dims.end(), [](int32_t n) { return n <= 0; });
+        if (!empty)
+        {
+            v.dims = w.dims;
+            v.lbounds.assign(w.dims.size(), 1);
+            v.items = std::move(w.items);
+            v.nulls = std::move(w.nulls);
+        }
+        d.s = array_write(v, a);
+        return true;
+    }
+    if (ti && ti->cat == category::composite && x.k != jkind::string)
+    {
+        if (x.k != jkind::object)
+        {
+            e = db_error{"22023", std::string("cannot call populate_composite on ") + json_kind_words(x)};
+            return false;
+        }
+        const std::shared_ptr<const composite_shape> sh = composite_of(t.oid);
+        if (!sh)
+        {
+            e = db_error{"42704", "type with OID " + std::to_string(t.oid) + " does not exist"};
+            return false;
+        }
+        record_value r, b;
+        const bool has_base = base && record_read(base->s, a, b);
+        if (!json_populate_fields(x, raw, sh->names, sh->types, sh->domains, has_base ? &b : nullptr, pc, r, e))
+            return false;
+        d.s = record_write(r, a);
+        return true;
+    }
+    return from_text(t, scalar_text(x, raw, jsonb_src), a, d, e, pc.tz);
+}
+
+}   // namespace
+
+bool json_populate(const jv& x, std::optional<std::string_view> raw, type_ref t, type_oid domain, const std::string& key,
+                   const populate_context& pc, datum& d, bool& null, db_error& e, const datum* base)
+{
+    if (!populate_value(x, raw, t, key, pc, d, null, e, base))
+        return false;
+    return !domain || !pc.domains || pc.domains->check(domain, d, null, e);
+}
+
+bool json_populate_fields(const jv& obj, std::optional<std::string_view> raw, const std::vector<std::string>& names,
+                          const std::vector<type_ref>& types, std::span<const type_oid> domains, const record_value* base,
+                          const populate_context& pc, record_value& out, db_error& e)
+{
+    out = record_value{};
+    out.names = names;
+    out.types = types;
+    for (size_t c = 0; c < names.size(); ++c)
+    {
+        const jv* x = member_of(obj, names[c]);
+        datum d{};
+        bool null = true;
+        const type_oid domain = c < domains.size() ? domains[c] : 0;
+        if (!x && base)
+        {
+            // A field the object does not name keeps the base record's value, which its domain held already.
+            if (c < base->values.size() && !base->nulls[c])
+            {
+                d = base->values[c];
+                null = false;
+            }
+        }
+        else if (!x)
+        {
+            if (domain && pc.domains && !pc.domains->check(domain, d, true, e))
+                return false;
+        }
+        else
+        {
+            const std::optional<std::string_view> x_raw = raw ? json_step(*raw, &names[c], 0) : std::nullopt;
+            const bool has = base && c < base->values.size() && !base->nulls[c];
+            if (!json_populate(*x, x_raw, types[c], domain, names[c], pc, d, null, e, has ? &base->values[c] : nullptr))
+                return false;
+        }
+        out.values.push_back(d);
+        out.nulls.push_back(null);
+    }
+    return true;
+}
+
+namespace
+{
+
+// json_populate_record: the base's type gives the fields, its value the ones the object leaves out.
+template <bool VALID>
+ROW_FN(populate_record_fn)
+{
+    const type_oid t = arg_type(cx, 0);
+    record_value base;
+    const bool has_base = !n[0] && record_read(a[0].s, *cx.out, base);
+    std::vector<std::string> names;
+    std::vector<type_ref> types;
+    std::vector<type_oid> domains;
+    if (const std::shared_ptr<const composite_shape> sh = composite_of(t))
+    {
+        names = sh->names;
+        types = sh->types;
+        domains = sh->domains;
+    }
+    else if (has_base)
+    {
+        names = base.names;
+        types = base.types;
+    }
+    else
+    {
+        e = db_error{"42804", "could not determine row type for result of " +
+                                  std::string(arg_type(cx, 1) == types::json ? "json_populate_record"
+                                                                             : "jsonb_populate_record")};
+        e.hint = "Provide a non-null record argument, or call the function in the FROM clause using a column definition "
+                 "list.";
+        return false;
+    }
+    if (n[1])
+    {
+        if (VALID)
+            return o.b = true, true;
+        on = !has_base;
+        if (has_base)
+            o = a[0];
+        return true;
+    }
+    jv v;
+    read_arg(a[1], v);
+    db_error pe;
+    record_value r;
+    const bool json_src = arg_type(cx, 1) == types::json;
+    bool ok = true;
+    if (v.k != jkind::object)
+    {
+        pe = db_error{"22023", std::string("cannot call populate_composite on ") +
+                                   (v.k == jkind::array ? "an array" : "a scalar")};
+        ok = false;
+    }
+    else
+    {
+        const populate_context pc{!json_src, &session_zone(cx), cx.domains, *cx.out};
+        ok = fn::json_populate_fields(v, json_src ? std::optional<std::string_view>(a[1].s.view()) : std::nullopt,
+                                      names, types, domains, has_base ? &base : nullptr, pc, r, pe);
+    }
+    if (ok)
+    {
+        o.s = record_write(r, *cx.out);
+        // The record as a whole is held to the domain the base was declared as.
+        if (cx.domains && cx.domains->result)
+            ok = cx.domains->check(cx.domains->result, o, false, pe);
+    }
+    if (VALID)
+        return o.b = ok, true;
+    if (!ok)
+        return e = pe, false;
+    return true;
+}
+
+}   // namespace
+
 void register_json(registry& g)
 {
     using namespace types;
@@ -1524,6 +1816,23 @@ void register_json(registry& g)
             object_agg_step<false, true, true>, object_agg_final<false>, true, false);
     for (const char* f : {"jsonb_object_keys", "json_object_keys"})
         add_srf(g, f, {std::string_view(f).starts_with("jsonb") ? jsonb : json}, text);
+    add_fn(g, "json_populate_record", {anyelement, json}, anyelement, populate_record_fn<false>, false,
+           volatility::stable);
+    add_fn(g, "json_populate_record", {anyelement, json, bool_}, anyelement, populate_record_fn<false>, false,
+           volatility::stable);
+    add_fn(g, "jsonb_populate_record", {anyelement, jsonb}, anyelement, populate_record_fn<false>, false,
+           volatility::stable);
+    add_fn(g, "jsonb_populate_record_valid", {anyelement, jsonb}, bool_, populate_record_fn<true>, false,
+           volatility::stable);
+    // The base may be NULL, of the type alone.
+    for (const auto& [name, src, with_bool] : {std::tuple{"json_populate_recordset", json, false},
+                                               std::tuple{"json_populate_recordset", json, true},
+                                               std::tuple{"jsonb_populate_recordset", jsonb, false}})
+    {
+        add_srf(g, name, with_bool ? std::vector<type_oid>{anyelement, src, bool_} : std::vector<type_oid>{anyelement, src},
+                anyelement);
+        const_cast<func_info&>(*g.by_name[name].back()).strict = false;
+    }
     for (const char* f : {"json_to_record", "json_to_recordset", "jsonb_to_record", "jsonb_to_recordset"})
         add_srf(g, f, {std::string_view(f).starts_with("jsonb") ? jsonb : json}, record);
     // The record ones name their columns as Postgres' pg_proc does (proargnames of their OUT arguments).

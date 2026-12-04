@@ -178,10 +178,16 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
     {
         const enum_desc* e = nullptr;
         const domain_desc* d = nullptr;
+        const relation_desc* rel = nullptr;
+        // A table's, a view's or a composite type's row type has the relation's name (pg_type's row of it); a
+        // built-in type's name finds the built-in first, as pg_catalog comes first on the path.
+        const bool builtin = t.name.parts.size() == 1 && type_by_name(name);
         const auto look = [&](const schema_desc* sd) {
-            if (sd && !(e = m_cx.catalog->enum_type(sd->id, name)))
-                d = m_cx.catalog->domain(sd->id, name);
-            return e || d;
+            if (sd && !(e = m_cx.catalog->enum_type(sd->id, name)) && !(d = m_cx.catalog->domain(sd->id, name)) &&
+                !builtin)
+                if ((rel = m_cx.catalog->relation(sd->id, name)) && !has_row_type(*rel))
+                    rel = nullptr;
+            return e || d || rel;
         };
         if (t.name.parts.size() == 2)
             look(find_schema(m_cx, t.name.parts[0]));
@@ -191,6 +197,12 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
                     break;
         if (e)
             oid = e->id;
+        else if (rel)
+        {
+            // Registered again here, so the input of this statement reads the shape this catalog gives it.
+            register_row_type(*rel);
+            oid = row_type_of(*rel);
+        }
         else if (d)
         {
             if (!t.mods.empty())
@@ -308,7 +320,9 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
                 return false;
         }
         e->type = to;
-        return true;
+        // A literal's refusal points at it, as record_in's at parse time.
+        const bool literal = e->k == bound::kind::constant && e->loc;
+        return check_field_domains(e, e->loc ? e->loc : loc, literal ? e->loc + 1 : 0);
     }
     if (e->type.oid == to.oid)
     {
@@ -321,6 +335,9 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
         e = std::move(c);
         return true;
     }
+    if (e->k == bound::kind::row)
+        if (const type_info* ti = type_of(to.oid); ti && ti->cat == category::composite)
+            return row_to_composite(e, to, ctx, loc);
     if (!can_coerce(e->type.oid, to.oid, ctx))
     {
         const std::string fn = format_type(e->type.oid, -1), tn = format_type(to.oid, -1);
@@ -334,9 +351,11 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
     c->type = to;
     c->loc = loc;
     c->explicit_ = ctx == cast_context::explicit_;
+    // A record read through its text form holds its fields to their domains, as record_in's input functions do.
+    const bool check = c->how && c->how->how == cast_info::method::io;
     c->arg = std::move(e);
     e = std::move(c);
-    return true;
+    return !check || check_field_domains(e, loc);
 }
 
 void binder::note_param(const bound::expr& e)
@@ -347,6 +366,74 @@ void binder::note_param(const bound::expr& e)
     const int n = static_cast<const bound::param&>(e).number;
     if (n > 0 && static_cast<size_t>(n) <= m_params.size() && m_params[static_cast<size_t>(n) - 1].oid == types::unknown)
         m_params[static_cast<size_t>(n) - 1] = e.type;
+}
+
+bool binder::populate_domains(const ast::expr* arg, bound::call& c, scope& sc, ast::loc_t loc)
+{
+    if (!m_cx.catalog)
+        return true;
+    c.arg_domain = declared_domain(arg, *c.args[0], sc.q);
+    if (!reachable_domains(c.arg_domain, c.args[0]->type, c.domains, loc))
+        return false;
+    if (c.domains.empty())
+        c.arg_domain = 0;
+    return true;
+}
+
+bool binder::check_field_domains(bound::expr_ptr& e, ast::loc_t loc, uint32_t position)
+{
+    const type_info* ti = type_of(e->type.oid);
+    if (!m_cx.catalog || !ti || (ti->cat != category::composite && ti->cat != category::array))
+        return true;
+    std::vector<std::shared_ptr<const bound::domain_rule>> rules;
+    if (!reachable_domains(0, e->type, rules, loc))
+        return false;
+    if (rules.empty())
+        return true;
+    auto c = make<bound::cast>();
+    c->type = e->type;
+    c->loc = loc;
+    c->field_domains = std::move(rules);
+    c->domain_position = position;
+    c->arg = std::move(e);
+    e = std::move(c);
+    return true;
+}
+
+bool binder::reachable_domains(oid top, type_ref root, std::vector<std::shared_ptr<const bound::domain_rule>>& out,
+                               ast::loc_t loc)
+{
+    if (!m_cx.catalog)
+        return true;
+    std::vector<oid> seen;
+    // Each domain the value reaches: its own, its fields', theirs, through arrays and domains over composites.
+    const std::function<bool(oid, type_ref)> visit = [&](oid domain, type_ref t) -> bool {
+        if (domain && std::find(seen.begin(), seen.end(), domain) == seen.end())
+        {
+            seen.push_back(domain);
+            if (const domain_desc* dd = m_cx.catalog->domain(domain))
+            {
+                std::shared_ptr<const bound::domain_rule> rule;
+                bind_error be;
+                if (!domain_rule_of(*dd, m_cx, rule, be))
+                    return fail(be.sqlstate, be.message, loc);
+                if (rule)
+                    out.push_back(std::move(rule));
+            }
+        }
+        const type_info* ti = type_of(t.oid);
+        if (ti && ti->cat == category::array)
+            return visit(0, type_ref{ti->element, -1});
+        const std::shared_ptr<const composite_shape> sh = composite_of(t.oid);
+        if (!sh || std::find(seen.begin(), seen.end(), t.oid) != seen.end())
+            return true;
+        seen.push_back(t.oid);
+        for (size_t i = 0; i < sh->types.size(); ++i)
+            if (!visit(i < sh->domains.size() ? sh->domains[i] : 0, sh->types[i]))
+                return false;
+        return true;
+    };
+    return visit(top, root);
 }
 
 bool binder::domain_cast(bound::expr_ptr& e, oid d, bool elements, ast::loc_t loc, uint32_t position)
@@ -443,6 +530,29 @@ bool binder::regtype_oid(std::string& text, ast::loc_t loc)
     return true;
 }
 
+namespace
+{
+
+// The domain field `i` of composite type `t` was declared with; 0 for none.
+type_oid field_domain(type_oid t, size_t i)
+{
+    const std::shared_ptr<const composite_shape> sh = composite_of(t);
+    return sh && i < sh->domains.size() ? sh->domains[i] : 0;
+}
+
+// The query a range entry reads its columns from: a subquery's, or its CTE's.
+const query* source_query(const range_entry& r)
+{
+    if (r.t == range_entry::type::subquery && r.sub)
+        return r.sub.get();
+    if (r.t == range_entry::type::cte && r.cte_owner && r.cte_index >= 0 &&
+        static_cast<size_t>(r.cte_index) < r.cte_owner->ctes.size())
+        return r.cte_owner->ctes[static_cast<size_t>(r.cte_index)].q.get();
+    return nullptr;
+}
+
+}   // namespace
+
 bool binder::record_fields(const bound::column& c, const scope& sc, std::vector<std::pair<std::string, type_ref>>& out)
 {
     const scope* s = &sc;
@@ -450,28 +560,278 @@ bool binder::record_fields(const bound::column& c, const scope& sc, std::vector<
         s = s->outer;
     if (!s || !s->q || c.rte >= s->q->rtable.size() || c.attno == 0)
         return false;
-    const range_entry& r = s->q->rtable[c.rte];
-    if (r.t != range_entry::type::subquery || !r.sub || c.attno > r.sub->targets.size() ||
-        !r.sub->targets[c.attno - 1].e)
-        return false;
-    const bound::expr* src = r.sub->targets[c.attno - 1].e.get();
-    if (src->k == bound::kind::row)
+    // Down through subqueries and CTEs to the expression that built the record; `levels` holds the query looked
+    // into and those around it, which a column of it may reach up to.
+    std::vector<const query*> levels;
+    for (const scope* x = s; x; x = x->outer)
+        levels.push_back(x->q);
+    // Into an entry of levels[0]: a LATERAL subquery sees that query as its outer level, any other subquery the one
+    // around it, a CTE the one around the query that owns it.
+    const auto descend = [&](const range_entry& r) -> const query* {
+        const query* sub = source_query(r);
+        size_t drop = r.t == range_entry::type::subquery && r.lateral ? 0 : 1;
+        if (r.t == range_entry::type::cte)
+            for (size_t i = 0; i < levels.size(); ++i)
+                if (levels[i] == r.cte_owner)
+                {
+                    drop = i + 1;
+                    break;
+                }
+        levels.erase(levels.begin(), levels.begin() + static_cast<std::ptrdiff_t>(std::min(drop, levels.size())));
+        levels.insert(levels.begin(), sub);
+        return sub;
+    };
+    const query* q = descend(s->q->rtable[c.rte]);
+    uint16_t attno = c.attno;
+    for (int depth = 0; q && depth < 64; ++depth)
     {
-        const auto& l = static_cast<const bound::list&>(*src);
+        // A UNION's columns are its first branch's.
+        while (q->set_op && q->set_left)
+            q = q->set_left.get();
+        size_t k = 0, seen = 0;
+        for (; k < q->targets.size(); ++k)
+            if (!q->targets[k].junk && ++seen == attno)
+                break;
+        if (k == q->targets.size() || !q->targets[k].e)
+            return false;
+        const bound::expr* src = q->targets[k].e.get();
+        if (src->k == bound::kind::column && src->type.oid == types::record)
+        {
+            const auto& col = static_cast<const bound::column&>(*src);
+            if (col.levels_up >= levels.size() || !levels[col.levels_up] ||
+                col.rte >= levels[col.levels_up]->rtable.size())
+                return false;
+            attno = col.attno;
+            levels.erase(levels.begin(), levels.begin() + col.levels_up);
+            q = descend(levels.front()->rtable[col.rte]);
+            continue;
+        }
+        if (src->k == bound::kind::row)
+        {
+            const auto& l = static_cast<const bound::list&>(*src);
+            for (size_t i = 0; i < l.args.size(); ++i)
+                out.emplace_back(i < l.names.size() ? l.names[i] : "f" + std::to_string(i + 1), l.args[i]->type);
+            return true;
+        }
+        if (src->k == bound::kind::call)
+        {
+            const auto& f = static_cast<const bound::call&>(*src);
+            if (!f.func || !f.func->set_returning || f.func->out_columns.size() < 2 || f.out_column >= 0)
+                return false;
+            for (size_t i = 0; i < f.func->out_columns.size(); ++i)
+                out.emplace_back(std::string(f.func->out_columns[i].first), bound::srf_column_type(f, i));
+            return true;
+        }
+        return src->type.oid != types::record && composite_fields(src->type.oid, out);
+    }
+    return false;
+}
+
+bool binder::composite_fields(type_oid t, std::vector<std::pair<std::string, type_ref>>& out)
+{
+    const type_info* ti = type_of(t);
+    if (!ti || ti->cat != category::composite)
+        return false;
+    if (const relation_desc* r = m_cx.catalog ? m_cx.catalog->by_row_type(t) : nullptr; r && row_type_of(*r) == t)
+    {
+        for (const column_desc& c : r->columns)
+            if (!c.dropped)
+                out.emplace_back(c.name, c.type);
+        return true;
+    }
+    const std::shared_ptr<const composite_shape> sh = composite_of(t);
+    if (!sh)
+        return false;
+    for (size_t i = 0; i < sh->names.size(); ++i)
+        out.emplace_back(sh->names[i], sh->types[i]);
+    return true;
+}
+
+bool binder::fields_of(const bound::expr& b, const scope& sc, std::vector<std::pair<std::string, type_ref>>& out)
+{
+    if (b.k == bound::kind::row)
+    {
+        const auto& l = static_cast<const bound::list&>(b);
         for (size_t i = 0; i < l.args.size(); ++i)
             out.emplace_back(i < l.names.size() ? l.names[i] : "f" + std::to_string(i + 1), l.args[i]->type);
         return true;
     }
-    if (src->k == bound::kind::call)
+    if (b.type.oid != types::record)
+        return composite_fields(b.type.oid, out);
+    if (b.k == bound::kind::column)
+        return record_fields(static_cast<const bound::column&>(b), sc, out);
+    if (b.k == bound::kind::call)
     {
-        const auto& k = static_cast<const bound::call&>(*src);
-        if (!k.func || !k.func->set_returning || k.func->out_columns.size() < 2 || k.out_column >= 0)
-            return false;
-        for (size_t i = 0; i < k.func->out_columns.size(); ++i)
-            out.emplace_back(std::string(k.func->out_columns[i].first), bound::srf_column_type(k, i));
-        return true;
+        const auto& c = static_cast<const bound::call&>(b);
+        if (c.func && c.func->set_returning && c.func->out_columns.size() > 1 && c.out_column < 0)
+        {
+            for (size_t i = 0; i < c.func->out_columns.size(); ++i)
+                out.emplace_back(std::string(c.func->out_columns[i].first), bound::srf_column_type(c, i));
+            return true;
+        }
     }
     return false;
+}
+
+bool binder::select_field(bound::expr_ptr b, const std::string& name, scope& sc, ast::loc_t loc, bound::expr_ptr& out)
+{
+    const auto missing = [&] {
+        if (b->type.oid == types::record)
+            return fail("42703", "could not identify column \"" + name + "\" in record data type", loc);
+        return fail("42703", "column \"" + name + "\" not found in data type " + format_type(b->type.oid, -1), loc);
+    };
+    // (row).f of a row the binder built itself (ROW(...), a whole-row reference) is that field's expression.
+    if (b->k == bound::kind::row)
+    {
+        auto& r = static_cast<bound::list&>(*b);
+        for (size_t i = 0; i < r.names.size(); ++i)
+            if (r.names[i] == name)
+            {
+                out = std::move(r.args[i]);
+                return true;
+            }
+        return missing();
+    }
+    if (b->k == bound::kind::call)
+        if (auto& c = static_cast<bound::call&>(*b); c.func && c.func->set_returning && c.func->out_columns.size() > 1 &&
+                                                      c.out_column < 0 && b->type.oid == types::record)
+        {
+            // A column of a set-returning function's rows, each call running in step as Postgres' ProjectSet.
+            for (size_t i = 0; i < c.func->out_columns.size(); ++i)
+                if (c.func->out_columns[i].first == name)
+                {
+                    c.out_column = static_cast<int>(i);
+                    c.type = bound::srf_column_type(c, i);
+                    out = std::move(b);
+                    return true;
+                }
+            return missing();
+        }
+    std::vector<std::pair<std::string, type_ref>> fields;
+    if (!fields_of(*b, sc, fields))
+    {
+        if (b->type.oid == types::record)
+            return missing();
+        return fail("42809", "column notation ." + name + " applied to type " + format_type(b->type.oid, -1) +
+                                 ", which is not a composite type", loc);
+    }
+    for (size_t i = 0; i < fields.size(); ++i)
+        if (fields[i].first == name)
+        {
+            auto x = make<bound::field>();
+            x->type = fields[i].second;
+            x->attno = static_cast<uint16_t>(i);
+            x->name = name;
+            x->loc = loc;
+            x->base = std::move(b);
+            out = std::move(x);
+            return true;
+        }
+    return missing();
+}
+
+bool binder::row_to_composite(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_t loc)
+{
+    // coerce_record_to_complex: the row's fields by place, each cast to the attribute's type.
+    std::vector<std::pair<std::string, type_ref>> fields;
+    if (!composite_fields(to.oid, fields))
+        return fail("42704", "type with OID " + std::to_string(to.oid) + " does not exist", loc);
+    auto& r = static_cast<bound::list&>(*e);
+    const std::string from = format_type(e->type.oid, -1), tn = format_type(to.oid, -1);
+    if (r.args.size() != fields.size())
+        return fail_detail("42846", "cannot cast type " + from + " to " + tn, loc,
+                           r.args.size() > fields.size() ? "Input has too many columns." : "Input has too few columns.");
+    for (size_t i = 0; i < fields.size(); ++i)
+    {
+        // A literal the row made text for want of a type takes the attribute's, as it would have unresolved.
+        if (r.args[i]->k == bound::kind::constant && static_cast<bound::constant&>(*r.args[i]).from_unknown)
+            r.args[i]->type = {types::unknown, -1};
+        const type_oid was = r.args[i]->type.oid;
+        if (!coerce(r.args[i], fields[i].second, ctx, loc))
+        {
+            if (m_err.sqlstate != "42846" && m_err.sqlstate != "42804")
+                return false;
+            m_err = {};
+            return fail_detail("42846", "cannot cast type " + from + " to " + tn, loc,
+                               "Cannot cast type " + format_type(was, -1) + " to " +
+                                   format_type(fields[i].second.oid, fields[i].second.typmod) + " in column " +
+                                   std::to_string(i + 1) + ".");
+        }
+        if (const type_oid d = field_domain(to.oid, i); d && !domain_cast(r.args[i], d, false, loc))
+            return false;
+        if (i < r.names.size())
+            r.names[i] = fields[i].first;
+        else
+            r.names.push_back(fields[i].first);
+    }
+    r.type = {to.oid, -1};
+    return true;
+}
+
+bool binder::assign_field(bound::expr_ptr base, type_ref t, const std::vector<std::string>& path, size_t i,
+                          bound::expr_ptr v, const std::string& column, ast::loc_t loc, bound::expr_ptr& out)
+{
+    std::vector<std::pair<std::string, type_ref>> fields;
+    if (!composite_fields(t.oid, fields))
+        return fail("42804", "cannot assign to field \"" + path[i] + "\" of column \"" + column + "\" because its type " +
+                                 format_type(t.oid, -1) + " is not a composite type", loc);
+    size_t at = fields.size();
+    for (size_t j = 0; j < fields.size() && at == fields.size(); ++j)
+        if (fields[j].first == path[i])
+            at = j;
+    if (at == fields.size())
+        return fail("42703", "cannot assign to field \"" + path[i] + "\" of column \"" + column +
+                                 "\" because there is no such column in data type " + format_type(t.oid, -1), loc);
+    // Each other field is the base's own, read from a copy of it.
+    const auto field_of = [&](size_t j) -> bound::expr_ptr {
+        if (base->k == bound::kind::row)
+            return clone_shifted(*static_cast<const bound::list&>(*base).args[j], 0);
+        auto x = make<bound::field>();
+        x->type = fields[j].second;
+        x->attno = static_cast<uint16_t>(j);
+        x->name = fields[j].first;
+        x->loc = loc;
+        x->base = clone_shifted(*base, 0);
+        return x;
+    };
+    auto r = make<bound::list>(bound::kind::row);
+    r->loc = loc;
+    for (size_t j = 0; j < fields.size(); ++j)
+    {
+        r->names.push_back(fields[j].first);
+        if (j != at)
+        {
+            r->args.push_back(field_of(j));
+            continue;
+        }
+        bound::expr_ptr x;
+        if (i + 1 < path.size())
+        {
+            if (!assign_field(field_of(j), fields[j].second, path, i + 1, std::move(v), column, loc, x))
+                return false;
+        }
+        else
+        {
+            const type_oid from = v->type.oid;
+            x = std::move(v);
+            if (!coerce(x, fields[j].second, cast_context::assignment, loc))
+            {
+                if (m_err.sqlstate != "42804" && m_err.sqlstate != "42846")
+                    return false;
+                m_err = {};
+                fail("42804", "subfield \"" + fields[j].first + "\" is of type " + format_type(fields[j].second.oid, -1) +
+                                  " but expression is of type " + format_type(from, -1), loc);
+                m_err.hint = "You will need to rewrite or cast the expression.";
+                return false;
+            }
+            if (const type_oid d = field_domain(t.oid, j); d && !domain_cast(x, d, false, loc))
+                return false;
+        }
+        r->args.push_back(std::move(x));
+    }
+    r->type = {t.oid, -1};
+    out = std::move(r);
+    return true;
 }
 
 bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
@@ -796,7 +1156,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up)
     {
         const auto& f = static_cast<const bound::constant&>(e);
         auto n = std::make_unique<bound::constant>();
-        n->null = f.null, n->text = f.text, n->explicit_cast = f.explicit_cast;
+        n->null = f.null, n->text = f.text, n->explicit_cast = f.explicit_cast, n->from_unknown = f.from_unknown;
         out = std::move(n);
         break;
     }
@@ -1058,6 +1418,16 @@ bool binder::whole_row(scope& sc, const std::string& name, ast::loc_t loc, bound
                 continue;
             auto r = make<bound::list>(bound::kind::row);
             const range_entry& re = s->q->rtable[v.rte];
+            // A table's or a view's whole row is of its row type, its fields named as the type's whatever the alias.
+            // An updatable view's target reads its base table's row, as the view's own type.
+            const relation_desc* of = re.through_view ? re.through_view.get()
+                                    : re.view                                       ? re.view.get()
+                                    : re.t == range_entry::type::relation && re.rel ? re.rel.get()
+                                                                                    : nullptr;
+            const bool typed = of && has_row_type(*of);
+            std::vector<std::pair<std::string, type_ref>> fields;
+            if (typed)
+                composite_fields(row_type_of(*of), fields);
             const std::vector<std::string>& names = visible_names(re);
             for (size_t i = 0; i < names.size(); ++i)
                 if (!names[i].empty())
@@ -1065,9 +1435,9 @@ bool binder::whole_row(scope& sc, const std::string& name, ast::loc_t loc, bound
                     r->args.push_back(visible_column(*s->q, v.rte, static_cast<uint16_t>(i + 1), level, loc));
                     if (!r->args.back())
                         return fail("0A000", "a view column holding a sub-select cannot be read here", loc);
-                    r->names.push_back(names[i]);
+                    r->names.push_back(typed && r->names.size() < fields.size() ? fields[r->names.size()].first : names[i]);
                 }
-            r->type = {types::record, -1};
+            r->type = {typed ? row_type_of(*of) : types::record, -1};
             r->loc = loc;
             if (level > 0)
                 sc.q->has_sublinks = true;
@@ -1108,9 +1478,12 @@ bool binder::row_compare(std::string_view name, const ast::list_expr& a, const a
     if (a.items.empty())
         return fail("0A000", "cannot compare rows of zero length", loc);
     const bool ne = name == "<>" || name == "!=";
-    const bool ordered = name == "<" || name == "<=" || name == ">" || name == ">=";
+    // The orderings of a btree family: the type's own, and text_pattern_ops' ~<~ family.
+    const bool pattern = name == "~<~" || name == "~<=~" || name == "~>=~" || name == "~>~";
+    const bool ordered = name == "<" || name == "<=" || name == ">" || name == ">=" || pattern;
     if (name != "=" && !ne && !ordered)
-        return fail("42883", "could not determine interpretation of row comparison operator " + std::string(name), loc);
+        return fail("42883", "could not determine interpretation of row comparison operator " + std::string(name), loc,
+                    "Row comparison operators must be associated with btree operator families.");
     const auto pair = [&](size_t i, std::string_view o, bound::expr_ptr& r) {
         bound::expr_ptr l, x;
         return expr(*a.items[i], sc, p, l) && expr(*b.items[i], sc, p, x) &&
@@ -1136,7 +1509,7 @@ bool binder::row_compare(std::string_view name, const ast::list_expr& a, const a
         return true;
     }
     // From the last pair back: a1 < b1 OR (a1 = b1 AND rest), the last pair with the operator itself.
-    const std::string_view strict = name.substr(0, 1);
+    const std::string_view strict = !pattern ? name.substr(0, 1) : name[1] == '<' ? "~<~" : "~>~";
     bound::expr_ptr acc;
     if (!pair(a.items.size() - 1, name, acc))
         return false;
@@ -1461,7 +1834,18 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             e = db_error{"42883", "function " + name + " with a VARIADIC array argument does not exist"};
         // A type's name applied to one value is a cast to it when no function fits, as func_get_detail finds.
         const type_info* ti = args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star ? type_by_name(name) : nullptr;
-        if (ti && (is_unknown(*args[0]) || can_coerce(args[0]->type.oid, ti->oid, cast_context::explicit_)))
+        // f(x) of a composite x is its field f when no function fits, as Postgres' ParseFuncOrColumn projects it.
+        if (args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star && is_row_type(args[0]->type.oid))
+        {
+            std::vector<std::pair<std::string, type_ref>> fields;
+            if (fields_of(*args[0], sc, fields) &&
+                std::any_of(fields.begin(), fields.end(), [&](const auto& x) { return x.first == name; }))
+                return select_field(std::move(args[0]), name, sc, f.loc, out);
+        }
+        // A record goes to a string type through its text form, which a call's syntax does not take for a cast.
+        const bool record_to_string = ti && ti->cat == category::string && is_row_type(args[0]->type.oid);
+        if (ti && !record_to_string &&
+            (is_unknown(*args[0]) || can_coerce(args[0]->type.oid, ti->oid, cast_context::explicit_)))
         {
             out = std::move(args[0]);
             return coerce(out, {ti->oid, -1}, cast_context::explicit_, f.loc);
@@ -1600,6 +1984,9 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     c->loc = f.loc;
     if (r.func->name == "pg_typeof" && f.args.size() == 1 && c->args.size() == 1)
         c->arg_domain = declared_domain(f.args[0].get(), *c->args[0], sc.q);
+    if (r.func->name.find("_populate_record") != std::string::npos && !c->args.empty() &&
+        !populate_domains(f.args[0].get(), *c, sc, f.loc))
+        return false;
     out = std::move(c);
     return true;
 }
@@ -1671,9 +2058,17 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
             return false;
         // Two whole rows (t.* = excluded.*) compare as Postgres' record_eq: field by field, NULL equal to NULL.
         const bool ne = o.op == "<>" || o.op == "!=";
-        if (l && l->k == bound::kind::row && r->k == bound::kind::row && (o.op == "=" || ne) &&
-            static_cast<bound::list&>(*l).args.size() == static_cast<bound::list&>(*r).args.size() &&
-            !static_cast<bound::list&>(*l).args.empty())
+        const auto same_fields = [&] {
+            const auto& la = static_cast<bound::list&>(*l).args;
+            const auto& ra = static_cast<bound::list&>(*r).args;
+            if (la.size() != ra.size() || la.empty())
+                return false;
+            for (size_t i = 0; i < la.size(); ++i)
+                if (la[i]->type.oid != ra[i]->type.oid)
+                    return false;
+            return true;
+        };
+        if (l && l->k == bound::kind::row && r->k == bound::kind::row && (o.op == "=" || ne) && same_fields())
         {
             auto& la = static_cast<bound::list&>(*l).args;
             auto& ra = static_cast<bound::list&>(*r).args;
@@ -1843,6 +2238,25 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         {
             es.push_back(x.get());
             slots.push_back(&x);
+        }
+        // Records of several types compare one by one, each by record_eq, as Postgres' transformAExprIn falls back.
+        if (is_row_type(q->left->type.oid) &&
+            std::any_of(q->items.begin(), q->items.end(), [&](const bound::expr_ptr& x) {
+                return x->type.oid != q->left->type.oid && is_row_type(x->type.oid);
+            }))
+        {
+            auto any = make<bound::list>(in.negated ? bound::kind::and_ : bound::kind::or_);
+            any->type = {types::bool_, -1};
+            any->loc = e.loc;
+            for (auto& x : q->items)
+            {
+                bound::expr_ptr c;
+                if (!op(in.negated ? "<>" : "=", clone_shifted(*q->left, 0), std::move(x), e.loc, c))
+                    return false;
+                any->args.push_back(std::move(c));
+            }
+            out = std::move(any);
+            return true;
         }
         type_ref t;
         if (!unify(es, slots, t, "IN", e.loc))
@@ -2123,7 +2537,11 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
                 continue;
             }
             if (is_unknown(*b))
+            {
                 b->type = {types::text, -1};
+                if (b->k == bound::kind::constant)
+                    static_cast<bound::constant&>(*b).from_unknown = true;
+            }
             r->args.push_back(std::move(b));
             r->names.push_back("f" + std::to_string(r->args.size()));
         }
@@ -2277,60 +2695,13 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         return true;
     case K::field:
     {
-        // (row).f of a row the binder built itself (ROW(...), a whole-row reference) is that field's expression.
         const auto& f = static_cast<const ast::field_expr&>(e);
-        bound::expr_ptr b;
         if (f.field == "*")
-            return fail("0A000", "field selection from a composite value is not supported", e.loc);
+            return fail("0A000", "row expansion via \"*\" is not supported here", e.loc);
+        bound::expr_ptr b;
         if (!expr(*f.arg, sc, p, b))
             return false;
-        if (b->k == bound::kind::row)
-        {
-            auto& r = static_cast<bound::list&>(*b);
-            for (size_t i = 0; i < r.names.size(); ++i)
-                if (r.names[i] == f.field)
-                {
-                    out = std::move(r.args[i]);
-                    return true;
-                }
-            return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
-        }
-        if (b->k == bound::kind::call)
-            if (auto& c = static_cast<bound::call&>(*b); c.func && c.func->set_returning && c.func->out_columns.size() > 1)
-            {
-                // A column of a set-returning function's rows, each call running in step as Postgres' ProjectSet.
-                for (size_t i = 0; i < c.func->out_columns.size(); ++i)
-                    if (c.func->out_columns[i].first == f.field)
-                    {
-                        c.out_column = static_cast<int>(i);
-                        c.type = bound::srf_column_type(c, i);
-                        out = std::move(b);
-                        return true;
-                    }
-                return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
-            }
-        // (sub.col).f where the subquery's column is a record it built: its fields' names and types are known here.
-        if (b->k == bound::kind::column && b->type.oid == types::record)
-        {
-            std::vector<std::pair<std::string, type_ref>> fields;
-            if (record_fields(static_cast<const bound::column&>(*b), sc, fields))
-            {
-                for (size_t i = 0; i < fields.size(); ++i)
-                    if (fields[i].first == f.field)
-                    {
-                        auto x = make<bound::field>();
-                        x->type = fields[i].second;
-                        x->attno = static_cast<uint16_t>(i);
-                        x->name = f.field;
-                        x->loc = e.loc;
-                        x->base = std::move(b);
-                        out = std::move(x);
-                        return true;
-                    }
-                return fail("42703", "column \"" + f.field + "\" not found in data type record", e.loc);
-            }
-        }
-        return fail("0A000", "field selection from a composite value is not supported", e.loc);
+        return select_field(std::move(b), f.field, sc, start_of(*f.arg), out);
     }
     case K::star:
         return fail("42601", "\"*\" is not allowed here", e.loc);
@@ -2545,6 +2916,7 @@ bool domain_rule_of(const domain_desc& d, const bind_context& cx, std::shared_pt
     auto rule = std::make_shared<bound::domain_rule>();
     rule->domain = d.id;
     rule->name = d.name;
+    rule->base = d.base;
     rule->not_null = d.not_null;
     for (const domain_desc::check& k : d.checks)
     {

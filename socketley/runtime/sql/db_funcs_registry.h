@@ -3,12 +3,14 @@
 // function, and the small helpers over their arguments.
 #include <deque>
 #include <map>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "db_datetime.h"
+#include "../../shared/json/json_doc.h"
 #include "db_txn.h"
 #include "db_types.h"
 
@@ -69,6 +71,27 @@ void register_arrays(registry& r);
 void register_text(registry& r);
 // The text of a json object's member (the last of a duplicate) or an array's element as written; none where absent.
 std::optional<std::string_view> json_step(std::string_view s, const std::string* key, int64_t index);
+// What json_populate builds by: the source's kind, TimeZone, the domains' rules, the arena of the values.
+struct populate_context
+{
+    bool jsonb_src{false};
+    const zone* tz{nullptr};
+    const domain_checker* domains{nullptr};
+    arena& a;
+};
+// populate_record_field of Postgres' jsonfuncs.c: one JSON value as a value of `t` -- a scalar's text through its
+// input, an array from a JSON array (or a string in its text form), a composite from an object (or its text form) --
+// then held to `domain`; `raw` is the value's own text where the source is json, `key` the top-level key a hint names,
+// `base` the record a composite's missing fields keep.
+bool json_populate(const json::jvalue& x, std::optional<std::string_view> raw, type_ref t, type_oid domain,
+                   const std::string& key, const populate_context& pc, datum& d, bool& null, db_error& e,
+                   const datum* base = nullptr);
+// populate_record: an object's members by the fields' names; with a `base` record a missing one keeps its value,
+// without one it is NULL, held to its domain.
+bool json_populate_fields(const json::jvalue& obj, std::optional<std::string_view> raw,
+                          const std::vector<std::string>& names, const std::vector<type_ref>& types,
+                          std::span<const type_oid> domains, const record_value* base, const populate_context& pc,
+                          record_value& out, db_error& e);
 // regexp_matches: each match's groups as a text[] (the whole match where there are none), all of them with 'g'.
 bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
                          std::vector<datum>& out, db_error& e);

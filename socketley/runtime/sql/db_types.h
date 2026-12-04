@@ -201,7 +201,9 @@ bool decode_inet(std::string_view s, pg::inet_value& v);
 // pg_input_is_valid and pg_input_error_info: `text` read by the input of the type `type_text` names, typmod and array
 // bounds included, as parseTypeString reads it; false with `err` for a name that is no type, else true with the
 // input's refusal, if any, in `input_err`.
-bool input_check(std::string_view text, std::string_view type_text, const zone* tz, db_error& input_err, db_error& err);
+class session_host;
+bool input_check(std::string_view text, std::string_view type_text, const zone* tz, db_error& input_err, db_error& err,
+                 session_host* host = nullptr);
 
 // varchar(n) and bpchar(n) holding a value: past n characters 22001, unless the rest is blanks or the cast is explicit
 // (then cut); bpchar padded to n.
@@ -286,10 +288,41 @@ struct record_value
     std::vector<type_ref> types;
     std::vector<datum> values;
     std::vector<bool> nulls;
+    // A stored record of a named type: its fields' attribute numbers when it was written, which ALTER TYPE may have
+    // dropped or moved since; empty for one of the type's shape now.
+    std::vector<int16_t> attnums;
 };
 bytes_view record_write(const record_value& v, arena& a);
 // A record datum's parts; strings and numerics land in `a`.  False for bytes that are not a record.
 bool record_read(bytes_view bytes, arena& a, record_value& out);
+// A named composite type (CREATE TYPE AS, a table's or a view's row type): its fields, which its input reads by and a
+// row cast to it takes.  Its values are records written with these names and types.
+struct composite_shape
+{
+    type_oid oid{0};
+    std::string name;
+    std::vector<std::string> names;
+    std::vector<type_ref> types;
+    std::vector<type_oid> domains;   // each field's declared domain (0 for none), whose base type `types` holds
+    std::vector<int16_t> attnums;    // each field's attribute number, which a stored record is read back by
+};
+// Registers a composite type and its array for this process; db_catalog calls it as it loads one, as for enums.
+void register_composite(std::shared_ptr<const composite_shape> s, type_oid array);
+// The fields of a composite type; null for any other type.
+std::shared_ptr<const composite_shape> composite_of(type_oid t);
+// Whether values of `t` are records: record itself or a named composite type.
+bool is_row_type(type_oid t);
+// Whether values of `t` are, or hold in their fields or elements, records of a named composite type, which a stored
+// row keeps with their attribute numbers.
+bool holds_named_records(type_oid t);
+// A value of such a type as a row stores it: each record with the attribute numbers of its type's shape now.
+datum stamp_records(type_ref t, const datum& v, arena& a);
+// A stored value of such a type in its type's shape now: dropped attributes left out, added ones NULL.
+datum current_records(type_ref t, const datum& v, arena& a);
+// Postgres' record_cmp over two records' fields: false with 42804 for fields of dissimilar types or a different count.
+bool record_compare(bytes_view a, bytes_view b, int& out, db_error& err);
+// record_image_cmp (*=, *<): the fields' stored bytes compared, not their values.
+bool record_image_compare(bytes_view a, bytes_view b, int& out, db_error& err);
 
 // ── casts ───────────────────────────────────────────────────────────────────
 
@@ -398,6 +431,18 @@ std::span<const operator_info> operators();
 class session_host;
 
 // What a function sees while it runs: the session's settings it may read and the arena its results go in.
+// The domain rules a function holds the values it builds to (json_populate_record's fields), by the domain's oid:
+// false with `err` set for a value the domain refuses.
+class domain_checker
+{
+public:
+    type_oid result{0};   // the domain the call's own result is declared as
+    virtual bool check(type_oid domain, const datum& v, bool null, db_error& err) const = 0;
+
+protected:
+    ~domain_checker() = default;
+};
+
 struct eval_context
 {
     arena* out;                // where a bytes or numeric result is put
@@ -415,6 +460,7 @@ struct eval_context
     uint64_t deadline_us{0};
     const std::function<uint64_t()>* now_us{nullptr};
     int64_t statement_ts{0};   // statement_timestamp(): the statement's start
+    const domain_checker* domains{nullptr};   // the call running's, where it builds values of domains
 };
 
 // What a function asks of the session it runs in.  A step that waits (a sequence's block being reserved) answers

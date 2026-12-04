@@ -982,6 +982,12 @@ void server_session::send_row(std::span<const text_value> values)
             socketley::bytes::append_be32(m_out, 0xffffffffu);
             continue;
         }
+        if (format_of(i) == 1 && !values[i].binary.empty())
+        {
+            socketley::bytes::append_be32(m_out, static_cast<uint32_t>(values[i].binary.size()));
+            m_out.append(values[i].binary);
+            continue;
+        }
         if (format_of(i) == 1 && i < m_cols.size())
         {
             const size_t len_at = m_out.size();

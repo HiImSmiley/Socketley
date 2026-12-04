@@ -997,6 +997,23 @@ public:
         return "INTERVAL" + (c.type.mods.empty() ? std::string() : "(" + e(*c.type.mods[0]) + ")") + " " + literal(lit);
     }
 
+    // ALTER TYPE's command on a composite type's attribute.
+    std::string attribute_cmd(const alter_table_cmd& c)
+    {
+        using T = alter_table_cmd::type;
+        const std::string behavior = c.cascade ? " CASCADE" : "";
+        switch (c.t)
+        {
+        case T::add_column: return "ADD ATTRIBUTE " + column(c.column) + behavior;
+        case T::drop_column:
+            return std::string("DROP ATTRIBUTE ") + (c.if_exists ? "IF EXISTS " : "") + ident(c.name) + behavior;
+        case T::rename_column: return "RENAME ATTRIBUTE " + ident(c.name) + " TO " + ident(c.new_name) + behavior;
+        default:
+            return "ALTER ATTRIBUTE " + ident(c.name) + " TYPE " + to_sql(c.new_type) +
+                   (c.collation.parts.empty() ? std::string() : " COLLATE " + name(c.collation)) + behavior;
+        }
+    }
+
     std::string alter_cmd(const alter_table_cmd& c)
     {
         using T = alter_table_cmd::type;
@@ -1367,11 +1384,12 @@ public:
         case stmt_kind::alter_table:
         {
             const auto& s = static_cast<const alter_table_statement&>(st);
-            static const char* obj[] = {"TABLE", "INDEX", "VIEW", "MATERIALIZED VIEW", "SEQUENCE", "FOREIGN TABLE"};
+            static const char* obj[] = {"TABLE", "INDEX", "VIEW", "MATERIALIZED VIEW", "SEQUENCE", "FOREIGN TABLE", "TYPE"};
             std::string q = std::string("ALTER ") + obj[static_cast<int>(s.obj)] + " " + (s.if_exists ? "IF EXISTS " : "") +
                             (s.only ? "ONLY " : "") + name(s.name);
             for (size_t i = 0; i < s.cmds.size(); ++i)
-                q += (i ? ", " : " ") + alter_cmd(s.cmds[i]);
+                q += (i ? ", " : " ") + (s.obj == alter_table_statement::object::type ? attribute_cmd(s.cmds[i])
+                                                                                        : alter_cmd(s.cmds[i]));
             return q;
         }
         case stmt_kind::alter_rename:
@@ -1564,6 +1582,13 @@ public:
         case stmt_kind::create_type:
         {
             const auto& s = static_cast<const create_type_statement&>(st);
+            if (s.composite)
+            {
+                std::string q = "CREATE TYPE " + name(s.name) + " AS (";
+                for (size_t i = 0; i < s.attributes.size(); ++i)
+                    q += (i ? ", " : "") + column(s.attributes[i]);
+                return q + ")";
+            }
             std::string q = "CREATE TYPE " + name(s.name) + " AS ENUM (";
             for (size_t i = 0; i < s.labels.size(); ++i)
                 q += (i ? ", " : "") + literal(s.labels[i]);

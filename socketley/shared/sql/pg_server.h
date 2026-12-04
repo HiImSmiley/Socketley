@@ -49,6 +49,7 @@ struct text_value
 {
     bool null{true};
     std::string_view text;
+    std::string_view binary{};   // the binary form the executor made itself (a record's, whose text names no types)
 };
 
 // What a statement is before it runs: its parameters' types and the columns it returns (none for one that returns

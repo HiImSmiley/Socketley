@@ -3422,6 +3422,20 @@ stream zip_op(const zip_node& n, env& e, const row_ref* outer)
     }
 }
 
+// A record a function returns against the column definition list, as Postgres' tupledesc_match.
+static bool row_shape_matches(const std::vector<type_ref>& got, const std::vector<type_ref>& want, size_t n, db_error& e)
+{
+    e = db_error{"42804", "function return row and query-specified return row do not match"};
+    if (got.size() != n)
+        e.detail = "Returned row contains " + std::to_string(got.size()) +
+                   (got.size() == 1 ? " attribute" : " attributes") + ", but query expects " + std::to_string(n) + ".";
+    for (size_t c = 0; e.detail.empty() && c < n; ++c)
+        if (got[c].oid != want[c].oid)
+            e.detail = std::string("Returned type ") + message_type_name(got[c].oid) + " at ordinal position " +
+                       std::to_string(c + 1) + ", but query expects " + message_type_name(want[c].oid) + ".";
+    return e.detail.empty();
+}
+
 stream function_scan_op(const function_scan_node& n, env& e, const row_ref* outer)
 {
     evaluator ev;
@@ -3447,8 +3461,26 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         const auto emit = [&](std::initializer_list<std::pair<datum, bool>> vals) {
             const uint16_t r = out.rows++;
             size_t c = 0;
+            if (n.expand_row && vals.size() == 1)
+            {
+                // A record's fields, each a column; a NULL record is NULL in each.
+                const auto& [d, null] = *vals.begin();
+                arena a;
+                record_value v;
+                if (!null)
+                    record_read(d.s, a, v);
+                for (; c < vcols; ++c)
+                {
+                    const bool fnull = null || c >= v.values.size() || v.nulls[c];
+                    out.cols[c].set_null(r, fnull);
+                    if (!fnull)
+                        copy_value(out.cols[c].type, v.values[c], out.values, out.cols[c].values[r]);
+                }
+            }
             for (const auto& [d, null] : vals)
             {
+                if (n.expand_row && vals.size() == 1)
+                    break;
                 if (c >= vcols)
                     break;
                 out.cols[c].set_null(r, null);
@@ -3464,7 +3496,7 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         };
         const std::string_view f = n.func ? n.func->name : std::string_view();
         const bool strict_null = std::any_of(nulls.begin(), nulls.end(), [](bool b) { return b; });
-        if (n.func && !n.func->set_returning && n.func->fn)
+        if (n.func && !n.func->set_returning && n.func->fn && !f.ends_with("_populate_record"))
         {
             // A scalar function in FROM is one row of its value, NULL for a strict one of a NULL.
             datum d{};
@@ -3490,7 +3522,7 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             }
             emit({{d, null}});
         }
-        else if (strict_null)
+        else if (strict_null && n.func && n.func->strict)
             ;   // a strict set-returning function of a NULL gives no rows
         else if (f == "generate_series")
         {
@@ -3715,6 +3747,19 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             else if (f == "unnest")
                 for (size_t i = 0; i < v.items.size(); ++i)
                 {
+                    // Records taken apart by a column definition list hold its types, as Postgres checks them.
+                    if (n.expand_row && !v.nulls[i])
+                    {
+                        arena ra;
+                        record_value rv;
+                        record_read(v.items[i].s, ra, rv);
+                        db_error me;
+                        if (!row_shape_matches(rv.types, n.out, vcols, me))
+                        {
+                            e.fail(me);
+                            SQL_FAIL();
+                        }
+                    }
                     emit({{v.items[i], static_cast<bool>(v.nulls[i])}});
                     if (out.rows == batch_rows)
                     {
@@ -3739,62 +3784,24 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                     }
             }
         }
-        else if (f.ends_with("_to_record") || f.ends_with("_to_recordset"))
+        else if (f.ends_with("_to_record") || f.ends_with("_to_recordset") || f.ends_with("_populate_recordset") ||
+                 f.ends_with("_populate_record"))
         {
-            // A JSON array for an array column as populate_array makes it: an array literal of its elements, its
-            // nesting the dimensions, each level's lengths alike.
-            const std::function<bool(const json::jvalue&, size_t, std::vector<int64_t>&, std::string&, const std::string&,
-                                     std::string&)>
-                array_literal = [&](const json::jvalue& x, size_t depth, std::vector<int64_t>& dims, std::string& lit,
-                                    const std::string& path, std::string& why) -> bool {
-                if (depth == dims.size())
-                    dims.push_back(static_cast<int64_t>(x.items.size()));
-                else if (dims[depth] != static_cast<int64_t>(x.items.size()))
-                    return why = "malformed", false;
-                lit += '{';
-                for (size_t i = 0; i < x.items.size(); ++i)
-                {
-                    const json::jvalue& el = x.items[i];
-                    lit += i ? "," : "";
-                    const bool nested = el.k == json::jvalue::kind::array;
-                    // The first element sets whether this level holds arrays.
-                    if (i > 0 && nested != (dims.size() > depth + 1))
-                        return why = nested ? "malformed" : path + "[" + std::to_string(i) + "]", false;
-                    if (nested)
-                    {
-                        if (!array_literal(el, depth + 1, dims, lit, path + "[" + std::to_string(i) + "]", why))
-                            return false;
-                        continue;
-                    }
-                    if (el.k == json::jvalue::kind::null)
-                    {
-                        lit += "NULL";
-                        continue;
-                    }
-                    std::string t;
-                    if (el.k == json::jvalue::kind::string || el.k == json::jvalue::kind::number)
-                        t = el.s;
-                    else if (el.k == json::jvalue::kind::boolean)
-                        t = el.b ? "true" : "false";
-                    else
-                        jsonb::write_json(el, t);
-                    lit += '"';
-                    for (const char ch : t)
-                    {
-                        if (ch == '"' || ch == '\\')
-                            lit += '\\';
-                        lit += ch;
-                    }
-                    lit += '"';
-                }
-                lit += '}';
-                return true;
-            };
             // populate_record: each object's members by the column names, NULL where one is missing or JSON null.
+            const bool populate = f.find("_populate_record") != std::string_view::npos;
+            const size_t src = populate ? 1 : 0;
+            // A NULL document: populate_record answers its base, populate_recordset nothing.
+            if (populate && nulls[src])
+            {
+                if (!f.ends_with("set"))
+                    emit({{args[0], nulls[0]}});
+                co_yield &out;
+                break;
+            }
             json::jvalue v;
-            jsonb::read(args[0].s.view(), v);
+            jsonb::read(args[src].s.view(), v);
             const bool set = f.ends_with("set");
-            std::vector<const json::jvalue*> objs;
+            const bool binary = f.starts_with("jsonb");
             // Postgres' json functions name what they got; its jsonb ones say "non-array".
             const auto what = [&] {
                 return v.k == json::jvalue::kind::object  ? "an object"
@@ -3804,7 +3811,7 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             if (set && v.k != json::jvalue::kind::array)
             {
                 e.fail("22023", "cannot call " + std::string(f) + " on " +
-                                    (f.starts_with("jsonb") ? std::string("a non-array") : std::string(what())));
+                                    (binary ? std::string("a non-array") : std::string(what())));
                 SQL_FAIL();
             }
             if (!set && v.k != json::jvalue::kind::object)
@@ -3812,99 +3819,92 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 e.fail("22023", "cannot call populate_composite on " + std::string(what()));
                 SQL_FAIL();
             }
-            if (set)
-                for (const auto& x : v.items)
-                    objs.push_back(&x);
-            else
-                objs.push_back(&v);
-            for (const json::jvalue* o : objs)
+            // populate_recordset takes its fields from the base argument's type, a missing one from its value.
+            std::vector<std::string> names = n.record_names;
+            std::vector<type_ref> col_types(n.out.begin(), n.out.begin() + static_cast<std::ptrdiff_t>(vcols));
+            std::vector<type_oid> domains;
+            record_value base;
+            bool has_base = false;
+            if (populate)
             {
-                if (o->k != json::jvalue::kind::object)
+                has_base = !nulls[0] && record_read(args[0].s, keep, base);
+                // A base of type record takes its fields from its value, a NULL one from the column definition list.
+                if (const std::shared_ptr<const composite_shape> sh = composite_of(n.args[0].type.oid))
+                {
+                    names = sh->names;
+                    col_types = sh->types;
+                    domains = sh->domains;
+                }
+                else if (has_base)
+                {
+                    names = base.names;
+                    col_types = base.types;
+                }
+                else if (names.empty())
+                {
+                    db_error re{"42804", "could not determine row type for result of " + std::string(f)};
+                    re.hint = "Provide a non-null record argument, or call the function in the FROM clause using a "
+                              "column definition list.";
+                    e.fail(re);
+                    SQL_FAIL();
+                }
+            }
+            domain_set ds;
+            ds.rules = n.domains;
+            ds.e = &e;
+            ds.result = n.result_domain;
+            const std::string_view text_src = args[src].s.view();
+            for (size_t i = 0; i < (set ? v.items.size() : 1); ++i)
+            {
+                const json::jvalue& o = set ? v.items[i] : v;
+                if (o.k != json::jvalue::kind::object)
                 {
                     e.fail("22023", set ? "argument of " + std::string(f) + " must be an array of objects"
                                         : "cannot call " + std::string(f) + " on a non-object");
                     SQL_FAIL();
                 }
-                const uint16_t r = out.rows++;
-                for (size_t c = 0; c < vcols && c < n.record_names.size(); ++c)
+                // json keeps a json source's own text for json fields; a jsonb source has none.
+                std::optional<std::string_view> raw;
+                if (!binary)
+                    raw = set ? fn::json_step(text_src, nullptr, static_cast<int64_t>(i))
+                              : std::optional<std::string_view>(text_src);
+                record_value rv;
+                db_error ce;
+                const fn::populate_context pc{binary, e.cx.tz, n.domains.empty() ? nullptr : &ds, out.values};
+                if (!fn::json_populate_fields(o, raw, names, col_types, domains, has_base ? &base : nullptr, pc, rv, ce))
                 {
-                    const json::jvalue* x = nullptr;
-                    for (const auto& [k, mv] : o->members)
-                        if (k == n.record_names[c])
-                            x = &mv;
-                    const type_ref t = n.out[c];
-                    if (!x || (x->k == json::jvalue::kind::null && t.oid != types::json && t.oid != types::jsonb))
-                    {
-                        out.cols[c].set_null(r, true);
-                        continue;
-                    }
-                    std::string text;
-                    const type_info* ti = type_of(t.oid);
-                    if (t.oid == types::jsonb)
-                        jsonb::write(*x, text);
-                    else if (t.oid == types::json)
-                    {
-                        // json keeps a json source's own text; a jsonb source writes its value as jsonb does.
-                        std::optional<std::string_view> raw;
-                        if (!f.starts_with("jsonb"))
-                        {
-                            const std::string_view src = args[0].s.view();
-                            const std::optional<std::string_view> obj =
-                                set ? fn::json_step(src, nullptr, static_cast<int64_t>(o - objs.front())) : std::optional<std::string_view>(src);
-                            if (obj)
-                                raw = fn::json_step(*obj, &n.record_names[c], 0);
-                        }
-                        if (raw)
-                            text.assign(*raw);
-                        else if (f.starts_with("jsonb"))
-                            jsonb::write(*x, text);
-                        else
-                            jsonb::write_json(*x, text);
-                    }
-                    else if (ti && ti->cat == category::array)
-                    {
-                        const std::string key = "of key \"" + n.record_names[c] + "\"";
-                        std::vector<int64_t> dims;
-                        std::string why;
-                        if (x->k != json::jvalue::kind::array || !array_literal(*x, 0, dims, text, "", why))
-                        {
-                            db_error ae;
-                            if (why == "malformed")
-                            {
-                                ae = db_error{"22P02", "malformed JSON array"};
-                                ae.detail = "Multidimensional arrays must have sub-arrays with matching dimensions.";
-                            }
-                            else
-                            {
-                                ae = db_error{"22023", "expected JSON array"};
-                                ae.hint = why.empty() ? "See the value " + key + "." : "See the array element " + why + " " + key + ".";
-                            }
-                            e.fail(ae);
-                            SQL_FAIL();
-                        }
-                    }
-                    else if (x->k == json::jvalue::kind::string || x->k == json::jvalue::kind::number)
-                        text = x->s;
-                    else if (x->k == json::jvalue::kind::boolean)
-                        text = x->b ? "true" : "false";
-                    else
-                        jsonb::write_json(*x, text);
-                    datum d{};
-                    db_error ce;
-                    if (t.oid == types::jsonb || t.oid == types::json)
-                        d.s = out.values.own(std::move(text));
-                    else if (!from_text(t, text, out.values, d, ce, e.cx.tz))
+                    e.fail(ce);
+                    SQL_FAIL();
+                }
+                if (populate)
+                {
+                    if (!n.record_names.empty() && !row_shape_matches(col_types, n.out, vcols, ce))
                     {
                         e.fail(ce);
                         SQL_FAIL();
                     }
-                    out.cols[c].set_null(r, false);
-                    out.cols[c].values[r] = d;
+                    datum d{};
+                    d.s = record_write(rv, keep);
+                    if (ds.result && !ds.check(ds.result, d, false, ce))
+                    {
+                        e.fail(ce);
+                        SQL_FAIL();
+                    }
+                    emit({{d, false}});
                 }
-                if (n.ordinality)
+                else
                 {
-                    out.cols[vcols].values[r].i64 = ++ordinal;
-                    out.cols[vcols].set_null(r, false);
+                    const uint16_t r = out.rows++;
+                    for (size_t c = 0; c < vcols && c < rv.values.size(); ++c)
+                    {
+                        out.cols[c].set_null(r, rv.nulls[c]);
+                        out.cols[c].values[r] = rv.values[c];
+                    }
+                    if (n.ordinality)
+                    {
+                        out.cols[vcols].values[r].i64 = ++ordinal;
+                        out.cols[vcols].set_null(r, false);
+                    }
                 }
                 if (out.rows == batch_rows)
                 {
@@ -3999,7 +3999,7 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         else if (f == "pg_input_error_info")
         {
             db_error input_err, err;
-            if (!input_check(args[0].s.view(), args[1].s.view(), e.cx.tz, input_err, err))
+            if (!input_check(args[0].s.view(), args[1].s.view(), e.cx.tz, input_err, err, e.cx.host))
             {
                 e.fail(err);
                 SQL_FAIL();

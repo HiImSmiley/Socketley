@@ -93,6 +93,19 @@ public:
     bool regproc_oid(std::string& text, bool signature, ast::loc_t loc);
     // A record column of a subquery: the fields of the ROW(...) or set-returning call that makes it.
     bool record_fields(const bound::column& c, const scope& sc, std::vector<std::pair<std::string, type_ref>>& out);
+    // The fields of a record-valued expression: a row it built, a subquery's record column, a named composite type's;
+    // false where they are not known while binding.
+    bool fields_of(const bound::expr& b, const scope& sc, std::vector<std::pair<std::string, type_ref>>& out);
+    // The fields of a named composite type, as the catalog has them now.
+    bool composite_fields(type_oid t, std::vector<std::pair<std::string, type_ref>>& out);
+    // (b).name: the field's expression, or 42703 as Postgres words it for b's type.
+    bool select_field(bound::expr_ptr b, const std::string& name, scope& sc, ast::loc_t loc, bound::expr_ptr& out);
+    // A row (bound::list of kind row) as a value of composite type `to`: its fields coerced to the type's, by place.
+    bool row_to_composite(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_t loc);
+    // SET c.f.g = v: `base` (c, or what an earlier assignment to c made) rebuilt as a row of type `t` with the field
+    // path[i] replaced, its own fields replaced deeper down the path.
+    bool assign_field(bound::expr_ptr base, type_ref t, const std::vector<std::string>& path, size_t i,
+                      bound::expr_ptr v, const std::string& column, ast::loc_t loc, bound::expr_ptr& out);
     // regnamespacein: a schema's name made its OID; 3F000 for one there is not.
     bool regnamespace_oid(std::string& text, ast::loc_t loc);
     void note_param(const bound::expr& e);
@@ -104,6 +117,13 @@ public:
     bool domain_cast(bound::expr_ptr& e, oid d, bool elements, ast::loc_t loc, uint32_t position = 0);
     // The domain (or array of one) `b`, bound from `a` in `q`, is declared as -- a cast, a column, a parameter -- or 0.
     oid declared_domain(const ast::expr* a, const bound::expr& b, const query* q);
+    // json_populate_record's: the domain rules its result reaches, into the call.
+    bool populate_domains(const ast::expr* arg, bound::call& c, scope& sc, ast::loc_t loc);
+    // The rules of `top` and of every domain a value of `t` holds in its fields, theirs and their arrays' elements.
+    bool reachable_domains(oid top, type_ref t, std::vector<std::shared_ptr<const bound::domain_rule>>& out,
+                           ast::loc_t loc);
+    // `e` of a composite type held to the domains of its fields, where it has any.
+    bool check_field_domains(bound::expr_ptr& e, ast::loc_t loc, uint32_t position = 0);
     // The ordering function of a type, for ORDER BY, DISTINCT and merge joins ("<" by default, `op` with USING).
     const func_info* ordering(type_oid t, std::string_view op, ast::loc_t loc);
     const func_info* equality(type_oid t, ast::loc_t loc);

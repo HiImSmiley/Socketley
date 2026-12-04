@@ -791,7 +791,7 @@ void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, b
             build(0, out);
         return;
     }
-    if (t == types::record)
+    if (is_row_type(t))
     {
         // A record is an object of its fields by name, as row_to_json makes it.
         arena a;

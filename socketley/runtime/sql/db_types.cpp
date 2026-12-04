@@ -15,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
@@ -140,6 +141,8 @@ struct user_types
     std::map<type_oid, type_info> infos;
     std::map<type_oid, std::string> names;
     std::map<type_oid, enum_values> labels;
+    std::map<type_oid, std::shared_ptr<const composite_shape>> shapes;
+    std::atomic<size_t> shape_count{0};   // read without the lock: no composite type, no record to stamp
     std::map<type_oid, std::vector<std::pair<std::string, const void*>>> pending;
     std::atomic<size_t> pending_count{0};
 };
@@ -765,6 +768,54 @@ void register_type(const type_info& t, std::vector<std::string> enum_labels, std
     }
 }
 
+void register_composite(std::shared_ptr<const composite_shape> s, type_oid array)
+{
+    type_info t{};
+    t.oid = s->oid;
+    t.name = s->name;
+    t.cat = category::composite;
+    t.preferred = false;
+    t.rep = phys::bytes;
+    t.element = 0;
+    t.array = array;
+    t.length = -1;
+    register_type(t);
+    type_info a{};
+    a.oid = array;
+    const std::string array_name = "_" + s->name;
+    a.name = array_name;
+    a.cat = category::array;
+    a.preferred = false;
+    a.rep = phys::bytes;
+    a.element = s->oid;
+    a.array = 0;
+    a.length = -1;
+    if (array)
+        register_type(a);
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    u.shapes[s->oid] = std::move(s);
+    u.shape_count.store(u.shapes.size(), std::memory_order_relaxed);
+}
+
+std::shared_ptr<const composite_shape> composite_of(type_oid t)
+{
+    if (t < 4096)
+        return nullptr;
+    user_types& u = users();
+    std::lock_guard<std::mutex> g(u.m);
+    const auto it = u.shapes.find(t);
+    return it == u.shapes.end() ? nullptr : it->second;
+}
+
+bool is_row_type(type_oid t)
+{
+    if (t == types::record)
+        return true;
+    const type_info* i = t < 4096 ? nullptr : type_of(t);
+    return i && i->cat == category::composite;
+}
+
 const enum_values* enum_labels(type_oid t)
 {
     user_types& u = users();
@@ -1221,7 +1272,7 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     }
     if (info && info->cat == category::array)
         return array_to_text(info->element, d.s.view(), out, tz);
-    if (t.oid == types::record)
+    if (is_row_type(t.oid))
     {
         // record_out: (a,b,) with a NULL left empty, a value quoted where it is empty or holds a blank or one of "\(),.
         arena a;
@@ -1251,6 +1302,11 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
             }
             out += '"';
         }
+        // A column added to the type since the value was stored reads NULL.
+        if (const auto sh = t.oid != types::record ? composite_of(t.oid) : nullptr)
+            for (size_t i = r.values.size(); i < sh->names.size(); ++i)
+                if (i)
+                    out += ',';
         out += ')';
         return;
     }
@@ -1411,6 +1467,83 @@ static int64_t input_now(const zone* tz)
     return us - 946684800LL * 1000000;
 }
 
+// record_in: (a,b,) with an empty field NULL, a field quoted in "" ("" for a quote inside), \ escaping the next
+// character, blanks kept as written, each field read by its type's input.
+static bool record_from_text(const composite_shape& sh, std::string_view text, arena& a, datum& out, db_error& e,
+                             const zone* tz)
+{
+    const auto bad = [&](const char* detail) {
+        e = err("22P02", "malformed record literal: \"" + std::string(text) + "\"");
+        e.detail = detail;
+        return false;
+    };
+    size_t i = 0;
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+        ++i;
+    if (i >= text.size() || text[i++] != '(')
+        return bad("Missing left parenthesis.");
+    record_value v;
+    v.names = sh.names;
+    v.types = sh.types;
+    std::string field;
+    for (size_t c = 0; c < sh.types.size(); ++c)
+    {
+        if (c > 0)
+        {
+            if (i < text.size() && text[i] == ',')
+                ++i;
+            else
+                return bad(i >= text.size() ? "Unexpected end of input." : "Too few columns.");
+        }
+        if (i >= text.size())
+            return bad("Unexpected end of input.");
+        datum d{};
+        if (text[i] == ',' || text[i] == ')')
+        {
+            v.values.push_back(d);
+            v.nulls.push_back(true);
+            continue;
+        }
+        field.clear();
+        bool quoted = false;
+        while (quoted || (i < text.size() && text[i] != ',' && text[i] != ')'))
+        {
+            if (i >= text.size())
+                return bad("Unexpected end of input.");
+            const char ch = text[i++];
+            if (ch == '\\')
+            {
+                if (i >= text.size())
+                    return bad("Unexpected end of input.");
+                field += text[i++];
+            }
+            else if (ch == '"')
+            {
+                if (!quoted)
+                    quoted = true;
+                else if (i < text.size() && text[i] == '"')
+                    field += text[i++];
+                else
+                    quoted = false;
+            }
+            else
+                field += ch;
+        }
+        if (!from_text(sh.types[c], field, a, d, e, tz, false))
+            return false;
+        v.values.push_back(d);
+        v.nulls.push_back(false);
+    }
+    if (i >= text.size() || text[i++] != ')')
+        return bad(i > text.size() ? "Unexpected end of input." : "Too many columns.");
+    while (i < text.size() && std::isspace(static_cast<unsigned char>(text[i])))
+        ++i;
+    if (i < text.size())
+        return bad("Junk after right parenthesis.");
+    out.s = record_write(v, a);
+    return true;
+}
+
 bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz)
 {
     return from_text(t, text, a, out, e, tz, false);
@@ -1449,6 +1582,21 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     }
     if (info->cat == category::array)
         return array_from_text(t, text, a, out, e, tz, explicit_cast);
+    if (t.oid == types::record)
+    {
+        e = err("0A000", "input of anonymous composite types is not implemented");
+        return false;
+    }
+    if (info->cat == category::composite)
+    {
+        const std::shared_ptr<const composite_shape> sh = composite_of(t.oid);
+        if (!sh)
+        {
+            e = err("42704", "type with OID " + std::to_string(t.oid) + " does not exist");
+            return false;
+        }
+        return record_from_text(*sh, text, a, out, e, tz);
+    }
     if (info->cat == category::enumeration)
     {
         const enum_values* l = enum_labels(t.oid);
@@ -2118,6 +2266,11 @@ bool array_read(bytes_view bytes, arena& a, array_value& out)
     return true;
 }
 
+namespace
+{
+constexpr char attnum_mark = '\xA7';   // after a stored record's fields: their attribute numbers
+}
+
 bytes_view record_write(const record_value& v, arena& a)
 {
     std::string out;
@@ -2133,6 +2286,12 @@ bytes_view record_write(const record_value& v, arena& a)
         out += static_cast<char>(null);
         if (!null)
             put_value(v.types[i].oid, v.values[i], out);
+    }
+    if (!v.attnums.empty())
+    {
+        out += attnum_mark;
+        for (const int16_t n : v.attnums)
+            put_varint(out, static_cast<uint16_t>(n));
     }
     return a.own(std::move(out));
 }
@@ -2161,8 +2320,94 @@ bool record_read(bytes_view bytes, arena& a, record_value& out)
         if (!null && !get_value(out.types.back().oid, s, at, a, out.values.back()))
             return false;
     }
+    if (at < s.size() && s[at] == attnum_mark)
+    {
+        ++at;
+        for (uint64_t i = 0; i < n; ++i)
+        {
+            uint64_t v = 0;
+            if (!get_varint(s, at, v))
+                return false;
+            out.attnums.push_back(static_cast<int16_t>(v));
+        }
+    }
     return true;
 }
+
+bool holds_named_records(type_oid t)
+{
+    if (t < 4096 || users().shape_count.load(std::memory_order_relaxed) == 0)
+        return false;
+    const type_info* ti = type_of(t);
+    if (!ti)
+        return false;
+    if (ti->cat == category::array)
+        return ti->element >= 4096 && composite_of(ti->element) != nullptr;
+    return ti->cat == category::composite;
+}
+
+namespace
+{
+
+// stamp_records (`stamp`) or current_records over one value; arrays element by element, records field by field.
+datum restamp(type_ref t, const datum& v, arena& a, bool stamp)
+{
+    const type_info* ti = type_of(t.oid);
+    if (!ti)
+        return v;
+    if (ti->cat == category::array)
+    {
+        array_value av;
+        if (!composite_of(ti->element) || !array_read(v.s, a, av))
+            return v;
+        for (size_t k = 0; k < av.items.size(); ++k)
+            if (!av.nulls[k])
+                av.items[k] = restamp({ti->element, -1}, av.items[k], a, stamp);
+        datum d{};
+        d.s = array_write(av, a);
+        return d;
+    }
+    const std::shared_ptr<const composite_shape> sh = composite_of(t.oid);
+    record_value r;
+    if (!sh || !record_read(v.s, a, r))
+        return v;
+    if (!stamp && !r.attnums.empty() && r.attnums != sh->attnums)
+    {
+        // By attribute number: what the type dropped is left out, what it added reads NULL.
+        record_value now;
+        now.names = sh->names;
+        now.types = sh->types;
+        for (size_t i = 0; i < sh->names.size(); ++i)
+        {
+            size_t j = 0;
+            while (j < r.attnums.size() && (i >= sh->attnums.size() || r.attnums[j] != sh->attnums[i]))
+                ++j;
+            const bool has = j < r.values.size();
+            now.values.push_back(has ? r.values[j] : datum{});
+            now.nulls.push_back(!has || r.nulls[j]);
+        }
+        r = std::move(now);
+    }
+    else if (!stamp)
+    {
+        // Names follow the type's: RENAME ATTRIBUTE changes no stored record.
+        for (size_t i = 0; i < r.names.size() && i < sh->names.size(); ++i)
+            r.names[i] = sh->names[i];
+    }
+    r.attnums = stamp && r.values.size() == sh->attnums.size() ? sh->attnums : std::vector<int16_t>{};
+    for (size_t i = 0; i < r.values.size(); ++i)
+        if (!r.nulls[i] && holds_named_records(r.types[i].oid))
+            r.values[i] = restamp(r.types[i], r.values[i], a, stamp);
+    datum d{};
+    d.s = record_write(r, a);
+    return d;
+}
+
+}   // namespace
+
+datum stamp_records(type_ref t, const datum& v, arena& a) { return restamp(t, v, a, true); }
+
+datum current_records(type_ref t, const datum& v, arena& a) { return restamp(t, v, a, false); }
 
 bytes_view array_write(const array_value& v, arena& a)
 {
@@ -2226,9 +2471,19 @@ void encode_row(std::span<const type_ref> types, std::span<const datum> values, 
         if (nulls[i])
             bits[i / 8] = static_cast<char>(bits[i / 8] | (1 << (i % 8)));
     out += bits;
+    std::optional<arena> scratch;
     for (size_t i = 0; i < types.size(); ++i)
         if (!nulls[i])
-            put_value(types[i].oid, values[i], out);
+        {
+            if (!holds_named_records(types[i].oid))
+            {
+                put_value(types[i].oid, values[i], out);
+                continue;
+            }
+            if (!scratch)
+                scratch.emplace();
+            put_value(types[i].oid, stamp_records(types[i], values[i], *scratch), out);
+        }
 }
 
 bool decode_row(std::span<const type_ref> types, std::string_view row, std::span<const uint16_t> want, arena& a,
@@ -2265,6 +2520,8 @@ bool decode_row(std::span<const type_ref> types, std::string_view row, std::span
         nulls[w] = null;
         if (!null && !get_value(types[i].oid, row, at, a, values[w]))
             return false;
+        if (!null && holds_named_records(types[i].oid))
+            values[w] = current_records(types[i], values[w], a);
     }
     if (missing)
         for (size_t w = 0; w < want.size(); ++w)
@@ -2373,8 +2630,86 @@ std::string_view unpad(bytes_view v)
 
 }   // namespace
 
+namespace
+{
+
+// The datum's bytes as Postgres' record_image_cmp sees a field: a fixed-length one little-endian at its length, a
+// variable one its contents.
+std::string field_image(type_ref t, const datum& d)
+{
+    const type_info* i = type_of(t.oid);
+    if (!i || i->rep == phys::bytes || i->rep == phys::numeric)
+    {
+        if (i && i->rep == phys::numeric)
+            return d.num->text();
+        return std::string(d.s.view());
+    }
+    char buf[16];
+    const size_t n = i->length > 0 ? std::min<size_t>(static_cast<size_t>(i->length), 16) : 16;
+    std::memcpy(buf, &d, n);
+    return std::string(buf, n);
+}
+
+bool record_cmp(bytes_view x, bytes_view y, bool image, int& out, db_error& e)
+{
+    arena ar;
+    record_value a, b;
+    record_read(x, ar, a);
+    record_read(y, ar, b);
+    out = 0;
+    const size_t n = std::min(a.values.size(), b.values.size());
+    for (size_t i = 0; i < n; ++i)
+    {
+        if (a.types[i].oid != b.types[i].oid)
+        {
+            e = err("42804", std::string("cannot compare dissimilar column types ") + message_type_name(a.types[i].oid) +
+                                 " and " + message_type_name(b.types[i].oid) + " at record column " +
+                                 std::to_string(i + 1));
+            return false;
+        }
+        if (a.nulls[i] || b.nulls[i])
+        {
+            if (a.nulls[i] != b.nulls[i])
+            {
+                out = a.nulls[i] ? 1 : -1;
+                return true;
+            }
+            continue;
+        }
+        if (image)
+        {
+            const std::string p = field_image(a.types[i], a.values[i]), q = field_image(b.types[i], b.values[i]);
+            const int c = std::memcmp(p.data(), q.data(), std::min(p.size(), q.size()));
+            out = c ? (c < 0 ? -1 : 1) : p.size() == q.size() ? 0 : p.size() < q.size() ? -1 : 1;
+        }
+        else
+            out = compare(a.types[i].oid, a.values[i], b.values[i]);
+        if (out)
+            return true;
+    }
+    if (a.values.size() != b.values.size())
+    {
+        e = err("42804", "cannot compare record types with different numbers of columns");
+        return false;
+    }
+    return true;
+}
+
+}   // namespace
+
+bool record_compare(bytes_view a, bytes_view b, int& out, db_error& err) { return record_cmp(a, b, false, out, err); }
+bool record_image_compare(bytes_view a, bytes_view b, int& out, db_error& err) { return record_cmp(a, b, true, out, err); }
+
 int compare(type_oid t, const datum& a, const datum& b)
 {
+    if (is_row_type(t))
+    {
+        int c = 0;
+        db_error e;
+        if (!record_compare(a.s, b.s, c, e))
+            return cmp3(a.s.view(), b.s.view());
+        return c;
+    }
     if (t == types::jsonb)
     {
         json::jvalue x, y;
@@ -2439,6 +2774,17 @@ int compare(type_oid t, const datum& a, const datum& b)
 
 uint64_t hash(type_oid t, const datum& d)
 {
+    if (is_row_type(t))
+    {
+        // Each field's hash, as Postgres' hash_record: equal records hash alike though their numerics' scales differ.
+        arena ar;
+        record_value v;
+        record_read(d.s, ar, v);
+        uint64_t h = 0;
+        for (size_t i = 0; i < v.values.size(); ++i)
+            h = h * 31 + (v.nulls[i] ? 0 : hash(v.types[i].oid, v.values[i]));
+        return mix(h);
+    }
     if (t == types::jsonb)
     {
         // Equal jsonb values may differ in a number's trailing zeros: the hash is of the text without them.
@@ -2559,6 +2905,28 @@ std::string float4_text(float v, int extra_float_digits)
     char buf[64];
     const auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::scientific);
     return shortest(buf, r.ptr, 6);
+}
+
+const char* message_type_name(type_oid t)
+{
+    const type_info* i = type_of(t);
+    if (!i)
+        return "unknown";
+    switch (t)
+    {
+    case types::int2: return "smallint";
+    case types::int4: return "integer";
+    case types::int8: return "bigint";
+    case types::float4: return "real";
+    case types::float8: return "double precision";
+    case types::bool_: return "boolean";
+    case types::varchar: return "character varying";
+    case types::bpchar: return "character";
+    case types::timestamp: return "timestamp without time zone";
+    case types::timestamptz: return "timestamp with time zone";
+    case types::time: return "time without time zone";
+    default: return i->name.data();
+    }
 }
 
 }   // namespace socketley::sql::db
