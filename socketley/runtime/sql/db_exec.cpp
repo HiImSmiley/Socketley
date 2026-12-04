@@ -113,12 +113,7 @@ struct statement_run::state
         e.turn_start_us = e.now_us();
         for (;;)
         {
-            if (e.cancelled)
-                e.fail("57014", e.timed_out ? "canceling statement due to statement timeout"
-                                            : "canceling statement due to user request");
-            else if (e.opt.deadline_us && e.now_us() >= e.opt.deadline_us)
-                e.fail("57014", "canceling statement due to statement timeout");
-            if (e.failed())
+            if (e.interrupted() || e.failed())
                 break;
             if (e.resume_at)
                 std::exchange(e.resume_at, nullptr).resume();
@@ -196,6 +191,8 @@ statement_run::statement_run(const plan& p, txn& t, std::vector<std::pair<datum,
     m->e.t = t.shared_from_this();
     m->e.cx = cx;
     m->e.opt = std::move(o);
+    m->e.cx.deadline_us = m->e.opt.deadline_us;
+    m->e.cx.now_us = &m->e.opt.now_us;
     for (auto& [d, null] : params)
     {
         m->e.params.values.push_back(d);

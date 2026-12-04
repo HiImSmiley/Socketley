@@ -323,6 +323,15 @@ struct env
     // EXPLAIN ANALYZE's figures are kept when asked.
     bool analyze{false};
     uint64_t now_us() const { return opt.now_us ? opt.now_us() : 0; }
+    // A cancel or statement_timeout come due: the statement fails with 57014 and the caller stops.
+    bool interrupted()
+    {
+        if (!cancelled && !(opt.deadline_us && now_us() >= opt.deadline_us))
+            return false;
+        fail("57014", cancelled && !timed_out ? "canceling statement due to user request"
+                                              : "canceling statement due to statement timeout");
+        return true;
+    }
 };
 
 // The program over `in`'s first `rows` rows, with `outer` (may be null) as its outer row; the result in

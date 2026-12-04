@@ -2,6 +2,7 @@
 // the set-returning functions, each a coroutine yielding batches of up to 256 rows.
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <ctime>
 #include <deque>
 #include <numeric>
@@ -1421,7 +1422,8 @@ void init_state(const agg_call& c, agg_state& s)
     if (ai && !ai->init_null)
     {
         s.null = false;
-        s.v = datum{};
+        // Every byte: datum{} zeroes only the union's first member, a bool, and count reads its state as i64.
+        std::memset(&s.v, 0, sizeof s.v);
     }
 }
 

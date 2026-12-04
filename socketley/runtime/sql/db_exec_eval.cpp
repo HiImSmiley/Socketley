@@ -349,6 +349,9 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
     std::vector<type_oid> atypes;
     for (size_t pc = start; pc < p.code.size(); ++pc)
     {
+        // Within a turn too, so one slow function or sublink over a batch ends at its deadline.
+        if (e.interrupted())
+            return eval_status::error;
         const instruction& in = p.code[pc];
         const uint16_t first_row = resuming && pc == start ? ev.resume_row : 0;
         const mask& m = masks.back();

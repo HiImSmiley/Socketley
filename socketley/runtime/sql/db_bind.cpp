@@ -998,14 +998,14 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
         for (const auto& pe : (w->partition.empty() ? base->partition : w->partition))
         {
             uint16_t at = 0;
-            if (!group_or_order_item(*pe, *q, sc, place::order_by, at))
+            if (!group_or_order_item(*pe, *q, sc, place::order_by, at, true))
                 return false;
             wc.partition.push_back(at);
         }
         for (const ast::sort_by& o : (w->order.empty() ? base->order : w->order))
         {
             uint16_t at = 0;
-            if (!group_or_order_item(*o.e, *q, sc, place::order_by, at))
+            if (!group_or_order_item(*o.e, *q, sc, place::order_by, at, true))
                 return false;
             order_key k;
             k.target = at;
@@ -1117,10 +1117,11 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
 }
 
 // GROUP BY's and ORDER BY's item: an output column by its number or its name (ORDER BY's bare name, GROUP BY's when
-// no input column has it), else an expression over the input.
-bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out)
+// no input column has it), else an expression over the input; a window's items take SQL99's rules, expressions only.
+bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out, bool sql99)
 {
-    if (e.kind == ast::expr_kind::constant && static_cast<const ast::constant&>(e).t == ast::constant::type::integer)
+    if (!sql99 && e.kind == ast::expr_kind::constant &&
+        static_cast<const ast::constant&>(e).t == ast::constant::type::integer)
     {
         const long n = std::stol(static_cast<const ast::constant&>(e).value);
         size_t seen = 0;
@@ -1130,7 +1131,7 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
         return fail("42P10", std::string(p == place::group_by ? "GROUP BY" : "ORDER BY") + " position " +
                                  std::to_string(n) + " is not in select list", e.loc);
     }
-    if (e.kind == ast::expr_kind::column)
+    if (!sql99 && e.kind == ast::expr_kind::column)
     {
         const auto& c = static_cast<const ast::column_ref&>(e);
         if (c.fields.size() == 1)

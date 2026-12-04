@@ -3,6 +3,7 @@
 // infinities, and Postgres' rules for the scale of each result, its rounding (half away from zero), its text form
 // and its typmod checks, so a sum of money comes out to the digit Postgres gives.
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -68,6 +69,22 @@ public:
     static bool ln(const numeric& x, numeric& out, std::string& state, std::string& msg);
     static bool log(const numeric& base, const numeric& x, numeric& out, std::string& state, std::string& msg);
 
+    // A statement's deadline over the math above on this thread, polled in its loops: past it they fail with 57014.
+    class watch
+    {
+    public:
+        watch(uint64_t deadline_us, const std::function<uint64_t()>* now);
+        ~watch();
+        watch(const watch&) = delete;
+        watch& operator=(const watch&) = delete;
+
+    private:
+        friend class numeric;
+        uint64_t m_at;
+        const std::function<uint64_t()>* m_now;
+        const watch* m_outer;
+    };
+
     // numeric_stddev_internal over N, sum(x) and sum(x*x): the variance (or with `root` its square root), the
     // sample's when `sample`, zero where rounding leaves the numerator at or below it.
     static numeric variance(const numeric& n, const numeric& sum_x, const numeric& sum_x2, bool sample, bool root);
@@ -102,6 +119,9 @@ private:
     static bool exp_at(const numeric& x, int32_t scale, numeric& out);
     static numeric ln_at(const numeric& x, int32_t scale);
     static int estimate_ln_dweight(const numeric& x);
+    // Throws `stopped` once the innermost watch's deadline is past; the public math above answers it with 57014.
+    struct stopped {};
+    static void poll();
     static bool power_int(const numeric& b, int64_t e, int32_t e_scale, numeric& out, std::string& state, std::string& msg);
     // Rescales a finite value to `scale` digits, rounding half away from zero or truncating.
     numeric rescale(int32_t scale, bool round) const;

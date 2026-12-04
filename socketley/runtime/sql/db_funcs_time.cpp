@@ -782,9 +782,15 @@ ROW_FN(to_char_ts)
         f = of_interval(a[0].iv);
     else
     {
-        int64_t us = W == 3 ? static_cast<int64_t>(a[0].i32) * dt::usecs_per_day : a[0].i64;
-        if ((W == 3 && (a[0].i32 == dt::date_pos_inf || a[0].i32 == dt::date_neg_inf)) || us == dt::ts_pos_inf ||
-            us == dt::ts_neg_inf)
+        if (W == 3 && (a[0].i32 == dt::date_pos_inf || a[0].i32 == dt::date_neg_inf))
+            return on = true, true;
+        if (W == 3 && a[0].i32 >= dt::ts_end_days)
+        {
+            e = err("22008", "date out of range for timestamp");
+            return false;
+        }
+        const int64_t us = W == 3 ? static_cast<int64_t>(a[0].i32) * dt::usecs_per_day : a[0].i64;
+        if (us == dt::ts_pos_inf || us == dt::ts_neg_inf)
             return on = true, true;
         f = of_timestamp(us, W == 1 ? &session_zone(cx) : nullptr);
     }

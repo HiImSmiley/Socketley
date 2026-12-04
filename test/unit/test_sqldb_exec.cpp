@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <map>
 #include <cstdio>
 #include <cstdlib>
@@ -279,6 +280,7 @@ struct fixture
 
     // A statement run in a transaction of its own; its rows, its tag, or its SQLSTATE.
     uint64_t work_mem = 64u << 20;
+    uint64_t timeout_us = 0;   // statement_timeout on a real clock, with no budget to park on
 
     std::string run(const std::string& sql)
     {
@@ -305,6 +307,16 @@ struct fixture
         db::exec_options eo;
         eo.work_mem = work_mem;
         eo.temp_dir = "/tmp";
+        if (timeout_us)
+        {
+            eo.now_us = [] {
+                return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                 std::chrono::steady_clock::now().time_since_epoch())
+                                                 .count());
+            };
+            eo.deadline_us = eo.now_us() + timeout_us;
+            eo.budget_us = UINT64_MAX;
+        }
         bool done = false;
         db::db_error result;
         uint64_t count = 0;
@@ -686,3 +698,59 @@ TEST_CASE("sequences give each value once, from blocks reserved before they are 
 }
 
 TEST_CASE("statements answer as Postgres does while reads wait for their pages") { run_all(0.3); }
+
+TEST_CASE("a window's PARTITION BY and ORDER BY read SQL99's way: a number is a constant, a bare name an input column")
+{
+    fixture f(0);
+    CHECK(f.run("SELECT g, row_number() OVER (ORDER BY 2, g DESC) FROM generate_series(1, 3) g ORDER BY g") ==
+          "1|3\n2|2\n3|1");
+    CHECK(f.run("SELECT -g AS g, row_number() OVER (ORDER BY g) FROM generate_series(1, 3) g ORDER BY 2") ==
+          "-1|1\n-2|2\n-3|3");
+    CHECK(f.run("SELECT g, count(*) OVER (PARTITION BY 1) FROM generate_series(1, 2) g ORDER BY g") == "1|2\n2|2");
+    // The statement's own ORDER BY keeps SQL92's: 1 is its first column.
+    CHECK(f.run("SELECT -g AS g FROM generate_series(1, 3) g ORDER BY g") == "-3\n-2\n-1");
+}
+
+TEST_CASE("a date past timestamp's range is refused where it becomes one, and timestamp + interval checks its sums")
+{
+    fixture f(0);
+    // A constant folded while planning carries the stage in its message, so the SQLSTATE alone is compared.
+    const auto state = [&](const char* sql) { const std::string r = f.run(sql); return r.substr(0, r.find(' ', 6)); };
+    CHECK(f.run("SELECT '294276-12-31'::date::timestamp") == "294276-12-31 00:00:00");
+    CHECK(state("SELECT '294277-01-01'::date::timestamp") == "ERROR 22008");
+    CHECK(state("SELECT '5000000-01-01'::date::timestamptz") == "ERROR 22008");
+    CHECK(state("SELECT '5000000-01-01'::date + time '01:00'") == "ERROR 22008");
+    CHECK(state("SELECT '5000000-01-01'::date + interval '1 day'") == "ERROR 22008");
+    CHECK(state("SELECT to_char('5000000-01-01'::date, 'YYYY')") == "ERROR 22008");
+    CHECK(state("SELECT timestamp '2000-01-01' + interval '2147483647 days'") == "ERROR 22008");
+}
+
+TEST_CASE("statement_timeout ends a sublink's work inside one batch, not after it")
+{
+    fixture f(0);
+    f.timeout_us = 200'000;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(f.run("SELECT (SELECT count(*) FROM generate_series(1, 400000000) g WHERE g % 7 = 0)") == "ERROR 57014");
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+}
+
+TEST_CASE("a TimeZone offset past tzcode's bounds is refused, not wrapped")
+{
+    db::zone z;
+    CHECK(db::dt::load_zone("+05:30", z));
+    CHECK_FALSE(db::dt::load_zone("+4294967297", z));
+    CHECK_FALSE(db::dt::load_zone("-1:99", z));
+}
+
+TEST_CASE("statement_timeout ends numeric math inside its call, not after the batch of calls")
+{
+    fixture f(0);
+    // power at 1000 digits costs ~0.36 s a call in Release, so the 20 calls of one batch ran ~7 s past the timeout.
+    f.timeout_us = 300'000;
+    const auto t0 = std::chrono::steady_clock::now();
+    CHECK(f.run("SELECT sum(power(round(g, 1000), 1.5)) FROM generate_series(1, 20) g") == "ERROR 57014");
+    CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    // And with no timeout the same math answers.
+    f.timeout_us = 0;
+    CHECK(f.run("SELECT power(round(2, 20), 0.5)") == "1.41421356237309504880");
+}

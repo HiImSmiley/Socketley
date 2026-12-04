@@ -918,6 +918,7 @@ ROW_FN(numeric_math)
     numeric r;
     std::string state, msg;
     bool ok = false;
+    const numeric::watch w(cx.deadline_us, cx.now_us);
     switch (F)
     {
     case 0: ok = numeric::power(*a[0].num, *a[1].num, r, state, msg); break;
@@ -1667,11 +1668,14 @@ ROW_FN(bpchar_to_text)
 ROW_FN(date_to_timestamp)
 {
     UNUSED_ROW;
+    if (a[0].i32 == dt::date_pos_inf || a[0].i32 == dt::date_neg_inf)
+        return o.i64 = a[0].i32 == dt::date_pos_inf ? dt::ts_pos_inf : dt::ts_neg_inf, true;
+    if (a[0].i32 >= dt::ts_end_days)
+    {
+        e = err("22008", "date out of range for timestamp");
+        return false;
+    }
     o.i64 = static_cast<int64_t>(a[0].i32) * dt::usecs_per_day;
-    if (a[0].i32 == dt::date_pos_inf)
-        o.i64 = dt::ts_pos_inf;
-    else if (a[0].i32 == dt::date_neg_inf)
-        o.i64 = dt::ts_neg_inf;
     return true;
 }
 
@@ -1691,7 +1695,8 @@ ROW_FN(timestamp_to_tz)
 ROW_FN(date_to_timestamptz)
 {
     datum t{};
-    date_to_timestamp(cx, a, n, t, on, e);
+    if (!date_to_timestamp(cx, a, n, t, on, e))
+        return false;
     const datum args[1] = {t};
     return timestamp_to_tz(cx, args, n, o, on, e);
 }
@@ -1770,7 +1775,8 @@ ROW_FN(date_interval)
 {
     datum args[2];
     const datum d[1] = {a[SWAP ? 1 : 0]};
-    date_to_timestamp(cx, d, n, args[0], on, e);
+    if (!date_to_timestamp(cx, d, n, args[0], on, e))
+        return false;
     args[1] = a[SWAP ? 0 : 1];
     return ts_interval<false, SIGN>(cx, args, n, o, on, e);
 }
@@ -1782,6 +1788,11 @@ ROW_FN(date_plus_time)
     const int32_t day = a[SWAP ? 1 : 0].i32;
     if (day == dt::date_pos_inf || day == dt::date_neg_inf)
         return o.i64 = day > 0 ? dt::ts_pos_inf : dt::ts_neg_inf, true;
+    if (day >= dt::ts_end_days)
+    {
+        e = err("22008", "date out of range for timestamp");
+        return false;
+    }
     o.i64 = static_cast<int64_t>(day) * dt::usecs_per_day + a[SWAP ? 0 : 1].i64;
     return true;
 }
@@ -1862,6 +1873,11 @@ ROW_FN(date_part_fn)
         // A date's parts are read off its midnight, as Postgres casts it to a timestamp first.
         const dt::what w = static_cast<dt::what>(W);
         const int32_t day = a[1].i32;
+        if (w == dt::what::date && day != dt::date_pos_inf && day >= dt::ts_end_days)
+        {
+            e = err("22008", "date out of range for timestamp");
+            return false;
+        }
         const int64_t v = w != dt::what::date ? a[1].i64
                         : day == dt::date_pos_inf ? dt::ts_pos_inf
                         : day == dt::date_neg_inf ? dt::ts_neg_inf : static_cast<int64_t>(day) * dt::usecs_per_day;

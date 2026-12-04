@@ -1,0 +1,1 @@
+!EXISTS (SELECT 1 FROM t t3 WHERE t3.i = power(power(round(33, i), (SELECT max(n) FROM t t2 WHERE t2.id = t.id)), id))::int4

@@ -28,7 +28,6 @@ using lex::tk;
 
 // Nesting beyond this is refused as Postgres refuses a stack too deep, before the stack is.
 constexpr int max_depth = 400;
-constexpr size_t max_name = 63;
 constexpr size_t npos = std::string_view::npos;
 
 // Where a parse stops: the byte, the message, the SQLSTATE.
@@ -879,6 +878,13 @@ private:
         depth_guard& operator=(const depth_guard&) = delete;
     };
 
+    // A left-deep chain a loop builds (a + b + c, UNION after UNION) nests as deep as parentheses, so it counts too.
+    void chain_link(int& links)
+    {
+        if (m_depth + ++links > max_depth)
+            throw failure{npos, "stack depth limit exceeded", "54001"};
+    }
+
     // Inside an expression, FROM or WITH a SELECT is a subquery, which may not have INTO.
     struct nest_guard
     {
@@ -1228,7 +1234,7 @@ private:
         depth_guard g(*this);
         nest_guard n(*this);
         expr_ptr left = prefix();
-        int last = 0;
+        int last = 0, links = 0;
         for (;;)
         {
             const int l = infix_level(left);
@@ -1236,6 +1242,9 @@ private:
                 break;
             if (l == last && (l == l_is || l == l_cmp || l == l_like))
                 fail();
+            // AND and OR join one flat list; every other operator wraps what came before.
+            if (l != l_and && l != l_or)
+                chain_link(links);
             left = infix(std::move(left), l);
             last = l;
         }
@@ -2539,11 +2548,13 @@ private:
     // UNION and EXCEPT bind looser than INTERSECT, all of them to the left.
     select_ptr set_continue(select_ptr left, int min)
     {
+        int links = 0;
         for (;;)
         {
             const int l = kw("union") || kw("except") ? 1 : kw("intersect") ? 2 : 0;
             if (!l || l < min)
                 return left;
+            chain_link(links);
             auto s = std::make_unique<select_stmt>();
             s->loc = here();
             s->t = select_stmt::type::set_op;

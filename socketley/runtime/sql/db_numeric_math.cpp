@@ -25,7 +25,25 @@ bool fail(std::string& state, std::string& msg, const char* s, const char* m)
     return false;
 }
 
+thread_local const numeric::watch* watching = nullptr;
+
+constexpr const char* timed_out = "canceling statement due to statement timeout";
+
 }   // namespace
+
+numeric::watch::watch(uint64_t deadline_us, const std::function<uint64_t()>* now)
+    : m_at(deadline_us), m_now(now && *now ? now : nullptr), m_outer(watching)
+{
+    watching = this;
+}
+
+numeric::watch::~watch() { watching = m_outer; }
+
+void numeric::poll()
+{
+    if (watching && watching->m_at && watching->m_now && (*watching->m_now)() >= watching->m_at)
+        throw stopped{};
+}
 
 void numeric::nbase_digits(int& weight, std::vector<int>& digits) const
 {
@@ -71,6 +89,7 @@ numeric numeric::sqrt_at(const numeric& x, int32_t scale)
     limbs y = scale_up(limbs{1}, static_cast<int32_t>((digits + 1) / 2));
     for (;;)
     {
+        poll();
         bool rest = false;
         limbs q = div_mag(n, y, rest);
         limbs next = add_mag(y, q);
@@ -110,6 +129,7 @@ bool numeric::exp_at(const numeric& x, int32_t scale, numeric& out)
     numeric sum = from_int(1), term = from_int(1);
     for (int64_t i = 1;; ++i)
     {
+        poll();
         numeric t;
         div_trunc(mul(term, r), from_int(i), ws, t);
         if (t.zero())
@@ -118,7 +138,10 @@ bool numeric::exp_at(const numeric& x, int32_t scale, numeric& out)
         sum = add(sum, term);
     }
     for (int i = 0; i < halvings; ++i)
+    {
+        poll();
         sum = mul(sum, sum).round(ws);
+    }
     out = sum.round(scale);
     return true;
 }
@@ -144,6 +167,7 @@ numeric numeric::ln_at(const numeric& x, int32_t scale)
         numeric sum = z, power = z;
         for (int64_t i = 3;; i += 2)
         {
+            poll();
             power = mul(power, z2).round(s);
             numeric t;
             div_trunc(power, from_int(i), s, t);
@@ -257,6 +281,7 @@ bool numeric::power_int(const numeric& b, int64_t e, int32_t e_scale, numeric& o
     };
     while ((mask >>= 1) > 0)
     {
+        poll();
         int32_t local = sig_digits - 2 * weight_of(prod) * 4;
         local = std::max(std::min(local, 2 * prod.m_scale), 0);
         prod = mul(prod, prod).round(local);
@@ -285,6 +310,7 @@ bool numeric::power_int(const numeric& b, int64_t e, int32_t e_scale, numeric& o
 }
 
 bool numeric::power(const numeric& b, const numeric& e, numeric& out, std::string& state, std::string& msg)
+try
 {
     const numeric one = from_int(1);
     const auto odd = [](const numeric& v) {
@@ -373,6 +399,10 @@ bool numeric::power(const numeric& b, const numeric& e, numeric& out, std::strin
         out = out.neg();
     return true;
 }
+catch (const stopped&)
+{
+    return fail(state, msg, "57014", timed_out);
+}
 
 numeric numeric::variance(const numeric& n, const numeric& sum_x, const numeric& sum_x2, bool sample, bool root)
 {
@@ -387,6 +417,7 @@ numeric numeric::variance(const numeric& n, const numeric& sum_x, const numeric&
 }
 
 bool numeric::sqrt(const numeric& x, numeric& out, std::string& state, std::string& msg)
+try
 {
     if (!x.finite())
     {
@@ -404,8 +435,13 @@ bool numeric::sqrt(const numeric& x, numeric& out, std::string& state, std::stri
     out = sqrt_at(x, rscale);
     return true;
 }
+catch (const stopped&)
+{
+    return fail(state, msg, "57014", timed_out);
+}
 
 bool numeric::exp(const numeric& x, numeric& out, std::string& state, std::string& msg)
+try
 {
     if (!x.finite())
         return out = x.m_kind == kind::neg_inf ? from_int(0) : x, true;
@@ -416,8 +452,13 @@ bool numeric::exp(const numeric& x, numeric& out, std::string& state, std::strin
         return fail(state, msg, "22003", "value overflows numeric format");
     return true;
 }
+catch (const stopped&)
+{
+    return fail(state, msg, "57014", timed_out);
+}
 
 bool numeric::ln(const numeric& x, numeric& out, std::string& state, std::string& msg)
+try
 {
     if (!x.finite())
     {
@@ -433,8 +474,13 @@ bool numeric::ln(const numeric& x, numeric& out, std::string& state, std::string
     out = ln_at(x, rscale);
     return true;
 }
+catch (const stopped&)
+{
+    return fail(state, msg, "57014", timed_out);
+}
 
 bool numeric::log(const numeric& base, const numeric& x, numeric& out, std::string& state, std::string& msg)
+try
 {
     if (!base.finite() || !x.finite())
     {
@@ -461,6 +507,10 @@ bool numeric::log(const numeric& base, const numeric& x, numeric& out, std::stri
         return fail(state, msg, "22012", "division by zero");
     out = q.round(rscale);
     return true;
+}
+catch (const stopped&)
+{
+    return fail(state, msg, "57014", timed_out);
 }
 
 }   // namespace socketley::sql::db

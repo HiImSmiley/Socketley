@@ -47,6 +47,8 @@ inline constexpr int64_t usecs_per_day = 86400000000LL;
 inline constexpr int64_t usecs_per_sec = 1000000LL;
 inline constexpr int32_t date_neg_inf = INT32_MIN, date_pos_inf = INT32_MAX;
 inline constexpr int64_t ts_neg_inf = INT64_MIN, ts_pos_inf = INT64_MAX;
+// The first day past timestamp's range, 294277-01-01: a date from it on has no timestamp.
+inline constexpr int32_t ts_end_days = 106751983;
 
 // Postgres' infinite intervals (since 17): every field at its bound.
 inline constexpr interval_v interval_pos_inf{INT64_MAX, INT32_MAX, INT32_MAX};

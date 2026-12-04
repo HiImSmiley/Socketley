@@ -1,0 +1,1 @@
+!s, row_number() OVER (ORDER BY EXISTS (SELECT 1 FROM t t3 WHERE t3.i = power(power(round(id, 106), (SELECT min(1.5) FROM t t2 WHERE t2.id = t.id)), (SELECT min((SELECT min(1.5) FROM t t2 WHERE t2.id = t.id)) FROM t t2 WHERE t2.id = t.id))), id)

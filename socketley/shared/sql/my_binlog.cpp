@@ -346,15 +346,13 @@ bool json_value(std::string_view doc, uint8_t type, size_t at, std::string& out,
              ft == field_type::time) && v.size() == 8)
         {
             // MySQL's packed temporal: the integer part above 24 bits of fraction.
-            int64_t packed = static_cast<int64_t>(le(v, 0, 8));
+            const auto packed = static_cast<int64_t>(le(v, 0, 8));
             std::string t;
             if (packed < 0)
-            {
                 t += '-';
-                packed = -packed;
-            }
-            const uint32_t usec = static_cast<uint32_t>(packed % (1 << 24));
-            const int64_t ip = packed >> 24;
+            const uint64_t mag = packed < 0 ? 0 - static_cast<uint64_t>(packed) : static_cast<uint64_t>(packed);
+            const uint32_t usec = static_cast<uint32_t>(mag % (1 << 24));
+            const auto ip = static_cast<int64_t>(mag >> 24);
             if (ft == field_type::time)
             {
                 const int64_t h = ip;

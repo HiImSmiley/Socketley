@@ -1,0 +1,1 @@
+!count(*), max((SELECT min(s) FROM t t2 WHERE t2.id = t.id)), string_agg(CAST((SELECT min((SELECT min((SELECT max((SELECT min(interval '1 day') FROM t t2 WHERE t2.id < t.id)) FROM t t2 WHERE t2.id < t.id)) FROM t t2 WHERE t2.id < t.id)) FROM t t2 WHERE t2.id < t.id) AS text), ',' ORDER BY id)

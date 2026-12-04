@@ -93,9 +93,9 @@ void fraction(std::string& out, int64_t us)
 // HH:MM:SS[.ffffff] at the start of `s`: microseconds into the day, and how many characters it took.
 bool parse_clock(std::string_view s, int64_t& us, size_t& used, bool allow_24 = true)
 {
-    unsigned h = 0, m = 0, sec = 0;
+    uint64_t h = 0, m = 0, sec = 0;
     size_t i = 0;
-    const auto digits = [&](unsigned& v, size_t max) {
+    const auto digits = [&](uint64_t& v, size_t max) {
         size_t n = 0;
         v = 0;
         while (i < s.size() && n < max && s[i] >= '0' && s[i] <= '9')
@@ -106,7 +106,8 @@ bool parse_clock(std::string_view s, int64_t& us, size_t& used, bool allow_24 = 
         }
         return n > 0;
     };
-    if (!digits(h, 6) || i >= s.size() || s[i] != ':')
+    // An interval's hours run to 2562047788, the most an int64 of microseconds holds, as Postgres reads them.
+    if (!digits(h, 10) || i >= s.size() || s[i] != ':')
         return false;
     ++i;
     if (!digits(m, 2) || m > 59)
@@ -138,20 +139,26 @@ bool parse_clock(std::string_view s, int64_t& us, size_t& used, bool allow_24 = 
     }
     if (!allow_24 && h > 23)
         return false;
-    us = ((static_cast<int64_t>(h) * 60 + m) * 60 + sec) * 1000000 + frac;
+    if (__builtin_mul_overflow(static_cast<int64_t>(h), int64_t{3600000000}, &us) ||
+        __builtin_add_overflow(us, static_cast<int64_t>(m * 60 + sec) * 1000000 + frac, &us))
+        return false;
     used = i;
     return true;
 }
 
-void put_clock(std::string& out, int64_t us)
+void put_clock(std::string& out, uint64_t us)
 {
-    const int64_t secs = us / 1000000;
-    two(out, static_cast<unsigned>(secs / 3600));
+    const uint64_t secs = us / 1000000;
+    // An interval's hours run past 99, every digit written as Postgres writes them.
+    if (secs / 3600 >= 100)
+        out += std::to_string(secs / 3600);
+    else
+        two(out, static_cast<unsigned>(secs / 3600));
     out += ':';
     two(out, static_cast<unsigned>(secs / 60 % 60));
     out += ':';
     two(out, static_cast<unsigned>(secs % 60));
-    fraction(out, us % 1000000);
+    fraction(out, static_cast<int64_t>(us % 1000000));
 }
 
 // YYYY-MM-DD[ BC] at the start of `s`: days from 2000-01-01, and how many characters it took.
@@ -408,6 +415,10 @@ bool interval_to_binary(std::string_view text, std::string& out)
     int64_t us = 0;
     int64_t days = 0, months = 0;
     bool any = false;
+    // An amount added, refused when it or the sum leaves int64, where Postgres says the interval is out of range.
+    const auto add = [](int64_t& to, double x) {
+        return x > -9.2e18 && x < 9.2e18 && !__builtin_add_overflow(to, static_cast<int64_t>(x), &to);
+    };
     while (!text.empty())
     {
         text = trim(text);
@@ -420,7 +431,8 @@ bool interval_to_binary(std::string_view text, std::string& out)
         const std::string_view c = text[0] == '-' || text[0] == '+' ? text.substr(1) : text;
         if (parse_clock(c, clock, used))
         {
-            us += neg ? -clock : clock;
+            if (__builtin_add_overflow(us, neg ? -clock : clock, &us))
+                return false;
             text = c.substr(used);
             any = true;
             continue;
@@ -443,21 +455,24 @@ bool interval_to_binary(std::string_view text, std::string& out)
                     return true;
             return false;
         };
+        bool fits = true;
         if (is({"year", "years", "y"}))
-            months += static_cast<int64_t>(v * 12);
+            fits = add(months, v * 12);
         else if (is({"mon", "mons", "month", "months"}))
-            months += static_cast<int64_t>(v);
+            fits = add(months, v);
         else if (is({"week", "weeks", "w"}))
-            days += static_cast<int64_t>(v * 7);
+            fits = add(days, v * 7);
         else if (is({"day", "days", "d"}))
-            days += static_cast<int64_t>(v);
+            fits = add(days, v);
         else if (is({"hour", "hours", "h"}))
-            us += static_cast<int64_t>(std::llround(v * 3600e6));
+            fits = add(us, std::round(v * 3600e6));
         else if (is({"min", "mins", "minute", "minutes", "m"}))
-            us += static_cast<int64_t>(std::llround(v * 60e6));
+            fits = add(us, std::round(v * 60e6));
         else if (is({"sec", "secs", "second", "seconds", "s"}))
-            us += static_cast<int64_t>(std::llround(v * 1e6));
+            fits = add(us, std::round(v * 1e6));
         else
+            return false;
+        if (!fits)
             return false;
         any = true;
     }
@@ -496,7 +511,7 @@ bool interval_to_text(std::string_view b, std::string& out)
             out += ' ';
         if (us < 0)
             out += '-';
-        put_clock(out, us < 0 ? -us : us);
+        put_clock(out, us < 0 ? 0 - static_cast<uint64_t>(us) : static_cast<uint64_t>(us));
     }
     return true;
 }
@@ -1323,7 +1338,7 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
         const auto us = static_cast<int64_t>(bc::load_be64(b.data()));
         if (us < 0 || us > us_per_day)
             return false;
-        put_clock(out, us);
+        put_clock(out, static_cast<uint64_t>(us));
         if (type == 1266)
         {
             const auto west = static_cast<int32_t>(bc::load_be32(b.data() + 8));
@@ -1368,7 +1383,7 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
         bool bc_era = false;
         put_day(out, days, bc_era);
         out += ' ';
-        put_clock(out, clock);
+        put_clock(out, static_cast<uint64_t>(clock));
         if (type == 1184)
             out += "+00";
         if (bc_era)

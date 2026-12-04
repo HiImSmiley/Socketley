@@ -520,6 +520,11 @@ ROW_FN(date_timetz)
     const tz_value v = tz_of(DATE_FIRST ? a[1] : a[0]);
     if (days == dt::date_pos_inf || days == dt::date_neg_inf)
         return o.i64 = days == dt::date_pos_inf ? dt::ts_pos_inf : dt::ts_neg_inf, true;
+    if (days >= dt::ts_end_days)
+    {
+        e = err("22008", "date out of range for timestamp");
+        return false;
+    }
     o.i64 = static_cast<int64_t>(days) * dt::usecs_per_day + v.us + static_cast<int64_t>(v.west) * dt::usecs_per_sec;
     return true;
 }

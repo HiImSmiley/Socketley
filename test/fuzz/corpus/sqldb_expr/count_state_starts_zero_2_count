@@ -1,0 +1,1 @@
+!count(*), max(d::timestamptz), string_agg(CAST(EXISTS (SELECT 1 FROM t t3 WHERE t3.i = 40) AS text), ',' ORDER BY id)

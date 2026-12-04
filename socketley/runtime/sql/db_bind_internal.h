@@ -66,7 +66,7 @@ public:
     bool multi_set_value(const ast::sublink_expr& s, size_t k, size_t n, scope& sc, bound::expr_ptr& out);
     bool check_rights(const query& q);
     bool check_rights(const query& q, const principal& p);
-    bool group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out);
+    bool group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out, bool sql99 = false);
     bool returning(const ast::returning_list& rl, query& q, scope& sc);
 
     // ── expressions (db_bind_expr.cpp) ───────────────────────────────────────

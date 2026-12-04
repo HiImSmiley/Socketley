@@ -132,7 +132,9 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
         std::string a, b;
         if (mode == 2)
         {
-            if (pg::binary_to_text(oid, rest, a))
+            // An interval's time of INT64_MIN has hours no positive int64 holds: Postgres writes it and refuses it too.
+            const bool unreadable = oid == 1186 && rest.substr(0, 8) == std::string_view("\x80\0\0\0\0\0\0\0", 8);
+            if (pg::binary_to_text(oid, rest, a) && !unreadable)
                 FUZZ_CHECK(pg::text_to_binary(oid, a, b), "a text written from binary is not read back");
         }
         else if (pg::text_to_binary(oid, rest, a))

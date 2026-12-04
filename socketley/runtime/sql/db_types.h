@@ -409,6 +409,9 @@ struct eval_context
     // hands it to be called once it may ask again, after which it fails with the SQLSTATE "!wait".
     session_host* host{nullptr};
     std::function<void()> ready{};
+    // statement_timeout and its clock, for the numeric math whose one call can outlast it (0 and null: none).
+    uint64_t deadline_us{0};
+    const std::function<uint64_t()>* now_us{nullptr};
 };
 
 // What a function asks of the session it runs in.  A step that waits (a sequence's block being reserved) answers

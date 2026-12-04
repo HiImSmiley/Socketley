@@ -98,6 +98,8 @@ TEST_CASE("text forms Postgres writes: infinities, BC dates, a time zone, negati
     CHECK(round(1082, "0044-03-15 BC") == "0044-03-15 BC");
     CHECK(round(1184, "2026-11-30 12:45:07.5+00") == "2026-11-30 12:45:07.5+00");
     CHECK(round(1186, "-1 days -00:00:01") == "-1 days -00:00:01");
+    CHECK(round(1186, "100:00:00") == "100:00:00");
+    CHECK(round(1186, "-123456:07:08") == "-123456:07:08");
     CHECK(round(1083, "23:59:59.999999") == "23:59:59.999999");
     CHECK(round(1009, "{\"a b\",c,\"\",NULL,\"NULL\",\"x\\\\\\\"y\"}") == "{\"a b\",c,\"\",NULL,\"NULL\",\"x\\\\\\\"y\"}");
     CHECK(round(1007, "{{1,2},{3,4}}") == "{{1,2},{3,4}}");
@@ -132,7 +134,19 @@ TEST_CASE("bytes that are no value of their type are refused, and so is a type t
     CHECK(!pg::text_to_binary(1114, "9999999-01-01", out));
     CHECK(!pg::text_to_binary(1114, "4714-11-23 23:59:59 BC", out));
     CHECK(!pg::text_to_binary(2950, "not-a-uuid", out));
+    // an interval whose amounts or their sum leave int64 is out of range
+    CHECK(!pg::text_to_binary(1186, "9e18 hours", out));
+    CHECK(!pg::text_to_binary(1186, "5000000000000000 hours 5000000000000000 hours", out));
+    CHECK(!pg::text_to_binary(1186, "999999:00 9223372036854 seconds", out));
     CHECK(out == "kept");
+    // the interval of the least microsecond count, whose magnitude no int64 holds
+    CHECK(pg::binary_to_text(1186, "\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"s, out));
+    CHECK(out == "-2562047788:00:54.775808");
+    // which Postgres writes and refuses to read, as it reads one microsecond less
+    CHECK(!pg::text_to_binary(1186, "-2562047788:00:54.775808", out));
+    CHECK(pg::text_to_binary(1186, "-2562047788:00:54.775807", out));
+    CHECK(pg::text_to_binary(1186, "2562047788:00:54.775807", out));
+    CHECK(!pg::text_to_binary(1186, "2562047788:00:54.775808", out));
     // the first and the last microsecond Postgres' timestamp holds are taken
     CHECK(pg::text_to_binary(1114, "4714-11-24 00:00:00 BC", out));
     CHECK(pg::text_to_binary(1184, "294276-12-31 23:59:59.999999+00", out));

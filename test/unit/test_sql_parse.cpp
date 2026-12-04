@@ -507,6 +507,17 @@ TEST_CASE("transactions, settings, prepared statements, the rest")
     // A quoted setting name with an empty part is written back as one identifier, which reads the same.
     CHECK(sql("SHOW \"a..b\"") == "SHOW \"a..b\"");
     CHECK(sql("SHOW \"*\"") == "SHOW \"*\"");
+    // A setting's part after the dot is a ColId, so a reserved word there stays quoted.
+    CHECK(sql("SHOW \"r.similar\"") == "SHOW r.\"similar\"");
+    CHECK(sql("ALTER TABLE t SET (\"a.b\".c = 1)") == "ALTER TABLE t SET (\"a.b.c\" = 1)");
+    // Parts that held dots and run past max_name together are written as parts that each fit, so nothing is cut.
+    {
+        const std::string a(40, 'a'), b(40, 'b');
+        const std::string once = sql("SHOW \"" + a + ".\".\"." + b + "\"");
+        CHECK(sql(once) == once);
+        auto v = ok(once);
+        CHECK(static_cast<const ast::show_statement&>(*v[0]).name == a + "..." + b);
+    }
     CHECK(sql(sql("SET \".x\" = 1")) == sql("SET \".x\" = 1"));
 
     CHECK(sql("EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) SELECT 1") ==
@@ -618,6 +629,20 @@ TEST_CASE("several statements, their places, and errors at a character position"
     // Nesting past the limit is refused before the stack runs out.
     const ast::parse_error deep = bad("SELECT " + std::string(5000, '(') + "1" + std::string(5000, ')'));
     CHECK(deep.sqlstate == "54001");
+    // So is a chain each operator of which wraps the last, a + b + c as deep as (a + b) + c; AND and OR are flat.
+    std::string chain = "SELECT 1", ors = "SELECT 1 = 1";
+    for (int i = 0; i < 5000; ++i)
+        chain += " + 1", ors += " OR 1 = 1";
+    CHECK(bad(chain).sqlstate == "54001");
+    CHECK(ok(ors).size() == 1);
+    std::string unions = "SELECT 1";
+    for (int i = 0; i < 5000; ++i)
+        unions += " UNION SELECT 1";
+    CHECK(bad(unions).sqlstate == "54001");
+    std::string short_chain = "SELECT 1";
+    for (int i = 0; i < 300; ++i)
+        short_chain += " + 1";
+    CHECK(ok(short_chain).size() == 1);
 }
 
 TEST_CASE("what Django and Rails send parses and writes back to the same tree")

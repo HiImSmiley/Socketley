@@ -90,8 +90,10 @@ bool posix_offset(std::string_view s, size_t& i, int32_t& secs)
         }
         if (i >= s.size() || !std::isdigit(static_cast<unsigned char>(s[i])))
             return false;
+        // tzcode's bounds: hours to 167 (a week), minutes to 59, seconds to 60.
         while (i < s.size() && std::isdigit(static_cast<unsigned char>(s[i])))
-            part[k] = part[k] * 10 + (s[i++] - '0');
+            if ((part[k] = part[k] * 10 + (s[i++] - '0')) > (k == 0 ? 167 : k == 1 ? 59 : 60))
+                return false;
     }
     secs = sign * (part[0] * 3600 + part[1] * 60 + part[2]);
     return true;
@@ -3518,10 +3520,14 @@ bool add_interval(int64_t ts, const interval_v& iv, const zone* tz, int64_t& out
             v.m = static_cast<int>(m - v.y * 12) + 1;
             v.d = std::min(v.d, month_days(v.y, v.m));
         }
-        local = (days_of(v.y, v.m, v.d) + iv.days) * usecs_per_day + time;
+        int64_t day_of = 0;
+        if (__builtin_add_overflow(days_of(v.y, v.m, v.d), int64_t{iv.days}, &day_of) ||
+            __builtin_mul_overflow(day_of, usecs_per_day, &local) || __builtin_add_overflow(local, time, &local))
+            return false;
         t = from_local(local);
     }
-    t += iv.micros;
+    if (__builtin_add_overflow(t, iv.micros, &t))
+        return false;
     if (t < min_ts_us || t > max_ts_us)
         return false;
     out = t;

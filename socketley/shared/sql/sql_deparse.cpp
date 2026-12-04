@@ -95,26 +95,40 @@ std::string upper(std::string s)
     return s;
 }
 
-// A name dotted in one string, as settings and options keep it.
-std::string dotted_text(std::string_view s)
+// A name dotted in one string, as settings and options keep it, in at most `most` parts.
+std::string dotted_text(std::string_view s, size_t most = SIZE_MAX)
 {
-    // A quoted name holding an empty part ("a..b") is one identifier, as the parser joins it the same way.
-    if (s.empty() || s.front() == '.' || s.back() == '.' || s.find("..") != std::string_view::npos)
-        return ident(s);
-    std::vector<std::string> parts;
-    size_t from = 0;
-    for (;;)
+    std::vector<std::string_view> parts;
+    for (size_t from = 0;;)
     {
         const size_t dot = s.find('.', from);
-        parts.emplace_back(s.substr(from, dot == std::string_view::npos ? std::string_view::npos : dot - from));
+        parts.push_back(s.substr(from, dot == std::string_view::npos ? std::string_view::npos : dot - from));
         if (dot == std::string_view::npos)
             break;
         from = dot + 1;
     }
-    // A setting's part spelled * is a quoted name, never the star of a column list.
+    // A part that held dots was quoted: then as few parts as fit max_name each, none of them empty.
+    if (parts.size() > most || std::any_of(parts.begin(), parts.end(), [](std::string_view p) { return p.empty(); }))
+    {
+        parts.clear();
+        size_t from = 0;
+        while (s.size() - from > max_name && parts.size() + 1 < most)
+        {
+            size_t cut = std::string_view::npos;
+            for (size_t d = s.find('.', from + 1); d != std::string_view::npos && d - from <= max_name && d + 1 < s.size();
+                 d = s.find('.', d + 1))
+                cut = d;
+            if (cut == std::string_view::npos)
+                break;
+            parts.push_back(s.substr(from, cut - from));
+            from = cut + 1;
+        }
+        parts.push_back(s.substr(from));
+    }
+    // A part after the dot is a ColId as Postgres' var_name reads it, so a reserved word there is quoted too.
     std::string out;
-    for (const auto& p : parts)
-        out += (out.empty() ? ident(p) : "." + label(p));
+    for (const auto p : parts)
+        out += (out.empty() ? "" : ".") + ident(p);
     return out;
 }
 
@@ -719,7 +733,7 @@ public:
         std::string s = "(";
         for (size_t i = 0; i < v.size(); ++i)
         {
-            s += (i ? ", " : "") + dotted_text(v[i].name);
+            s += (i ? ", " : "") + dotted_text(v[i].name, 2);
             if (v[i].k != option::kind::none)
                 s += " = " + option_value(v[i]);
         }

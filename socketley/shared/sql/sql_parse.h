@@ -17,6 +17,9 @@ namespace socketley::sql::ast
 // A byte offset into the statement's text.
 using loc_t = uint32_t;
 
+// A name's most bytes; the parser cuts a longer one, as Postgres cuts at NAMEDATALEN - 1.
+inline constexpr size_t max_name = 63;
+
 // A possibly qualified name, its parts folded to lower case unless they were quoted.
 struct qname
 {
