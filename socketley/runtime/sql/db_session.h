@@ -102,7 +102,7 @@ public:
     // A setting as SHOW gives it; empty for one that does not exist.
     std::string setting(std::string_view name) const;
     // The settings the protocol reports as they change, under the names ParameterStatus gives them.
-    void reported(std::vector<std::pair<std::string, std::string>>& out) const;
+    void reported(std::vector<std::pair<std::string_view, std::string_view>>& out) const;
     // Whether a reported setting may have changed since the last call (a SET, a RESET, a role, standby or not).
     bool take_report_pending();
     // A setting as SET gives it (the startup's parameters too): checked, applied, and shown by SHOW; empty for done.

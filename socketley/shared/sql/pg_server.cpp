@@ -529,7 +529,7 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
         const auto it = m_startup.find(std::string(name));
         const std::string_view v = it == m_startup.end() ? fallback : std::string_view(it->second);
         build_param_status(m_out, name, v);
-        m_reported[std::string(name)] = std::string(v);
+        *last_reported(name) = v;
     };
     // Clients read the leading number as the Postgres version whose features they may use.
     build_param_status(m_out, "server_version", "18.0 (socketley " SOCKETLEY_VERSION ")");
@@ -543,7 +543,7 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
     param("application_name", "");
     build_param_status(m_out, "session_authorization", m_user);
     // The rest of what the executor reports (is_superuser, search_path ...); the startup's own settings stand.
-    std::vector<std::pair<std::string, std::string>> own;
+    std::vector<std::pair<std::string_view, std::string_view>> own;
     if (m_exec)
         m_exec->reported(own);
     if (std::none_of(own.begin(), own.end(), [](const auto& x) { return x.first == "is_superuser"; }))
@@ -551,10 +551,10 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
     if (std::none_of(own.begin(), own.end(), [](const auto& x) { return x.first == "in_hot_standby"; }))
         own.emplace_back("in_hot_standby", "off");
     for (const auto& [name, value] : own)
-        if (!m_reported.count(name))
+        if (std::none_of(m_reported.begin(), m_reported.end(), [&](const auto& r) { return r.first == name; }))
         {
             build_param_status(m_out, name, value);
-            m_reported[name] = value;
+            *last_reported(name) = value;
         }
     std::string_view secret = m_io.secret();
     // 3.0 keys carry four bytes of secret, 3.2's up to 256.
@@ -895,6 +895,14 @@ void server_session::sync()
     send_ready();
 }
 
+std::string* server_session::last_reported(std::string_view name)
+{
+    for (auto& [n, v] : m_reported)
+        if (n == name)
+            return &v;
+    return &m_reported.emplace_back(std::string(name), std::string()).second;
+}
+
 void server_session::send_ready()
 {
     const char status = m_exec ? m_exec->tx_status() : 'I';
@@ -903,10 +911,10 @@ void server_session::send_ready()
         flush_notifications();
     if (m_exec && m_exec->take_report_pending())
     {
-        std::vector<std::pair<std::string, std::string>> now;
-        m_exec->reported(now);
-        for (const auto& [name, value] : now)
-            if (std::string& last = m_reported[name]; last != value)
+        m_reported_now.clear();
+        m_exec->reported(m_reported_now);
+        for (const auto& [name, value] : m_reported_now)
+            if (std::string& last = *last_reported(name); last != value)
             {
                 build_param_status(m_out, name, value);
                 last = value;

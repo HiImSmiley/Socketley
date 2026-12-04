@@ -116,7 +116,8 @@ public:
     virtual char tx_status() const = 0;
     // The settings Postgres reports as they change (GUC_REPORT), as they are now: the session sends ParameterStatus
     // for each that changed since it last did, before ReadyForQuery, as ReportChangedGUCOptions does.
-    virtual void reported(std::vector<std::pair<std::string, std::string>>& out) const { (void)out; }
+    // The views stay good until the executor is called again.
+    virtual void reported(std::vector<std::pair<std::string_view, std::string_view>>& out) const { (void)out; }
     // Whether reported() may differ from its last answer; asked at each ReadyForQuery before reported() is.
     virtual bool take_report_pending() { return true; }
     // The client asked to stop the running statement (its cancel key matched).
@@ -285,7 +286,9 @@ private:
     auth_server m_auth;
     std::string m_user, m_database, m_application, m_method;
     std::unordered_map<std::string, std::string> m_startup;
-    std::unordered_map<std::string, std::string> m_reported;   // what ParameterStatus last said, by name
+    std::vector<std::pair<std::string, std::string>> m_reported;   // what ParameterStatus last said, by name
+    std::vector<std::pair<std::string_view, std::string_view>> m_reported_now;   // the executor's answer, its room kept
+    std::string* last_reported(std::string_view name);
     uint32_t m_version{0};
     bool m_copy_out{false};   // CopyOutResponse sent: CopyDone goes before the statement's CommandComplete
     bool m_direct_tls{false};

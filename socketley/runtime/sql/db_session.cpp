@@ -1019,13 +1019,20 @@ bool db_session::take_report_pending()
     return pending;
 }
 
-void db_session::reported(std::vector<std::pair<std::string, std::string>>& out) const
+void db_session::reported(std::vector<std::pair<std::string_view, std::string_view>>& out) const
 {
-    // Postgres 18's GUC_REPORT settings.
-    for (const char* n : {"client_encoding", "DateStyle", "IntervalStyle", "TimeZone", "application_name",
-                          "standard_conforming_strings", "default_transaction_read_only", "is_superuser",
-                          "scram_iterations", "search_path"})
-        out.emplace_back(n, setting(n));
+    // Postgres 18's GUC_REPORT settings, as named to the client and by their key here.
+    static const std::pair<std::string_view, std::string> names[] = {
+        {"client_encoding", "client_encoding"}, {"DateStyle", "datestyle"}, {"IntervalStyle", "intervalstyle"},
+        {"TimeZone", "timezone"}, {"application_name", "application_name"},
+        {"standard_conforming_strings", "standard_conforming_strings"},
+        {"default_transaction_read_only", "default_transaction_read_only"}, {"is_superuser", "is_superuser"},
+        {"scram_iterations", "scram_iterations"}, {"search_path", "search_path"}};
+    for (const auto& [shown, key] : names)
+    {
+        const auto it = m_gucs.find(key);
+        out.emplace_back(shown, it == m_gucs.end() ? std::string_view() : std::string_view(it->second));
+    }
     out.emplace_back("in_hot_standby", standby() ? "on" : "off");
 }
 

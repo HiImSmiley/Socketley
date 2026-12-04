@@ -272,9 +272,10 @@ public:
     }
 
     char tx_status() const override { return status; }
-    void reported(std::vector<std::pair<std::string, std::string>>& out) const override
+    void reported(std::vector<std::pair<std::string_view, std::string_view>>& out) const override
     {
-        out.insert(out.end(), reports.begin(), reports.end());
+        for (const auto& [name, value] : reports)
+            out.emplace_back(name, value);
     }
     void cancel() override
     {
