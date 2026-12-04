@@ -98,6 +98,9 @@ std::string upper(std::string s)
 // A name dotted in one string, as settings and options keep it.
 std::string dotted_text(std::string_view s)
 {
+    // A quoted name holding an empty part ("a..b") is one identifier, as the parser joins it the same way.
+    if (s.empty() || s.front() == '.' || s.back() == '.' || s.find("..") != std::string_view::npos)
+        return ident(s);
     std::vector<std::string> parts;
     size_t from = 0;
     for (;;)

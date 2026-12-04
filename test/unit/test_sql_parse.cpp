@@ -504,6 +504,9 @@ TEST_CASE("transactions, settings, prepared statements, the rest")
     CHECK(sql("RESET TIME ZONE") == "RESET timezone");
     CHECK(sql("SHOW TRANSACTION ISOLATION LEVEL") == "SHOW transaction_isolation");
     CHECK(sql("SHOW ALL") == "SHOW ALL");
+    // A quoted setting name with an empty part is written back as one identifier, which reads the same.
+    CHECK(sql("SHOW \"a..b\"") == "SHOW \"a..b\"");
+    CHECK(sql(sql("SET \".x\" = 1")) == sql("SET \".x\" = 1"));
 
     CHECK(sql("EXPLAIN (ANALYZE, BUFFERS OFF, FORMAT JSON) SELECT 1") ==
           "EXPLAIN (analyze, buffers off, format json) SELECT 1");

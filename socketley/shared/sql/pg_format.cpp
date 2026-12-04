@@ -214,12 +214,6 @@ void put_day(std::string& out, int64_t days, bool& bc)
     two(out, f.day);
 }
 
-bool ends_bc(std::string_view s)
-{
-    s = trim(s);
-    return s.size() >= 3 && lower_eq(s.substr(s.size() - 3), " bc");
-}
-
 // A zone offset: Z, +HH, +HH:MM, +HHMM, -..., in seconds east of UTC; `used` characters.
 bool parse_zone(std::string_view s, int32_t& east, size_t& used)
 {
@@ -707,7 +701,8 @@ bool array_to_text(std::string_view b, std::string& out, uint32_t as_text = 0)
     if (at != b.size())
         return false;
     out.clear();
-    if (ndim == 0)
+    // A dimension of length 0 holds no element, which array_recv also reads as the empty array.
+    if (ndim == 0 || total == 0)
         return out = "{}", true;
     // Braces opened and closed by the element's position in each dimension.
     std::vector<int32_t> idx(ndim, 0);
@@ -990,9 +985,9 @@ bool text_to_binary(uint32_t type, std::string_view text, std::string& out)
         if (!parse_day(t, days, used))
             return fail();
         std::string_view rest = t.substr(used);
-        const bool bc_era = ends_bc(rest);
-        if (bc_era)
-            rest = trim(rest.substr(0, trim(rest).size() - 3));
+        // parse_day has already taken the era from the text's end.
+        if (rest.size() >= 3 && lower_eq(rest.substr(rest.size() - 3), " bc"))
+            rest = rest.substr(0, rest.size() - 3);
         int64_t clock = 0;
         if (!rest.empty() && (rest[0] == ' ' || rest[0] == 'T' || rest[0] == 't'))
         {

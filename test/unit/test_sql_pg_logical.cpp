@@ -529,4 +529,7 @@ TEST_CASE("change_event: a column named with the empty string reads back, a colu
     REQUIRE(r.columns.size() == 1);
     CHECK(r.columns[0].name.empty());
     CHECK_FALSE(sql::read_json(head + R"("after":{"":"1"},"columns":[{"type":"int4","oid":23}]})", r, why));
+    const std::string empty_table = R"({"op":"c","pos":"0/0","xid":0,"ts":0,"db":"db","schema":"s","table":"",)";
+    CHECK_MESSAGE(sql::read_json(empty_table + R"("after":{"a":"1"}})", r, why), why);
+    CHECK_FALSE(sql::read_json(R"({"op":"c","pos":"0/0","xid":0,"ts":0,"db":"db","after":{"a":"1"}})", r, why));
 }

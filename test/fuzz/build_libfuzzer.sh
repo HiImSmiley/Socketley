@@ -707,19 +707,19 @@ else
                 "$ROOT/test/fuzz/fuzz_ws_reassembly.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
             want fuzz_resp_dispatch && build fuzz_resp_dispatch \
                 "$ROOT/test/fuzz/fuzz_resp_dispatch.cpp" "${sdk_objs[@]}" "${RT_LINK[@]}"
+            # The SDK holds the engine's sources too: as an archive, like premake's, it adds only what is missing.
+            sdk_lib="$SDK_OBJ/libsdk_fuzz.a"
+            if want fuzz_sqldb_wal_ops || want fuzz_sqldb_expr_ops; then
+                rm -f "$sdk_lib"
+                ar rcs "$sdk_lib" "${sdk_objs[@]}"
+            fi
             want fuzz_sqldb_wal_ops && build fuzz_sqldb_wal_ops \
                 "$ROOT/test/fuzz/fuzz_sqldb_wal_ops.cpp" "$ROOT/socketley/runtime/sql/db_storage.cpp" \
                 "$ROOT/socketley/runtime/sql/db_store.cpp" "$ROOT/socketley/runtime/sql/db_buffer.cpp" \
                 "$ROOT/socketley/runtime/sql/db_btree.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" \
                 "$ROOT/socketley/runtime/sql/db_versions.cpp" "$ROOT/socketley/runtime/sql/db_wal.cpp" \
                 "$ROOT/socketley/runtime/sql/db_checkpoint.cpp" "$ROOT/socketley/runtime/sql/db_keys.cpp" \
-                "${sdk_objs[@]}" "${RT_LINK[@]}"
-            # The engine's own copies of crc, base64, unicode and regex, as premake links them before the SDK's.
-            expr_sdk=()
-            for o in "${sdk_objs[@]}"; do
-                case "$o" in *_util_crc.cpp.o|*_util_base64.cpp.o|*_util_unicode.cpp.o|*_util_regex.cpp.o) ;;
-                    *) expr_sdk+=("$o") ;; esac
-            done
+                "$sdk_lib" "${RT_LINK[@]}"
             want fuzz_sqldb_expr_ops && build fuzz_sqldb_expr_ops \
                 -I"$ROOT/test/unit" "$ROOT/test/fuzz/fuzz_sqldb_expr_ops.cpp" \
                 "$ROOT/socketley/runtime/sql/db_exec.cpp" "$ROOT/socketley/runtime/sql/db_exec_eval.cpp" \
@@ -746,7 +746,7 @@ else
                 "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
                 "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/regex.cpp" \
                 "$ROOT/socketley/shared/sql/sql_parse.cpp" "$ROOT/socketley/shared/sql/sql_deparse.cpp" \
-                "${expr_sdk[@]}" "${RT_LINK[@]}"
+                "$sdk_lib" "${RT_LINK[@]}"
         fi
     fi
 fi

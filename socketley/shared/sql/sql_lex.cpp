@@ -233,6 +233,12 @@ private:
             m_s.put(' ');
             return;
         }
+        // An operator ending in : written against a :: would be read again as :: and a :.
+        if (k == tk::cast && m_prev == tk::op && m_prev_colon)
+        {
+            m_s.put(' ');
+            return;
+        }
         if (k == tk::comma || k == tk::rparen || k == tk::dot || k == tk::rbracket || k == tk::semicolon || k == tk::cast)
             return;
         if (m_prev == tk::lparen || m_prev == tk::dot || m_prev == tk::cast || m_prev == tk::lbracket)
@@ -339,6 +345,7 @@ private:
         m_prev = t.k;
         m_have_prev = true;
         m_prev_sign = was_sign;
+        m_prev_colon = t.k == tk::op && !s.empty() && s.back() == ':';
     }
 
     std::string_view m_t;
@@ -348,6 +355,7 @@ private:
     tk m_prev = tk::op;
     bool m_have_prev = false;
     bool m_prev_spaced = false;
+    bool m_prev_colon = false;
     bool m_prev_in = false;
     bool m_prev_sign = false;
     bool m_semi = false;

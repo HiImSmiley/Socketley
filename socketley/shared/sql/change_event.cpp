@@ -171,7 +171,9 @@ bool read_json(std::string_view line, change_record& out, std::string& why)
     out.db = std::string(socketley::json::string_of(doc, "db"));
     out.schema = std::string(socketley::json::string_of(doc, "schema"));
     out.table = std::string(socketley::json::string_of(doc, "table"));
-    if (out.table.empty())
+    // As with a column, a table named with the empty string is a name; only a missing one is refused.
+    const auto* table = socketley::json::member(doc, "table");
+    if (!table || table->k != socketley::json::jvalue::kind::string)
         return fail(why, "a change of a row without its table");
     for (auto [name, into] : {std::pair{"key", &out.key}, std::pair{"before", &out.before}, std::pair{"after", &out.after}})
     {

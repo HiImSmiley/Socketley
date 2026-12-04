@@ -61,6 +61,9 @@ TEST_CASE("known bytes, as Postgres 18 sends them")
     CHECK(hex(bin(1082, "1999-12-31")) == "ffffffff");
     // timestamp 2000-01-01 00:00:01 is a microsecond count of 1e6
     CHECK(hex(bin(1114, "2000-01-01 00:00:01")) == "00000000000f4240");
+    // 1 BC is a leap year, so 0001-01-01 BC lies 366 days before 0001-01-01 (-63082281600 s); its text had been refused
+    CHECK(hex(bin(1114, "0001-01-01 00:00:00 BC")) == "ff1fc63d1bb12000");
+    CHECK(hex(bin(1184, "0001-01-01 00:00:00+00 BC")) == "ff1fc63d1bb12000");
     // interval 1 year 2 mons 3 days 04:05:06.5: microseconds, days, months
     CHECK(hex(bin(1186, "1 year 2 mons 3 days 04:05:06.5")) == "000000036c9361a0" "00000003" "0000000e");
     CHECK(hex(bin(2950, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")) == "a0eebc999c0b4ef8bb6d6bb9bd380a11");
@@ -116,7 +119,7 @@ TEST_CASE("bytes that are no value of their type are refused, and so is a type t
     CHECK(!pg::binary_to_text(600, "\x00", out));   // point: not one of the core types
     // a timestamp before 4714-11-24 BC, which Postgres' timestamp_recv refuses as out of range
     CHECK(!pg::binary_to_text(1114, "\xc2\x25\x00\x30\x50\x00\x00\x0e"s, out));
-    CHECK(!pg::binary_to_text(1184, "\x7f\xff\xff\x00\x00\x00\x00\x00"s, out));
+    CHECK(!pg::binary_to_text(1184, "\x7f\xff\xff\xff\x00\x00\x00\x00"s, out));
     // A refused text leaves what the binary output already held, as text_to_binary promises.
     out = "kept";
     CHECK(!pg::text_to_binary(23, "4x2", out));
@@ -134,6 +137,11 @@ TEST_CASE("bytes that are no value of their type are refused, and so is a type t
 
 TEST_CASE("array types and their elements")
 {
+    // one dimension of length 0 is the empty array, as array_recv reads it
+    std::string empty;
+    CHECK(pg::binary_to_text(1007, "\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x17\x00\x00\x00\x00\xff\xff\xff\xff"s,
+                             empty));
+    CHECK(empty == "{}");
     CHECK(pg::array_element(1007) == 23);
     CHECK(pg::array_element(1009) == 25);
     CHECK(pg::array_of(23) == 1007);
