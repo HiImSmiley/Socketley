@@ -186,10 +186,19 @@ struct key_bound
     std::vector<program> columns;         // the first columns of the key, encoded with db_keys
     bool inclusive{true};
 };
+// Bound columns that take one of several values (IN, = ANY, a row IN): each probe of the scan takes one of its tuples.
+struct key_list
+{
+    uint16_t at{0};                          // the first bound column it gives (a bound's program there is empty)
+    std::vector<std::vector<program>> rows;  // IN's items: per tuple its values in the key's column order
+    std::optional<program> array;            // = ANY (array): each element one key of one column
+};
 struct key_range
 {
     std::optional<key_bound> lower, upper;   // none: from the start / to the end
     std::vector<bool> desc;                  // per bound column: encoded descending, as the tree's key is
+    std::vector<key_list> lists;             // the scan probes each combination of their keys, in the tree's order
+    uint16_t prefix{0};                      // with lists: the bound columns that are equalities, lists among them
 };
 
 // A table read by its primary key: the range, the columns decoded (indexes into the table's columns), the filter

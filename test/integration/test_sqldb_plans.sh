@@ -1,6 +1,6 @@
 #!/bin/bash
 # suite: isolated -- its own daemon, socket, Postgres and port window, so it runs beside the others
-# The plans of the benchmark's queries (sqldb_P61 §13 db_plan, W5-W8) on their schemas at a small scale: each one's
+# The plans of the benchmark's queries (sqldb_P61 §13 db_plan, W4-W8) on their schemas at a small scale: each one's
 # EXPLAIN (COSTS OFF) has the access path and join the load needs, and its rows are Postgres 18's on the same data.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
@@ -11,6 +11,9 @@
 #     the point join not reaching orders through the new index once there is one, and the join of every customer
 #     probing that index 7,500 times where one hash of orders reads it once (the probe costed past its filter)
 #   * W8: GROUP BY planned as a sort of 200,000 rows where a hash aggregate is due, ORDER BY ... LIMIT as a full sort
+#   * W4: NewOrder's `i_id IN (...)`, `(s_w_id, s_i_id) IN ((..), ..) FOR UPDATE` and a driver's `= ANY ($1)` planned
+#     as a scan of the whole table where one probe of the key per item is due (Postgres' ScalarArrayOp index scan);
+#     a list's repeats or NULLs giving a row twice or a row for NULL, a reverse ORDER BY over it sorting again
 #   * EXPLAIN without the Hash node Postgres shows over a hash join's inner side (tools draw the plan from it)
 #   * any of them answering other rows than Postgres (the plan is wrong, not just slow)
 set -uo pipefail
@@ -36,7 +39,7 @@ ok()  { TOTAL=$((TOTAL+1))
         else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
 trap 'pg_stop; daemon_stop' EXIT
 
-echo "=== Integration: the plans of W5-W8 and their rows against Postgres ==="
+echo "=== Integration: the plans of W4-W8 and their rows against Postgres ==="
 pg_start "$PGP" || { echo "  FAIL: Postgres did not start"; exit 1; }
 sql_users "$T/users" postgres postgres || { echo "  FAIL: no users line written"; exit 1; }
 sed -i 's/$/ admin/' "$T/users"
@@ -67,6 +70,10 @@ INSERT INTO w7_orders SELECT g, 1 + (g::bigint * 7919) % 7500, date '1992-01-01'
 INSERT INTO w7_lineitem SELECT 1 + (g / 4), g % 4, 1 + g % 50, (g % 9000) / 1.0 FROM generate_series(0, 299999) g;
 CREATE TABLE w8 (id int PRIMARY KEY, g10 int, g10k int, g1m int, v int);
 INSERT INTO w8 SELECT g, g % 10, g % 10000, g % 100000, (g * 2654435761) % 1000003 FROM generate_series(1, 200000) g;
+CREATE TABLE item (i_id int PRIMARY KEY, i_price numeric(5,2), i_name text);
+INSERT INTO item SELECT g, (g % 9000) / 100.0, 'item-' || g FROM generate_series(1, 100000) g;
+CREATE TABLE stock (s_w_id int, s_i_id int, s_quantity int, PRIMARY KEY (s_w_id, s_i_id));
+INSERT INTO stock SELECT w, i, 10 + (w * i) % 90 FROM generate_series(1, 2) w, generate_series(1, 100000) i;
 ANALYZE;
 SQL
 )
@@ -103,6 +110,13 @@ declare -A Q=(
     [w8_group_10k]="SELECT g10k, count(*), sum(v) FROM w8 GROUP BY g10k"
     [w8_count_distinct]="SELECT count(DISTINCT g1m) FROM w8"
     [w8_order_limit]="SELECT * FROM w8 ORDER BY v DESC LIMIT 10"
+    [w4_item_in]="SELECT i_id, i_price, i_name FROM item WHERE i_id IN (70001, 12, 3, 12, NULL, 200000)"
+    [w4_item_any]="SELECT i_id, i_price FROM item WHERE i_id = ANY ('{99,5,NULL,5,100000}'::int[])"
+    [w4_stock_row_in]="SELECT s_i_id, s_quantity FROM stock WHERE (s_w_id, s_i_id) IN ((1, 12), (2, 3), (1, 70001), (1, 12), (3, 1)) FOR UPDATE"
+    [w4_stock_row_in_swapped]="SELECT s_w_id, s_i_id FROM stock WHERE (s_i_id, s_w_id) IN ((12, 2), (3, 1))"
+    [w4_stock_in_eq]="SELECT s_i_id, s_quantity FROM stock WHERE s_w_id = 2 AND s_i_id IN (500, 7, 99999)"
+    [w4_item_in_desc]="SELECT i_id FROM item WHERE i_id IN (9, 3, 5) ORDER BY i_id DESC"
+    [w4_accounts_bid_in]="SELECT bid, count(*) FROM accounts WHERE bid IN (3, 7, 3) GROUP BY bid"
 )
 plan w5_point "${Q[w5_point]}" '^Index Scan using accounts_pkey' '!Seq Scan'
 plan w6_range "${Q[w6_range]}" '^Index Scan using accounts_pkey' 'Index Cond: .*aid >= 4242.*aid <=' '!Seq Scan'
@@ -114,7 +128,17 @@ plan w8_group_10 "${Q[w8_group_10]}" '^HashAggregate' '!Sort'
 plan w8_group_10k "${Q[w8_group_10k]}" '^HashAggregate' '!Sort'
 plan w8_count_distinct "${Q[w8_count_distinct]}" '^Aggregate' 'Seq Scan on w8'
 plan w8_order_limit "${Q[w8_order_limit]}" '^Limit' 'Sort' 'Sort Key: v DESC'
-for k in w5_point w6_range w6_order_limit w7_join2 w7_join3 w7_join2_point w8_group_10 w8_group_10k w8_count_distinct w8_order_limit; do
+plan w4_item_in "${Q[w4_item_in]}" '^Index Scan using item_pkey' '!Seq Scan'
+plan w4_item_any "${Q[w4_item_any]}" '^Index Scan using item_pkey' '!Seq Scan'
+plan w4_stock_row_in "${Q[w4_stock_row_in]}" '^LockRows' 'Index Scan using stock_pkey' '!Seq Scan'
+plan w4_stock_row_in_swapped "${Q[w4_stock_row_in_swapped]}" '^Index Scan using stock_pkey' '!Seq Scan'
+plan w4_stock_in_eq "${Q[w4_stock_in_eq]}" '^Index Scan using stock_pkey' '!Seq Scan'
+plan w4_item_in_desc "${Q[w4_item_in_desc]}" 'Index Scan Backward using item_pkey' '!Sort|Seq Scan'
+plan w4_accounts_bid_in "${Q[w4_accounts_bid_in]}" 'using accounts_bid_aid' '!Seq Scan'
+ordered=$(run "$P" -At -c "${Q[w4_item_in_desc]}" | paste -sd, -)
+ok "$ordered" "9,5,3" "w4_item_in_desc: the rows in the order asked for"
+for k in w5_point w6_range w6_order_limit w7_join2 w7_join3 w7_join2_point w8_group_10 w8_group_10k w8_count_distinct w8_order_limit \
+         w4_item_in w4_item_any w4_stock_row_in w4_stock_row_in_swapped w4_stock_in_eq w4_item_in_desc w4_accounts_bid_in; do
     same_rows "$k" "${Q[$k]}"
 done
 

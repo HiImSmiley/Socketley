@@ -361,6 +361,7 @@ bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<targ
         auto x = std::make_unique<bound::quantified>(e.k);
         x->cmp = q.cmp;
         x->all = q.all;
+        x->op = q.op;
         if (!one(q.left, x->left) || !all(q.items, x->items) || !one(q.array, x->array))
             return nullptr;
         out = std::move(x);
@@ -893,6 +894,91 @@ double planner::estimate(const query& q, uint16_t rte) const
     return default_rows;
 }
 
+// A value the key of column `col` may be built from: the same type, or two integers (db_keys writes them alike).
+bool key_compatible(type_oid value, type_oid col)
+{
+    return value == col || (integer_family(value) && integer_family(col));
+}
+
+// Whether `e` reads nothing of range entry `rte` and no sublink.
+bool free_of(const bound::expr& e, uint16_t rte)
+{
+    std::set<uint16_t> used;
+    bool opaque = false;
+    rtes_of(e, used, opaque);
+    return !opaque && !used.count(rte);
+}
+
+// A column of `rte` that is one of several keys: `col IN (...)`, `col = ANY (array)`, or an OR whose every arm is
+// equalities on the same columns (what `(a, b) IN ((..), ..)` binds to), as Postgres' ScalarArrayOpExpr scans them.
+struct list_pred
+{
+    size_t pred{0};
+    std::vector<uint16_t> attnos;                       // the columns, in the predicate's order
+    std::vector<std::vector<const bound::expr*>> rows;  // per item its value for each column
+    const bound::expr* array{nullptr};                  // = ANY (array)
+};
+
+bool as_list_pred(const bound::expr& e, uint16_t rte, list_pred& out)
+{
+    const auto bare = [&](const bound::expr& x) -> const bound::column* {
+        if (x.k != bound::kind::column)
+            return nullptr;
+        const auto& c = static_cast<const bound::column&>(x);
+        return c.levels_up == 0 && c.rte == rte ? &c : nullptr;
+    };
+    if (e.k == bound::kind::in_list || e.k == bound::kind::any_all)
+    {
+        const auto& q = static_cast<const bound::quantified&>(e);
+        const bound::column* c = q.left ? bare(*q.left) : nullptr;
+        if (q.all || q.op != "=" || !c)
+            return false;
+        out.attnos = {c->attno};
+        if (q.array)
+        {
+            const type_info* at = type_of(q.array->type.oid);
+            if (!at || !key_compatible(at->element, c->type.oid) || !free_of(*q.array, rte))
+                return false;
+            out.array = q.array.get();
+            return true;
+        }
+        for (const auto& x : q.items)
+        {
+            if (!key_compatible(x->type.oid, c->type.oid) || !free_of(*x, rte))
+                return false;
+            out.rows.push_back({x.get()});
+        }
+        return !out.rows.empty();
+    }
+    if (e.k != bound::kind::or_)
+        return false;
+    for (const auto& arm : static_cast<const bound::list&>(e).args)
+    {
+        std::vector<const bound::expr*> cs;
+        conjuncts(arm.get(), cs);
+        std::vector<const bound::expr*> row(out.attnos.size(), nullptr);
+        for (const bound::expr* c : cs)
+        {
+            key_pred kp;
+            if (!as_key_pred(*c, rte, kp) || kp.op != "=")
+                return false;
+            if (out.rows.empty() && std::find(out.attnos.begin(), out.attnos.end(), kp.attno) == out.attnos.end())
+            {
+                out.attnos.push_back(kp.attno);
+                row.push_back(nullptr);
+            }
+            const auto at = std::find(out.attnos.begin(), out.attnos.end(), kp.attno);
+            if (at == out.attnos.end() || row[static_cast<size_t>(at - out.attnos.begin())])
+                return false;
+            row[static_cast<size_t>(at - out.attnos.begin())] = kp.value;
+        }
+        if (row.empty() || std::find(row.begin(), row.end(), nullptr) != row.end())
+            return false;
+        out.rows.push_back(std::move(row));
+    }
+    return !out.rows.empty();
+}
+
 bool planner::relation_access(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds,
                               const layout& outer, rel_plan& out)
 {
@@ -901,20 +987,46 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     const double total = estimate(q, rte);
     const table_stats* st = stats_of(r);
     // A key's value may read only what the scan has when it opens: parameters and the outer row.
+    const auto at_open = [&](const bound::expr& v) {
+        std::set<uint16_t> used;
+        bool opaque = false;
+        rtes_of(v, used, opaque);
+        return std::all_of(used.begin(), used.end(), [&](uint16_t u) { return outer_has(outer, u); });
+    };
     std::vector<key_pred> kp;
+    std::vector<list_pred> lp;
     for (size_t i = 0; i < preds.size(); ++i)
     {
         key_pred p;
-        if (!as_key_pred(*preds[i], rte, p))
+        if (as_key_pred(*preds[i], rte, p))
+        {
+            if (!at_open(*p.value))
+                continue;
+            p.pred = i;
+            kp.push_back(p);
             continue;
-        std::set<uint16_t> used;
-        bool opaque = false;
-        rtes_of(*p.value, used, opaque);
-        if (!std::all_of(used.begin(), used.end(), [&](uint16_t u) { return outer_has(outer, u); }))
+        }
+        list_pred l;
+        if (!as_list_pred(*preds[i], rte, l))
             continue;
-        p.pred = i;
-        kp.push_back(p);
+        bool ok = !l.array || at_open(*l.array);
+        for (const auto& row : l.rows)
+            for (const bound::expr* v : row)
+                ok = ok && at_open(*v);
+        if (!ok)
+            continue;
+        l.pred = i;
+        lp.push_back(std::move(l));
     }
+    // A list's keys; a parameter's array is taken as ten, as Postgres' estimate_array_length does.
+    const auto keys_of = [](const list_pred& l) { return l.array ? 10.0 : static_cast<double>(l.rows.size()); };
+    // One column of the key's equality prefix: a single value, or a column of a list's tuples.
+    struct part
+    {
+        const key_pred* eq{nullptr};
+        const list_pred* list{nullptr};
+        uint16_t of{0};                   // the list's column it is
+    };
     // Every key the table can be read by: its own (the primary key, or the hidden row id) and each index.
     struct path
     {
@@ -922,7 +1034,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         std::vector<int16_t> key;
         std::vector<bool> desc;
         double rows{0};
-        std::vector<const key_pred*> eqs;
+        std::vector<part> eqs;
+        double probes{1};                 // the key prefixes the lists make
         const key_pred* lo{nullptr};      // in the column's order, not the key's
         const key_pred* hi{nullptr};
     };
@@ -961,7 +1074,27 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                     eq = &x;
             if (eq)
             {
-                p.eqs.push_back(eq);
+                p.eqs.push_back({eq});
+                continue;
+            }
+            // A list of this column, or a row list of this one and the key's next columns in any order.
+            const list_pred* list = nullptr;
+            for (const list_pred& l : lp)
+                if (!list && k + l.attnos.size() <= p.key.size() &&
+                    std::is_permutation(l.attnos.begin(), l.attnos.end(), p.key.begin() + static_cast<ptrdiff_t>(k),
+                                        p.key.begin() + static_cast<ptrdiff_t>(k + l.attnos.size()),
+                                        [](uint16_t a, int16_t b) { return a == static_cast<uint16_t>(b); }))
+                    list = &l;
+            if (list)
+            {
+                for (size_t j = 0; j < list->attnos.size(); ++j)
+                {
+                    const auto c = static_cast<uint16_t>(p.key[k + j]);
+                    const auto at = std::find(list->attnos.begin(), list->attnos.end(), c) - list->attnos.begin();
+                    p.eqs.push_back({nullptr, list, static_cast<uint16_t>(at)});
+                }
+                k += list->attnos.size() - 1;
+                p.probes *= keys_of(*list);
                 continue;
             }
             for (const key_pred& x : kp)
@@ -976,13 +1109,21 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         }
         const bool unique_hit = p.eqs.size() == p.key.size() && !p.key.empty() && (!p.idx || p.idx->unique);
         if (unique_hit)
-            p.rows = 1;
+            p.rows = p.probes;
         else if (st)
         {
-            // ANALYZE's figures: a constant's own share, a parameter's the column's average.
-            for (const key_pred* eq : p.eqs)
-                p.rows *= eq_share(*st, static_cast<uint16_t>(eq->attno - 1), r.columns[eq->attno - 1u].type,
-                                   constant_text(*eq->value), m_o.time_zone);
+            // ANALYZE's figures: a constant's own share, a parameter's or a list's the column's average.
+            for (const part& x : p.eqs)
+                if (x.eq)
+                    p.rows *= eq_share(*st, static_cast<uint16_t>(x.eq->attno - 1), r.columns[x.eq->attno - 1u].type,
+                                       constant_text(*x.eq->value), m_o.time_zone);
+                else
+                {
+                    const uint16_t a = x.list->attnos[x.of];
+                    p.rows *= eq_share(*st, static_cast<uint16_t>(a - 1), r.columns[a - 1u].type, std::nullopt,
+                                       m_o.time_zone);
+                }
+            p.rows *= p.probes;
             if (p.lo || p.hi)
             {
                 const key_pred* any = p.lo ? p.lo : p.hi;
@@ -999,15 +1140,17 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         {
             for (size_t k = 0; k < p.eqs.size(); ++k)
                 p.rows *= eq_selectivity;
+            p.rows *= p.probes;
             if (p.lo && p.hi)
                 p.rows *= range_selectivity * range_selectivity * 2;
             else if (p.lo || p.hi)
                 p.rows *= range_selectivity;
         }
-        p.rows = std::max(1.0, p.rows);
+        p.rows = std::max(1.0, std::min(p.rows, std::max(total, p.probes)));
     }
-    // The cheapest: an index read costs its rows about twice (the entry, then the row), the own tree's once.
-    const auto cost = [](const path& p) { return p.idx ? p.rows * 2.2 + 2 : p.rows; };
+    // The cheapest: an index read costs its rows about twice (the entry, then the row), the own tree's once, and
+    // each probe past the first a descent.
+    const auto cost = [](const path& p) { return (p.idx ? p.rows * 2.2 + 2 : p.rows) + (p.probes - 1) * (p.idx ? 2 : 1); };
     const path* best = &paths[0];
     for (const path& p : paths)
         if ((!p.eqs.empty() || p.lo || p.hi) && cost(p) < cost(*best))
@@ -1018,15 +1161,48 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     const bool flip = best->eqs.size() < best->desc.size() && best->desc[best->eqs.size()];
     const key_pred* key_lo = flip ? best->hi : best->lo;
     const key_pred* key_hi = flip ? best->lo : best->hi;
+    // Each list once, its tuples' values in the key's column order; a bound's column a list gives holds no program.
+    std::set<const list_pred*> listed;
+    for (size_t k = 0; k < best->eqs.size(); ++k)
+        if (const part& x = best->eqs[k]; x.list && listed.insert(x.list).second)
+        {
+            key_list kl;
+            kl.at = static_cast<uint16_t>(k);
+            if (x.list->array)
+            {
+                program pr;
+                if (!compile(*x.list->array, outer, pr))
+                    return false;
+                kl.array = std::move(pr);
+            }
+            for (const auto& row : x.list->rows)
+            {
+                std::vector<program> t;
+                for (size_t j = 0; j < x.list->attnos.size(); ++j)
+                {
+                    program pr;
+                    if (!compile(*row[best->eqs[k + j].of], outer, pr))
+                        return false;
+                    t.push_back(std::move(pr));
+                }
+                kl.rows.push_back(std::move(t));
+            }
+            range.lists.push_back(std::move(kl));
+            used.insert(x.list->pred);
+        }
+    range.prefix = static_cast<uint16_t>(best->eqs.size());
     const auto bound_of = [&](const key_pred* last, std::optional<key_bound>& into) {
         key_bound kb;
-        for (const key_pred* eq : best->eqs)
+        for (const part& x : best->eqs)
         {
             program pr;
-            if (!compile(*eq->value, outer, pr))
-                return false;
+            if (x.eq)
+            {
+                if (!compile(*x.eq->value, outer, pr))
+                    return false;
+                used.insert(x.eq->pred);
+            }
             kb.columns.push_back(std::move(pr));
-            used.insert(eq->pred);
         }
         if (last)
         {
@@ -1050,8 +1226,12 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             return false;
     for (size_t k = 0; k < best->eqs.size() + (key_lo || key_hi ? 1 : 0) && k < best->desc.size(); ++k)
         range.desc.push_back(best->desc[k]);
-    // The order the rows come in: the key's columns after the equality prefix.
-    for (size_t k = best->eqs.size(); k < best->key.size(); ++k)
+    // The order the rows come in: the key's columns after the equality prefix, from its first list on.
+    size_t ordered_from = best->eqs.size();
+    for (size_t k = 0; k < best->eqs.size() && ordered_from == best->eqs.size(); ++k)
+        if (best->eqs[k].list)
+            ordered_from = k;
+    for (size_t k = ordered_from; k < best->key.size(); ++k)
         out.order.emplace_back(rte, static_cast<uint16_t>(best->key[k]), best->desc[k]);
     std::vector<const bound::expr*> rest, key_conds;
     for (size_t i = 0; i < preds.size(); ++i)
@@ -3360,6 +3540,11 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
     {
         const auto& x = static_cast<const bound::quantified&>(e);
         return "(" + deparse(*x.left, q) + (x.all ? " <> ALL (" : " = ANY (") + args(x.items, ", ") + "))";
+    }
+    case bound::kind::any_all:
+    {
+        const auto& x = static_cast<const bound::quantified&>(e);
+        return "(" + deparse(*x.left, q) + " " + x.op + (x.all ? " ALL (" : " ANY (") + deparse(*x.array, q) + "))";
     }
     case bound::kind::sublink: return "(SubPlan)";
     case bound::kind::aggregate:

@@ -302,7 +302,8 @@ std::unique_ptr<point_read> point_read_of(const plan& p)
     if (n->kind != node_kind::scan)
         return nullptr;
     const auto& s = static_cast<const scan_node&>(*n);
-    if (!s.point || s.filter || !s.range.lower || s.range.lower->columns.size() > point_key_columns)
+    if (!s.point || s.filter || !s.range.lists.empty() || !s.range.lower ||
+        s.range.lower->columns.size() > point_key_columns)
         return nullptr;
     auto r = std::make_unique<point_read>();
     r->tree = s.tree;

@@ -143,6 +143,7 @@ struct quantified final : expr   // in_list, any_all
     expr_ptr array;                // any_all's
     const func_info* cmp{nullptr}; // the comparison each item is tested with
     bool all{false};               // ALL (and NOT IN as <> ALL)
+    std::string op;                // the operator's name (=, <, ...)
     explicit quantified(kind kk) : expr(kk) {}
 };
 

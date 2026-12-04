@@ -170,6 +170,137 @@ eval_status open_range(const key_range& r, const row_ref* outer, env& e, evaluat
     return eval_status::ok;
 }
 
+// One bound column's value appended to `out` as its key in the tree's direction; `null` when it is NULL.
+eval_status key_column(const program& p, bool desc, const row_ref* outer, env& e, evaluator& ev, std::string& out,
+                       bool& null)
+{
+    datum d{};
+    null = false;
+    if (p.code.size() == 1 && p.code[0].op == opcode::param && p.result == p.code[0].a)
+    {
+        const uint32_t at = p.code[0].b;
+        null = at >= e.params.values.size() || e.params.nulls[at];
+        if (!null)
+            d = e.params.values[at];
+    }
+    else if (const eval_status s = run_scalar(p, outer, e, ev, d, null); s != eval_status::ok)
+        return s;
+    if (null)
+        return eval_status::ok;
+    const bool no_null[1] = {false};
+    const bool dir[1] = {desc};
+    encode_key(std::span<const type_ref>(&p.type, 1), std::span<const datum>(&d, 1), no_null, dir, out);
+    return eval_status::ok;
+}
+
+// A range's probes: one for a range without lists, none when a bound is NULL; with lists each combination of their
+// keys and the single values as a key prefix, in the tree's order without repeats, the range's last column after it.
+eval_status open_ranges(const key_range& r, const row_ref* outer, env& e, evaluator& ev, std::vector<range_check>& out)
+{
+    out.clear();
+    if (r.lists.empty())
+    {
+        range_check rc;
+        bool empty = false;
+        if (const eval_status s = open_range(r, outer, e, ev, rc, empty); s != eval_status::ok)
+            return s;
+        if (!empty)
+            out.push_back(std::move(rc));
+        return eval_status::ok;
+    }
+    const auto desc = [&](size_t i) { return i < r.desc.size() && r.desc[i]; };
+    const key_bound& b = r.lower ? *r.lower : *r.upper;
+    std::vector<std::string> prefixes{std::string()}, keys, next;
+    for (size_t i = 0; i < r.prefix;)
+    {
+        keys.clear();
+        size_t width = 1;
+        const key_list* l = nullptr;
+        for (const key_list& x : r.lists)
+            if (x.at == i)
+                l = &x;
+        bool null = false;
+        if (!l)
+        {
+            std::string k;
+            if (const eval_status s = key_column(b.columns[i], desc(i), outer, e, ev, k, null); s != eval_status::ok)
+                return s;
+            if (null)
+                return eval_status::ok;
+            keys.push_back(std::move(k));
+        }
+        else if (l->array)
+        {
+            datum d{};
+            if (const eval_status s = run_scalar(*l->array, outer, e, ev, d, null); s != eval_status::ok)
+                return s;
+            if (null)
+                return eval_status::ok;
+            arena a;
+            array_value v;
+            if (!array_read(d.s, a, v))
+            {
+                e.fail("XX000", "an array that does not decode");
+                return eval_status::error;
+            }
+            const type_ref t{v.elem, -1};
+            const bool no_null[1] = {false};
+            const bool dir[1] = {desc(i)};
+            for (size_t k = 0; k < v.items.size(); ++k)
+                if (!v.nulls[k])
+                    encode_key(std::span<const type_ref>(&t, 1), std::span<const datum>(&v.items[k], 1), no_null, dir,
+                               keys.emplace_back());
+        }
+        else
+        {
+            width = l->rows.front().size();
+            for (const std::vector<program>& row : l->rows)
+            {
+                std::string k;
+                for (size_t j = 0; j < row.size() && !null; ++j)
+                    if (const eval_status s = key_column(row[j], desc(i + j), outer, e, ev, k, null); s != eval_status::ok)
+                        return s;
+                // An item with a NULL equals nothing.
+                if (!std::exchange(null, false))
+                    keys.push_back(std::move(k));
+            }
+        }
+        std::sort(keys.begin(), keys.end());
+        keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+        if (keys.empty())
+            return eval_status::ok;
+        next.clear();
+        for (const std::string& p : prefixes)
+            for (const std::string& k : keys)
+                next.push_back(p + k);
+        prefixes.swap(next);
+        i += width;
+    }
+    std::optional<std::string> lo, hi;
+    for (const auto& [bound, into] : {std::pair{&r.lower, &lo}, std::pair{&r.upper, &hi}})
+        if (*bound && (*bound)->columns.size() > r.prefix)
+        {
+            bool null = false;
+            std::string k;
+            if (const eval_status s = key_column((*bound)->columns[r.prefix], desc(r.prefix), outer, e, ev, k, null);
+                s != eval_status::ok)
+                return s;
+            if (null)
+                return eval_status::ok;
+            *into = std::move(k);
+        }
+    for (std::string& p : prefixes)
+    {
+        range_check rc;
+        rc.lo = lo ? p + *lo : p;
+        rc.lo_inc = lo ? r.lower->inclusive : true;
+        rc.hi = hi ? p + *hi : std::move(p);
+        rc.hi_inc = hi ? r.upper->inclusive : true;
+        out.push_back(std::move(rc));
+    }
+    return eval_status::ok;
+}
+
 std::string start_key(const range_check& rc, bool reverse)
 {
     if (!reverse)
@@ -266,91 +397,98 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
     batch out;
+    std::vector<range_check> probes;
     for (;;)
     {
-        range_check rc;
-        bool empty = false;
-        SQL_TRY_EVAL(open_range(n.range, outer, e, kev, rc, empty));
-        if (!empty && n.point)
+        SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
+        shape(out, n.out);
+        for (size_t pi = 0; pi < probes.size(); ++pi)
         {
-            shape(out, n.out);
-            std::string row;
-            step g;
-            for (;;)
+            const range_check& rc = probes[n.reverse ? probes.size() - 1 - pi : pi];
+            if (n.point)
             {
-                auto ready = std::make_shared<std::function<void()>>();
-                g = e.t->get(n.tree, *rc.lo, row, [ready] {
-                    if (*ready)
-                        (*ready)();
-                }, true);
-                if (g != step::wait)
-                    break;
-                co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
-            }
-            if (g == step::error)
-            {
-                e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
-                SQL_FAIL();
-            }
-            if (g == step::row)
-            {
-                db_error err;
-                if (!decode_into(n.table_columns, n.columns, row, *rc.lo, out, err, n.missing.get()))
+                std::string row;
+                step g;
+                for (;;)
                 {
-                    e.fail(err);
-                    SQL_FAIL();
+                    auto ready = std::make_shared<std::function<void()>>();
+                    g = e.t->get(n.tree, *rc.lo, row, [ready] {
+                        if (*ready)
+                            (*ready)();
+                    }, true);
+                    if (g != step::wait)
+                        break;
+                    co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
                 }
-                if (n.filter)
-                    SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
-                if (out.rows)
-                    co_yield &out;
-            }
-        }
-        else if (!empty)
-        {
-            auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse), true);
-            shape(out, n.out);
-            for (;;)
-            {
-                std::string_view k, row;
-                const step st = cur->next(k, row);
-                if (st == step::wait)
-                {
-                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
-                    continue;
-                }
-                if (st == step::error)
+                if (g == step::error)
                 {
                     e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
                     SQL_FAIL();
                 }
-                if (st == step::end)
-                    break;
-                if (n.reverse ? rc.below(k) : rc.above(k))
-                    break;
-                if (n.reverse ? rc.above(k) : rc.below(k))
-                    continue;
-                db_error err;
-                if (!decode_into(n.table_columns, n.columns, row, k, out, err, n.missing.get()))
+                if (g == step::row)
                 {
-                    e.fail(err);
-                    SQL_FAIL();
-                }
-                if (out.rows == batch_rows)
-                {
-                    if (n.filter)
-                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
-                    if (out.rows)
-                        co_yield &out;
-                    shape(out, n.out);
-                    co_await checkpoint_awaiter{e};
+                    db_error err;
+                    if (!decode_into(n.table_columns, n.columns, row, *rc.lo, out, err, n.missing.get()))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
                 }
             }
-            if (out.rows && n.filter)
-                SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
-            if (out.rows)
-                co_yield &out;
+            else
+            {
+                auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse), true);
+                for (;;)
+                {
+                    std::string_view k, row;
+                    const step st = cur->next(k, row);
+                    if (st == step::wait)
+                    {
+                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        continue;
+                    }
+                    if (st == step::error)
+                    {
+                        e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                        SQL_FAIL();
+                    }
+                    if (st == step::end)
+                        break;
+                    if (n.reverse ? rc.below(k) : rc.above(k))
+                        break;
+                    if (n.reverse ? rc.above(k) : rc.below(k))
+                        continue;
+                    db_error err;
+                    if (!decode_into(n.table_columns, n.columns, row, k, out, err, n.missing.get()))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
+                    if (out.rows == batch_rows)
+                    {
+                        if (n.filter)
+                            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                        if (out.rows)
+                            co_yield &out;
+                        shape(out, n.out);
+                        co_await checkpoint_awaiter{e};
+                    }
+                }
+            }
+            if (out.rows == batch_rows)
+            {
+                if (n.filter)
+                    SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                if (out.rows)
+                    co_yield &out;
+                shape(out, n.out);
+                co_await checkpoint_awaiter{e};
+            }
         }
+        if (out.rows && n.filter)
+            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+        if (out.rows)
+            co_yield &out;
         co_yield nullptr;
     }
 }
@@ -361,15 +499,15 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
     batch out;
     std::vector<uint16_t> all(n.index_columns.size());
     std::iota(all.begin(), all.end(), uint16_t{0});
+    std::vector<range_check> probes;
     for (;;)
     {
-        range_check rc;
-        bool empty = false;
-        SQL_TRY_EVAL(open_range(n.range, outer, e, kev, rc, empty));
-        if (!empty)
+        SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
+        shape(out, n.out);
+        for (size_t pi = 0; pi < probes.size(); ++pi)
         {
+            const range_check& rc = probes[n.reverse ? probes.size() - 1 - pi : pi];
             auto cur = e.t->scan(n.index, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse), true);
-            shape(out, n.out);
             for (;;)
             {
                 std::string_view k, row;
@@ -445,11 +583,11 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                     co_await checkpoint_awaiter{e};
                 }
             }
-            if (out.rows && n.filter)
-                SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
-            if (out.rows)
-                co_yield &out;
         }
+        if (out.rows && n.filter)
+            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+        if (out.rows)
+            co_yield &out;
         co_yield nullptr;
     }
 }

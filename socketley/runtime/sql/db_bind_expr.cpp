@@ -777,7 +777,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up)
     {
         const auto& f = static_cast<const bound::quantified&>(e);
         auto n = std::make_unique<bound::quantified>(e.k);
-        n->left = c(f.left), n->array = c(f.array), n->cmp = f.cmp, n->all = f.all;
+        n->left = c(f.left), n->array = c(f.array), n->cmp = f.cmp, n->all = f.all, n->op = f.op;
         ok = all(f.items, n->items) && (n->left || !f.left) && (n->array || !f.array);
         out = std::move(n);
         break;
@@ -1760,6 +1760,7 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         if (!resolve_operator(in.negated ? "<>" : "=", t.oid, t.oid, r, err))
             return fail("42883", err.message, e.loc);
         q->cmp = r.func;
+        q->op = in.negated ? "<>" : "=";
         q->type = {types::bool_, -1};
         out = std::move(q);
         return true;
@@ -1967,6 +1968,7 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         if (r.result.oid != types::bool_)
             return fail("42809", "op ANY/ALL (array) requires operator to yield boolean", e.loc);
         x->cmp = r.func;
+        x->op = q.op;
         x->type = {types::bool_, -1};
         out = std::move(x);
         return true;
