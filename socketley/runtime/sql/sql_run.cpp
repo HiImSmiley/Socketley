@@ -802,6 +802,8 @@ void sql_run::open_owned()
         m_front.start_accepting();
         for (auto& [ticket, payload] : std::exchange(m_early_calls, {}))
             serve_deferred(ticket, {}, payload);
+        for (auto& [fd, backlog] : std::exchange(m_early_handed, {}))
+            take_handed(fd, std::move(backlog));
     }
 }
 
@@ -1162,6 +1164,8 @@ void sql_run::stop()
     m_calls.clear();
     for (const auto& [ticket, payload] : std::exchange(m_early_calls, {}))
         answer_ticket(ticket, R"({"ok":false,"code":"57P03","message":"the database system is shutting down"})");
+    for (const auto& [fd, backlog] : std::exchange(m_early_handed, {}))
+        ::close(fd);
     // The sessions are gone; what is committed is on the disk, the rest of their transactions with them.
     each_engine([](db::db_engine& e) { e.close(); });
     m_dbs.clear();
@@ -1358,6 +1362,9 @@ void sql_run::front_hooks::serve(const std::shared_ptr<http::server_conn>& c)
         }
         if (run.hand(std::static_pointer_cast<client_link>(c)))
             return;
+        // In the first moment of a start the owner's mailbox may not be open yet: tried again, for a second at most.
+        if (++l->hand_tries < 50)
+            return run.hand_later(std::static_pointer_cast<client_link>(c));
         // The owner could not take it: a session here answers, which refuses the database with 57P03.
         l->hand_to = -2;
         l->s = std::make_unique<pg::server_session>(*l);

@@ -553,6 +553,12 @@ void sql_run::take_handed(int fd, std::string backlog)
 {
     if (std::string_view(backlog).starts_with(pages_marker))
         return open_mirror(fd, std::string_view(backlog).substr(pages_marker.size()));
+    // A connection another shard hands in before this one's databases are open waits for them, as its backlog does.
+    if (!m_accepting && !m_stopped && m_early_handed.size() < 1024)
+    {
+        m_early_handed.emplace_back(fd, std::move(backlog));
+        return;
+    }
     reader r(backlog);
     handed_meta m;
     std::string peer;
@@ -622,6 +628,20 @@ void sql_run::mirror_settled(const std::string& name)
             c->s = std::make_unique<pg::server_session>(*c);
             m_front.resume(c);
         }
+}
+
+void sql_run::hand_later(const std::shared_ptr<client_link>& c)
+{
+    c->waiting = true;
+    after(20, [this, w = std::weak_ptr<client_link>(c)] {
+        // The startup packet is still unread: a new session reads it and asks for the handover again.
+        if (const auto l = w.lock(); l && !l->dead && l->waiting && l->hand_to >= 0)
+        {
+            l->hand_to = -1;
+            l->s = std::make_unique<pg::server_session>(*l);
+            m_front.resume(l);
+        }
+    });
 }
 
 void sql_run::give_pages(const std::string& name, uint32_t to, uint64_t ticket)

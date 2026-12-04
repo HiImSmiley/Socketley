@@ -18,6 +18,8 @@
 #   * DROP DATABASE ... WITH (FORCE) by a session moved from the database's shard: refused there with 55006 at once,
 #     as if the asker were gone, since its number names that shard
 #   * a session ended on a mirror closed without its FATAL 57P01, which waited with its pipeline's answers
+#   * a connection in the first moment after a start refused with 57P03 by its database's shard, which another shard
+#     handed it to before that shard had opened its databases
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -243,6 +245,39 @@ ok "$(ls "$T/db/db" | wc -l)" 10 "ten databases on the disk, the dropped one's d
 sql_ready "$P" >/dev/null 2>&1
 run again
 ok "$(cut -d' ' -f2- "$T/owners" | sort -u | wc -l)" 1 "a restart keeps each database on its shard"
+
+# Connections to every database at once the moment a start returns, while the shards still open their databases:
+# each waits for its shard, none is refused.
+cat > "$T/early.py" <<'PY'
+import os, sys, threading, time, psycopg
+port, go, res = int(sys.argv[1]), sys.argv[2], []
+def one(db):
+    try:
+        with psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname={db} sslmode=disable "
+                             "connect_timeout=10", autocommit=True) as c:
+            res.append("ok" if c.execute("SELECT 1").fetchone()[0] == 1 else "wrong")
+    except psycopg.OperationalError as e:
+        res.append("starting up" if "starting up" in str(e) else str(e).strip().splitlines()[-1])
+ts = [threading.Thread(target=one, args=(d,)) for d in ["postgres"] + [f"d{i}" for i in range(8)] for _ in range(4)]
+while not os.path.exists(go):
+    time.sleep(0.001)
+for t in ts: t.start()
+for t in ts: t.join()
+print(" ".join(f"{k}:{res.count(k)}" for k in sorted(set(res))))
+PY
+early=""
+for i in 1 2 3 4 5; do
+    "$BIN" stop sh >/dev/null 2>&1
+    # The clients are loaded and waiting before the start, so they knock the moment it returns.
+    rm -f "$T/go"
+    "$PY" "$T/early.py" "$P" "$T/go" > "$T/early.out" 2>&1 &
+    sleep 1
+    "$BIN" start sh >/dev/null 2>&1
+    touch "$T/go"
+    wait $!
+    early+="$(cat "$T/early.out") "
+done
+ok "$early" "$(printf 'ok:36 %.0s' 1 2 3 4 5)" "connections the moment five starts return each wait for their shard, none refused"
 ok "$seen" "$(( 16 + 5 ))" "every check ran"
 
 echo ""

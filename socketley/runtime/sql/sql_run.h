@@ -74,6 +74,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     // to with the session's state; on the owner a moved one answers nothing until that state is replayed.
     bool mirror_pending{false}, on_mirror{false};
     bool mirror_waited{false};   // waited once for this shard's mirror before going to the owner
+    uint8_t hand_tries{0};       // handovers the owner's mailbox did not take yet
     std::string hand_db;         // the database hand_over() named
     std::string held;
     bool held_lost{false};   // answers of this pipeline went out: it cannot run again elsewhere
@@ -253,6 +254,7 @@ private:
     // `c` waits for that mirror, at most mirror_wait_ms; then its startup is read again, here or handed to the owner.
     void wait_mirror(const std::string& name, const std::shared_ptr<client_link>& c);
     void mirror_settled(const std::string& name);
+    void hand_later(const std::shared_ptr<client_link>& c);
     static constexpr uint64_t mirror_wait_ms = 500;
     void open_mirror(int fd, std::string_view rest);
     // The owner: database `name`'s shared pages given to shard `to`, once its engine is ready.
@@ -367,6 +369,7 @@ private:
     std::set<std::string, std::less<>> m_making;  // names CREATE DATABASE is making
     bool m_accepting{false};
     std::vector<std::pair<uint64_t, std::string>> m_early_calls;  // calls come before the databases were open
+    std::vector<std::pair<int, std::string>> m_early_handed;      // connections handed in before they were open
 
     io_request m_tick_req{};
     // The database's timers (pg_sleep): each a timeout on the ring with what runs when it ends.

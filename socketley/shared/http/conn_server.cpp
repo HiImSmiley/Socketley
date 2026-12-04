@@ -205,6 +205,7 @@ void conn_server::forget_if_idle(const std::shared_ptr<server_conn>& c)
 
 void conn_server::start_accepting()
 {
+    m_accept_started = true;
     ensure_ring();
     arm_accept();
     arm_accept6();
@@ -280,7 +281,7 @@ void conn_server::on_loop_turn()
 
 void conn_server::arm_accept6()
 {
-    if (m_stopped || m_listen6_fd < 0 || m_accept6_pending)
+    if (m_stopped || !m_accept_started || m_listen6_fd < 0 || m_accept6_pending)
         return;
     m_accept6_req = io_request{};
     m_accept6_req.owner = m_owner;
@@ -293,7 +294,7 @@ void conn_server::arm_accept6()
 
 void conn_server::arm_accept()
 {
-    if (m_stopped || m_listen_fd < 0 || m_accept_pending)
+    if (m_stopped || !m_accept_started || m_listen_fd < 0 || m_accept_pending)
         return;
     m_accept_req = io_request{};
     m_accept_req.owner = m_owner;

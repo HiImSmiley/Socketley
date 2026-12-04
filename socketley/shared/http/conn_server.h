@@ -447,6 +447,7 @@ private:
     bool m_accept6_pending{false};
     // The last accept failed for want of descriptors and none is armed.
     bool m_accept_starved{false};
+    bool m_accept_started{false};   // start_accepting was called: no accept is armed before it
     bool m_stopped{false};
     socketley::ring_reader m_reads;
     bool m_ring_asked{false};
