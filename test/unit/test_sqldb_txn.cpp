@@ -395,6 +395,28 @@ TEST_CASE("a write set past --max-tx-bytes ends with 54000")
     CHECK(t->aborted());
 }
 
+TEST_CASE("--max-tx-bytes bounds the open transactions' write sets together, by the memory each new key holds")
+{
+    // Each new key costs its entry (~450 bytes) besides its bytes, so 2000 bytes take four keys of 20, not fifty.
+    env e(0.0, 2000);
+    auto a = e.begin(1);
+    for (int n = 0; n < 3; ++n)
+        REQUIRE_FALSE(a->put(T, "a" + std::to_string(n), std::string(20, 'x')));
+    auto b = e.begin(2);
+    REQUIRE_FALSE(b->put(T, "b0", std::string(20, 'x')));
+    // Each alone is under the bound, the two together are not: the second writer ends.
+    CHECK(b->put(T, "b1", std::string(20, 'x')).sqlstate == "54000");
+    CHECK(b->aborted());
+    b->rollback();
+    // A committed or rolled back write set gives its memory back; writing the same key again adds only its bytes.
+    REQUIRE_FALSE(e.commit(*a)->first);
+    auto c = e.begin(3);
+    for (int n = 0; n < 10; ++n)
+        REQUIRE_FALSE(c->put(T, "c", std::string(20, 'x')));
+    for (int n = 0; n < 2; ++n)
+        REQUIRE_FALSE(c->put(T, "c" + std::to_string(n), std::string(20, 'x')));
+}
+
 TEST_CASE("past the version store's bound the oldest snapshot ends with 72000, and no other")
 {
     env e;

@@ -161,6 +161,7 @@ txn::~txn()
 {
     if (m_state == state::active || m_state == state::aborted)
         rollback();
+    set_bytes(0);
     m_mgr.m_live.erase(m_id);
 }
 
@@ -179,7 +180,7 @@ void txn::abort_level()
 {
     statement_view(false);
     layer& top = m_layers.back();
-    m_bytes -= top.bytes;
+    set_bytes(m_bytes - top.bytes);
     top.rows.clear();
     top.created.clear();
     top.dropped.clear();
@@ -769,11 +770,18 @@ void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tr
 
 db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> row)
 {
-    const uint64_t add = key.size() + (row ? row->size() : 0) + 16;
-    if (m_bytes + add > m_mgr.m_opt.max_tx_bytes)
-        return fail("54000", "the transaction's changes exceed --max-tx-bytes (" +
+    // What the write set holds in memory: the bytes, and for a new key its entry and the row lock taken with it
+    // (measured: a COPY of 6M rows of 42 bytes held 500 bytes a row until its commit).
+    constexpr uint64_t entry_cost = 448;
+    const auto& top_rows = m_layers.back().rows;
+    const auto in_top = top_rows.find(t);
+    const bool fresh = in_top == top_rows.end() || in_top->second.find(key) == in_top->second.end();
+    const uint64_t add = (fresh ? entry_cost + key.size() : 0) + (row ? row->size() : 0);
+    // The bound holds for the open transactions together, so the worker's memory is bounded, not each one's.
+    if (m_mgr.m_open_bytes + add > m_mgr.m_opt.max_tx_bytes)
+        return fail("54000", "the open transactions' changes exceed --max-tx-bytes (" +
                                  std::to_string(m_mgr.m_opt.max_tx_bytes) + " bytes)");
-    m_bytes += add;
+    set_bytes(m_bytes + add);
     if (m_stmt_view)
         if (auto& b = m_before[t]; b.find(key) == b.end())
         {
@@ -878,7 +886,7 @@ db_error txn::rollback_to(std::string_view name)
     if (m_fatal)
         return usable();
     for (size_t k = i; k < m_layers.size(); ++k)
-        m_bytes -= m_layers[k].bytes;
+        set_bytes(m_bytes - m_layers[k].bytes);
     statement_view(false);
     m_layers.resize(i + 1);
     m_layers[i].rows.clear();
@@ -1141,6 +1149,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     m_mgr.m_gone.insert(c.dropped.begin(), c.dropped.end());
     m_layers.clear();
     m_layers.emplace_back();
+    set_bytes(0);
     drop_snapshot();
     lock_manager& locks = m_mgr.m_locks;
     const uint64_t session = m_session;
@@ -1215,7 +1224,7 @@ void txn::rollback()
         return;
     m_layers.clear();
     m_layers.emplace_back();
-    m_bytes = 0;
+    set_bytes(0);
     drop_snapshot();
     m_state = state::rolled_back;
     m_mgr.m_locks.cancel(m_session);
@@ -1234,7 +1243,7 @@ void txn::end_snapshot()
     while (m_layers.size() > 1)
         m_layers.pop_back();
     m_layers[0] = layer{};
-    m_bytes = 0;
+    set_bytes(0);
     m_mgr.m_locks.release_transaction(m_session);
 }
 

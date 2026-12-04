@@ -27951,9 +27951,11 @@ answer it once it is written, so a power loss can take the last ones.
 The pages kept in memory, 256M unless given.
 .TP
 .BI \-\-max\-tx\-bytes " size"
-The most a transaction may write; past it the statement ends with SQLSTATE
-54000.
-1G unless given.
+The memory the open transactions' changes may hold together until they commit,
+about 450 bytes a changed row besides the row itself; past it the statement
+that writes ends with SQLSTATE 54000, so a load larger than memory is refused
+instead of ending the runtime.
+Half the machine's memory unless given.
 .TP
 .BI \-\-max\-bytes " size"
 The disk the database may take, its page file and the log since the last

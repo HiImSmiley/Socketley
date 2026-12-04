@@ -609,8 +609,10 @@ bool sql_run::start(std::string& why)
     m_eo.sync_each_commit = m_owner.get_fsync() == "always";
     if (m_owner.get_cache_bytes())
         m_eo.cache_bytes = m_owner.get_cache_bytes();
-    if (m_owner.get_max_tx_bytes())
-        m_eo.max_tx_bytes = m_owner.get_max_tx_bytes();
+    // Half the machine's memory unless given: a load as large as pgbench -i at scale 100 commits, a larger one ends
+    // with 54000 before the worker runs out.
+    const auto phys = static_cast<uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+    m_eo.max_tx_bytes = m_owner.get_max_tx_bytes() ? m_owner.get_max_tx_bytes() : std::max(uint64_t{1} << 30, phys / 2);
     m_eo.max_bytes = m_owner.get_max_bytes();
     m_eo.temp_dir = m_eo.dir + "/tmp";
     std::error_code ec;

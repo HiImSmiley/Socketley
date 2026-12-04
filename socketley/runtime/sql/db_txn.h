@@ -61,7 +61,7 @@ class txn_manager
 public:
     struct options
     {
-        uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes: a write set past it ends with 54000
+        uint64_t max_tx_bytes{uint64_t{1} << 30};   // --max-tx-bytes: open write sets past it end with 54000
         std::function<uint64_t()> now_ms;           // the clock lock deadlines are set and checked against
         bool mirror{false};                         // another shard's: it reads, and what writes needs the owner
     };
@@ -97,6 +97,7 @@ private:
     uint64_t m_ended{0};
     std::map<uint64_t, txn*> m_live;
     std::unordered_set<tree_id> m_gone;   // trees a commit handed to the store has dropped; tree numbers are never reused
+    uint64_t m_open_bytes{0};             // the memory of every open transaction's write set together
 };
 
 // A merged scan: the transaction's own changes over its snapshot, in key order.
@@ -333,6 +334,12 @@ private:
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
     uint64_t m_bytes{0};
+    // The write set's memory now `b`, the manager's sum of them with it.
+    void set_bytes(uint64_t b)
+    {
+        m_mgr.m_open_bytes = m_mgr.m_open_bytes - m_bytes + b;
+        m_bytes = b;
+    }
     // Under statement_view(): each key's own version before the statement first wrote it (null: none of its own).
     bool m_stmt_view{false};
     bool m_writes_checked{false};

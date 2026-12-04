@@ -54,7 +54,7 @@ public:
     // --cache: the pages kept in memory, 0 for 256 MiB.
     void set_cache_bytes(uint64_t b) { m_cache_bytes = b; }
     uint64_t get_cache_bytes() const { return m_cache_bytes; }
-    // --max-tx-bytes: a transaction's write set past it ends with 54000, 0 for 1 GiB.
+    // --max-tx-bytes: the open write sets' memory past it ends with 54000, 0 for half the machine's memory.
     void set_max_tx_bytes(uint64_t b) { m_max_tx_bytes = b; }
     uint64_t get_max_tx_bytes() const { return m_max_tx_bytes; }
     // --max-bytes: past it the database's files take no more writes (53100) until deletes free room; 0 for no bound.
