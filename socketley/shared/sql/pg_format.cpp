@@ -1,5 +1,6 @@
 #include "pg_format.h"
 
+#include <algorithm>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -595,6 +596,37 @@ bool parse_array(std::string_view s, size_t& i, int depth, array_text& a, std::v
 bool array_to_binary(uint32_t elem, std::string_view text, std::string& out, bool as_text = false)
 {
     text = trim(text);
+    // Explicit bounds, [lb:ub] or [ub] per dimension and then =, as array_in reads them.
+    std::vector<int32_t> lbs;
+    std::vector<int64_t> lens;
+    while (!text.empty() && text[0] == '[')
+    {
+        const size_t end = text.find(']');
+        if (end == std::string_view::npos || lbs.size() >= 6)
+            return false;
+        const std::string_view b = text.substr(1, end - 1);
+        const size_t colon = b.find(':');
+        int64_t lo = 1, hi = 0;
+        const auto num = [](std::string_view t, int64_t& v) {
+            t = trim(t);
+            const char* e = t.data() + t.size();
+            const auto r = std::from_chars(t.data() + (!t.empty() && t[0] == '+'), e, v);
+            return !t.empty() && r.ec == std::errc{} && r.ptr == e && v >= std::numeric_limits<int32_t>::min() &&
+                   v <= std::numeric_limits<int32_t>::max();
+        };
+        if ((colon != std::string_view::npos && !num(b.substr(0, colon), lo)) ||
+            !num(colon == std::string_view::npos ? b : b.substr(colon + 1), hi) || hi < lo - 1)
+            return false;
+        lbs.push_back(static_cast<int32_t>(lo));
+        lens.push_back(hi - lo + 1);
+        text = trim(text.substr(end + 1));
+    }
+    if (!lbs.empty())
+    {
+        if (text.empty() || text[0] != '=')
+            return false;
+        text = trim(text.substr(1));
+    }
     array_text a;
     std::vector<int32_t> counts;
     size_t i = 0;
@@ -607,16 +639,19 @@ bool array_to_binary(uint32_t elem, std::string_view text, std::string& out, boo
         counts.clear();
     if (!counts.empty() && total != static_cast<int64_t>(a.values.size()))
         return false;
+    // Given bounds must match what the braces hold, and an empty array has none.
+    if (!lbs.empty() && (counts.size() != lbs.size() || !std::equal(counts.begin(), counts.end(), lens.begin())))
+        return false;
     bool has_null = false;
     for (const bool b : a.nulls)
         has_null = has_null || b;
     bc::append_be32(out, static_cast<uint32_t>(counts.size()));
     bc::append_be32(out, has_null ? 1 : 0);
     bc::append_be32(out, elem);
-    for (const int32_t c : counts)
+    for (size_t k = 0; k < counts.size(); ++k)
     {
-        bc::append_be32(out, static_cast<uint32_t>(c));
-        bc::append_be32(out, 1);
+        bc::append_be32(out, static_cast<uint32_t>(counts[k]));
+        bc::append_be32(out, static_cast<uint32_t>(lbs.empty() ? 1 : lbs[k]));
     }
     for (size_t k = 0; k < a.values.size(); ++k)
     {
@@ -660,15 +695,19 @@ bool array_to_text(std::string_view b, std::string& out, uint32_t as_text = 0)
     if (!bc::load_be32(b, 0, ndim) || !bc::load_be32(b, 4, flags) || !bc::load_be32(b, 8, elem) || ndim > 6 || flags > 1)
         return false;
     size_t at = 12;
-    std::vector<int32_t> dims;
+    std::vector<int32_t> dims, lbs;
     int64_t total = ndim ? 1 : 0;
     for (uint32_t k = 0; k < ndim; ++k)
     {
         uint32_t n = 0, lb = 0;
         if (!bc::load_be32(b, at, n) || !bc::load_be32(b, at + 4, lb) || n > 1u << 24)
             return false;
+        // An upper bound past int32, which array_recv refuses.
+        if (n > 0 && static_cast<int64_t>(static_cast<int32_t>(lb)) + n - 1 > std::numeric_limits<int32_t>::max())
+            return false;
         at += 8;
         dims.push_back(static_cast<int32_t>(n));
+        lbs.push_back(static_cast<int32_t>(lb));
         total *= n;
         if (total > (1 << 24))
             return false;
@@ -704,6 +743,13 @@ bool array_to_text(std::string_view b, std::string& out, uint32_t as_text = 0)
     // A dimension of length 0 holds no element, which array_recv also reads as the empty array.
     if (ndim == 0 || total == 0)
         return out = "{}", true;
+    // Bounds other than 1 are written in front, as array_out writes them.
+    if (std::any_of(lbs.begin(), lbs.end(), [](int32_t lb) { return lb != 1; }))
+    {
+        for (size_t d = 0; d < ndim; ++d)
+            out += '[' + std::to_string(lbs[d]) + ':' + std::to_string(int64_t{lbs[d]} + dims[d] - 1) + ']';
+        out += '=';
+    }
     // Braces opened and closed by the element's position in each dimension.
     std::vector<int32_t> idx(ndim, 0);
     for (int64_t k = 0; k < total; ++k)

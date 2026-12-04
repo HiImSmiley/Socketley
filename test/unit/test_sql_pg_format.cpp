@@ -137,6 +137,18 @@ TEST_CASE("bytes that are no value of their type are refused, and so is a type t
 
 TEST_CASE("array types and their elements")
 {
+    // bounds other than 1 survive both ways, written in front as array_out writes them
+    std::string lb, lb_text;
+    REQUIRE(pg::text_to_binary(1007, "[0:1]={1,2}", lb));
+    CHECK(hex(lb).substr(24, 16) == "0000000200000000");
+    CHECK(pg::binary_to_text(1007, lb, lb_text));
+    CHECK(lb_text == "[0:1]={1,2}");
+    lb.clear();
+    REQUIRE(pg::text_to_binary(1007, "[1:2]={1,2}", lb));
+    CHECK(pg::binary_to_text(1007, lb, lb_text));
+    CHECK(lb_text == "{1,2}");
+    CHECK(!pg::text_to_binary(1007, "[0:1]={1,2,3}", lb));
+    CHECK(!pg::text_to_binary(1007, "[0:1]{1,2}", lb));
     // one dimension of length 0 is the empty array, as array_recv reads it
     std::string empty;
     CHECK(pg::binary_to_text(1007, "\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x17\x00\x00\x00\x00\xff\xff\xff\xff"s,
