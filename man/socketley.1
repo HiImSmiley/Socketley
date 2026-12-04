@@ -36838,6 +36838,14 @@ A CHECK constraint that reads a system column (tableoid) beside one column of
 its table is named after that column, <table>_<column>_check, where Postgres,
 counting the system column, names it <table>_check.
 .IP \(bu 2
+A sequence hands out its values from blocks the session keeps, so what
+pg_get_sequence_data shows is the last value given, not Postgres' cached
+maximum, and log_cnt is 0; pg_sequences has no last_value column (42703),
+pg_sequence_parameters is not there (42883), and UNLOGGED SEQUENCE makes an
+ordinary sequence.
+OWNED BY a system catalog's column names a relation the runtime does not have
+(42P01).
+.IP \(bu 2
 pg_stat_activity lists the sessions of the shard that answers, which holds
 every session of its databases; backend_xid, backend_xmin and wait_event are
 NULL.

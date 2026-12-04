@@ -2465,6 +2465,137 @@ WANT
     'EXECUTE q(NULL)' \
     'SELECT atttypid::regtype FROM pg_attribute WHERE attrelid = '\''t'\''::regclass AND attnum > 0 ORDER BY attnum'
 
+probe pr_seqdep "$(cat <<'WANT'
+ERROR:  cannot drop sequence t1_f1_seq because other objects depend on it
+DETAIL:  default value for column f1 of table t1 depends on sequence t1_f1_seq
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ERROR:  cannot drop sequence myseq2 because other objects depend on it
+DETAIL:  default value for column f2 of table t1 depends on sequence myseq2
+HINT:  Use DROP ... CASCADE to drop the dependent objects too.
+ column_name |           column_default            
+-------------+-------------------------------------
+ f1          | nextval('t1_f1_seq'::regclass)
+ f2          | nextval('myseq2'::regclass)
+ f3          | nextval(('myseq3'::text)::regclass)
+(3 rows)
+
+NOTICE:  drop cascades to default value for column a of table t9
+NOTICE:  drop cascades to default value for column b of table t9
+ column_name | column_default 
+-------------+----------------
+ a           | 
+ b           | 
+(2 rows)
+
+ERROR:  null value in column "b" of relation "t9" violates not-null constraint
+DETAIL:  Failing row contains (null, null).
+ a | b 
+---+---
+(0 rows)
+
+ERROR:  sequence "t1_f1_seq" does not exist
+ nextval 
+---------
+       1
+(1 row)
+
+ lastval 
+---------
+       1
+(1 row)
+
+ERROR:  lastval is not yet defined in this session
+ nextval 
+---------
+       1
+(1 row)
+
+ last_value | is_called 
+------------+-----------
+          1 | t
+(1 row)
+WANT
+)" \
+    'CREATE TEMP SEQUENCE myseq2' \
+    'CREATE TEMP SEQUENCE myseq3' \
+    'CREATE TEMP TABLE t1 (f1 serial, f2 int DEFAULT nextval('\''myseq2'\''), f3 int DEFAULT nextval('\''myseq3'\''::text))' \
+    'DROP SEQUENCE t1_f1_seq' \
+    'DROP SEQUENCE myseq2' \
+    'DROP SEQUENCE myseq3' \
+    'SELECT column_name, column_default FROM information_schema.columns WHERE table_name = '\''t1'\'' ORDER BY ordinal_position' \
+    'CREATE SEQUENCE s9' \
+    'CREATE TABLE t9 (a int DEFAULT nextval('\''s9'\''), b serial)' \
+    'DROP SEQUENCE s9 CASCADE' \
+    'DROP SEQUENCE t9_b_seq CASCADE' \
+    'SELECT column_name, column_default FROM information_schema.columns WHERE table_name = '\''t9'\'' ORDER BY ordinal_position' \
+    'INSERT INTO t9 DEFAULT VALUES' \
+    'SELECT * FROM t9' \
+    'DROP TABLE t1' \
+    'DROP SEQUENCE t1_f1_seq' \
+    'DROP SEQUENCE myseq2' \
+    'CREATE SEQUENCE seq2' \
+    'SELECT nextval('\''seq2'\'')' \
+    'SELECT lastval()' \
+    'DROP SEQUENCE seq2' \
+    'SELECT lastval()' \
+    'CREATE SEQUENCE test_seq1' \
+    'SELECT nextval('\''test_seq1'\'')' \
+    'SELECT * FROM pg_get_sequence_data('\''test_seq1'\'')'
+probe pr_oc "$(cat <<'WANT'
+ key | fruit 
+-----+-------
+(0 rows)
+
+ key |   fruit   
+-----+-----------
+  23 | Jackfruit
+(1 row)
+
+ key | fruit 
+-----+-------
+(0 rows)
+
+ key | fruit 
+-----+-------
+  23 | Apple
+(1 row)
+
+ key | fruit 
+-----+-------
+  24 | n
+(1 row)
+
+ERROR:  ON CONFLICT DO UPDATE requires inference specification or constraint name
+LINE 1: INSERT INTO ict VALUES (1, 'Apple') ON CONFLICT DO UPDATE SE...
+                                            ^
+HINT:  For example, ON CONFLICT (column_name).
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+ a | b 
+---+---
+ 1 | 2
+(1 row)
+WANT
+)" \
+    'CREATE TABLE ict (key int PRIMARY KEY, fruit text)' \
+    'INSERT INTO ict VALUES (23, '\''Jackfruit'\'')' \
+    'INSERT INTO ict AS i VALUES (23, '\''Jackfruit'\'') ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit WHERE i.* != excluded.* RETURNING *' \
+    'INSERT INTO ict AS i VALUES (23, '\''Jackfruit'\'') ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit WHERE i.* = excluded.* RETURNING *' \
+    'INSERT INTO ict AS i VALUES (23, '\''Apple'\'') ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit WHERE i.* = excluded.* RETURNING *' \
+    'INSERT INTO ict AS i VALUES (23, '\''Apple'\'') ON CONFLICT (key) DO UPDATE SET fruit = excluded.fruit WHERE i.* <> excluded.* RETURNING *' \
+    'INSERT INTO ict VALUES (24, NULL)' \
+    'INSERT INTO ict AS i VALUES (24, NULL) ON CONFLICT (key) DO UPDATE SET fruit = '\''n'\'' WHERE i.* = excluded.* RETURNING *' \
+    'INSERT INTO ict VALUES (1, '\''Apple'\'') ON CONFLICT DO UPDATE SET fruit = excluded.fruit' \
+    'CREATE TABLE ic (a bigint, b bigint)' \
+    'CREATE UNIQUE INDEX ici1 ON ic (coalesce(a, 0))' \
+    'CREATE UNIQUE INDEX ici2 ON ic (b) WHERE coalesce(a, 1) > 0' \
+    'INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 0 DO NOTHING' \
+    'INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > 1 DO NOTHING' \
+    'INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) >= 5 AND b = 2 DO NOTHING' \
+    'INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) > -1 DO NOTHING' \
+    'INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) = 0 DO NOTHING' \
+    'SELECT * FROM ic'
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
