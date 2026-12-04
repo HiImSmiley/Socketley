@@ -13,6 +13,8 @@
 #     2 GB over 256 MB; copied as each write goes out, at most 256 pages are copies at once
 #   * the same page asked for again each turn while its write waits: 400k waiting writes for 53k dirty pages, and the
 #     checkpoint's writes behind them, so dirty pages piled up past the cache
+#   * the pool's frames taken from the heap: evicted at random among the sessions' short-lived allocations, they left
+#     holes the heap could not give back -- W4 100 WH 5.6 GB at --cache 3G, here 590 MB at 256M against 395 MB
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -109,6 +111,33 @@ ok "$([ $((peak - b0)) -lt 1280 ] && echo within || echo "peak $((peak - b0)) MB
    "a load four times the cache peaks within the cache and 1 GB"
 ok "$(sql_psql "$((P + 1))" app app-pw postgres "SELECT count(*), sum(length(c)) FROM big")" "3200000|960000000" \
    "every row of the large load is there"
+
+# Sixteen sessions loading two tables five times the cache in batches of 1,000 rows, their key ranges interleaved as
+# go-tpc's loaders' are: the pool evicts and reads among the sessions' write sets all along.
+"$BIN" create sql churn -p "$((P + 2))" --users "$T/users" --dir "$T/churn" --fsync never --cache 256M -s >/dev/null 2>&1 ||
+    { echo "  FAIL: the third runtime did not start"; exit 1; }
+sql_ready "$((P + 2))" || { echo "  FAIL: the third runtime does not answer"; exit 1; }
+CPID=$("$BIN" stats churn 2>/dev/null | sed -n 's/^pid://p')
+sql_psql "$((P + 2))" app app-pw postgres "CREATE TABLE s (w int, i int, q int, d text, PRIMARY KEY (w, i))" >/dev/null
+sql_psql "$((P + 2))" app app-pw postgres "CREATE TABLE o (w int, i int, n int, x text, PRIMARY KEY (w, i, n))" >/dev/null
+for c in $(seq 16); do
+    awk -v c="$c" 'BEGIN { for (b = 0; b < 300; b++) {
+        printf "INSERT INTO s SELECT %d, g, g %% 91, repeat(chr(97 + g %% 26), 90) FROM generate_series(%d, %d) g;\n", c, b * 1000, b * 1000 + 999
+        printf "INSERT INTO o SELECT %d, %d, g, repeat(chr(97 + g %% 26), 60) FROM generate_series(1, 1000) g;\n", c, b } }' > "$T/churn$c.sql"
+done
+pids=()
+for c in $(seq 16); do
+    PGPASSWORD=app-pw timeout 900 "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
+        "host=127.0.0.1 port=$((P + 2)) user=app dbname=postgres sslmode=disable" -f "$T/churn$c.sql" > "$T/churn$c.out" 2>&1 &
+    pids+=($!)
+done
+wait "${pids[@]}"
+rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$CPID/status") / 1024 ))
+echo "    RSS ${rss} MB after 16 sessions loaded 4.8M rows of each table at --cache 256M"
+ok "$([ "$rss" -lt $((256 + 224)) ] && echo within || echo "${rss} MB")" within \
+   "sessions loading five times the cache leave the worker within the cache and 224 MB"
+ok "$(sql_psql "$((P + 2))" app app-pw postgres "SELECT (SELECT count(*) FROM s) || ' ' || (SELECT count(*) FROM o)")" \
+   "4800000 4800000" "every row of the sixteen sessions is there"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"

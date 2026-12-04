@@ -7,6 +7,8 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <map>
@@ -485,6 +487,43 @@ TEST_CASE("two writes of one page are never in the ring together, so the later b
             static_cast<ssize_t>(db::page_size));
     ::close(fd);
     CHECK(on_disk == std::string(db::page_size, 'B'));
+}
+
+// W4 at 100 WH grew a worker to 5.6 GB at --cache 3G: frames from the heap, evicted at random among a statement's
+// short-lived allocations, left holes the heap could neither fill nor give back (1.55 GB held, 0.58 GB in use).
+TEST_CASE("the pool's frames up to its bound lie in one mapping and are reused after eviction")
+{
+    tmpdir d;
+    fs::create_directories(d.path);
+    constexpr size_t frames = 128;
+    db::buffer_pool pool(frames * db::page_size);
+    std::string why;
+    REQUIRE_MESSAGE(pool.open(d.path + "/data", 0, {}, nullptr, why), why);
+    std::vector<db::page_no> pages;
+    std::vector<uintptr_t> at;
+    for (size_t i = 0; i < frames; ++i)
+    {
+        db::page_no p = 0;
+        at.push_back(reinterpret_cast<uintptr_t>(pool.fresh(p)));
+        pages.push_back(p);
+    }
+    const auto [lo, hi] = std::minmax_element(at.begin(), at.end());
+    CHECK(*hi - *lo == (frames - 1) * db::page_size);
+    // Half the pages freed and as many made again: the new ones take the freed frames.
+    pool.release(std::vector<db::page_no>(pages.begin(), pages.begin() + frames / 2));
+    size_t inside = 0;
+    for (size_t i = 0; i < frames / 2; ++i)
+    {
+        db::page_no p = 0;
+        const auto a = reinterpret_cast<uintptr_t>(pool.fresh(p));
+        if (a >= *lo && a <= *hi && (a - *lo) % db::page_size == 0)
+            ++inside;
+    }
+    CHECK(inside == frames / 2);
+    // Past the bound a frame still comes, from the heap.
+    db::page_no p = 0;
+    CHECK(pool.fresh(p) != nullptr);
+    CHECK(pool.resident() == frames + 1);
 }
 
 TEST_CASE("a row of any length up to three pages reads back whole, also replaced by one of another length")

@@ -1,6 +1,7 @@
 #include "db_buffer.h"
 
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -18,6 +19,8 @@ buffer_pool::~buffer_pool()
 {
     *m_alive = false;
     close();
+    if (m_region)
+        ::munmap(m_region, m_bound * page_size);
 }
 
 bool buffer_pool::open(const std::string& path, uint32_t pages, std::vector<page_no> free, socketley::file_io* io,
@@ -42,6 +45,8 @@ bool buffer_pool::open(const std::string& path, uint32_t pages, std::vector<page
 void buffer_pool::close()
 {
     m_map.clear();
+    m_region_next = 0;
+    m_region_free.clear();
     m_clock.clear();
     m_loading.clear();
     m_write_wait.clear();
@@ -118,6 +123,31 @@ void buffer_pool::give_frame(slot& s)
             return;
         }
     }
+    else
+    {
+        if (!m_region && !m_region_tried)
+        {
+            m_region_tried = true;
+            void* r = ::mmap(nullptr, m_bound * page_size, PROT_READ | PROT_WRITE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            if (r != MAP_FAILED)
+                m_region = static_cast<char*>(r);
+        }
+        uint32_t f = no_frame;
+        if (!m_region_free.empty())
+        {
+            f = m_region_free.back();
+            m_region_free.pop_back();
+        }
+        else if (m_region && m_region_next < m_bound)
+            f = m_region_next++;
+        if (f != no_frame)
+        {
+            s.own = f;
+            s.bytes = m_region + size_t{f} * page_size;
+            return;
+        }
+    }
     s.f = std::make_unique<frame>();
     s.bytes = s.f->bytes;
 }
@@ -130,6 +160,8 @@ void buffer_pool::shown(page_no p, const slot& s)
 
 void buffer_pool::drop_frame(page_no p, const slot& s)
 {
+    if (s.own != no_frame)
+        m_region_free.push_back(s.own);
     if (!m_shared)
         return;
     m_shared->unmap_page(p);

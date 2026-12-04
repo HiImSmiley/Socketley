@@ -102,9 +102,10 @@ private:
     static constexpr uint32_t no_frame = UINT32_MAX;
     struct slot
     {
-        std::unique_ptr<frame> f;   // a frame of this process's own, when the shared ones ran out
+        std::unique_ptr<frame> f;   // a frame from the heap, when the region's ran out
         char* bytes{nullptr};
         uint32_t shared{no_frame};
+        uint32_t own{no_frame};     // a frame of the pool's own region
         bool dirty{false};
         bool referenced{false};
     };
@@ -143,6 +144,11 @@ private:
     shared_pages* m_shared{nullptr};
     std::deque<std::pair<uint32_t, uint64_t>> m_retired;   // shared frames and the epoch they wait out
     uint32_t m_next_frame{0};
+    // Without shared frames, the bound's frames in a mapping of their own: in the heap they kept it from shrinking.
+    char* m_region{nullptr};
+    bool m_region_tried{false};
+    uint32_t m_region_next{0};
+    std::vector<uint32_t> m_region_free;
 };
 
 }   // namespace socketley::sql::db
