@@ -538,8 +538,14 @@ sha2_server::next sha2_server::more(std::string_view data)
 
 // ---- The client's side ----
 
-client::client(std::string_view password, bool secure, std::string_view server_key)
-    : m_password(password), m_secure(secure), m_key(server_key)
+namespace
+{
+constexpr const char* no_key = "the server asks for the password over a connection that is not encrypted, and its public "
+                               "key is neither known nor to be asked for";
+}   // namespace
+
+client::client(std::string_view password, bool secure, std::string_view server_key, bool ask_key)
+    : m_password(password), m_secure(secure), m_key(server_key), m_ask_key(ask_key)
 {
 }
 
@@ -581,6 +587,11 @@ bool client::start(std::string_view plugin, std::string_view nonce, std::string&
             data = clear_text(m_password);
         else if (!m_key.empty())
             return encrypt_password(m_key, m_password, m_nonce, data, why);
+        else if (!m_ask_key)
+        {
+            why = no_key;
+            return false;
+        }
         else
         {
             m_asked_key = true;
@@ -609,6 +620,11 @@ client::next client::more(std::string_view data, std::string& reply, std::string
         }
         if (!m_key.empty())
             return encrypt_password(m_key, m_password, m_nonce, reply, why) ? next::send : next::fail;
+        if (!m_ask_key)
+        {
+            why = no_key;
+            return next::fail;
+        }
         m_asked_key = true;
         reply.assign(1, sha2_request_key);
         return next::send;

@@ -364,6 +364,11 @@ TEST_CASE("replication: LSN text, XLogData, keepalive, standby status, commands"
     s.proto_version = 1;
     CHECK(pg::create_slot_command(s, false).ends_with("(SNAPSHOT 'nothing', FAILOVER true)"));
     CHECK(pg::start_command(s, 0).find("streaming") == std::string::npos);
+    s.two_phase = true;
+    CHECK(pg::start_command(s, 0).find("two_phase") == std::string::npos);
+    s.proto_version = 3;
+    CHECK(pg::create_slot_command(s, false).ends_with("(SNAPSHOT 'nothing', TWO_PHASE true, FAILOVER true)"));
+    CHECK(pg::start_command(s, 0).ends_with(", two_phase 'true')"));
 
     pg::system_id id;
     REQUIRE(pg::read_identify_system({"7412345678901234567", "1", "0/16B3748", "app"}, id));

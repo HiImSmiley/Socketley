@@ -541,9 +541,23 @@ TEST_CASE("caching_sha2_password end to end: fast path, full path in clear under
         CHECK(s.more(reply) == auth::sha2_server::next::check);
         CHECK(s.password() == "pencil");
     }
-    // Full, without TLS: the client asks for the key and sends the password under it.
+    // Full, without TLS and without a known key: refused unless the client may ask for the key.
     {
         auth::client c("pencil", false);
+        std::string data, reply;
+        REQUIRE(c.start(auth::caching_sha2_password, nonce, data, why));
+        CHECK(c.more(std::string(1, auth::sha2_full), reply, why) == auth::client::next::fail);
+        CHECK(reply.empty());
+        auth::client d("pencil", false);
+        CHECK_FALSE(d.start(auth::sha256_password, nonce, data, why));
+        auth::client k("pencil", false, key.public_pem());
+        REQUIRE(k.start(auth::caching_sha2_password, nonce, data, why));
+        REQUIRE(k.more(std::string(1, auth::sha2_full), reply, why) == auth::client::next::send);
+        CHECK(reply.size() == 256);
+    }
+    // Full, without TLS: the client asks for the key and sends the password under it.
+    {
+        auth::client c("pencil", false, {}, true);
         std::string data, reply;
         REQUIRE(c.start(auth::caching_sha2_password, nonce, data, why));
         auth::sha2_server s(nonce, false, &key);

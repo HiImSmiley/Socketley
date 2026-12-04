@@ -125,8 +125,10 @@ public:
         fail,   // `why` says it
     };
 
-    // `secure` for TLS or a Unix socket; `server_key` a public key in PEM known beforehand, or empty to ask for it.
-    client(std::string_view password, bool secure, std::string_view server_key = {});
+    // `secure` for TLS or a Unix socket; `server_key` a public key in PEM known beforehand; `ask_key` to take the one
+    // the server sends when none is known, which an attacker on a plain connection could replace (MySQL's
+    // get-server-public-key, off by default as there).
+    client(std::string_view password, bool secure, std::string_view server_key = {}, bool ask_key = false);
     ~client();
 
     // The answer for `plugin` and `nonce`, for the handshake response or an auth switch (client_ed25519 signs the
@@ -139,6 +141,7 @@ private:
     std::string m_password;
     bool m_secure;
     std::string m_key;
+    bool m_ask_key;
     std::string m_plugin;
     std::string m_nonce;
     bool m_asked_key = false;

@@ -344,8 +344,7 @@ std::string_view build_parse(arena& a, std::string_view name, std::string_view q
     socketley::bytes::store_be16(w, param_count);
     w += 2;
     if (!param_types.empty())
-        if (!param_types.empty())
-            std::memcpy(w, param_types.data(), param_types.size());
+        std::memcpy(w, param_types.data(), param_types.size());
     return {p, head_size + body};
 }
 

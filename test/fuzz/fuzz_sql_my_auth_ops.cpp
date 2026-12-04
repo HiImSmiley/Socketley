@@ -121,7 +121,7 @@ void exchange(std::string_view pw, bool secure, bool with_key, bool cached)
     if (pw.find('\0') != std::string_view::npos || pw.size() > 200)
         return;
     const std::string verifier = auth::sha2_verifier(pw);
-    auth::client c(pw, secure);
+    auth::client c(pw, secure, {}, true);
     auth::sha2_server s(nonce, secure, with_key ? &key() : nullptr);
     std::string data, reply, why;
     FUZZ_CHECK(c.start(auth::caching_sha2_password, nonce, data, why), "the client refused caching_sha2_password");
@@ -180,7 +180,7 @@ void client_raw(std::string_view pw, std::string_view data, bool secure)
     for (const std::string_view plugin :
          {auth::caching_sha2_password, auth::sha256_password, auth::native_password, auth::clear_password})
     {
-        auth::client c(pw, secure);
+        auth::client c(pw, secure, {}, true);
         std::string first, reply, why;
         if (!c.start(plugin, nonce, first, why))
         {

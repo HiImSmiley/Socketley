@@ -17,8 +17,8 @@ inline constexpr int max_scram_iterations = 100000;   // what a server may ask o
 bool parse_verifier(std::string_view text, socketley::sasl::scram_credential& out);
 std::string make_verifier(std::string_view password, int iterations = 4096);
 
-// The pooler as a server's SCRAM client.  The salted password's keys are kept per (password, salt, iterations) on this
-// thread, so a new server connection costs three HMACs rather than 4096 rounds; a changed password never meets an old
+// The pooler as a server's SCRAM client.  The salted password's keys are kept per (password, salt, iterations) in this
+// process, so a new server connection costs three HMACs rather than 4096 rounds; a changed password never meets an old
 // key.  `cbind` is the server certificate's tls-server-end-point hash for -PLUS, empty for none.
 class scram_client
 {

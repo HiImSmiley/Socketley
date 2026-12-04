@@ -120,6 +120,9 @@ std::string start_command(const slot_spec& s, uint64_t from)
         cmd += ", messages 'true'";
     if (s.binary)
         cmd += ", binary 'true'";
+    // A slot made with TWO_PHASE decodes a PREPARE only once pgoutput is asked for it too (protocol 3 and later).
+    if (s.two_phase && s.proto_version >= 3)
+        cmd += ", two_phase 'true'";
     return cmd + ")";
 }
 
