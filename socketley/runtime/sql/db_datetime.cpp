@@ -1983,7 +1983,7 @@ bool parse(std::string_view input, what w, const zone* tz, int64_t now_us, int32
         e = parse_error(r, cx, input, type_word(w));
         return false;
     }
-    const std::string quoted = "\"" + std::string(input) + "\"";
+    const auto quoted = [&] { return "\"" + std::string(input) + "\""; };
     if (w == what::time)
     {
         // tm2time, then AdjustTimeForTypmod.
@@ -2007,13 +2007,13 @@ bool parse(std::string_view input, what w, const zone* tz, int64_t now_us, int32
         // date_in: the Julian range, then the date's own.
         if (!valid_julian(tm.year, tm.mon))
         {
-            e = err("22008", "date out of range: " + quoted);
+            e = err("22008", "date out of range: " + quoted());
             return false;
         }
         const int64_t days = date2j(tm.year, tm.mon, tm.mday) - julian_epoch;
         if (days < min_date_days || days >= max_date_days - julian_epoch)
         {
-            e = err("22008", "date out of range: " + quoted);
+            e = err("22008", "date out of range: " + quoted());
             return false;
         }
         out = days;
@@ -2021,7 +2021,7 @@ bool parse(std::string_view input, what w, const zone* tz, int64_t now_us, int32
     }
     // tm2timestamp: the Julian range, the local time, the zone for timestamptz, the timestamp range.
     const auto out_of_range = [&] {
-        e = err("22008", "timestamp out of range: " + quoted);
+        e = err("22008", "timestamp out of range: " + quoted());
         return false;
     };
     if (!valid_julian(tm.year, tm.mon))

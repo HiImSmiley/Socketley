@@ -171,13 +171,13 @@ std::string_view strip(std::string_view s)
 // int2in, int4in, int8in as of Postgres 16: a sign, decimal digits with single underscores, or 0x, 0o, 0b.
 bool parse_int(std::string_view in, type_oid t, int64_t& out, db_error& e)
 {
-    const std::string q = "\"" + std::string(in) + "\"";
+    const auto q = [&] { return "\"" + std::string(in) + "\""; };
     const auto syntax = [&] {
-        e = err("22P02", std::string("invalid input syntax for type ") + int_name(t) + ": " + q);
+        e = err("22P02", std::string("invalid input syntax for type ") + int_name(t) + ": " + q());
         return false;
     };
     const auto range = [&] {
-        e = err("22003", "value " + q + " is out of range for type " + int_name(t));
+        e = err("22003", "value " + q() + " is out of range for type " + int_name(t));
         return false;
     };
     std::string_view s = strip(in);
@@ -228,20 +228,31 @@ bool parse_float(std::string_view in, bool single, double& out, db_error& e)
 {
     // float8in and float4in: strtod's syntax (hex floats and inf among it), no underscores; out of range only where
     // the value overflows or underflows to zero, denormals taken.
-    const std::string q = "\"" + std::string(in) + "\"";
+    const auto q = [&] { return "\"" + std::string(in) + "\""; };
     const char* tname = single ? "real" : "double precision";
-    const std::string s(strip(in));
+    const std::string_view sv = strip(in);
+    // strtod reads a terminated string: a short value's from the stack, a long one's from the heap.
+    char small[64];
+    std::string big;
+    const char* s = small;
+    if (sv.size() < sizeof small)
+    {
+        std::memcpy(small, sv.data(), sv.size());
+        small[sv.size()] = '\0';
+    }
+    else
+        s = (big = sv).c_str();
     char* end = nullptr;
     errno = 0;
-    const double v = single ? static_cast<double>(std::strtof(s.c_str(), &end)) : std::strtod(s.c_str(), &end);
-    if (s.empty() || end != s.c_str() + s.size())
+    const double v = single ? static_cast<double>(std::strtof(s, &end)) : std::strtod(s, &end);
+    if (sv.empty() || end != s + sv.size())
     {
-        e = err("22P02", std::string("invalid input syntax for type ") + tname + ": " + q);
+        e = err("22P02", std::string("invalid input syntax for type ") + tname + ": " + q());
         return false;
     }
     if (errno == ERANGE && (v == 0 || std::isinf(v)))
     {
-        e = err("22003", q + " is out of range for type " + tname);
+        e = err("22003", q() + " is out of range for type " + tname);
         return false;
     }
     out = v;
@@ -1023,13 +1034,13 @@ std::string money_text(int64_t v)
 // on the third, and a closing parenthesis, sign, $ or blanks after.
 bool money_from_text(std::string_view text, int64_t& out, db_error& e)
 {
-    const std::string q = "\"" + std::string(text) + "\"";
+    const auto q = [&] { return "\"" + std::string(text) + "\""; };
     const auto bad = [&] {
-        e = err("22P02", "invalid input syntax for type money: " + q);
+        e = err("22P02", "invalid input syntax for type money: " + q());
         return false;
     };
     const auto range = [&] {
-        e = err("22003", "value " + q + " is out of range for type money");
+        e = err("22003", "value " + q() + " is out of range for type money");
         return false;
     };
     size_t i = 0;
@@ -2032,9 +2043,9 @@ bool array_from_text(type_ref t, std::string_view text, arena& a, datum& out, db
 {
     const type_info* info = type_of(t.oid);
     const type_oid elem = info->element;
-    const std::string q = "\"" + std::string(text) + "\"";
+    const auto q = [&] { return "\"" + std::string(text) + "\""; };
     const auto bad = [&](const char* detail) {
-        e = err("22P02", "malformed array literal: " + q);
+        e = err("22P02", "malformed array literal: " + q());
         e.message += std::string("\n") + detail;
         return false;
     };
