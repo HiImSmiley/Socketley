@@ -411,6 +411,9 @@ public:
     static void put_role(const role_desc& d, std::vector<catalog_change>& out);
     static void drop_role(const role_desc& d, std::vector<catalog_change>& out);
     static void put_database(const database_desc& d, std::vector<catalog_change>& out);
+    // Database `db`'s relations stored before row format 8 given a row type of the database's own, and the columns
+    // and domains of that type moved with them: their 0x80000000 + 2 * id is the same in every database of the process.
+    static void own_row_types(const catalog_view& v, oid db, std::vector<catalog_change>& out);
     static void drop_database(oid id, std::vector<catalog_change>& out);
     // ANALYZE's figures of a relation; rows < 0 deletes them.
     static void put_statistics(oid relation, const table_stats& d, std::vector<catalog_change>& out);

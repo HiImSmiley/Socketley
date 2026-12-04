@@ -816,6 +816,22 @@ void run_due_analyses(db_engine& e)
     }
 }
 
+void own_row_types(db_engine& e, oid db)
+{
+    const auto v = e.catalog_now();
+    std::vector<catalog_change> ch;
+    if (v)
+        catalog::own_row_types(*v, db, ch);
+    if (ch.empty())
+        return;
+    const std::string dir = e.options().dir;
+    e.write_catalog(std::move(ch), [dir](db_error err) {
+        if (!err.sqlstate.empty())
+            LOG_WARN(("sql: the row types of the database at " + dir + " stay shared with other databases: " +
+                      err.message).c_str());
+    });
+}
+
 void drop_leftover_temp_schemas(db_engine& e)
 {
     std::vector<std::string> names;

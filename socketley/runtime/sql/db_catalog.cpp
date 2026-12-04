@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <map>
+#include <set>
 
 #include "db_keys.h"
 #include "db_txn.h"
@@ -819,6 +821,55 @@ void register_domain(const domain_desc& d)
 }
 
 oid row_type_of(const relation_desc& r) { return r.row_type ? r.row_type : 0x80000000u + 2 * r.id; }
+
+void catalog::own_row_types(const catalog_view& v, oid db, std::vector<catalog_change>& out)
+{
+    std::map<oid, oid> moved;   // a legacy row type and its array to the new ones
+    std::set<oid> taken;
+    uint32_t slot = 1;
+    for (const auto& r : v.relations())
+    {
+        if (r->row_type || !has_row_type(*r))
+            continue;
+        while (slot <= 65535 && (v.by_row_type(row_type_in(db, slot)) || taken.count(row_type_in(db, slot))))
+            ++slot;
+        if (slot > 65535)
+            return;
+        const oid now = row_type_in(db, slot);
+        taken.insert(now);
+        moved[row_type_of(*r)] = now;
+        moved[row_array_of(*r)] = now + 1;
+    }
+    if (moved.empty())
+        return;
+    const auto move = [&](type_ref& t) {
+        const auto it = moved.find(t.oid);
+        if (it == moved.end())
+            return false;
+        t.oid = it->second;
+        return true;
+    };
+    for (const auto& r : v.relations())
+    {
+        relation_desc d = *r;
+        bool changed = false;
+        if (!d.row_type && has_row_type(d))
+        {
+            d.row_type = moved[row_type_of(d)];
+            changed = true;
+        }
+        for (column_desc& c : d.columns)
+            changed |= move(c.type);
+        if (changed)
+            put_relation(d, out);
+    }
+    for (const domain_desc& dd : v.domains())
+    {
+        domain_desc d = dd;
+        if (move(d.base))
+            put_domain(d, out);
+    }
+}
 
 bool has_row_type(const relation_desc& r)
 {

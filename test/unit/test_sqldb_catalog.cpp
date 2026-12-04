@@ -257,3 +257,57 @@ TEST_CASE("a catalog row that does not decode is an error, not a guess")
         st = cat.view_at(at, v, [] {});
     CHECK(st == db::step::error);
 }
+
+TEST_CASE("relations stored before row format 8 get a row type of their database's own, and what uses it moves along")
+{
+    fixture f;
+    db::catalog cat(*f.s);
+    std::vector<db::catalog_change> ch;
+    db::catalog::initial(ch);
+    db::relation_desc old = users_table(cat);   // row_type 0: 0x80000000 + 2 * id in every database
+    db::relation_desc fresh = users_table(cat);
+    fresh.name = "fresh";
+    fresh.row_type = db::row_type_in(7, 1);
+    db::relation_desc holder = users_table(cat);
+    holder.name = "holder";
+    holder.row_type = db::row_type_in(7, 2);
+    holder.columns[1].type = {db::row_type_of(old), -1};
+    holder.columns.push_back(holder.columns[1]);
+    holder.columns.back().name = "many";
+    holder.columns.back().attnum = 4;
+    holder.columns.back().type = {db::row_array_of(old), -1};
+    db::domain_desc d;
+    d.id = cat.new_oid();
+    d.array_id = cat.new_oid();
+    d.name = "old_row";
+    d.owner = "app";
+    d.base = {db::row_type_of(old), -1};
+    for (const auto* r : {&old, &fresh, &holder})
+        db::catalog::put_relation(*r, ch);
+    db::catalog::put_domain(d, ch);
+    f.write(ch);
+    const auto v1 = f.view(cat);
+    const db::oid legacy = db::row_type_of(*v1->relation(old.id));
+    CHECK(legacy == 0x80000000u + 2 * old.id);
+
+    std::vector<db::catalog_change> moved;
+    db::catalog::own_row_types(*v1, 7, moved);
+    f.write(moved);
+    const auto v2 = f.view(cat);
+    const db::relation_desc& o = *v2->relation(old.id);
+    // Slots 1 and 2 are the database's already: the first free one.
+    CHECK(o.row_type == db::row_type_in(7, 3));
+    CHECK(v2->by_row_type(o.row_type) == &o);
+    CHECK(!v2->by_row_type(legacy));
+    CHECK(v2->relation(fresh.id)->row_type == db::row_type_in(7, 1));
+    const db::relation_desc& h = *v2->relation(holder.id);
+    CHECK(h.columns[1].type.oid == o.row_type);
+    CHECK(h.columns[3].type.oid == o.row_type + 1);
+    CHECK(h.columns[0].type.oid == db::types::int8);
+    CHECK(v2->domain(d.id)->base.oid == o.row_type);
+
+    // Once moved, nothing is left to move.
+    std::vector<db::catalog_change> again;
+    db::catalog::own_row_types(*v2, 7, again);
+    CHECK(again.empty());
+}

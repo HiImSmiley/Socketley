@@ -26,6 +26,8 @@ namespace socketley::sql::db
 void drop_temp_schemas(db_engine& e, std::vector<std::string> names);
 // Those left by the sessions of an earlier run (a crash, a kill), once the catalog is read.
 void drop_leftover_temp_schemas(db_engine& e);
+// The catalog's legacy row types made the database's own (catalog::own_row_types), written once at open.
+void own_row_types(db_engine& e, oid db);
 // ANALYZE of the tables db_engine::due_analyses names, each by a session of the engine's own.
 void run_due_analyses(db_engine& e);
 

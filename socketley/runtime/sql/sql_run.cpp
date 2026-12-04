@@ -710,6 +710,8 @@ std::shared_ptr<db::db_engine> sql_run::open_database(const db::database_desc& d
         e->close();
         return nullptr;
     }
+    if (!e->mirror())
+        e->when_ready([p = e.get(), id = d.id] { db::own_row_types(*p, id); });
     m_dbs[d.name] = e;
     m_dropped[d.name] = dropped;
     return e;
