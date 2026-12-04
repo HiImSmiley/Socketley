@@ -366,6 +366,7 @@ fuzz_corpus_of() {
         fuzz_sql_pg_auth_ops) corpus=sqlpgauth ;;
         fuzz_sql_pg_server_ops) corpus=sqlpgserver ;;
         fuzz_sqldb_page_ops) corpus=sqldbpage ;;
+        fuzz_sqldb_regex_ops) corpus=sqldb_regex ;;
         fuzz_sqldb_wal_ops)  corpus=sqldbwal ;;
         fuzz_sqldb_copy_ops) corpus=sqldb_copy ;;
         fuzz_sqldb_expr_ops) corpus=sqldb_expr ;;

@@ -10,38 +10,23 @@
 #include <vector>
 
 #include "db_datetime.h"
+#include "db_regex.h"
 #include "../../shared/json/json_doc.h"
 #include "db_txn.h"
 #include "db_types.h"
-
-namespace socketley
-{
-class regex;
-}
 
 namespace socketley::sql::db::fn
 {
 
 inline db_error err(std::string state, std::string msg) { return db_error{std::move(state), std::move(msg)}; }
 
-// A pattern the regex engine refused, in the words of Postgres' regerror where it has them.
-inline db_error regex_error(const std::string& why)
-{
-    static const std::pair<const char*, const char*> words[] = {
-        {"missing closing )", "parentheses () not balanced"}, {"unexpected )", "parentheses () not balanced"},
-        {"missing closing ]", "brackets [] not balanced"}, {"invalid repeat count", "invalid repetition count(s)"},
-        {"missing argument to repetition operator", "quantifier operand invalid"},
-        {"bad repetition operator", "quantifier operand invalid"}, {"invalid escape sequence", "invalid escape \\ sequence"},
-        {"invalid character class range", "invalid character range"}};
-    // The engine runs in time linear in the string, which a back reference cannot (plan 6.3: util/regex).
-    for (size_t i = why.find("invalid escape sequence"); i != std::string::npos && i + 1 < why.size(); ++i)
-        if (why[i] == '\\' && why[i + 1] >= '1' && why[i + 1] <= '9')
-            return err("0A000", "back references in regular expressions are not supported");
-    for (const auto& [from, to] : words)
-        if (why.find(from) != std::string::npos)
-            return err("2201B", std::string("invalid regular expression: ") + to);
-    return err("2201B", "invalid regular expression: " + why);
-}
+// RE_compile_and_cache: the pattern compiled, from the last 32 kept as Postgres keeps them; 2201B for one refused.
+bool re_compile(std::string_view pattern, const are::flags& f, std::shared_ptr<const are::program>& out, db_error& e);
+// RE_execute from byte `from`: `found` and the groups' byte offsets (`most` as are::exec); false with 57014 past the
+// statement's deadline or 2201B for a match too complex to finish.
+bool re_exec(const are::program& p, std::string_view s, size_t from, std::vector<int>& groups, int most,
+             const are::limits& lim, bool& found, db_error& e);
+inline are::limits re_limits(const eval_context& cx) { return {cx.deadline_us, cx.now_us}; }
 
 using A = std::span<const datum>;
 using N = std::span<const bool>;
@@ -99,8 +84,8 @@ bool json_populate_fields(const json::jvalue& obj, std::optional<std::string_vie
                           record_value& out, db_error& e);
 // jsonpath's like_regex (jspConvertRegexFlags): ARE syntax with its flags -- i, s for a dot that takes a newline,
 // m for ^ and $ at lines, q for a literal pattern.
-bool compile_like_regex(std::string_view pattern, bool fold, bool dot_nl, bool line_anchors, bool quote, regex& re,
-                        db_error& e);
+bool compile_like_regex(std::string_view pattern, bool fold, bool dot_nl, bool line_anchors, bool quote,
+                        std::shared_ptr<const are::program>& re, db_error& e);
 // regexp_matches: each match's groups as a text[] (the whole match where there are none), all of them with 'g'.
 bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
                          std::vector<datum>& out, db_error& e);

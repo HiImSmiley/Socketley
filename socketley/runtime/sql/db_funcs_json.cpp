@@ -1710,6 +1710,8 @@ ROW_FN(path_row_fn)
     opt.use_tz = TZ;
     opt.tz = &session_zone(cx);
     opt.now_us = cx.xact_ts;
+    opt.deadline_us = cx.deadline_us;
+    opt.clock = cx.now_us;
     if (cx.host)
     {
         session_host* h = cx.host;

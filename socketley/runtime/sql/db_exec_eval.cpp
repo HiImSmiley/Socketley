@@ -2,6 +2,7 @@
 // of the mask on top of the stack (plan sqldb_P61 8.7.3).
 #include <algorithm>
 #include <array>
+#include <chrono>
 
 #include "db_datetime.h"
 #include "db_exec_internal.h"
@@ -1437,6 +1438,13 @@ bool fold_constant(program& p, const zone* tz, db_error* err)
     e.cx.tz = tz;
     e.cx.xact_ts = 0;
     e.cx.session = 0;
+    // A constant that computes longer than this is left to the run, where statement_timeout bounds it.
+    static const std::function<uint64_t()> clock = [] {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    e.cx.now_us = &clock;
+    e.cx.deadline_us = clock() + 100000;
     exec::evaluator ev;
     datum d{};
     bool n = false;

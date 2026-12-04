@@ -1408,6 +1408,7 @@ project "test_sqldb_funcs"
         "socketley/shared/util/base64.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -1648,6 +1649,7 @@ project "test_sqldb_exec"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -1733,6 +1735,7 @@ project "test_sqldb_session"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -1824,6 +1827,7 @@ project "test_sqldb_plan"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -1907,6 +1911,7 @@ project "test_sqldb_rewrite"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -1991,6 +1996,7 @@ project "test_sqldb_stats"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -2075,6 +2081,7 @@ project "test_sqldb_ddl"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -4841,6 +4848,7 @@ project "fuzz_sqldb_expr_ops"
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_funcs_json.cpp",
         "socketley/runtime/sql/db_jsonpath.cpp",
+        "socketley/runtime/sql/db_regex.cpp",
         "socketley/runtime/sql/db_funcs_array.cpp",
         "socketley/runtime/sql/db_funcs_time.cpp",
         "socketley/runtime/sql/db_funcs_catalog.cpp",
@@ -4990,6 +4998,23 @@ project "fuzz_sqldb_page_ops"
         "test/fuzz/fuzz_common.h",
         "socketley/runtime/sql/db_pages.cpp",
         "socketley/shared/util/crc.cpp"
+    }
+
+    fuzz_target_settings()
+
+project "fuzz_sqldb_regex_ops"
+    kind "ConsoleApp"
+    language "C++"
+    cppdialect "C++latest"
+
+    includedirs { "socketley", "test/fuzz" }
+
+    files {
+        "test/fuzz/fuzz_sqldb_regex_ops.cpp",
+        "test/fuzz/fuzz_replay_main.cpp",
+        "test/fuzz/fuzz_common.h",
+        "socketley/runtime/sql/db_regex.cpp",
+        "socketley/shared/util/regex.cpp"
     }
 
     fuzz_target_settings()

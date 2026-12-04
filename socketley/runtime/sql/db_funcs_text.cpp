@@ -12,7 +12,6 @@
 #include "../../shared/sql/sql_keywords.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/crc.h"
-#include "../../shared/util/regex.h"
 #include "../../shared/util/unicode.h"
 #include "db_funcs_registry.h"
 
@@ -615,119 +614,93 @@ ROW_FN(overlay_fn)
 
 // ── the regexp family ───────────────────────────────────────────────────────
 
-// parse_re_flags: g, i/c, the newline modes n (m), p, w and s, x for expanded syntax, q for a literal pattern.
+// parse_re_flags: g, and regcomp's flags from REG_ADVANCED on -- b, e and q for the syntax, i and c, the newline
+// modes n (m), p, w and s, x and t for expanded syntax.
 struct re_flags
 {
-    bool global = false, fold = false, expanded = false, quote = false;
-    bool dot_nl = true, line_anchors = false;
+    are::flags cf;
+    bool global = false;
 };
 
 bool read_flags(std::string_view f, re_flags& out, db_error& e)
 {
-    for (const char c : f)
-        switch (c)
+    are::flags& c = out.cf;
+    for (size_t i = 0; i < f.size(); ++i)
+        switch (f[i])
         {
         case 'g': out.global = true; break;
-        case 'i': out.fold = true; break;
-        case 'c': out.fold = false; break;
-        case 'n':
-        case 'm': out.dot_nl = false, out.line_anchors = true; break;
-        case 'p': out.dot_nl = false, out.line_anchors = false; break;
-        case 'w': out.dot_nl = true, out.line_anchors = true; break;
-        case 's': out.dot_nl = true, out.line_anchors = false; break;
-        case 'x': out.expanded = true; break;
-        case 't': out.expanded = false; break;
-        case 'q': out.quote = true; break;
-        case 'b': case 'e': break;
+        case 'b': c.advanced = c.extended = c.quote = false; break;
+        case 'c': c.icase = false; break;
+        case 'e':
+            c.extended = true;
+            c.advanced = c.quote = false;
+            break;
+        case 'i': c.icase = true; break;
+        case 'm':
+        case 'n': c.nlstop = c.nlanch = true; break;
+        case 'p':
+            c.nlstop = true;
+            c.nlanch = false;
+            break;
+        case 'q':
+            c.quote = true;
+            c.advanced = c.extended = false;
+            break;
+        case 's': c.nlstop = c.nlanch = false; break;
+        case 't': c.expanded = false; break;
+        case 'w':
+            c.nlstop = false;
+            c.nlanch = true;
+            break;
+        case 'x': c.expanded = true; break;
         default:
-            e = err("22023", std::string("invalid regular expression option: \"") + c + "\"");
+            e = err("22023", "invalid regular expression option: \"" +
+                                 std::string(f.substr(i, std::min<size_t>(char_len(static_cast<unsigned char>(f[i])),
+                                                                          f.size() - i))) + "\"");
             return false;
         }
     return true;
 }
 
-// The pattern as the engine reads it: quoted whole for q, without blanks and #-comments outside brackets for x,
-// the newline mode as inline flags.
-std::string effective_pattern(std::string_view pat, const re_flags& fl)
+using program_ptr = std::shared_ptr<const are::program>;
+
+bool compile(std::string_view pat, const re_flags& fl, program_ptr& re, db_error& e, bool nosub = false)
 {
-    std::string p;
-    if (fl.quote)
-    {
-        for (const char c : pat)
-        {
-            if (std::strchr("\\.^$|?*+()[]{}", c))
-                p += '\\';
-            p += c;
-        }
-    }
-    else if (fl.expanded)
-    {
-        bool in_class = false;
-        for (size_t i = 0; i < pat.size(); ++i)
-        {
-            const char c = pat[i];
-            if (c == '\\' && i + 1 < pat.size())
-            {
-                p += c;
-                p += pat[++i];
-                continue;
-            }
-            if (in_class)
-            {
-                p += c;
-                in_class = c != ']';
-                continue;
-            }
-            if (c == '[')
-                in_class = true;
-            else if (std::isspace(static_cast<unsigned char>(c)))
-                continue;
-            else if (c == '#')
-            {
-                while (i < pat.size() && pat[i] != '\n')
-                    ++i;
-                continue;
-            }
-            p += c;
-        }
-    }
-    else
-        p.assign(pat);
-    if (!fl.dot_nl || fl.line_anchors)
-        p = std::string("(?") + (fl.line_anchors ? "m" : "") + (fl.dot_nl ? "" : "-s") + ")" + p;
-    return p;
+    are::flags f = fl.cf;
+    f.nosub = nosub;
+    return re_compile(pat, f, re, e);
 }
 
-bool compile(std::string_view pat, const re_flags& fl, regex& re, db_error& e)
+// setup_regexp_matches' loop: every match of `re` in `s` from byte `from` on (one without `global`), each as its
+// groups' byte offsets in `s`; an anchor reads the whole of `s`.  An empty match moves the next search on by one
+// character.
+bool all_matches(eval_context& cx, const are::program& re, std::string_view s, bool global,
+                 std::vector<std::vector<int>>& out, db_error& e, size_t from = 0, int most = -1)
 {
-    std::string why;
-    if (!re.compile(effective_pattern(pat, fl), why, regex::syntax::re2, true, fl.fold))
-    {
-        e = regex_error(why);
-        return false;
-    }
-    return true;
-}
-
-// Every match of `re` in `s` from byte `from` on, each as its groups' byte offsets in `s`; an anchor reads the whole
-// of `s`, so ^ matches at its start only.
-std::vector<std::vector<int>> all_matches(const regex& re, std::string_view s, bool global, size_t from = 0)
-{
-    std::vector<std::vector<int>> out;
+    out.clear();
     size_t at = from;
     while (at <= s.size())
     {
         std::vector<int> g;
-        if (!re.matches_from(s, at, g, re.group_count()))
+        bool found = false;
+        if (!re_exec(re, s, at, g, most, re_limits(cx), found, e))
+            return false;
+        if (!found)
             break;
         const size_t end = static_cast<size_t>(g[1]);
+        const bool empty = g[0] == g[1];
         out.push_back(std::move(g));
         if (!global)
             break;
-        // An empty match moves on by one character.
-        at = end > static_cast<size_t>(out.back()[0]) ? end : end + (end < s.size() ? char_len(static_cast<unsigned char>(s[end])) : 1);
+        at = end;
+        if (empty)
+        {
+            if (at >= s.size())
+                break;
+            at += char_len(static_cast<unsigned char>(s[at]));
+        }
     }
-    return out;
+    return true;
 }
 
 ROW_FN(regexp_replace_fn)
@@ -743,13 +716,14 @@ ROW_FN(regexp_replace_fn)
                      "explicitly.";
         return false;
     }
-    regex re;
-    if (!compile(sv(a[1]), fl, re, e))
-        return false;
+    program_ptr re;
+    std::vector<std::vector<int>> m;
     const std::string_view s = sv(a[0]), rep = sv(a[2]);
+    if (!compile(sv(a[1]), fl, re, e) || !all_matches(cx, *re, s, fl.global, m, e))
+        return false;
     std::string out;
     size_t last = 0;
-    for (const auto& g : all_matches(re, s, fl.global))
+    for (const auto& g : m)
     {
         out.append(s.substr(last, static_cast<size_t>(g[0]) - last));
         for (size_t i = 0; i < rep.size(); ++i)
@@ -828,12 +802,13 @@ ROW_FN(regexp_match_fn)
     if (fl.global)
     {
         e = err("22023", "regexp_match() does not support the \"global\" option");
+        e.hint = "Use the regexp_matches function instead.";
         return false;
     }
-    regex re;
-    if (!compile(sv(a[1]), fl, re, e))
+    program_ptr re;
+    std::vector<std::vector<int>> m;
+    if (!compile(sv(a[1]), fl, re, e) || !all_matches(cx, *re, sv(a[0]), false, m, e))
         return false;
-    const auto m = all_matches(re, sv(a[0]), false);
     if (m.empty())
         return on = true, true;
     o = make_text_array(cx, groups_of(sv(a[0]), m[0]));
@@ -851,13 +826,14 @@ ROW_FN(regexp_split_fn)
         e = err("22023", "regexp_split_to_array() does not support the \"global\" option");
         return false;
     }
-    regex re;
-    if (!compile(sv(a[1]), fl, re, e))
-        return false;
+    program_ptr re;
+    std::vector<std::vector<int>> m;
     const std::string_view s = sv(a[0]);
+    if (!compile(sv(a[1]), fl, re, e, true) || !all_matches(cx, *re, s, true, m, e, 0, 1))
+        return false;
     std::vector<std::optional<std::string>> parts;
     size_t last = 0, prev_end = 0;
-    for (const auto& g : all_matches(re, s, true))
+    for (const auto& g : m)
     {
         // A match splits only where it starts inside the string and ends past the last one, as Postgres'
         // ignore_degenerate keeps it.
@@ -885,20 +861,23 @@ ROW_FN(regexp_like_fn)
         e = err("22023", "regexp_like() does not support the \"global\" option");
         return false;
     }
-    regex re;
-    if (!compile(sv(a[1]), fl, re, e))
+    program_ptr re;
+    std::vector<int> g;
+    bool found = false;
+    if (!compile(sv(a[1]), fl, re, e, true) || !re_exec(*re, sv(a[0]), 0, g, 0, re_limits(cx), found, e))
         return false;
-    o.b = re.matches(sv(a[0]));
+    o.b = found;
     return true;
 }
 
 ROW_FN(regexp_count_fn)
 {
     UNUSED_ROW;
-    regex re;
-    if (!compile(sv(a[1]), re_flags{}, re, e))
+    program_ptr re;
+    std::vector<std::vector<int>> m;
+    if (!compile(sv(a[1]), re_flags{}, re, e, true) || !all_matches(cx, *re, sv(a[0]), true, m, e, 0, 1))
         return false;
-    o.i32 = static_cast<int32_t>(all_matches(re, sv(a[0]), true).size());
+    o.i32 = static_cast<int32_t>(m.size());
     return true;
 }
 
@@ -914,9 +893,8 @@ bool positive(const char* what, int64_t v, int64_t floor, db_error& e)
 
 // The matches of the pattern from character `start` on, groups at byte offsets of the whole string.
 bool matches_from(eval_context& cx, A a, size_t pat, int64_t start, std::string_view flags, const char* fn,
-                  std::vector<std::vector<int>>& out, regex& re, db_error& e)
+                  std::vector<std::vector<int>>& out, program_ptr& re, db_error& e, bool nosub = false)
 {
-    (void)cx;
     re_flags fl;
     if (!read_flags(flags, fl, e))
         return false;
@@ -925,14 +903,13 @@ bool matches_from(eval_context& cx, A a, size_t pat, int64_t start, std::string_
         e = err("22023", std::string(fn) + " does not support the \"global\" option");
         return false;
     }
-    if (!compile(sv(a[pat]), fl, re, e))
+    if (!compile(sv(a[pat]), fl, re, e, nosub))
         return false;
     // A start past the text's end finds nothing, at its end an empty match still can.
     const std::string_view s = sv(a[0]);
     if (static_cast<size_t>(start - 1) > chars(s))
         return out.clear(), true;
-    out = all_matches(re, s, true, offset_of(s, start - 1));
-    return true;
+    return all_matches(cx, *re, s, true, out, e, offset_of(s, start - 1), nosub ? 1 : -1);
 }
 
 ROW_FN(regexp_count_long_fn)
@@ -942,8 +919,8 @@ ROW_FN(regexp_count_long_fn)
     if (!positive("start", start, 1, e))
         return false;
     std::vector<std::vector<int>> m;
-    regex re;
-    if (!matches_from(cx, a, 1, start, a.size() > 3 ? sv(a[3]) : "", "regexp_count()", m, re, e))
+    program_ptr re;
+    if (!matches_from(cx, a, 1, start, a.size() > 3 ? sv(a[3]) : "", "regexp_count()", m, re, e, true))
         return false;
     o.i32 = static_cast<int32_t>(m.size());
     return true;
@@ -967,12 +944,12 @@ ROW_FN(regexp_instr_fn)
     if (!positive("subexpr", sub, 0, e))
         return false;
     std::vector<std::vector<int>> m;
-    regex re;
+    program_ptr re;
     if (!matches_from(cx, a, 1, start, a.size() > 5 ? sv(a[5]) : "", "regexp_instr()", m, re, e))
         return false;
     o.i32 = 0;
     // Without groups the whole match is the one subexpression, as setup_regexp_matches keeps it.
-    const int groups = re.group_count() - 1;
+    const int groups = static_cast<int>(are::group_count(*re));
     if (static_cast<size_t>(nth) > m.size() || sub > std::max(groups, 1))
         return true;
     if (groups == 0)
@@ -994,11 +971,11 @@ ROW_FN(regexp_substr_fn)
     if (!positive("start", start, 1, e) || !positive("n", nth, 1, e) || !positive("subexpr", sub, 0, e))
         return false;
     std::vector<std::vector<int>> m;
-    regex re;
+    program_ptr re;
     if (!matches_from(cx, a, 1, start, a.size() > 4 ? sv(a[4]) : "", "regexp_substr()", m, re, e))
         return false;
     // Without groups the whole match is the one subexpression, as setup_regexp_matches keeps it.
-    const int groups = re.group_count() - 1;
+    const int groups = static_cast<int>(are::group_count(*re));
     if (static_cast<size_t>(nth) > m.size() || sub > std::max(groups, 1))
         return on = true, true;
     if (groups == 0)
@@ -1024,15 +1001,16 @@ ROW_FN(regexp_replace_long_fn)
     int64_t nth = a.size() > 4 ? a[4].i32 : (fl.global ? 0 : 1);
     if (!positive("n", nth, 0, e))
         return false;
-    regex re;
-    if (!compile(sv(a[1]), fl, re, e))
-        return false;
+    program_ptr re;
+    std::vector<std::vector<int>> m;
     const std::string_view s = sv(a[0]), rep = sv(a[2]);
     const size_t from = offset_of(s, start - 1);
+    if (!compile(sv(a[1]), fl, re, e) || !all_matches(cx, *re, s, true, m, e, from))
+        return false;
     std::string out(s.substr(0, from));
     size_t last = from;
     int64_t k = 0;
-    for (const auto& g : all_matches(re, s, true, from))
+    for (const auto& g : m)
     {
         ++k;
         if (nth != 0 && k != nth)
@@ -1349,15 +1327,72 @@ ROW_FN(unistr_fn)
 
 }   // namespace
 
-bool compile_like_regex(std::string_view pattern, bool fold, bool dot_nl, bool line_anchors, bool quote, regex& re,
-                        db_error& e)
+bool compile_like_regex(std::string_view pattern, bool fold, bool dot_nl, bool line_anchors, bool quote,
+                        std::shared_ptr<const are::program>& re, db_error& e)
 {
-    re_flags fl;
-    fl.fold = fold;
-    fl.quote = quote;
-    fl.dot_nl = dot_nl || quote;
-    fl.line_anchors = line_anchors && !quote;
-    return compile(pattern, fl, re, e);
+    are::flags f;
+    f.icase = fold;
+    f.nosub = true;
+    if (quote)
+    {
+        f.quote = true;
+        f.advanced = f.extended = false;
+    }
+    else
+    {
+        f.nlstop = !dot_nl;
+        f.nlanch = line_anchors;
+    }
+    return re_compile(pattern, f, re, e);
+}
+
+bool re_compile(std::string_view pattern, const are::flags& f, std::shared_ptr<const are::program>& out, db_error& e)
+{
+    // RE_compile_and_cache's 32 most recent, the latest first.
+    struct entry
+    {
+        std::string pattern;
+        are::flags f;
+        std::shared_ptr<const are::program> p;
+    };
+    thread_local std::vector<entry> cache;
+    const auto same = [&](const are::flags& x)
+    {
+        return x.advanced == f.advanced && x.extended == f.extended && x.icase == f.icase && x.nlstop == f.nlstop &&
+               x.nlanch == f.nlanch && x.expanded == f.expanded && x.quote == f.quote && x.nosub == f.nosub;
+    };
+    for (size_t i = 0; i < cache.size(); ++i)
+        if (cache[i].pattern == pattern && same(cache[i].f))
+        {
+            std::rotate(cache.begin(), cache.begin() + static_cast<std::ptrdiff_t>(i),
+                        cache.begin() + static_cast<std::ptrdiff_t>(i) + 1);
+            out = cache.front().p;
+            return true;
+        }
+    std::string why;
+    if (!are::compile(pattern, f, out, why))
+    {
+        e = err("2201B", "invalid regular expression: " + why);
+        return false;
+    }
+    if (cache.size() >= 32)
+        cache.pop_back();
+    cache.insert(cache.begin(), entry{std::string(pattern), f, out});
+    return true;
+}
+
+bool re_exec(const are::program& p, std::string_view s, size_t from, std::vector<int>& groups, int most,
+             const are::limits& lim, bool& found, db_error& e)
+{
+    switch (are::exec(p, s, from, groups, most, lim))
+    {
+    case are::status::match: found = true; return true;
+    case are::status::no_match: found = false; return true;
+    case are::status::timed_out: e = err("57014", "canceling statement due to statement timeout"); return false;
+    case are::status::too_complex: break;
+    }
+    e = err("2201B", "regular expression failed: regular expression is too complex");
+    return false;
 }
 
 bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view pattern, std::string_view flags,
@@ -1366,10 +1401,11 @@ bool regexp_matches_rows(eval_context& cx, std::string_view s, std::string_view 
     re_flags fl;
     if (!read_flags(flags, fl, e))
         return false;
-    regex re;
-    if (!compile(pattern, fl, re, e))
+    program_ptr re;
+    std::vector<std::vector<int>> m;
+    if (!compile(pattern, fl, re, e) || !all_matches(cx, *re, s, fl.global, m, e))
         return false;
-    for (const auto& g : all_matches(re, s, fl.global))
+    for (const auto& g : m)
         out.push_back(make_text_array(cx, groups_of(s, g)));
     return true;
 }

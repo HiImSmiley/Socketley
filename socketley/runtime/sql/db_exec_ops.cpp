@@ -3926,6 +3926,8 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             o.use_tz = f.ends_with("_tz");
             o.tz = e.cx.tz;
             o.now_us = e.cx.xact_ts;
+            o.deadline_us = e.cx.deadline_us;
+            o.clock = e.cx.now_us;
             if (e.cx.host)
             {
                 session_host* h = e.cx.host;

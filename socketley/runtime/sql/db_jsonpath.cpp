@@ -12,7 +12,6 @@
 #include <strings.h>
 
 #include "../../shared/json/json_escape.h"
-#include "../../shared/util/regex.h"
 #include "db_datetime.h"
 #include "db_funcs_registry.h"
 #include "db_json.h"
@@ -929,7 +928,7 @@ private:
     {
         if (!(n.flags & re_quote) && (n.flags & re_wspace))
             throw parse_failure{err("0A000", "XQuery \"x\" flag (expanded regular expressions) is not implemented")};
-        regex re;
+        std::shared_ptr<const are::program> re;
         db_error e;
         if (!fn::compile_like_regex(n.s, (n.flags & re_icase) != 0, (n.flags & re_dotall) != 0,
                                     (n.flags & re_mline) != 0, (n.flags & re_quote) != 0, re, e))
@@ -2290,17 +2289,17 @@ private:
         {
             if (l.k != item::kind::string)
                 return tri::unknown;
-            auto it = m_regexes.find(pred);
-            if (it == m_regexes.end())
-            {
-                auto re = std::make_unique<regex>();
-                db_error e;
-                fn::compile_like_regex(n.s, (n.flags & re_icase) != 0, (n.flags & re_dotall) != 0,
-                                       (n.flags & re_mline) != 0, (n.flags & re_quote) != 0, *re, e);
-                it = m_regexes.emplace(pred, std::move(re)).first;
-            }
+            auto& re = m_regexes[pred];
+            db_error e;
+            if (!re && !fn::compile_like_regex(n.s, (n.flags & re_icase) != 0, (n.flags & re_dotall) != 0,
+                                               (n.flags & re_mline) != 0, (n.flags & re_quote) != 0, re, e))
+                throw thrown{e};
             std::vector<int> g;
-            return it->second->matches(l.s, g, 1) ? tri::t : tri::f;
+            bool found = false;
+            // A statement timeout ends the statement whether or not the path's errors are suppressed.
+            if (!fn::re_exec(*re, l.s, 0, g, 0, {m_o.deadline_us, m_o.clock}, found, e))
+                throw thrown{e};
+            return found ? tri::t : tri::f;
         }
         return compare_items(n.k, l, *r);
     }
@@ -2645,7 +2644,7 @@ private:
     std::deque<json::jvalue> m_generated;
     std::map<const json::jvalue*, int64_t> m_offsets;
     std::set<const json::jvalue*> m_laid_out;
-    std::map<int, std::unique_ptr<regex>> m_regexes;
+    std::map<int, std::shared_ptr<const are::program>> m_regexes;
 };
 
 // ── datetimes: the template in standard mode (formatting.c's DCH_from_char with std) ──

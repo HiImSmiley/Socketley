@@ -29,6 +29,8 @@ struct run_options
     const zone* tz{nullptr};   // TimeZone, for those casts and .datetime()'s defaults
     int64_t now_us{0};         // the transaction's timestamp, for a time's date
     std::function<void(const db_error&)> notice;   // a WARNING while it runs (a precision reduced)
+    uint64_t deadline_us{0};                       // statement_timeout and its clock, for like_regex's matching
+    const std::function<uint64_t()>* clock{nullptr};
 };
 
 // executeJsonPath: `path` (a jsonpath datum's text) over the jsonb text `doc`, with the jsonb text `vars` (null for

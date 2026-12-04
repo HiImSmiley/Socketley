@@ -13,7 +13,6 @@
 #include <mutex>
 #include <optional>
 
-#include "../../shared/util/regex.h"
 #include "../../shared/util/unicode.h"
 #include "db_datetime.h"
 #include "db_funcs_registry.h"
@@ -613,17 +612,14 @@ ROW_FN(bytea_like_fn)
 ROW_FN(regex_substring_fn)
 {
     UNUSED_ROW;
-    regex re;
-    std::string why;
-    if (!re.compile(sv(a[1]), why, regex::syntax::re2, true))
-    {
-        e = regex_error(why);
-        return false;
-    }
+    std::shared_ptr<const are::program> re;
     std::vector<int> g;
-    if (!re.matches(sv(a[0]), g, 2))
+    bool found = false;
+    if (!re_compile(sv(a[1]), are::flags{}, re, e) || !re_exec(*re, sv(a[0]), 0, g, 2, re_limits(cx), found, e))
+        return false;
+    if (!found)
         return on = true, true;
-    const int k = re.group_count() > 1 ? 1 : 0;
+    const int k = are::group_count(*re) > 0 ? 1 : 0;
     if (g[2 * k] < 0)
         return on = true, true;
     o = bytes_out(cx, std::string(sv(a[0]).substr(g[2 * k], g[2 * k + 1] - g[2 * k])));
@@ -631,10 +627,8 @@ ROW_FN(regex_substring_fn)
 }
 
 // A SQL regular expression (SIMILAR TO) as a regular expression, Postgres' similar_escape_internal: anchored, the
-// part before a first escaped double quote preferring the shortest match, the part after it group 1.  `pg` writes
-// Postgres' text exactly; without it the shortest preference is spelled for this engine, whose groups do not pass it
-// to what they hold.
-bool similar_regex(std::string_view p, std::string_view esc, bool pg, std::string& re, int& separators, db_error& e)
+// part before a first escaped double quote preferring the shortest match, the part between it and a second one group 1.
+bool similar_regex(std::string_view p, std::string_view esc, std::string& re, int& separators, db_error& e)
 {
     if (chars(esc) > 1)
     {
@@ -644,7 +638,6 @@ bool similar_regex(std::string_view p, std::string_view esc, bool pg, std::strin
     }
     re = "^(?:";
     separators = 0;
-    const bool split = !pg && !esc.empty() && p.find(std::string(esc) + '"') != std::string_view::npos;
     bool after = false;
     int depth = 0, class_pos = 0;
     for (size_t i = 0; i < p.size();)
@@ -673,9 +666,9 @@ bool similar_regex(std::string_view p, std::string_view esc, bool pg, std::strin
             if (pc == '"' && depth < 1)
             {
                 if (separators == 0)
-                    re += pg ? "){1,1}?(" : ")(";
+                    re += "){1,1}?(";
                 else if (separators == 1)
-                    re += pg ? "){1,1}(?:" : ")(?:";
+                    re += "){1,1}(?:";
                 else
                 {
                     e = err("2201B", "SQL regular expression may not contain more than two escape-double-quote separators");
@@ -717,7 +710,7 @@ bool similar_regex(std::string_view p, std::string_view esc, bool pg, std::strin
             class_pos = 1;
         }
         else if (pc == '%')
-            re += split && separators == 0 ? ".*?" : ".*";
+            re += ".*";
         else if (pc == '_')
             re += '.';
         else if (pc == '(')
@@ -726,12 +719,6 @@ bool similar_regex(std::string_view p, std::string_view esc, bool pg, std::strin
         {
             re += '\\';
             re += pc;
-        }
-        else if (split && separators == 0 && (pc == '*' || pc == '+' || pc == '?' || pc == '}'))
-        {
-            // The part before the first separator matches as little as it can, as Postgres' {1,1}? makes it.
-            re += pc;
-            re += '?';
         }
         else
             re += pc;
@@ -746,23 +733,22 @@ ROW_FN(similar_substring_fn)
     UNUSED_ROW;
     std::string re;
     int separators = 0;
-    if (!similar_regex(sv(a[1]), sv(a[2]), false, re, separators, e))
+    if (!similar_regex(sv(a[1]), sv(a[2]), re, separators, e))
     {
         // Postgres' substring(... SIMILAR ...) is an SQL function, which its errors name.
         e.context = "SQL function \"substring\" statement 1";
         return false;
     }
-    regex rx;
-    std::string why;
-    if (!rx.compile(re, why, regex::syntax::re2, false))
-    {
-        e = regex_error(why);
-        return false;
-    }
+    std::shared_ptr<const are::program> rx;
     std::vector<int> g;
-    if (!rx.matches(sv(a[0]), g, 2))
+    bool found = false;
+    if (!re_compile(re, are::flags{}, rx, e) || !re_exec(*rx, sv(a[0]), 0, g, 2, re_limits(cx), found, e))
+        return false;
+    if (!found)
         return on = true, true;
     const int k = separators ? 1 : 0;
+    if (g[2 * k] < 0)
+        return on = true, true;
     o = bytes_out(cx, std::string(sv(a[0]).substr(g[2 * k], g[2 * k + 1] - g[2 * k])));
     return true;
 }
@@ -773,7 +759,7 @@ ROW_FN(similar_to_escape_fn)
     UNUSED_ROW;
     std::string re;
     int separators = 0;
-    if (!similar_regex(sv(a[0]), a.size() > 1 ? sv(a[1]) : std::string_view("\\"), true, re, separators, e))
+    if (!similar_regex(sv(a[0]), a.size() > 1 ? sv(a[1]) : std::string_view("\\"), re, separators, e))
         return false;
     o = bytes_out(cx, std::move(re));
     return true;
@@ -835,21 +821,22 @@ ROW_FN(regex_match_fn)
     UNUSED_ROW;
     // The last pattern compiled is kept, since a column is mostly matched against one constant.
     thread_local std::string last;
-    thread_local regex re;
-    thread_local bool ok = false;
-    thread_local std::string why;
-    const std::string_view pat = sv(a[1]);
-    if (!ok || last != pat)
+    thread_local std::shared_ptr<const are::program> re;
+    if (!re || last != sv(a[1]))
     {
-        last.assign(pat);
-        ok = re.compile(pat, why, regex::syntax::re2, true, FOLD);
+        are::flags f;
+        f.icase = FOLD;
+        f.nosub = true;
+        re.reset();
+        if (!re_compile(sv(a[1]), f, re, e))
+            return false;
+        last.assign(sv(a[1]));
     }
-    if (!ok)
-    {
-        e = regex_error(why);
+    std::vector<int> g;
+    bool found = false;
+    if (!re_exec(*re, sv(a[0]), 0, g, 0, re_limits(cx), found, e))
         return false;
-    }
-    o.b = re.matches(sv(a[0])) != NOT;
+    o.b = found != NOT;
     return true;
 }
 
