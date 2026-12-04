@@ -252,18 +252,18 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
                 n += d;
         return n;
     };
+    // A page whose early write fails stays dirty in memory, as in a running store: on a full disk the database still
+    // opens, read-only once its checkpoint fails too.
+    bool early_failed = false;
     const auto within_bound = [&] {
         if (m_pool->resident() <= m_pool->frames_bound())
             return;
         // An eighth of the bound written beyond what is over, so the dirty pages are walked once per that many.
-        if (const size_t over = m_pool->trim())
+        if (const size_t over = m_pool->trim(); over && !early_failed)
         {
             const std::vector<page_no> d = m_pool->dirty();
-            for (size_t i = 0; i < over + m_pool->frames_bound() / 8 && i < d.size() && fail.empty(); ++i)
-                m_pool->write(d[i], [&](bool ok) {
-                    if (!ok)
-                        fail = std::string("a page written early failed: ") + std::strerror(errno);
-                });
+            for (size_t i = 0; i < over + m_pool->frames_bound() / 8 && i < d.size() && !early_failed; ++i)
+                m_pool->write(d[i], [&](bool ok) { early_failed = !ok; });
             m_pool->trim();
         }
     };

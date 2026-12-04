@@ -11,6 +11,8 @@
 #   * reads refused while the disk is full (the database broken rather than read-only)
 #   * commits refused for good after the disk has room again (no way back short of a restart)
 #   * a start on a full disk refused, because the checkpoint after recovery cannot be written
+#   * a database that does not open when recovery replays more than --cache on a full disk, because the pages it
+#     writes early to stay within the cache find no room
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -131,6 +133,10 @@ elif phase == "full-start":
     n, st = write_until_refused(c, n, 1000)
     open(acked_file, "w").write(str(n))
     say("refused after the start", st)
+elif phase == "full-again":
+    c = connect()
+    n = acked()
+    say("reads after a second start on the full disk", "right" if count(c) == n else f"{count(c)} of {n}")
 elif phase == "check":
     c = connect()
     n = acked()
@@ -168,6 +174,13 @@ ok "$?" 0 "a start on the full disk answers"
 phase full-start
 check "reads after a start on the full disk" right
 check "refused after the start" 53100
+
+# Still full: the log written since the last checkpoint is replayed past --cache, with no room for its pages early.
+"$BIN" stop df >/dev/null 2>&1
+"$BIN" start df >/dev/null 2>&1
+sql_ready "$P" >/dev/null 2>&1
+phase full-again
+check "reads after a second start on the full disk" right
 
 rm -f "$FULL/filler"
 "$BIN" stop df >/dev/null 2>&1
