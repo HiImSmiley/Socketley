@@ -144,6 +144,16 @@ for k in w5_point w6_range w6_order_limit w7_join2 w7_join3 w7_join2_point w8_gr
     same_rows "$k" "${Q[$k]}"
 done
 
+# ANALYZE counts the rows its own transaction wrote, as Postgres does: the schema's query string loads and analyzes
+# in one implicit transaction, and figures of the rows before it plan W7 without its index until autovacuum's turn.
+OWN="BEGIN; CREATE TABLE an_own (k int PRIMARY KEY, v int); INSERT INTO an_own SELECT g, g % 10 FROM generate_series(1, 20000) g;
+INSERT INTO w8 SELECT g, 0, 0, 0, 0 FROM generate_series(200001, 230000) g; ANALYZE an_own, w8;
+SELECT relname, reltuples FROM pg_class WHERE relname IN ('an_own', 'w8') ORDER BY 1;
+SELECT attname, null_frac, n_distinct, most_common_vals IS NULL, most_common_freqs IS NULL FROM pg_stats WHERE tablename = 'an_own' ORDER BY 1;
+CREATE ROLE an_reader; SET ROLE an_reader; SELECT count(*) FROM pg_stats WHERE tablename = 'an_own'; ROLLBACK;"
+a=$(run "$P" -At -c "$OWN" | paste -sd' ' -)
+ok "$a" "$(run "$PGP" -At -c "$OWN" | paste -sd' ' -)" "ANALYZE in a transaction counts the rows it inserted; pg_stats shows them to who may read the table ($a)"
+
 # ORDER BY ... LIMIT as a top-n: EXPLAIN ANALYZE names the method as Postgres does, and a top-n of 10 rows over
 # 200,000 holds little, where a sort holding every row needs megabytes (quicksort in memory, or runs on disk).
 method() {   # method <query>: its Sort Method line, the memory as a number

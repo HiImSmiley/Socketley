@@ -150,6 +150,37 @@ std::string quote_ident(const std::string& s)
     return quote_identifier(s);
 }
 
+// An array's text form as array_out writes it: an element quoted only where it has to be.
+std::string array_text(const std::vector<std::string>& v)
+{
+    std::string s = "{";
+    for (size_t i = 0; i < v.size(); ++i)
+    {
+        if (i)
+            s += ',';
+        const std::string& e = v[i];
+        bool quote = e.empty() || (e.size() == 4 && (e[0] | 0x20) == 'n' && (e[1] | 0x20) == 'u' &&
+                                   (e[2] | 0x20) == 'l' && (e[3] | 0x20) == 'l');
+        for (const char c : e)
+            quote = quote || c == '{' || c == '}' || c == ',' || c == '"' || c == '\\' ||
+                    std::isspace(static_cast<unsigned char>(c));
+        if (!quote)
+        {
+            s += e;
+            continue;
+        }
+        s += '"';
+        for (const char c : e)
+        {
+            if (c == '"' || c == '\\')
+                s += '\\';
+            s += c;
+        }
+        s += '"';
+    }
+    return s + "}";
+}
+
 // A text[]'s text form.
 std::string text_array(const std::vector<std::string>& v)
 {
@@ -1748,6 +1779,35 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const auto& r : cat.relations())
             if (r->k == relation_desc::kind::view)
                 out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(r->owner), t(r->view_sql)});
+    }
+    else if (name == "pg_stats")
+    {
+        // A column's figures show its values: only to whom may read the table, as Postgres' view filters them.
+        const catalog_view& rc = role_catalog(cat, cx.global.get());
+        const principal p = cx.who.roles.empty() ? principal_of(rc, cx.user, cx.superuser, cx.accounts.get()) : cx.who;
+        const auto values = [](const std::vector<std::string>& v) { return v.empty() ? null : t(array_text(v)); };
+        for (const auto& r : cat.relations())
+        {
+            const table_stats* st = cat.statistics(r->id);
+            if (!st || !(p.superuser || (rights_of(cat, r->id, acl::object::table, r->owner, p) & acl::select)))
+                continue;
+            for (size_t i = 0; i < r->columns.size() && i < st->columns.size(); ++i)
+            {
+                const column_desc& c = r->columns[i];
+                const table_stats::column& f = st->columns[i];
+                if (c.dropped)
+                    continue;
+                std::vector<std::string> freqs;
+                for (const double x : f.common_freq)
+                    freqs.push_back(float4_text(static_cast<float>(x)));
+                // The average width and the correlation are not gathered here: NULL, as for a column never analyzed.
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(c.name), b(false),
+                               t(float4_text(static_cast<float>(f.null_frac))), null,
+                               t(float4_text(static_cast<float>(f.distinct))), values(f.common),
+                               freqs.empty() ? null : t(array_text(freqs)), values(f.bounds), null, null,
+                               null, null, null, null, null});
+            }
+        }
     }
     else if (name == "schemata")
     {

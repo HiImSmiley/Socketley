@@ -1499,6 +1499,13 @@ const std::vector<system_table>& system_tables()
         {12004, pc, "pg_indexes",
          {{"schemaname", N}, {"tablename", N}, {"indexname", N}, {"tablespace", N}, {"indexdef", T}}},
         {12005, pc, "pg_views", {{"schemaname", N}, {"viewname", N}, {"viewowner", N}, {"definition", T}}},
+        // anyarray's columns as text[], as their values' text forms are.
+        {12011, pc, "pg_stats",
+         {{"schemaname", N}, {"tablename", N}, {"attname", N}, {"inherited", B}, {"null_frac", F4}, {"avg_width", I4},
+          {"n_distinct", F4}, {"most_common_vals", TA}, {"most_common_freqs", types::float4_array},
+          {"histogram_bounds", TA}, {"correlation", F4}, {"most_common_elems", TA},
+          {"most_common_elem_freqs", types::float4_array}, {"elem_count_histogram", types::float4_array},
+          {"range_length_histogram", TA}, {"range_empty_frac", F4}, {"range_bounds_histogram", TA}}},
         {12006, pc, "pg_user",
          {{"usename", N}, {"usesysid", O}, {"usecreatedb", B}, {"usesuper", B}, {"userepl", B}, {"usebypassrls", B},
           {"passwd", T}, {"valuntil", T}, {"useconfig", TA}}},

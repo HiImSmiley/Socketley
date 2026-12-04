@@ -2968,7 +2968,7 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
                 if (sp.get() == r)
                     tables->push_back(sp);
         }
-    // Each table read at the latest committed states, its figures and row count then written as the DDL writes.
+    // Each table read at the latest committed states (or as its own transaction sees it), its figures written as DDL.
     struct reading
     {
         std::unique_ptr<analyze_run> run;
@@ -2989,7 +2989,8 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             const auto& r = (*tables)[*at];
             if (!cur->run)
             {
-                cur->run = std::make_unique<analyze_run>(m_engine.store(), r);
+                // Postgres' ANALYZE counts the rows its own transaction inserted, as a query string's INSERT before it.
+                cur->run = std::make_unique<analyze_run>(m_engine.store(), r, m_txn->changed(r->tree) ? m_txn : nullptr);
             }
             const step got = cur->run->run([this, alive, go] {
                 m_engine.later([alive, go] {

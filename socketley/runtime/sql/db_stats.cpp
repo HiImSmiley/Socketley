@@ -186,10 +186,39 @@ table_stats analyzer::finish(double pages) const
     return out;
 }
 
-analyze_run::analyze_run(store& st, std::shared_ptr<const relation_desc> r) : m_store(st), m_r(r), m_an(r) {}
+analyze_run::analyze_run(store& st, std::shared_ptr<const relation_desc> r, std::shared_ptr<txn> own)
+    : m_store(st), m_r(r), m_an(r), m_own(std::move(own))
+{
+}
+
+analyze_run::~analyze_run() = default;
 
 step analyze_run::run(std::function<void()> ready)
 {
+    // The transaction's own view is one scan under its snapshot: renewing it would lose the rows it wrote.
+    while (m_own)
+    {
+        if (!m_own_cur)
+            m_own_cur = m_own->scan(m_r->tree, {}, false);
+        std::string_view key, row;
+        const step st = m_own_cur->next(key, row);
+        if (st == step::wait)
+        {
+            m_own_cur->when_ready(std::move(ready));
+            return step::wait;
+        }
+        if (st == step::error)
+            return step::error;
+        if (st == step::end)
+        {
+            m_own_cur.reset();
+            m_result = m_an.finish(std::ceil(static_cast<double>(m_bytes) / 8192));
+            return step::row;
+        }
+        m_bytes += key.size() + row.size() + 16;
+        if (!m_an.add(row))
+            return step::error;
+    }
     for (;;)
     {
         if (!m_cur)

@@ -306,6 +306,14 @@ bool txn::created_here(tree_id t) const
     return false;
 }
 
+bool txn::changed(tree_id t) const
+{
+    for (const layer& l : m_layers)
+        if (l.rows.count(t))
+            return true;
+    return created_here(t);
+}
+
 bool txn::dropped(tree_id t) const
 {
     for (const layer& l : m_layers)

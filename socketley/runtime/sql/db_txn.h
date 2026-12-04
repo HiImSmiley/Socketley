@@ -262,6 +262,8 @@ public:
     const std::optional<std::string>* own(tree_id t, std::string_view key) const;
     // A tree this transaction made: nobody else sees it until the commit.
     bool created_here(tree_id t) const;
+    // A tree this transaction made or wrote a row of, whose rows its own reads see otherwise than the store's.
+    bool changed(tree_id t) const;
     // One made since the last savepoint still open (Postgres' current subtransaction), for COPY FREEZE.
     bool created_in_subtransaction(tree_id t) const
     {

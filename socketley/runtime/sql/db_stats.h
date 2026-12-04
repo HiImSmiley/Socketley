@@ -17,6 +17,9 @@
 namespace socketley::sql::db
 {
 
+class txn;
+class txn_cursor;
+
 // As Postgres samples with default_statistics_target 100: 300 rows per target, 100 common values and buckets.
 inline constexpr size_t stats_sample_rows = 30000;
 inline constexpr size_t stats_target = 100;
@@ -63,7 +66,9 @@ class analyze_run
 {
 public:
     static constexpr uint32_t renew_rows = 4096;
-    analyze_run(store& st, std::shared_ptr<const relation_desc> r);
+    // `own`: the transaction ANALYZE runs in changed the table, so its rows are read as that transaction sees them.
+    analyze_run(store& st, std::shared_ptr<const relation_desc> r, std::shared_ptr<txn> own = nullptr);
+    ~analyze_run();
     // row: done, result() holds the figures; wait: `ready` runs when a page is read, then run() again; error: a row
     // that does not decode.
     step run(std::function<void()> ready);
@@ -75,6 +80,8 @@ private:
     std::shared_ptr<const relation_desc> m_r;
     analyzer m_an;
     std::unique_ptr<cursor> m_cur;
+    std::shared_ptr<txn> m_own;
+    std::unique_ptr<txn_cursor> m_own_cur;
     std::optional<std::string> m_end;   // the table's last key when the run began
     std::string m_after;      // the last key read, where the scan goes on at the next snapshot
     bool m_skip{false};       // the scan begins at m_after, which was counted already
