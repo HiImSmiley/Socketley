@@ -85,7 +85,9 @@ public:
     backend_activity activity() const;
     // The prepared point reads answered without the executor so far.
     uint64_t point_reads() const { return m_point_reads; }
-    void cancel();
+    // A client's cancel, or with `deadline` the runtime's timeout, which Postgres words as statement_timeout.
+    void cancel(bool deadline = false);
+    db_error cancelled() const;
 
     // A setting as SHOW gives it; empty for one that does not exist.
     std::string setting(std::string_view name) const;
@@ -347,6 +349,7 @@ private:
     pg::result_sink* m_out{nullptr};
     std::unique_ptr<work> m_work;        // the statement running now: its run, its sink, its arena
     bool m_cancel{false};
+    bool m_cancel_deadline{false};   // the cancel was the runtime's deadline
     uint64_t m_point_reads{0};
     std::string m_query;                  // the last statement's text, for pg_stat_activity
     int64_t m_query_start{0}, m_xact_start{0};

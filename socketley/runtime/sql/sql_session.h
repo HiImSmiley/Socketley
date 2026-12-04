@@ -59,6 +59,7 @@ public:
             m_db->reported(out);
     }
     void cancel() override;
+    void time_out();   // the runtime's deadline passed
     bool text_binary(uint32_t type_oid, uint32_t& element) override
     {
         return m_db && m_db->text_binary(type_oid, element);

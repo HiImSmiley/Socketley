@@ -355,7 +355,7 @@ struct bind_context
     std::string session_user;                // who signed in, for SESSION_USER
     std::string database_name;               // the session's database, as GRANT ... ON DATABASE names it
     std::shared_ptr<const catalog_view> global;           // socketley_global's catalog: roles, databases
-    const std::vector<account_role>* accounts{nullptr};   // --users' accounts, roles beside the catalog's
+    std::shared_ptr<const std::vector<account_role>> accounts;   // --users' accounts, roles beside the catalog's
     std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
     const zone* time_zone{nullptr};
     // The session's temporary schema (pg_temp_N), whether made yet or not; empty for a session that has none.

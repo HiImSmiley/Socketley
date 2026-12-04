@@ -1657,7 +1657,7 @@ system_context db_session::system() const
     cx.pid = m_pid;
     cx.temp_schema = m_temp_name;
     cx.session_user = session_user();
-    cx.accounts = &m_engine.accounts();
+    cx.accounts = m_engine.accounts_held();
     cx.who = std::move(p);
     cx.rule = [this, cat](const std::shared_ptr<const relation_desc>& rel, const std::string& sql, bool pretty,
                           bool domain_value) { return rule_of(rel, sql, std::nullopt, pretty, domain_value, cat); };
@@ -1760,7 +1760,7 @@ bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> 
     cx.superuser = cx.who.superuser;
     cx.session_user = session_user();
     cx.database_name = m_database.empty() ? "postgres" : m_database;
-    cx.accounts = &m_engine.accounts();
+    cx.accounts = m_engine.accounts_held();
     if (m_cluster)
         cx.global = m_cluster->global_view();
     cx.param_types = std::move(params);
@@ -1825,7 +1825,7 @@ bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>
 void db_session::run(std::string_view sql, pg::result_sink& out)
 {
     m_out = &out;
-    m_cancel = false;
+    m_cancel = m_cancel_deadline = false;
     m_query.assign(sql);
     m_query_start = pg_now_us();
     if (!m_engine.ready())
@@ -2190,7 +2190,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         cx.host = this;
         w.run = std::make_unique<statement_run>(*w.keep, *m_txn, std::move(*params_held), cx, o, w.out);
         if (m_cancel)
-            w.run->cancel();
+            w.run->cancel(m_cancel_deadline);
         statement_run* run = w.run.get();
         w.run->start([this, alive](db_error e, uint64_t n) {
             if (alive.expired() || !m_work)
@@ -4369,9 +4369,25 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         out.finished();
         return;
     }
+    // The catalog is still being read at start: the portal runs once it is, its statement planned then by run_query.
+    if (!m_engine.ready())
+    {
+        if (!m_engine.failure().empty())
+        {
+            out.error(pg::sql_error{"58030", m_engine.failure(), "", "", 0});
+            out.finished();
+            return;
+        }
+        std::weak_ptr<bool> alive = m_alive;
+        m_engine.when_ready([this, alive, n = std::string(name), max_rows, &out] {
+            if (!alive.expired())
+                execute(n, max_rows, out);
+        });
+        return;
+    }
     auto ps = it->second;
     m_out = &out;
-    m_cancel = false;
+    m_cancel = m_cancel_deadline = false;
     // The text is the prepared statement's, as Postgres shows it; the point read pays one compare for it.
     if (m_query != ps->st->sql)
         m_query = ps->st->sql;
@@ -4485,7 +4501,7 @@ void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::
 {
     // As statement_run ends a statement: an error aborts the transaction, the snapshot goes with the statement.
     if (e.sqlstate.empty() && m_cancel)
-        e = db_error{"57014", "canceling statement due to user request"};
+        e = cancelled();
     if (!e.sqlstate.empty())
     {
         m_txn->abort_with(e);
@@ -4537,11 +4553,18 @@ void db_session::sync()
         m_portals.erase(it);
 }
 
-void db_session::cancel()
+void db_session::cancel(bool deadline)
 {
     m_cancel = true;
+    m_cancel_deadline = m_cancel_deadline || deadline;
     if (m_work && m_work->run)
-        m_work->run->cancel();
+        m_work->run->cancel(deadline);
+}
+
+db_error db_session::cancelled() const
+{
+    return db_error{"57014", m_cancel_deadline ? "canceling statement due to statement timeout"
+                                               : "canceling statement due to user request"};
 }
 
 // ── cursors ─────────────────────────────────────────────────────────────────
@@ -4645,7 +4668,7 @@ void db_session::run_do_steps(std::shared_ptr<const std::vector<do_step>> root, 
             if (!e.sqlstate.empty())
                 return done(e);
             if (m_cancel)
-                return done(db_error{"57014", "canceling statement due to user request"});
+                return done(cancelled());
             run_do_steps(root, steps, i + 1, done);
         });
     };

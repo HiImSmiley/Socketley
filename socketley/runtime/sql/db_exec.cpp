@@ -114,7 +114,8 @@ struct statement_run::state
         for (;;)
         {
             if (e.cancelled)
-                e.fail("57014", "canceling statement due to user request");
+                e.fail("57014", e.timed_out ? "canceling statement due to statement timeout"
+                                            : "canceling statement due to user request");
             else if (e.opt.deadline_us && e.now_us() >= e.opt.deadline_us)
                 e.fail("57014", "canceling statement due to statement timeout");
             if (e.failed())
@@ -280,9 +281,10 @@ void statement_run::copy_fail(std::string message)
     copy_wake(m->e);
 }
 
-void statement_run::cancel()
+void statement_run::cancel(bool deadline)
 {
     m->e.cancelled = true;
+    m->e.timed_out = m->e.timed_out || deadline;
     // A statement waiting (a lock, a page) ends now, not when its wait would have ended.
     if (!m->running && !m->finished && m->root)
         m->e.wake();

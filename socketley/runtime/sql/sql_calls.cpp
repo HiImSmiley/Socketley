@@ -139,6 +139,12 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
     }
     if (!payload.starts_with(socketley::sql::call_marker))
         return false;
+    // A call right after `create -s` waits for the databases to open, as a client's connection waits in the backlog.
+    if (!m_accepting && !m_stopped && m_early_calls.size() < 1024)
+    {
+        m_early_calls.emplace_back(ticket, std::string(payload));
+        return true;
+    }
     namespace js = socketley::json;
     js::jvalue doc;
     auto c = std::make_unique<core_call>(*this);
@@ -190,10 +196,15 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
         return refuse("08P01", "op is query, exec, batch or notify");
     session_who who;
     who.user = text_of(field_of(doc, "user"));
+    const auto known = [&] { return m_users.hash_of(who.user) || m_users.scram_of(who.user, false); };
     if (who.user.empty())
         who.user = runtime_user;
-    else if (!m_users.hash_of(who.user) && !m_users.scram_of(who.user, false))
-        return refuse("28000", "role \"" + who.user + "\" does not exist");
+    else if (!known())
+    {
+        refresh_users();
+        if (!known())
+            return refuse("28000", "role \"" + who.user + "\" does not exist");
+    }
     who.admin = who.user == runtime_user || m_users.is_admin(who.user);
     who.database = text_of(field_of(doc, "db"));
     if (who.database.empty())
@@ -221,21 +232,35 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
     auto engine = engine_of(who.database, who.admin, closed);
     if (!engine)
         return refuse(closed.sqlstate, closed.message);
+    const bool ready = engine->ready();
+    auto& waits_on = *engine;
     c->session = std::make_unique<sql_session>(*this, std::move(who), std::move(engine));
     ++m_c.calls;
     core_call* raw = c.get();
     m_calls.emplace(raw, std::move(c));
-    if (raw->batch)
+    // A database still reading its catalog at start: the call's statements are prepared once it has, with their columns.
+    if (!ready)
+        waits_on.when_ready([this, raw, alive = std::weak_ptr<bool>(m_alive)] {
+            if (alive.lock() && m_calls.contains(raw))
+                start_call(*raw);
+        });
+    else
+        start_call(*raw);
+    return true;
+}
+
+void sql_run::start_call(core_call& c)
+{
+    if (c.batch)
     {
-        raw->phase = 0;
-        raw->session->run("BEGIN", *raw);
-        return true;
+        c.phase = 0;
+        c.session->run("BEGIN", c);
+        return;
     }
     // Without a batch the first statement is the step after "one before it": at wraps to 0.
-    raw->phase = 1;
-    raw->at = SIZE_MAX;
-    next_call_step(*raw);
-    return true;
+    c.phase = 1;
+    c.at = SIZE_MAX;
+    next_call_step(c);
 }
 
 // Where a call goes when its step has finished: the next statement, the batch's end, or the answer.

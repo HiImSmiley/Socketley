@@ -205,8 +205,10 @@ private:
     void tick();
     void arm_tick();
     void refresh_files();
+    void refresh_users();
     bool load_users(std::string& why);
     void next_call_step(core_call& c);
+    void start_call(core_call& c);   // a call's first step, once its database has read its catalog
     // `f` after `ms` on the ring, unless the runtime stops first.
     void after(uint64_t ms, std::function<void()> f);
 
@@ -329,6 +331,7 @@ private:
     std::unordered_map<core_call*, std::unique_ptr<core_call>> m_calls;
 
     user_table m_users;
+    socketley::file_stamp m_users_stamp;  // what the --users file was when last read
     socketley::failure_bar m_bar;
     watched<rules> m_rules;
     std::string m_rules_error;
@@ -351,6 +354,7 @@ private:
     void free_retired();
     std::set<std::string, std::less<>> m_making;  // names CREATE DATABASE is making
     bool m_accepting{false};
+    std::vector<std::pair<uint64_t, std::string>> m_early_calls;  // calls come before the databases were open
 
     io_request m_tick_req{};
     // The database's timers (pg_sleep): each a timeout on the ring with what runs when it ends.

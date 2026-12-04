@@ -666,7 +666,7 @@ public:
     ~statement_run();
     void start(std::function<void(db_error, uint64_t rows)> done);
     // Ends it at its next step with 57014 (a cancel request).
-    void cancel();
+    void cancel(bool deadline = false);
     // COPY FROM STDIN: the bytes of a CopyData, the end of the data (CopyDone), or the client's failure (CopyFail,
     // which ends the statement with 57014 "COPY from stdin failed: <message>").
     void copy_data(std::string_view bytes);

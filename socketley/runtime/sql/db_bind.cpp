@@ -2177,7 +2177,7 @@ bool binder::check_rights(const query& q, const principal& p)
             if ((rights_of(cat, v.id, acl::object::table, v.owner, p) & e.required_rights) != e.required_rights)
                 return fail("42501", "permission denied for view " + v.name, 0);
             const principal owner =
-                principal_of(role_catalog(cat, m_cx.global.get()), e.owner_view->owner, false, m_cx.accounts);
+                principal_of(role_catalog(cat, m_cx.global.get()), e.owner_view->owner, false, m_cx.accounts.get());
             if (!owner.superuser &&
                 (rights_of(cat, e.rel->id, acl::object::table, e.rel->owner, owner) & e.required_rights) !=
                     e.required_rights)
@@ -2201,7 +2201,7 @@ bool binder::check_rights(const query& q, const principal& p)
         // A view's query reads with its owner's rights, as Postgres' rewriter checks them.
         if (e.sub && e.view)
         {
-            const principal owner = principal_of(role_catalog(cat, m_cx.global.get()), e.view->owner, false, m_cx.accounts);
+            const principal owner = principal_of(role_catalog(cat, m_cx.global.get()), e.view->owner, false, m_cx.accounts.get());
             if (!check_rights(*e.sub, owner))
                 return false;
         }

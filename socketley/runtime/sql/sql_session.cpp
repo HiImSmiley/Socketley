@@ -254,4 +254,9 @@ void sql_session::cancel()
     m_db->cancel();
 }
 
+void sql_session::time_out()
+{
+    m_db->cancel(true);
+}
+
 }   // namespace socketley::sql

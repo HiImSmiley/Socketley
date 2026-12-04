@@ -42,7 +42,7 @@ struct system_context
     uint32_t pid{0};
     std::string temp_schema;                // pg_temp_N, empty while the session has made none
     std::string session_user;
-    const std::vector<account_role>* accounts{nullptr};
+    std::shared_ptr<const std::vector<account_role>> accounts;
     principal who;                          // the current role and what it inherits
     std::shared_ptr<const catalog_view> global;   // socketley_global's catalog: the databases pg_database lists
     // The runtime's sessions (pg_stat_activity), and a cancel or an end of one (1 sent, 0 no such session, -1 not

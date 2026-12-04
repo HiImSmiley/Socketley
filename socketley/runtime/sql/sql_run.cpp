@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 #include "sql_calls.h"
 #include "sql_instance.h"
@@ -225,6 +226,9 @@ bool expired(const db::role_desc& r)
 pg::account client_link::account_of(std::string_view u)
 {
     pg::account a;
+    // An account added a moment ago signs in now rather than at the next tick's look at the file.
+    if (!run.m_users.hash_of(u) && !run.m_users.scram_of(u, false))
+        run.refresh_users();
     const std::string* hash = run.m_users.hash_of(u);
     const std::string* scram = run.m_users.scram_of(u, false);
     a.known = hash || scram;
@@ -547,9 +551,14 @@ bool sql_run::load_users(std::string& why)
 {
     if (m_owner.get_users_path().empty())
         return true;
+    const std::string path(m_owner.get_users_path());
+    m_users_stamp = socketley::file_stamp::of(path);
     std::string text;
-    return socketley::persist::read_secret_file(std::string(m_owner.get_users_path()), text, why) &&
-           m_users.parse(text, why);
+    user_table fresh;
+    if (!socketley::persist::read_secret_file(path, text, why) || !fresh.parse(text, why))
+        return false;
+    m_users = std::move(fresh);
+    return true;
 }
 
 bool sql_run::start(std::string& why)
@@ -783,6 +792,8 @@ void sql_run::open_owned()
     {
         m_accepting = true;
         m_front.start_accepting();
+        for (auto& [ticket, payload] : std::exchange(m_early_calls, {}))
+            serve_deferred(ticket, {}, payload);
     }
 }
 
@@ -1141,6 +1152,8 @@ void sql_run::stop()
     stop_shards();
     m_clients.clear();
     m_calls.clear();
+    for (const auto& [ticket, payload] : std::exchange(m_early_calls, {}))
+        answer_ticket(ticket, R"({"ok":false,"code":"57P03","message":"the database system is shutting down"})");
     // The sessions are gone; what is committed is on the disk, the rest of their transactions with them.
     each_engine([](db::db_engine& e) { e.close(); });
     m_dbs.clear();
@@ -1590,6 +1603,24 @@ void sql_run::refresh_files()
     }
     else if (m_rules.just_read())
         m_rules_error.clear();
+    refresh_users();
+}
+
+void sql_run::refresh_users()
+{
+    // `sql passwd` on a running runtime: the accounts are read again, and a refused file keeps the ones before.
+    if (m_owner.get_users_path().empty() ||
+        socketley::file_stamp::of(std::string(m_owner.get_users_path())) == m_users_stamp)
+        return;
+    std::string why;
+    if (!load_users(why))
+    {
+        LOG_WARN(("sql " + std::string(m_owner.get_name()) + ": --users kept as they were: " + why).c_str());
+        return;
+    }
+    std::vector<db::account_role> accounts;
+    m_users.each([&](const std::string& name, bool admin) { accounts.push_back({name, admin}); });
+    each_engine([&](db::db_engine& e) { e.set_accounts(accounts); });
 }
 
 void sql_run::tick()
@@ -1619,7 +1650,7 @@ void sql_run::tick()
         if (limit && now - c->exec->running_since() > std::chrono::milliseconds(limit))
         {
             ++m_c.query_timeouts;
-            c->exec->cancel();
+            c->exec->time_out();
         }
     }
 }

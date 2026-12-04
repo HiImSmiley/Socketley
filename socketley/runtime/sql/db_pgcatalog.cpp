@@ -608,7 +608,7 @@ bool privilege_call(std::string_view fn, std::string_view kinds, std::span<const
     const catalog_view& rc = role_catalog(cat, cx.global.get());
     principal p = cx.who;
     if (p.roles.empty())
-        p = principal_of(rc, cx.user, cx.superuser, cx.accounts);
+        p = principal_of(rc, cx.user, cx.superuser, cx.accounts.get());
     if (with_user)
     {
         std::string user = arg(0);
@@ -633,7 +633,7 @@ bool privilege_call(std::string_view fn, std::string_view kinds, std::span<const
                 return false;
             }
         }
-        p = principal_of(rc, user, user == cx.user && cx.superuser, cx.accounts);
+        p = principal_of(rc, user, user == cx.user && cx.superuser, cx.accounts.get());
         at = 1;
     }
     const size_t obj = at, priv = column ? at + 2 : at + 1;

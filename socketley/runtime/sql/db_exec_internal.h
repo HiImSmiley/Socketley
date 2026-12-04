@@ -279,6 +279,7 @@ struct env
     uint64_t turn_start_us{0};
     bool parked{false};
     bool cancelled{false};
+    bool timed_out{false};   // the cancel was the runtime's deadline, not a client's request
 
     // The sublinks run so far, by their instruction and their encoded arguments (none for an uncorrelated one).
     std::map<std::pair<const void*, std::string>, std::unique_ptr<sublink_run>> sublinks;
