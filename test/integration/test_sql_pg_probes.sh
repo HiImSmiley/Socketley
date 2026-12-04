@@ -1,8 +1,9 @@
 #!/bin/bash
 # Scripts an application runs against the sql runtime, each in a database of its own, as psql shows the answers:
 # domains and casts to them, catalog reflection, updatable views and their check options, cascades, sequences and
-# read-only transactions, CTEs and changes in WITH, EXPLAIN, enum
-# labels in an open transaction (55P04) and the newer types.  The expected text is Postgres 18.7's for the same script.
+# read-only transactions, CTEs and changes in WITH, EXPLAIN, set-returning functions of a record in a select list
+# and the catalog rows pgjdbc reads (pg_proc, pg_get_keywords, a foreign key's index), enum labels in an open
+# transaction (55P04) and the newer types.  The expected text is Postgres 18.7's for the same script.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -2832,6 +2833,145 @@ WANT
     'SET default_transaction_read_only = on' \
     'CREATE TABLE q (a int)' \
     'DROP DOMAIN d'
+
+probe pr_srf "$(cat <<'WANT'
+ g | c 
+---+---
+ 1 | x
+ 2 | x
+(2 rows)
+
+ n | one 
+---+-----
+ 2 |   1
+ 3 |   1
+(2 rows)
+
+ x | n 
+---+---
+ b | 2
+(1 row)
+
+ _pg_expandarray 
+-----------------
+ (7,1)
+ (8,2)
+(2 rows)
+
+ x | n 
+---+---
+ 6 | 2
+ 5 | 1
+(2 rows)
+
+ json_each 
+-----------
+ (a,1)
+ (b,[2])
+(2 rows)
+
+ f2  
+-----
+ two
+(1 row)
+
+ n 
+---
+ 1
+(1 row)
+
+ oid | regproc |        regprocedure         
+-----+---------+-----------------------------
+ 750 | int4in  | float8out(double precision)
+(1 row)
+
+ max_index_keys 
+----------------
+ 32
+(1 row)
+
+ block_size 
+------------
+ 8192
+(1 row)
+
+       name        | setting 
+-------------------+---------
+ block_size        | 8192
+ max_function_args | 100
+ max_index_keys    | 32
+(3 rows)
+
+     word      | catcode | barelabel |                   catdesc                    |     baredesc      
+---------------+---------+-----------+----------------------------------------------+-------------------
+ abort         | U       | t         | unreserved                                   | can be bare label
+ as            | R       | f         | reserved                                     | requires AS
+ authorization | T       | t         | reserved (can be function or type name)      | can be bare label
+ between       | C       | t         | unreserved (cannot be function or type name) | can be bare label
+ select        | R       | t         | reserved                                     | can be bare label
+ zone          | U       | t         | unreserved                                   | can be bare label
+(6 rows)
+
+ count | count 
+-------+-------
+   494 |    78
+(1 row)
+
+    typname    |    typinput    |    typoutput    |    typreceive    |     typsend      
+---------------+----------------+-----------------+------------------+------------------
+ _regnamespace | array_in       | array_out       | array_recv       | array_send
+ regnamespace  | regnamespacein | regnamespaceout | regnamespacerecv | regnamespacesend
+(2 rows)
+
+   conname    | conindid 
+--------------+----------
+ fk1_y_x_fkey | pk1_pkey
+(1 row)
+
+ relname  | relpages | reltuples 
+----------+----------+-----------
+ pk1_ba   |        1 |         0
+ pk1_pkey |        1 |         0
+(2 rows)
+
+ attname 
+---------
+ b
+ a
+(2 rows)
+
+  proname   |        prorettype        | proretset | proisstrict | provolatile | pronargs | prokind 
+------------+--------------------------+-----------+-------------+-------------+----------+---------
+ count      | bigint                   | f         | f           | i           |        0 | a
+ count      | bigint                   | f         | f           | i           |        1 | a
+ lower      | text                     | f         | t           | i           |        1 | f
+ now        | timestamp with time zone | f         | t           | s           |        0 | f
+ row_number | bigint                   | f         | f           | i           |        0 | w
+(5 rows)
+WANT
+)" \
+    'SELECT * FROM (SELECT generate_series(1, 4) AS g, '\''x'\'' AS c) s WHERE g <= 2' \
+    'SELECT * FROM (SELECT (information_schema._pg_expandarray(ARRAY[30, 40, 50])).n AS n, 1 AS one) s WHERE n > 1 ORDER BY n' \
+    'SELECT (s.k).x, (s.k).n FROM (SELECT information_schema._pg_expandarray(ARRAY['\''a'\'', '\''b'\'']) AS k) s WHERE (s.k).n = 2' \
+    'SELECT information_schema._pg_expandarray(ARRAY[7, 8])' \
+    'SELECT * FROM information_schema._pg_expandarray(ARRAY[5, 6]) ORDER BY n DESC' \
+    'SELECT json_each('\''{"a":1,"b":[2]}'\''::json)' \
+    'SELECT (s.r).f2 FROM (SELECT ROW(1, '\''two'\''::text) AS r) s' \
+    'SELECT (s.k).n FROM (SELECT information_schema._pg_expandarray(ARRAY[1, 2]) AS k, generate_series(1, 2) AS g) s WHERE g = 1' \
+    'SELECT '\''pg_catalog.array_in'\''::regproc::oid, '\''pg_catalog.int4in'\''::regproc, '\''float8out'\''::regproc::oid::regprocedure' \
+    'SHOW max_index_keys' \
+    'SHOW block_size' \
+    'SELECT name, setting FROM pg_settings WHERE name IN ('\''max_index_keys'\'', '\''max_function_args'\'', '\''block_size'\'') ORDER BY 1' \
+    'SELECT word, catcode, barelabel, catdesc, baredesc FROM pg_get_keywords() WHERE word IN ('\''select'\'', '\''abort'\'', '\''between'\'', '\''authorization'\'', '\''as'\'', '\''zone'\'') ORDER BY 1' \
+    'SELECT count(*), count(*) FILTER (WHERE catcode = '\''R'\'') FROM pg_get_keywords()' \
+    'SELECT typname, typinput, typoutput, typreceive, typsend FROM pg_type WHERE oid IN (4089, 4090) ORDER BY 1' \
+    'CREATE TABLE pk1 (a int, b int, PRIMARY KEY (a, b))' \
+    'CREATE UNIQUE INDEX pk1_ba ON pk1 (b, a)' \
+    'CREATE TABLE fk1 (x int, y int, FOREIGN KEY (y, x) REFERENCES pk1 (b, a))' \
+    'SELECT conname, conindid::regclass FROM pg_constraint WHERE contype = '\''f'\''' \
+    'SELECT relname, relpages, reltuples FROM pg_class WHERE relname IN ('\''pk1_pkey'\'', '\''pk1_ba'\'') ORDER BY 1' \
+    'SELECT a.attname FROM pg_index i, pg_attribute a, (SELECT information_schema._pg_expandarray(indkey) AS k, indexrelid FROM pg_index) e WHERE e.indexrelid = i.indexrelid AND i.indexrelid = '\''pk1_ba'\''::regclass AND a.attrelid = i.indrelid AND a.attnum = (e.k).x ORDER BY (e.k).n' \
+    'SELECT proname, prorettype::regtype, proretset, proisstrict, provolatile, pronargs, prokind FROM pg_proc WHERE proname IN ('\''lower'\'', '\''now'\'', '\''count'\'', '\''row_number'\'') AND pronargs < 2 AND prorettype <> '\''anyelement'\''::regtype ORDER BY 1, 6'
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

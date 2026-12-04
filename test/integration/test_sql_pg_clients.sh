@@ -180,8 +180,9 @@ else
 fi
 
 # ── pgjdbc: its own protocol implementation, SET at connect, server-side prepare past its threshold ─────────
-JAR=${PGJDBC_JAR:-$HOME/socketley-perf/sql/pgjdbc/postgresql.jar}
-if command -v java >/dev/null && [ -f "$JAR" ]; then
+JAR=${PGJDBC_JAR:-$(getent passwd "$(id -u)" | cut -d: -f6)/socketley-perf/sql/pgjdbc/postgresql.jar}   # HOME is the test's own here
+JAVA=${JAVA:-java}
+if command -v "$JAVA" >/dev/null && [ -f "$JAR" ]; then
 cat > "$T/Jdbc.java" <<'JAVA'
 import java.sql.*;
 public class Jdbc {
@@ -218,7 +219,7 @@ public class Jdbc {
     }
 }
 JAVA
-(cd "$T" && timeout 120 java -cp "$JAR" Jdbc.java "$P") > "$T/jdbc.out" 2>&1
+(cd "$T" && timeout 120 "$JAVA" -cp "$JAR" Jdbc.java "$P") > "$T/jdbc.out" 2>&1
 v() { sed -n "s/^$1 //p" "$T/jdbc.out" | head -1; }
 ok "$(v select)" "1" "pgjdbc: signs in by SCRAM and reads a row"
 ok "$(v prepared)" "jdbc3" "pgjdbc: a statement prepared on the server after its threshold"
