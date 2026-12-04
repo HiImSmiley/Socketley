@@ -1126,7 +1126,11 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
                                              : reg_lookup(cat, cx, "to_regclass", s);
         if (!id)
         {
-            err = db_error{"42P01", "relation \"" + s + "\" does not exist"};
+            // The name as it was read: unquoted parts folded, quoted ones kept, as regclassin reports it.
+            std::string read;
+            for (const std::string& part : name_parts(s))
+                read += (read.empty() ? "" : ".") + part;
+            err = db_error{"42P01", "relation \"" + read + "\" does not exist"};
             return false;
         }
         out = std::to_string(*id);
