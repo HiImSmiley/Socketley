@@ -1765,9 +1765,30 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 if (!parts)
                     continue;
                 // A partial index arbitrates only where the target's WHERE says its predicate holds.
-                if (x.where_sql && (!s.conflict->target_where || !implies(*s.conflict->target_where, *x.where_sql)))
+                std::vector<pending_equal> pending;
+                if (x.where_sql &&
+                    (!s.conflict->target_where || !implies(*s.conflict->target_where, *x.where_sql, &pending)))
                     continue;
+                std::vector<bound::expr_ptr> guard;
+                for (const pending_equal& pe : pending)
+                {
+                    std::vector<ast::statement_ptr> lit;
+                    ast::parse_error perr;
+                    scope none;
+                    none.q = q.get();
+                    bound::expr_ptr l, r, eq;
+                    if (!ast::parse("SELECT " + pe.need_sql, lit, perr) || lit.size() != 1 ||
+                        lit[0]->kind != ast::stmt_kind::select)
+                        return fail("XX000", "the predicate of index \"" + x.name + "\" does not parse", s.loc);
+                    const auto& sel = *static_cast<const ast::select_statement&>(*lit[0]).select;
+                    if (!expr(*pe.have, none, place::conflict, l) ||
+                        !expr(*sel.targets[0].value, none, place::conflict, r) ||
+                        !op("=", std::move(l), std::move(r), s.loc, eq) || !boolean(eq, "WHERE", s.loc))
+                        return false;
+                    guard.push_back(std::move(eq));
+                }
                 cc.arbiters.push_back(x.primary ? -1 : static_cast<int>(i));
+                cc.guards.push_back(std::move(guard));
             }
             // The planner's error in Postgres, so it comes after every error of the statement's analysis.
             no_arbiter = cc.arbiters.empty();
@@ -2317,11 +2338,40 @@ bool bound_implies(const ast::expr& have, const ast::expr& need)
     return false;
 }
 
+// A literal or a parameter, under any casts; `literal` refuses the parameter.
+bool value_side(const ast::expr& e, bool literal)
+{
+    if (e.kind == ast::expr_kind::cast)
+        return value_side(*static_cast<const ast::cast_expr&>(e).arg, literal);
+    return e.kind == ast::expr_kind::constant || (!literal && e.kind == ast::expr_kind::param);
+}
+
+// `have` as `x = v` and `need` as `x = c` over the same x: v and c, whose equality the run decides.
+bool equal_sides(const ast::expr& have, const ast::expr& need, const ast::expr*& hv, const ast::expr*& nv)
+{
+    if (have.kind != ast::expr_kind::op || need.kind != ast::expr_kind::op)
+        return false;
+    const auto& h = static_cast<const ast::op_expr&>(have);
+    const auto& n = static_cast<const ast::op_expr&>(need);
+    if (h.op != "=" || n.op != "=" || !h.op_schema.parts.empty() || !n.op_schema.parts.empty() || !h.left || !n.left)
+        return false;
+    for (const auto& [hx, hy] : {std::pair{h.left.get(), h.right.get()}, std::pair{h.right.get(), h.left.get()}})
+        for (const auto& [nx, ny] : {std::pair{n.left.get(), n.right.get()}, std::pair{n.right.get(), n.left.get()}})
+            if (value_side(*hy, false) && !value_side(*hx, false) && value_side(*ny, true) &&
+                ast::to_sql(*hx) == ast::to_sql(*nx))
+            {
+                hv = hy;
+                nv = ny;
+                return true;
+            }
+    return false;
+}
+
 }   // namespace
 
 // A partial index's predicate (its catalog text) implied by a WHERE: each of its conjuncts is one of the WHERE's or
 // follows from one by a bound (x > 1 gives x > 0), the part of Postgres' predicate_implied_by ON CONFLICT needs.
-bool implies(const ast::expr& where, const std::string& predicate_sql)
+bool implies(const ast::expr& where, const std::string& predicate_sql, std::vector<pending_equal>* pending)
 {
     std::vector<ast::statement_ptr> stmts;
     ast::parse_error pe;
@@ -2337,8 +2387,21 @@ bool implies(const ast::expr& where, const std::string& predicate_sql)
     std::vector<std::string> texts;
     conjunct_texts(where, texts);
     return std::all_of(need.begin(), need.end(), [&](const ast::expr* n) {
-        return std::find(texts.begin(), texts.end(), ast::to_sql(*n)) != texts.end() ||
-               std::any_of(have.begin(), have.end(), [&](const ast::expr* h) { return bound_implies(*h, *n); });
+        if (std::find(texts.begin(), texts.end(), ast::to_sql(*n)) != texts.end() ||
+            std::any_of(have.begin(), have.end(), [&](const ast::expr* h) { return bound_implies(*h, *n); }))
+            return true;
+        if (!pending)
+            return false;
+        for (const ast::expr* h : have)
+        {
+            const ast::expr *hv = nullptr, *nv = nullptr;
+            if (equal_sides(*h, *n, hv, nv))
+            {
+                pending->push_back({hv, ast::to_sql(*nv)});
+                return true;
+            }
+        }
+        return false;
     });
 }
 

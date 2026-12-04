@@ -569,6 +569,7 @@ struct modify_node final : node
     struct conflict
     {
         std::vector<int> indexes;         // the arbiters: indexes of `table`, -1 for the primary key
+        std::vector<std::vector<program>> guards;   // per arbiter, what must be true of the parameters for it to count
         bool do_update{false};
         std::vector<std::pair<uint16_t, program>> set;   // over the existing row, then EXCLUDED's columns
         std::optional<program> where;

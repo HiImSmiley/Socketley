@@ -1405,9 +1405,24 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 if (n.on_conflict)
                 {
                     // Each arbiter in turn: the first that holds a row like this one names the row in the way.
-                    bool pk_arbiter = false;
-                    for (const int arbiter : n.on_conflict->indexes)
+                    bool pk_arbiter = false, any_arbiter = false;
+                    for (size_t ai = 0; ai < n.on_conflict->indexes.size(); ++ai)
                     {
+                        const int arbiter = n.on_conflict->indexes[ai];
+                        // A partial index whose predicate the target's WHERE implies only for these parameters.
+                        bool counts = true;
+                        if (ai < n.on_conflict->guards.size())
+                            for (const program& g : n.on_conflict->guards[ai])
+                            {
+                                evaluator gev;
+                                datum gd{};
+                                bool gnull = false;
+                                SQL_TRY_EVAL(run_scalar(g, nullptr, e, gev, gd, gnull));
+                                counts = counts && !gnull && gd.b;
+                            }
+                        if (!counts)
+                            continue;
+                        any_arbiter = true;
                         if (arbiter >= static_cast<int>(t.indexes.size()))
                         {
                             e.fail("XX000", "ON CONFLICT's arbiter is not an index of the table");
@@ -1479,6 +1494,11 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                                 }
                             }
                         }
+                    }
+                    if (!any_arbiter && !n.on_conflict->indexes.empty())
+                    {
+                        e.fail("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification");
+                        SQL_FAIL();
                     }
                     if (existing.empty() && pk_arbiter)
                     {

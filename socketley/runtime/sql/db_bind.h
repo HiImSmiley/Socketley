@@ -300,6 +300,7 @@ struct conflict_clause
 {
     // The arbiters: indexes of the target relation, -1 for the primary key; with no target, every unique one.
     std::vector<int> arbiters;
+    std::vector<std::vector<bound::expr_ptr>> guards;   // per arbiter, the equalities its predicate needs of the run
     bool do_update{false};
     std::vector<std::pair<uint16_t, bound::expr_ptr>> set;   // column (0-based) and value; EXCLUDED is range entry `excluded`
     bound::expr_ptr where;
@@ -403,8 +404,16 @@ bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> 
 // Domain `d`'s NOT NULL and CHECKs bound for a cast to it; null `out` for a domain without any.
 bool domain_rule_of(const domain_desc& d, const bind_context& cx, std::shared_ptr<const bound::domain_rule>& out,
                     bind_error& err);
-// A partial index's predicate (its catalog text) implied by `where`: each of its conjuncts is one of where's.
-bool implies(const ast::expr& where, const std::string& predicate_sql);
+// A conjunct `x = <parameter or literal>` of a WHERE against a predicate's `x = <literal>`: the two values, equal only
+// once the run's parameters are known, as Postgres proves it over a custom plan's constants.
+struct pending_equal
+{
+    const ast::expr* have;
+    std::string need_sql;
+};
+// A partial index's predicate (its catalog text) implied by `where`: each of its conjuncts is one of where's; with
+// `pending`, also those that hold where the values it collects are equal.
+bool implies(const ast::expr& where, const std::string& predicate_sql, std::vector<pending_equal>* pending = nullptr);
 // The same over the expression as the client wrote it, its errors placed in that statement.
 bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind);

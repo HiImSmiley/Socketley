@@ -3320,11 +3320,22 @@ bool planner::plan_dml(const query& q, node_ptr& out)
             const conflict_clause& cc = *q.on_conflict;
             modify_node::conflict c;
             // The binder names the arbiters among the relation's indexes; the target's leave the primary key out.
-            for (const int a : cc.arbiters)
+            for (size_t ai = 0; ai < cc.arbiters.size(); ++ai)
             {
+                const int a = cc.arbiters[ai];
+                std::vector<program> guard;
+                if (ai < cc.guards.size())
+                    for (const bound::expr_ptr& g : cc.guards[ai])
+                    {
+                        program p;
+                        if (!compile(*g, none, p))
+                            return false;
+                        guard.push_back(std::move(p));
+                    }
                 if (a < 0 || static_cast<size_t>(a) >= r.indexes.size())
                 {
                     c.indexes.push_back(-1);
+                    c.guards.push_back(std::move(guard));
                     continue;
                 }
                 const index_desc& ix = r.indexes[static_cast<size_t>(a)];
@@ -3334,7 +3345,10 @@ bool planner::plan_dml(const query& q, node_ptr& out)
                                              "constraints as arbiters");
                 for (size_t x = 0; x < m->table.indexes.size(); ++x)
                     if (m->table.indexes[x].tree == ix.tree)
+                    {
                         c.indexes.push_back(static_cast<int>(x));
+                        c.guards.push_back(guard);
+                    }
             }
             c.do_update = cc.do_update;
             // The existing row, then EXCLUDED's: the row the insert proposed.

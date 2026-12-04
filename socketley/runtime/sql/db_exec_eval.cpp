@@ -1313,7 +1313,8 @@ bool fold_constant(program& p, const zone* tz, db_error* err)
                 return false;
             break;
         case opcode::cast:
-            if (!i.cast || timely(i.cast->from) || timely(i.cast->to))
+            // No cast function is a length coercion alone (varchar(5) of varchar), which Postgres folds as well.
+            if (i.cast ? timely(i.cast->from) || timely(i.cast->to) : timely(p.regs[i.b].oid) || timely(i.type.oid))
                 return false;
             break;
         default:

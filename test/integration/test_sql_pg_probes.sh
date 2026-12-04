@@ -3857,6 +3857,52 @@ WANT
     'SELECT pg_column_size('\''{"aa":1}'\''::jsonb || '\''{"b":2}'\''::jsonb) = pg_column_size('\''{"aa":1, "b":2}'\''::jsonb)' \
     'SELECT float8send(2.2250738585072014E-308::float8), float4send(1.5::float4)'
 
+probe pr_cfl "$(cat <<'WANT'
+ERROR:  value too long for type character varying(5)
+ERROR:  numeric field overflow
+DETAIL:  A field with precision 3, scale 1 must round to an absolute value less than 10^2.
+ count 
+-------
+     0
+(1 row)
+
+ id | name | mail |     tag     
+----+------+------+-------------
+  1 | n1   | m2   | unique_name
+(1 row)
+
+ id | name | mail |     tag     
+----+------+------+-------------
+  1 | n1   | m3   | unique_name
+(1 row)
+
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+ id | name | mail |     tag     
+----+------+------+-------------
+  1 | n1   | m3   | unique_name
+(1 row)
+
+ERROR:  there is no unique or exclusion constraint matching the ON CONFLICT specification
+WANT
+)" \
+    'CREATE TABLE od (col1 varchar(5) DEFAULT '\''more than 5 chars'\'', col2 varchar(5))' \
+    'INSERT INTO od (col2) SELECT '\''a'\'' WHERE false' \
+    'INSERT INTO od (col1, col2) SELECT '\''x'\'', '\''a'\'' WHERE false' \
+    'CREATE TABLE onum (a numeric(3,1) DEFAULT 12345.6, b int)' \
+    'INSERT INTO onum (b) SELECT 1 WHERE false' \
+    'SELECT count(*) FROM od' \
+    'CREATE TABLE ux (id serial PRIMARY KEY, name varchar(50), mail varchar(50), tag varchar(50))' \
+    'CREATE UNIQUE INDEX ux_part ON ux (name, tag) WHERE tag = '\''unique_name'\''' \
+    'INSERT INTO ux (name, mail, tag) VALUES ('\''n1'\'', '\''m1'\'', '\''unique_name'\'')' \
+    'INSERT INTO ux (name, mail, tag) VALUES ('\''n1'\'', '\''m2'\'', '\''unique_name'\'') ON CONFLICT (name, tag) WHERE tag = '\''unique_name'\''::varchar DO UPDATE SET mail = excluded.mail' \
+    'SELECT id, name, mail, tag FROM ux ORDER BY id' \
+    'PREPARE up(varchar, varchar) AS INSERT INTO ux (name, mail, tag) VALUES ('\''n1'\'', $1, '\''unique_name'\'') ON CONFLICT (name, tag) WHERE tag = $2::varchar DO UPDATE SET mail = excluded.mail' \
+    'EXECUTE up('\''m3'\'', '\''unique_name'\'')' \
+    'SELECT id, name, mail, tag FROM ux ORDER BY id' \
+    'EXECUTE up('\''m4'\'', '\''other'\'')' \
+    'SELECT id, name, mail, tag FROM ux ORDER BY id' \
+    'INSERT INTO ux (name, mail, tag) VALUES ('\''n1'\'', '\''m5'\'', '\''unique_name'\'') ON CONFLICT (name, tag) WHERE tag = '\''other'\''::varchar DO NOTHING'
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
