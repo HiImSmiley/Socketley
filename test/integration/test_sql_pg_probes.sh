@@ -2596,6 +2596,243 @@ WANT
     'INSERT INTO ic VALUES (1, 2) ON CONFLICT (b) WHERE coalesce(a, 1) = 0 DO NOTHING' \
     'SELECT * FROM ic'
 
+probe pr_vdef "$(cat <<'WANT'
+ ?column? | ?column? 
+----------+----------
+ t        | t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+
+ERROR:  relation "nosuch" does not exist
+ERROR:  relation "mixed" does not exist
+ERROR:  invalid name syntax
+ERROR:  relation "12345" does not exist
+ ?column? 
+----------
+ t
+(1 row)
+
+ ?column? 
+----------
+ t
+(1 row)
+WANT
+)" \
+    'CREATE TABLE t (a int, b text)' \
+    'CREATE VIEW vv AS SELECT a FROM t' \
+    'CREATE SCHEMA s2' \
+    'CREATE VIEW s2.w AS SELECT b FROM t' \
+    'CREATE VIEW "Mixed" AS SELECT 1 AS one' \
+    'SELECT pg_get_viewdef('\''vv'\'') IS NOT NULL, pg_get_viewdef('\''vv'\'') = pg_get_viewdef('\''vv'\''::regclass)' \
+    'SELECT pg_get_viewdef('\''vv'\'', true) = pg_get_viewdef('\''vv'\''::regclass, true)' \
+    'SELECT pg_get_viewdef('\''s2.w'\'') = pg_get_viewdef('\''s2.w'\''::regclass)' \
+    'SELECT pg_get_viewdef('\''public.vv'\''::text) = pg_get_viewdef('\''vv'\''::regclass)' \
+    'SELECT pg_get_viewdef('\''"Mixed"'\'') = pg_get_viewdef('\''"Mixed"'\''::regclass)' \
+    'SELECT pg_get_viewdef('\''VV'\'') = pg_get_viewdef('\''vv'\''::regclass)' \
+    'SELECT pg_get_viewdef('\''t'\'') IS NULL' \
+    'SELECT pg_get_viewdef('\''nosuch'\'')' \
+    'SELECT pg_get_viewdef('\''Mixed'\'')' \
+    'SELECT pg_get_viewdef('\'''\'')' \
+    'SELECT pg_get_viewdef('\''12345'\'')' \
+    'SELECT pg_get_viewdef(NULL::text) IS NULL' \
+    'SELECT pg_get_viewdef(c.oid) = pg_get_viewdef('\''vv'\'') FROM pg_class c WHERE relname = '\''vv'\'''
+probe pr_domty "$(cat <<'WANT'
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------
+ pos       | word      | pos       | nn
+(1 row)
+
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------
+ pos       | word      | pos[]     | integer
+(1 row)
+
+ pg_typeof | pg_typeof | pg_typeof | pg_typeof 
+-----------+-----------+-----------+-----------
+ pos[]     | pos[]     | integer   | integer
+(1 row)
+
+ pg_typeof | pg_typeof 
+-----------+-----------
+ pos       | pos
+(1 row)
+
+ pg_typeof | pg_typeof 
+-----------+-----------
+ pos       | text
+(1 row)
+
+ERROR:  value for domain pos violates check constraint "pos_check"
+ pg_typeof 
+-----------
+ pos
+(1 row)
+
+ERROR:  domain nn does not allow null values
+ pg_typeof | ?column? 
+-----------+----------
+ pos       |        5
+(1 row)
+WANT
+)" \
+    'CREATE DOMAIN pos AS int CHECK (VALUE > 0)' \
+    'CREATE DOMAIN word AS text' \
+    'CREATE DOMAIN nn AS int NOT NULL' \
+    'CREATE TABLE t (x pos, y word, z pos[], w int)' \
+    'INSERT INTO t VALUES (1, '\''a'\'', '\''{2}'\'', 3)' \
+    'SELECT pg_typeof(1::pos), pg_typeof('\''q'\''::word), pg_typeof(NULL::pos), pg_typeof(5::nn)' \
+    'SELECT pg_typeof(x), pg_typeof(y), pg_typeof(z), pg_typeof(w) FROM t' \
+    'SELECT pg_typeof('\''{1,2}'\''::pos[]), pg_typeof(ARRAY[1]::pos[]), pg_typeof(x::int), pg_typeof(x + 1) FROM t' \
+    'SELECT pg_typeof(t.x), pg_typeof((x)) FROM t' \
+    'SELECT pg_typeof(CAST(2 AS pos)), pg_typeof(y || '\''b'\'') FROM t' \
+    'SELECT pg_typeof(0::pos)' \
+    'SELECT pg_typeof(x) FROM (SELECT x FROM t) s' \
+    'SELECT pg_typeof(NULL::nn)' \
+    'PREPARE p(pos) AS SELECT pg_typeof($1), $1 + 1' \
+    'EXECUTE p(4)'
+probe pr_ro2 "$(cat <<'WANT'
+ERROR:  cannot execute CREATE TABLE in a read-only transaction
+ERROR:  cannot execute CREATE TABLE in a read-only transaction
+ERROR:  cannot execute DROP TABLE in a read-only transaction
+ERROR:  cannot execute DROP VIEW in a read-only transaction
+ERROR:  cannot execute ALTER TABLE in a read-only transaction
+ERROR:  cannot execute ALTER VIEW in a read-only transaction
+ERROR:  cannot execute ALTER TABLE in a read-only transaction
+ERROR:  cannot execute CREATE INDEX in a read-only transaction
+ERROR:  cannot execute CREATE VIEW in a read-only transaction
+ERROR:  cannot execute COMMENT in a read-only transaction
+ERROR:  cannot execute CREATE DOMAIN in a read-only transaction
+ERROR:  cannot execute ALTER DOMAIN in a read-only transaction
+ERROR:  cannot execute TRUNCATE TABLE in a read-only transaction
+ERROR:  cannot execute CREATE SEQUENCE in a read-only transaction
+ERROR:  cannot execute ALTER SEQUENCE in a read-only transaction
+ERROR:  cannot execute DROP SEQUENCE in a read-only transaction
+ERROR:  cannot execute GRANT in a read-only transaction
+ERROR:  cannot execute REVOKE in a read-only transaction
+ERROR:  cannot execute CREATE SCHEMA in a read-only transaction
+ERROR:  cannot execute CREATE TYPE in a read-only transaction
+ERROR:  cannot execute ALTER TYPE in a read-only transaction
+ERROR:  cannot execute DROP TYPE in a read-only transaction
+ERROR:  cannot execute CREATE ROLE in a read-only transaction
+ERROR:  cannot execute DROP ROLE in a read-only transaction
+ERROR:  cannot execute CREATE MATERIALIZED VIEW in a read-only transaction
+ERROR:  cannot execute CREATE TABLE in a read-only transaction
+ERROR:  cannot execute DROP DOMAIN in a read-only transaction
+WANT
+)" \
+    'CREATE TABLE t (a int)' \
+    'CREATE VIEW vv AS SELECT a FROM t' \
+    'CREATE SEQUENCE s' \
+    'CREATE DOMAIN d AS int' \
+    'CREATE TYPE en AS ENUM ('\''a'\'')' \
+    'BEGIN READ ONLY' \
+    'CREATE TABLE q (a int)' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE TEMP TABLE tt (a int)' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'DROP TABLE t' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'DROP VIEW vv' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'ALTER TABLE t ADD COLUMN w int' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'ALTER VIEW vv RENAME TO v2' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'ALTER TABLE t RENAME TO t2' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE INDEX ON t (a)' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE VIEW v3 AS SELECT 1' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'COMMENT ON TABLE t IS '\''x'\''' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE DOMAIN f AS int' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'ALTER DOMAIN d SET DEFAULT 1' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'TRUNCATE t' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE SEQUENCE s2' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'ALTER SEQUENCE s RESTART' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'DROP SEQUENCE s' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'GRANT SELECT ON t TO PUBLIC' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'REVOKE SELECT ON t FROM PUBLIC' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE SCHEMA s1' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE TYPE e2 AS ENUM ('\''a'\'')' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'ALTER TYPE en ADD VALUE '\''b'\''' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'DROP TYPE en' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE ROLE r1' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'DROP ROLE IF EXISTS r1' \
+    'ROLLBACK' \
+    'BEGIN READ ONLY' \
+    'CREATE MATERIALIZED VIEW mv AS SELECT 1' \
+    'ROLLBACK' \
+    'SET default_transaction_read_only = on' \
+    'CREATE TABLE q (a int)' \
+    'DROP DOMAIN d'
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
