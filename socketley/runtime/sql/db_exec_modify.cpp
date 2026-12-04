@@ -193,19 +193,24 @@ namespace
 template <typename T>
 struct reply
 {
-    std::shared_ptr<std::optional<T>> v = std::make_shared<std::optional<T>>();
-    std::shared_ptr<std::function<void()>> ready = std::make_shared<std::function<void()>>();
+    struct state
+    {
+        std::optional<T> v;
+        std::function<void()> ready;
+    };
+    std::shared_ptr<state> s = std::make_shared<state>();   // one allocation for the answer and its waiter
+    std::optional<T>* v = &s->v;
     std::function<void(T)> sink() const
     {
-        return [v = v, ready = ready](T x) {
-            *v = std::move(x);
-            if (*ready)
-                (*ready)();
+        return [s = s](T x) {
+            s->v = std::move(x);
+            if (s->ready)
+                s->ready();
         };
     }
     std::function<void(std::function<void()>)> arm() const
     {
-        return [ready = ready](std::function<void()> cb) { *ready = std::move(cb); };
+        return [s = s](std::function<void()> cb) { s->ready = std::move(cb); };
     }
 };
 
@@ -220,8 +225,17 @@ struct table_row
     std::vector<bool> null;
     arena a;
     std::string key;
+    // Empty with n columns, its arena's block kept for the next row.
+    void reset(size_t n)
+    {
+        v.assign(n, datum{});
+        null.assign(n, true);
+        a.clear();
+        key.clear();
+    }
     void copy_from(const target_table& t, const table_row& o)
     {
+        a.clear();
         v.assign(o.v.size(), datum{});
         null = o.null;
         for (size_t c = 0; c < o.v.size(); ++c)
@@ -236,6 +250,7 @@ bool decode_all(const target_table& t, std::string_view bytes, table_row& r)
     socketley::small_vector<uint16_t, 32> all(t.columns.size());
     for (size_t i = 0; i < all.size(); ++i)
         all[i] = static_cast<uint16_t>(i);
+    r.a.clear();
     r.v.assign(t.columns.size(), datum{});
     socketley::small_vector<bool, 32> nb(t.columns.size());
     if (!decode_row(t.columns, bytes, std::span<const uint16_t>(all.data(), all.size()), r.a, r.v,
@@ -1920,15 +1935,14 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
         if (is_update)
             for (size_t k = 0; k < n.set.size(); ++k)
                 SQL_TRY_EVAL(run_program(n.set[k].second, in, in->rows, outer, e, sev[k]));
+        // The rows of one input row, kept across rows so their vectors and arenas are allocated once.
+        table_row result, nr, old, nw;   // result: the row RETURNING reads
         for (uint16_t r = 0; r < in->rows; ++r)
         {
-            table_row result;   // the row RETURNING reads
             bool gave = false;
             if (is_insert)
             {
-                table_row nr;
-                nr.v.assign(t.columns.size(), datum{});
-                nr.null.assign(t.columns.size(), true);
+                nr.reset(t.columns.size());
                 for (size_t i = 0; i < n.columns.size(); ++i)
                 {
                     const uint16_t c = n.columns[i];
@@ -2125,7 +2139,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                     if (n.on_conflict)
                         cs.touched.insert(nr.key);
                     ++e.affected;
-                    result.copy_from(t, nr);
+                    if (!n.returning.empty())
+                        result.copy_from(t, nr);
                     gave = true;
                 }
                 else if (n.on_conflict->do_update)
@@ -2146,7 +2161,6 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         e.fail("40001", "could not serialize access due to concurrent delete");
                         SQL_FAIL();
                     }
-                    table_row old;
                     decode_all(t, lo.row, old);
                     old.key = existing;
                     // SET and WHERE read the existing row, then EXCLUDED's columns.
@@ -2187,7 +2201,6 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         }
                     if (!skip)
                     {
-                        table_row nw;
                         nw.copy_from(t, old);
                         cset.resize(n.on_conflict->set.size());
                         for (size_t k = 0; k < n.on_conflict->set.size(); ++k)
@@ -2211,7 +2224,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                             if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_update, &nw, &old))
                                 SQL_FAIL();
                             ++e.affected;
-                            result.copy_from(t, nw);
+                            if (!n.returning.empty())
+                                result.copy_from(t, nw);
                             gave = true;
                         }
                     }
@@ -2220,7 +2234,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
             else
             {
                 // UPDATE and DELETE: the row by its key, locked; under READ COMMITTED a newer row is tested again.
-                std::vector<datum> kv;
+                socketley::small_vector<datum, 8> kv;
                 for (const uint16_t c : n.key_from)
                     kv.push_back(in->cols[c].values[r]);
                 bool key_null = false;
@@ -2237,7 +2251,6 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                     SQL_FAIL();
                 if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
                     continue;
-                table_row old;
                 if (!decode_all(t, lo.row, old))
                 {
                     e.fail("XX001", "a stored row that does not decode");
@@ -2257,7 +2270,6 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 cs.touched.insert(key);
                 if (is_update)
                 {
-                    table_row nw;
                     nw.copy_from(t, old);
                     if (newer)
                     {
@@ -2312,7 +2324,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         SQL_FAIL();
                     if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_update, &nw, &old))
                         SQL_FAIL();
-                    result.copy_from(t, nw);
+                    if (!n.returning.empty())
+                        result.copy_from(t, nw);
                 }
                 else
                 {
@@ -2328,7 +2341,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         SQL_FAIL();
                     if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_delete, nullptr, &old))
                         SQL_FAIL();
-                    result.copy_from(t, old);
+                    if (!n.returning.empty())
+                        result.copy_from(t, old);
                 }
                 ++e.affected;
                 gave = true;
