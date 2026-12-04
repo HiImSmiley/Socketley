@@ -1380,8 +1380,12 @@ bool binary_to_text(uint32_t type, std::string_view b, std::string& out)
     default:
         break;
     }
-    if (array_element(type))
-        return array_to_text(b, out);
+    // An array whose header names another element type, which array_recv refuses as a datatype mismatch.
+    if (const uint32_t want = array_element(type))
+    {
+        uint32_t elem = 0;
+        return bc::load_be32(b, 8, elem) && elem == want && array_to_text(b, out);
+    }
     return false;
 }
 

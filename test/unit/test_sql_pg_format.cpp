@@ -152,6 +152,10 @@ TEST_CASE("array types and their elements")
     CHECK(lb_text == "{1,2}");
     CHECK(!pg::text_to_binary(1007, "[0:1]={1,2,3}", lb));
     CHECK(!pg::text_to_binary(1007, "[0:1]{1,2}", lb));
+    // an int4[] whose header says its elements are name (19)
+    CHECK(!pg::binary_to_text(1007, "\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x13\x00\x00\x00\x01\x00\x00\x00\x01"
+                                    "\x00\x00\x00\x04\x00\x00\x00\x01"s,
+                              lb_text));
     // one dimension of length 0 is the empty array, as array_recv reads it
     std::string empty;
     CHECK(pg::binary_to_text(1007, "\x00\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x17\x00\x00\x00\x00\xff\xff\xff\xff"s,
