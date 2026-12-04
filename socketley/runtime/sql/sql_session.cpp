@@ -42,7 +42,8 @@ bool sql_session::judged(std::string_view text, pg::sql_error& why)
     statement_info info;
     analyze(text, dialect::postgres, info);
     m_fingerprint = info.fingerprint;
-    m_normalized = info.unanalysed ? std::string(text.substr(0, 1024)) : normalize(text, dialect::postgres);
+    m_normalized = std::make_shared<const std::string>(info.unanalysed ? std::string(text.substr(0, 1024))
+                                                                     : normalize(text, dialect::postgres));
     std::string tables;
     for (size_t i = 0; i < info.table_count; ++i)
     {
@@ -58,7 +59,7 @@ bool sql_session::judged(std::string_view text, pg::sql_error& why)
     rule_input in;
     in.fingerprint = info.fingerprint;
     in.text = text;
-    in.normalized = m_normalized;
+    in.normalized = *m_normalized;
     in.tables = tables;
     in.user = m_who.user;
     in.database = m_who.database;
@@ -74,7 +75,7 @@ bool sql_session::judged(std::string_view text, pg::sql_error& why)
         query_ask q;
         q.fingerprint = info.fingerprint;
         q.text = text;
-        q.normalized = m_normalized;
+        q.normalized = *m_normalized;
         q.kind = kind_name(info.first);
         q.tables = tables;
         q.user = m_who.user;
@@ -134,7 +135,7 @@ void sql_session::measure::finished()
     const uint64_t took = us_since(since);
     if (static_cast<log_level>(s->m_log) != log_level::none)
     {
-        s->m_run.statements().record(s->m_normalized, s->m_fingerprint, took, rows, failed);
+        s->m_run.statements().record(*s->m_normalized, s->m_fingerprint, took, rows, failed);
         const uint32_t slow_ms = s->m_run.owner().get_slow_ms();
         const bool all = static_cast<log_level>(s->m_log) == log_level::all ||
                          static_cast<log_level>(s->m_log) == log_level::full;
@@ -146,7 +147,7 @@ void sql_session::measure::finished()
             e.took_us = took;
             e.rows = rows;
             e.fingerprint = s->m_fingerprint;
-            e.text = s->m_normalized;
+            e.text = *s->m_normalized;
             e.user = s->m_who.user;
             e.database = s->m_who.database;
             e.application = s->m_who.application;
@@ -232,9 +233,9 @@ void sql_session::close(char kind, std::string_view name)
 
 void sql_session::sync()
 {
-    // Portals end with their transaction.
-    if (m_db->tx_status() == 'I')
-        m_portals.clear();
+    // Named portals end with their transaction; the unnamed one's entry stays for the next Bind to overwrite.
+    if (m_db->tx_status() == 'I' && (m_portals.size() > 1 || (m_portals.size() == 1 && !m_portals.begin()->first.empty())))
+        std::erase_if(m_portals, [](const auto& kv) { return !kv.first.empty(); });
     m_db->sync();
 }
 

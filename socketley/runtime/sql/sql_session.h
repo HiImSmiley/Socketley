@@ -106,7 +106,7 @@ private:
         uint32_t timeout_ms{0};
         uint8_t log{0};
         uint64_t fingerprint{0};
-        std::string normalized;
+        std::shared_ptr<const std::string> normalized;
     };
 
     sql_run& m_run;
@@ -114,7 +114,8 @@ private:
     uint32_t m_timeout_ms{0};
     uint8_t m_log{0};
     uint64_t m_fingerprint{0};
-    std::string m_normalized;
+    // Shared with the prepared statements and portals made from it, so a Bind or an Execute copies no text.
+    std::shared_ptr<const std::string> m_normalized{std::make_shared<const std::string>()};
     std::unordered_map<std::string, verdict_of> m_prepared;
     std::unordered_map<std::string, verdict_of> m_portals;
     measure m_measure;
