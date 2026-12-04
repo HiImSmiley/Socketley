@@ -97,6 +97,9 @@ bool params_json(lua_State* L, int idx, std::string& out)
 // The options table: db, user, route, timeout_ms, max_rows.
 bool options_json(lua_State* L, int idx, std::string& out)
 {
+    // nil holds the place of no options before a callback, as it does for the parameters.
+    if (lua_type(L, idx) == LUA_TNIL)
+        return true;
     if (lua_type(L, idx) != LUA_TTABLE)
         return false;
     for (const char* k : {"db", "user", "route"})
