@@ -158,6 +158,8 @@ public:
     bool finished() const { return m_state == state::committed || m_state == state::rolled_back; }
     bool rolled_back() const { return m_state == state::rolled_back; }
     uint64_t bytes() const { return m_bytes; }
+    // The most its write set held, also of statements undone since.
+    uint64_t peak_bytes() const { return m_peak; }
     uint64_t snapshot_ts() const { return m_snap.valid() ? m_snap.at().commit_ts : 0; }
     void set_lock_timeout(uint64_t ms) { m_opt.lock_timeout_ms = ms; }
     // Whether a statement has run in it: SET TRANSACTION may change its level until then, as before Postgres' first
@@ -338,12 +340,13 @@ private:
     bool m_began{false};
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
-    uint64_t m_bytes{0};
+    uint64_t m_bytes{0}, m_peak{0};
     // The write set's memory now `b`, the manager's sum of them with it.
     void set_bytes(uint64_t b)
     {
         m_mgr.m_open_bytes = m_mgr.m_open_bytes - m_bytes + b;
         m_bytes = b;
+        m_peak = std::max(m_peak, b);
     }
     // Under statement_view(): each key's own version before the statement first wrote it (null: none of its own).
     bool m_stmt_view{false};

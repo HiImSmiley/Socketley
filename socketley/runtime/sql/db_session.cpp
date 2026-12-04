@@ -545,6 +545,14 @@ db_error datestyle_of(const std::string& value, zone& z, std::string& canonical)
     return {};
 }
 
+// A load's write set goes back to the system once freed, committed or not, or the heap stays at its peak and the
+// memory pressure gate refuses new connections (W3's prepare left 16 GB behind, W9's refused COPY 7 GB).
+void give_back(db_engine& e, uint64_t written)
+{
+    if (written >= (16u << 20))
+        e.later([] { malloc_trim(0); });
+}
+
 }   // namespace
 
 // A statement made ready to run: its text, its tree, the query bound and the plan made, for the catalog it was made
@@ -610,7 +618,11 @@ db_session::~db_session()
     m_work.reset();
     m_portals.clear();
     if (m_txn && !m_txn->finished())
+    {
+        const uint64_t written = m_txn->peak_bytes();
         m_txn->rollback();
+        give_back(m_engine, written);
+    }
     labels_settle(0);
     // The session's advisory locks go with it, as a backend's do at its exit.
     if (m_engine.locks_if())
@@ -1494,9 +1506,11 @@ void db_session::enums_back(size_t keep)
 
 void db_session::drop_txn()
 {
+    const uint64_t written = m_txn ? m_txn->peak_bytes() : 0;
     if (m_txn && !m_txn->finished())
         m_txn->rollback();
     m_txn.reset();
+    give_back(m_engine, written);
     m_gucs["transaction_isolation"] = level_name(m_next_txn);
     m_explicit = false;
     m_failed = false;
@@ -1554,7 +1568,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     auto seqs = std::move(m_seq_written);
     m_seq_written.clear();
     std::weak_ptr<bool> alive = m_alive;
-    const uint64_t written = t->bytes();
+    const uint64_t written = t->peak_bytes();
     t->commit([this, t, catalog, seqs, alive, written, done = std::move(done)](db_error e, uint64_t) mutable {
         if (alive.expired())
             return;
@@ -1583,10 +1597,7 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         m_cat_changes.clear();
         m_cat_view.reset();
         m_savepoints.clear();
-        // A load's write set goes back to the system once freed, or the heap stays at its peak and the memory
-        // pressure gate refuses new connections (W3's prepare left 16 GB behind).
-        if (written >= (16u << 20))
-            m_engine.later([] { malloc_trim(0); });
+        give_back(m_engine, written);
         // The new catalog is read before the next statement, so this session sees its own DDL at once.
         if (catalog && !rolled && e.sqlstate.empty())
             m_engine.catalog_changed([e, rolled, done = std::move(done)]() mutable { done(e, rolled); });

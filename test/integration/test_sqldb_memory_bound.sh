@@ -166,6 +166,23 @@ ok "$(sql_psql "$((P + 3))" app app-pw postgres "SELECT count(*) FILTER (WHERE c
    "200000|$(( (800000 / 97) * (96 * 97 / 2) + (800000 % 97) * (800000 % 97 + 1) / 2 + 200000 ))" \
    "the update changed each of its rows once and no other"
 
+# A statement refused past --max-tx-bytes gives its write set back to the system, as a commit does: W9's COPY of 10M
+# rows refused at 8 GB left the worker at 7 GB.
+"$BIN" create sql refused -p "$((P + 4))" --users "$T/users" --dir "$T/refused" --fsync never --cache 64M \
+    --max-tx-bytes 256M -s >/dev/null 2>&1 || { echo "  FAIL: the fifth runtime did not start"; exit 1; }
+sql_ready "$((P + 4))" || { echo "  FAIL: the fifth runtime does not answer"; exit 1; }
+RPID=$("$BIN" stats refused 2>/dev/null | sed -n 's/^pid://p')
+sql_psql "$((P + 4))" app app-pw postgres "CREATE TABLE r (a int PRIMARY KEY, c text)" >/dev/null
+out=$(PGPASSWORD=app-pw timeout 300 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$((P + 4)) user=app dbname=postgres sslmode=disable" \
+      -c "INSERT INTO r SELECT g, repeat('x', 300) FROM generate_series(1, 2000000) g" 2>&1)
+ok "$(echo "$out" | grep -c 'exceed --max-tx-bytes')" 1 "an INSERT of 2M rows past --max-tx-bytes 256M is refused"
+sleep 2
+rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$RPID/status") / 1024 ))
+echo "    RSS ${rss} MB two seconds after the refused INSERT"
+ok "$([ "$rss" -lt $((64 + 128)) ] && echo given || echo "${rss} MB")" given \
+   "the refused write set goes back to the system: the worker within the cache and 128 MB"
+ok "$(sql_psql "$((P + 4))" app app-pw postgres "SELECT count(*) FROM r")" 0 "and none of its rows are there"
+
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]
