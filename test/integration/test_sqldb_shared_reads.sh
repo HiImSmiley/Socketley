@@ -9,6 +9,8 @@
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * no reader on another shard (every connection handed to the owner as before)
+#   * connections that arrive before their shard's mirror is open handed to the owner for good: pgbench's 16 at
+#     once put 12 on the owner of 8 shards, W6 x8 62-88k tps by where they landed
 #   * a reader pinning nothing: the owner frees and reuses pages it reads, so a sum or count comes out wrong, most
 #     plainly in a snapshot held across a pause
 #   * a frame reused under a reader (no epoch), the same
@@ -158,6 +160,26 @@ elif phase == "move":
     seen = {one(connect(), "SELECT count(*) FROM fresh") for _ in range(8)}
     say("fresh table", sorted(seen))
 
+elif phase == "burst_db":
+    # Its own run, since CREATE DATABASE on a reading shard is a write handed to the owner.
+    connect("postgres").execute("CREATE DATABASE burst")
+
+elif phase == "burst":
+    # Sixteen connections at once to a database no shard reads yet, as a pool or pgbench opens them: each waits for
+    # the mirror its shard asks for, rather than going to the owner for the rest of its life.
+    conns, lock = [], threading.Lock()
+    def opener():
+        c = connect("burst")
+        with lock:
+            conns.append(c)
+    ts = [threading.Thread(target=opener) for _ in range(16)]
+    for t in ts: t.start()
+    for t in ts: t.join()
+    pids = [one(c, "SELECT pg_backend_pid()") for c in conns]
+    shards = {p >> 24 for p in pids}
+    say("burst shards", "spread" if len(shards) >= 3 else f"{len(conns)} connections on {len(shards)} shards")
+    for c in conns: c.close()
+
 elif phase == "drop":
     held = [connect() for _ in range(8)]
     for h in held:
@@ -202,6 +224,13 @@ mo2=$(stat_sum moved_out); mi2=$(stat_sum moved_in)
 ok "$([ $((mo2 - mo)) -ge 1 ] && [ $((mi2 - mi)) -eq $((mo2 - mo)) ] && echo yes || echo "out $((mo2-mo)) in $((mi2-mi))")" yes \
    "writing sessions moved from reading shards to the owner, each taken there"
 ok "$(stat_sum move_refused)" 0 "no move refused"
+run burst_db >/dev/null
+hb=$(stat_sum handed_out)
+out=$(run burst)
+check "$out" "burst shards" spread
+hb2=$(stat_sum handed_out)
+ok "$([ $((hb2 - hb)) -eq 0 ] && echo yes || echo "$((hb2 - hb)) handed")" yes \
+   "a burst to a database no shard reads yet stays on the shards it reached, none handed to the owner for good"
 out=$(run drop)
 check "$out" "drop with readers" 55006
 check "$out" "readers counted" yes

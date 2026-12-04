@@ -15,6 +15,9 @@
 #   * TLS lost on the way to the database's shard: ssl_in_use, channel binding, a statement of many records each way
 #   * a TLS connection relayed through the shard that took it, rather than handed with both keys in the kernel
 #   * a cancel that only works when it lands on the session's own shard
+#   * DROP DATABASE ... WITH (FORCE) by a session moved from the database's shard: refused there with 55006 at once,
+#     as if the asker were gone, since its number names that shard
+#   * a session ended on a mirror closed without its FATAL 57P01, which waited with its pipeline's answers
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -89,6 +92,9 @@ for d in dbs + ["postgres"]:
         how = i % 3
         c = connect(d, ssl="require" if how == 2 else "disable", extra="application_name=a%d" % how)
         if how == 2 and c.info.pgconn.ssl_in_use:
+            # A write first, so a reader on another shard's mirror moves to the owner with its keys in the kernel.
+            if d != "postgres":
+                c.execute("UPDATE t SET v = v WHERE false")
             # A statement of many records each way, which the kernel decrypts and encrypts on the serving shard.
             big = "x" * 200000
             if c.execute("SELECT length(%s::text), repeat('y', 300000)", (big,)).fetchone() == (200000, "y" * 300000):
@@ -181,6 +187,25 @@ if phase == "first":
         say("its session", "still there")
     except psycopg.Error as e:
         say("its session", e.diag.sqlstate or "closed")
+
+    # The same by a session read on shard X's mirror of postgres, which its write moved to shard 0, of a database X
+    # owns: its number still names X, where it is not, and X waits for the ended session rather than refusing.
+    made, target = [], None
+    for k in range(8):
+        pg.execute(f"CREATE DATABASE dm{k}")
+        made.append(f"dm{k}")
+        if owned().get(f"dm{k}", 0) != 0:
+            target = f"dm{k}"
+            break
+    x = owned().get(target, -1)
+    mover = next((c for c in (connect("postgres") for _ in range(60)) if shard(c) == x), None)
+    held = next((c for c in (connect(target) for _ in range(60)) if shard(c) != x), None) if mover else None
+    say("moved asker", state(mover, f"DROP DATABASE {target} WITH (FORCE)") if held else f"no setup: shard {x} {target}")
+    # The session it ended read on a mirror, whose answers wait for its pipeline's end: its FATAL still goes out.
+    say("mirror session ended", state(held, "SELECT 1") if held else "no setup")
+    for d in made:
+        if d != target:
+            pg.execute(f"DROP DATABASE {d}")
 PY
 
 declare -A want=(
@@ -198,6 +223,8 @@ declare -A want=(
   ["dv elsewhere"]="yes"
   ["drop forced"]="ok"
   ["its session"]="57P01"
+  ["moved asker"]="ok"
+  ["mirror session ended"]="57P01"
 )
 seen=0
 run() {
@@ -216,7 +243,7 @@ ok "$(ls "$T/db/db" | wc -l)" 10 "ten databases on the disk, the dropped one's d
 sql_ready "$P" >/dev/null 2>&1
 run again
 ok "$(cut -d' ' -f2- "$T/owners" | sort -u | wc -l)" 1 "a restart keeps each database on its shard"
-ok "$seen" "$(( 14 + 5 ))" "every check ran"
+ok "$seen" "$(( 16 + 5 ))" "every check ran"
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

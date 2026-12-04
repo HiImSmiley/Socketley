@@ -339,8 +339,8 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         if (!v || v->databases().size() != 1)
             return answer({"XX000", "a shard's request did not decode"});
         if (o == op_create)
-            return create_database(v->databases().front(), from, pid, answer);
-        return copy_attempt(v->databases().front(), from, pid, 0, false, answer);
+            return create_database(v->databases().front(), from, pid, peer_asks(pid, answer));
+        return copy_attempt(v->databases().front(), from, pid, 0, false, peer_asks(pid, answer));
     }
     case op_drop:
     {
@@ -349,7 +349,7 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         uint32_t pid = 0;
         if (!r.bytes(name, most_row) || !r.flag(force) || !r.u32(pid))
             return answer({"XX000", "a shard's request did not decode"});
-        return drop_attempt(name, force, pid, 0, answer);
+        return drop_attempt(name, force, pid, 0, peer_asks(pid, answer));
     }
     case op_cancel:
     case op_cancel_moved:
@@ -592,6 +592,38 @@ void sql_run::ask_mirror(const db::database_desc& d)
     });
 }
 
+bool sql_run::mirror_coming(std::string_view name) const
+{
+    if (!m_mirror_asked.count(name))
+        return false;
+    const auto it = m_mirrors.find(name);
+    return it == m_mirrors.end() || !it->second->ready();
+}
+
+void sql_run::wait_mirror(const std::string& name, const std::shared_ptr<client_link>& c)
+{
+    c->waiting = true;
+    m_mirror_waiters[name].push_back(c);
+    after(mirror_wait_ms, [this, name] { mirror_settled(name); });
+}
+
+void sql_run::mirror_settled(const std::string& name)
+{
+    const auto it = m_mirror_waiters.find(name);
+    if (it == m_mirror_waiters.end())
+        return;
+    const auto waiters = std::move(it->second);
+    m_mirror_waiters.erase(it);
+    // The startup packet is still unread in each: a new session reads it, which stays on the mirror if it is ready.
+    for (const auto& w : waiters)
+        if (const auto c = w.lock(); c && !c->dead && c->waiting && c->hand_to >= 0)
+        {
+            c->hand_to = -1;
+            c->s = std::make_unique<pg::server_session>(*c);
+            m_front.resume(c);
+        }
+}
+
 void sql_run::give_pages(const std::string& name, uint32_t to, uint64_t ticket)
 {
     const auto it = m_dbs.find(name);
@@ -639,9 +671,14 @@ void sql_run::open_mirror(int fd, std::string_view rest)
         LOG_WARN(("sql " + std::string(m_owner.get_name()) + ": database " + name + " is not read on shard " +
                   std::to_string(m_shard) + ": " + why).c_str());
         e->close();
+        mirror_settled(name);
         return;
     }
-    m_mirrors[name] = std::move(e);
+    m_mirrors[name] = e;
+    e->when_ready([this, alive = m_alive, name] {
+        if (*alive)
+            mirror_settled(name);
+    });
 }
 
 void sql_run::send_warm()
@@ -687,6 +724,16 @@ void sql_run::move_failed(client_link& c)
                                         "take this connection"));
     else
         end_client(c);
+}
+
+std::function<void(db::db_error)> sql_run::peer_asks(uint32_t pid, std::function<void(db::db_error)> answer)
+{
+    m_peer_askers.insert(pid);
+    return [this, alive = m_alive, pid, answer = std::move(answer)](db::db_error e) {
+        if (*alive)
+            m_peer_askers.erase(m_peer_askers.find(pid));
+        answer(std::move(e));
+    };
 }
 
 void sql_run::unmirror_peers(const std::string& name, bool force, std::function<void(size_t)> done)

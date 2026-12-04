@@ -516,6 +516,7 @@ bool client_link::hand_over(std::string_view db)
     }
     run.ask_mirror(*d);
     hand_to = static_cast<int>(run.owner_of(*d));
+    hand_db.assign(db);
     return true;
 }
 
@@ -527,6 +528,9 @@ void client_link::wake()
 
 void client_link::close()
 {
+    // A session ending on a mirror runs nowhere else: what it held, its FATAL among it, is the client's.
+    out.append(held);
+    held.clear();
     run.end_client(*this);
 }
 
@@ -852,8 +856,8 @@ std::shared_ptr<const db::catalog_view> sql_run::global_view() const
 std::vector<client_link*> sql_run::sessions_on(std::string_view name, uint32_t pid, bool& asker) const
 {
     std::vector<client_link*> out;
-    // A session of another shard asks through it and is still there to be answered.
-    asker = (pid >> 24) != m_shard;
+    // A session of another shard asks through it and is still there to be answered; one moved away keeps its number.
+    asker = (pid >> 24) != m_shard || m_peer_askers.count(pid);
     for (const auto& [num, c] : m_clients)
     {
         if (c->dead)
@@ -1343,6 +1347,13 @@ void sql_run::front_hooks::serve(const std::shared_ptr<http::server_conn>& c)
         return run.move(std::static_pointer_cast<client_link>(c));
     if (l->hand_to >= 0)
     {
+        // A mirror asked for here is a moment away: a reader that went to the owner now would stay there for good.
+        if (!l->mirror_waited && run.mirror_coming(l->hand_db))
+        {
+            l->mirror_waited = true;
+            run.wait_mirror(l->hand_db, std::static_pointer_cast<client_link>(c));
+            return;
+        }
         if (run.hand(std::static_pointer_cast<client_link>(c)))
             return;
         // The owner could not take it: a session here answers, which refuses the database with 57P03.

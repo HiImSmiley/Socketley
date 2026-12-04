@@ -73,6 +73,8 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     // its pipeline ends, so a pipeline that must write can run again on the owner, which this connection then moves
     // to with the session's state; on the owner a moved one answers nothing until that state is replayed.
     bool mirror_pending{false}, on_mirror{false};
+    bool mirror_waited{false};   // waited once for this shard's mirror before going to the owner
+    std::string hand_db;         // the database hand_over() named
     std::string held;
     bool held_lost{false};   // answers of this pipeline went out: it cannot run again elsewhere
     bool moving{false}, move_begun{false};
@@ -246,6 +248,12 @@ private:
     // ── reading on every shard (plan 13.x) ──
     // A mirror of another shard's database `name` asked for once; its shared pages come through the mailbox.
     void ask_mirror(const db::database_desc& d);
+    // Whether a mirror of `name` was asked for here and is not ready yet.
+    bool mirror_coming(std::string_view name) const;
+    // `c` waits for that mirror, at most mirror_wait_ms; then its startup is read again, here or handed to the owner.
+    void wait_mirror(const std::string& name, const std::shared_ptr<client_link>& c);
+    void mirror_settled(const std::string& name);
+    static constexpr uint64_t mirror_wait_ms = 500;
     void open_mirror(int fd, std::string_view rest);
     // The owner: database `name`'s shared pages given to shard `to`, once its engine is ready.
     void give_pages(const std::string& name, uint32_t to, uint64_t ticket);
@@ -287,6 +295,8 @@ private:
                       std::function<void(db::db_error)> done);
     void drop_counted(const std::string& name, bool force, uint32_t pid, int tries, size_t remote,
                       std::function<void(db::db_error)> done);
+    // `answer` to a peer's CREATE or DROP DATABASE, while which `pid` counts as an asker that is still there.
+    std::function<void(db::db_error)> peer_asks(uint32_t pid, std::function<void(db::db_error)> answer);
     void answer_call(core_call& c, std::string reply);
 
     sql_instance& m_owner;
@@ -313,6 +323,8 @@ private:
     // Mirrors of other shards' databases by name, and those asked for.
     std::map<std::string, std::shared_ptr<db::db_engine>, std::less<>> m_mirrors;
     std::set<std::string, std::less<>> m_mirror_asked;
+    std::map<std::string, std::vector<std::weak_ptr<client_link>>, std::less<>> m_mirror_waiters;
+    std::multiset<uint32_t> m_peer_askers;   // connection numbers of sessions whose request came from another shard
     handed_meta* m_incoming{nullptr};        // what came with a connection being adopted now
     uint32_t m_shard{0}, m_nshards{1};
     std::unique_ptr<socketley::ipc::channel_transport> m_peers;
