@@ -56,6 +56,8 @@ public:
     // The pages the last bundle replaced, for versions::publish, and the ones it made.
     std::vector<page_no> take_replaced();
     std::vector<page_no> take_fresh();
+    // The pages an apply not yet finished made: no root reaches them yet.
+    const std::vector<page_no>& made() const { return m_fresh; }
     // Pages free to reuse (versions::collect's); their frames, if any, go too.
     void release(const std::vector<page_no>& pages);
 

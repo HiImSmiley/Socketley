@@ -14,7 +14,10 @@
 #   * the same page asked for again each turn while its write waits: 400k waiting writes for 53k dirty pages, and the
 #     checkpoint's writes behind them, so dirty pages piled up past the cache
 #   * the pool's frames taken from the heap: evicted at random among the sessions' short-lived allocations, they left
-#     holes the heap could not give back -- W4 100 WH 5.6 GB at --cache 3G, here 590 MB at 256M against 395 MB
+#     holes the heap could not give back -- W4 100 WH 5.6 GB at --cache 3G, here 490-590 MB at 256M against 350-395
+#   * a commit applied only once all its pages were in memory: an UPDATE of 200k rows over a table four times the
+#     cache took 6 min, each try walking the whole bundle while the pool evicted what the last one read, and the
+#     pool held every page of it at once
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -134,10 +137,34 @@ done
 wait "${pids[@]}"
 rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$CPID/status") / 1024 ))
 echo "    RSS ${rss} MB after 16 sessions loaded 4.8M rows of each table at --cache 256M"
-ok "$([ "$rss" -lt $((256 + 224)) ] && echo within || echo "${rss} MB")" within \
-   "sessions loading five times the cache leave the worker within the cache and 224 MB"
+ok "$([ "$rss" -lt $((256 + 192)) ] && echo within || echo "${rss} MB")" within \
+   "sessions loading five times the cache leave the worker within the cache and 192 MB"
 ok "$(sql_psql "$((P + 2))" app app-pw postgres "SELECT (SELECT count(*) FROM s) || ' ' || (SELECT count(*) FROM o)")" \
    "4800000 4800000" "every row of the sixteen sessions is there"
+
+# One UPDATE of 200k rows over a table four times the cache: applied a span of keys at a time, each span's pages read
+# then changed, it ends in seconds and the pool stays near its bound.
+"$BIN" create sql wide -p "$((P + 3))" --users "$T/users" --dir "$T/wide" --fsync never --cache 64M -s >/dev/null 2>&1 ||
+    { echo "  FAIL: the fourth runtime did not start"; exit 1; }
+sql_ready "$((P + 3))" || { echo "  FAIL: the fourth runtime does not answer"; exit 1; }
+WIPID=$("$BIN" stats wide 2>/dev/null | sed -n 's/^pid://p')
+sql_psql "$((P + 3))" app app-pw postgres "CREATE TABLE w (a int PRIMARY KEY, b int, c text)" >/dev/null
+for i in 0 1 2 3; do
+    sql_psql "$((P + 3))" app app-pw postgres \
+        "INSERT INTO w SELECT g, g % 97, repeat('x', 300) FROM generate_series($((i * 200000 + 1)), $(((i + 1) * 200000))) g" >/dev/null
+done
+s=$(date +%s)
+out=$(PGPASSWORD=app-pw timeout 300 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$((P + 3)) user=app dbname=postgres sslmode=disable" \
+      -c "UPDATE w SET b = b + 1, c = repeat('y', 281) WHERE a % 4 = 1" 2>&1)
+secs=$(( $(date +%s) - s ))
+rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$WIPID/status") / 1024 ))
+echo "    UPDATE of 200k rows over 800k at --cache 64M: ${secs} s, RSS ${rss} MB${out:+, $out}"
+ok "$([ "$secs" -lt 60 ] && echo soon || echo "${secs} s")" soon "an UPDATE of 200k rows over a table four times the cache ends within a minute"
+ok "$([ "$rss" -lt $((64 + 256)) ] && echo within || echo "${rss} MB")" within \
+   "the worker stays within the cache and 256 MB, the update's own rows among them"
+ok "$(sql_psql "$((P + 3))" app app-pw postgres "SELECT count(*) FILTER (WHERE c = repeat('y', 281)), sum(b) FROM w")" \
+   "200000|$(( (800000 / 97) * (96 * 97 / 2) + (800000 % 97) * (800000 % 97 + 1) / 2 + 200000 ))" \
+   "the update changed each of its rows once and no other"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"

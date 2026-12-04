@@ -567,52 +567,85 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         m_drop_walks.clear();
         m_drop_base = base.catalog_page;
     }
-    // Every tree's changes in key order, a later commit's change of a key winning over an earlier one's.
-    // Views into the commits, which outlive the apply: a load of millions of rows is not copied once more.
-    struct one
-    {
-        const std::optional<std::string>* row;
-        uint64_t ts;
-    };
-    std::map<tree_id, std::map<std::string_view, one>> by_tree;
-    std::set<tree_id> created, dropped;
-    for (size_t i = 0; i < commits.size(); ++i)
-    {
-        for (const change& x : commits[i]->changes)
-            by_tree[x.tree][x.key] = one{&x.row, ts[i]};
-        created.insert(commits[i]->created.begin(), commits[i]->created.end());
-        dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
-    }
-    for (const tree_id t : dropped)
-        if (t != catalog_tree)
-            by_tree.erase(t);
     const page_no catalog = base.catalog_page;
-    // First every page the bundle reads, so nothing changes until all of them are in memory.
-    std::map<tree_id, page_no> roots;
-    std::map<tree_id, std::vector<tree_change>> changes;
-    for (auto& [t, m] : by_tree)
+    if (!m_partial || m_partial->lsn != lsn || m_partial->base_catalog != catalog)
     {
-        auto& v = changes[t];
-        for (auto& [k, o] : m)
-            v.push_back({k, *o.row ? &**o.row : nullptr, o.ts});
-    }
-    for (auto& [t, v] : changes)
-    {
-        if (t == catalog_tree || created.count(t))
-            continue;
-        page_no rt = 0, miss = 0;
-        const step st = root_of(catalog, t, rt, miss);
-        if (st == step::wait)
+        // Every tree's changes in key order, a later commit's change of a key winning over an earlier one's.
+        // Views into the commits, which outlive the apply: a load of millions of rows is not copied once more.
+        struct one
         {
-            missing.push_back(miss);
-            continue;
+            const std::optional<std::string>* row;
+            uint64_t ts;
+        };
+        std::map<tree_id, std::map<std::string_view, one>> by_tree;
+        m_partial = std::make_unique<partial>();
+        m_partial->lsn = lsn;
+        m_partial->base_catalog = catalog;
+        for (size_t i = 0; i < commits.size(); ++i)
+        {
+            for (const change& x : commits[i]->changes)
+                by_tree[x.tree][x.key] = one{&x.row, ts[i]};
+            m_partial->created.insert(commits[i]->created.begin(), commits[i]->created.end());
+            m_partial->dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
         }
-        if (st != step::row)
-            return why = "a change of tree " + std::to_string(t) + ", which does not exist", false;
-        roots[t] = rt;
-        btree::missing(*m_pool, rt, v, missing);
+        for (const tree_id t : m_partial->dropped)
+            if (t != catalog_tree)
+                by_tree.erase(t);
+        for (auto& [t, m] : by_tree)
+        {
+            auto& v = m_partial->changes[t];
+            v.reserve(m.size());
+            for (auto& [k, o] : m)
+                v.push_back({k, *o.row ? &**o.row : nullptr, o.ts});
+        }
+        // A tree made in the batch starts empty: nothing to read.
+        for (const tree_id t : m_partial->created)
+            if (!m_partial->dropped.count(t))
+                m_partial->roots[t] = btree::create(*m_pool, lsn);
     }
-    for (const tree_id t : dropped)
+    partial& ps = *m_partial;
+    const auto failed = [&](std::string w) {
+        m_partial.reset();
+        why = std::move(w);
+        return false;
+    };
+    // Each tree a span at a time: a span's pages read, then the span applied; the first span whose pages are out
+    // stops that tree, and the others go on, so one round of reads serves them all.
+    const size_t span = std::max<size_t>(16, m_pool->frames_bound() / 8);
+    for (auto& [t, v] : ps.changes)
+    {
+        if (t == catalog_tree)
+            continue;
+        if (!ps.roots.count(t))
+        {
+            page_no rt = 0, miss = 0;
+            const step st = root_of(catalog, t, rt, miss);
+            if (st == step::wait)
+            {
+                missing.push_back(miss);
+                continue;
+            }
+            if (st != step::row)
+                return failed("a change of tree " + std::to_string(t) + ", which does not exist");
+            ps.roots[t] = rt;
+        }
+        size_t& done = ps.done[t];
+        while (done < v.size())
+        {
+            const std::span<const tree_change> s(v.data() + done, std::min(span, v.size() - done));
+            const size_t before = missing.size();
+            btree::missing(*m_pool, ps.roots[t], s, missing);
+            if (missing.size() != before)
+                break;
+            page_no nr = 0;
+            std::string w;
+            if (!btree::apply(*m_pool, ps.roots[t], s, lsn, nr, w))
+                return failed(std::move(w));
+            ps.roots[t] = nr;
+            done += s.size();
+        }
+    }
+    for (const tree_id t : ps.dropped)
     {
         page_no rt = 0, miss = 0;
         const step st = root_of(catalog, t, rt, miss);
@@ -623,7 +656,6 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
         }
         if (st != step::row)
             continue;   // dropped before it was ever made durable: nothing to free
-        roots[t] = rt;
         drop_walk& w = m_drop_walks[rt];
         if (w.all.empty() && w.todo.empty())
             w.todo.push_back(rt);
@@ -632,47 +664,40 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     // The catalog's changes: each tree's root row, the catalog tree's own rows.
     std::vector<std::string> root_keys;
     std::set<tree_id> mapped;
-    for (const auto& [t, v] : changes)
+    for (const auto& [t, v] : ps.changes)
         if (t != catalog_tree)
             mapped.insert(t);
-    mapped.insert(created.begin(), created.end());
-    mapped.insert(dropped.begin(), dropped.end());
+    mapped.insert(ps.created.begin(), ps.created.end());
+    mapped.insert(ps.dropped.begin(), ps.dropped.end());
     std::vector<tree_change> probe;
     for (const tree_id t : mapped)
         root_keys.push_back(root_key(t));
     for (const auto& k : root_keys)
         probe.push_back({k, nullptr, 0});
     btree::missing(*m_pool, catalog, probe, missing);
-    if (const auto it = changes.find(catalog_tree); it != changes.end())
-        btree::missing(*m_pool, catalog, it->second, missing);
+    const auto own = ps.changes.find(catalog_tree);
+    if (own != ps.changes.end())
+        btree::missing(*m_pool, catalog, own->second, missing);
     if (!missing.empty())
     {
         std::sort(missing.begin(), missing.end());
         missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
         return false;
     }
-    // Now applied.
+    // Now the catalog.
     std::map<std::string, std::optional<std::string>> cat;
     const uint64_t last_ts = ts.empty() ? base.commit_ts : ts.back();
-    for (const tree_id t : created)
-        if (!dropped.count(t))
-        {
-            roots[t] = btree::create(*m_pool, lsn);
-            cat[root_key(t)] = root_row(roots[t]);
-        }
-    for (auto& [t, v] : changes)
+    for (const tree_id t : ps.created)
+        if (!ps.dropped.count(t))
+            cat[root_key(t)] = root_row(ps.roots[t]);
+    for (const auto& [t, v] : ps.changes)
+        if (t != catalog_tree)
+            cat[root_key(t)] = root_row(ps.roots[t]);
+    for (const tree_id t : ps.dropped)
     {
-        if (t == catalog_tree)
-            continue;
-        page_no nr = 0;
-        if (!btree::apply(*m_pool, roots[t], v, lsn, nr, why))
-            return false;
-        cat[root_key(t)] = root_row(nr);
-    }
-    for (const tree_id t : dropped)
-    {
-        if (const auto it = roots.find(t); it != roots.end() && !created.count(t))
-            if (const auto w = m_drop_walks.find(it->second); w != m_drop_walks.end())
+        page_no rt = 0, miss = 0;
+        if (!ps.created.count(t) && root_of(catalog, t, rt, miss) == step::row)
+            if (const auto w = m_drop_walks.find(rt); w != m_drop_walks.end())
             {
                 for (const page_no p : w->second.all)
                     m_pool->replaced(p);
@@ -684,17 +709,19 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     std::map<std::string, std::pair<std::optional<std::string>, uint64_t>> merged;
     for (auto& [k, r] : cat)
         merged[k] = {r, last_ts};
-    if (const auto it = by_tree.find(catalog_tree); it != by_tree.end())
-        for (auto& [k, o] : it->second)
-            merged[std::string(k)] = {*o.row, o.ts};
+    if (own != ps.changes.end())
+        for (const tree_change& c : own->second)
+            merged[std::string(c.key)] = {c.row ? std::optional<std::string>(*c.row) : std::nullopt, c.commit_ts};
     std::vector<tree_change> cv;
     for (auto& [k, p] : merged)
         cv.push_back({k, p.first ? &*p.first : nullptr, p.second});
     page_no new_catalog = catalog;
-    if (!btree::apply(*m_pool, catalog, cv, lsn, new_catalog, why))
-        return false;
+    std::string w;
+    if (!btree::apply(*m_pool, catalog, cv, lsn, new_catalog, w))
+        return failed(std::move(w));
     out = root{new_catalog, last_ts, lsn};
     m_drop_walks.clear();
+    m_partial.reset();
     return true;
 }
 
@@ -781,6 +808,7 @@ void disk_store::fail_all(const std::string& why)
         m_broken = why;
     auto jobs = std::move(m_jobs);
     m_jobs.clear();
+    m_partial.reset();
     for (auto& j : jobs)
         if (j->done)
             j->done(false, {});
@@ -797,6 +825,14 @@ void disk_store::pump()
     // A bundle alone is applied at once, while its sync runs (one client waits for nothing else).
     if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied)
         last = 1;
+    // A batch applied in part goes on as it began, whatever became durable since.
+    if (m_partial)
+        for (last = first; last < m_jobs.size(); ++last)
+            if (m_jobs[last]->lsn == m_partial->lsn)
+            {
+                ++last;
+                break;
+            }
     // While an apply waits for its pages only their arrival tries it again, as each try walks the whole batch.
     if (first < last && !m_apply_reading)
     {
@@ -982,6 +1018,7 @@ void disk_store::checkpoint(std::function<void(bool)> done)
                 c.file_pages = m_pool->file_pages();
                 c.next_tree = m_next_tree;
                 c.free = m_pool->free_pages();
+                c.free.insert(c.free.end(), m_pool->made().begin(), m_pool->made().end());
                 for (const auto& [p, born] : m_born)
                     if (born > version)
                         c.free.push_back(p);

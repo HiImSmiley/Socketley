@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -138,8 +139,9 @@ private:
 
     // The root of tree `t` in the state of catalog root `catalog`; `wait` with `missing` while a catalog page is out.
     step root_of(page_no catalog, tree_id t, page_no& out, page_no& missing);
-    // Applies `commits` with their commit_ts to `base`; false with the pages to bring in first (nothing changed
-    // then), or false with `why` for a failure.
+    // Applies `commits` with their commit_ts to `base`; false with the pages to bring in first, or false with `why`
+    // for a failure.  A bundle is applied a span of keys at a time, so its pages need not fit the pool at once: the
+    // spans done stay done for the next try of the same batch.
     bool apply_bundle(const root& base, const std::vector<db::commit>& commits, const std::vector<uint64_t>& ts,
                       uint64_t lsn, root& out, std::vector<page_no>& missing, std::string& why);
     bool apply_bundle(const root& base, const std::vector<const db::commit*>& commits, const std::vector<uint64_t>& ts,
@@ -202,6 +204,18 @@ private:
     };
     std::map<page_no, drop_walk> m_drop_walks;
     page_no m_drop_base{0};
+    // The batch being applied in spans: each tree's changes, views into the batch's commits, how far each is done and
+    // the roots that made.  A 200k-row UPDATE over a table four times the pool waited 6 min for all its pages at once.
+    struct partial
+    {
+        uint64_t lsn{0};
+        page_no base_catalog{0};
+        std::map<tree_id, std::vector<tree_change>> changes;
+        std::set<tree_id> created, dropped;
+        std::map<tree_id, page_no> roots;
+        std::map<tree_id, size_t> done;
+    };
+    std::unique_ptr<partial> m_partial;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 
