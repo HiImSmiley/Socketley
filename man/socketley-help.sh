@@ -1258,6 +1258,7 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Console: psql ... dbname=socketley, SHOW SESSIONS|STATS|...    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Verbs: query, psql, sessions, kill-session, top, slow,         ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        databases, locks, checkpoint [database]                 ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Long form: ${BOLD}sql-query${NC} <sql> '<statement>' [--db ..]             ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Without --tls it listens on 127.0.0.1 unless --bind says so.   ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"
     echo ""
@@ -4282,6 +4283,7 @@ OTHER
                                  at a node status, netcheck, whois, ping, cert, wireguard
   db-backup | db-restore         a db runtime to a file, or back from one
   db-query <db> <collection>     the documents a query of a db runtime finds
+  sql-query <sql> '<statement>'  a statement run in a sql runtime, as <sql> query
   search <search> <index> [q]    an index of a search runtime searched; search-drop, search-repair,
                                  search-repartition <search> <index> <partitions>
   search-task <search> <task>    how a drop, a repair or a repartition stands: running, done, or its error
