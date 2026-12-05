@@ -30,7 +30,15 @@ PSQL=$(psql_bin)
 [ -n "$PSQL" ] || { echo "  SKIP: no psql"; exit 0; }
 ver=$("$PSQL" --version | sed -E 's/.* ([0-9]+).*/\1/')
 [ "${ver:-0}" -ge 18 ] || { echo "  SKIP: psql $ver has no OAuth"; exit 0; }
-compgen -G "/usr/lib/*/libpq-oauth*.so*" >/dev/null || compgen -G "/usr/lib/libpq-oauth*.so*" >/dev/null || { echo "  SKIP: no libpq-oauth"; exit 0; }
+# libpq loads libpq-oauth-NN.so by name, so the library path finds it as it finds libpq itself.
+oauth_lib() {
+    local d
+    for d in ${LD_LIBRARY_PATH//:/ } /usr/lib/*/ /usr/lib/ /usr/local/lib/; do
+        compgen -G "$d/libpq-oauth*.so*" >/dev/null && return 0
+    done
+    return 1
+}
+oauth_lib || { echo "  SKIP: no libpq-oauth"; exit 0; }
 # A non-loopback address of this machine, where a connection is not private without TLS.
 EXT=$(ip -4 -o addr show scope global 2>/dev/null | awk '{sub(/\/.*/, "", $4); print $4; exit}')
 [ -n "$EXT" ] || { echo "  FAIL: this machine has no non-loopback IPv4 address to test from"; exit 1; }
