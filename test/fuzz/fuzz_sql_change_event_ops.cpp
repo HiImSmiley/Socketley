@@ -76,7 +76,11 @@ void write_side(std::string_view in)
         if (name.empty() || !names.insert(socketley::json::bytes_as_read(name)).second)
             continue;
         const int vl = byte();
-        rel.columns.push_back({name, types[static_cast<size_t>(t) % std::size(types)], {}, (t & 0x80) != 0});
+        sql::change_column col;
+        col.name = name;
+        col.type_oid = types[static_cast<size_t>(t) % std::size(types)];
+        col.key = (t & 0x80) != 0;
+        rel.columns.push_back(std::move(col));
         values.push_back(take(vl < 0 ? 0 : static_cast<size_t>(vl)));
         const int kind = (t >> 4) & 3;
         after.push_back({kind == 1 ? sql::change_value::kind::null

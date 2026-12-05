@@ -12,7 +12,6 @@
 
 #include "runtime/stream/kafka/kafka_errors.h"
 #include "runtime/stream/kafka/kafka_messages.h"
-#include "runtime/stream/stream_disk.h"
 #include "runtime/stream/stream_groups.h"
 #include "runtime/stream/stream_partitioner.h"
 #include "runtime/stream/stream_quota.h"
@@ -20,6 +19,7 @@
 #include "runtime/stream/stream_txn.h"
 #include "shared/ipc/stream_command.h"
 #include "shared/persist/segment_log_batch.h"
+#include "shared/util/disk_room.h"
 
 namespace k = socketley::kafka;
 namespace st = socketley::stream;
@@ -965,7 +965,7 @@ TEST_CASE("a request may decode no more array elements in all than its budget, w
 
 TEST_CASE("the disk guard takes a filesystem that reports no size for one it knows nothing of, not for a full one")
 {
-    namespace ss = socketley::stream;
+    namespace ss = socketley;
     struct statvfs fs{};
     // A FUSE filesystem without a statfs of its own (LazyFS): all zeros.
     CHECK_FALSE(ss::disk_sized(fs));
