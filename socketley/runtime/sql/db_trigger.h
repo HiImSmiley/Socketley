@@ -32,6 +32,11 @@ std::string trigger_argv(const std::vector<std::string>& args);
 // Why a BEFORE ROW trigger cannot run `b`'s body inside the change (a statement other than SELECT ... INTO or PERFORM,
 // a RETURN of something else than NEW, OLD or NULL); empty when it can.
 std::string before_row_refusal(const pl_block& b);
+// Why a query cannot run function `name`'s body `b` (a statement other than SELECT ... INTO or PERFORM); empty when it
+// can.
+std::string query_function_refusal(const pl_block& b, const std::string& name);
+// Whether a PL/pgSQL statement is COMMIT or ROLLBACK.
+bool transaction_end(std::string_view sql);
 
 // The function `n` names among the catalog's, by its input argument types when `args` is given; `matches` counts
 // those of that name when no signature picks one.

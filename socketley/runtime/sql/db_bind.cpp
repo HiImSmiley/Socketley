@@ -3776,6 +3776,54 @@ bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> re
     return true;
 }
 
+bool bind_body_expression(std::string_view sql, const pl_frame& frame, size_t params, std::string_view fn,
+                          bool volatile_, const bind_context& cx, std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err)
+{
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    const std::string text = "SELECT " + std::string(sql);
+    if (!ast::parse(text, stmts, pe) || stmts.size() != 1 || stmts[0]->kind != ast::stmt_kind::select ||
+        static_cast<const ast::select_statement&>(*stmts[0]).select->targets.size() != 1)
+    {
+        err.sqlstate = pe.sqlstate.empty() ? "42601" : pe.sqlstate;
+        err.message = pe.message.empty() ? "syntax error at or near \"" + std::string(sql) + "\"" : pe.message;
+        return false;
+    }
+    // The variables are the columns of the function's frame one level out; the caller's parameters are not read.
+    bind_context bcx = cx;
+    bcx.frame = nullptr;
+    bcx.calling = nullptr;
+    detail::binder b(bcx, err);
+    query fq;
+    range_entry re;
+    re.t = range_entry::type::values;
+    re.alias = std::string(fn);
+    for (const pl_frame::slot& sl : frame.slots)
+    {
+        re.names.push_back(sl.name);
+        re.types.push_back(sl.type);
+    }
+    fq.rtable.push_back(std::move(re));
+    detail::scope fsc;
+    fsc.q = &fq;
+    fsc.names.push_back({0, true, true});
+    query q;
+    detail::scope sc;
+    sc.q = &q;
+    sc.outer = &fsc;
+    b.m_param_frame = &fsc;
+    b.m_param_count = params;
+    b.m_rerun_sublinks = volatile_;
+    const auto& sel = *static_cast<const ast::select_statement&>(*stmts[0]).select;
+    if (!b.expr(*sel.targets[0].value, sc, detail::place::target, out))
+        return false;
+    if (want ? !b.coerce(out, *want, cast_context::assignment, 0)
+             : out->type.oid == types::unknown && !b.coerce(out, {types::text, -1}, cast_context::implicit, 0))
+        return false;
+    // Its sub-selects read with the caller's rights.
+    return b.check_rights(q);
+}
+
 const schema_desc* find_schema(const bind_context& cx, std::string_view name)
 {
     if (name == "pg_temp")

@@ -908,9 +908,14 @@ private:
     // The triggers of `r` a change of kind `k` (INSERT, UPDATE, DELETE, by query `q` or COPY's) fires: its BEFORE ROW
     // bodies compiled, its AFTER ROW ones' WHEN, the statement-level ones to the plan's lists.
     bool row_triggers(const relation_desc& r, const query* q, node_kind k, modify_node& m);
+    // A PL/pgSQL body's steps, a trigger's (`returns` null: RETURN NEW, OLD or NULL) or a function's.
     bool pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, const bind_context& cx,
                   const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind,
-                  std::vector<pl_step>& out, const std::string& where);
+                  std::vector<pl_step>& out, const std::string& where, const type_ref* returns = nullptr);
+    // A PL/pgSQL function's call: `q` (its frame's row) below a routine node that runs the body.
+    bool plan_routine(const query& q, const layout& outer, node_ptr& out, double& rows);
+    const query* m_routine_frame{nullptr};                     // the call's query, planned plainly as its frame
+    std::vector<oid> m_routines;                               // the functions whose bodies are being planned
     std::shared_ptr<target_table> fk_target(const relation_desc& r);
     // The table's secondary indexes into `t`: their shapes, partial predicates and expressions.
     bool index_targets(const relation_desc& r, target_table& t);
@@ -1563,6 +1568,11 @@ compiler::sublink_fn planner::sublinks()
             i.c = test;
             i.func = intern(s.cmp, {types::bool_, -1});
             i.d = s.t == bound::sublink::form::all ? 1 : 0;
+        }
+        if (s.rerun)
+        {
+            i.d |= 2;
+            c.prog().volatile_ = true;
         }
         i.type = s.type;
         i.a = c.new_reg(s.type);
@@ -3471,6 +3481,8 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
 bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, double& rows,
                          const std::vector<const bound::expr*>& extra)
 {
+    if (q.routine && m_routine_frame != &q)
+        return plan_routine(q, outer, out, rows);
     if (q.set_op)
     {
         // Each side alone, then appended (UNION ALL) or combined; ORDER BY and LIMIT over the result's columns.
@@ -4537,7 +4549,7 @@ bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, 
 
 bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, const bind_context& cx,
                        const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind,
-                       std::vector<pl_step>& out, const std::string& where)
+                       std::vector<pl_step>& out, const std::string& where, const type_ref* returns)
 {
     using K = pl_stmt::kind;
     const type_ref text{types::text, -1}, boolean{types::bool_, -1}, int8{types::int8, -1};
@@ -4565,10 +4577,10 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
             for (const auto& [cond, body] : st.branches)
             {
                 auto& b = x.branches.emplace_back();
-                if (!bind(cond, boolean, b.first) || !pl_steps(body, frame, cx, bind, b.second, where))
+                if (!bind(cond, boolean, b.first) || !pl_steps(body, frame, cx, bind, b.second, where, returns))
                     return false;
             }
-            if (!pl_steps(st.otherwise, frame, cx, bind, x.otherwise, where))
+            if (!pl_steps(st.otherwise, frame, cx, bind, x.otherwise, where, returns))
                 return false;
             break;
         case K::return_:
@@ -4577,6 +4589,19 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
             for (const char c : st.text)
                 if (!std::isspace(static_cast<unsigned char>(c)))
                     w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (returns)
+            {
+                // A function's: its value, none in one returning void.
+                const bool is_void = returns->oid == void_type_oid;
+                if (w.empty() && !is_void)
+                    return fail("42601", "missing expression at or near \";\"" + where);
+                if (!w.empty() && is_void)
+                    return fail("42804", "RETURN cannot have a parameter in function returning void" + where);
+                x.k = is_void ? pl_step::kind::return_null : pl_step::kind::return_value;
+                if (!is_void && !bind(st.text, *returns, x.value))
+                    return false;
+                break;
+            }
             if (w.empty())
                 return fail("42601", "missing expression at or near \";\"" + where);
             x.k = w == "new" ? pl_step::kind::return_new : w == "old" ? pl_step::kind::return_old
@@ -4648,10 +4673,90 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
             break;
         }
         case K::sql:
-            return fail("0A000", "a statement in a BEFORE ROW trigger's function" + where);
+            if (!returns || !transaction_end(st.text))
+                return fail("0A000", "a statement in a BEFORE ROW trigger's function" + where);
+            // A function's COMMIT or ROLLBACK: a query never ends its transaction.
+            x.k = pl_step::kind::raise;
+            x.level = "exception";
+            x.sqlstate = "2D000";
+            x.format = "invalid transaction termination";
+            break;
         }
         out.push_back(std::move(x));
     }
+    return true;
+}
+
+bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, double& rows)
+{
+    const function_desc& f = *q.routine;
+    if (std::find(m_routines.begin(), m_routines.end(), f.id) != m_routines.end())
+        return fail("0A000", "function " + f.name + " calls itself, which a query does not run here; use CALL or DO "
+                             "for it");
+    node_ptr child;
+    m_routine_frame = &q;
+    const bool planned = plan_query(q, outer, child, rows);
+    m_routine_frame = nullptr;
+    if (!planned)
+        return false;
+    pl_block blk;
+    db_error pe;
+    if (!parse_plpgsql(f.body, blk, pe))
+        return fail(pe.sqlstate, pe.message);
+    // The frame: the query's columns (the arguments, FOUND, the variables) in order, each read as the outer row's.
+    auto n = make<routine_node>();
+    n->name = f.name;
+    pl_frame frame;
+    layout l;
+    const range_entry& re = q.rtable[0];
+    for (size_t i = 0; i < re.names.size(); ++i)
+    {
+        frame.slots.push_back({"", re.names[i], re.types[i]});
+        l.outer[{1, 0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    }
+    const size_t vars = blk.vars.size();
+    n->pl.vars_first = static_cast<uint32_t>(frame.slots.size() - vars);
+    bind_context cx = *m_o.bind;
+    cx.frame = &frame;
+    m_routines.push_back(f.id);
+    const auto bind = [&](const std::string& text, std::optional<type_ref> want, program& p) -> bool {
+        bound::expr_ptr e;
+        bind_error be;
+        if (!bind_body_expression(text, frame, n->pl.vars_first - 1, f.name, f.volatility == 'v', *m_o.bind, want, e,
+                                  be))
+        {
+            fail(be.sqlstate, be.message);
+            m_err.detail = be.detail;
+            m_err.hint = be.hint;
+            return false;
+        }
+        const bool ok = compile(*e, l, p);
+        m_kept.push_back(std::move(e));
+        return ok;
+    };
+    bool ok = true;
+    for (size_t i = 0; ok && i < vars; ++i)
+    {
+        const pl_var& v = blk.vars[i];
+        n->pl.var_names.push_back(v.name);
+        n->pl.var_not_null.push_back(v.not_null);
+        auto& init = n->pl.var_init.emplace_back();
+        if (v.init)
+            ok = bind(*v.init, frame.slots[n->pl.vars_first + i].type, init.emplace());
+    }
+    ok = ok && pl_steps(blk.body, frame, cx, bind, n->pl.body, {}, &q.routine_result);
+    m_routines.pop_back();
+    if (!ok)
+        return false;
+    for (const pl_frame::slot& s : frame.slots)
+        n->pl.frame.push_back(s.type);
+    n->pl.frame.push_back(q.routine_result);
+    n->out = {q.routine_result};
+    n->rows = 1;
+    n->width = width_of(n->out);
+    n->children.push_back(std::move(child));
+    rows = 1;
+    out = std::move(n);
     return true;
 }
 
@@ -5164,7 +5269,8 @@ std::string name_of(const node& n)
     case node_kind::values: return "Values Scan";
     case node_kind::project:
     case node_kind::filter:
-    case node_kind::result: return "Result";
+    case node_kind::result:
+    case node_kind::routine: return "Result";
     case node_kind::nested_loop:
     {
         const auto t = static_cast<const nested_loop_node&>(n).type;

@@ -165,6 +165,7 @@ enum class node_kind : uint8_t
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
     cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source, zip, unique, gin_scan, gin_index,
+    routine,
 };
 
 struct node
@@ -618,10 +619,11 @@ struct target_table
 // which the run gives as the parameters $1 ... (NEW's columns, OLD's, TG_*, FOUND, the declared variables).
 struct pl_step
 {
-    enum class kind : uint8_t { assign, if_, return_new, return_old, return_null, raise, assert_, perform, into }
-        k{kind::assign};
+    enum class kind : uint8_t { assign, if_, return_new, return_old, return_null, raise, assert_, perform, into,
+                                return_value } k{kind::assign};
     uint32_t slot{0};                     // assign: the frame's slot it sets
-    program value;                        // assign: the value; if_, assert_: unused; perform: the rows' count
+    // assign: the value; if_, assert_: unused; perform: the rows' count; return_value: a function's result
+    program value;
     std::vector<std::pair<program, std::vector<pl_step>>> branches;   // if_: condition, steps
     std::vector<pl_step> otherwise;
     // raise: its level, the SQLSTATE of its condition, its format's arguments and USING's options; assert_: the
@@ -635,8 +637,20 @@ struct pl_step
     std::optional<program> found, strict_count;
 };
 
-// A trigger as a change runs it.
-struct row_trigger
+// A PL/pgSQL body compiled over a frame: its steps, the frame's types, the declared variables' first slot (FOUND is
+// the slot before it) and their initial values.
+struct pl_body
+{
+    std::vector<pl_step> body;
+    std::vector<type_ref> frame;
+    uint32_t vars_first{0};
+    std::vector<std::optional<program>> var_init;
+    std::vector<bool> var_not_null;
+    std::vector<std::string> var_names;
+};
+
+// A trigger as a change runs it; a BEFORE ROW one's body reads its frame as the statement's parameters.
+struct row_trigger : pl_body
 {
     oid id{0}, function{0}, relation{0};
     std::string name, function_name;
@@ -644,13 +658,6 @@ struct row_trigger
     bool on_update{true};                 // an UPDATE OF trigger that the statement's SET reaches
     std::vector<std::string> args;
     std::optional<program> when;          // over the frame
-    // BEFORE ROW: the body, the frame's types, the declared variables' first slot and their initial values.
-    std::vector<pl_step> body;
-    std::vector<type_ref> frame;
-    uint32_t vars_first{0};
-    std::vector<std::optional<program>> var_init;
-    std::vector<bool> var_not_null;
-    std::vector<std::string> var_names;
     // The plan's subplans its programs call, read again for each row, whose frame differs.
     uint32_t subplans_from{0}, subplans_to{0};
     // TG_TABLE_NAME, TG_TABLE_SCHEMA
@@ -670,6 +677,15 @@ struct trigger_event
     char op{'I'};                         // I, U, D, T
     std::vector<std::string> args;
     std::vector<std::optional<std::string>> new_row, old_row;
+};
+
+// A PL/pgSQL function's call (a sublink's subplan): the child gives its frame (the arguments, FOUND, the variables),
+// the body runs over it as its outer row, and the one row given holds the result, kept in the frame's last slot.
+struct routine_node final : node
+{
+    pl_body pl;
+    std::string name;                     // for 2F005's message
+    routine_node() : node(node_kind::routine) {}
 };
 
 // insert: the child's rows (VALUES or a query) are the new rows' `columns`, the rest take `defaults`.  update: the

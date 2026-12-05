@@ -1433,10 +1433,18 @@ std::string datum_text(type_ref t, const datum& d)
     return s;
 }
 
-// A value into the frame's slot `at`, its bytes into `a`.
-bool set_slot(env& e, const row_trigger& t, uint32_t at, const datum& d, bool null, arena& a)
+// Where a PL/pgSQL body's frame is: a trigger's in the statement's parameters, read as them, a function's in a row of
+// its own, read as the programs' outer row.
+struct pl_place
 {
-    if (at >= e.params.values.size())
+    row_ref& slots;
+    const row_ref* outer;
+};
+
+// A value into the frame's slot `at`, its bytes into `a`.
+bool set_slot(env& e, const pl_body& t, pl_place f, uint32_t at, const datum& d, bool null, arena& a)
+{
+    if (at >= f.slots.values.size())
         return true;
     if (null && at >= t.vars_first && at - t.vars_first < t.var_not_null.size() && t.var_not_null[at - t.vars_first])
     {
@@ -1444,14 +1452,14 @@ bool set_slot(env& e, const row_trigger& t, uint32_t at, const datum& d, bool nu
                             "\" declared NOT NULL");
         return false;
     }
-    e.params.nulls[at] = null;
+    f.slots.nulls[at] = null;
     if (!null)
-        copy_value(t.frame[at], d, a, e.params.values[at]);
+        copy_value(t.frame[at], d, a, f.slots.values[at]);
     return true;
 }
 
 // A RAISE or a failed ASSERT as the error or notice it is.
-task<bool> raise_of(env& e, const pl_step& st)
+task<bool> raise_of(env& e, const pl_step& st, const row_ref* outer)
 {
     std::vector<std::optional<std::string>> args;
     for (const program& p : st.args)
@@ -1459,7 +1467,7 @@ task<bool> raise_of(env& e, const pl_step& st)
         evaluator ev;
         datum d{};
         bool null = false;
-        TASK_TRY_EVAL(run_scalar(p, nullptr, e, ev, d, null));
+        TASK_TRY_EVAL(run_scalar(p, outer, e, ev, d, null));
         args.push_back(null ? std::nullopt : std::optional<std::string>(datum_text(p.type, d)));
     }
     db_error err;
@@ -1478,7 +1486,7 @@ task<bool> raise_of(env& e, const pl_step& st)
         evaluator ev;
         datum d{};
         bool null = false;
-        TASK_TRY_EVAL(run_scalar(p, nullptr, e, ev, d, null));
+        TASK_TRY_EVAL(run_scalar(p, outer, e, ev, d, null));
         if (null)
         {
             e.fail("22004", "RAISE statement option cannot be null");
@@ -1524,8 +1532,9 @@ task<bool> raise_of(env& e, const pl_step& st)
     co_return true;
 }
 
-// A BEFORE ROW body's steps over the frame in e.params; `ret` 1 NEW, 2 OLD, 3 NULL once a RETURN ran.
-task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& steps, arena& a, int& ret)
+// A PL/pgSQL body's steps over its frame; `ret` 1 NEW, 2 OLD, 3 NULL, 4 a value (in the frame's last slot) once a
+// RETURN ran.
+task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_step>& steps, arena& a, int& ret)
 {
     using K = pl_step::kind;
     const uint32_t found = static_cast<uint32_t>(t.vars_first - 1);
@@ -1540,8 +1549,8 @@ task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& s
             evaluator ev;
             datum d{};
             bool null = false;
-            TASK_TRY_EVAL(run_scalar(st.value, nullptr, e, ev, d, null));
-            if (!set_slot(e, t, st.slot, d, null, a))
+            TASK_TRY_EVAL(run_scalar(st.value, f.outer, e, ev, d, null));
+            if (!set_slot(e, t, f, st.slot, d, null, a))
                 co_return false;
             break;
         }
@@ -1550,10 +1559,10 @@ task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& s
             evaluator ev;
             datum d{};
             bool null = false;
-            TASK_TRY_EVAL(run_scalar(st.value, nullptr, e, ev, d, null));
-            datum f{};
-            f.b = !null && d.i64 > 0;
-            set_slot(e, t, found, f, false, a);
+            TASK_TRY_EVAL(run_scalar(st.value, f.outer, e, ev, d, null));
+            datum fd{};
+            fd.b = !null && d.i64 > 0;
+            set_slot(e, t, f, found, fd, false, a);
             break;
         }
         case K::into:
@@ -1563,7 +1572,7 @@ task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& s
                 evaluator ev;
                 datum d{};
                 bool null = false;
-                TASK_TRY_EVAL(run_scalar(*st.strict_count, nullptr, e, ev, d, null));
+                TASK_TRY_EVAL(run_scalar(*st.strict_count, f.outer, e, ev, d, null));
                 if (null || d.i64 == 0)
                 {
                     e.fail("P0002", "query returned no rows");
@@ -1585,22 +1594,22 @@ task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& s
                 evaluator ev;
                 datum d{};
                 bool null = false;
-                TASK_TRY_EVAL(run_scalar(p, nullptr, e, ev, d, null));
+                TASK_TRY_EVAL(run_scalar(p, f.outer, e, ev, d, null));
                 datum kept{};
                 if (!null)
                     copy_value(p.type, d, tmp, kept);
                 got.emplace_back(kept, null);
             }
             for (size_t i = 0; i < got.size(); ++i)
-                if (!set_slot(e, t, st.into[i].first, got[i].first, got[i].second, a))
+                if (!set_slot(e, t, f, st.into[i].first, got[i].first, got[i].second, a))
                     co_return false;
             if (st.found)
             {
                 evaluator ev;
                 datum d{};
                 bool null = false;
-                TASK_TRY_EVAL(run_scalar(*st.found, nullptr, e, ev, d, null));
-                set_slot(e, t, found, d, null, a);
+                TASK_TRY_EVAL(run_scalar(*st.found, f.outer, e, ev, d, null));
+                set_slot(e, t, f, found, d, null, a);
             }
             break;
         }
@@ -1612,14 +1621,14 @@ task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& s
                 evaluator ev;
                 datum d{};
                 bool null = false;
-                TASK_TRY_EVAL(run_scalar(cond, nullptr, e, ev, d, null));
+                TASK_TRY_EVAL(run_scalar(cond, f.outer, e, ev, d, null));
                 if (!null && d.b)
                 {
                     take = &body;
                     break;
                 }
             }
-            if (!co_await run_steps(e, t, *take, a, ret))
+            if (!co_await run_steps(e, t, f, *take, a, ret))
                 co_return false;
             break;
         }
@@ -1628,21 +1637,32 @@ task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& s
             evaluator ev;
             datum d{};
             bool null = false;
-            TASK_TRY_EVAL(run_scalar(st.branches[0].first, nullptr, e, ev, d, null));
+            TASK_TRY_EVAL(run_scalar(st.branches[0].first, f.outer, e, ev, d, null));
             if (null || !d.b)
             {
-                co_await raise_of(e, st);
+                co_await raise_of(e, st, f.outer);
                 co_return false;
             }
             break;
         }
         case K::raise:
-            if (!co_await raise_of(e, st))
+            if (!co_await raise_of(e, st, f.outer))
                 co_return false;
             break;
         case K::return_new: ret = 1; break;
         case K::return_old: ret = 2; break;
         case K::return_null: ret = 3; break;
+        case K::return_value:
+        {
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(st.value, f.outer, e, ev, d, null));
+            if (!set_slot(e, t, f, static_cast<uint32_t>(t.frame.size() - 1), d, null, a))
+                co_return false;
+            ret = 4;
+            break;
+        }
         }
     }
     co_return true;
@@ -1740,7 +1760,7 @@ task<bool> before_rows(env& e, const modify_node& n, uint16_t op, table_row* nw,
                     datum d{};
                     bool null = false;
                     TASK_TRY_EVAL(run_scalar(*t.var_init[i], nullptr, e, ev, d, null));
-                    if (!set_slot(e, t, static_cast<uint32_t>(t.vars_first + i), d, null, a))
+                    if (!set_slot(e, t, {e.params, nullptr}, static_cast<uint32_t>(t.vars_first + i), d, null, a))
                         co_return false;
                 }
                 else if (i < t.var_not_null.size() && t.var_not_null[i])
@@ -1749,7 +1769,7 @@ task<bool> before_rows(env& e, const modify_node& n, uint16_t op, table_row* nw,
                                     "declared NOT NULL");
                     co_return false;
                 }
-            if (!co_await run_steps(e, t, t.body, a, ret))
+            if (!co_await run_steps(e, t, {e.params, nullptr}, t.body, a, ret))
                 co_return false;
         }
         if (!ret)
@@ -1825,6 +1845,84 @@ task<bool> queue_after(env& e, const modify_node& n, uint16_t op, const table_ro
         e.events.push_back(std::move(ev));
     }
     co_return true;
+}
+
+// A PL/pgSQL function's body over its frame: the variables' initial values, then the steps.
+task<bool> run_routine(env& e, const routine_node& n, row_ref& frame, arena& a, int& ret)
+{
+    const pl_body& t = n.pl;
+    const pl_place f{frame, &frame};
+    for (size_t i = 0; i < t.var_init.size(); ++i)
+        if (t.var_init[i])
+        {
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(*t.var_init[i], &frame, e, ev, d, null));
+            if (!set_slot(e, t, f, static_cast<uint32_t>(t.vars_first + i), d, null, a))
+                co_return false;
+        }
+        else if (i < t.var_not_null.size() && t.var_not_null[i])
+        {
+            e.fail("22004", "variable \"" + t.var_names[i] + "\" must have a default value, since it's declared "
+                            "NOT NULL");
+            co_return false;
+        }
+    co_return co_await run_steps(e, t, f, t.body, a, ret);
+}
+
+stream build_routine(const routine_node& n, env& e, const row_ref* outer)
+{
+    stream child = build(*n.children[0], e, outer);
+    const pl_body& t = n.pl;
+    row_ref frame;
+    arena a;
+    batch out;
+    for (;;)
+    {
+        // The child's one row is the frame's first slots; none (a strict function's NULL argument) gives no row.
+        bool have = false;
+        for (;;)
+        {
+            const batch* in = co_await child.next();
+            if (e.failed())
+                SQL_FAIL();
+            if (!in)
+                break;
+            if (have || !in->rows)
+                continue;
+            have = true;
+            a.clear();
+            frame.values.assign(t.frame.size(), datum{});
+            frame.nulls.assign(t.frame.size(), true);
+            for (size_t c = 0; c < in->cols.size() && c < frame.values.size(); ++c)
+            {
+                frame.nulls[c] = in->cols[c].null(0);
+                if (!frame.nulls[c])
+                    copy_value(t.frame[c], in->cols[c].values[0], a, frame.values[c]);
+            }
+        }
+        if (have)
+        {
+            int ret = 0;
+            if (!co_await run_routine(e, n, frame, a, ret))
+                SQL_FAIL();
+            if (!ret && n.out[0].oid != void_type_oid)
+            {
+                e.fail("2F005", "control reached end of function without RETURN");
+                SQL_FAIL();
+            }
+            out.reset(1);
+            out.cols[0].type = n.out[0];
+            const bool null = ret != 4 || frame.nulls.back();
+            out.cols[0].set_null(0, null);
+            if (!null)
+                copy_value(n.out[0], frame.values.back(), out.values, out.cols[0].values[0]);
+            out.rows = 1;
+            co_yield &out;
+        }
+        co_yield nullptr;
+    }
 }
 
 stream build_modify(const modify_node& n, env& e, const row_ref* outer)

@@ -118,29 +118,58 @@ bool declare_vars(const pl_block& b, const bind_context& cx, pl_frame& f, bind_e
 namespace
 {
 
-std::string refusal_in(const std::vector<pl_stmt>& steps)
+}   // namespace
+
+bool transaction_end(std::string_view sql)
 {
+    std::string w;
+    for (const char c : sql)
+    {
+        if (std::isspace(static_cast<unsigned char>(c)) || c == ';')
+        {
+            if (!w.empty())
+                break;
+            continue;
+        }
+        w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return w == "commit" || w == "rollback";
+}
+
+namespace
+{
+
+// Why `steps` cannot run inside a change (a BEFORE ROW trigger, `fn` empty) or inside a query (function `fn`).
+std::string refusal_in(const std::vector<pl_stmt>& steps, const std::string& fn)
+{
+    const std::string who = fn.empty() ? "a BEFORE ROW trigger's function" : "function " + fn;
+    const std::string instead = fn.empty() ? "; use an AFTER trigger for it" : "; use CALL or DO for it";
     for (const pl_stmt& st : steps)
     {
         std::string why;
         switch (st.k)
         {
         case pl_stmt::kind::sql:
-            return "a BEFORE ROW trigger's function runs expressions, IF, RAISE, PERFORM and SELECT ... INTO in the "
-                   "change itself: the statement \"" + st.text.substr(0, 60) + "\" is not supported in it; use an "
-                   "AFTER trigger for it";
+            // A function's COMMIT or ROLLBACK fails when it runs, 2D000 as in Postgres.
+            if (!fn.empty() && transaction_end(st.text))
+                break;
+            return who + " runs expressions, IF, RAISE, PERFORM and SELECT ... INTO " +
+                   (fn.empty() ? "in the change itself" : "in a query") + ": the statement \"" +
+                   st.text.substr(0, 60) + "\" is not supported in it" + instead;
         case pl_stmt::kind::select_into:
         {
             std::string w;
             for (const char c : st.text.substr(0, 6))
                 w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             if (w != "select")
-                return "a BEFORE ROW trigger's function cannot run \"" + st.text.substr(0, 60) + "\"; use an AFTER "
-                       "trigger for it";
+                return who + " cannot run \"" + st.text.substr(0, 60) + "\"" + (fn.empty() ? "" : " in a query") +
+                       instead;
             break;
         }
         case pl_stmt::kind::return_:
         {
+            if (!fn.empty())
+                break;
             std::string w;
             for (const char c : st.text)
                 if (!std::isspace(static_cast<unsigned char>(c)))
@@ -151,9 +180,9 @@ std::string refusal_in(const std::vector<pl_stmt>& steps)
         }
         case pl_stmt::kind::if_:
             for (const auto& [c, b] : st.branches)
-                if (why = refusal_in(b); !why.empty())
+                if (why = refusal_in(b, fn); !why.empty())
                     return why;
-            if (why = refusal_in(st.otherwise); !why.empty())
+            if (why = refusal_in(st.otherwise, fn); !why.empty())
                 return why;
             break;
         default: break;
@@ -166,7 +195,12 @@ std::string refusal_in(const std::vector<pl_stmt>& steps)
 
 std::string before_row_refusal(const pl_block& b)
 {
-    return refusal_in(b.body);
+    return refusal_in(b.body, {});
+}
+
+std::string query_function_refusal(const pl_block& b, const std::string& name)
+{
+    return refusal_in(b.body, name);
 }
 
 const function_desc* find_function(const catalog_view& cat, const std::vector<std::string>& search_path,

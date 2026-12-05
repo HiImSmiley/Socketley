@@ -171,6 +171,9 @@ struct sublink final : expr
     const func_info* cmp{nullptr}; // any/all: the operator
     std::string op;                // any/all: its name (=, <, ...)
     std::unique_ptr<query> sub;
+    // A volatile function's call (LANGUAGE sql or plpgsql, which `sub` runs): each row runs it again rather than
+    // reusing a run of the same arguments.
+    bool rerun{false};
     sublink();
     ~sublink() override;
 };
@@ -386,6 +389,10 @@ struct query
     bool has_aggregates{false}, has_windows{false}, has_sublinks{false};
     std::vector<type_ref> param_types;       // $n's types, as given or as inferred
     std::vector<const query*> sublinks;      // the queries of its expressions' sublinks, for the rights they need
+    // A PL/pgSQL function's call: its frame (arguments, FOUND, variables) is the one row this query gives, and the
+    // planner runs the function's body over it (a routine node).
+    const function_desc* routine{nullptr};
+    type_ref routine_result{};               // its result's type, the polymorphic ones made the call's
 };
 
 // The variables of a PL/pgSQL function a statement or an expression of its body reads, each a parameter ($n for slot
@@ -509,6 +516,13 @@ bool implies(const ast::expr& where, const std::string& predicate_sql, std::vect
 // The same over the expression as the client wrote it, its errors placed in that statement.
 bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> rel, const bind_context& cx,
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind);
+
+// An expression of PL/pgSQL function `fn`'s body over `frame` one level out: the arguments (the first `params`, $n the
+// n-th), FOUND and the variables; made `want` by an assignment cast, its sub-selects checked with the caller's rights.
+// A volatile function's sub-selects run again for each call.
+bool bind_body_expression(std::string_view sql, const pl_frame& frame, size_t params, std::string_view fn,
+                          bool volatile_, const bind_context& cx, std::optional<type_ref> want, bound::expr_ptr& out,
+                          bind_error& err);
 
 // SELECT, INSERT, UPDATE, DELETE and VALUES; false with `err`.  Other statements are executed by the session (DDL,
 // utility statements) and never bound here.

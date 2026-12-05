@@ -361,6 +361,7 @@ stream build(const node& n, env& e, const row_ref* outer);
 stream changes_then_root(env& e);
 // The modify and lock nodes (db_exec_modify.cpp).
 stream build_modify(const modify_node& n, env& e, const row_ref* outer);
+stream build_routine(const routine_node& n, env& e, const row_ref* outer);
 stream build_lock_rows(const lock_rows_node& n, env& e, const row_ref* outer);
 
 // A batch's row as values (copied into `a`), for an outer row or a buffered one.

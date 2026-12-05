@@ -181,6 +181,11 @@ private:
     bool row_compare(std::string_view name, const ast::list_expr& a, const ast::list_expr& b, scope& sc, place p,
                      ast::loc_t loc, bound::expr_ptr& out);
     bool sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr_ptr& out);
+    // A call of `fn` in LANGUAGE sql or plpgsql as a sub-select of `sc`: its frame `(VALUES (args)) AS fn(params)`,
+    // under it a SQL function's body or a PL/pgSQL one's run (db_plan's routine node); `args_sql` are the parameters'
+    // values as SQL cast to `types`.
+    bool routine_call(const function_desc& fn, type_ref result, const std::vector<std::string>& args_sql,
+                      const std::vector<type_ref>& types, scope& sc, place p, ast::loc_t loc, bound::expr_ptr& out);
     // The column `name` of `rte` in `q` as an expression; a join's merged column made from its sides.
     bound::expr_ptr column_of(const query& q, uint16_t rte, uint16_t attno, uint16_t levels_up, ast::loc_t loc);
     // A column of a range entry as the query sees it: through a target view, that column's expression over the row.
@@ -218,6 +223,11 @@ public:
     bool m_set_leaf{false};   // the next select() is a UNION's side: its unknown literals stay unknown for the UNION
     bool m_insert_leaf{false};   // the next select() is an INSERT's source: its unknown literals take the column's type
     uint32_t m_volatile_calls{0};            // volatile functions bound so far
+    // A function body's frame being bound into: $n reads its n-th column (of `m_param_count`), however deep the level.
+    const scope* m_param_frame{nullptr};
+    size_t m_param_count{0};
+    std::vector<oid> m_routines;             // the functions whose bodies are being bound, inside each other
+    bool m_rerun_sublinks{false};            // binding a volatile function's body: its sublinks run again per call
     uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments
 };
 

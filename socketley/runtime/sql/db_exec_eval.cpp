@@ -1265,8 +1265,15 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                         failed = true;
                         return;
                     }
-                    if (s.values.empty() || s.nulls[0])
+                    // A function returning void gives the NULL of it, whatever its body's last value.
+                    if (s.values.empty() || s.nulls[0] || in.type.oid == void_type_oid)
                         dst.set_null(i, true);
+                    else if (in.d & 2)
+                    {
+                        // A volatile function's call runs again for each row: its value leaves the run it came from.
+                        copy_value(in.type, s.values[0], ev.scratch, dst.values[i]);
+                        dst.set_null(i, false);
+                    }
                     else
                     {
                         dst.values[i] = s.values[0];
@@ -1293,7 +1300,7 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                 {
                     // x op ANY (sub), or ALL with d 1.
                     const column& x = ev.regs[in.c];
-                    const bool all = in.d == 1;
+                    const bool all = in.d & 1;
                     if (x.null(i))
                     {
                         put_bool(dst, i, s.values.empty() ? (all ? 1 : 0) : -1);
@@ -1338,6 +1345,9 @@ eval_status run_program(const program& p, const batch* input, uint16_t rows, con
                     break;
                 }
                 }
+                // A sublink of a volatile function's run is run again for the next row.
+                if (in.d & 2)
+                    e.sublinks.erase({&in, key});
             });
             if (failed)
             {

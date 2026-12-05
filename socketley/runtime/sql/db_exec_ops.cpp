@@ -5286,6 +5286,7 @@ stream build_op(const node& n, env& e, const row_ref* outer)
     case node_kind::cte_scan: return cte_scan_op(static_cast<const cte_scan_node&>(n), e, outer);
     case node_kind::system_scan: return system_scan_op(static_cast<const system_scan_node&>(n), e, outer);
     case node_kind::result: break;
+    case node_kind::routine: return build_routine(static_cast<const routine_node&>(n), e, outer);
     case node_kind::recursive_union: return recursive_union_op(static_cast<const recursive_union_node&>(n), e, outer);
     case node_kind::worktable_scan: return worktable_scan_op(static_cast<const worktable_scan_node&>(n), e, outer);
     case node_kind::copy_source: return copy_source_op(static_cast<const copy_source_node&>(n), e, outer);

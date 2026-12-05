@@ -3573,6 +3573,23 @@ bool ddl::create_function(const ast::create_function_statement& s)
         db_error e;
         if (!parse_plpgsql(d.body, blk, e))
             return fail(e.sqlstate, e.message + (e.hint.empty() ? std::string() : "\nHINT:  " + e.hint), s.loc);
+        // A function returning void returns no value, as plpgsql's compiler checks it.
+        const auto valued = [](const auto& self, const std::vector<pl_stmt>& steps) -> bool {
+            for (const pl_stmt& st : steps)
+            {
+                if (st.k == pl_stmt::kind::return_ &&
+                    st.text.find_first_not_of(" \t\r\n") != std::string::npos)
+                    return true;
+                for (const auto& [c, b] : st.branches)
+                    if (self(self, b))
+                        return true;
+                if (self(self, st.otherwise))
+                    return true;
+            }
+            return false;
+        };
+        if (!d.procedure && d.result.oid == void_type_oid && valued(valued, blk.body))
+            return fail("42804", "RETURN cannot have a parameter in function returning void", s.loc);
     }
     else
     {
