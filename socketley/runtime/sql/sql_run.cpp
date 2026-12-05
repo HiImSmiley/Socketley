@@ -17,6 +17,7 @@
 #include "sql_instance.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
+#include "../../shared/json/json_escape.h"
 #include "../../shared/sql/pg_auth.h"
 #include "db_datetime.h"
 #include "../../shared/net/address_key.h"
@@ -252,7 +253,38 @@ pg::account client_link::account_of(std::string_view u)
     a.trust = run.m_owner.get_anonymous() && local;
     if (scram)
         a.scram_sha256 = *scram;
+    // A name with no password here signs in by the idp's token, whether the idp holds it or not, so the answer says
+    // nothing of who exists.
+    a.oauth = run.m_idp && !a.known && !a.trust;
     return a;
+}
+
+bool client_link::took_token(std::string_view u, std::string_view token)
+{
+    socketley::idp::session_verifier::who who;
+    // By its username alone, a role's name, so the tick and another shard find the account by the session's name.
+    if (!run.m_idp || !run.m_idp->check_bearer(token, who) || u != who.username)
+        return false;
+    idp = true;
+    idp_sub = who.sub;
+    idp_sid = who.sid;
+    idp_ms = who.issued_ms;
+    idp_admin = who.admin;
+    idp_groups = who.groups;
+    return true;
+}
+
+void client_link::check_token(std::string_view u, std::string_view token, std::function<void(bool)> done)
+{
+    done(took_token(u, token));
+}
+
+std::string client_link::oauth_error()
+{
+    // Postgres' answer to a client without a token: where its issuer's discovery document is, and the scope to ask.
+    const std::string issuer = run.m_idp ? run.m_idp->issuer() : std::string();
+    return "{ \"status\": \"invalid_token\", \"openid-configuration\": " +
+           socketley::json::quote(issuer + "/.well-known/openid-configuration") + ", \"scope\": \"openid\" }";
 }
 
 void client_link::check_password(std::string_view u, std::string_view password, std::function<void(bool)> done)
@@ -278,6 +310,9 @@ void client_link::check_password(std::string_view u, std::string_view password, 
             });
         return;
     }
+    // An idp's token is as good as the password of the --users name of its account, as mail and mqtt take it.
+    if (took_token(u, password))
+        return done(true);
     const std::string* hash = run.m_users.hash_of(u);
     // An unknown name costs the same scrypt as a known one, so the time says nothing of who exists.
     auto h = std::make_shared<std::string>(hash ? *hash : std::string());
@@ -469,8 +504,15 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
     w.local = local;
     // Without --users an anonymous runtime has no accounts to tell admins by: its local sessions are all admins.
     w.admin = run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && local && run.m_owner.get_users_path().empty());
+    // A session moved from another shard was signed in there by its token: its groups are read here as they are now.
+    if (resumed && sign_in_method == "oauth" && run.m_idp)
+        idp = run.m_idp->groups_of(u, idp_admin, idp_groups);
+    // An idp account's admin is the database's superuser, as the idp's admins administer every runtime that trusts it.
+    w.admin = w.admin || (idp && idp_admin);
     w.id = number;
     auto e = std::make_unique<sql_session>(run, std::move(w), std::move(engine));
+    if (idp)
+        e->database().set_groups(idp_groups);
     if (e->on_mirror())
         mirror_pending = true;
     // A notification reaches the protocol's session of this connection while it lives.
@@ -573,6 +615,11 @@ bool sql_run::start(std::string& why)
     m_loop.register_owner(this);
     if (!load_users(why))
         return false;
+    if (!m_owner.get_idp().empty())
+    {
+        m_idp = std::make_unique<socketley::idp::session_verifier>();
+        m_idp->configure(m_owner.get_idp(), m_owner.get_idp_audience());
+    }
     if (!m_owner.get_keys_path().empty())
     {
         m_keys.set_path(std::string(m_owner.get_keys_path()));
@@ -1261,7 +1308,12 @@ void sql_run::stop()
     if (m_stopped)
         return;
     m_stopped = true;
+    // Copied first: a session ended here can close at once and leave m_clients.
+    std::vector<std::shared_ptr<client_link>> all;
+    all.reserve(m_clients.size());
     for (auto& [num, c] : m_clients)
+        all.push_back(c);
+    for (auto& c : all)
         if (c->s && !c->dead)
             c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
     m_front.stop();
@@ -1845,6 +1897,41 @@ void sql_run::tick()
     }
     // A statement past its deadline is cancelled, once: the session's cancel() ends it with 57014.
     const uint64_t qt_ms = uint64_t(m_owner.get_query_timeout()) * 1000;
+    // A session an idp token signed in ends once the account's standing no longer holds it, and follows its groups.
+    if (m_idp && now >= m_next_standing)
+    {
+        m_next_standing = now + std::chrono::seconds(1);
+        // A session ended here can close at once and leave m_clients, so the ones to end are ended after the walk.
+        std::vector<std::pair<std::shared_ptr<client_link>, pg::sql_error>> ending;
+        for (auto& [num, c] : m_clients)
+        {
+            if (c->dead || !c->idp || !c->s || !c->exec)
+                continue;
+            bool admin = false, admin_now = false;
+            std::vector<std::string> groups;
+            const bool holds = c->idp_sub.empty() ? m_idp->groups_of(c->user, admin, groups)
+                                                  : m_idp->holds(c->idp_sub, c->idp_ms, c->idp_sid, admin);
+            // An admin no more is a superuser no more: the session it opened as one ends.
+            if (!holds || (c->idp_admin && !admin))
+            {
+                pg::sql_error why;
+                why.sqlstate = "28000";
+                why.message = "the idp no longer holds the sign-in of \"" + c->user + "\"";
+                ending.emplace_back(c, std::move(why));
+                continue;
+            }
+            if (!c->idp_sub.empty() && !m_idp->groups_of(c->user, admin_now, groups))
+                continue;
+            if (groups != c->idp_groups)
+            {
+                c->idp_groups = groups;
+                c->exec->database().set_groups(std::move(groups));
+            }
+        }
+        for (auto& [c, why] : ending)
+            if (c->s && !c->dead)
+                c->s->terminate(why);
+    }
     for (auto& [num, c] : m_clients)
     {
         if (c->dead || !c->exec || !c->exec->running())

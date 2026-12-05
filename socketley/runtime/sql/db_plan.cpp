@@ -1789,7 +1789,16 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
     {
     case range_entry::type::relation:
         if (e.rel->k != relation_desc::kind::system)
-            return relation_access(q, rte, preds, outer, out);
+        {
+            if (e.security_quals.empty())
+                return relation_access(q, rte, preds, outer, out);
+            // Row security's conditions come before any other, so no row they hide reaches the query's own.
+            std::vector<const bound::expr*> all;
+            for (const auto& x : e.security_quals)
+                all.push_back(x.get());
+            all.insert(all.end(), preds.begin(), preds.end());
+            return relation_access(q, rte, all, outer, out);
+        }
         {
             // A system catalog is made whole when read; its conditions filter it.
             auto sc = make<system_scan_node>();
@@ -4033,6 +4042,29 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     if (!make_target(r, m->table) || !row_triggers(r, &q, k, *m))
         return false;
     m->label = " on " + r.name + (target.alias != r.name && !target.through_view ? " " + target.alias : "");
+    // Row security's checks of the new row, before the table's own: the row inserted or updated, and the one an ON
+    // CONFLICT DO UPDATE makes.
+    {
+        layout own;
+        for (size_t i = 0; i < r.columns.size(); ++i)
+            own.cols[{q.result_rte, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+        std::vector<target_table::check> first;
+        for (const auto& pc : q.policy_checks)
+        {
+            if (pc.w == query::policy_check::when::conflict_existing)
+                continue;
+            target_table::check ck;
+            if (!pc.cond || !compile(*pc.cond, own, ck.expr))
+                return fail("XX000", "a policy of table \"" + pc.relation + "\" does not compile");
+            ck.name = pc.relation;
+            ck.rls = true;
+            ck.policy = pc.policy;
+            ck.paths = pc.w == query::policy_check::when::row ? 1 : 2;
+            first.push_back(std::move(ck));
+        }
+        m->table.checks.insert(m->table.checks.begin(), std::make_move_iterator(first.begin()),
+                               std::make_move_iterator(first.end()));
+    }
     // A view's WITH CHECK OPTION: its condition over the new row, after the table's own checks.
     if (!q.view_checks.empty())
     {
@@ -4147,6 +4179,17 @@ bool planner::plan_dml(const query& q, node_ptr& out)
                     return false;
                 c.where = std::move(p);
             }
+            for (const auto& pc : q.policy_checks)
+                if (pc.w == query::policy_check::when::conflict_existing)
+                {
+                    target_table::check ck;
+                    if (!pc.cond || !compile(*pc.cond, both, ck.expr))
+                        return fail("XX000", "a policy of table \"" + pc.relation + "\" does not compile");
+                    ck.name = pc.relation;
+                    ck.rls = true;
+                    ck.policy = pc.policy;
+                    c.existing.push_back(std::move(ck));
+                }
             m->on_conflict = std::move(c);
         }
     }

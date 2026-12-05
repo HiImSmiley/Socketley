@@ -72,9 +72,15 @@ namespace
 {
 
 // The roles `member` is in through memberships, transitively; with `inherit` only through ones that pass rights on.
-std::vector<std::string> closure(const catalog_view& cat, std::string_view member, bool inherit)
+std::vector<std::string> closure(const catalog_view& cat, std::string_view member, bool inherit,
+                                 const std::vector<std::string>* groups = nullptr)
 {
     std::vector<std::string> out{std::string(member)};
+    // An idp group is a membership with INHERIT and SET, in a role of its name that exists.
+    if (groups)
+        for (const std::string& g : *groups)
+            if (cat.role(g) && std::find(out.begin(), out.end(), g) == out.end())
+                out.push_back(g);
     for (size_t i = 0; i < out.size(); ++i)
     {
         // A role without INHERIT uses only its own rights, as in Postgres.
@@ -93,7 +99,7 @@ std::vector<std::string> closure(const catalog_view& cat, std::string_view membe
 }   // namespace
 
 principal principal_of(const catalog_view& cat, const std::string& user, bool superuser,
-                       const std::vector<account_role>* accounts)
+                       const std::vector<account_role>* accounts, const std::vector<std::string>* groups)
 {
     principal p;
     p.user = user;
@@ -107,15 +113,16 @@ principal principal_of(const catalog_view& cat, const std::string& user, bool su
     if (cat.roles().empty())
         p.roles = {user};
     else
-        p.roles = closure(cat, user, true);
+        p.roles = closure(cat, user, true, groups);
     return p;
 }
 
-bool member_of(const catalog_view& cat, std::string_view member, std::string_view role, bool inherit)
+bool member_of(const catalog_view& cat, std::string_view member, std::string_view role, bool inherit,
+               const std::vector<std::string>* groups)
 {
     if (member == role)
         return true;
-    const std::vector<std::string> c = closure(cat, member, inherit);
+    const std::vector<std::string> c = closure(cat, member, inherit, groups);
     return std::find(c.begin(), c.end(), role) != c.end();
 }
 

@@ -167,6 +167,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"is_superuser", "off"},
         {"jit", "off"},
         {"lock_timeout", "0"},
+        {"row_security", "on"},
         {"max_function_args", "100"},
         {"max_identifier_length", "63"},
         {"max_index_keys", "32"},
@@ -1885,6 +1886,8 @@ system_context db_session::system() const
     cx.temp_schema = m_temp_name;
     cx.session_user = session_user();
     cx.accounts = m_engine.accounts_held();
+    if (own_groups())
+        cx.groups = m_groups;
     cx.who = std::move(p);
     cx.rule = [this, cat](const std::shared_ptr<const relation_desc>& rel, const std::string& sql, bool pretty,
                           bool domain_value) { return rule_of(rel, sql, std::nullopt, pretty, domain_value, cat); };
@@ -1936,7 +1939,7 @@ principal db_session::who(const catalog_view& cat) const
     // Only who signed in carries --users' admin; a role set since is judged by what it is.
     const auto g = m_cluster ? m_cluster->global_view() : nullptr;
     return principal_of(role_catalog(cat, g.get()), current_user(), m_role.empty() && m_auth.empty() && m_superuser,
-                        &m_engine.accounts());
+                        &m_engine.accounts(), own_groups());
 }
 
 db_error db_session::set_role(bool authorization, std::string value)
@@ -1969,8 +1972,9 @@ db_error db_session::set_role(bool authorization, std::string value)
     }
     else
     {
-        const principal s = principal_of(rc, session_user(), m_auth.empty() && m_superuser, &m_engine.accounts());
-        if (!value.empty() && !s.superuser && !member_of(rc, session_user(), value, false))
+        const std::vector<std::string>* groups = m_auth.empty() ? m_groups.get() : nullptr;
+        const principal s = principal_of(rc, session_user(), m_auth.empty() && m_superuser, &m_engine.accounts(), groups);
+        if (!value.empty() && !s.superuser && !member_of(rc, session_user(), value, false, groups))
             return db_error{"42501", "permission denied to set role \"" + value + "\""};
         m_role = value;
         m_gucs["role"] = value.empty() ? "none" : value;
@@ -1995,6 +1999,9 @@ bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> 
     cx.session_user = session_user();
     cx.database_name = m_database.empty() ? "postgres" : m_database;
     cx.accounts = m_engine.accounts_held();
+    if (own_groups())
+        cx.groups = m_groups;
+    cx.row_security = setting("row_security") == "on";
     if (m_cluster)
         cx.global = m_cluster->global_view();
     cx.param_types = std::move(params);
@@ -2877,6 +2884,12 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             return db_error{"0A000", "only the UTF8 client encoding is supported"};
         value = "UTF8";   // the encoding's own name, as SHOW gives it
     }
+    else if (name == "row_security")
+    {
+        bool on = false;
+        if (db_error e = bool_setting(name, value, on); e)
+            return e;
+    }
     else if (name == "standard_conforming_strings" || name == "escape_string_warning")
     {
         bool on = false;
@@ -3473,6 +3486,20 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
         }
         if (bind_error re; !check_relation_rights(cx, *r, s.from ? acl::insert : acl::select, re))
             return done(failed(re), {});
+        // COPY FROM writes past the policies' checks, as Postgres refuses it; COPY TO reads through its SELECT.
+        if (s.from)
+        {
+            bool rls = false;
+            bind_error re;
+            if (!row_security_applies(cx, *r, rls, re))
+                return done(failed(re), {});
+            if (rls)
+            {
+                db_error ce{"0A000", "COPY FROM not supported with row-level security"};
+                ce.hint = "Use INSERT statements instead.";
+                return done(ce, {});
+            }
+        }
         if (!copy_options_of(s.options, s.from, opts, oe))
             return done(oe, {});
         // Postgres' CopyGetAttnums: no generated column, none twice.
@@ -4491,6 +4518,11 @@ std::string db_session::plan_key(const bind_context& cx) const
     // What binding and planning read besides the text: who (the rights), where (the path), and how constants parse.
     std::string k = cx.user;
     k += cx.superuser ? '\1' : '\0';
+    k += cx.row_security ? '\1' : '\0';
+    if (cx.groups)
+        for (const std::string& g : *cx.groups)
+            k += g + ',';
+    k += '\0';
     for (const std::string& s : cx.search_path)
         k += s + ',';
     for (const char* g : {"timezone", "datestyle", "intervalstyle"})

@@ -1,7 +1,8 @@
 // Fuzz target: Postgres' server side (socketley/shared/sql/pg_server.h) and its binary formats (pg_format.h).
 //
 // The first byte picks the mode (low two bits); the second the size of the pieces the input is fed in (1 to 64):
-//   * 0, before sign-in: the rest as a connection's first bytes, against an account whose password is "app-pw";
+//   * 0, before sign-in: the rest as a connection's first bytes, against an account whose password is "app-pw" and
+//     one ("tok") with no password here, signed in by OAUTHBEARER and the token "good-token";
 //   * 1, signed in: a valid startup and password first, then the rest as the client's messages, against the test
 //     engine (statements, prepared ones, portals, COPY, a statement that parks and is finished between pieces);
 //   * 2, formats: byte 2 picks a type, the rest is a binary value read as that type;
@@ -9,7 +10,7 @@
 //
 // Properties checked, beyond "did it crash":
 //   * feed() never says it consumed more than it was given, and what it leaves is fed again with what comes next;
-//   * a session signs in only after the account's own password was checked and found right;
+//   * a session signs in only after the account's own password, or its bearer token, was checked and found right;
 //   * everything the session sends is whole messages (after the one-byte answers of the startup phase), and every
 //     ErrorResponse carries a five-character SQLSTATE;
 //   * a binary value read as text is a text that type's writer takes again; a text written in binary is read back.
@@ -52,7 +53,19 @@ struct io final : pg::server_io
     std::string_view channel_binding() const override { return {}; }
     pg::account account_of(std::string_view u) override
     {
+        if (u == "tok")
+            return pg::account{false, {}, false, false, true};
         return u == "app" ? pg::account{true, {}, true} : pg::account{};
+    }
+    void check_token(std::string_view u, std::string_view token, std::function<void(bool)> done) override
+    {
+        const bool ok = u == "tok" && token == "good-token";
+        right_password_seen |= ok;
+        done(ok);
+    }
+    std::string oauth_error() override
+    {
+        return R"({ "status": "invalid_token", "openid-configuration": "https://i/.well-known/openid-configuration", "scope": "openid" })";
     }
     void check_password(std::string_view u, std::string_view pw, std::function<void(bool)> done) override
     {

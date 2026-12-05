@@ -149,8 +149,8 @@ std::string encode(const relation_desc& d)
     // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
     // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated,
-    // 10 the triggers, 11 the replica identity.
-    w.u(11);
+    // 10 the triggers, 11 the replica identity, 12 row security and the policies.
+    w.u(12);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -252,6 +252,17 @@ std::string encode(const relation_desc& d)
         w.u(static_cast<uint8_t>(t.enabled));
     });
     w.u(static_cast<uint8_t>(d.replica_identity));
+    w.b(d.row_security);
+    w.b(d.force_row_security);
+    w.list(d.policies, [&](const policy_desc& p) {
+        w.u(p.id);
+        w.s(p.name);
+        w.u(static_cast<uint8_t>(p.command));
+        w.b(p.permissive);
+        w.list(p.roles, [&](const std::string& r) { w.s(r); });
+        w.os(p.using_sql);
+        w.os(p.check_sql);
+    });
     return w.out;
 }
 
@@ -259,7 +270,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 11)
+    if (version < 1 || version > 12)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -439,6 +450,24 @@ bool decode(std::string_view row, relation_desc& d)
         if (ri != 'd' && ri != 'f' && ri != 'n' && ri != 'i')
             return false;
         d.replica_identity = static_cast<char>(ri);
+    }
+    if (version >= 12)
+    {
+        d.row_security = r.b();
+        d.force_row_security = r.b();
+        d.policies.resize(r.count());
+        for (policy_desc& p : d.policies)
+        {
+            p.id = static_cast<oid>(r.u());
+            p.name = r.s();
+            p.command = static_cast<char>(r.u());
+            p.permissive = r.b();
+            p.roles.resize(r.count());
+            for (std::string& x : p.roles)
+                x = r.s();
+            p.using_sql = r.os();
+            p.check_sql = r.os();
+        }
     }
     return r.ok && r.at == row.size();
 }
@@ -1736,6 +1765,9 @@ const std::vector<system_table>& system_tables()
         {12004, pc, "pg_indexes",
          {{"schemaname", N}, {"tablename", N}, {"indexname", N}, {"tablespace", N}, {"indexdef", T}}},
         {12005, pc, "pg_views", {{"schemaname", N}, {"viewname", N}, {"viewowner", N}, {"definition", T}}},
+        {12013, pc, "pg_policies",
+         {{"schemaname", N}, {"tablename", N}, {"policyname", N}, {"permissive", T}, {"roles", types::name_array},
+          {"cmd", T}, {"qual", T}, {"with_check", T}}},
         {12012, pc, "pg_matviews",
          {{"schemaname", N}, {"matviewname", N}, {"matviewowner", N}, {"tablespace", N}, {"hasindexes", B},
           {"ispopulated", B}, {"definition", T}}},

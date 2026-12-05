@@ -148,6 +148,22 @@ public:
     const bind_context& cx() const { return m_cx; }
     int view_depth{0};                       // inside a view's query, whose names its owner's rights cover
 
+    // ── row security (db_bind.cpp) ───────────────────────────────────────────
+    // Whom policies judge here: the statement's role, or the owner of the innermost view being expanded.
+    principal policy_principal(const std::string* owner = nullptr) const;
+    // The USING of `r`'s policies for `cmd` ('r', 'a', 'w', 'd') that take `p` into `out`: the permissive ones ORed,
+    // then each restrictive one; false alone where no permissive one does (default deny).
+    bool policy_quals(query& q, uint16_t rte, const relation_desc& r, char cmd, const principal& p, bool for_check,
+                      std::vector<std::pair<std::string, bound::expr_ptr>>& out);
+    // A policy's expression bound over range entry `rte` of `q`, which stands for its table by the table's own names.
+    bool policy_expr(query& q, uint16_t rte, const relation_desc& r, const std::string& sql, bound::expr_ptr& out);
+    // A relation of FROM: its SELECT policies (with `lock`, its UPDATE ones before them) as the entry's quals.
+    bool from_security(query& q, uint16_t rte, bool lock);
+    // The target of INSERT, UPDATE or DELETE: its command's quals and checks, and SELECT's where it is read.
+    bool target_security(query& q);
+    std::vector<std::string> m_view_owners;   // the owners of the views being expanded, innermost last
+    std::vector<oid> m_policy_stack;          // the relations whose policies are being bound
+
 private:
     bool column_ref(const ast::column_ref& c, scope& sc, place p, bound::expr_ptr& out);
     bool func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out);

@@ -268,7 +268,9 @@ struct from_binder
                             e.view = sp;
                     e.required_rights = acl_select;
                     ++b.view_depth;
+                    b.m_view_owners.push_back(r->owner);
                     const bool bound = b.select(*static_cast<const ast::select_statement&>(*stmts[0]).select, nullptr, e.sub);
+                    b.m_view_owners.pop_back();
                     --b.view_depth;
                     if (!bound)
                         return false;
@@ -307,7 +309,7 @@ struct from_binder
             }
             out = add(std::move(e));
             names.push_back({out, true, true});
-            return true;
+            return b.from_security(q, out, false);
         }
         case ast::from_kind::subselect:
         {
@@ -1770,6 +1772,8 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             {
                 q->locks.push_back({i, l.s, l.w});
                 q->rtable[i].required_rights |= acl_update;
+                if (!from_security(*q, i, true))
+                    return false;
             }
         }
     }
@@ -2840,6 +2844,8 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
     }
     if (no_arbiter)
         return fail("42P10", "there is no unique or exclusion constraint matching the ON CONFLICT specification", s.loc);
+    if (!target_security(*q))
+        return false;
     q->param_types = m_params;
     out = std::move(q);
     return true;
@@ -3144,6 +3150,8 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out,
         if (!returning(s.returning, *q, sc))
             return false;
     }
+    if (!target_security(*q))
+        return false;
     q->param_types = m_params;
     out = std::move(q);
     return true;
@@ -3204,8 +3212,205 @@ bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out,
         if (!returning(s.returning, *q, sc))
             return false;
     }
+    if (!target_security(*q))
+        return false;
     q->param_types = m_params;
     out = std::move(q);
+    return true;
+}
+
+// ── row security ────────────────────────────────────────────────────────────
+
+// Whether row security filters `r` for `p`: 1 it does, 0 not (no policies on, a superuser, BYPASSRLS, the owner
+// without FORCE), -1 where it would and row_security is off, with 42501 in `err`.
+int row_security_state(const bind_context& cx, const relation_desc& r, const principal& p, bind_error& err)
+{
+    if (r.k != relation_desc::kind::table || !r.row_security || p.superuser)
+        return 0;
+    if (const role_desc* d = role_catalog(*cx.catalog, cx.global.get()).role(p.user); d && d->bypassrls)
+        return 0;
+    const bool owner = p.has(r.owner);
+    if (owner && !r.force_row_security)
+        return 0;
+    if (!cx.row_security)
+    {
+        err = bind_error{"42501", "query would be affected by row-level security policy for table \"" + r.name + "\"", {},
+                         owner ? "To disable the policy for the table's owner, use ALTER TABLE NO FORCE ROW LEVEL SECURITY."
+                               : "",
+                         0};
+        return -1;
+    }
+    return 1;
+}
+
+principal binder::policy_principal(const std::string* owner) const
+{
+    if (!owner && !m_view_owners.empty())
+        owner = &m_view_owners.back();
+    if (owner)
+        return principal_of(role_catalog(*m_cx.catalog, m_cx.global.get()), *owner, false, m_cx.accounts.get());
+    principal scratch;
+    return who_of(m_cx, scratch);
+}
+
+bool binder::policy_expr(query& q, uint16_t rte, const relation_desc& r, const std::string& sql, bound::expr_ptr& out)
+{
+    if (std::find(m_policy_stack.begin(), m_policy_stack.end(), r.id) != m_policy_stack.end())
+        return fail("42P17", "infinite recursion detected in policy for relation \"" + r.name + "\"", 0);
+    std::vector<ast::statement_ptr> stmts;
+    ast::parse_error pe;
+    if (!ast::parse("SELECT " + sql, stmts, pe) || stmts.size() != 1 || stmts[0]->kind != ast::stmt_kind::select)
+        return fail("XX000", "a policy of table \"" + r.name + "\" does not read: " + pe.message, 0);
+    const auto& sel = static_cast<const ast::select_statement&>(*stmts[0]).select;
+    if (!sel || sel->targets.size() != 1 || !sel->targets[0].value)
+        return fail("XX000", "a policy of table \"" + r.name + "\" does not read", 0);
+    // The entry stands for the table itself while the policy binds: its own name and its columns' own names.
+    range_entry own;
+    relation_columns(r, own);
+    std::string alias = std::exchange(q.rtable[rte].alias, r.name);
+    std::vector<std::string> names = std::exchange(q.rtable[rte].names, std::move(own.names));
+    auto through = std::exchange(q.rtable[rte].through_view, nullptr);
+    scope ps;
+    ps.q = &q;
+    ps.names = {{rte, true, true}};
+    m_policy_stack.push_back(r.id);
+    const bool ok = expr(*sel->targets[0].value, ps, place::where, out) && boolean(out, "POLICY", 0);
+    m_policy_stack.pop_back();
+    q.rtable[rte].alias = std::move(alias);
+    q.rtable[rte].names = std::move(names);
+    q.rtable[rte].through_view = std::move(through);
+    m_rewritten.push_back(std::move(stmts[0]));
+    // A place in the policy's text is no place in the statement's.
+    if (!ok)
+        m_err.position = 0;
+    return ok;
+}
+
+bool binder::policy_quals(query& q, uint16_t rte, const relation_desc& r, char cmd, const principal& p, bool for_check,
+                          std::vector<std::pair<std::string, bound::expr_ptr>>& out)
+{
+    std::vector<const policy_desc*> permissive, restrictive;
+    for (const policy_desc& d : r.policies)
+    {
+        if (d.command != '*' && d.command != cmd)
+            continue;
+        bool takes = d.roles.empty();
+        for (const std::string& role : d.roles)
+            takes = takes || p.has(role);
+        if (takes)
+            (d.permissive ? permissive : restrictive).push_back(&d);
+    }
+    // A check takes WITH CHECK, and USING where a policy has none.
+    const auto text = [&](const policy_desc& d) -> const std::optional<std::string>& {
+        return for_check && d.check_sql ? d.check_sql : d.using_sql;
+    };
+    std::vector<bound::expr_ptr> any;
+    for (const policy_desc* d : permissive)
+        if (const auto& t = text(*d))
+        {
+            bound::expr_ptr e;
+            if (!policy_expr(q, rte, r, *t, e))
+                return false;
+            any.push_back(std::move(e));
+        }
+    if (any.empty())
+    {
+        auto no = make<bound::constant>();
+        no->type = {types::bool_, -1};
+        no->text = "f";
+        out.emplace_back(std::string(), std::move(no));
+        return true;
+    }
+    bound::expr_ptr either;
+    if (any.size() == 1)
+        either = std::move(any[0]);
+    else
+    {
+        auto o = make<bound::list>(bound::kind::or_);
+        o->type = {types::bool_, -1};
+        o->args = std::move(any);
+        either = std::move(o);
+    }
+    out.emplace_back(std::string(), std::move(either));
+    for (const policy_desc* d : restrictive)
+        if (const auto& t = text(*d))
+        {
+            bound::expr_ptr e;
+            if (!policy_expr(q, rte, r, *t, e))
+                return false;
+            out.emplace_back(d->name, std::move(e));
+        }
+    return true;
+}
+
+bool binder::from_security(query& q, uint16_t rte, bool lock)
+{
+    const std::shared_ptr<const relation_desc> rel = q.rtable[rte].rel;
+    if (q.rtable[rte].t != range_entry::type::relation || !rel || q.rtable[rte].proposed)
+        return true;
+    const principal p = policy_principal();
+    bind_error be;
+    const int state = row_security_state(m_cx, *rel, p, be);
+    if (state < 0)
+        return fail(be.sqlstate, be.message, 0, be.hint);
+    if (state == 0)
+        return true;
+    std::vector<std::pair<std::string, bound::expr_ptr>> quals;
+    if (!policy_quals(q, rte, *rel, lock ? 'w' : 'r', p, false, quals))
+        return false;
+    // FOR UPDATE's: the UPDATE policies' go before the SELECT ones the entry already has.
+    auto& sq = q.rtable[rte].security_quals;
+    std::vector<bound::expr_ptr> add;
+    for (auto& [name, x] : quals)
+        add.push_back(std::move(x));
+    sq.insert(lock ? sq.begin() : sq.end(), std::make_move_iterator(add.begin()), std::make_move_iterator(add.end()));
+    return true;
+}
+
+bool binder::target_security(query& q)
+{
+    const std::shared_ptr<const relation_desc> rel = q.rtable[q.result_rte].rel;
+    if (!rel)
+        return true;
+    // Through a view, its owner's: the view reaches the table with its owner's rights.
+    const auto& ov = q.rtable[q.result_rte].owner_view;
+    const principal p = policy_principal(q.rtable[q.result_rte].through_view && ov ? &ov->owner : nullptr);
+    bind_error be;
+    const int state = row_security_state(m_cx, *rel, p, be);
+    if (state < 0)
+        return fail(be.sqlstate, be.message, 0, be.hint);
+    if (state == 0)
+        return true;
+    const bool reads = q.rtable[q.result_rte].required_rights & acl_select;
+    using C = query::command;
+    using W = query::policy_check::when;
+    const char cmd = q.cmd == C::insert ? 'a' : q.cmd == C::update ? 'w' : 'd';
+    std::vector<std::pair<std::string, bound::expr_ptr>> v;
+    if (q.cmd == C::update || q.cmd == C::delete_)
+    {
+        // The rows it may change, and of those the ones it may see where it reads them (WHERE, RETURNING).
+        if (!policy_quals(q, q.result_rte, *rel, cmd, p, false, v) ||
+            (reads && !policy_quals(q, q.result_rte, *rel, 'r', p, false, v)))
+            return false;
+        for (auto& [name, x] : v)
+            q.rtable[q.result_rte].security_quals.push_back(std::move(x));
+        v.clear();
+    }
+    const auto checks = [&](char c, bool for_check, W w) {
+        if (!policy_quals(q, q.result_rte, *rel, c, p, for_check, v))
+            return false;
+        for (auto& [name, x] : v)
+            q.policy_checks.push_back({rel->name, name, w, std::move(x)});
+        v.clear();
+        return true;
+    };
+    if (q.cmd == C::insert || q.cmd == C::update)
+        if (!checks(cmd, true, W::row) || (reads && !checks('r', false, W::row)))
+            return false;
+    if (q.cmd == C::insert && q.on_conflict && q.on_conflict->do_update)
+        if (!checks('w', false, W::conflict_existing) || (reads && !checks('r', false, W::conflict_existing)) ||
+            !checks('w', true, W::conflict_new) || (reads && !checks('r', false, W::conflict_new)))
+            return false;
     return true;
 }
 
@@ -3458,6 +3663,14 @@ const principal& who_of(const bind_context& cx, principal& scratch)
     scratch.superuser = cx.superuser;
     scratch.roles = {cx.user};
     return scratch;
+}
+
+bool row_security_applies(const bind_context& cx, const relation_desc& r, bool& on, bind_error& err)
+{
+    principal scratch;
+    const int state = detail::row_security_state(cx, r, who_of(cx, scratch), err);
+    on = state > 0;
+    return state >= 0;
 }
 
 bool check_relation_rights(const bind_context& cx, const relation_desc& r, uint32_t rights, bind_error& err)

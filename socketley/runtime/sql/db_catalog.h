@@ -166,6 +166,18 @@ struct trigger_desc
     std::vector<std::string> args;
     char enabled{'O'};                      // O origin, D disabled, R replica, A always
 };
+// A row security policy of a table (pg_policy): which rows the roles it names see and may write.
+struct policy_desc
+{
+    oid id{0};
+    std::string name;
+    char command{'*'};                      // '*' ALL, r SELECT, a INSERT, w UPDATE, d DELETE
+    bool permissive{true};
+    std::vector<std::string> roles;         // empty for PUBLIC
+    std::optional<std::string> using_sql;   // over the table's columns as written
+    std::optional<std::string> check_sql;
+};
+
 inline constexpr uint16_t trigger_row = 1, trigger_before = 2, trigger_insert = 4, trigger_delete = 8,
                           trigger_update = 16, trigger_truncate = 32, trigger_instead = 64;
 
@@ -193,6 +205,9 @@ struct relation_desc
     bool triggers_disabled{false};
     // REPLICA IDENTITY: d its key, f the whole row, n nothing, i an index (relreplident); what a change's before holds.
     char replica_identity{'d'};
+    // ENABLE and FORCE ROW LEVEL SECURITY, and its policies by name.
+    bool row_security{false}, force_row_security{false};
+    std::vector<policy_desc> policies;
     // What ANALYZE found (db_stats): rows and pages, for the planner and pg_class.reltuples.
     double rows{-1};
     uint64_t pages{0};

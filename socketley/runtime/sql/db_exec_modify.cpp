@@ -425,7 +425,7 @@ eval_status not_null_violation(const target_table& t, const table_row& r, size_t
 
 // A new or changed row's generated columns, then the checks it passes before it is written: NOT NULL, then each
 // CHECK (NULL passes).
-eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<evaluator>& cev)
+eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<evaluator>& cev, uint8_t path = 1)
 {
     cev.resize(std::max(cev.size(), t.checks.size() + t.generated.size()));
     batch b;
@@ -460,10 +460,20 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
     row_batch(t, r, b);
     for (size_t k = 0; k < t.checks.size(); ++k)
     {
+        if (!(t.checks[k].paths & path))
+            continue;
         const eval_status s = run_program(t.checks[k].expr, &b, 1, nullptr, e, cev[k]);
         if (s != eval_status::ok)
             return s;
         const column& c = cev[k].regs[t.checks[k].expr.result];
+        // A policy's check fails on NULL as on false, as Postgres' WITH CHECK OPTION does.
+        if (t.checks[k].rls && (c.null(0) || !c.values[0].b))
+        {
+            e.fail(db_error{"42501", "new row violates row-level security policy " +
+                                         (t.checks[k].policy.empty() ? std::string() : "\"" + t.checks[k].policy + "\" ") +
+                                         "for table \"" + t.checks[k].name + "\""});
+            return eval_status::error;
+        }
         if (!c.null(0) && !c.values[0].b)
         {
             if (!t.checks[k].domain.empty())
@@ -1689,6 +1699,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
     arena row_values;
     batch one;
     evaluator rcev, cwhere;
+    std::vector<evaluator> cexist;
     change_state cs;
     batch out;
     const auto fresh = [&] {
@@ -2035,6 +2046,22 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         const column& w = cwhere.regs[n.on_conflict->where->result];
                         skip = w.null(0) || !w.values[0].b;
                     }
+                    // Row security: the existing row must be one the UPDATE policies let it change.
+                    if (!skip)
+                        for (size_t k = 0; k < n.on_conflict->existing.size(); ++k)
+                        {
+                            const target_table::check& ck = n.on_conflict->existing[k];
+                            cexist.resize(n.on_conflict->existing.size());
+                            SQL_TRY_EVAL(run_program(ck.expr, &both, 1, outer, e, cexist[k]));
+                            const column& v = cexist[k].regs[ck.expr.result];
+                            if (v.null(0) || !v.values[0].b)
+                            {
+                                e.fail(db_error{"42501", "new row violates row-level security policy " +
+                                                             (ck.policy.empty() ? std::string() : "\"" + ck.policy + "\" ") +
+                                                             "(USING expression) for table \"" + ck.name + "\""});
+                                SQL_FAIL();
+                            }
+                        }
                     if (!skip)
                     {
                         table_row nw;
@@ -2054,7 +2081,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                             SQL_FAIL();
                         if (keep)
                         {
-                            SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
+                            SQL_TRY_EVAL(check_row(t, nw, e, cs.cev, 2));
                             nw.key = hidden ? old.key : table_key_of(t, nw);
                             if (!co_await write_change(e, t, &old, &nw, cs, false))
                                 SQL_FAIL();

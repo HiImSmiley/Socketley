@@ -19,6 +19,7 @@
 #include "sql_session.h"
 #include "sql_stmt_stats.h"
 #include "../../shared/crypto/password_file.h"
+#include "../../shared/http/session_verifier.h"
 #include "../../shared/crypto/service_keys.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
@@ -85,6 +86,11 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     std::string move_state;  // what goes ahead of the client's bytes to the owner
     bool muted{false}, resumed{false};
     std::string sign_in_method;
+    // Signed in by an idp's token: the account, when it was given, its session, and its groups as last read.
+    bool idp{false}, idp_admin{false};
+    std::string idp_sub, idp_sid;
+    int64_t idp_ms{0};
+    std::vector<std::string> idp_groups;
     size_t silent_left{0};
     char tx_at_start{'I'};   // the transaction status the pipeline began in
     static constexpr size_t held_max = 256u << 10;
@@ -100,6 +106,10 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     std::string_view channel_binding() const override;
     pg::account account_of(std::string_view user) override;
     void check_password(std::string_view user, std::string_view password, std::function<void(bool ok)> done) override;
+    void check_token(std::string_view user, std::string_view token, std::function<void(bool ok)> done) override;
+    std::string oauth_error() override;
+    // An idp token of the account `user` names: its standing kept on the link; false for none.
+    bool took_token(std::string_view user, std::string_view token);
     bool may_sign_in() override;
     void sign_in_failed(std::string_view user, std::string_view method) override;
     void open(std::string_view user, std::string_view database, std::string_view method,
@@ -379,11 +389,14 @@ private:
     std::unordered_map<core_call*, std::unique_ptr<core_call>> m_calls;
 
     user_table m_users;
+    // --idp: the provider whose access tokens sign clients in, by OAUTHBEARER or as a --users name's password.
+    std::unique_ptr<socketley::idp::session_verifier> m_idp;
     socketley::file_stamp m_users_stamp;  // what the --users file was when last read
     socketley::failure_bar m_bar;
     watched<rules> m_rules;
     std::string m_rules_error;
     clock::time_point m_next_refresh{};
+    clock::time_point m_next_standing{};   // when the idp's sessions are checked against its standing next
     stmt_stats m_stmts;
     sql_lua m_lua;
     // The runtime's databases (plan 8.1/8.2): socketley_global's engine holds their rows, each has an engine.

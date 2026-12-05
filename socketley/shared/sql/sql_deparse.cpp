@@ -1686,6 +1686,25 @@ public:
                 q += (i ? ", " : "") + literal(s.args[i]);
             return q + ")";
         }
+        case stmt_kind::policy:
+        {
+            const auto& s = static_cast<const policy_statement&>(st);
+            std::string q = std::string(s.create ? "CREATE" : "ALTER") + " POLICY " + ident(s.name) + " ON " + name(s.table);
+            if (!s.new_name.empty())
+                return q + " RENAME TO " + ident(s.new_name);
+            if (s.restrictive)
+                q += " AS RESTRICTIVE";
+            if (s.command != '*')
+                q += s.command == 'r' ? " FOR SELECT" : s.command == 'a' ? " FOR INSERT" : s.command == 'w' ? " FOR UPDATE" : " FOR DELETE";
+            if (s.roles)
+                for (size_t i = 0; i < s.roles->size(); ++i)
+                    q += (i ? ", " : " TO ") + role((*s.roles)[i]);
+            if (s.using_)
+                q += " USING (" + to_sql(*s.using_) + ")";
+            if (s.check)
+                q += " WITH CHECK (" + to_sql(*s.check) + ")";
+            return q;
+        }
         case stmt_kind::create_domain:
         {
             const auto& s = static_cast<const create_domain_statement&>(st);

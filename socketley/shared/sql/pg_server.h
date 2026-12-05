@@ -136,6 +136,7 @@ struct account
     std::string scram_sha256;    // crypto/sasl's scram_text form, empty when the account has none
     bool password_hash{false};   // a cleartext password can be checked (scrypt line, idp token)
     bool trust{false};           // signed in by the name alone (Postgres' trust method)
+    bool oauth{false};           // no password here, an idp's token by OAUTHBEARER instead
 };
 
 // The connection a session runs on and the runtime around it.
@@ -156,6 +157,14 @@ public:
     virtual account account_of(std::string_view user) = 0;
     virtual void check_password(std::string_view user, std::string_view password,
                                 std::function<void(bool ok)> done) = 0;
+    // OAUTHBEARER: whether `token` is an access token of `user`, and what a client without one is told.
+    virtual void check_token(std::string_view user, std::string_view token, std::function<void(bool ok)> done)
+    {
+        (void)user;
+        (void)token;
+        done(false);
+    }
+    virtual std::string oauth_error() { return {}; }
     virtual bool may_sign_in() = 0;
     virtual void sign_in_failed(std::string_view user, std::string_view method) = 0;
     // A server of several shards takes the connection to the one that owns `database` once its startup packet is read;

@@ -455,7 +455,7 @@ enum class stmt_kind : uint8_t
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock,
-    create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function,
+    create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy,
 };
 
 struct statement
@@ -1057,6 +1057,21 @@ struct create_trigger_statement final : statement
     bool deferrable{false}, initially_deferred{false};
     loc_t when_loc{0};
     create_trigger_statement() : statement(stmt_kind::create_trigger) {}
+};
+
+// CREATE POLICY, and ALTER POLICY whose clauses not given stay as they were.
+struct policy_statement final : statement
+{
+    bool create{true};
+    std::string name;
+    qname table;
+    std::string new_name;                      // ALTER POLICY ... RENAME TO
+    bool restrictive{false};
+    char command{'*'};                         // pg_policy.polcmd: '*' ALL, r SELECT, a INSERT, w UPDATE, d DELETE
+    std::optional<std::vector<role_spec>> roles;
+    expr_ptr using_, check;
+    loc_t using_loc{0}, check_loc{0};
+    policy_statement() : statement(stmt_kind::policy) {}
 };
 
 struct do_statement final : statement

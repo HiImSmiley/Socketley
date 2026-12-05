@@ -4781,6 +4781,64 @@ private:
         return s;
     }
 
+    statement_ptr policy(loc_t at0, bool create)
+    {
+        auto s = mk<policy_statement>(at0);
+        s->create = create;
+        expect("policy");
+        s->name = col_id();
+        expect("on");
+        s->table = qualified_name();
+        if (!create && accept("rename"))
+        {
+            expect("to");
+            s->new_name = col_id();
+            return s;
+        }
+        if (create && accept("as"))
+        {
+            if (accept("restrictive"))
+                s->restrictive = true;
+            else
+                expect("permissive");
+        }
+        if (create && accept("for"))
+        {
+            if (accept("select"))
+                s->command = 'r';
+            else if (accept("insert"))
+                s->command = 'a';
+            else if (accept("update"))
+                s->command = 'w';
+            else if (accept("delete"))
+                s->command = 'd';
+            else
+                expect("all");
+        }
+        if (accept("to"))
+        {
+            s->roles.emplace();
+            do
+                s->roles->push_back(role_spec_());
+            while (accept(tk::comma));
+        }
+        if (accept("using"))
+        {
+            expect(tk::lparen);
+            s->using_loc = here();
+            s->using_ = a_expr();
+            expect(tk::rparen);
+        }
+        if (accept2("with", "check"))
+        {
+            expect(tk::lparen);
+            s->check_loc = here();
+            s->check = a_expr();
+            expect(tk::rparen);
+        }
+        return s;
+    }
+
     statement_ptr create_()
     {
         const loc_t at0 = here();
@@ -4799,6 +4857,8 @@ private:
             return create_function(at0, or_replace);
         if (!temp && !unlogged && (kw("trigger") || (kw("constraint") && kw("trigger", 1))))
             return create_trigger(at0, or_replace);
+        if (!temp && !unlogged && !or_replace && kw("policy"))
+            return policy(at0, true);
         if (or_replace)
             fail();
         if (!temp && !unlogged && (kw("role") || kw("user") || kw("group")))
@@ -5516,6 +5576,8 @@ private:
             return alter_function(at0);
         else if (accept("domain"))
             return alter_domain(at0);
+        else if (kw("policy"))
+            return policy(at0, false);
         else if (accept("trigger"))
         {
             auto s = mk<alter_rename_statement>(at0);
@@ -5618,7 +5680,7 @@ private:
         expect("drop");
         static constexpr std::string_view plain[] = {"table", "sequence", "view", "index", "schema", "type",
                                                      "domain", "extension", "collation", "database", "function",
-                                                     "procedure", "trigger"};
+                                                     "procedure", "trigger", "policy"};
         if (accept2("materialized", "view"))
             s->object = "materialized view";
         else if (accept2("foreign", "table"))
@@ -5649,7 +5711,7 @@ private:
             }
             return s;
         }
-        if (s->object == "trigger")
+        if (s->object == "trigger" || s->object == "policy")
         {
             s->names.push_back(qname{{col_id()}});
             expect("on");

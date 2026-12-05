@@ -64,11 +64,14 @@ struct principal
 
 // The principal of `user`: a superuser by `superuser`, an admin account of `accounts`, the catalog's SUPERUSER
 // attribute, or as the bootstrap role.
+// `groups` are the roles an idp account is a member of by its groups, beside the catalog's memberships.
 principal principal_of(const catalog_view& cat, const std::string& user, bool superuser,
-                       const std::vector<account_role>* accounts = nullptr);
+                       const std::vector<account_role>* accounts = nullptr,
+                       const std::vector<std::string>* groups = nullptr);
 // Whether `member` is `role` or a member of it, through any chain of memberships (pg_has_role's MEMBER), and with
 // `inherit` only through those that pass rights on (USAGE).
-bool member_of(const catalog_view& cat, std::string_view member, std::string_view role, bool inherit);
+bool member_of(const catalog_view& cat, std::string_view member, std::string_view role, bool inherit,
+               const std::vector<std::string>* groups = nullptr);
 // Whether `member` holds ADMIN OPTION on `role`, directly or through a role it is a member of.
 bool admin_of(const catalog_view& cat, std::string_view member, std::string_view role);
 

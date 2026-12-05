@@ -61,6 +61,9 @@ public:
                      std::string& out);
     // A cleartext password (an idp token, a scrypt line), only over TLS or a local socket: the caller's to know.
     void start_cleartext(std::string user, std::string& out);
+    // OAUTHBEARER (RFC 7628, libpq 18's OAuth): the token of step::check is password(); a client without one, or with
+    // one finish() refused, is sent `error_json` (Postgres' invalid_token answer naming the issuer) and then refused.
+    void start_oauth(std::string user, std::string error_json, std::string& out);
     step take(std::string_view body, std::string& out);
     // The caller's verdict after step::check; `out` gets the ErrorResponse when the password does not hold.
     step finish(bool holds, std::string& out);
@@ -76,9 +79,10 @@ public:
 private:
     step refuse(std::string& out, bool protocol);
 
-    enum class phase : uint8_t { none, sasl_initial, sasl_final, cleartext, checking, done };
+    enum class phase : uint8_t { none, sasl_initial, sasl_final, cleartext, checking, oauth_initial, oauth_error, done };
     phase m_phase{phase::none};
-    std::string m_user, m_password, m_cbind, m_why;
+    std::string m_user, m_password, m_cbind, m_why, m_oauth_error;
+    bool m_oauth{false};
     socketley::sasl::scram_credential m_cred;
     socketley::sasl::scram_server m_scram{socketley::sasl::scram_hash::sha256};
     bool m_plus{false};

@@ -522,6 +522,11 @@ struct target_table
         std::string name;
         std::string domain;                           // a domain's CHECK over its column, named in the message
         std::string view;                             // a view's WITH CHECK OPTION, named in the message
+        // Row security's: the policy named in the message (empty for the permissive ones together), and on which
+        // rows it runs, 1 a row inserted or updated, 2 the row ON CONFLICT DO UPDATE makes.
+        bool rls{false};
+        std::string policy;
+        uint8_t paths{3};
     };
     std::vector<check> checks;
     std::vector<std::string> domain_not_null;         // per column, its domain's name when the domain is NOT NULL
@@ -639,6 +644,8 @@ struct modify_node final : node
         bool do_update{false};
         std::vector<std::pair<uint16_t, program>> set;   // over the existing row, then EXCLUDED's columns
         std::optional<program> where;
+        // Row security's UPDATE (and SELECT) USING over the existing row, before SET: a row it hides is an error.
+        std::vector<target_table::check> existing;
     };
     std::optional<conflict> on_conflict;
     std::vector<program> returning;

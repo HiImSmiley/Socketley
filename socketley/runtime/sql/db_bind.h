@@ -266,6 +266,8 @@ struct range_entry
     // the columns a join's merged column comes from, per its column: (left attno, right attno), 0 for none
     std::vector<std::pair<uint16_t, uint16_t>> join_from;
     uint32_t required_rights{0};             // the ACL bits the query needs on it, checked at bind
+    // relation: its row security policies' USING, each a condition every row read must meet, before any other.
+    std::vector<bound::expr_ptr> security_quals;
     // subquery: the view it expands, whose SELECT the reader needs and whose owner's rights its query runs with
     std::shared_ptr<const relation_desc> view;
     // relation, the target of INSERT/UPDATE/DELETE through an automatically updatable view: that view, whose rights
@@ -363,6 +365,15 @@ struct query
     std::vector<target_entry> returning;
     // INSERT/UPDATE through a view WITH CHECK OPTION: each such view's condition over the new row, by the view's name.
     std::vector<std::pair<std::string, bound::expr_ptr>> view_checks;
+    // Row security's conditions on the target's rows, before the table's own checks: `relation`'s policy `policy` (empty
+    // for the permissive ones together) over the new row, or over the existing row an ON CONFLICT DO UPDATE meets.
+    struct policy_check
+    {
+        std::string relation, policy;
+        enum class when : uint8_t { row, conflict_existing, conflict_new } w{when::row};
+        bound::expr_ptr cond;
+    };
+    std::vector<policy_check> policy_checks;
     // FOR UPDATE/SHARE: the range entries locked and how
     struct lock
     {
@@ -418,6 +429,9 @@ struct bind_context
     std::string database_name;               // the session's database, as GRANT ... ON DATABASE names it
     std::shared_ptr<const catalog_view> global;           // socketley_global's catalog: roles, databases
     std::shared_ptr<const std::vector<account_role>> accounts;   // --users' accounts, roles beside the catalog's
+    // The idp groups of the account signed in, roles it is a member of; null for none.
+    std::shared_ptr<const std::vector<std::string>> groups;
+    bool row_security{true};                 // the row_security setting: off refuses what a policy would filter
     std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
     const zone* time_zone{nullptr};
     // The session's temporary schema (pg_temp_N), whether made yet or not; empty for a session that has none.
@@ -437,6 +451,8 @@ const principal& who_of(const bind_context& cx, principal& scratch);
 // Whether cx's principal holds `rights` (db_acl.h's bits) on `r` and USAGE on its schema; false with 42501 in `err`.
 struct bind_error;
 bool check_relation_rights(const bind_context& cx, const relation_desc& r, uint32_t rights, bind_error& err);
+// Whether row security filters `r` for cx's principal; false with 42501 where it would and row_security is off.
+bool row_security_applies(const bind_context& cx, const relation_desc& r, bool& on, bind_error& err);
 
 // A schema by the name a statement wrote: pg_temp is the session's temporary schema; null for none.
 const schema_desc* find_schema(const bind_context& cx, std::string_view name);

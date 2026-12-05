@@ -401,9 +401,25 @@ void server_session::begin_auth()
     const account a = m_io.account_of(m_user);
     if (a.trust)
         return signed_in_as("trust");
+    m_out.clear();
+    // A name the runtime holds no password for, under an idp: its token by OAUTHBEARER, only where no one can read it.
+    if (a.oauth)
+    {
+        if (!m_io.is_tls() && !m_io.is_local())
+        {
+            send_error(err("28000", "OAUTHBEARER sends a bearer token: connect over TLS"), true);
+            m_io.sign_in_failed(m_user, "oauth");
+            m_phase = phase::closed;
+            m_io.close();
+            return;
+        }
+        m_method = "oauth";
+        m_auth.start_oauth(m_user, m_io.oauth_error(), m_out);
+        m_io.send(m_out);
+        return;
+    }
     sasl::scram_credential scram;
     const bool has_scram = a.known && !a.scram_sha256.empty() && sasl::scram_parse(a.scram_sha256, scram);
-    m_out.clear();
     if (has_scram)
     {
         m_method = "scram-sha-256";
@@ -446,7 +462,7 @@ void server_session::auth_step(auth_server::step s, std::string& out)
     {
         m_phase = phase::checking;
         std::weak_ptr<bool> alive = m_alive;
-        m_io.check_password(m_user, m_auth.password(), [this, alive](bool ok) {
+        auto verdict = [this, alive](bool ok) {
             const auto a = alive.lock();
             if (!a || !*a || m_phase != phase::checking)
                 return;
@@ -454,13 +470,17 @@ void server_session::auth_step(auth_server::step s, std::string& out)
             m_out.clear();
             const auto step = m_auth.finish(ok, m_out);
             if (step == auth_server::step::ok)
-                signed_in_as("password");
+                signed_in_as(m_method);
             else
                 auth_step(step, m_out);
             // A refusal may have closed the connection, and this session with it.
             if (*a)
                 m_io.wake();
-        });
+        };
+        if (m_method == "oauth")
+            m_io.check_token(m_user, m_auth.password(), std::move(verdict));
+        else
+            m_io.check_password(m_user, m_auth.password(), std::move(verdict));
         return;
     }
     case auth_server::step::ok:

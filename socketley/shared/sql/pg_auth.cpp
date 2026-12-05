@@ -6,6 +6,7 @@
 
 #include "pg_wire.h"
 #include "../crypto/mac.h"
+#include "../crypto/sasl_bearer.h"
 #include "../util/base64.h"
 #include "../util/hex.h"
 #include "../util/byte_codec.h"
@@ -18,6 +19,7 @@ namespace
 {
 constexpr std::string_view scram_sha256 = "SCRAM-SHA-256";
 constexpr std::string_view scram_sha256_plus = "SCRAM-SHA-256-PLUS";
+constexpr std::string_view oauthbearer = "OAUTHBEARER";
 
 void wipe(std::string& s)
 {
@@ -144,10 +146,25 @@ void auth_server::start_cleartext(std::string user, std::string& out)
     build_auth_cleartext(out);
 }
 
+void auth_server::start_oauth(std::string user, std::string error_json, std::string& out)
+{
+    m_user = std::move(user);
+    m_oauth_error = std::move(error_json);
+    m_oauth = true;
+    m_phase = phase::oauth_initial;
+    build_auth_sasl(out, oauthbearer);
+}
+
 auth_server::step auth_server::refuse(std::string& out, bool protocol)
 {
     m_phase = phase::done;
     wipe(m_password);
+    if (m_oauth && !protocol)
+    {
+        build_error(out, "FATAL", sqlstate::invalid_authorization,
+                    "OAuth bearer authentication failed for user \"" + m_user + "\"");
+        return step::fail;
+    }
     const std::string message =
         protocol ? "invalid authentication message" : "password authentication failed for user \"" + m_user + "\"";
     build_error(out, "FATAL", protocol ? sqlstate::protocol_violation : sqlstate::invalid_password, message);
@@ -208,6 +225,43 @@ auth_server::step auth_server::take(std::string_view body, std::string& out)
         m_phase = phase::checking;
         return step::check;
     }
+    case phase::oauth_initial:
+    {
+        sasl_initial v;
+        if (!read_sasl_initial(body, v) || v.mechanism != oauthbearer)
+        {
+            m_why = "a malformed SASLInitialResponse or a mechanism it was not offered";
+            return refuse(out, true);
+        }
+        // gs2-header: no channel binding (n or y) and no authorization identity, then the key-value pairs.
+        const std::string_view d = v.data;
+        if (d.size() < 3 || (d[0] != 'n' && d[0] != 'y') || d[1] != ',')
+        {
+            m_why = "a malformed OAUTHBEARER gs2 header";
+            return refuse(out, true);
+        }
+        if (d.substr(2, 2) == "a=")
+        {
+            m_why = "an authorization identity in OAUTHBEARER";
+            return refuse(out, true);
+        }
+        std::string who, token;
+        if (!socketley::sasl::parse_bearer("OAUTHBEARER", d, who, token))
+        {
+            // No token (libpq's discovery) or none of the Bearer form: where to get one.
+            wipe(token);
+            build_auth_sasl_continue(out, m_oauth_error);
+            m_phase = phase::oauth_error;
+            return step::more;
+        }
+        m_password = std::move(token);
+        m_phase = phase::checking;
+        return step::check;
+    }
+    case phase::oauth_error:
+        // RFC 7628 3.2.3: the client ends a failed exchange with a lone kvsep.
+        m_why = body == "\x01" ? "the OAuth token was refused or missing" : "no kvsep after the OAuth error";
+        return refuse(out, body != "\x01");
     case phase::none:
     case phase::checking:
     case phase::done:
@@ -225,6 +279,12 @@ auth_server::step auth_server::finish(bool holds, std::string& out)
         return refuse(out, true);
     }
     wipe(m_password);
+    if (!holds && m_oauth)
+    {
+        build_auth_sasl_continue(out, m_oauth_error);
+        m_phase = phase::oauth_error;
+        return step::more;
+    }
     if (!holds)
     {
         m_why = "the password is not the user's";

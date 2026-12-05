@@ -67,6 +67,11 @@ public:
     ~db_session();
     // The engine's number for the session, which its locks are held under.
     uint64_t id() const { return m_id; }
+    // The idp groups of the account signed in, roles it is a member of while it is the session's user.
+    void set_groups(std::vector<std::string> g)
+    {
+        m_groups = g.empty() ? nullptr : std::make_shared<const std::vector<std::string>>(std::move(g));
+    }
     db_session(const db_session&) = delete;
     db_session& operator=(const db_session&) = delete;
 
@@ -283,6 +288,12 @@ private:
     bool m_superuser{false};
     std::string m_role;                   // SET ROLE, empty for NONE
     std::string m_auth;                   // SET SESSION AUTHORIZATION, empty for who signed in
+    std::shared_ptr<const std::vector<std::string>> m_groups;
+    // The groups while the role is still the one signed in, null after SET ROLE or SET SESSION AUTHORIZATION.
+    const std::vector<std::string>* own_groups() const
+    {
+        return m_groups && m_auth.empty() && m_role.empty() ? m_groups.get() : nullptr;
+    }
     const std::string& session_user() const { return m_auth.empty() ? m_user : m_auth; }
     const std::string& current_user() const { return m_role.empty() ? session_user() : m_role; }
     // The principal statements run as over `cat`: the current role and what it inherits.

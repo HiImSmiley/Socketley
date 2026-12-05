@@ -189,6 +189,13 @@ private:
     bool function_named(const ast::qname& n, const std::vector<ast::type_name>* signature,
                         bool missing_ok, const function_desc*& out, std::string& shown);
     bool drop_trigger(const ast::drop_statement& s);
+    bool policy(const ast::policy_statement& s);
+    bool drop_policy(const ast::drop_statement& s);
+    // A policy's expression bound over its table, as its WHERE: its column references to `attnum` into `refs`.
+    bool bind_policy(const relation_desc& t, const std::string& sql, bind_error& be, int16_t attnum = 0,
+                     std::vector<ast::column_ref*>* refs = nullptr, std::vector<ast::statement_ptr>* tree = nullptr);
+    // Column `attnum` of `r` renamed to `to` in its policies, or with `to` null, whether any policy names it in `uses`.
+    bool policies_on_column(relation_desc& r, int16_t attnum, const std::string* to, std::string& uses);
     // A type of a function's argument or result: trigger, void and record beside the catalog's types.
     bool function_type(const ast::type_name& t, type_ref& out);
     bool truncate(const ast::truncate_statement& s);
@@ -3137,6 +3144,8 @@ bool ddl::drop(const ast::drop_statement& s)
         return drop_functions(s);
     if (what == "trigger")
         return drop_trigger(s);
+    if (what == "policy")
+        return drop_policy(s);
     std::set<oid> gone;
     // The tables the statement names all go: a foreign key between two of them needs no CASCADE.
     if (what == "table")
@@ -3614,6 +3623,184 @@ bool ddl::create_trigger(const ast::create_trigger_statement& s)
     return true;
 }
 
+bool ddl::bind_policy(const relation_desc& t, const std::string& sql, bind_error& be, int16_t attnum,
+                      std::vector<ast::column_ref*>* refs, std::vector<ast::statement_ptr>* tree)
+{
+    std::vector<ast::statement_ptr> own;
+    std::vector<ast::statement_ptr>& stmts = tree ? *tree : own;
+    ast::parse_error pe;
+    const std::string text = "SELECT FROM " + quote_identifier(schema_of(t.schema)) + "." + quote_identifier(t.name) +
+                             " WHERE " + sql;
+    if (!ast::parse(text, stmts, pe) || stmts.size() != 1)
+    {
+        be = {"42601", "the policy's expression does not read: " + pe.message, {}, {}, 0};
+        return false;
+    }
+    bind_context cx = m_cx;
+    cx.catalog = m_cur.get();
+    cx.superuser = true;
+    cx.who = {};
+    cx.on_column = [&](const ast::column_ref& c, const relation_desc& r, int16_t a) {
+        if (refs && r.id == t.id && a == attnum && !c.fields.empty())
+            refs->push_back(const_cast<ast::column_ref*>(&c));
+    };
+    std::unique_ptr<query> q;
+    if (db::bind(*stmts[0], cx, q, be))
+        return true;
+    // The binder speaks of WHERE; Postgres of the policy.
+    for (std::string* m : {&be.message})
+    {
+        if (const size_t at = m->find("argument of WHERE"); at != std::string::npos)
+            m->replace(at, 17, "argument of POLICY");
+        if (const size_t at = m->find("not allowed in WHERE"); at != std::string::npos)
+            m->replace(at, 20, "not allowed in policy expressions");
+    }
+    return false;
+}
+
+bool ddl::policies_on_column(relation_desc& r, int16_t attnum, const std::string* to, std::string& uses)
+{
+    for (policy_desc& p : r.policies)
+        for (std::optional<std::string>* sql : {&p.using_sql, &p.check_sql})
+        {
+            if (!*sql)
+                continue;
+            std::vector<ast::column_ref*> refs;
+            std::vector<ast::statement_ptr> tree;
+            bind_error be;
+            if (!bind_policy(r, **sql, be, attnum, &refs, &tree) || refs.empty())
+                continue;
+            if (!to)
+            {
+                uses = p.name;
+                return true;
+            }
+            for (ast::column_ref* c : refs)
+                c->fields.back() = *to;
+            const auto& sel = static_cast<const ast::select_statement&>(*tree[0]).select;
+            if (sel && sel->where)
+                *sql = ast::to_sql(*sel->where);
+        }
+    return true;
+}
+
+bool ddl::policy(const ast::policy_statement& s)
+{
+    m_out.tag = s.create ? "CREATE POLICY" : "ALTER POLICY";
+    const relation_desc* t = lookup(s.table, false, "relation");
+    if (!t)
+        return false;
+    if (t->k != relation_desc::kind::table)
+        return fail("42809", "\"" + t->name + "\" is not a table", s.table.loc);
+    if (!must_own(t->owner, "table", t->name))
+        return false;
+    relation_desc r = *t;
+    const std::string name = s.name.substr(0, std::min(s.name.size(), name_max));
+    auto it = std::find_if(r.policies.begin(), r.policies.end(), [&](const policy_desc& p) { return p.name == name; });
+    if (s.create && it != r.policies.end())
+        return fail("42710", "policy \"" + name + "\" for table \"" + t->name + "\" already exists");
+    if (!s.create && it == r.policies.end())
+        return fail("42704", "policy \"" + name + "\" for table \"" + t->name + "\" does not exist");
+    if (!s.new_name.empty())
+    {
+        if (std::any_of(r.policies.begin(), r.policies.end(), [&](const policy_desc& p) { return p.name == s.new_name; }))
+            return fail("42710", "policy \"" + s.new_name + "\" for table \"" + t->name + "\" already exists");
+        it->name = s.new_name;
+        std::sort(r.policies.begin(), r.policies.end(),
+                  [](const policy_desc& a, const policy_desc& b) { return a.name < b.name; });
+        put(r);
+        return true;
+    }
+    policy_desc d = s.create ? policy_desc{} : *it;
+    if (s.create)
+    {
+        d.name = name;
+        d.command = s.command;
+        d.permissive = !s.restrictive;
+    }
+    if (s.roles)
+    {
+        d.roles.clear();
+        bool pub = false;
+        for (const ast::role_spec& spec : *s.roles)
+        {
+            std::string n;
+            if (!role_name(spec, n, true))
+                return false;
+            if (n.empty())
+                pub = true;
+            else if (std::find(d.roles.begin(), d.roles.end(), n) == d.roles.end())
+                d.roles.push_back(n);
+        }
+        // PUBLIC beside other roles is PUBLIC alone, as Postgres warns and keeps it.
+        if (pub)
+        {
+            if (!d.roles.empty())
+                notice("ignoring specified roles other than PUBLIC");
+            d.roles.clear();
+        }
+    }
+    if (s.using_ && d.command == 'a')
+        return fail("42601", "only WITH CHECK expression allowed for INSERT");
+    if (s.check && (d.command == 'r' || d.command == 'd'))
+        return fail("42601", "WITH CHECK cannot be applied to SELECT or DELETE");
+    for (const auto& [e, slot, loc] : {std::tuple{s.using_.get(), &d.using_sql, s.using_loc},
+                                       std::tuple{s.check.get(), &d.check_sql, s.check_loc}})
+    {
+        if (!e)
+            continue;
+        const std::string sql = ast::to_sql(*e);
+        bind_error be;
+        if (!bind_policy(r, sql, be))
+            return fail(be.sqlstate, be.message, loc);
+        *slot = sql;
+    }
+    if (s.create)
+    {
+        d.id = m_env.new_oid();
+        r.policies.push_back(std::move(d));
+    }
+    else
+        *it = std::move(d);
+    std::sort(r.policies.begin(), r.policies.end(),
+              [](const policy_desc& a, const policy_desc& b) { return a.name < b.name; });
+    put(r);
+    return true;
+}
+
+bool ddl::drop_policy(const ast::drop_statement& s)
+{
+    const std::string n = s.names.empty() ? std::string() : s.names[0].last();
+    const relation_desc* t = lookup(s.on, true, "relation");
+    if (!m_err.sqlstate.empty())
+        return false;
+    if (!t)
+    {
+        if (s.if_exists)
+        {
+            notice("relation \"" + s.on.last() + "\" does not exist, skipping");
+            return true;
+        }
+        return fail("42P01", "relation \"" + s.on.last() + "\" does not exist", s.on.loc);
+    }
+    const auto it = std::find_if(t->policies.begin(), t->policies.end(), [&](const policy_desc& p) { return p.name == n; });
+    if (it == t->policies.end())
+    {
+        if (s.if_exists)
+        {
+            notice("policy \"" + n + "\" for relation \"" + t->name + "\" does not exist, skipping");
+            return true;
+        }
+        return fail("42704", "policy \"" + n + "\" for table \"" + t->name + "\" does not exist");
+    }
+    if (!must_own(t->owner, "table", t->name))
+        return false;
+    relation_desc r = *t;
+    std::erase_if(r.policies, [&](const policy_desc& p) { return p.name == n; });
+    put(r);
+    return true;
+}
+
 bool ddl::drop_trigger(const ast::drop_statement& s)
 {
     const std::string n = s.names.empty() ? std::string() : s.names[0].last();
@@ -4075,6 +4262,21 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 break;
             }
             const int16_t at = col->attnum;
+            // A policy that reads the column goes with it under CASCADE, else the column stays.
+            for (std::string uses; policies_on_column(r, at, nullptr, uses) && !uses.empty(); uses.clear())
+            {
+                if (!c.cascade)
+                {
+                    fail("2BP01", "cannot drop column " + c.name + " of table " + r.name +
+                                      " because other objects depend on it");
+                    m_err.detail = "policy " + uses + " on table " + r.name + " depends on column " + c.name +
+                                   " of table " + r.name;
+                    m_err.hint = "Use DROP ... CASCADE to drop the dependent objects too.";
+                    return false;
+                }
+                notice("drop cascades to policy " + uses + " on table " + r.name);
+                std::erase_if(r.policies, [&](const policy_desc& p) { return p.name == uses; });
+            }
             if (const index_desc* pk = r.primary();
                 pk && std::find(pk->columns.begin(), pk->columns.end(), at) != pk->columns.end() && !drop_primary_key(r))
                 return false;
@@ -4345,6 +4547,8 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             if (r.column(c.new_name))
                 return fail("42701", "column \"" + c.new_name + "\" of relation \"" + r.name + "\" already exists");
             rename_in_views(r.id, col->attnum, c.new_name);
+            if (std::string unused; !policies_on_column(r, col->attnum, &c.new_name, unused))
+                return false;
             col->name = c.new_name;
             break;
         case T::rename_constraint:
@@ -4445,6 +4649,12 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 return fail("42704", "index \"" + c.name + "\" for table \"" + r.name + "\" does not exist");
             break;
         }
+        case T::row_security:
+            if (c.text == "enable" || c.text == "disable")
+                r.row_security = c.text == "enable";
+            else
+                r.force_row_security = c.text == "force";
+            break;
         // What only tunes how Postgres stores or plans the table: accepted, as pg_dump and ORMs write them.
         case T::set_statistics:
         case T::set_storage:
@@ -5453,12 +5663,16 @@ bool ddl::rename_role(const std::string& from, const std::string& to)
     for (const auto& r : m_cur->relations())
     {
         move_names_in_acl(r->id, from, to);
-        if (r->owner == from)
-        {
-            relation_desc c = *r;
-            c.owner = to;
+        relation_desc c = *r;
+        bool changed = false;
+        if (c.owner == from)
+            c.owner = to, changed = true;
+        for (policy_desc& p : c.policies)
+            for (std::string& n : p.roles)
+                if (n == from)
+                    n = to, changed = true;
+        if (changed)
             put(c);
-        }
     }
     for (const schema_desc& sc : m_cur->schemas())
     {
@@ -5528,6 +5742,10 @@ std::string ddl::dependents_of(const std::string& role) const
     for (const auto& r : m_cur->relations())
         if (r->owner == role)
             add("owner of " + relation_kind_name(*r) + " " + named(*r));
+    for (const auto& r : m_cur->relations())
+        for (const policy_desc& p : r->policies)
+            if (std::find(p.roles.begin(), p.roles.end(), role) != p.roles.end())
+                add("target of policy " + p.name + " on table " + named(*r));
     for (const enum_desc& e : m_cur->enums())
         if (e.owner == role)
             add("owner of type " + (e.schema == public_namespace ? e.name : schema_of(e.schema) + "." + e.name));
@@ -5861,6 +6079,7 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::drop: return drop(static_cast<const ast::drop_statement&>(s));
     case ast::stmt_kind::create_function: return create_function(static_cast<const ast::create_function_statement&>(s));
     case ast::stmt_kind::create_trigger: return create_trigger(static_cast<const ast::create_trigger_statement&>(s));
+    case ast::stmt_kind::policy: return policy(static_cast<const ast::policy_statement&>(s));
     case ast::stmt_kind::alter_function: return alter_function(static_cast<const ast::alter_function_statement&>(s));
     case ast::stmt_kind::truncate: return truncate(static_cast<const ast::truncate_statement&>(s));
     case ast::stmt_kind::refresh_matview: return refresh(static_cast<const ast::refresh_statement&>(s));
@@ -5894,6 +6113,7 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::drop:
     case ast::stmt_kind::create_function:
     case ast::stmt_kind::create_trigger:
+    case ast::stmt_kind::policy:
     case ast::stmt_kind::alter_function:
     case ast::stmt_kind::truncate:
     case ast::stmt_kind::refresh_matview:
@@ -5927,6 +6147,8 @@ std::string ddl_command(const ast::statement& s)
     case ast::stmt_kind::create_function:
         return static_cast<const ast::create_function_statement&>(s).procedure ? "CREATE PROCEDURE" : "CREATE FUNCTION";
     case ast::stmt_kind::create_trigger: return "CREATE TRIGGER";
+    case ast::stmt_kind::policy:
+        return static_cast<const ast::policy_statement&>(s).create ? "CREATE POLICY" : "ALTER POLICY";
     case ast::stmt_kind::alter_function:
         return static_cast<const ast::alter_function_statement&>(s).procedure ? "ALTER PROCEDURE" : "ALTER FUNCTION";
     case ast::stmt_kind::alter_domain: return "ALTER DOMAIN";
