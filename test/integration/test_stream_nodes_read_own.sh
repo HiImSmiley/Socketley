@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory, devices and port window, so it runs beside the others
 # A stream cluster's change asked through a node that does not lead the controller is seen by the next command at that
-# node: four stream nodes (voters a b c, d a learner), each node's directory on a device whose every flush is held
-# 150 ms (lib_power_cut.sh's dm-delay), so the controller commits a change well after its leader has run it. Through
+# node: four stream nodes (voters a b c, d a learner), each node's directory and the daemon's state directory (where
+# the controller's Raft log is) on devices whose every flush is held 150 ms (lib_power_cut.sh's dm-delay), so the
+# controller commits a change well after its leader has run it. Through
 # a voter and the learner that do not lead: a topic made shows in `topics`, a topic deleted is gone, a node drained,
 # served again, drained and removed shows so in `nodes`, each read straight after the command's answer.
 #
@@ -15,7 +16,9 @@
 # RED: `nodes drain`/`undrain`/`remove` answered before the controller commits (answer() in place of when_meta_done)
 # and the asking node's 'v' given as it comes (fn(...) in place of when_applied). Either one alone keeps it green: the
 # answer after the commit reaches a member that is up to date behind the commit index on the same link, and the wait
-# for the leader's log end covers one that is not.
+# for the leader's log end covers one that is not. With both back (the code before 60244076e): 3 of 11 red in each of
+# two runs (drained, drained again, removed), desktop Release; each alone 11/11 twice. Without the state directory's
+# slow device it stayed green with both: the controller's log commits in microseconds there.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -48,6 +51,9 @@ cleanup() {
 }
 trap cleanup EXIT
 for n in a b c d; do pc_make $n "$T/m$n" || { bad "$n: device" "dm-delay"; exit 1; }; done
+# The controller's Raft log lives in the daemon's state directory, not under --dir: that goes on a slow device too.
+mkdir -p "$HOME/.local/share/socketley"
+pc_make st "$HOME/.local/share/socketley" || { bad "the state directory's device" "dm-delay"; exit 1; }
 daemon_start "$BIN"
 for n in a b c d; do
     { echo "self $n"; for m in a b c d; do echo "node $m 127.0.0.1:${CP[$m]} 127.0.0.1:${NP[$m]}"; done
