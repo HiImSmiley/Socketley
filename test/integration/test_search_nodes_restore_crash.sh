@@ -79,6 +79,9 @@ for _ in $(seq 1 100); do curl -s -o /dev/null "http://127.0.0.1:${PORT[$F]}/hea
 same "it starts again" "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT[$F]}/health")" "200"
 same "and holds every document the cluster acknowledged" "$(wait_docs "${PORT[$F]}" books 6001 600)" "6001"
 echo "  (it had $(grep -c "search s$F: the snapshot is in" "$SOCKETLEY_DLOG") restores finish; taken before the kill: $(tail -n +"$((from + 1))" "$SOCKETLEY_DLOG" | grep -c "search s$F: installing") installing)"
+# The leader's worker was frozen for the kill, which under load can last an election: the write goes to the node that
+# leads now.
+L=none; for _ in $(seq 1 150); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
 t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":999999,"t":"after"}]' | task_of)
 same "then follows the log" "$(wait_task "${PORT[$L]}" "$t") $(for n in a b c; do wait_docs "${PORT[$n]}" books 6002 300; done | tr '\n' ' ')" "succeeded 6002 6002 6002 "
 
