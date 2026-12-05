@@ -98,6 +98,13 @@ public:
     bool takes_loads() const override { return !m_reader && m_pool && !m_opts.archived; }
     std::shared_ptr<bulk_load> spill_run() override;
     bool takes_runs() const override { return !m_reader && m_pool; }
+    bool held_back() const override { return m_pool && m_pool->held_back(); }
+    void when_caught_up(std::function<void()> then) override
+    {
+        if (m_pool)
+            return m_pool->when_caught_up(std::move(then));
+        then();
+    }
     bool logs_rows() const override { return m_opts.archived; }
     step get_at(uint32_t root, std::string_view key, row_view& out, std::function<void()> ready) override;
     std::unique_ptr<cursor> scan_at(uint32_t root, std::string_view from, bool reverse) override;

@@ -193,6 +193,9 @@ public:
     // A load for a transaction's spilled rows, which no commit carries as pages where the log holds every row.
     virtual std::shared_ptr<bulk_load> spill_run() { return load(true); }
     virtual bool takes_runs() const { return takes_loads(); }
+    // A writer whose runs' pages the disk has not caught up with waits: `then` once it has (buffer_pool::held_back).
+    virtual bool held_back() const { return false; }
+    virtual void when_caught_up(std::function<void()> then) { then(); }
     // Whether the log holds every row (--archive, a node of --nodes): a commit names rows there, never pages.
     virtual bool logs_rows() const { return false; }
     // A load's tree read before its commit, by its root: as get() and scan() read a snapshot's tree.

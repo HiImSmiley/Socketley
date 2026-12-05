@@ -435,6 +435,7 @@ void buffer_pool::write(page_no p, std::function<void(bool)> done)
             for (const auto& d : done)
                 d(ok);
             pump_writes();
+            release_held();
         };
         // Released or written meanwhile: nothing left to write.
         if (!copy)
@@ -464,6 +465,21 @@ void buffer_pool::pump_writes()
         issue();
     }
     m_pumping = false;
+}
+
+void buffer_pool::when_caught_up(std::function<void()> then)
+{
+    if (!held_back())
+        return then();
+    m_held.push_back(std::move(then));
+}
+
+void buffer_pool::release_held()
+{
+    if (m_held.empty() || (m_dirty > m_bound + m_bound / 4 && (m_writes_out != 0 || !m_write_wait.empty())))
+        return;
+    for (auto& f : std::exchange(m_held, {}))
+        f();
 }
 
 void buffer_pool::sync(std::function<void(bool)> done)

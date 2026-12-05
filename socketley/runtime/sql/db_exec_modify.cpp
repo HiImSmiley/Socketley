@@ -1275,6 +1275,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
     for (const auto* rf : own_actions)
         if (!co_await act_on_children(e, *rf, t, *old, nw, cs))
             co_return false;
+    if (e.t->held_back())
+        co_await wait_awaiter{e, [&](std::function<void()> cb) { e.t->when_caught_up(std::move(cb)); }};
     co_return true;
 }
 

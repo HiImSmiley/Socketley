@@ -1378,6 +1378,7 @@ bool txn::spill()
             }
             it = l.rows.erase(it);
             moved = true;
+            m_ran = true;
         }
     }
     if (!moved)
@@ -2263,8 +2264,23 @@ void txn::after_load(std::function<void(db_error)> done)
         done({});
 }
 
+bool txn::store_held_back() const
+{
+    return m_mgr.m_store.held_back();
+}
+
+void txn::when_caught_up(std::function<void()> then)
+{
+    m_mgr.m_store.when_caught_up(std::move(then));
+}
+
 bool txn::load_behind(std::function<void()> then)
 {
+    if (held_back())
+    {
+        when_caught_up(std::move(then));
+        return true;
+    }
     for (auto& [t, l] : m_loads)
         if (l.load->busy())
         {

@@ -109,6 +109,14 @@ public:
     }
     // At most this many page writes are in the ring at once, far below its completion queue.
     static constexpr size_t max_writes = 256;
+    // A writer that makes pages faster than the disk takes them is held while the dirty ones stand half the bound over
+    // it with writes on their way; when_caught_up() calls `then` once they are down to a quarter over, or no write is
+    // left to wait for, so dirty pages no write was asked for never hold anyone.
+    bool held_back() const
+    {
+        return m_dirty > m_bound + m_bound / 2 && (m_writes_out != 0 || !m_write_wait.empty());
+    }
+    void when_caught_up(std::function<void()> then);
 
 private:
     struct frame
@@ -135,6 +143,7 @@ private:
     bool read_now(page_no p, std::string& why);
     bool write_now(page_no p);
     void pump_writes();
+    void release_held();
 
     size_t m_bound;
     uint64_t m_heap_freed{0};
@@ -157,6 +166,7 @@ private:
     std::unordered_set<page_no> m_writing;
     std::unordered_map<page_no, std::vector<std::function<void(bool)>>> m_queued;   // asked for, not yet sent
     std::unordered_map<page_no, std::deque<std::function<void()>>> m_page_after;
+    std::vector<std::function<void()>> m_held;
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     uint64_t m_reads{0}, m_evictions{0};
     shared_pages* m_shared{nullptr};
