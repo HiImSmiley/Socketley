@@ -1010,6 +1010,25 @@ private:
     {
         m_scan_levels.erase(n);
         m_entry_attnos.erase(n);
+        m_join_cols.erase(n);
+    }
+    // A join of a SELECT: its query level and per given column the range entry and column it carries (none: computed).
+    std::map<const node*, std::pair<const void*, std::vector<std::pair<uint16_t, uint16_t>>>> m_join_cols;
+    void note_join(const query& q, const node* n, const layout& l, size_t width)
+    {
+        if (!reads_noted(q))
+        {
+            m_join_cols.erase(n);
+            return;
+        }
+        std::vector<std::pair<uint16_t, uint16_t>> cols(width, {UINT16_MAX, 0});
+        for (const auto& [k, i] : l.cols)
+            if (i < width)
+                cols[i] = k;
+        for (const auto& [x, i] : l.computed)
+            if (i < width)
+                cols[i] = {UINT16_MAX, 0};
+        m_join_cols[n] = {&q, std::move(cols)};
     }
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
     std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
@@ -3022,6 +3041,7 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
     h->out.insert(h->out.end(), right.n->out.begin(), right.n->out.end());
     h->rows = j.rows;
     h->width = width_of(h->out);
+    note_join(q, h.get(), j.l, h->out.size());
     h->children.push_back(std::move(left.n));
     h->children.push_back(std::move(right.n));
     j.n = std::move(h);
@@ -3690,6 +3710,16 @@ void planner::mark_unread(plan& p) const
             mark(s, s.columns, s.unread);
             covering(s);
         }
+        else if (n.kind == node_kind::hash_join)
+            if (const auto it = m_join_cols.find(&n); it != m_join_cols.end())
+            {
+                auto& h = static_cast<hash_join_node&>(n);
+                const auto& [level, cols] = it->second;
+                h.unread.assign(cols.size(), false);
+                for (size_t i = 0; i < cols.size(); ++i)
+                    if (const auto [rte, attno] = cols[i]; rte != UINT16_MAX && attno > 0)
+                        h.unread[i] = !m_reads.read.count({level, rte, attno}) && !m_reads.read_outer.count({rte, attno});
+            }
         for (const node_ptr& c : n.children)
             if (c)
                 walk(*c);

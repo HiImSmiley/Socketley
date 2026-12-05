@@ -350,6 +350,7 @@ struct hash_join_node final : node
     std::vector<program> left_keys, right_keys;
     std::optional<program> extra;
     bool null_aware{false};               // NOT IN's anti join: a NULL key on the right means no row
+    std::vector<bool> unread;             // per given column: nothing reads it, so it is not written
     hash_join_node() : node(node_kind::hash_join) {}
 };
 

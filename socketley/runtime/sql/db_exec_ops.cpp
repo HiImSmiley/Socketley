@@ -3143,6 +3143,19 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
     std::vector<type_ref> ktypes;
     for (const program& p : n.right_keys)
         ktypes.push_back(p.type);
+    // The joined rows waiting to be written, each by its left row and its right one (none: NULLs), and the columns
+    // of each side some program reads; the others stay NULL.
+    uint16_t lsel[batch_rows];
+    uint32_t rsel[batch_rows];
+    uint16_t pend = 0;
+    std::vector<uint16_t> lread, rread, unread;
+    for (size_t k = 0; k < n.out.size(); ++k)
+        (k < n.unread.size() && n.unread[k] ? unread : k < lcols ? lread : rread).push_back(static_cast<uint16_t>(k));
+    const auto reshape = [&] {
+        shape(out, n.out);
+        for (const uint16_t k : unread)
+            std::fill(std::begin(out.cols[k].nulls), std::end(out.cols[k].nulls), ~uint64_t{0});
+    };
     for (;;)
     {
         // The right side built: its rows, and per key the chain of its rows in their order.
@@ -3216,7 +3229,37 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
             }
         }
         std::vector<bool> right_matched(build_rows.rows.size(), false);
-        shape(out, n.out);
+        const auto write_pending = [&](const batch& lb) {
+            const uint16_t o = out.rows;
+            for (const uint16_t k : lread)
+            {
+                const column& src = lb.cols[k];
+                column& dst = out.cols[k];
+                for (uint16_t i = 0; i < pend; ++i)
+                {
+                    dst.values[o + i] = src.values[lsel[i]];
+                    dst.set_null(o + i, src.null(lsel[i]));
+                }
+            }
+            for (const uint16_t k : rread)
+            {
+                column& dst = out.cols[k];
+                const size_t rc = k - lcols;
+                for (uint16_t i = 0; i < pend; ++i)
+                {
+                    if (rsel[i] == group_index::none)
+                    {
+                        dst.set_null(o + i, true);
+                        continue;
+                    }
+                    dst.values[o + i] = build_rows.rows[rsel[i]][rc];
+                    dst.set_null(o + i, build_rows.nulls[rsel[i]][rc]);
+                }
+            }
+            out.rows = static_cast<uint16_t>(o + pend);
+            pend = 0;
+        };
+        reshape();
         shape(rb, n.children[1]->out);
         for (;;)
         {
@@ -3245,35 +3288,27 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                 const uint32_t g = any_null ? group_index::none : table.ints() ? table.find(h, ik) : table.find(h, key_buf);
                 if (g != group_index::none && !n.extra)
                 {
-                    // Every row of the key matches: written from the build side straight into the output.
+                    // Every row of the key matches: its pair waits to be written with the others, column by column.
                     matched = true;
                     for (uint32_t c = first[g]; c != group_index::none; c = next[c])
                     {
-                        right_matched[c] = true;
+                        if (keep_right)
+                            right_matched[c] = true;
                         if (semi || anti)
                             break;
-                        const uint16_t o = out.rows++;
-                        for (size_t k = 0; k < lcols && k < out.cols.size(); ++k)
+                        lsel[pend] = lr;
+                        rsel[pend] = c;
+                        if (out.rows + ++pend == batch_rows)
                         {
-                            out.cols[k].values[o] = l->cols[k].values[lr];
-                            out.cols[k].set_null(o, l->cols[k].null(lr));
-                        }
-                        const std::span<const datum> v = build_rows.rows[c];
-                        const std::span<const uint8_t> vn = build_rows.nulls[c];
-                        for (size_t k = lcols; k < out.cols.size() && k - lcols < v.size(); ++k)
-                        {
-                            out.cols[k].values[o] = v[k - lcols];
-                            out.cols[k].set_null(o, vn[k - lcols]);
-                        }
-                        if (out.rows == batch_rows)
-                        {
+                            write_pending(*l);
                             co_yield &out;
-                            shape(out, n.out);
+                            reshape();
                         }
                     }
                 }
                 else if (g != group_index::none)
                 {
+                    write_pending(*l);
                     // The candidates in batches, for the rest of the ON clause.
                     for (uint32_t at = first[g]; at != group_index::none;)
                     {
@@ -3300,7 +3335,7 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                             if (out.rows == batch_rows)
                             {
                                 co_yield &out;
-                                shape(out, n.out);
+                                reshape();
                             }
                         }
                         if (matched && (semi || anti))
@@ -3311,18 +3346,21 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                 const bool null_blocks = n.null_aware && (any_null || right_has_null) && !(build_rows.rows.empty());
                 if ((semi && matched) || (anti && !matched && !null_blocks) || (keep_left && !matched))
                 {
-                    put_joined(out, l, lr, semi || anti ? out.cols.size() : lcols, nullptr, -1);
-                    if (out.rows == batch_rows)
+                    lsel[pend] = lr;
+                    rsel[pend] = group_index::none;
+                    if (out.rows + ++pend == batch_rows)
                     {
+                        write_pending(*l);
                         co_yield &out;
-                        shape(out, n.out);
+                        reshape();
                     }
                 }
             }
+            write_pending(*l);
             if (out.rows)
             {
                 co_yield &out;
-                shape(out, n.out);
+                reshape();
             }
         }
         if (keep_right)
@@ -3343,7 +3381,7 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
                 if (out.rows == batch_rows)
                 {
                     co_yield &out;
-                    shape(out, n.out);
+                    reshape();
                 }
             }
         }
