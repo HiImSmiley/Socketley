@@ -2227,7 +2227,7 @@ void put_value(type_oid t, const datum& d, std::string& out)
     }
 }
 
-bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
+bool get_phys(phys rep, std::string_view s, size_t& at, arena& a, datum& out)
 {
     const auto fixed = [&](void* dst, size_t n) {
         if (at + n > s.size())
@@ -2236,7 +2236,7 @@ bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
         at += n;
         return true;
     };
-    switch (phys_of(t))
+    switch (rep)
     {
     case phys::boolean:
     {
@@ -2276,6 +2276,11 @@ bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
     }
     }
     return false;
+}
+
+bool get_value(type_oid t, std::string_view s, size_t& at, arena& a, datum& out)
+{
+    return get_phys(phys_of(t), s, at, a, out);
 }
 
 }   // namespace
@@ -2569,6 +2574,91 @@ bool decode_row(std::span<const type_ref> types, std::string_view row, std::span
             {
                 nulls[w] = false;
                 values[w] = missing->v[i];
+            }
+    return true;
+}
+
+row_decoder::row_decoder(std::span<const type_ref> types, std::span<const uint16_t> want, const missing_values* missing)
+    : m_missing(missing)
+{
+    size_t last = 0;
+    for (const uint16_t w : want)
+        if (w < types.size())
+            last = std::max<size_t>(last, w + 1u);
+    m_fields.resize(last);
+    for (size_t i = 0; i < last; ++i)
+    {
+        m_fields[i].rep = phys_of(types[i].oid);
+        m_fields[i].type = types[i];
+        m_fields[i].records = holds_named_records(types[i].oid);
+    }
+    for (size_t w = 0; w < want.size(); ++w)
+        if (want[w] < types.size())
+        {
+            m_fields[want[w]].out = static_cast<int32_t>(w);
+            m_outs.push_back(static_cast<uint16_t>(w));
+            if (missing && want[w] < missing->has.size() && missing->has[want[w]])
+                m_added.emplace_back(want[w], static_cast<uint16_t>(w));
+        }
+}
+
+bool row_decoder::decode(std::string_view row, arena& a, const decode_target* targets, uint16_t r) const
+{
+    size_t at = 0;
+    uint64_t n = 0;
+    if (!get_varint(row, at, n) || (n + 7) / 8 > row.size() - at)
+        return false;
+    const size_t bits_at = at;
+    at += (n + 7) / 8;
+    const uint64_t bit = uint64_t{1} << (r & 63);
+    const size_t word = r >> 6;
+    for (const uint16_t w : m_outs)
+        targets[w].nulls[word] |= bit;
+    const size_t stop = std::min<size_t>(n, m_fields.size());
+    for (size_t i = 0; i < stop; ++i)
+    {
+        const field& f = m_fields[i];
+        const bool null = (static_cast<uint8_t>(row[bits_at + i / 8]) >> (i % 8)) & 1;
+        if (null)
+            continue;
+        size_t width = 0;
+        switch (f.rep)
+        {
+        case phys::boolean: width = 1; break;
+        case phys::int16: width = 2; break;
+        case phys::int32:
+        case phys::float32: width = 4; break;
+        case phys::int64:
+        case phys::float64: width = 8; break;
+        case phys::interval:
+        case phys::uuid: width = 16; break;
+        case phys::numeric:
+        case phys::bytes: break;
+        }
+        if (f.out < 0)
+        {
+            uint64_t len = width;
+            if (width == 0 && !get_varint(row, at, len))
+                return false;
+            if (len > row.size() - at)
+                return false;
+            at += len;
+            continue;
+        }
+        const decode_target& t = targets[f.out];
+        datum& d = t.values[r];
+        if (!get_phys(f.rep, row, at, a, d))
+            return false;
+        if (f.records)
+            d = current_records(f.type, d, a);
+        t.nulls[word] &= ~bit;
+    }
+    if (n < m_fields.size())
+        for (const auto& [i, w] : m_added)
+            if (i >= n)
+            {
+                targets[w].values[r] = m_missing->v[i];
+                targets[w].nulls[word] &= ~bit;
             }
     return true;
 }

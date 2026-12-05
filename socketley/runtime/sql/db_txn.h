@@ -178,6 +178,9 @@ class txn_cursor
 public:
     // The next key and row (valid until the next call); `wait` like the store's cursor.
     step next(std::string_view& key, std::string_view& row);
+    // The next rows, at most `max`, each good until the next call: the store's run while no own change is left to
+    // merge, else one row.
+    step next_run(row_run& out, size_t max);
     void when_ready(std::function<void()> ready);
 
 private:

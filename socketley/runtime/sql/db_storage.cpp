@@ -239,6 +239,32 @@ public:
 
     step next(std::string_view& key, row_view& row) override
     {
+        if (const step st = open(); st != step::row)
+            return st;
+        uint64_t ts = 0;
+        const step st = m_s.settled(m_inner->next(m_key, m_row, ts, m_missing));
+        if (st == step::row)
+        {
+            key = m_key;
+            row = {m_row, ts};
+        }
+        return st;
+    }
+
+    step next_run(row_run& out, size_t max) override
+    {
+        out.n = 0;
+        if (const step st = open(); st != step::row)
+            return st;
+        return m_s.settled(m_inner->next_run(out, max, m_key, m_row, m_missing));
+    }
+
+    void when_ready(std::function<void()> ready) override { m_s.bring(m_missing, std::move(ready)); }
+
+private:
+    // The store still whole and the tree's cursor made: `step::row`.
+    step open()
+    {
         if (!m_s.m_broken.empty())
             return step::error;
         if (m_s.m_reader)
@@ -254,19 +280,9 @@ public:
             }
             m_inner = std::make_unique<btree::cursor>(m_s.src(), rt, m_from, m_reverse);
         }
-        uint64_t ts = 0;
-        const step st = m_s.settled(m_inner->next(m_key, m_row, ts, m_missing));
-        if (st == step::row)
-        {
-            key = m_key;
-            row = {m_row, ts};
-        }
-        return st;
+        return step::row;
     }
 
-    void when_ready(std::function<void()> ready) override { m_s.bring(m_missing, std::move(ready)); }
-
-private:
     disk_store& m_s;
     root m_at;
     uint64_t m_version;

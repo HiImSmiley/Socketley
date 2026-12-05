@@ -68,6 +68,15 @@ private:
 // What a read step brought: a row, the end, or "a page is on its way" (the caller parks and is called back).
 enum class step : uint8_t { row, end, wait, error };
 
+// Rows of a scan handed out together, each good until the cursor's next call.
+struct row_run
+{
+    static constexpr size_t cap = 256;
+    size_t n{0};
+    std::string_view keys[cap];
+    std::string_view rows[cap];
+};
+
 // A forward scan of one tree at one snapshot from a key, ascending; a descending scan is `reverse`.
 class cursor
 {
@@ -77,6 +86,19 @@ public:
     // after `ready` ran.
     virtual step next(std::string_view& key, row_view& row) = 0;
     virtual void when_ready(std::function<void()> ready) = 0;
+    // The next rows, at most `max` (1..row_run::cap) of them; a store that reads row by row hands out one.
+    virtual step next_run(row_run& out, size_t /*max*/)
+    {
+        out.n = 0;
+        row_view r;
+        const step st = next(out.keys[0], r);
+        if (st == step::row)
+        {
+            out.rows[0] = r.bytes;
+            out.n = 1;
+        }
+        return st;
+    }
 };
 
 // One change of a commit: the row now under `key` in `tree`, or none (deleted).

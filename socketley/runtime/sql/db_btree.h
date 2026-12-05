@@ -79,8 +79,13 @@ public:
         : m_s(s), m_root(root), m_from(std::move(from)), m_reverse(reverse) {}
     // The next key and row; `wait` with `missing` to read first, then next() again.
     step next(std::string& key, std::string& row, uint64_t& commit_ts, page_no& missing);
+    // The next rows of the current leaf, viewed in its page, at most `max`; a row with overflow pages or packed by LZ4
+    // comes alone, assembled in `key` and `row`.
+    step next_run(row_run& out, size_t max, std::string& key, std::string& row, page_no& missing);
 
 private:
+    // Moved to the next cell of a leaf; `step::row` with that leaf's bytes.
+    step seek(const char*& leaf, page_no& missing);
     struct level
     {
         page_no page;

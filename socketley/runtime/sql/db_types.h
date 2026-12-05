@@ -314,6 +314,36 @@ struct missing_values
 // bytes that are no such row.  A column the row was stored without reads its value from `missing` when given.
 bool decode_row(std::span<const type_ref> types, std::string_view row, std::span<const uint16_t> want, arena& a,
                 std::span<datum> values, std::span<bool> nulls, const missing_values* missing = nullptr);
+// A column a row_decoder writes: row r's value at values[r], its NULL as bit r of nulls.
+struct decode_target
+{
+    datum* values{nullptr};
+    uint64_t* nulls{nullptr};
+};
+// decode_row's work for one set of columns, found once for every row of a scan: each stored column's width, where it
+// goes and whether it is read at all.
+class row_decoder
+{
+public:
+    row_decoder() = default;
+    // `want` as decode_row's; an entry that is no stored column (the hidden row id) is left to the caller.
+    row_decoder(std::span<const type_ref> types, std::span<const uint16_t> want, const missing_values* missing);
+    // The row's columns into targets[w] for want[w], row `r`; false for bytes that are no such row.
+    bool decode(std::string_view row, arena& a, const decode_target* targets, uint16_t r) const;
+
+private:
+    struct field
+    {
+        phys rep{phys::bytes};
+        bool records{false};
+        int32_t out{-1};
+        type_ref type;
+    };
+    std::vector<field> m_fields;      // the stored columns up to the last one wanted
+    std::vector<uint16_t> m_outs;     // every target this decoder writes
+    std::vector<std::pair<uint16_t, uint16_t>> m_added;   // (table column, target) read from `missing` when absent
+    const missing_values* m_missing{nullptr};
+};
 // A key's columns as db_keys writes them, for a primary key or an index entry.
 void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
                 std::span<const bool> desc, std::string& out);
@@ -416,6 +446,15 @@ bool common_type(std::span<const type_oid> inputs, std::string_view context, typ
 enum class volatility : uint8_t { immutable, stable, volatile_ };
 
 // An aggregate's steps over its state, which the plan's aggregate node keeps per group.
+// A step the hash aggregate runs inline over a batch, exactly as its step function would; none calls the function.
+enum class agg_fast : uint8_t
+{
+    none,
+    count_star, count_any,
+    sum_i16, sum_i32, sum_f32, sum_f64,
+    min_i16, min_i32, min_i64, max_i16, max_i32, max_i64,
+};
+
 struct agg_info
 {
     type_ref state;     // the transition state's type (internal states are bytes the functions own)
@@ -423,6 +462,7 @@ struct agg_info
     row_fn final;       // state -> result; null where the state is the result
     row_fn combine;     // state, state -> state, for parallel and two-phase aggregation; may be null
     bool init_null;     // the state starts NULL (and takes the first value, as min and max)
+    agg_fast fast{agg_fast::none};
 };
 
 struct func_info

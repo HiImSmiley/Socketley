@@ -2290,7 +2290,19 @@ void comparisons(registry& r)
     add_op(r, ">", T, T, types::bool_, compare_fn<T, 4>, "<", "<=");
     add_op(r, ">=", T, T, types::bool_, compare_fn<T, 5>, "<=", "<");
     add_agg(r, "min", {T}, T, type_ref{T, -1}, minmax_step<T, false>, nullptr, true);
+    if constexpr (T == types::int2)
+        r.aggs.back().fast = agg_fast::min_i16;
+    else if constexpr (T == types::int4 || T == types::date)
+        r.aggs.back().fast = agg_fast::min_i32;
+    else if constexpr (T == types::int8 || T == types::timestamp || T == types::timestamptz)
+        r.aggs.back().fast = agg_fast::min_i64;
     add_agg(r, "max", {T}, T, type_ref{T, -1}, minmax_step<T, true>, nullptr, true);
+    if constexpr (T == types::int2)
+        r.aggs.back().fast = agg_fast::max_i16;
+    else if constexpr (T == types::int4 || T == types::date)
+        r.aggs.back().fast = agg_fast::max_i32;
+    else if constexpr (T == types::int8 || T == types::timestamp || T == types::timestamptz)
+        r.aggs.back().fast = agg_fast::max_i64;
 }
 
 template <type_oid T>
@@ -2665,13 +2677,19 @@ registry& reg()
         add_fn(g, "justify_hours", {interval}, interval, justify_hours_fn);
         // aggregates
         add_agg(g, "count", {}, int8, type_ref{int8, -1}, count_step, nullptr, false, false);
+        g.aggs.back().fast = agg_fast::count_star;
         add_agg(g, "count", {any}, int8, type_ref{int8, -1}, count_any_step, nullptr, false);
+        g.aggs.back().fast = agg_fast::count_any;
         add_agg(g, "sum", {int2}, int8, type_ref{int8, -1}, sum_int_step<int2>, nullptr, true);
+        g.aggs.back().fast = agg_fast::sum_i16;
         add_agg(g, "sum", {int4}, int8, type_ref{int8, -1}, sum_int_step<int4>, nullptr, true);
+        g.aggs.back().fast = agg_fast::sum_i32;
         add_agg(g, "sum", {int8}, types::numeric, type_ref{types::numeric, -1}, sum_numeric_step<int8>, nullptr, true);
         add_agg(g, "sum", {types::numeric}, types::numeric, type_ref{types::numeric, -1}, sum_numeric_step<types::numeric>, nullptr, true);
         add_agg(g, "sum", {float4}, float4, type_ref{float4, -1}, sum_float_step<float4>, nullptr, true);
+        g.aggs.back().fast = agg_fast::sum_f32;
         add_agg(g, "sum", {float8}, float8, type_ref{float8, -1}, sum_float_step<float8>, nullptr, true);
+        g.aggs.back().fast = agg_fast::sum_f64;
         add_agg(g, "sum", {interval}, interval, type_ref{interval, -1}, sum_interval_step, nullptr, true);
         add_agg(g, "avg", {int2}, types::numeric, type_ref{bytea, -1}, avg_step<int2>, avg_final<int2>, true);
         add_agg(g, "avg", {int4}, types::numeric, type_ref{bytea, -1}, avg_step<int4>, avg_final<int4>, true);

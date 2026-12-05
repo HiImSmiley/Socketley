@@ -527,7 +527,7 @@ bool count_pages(page_source& s, page_no root, uint64_t& pages, page_no& missing
 
 // ── the cursor ──────────────────────────────────────────────────────────────
 
-step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_no& missing)
+step cursor::seek(const char*& leaf, page_no& missing)
 {
     if (m_done)
         return step::end;
@@ -551,11 +551,11 @@ step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_
         if (!bytes)
             return missing = top.page, step::wait;
         const page_view v(bytes);
-        const bool leaf = v.kind() == page_kind::leaf;
+        const bool is_leaf = v.kind() == page_kind::leaf;
         const int n = v.cells();
         if (top.index == INT32_MIN)
         {
-            if (leaf)
+            if (is_leaf)
             {
                 if (!m_seen_leaf && !m_from.empty())
                 {
@@ -572,7 +572,7 @@ step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_
             else
                 top.index = m_reverse ? n - 1 : -1;
         }
-        const bool in_range = leaf ? (top.index >= 0 && top.index < n) : (top.index >= -1 && top.index < n);
+        const bool in_range = is_leaf ? (top.index >= 0 && top.index < n) : (top.index >= -1 && top.index < n);
         if (!in_range)
         {
             m_path.pop_back();
@@ -580,19 +580,67 @@ step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_
                 m_path.back().index += dir;
             continue;
         }
-        if (!leaf)
+        if (!is_leaf)
         {
             m_path.push_back({child_at(v, top.index), INT32_MIN});
             continue;
         }
-        const leaf_row r = v.row(static_cast<uint16_t>(top.index));
-        if (const step st = read_row(m_s, r, row, missing); st != step::row)
-            return st;
-        key.assign(v.key(static_cast<uint16_t>(top.index)));
-        commit_ts = r.commit_ts;
-        top.index += dir;
+        leaf = bytes;
         return step::row;
     }
+}
+
+step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_no& missing)
+{
+    const char* bytes = nullptr;
+    if (const step st = seek(bytes, missing); st != step::row)
+        return st;
+    level& top = m_path.back();
+    const page_view v(bytes);
+    const leaf_row r = v.row(static_cast<uint16_t>(top.index));
+    if (const step st = read_row(m_s, r, row, missing); st != step::row)
+        return st;
+    key.assign(v.key(static_cast<uint16_t>(top.index)));
+    commit_ts = r.commit_ts;
+    top.index += m_reverse ? -1 : 1;
+    return step::row;
+}
+
+step cursor::next_run(row_run& out, size_t max, std::string& key, std::string& row, page_no& missing)
+{
+    out.n = 0;
+    const char* bytes = nullptr;
+    if (const step st = seek(bytes, missing); st != step::row)
+        return st;
+    level& top = m_path.back();
+    const page_view v(bytes);
+    const int dir = m_reverse ? -1 : 1;
+    const int n = v.cells();
+    {
+        const leaf_row r = v.row(static_cast<uint16_t>(top.index));
+        if (r.overflow || r.packed || r.inline_bytes.size() != r.total)
+        {
+            if (const step st = read_row(m_s, r, row, missing); st != step::row)
+                return st;
+            key.assign(v.key(static_cast<uint16_t>(top.index)));
+            out.keys[0] = key;
+            out.rows[0] = row;
+            out.n = 1;
+            top.index += dir;
+            return step::row;
+        }
+    }
+    for (; out.n < max && top.index >= 0 && top.index < n; top.index += dir)
+    {
+        const auto i = static_cast<uint16_t>(top.index);
+        const leaf_row r = v.row(i);
+        if (r.overflow || r.packed || r.inline_bytes.size() != r.total)
+            break;
+        out.keys[out.n] = v.key(i);
+        out.rows[out.n] = r.inline_bytes;
+        ++out.n;
+    }
+    return step::row;
 }
 
 }   // namespace socketley::sql::db::btree

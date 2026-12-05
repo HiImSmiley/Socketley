@@ -350,6 +350,61 @@ a=$(run "$P" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*'
 ok "$a" "$(run "$PGP" -At -c "SELECT id FROM rx WHERE s ~ '^k0042('" | grep -o 'ERROR:.*')" \
     "a pattern that does not compile keeps its error ($a)"
 
+# The hash aggregate's batch steps against each call's own step: every kind with NULLs, keys of integers, of text and
+# none, FILTER, DISTINCT and ORDER BY beside them, and a pass past work_mem that spills.
+GA="CREATE TABLE ga (id int PRIMARY KEY, a int2, b int4, c int8, d date, ts timestamp, f4 float4, f8 float8, t text);
+INSERT INTO ga SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE (g % 7 - 3) * 1000 END,
+  CASE WHEN g % 13 = 0 THEN NULL ELSE g * 7919 % 100003 - 50000 END, CASE WHEN g % 17 = 0 THEN NULL ELSE g::int8 * 1000000007 END,
+  CASE WHEN g % 19 = 0 THEN NULL ELSE date '2020-01-01' + (g * 37 % 2000) END,
+  CASE WHEN g % 23 = 0 THEN NULL ELSE timestamp '2020-01-01' + (g * 53 % 100000) * interval '1 minute' END,
+  CASE WHEN g % 29 = 0 THEN NULL ELSE (g % 40) / 4.0 END, CASE WHEN g % 31 = 0 THEN NULL ELSE (g % 80) / 8.0 END,
+  CASE WHEN g % 37 = 0 THEN NULL ELSE 'k' || (g % 300) END FROM generate_series(1, 20000) g; ANALYZE ga;"
+run "$P" -c "$GA" >/dev/null
+run "$PGP" -c "$GA" >/dev/null
+ALL="count(*), count(a), count(t), sum(a), sum(b), sum(f4), sum(f8), min(a), max(a), min(b), max(b), min(c), max(c),
+  min(d), max(d), min(ts), max(ts)"
+for q in "SELECT b % 50, $ALL FROM ga GROUP BY 1" "SELECT a, d, $ALL FROM ga GROUP BY a, d" \
+         "SELECT t, $ALL FROM ga GROUP BY t" "SELECT $ALL FROM ga" "SELECT $ALL FROM ga WHERE id < 0" \
+         "SELECT a, count(*) FILTER (WHERE b > 0), sum(b) FILTER (WHERE a > 0), min(d) FILTER (WHERE t < 'k5') FROM ga GROUP BY a" \
+         "SELECT a, count(DISTINCT b % 100), sum(b), string_agg(t, ',' ORDER BY id) FILTER (WHERE id < 200) FROM ga GROUP BY a" \
+         "SELECT c % 7, avg(b), sum(c), max(t), bool_and(b > 0) FROM ga GROUP BY 1" \
+         "SELECT a = 0, b > 0, count(*), max(c) FROM ga GROUP BY 1, 2" "SELECT ts::date, count(*), min(b) FROM ga GROUP BY 1"; do
+    same_rows "hash aggregate: ${q:0:60}" "$q"
+done
+spill_rows() {   # spill_rows <port>: a GROUP BY of 20000 groups under a work_mem far below them
+    run "$1" -At -c "SET work_mem = '64kB'" -c "SELECT id % 9000, count(*), sum(b), min(d), max(t) FROM ga GROUP BY 1" |
+        sort | md5sum | cut -c1-12
+}
+ok "$(spill_rows "$P")" "$(spill_rows "$PGP")" "hash aggregate past work_mem: its groups are Postgres'"
+for q in "SELECT x.t, count(*), sum(y.b) FROM ga x JOIN ga y ON x.t = y.t WHERE x.id < 500 GROUP BY 1" \
+         "SELECT x.id, y.id FROM ga x JOIN ga y ON x.a = y.a AND x.d = y.d WHERE x.id < 300" \
+         "SELECT x.id, y.id, y.c FROM ga x LEFT JOIN ga y ON x.b = y.c AND y.id < 3000 WHERE x.id < 400" \
+         "SELECT x.id, y.id FROM (SELECT * FROM ga WHERE id < 300) x FULL JOIN (SELECT * FROM ga WHERE id BETWEEN 200 AND 500) y ON x.b % 50 = y.b % 50" \
+         "SELECT count(*) FROM ga x JOIN ga y ON x.t = y.t AND x.b < y.b WHERE x.id < 500" \
+         "SELECT count(*), sum(x.id) FROM ga x WHERE x.b IN (SELECT c % 1000 FROM ga WHERE id < 5000)" \
+         "SELECT count(*) FROM ga x WHERE NOT EXISTS (SELECT 1 FROM ga y WHERE y.a = x.a AND y.id = x.id + 1)" \
+         "SELECT count(*) FROM ga x WHERE x.a NOT IN (SELECT a FROM ga WHERE id < 50)"; do
+    same_rows "hash join: ${q:0:60}" "$q"
+done
+
+# A scan's runs of a leaf: rows with overflow pages between plain ones, ranges both ways, the scan's own changes
+# in an open transaction, a column added after the rows.
+SR="CREATE TABLE sr (id int PRIMARY KEY, v int, s text);
+INSERT INTO sr SELECT g, g * 3, CASE WHEN g % 97 = 0 THEN repeat('x', 9000 + g) ELSE 'r' || g END FROM generate_series(1, 30000) g;
+ALTER TABLE sr ADD COLUMN w int DEFAULT 7; INSERT INTO sr VALUES (30001, 1, 'late', 8); ANALYZE sr;"
+run "$P" -c "$SR" >/dev/null
+run "$PGP" -c "$SR" >/dev/null
+for q in "SELECT id, v, length(s), w FROM sr" "SELECT id, length(s) FROM sr WHERE id BETWEEN 9000 AND 21000" \
+         "SELECT id, v, w FROM sr WHERE id > 29000 ORDER BY id DESC" "SELECT sum(length(s)), count(w), sum(w) FROM sr"; do
+    same_rows "scan runs: ${q:0:50}" "$q"
+done
+own_rows() {   # own_rows <port>: a scan inside a transaction that changed rows of the range it reads
+    run "$1" -At -c "BEGIN" -c "UPDATE sr SET v = -v WHERE id % 1000 = 0" -c "DELETE FROM sr WHERE id % 1500 = 0" \
+        -c "INSERT INTO sr VALUES (40000, 4, 'new', 1)" -c "SELECT id, v, w FROM sr WHERE id > 5000" -c "ROLLBACK" |
+        sort | md5sum | cut -c1-12
+}
+ok "$(own_rows "$P")" "$(own_rows "$PGP")" "scan runs: a transaction's own changes merged into the store's rows"
+
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

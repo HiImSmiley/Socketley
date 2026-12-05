@@ -424,6 +424,29 @@ void txn_cursor::pass_run_key(std::string_view k)
     }
 }
 
+step txn_cursor::next_run(row_run& out, size_t max)
+{
+    out.n = 0;
+    const bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
+    // Own changes, spilled runs, a pending store row or a load go row by row through next(), which merges them.
+    if (own || m_have || !m_store || m_store_end || (m_gone && *m_gone) || !m_runs.empty())
+    {
+        std::string_view k, r;
+        const step st = next(k, r);
+        if (st == step::row)
+        {
+            out.keys[0] = k;
+            out.rows[0] = r;
+            out.n = 1;
+        }
+        return st;
+    }
+    const step st = m_store->next_run(out, max);
+    if (st == step::end)
+        m_store_end = true;
+    return st;
+}
+
 void txn_cursor::when_ready(std::function<void()> ready)
 {
     if (m_waiting)
