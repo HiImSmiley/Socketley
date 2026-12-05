@@ -126,8 +126,9 @@ private:
     {
         std::string key, label;
         std::vector<uint64_t> segments;
+        std::map<uint64_t, uint64_t> segment_bytes;   // each one's size as the listing gave it
     };
-    void listed(const std::vector<std::string>& keys);
+    void listed(const std::vector<std::pair<std::string, uint64_t>>& keys);
     void next();
     void fetch_done(one o);
     void fetch_data(one o, base_done d, uint64_t at, int fd);

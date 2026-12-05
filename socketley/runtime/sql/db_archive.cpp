@@ -94,8 +94,8 @@ bool write_all(int fd, const char* p, size_t n, uint64_t at)
     return true;
 }
 
-// ListObjectsV2's keys and its continuation token.
-void parse_listing(std::string_view xml, std::vector<std::string>& keys, std::string& token)
+// ListObjectsV2's keys with their sizes (0 where it gives none) and its continuation token.
+void parse_listing(std::string_view xml, std::vector<std::pair<std::string, uint64_t>>& keys, std::string& token)
 {
     token.clear();
     for (size_t at = 0;;)
@@ -106,7 +106,13 @@ void parse_listing(std::string_view xml, std::vector<std::string>& keys, std::st
         const size_t j = xml.find("</Key>", i);
         if (j == std::string_view::npos)
             break;
-        keys.emplace_back(xml.substr(i + 5, j - i - 5));
+        uint64_t size = 0;
+        const size_t end = std::min(xml.find("</Contents>", j), xml.find("<Key>", j));
+        if (const size_t z = xml.find("<Size>", j); z < end)
+            if (const size_t y = xml.find("</Size>", z); y < end)
+                if (std::from_chars(xml.data() + z + 6, xml.data() + y, size).ec != std::errc{})
+                    size = 0;
+        keys.emplace_back(xml.substr(i + 5, j - i - 5), size);
         at = j;
     }
     if (const size_t i = xml.find("<NextContinuationToken>"); i != std::string_view::npos)
@@ -501,7 +507,7 @@ void restore::start(std::string_view url, const std::string& credentials, uint64
     m_client = std::make_unique<socketley::storage::s3_client>(m_loop, m_io, m_resolver, m_place.target, cred,
                                                                "socketley-sql", "sql " + m_owner + ": the restore");
     m_step = "listing the archive";
-    auto keys = std::make_shared<std::vector<std::string>>();
+    auto keys = std::make_shared<std::vector<std::pair<std::string, uint64_t>>>();
     auto page = std::make_shared<std::function<void(std::string)>>();
     *page = [this, alive = m_alive, keys, page](std::string token) {
         using result = socketley::storage::s3_client::result;
@@ -528,12 +534,14 @@ void restore::start(std::string_view url, const std::string& credentials, uint64
     (*page)("");
 }
 
-void restore::listed(const std::vector<std::string>& keys)
+void restore::listed(const std::vector<std::pair<std::string, uint64_t>>& keys)
 {
     // Each database's whole bases (their labels are wall clocks) and segments.
     std::map<std::string, std::vector<uint64_t>> bases, segs;
-    for (std::string_view k : keys)
+    std::map<std::string, std::map<uint64_t, uint64_t>> seg_bytes;
+    for (const auto& [key, size] : keys)
     {
+        std::string_view k = key;
         if (!k.starts_with(m_place.prefix))
             continue;
         k.remove_prefix(m_place.prefix.size());
@@ -549,7 +557,10 @@ void restore::listed(const std::vector<std::string>& keys)
             uint64_t start = 0;
             const std::string_view hex = k.substr(w + 5, 16);
             if (std::from_chars(hex.data(), hex.data() + hex.size(), start, 16).ec == std::errc{})
+            {
                 segs[std::string(k.substr(0, w))].push_back(start);
+                seg_bytes[std::string(k.substr(0, w))][start] = size;
+            }
         }
     }
     if (!bases.count("global"))
@@ -569,6 +580,7 @@ void restore::listed(const std::vector<std::string>& keys)
         o.key = key;
         o.label = label_of(*std::prev(at));
         o.segments = segs[key];
+        o.segment_bytes = std::move(seg_bytes[key]);
         std::sort(o.segments.begin(), o.segments.end());
         if (key == "global")
             m_todo.insert(m_todo.begin(), std::move(o));
@@ -674,7 +686,11 @@ void restore::fetch_segments(one o, size_t i)
     const std::string name = wal::segment_name(o.segments[i]);
     m_step = "reading " + o.key + "'s log " + name;
     const std::string object_key = m_place.prefix + o.key + "/wal/" + name;
-    m_client->get(m_place.bucket, object_key, 0, -1, wal::segment_bytes + wal::header_bytes,
+    // A record past a segment's size makes its segment longer, as long as the listing says.
+    const auto listed_bytes = o.segment_bytes.find(o.segments[i]);
+    const uint64_t most = std::max<uint64_t>(wal::segment_bytes + wal::header_bytes,
+                                             listed_bytes == o.segment_bytes.end() ? 0 : listed_bytes->second);
+    m_client->get(m_place.bucket, object_key, 0, -1, static_cast<size_t>(most),
                   [this, alive = m_alive, o, i, wal_dir, name](socketley::storage::s3_client::result r) mutable {
                       if (!*alive)
                           return;
