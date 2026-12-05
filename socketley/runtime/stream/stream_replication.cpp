@@ -479,7 +479,10 @@ void stream_run::watch_nodes(int64_t now_ms)
     take_offered_lease();
     if (!m_cluster->is_leader())
     {
+        // Its fences go with the role: kept, a node that once led the controller left out of every in-sync set it
+        // proposes a node the controller now hears from.
         m_node_seen.clear();
+        m_fenced.clear();
         return;
     }
     ensure_internal_topics();

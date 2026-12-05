@@ -296,9 +296,14 @@ void stream_cluster::tick(int64_t now_ms)
     // peers, whose messages are still unread, and a leader would step down for it.
     if (now_ms - m_last_tick_ms >= tick_ms)
     {
-        m_last_tick_ms = now_ms - m_last_tick_ms >= 2 * tick_ms ? now_ms : m_last_tick_ms + tick_ms;
+        const bool stalled = m_last_tick_ms > 0 && now_ms - m_last_tick_ms >= 2 * tick_ms;
+        m_last_tick_ms = stalled || m_last_tick_ms == 0 ? now_ms : m_last_tick_ms + tick_ms;
+        // The answers Raft counts as a quorum after a stall are the ones from before it, until its next check of the
+        // quorum clears them: a leader paused while another was elected would renew its own lease on them.
+        if (stalled)
+            m_quorum_fresh_ms = now_ms + (m_opts.election_ticks + 1) * tick_ms;
         m_group.tick();
-        if (m_group.is_open() && m_group.core().quorum_active())
+        if (m_group.is_open() && m_group.core().quorum_active() && m_last_tick_ms >= m_quorum_fresh_ms)
             m_quorum_seen_ms = m_last_tick_ms;
     }
     // An answer held for the controller's log that has not come this far in 3 s (this node cut off): given as it is.
@@ -497,6 +502,8 @@ void stream_cluster::propose(std::string record, std::function<void(bool)> done)
         return done(false);
     if (is_leader())
     {
+        if (vet && !vet(record))
+            return done(false);
         const raft::proposal p = m_group.propose(std::move(record));
         if (p.status != raft::propose_status::ok)
             return done(false);

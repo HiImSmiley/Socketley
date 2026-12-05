@@ -204,6 +204,7 @@ bool stream_run::start(std::string& why)
         // A cluster's topics are the controller's: its log, applied here as it commits, is what this node holds.
         m_cluster = std::make_unique<stream_cluster>(*this, m_loop, m_nodes);
         m_cluster->on_record = [this](std::string_view rec) { apply_meta_record(rec); };
+        m_cluster->vet = [this](std::string& rec) { return vet_meta_record(rec); };
         m_cluster->records_now = [this] { return meta_records(); };
         m_cluster->on_snapshot = [this](const std::vector<std::string>& records) {
             for (const auto& [name, t] : std::map<std::string, topic_meta>(m_topics.all()))
@@ -2192,6 +2193,72 @@ void stream_run::when_meta_done(std::function<void(bool)> fn)
     m_meta_waiters.push_back(std::move(fn));
 }
 
+namespace
+{
+
+// "I <leader> <partition> <isr,...> <topic>", as the leader of a partition proposes its in-sync set.
+struct isr_record
+{
+    int32_t leader{-1};
+    uint32_t part{0};
+    std::vector<int32_t> isr;
+    std::string topic;
+};
+
+void parse_isr_record(std::string_view rec, isr_record& out)
+{
+    std::string_view rest = rec.substr(2);
+    const auto word = [&]() {
+        const size_t sp = rest.find(' ');
+        const std::string_view w = rest.substr(0, sp);
+        rest = sp == std::string_view::npos ? std::string_view() : rest.substr(sp + 1);
+        return w;
+    };
+    const std::string_view lw = word(), pw = word(), iw = word();
+    out.topic.assign(rest);
+    std::from_chars(lw.data(), lw.data() + lw.size(), out.leader);
+    std::from_chars(pw.data(), pw.data() + pw.size(), out.part);
+    for (std::string_view l = iw; !l.empty();)
+    {
+        const size_t c = std::min(l.find(','), l.size());
+        int32_t b = -1;
+        std::from_chars(l.data(), l.data() + c, b);
+        if (b >= 0)
+            out.isr.push_back(b);
+        l.remove_prefix(std::min(c + 1, l.size()));
+    }
+}
+
+}   // namespace
+
+bool stream_run::vet_meta_record(std::string& rec)
+{
+    if (!rec.starts_with("I "))
+        return true;
+    isr_record ir;
+    parse_isr_record(rec, ir);
+    const topic_meta* t = m_topics.find(ir.topic);
+    if (!t || ir.part >= t->owners.size())
+        return true;
+    // A node this controller fenced, or one stopped, joins no in-sync set until it is heard from again: its leader's
+    // view of it as caught up is from before it went (Kafka's controller refuses such an AlterPartition too).
+    const auto now_in = isr_of(*t, ir.part);
+    const size_t before = ir.isr.size();
+    std::erase_if(ir.isr, [&](int32_t b) {
+        return (m_fenced.contains(node_of_broker(b)) || node_stopped(node_of_broker(b))) &&
+               std::find(now_in.begin(), now_in.end(), b) == now_in.end();
+    });
+    if (ir.isr.size() == before)
+        return true;
+    if (ir.isr.empty() || ir.isr == now_in)
+        return false;
+    rec = "I " + std::to_string(ir.leader) + " " + std::to_string(ir.part) + " ";
+    for (size_t i = 0; i < ir.isr.size(); ++i)
+        rec += (i ? "," : "") + std::to_string(ir.isr[i]);
+    rec += " " + ir.topic;
+    return true;
+}
+
 void stream_run::apply_meta_record(std::string_view rec)
 {
     // A node leaving its cluster keeps following the controller's metadata only to see its partitions led elsewhere.
@@ -2211,31 +2278,14 @@ void stream_run::apply_meta_record(std::string_view rec)
     }
     else if (rec.starts_with("I "))
     {
-        // "I <leader> <partition> <isr,...> <topic>": a partition's in-sync set its leader changed, applied to the
-        // topic as it is now, and only while that broker still leads it.
-        std::string_view rest = rec.substr(2);
-        const auto word = [&]() {
-            const size_t sp = rest.find(' ');
-            const std::string_view w = rest.substr(0, sp);
-            rest = sp == std::string_view::npos ? std::string_view() : rest.substr(sp + 1);
-            return w;
-        };
-        const std::string_view lw = word(), pw = word(), iw = word();
-        const std::string name(rest);
-        int32_t leader = -1;
-        uint32_t part = 0;
-        std::from_chars(lw.data(), lw.data() + lw.size(), leader);
-        std::from_chars(pw.data(), pw.data() + pw.size(), part);
-        std::vector<int32_t> isr;
-        for (std::string_view l = iw; !l.empty();)
-        {
-            const size_t c = std::min(l.find(','), l.size());
-            int32_t b = -1;
-            std::from_chars(l.data(), l.data() + c, b);
-            if (b >= 0)
-                isr.push_back(b);
-            l.remove_prefix(std::min(c + 1, l.size()));
-        }
+        // A partition's in-sync set its leader changed, applied to the topic as it is now, and only while that broker
+        // still leads it.
+        isr_record ir;
+        parse_isr_record(rec, ir);
+        const std::string& name = ir.topic;
+        const int32_t leader = ir.leader;
+        const uint32_t part = ir.part;
+        std::vector<int32_t> isr = std::move(ir.isr);
         topic_meta* tp = m_topics.find_mut(name);
         if (!tp || part >= tp->owners.size() || leader_broker(tp->owners[part]) != leader || isr.empty())
             return;

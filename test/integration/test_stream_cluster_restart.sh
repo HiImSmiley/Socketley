@@ -82,8 +82,12 @@ agrees && ok || bad "once caught up, it leads what the metadata gives it and fol
 for _ in $(seq 1 120); do [ "$(leads_a)" -ge 1 ] && break; sleep 0.25; done
 [ "$(leads_a)" -ge 1 ] && ok || bad "a leads again once the preferred leaders are given back" "$(leads_a)"
 pa=$(worker "$CA"); pb=$(worker "$CB"); pc=$(worker "$CC")
-kill -STOP "$pa"; PAUSED="$pa"
 led_by_a_at_b() { "$BIN" rb partitions 2>/dev/null | awk -F'\t' '$1=="t" && $9==0' | wc -l; }
+# b must have applied the election first: under load its copy can still be the one before it, where a leads nothing,
+# and "led elsewhere" would then hold before a was ever stopped, letting a go on within its lease.
+for _ in $(seq 1 160); do [ "$(led_by_a_at_b)" -ge 1 ] && break; sleep 0.25; done
+[ "$(led_by_a_at_b)" -ge 1 ] && ok || bad "b's copy names a the leader of some partitions too" "$(led_by_a_at_b)"
+kill -STOP "$pa"; PAUSED="$pa"; stopped_at=$SECONDS
 for _ in $(seq 1 160); do [ "$(led_by_a_at_b)" = 0 ] && break; sleep 0.25; done
 [ "$(led_by_a_at_b)" = 0 ] && ok || bad "with a stopped, its partitions are led elsewhere" "$(led_by_a_at_b) still a's at b"
 kill -STOP $pb $pc; PAUSED="$pa $pb $pc"
@@ -91,7 +95,7 @@ kill -CONT "$pa"; PAUSED="$pb $pc"
 sleep 2
 stale=$(leads_a)
 [ "$stale" = 0 ] && ok || bad "let go on out of the controller's reach, a acts on none of its old roles" \
-    "it leads $stale: $("$BIN" ra partitions 2>/dev/null | awk -F'\t' '$1=="t" {print $2":"$8}' | tr '\n' ' ')"
+    "it leads $stale after a stop of $(( SECONDS - stopped_at - 2 )) s (its lease is 7 s): $("$BIN" ra partitions 2>/dev/null | awk -F'\t' '$1=="t" {print $2":"$8}' | tr '\n' ' ')"
 kill -CONT $pb $pc; PAUSED=""
 for _ in $(seq 1 160); do agrees && break; sleep 0.25; done
 agrees && ok || bad "and once caught up it acts on the metadata as it now is" \

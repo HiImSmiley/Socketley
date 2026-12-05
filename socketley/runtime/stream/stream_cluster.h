@@ -71,6 +71,9 @@ public:
 
     // Told every committed record, in order, on every node, the leader's own included.
     std::function<void(std::string_view record)> on_record;
+    // Asked at the leader before a record is proposed, its own or another node's: false refuses it, and it may be
+    // changed to what the leader's state allows.
+    std::function<bool(std::string& record)> vet;
     // Asked for every record that makes the metadata whole, for a snapshot.
     std::function<std::vector<std::string>()> records_now;
     // Told a snapshot's records, which replace what the metadata held.
@@ -135,6 +138,8 @@ private:
     int64_t m_last_reconcile_ms{0};
     // The last tick at which this leader had a quorum of voters answering (has_quorum).
     int64_t m_quorum_seen_ms{0};
+    // Before then a quorum counted is not believed: the loop stalled, and Raft's answers may be older than the stall.
+    int64_t m_quorum_fresh_ms{0};
     // Proposals waiting for their index to be applied, and those of other nodes' to answer when they are.
     std::map<raft::index_t, std::function<void(bool)>> m_waiting;
     uint64_t m_next_cookie{1};

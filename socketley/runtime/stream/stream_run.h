@@ -1008,6 +1008,8 @@ private:
     bool on_node_frame(uint32_t from, char tag, std::string_view body);
     // A committed metadata record of the controller applied to the topics, saved for the siblings.
     void apply_meta_record(std::string_view rec);
+    // At the controller's leader, before a record is proposed (stream_cluster::vet).
+    bool vet_meta_record(std::string& rec);
     // In a cluster, the id its controller's log committed first (the broker setting cluster.id) taken as this
     // node's and shard's: every node of a cluster is one Kafka cluster to its clients, its tier and its mirrors.
     void adopt_cluster_id();
