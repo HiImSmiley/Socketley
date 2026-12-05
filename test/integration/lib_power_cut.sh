@@ -10,10 +10,12 @@
 #
 # With PC_FLUSH_DELAY_MS set before pc_make, a dm-delay device over the flakey one holds every flush that long, so an
 # answer given before its sync is done is lost at the cut by that margin, not by the ~1 ms a flush takes otherwise.
+# PC_WRITE_DELAY_MS holds every write so too, and PC_MOUNT_OPTS adds mount options (sync: a write waits for the device,
+# so the two make a disk that takes one write at a time, a few milliseconds each).
 #
 #   pc_need                 -- prints SKIP and returns 1 without sudo -n, dmsetup, losetup, mkfs.ext4 or dm-flakey
 #                              (or dm-delay, with PC_FLUSH_DELAY_MS)
-#   pc_make <name> <mnt>    -- a 256 MiB sparse device <name> made, formatted and mounted at <mnt>, owned by the test
+#   pc_make <name> <mnt>    -- a sparse device of PC_SIZE (256M) <name> made, formatted and mounted at <mnt>, owned by the test
 #   pc_cut <name>...        -- the devices drop every write from now on, all suspended before any is changed
 #   pc_unmount <name>       -- unmounted, waiting while the last process lets go; false if it stays busy
 #   pc_restore <name>       -- writes pass again and the filesystem is mounted at its <mnt> as the disk holds it
@@ -29,7 +31,7 @@ pc_need() {
     done
     sudo -n modprobe dm_flakey 2>/dev/null
     sudo -n dmsetup targets 2>/dev/null | grep -q '^flakey' || { echo "  SKIP: no dm-flakey"; return 1; }
-    if [ -n "${PC_FLUSH_DELAY_MS:-}" ]; then
+    if [ -n "${PC_FLUSH_DELAY_MS:-}${PC_WRITE_DELAY_MS:-}" ]; then
         sudo -n modprobe dm_delay 2>/dev/null
         sudo -n dmsetup targets 2>/dev/null | grep -q '^delay' || { echo "  SKIP: no dm-delay"; return 1; }
     fi
@@ -47,25 +49,26 @@ pc_table() {   # <name> up|down
 
 pc_mount() {
     local n=$1
-    sudo -n mount -o commit=300 "/dev/mapper/${PC_TOP[$n]}" "${PC_MNT[$n]}" &&
+    sudo -n mount -o "commit=300${PC_MOUNT_OPTS:+,$PC_MOUNT_OPTS}" "/dev/mapper/${PC_TOP[$n]}" "${PC_MNT[$n]}" &&
         sudo -n chown "$(id -u):$(id -g)" "${PC_MNT[$n]}"
 }
 
 pc_make() {
     local n=$1 mnt=$2
-    truncate -s 256M "$SOCKETLEY_TMPD/pc-$n.img" || return 1
+    truncate -s "${PC_SIZE:-256M}" "$SOCKETLEY_TMPD/pc-$n.img" || return 1
     PC_LOOP[$n]=$(sudo -n losetup -f --show "$SOCKETLEY_TMPD/pc-$n.img") || return 1
     PC_SECTORS[$n]=$(sudo -n blockdev --getsz "${PC_LOOP[$n]}")
     PC_DM[$n]="skl-pc-$$-$n"
     PC_MNT[$n]=$mnt
     sudo -n dmsetup create "${PC_DM[$n]}" --table "$(pc_table "$n" up)" || return 1
     PC_TOP[$n]=${PC_DM[$n]}
-    if [ -n "${PC_FLUSH_DELAY_MS:-}" ]; then
-        # Reads and writes pass at once, flushes wait: dm-delay's third device triple is the flush path.
+    if [ -n "${PC_FLUSH_DELAY_MS:-}${PC_WRITE_DELAY_MS:-}" ]; then
+        # Reads pass at once, writes and flushes wait: dm-delay's second device triple is the write path, its third
+        # the flush path.
         local f="/dev/mapper/${PC_DM[$n]}"
         PC_TOP[$n]="${PC_DM[$n]}-delay"
         sudo -n dmsetup create "${PC_TOP[$n]}" \
-            --table "0 ${PC_SECTORS[$n]} delay $f 0 0 $f 0 0 $f 0 $PC_FLUSH_DELAY_MS" || return 1
+            --table "0 ${PC_SECTORS[$n]} delay $f 0 0 $f 0 ${PC_WRITE_DELAY_MS:-0} $f 0 ${PC_FLUSH_DELAY_MS:-0}" || return 1
     fi
     sudo -n mkfs.ext4 -q -F "/dev/mapper/${PC_TOP[$n]}" >/dev/null 2>&1 || return 1
     mkdir -p "$mnt"
