@@ -148,6 +148,8 @@ bool compiler::expr(const bound::expr& e, reg& out)
     case bound::kind::column:
     {
         const auto& c = static_cast<const bound::column&>(e);
+        if (column_reads* r = reads_being_noted())
+            r->note(static_cast<uint16_t>(c.levels_up), c.rte, c.attno);
         instruction i;
         i.type = e.type;
         i.a = new_reg(e.type);
@@ -799,6 +801,12 @@ void compiler::choose(reg into, reg from)
     i.a = into;
     i.b = from;
     m_p.code.push_back(std::move(i));
+}
+
+column_reads*& reads_being_noted()
+{
+    thread_local column_reads* r = nullptr;
+    return r;
 }
 
 bool compile(const bound::expr& e, const layout& l, const plan_options& o, plan_error& err, program& out,

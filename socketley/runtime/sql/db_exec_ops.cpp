@@ -414,7 +414,16 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     evaluator kev, fev;
     batch out;
     std::vector<range_check> probes;
-    const row_decoder dec(n.table_columns, n.columns, n.missing.get());
+    // A column nothing reads is no stored column to the decoder and stays NULL.
+    std::vector<uint16_t> decoded = n.columns;
+    std::vector<uint16_t> unread;
+    for (size_t i = 0; i < n.unread.size() && i < decoded.size(); ++i)
+        if (n.unread[i])
+        {
+            decoded[i] = UINT16_MAX - 1;
+            unread.push_back(static_cast<uint16_t>(i));
+        }
+    const row_decoder dec(n.table_columns, decoded, n.missing.get());
     std::vector<decode_target> targets(n.columns.size());
     std::vector<uint16_t> row_ids;   // the output columns of the hidden row id, read from the key
     for (size_t i = 0; i < n.columns.size(); ++i)
@@ -425,6 +434,8 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
         shape(out, n.out);
         for (size_t i = 0; i < targets.size(); ++i)
             targets[i] = decode_target{out.cols[i].values, out.cols[i].nulls};
+        for (const uint16_t c : unread)
+            std::fill(std::begin(out.cols[c].nulls), std::end(out.cols[c].nulls), ~uint64_t{0});
     };
     for (;;)
     {

@@ -818,11 +818,22 @@ class planner
 {
 public:
     planner(const plan_options& o, plan_error& err, plan& root) : m_o(o), m_err(err), m_root(root) {}
+    // While it lives, the programs compiled on this thread note the columns they read into this planner.
+    struct noting
+    {
+        explicit noting(planner& p) : prev(std::exchange(reads_being_noted(), &p.m_reads)) {}
+        ~noting() { reads_being_noted() = prev; }
+        column_reads* prev;
+    };
+    // Each scan of the plan its columns nothing read marked, to stay NULL undecoded.
+    void mark_unread(plan& p) const;
 
     // A query into a node whose output is its non-junk targets in order.
     // `extra`: conditions from the level above, already in this query's terms.
     bool plan_query(const query& q, const layout& outer, node_ptr& out, double& rows,
                     const std::vector<const bound::expr*>& extra = {});
+    bool plan_query_at(const query& q, const layout& outer, node_ptr& out, double& rows,
+                       const std::vector<const bound::expr*>& extra);
     bool plan_dml(const query& q, node_ptr& out);
     bool target(const relation_desc& r, target_table& out) { return make_target(r, out); }
     // WITH's changes of `q`, each planned once into a subplan the statement runs before its root.
@@ -952,6 +963,9 @@ private:
     std::map<oid, std::shared_ptr<target_table>> m_fk_targets;   // the foreign key actions' tables, once each
     std::vector<bound::expr_ptr> m_kept;                       // an earlier INSERT's defaults, alive with its plan
     int m_rowid_rte{-1};                                       // the change's target without a primary key
+    column_reads m_reads;
+    // A scan of a SELECT without FOR UPDATE: its query level and range entry, the key of its columns' reads.
+    std::map<const scan_node*, std::pair<const void*, uint16_t>> m_scan_levels;
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
     std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
     uint32_t m_next_worktable{0};
@@ -2349,6 +2363,9 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->filter = std::move(filter);
         s->label = keyed && pk ? " using " + pk->name + on : on;
         filter_detail(*s, "Index Cond", key_conds, q);
+        // Only there no program-less reader (FOR UPDATE's keys, a change's row) takes a column by its place.
+        if (q.cmd == query::command::select && q.locks.empty() && !m_reads.levels.empty() && m_reads.levels.back() == &q)
+            m_scan_levels[s.get()] = {&q, rte};
         out.reverse = &s->reverse;
         out.n = std::move(s);
     }
@@ -3478,11 +3495,50 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
     return true;
 }
 
+void planner::mark_unread(plan& p) const
+{
+    const std::function<void(node&)> walk = [&](node& n) {
+        if (n.kind == node_kind::scan)
+        {
+            auto& s = static_cast<scan_node&>(n);
+            if (const auto it = m_scan_levels.find(&s); it != m_scan_levels.end())
+            {
+                const auto [level, rte] = it->second;
+                s.unread.assign(s.columns.size(), false);
+                for (size_t i = 0; i < s.columns.size(); ++i)
+                {
+                    if (s.columns[i] == hidden_row_id)
+                        continue;
+                    const auto attno = static_cast<uint16_t>(s.columns[i] + 1);
+                    s.unread[i] = !m_reads.read.count({level, rte, attno}) && !m_reads.read_outer.count({rte, attno});
+                }
+            }
+        }
+        for (const node_ptr& c : n.children)
+            if (c)
+                walk(*c);
+    };
+    if (p.root)
+        walk(*p.root);
+    for (const node_ptr& s : p.subplans)
+        if (s)
+            walk(*s);
+}
+
 bool planner::plan_query(const query& q, const layout& outer, node_ptr& out, double& rows,
                          const std::vector<const bound::expr*>& extra)
 {
     if (q.routine && m_routine_frame != &q)
         return plan_routine(q, outer, out, rows);
+    m_reads.levels.push_back(&q);
+    const bool ok = plan_query_at(q, outer, out, rows, extra);
+    m_reads.levels.pop_back();
+    return ok;
+}
+
+bool planner::plan_query_at(const query& q, const layout& outer, node_ptr& out, double& rows,
+                            const std::vector<const bound::expr*>& extra)
+{
     if (q.set_op)
     {
         // Each side alone, then appended (UNION ALL) or combined; ORDER BY and LIMIT over the result's columns.
@@ -5819,6 +5875,7 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
 {
     out = plan{};
     detail::planner p(o, err, out);
+    const detail::planner::noting noted(p);
     const detail::layout none;
     if (!p.plan_changes(q))
         return false;
@@ -5850,6 +5907,7 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
     detail::cost_of(*out.root);
     for (auto& s : out.subplans)
         detail::cost_of(*s);
+    p.mark_unread(out);
     return true;
 }
 

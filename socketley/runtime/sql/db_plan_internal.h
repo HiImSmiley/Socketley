@@ -2,6 +2,7 @@
 // The planner's working parts, shared by db_plan.cpp (paths, joins, the tree) and db_plan_expr.cpp (expressions).
 #include <functional>
 #include <map>
+#include <set>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -168,6 +169,24 @@ void each_child(const bound::expr& e, F&& f)
     default: break;
     }
 }
+
+// The columns the programs of one statement read, so a scan decodes no other: per query level its (rte, attno),
+// and any column read from an outer level for every level, which over-counts and so stays safe.
+struct column_reads
+{
+    std::vector<const void*> levels;   // the queries being planned, the innermost last
+    std::set<std::tuple<const void*, uint16_t, uint16_t>> read;
+    std::set<std::pair<uint16_t, uint16_t>> read_outer;
+    void note(uint16_t levels_up, uint16_t rte, uint16_t attno)
+    {
+        if (levels_up == 0 && !levels.empty())
+            read.insert({levels.back(), rte, attno});
+        else
+            read_outer.insert({rte, attno});
+    }
+};
+// The statement whose programs are being compiled on this thread, while its planner runs; null outside one.
+column_reads*& reads_being_noted();
 
 // `e` as a program over `l`; a `qual` keeps a row only where true (compiler::qual).
 bool compile(const bound::expr& e, const layout& l, const plan_options& o, plan_error& err, program& out,

@@ -405,6 +405,29 @@ own_rows() {   # own_rows <port>: a scan inside a transaction that changed rows 
 }
 ok "$(own_rows "$P")" "$(own_rows "$PGP")" "scan runs: a transaction's own changes merged into the store's rows"
 
+# A scan decodes only the columns some program reads: each kind of reader against Postgres' rows.
+PV="CREATE VIEW gav AS SELECT id, b, t FROM ga WHERE a > 0; CREATE TABLE gacopy (id int, d date, t text);"
+run "$P" -c "$PV" >/dev/null
+run "$PGP" -c "$PV" >/dev/null
+for q in "SELECT count(*) FROM ga" "SELECT * FROM ga WHERE id % 997 = 0" "SELECT x FROM ga x WHERE id < 40" \
+         "SELECT row_to_json(x) FROM ga x WHERE id < 40" "SELECT id FROM ga ORDER BY ts DESC NULLS LAST, id LIMIT 30" \
+         "SELECT id, (SELECT count(*) FROM ga y WHERE y.d = x.d) FROM ga x WHERE id < 60" \
+         "SELECT id FROM ga x WHERE EXISTS (SELECT 1 FROM ga y WHERE y.c = x.c + 1000000007)" \
+         "SELECT t FROM ga WHERE id < 30 UNION SELECT t FROM ga WHERE id > 19990 ORDER BY 1" \
+         "SELECT x.id, l.m FROM ga x, LATERAL (SELECT max(y.f8) m FROM ga y WHERE y.a = x.a AND y.id < 100) l WHERE x.id < 30" \
+         "SELECT id, t FROM ga JOIN gav USING (id, t) WHERE id < 200" "SELECT * FROM sr NATURAL JOIN sr s2 WHERE id < 20" \
+         "SELECT id, sum(f4) OVER (PARTITION BY a ORDER BY id) FROM ga WHERE id < 300" \
+         "SELECT DISTINCT ON (a) a, id, d FROM ga ORDER BY a, d DESC NULLS LAST, id" \
+         "WITH w AS (SELECT a, ts FROM ga WHERE id < 500) SELECT a, max(ts) FROM w GROUP BY a" \
+         "SELECT b, t FROM gav WHERE id < 100" "SELECT count(*) FILTER (WHERE f8 > 3), min(t) FROM ga"; do
+    same_rows "unread columns: ${q:0:60}" "$q"
+done
+ins_rows() {   # ins_rows <port>: INSERT ... SELECT of some columns, then the copy read back
+    run "$1" -At -c "INSERT INTO gacopy SELECT id, d, t FROM ga WHERE id % 50 = 0" -c "SELECT * FROM gacopy" |
+        sort | md5sum | cut -c1-12
+}
+ok "$(ins_rows "$P")" "$(ins_rows "$PGP")" "unread columns: INSERT ... SELECT of some columns"
+
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

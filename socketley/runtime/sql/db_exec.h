@@ -224,6 +224,7 @@ struct scan_node final : node
     bool reverse{false};
     bool point{false};                    // the range is one whole primary key, read by a lookup, not a cursor
     std::optional<program> filter;
+    std::vector<bool> unread;             // per given column: nothing reads it, so it stays NULL undecoded
     scan_node() : node(node_kind::scan) {}
 };
 
