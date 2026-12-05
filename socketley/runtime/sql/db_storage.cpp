@@ -111,9 +111,16 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
     };
     trees(&db::commit::loaded);
     socketley::bytes::append_uvarint(out, wall_us);
-    // A bundle with no delta trees ends here, as one written before they were carried.
-    if (std::any_of(commits.begin(), commits.end(), [](const db::commit& c) { return !c.deltas.empty(); }))
+    // A bundle with no delta trees and no feed ends here, as one written before they were carried.
+    const bool feed = std::any_of(commits.begin(), commits.end(), [](const db::commit& c) { return !c.feed.empty(); });
+    if (feed || std::any_of(commits.begin(), commits.end(), [](const db::commit& c) { return !c.deltas.empty(); }))
         trees(&db::commit::deltas);
+    if (feed)
+        for (const db::commit& c : commits)
+        {
+            socketley::bytes::append_uvarint(out, c.feed.size());
+            out += c.feed;
+        }
     return out;
 }
 
@@ -209,6 +216,13 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
         *wall_us = wall;
     if (at < b.size() && !trees(&db::commit::deltas))
         return false;
+    if (at < b.size())
+        for (db::commit& c : out)
+        {
+            uint64_t n = 0;
+            if (!num(n) || !bytes(n, c.feed))
+                return false;
+        }
     return at == b.size();
 }
 

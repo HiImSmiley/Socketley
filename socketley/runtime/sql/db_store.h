@@ -137,6 +137,9 @@ struct commit
     std::vector<tree_id> created, dropped;
     // Its catalog rows are ANALYZE's figures alone, which bind no statement otherwise (not in the log).
     bool statistics_only{false};
+    // While the database has a replication slot: its row changes in statement order (txn::encode_captured), which a
+    // slot's reader decodes after a restart as Postgres' wal_level=logical records do.
+    std::string feed;
 };
 
 class store

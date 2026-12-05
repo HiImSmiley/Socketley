@@ -129,6 +129,9 @@ public:
     // Whether new transactions keep their row changes for the database's change feed (db_changes.h).
     void set_capture(bool on) { m_capture = on; }
     bool capture() const { return m_capture; }
+    // While a replication slot exists each commit carries its captured changes into the log (db::commit::feed).
+    void set_log_feed(bool on) { m_log_feed = on; }
+    bool log_feed() const { return m_log_feed; }
 
     txn_manager(store& s, lock_manager& l, options o);
     txn_manager(const txn_manager&) = delete;
@@ -172,6 +175,7 @@ private:
     bool spilled_lock(tree_id t, std::string_view key, uint64_t& owner, uint8_t& mode, uint32_t& level);
     uint64_t m_open_bytes{0};             // the memory of every open transaction's write set together
     bool m_capture{false};
+    bool m_log_feed{false};
 };
 
 // A merged scan: the transaction's own changes over its snapshot, in key order.
@@ -379,6 +383,9 @@ public:
     // Every change it committed is in captured(): it began with the feed on and kept less than capture_bound.
     bool captured_whole() const { return m_capture && !m_capture_lost; }
     std::vector<captured> take_captured() { return std::exchange(m_captured, {}); }
+    // The captured changes as a commit's feed record: per change its tree, op, and both sides with their lengths.
+    static void encode_captured(const std::vector<captured>& cs, std::string& out);
+    static bool decode_captured(std::string_view in, std::vector<captured>& out);
     // Past this many bytes a transaction keeps none, and the feed's readers copy the tables again after its commit.
     static constexpr uint64_t capture_bound = 32u << 20;
 
