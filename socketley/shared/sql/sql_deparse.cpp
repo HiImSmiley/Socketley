@@ -946,6 +946,7 @@ public:
                 s += " (" + seq(c.identity).substr(1) + ")";
             break;
         case constraint::type::collate: s += "COLLATE " + name(c.collation); break;
+        case constraint::type::on_update: s += "ON UPDATE " + e(*c.e); break;
         case constraint::type::exclude: break;
         }
         if (c.deferrable)
@@ -1044,6 +1045,8 @@ public:
         }
         case T::set_default: return col + " SET DEFAULT " + e(*c.e);
         case T::drop_default: return col + " DROP DEFAULT";
+        case T::set_on_update: return col + " SET ON UPDATE " + e(*c.e);
+        case T::drop_on_update: return col + " DROP ON UPDATE";
         case T::set_not_null: return col + " SET NOT NULL";
         case T::drop_not_null: return col + " DROP NOT NULL";
         case T::add_identity:

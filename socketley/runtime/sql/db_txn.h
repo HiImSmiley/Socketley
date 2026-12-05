@@ -45,6 +45,7 @@ struct db_error
     std::string context;  // the W field
     bool warning{false};  // a notice sent as WARNING
     std::string column;   // the column a domain's check failed in, for MySQL's message; never on Postgres' wire
+    uint64_t row{0};      // and the statement's row it failed at, 1-based
     explicit operator bool() const { return !sqlstate.empty(); }
 };
 

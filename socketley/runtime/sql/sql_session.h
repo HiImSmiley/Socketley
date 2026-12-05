@@ -142,6 +142,11 @@ private:
         std::string sql_mode{"ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
                              "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"};
         std::unordered_map<std::string, my::var_value> user_vars, sys_vars;
+        bool fk_checks{true};       // foreign_key_checks
+        bool ci_literals{true};     // collation_connection is a _ci one
+        // Foreign keys made while foreign_key_checks was off whose referenced table did not exist (or was dropped):
+        // their ALTER TABLE, run again after each CREATE TABLE and when the checks come back on.
+        std::vector<std::string> pending_fks;
         // A prepared statement's translation and text, which its errors' positions map back to; portals by statement.
         struct prepared_of
         {
@@ -164,7 +169,10 @@ private:
                   std::optional<pg::sql_error> pending);
     void my_plan(const my::translated& t);
     void my_done(my_chain& c, std::string_view tag);
-    void my_completed(std::string_view tag, uint64_t rows);
+    std::string my_completed(std::string_view tag, uint64_t rows);
+    void my_retry_fks();
+    void my_keep_fks(const std::vector<std::pair<std::string, std::string>>& tables);
+    void my_error_text(pg::sql_error& e);
     bool my_set_sys(const std::string& name, const my::var_value& v, pg::sql_error& err);
     my::var_value my_sys_var(std::string_view scope, std::string_view name) const;
     bool my_show_sql(const my::show_what& w, std::string& sql, pg::sql_error& err);

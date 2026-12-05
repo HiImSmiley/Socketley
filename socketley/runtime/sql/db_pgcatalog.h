@@ -88,4 +88,7 @@ oid role_oid(std::string_view name);
 // The OID of a role the catalog keeps, else role_oid(name).
 oid role_oid(const catalog_view& cat, std::string_view name);
 
+// pg_get_constraintdef's text of `r`'s constraint `c`, every table it names qualified by its schema.
+std::string constraint_definition(const catalog_view& cat, const relation_desc& r, const constraint_desc& c);
+
 }   // namespace socketley::sql::db

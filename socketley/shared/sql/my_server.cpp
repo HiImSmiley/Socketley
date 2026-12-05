@@ -234,7 +234,7 @@ error_info error_of(const pg::sql_error& e, std::string_view schema)
         // A type of MySQL's held by its domain: the range of an integer, the length of a text, an enum's values.
         const size_t end = m.find(" violates check constraint");
         const std::string d = m.substr(17, end == std::string::npos ? std::string::npos : end - 17);
-        const std::string col = "'" + e.column + "' at row 1";
+        const std::string col = "'" + e.column + "' at row " + std::to_string(e.row ? e.row : 1);
         if (d.starts_with("enum") || d.starts_with("set"))
             set(1265, "01000", "Data truncated for column " + col);
         else if (d.find("text") != std::string::npos || d.find("blob") != std::string::npos ||

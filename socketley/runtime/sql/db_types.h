@@ -566,6 +566,8 @@ struct eval_context
     uint64_t deadline_us{0};
     const std::function<uint64_t()>* now_us{nullptr};
     int64_t statement_ts{0};   // statement_timestamp(): the statement's start
+    // A MySQL session's: CURRENT_TIMESTAMP and its kin are the statement's start, cut to their precision.
+    bool mysql{false};
     const domain_checker* domains{nullptr};   // the call running's, where it builds values of domains
     // An aggregate's own state bytes while its step runs, which a step that only appends grows in place.
     std::string* agg_state{nullptr};

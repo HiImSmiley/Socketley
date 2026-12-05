@@ -9,6 +9,7 @@
 #include <deque>
 
 #include "db_catalog.h"
+#include "db_pgcatalog.h"
 #include "sql_run.h"
 #include "../../shared/sql/my_wire.h"
 #include "../../shared/sql/my_types.h"
@@ -331,6 +332,23 @@ std::string column_type_text(const db::catalog_view& cat, const db::column_desc&
     return mysql_type_text(c.type);
 }
 
+// CURRENT_TIMESTAMP[(p)] for the text of the current time at a precision, as MySQL names it; empty for another text.
+std::string now_text(std::string_view sql)
+{
+    const std::string l = lower(sql);
+    for (const std::string_view w : {"now", "current_timestamp", "localtimestamp"})
+    {
+        if (!std::string_view(l).starts_with(w))
+            continue;
+        std::string_view rest = std::string_view(l).substr(w.size());
+        if (rest.empty() || rest == "()" || rest == "(0)")
+            return "CURRENT_TIMESTAMP";
+        if (rest.size() == 3 && rest[0] == '(' && rest[2] == ')' && rest[1] >= '1' && rest[1] <= '6')
+            return "CURRENT_TIMESTAMP(" + std::string(1, rest[1]) + ")";
+    }
+    return {};
+}
+
 // A DEFAULT's text as DESCRIBE shows it: a literal without its quotes and cast, CURRENT_TIMESTAMP by that name.
 std::optional<std::string> mysql_default(const db::column_desc& c, bool& generated)
 {
@@ -355,12 +373,12 @@ std::optional<std::string> mysql_default(const db::column_desc& c, bool& generat
             return std::string(c.type.oid == 1082 ? "0000-00-00" : "0000-00-00 00:00:00");
         return r;
     }
-    const std::string l = lower(d);
-    if (l == "now()" || l == "current_timestamp" || l.starts_with("current_timestamp(") || l == "localtimestamp")
+    if (std::string now = now_text(d); !now.empty())
     {
         generated = true;
-        return std::string("CURRENT_TIMESTAMP");
+        return now;
     }
+    const std::string l = lower(d);
     if (l == "true")
         return std::string("1");
     if (l == "false")
@@ -399,6 +417,7 @@ struct sql_session::my_chain final : pg::result_sink
         bool portal{false};
         bool report{true};             // main: its result goes to the client
         bool exists_ok{false};         // helper: "already exists" is no error (another session made it first)
+        bool pending_ok{false};        // a foreign key of pending_fks: any error is none, a missing table keeps it
         const my::translated* piece{nullptr};   // main: where its error positions map back to
         std::function<void()> then;    // after it succeeded
     };
@@ -423,6 +442,7 @@ struct sql_session::my_chain final : pg::result_sink
     bool reported_any{false};
     uint64_t rows{0};
     std::vector<std::optional<std::string>> captured;
+    uint64_t captured_rows{0};
 
     void columns(std::span<const pg::column> cols) override
     {
@@ -437,7 +457,7 @@ struct sql_session::my_chain final : pg::result_sink
             if (now.report)
                 to->row(values);
         }
-        else if (now.r == role::capture && captured.empty())
+        else if (now.r == role::capture && captured_rows++ == 0)
         {
             captured.reserve(values.size());
             for (const auto& v : values)
@@ -448,11 +468,11 @@ struct sql_session::my_chain final : pg::result_sink
     {
         if (now.r != role::main)
             return;
-        s.my_completed(tag, rows);
+        const std::string mine = s.my_completed(tag, rows);
         if (now.report)
         {
             reported_any = true;
-            to->complete(tag);
+            to->complete(mine);
         }
     }
     void suspended() override
@@ -474,8 +494,15 @@ struct sql_session::my_chain final : pg::result_sink
     {
         if (now.exists_ok && (e.sqlstate == "42710" || e.sqlstate == "42P06"))
             return;
+        if (now.pending_ok)
+        {
+            if (e.sqlstate == "42P01")
+                s.m_my.pending_fks.push_back(now.sql);
+            return;
+        }
         failed = true;
         pg::sql_error m = e;
+        s.my_error_text(m);
         if (m.position && now.piece)
             m.position = my::source_position(*now.piece, text, m.position);
         else if (now.r != role::main)
@@ -565,6 +592,7 @@ struct sql_session::my_chain final : pg::result_sink
             now = std::move(steps.front());
             steps.pop_front();
             captured.clear();
+            captured_rows = 0;
             rows = 0;
             if (now.r == role::call)
             {
@@ -643,6 +671,7 @@ void sql_session::reset()
     m_my = my_state{};
     m_my.on = true;
     m_db->set_mysql(true, true);
+    m_db->set_mysql_checks(true, true);
     m_db->restore_gucs(m_db->reset_gucs());
     pg::sql_error ignored;
     if (!schema.empty() && !use(schema, ignored))
@@ -707,6 +736,7 @@ my::dialect_context sql_session::my_context()
     cx.ansi_quotes = mode.find("ANSI_QUOTES") != std::string::npos || mode.find("ANSI") == 0;
     cx.pipes_as_concat = mode.find("PIPES_AS_CONCAT") != std::string::npos;
     cx.backslash_escapes = mode.find("NO_BACKSLASH_ESCAPES") == std::string::npos;
+    cx.fk_checks = m_my.fk_checks;
     cx.sys_var = [this](std::string_view scope, std::string_view name) { return my_sys_var(scope, name); };
     cx.user_var = [this](std::string_view name) {
         const auto it = m_my.user_vars.find(std::string(name));
@@ -744,7 +774,7 @@ my::dialect_context sql_session::my_context()
 }
 
 // What one statement left for the next: ROW_COUNT(), FOUND_ROWS(), LAST_INSERT_ID() and the OK packet's insert id.
-void sql_session::my_completed(std::string_view tag, uint64_t rows)
+std::string sql_session::my_completed(std::string_view tag, uint64_t rows)
 {
     const int64_t id = m_db->my_insert_id();
     m_my.statement_insert_id = static_cast<uint64_t>(id > 0 ? id : 0);
@@ -763,21 +793,69 @@ void sql_session::my_completed(std::string_view tag, uint64_t rows)
     else if (counted && (tag.starts_with("INSERT") || tag.starts_with("UPDATE") || tag.starts_with("DELETE") ||
                          tag.starts_with("MERGE")))
     {
-        m_my.row_count = static_cast<int64_t>(n);
-        if (tag.starts_with("UPDATE"))
-            m_my.info = "Rows matched: " + std::to_string(n) + "  Changed: " + std::to_string(n) + "  Warnings: 0";
+        // The tag counts the rows matched; MySQL's affected rows are the ones changed, unless the client asked for
+        // the rows an UPDATE found.
+        const uint64_t changed = m_db->my_changed();
+        const bool update = tag.starts_with("UPDATE");
+        const uint64_t affected = update && m_my.client_found_rows ? n : changed;
+        m_my.row_count = static_cast<int64_t>(affected);
+        if (update)
+            m_my.info = "Rows matched: " + std::to_string(n) + "  Changed: " + std::to_string(changed) + "  Warnings: 0";
+        return std::string(tag.substr(0, sp + 1)) + std::to_string(affected);
     }
     else
         m_my.row_count = 0;
+    return std::string(tag);
 }
 
 // A system variable's new value, as SET gives it; false with `err` for one refused.
 bool sql_session::my_set_sys(const std::string& name, const my::var_value& v, pg::sql_error& err)
 {
+    // The connection's collation: what string constants compare by, a _ci one without case or accents.
+    const auto collation = [this](std::string c) {
+        m_my.ci_literals = !c.ends_with("_bin") && c != "binary" && !c.ends_with("_cs") && !c.ends_with("_as_cs");
+        m_db->set_mysql_checks(m_my.fk_checks, m_my.ci_literals);
+        my::var_value cv;
+        cv.known = true;
+        cv.null = false;
+        cv.text = std::move(c);
+        m_my.sys_vars["collation_connection"] = std::move(cv);
+    };
     if (name == "names")
     {
+        // SET NAMES cs [COLLATE c]: the character set's default collation, unless one is named.
+        std::string cs = lower(v.text), coll;
+        if (const size_t sp = cs.find(" collate "); sp != std::string::npos)
+        {
+            coll = cs.substr(sp + 9);
+            cs.resize(sp);
+        }
+        my::var_value csv = v;
+        csv.text = cs;
         for (const char* n : {"character_set_client", "character_set_connection", "character_set_results"})
-            m_my.sys_vars[n] = v;
+            m_my.sys_vars[n] = csv;
+        if (coll.empty())
+            coll = cs == "utf8mb4" ? "utf8mb4_0900_ai_ci"
+                   : cs == "utf8" || cs == "utf8mb3" ? "utf8mb3_general_ci"
+                   : cs == "latin1" ? "latin1_swedish_ci"
+                   : cs == "binary" ? "binary"
+                   : cs == "ascii" ? "ascii_general_ci"
+                                   : cs + "_general_ci";
+        collation(std::move(coll));
+        return true;
+    }
+    if (name == "collation_connection")
+    {
+        collation(lower(v.text));
+        return true;
+    }
+    if (name == "foreign_key_checks")
+    {
+        m_my.fk_checks = truthy(v);
+        m_db->set_mysql_checks(m_my.fk_checks, m_my.ci_literals);
+        m_my.sys_vars[name] = v;
+        if (m_my.fk_checks)
+            my_retry_fks();
         return true;
     }
     if (name == "autocommit")
@@ -843,6 +921,122 @@ bool sql_session::my_set_sys(const std::string& name, const my::var_value& v, pg
     }
     m_my.sys_vars[name] = v;
     return true;
+}
+
+// The kept foreign keys, each tried again after what runs now; one whose table is still missing is kept again.
+void sql_session::my_retry_fks()
+{
+    if (m_my.pending_fks.empty() || !m_chain)
+        return;
+    std::vector<std::string> fks = std::move(m_my.pending_fks);
+    m_my.pending_fks.clear();
+    auto at = m_chain->steps.begin();
+    for (std::string& f : fks)
+    {
+        my_chain::step s;
+        s.r = my_chain::role::helper;
+        s.sql = std::move(f);
+        s.pending_ok = true;
+        at = std::next(m_chain->steps.insert(at, std::move(s)));
+    }
+}
+
+// The foreign keys of other tables that reference `tables`, kept as their ALTER TABLE to be made again.
+void sql_session::my_keep_fks(const std::vector<std::pair<std::string, std::string>>& tables)
+{
+    const auto cat = m_db->my_catalog();
+    if (!cat)
+        return;
+    for (const auto& [schema, table] : tables)
+    {
+        const db::schema_desc* sc = cat->schema(schema.empty() ? std::string_view(m_my.schema) : schema);
+        const db::relation_desc* r = sc ? cat->relation(sc->id, table) : nullptr;
+        if (!r)
+            continue;
+        for (const db::relation_desc* child : cat->referencing(r->id))
+        {
+            const db::schema_desc* cs = cat->schema(child->schema);
+            if (child->id == r->id || !cs)
+                continue;
+            for (const db::constraint_desc& k : child->constraints)
+                if (k.k == db::constraint_desc::kind::foreign && k.ref_relation == r->id)
+                    m_my.pending_fks.push_back("ALTER TABLE " + ident(cs->name) + "." + ident(child->name) +
+                                               " ADD CONSTRAINT " + ident(k.name) + " " +
+                                               db::constraint_definition(*cat, *child, k) + " NOT VALID");
+        }
+    }
+}
+
+// A refusal as MySQL words it where that needs the catalog: a foreign key's (1451, 1452) and DROP TABLE's (3730).
+void sql_session::my_error_text(pg::sql_error& e)
+{
+    const auto quoted = [](const std::string& m, size_t from) {
+        const size_t a = m.find('"', from), b = a == std::string::npos ? a : m.find('"', a + 1);
+        return b == std::string::npos ? std::string() : m.substr(a + 1, b - a - 1);
+    };
+    const auto cat = m_db->my_catalog();
+    const db::schema_desc* sc = cat ? cat->schema(m_my.schema) : nullptr;
+    if (!sc)
+        return;
+    if (e.sqlstate == "23503")
+    {
+        // `insert or update on table "c" violates foreign key constraint "k"`, or `update or delete on table "p"
+        // violates foreign key constraint "k" on table "c"`.
+        const bool parent = e.message.starts_with("update or delete");
+        const std::string first = quoted(e.message, 0);
+        const size_t kat = e.message.find("constraint "");
+        const std::string key = kat == std::string::npos ? std::string() : quoted(e.message, kat);
+        const size_t on = e.message.find("" on table "", kat == std::string::npos ? 0 : kat);
+        const std::string child_name = parent ? (on == std::string::npos ? std::string() : quoted(e.message, on + 1))
+                                              : first;
+        const db::relation_desc* child = cat->relation(sc->id, child_name);
+        if (!child)
+            return;
+        for (const db::constraint_desc& k : child->constraints)
+        {
+            if (k.k != db::constraint_desc::kind::foreign || k.name != key)
+                continue;
+            const db::relation_desc* ref = cat->relation(k.ref_relation);
+            const auto cols = [](const db::relation_desc& r, const std::vector<int16_t>& at) {
+                std::string s;
+                for (const int16_t a : at)
+                    for (const auto& c : r.columns)
+                        if (c.attnum == a)
+                            s += (s.empty() ? "" : ", ") + backtick(c.name);
+                return s;
+            };
+            const auto act = [](db::fk_action a) {
+                return a == db::fk_action::cascade    ? "CASCADE"
+                       : a == db::fk_action::set_null ? "SET NULL"
+                       : a == db::fk_action::restrict ? "RESTRICT"
+                       : a == db::fk_action::set_default ? "SET DEFAULT"
+                                                         : "";
+            };
+            std::string d = "(" + backtick(m_my.schema) + "." + backtick(child->name) + ", CONSTRAINT " +
+                            backtick(k.name) + " FOREIGN KEY (" + cols(*child, k.columns) + ") REFERENCES " +
+                            (ref ? backtick(ref->name) + " (" + cols(*ref, k.ref_columns) + ")" : std::string("?"));
+            if (k.on_delete != db::fk_action::no_action)
+                d += std::string(" ON DELETE ") + act(k.on_delete);
+            if (k.on_update != db::fk_action::no_action)
+                d += std::string(" ON UPDATE ") + act(k.on_update);
+            e = my_code(parent ? 1451 : 1452, "23000",
+                        std::string(parent ? "Cannot delete or update a parent row" : "Cannot add or update a child row") +
+                            ": a foreign key constraint fails " + d + ")");
+            return;
+        }
+    }
+    else if (e.sqlstate == "2BP01" && e.message.starts_with("cannot drop table "))
+    {
+        // DETAIL: constraint k on table c depends on table p
+        const std::string& d = e.detail;
+        const size_t on = d.find(" on table "), dep = d.find(" depends on table ");
+        if (!d.starts_with("constraint ") || on == std::string::npos || dep == std::string::npos || dep < on)
+            return;
+        const std::string key = d.substr(11, on - 11), child = d.substr(on + 10, dep - on - 10);
+        const std::string parent = d.substr(dep + 18, d.find('\n', dep) - dep - 18);
+        e = my_code(3730, "HY000", "Cannot drop table '" + parent + "' referenced by a foreign key constraint '" + key +
+                                       "' on table '" + child + "'.");
+    }
 }
 
 // A statement answered without one of the database's: its OK, as MySQL's SET and USE give.
@@ -1030,11 +1224,51 @@ void sql_session::my_plan(const my::translated& t)
         };
         c.steps.push_back(std::move(v));
     }
+    if (!t.drops.empty())
+    {
+        // The foreign keys that reference a table DROP TABLE takes with foreign_key_checks off, to be made again.
+        my_chain::step k;
+        k.r = role::call;
+        k.then = [this, &t] { my_keep_fks(t.drops); };
+        c.steps.push_back(std::move(k));
+    }
     my_chain::step m;
     m.sql = t.sql;
     m.report = t.report;
     m.piece = &t;
+    m.pending_ok = t.fk_pending;
+    const bool kept = t.discard || !t.into.empty();
+    if (kept)
+        m.r = role::capture;
     c.steps.push_back(std::move(m));
+    if (kept)
+    {
+        // DO's values are dropped; SELECT ... INTO's one row goes to its variables, none leaving them as they were.
+        my_chain::step d;
+        d.r = role::call;
+        d.then = [this, &c, &t] {
+            if (!t.into.empty())
+            {
+                if (c.captured_rows > 1)
+                    return c.error(my_code(1172, "42000", "Result consisted of more than one row"));
+                if (c.captured_rows == 1 && c.captured.size() != t.into.size())
+                    return c.error(my_code(1222, "21000", "The used SELECT statements have a different number of columns"));
+                for (size_t i = 0; c.captured_rows == 1 && i < t.into.size(); ++i)
+                {
+                    my::var_value v;
+                    v.known = true;
+                    if (c.captured[i])
+                    {
+                        v.null = false;
+                        v.text = *c.captured[i];
+                    }
+                    m_my.user_vars[t.into[i]] = std::move(v);
+                }
+            }
+            my_done(c, t.discard ? "DO" : "SELECT 1");
+        };
+        c.steps.push_back(std::move(d));
+    }
     if (guard)
     {
         my_chain::step rl;
@@ -1042,6 +1276,14 @@ void sql_session::my_plan(const my::translated& t)
         rl.sql = "RELEASE SAVEPOINT socketley_my";
         rl.then = [&c] { c.savepoint = false; };
         c.steps.push_back(std::move(rl));
+    }
+    if (t.ddl && (t.sql.starts_with("CREATE TABLE") || t.sql.starts_with("CREATE TEMPORARY TABLE")))
+    {
+        // A table made may be the one a kept foreign key waits for.
+        my_chain::step r;
+        r.r = role::call;
+        r.then = [this] { my_retry_fks(); };
+        c.steps.push_back(std::move(r));
     }
     if (t.found_rows && !t.count_sql.empty())
     {
@@ -1246,6 +1488,8 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
             std::string extra = col.ident != db::column_desc::identity::none ? "auto_increment"
                                 : generated                                 ? "DEFAULT_GENERATED"
                                                                             : "";
+            if (col.on_update_sql)
+                extra += (extra.empty() ? "on update " : " on update ") + now_text(*col.on_update_sql);
             const bool bin_text = col.type.oid == 25 || col.type.oid == 1043 || col.type.oid == 1042;
             std::vector<std::optional<std::string>> row{col.name, column_type_text(*cat, col)};
             if (w.full)
@@ -1316,11 +1560,15 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
             d += "  " + backtick(col.name) + " " + column_type_text(*cat, col);
             if (col.not_null)
                 d += " NOT NULL";
+            else if (col.type.oid == 1184)
+                d += " NULL";   // a TIMESTAMP says it may be NULL, as MySQL's own were NOT NULL by default once
             bool generated = false;
             if (const auto def = mysql_default(col, generated))
                 d += " DEFAULT " + (generated ? *def : literal(*def));
             else if (!col.not_null && col.ident == db::column_desc::identity::none)
                 d += " DEFAULT NULL";
+            if (col.on_update_sql)
+                d += " ON UPDATE " + now_text(*col.on_update_sql);
             if (col.ident != db::column_desc::identity::none)
                 d += " AUTO_INCREMENT";
         }

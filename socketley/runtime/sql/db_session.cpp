@@ -921,6 +921,7 @@ pg::sql_error db_session::to_pg(const db_error& e)
     out.context = e.context;
     out.warning = e.warning;
     out.column = e.column;
+    out.row = e.row;
     return out;
 }
 
@@ -2114,6 +2115,8 @@ bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> 
     cx.row_security = setting("row_security") == "on";
     cx.mysql = m_mysql;
     cx.mysql_full_group_by = m_mysql_full_group_by;
+    cx.fk_checks = !m_mysql || m_fk_checks;
+    cx.ci_literals = m_mysql && m_ci_literals;
     if (m_cluster)
         cx.global = m_cluster->global_view();
     cx.param_types = std::move(params);
@@ -2611,6 +2614,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         };
         eval_context cx{&w.eval, &m_zone, m_xact_start, m_id};
         cx.statement_ts = pg_now_us();
+        cx.mysql = m_mysql;
         cx.host = this;
         w.run = std::make_unique<statement_run>(*w.keep, *m_txn, std::move(*params_held), cx, o, w.out);
         if (m_cancel)
@@ -2623,6 +2627,8 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             auto d = std::move(w.done);
             if (!e.sqlstate.empty())
                 return d(e, {});
+            if (w.keep->mysql)
+                m_my_changed = w.run->changed();
             // The rows it changed count toward its table's next analyze once the transaction commits.
             if (const tree_id t = n ? modified_tree(*w.keep->root) : 0)
                 m_txn_changes[t] += n;
@@ -4915,7 +4921,8 @@ std::string db_session::plan_key(const bind_context& cx) const
     k += cx.superuser ? '\1' : '\0';
     k += cx.row_security ? '\1' : '\0';
     // MySQL's front binds otherwise: its ON DUPLICATE KEY, its comparisons, its DISTINCT by sql_mode.
-    k += static_cast<char>('0' + (cx.mysql ? 1 : 0) + (cx.mysql_full_group_by ? 2 : 0));
+    k += static_cast<char>('0' + (cx.mysql ? 1 : 0) + (cx.mysql_full_group_by ? 2 : 0) + (cx.fk_checks ? 0 : 4) +
+                           (cx.ci_literals ? 8 : 0));
     if (cx.groups)
         for (const std::string& g : *cx.groups)
             k += g + ',';

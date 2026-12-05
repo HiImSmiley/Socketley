@@ -4100,6 +4100,13 @@ private:
             }
             else if (kw("generated"))
                 generated(c);
+            else if (!named && kw("on") && kw("update", 1))
+            {
+                // MySQL's ON UPDATE CURRENT_TIMESTAMP, which the MySQL dialect writes for the engine.
+                m_p += 2;
+                c.t = constraint::type::on_update;
+                c.e = b_expr();
+            }
             else if (kw("references"))
                 references(c);
             else if (!named && accept("collate"))
@@ -5269,6 +5276,16 @@ private:
             }
             if (accept2("drop", "default"))
                 { c.t = T::drop_default; return c; }
+            if (kw("set") && kw("on", 1) && kw("update", 2))
+            {
+                m_p += 3;
+                c.t = T::set_on_update;
+                full_expr g(*this);
+                c.e = a_expr();
+                return c;
+            }
+            if (kw("drop") && kw("on", 1) && kw("update", 2))
+                { m_p += 3; c.t = T::drop_on_update; return c; }
             if (kw("set") && kw("not", 1) && kw("null", 2))
                 { m_p += 3; c.t = T::set_not_null; return c; }
             if (kw("drop") && kw("not", 1) && kw("null", 2))

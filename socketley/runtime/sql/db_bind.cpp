@@ -1691,7 +1691,7 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     {
         q->distinct = true;
         for (auto& t : q->targets)
-            if (t.e->type.oid == types::unknown && !coerce(t.e, {types::text, -1}, cast_context::implicit, s.loc))
+            if (t.e->type.oid == types::unknown && !coerce(t.e, literal_text(), cast_context::implicit, s.loc))
                 return false;
         for (const order_key& k : q->order_by)
             if (q->targets[k.target].junk)
@@ -2040,7 +2040,7 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
     bound::expr_ptr b;
     if (!expr(e, sc, p == place::group_by ? place::group_by : place::order_by, b))
         return false;
-    if (b->type.oid == types::unknown && !coerce(b, {types::text, -1}, cast_context::implicit, e.loc))
+    if (b->type.oid == types::unknown && !coerce(b, literal_text(), cast_context::implicit, e.loc))
         return false;
     out = target_of(q, std::move(b), column_name(e));
     return true;
@@ -2719,6 +2719,11 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             }
         }
     }
+    if (m_cx.mysql)
+        for (size_t k = 0; k < q->targets.size() && k < q->insert_columns.size(); ++k)
+            if (const column_desc& col = r->columns[q->insert_columns[k]];
+                col.ident != column_desc::identity::none && !my_auto_increment(q->targets[k].e, col, s.loc))
+                return false;
     // ON CONFLICT: the arbiter is the unique index whose columns are the target's, or the constraint named.
     bool no_arbiter = false;
     if (s.conflict)

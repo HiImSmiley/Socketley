@@ -37,6 +37,7 @@ struct dialect_context
     bool ansi_quotes{false};        // sql_mode ANSI_QUOTES: "x" names, not strings
     bool pipes_as_concat{false};    // sql_mode PIPES_AS_CONCAT
     bool backslash_escapes{true};   // no NO_BACKSLASH_ESCAPES
+    bool fk_checks{true};           // foreign_key_checks: off, a foreign key may name a table not made yet
     // @@name (scope "global", "session" or empty) and @name.
     std::function<var_value(std::string_view scope, std::string_view name)> sys_var;
     std::function<var_value(std::string_view name)> user_var;
@@ -61,6 +62,8 @@ struct column_extra
     std::string type;          // "bigint unsigned", "varchar(191)", "longtext", "tinyint(1)", "enum('a','b')"
     bool auto_increment{false};
     bool on_update_now{false}; // ON UPDATE CURRENT_TIMESTAMP
+    std::string default_sql;   // DEFAULT's and ON UPDATE's values in Postgres' text, empty for none
+    std::string on_update_sql;
     bool ci{false};            // a text type, then one compared without regard to case or accents (a _ci collation)
     type_domain domain;        // name empty for a type Postgres names itself
 };
@@ -106,6 +109,12 @@ struct translated
     bool ddl{false};              // commits the transaction around it first, as MySQL's DDL does
     bool found_rows{false};       // SQL_CALC_FOUND_ROWS: the session counts the rows without LIMIT
     bool late{false};             // reads LAST_INSERT_ID(), FOUND_ROWS() or ROW_COUNT() as the socketley_my settings
+    bool discard{false};          // DO: its values are computed and dropped, the client gets an OK
+    // A foreign key made with foreign_key_checks off: kept for later where the table it references does not exist.
+    bool fk_pending{false};
+    // DROP TABLE with foreign_key_checks off: the tables, whose referencing foreign keys are kept to be made again.
+    std::vector<std::pair<std::string, std::string>> drops;
+    std::vector<std::string> into;   // SELECT ... INTO @a, @b: the user variables its one row goes to
     std::string count_sql;        // ... with this statement
     std::string name;             // USE's database
     uint64_t id{0};               // KILL's connection

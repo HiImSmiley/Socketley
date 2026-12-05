@@ -586,10 +586,10 @@ struct sequence_options
 struct constraint
 {
     enum class type : uint8_t { null, not_null, default_, check, unique, primary_key, foreign_key, generated,
-                                identity, exclude, collate } t{type::null};
+                                identity, exclude, collate, on_update } t{type::null};
     std::string name;
     loc_t loc{0};
-    expr_ptr e;                       // DEFAULT's value, CHECK's condition, GENERATED's expression
+    expr_ptr e;                       // DEFAULT's value, CHECK's condition, GENERATED's expression, ON UPDATE's value
     bool no_inherit{false};
     std::vector<std::string> columns; // of a table constraint (UNIQUE (a, b), PRIMARY KEY (...), FOREIGN KEY (...))
     std::vector<std::string> include;
@@ -710,6 +710,7 @@ struct alter_table_cmd
         set_options, reset_options, replica_identity, set_logged, set_unlogged, cluster_on, set_tablespace,
         enable_trigger, disable_trigger, attach_partition, detach_partition, inherit, no_inherit,
         set_without_cluster, set_without_oids, alter_constraint, row_security, set_storage, set_compression,
+        set_on_update, drop_on_update,
     } t{type::add_column};
     std::string name;          // the column, constraint or new name
     std::string new_name;

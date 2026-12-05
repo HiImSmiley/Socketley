@@ -448,6 +448,8 @@ struct bind_context
     // index its arbiter.
     bool mysql{false};
     bool mysql_full_group_by{false};   // its sql_mode's ONLY_FULL_GROUP_BY
+    bool fk_checks{true};              // its foreign_key_checks
+    bool ci_literals{false};           // its collation_connection is a _ci one: string constants compare without case
     std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
     const zone* time_zone{nullptr};
     // The session's temporary schema (pg_temp_N), whether made yet or not; empty for a session that has none.

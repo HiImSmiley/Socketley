@@ -979,6 +979,37 @@ bool binder::reg_array(std::string& text, type_oid element, ast::loc_t loc)
     return true;
 }
 
+// MySQL's AUTO_INCREMENT column given a value: socketley_my_auto over its identity's sequence.
+bool binder::my_auto_increment(bound::expr_ptr& e, const column_desc& col, ast::loc_t loc)
+{
+    // The sequence as the identity's default names it: nextval('name'::regclass).
+    const std::string_view d = col.default_sql ? std::string_view(*col.default_sql) : std::string_view();
+    const size_t a = d.find('\''), b = d.rfind('\'');
+    if (a == std::string_view::npos || b <= a)
+        return true;
+    std::string seq;
+    for (size_t i = a + 1; i < b; ++i)
+    {
+        if (d[i] == '\'' && i + 1 < b && d[i + 1] == '\'')
+            ++i;
+        seq += d[i];
+    }
+    if (!regclass_oid(seq, loc))
+        return false;
+    auto c = make<bound::constant>();
+    c->type = {types::regclass, -1};
+    c->text = std::move(seq);
+    c->loc = loc;
+    if (!coerce(e, {types::int8, -1}, cast_context::assignment, loc))
+        return false;
+    std::vector<bound::expr_ptr> args;
+    args.push_back(std::move(e));
+    args.push_back(std::move(c));
+    if (!call_of("socketley_my_auto", std::move(args), loc, e))
+        return false;
+    return coerce(e, col.type, cast_context::assignment, loc);
+}
+
 bool binder::regclass_oid(std::string& text, ast::loc_t loc)
 {
     if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
@@ -1054,6 +1085,19 @@ bool binder::boolean(bound::expr_ptr& e, const char* what, ast::loc_t loc)
     if (is_unknown(*e))
         return coerce(e, {types::bool_, -1}, cast_context::implicit, loc);
     const type_info* t = type_of(e->type.oid);
+    // MySQL reads a number as true when it is not 0, and a string as the number it begins with.
+    if (m_cx.mysql && t && (t->cat == category::numeric || t->cat == category::string))
+    {
+        auto zero = make<bound::constant>();
+        zero->type = {types::int4, -1};
+        zero->text = "0";
+        zero->loc = loc;
+        bound::expr_ptr out;
+        if (!op("<>", std::move(e), std::move(zero), loc, out))
+            return false;
+        e = std::move(out);
+        return e->type.oid == types::bool_ || boolean(e, what, loc);
+    }
     return fail("42804", std::string("argument of ") + what + " must be type boolean, not type " +
                              (t ? std::string(t->name) : std::to_string(e->type.oid)), loc);
 }
@@ -1095,7 +1139,7 @@ bool binder::unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> s
                                      format_type(e->type.oid, -1) + " cannot be matched", e->loc ? e->loc : loc);
     }
     if (pick.oid == types::unknown)
-        pick = {types::text, -1};
+        pick = literal_text();
     // Each to the common type without a typmod, as coerce_to_common_type: 'nonexistent' IN a varchar(10) is no error.
     for (bound::expr_ptr* s : slots)
         if (s && *s && !coerce(*s, type_ref{pick.oid, -1}, cast_context::implicit, (*s)->loc))
@@ -1633,9 +1677,64 @@ bool binder::row_compare(std::string_view name, const ast::list_expr& a, const a
     return true;
 }
 
+namespace
+{
+// MySQL's collation derivation of a string expression: a column's own, a constant's (the connection's), or none.
+enum class derivation : uint8_t { none, ci, bin, coercible };
+derivation derivation_of(const bound::expr& e)
+{
+    if (ci_text(e.type.oid))
+        return derivation::ci;
+    const type_info* t = type_of(e.type.oid);
+    if (e.type.oid != types::unknown && (!t || t->cat != category::string))
+        return derivation::none;
+    switch (e.k)
+    {
+    case bound::kind::column: return derivation::bin;
+    case bound::kind::constant:
+    case bound::kind::param: return derivation::coercible;
+    case bound::kind::call:
+    {
+        // A function's result takes its arguments': a column's over a constant's, a binary one's over a _ci one's.
+        derivation d = derivation::coercible;
+        for (const auto& a : static_cast<const bound::call&>(e).args)
+            if (a)
+                switch (derivation_of(*a))
+                {
+                case derivation::bin: return derivation::bin;
+                case derivation::ci: d = derivation::ci; break;
+                default: break;
+                }
+        return d;
+    }
+    default: return derivation::none;
+    }
+}
+}   // namespace
+
 bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
                 bound::expr_ptr& out)
 {
+    // MySQL compares two strings by the collation of the one that has one, else by the connection's: 'a' = 'A' is
+    // true under utf8mb4_0900_ai_ci, as is a function of a _ci column against a constant.
+    if (m_cx.mysql && left && right &&
+        (name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" || name == ">=" || name == "~~" ||
+         name == "!~~") &&
+        left->type.oid != types::citext && right->type.oid != types::citext &&
+        !(ci_text(left->type.oid) && ci_text(right->type.oid)))
+    {
+        const derivation l = derivation_of(*left), r = derivation_of(*right);
+        const auto fits = [](const bound::expr& x) {
+            return ci_text(x.type.oid) || is_unknown(x) ||
+                   can_coerce(x.type.oid, types::text_ai_ci, cast_context::assignment);
+        };
+        if (l != derivation::none && r != derivation::none && l != derivation::bin && r != derivation::bin &&
+            (l == derivation::ci || r == derivation::ci || m_cx.ci_literals) && fits(*left) && fits(*right))
+            for (bound::expr_ptr* x : {&left, &right})
+                if (!ci_text((*x)->type.oid) &&
+                    !coerce(*x, {types::text_ai_ci, -1}, cast_context::assignment, (*x)->loc ? (*x)->loc : loc))
+                    return false;
+    }
     // MySQL compares and computes a string with a number as two doubles, the string read as the number it begins with.
     if (m_cx.mysql && left && (name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" ||
                                name == ">=" || name == "+" || name == "-" || name == "*" || name == "/"))

@@ -264,6 +264,7 @@ private:
                     std::vector<ast::constraint>& table_constraints, like_rest& rest);
     // A DEFAULT binds as Postgres binds it at CREATE, over `e` as written when there is one.
     bool check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e);
+    bool on_update(const relation_desc& r, column_desc& c, const ast::expr& e, ast::loc_t loc);
     std::vector<int16_t> attnums(const relation_desc& r, const std::vector<std::string>& names, ast::loc_t loc, bool& ok,
                                  const char* missing = "named in key");
     // Drops a relation and, with `cascade`, what depends on it; without it 2BP01 for the first dependent.
@@ -556,6 +557,20 @@ bool ddl::check_default(const relation_desc& r, const column_desc& c, const std:
         m_err = be;
         return false;
     }
+    return true;
+}
+
+// MySQL's ON UPDATE CURRENT_TIMESTAMP, which only its dialect writes, on a datetime or a timestamp.
+bool ddl::on_update(const relation_desc& r, column_desc& c, const ast::expr& e, ast::loc_t loc)
+{
+    if (!m_cx.mysql)
+        return fail("42601", "syntax error at or near \"ON\"", loc);
+    if (c.type.oid != types::timestamp && c.type.oid != types::timestamptz)
+        return fail("MY1294", "Invalid ON UPDATE clause for '" + c.name + "' column\nDETAIL:  HY000", loc);
+    std::string sql = default_text(e, c.type, *m_cur);
+    if (!check_default(r, c, sql, &e))
+        return false;
+    c.on_update_sql = std::move(sql);
     return true;
 }
 
@@ -871,6 +886,10 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
             break;
         case ast::constraint::type::default_: c.default_sql = default_text(*k.e, c.type, *m_cur); break;
         case ast::constraint::type::generated: c.generated_sql = ast::to_sql(*k.e); break;
+        case ast::constraint::type::on_update:
+            if (!on_update(r, c, *k.e, k.loc))
+                return false;
+            break;
         case ast::constraint::type::identity:
             c.ident = k.always ? column_desc::identity::always : column_desc::identity::by_default;
             c.not_null = true;
@@ -1434,6 +1453,8 @@ bool ddl::like_table(relation_desc& r, const ast::qname& src, const std::string&
             c.default_sql = sc.default_sql;
         if (generated && sc.generated_sql)
             c.generated_sql = sc.generated_sql;
+        if (defaults)
+            c.on_update_sql = sc.on_update_sql;
         if (identity && sc.ident != column_desc::identity::none)
         {
             c.ident = sc.ident;
@@ -4539,6 +4560,15 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             if (!column(c.name, false, col))
                 return false;
             col->default_sql.reset();
+            break;
+        case T::set_on_update:
+            if (!column(c.name, false, col) || !on_update(r, *col, *c.e, c.e->loc))
+                return false;
+            break;
+        case T::drop_on_update:
+            if (!column(c.name, false, col))
+                return false;
+            col->on_update_sql.reset();
             break;
         case T::set_not_null:
             if (!column(c.name, false, col))

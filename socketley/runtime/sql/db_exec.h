@@ -579,6 +579,8 @@ struct target_table
     std::vector<std::string> domain_not_null;         // per column, its domain's name when the domain is NOT NULL
     // A stored generated column and its expression over the new row, run before the checks.
     std::vector<std::pair<uint16_t, program>> generated;
+    // MySQL's ON UPDATE CURRENT_TIMESTAMP: a column an UPDATE does not assign, set when it changes the row.
+    std::vector<std::pair<uint16_t, program>> on_update;
     std::vector<bool> not_null;
     std::vector<bool> dropped;                        // a dropped column, left out of a failing row's text
     std::vector<std::string> names;                   // the columns', for the messages
@@ -750,6 +752,7 @@ struct plan
     fk_target_set fk_targets;
     std::vector<type_ref> params;
     std::string tag;                      // the command tag's word: SELECT, INSERT, UPDATE, DELETE
+    bool mysql{false};                    // planned for a MySQL session: an unchanged row is not written
     bool writes{false};                   // changes a table that is not temporary (in WITH too)
     bool writes_temp{false};              // changes a temporary table
     std::string unpopulated;              // a materialized view it reads that has no rows yet: 55000 when run
@@ -832,6 +835,8 @@ public:
     void copy_fail(std::string message);
     // The AFTER ROW triggers' calls its changes queued, in their order, taken once it ended.
     std::vector<trigger_event> take_events();
+    // MySQL's affected rows: inserted and deleted ones, updated ones only when changed, an ON DUPLICATE KEY UPDATE's 2.
+    uint64_t changed() const;
 
 private:
     struct state;

@@ -320,6 +320,7 @@ struct env
 
     // The rows a change wrote, deleted or changed, for the command tag.
     uint64_t affected{0};
+    uint64_t changed{0};   // statement_run::changed
     // AFTER ROW triggers' calls, run by the session after the statement.
     std::vector<trigger_event> events;
     // EXPLAIN ANALYZE's figures are kept when asked.

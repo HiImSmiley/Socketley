@@ -433,6 +433,14 @@ private:
     // [from, to) as Postgres' text; m_values marks VALUES(c) as EXCLUDED's column (ON DUPLICATE KEY UPDATE).
     bool emit(size_t from, size_t to)
     {
+        const size_t outer_from = std::exchange(m_from, from);
+        const bool ok = emit_range(from, to);
+        m_from = outer_from;
+        return ok;
+    }
+
+    bool emit_range(size_t from, size_t to)
+    {
         size_t i = from;
         while (i < to)
         {
@@ -481,10 +489,7 @@ private:
             {
                 if (op(i + 1, ":="))
                     return refuse(i + 1, "assigning a user variable inside a statement (:=)");
-                std::string n(text(i).substr(1));
-                if (n.size() >= 2 && (n[0] == '\'' || n[0] == '"' || n[0] == '`'))
-                    n = n.substr(1, n.size() - 2);
-                value(m_cx.user_var ? m_cx.user_var(lower(n)) : var_value{}, i);
+                value(m_cx.user_var ? m_cx.user_var(user_var_name(i)) : var_value{}, i);
                 ++i;
                 continue;
             }
@@ -607,7 +612,7 @@ private:
             return true;
         }
         if (w == "xor")
-            return refuse(i, "XOR");
+            return xor_(i, to);
         if (w == "regexp" || w == "rlike")
         {
             put("~*", i);
@@ -734,6 +739,63 @@ private:
         return std::min(j, to);
     }
 
+    // Whether token j ends an operand of XOR, which binds below AND and NOT and above OR.
+    bool xor_bound(size_t j) const
+    {
+        static constexpr std::string_view words[] = {"or", "xor", "select", "where", "having", "on", "when", "then",
+                                                     "else", "end", "set", "distinct", "from", "group", "order",
+                                                     "limit", "as", "into", "union", "window", "for", "lock"};
+        if (kind(j, tk::comma) || (op(j, "||") && !m_cx.pipes_as_concat))
+            return true;
+        return kind(j, tk::word) && std::find(std::begin(words), std::end(words), m_k[j].low) != std::end(words);
+    }
+
+    // a XOR b as (NOT NOT a) <> (NOT NOT b): NOT reads each as MySQL's truth, and NULL stays NULL.
+    bool xor_(size_t& i, size_t to)
+    {
+        size_t l = i;
+        for (int depth = 0; l > m_from; --l)
+        {
+            const size_t j = l - 1;
+            if (kind(j, tk::rparen))
+                ++depth;
+            else if (kind(j, tk::lparen) && depth-- == 0)
+                break;
+            else if (depth == 0 && xor_bound(j) && !word(j, "xor"))
+                break;
+        }
+        size_t r = i + 1;
+        for (int depth = 0; r < to; ++r)
+        {
+            if (kind(r, tk::lparen))
+                ++depth;
+            else if (kind(r, tk::rparen) && depth-- == 0)
+                break;
+            else if (depth == 0 && xor_bound(r))
+                break;
+        }
+        if (l == i || r == i + 1)
+            return syntax(i);
+        // The left operand is out already: its text from where its first token went.
+        auto& map = cur().map;
+        const uint32_t src = m_k[l].off;
+        const auto at = std::find_if(map.begin(), map.end(), [src](const auto& m) { return m.second >= src; });
+        if (at == map.end())
+            return syntax(i);
+        const uint32_t pos = at->first;
+        static constexpr std::string_view open = "(NOT NOT (";
+        cur().sql.insert(pos, open);
+        for (auto& m : map)
+            if (m.first >= pos)
+                m.first += static_cast<uint32_t>(open.size());
+        put(")) <> (NOT NOT (", i);
+        if (!emit(i + 1, r))
+            return false;
+        put("))");
+        i = r;
+        return true;
+    }
+
     // INTERVAL expr unit, as the expression's multiple of one unit.
     bool interval(size_t& i, size_t to)
     {
@@ -851,16 +913,45 @@ private:
         if (w == "now" || w == "sysdate" || w == "current_timestamp" || w == "localtimestamp" || w == "localtime")
             return with_args(0, 1) && done("LOCALTIMESTAMP(" + (a.empty() ? std::string("0") : a[0]) + ")");
         if (w == "utc_timestamp")
-            return with_args(0, 1) && done("(now() AT TIME ZONE 'UTC')::timestamp(0)");
+            return with_args(0, 1) &&
+                   done("(CURRENT_TIMESTAMP(" + (a.empty() ? std::string("0") : a[0]) + ") AT TIME ZONE 'UTC')");
         if (w == "utc_date")
-            return with_args(0, 0) && done("(now() AT TIME ZONE 'UTC')::date");
+            return with_args(0, 0) && done("(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date");
+        if (w == "utc_time")
+            return with_args(0, 1) &&
+                   done("(CURRENT_TIMESTAMP(" + (a.empty() ? std::string("0") : a[0]) + ") AT TIME ZONE 'UTC')::time");
+        if (w == "timestampdiff" || w == "timestampadd")
+        {
+            // TIMESTAMPDIFF(unit, a, b): whole units from a to b; TIMESTAMPADD(unit, n, t).
+            if (!with_args(3, 3))
+                return false;
+            std::string u = lower(std::string(text(parts[0].first)));
+            if (u.starts_with("sql_tsi_"))
+                u = u.substr(8);
+            const char* unit = parts[0].second == parts[0].first + 1 ? interval_unit(u) : nullptr;
+            if (!unit)
+                return syntax(parts[0].first);
+            if (w == "timestampadd")
+                return done("((" + a[2] + ")::timestamp + (" + a[1] + ") * interval '" + unit + "')");
+            const std::string x = "(" + a[1] + ")::timestamp", y = "(" + a[2] + ")::timestamp";
+            if (u == "month" || u == "quarter" || u == "year")
+                return done("socketley_my_months(" + x + ", " + y + ") / " +
+                            (u == "month" ? "1" : u == "quarter" ? "3" : "12"));
+            const char* per = u == "microsecond" ? "1" : u == "second" ? "1000000" : u == "minute" ? "60000000"
+                            : u == "hour" ? "3600000000" : u == "day" ? "86400000000" : "604800000000";
+            return done("trunc(extract(epoch from (" + y + " - " + x + ")) * 1000000 / " + per + ")::bigint");
+        }
+        if (w == "strcmp")
+            return with_args(2, 2) &&
+                   done("(CASE WHEN (" + a[0] + ") < (" + a[1] + ") THEN -1 WHEN (" + a[0] + ") > (" + a[1] +
+                        ") THEN 1 WHEN (" + a[0] + ") = (" + a[1] + ") THEN 0 END)");
         if (w == "curdate" || w == "current_date")
             return with_args(0, 0) && done("CURRENT_DATE");
         if (w == "curtime" || w == "current_time")
             return with_args(0, 1) && done("LOCALTIME(" + (a.empty() ? std::string("0") : a[0]) + ")");
         if (w == "unix_timestamp")
             return with_args(0, 1) &&
-                   done(a.empty() ? "extract(epoch from now())::bigint"
+                   done(a.empty() ? "extract(epoch from CURRENT_TIMESTAMP(0))::bigint"
                                   : "extract(epoch from (" + a[0] + ")::timestamp AT TIME ZONE current_setting('TimeZone'))::bigint");
         if (w == "from_unixtime")
             return with_args(1, 1) && done("to_timestamp(" + a[0] + ")::timestamp(0)");
@@ -1188,6 +1279,13 @@ private:
         const std::string& w = m_k[s].low;
         if (w == "select" || w == "with" || w == "values" || w == "table")
             return select_();
+        if (w == "do")
+        {
+            // DO e, ...: the values computed for what they do, none returned.
+            begin_statement().discard = true;
+            put("SELECT", s);
+            return emit(s + 1, m_end);
+        }
         if (w == "insert" || w == "replace")
             return insert_();
         if (w == "update")
@@ -1275,7 +1373,7 @@ private:
             return refuse(s, "GRANT and REVOKE on MySQL accounts (accounts are --users lines)");
         // A statement of MySQL's not translated is refused as such; any other word is MySQL's syntax error.
         static constexpr std::string_view known[] = {
-            "handler", "load", "call", "do", "help", "check", "repair", "optimize", "checksum", "cache", "install",
+            "handler", "load", "call", "help", "check", "repair", "optimize", "checksum", "cache", "install",
             "uninstall", "reset", "purge", "change", "xa", "signal", "resignal", "get", "binlog", "import", "clone",
             "restart", "shutdown", "replace", "create", "alter", "drop", "prepare", "execute", "deallocate"};
         if (std::find(std::begin(known), std::end(known), w) != std::end(known))
@@ -1299,10 +1397,38 @@ private:
         return true;
     }
 
+    // A user variable's name as a token spells it, without its @ and quotes, lower case.
+    std::string user_var_name(size_t i) const
+    {
+        std::string n(text(i).substr(1));
+        if (n.size() >= 2 && (n[0] == '\'' || n[0] == '"' || n[0] == '`'))
+            n = n.substr(1, n.size() - 2);
+        return lower(n);
+    }
+
     bool select_()
     {
-        begin_statement();
-        if (!emit(m_p, m_end))
+        translated& t = begin_statement();
+        // SELECT ... INTO @a, @b: the row goes to those variables, not to the client.
+        size_t into = m_end, into_end = m_end;
+        int depth = 0;
+        for (size_t j = m_p; j < m_end && into == m_end; ++j)
+        {
+            depth += kind(j, tk::lparen) ? 1 : kind(j, tk::rparen) ? -1 : 0;
+            if (depth != 0 || !word(j, "into") || !kind(j + 1, tk::uservar))
+                continue;
+            into = j;
+            size_t k = j + 1;
+            for (;;)
+            {
+                t.into.push_back(user_var_name(k));
+                if (!kind(k + 1, tk::comma) || !kind(k + 2, tk::uservar))
+                    break;
+                k += 2;
+            }
+            into_end = k + 1;
+        }
+        if (!emit(m_p, into) || !emit(into_end, m_end))
             return false;
         if (!cur().found_rows)
             return true;
@@ -1960,7 +2086,17 @@ private:
                     string_value(j, cs);
                 else if (!name_of(j, cs))
                     return syntax(j);
-                it.expr = quote_text(lower(cs));
+                cs = lower(cs);
+                if (word(j + 1, "collate"))
+                {
+                    std::string coll;
+                    if (kind(j + 2, tk::string))
+                        string_value(j + 2, coll);
+                    else if (!name_of(j + 2, coll))
+                        return syntax(j + 2);
+                    cs += " collate " + lower(coll);
+                }
+                it.expr = quote_text(cs);
                 t.sets.push_back(std::move(it));
                 continue;
             }
@@ -2199,6 +2335,7 @@ private:
                 if (pgt.starts_with("timestamptz") && d.starts_with("LOCALTIMESTAMP"))
                     d = "CURRENT_TIMESTAMP" + d.substr(14);
                 out += " DEFAULT " + d;
+                x.default_sql = d;
                 j = e;
             }
             else if (word(j, "auto_increment"))
@@ -2248,12 +2385,32 @@ private:
             }
             else if (word(j, "on") && word(j + 1, "update"))
             {
+                // ON UPDATE CURRENT_TIMESTAMP[(p)]: on a datetime or timestamp, at the column's own precision.
                 x.on_update_now = true;
                 j += 2;
-                if (kind(j, tk::word) && kind(j + 1, tk::lparen))
-                    j = close_of(j + 1);
-                else
-                    ++j;
+                const size_t e = kind(j, tk::word) && kind(j + 1, tk::lparen) ? close_of(j + 1) : j + 1;
+                std::string saved;
+                saved.swap(cur().sql);
+                const size_t mark = cur().map.size();
+                if (!emit(j, e))
+                    return false;
+                std::string d;
+                d.swap(cur().sql);
+                cur().sql.swap(saved);
+                cur().map.resize(mark);
+                const size_t paren = mtype.find('(');
+                const std::string fsp = paren == std::string::npos ? "0" : mtype.substr(paren + 1, mtype.find(')') - paren - 1);
+                if (!pgt.starts_with("timestamp") || d != "LOCALTIMESTAMP(" + fsp + ")")
+                {
+                    fail(ts - 1, "MY1294", "Invalid ON UPDATE clause for '" + x.name + "' column");
+                    m_err.detail = "HY000";
+                    return false;
+                }
+                if (pgt.starts_with("timestamptz"))
+                    d = "CURRENT_TIMESTAMP" + d.substr(14);
+                out += " ON UPDATE " + d;
+                x.on_update_sql = d;
+                j = e;
             }
             else if (word(j, "invisible") || word(j, "visible"))
                 ++j;
@@ -2286,7 +2443,12 @@ private:
                     ++j;
                 out += " GENERATED ALWAYS AS " + g + " STORED";
             }
-            else if (word(j, "check") || word(j, "references") || word(j, "constraint"))
+            else if (word(j, "references"))
+            {
+                // A column's own REFERENCES makes no foreign key in MySQL: InnoDB reads and drops it.
+                j = b;
+            }
+            else if (word(j, "check") || word(j, "constraint"))
             {
                 std::string saved;
                 saved.swap(cur().sql);
@@ -2404,6 +2566,7 @@ private:
             j = v + 1;
         }
         t.auto_increment = ai;
+        size_t fks = 0;
         std::string body;
         std::vector<std::string> after;
         std::string primary;
@@ -2477,16 +2640,37 @@ private:
                 return refuse(a, "FULLTEXT and SPATIAL indexes");
             if (word(a, "constraint") || word(a, "foreign") || word(a, "check"))
             {
+                // FOREIGN KEY [index] (cols): MySQL names the constraint <table>_ibfk_<n>; the index name goes.
+                const bool named = word(a, "constraint") && !word(a + 1, "foreign") && !word(a + 1, "check");
+                const size_t fk = named ? a + 2 : word(a, "constraint") ? a + 1 : a;
+                const bool foreign = word(fk, "foreign") && word(fk + 1, "key");
                 std::string saved;
                 saved.swap(cur().sql);
                 const size_t mark = cur().map.size();
-                if (!emit(a, b))
+                bool ok = true;
+                if (foreign)
+                {
+                    std::string name;
+                    if (named)
+                        name_of(a + 1, name);
+                    else
+                        name = t.table + "_ibfk_" + std::to_string(++fks);
+                    put("CONSTRAINT " + quote_name(name) + " FOREIGN KEY", fk);
+                    const size_t cols = kind(fk + 2, tk::lparen) ? fk + 2 : fk + 3;
+                    ok = emit(cols, b);
+                }
+                else
+                    ok = emit(a, b);
+                if (!ok)
                     return false;
                 std::string c;
                 c.swap(cur().sql);
                 cur().sql.swap(saved);
                 cur().map.resize(mark);
-                body += (body.empty() ? "" : ", ") + c;
+                if (foreign && !m_cx.fk_checks)
+                    after.push_back("\x02ALTER TABLE %T ADD " + c + " NOT VALID");
+                else
+                    body += (body.empty() ? "" : ", ") + c;
                 continue;
             }
             column_extra x;
@@ -2513,7 +2697,8 @@ private:
             if (const size_t at = a.find("%T"); at != std::string::npos)
                 a.replace(at, 2, pg);
             m_out.emplace_back();
-            m_out.back().sql = std::move(a);
+            m_out.back().fk_pending = m_out.back().ddl = a[0] == '\x02';
+            m_out.back().sql = a[0] == '\x02' ? a.substr(1) : std::move(a);
             m_out.back().report = false;
             m_out.back().map.emplace_back(0, m_k[s].off);
         }
@@ -2731,9 +2916,10 @@ private:
                 u.sql = sql + " ALTER COLUMN " + quote_name(x.name) + " TYPE " + ty + " USING " + quote_name(x.name) +
                         "::" + ty + ", ALTER COLUMN " + quote_name(x.name) +
                         (def.find(" NOT NULL") != std::string::npos ? " SET NOT NULL" : " DROP NOT NULL");
-                const size_t d = def.find(" DEFAULT ");
                 u.sql += ", ALTER COLUMN " + quote_name(x.name) +
-                         (d == std::string::npos ? " DROP DEFAULT" : " SET" + def.substr(d));
+                         (x.default_sql.empty() ? " DROP DEFAULT" : " SET DEFAULT " + x.default_sql);
+                u.sql += ", ALTER COLUMN " + quote_name(x.name) +
+                         (x.on_update_sql.empty() ? " DROP ON UPDATE" : " SET ON UPDATE " + x.on_update_sql);
                 u.columns.push_back(std::move(x));
                 continue;
             }
@@ -2844,6 +3030,24 @@ private:
             size_t e = m_end;
             if (word(e - 1, "restrict") || word(e - 1, "cascade"))
                 --e;
+            if (!m_cx.fk_checks && !word(s + 1, "view") && !word(s + 2, "view"))
+            {
+                // With foreign_key_checks off a table referenced goes, its foreign keys kept to be made again.
+                for (const auto& [a, b] : split(m_p, e))
+                {
+                    size_t j = a;
+                    std::string sch, tb, ignored;
+                    const size_t saved = std::exchange(m_p, j);
+                    const bool named = table_name(sch, tb, ignored);
+                    m_p = saved;
+                    if (named)
+                        t.drops.emplace_back(sch, tb);
+                }
+                if (!emit(m_p, e))
+                    return false;
+                put("CASCADE");
+                return true;
+            }
             return emit(m_p, e);
         }
         if (accept("user") || accept("role"))
@@ -2888,6 +3092,7 @@ private:
     int m_select_depth{-1};
     bool m_values{false};
     std::string m_alias;
+    size_t m_from{0};   // where the range emit is writing began, which XOR's left operand cannot reach past
 
 public:
     static constexpr std::string_view server_version_text = "8.4.0-socketley";

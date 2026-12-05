@@ -94,12 +94,20 @@ public:
     // its OK packet and LAST_INSERT_ID() report.
     std::shared_ptr<const catalog_view> my_catalog() { return catalog_for_statement(); }
     void my_statement() { m_my_insert_id = 0; }
+    // A MySQL session's foreign_key_checks and whether its collation_connection ignores case.
+    void set_mysql_checks(bool fk_checks, bool ci_literals)
+    {
+        m_fk_checks = fk_checks;
+        m_ci_literals = ci_literals;
+    }
     void set_mysql(bool on, bool full_group_by = false)
     {
         m_mysql = on;
         m_mysql_full_group_by = full_group_by;
     }
     int64_t my_insert_id() const { return m_my_insert_id; }
+    // The last statement's affected rows as MySQL counts them (statement_run::changed).
+    uint64_t my_changed() const { return m_my_changed; }
     // What pg_stat_activity shows of this session beside what the runtime knows: its query, its times, its
     // application_name.
     backend_activity activity() const;
@@ -437,7 +445,9 @@ private:
     ast::parse_options m_parse;   // standard_conforming_strings and escape_string_warning, as the scanner reads them
     std::vector<std::string> m_search_path{"public"};
     int64_t m_my_insert_id{0};
+    uint64_t m_my_changed{0};
     bool m_mysql{false}, m_mysql_full_group_by{false};
+    bool m_fk_checks{true}, m_ci_literals{true};
 
     std::map<std::string, std::shared_ptr<prepared>, std::less<>> m_prepared;
     std::map<std::string, std::shared_ptr<portal_state>, std::less<>> m_portals;

@@ -478,6 +478,48 @@ eval_status not_null_violation(const target_table& t, const table_row& r, size_t
     return eval_status::error;
 }
 
+// Whether an UPDATE changed the row, as MySQL compares the stored values: text in another case counts as a change.
+bool row_changed(const target_table& t, const table_row& o, const table_row& n)
+{
+    for (size_t c = 0; c < t.columns.size(); ++c)
+    {
+        if (o.null[c] != n.null[c])
+            return true;
+        if (o.null[c])
+            continue;
+        const type_info* ti = type_of(t.columns[c].oid);
+        if (ti && ti->rep == phys::bytes ? o.v[c].s.view() != n.v[c].s.view()
+                                         : compare(t.columns[c].oid, o.v[c], n.v[c]) != 0)
+            return true;
+    }
+    return false;
+}
+
+// MySQL's ON UPDATE columns that `set` does not assign, given their value in a row the UPDATE changed.
+eval_status on_update_row(const target_table& t, std::span<const std::pair<uint16_t, program>> set, table_row& nw,
+                          env& e, std::vector<evaluator>& ev)
+{
+    if (t.on_update.empty())
+        return eval_status::ok;
+    ev.resize(t.on_update.size());
+    batch b;
+    row_batch(t, nw, b);
+    for (size_t k = 0; k < t.on_update.size(); ++k)
+    {
+        const uint16_t c = t.on_update[k].first;
+        if (std::any_of(set.begin(), set.end(), [c](const auto& x) { return x.first == c; }))
+            continue;
+        const program& p = t.on_update[k].second;
+        if (const eval_status s = run_program(p, &b, 1, nullptr, e, ev[k]); s != eval_status::ok)
+            return s;
+        const column& v = ev[k].regs[p.result];
+        nw.null[c] = v.null(0);
+        if (!nw.null[c])
+            copy_value(t.columns[c], v.values[0], nw.a, nw.v[c]);
+    }
+    return eval_status::ok;
+}
+
 // A new or changed row's generated columns, then the checks it passes before it is written: NOT NULL, then each
 // CHECK (NULL passes).
 eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<evaluator>& cev, uint8_t path = 1)
@@ -536,6 +578,7 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
                 db_error de{"23514", "value for domain " + t.checks[k].domain + " violates check constraint \"" +
                                          t.checks[k].name + "\""};
                 de.column = t.checks[k].column;
+                de.row = e.affected + 1;
                 e.fail(std::move(de));
             }
             else if (!t.checks[k].view.empty())
@@ -1941,7 +1984,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
     arena row_values;
     batch one;
     evaluator rcev, cwhere;
-    std::vector<evaluator> cexist;
+    std::vector<evaluator> cexist, ouev;
     change_state cs;
     batch out;
     const auto fresh = [&] {
@@ -2243,6 +2286,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                     if (n.on_conflict)
                         cs.touched.insert(nr.key);
                     ++e.affected;
+                    ++e.changed;
                     if (!n.returning.empty())
                         result.copy_from(t, nr);
                     gave = true;
@@ -2321,13 +2365,18 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                             SQL_FAIL();
                         if (keep)
                         {
+                            // MySQL leaves a row its ON DUPLICATE KEY UPDATE does not change as it was, and counts 0.
+                            const bool changed = (!e.p->mysql && t.on_update.empty()) || row_changed(t, old, nw);
+                            if (changed)
+                                SQL_TRY_EVAL(on_update_row(t, n.on_conflict->set, nw, e, ouev));
                             SQL_TRY_EVAL(check_row(t, nw, e, cs.cev, 2));
                             nw.key = hidden ? old.key : table_key_of(t, nw);
-                            if (!co_await write_change(e, t, &old, &nw, cs, false))
+                            if ((changed || !e.p->mysql) && !co_await write_change(e, t, &old, &nw, cs, false))
                                 SQL_FAIL();
                             if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_update, &nw, &old))
                                 SQL_FAIL();
                             ++e.affected;
+                            e.changed += changed ? 2 : 0;
                             if (!n.returning.empty())
                                 result.copy_from(t, nw);
                             gave = true;
@@ -2420,11 +2469,18 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         if (!keep)
                             continue;
                     }
+                    // MySQL writes and counts only a row the UPDATE changed.
+                    const bool changed = (!e.p->mysql && t.on_update.empty()) || row_changed(t, old, nw);
+                    if (changed)
+                    {
+                        SQL_TRY_EVAL(on_update_row(t, n.set, nw, e, ouev));
+                        ++e.changed;
+                    }
                     SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
                     nw.key = hidden ? old.key : table_key_of(t, nw);
                     if (nw.key != old.key)
                         cs.touched.insert(nw.key);
-                    if (!co_await write_change(e, t, &old, &nw, cs, false))
+                    if ((changed || !e.p->mysql) && !co_await write_change(e, t, &old, &nw, cs, false))
                         SQL_FAIL();
                     if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_update, &nw, &old))
                         SQL_FAIL();
@@ -2447,6 +2503,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         SQL_FAIL();
                     if (!n.returning.empty())
                         result.copy_from(t, old);
+                    ++e.changed;
                 }
                 ++e.affected;
                 gave = true;

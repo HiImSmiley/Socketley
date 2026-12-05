@@ -498,10 +498,12 @@ bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
     if (c.args.size() != 2 || (c.op != "~" && c.op != "~~") || c.args[1]->k != bound::kind::constant)
         return false;
     const auto& pat = static_cast<const bound::constant&>(*c.args[1]);
-    if (pat.null || !text_family(pat.type.oid))
+    if (pat.null || !(text_family(pat.type.oid) || ci_text(pat.type.oid)))
         return false;
     const bound::expr* col = &under_relabel(*c.args[0]);
-    if (col->k != bound::kind::column || !text_family(col->type.oid))
+    // A column without case (citext, MySQL's _ci) keeps its keys folded: its LIKE's prefix folded bounds them too.
+    const bool ci = ci_text(col->type.oid);
+    if (col->k != bound::kind::column || !(text_family(col->type.oid) || (ci && c.op == "~~")))
         return false;
     const auto& cc = static_cast<const bound::column&>(*col);
     if (cc.levels_up != 0 || cc.rte != rte)
@@ -509,6 +511,12 @@ bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
     out.prefix.clear();
     if (c.op == "~~" ? !like_prefix(pat.text, out.prefix) : !regex_prefix(pat.text, out.prefix))
         return false;
+    if (ci)
+    {
+        std::string folded;
+        const std::string_view k = ci_key(col->type.oid, out.prefix, folded);
+        out.prefix.assign(k);
+    }
     if (out.prefix.empty())
         return false;
     if (c.op == "~")
@@ -961,6 +969,8 @@ private:
     const query* m_dml{nullptr};                               // the INSERT whose DEFAULTs VALUES fills
     std::vector<bound::expr_ptr> m_defaults;                   // its columns' defaults, per table column
     std::map<oid, std::shared_ptr<target_table>> m_fk_targets;   // the foreign key actions' tables, once each
+    // MySQL's foreign_key_checks = 0: no foreign key is checked and none acts.
+    bool fk_off() const { return m_o.bind && !m_o.bind->fk_checks; }
     std::vector<bound::expr_ptr> m_kept;                       // an earlier INSERT's defaults, alive with its plan
     int m_rowid_rte{-1};                                       // the change's target without a primary key
     column_reads m_reads;
@@ -4315,6 +4325,17 @@ bool planner::generated_targets(const relation_desc& r, target_table& t)
             return false;
         t.generated.emplace_back(static_cast<uint16_t>(i), std::move(p));
     }
+    for (size_t i = 0; i < r.columns.size(); ++i)
+    {
+        const column_desc& c = r.columns[i];
+        if (!c.on_update_sql || c.dropped)
+            continue;
+        bound::expr_ptr e;
+        program p;
+        if (!bind_text(*c.on_update_sql, r, c.type, e) || !compile(*e, row, p))
+            return false;
+        t.on_update.emplace_back(static_cast<uint16_t>(i), std::move(p));
+    }
     return true;
 }
 
@@ -4346,7 +4367,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     }
     for (const constraint_desc& c : r.constraints)
     {
-        if (c.k != constraint_desc::kind::foreign || !c.enforced || !cat || r.triggers_disabled)
+        if (c.k != constraint_desc::kind::foreign || !c.enforced || !cat || r.triggers_disabled || fk_off())
             continue;
         const relation_desc* ref = cat->relation(c.ref_relation);
         if (!ref)
@@ -4384,7 +4405,8 @@ bool planner::make_target(const relation_desc& r, target_table& t)
     for (const relation_desc* child : cat->referencing(r.id))
         for (const constraint_desc& c : child->constraints)
         {
-            if (c.k != constraint_desc::kind::foreign || !c.enforced || c.ref_relation != r.id || r.triggers_disabled)
+            if (c.k != constraint_desc::kind::foreign || !c.enforced || c.ref_relation != r.id || r.triggers_disabled ||
+                fk_off())
                 continue;
             target_table::referencing rf;
             rf.name = c.name;
@@ -5874,6 +5896,7 @@ bool target_of(const relation_desc& r, const plan_options& o, target_table& out,
 bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err)
 {
     out = plan{};
+    out.mysql = o.bind && o.bind->mysql;
     detail::planner p(o, err, out);
     const detail::planner::noting noted(p);
     const detail::layout none;

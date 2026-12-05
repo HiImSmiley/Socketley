@@ -939,15 +939,24 @@ template <int W>   // 0 current_date, 1 localtime, 2 localtimestamp, 3 current_t
 ROW_FN(sql_value_fn)
 {
     UNUSED_ROW;
-    const int64_t now = cx.xact_ts;
+    const int64_t now = cx.mysql ? cx.statement_ts : cx.xact_ts;
     const int32_t p = a.empty() ? -1 : a[0].i32;
     if (p < 0 && !a.empty())
     {
         e = err("22023", "TIMESTAMP(" + std::to_string(p) + ") precision must not be negative");
         return false;
     }
+    // MySQL cuts the fraction where Postgres rounds it.
+    const auto prec = [&cx](int64_t us, int32_t q) {
+        if (!cx.mysql || q < 0 || q >= 6)
+            return dt::round_precision(us, q);
+        int64_t unit = 1;
+        for (int32_t i = q; i < 6; ++i)
+            unit *= 10;
+        return us - (us % unit + unit) % unit;
+    };
     if (W == 3)
-        return o.i64 = dt::round_precision(now, std::min(p, 6)), true;
+        return o.i64 = prec(now, std::min(p, 6)), true;
     const int64_t local = now + static_cast<int64_t>(dt::utc_offset(session_zone(cx), fdiv(now, dt::usecs_per_sec) +
                                                                                       10957LL * 86400)) *
                                     dt::usecs_per_sec;
@@ -955,9 +964,30 @@ ROW_FN(sql_value_fn)
     if (W == 0)
         o.i32 = static_cast<int32_t>(day);
     else if (W == 1)
-        o.i64 = dt::round_precision(local - day * dt::usecs_per_day, std::min(p, 6)) % dt::usecs_per_day;
+        o.i64 = prec(local - day * dt::usecs_per_day, std::min(p, 6)) % dt::usecs_per_day;
     else
-        o.i64 = dt::round_precision(local, std::min(p, 6));
+        o.i64 = prec(local, std::min(p, 6));
+    return true;
+}
+
+// MySQL's TIMESTAMPDIFF(MONTH, a, b): the whole months from a to b, one less where b's day and time fall before a's.
+ROW_FN(my_months_fn)
+{
+    UNUSED_ROW;
+    const auto split = [](int64_t us, dt::ymd& d, int64_t& time) {
+        const int64_t day = fdiv(us, dt::usecs_per_day);
+        d = dt::ymd_of(day);
+        time = us - day * dt::usecs_per_day;
+    };
+    dt::ymd x{}, y{};
+    int64_t tx = 0, ty = 0;
+    const bool neg = a[1].i64 < a[0].i64;
+    split(neg ? a[1].i64 : a[0].i64, x, tx);
+    split(neg ? a[0].i64 : a[1].i64, y, ty);
+    int64_t m = (y.y - x.y) * 12 + (y.m - x.m);
+    if (y.d < x.d || (y.d == x.d && ty < tx))
+        --m;
+    o.i64 = neg ? -m : m;
     return true;
 }
 
@@ -1069,6 +1099,7 @@ void register_time(registry& g)
     add_fn(g, "localtime", {int4}, time, sql_value_fn<1>, true, volatility::stable);
     add_fn(g, "localtimestamp", {}, timestamp, sql_value_fn<2>, true, volatility::stable);
     add_fn(g, "localtimestamp", {int4}, timestamp, sql_value_fn<2>, true, volatility::stable);
+    add_fn(g, "socketley_my_months", {timestamp, timestamp}, int8, my_months_fn);
     add_fn(g, "current_timestamp", {int4}, timestamptz, sql_value_fn<3>, true, volatility::stable);
     add_fn(g, "make_timestamptz", {int4, int4, int4, int4, int4, float8}, timestamptz, make_timestamp_fn<true>, true,
            volatility::stable);

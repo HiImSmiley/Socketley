@@ -2198,4 +2198,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     return true;
 }
 
+std::string constraint_definition(const catalog_view& cat, const relation_desc& r, const constraint_desc& c)
+{
+    return constraint_def(cat, r, c, {});
+}
+
 }   // namespace socketley::sql::db

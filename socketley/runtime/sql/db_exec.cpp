@@ -292,6 +292,11 @@ std::vector<trigger_event> statement_run::take_events()
     return std::exchange(m->e.events, {});
 }
 
+uint64_t statement_run::changed() const
+{
+    return m->e.changed;
+}
+
 void statement_run::copy_fail(std::string message)
 {
     m->e.copy.failed = true;

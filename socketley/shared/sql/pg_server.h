@@ -32,6 +32,7 @@ struct sql_error
     std::string context{};  // the W field: where it happened ("COPY t, line 3")
     bool warning{false};    // a notice sent as WARNING, not NOTICE
     std::string column{};   // the column a value failed in, for MySQL's message; never on Postgres' wire
+    uint64_t row{0};        // and the statement's row, 1-based
 };
 
 // A result column.

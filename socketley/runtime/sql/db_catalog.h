@@ -66,6 +66,7 @@ struct column_desc
     std::optional<std::string> missing_text;
     oid domain{0};                          // the domain the column was declared with; `type` is its base type
     char compression{0};                    // pg_attribute.attcompression: 'p', 'l', or 0 for the setting's
+    std::optional<std::string> on_update_sql;   // MySQL's ON UPDATE CURRENT_TIMESTAMP: set when an UPDATE changes the row
 };
 
 struct relation_desc;
