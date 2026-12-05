@@ -258,6 +258,14 @@ struct gin_scan_node final : node
     };
     std::vector<condition> conds;
     std::vector<uint16_t> arm_end;   // where each arm's conditions end in `conds`; empty for one arm
+    // A BitmapOr's arm read from a B-tree's range instead of by conditions: an index's entries or the table's keys.
+    struct tree_read
+    {
+        tree_id tree{0};
+        bool index{false};
+        key_range range;
+    };
+    std::vector<std::optional<tree_read>> arm_trees;   // per arm; none for an arm of conditions
     std::vector<type_ref> table_columns;
     std::shared_ptr<const missing_values> missing;
     std::vector<uint16_t> columns;

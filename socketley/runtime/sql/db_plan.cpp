@@ -255,7 +255,9 @@ struct key_pred
     const bound::expr* value{nullptr};
 };
 
-bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out)
+// `exprs` are the expressions index parts are over, already at `rte`: one on a side is the column `first + its place`.
+bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out, std::span<const bound::expr_ptr> exprs = {},
+                 uint16_t first = 0)
 {
     if (e.k != bound::kind::call)
         return false;
@@ -266,10 +268,19 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out)
     {
         const bound::expr& col = *c.args[side];
         const bound::expr& other = *c.args[1 - side];
-        if (col.k != bound::kind::column)
-            continue;
-        const auto& cc = static_cast<const bound::column&>(col);
-        if (cc.levels_up != 0 || cc.rte != rte)
+        uint16_t attno = 0;
+        if (col.k == bound::kind::column)
+        {
+            const auto& cc = static_cast<const bound::column&>(col);
+            if (cc.levels_up != 0 || cc.rte != rte)
+                continue;
+            attno = cc.attno;
+        }
+        else
+            for (size_t j = 0; j < exprs.size() && !attno; ++j)
+                if (exprs[j] && same(col, *exprs[j]))
+                    attno = static_cast<uint16_t>(first + j);
+        if (!attno)
             continue;
         std::set<uint16_t> used;
         bool opaque = false;
@@ -279,7 +290,7 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out)
         // The value's key must order as the column's: the same type, or two integers (db_keys writes them alike).
         if (other.type.oid != col.type.oid && !(integer_family(other.type.oid) && integer_family(col.type.oid)))
             continue;
-        out.attno = cc.attno;
+        out.attno = attno;
         out.value = &other;
         out.op = c.op;
         if (side == 1)
@@ -299,6 +310,12 @@ struct gin_cond
     const bound::expr* value{nullptr};
     type_oid type{0};
 };
+
+// An index with a part over an expression rather than a column.
+bool expression_index(const index_desc& x)
+{
+    return std::any_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; });
+}
 
 // An index expression bound alone, its columns moved to the query's range entry `rte`; the tree is its own.
 void move_to_rte(const bound::expr& e, uint16_t rte)
@@ -1530,12 +1547,50 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         rtes_of(v, used, opaque);
         return std::all_of(used.begin(), used.end(), [&](uint16_t u) { return outer_has(outer, u); });
     };
+    // The tree indexes a read may take, each expression part's bound once (shared by equal ones) and named by a
+    // column number past the table's.
+    const auto tree_index = [&](const index_desc& x) {
+        return !x.primary && x.valid && !x.where_sql && x.method != "gin";
+    };
+    const auto first_expr = static_cast<uint16_t>(r.columns.size() + 1);
+    std::vector<bound::expr_ptr> key_exprs;
+    std::map<const index_desc*, std::vector<int16_t>> expr_keys;
+    if (m_o.enable_indexscan)
+        for (const index_desc& x : r.indexes)
+            if (tree_index(x) && expression_index(x))
+            {
+                std::vector<int16_t> key = x.columns;
+                for (size_t k = 0; k < key.size() && !key.empty(); ++k)
+                {
+                    if (key[k] != 0)
+                        continue;
+                    bound::expr_ptr b;
+                    if (k >= x.exprs.size() || !bind_text(x.exprs[k], r, std::nullopt, b))
+                    {
+                        key.clear();
+                        break;
+                    }
+                    move_to_rte(*b, rte);
+                    size_t j = 0;
+                    while (j < key_exprs.size() && !same(*key_exprs[j], *b))
+                        ++j;
+                    if (j == key_exprs.size())
+                        key_exprs.push_back(std::move(b));
+                    key[k] = static_cast<int16_t>(first_expr + j);
+                }
+                if (!key.empty())
+                    expr_keys.emplace(&x, std::move(key));
+            }
+    // A column's type, or an index expression's.
+    const auto key_type = [&](uint16_t a) {
+        return a < first_expr ? r.columns[a - 1u].type : key_exprs[a - first_expr]->type;
+    };
     std::vector<key_pred> kp;
     std::vector<list_pred> lp;
     for (size_t i = 0; i < preds.size(); ++i)
     {
         key_pred p;
-        if (as_key_pred(*preds[i], rte, p))
+        if (as_key_pred(*preds[i], rte, p, key_exprs, first_expr))
         {
             if (!at_open(*p.value))
                 continue;
@@ -1589,12 +1644,11 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     }
     if (m_o.enable_indexscan)
         for (const index_desc& x : r.indexes)
-            if (!x.primary && x.valid && !x.where_sql && x.method != "gin" &&
-                std::none_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; }))
+            if (tree_index(x) && (!expression_index(x) || expr_keys.count(&x)))
             {
                 path p;
                 p.idx = &x;
-                p.key = x.columns;
+                p.key = expression_index(x) ? expr_keys[&x] : x.columns;
                 p.desc = x.desc;
                 paths.push_back(std::move(p));
             }
@@ -1651,7 +1705,9 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         {
             // ANALYZE's figures: a constant's own share, a parameter's or a list's the column's average.
             for (const part& x : p.eqs)
-                if (x.eq)
+                if (x.eq && x.eq->attno >= first_expr)
+                    p.rows *= eq_selectivity;   // an expression has no figures: ANALYZE gathers the columns'
+                else if (x.eq)
                     p.rows *= eq_share(*st, static_cast<uint16_t>(x.eq->attno - 1), r.columns[x.eq->attno - 1u].type,
                                        constant_text(*x.eq->value), m_o.time_zone);
                 else
@@ -1665,7 +1721,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             {
                 const key_pred* any = p.lo ? p.lo : p.hi;
                 const auto text = [](const key_pred* k) { return k ? constant_text(*k->value) : std::nullopt; };
-                const bool known = (!p.lo || text(p.lo)) && (!p.hi || text(p.hi));
+                const bool known = (!p.lo || text(p.lo)) && (!p.hi || text(p.hi)) && any->attno < first_expr;
                 p.rows *= known ? range_share(*st, static_cast<uint16_t>(any->attno - 1), r.columns[any->attno - 1u].type,
                                               text(p.lo), p.lo && p.lo->op == ">=", text(p.hi), p.hi && p.hi->op == "<=",
                                               m_o.time_zone)
@@ -1700,6 +1756,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         std::vector<gin_cond> conds;
         std::vector<const bound::expr*> exprs;   // what EXPLAIN shows as its Index Cond
         double rows{0};
+        node_ptr tree;                            // a BitmapOr's arm read from a B-tree: the read planned for it
     };
     std::vector<gin_arm> gin_cands;
     struct gin_index
@@ -1742,7 +1799,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         }
     // The conditions of `es` one index serves, all of them or (`whole`) none.
     const auto arm_of = [&](const gin_index& gi, const std::vector<const bound::expr*>& es, bool whole, gin_arm& arm) {
-        arm = gin_arm{gi.idx, {}, {}, total};
+        arm = gin_arm{gi.idx, {}, {}, total, nullptr};
         for (size_t i = 0; i < es.size(); ++i)
         {
             gin_cond g;
@@ -1779,7 +1836,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     for (gin_arm& a : gin_cands)
     {
         // Only conditions no index before it serves: a second index over the same column narrows nothing more.
-        gin_arm fresh{a.idx, {}, {}, total};
+        gin_arm fresh{a.idx, {}, {}, total, nullptr};
         for (size_t c = 0; c < a.conds.size(); ++c)
             if (!covered.count(a.conds[c].pred))
             {
@@ -1803,7 +1860,15 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     size_t or_pred = 0;
     std::vector<gin_arm> or_arms;
     double or_rows = total;
-    for (size_t i = 0; i < preds.size() && !gin_indexes.empty(); ++i)
+    // A branch whose every condition is one a tree key takes: the read the planner takes for that branch alone.
+    const auto keyed = [&](const std::vector<const bound::expr*>& es) {
+        return m_o.enable_indexscan && std::all_of(es.begin(), es.end(), [&](const bound::expr* x) {
+            key_pred k;
+            list_pred l;
+            return as_key_pred(*x, rte, k, key_exprs, first_expr) || as_list_pred(*x, rte, l);
+        });
+    };
+    for (size_t i = 0; i < preds.size(); ++i)
     {
         if (preds[i]->k != bound::kind::or_)
             continue;
@@ -1817,6 +1882,30 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             for (const gin_index& gi : gin_indexes)
                 if (gin_arm arm; arm_of(gi, es, true, arm) && (!best_arm.idx || arm.rows < best_arm.rows))
                     best_arm = std::move(arm);
+            if (rel_plan sub; keyed(es))
+            {
+                if (!relation_access(q, rte, es, outer, sub))
+                    return false;
+                const index_desc* by = nullptr;
+                if (sub.n->kind == node_kind::index_scan)
+                {
+                    for (const index_desc& x : r.indexes)
+                        if (x.tree == static_cast<const index_scan_node&>(*sub.n).index)
+                            by = &x;
+                }
+                else if (sub.n->kind == node_kind::scan)
+                {
+                    const key_range& kr = static_cast<const scan_node&>(*sub.n).range;
+                    by = kr.lower || kr.upper ? pk : nullptr;
+                }
+                if (by && (!best_arm.idx || sub.n->rows < best_arm.rows))
+                {
+                    best_arm = gin_arm{};
+                    best_arm.idx = by;
+                    best_arm.rows = sub.n->rows;
+                    best_arm.tree = std::move(sub.n);
+                }
+            }
             if (!best_arm.idx)
             {
                 arms.clear();
@@ -1900,7 +1989,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             kb.columns.push_back(std::move(pr));
             kb.inclusive = last->op == ">=" || last->op == "<=";
             // A range on a column that can be NULL is tested again: NULLs sort after every value.
-            if (r.columns[static_cast<size_t>(last->attno - 1)].not_null || (!best->idx && pk))
+            if ((last->attno < first_expr && r.columns[static_cast<size_t>(last->attno - 1)].not_null) ||
+                (!best->idx && pk))
                 used.insert(last->pred);
         }
         into = std::move(kb);
@@ -1919,7 +2009,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     for (size_t k = 0; k < best->eqs.size() && ordered_from == best->eqs.size(); ++k)
         if (best->eqs[k].list)
             ordered_from = k;
-    for (size_t k = ordered_from; k < best->key.size() && !by_gin; ++k)
+    for (size_t k = ordered_from; k < best->key.size() && !by_gin && best->key[k] < first_expr; ++k)
         out.order.emplace_back(rte, static_cast<uint16_t>(best->key[k]), best->desc[k]);
     std::vector<const bound::expr*> rest, key_conds;
     for (size_t i = 0; i < preds.size(); ++i)
@@ -1984,7 +2074,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         auto s = make<gin_scan_node>();
         s->table = r.tree;
         std::vector<std::unique_ptr<node>> index_nodes;
-        for (const gin_arm& a : gin_arms)
+        for (gin_arm& a : gin_arms)
         {
             for (const gin_cond& g : a.conds)
             {
@@ -2004,6 +2094,22 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             ix->label = " on " + a.idx->name;
             ix->rows = a.rows;
             filter_detail(*ix, "Index Cond", a.exprs, q);
+            if (gin_or)
+            {
+                std::optional<gin_scan_node::tree_read> tr;
+                if (a.tree)
+                {
+                    tr.emplace();
+                    tr->tree = a.idx->primary ? r.tree : a.idx->tree;
+                    tr->index = !a.idx->primary;
+                    tr->range = a.idx->primary ? std::move(static_cast<scan_node&>(*a.tree).range)
+                                               : std::move(static_cast<index_scan_node&>(*a.tree).range);
+                    for (std::string& d : a.tree->details)
+                        if (d.starts_with("Index Cond"))
+                            ix->details.push_back(std::move(d));
+                }
+                s->arm_trees.push_back(std::move(tr));
+            }
             index_nodes.push_back(std::move(ix));
         }
         s->table_columns = table_columns;
@@ -2047,8 +2153,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         auto s = make<index_scan_node>();
         s->index = best->idx->tree;
         s->table = r.tree;
-        for (const int16_t a : best->idx->columns)
-            s->index_columns.push_back(r.columns[static_cast<size_t>(a - 1)].type);
+        for (const int16_t a : best->key)
+            s->index_columns.push_back(key_type(static_cast<uint16_t>(a)));
         if (pk)
             for (const int16_t a : pk->columns)
                 s->index_columns.push_back(r.columns[static_cast<size_t>(a - 1)].type);
@@ -3762,11 +3868,6 @@ void table_shape(const relation_desc& r, target_table& t)
         }
 }
 
-
-bool expression_index(const index_desc& x)
-{
-    return std::any_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; });
-}
 
 target_table::index index_shape(const index_desc& x)
 {

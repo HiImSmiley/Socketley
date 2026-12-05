@@ -18,6 +18,10 @@
 #     a list's repeats or NULLs giving a row twice or a row for NULL, a reverse ORDER BY over it sorting again
 #   * EXPLAIN without the Hash node Postgres shows over a hash join's inner side (tools draw the plan from it)
 #   * any of them answering other rows than Postgres (the plan is wrong, not just slow)
+#   * a condition on an index's expression (lower(email) = $1, v % 1000 BETWEEN ..) read by a scan of the whole table,
+#     or the index read answering other rows than Postgres: a NULL, another case, a range, a join or a changed row
+#   * an OR whose every branch an index or the primary key serves (id = 42 OR g1m = 777) read by a scan of the whole
+#     table where Postgres' BitmapOr reads the branches' ranges, or a row both branches find given twice
 #   * ANALYZE counting only committed rows: the schema's own query string analyzed 0 rows, and W7 planned as without
 #     statistics until autovacuum's turn; pg_stats missing, or showing a table's values to a role without SELECT
 set -uo pipefail
@@ -219,6 +223,67 @@ plan w7_join3_indexed "${Q[w7_join3]}" 'Index Scan using w7_o_cust' 'Index Scan 
 for k in w7_join2 w7_join3 w7_join2_point; do
     same_rows "${k}_indexed" "${Q[$k]}"
 done
+
+# An index over an expression serves a condition on that expression, as an ORM's lower(email) = $1 needs.
+EXPR=$(cat <<'SQL'
+CREATE TABLE users (id int PRIMARY KEY, email text, day date);
+INSERT INTO users SELECT g, CASE WHEN g % 97 = 0 THEN NULL ELSE 'User' || g || '@Example.COM' END,
+  date '2026-01-01' + g % 300 FROM generate_series(1, 30000) g;
+CREATE INDEX users_lower_email ON users (lower(email));
+CREATE INDEX users_day_lower ON users (day, lower(email));
+CREATE INDEX w8_v_mod ON w8 ((v % 1000));
+ANALYZE users; ANALYZE w8;
+SQL
+)
+out=$(run "$P" -c "$EXPR"); [ -z "$out" ] || echo "    sql: $out" | head -3
+out=$(run "$PGP" -c "$EXPR"); [ -z "$out" ] || echo "    postgres: $out" | head -3
+Q[expr_eq]="SELECT id, email FROM users WHERE lower(email) = 'user4242@example.com'"
+Q[expr_eq_left]="SELECT id FROM users WHERE 'user77@example.com' = lower(email)"
+Q[expr_eq_none]="SELECT id FROM users WHERE lower(email) = 'User4242@Example.COM'"
+Q[expr_eq_null]="SELECT id FROM users WHERE lower(email) = NULL"
+Q[expr_two_parts]="SELECT id FROM users WHERE day = date '2026-03-01' AND lower(email) = 'user59@example.com'"
+Q[expr_range]="SELECT id, v FROM w8 WHERE v % 1000 BETWEEN 5 AND 7"
+Q[expr_range_open]="SELECT id FROM w8 WHERE v % 1000 > 997"
+Q[expr_param]="PREPARE e(text) AS SELECT id FROM users WHERE lower(email) = \$1; EXECUTE e('user99@example.com'); EXECUTE e(NULL)"
+Q[expr_join]="SELECT u.id FROM (VALUES ('user5@example.com'), ('user6@example.com'), ('nobody')) v(e) JOIN users u ON lower(u.email) = v.e"
+plan expr_eq "${Q[expr_eq]}" 'Index Scan using users_lower_email' 'Index Cond: \(lower\(email\) = ' '!Seq Scan'
+plan expr_eq_left "${Q[expr_eq_left]}" 'Index Scan using users_lower_email' '!Seq Scan'
+plan expr_two_parts "${Q[expr_two_parts]}" 'Index Scan using users_day_lower' '!Filter'
+plan expr_range "${Q[expr_range]}" 'Index Scan using w8_v_mod' '!Seq Scan'
+plan expr_join "${Q[expr_join]}" 'Nested Loop' 'Index Scan using users_lower_email' '!Seq Scan on users'
+plan expr_other "SELECT id FROM users WHERE upper(email) = 'USER1@EXAMPLE.COM'" 'Seq Scan on users'
+for k in expr_eq expr_eq_left expr_eq_none expr_eq_null expr_two_parts expr_range expr_range_open expr_param expr_join; do
+    same_rows "$k" "${Q[$k]}"
+done
+# A changed row moves in the expression's index: the old value finds nothing, the new one finds it.
+run "$P" -c "UPDATE users SET email = 'Moved@Example.COM' WHERE id = 4242" >/dev/null
+run "$PGP" -c "UPDATE users SET email = 'Moved@Example.COM' WHERE id = 4242" >/dev/null
+same_rows expr_after_update "SELECT id FROM users WHERE lower(email) IN ('user4242@example.com') UNION ALL SELECT id FROM users WHERE lower(email) = 'moved@example.com'"
+
+# An OR whose every branch a tree key serves: a BitmapOr of the branches' index and key ranges, as Postgres reads it.
+run "$P" -c "CREATE INDEX w8_g1m ON w8 (g1m)" >/dev/null
+run "$PGP" -c "CREATE INDEX w8_g1m ON w8 (g1m)" -c "ANALYZE w8" >/dev/null
+Q[or_pk_index]="SELECT id, g1m FROM w8 WHERE id = 42 OR g1m = 777"
+Q[or_ranges]="SELECT id FROM w8 WHERE id < 5 OR g1m BETWEEN 10 AND 11"
+Q[or_and_branch]="SELECT id, v FROM w8 WHERE (g1m = 5 AND v > 0) OR id = 9 OR id = 199999"
+Q[or_expr]="SELECT id FROM users WHERE lower(email) = 'user5@example.com' OR id < 3"
+Q[or_null]="SELECT id FROM w8 WHERE id = NULL OR g1m = 3"
+Q[or_same_rows]="SELECT id FROM w8 WHERE id BETWEEN 100 AND 110 OR g1m BETWEEN 105 AND 107"
+Q[or_param]="PREPARE o(int, int) AS SELECT id FROM w8 WHERE id = \$1 OR g1m = \$2; EXECUTE o(7, 8); EXECUTE o(NULL, 9); EXECUTE o(10, NULL)"
+Q[or_join]="SELECT v.x, w8.id FROM (VALUES (1), (2), (99999)) v(x) JOIN w8 ON w8.id = v.x OR w8.g1m = v.x"
+Q[or_unserved]="SELECT id FROM w8 WHERE id = 5 OR v = 7"
+plan or_pk_index "${Q[or_pk_index]}" 'Bitmap Heap Scan on w8' 'BitmapOr' 'Bitmap Index Scan on w8_pkey' 'Bitmap Index Scan on w8_g1m' 'Index Cond: \(g1m = 777\)' '!Seq Scan'
+plan or_ranges "${Q[or_ranges]}" 'BitmapOr' 'Index Cond: \(id < 5\)' 'Bitmap Index Scan on w8_g1m' '!Seq Scan'
+plan or_and_branch "${Q[or_and_branch]}" 'BitmapOr' 'Bitmap Index Scan on w8_g1m' '!Seq Scan'
+plan or_expr "${Q[or_expr]}" 'BitmapOr' 'Bitmap Index Scan on users_lower_email' 'Bitmap Index Scan on users_pkey' '!Seq Scan'
+plan or_unserved "${Q[or_unserved]}" 'Seq Scan on w8' '!BitmapOr'
+for k in or_pk_index or_ranges or_and_branch or_expr or_null or_same_rows or_param or_join or_unserved; do
+    same_rows "$k" "${Q[$k]}"
+done
+# EXPLAIN ANALYZE counts each arm's keys and the rows the heap scan gave.
+e=$(run "$P" -At -c "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) ${Q[or_pk_index]}")
+ok "$(echo "$e" | grep -oE '((Heap|Index) Scan on [a-z0-9_]+|BitmapOr) \(actual rows=[0-9.]+' | sed 's/ (actual rows=/=/' | paste -sd' ' -)" \
+   "Heap Scan on w8=3.00 BitmapOr=0.00 Index Scan on w8_pkey=1.00 Index Scan on w8_g1m=2.00" "or_analyze: each arm's rows counted, the bitmap's none, as Postgres"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"

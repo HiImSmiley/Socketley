@@ -601,6 +601,7 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
     batch out;
+    std::vector<range_check> probes;
     for (;;)
     {
         // The table keys found, `all` while no condition narrowed the rows, `none` once one left none.
@@ -617,6 +618,48 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
             std::vector<std::vector<std::string>> unions;
             std::vector<std::string> found_keys;
             bool arm_all = true, arm_none = false;
+            const bool by_tree = a < n.arm_trees.size() && n.arm_trees[a];
+            if (by_tree)
+            {
+                // The range's table keys, sorted: an index gives them in its own order.
+                const gin_scan_node::tree_read& tr = *n.arm_trees[a];
+                arm_all = false;
+                SQL_TRY_EVAL(open_ranges(tr.range, outer, e, kev, probes));
+                for (const range_check& rc : probes)
+                {
+                    auto cur = e.t->scan(tr.tree, start_key(rc, false), false, start_key(rc, true), true);
+                    for (;;)
+                    {
+                        std::string_view k, row;
+                        const step st = cur->next(k, row);
+                        if (st == step::wait)
+                        {
+                            co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                            continue;
+                        }
+                        if (st == step::error)
+                        {
+                            e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"}
+                                                                      : e.t->read_error());
+                            SQL_FAIL();
+                        }
+                        if (st == step::end || rc.above(k))
+                            break;
+                        if (rc.below(k))
+                            continue;
+                        std::string_view table_key = k, values;
+                        if (tr.index && !read_entry(row, table_key, values))
+                        {
+                            e.fail("XX001", "an index entry that does not decode");
+                            SQL_FAIL();
+                        }
+                        found_keys.emplace_back(table_key);
+                    }
+                }
+                std::sort(found_keys.begin(), found_keys.end());
+                found_keys.erase(std::unique(found_keys.begin(), found_keys.end()), found_keys.end());
+                arm_none = found_keys.empty();
+            }
             for (size_t ci = from; ci < to; ++ci)
             {
                 const gin_scan_node::condition& c = n.conds[ci];
@@ -688,7 +731,7 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
             from = to;
             std::sort(required.begin(), required.end());
             required.erase(std::unique(required.begin(), required.end()), required.end());
-            if (!arm_none && !arm_all)
+            if (!by_tree && !arm_none && !arm_all)
             {
                 // A leapfrog join of the required items and the unions: each source moves to the least key all may
                 // still hold, a tree item by a few steps and then by a cursor opened at that key, so a frequent item
@@ -804,7 +847,8 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
         {
             node& ix = *n.children[0];
             ++ix.loops;
-            ix.actual_rows += none ? 0 : all ? 0 : keys.size();
+            // A BitmapAnd or BitmapOr gives a bitmap, not rows: Postgres counts it 0.
+            ix.actual_rows += none || all || !ix.children.empty() ? 0 : keys.size();
             // A BitmapAnd's indexes are read together, each counted with what they found together.
             for (size_t c = 0; c < ix.children.size(); ++c)
             {
