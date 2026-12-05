@@ -21,6 +21,7 @@
 #   * that apply running ahead of a slower disk: 25k dirty pages over a bound of 8k when the UPDATE answered (the
 #     laptop's 411 MB), and the heap frames evicted after it never given back (434 MB, 149 MB after a malloc_trim)
 #   * a write set past --max-tx-bytes refused instead of moved to pages, or kept by the heap after its commit
+#   * a session refused counted only as missing rows: on a full /tmp its psql could not even write the error
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -137,8 +138,15 @@ for c in $(seq 16); do
         "host=127.0.0.1 port=$((P + 2)) user=app dbname=postgres sslmode=disable" -f "$T/churn$c.sql" > "$T/churn$c.out" 2>&1 &
     pids+=($!)
 done
-wait "${pids[@]}"
+# A session refused (psql's exit 3, its error unwritable where the disk is full) is told apart from rows lost after
+# every session was answered.
+ended=""
+for c in $(seq 16); do
+    wait "${pids[$((c - 1))]}"; rc=$?
+    [ "$rc" = 0 ] || ended="$ended churn$c:$rc$(head -c 160 "$T/churn$c.out" 2>/dev/null | tr '\n' ' ' | sed 's/^./ &/')"
+done
 rss=$(( $(awk '/^VmRSS/{print $2}' "/proc/$CPID/status") / 1024 ))
+ok "${ended:-none}" none "each of the sixteen sessions ends without an error"
 echo "    RSS ${rss} MB after 16 sessions loaded 4.8M rows of each table at --cache 256M"
 ok "$([ "$rss" -lt $((256 + 192)) ] && echo within || echo "${rss} MB")" within \
    "sessions loading five times the cache leave the worker within the cache and 192 MB"
