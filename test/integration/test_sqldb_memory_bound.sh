@@ -96,7 +96,7 @@ ok "$(sql_psql "$P" app app-pw postgres "SELECT count(*), count(DISTINCT a) FROM
 # A load four times the cache in statements of 200k rows, each a checkpoint's worth of dirty pages: the peak stays
 # within the cache and 1 GB, the bound sqldb_P61 §4.5 sets (copies taken at the checkpoint's start reached 2 GB).
 "$BIN" create sql big -p "$((P + 1))" --users "$T/users" --dir "$T/big" --fsync never --cache 256M -s >/dev/null 2>&1 ||
-    { echo "  FAIL: the second runtime did not start"; exit 1; }
+    { echo "  FAIL: the second runtime did not start: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 sql_ready "$((P + 1))" || { echo "  FAIL: the second runtime does not answer"; exit 1; }
 BPID=$("$BIN" stats big 2>/dev/null | sed -n 's/^pid://p')
 kb() { awk -v k="$1:" '$1 == k {print $2}' "/proc/$BPID/status"; }
@@ -122,7 +122,7 @@ ok "$(sql_psql "$((P + 1))" app app-pw postgres "SELECT count(*), sum(length(c))
 # Sixteen sessions loading two tables five times the cache in batches of 1,000 rows, their key ranges interleaved as
 # go-tpc's loaders' are: the pool evicts and reads among the sessions' write sets all along.
 "$BIN" create sql churn -p "$((P + 2))" --users "$T/users" --dir "$T/churn" --fsync never --cache 256M -s >/dev/null 2>&1 ||
-    { echo "  FAIL: the third runtime did not start"; exit 1; }
+    { echo "  FAIL: the third runtime did not start: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 sql_ready "$((P + 2))" || { echo "  FAIL: the third runtime does not answer"; exit 1; }
 CPID=$("$BIN" stats churn 2>/dev/null | sed -n 's/^pid://p')
 sql_psql "$((P + 2))" app app-pw postgres "CREATE TABLE s (w int, i int, q int, d text, PRIMARY KEY (w, i))" >/dev/null
@@ -156,7 +156,7 @@ ok "$(sql_psql "$((P + 2))" app app-pw postgres "SELECT (SELECT count(*) FROM s)
 # One UPDATE of 200k rows over a table four times the cache: applied a span of keys at a time, each span's pages read
 # then changed, it ends in seconds and the pool stays near its bound.
 "$BIN" create sql wide -p "$((P + 3))" --users "$T/users" --dir "$T/wide" --fsync never --cache 64M -s >/dev/null 2>&1 ||
-    { echo "  FAIL: the fourth runtime did not start"; exit 1; }
+    { echo "  FAIL: the fourth runtime did not start: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 sql_ready "$((P + 3))" || { echo "  FAIL: the fourth runtime does not answer"; exit 1; }
 WIPID=$("$BIN" stats wide 2>/dev/null | sed -n 's/^pid://p')
 sql_psql "$((P + 3))" app app-pw postgres "CREATE TABLE w (a int PRIMARY KEY, b int, c text)" >/dev/null
@@ -184,7 +184,7 @@ ok "$(sql_psql "$((P + 3))" app app-pw postgres "SELECT count(*) FILTER (WHERE c
 # A write set past --max-tx-bytes moves to pages instead of being refused, and what it held in memory goes back to the
 # system after the commit: W9's COPY of 10M rows refused at 8 GB left the worker at 7 GB.
 "$BIN" create sql refused -p "$((P + 4))" --users "$T/users" --dir "$T/refused" --fsync never --cache 64M \
-    --max-tx-bytes 256M -s >/dev/null 2>&1 || { echo "  FAIL: the fifth runtime did not start"; exit 1; }
+    --max-tx-bytes 256M -s >/dev/null 2>&1 || { echo "  FAIL: the fifth runtime did not start: $(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 sql_ready "$((P + 4))" || { echo "  FAIL: the fifth runtime does not answer"; exit 1; }
 RPID=$("$BIN" stats refused 2>/dev/null | sed -n 's/^pid://p')
 sql_psql "$((P + 4))" app app-pw postgres "CREATE TABLE r (a int PRIMARY KEY, c text)" "INSERT INTO r VALUES (0, '')" >/dev/null

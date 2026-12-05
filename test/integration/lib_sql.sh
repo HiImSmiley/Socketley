@@ -102,8 +102,12 @@ sql_psql() {
     local port=$1 user=$2 pw=$3 db=$4; shift 4
     local a=()
     for s in "$@"; do a+=(-c "$s"); done
-    PGPASSWORD=$pw PGCONNECT_TIMEOUT=5 timeout 30 "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
-        "host=127.0.0.1 port=$port user=$user dbname=$db sslmode=disable" "${a[@]}" 2>&1
+    # A client stopped by the timeout says so: its statement rolls back, and an empty answer would read as success.
+    local rc=0
+    PGPASSWORD=$pw PGCONNECT_TIMEOUT=5 timeout "${SQL_PSQL_TIMEOUT:-30}" "$(psql_bin)" -XAtq -v ON_ERROR_STOP=1 \
+        "host=127.0.0.1 port=$port user=$user dbname=$db sslmode=disable" "${a[@]}" 2>&1 || rc=$?
+    [ "$rc" = 124 ] && echo "psql: timed out after ${SQL_PSQL_TIMEOUT:-30} s"
+    return "$rc"
 }
 
 sql_ready() {

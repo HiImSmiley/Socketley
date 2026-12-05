@@ -87,6 +87,8 @@ wait_restored "$F" "by the [0-9]+ writes after task" 1
 same "by a snapshot" "$([ "$(restored "$F" "")" -ge 1 ] && echo yes)" "yes"
 same "taking the writes after its last task, no copy of the index" \
     "$(restored "$F" "by a copy") $([ "$(taken "$F")" -ge 20 ] && echo tasks)" "0 tasks"
+# The count passes 59 once books 1-59 are in, before book 60 and the deletion after it: the deletion waited for itself.
+for _ in $(seq 1 300); do [ "$(api "${PORT[$F]}" GET /indexes/books/documents/5 -o /dev/null -w '%{http_code}')" = 404 ] && break; sleep 0.1; done
 same "the deleted document is gone there" "$(api "${PORT[$F]}" GET /indexes/books/documents/5 -o /dev/null -w '%{http_code}')" "404"
 # The settings change is the log's last write, taken after the deletion the count waited for: waited for itself.
 for _ in $(seq 1 300); do [ "$(api "${PORT[$F]}" GET /indexes/books/settings/filterable-attributes)" = '["t"]' ] && break; sleep 0.1; done
