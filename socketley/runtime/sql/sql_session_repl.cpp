@@ -243,6 +243,12 @@ void sql_session::repl_start(const pg::repl_command& c, pg::result_sink& sink)
     m_sender->start();
 }
 
+void sql_session::repl_written()
+{
+    if (m_sender)
+        m_sender->pump();
+}
+
 void sql_session::repl_end(pg::result_sink& sink, const db::db_error& e)
 {
     auto w = std::move(m_sender);

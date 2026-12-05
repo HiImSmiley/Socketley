@@ -1264,7 +1264,30 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
         }
     }
     if (feed)
-        e.t->capture(t.tree, !old ? 'c' : !nw ? 'd' : 'u', old ? encode_table_row(t, *old) : std::string(), nrow);
+    {
+        // Per publication with a row filter on the table: whether the old row (1) and the new one (2) pass it.
+        std::vector<std::pair<oid, uint8_t>> passes;
+        for (const auto& [pub, f] : t.row_filters)
+        {
+            uint8_t bits = 0;
+            evaluator fev;
+            const auto takes = [&](const table_row& r) {
+                batch b;
+                row_batch(t, r, b);
+                if (run_program(f, &b, 1, nullptr, e, fev) != eval_status::ok)
+                    return false;
+                const column& c = fev.regs[f.result];
+                return !c.null(0) && c.values[0].b;
+            };
+            if (old && takes(*old))
+                bits |= 1;
+            if (nw && takes(*nw))
+                bits |= 2;
+            passes.emplace_back(pub, bits);
+        }
+        e.t->capture(t.tree, !old ? 'c' : !nw ? 'd' : 'u', old ? encode_table_row(t, *old) : std::string(), nrow,
+                     std::move(passes));
+    }
     // The index entries that come and go with it.
     for (size_t x = 0; x < t.indexes.size(); ++x)
     {

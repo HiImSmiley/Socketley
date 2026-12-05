@@ -2195,12 +2195,6 @@ void sql_run::tick()
     {
         if (m_web && e->ready())
             e->changes().enable(name);
-        // PROTOTYPE (W1 with a slot, pgoutput-design.md): a slot's capture and log records, until slots exist.
-        if (static const bool proto = std::getenv("SKL_PROTO_SLOT") != nullptr; proto && e->ready())
-        {
-            e->changes().enable(name);
-            e->txns().set_log_feed(true);
-        }
         e->changes().tick(now_ms / 1000);
     }
     if (m_web)

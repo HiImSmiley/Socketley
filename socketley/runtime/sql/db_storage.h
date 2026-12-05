@@ -67,7 +67,20 @@ public:
         uint32_t shared_frames{0};              // frames in shared memory other shards read the pages in, 0 for none
         bool archived{false};                   // --archive: every row in the log, no load's pages instead
         replicated_log* replicated{nullptr};    // --nodes: bundles to the database's Raft group, not db::wal
+        uint64_t feed_from{0};                  // the log position the slots' feeds are read back from, 0 for none
     };
+    // A commit's feed (db::commit::feed) read back from the log at open, for the replication slots.
+    struct fed_commit
+    {
+        uint64_t ts{0}, txid{0}, wall_us{0};
+        std::string feed;
+    };
+    // The feeds after options::feed_from, in commit order; `whole` false when the log no longer reaches back to it.
+    std::vector<fed_commit> take_feeds(bool& whole) { whole = m_feeds_whole; return std::exchange(m_feeds, {}); }
+    // The commit_ts of the state the last checkpoint wrote, beside its log position (checkpoint_index()).
+    uint64_t checkpoint_ts() const { return m_ckpt_ts; }
+    // The log from `lsn` on stays for the replication slots; UINT64_MAX lets it go.
+    void keep_for_slots(uint64_t lsn) { m_wal.keep_for_slots(lsn); }
 
     disk_store();
     ~disk_store() override;
@@ -286,7 +299,9 @@ private:
     std::map<std::string, inflight, std::less<>> m_inflight;
     // Pages made since the last checkpoint and the version that made them, for the free list `control` records.
     std::unordered_map<page_no, uint64_t> m_born;
-    uint64_t m_ckpt_lsn{0};
+    uint64_t m_ckpt_lsn{0}, m_ckpt_ts{0};
+    std::vector<fed_commit> m_feeds;
+    bool m_feeds_whole{true};
     bool m_ckpt_running{false};
     uint64_t m_ckpt_version{0};   // the version the running checkpoint writes
     std::string m_broken;

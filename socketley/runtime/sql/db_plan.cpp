@@ -924,6 +924,9 @@ private:
     double estimate(const query& q, uint16_t rte) const;
     const table_stats* stats_of(const relation_desc& r) const;
     bool make_target(const relation_desc& r, target_table& out);
+    // An UPDATE or DELETE of a table a publication publishes it for needs a replica identity covering the publication's
+    // row filter and column list (Postgres' CheckCmdReplicaIdentity).
+    bool published_identity(const relation_desc& r, node_kind k);
     // The triggers of `r` a change of kind `k` (INSERT, UPDATE, DELETE, by query `q` or COPY's) fires: its BEFORE ROW
     // bodies compiled, its AFTER ROW ones' WHEN, the statement-level ones to the plan's lists.
     bool row_triggers(const relation_desc& r, const query* q, node_kind k, modify_node& m);
@@ -4349,6 +4352,74 @@ bool planner::generated_targets(const relation_desc& r, target_table& t)
     return true;
 }
 
+bool planner::published_identity(const relation_desc& r, node_kind k)
+{
+    const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
+    if (!cat || r.temporary || r.replica_identity == 'f' || (k != node_kind::update && k != node_kind::delete_))
+        return true;
+    const bool update = k == node_kind::update;
+    // The identity's columns: the primary key's (an index's identity is held to the key here too), none for NOTHING.
+    std::vector<bool> ident(r.columns.size() + 1, false);
+    bool has = false;
+    if (const index_desc* pk = r.replica_identity == 'n' || r.hidden_key ? nullptr : r.primary())
+        for (const int16_t a : pk->columns)
+            if (a > 0 && static_cast<size_t>(a) <= r.columns.size())
+                ident[static_cast<size_t>(a)] = has = true;
+    const std::string what = update ? "cannot update table \"" + r.name + "\"" : "cannot delete from table \"" + r.name + "\"";
+    const auto refuse = [&](std::string_view state, std::string message, std::string detail, std::string hint) {
+        fail(state, std::move(message));
+        m_err.detail = std::move(detail);
+        m_err.hint = std::move(hint);
+        return false;
+    };
+    layout row;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    for (const publication_desc& p : cat->publications())
+    {
+        if (!(update ? p.update : p.remove))
+            continue;
+        const publication_desc::table* in = nullptr;
+        for (const auto& pt : p.tables)
+            if (pt.relation == r.id)
+                in = &pt;
+        const bool schema = std::any_of(p.schemas.begin(), p.schemas.end(), [&](const auto& s) { return s.second == r.schema; });
+        if (!in && !schema && !p.all_tables)
+            continue;
+        if (!has)
+            return refuse("55000", what + " because it does not have a replica identity and publishes " +
+                                       (update ? "updates" : "deletes"), "",
+                          std::string("To enable ") + (update ? "updating" : "deleting from") +
+                              " the table, set REPLICA IDENTITY using ALTER TABLE.");
+        if (!in)
+            continue;
+        if (in->where)
+        {
+            std::shared_ptr<const relation_desc> rel;
+            for (const auto& sp : cat->relations())
+                if (sp.get() == &r)
+                    rel = sp;
+            bound::expr_ptr e;
+            bind_error be;
+            program f;
+            if (rel && bind_expression(*in->where, rel, *m_o.bind, type_ref{types::bool_, -1}, e, be) && compile(*e, row, f))
+            {
+                for (const instruction& ins : f.code)
+                    if (ins.op == opcode::column && (ins.b + 1 >= ident.size() || !ident[ins.b + 1]))
+                        return refuse("42P10", what,
+                                      "Column used in the publication WHERE expression is not part of the replica identity.", "");
+            }
+            else
+                m_err = {};
+        }
+        if (!in->columns.empty())
+            for (size_t a = 1; a < ident.size(); ++a)
+                if (ident[a] && std::find(in->columns.begin(), in->columns.end(), static_cast<int16_t>(a)) == in->columns.end())
+                    return refuse("42P10", what, "Column list used by the publication does not cover the replica identity.", "");
+    }
+    return true;
+}
+
 bool planner::make_target(const relation_desc& r, target_table& t)
 {
     // A row of the table as range entry 0 sees it: each column at its place.
@@ -4375,6 +4446,25 @@ bool planner::make_target(const relation_desc& r, target_table& t)
         ck.name = c->name;
         t.checks.push_back(std::move(ck));
     }
+    // A filter that no longer binds (its table changed since) filters nothing, as one Postgres could not have kept.
+    if (cat && !r.temporary)
+        for (const publication_desc& p : cat->publications())
+            for (const auto& pt : p.tables)
+                if (pt.relation == r.id && pt.where)
+                {
+                    std::shared_ptr<const relation_desc> rel;
+                    for (const auto& sp : cat->relations())
+                        if (sp.get() == &r)
+                            rel = sp;
+                    bound::expr_ptr e;
+                    bind_error be;
+                    program f;
+                    if (rel && bind_expression(*pt.where, rel, *m_o.bind, type_ref{types::bool_, -1}, e, be) &&
+                        compile(*e, row, f))
+                        t.row_filters.emplace_back(p.id, std::move(f));
+                    else
+                        m_err = {};
+                }
     for (const constraint_desc& c : r.constraints)
     {
         if (c.k != constraint_desc::kind::foreign || !c.enforced || !cat || r.triggers_disabled || fk_off())
@@ -4861,7 +4951,7 @@ bool planner::plan_dml(const query& q, node_ptr& out)
                         : q.cmd == query::command::update ? node_kind::update
                                                           : node_kind::delete_;
     auto m = make<modify_node>(k);
-    if (!make_target(r, m->table) || !row_triggers(r, &q, k, *m))
+    if (!make_target(r, m->table) || !row_triggers(r, &q, k, *m) || !published_identity(r, k))
         return false;
     m->label = " on " + r.name + (target.alias != r.name && !target.through_view ? " " + target.alias : "");
     // Row security's checks of the new row, before the table's own: the row inserted or updated, and the one an ON

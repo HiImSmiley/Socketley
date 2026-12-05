@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "db_catalog.h"
+#include "db_storage.h"
 #include "db_txn.h"
 #include "db_types.h"
 
@@ -62,16 +63,27 @@ struct logical_change
     std::shared_ptr<const logical_rel> rel;
     std::vector<std::pair<uint32_t, uint32_t>> before, after;   // per column of rel: offset and length in blob
     std::string blob;
-    size_t bytes() const { return blob.size() + 8 * (before.size() + after.size()) + sizeof(logical_change); }
+    // Per publication with a row filter on the table when it committed: 1 the old row passed it, 2 the new one.
+    std::vector<std::pair<uint32_t, uint8_t>> passes;
+    size_t bytes() const
+    {
+        return blob.size() + 8 * (before.size() + after.size() + passes.size()) + sizeof(logical_change);
+    }
 };
 
 class logical_log
 {
 public:
     explicit logical_log(db_engine& e) : m_e(e) {}
+    ~logical_log();
+    logical_log(const logical_log&) = delete;
+    logical_log& operator=(const logical_log&) = delete;
 
-    // The slots of the database's directory read back at its start.
-    void open(std::string dir);
+    // The slots of the database's directory read back at its start, their ring rebuilt from the feeds the store read
+    // from the log after floor_of(dir) (`whole` false: the log no longer reaches back that far).
+    void open(std::string dir, std::vector<disk_store::fed_commit> feeds, bool whole);
+    // The log position the slots' feeds are kept from (written beside the slots), 0 for none.
+    static uint64_t floor_of(const std::string& dir);
     const std::map<std::string, replication_slot>& slots() const { return m_slots; }
     replication_slot* slot(std::string_view name);
 
@@ -84,10 +96,21 @@ public:
     // A subscriber's standby status: every commit up to `lsn` is safe there.
     void confirm(std::string_view name, uint64_t lsn);
 
-    // A transaction committed at `ts`: kept while a slot exists, its changes as text against `view`.
-    void committed(uint64_t ts, uint64_t xid, bool whole, const std::vector<txn::captured>& cs,
-                   const std::shared_ptr<const catalog_view>& view);
+    // A transaction's changes as text against `view`, before it commits: the ring's entries and the feed its commit
+    // writes into the log, which a restart reads back without the catalog of that time.
+    struct encoded
+    {
+        std::vector<logical_change> changes;
+        std::string feed;
+        bool whole{true};
+    };
+    void encode(bool whole, const std::vector<txn::captured>& cs, const std::shared_ptr<const catalog_view>& view,
+                encoded& out);
+    // A transaction committed at `ts`, its changes kept while a slot exists (null: encoded by no one, none kept).
+    void committed(uint64_t ts, uint64_t xid, encoded* e);
     bool on() const { return !m_slots.empty(); }
+    // Whether a commit's changes are encoded: a slot exists or is being made.
+    bool wants() const { return !m_slots.empty() || !m_pending.empty(); }
     uint64_t head() const { return m_head; }
     // Every commit after it is in the ring; a stream from before it cannot be served.
     uint64_t from() const { return m_from; }
@@ -118,6 +141,13 @@ private:
                    std::string& blob);
     void capture(bool on);
     void save();
+    // A feed read back (encode's format) appended to the ring at `ts`; false when it names a shape no file holds.
+    bool replay(uint64_t ts, uint64_t xid, int64_t at_us, std::string_view feed);
+    // The shapes a feed names, in <dir>/slot_shapes: each made durable before a commit's feed can name it.
+    void load_shapes();
+    void save_shape(const logical_rel& r);
+    // The floor moved on to the newest checkpoint at or before every durable slot's confirmed position.
+    void advance_floor();
     void trim();
     void tell();
 
@@ -130,6 +160,14 @@ private:
     uint64_t m_from{0}, m_head{0};
     uint64_t m_versions{0};
     std::unordered_map<oid, shape> m_shapes;
+    // Shapes the file holds: by number (logical_rel::version), and each relation's newest.
+    std::unordered_map<uint64_t, std::shared_ptr<const logical_rel>> m_saved;
+    std::unordered_map<oid, std::shared_ptr<const logical_rel>> m_saved_of;
+    int m_shapes_fd{-1};
+    bool m_shapes_broken{false};   // a shape the file could not take: a restart loses the ring from there
+    // The log position the feeds are kept from, and the checkpoints since (position, commit_ts) that may move it.
+    uint64_t m_floor{0};
+    std::deque<std::pair<uint64_t, uint64_t>> m_ckpts;
     std::map<uint64_t, std::function<void()>> m_listeners;
     uint64_t m_next_listener{1};
     // Slots being made: each waits for the transactions begun before its changes were kept.
@@ -180,7 +218,13 @@ private:
     {
         bool any{false}, insert{false}, update{false}, remove{false}, truncate{false};
         std::vector<bool> columns;   // empty: every column
+        // Per operation (insert, update, delete): the publications whose row filter a row must pass, one of them;
+        // UINT32_MAX first when a publication of that operation has none.
+        std::vector<uint32_t> filters[3];
     };
+    // Whether a row passes the stream's filters of operation `op` (0 insert, 1 update, 2 delete): `side` 1 the old
+    // row, 2 the new one.
+    static bool passes(const published& p, int op, const logical_change& c, uint8_t side);
     published publication_of(const logical_rel& rel);
     void keepalive(bool reply);
 

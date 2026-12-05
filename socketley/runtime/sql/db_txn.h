@@ -129,9 +129,6 @@ public:
     // Whether new transactions keep their row changes for the database's change feed (db_changes.h).
     void set_capture(bool on) { m_capture = on; }
     bool capture() const { return m_capture; }
-    // While a replication slot exists each commit carries its captured changes into the log (db::commit::feed).
-    void set_log_feed(bool on) { m_log_feed = on; }
-    bool log_feed() const { return m_log_feed; }
 
     txn_manager(store& s, lock_manager& l, options o);
     txn_manager(const txn_manager&) = delete;
@@ -178,7 +175,6 @@ private:
     bool spilled_lock(tree_id t, std::string_view key, uint64_t& owner, uint8_t& mode, uint32_t& level);
     uint64_t m_open_bytes{0};             // the memory of every open transaction's write set together
     bool m_capture{false};
-    bool m_log_feed{false};
 };
 
 // A merged scan: the transaction's own changes over its snapshot, in key order.
@@ -384,18 +380,21 @@ public:
         tree_id tree{0};
         char op{'c'};
         std::string before, after;
+        // Per publication with a row filter on the table: 1 the old row passes it, 2 the new one.
+        std::vector<std::pair<oid, uint8_t>> passes;
     };
     // Whether this transaction keeps its row changes: the feed was on when it began, and no DDL step runs now.
     bool captures() const { return m_capture && !m_capture_held && !m_capture_lost; }
-    void capture(tree_id t, char op, std::string_view before, std::string_view after);
+    void capture(tree_id t, char op, std::string_view before, std::string_view after,
+                 std::vector<std::pair<oid, uint8_t>> passes = {});
     // A DDL step's own statements (a rewrite, a fill) change rows no client asked to change: none is kept meanwhile.
     void hold_capture(bool on) { m_capture_held = on; }
     // Every change it committed is in captured(): it began with the feed on and kept less than capture_bound.
     bool captured_whole() const { return m_capture && !m_capture_lost; }
     std::vector<captured> take_captured() { return std::exchange(m_captured, {}); }
-    // The captured changes as a commit's feed record: per change its tree, op, and both sides with their lengths.
-    static void encode_captured(const std::vector<captured>& cs, std::string& out);
-    static bool decode_captured(std::string_view in, std::vector<captured>& out);
+    const std::vector<captured>& captured_changes() const { return m_captured; }
+    // What its commit writes into the log for the replication slots (db::commit::feed, logical_log::encode).
+    void set_feed(std::string f) { m_feed = std::move(f); }
     // Past this many bytes a transaction keeps none, and the feed's readers copy the tables again after its commit.
     static constexpr uint64_t capture_bound = 32u << 20;
 
@@ -577,6 +576,7 @@ private:
     bool m_capture{false}, m_capture_held{false}, m_capture_lost{false};
     std::vector<captured> m_captured;
     uint64_t m_captured_bytes{0};
+    std::string m_feed;
 };
 
 }   // namespace socketley::sql::db

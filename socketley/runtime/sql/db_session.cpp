@@ -17,6 +17,7 @@
 #include "db_stats.h"
 #include "db_trigger.h"
 #include "../../shared/sql/pg_format.h"
+#include "../../shared/sql/pg_repl.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/wall_clock.h"
@@ -1851,16 +1852,24 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     const uint64_t written = t->peak_bytes();
     // The change feed renders the rows against the catalog as this transaction left it, its own DDL in it.
     std::shared_ptr<const catalog_view> feed_view;
-    if (m_engine.changes().on() || m_engine.logical().on() || t->captured_whole())
+    if (m_engine.changes().on() || m_engine.logical().wants() || t->captured_whole())
         feed_view = catalog_for_statement();
+    // The slots' text of its changes made now, against that catalog: its commit writes it into the log.
+    std::shared_ptr<logical_log::encoded> enc;
+    if (m_engine.logical().wants())
+    {
+        enc = std::make_shared<logical_log::encoded>();
+        m_engine.logical().encode(t->captured_whole(), t->captured_changes(), feed_view, *enc);
+        t->set_feed(enc->feed);
+    }
     // The store that answers the commit is the engine's, so the engine outlives the answer; the session may not.
     db_engine* eng = &m_engine;
-    t->commit([this, t, catalog, seqs, alive, written, feed_view, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
+    t->commit([this, t, catalog, seqs, alive, written, feed_view, enc, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
         // The feed hears every commit in commit order, its session gone or not.
         if (e.sqlstate.empty() && !t->rolled_back() && ts)
         {
             auto cs = t->take_captured();
-            eng->logical().committed(ts, t->id(), t->captured_whole(), cs, feed_view);
+            eng->logical().committed(ts, t->id(), enc.get());
             eng->changes().committed(ts, t->id(), t->captured_whole(), std::move(cs), feed_view);
         }
         if (alive.expired())
@@ -2062,6 +2071,25 @@ system_context db_session::system() const
     };
     if (m_cluster)
         cx.global = m_cluster->global_view();
+    cx.slots = [this, g = cx.global] {
+        std::vector<system_row> out;
+        const database_desc* d = g ? g->database(m_database) : nullptr;
+        const auto t = [](std::string v) { return std::optional<std::string>(std::move(v)); };
+        const auto b = [](bool v) { return std::optional<std::string>(v ? "t" : "f"); };
+        const logical_log& log = m_engine.logical();
+        for (const auto& [n, s] : log.slots())
+        {
+            // Lost past the ring's bound: Postgres' wal_status "lost" with its reason.
+            const bool lost = s.confirmed < log.from();
+            out.push_back({t(n), t(s.plugin), t("logical"), d ? t(std::to_string(d->id)) : std::nullopt, t(m_database),
+                           b(s.temporary), b(s.active_pid != 0),
+                           s.active_pid ? t(std::to_string(s.active_pid)) : std::nullopt, std::nullopt, std::nullopt,
+                           t(pg::format_lsn(s.restart)), t(pg::format_lsn(s.confirmed)), t(lost ? "lost" : "reserved"),
+                           std::nullopt, b(s.two_phase), std::nullopt, std::nullopt, b(false),
+                           lost ? t("wal_removed") : std::nullopt, b(s.failover), b(false)});
+        }
+        return out;
+    };
     if (m_cluster)
     {
         cluster_host* c = m_cluster;

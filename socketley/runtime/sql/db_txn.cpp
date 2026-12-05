@@ -2,8 +2,6 @@
 
 #include <algorithm>
 
-#include "../../shared/util/byte_codec.h"
-
 namespace socketley::sql::db
 {
 
@@ -472,54 +470,8 @@ txn::txn(txn_manager& m, uint64_t id, uint64_t session, const txn_options& o)
     m_layers.emplace_back();
 }
 
-void txn::encode_captured(const std::vector<captured>& cs, std::string& out)
-{
-    size_t n = 0;
-    for (const captured& c : cs)
-        n += c.before.size() + c.after.size() + 16;
-    out.reserve(out.size() + n + 8);
-    socketley::bytes::append_uvarint(out, cs.size());
-    for (const captured& c : cs)
-    {
-        socketley::bytes::append_uvarint(out, c.tree);
-        out += c.op;
-        socketley::bytes::append_uvarint(out, c.before.size());
-        out += c.before;
-        socketley::bytes::append_uvarint(out, c.after.size());
-        out += c.after;
-    }
-}
-
-bool txn::decode_captured(std::string_view in, std::vector<captured>& out)
-{
-    size_t at = 0;
-    const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(in.data(), in.size(), at, v); };
-    const auto side = [&](std::string& s) {
-        uint64_t n = 0;
-        if (!num(n) || n > in.size() - at)
-            return false;
-        s.assign(in.substr(at, n));
-        at += n;
-        return true;
-    };
-    uint64_t count = 0;
-    if (!num(count) || count > in.size())
-        return false;
-    out.resize(count);
-    for (captured& c : out)
-    {
-        uint64_t t = 0;
-        if (!num(t) || t > UINT32_MAX || at >= in.size())
-            return false;
-        c.tree = static_cast<tree_id>(t);
-        c.op = in[at++];
-        if (!side(c.before) || !side(c.after))
-            return false;
-    }
-    return at == in.size();
-}
-
-void txn::capture(tree_id t, char op, std::string_view before, std::string_view after)
+void txn::capture(tree_id t, char op, std::string_view before, std::string_view after,
+                  std::vector<std::pair<oid, uint8_t>> passes)
 {
     m_captured_bytes += before.size() + after.size() + sizeof(captured);
     if (m_captured_bytes > capture_bound)
@@ -528,7 +480,7 @@ void txn::capture(tree_id t, char op, std::string_view before, std::string_view 
         m_captured = {};
         return;
     }
-    m_captured.push_back(captured{t, op, std::string(before), std::string(after)});
+    m_captured.push_back(captured{t, op, std::string(before), std::string(after), std::move(passes)});
 }
 
 txn::~txn()
@@ -1829,8 +1781,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     db::commit c;
     c.txid = m_id;
     c.statistics_only = !m_schema_written;
-    if (m_mgr.m_log_feed && captured_whole() && !m_captured.empty())
-        encode_captured(m_captured, c.feed);
+    c.feed = std::move(m_feed);
     // A layer's in-memory change of a key a higher layer's spilled run holds is older than the run: it goes, as the
     // runs are applied before the in-memory changes.
     if (m_spilled)

@@ -41,6 +41,8 @@ struct session_who
 class sql_session final : public my::executor
 {
 public:
+    // The client took what was sent: a walsender that stopped on a full socket sends on.
+    void repl_written();
     // A session on database `engine` (sql_run::engine_of), which it keeps open while it lives.
     sql_session(sql_run& run, session_who who, std::shared_ptr<db::db_engine> engine);
     ~sql_session() override;

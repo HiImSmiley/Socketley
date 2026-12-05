@@ -348,6 +348,7 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     m_next_ts = c.at.commit_ts + 1;
     m_working = c.at;
     m_ckpt_lsn = c.at.lsn;
+    m_ckpt_ts = c.at.commit_ts;
     // Recovery: every bundle after the checkpoint applied in order, the pages read at once (the ring comes after).
     uint64_t end = 0;
     std::string fail;
@@ -477,6 +478,27 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
         return false;
     if (!fail.empty())
         return why = "recovery of " + o.dir + ": " + fail, false;
+    // The slots' feeds from their floor on, which may lie before the checkpoint: read, not applied.
+    if (o.feed_from && !o.replicated)
+    {
+        const std::vector<uint64_t> segs = wal::segments(o.dir + "/wal");
+        m_feeds_whole = !segs.empty() && segs.front() <= o.feed_from;
+        uint64_t feed_end = 0;
+        std::string feed_why;
+        wal::replay(
+            o.dir + "/wal", o.feed_from,
+            [&](uint64_t, std::string_view bundle) {
+                std::vector<db::commit> commits;
+                uint64_t first = 0, wall = 0;
+                tree_id next = 0;
+                if (!decode_bundle(bundle, commits, first, next, &wall))
+                    return;
+                for (size_t i = 0; i < commits.size(); ++i)
+                    if (!commits[i].feed.empty())
+                        m_feeds.push_back({first + i, commits[i].txid, wall, std::move(commits[i].feed)});
+            },
+            feed_end, feed_why);
+    }
     m_next_version = m_versions->current_version() + 1;
     if (!o.replicated && !m_wal.open(o.dir + "/wal", end, nullptr, why))
         return false;
@@ -1917,6 +1939,7 @@ void disk_store::checkpoint(std::function<void(bool)> done)
                 else
                     m_wal.drop_before(at.lsn);
                 m_ckpt_lsn = at.lsn;
+                m_ckpt_ts = at.commit_ts;
                 for (auto it = m_born.begin(); it != m_born.end();)
                     it = it->second <= version ? m_born.erase(it) : std::next(it);
                 collect();

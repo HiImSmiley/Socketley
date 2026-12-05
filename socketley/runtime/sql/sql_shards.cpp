@@ -838,6 +838,8 @@ bool sql_run::front_hooks::written(const std::shared_ptr<http::server_conn>& c)
         }
         return c->dead;
     }
+    if (l->exec)
+        l->exec->repl_written();
     if (!l->relaying || !run.m_pumps)
         return false;
     if (auto p = l->pump.lock(); p && !p->dead && p->waiting && c->unsent() <= relay_window)

@@ -39,6 +39,8 @@ public:
     }
 
     bool run(const ast::statement& s);
+    // Whether a change of the statement did not apply to the catalog (apply()).
+    bool unapplied() const { return m_unapplied; }
 
 private:
     // A message may carry its DETAIL and HINT after it, as psql prints them; they go to their own fields.
@@ -64,8 +66,16 @@ private:
     void apply(std::vector<catalog_change> ch)
     {
         // Every view stays alive for the statement: descriptors read from one, and loops over it, outlive a change.
+        // A change the catalog cannot take (a row of a kind it does not read) fails the statement here, not later
+        // through a view that is not there.
+        auto next = catalog::with(*m_cur, ch);
+        if (!next)
+        {
+            m_unapplied = true;
+            return;
+        }
         m_keep.push_back(m_cur);
-        m_cur = catalog::with(*m_cur, ch);
+        m_cur = std::move(next);
         m_out.changes.insert(m_out.changes.end(), std::make_move_iterator(ch.begin()), std::make_move_iterator(ch.end()));
     }
     // Roles and databases' ACLs: socketley_global's catalog when the runtime has one, else the database's.
@@ -74,8 +84,14 @@ private:
     {
         if (!m_g)
             return apply(std::move(ch));
+        auto next = catalog::with(*m_g, ch);
+        if (!next)
+        {
+            m_unapplied = true;
+            return;
+        }
         m_keep.push_back(m_g);
-        m_g = catalog::with(*m_g, ch);
+        m_g = std::move(next);
         m_out.global_changes.insert(m_out.global_changes.end(), std::make_move_iterator(ch.begin()),
                                     std::make_move_iterator(ch.end()));
     }
@@ -295,6 +311,7 @@ private:
     std::shared_ptr<const catalog_view> m_cur;
     std::shared_ptr<const catalog_view> m_g;
     std::vector<std::shared_ptr<const catalog_view>> m_keep;
+    bool m_unapplied{false};
     oid m_schema_override{0};   // CREATE SCHEMA's elements go into it
 };
 
@@ -2293,7 +2310,17 @@ bool ddl::publication_objects(const ast::publication_statement& s, publication_d
         }
         std::ranges::sort(t.columns);
         if (o.where)
+        {
+            // Bound over the table now, as Postgres checks it at CREATE: its columns, a boolean, no subquery.
+            bound::expr_ptr b;
+            bind_error be;
+            if (!bind_expression(*o.where, shared(*r), m_cx, type_ref{types::bool_, -1}, b, be, expression_kind::check))
+            {
+                m_err = be;
+                return false;
+            }
             t.where = "(" + ast::to_sql(*o.where) + ")";
+        }
         if (has != d.tables.end())
         {
             if (s.a != A::set)
@@ -6680,6 +6707,12 @@ bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, 
     ddl d(cx, env, out, err);
     if (!d.run(s))
         return false;
+    const auto unapplied = [&] {
+        err = bind_error{"XX000", "a catalog change of the statement does not apply to the catalog", "", "", 0};
+        return false;
+    };
+    if (d.unapplied())
+        return unapplied();
     // reportDependentObjects: what a DROP ... CASCADE took along in one notice, each object a line of its DETAIL.
     const std::string_view cascades = "drop cascades to ";
     std::vector<std::string> took;
@@ -6701,6 +6734,8 @@ bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, 
     // The statement's own view borrows the caller's catalog until it changes: the caller gets one it owns.
     if (!out.view || out.view.get() == cx.catalog)
         out.view = catalog::with(*cx.catalog, out.changes);
+    if (!out.view)
+        return unapplied();
     return true;
 }
 

@@ -586,6 +586,9 @@ struct target_table
     std::vector<std::pair<uint16_t, program>> generated;
     // MySQL's ON UPDATE CURRENT_TIMESTAMP: a column an UPDATE does not assign, set when it changes the row.
     std::vector<std::pair<uint16_t, program>> on_update;
+    // The row filters of the publications that name the table (CREATE PUBLICATION ... WHERE): each publication's
+    // OID and its condition over a row, run on a change's rows for the replication slots.
+    std::vector<std::pair<oid, program>> row_filters;
     std::vector<bool> not_null;
     std::vector<bool> dropped;                        // a dropped column, left out of a failing row's text
     std::vector<std::string> names;                   // the columns', for the messages

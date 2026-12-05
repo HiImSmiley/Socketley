@@ -36,6 +36,7 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     so.shared_frames = o.shared_frames;
     so.archived = o.archived;
     so.replicated = o.replicated;
+    so.feed_from = o.mirror_pages >= 0 || o.replicated ? 0 : logical_log::floor_of(o.dir);
     const bool opened = o.mirror_pages >= 0 ? m_store->open_mirror(o.dir, o.mirror_pages, o.shard, why)
                                             : m_store->open(so, io, why);
     m_opt.mirror_pages = -1;
@@ -54,7 +55,11 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     m_sequences = std::make_unique<block_allocator>(*m_store);
     // A mirror writes nothing and so has no slots: they are the owner's.
     if (!m_store->mirror())
-        m_logical.open(o.dir);
+    {
+        bool whole = true;
+        auto feeds = m_store->take_feeds(whole);
+        m_logical.open(o.dir, std::move(feeds), whole);
+    }
     // A follower's catalog changes with the leader's commits, read again once each is published.
     m_store->on_foreign_catalog = [this] {
         later([this] {

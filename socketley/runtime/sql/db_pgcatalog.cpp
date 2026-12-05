@@ -1447,6 +1447,12 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            t(see ? a.query : "<insufficient privilege>"), t("client backend")});
         }
     }
+    else if (name == "pg_replication_slots")
+    {
+        if (cx.slots)
+            for (system_row& r : cx.slots())
+                out.push_back(std::move(r));
+    }
     else if (name == "pg_extension")
     {
         // plpgsql is in every database, as Postgres installs it; the others are what CREATE EXTENSION recorded.

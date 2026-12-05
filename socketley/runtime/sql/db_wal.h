@@ -62,6 +62,9 @@ public:
     void drop_before(uint64_t lsn);
     // The segments from `lsn` on stay until the archive has them; UINT64_MAX keeps none for it.
     void keep_from(uint64_t lsn) { m_keep_from = lsn; }
+    // The segment holding `lsn` and every later one stay for the replication slots (logical_log::floor); UINT64_MAX
+    // keeps none for them.
+    void keep_for_slots(uint64_t lsn) { m_keep_slots = lsn; }
     // The LSN the open segment begins at, and the log's directory.
     uint64_t open_start() const { return m_start; }
     const std::string& dir() const { return m_dir; }
@@ -100,6 +103,7 @@ private:
     uint64_t m_flushed{0};    // the LSN the file holds, which a sync begun now covers
     uint64_t m_durable{0};
     uint64_t m_keep_from{UINT64_MAX};
+    uint64_t m_keep_slots{UINT64_MAX};
     uint64_t m_gen{0};
     uint64_t m_syncs{0}, m_sync_us{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};   // a sync in flight outlives a dropped database's log

@@ -476,7 +476,8 @@ void wal::drop_before(uint64_t lsn)
     const std::vector<uint64_t> segs = segments(m_dir);
     size_t kept = spares(m_dir).size();
     // A segment wholly before `lsn` is kept as a spare to reuse.
-    for (size_t i = 0, need = first_needed(segs, lsn); i < need; ++i)
+    const size_t slots = m_keep_slots == UINT64_MAX ? segs.size() : first_needed(segs, m_keep_slots);
+    for (size_t i = 0, need = std::min(first_needed(segs, lsn), slots); i < need; ++i)
         if (segs[i] != m_start && segs[i] < m_keep_from)
         {
             const std::string path = m_dir + "/" + segment_name(segs[i]);
