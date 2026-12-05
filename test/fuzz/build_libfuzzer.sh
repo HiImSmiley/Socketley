@@ -129,8 +129,8 @@ want fuzz_sql_pg_server_ops && build fuzz_sql_pg_server_ops "$ROOT/test/fuzz/fuz
 want fuzz_sqldb_page_ops && build fuzz_sqldb_page_ops "$ROOT/test/fuzz/fuzz_sqldb_page_ops.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_sqldb_regex_ops && build fuzz_sqldb_regex_ops "$ROOT/test/fuzz/fuzz_sqldb_regex_ops.cpp" "$ROOT/socketley/runtime/sql/db_regex.cpp" "$ROOT/socketley/shared/util/regex.cpp"
 want fuzz_sql_pg_wire_ops && build fuzz_sql_pg_wire_ops "$ROOT/test/fuzz/fuzz_sql_pg_wire_ops.cpp" "$ROOT/socketley/shared/sql/pg_wire.cpp"
-want fuzz_sql_pg_logical_ops && build fuzz_sql_pg_logical_ops "$ROOT/test/fuzz/fuzz_sql_pg_logical_ops.cpp" "$ROOT/socketley/shared/sql/pg_logical.cpp" "$ROOT/socketley/shared/sql/pg_repl.cpp" "$ROOT/socketley/shared/sql/pg_types.cpp" "$ROOT/socketley/shared/sql/change_event.cpp"
-want fuzz_sql_change_event_ops && build fuzz_sql_change_event_ops "$ROOT/test/fuzz/fuzz_sql_change_event_ops.cpp" "$ROOT/socketley/shared/sql/pg_logical.cpp" "$ROOT/socketley/shared/sql/pg_types.cpp" "$ROOT/socketley/shared/sql/change_event.cpp"
+want fuzz_sql_pg_logical_ops && build fuzz_sql_pg_logical_ops "$ROOT/test/fuzz/fuzz_sql_pg_logical_ops.cpp" "$ROOT/socketley/shared/sql/pg_logical.cpp" "$ROOT/socketley/shared/sql/pg_repl.cpp" "$ROOT/socketley/shared/sql/pg_types.cpp" "$ROOT/socketley/shared/sql/change_event.cpp" "$ROOT/socketley/shared/util/base64.cpp"
+want fuzz_sql_change_event_ops && build fuzz_sql_change_event_ops "$ROOT/test/fuzz/fuzz_sql_change_event_ops.cpp" "$ROOT/socketley/shared/sql/pg_logical.cpp" "$ROOT/socketley/shared/sql/pg_types.cpp" "$ROOT/socketley/shared/sql/change_event.cpp" "$ROOT/socketley/shared/util/base64.cpp"
 want fuzz_sql_lex_ops && build fuzz_sql_lex_ops "$ROOT/test/fuzz/fuzz_sql_lex_ops.cpp" "$ROOT/socketley/shared/sql/sql_lex.cpp"
 want fuzz_sql_parse_ops && build fuzz_sql_parse_ops "$ROOT/test/fuzz/fuzz_sql_parse_ops.cpp" "$ROOT/socketley/shared/sql/sql_parse.cpp" \
     "$ROOT/socketley/shared/sql/sql_deparse.cpp"
