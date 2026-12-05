@@ -126,7 +126,8 @@ want fuzz_nats && build fuzz_nats "$ROOT/test/fuzz/fuzz_nats.cpp"
 want fuzz_sasl_scram && build fuzz_sasl_scram "$ROOT/test/fuzz/fuzz_sasl_scram.cpp" "$ROOT/socketley/shared/crypto/sasl.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lcrypto
 want fuzz_sql_pg_auth_ops && build fuzz_sql_pg_auth_ops "$ROOT/test/fuzz/fuzz_sql_pg_auth_ops.cpp" "$ROOT/socketley/shared/sql/pg_auth.cpp" "$ROOT/socketley/shared/sql/pg_wire.cpp" "$ROOT/socketley/shared/crypto/sasl.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lcrypto
 want fuzz_sql_pg_server_ops && build fuzz_sql_pg_server_ops "$ROOT/test/fuzz/fuzz_sql_pg_server_ops.cpp" "$ROOT/socketley/shared/sql/pg_server.cpp" "$ROOT/socketley/shared/sql/pg_format.cpp" "$ROOT/socketley/shared/sql/pg_auth.cpp" "$ROOT/socketley/shared/sql/pg_wire.cpp" "$ROOT/socketley/shared/crypto/sasl.cpp" "$ROOT/socketley/shared/util/base64.cpp" -lcrypto
-want fuzz_sqldb_page_ops && build fuzz_sqldb_page_ops "$ROOT/test/fuzz/fuzz_sqldb_page_ops.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" "$ROOT/socketley/shared/util/crc.cpp"
+want fuzz_sqldb_page_ops && build fuzz_sqldb_page_ops "$ROOT/test/fuzz/fuzz_sqldb_page_ops.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" "$ROOT/socketley/shared/util/crc.cpp" \
+    "$ROOT/socketley/shared/util/lz4.cpp"
 want fuzz_sqldb_regex_ops && build fuzz_sqldb_regex_ops "$ROOT/test/fuzz/fuzz_sqldb_regex_ops.cpp" "$ROOT/socketley/runtime/sql/db_regex.cpp" "$ROOT/socketley/shared/util/regex.cpp"
 want fuzz_sql_pg_wire_ops && build fuzz_sql_pg_wire_ops "$ROOT/test/fuzz/fuzz_sql_pg_wire_ops.cpp" "$ROOT/socketley/shared/sql/pg_wire.cpp"
 want fuzz_sql_pg_logical_ops && build fuzz_sql_pg_logical_ops "$ROOT/test/fuzz/fuzz_sql_pg_logical_ops.cpp" "$ROOT/socketley/shared/sql/pg_logical.cpp" "$ROOT/socketley/shared/sql/pg_repl.cpp" "$ROOT/socketley/shared/sql/pg_types.cpp" "$ROOT/socketley/shared/sql/change_event.cpp" "$ROOT/socketley/shared/util/base64.cpp"
@@ -145,7 +146,7 @@ want fuzz_metrics_otlp && build fuzz_metrics_otlp "$ROOT/test/fuzz/fuzz_metrics_
 want fuzz_kafka_request && build fuzz_kafka_request "$ROOT/test/fuzz/fuzz_kafka_request.cpp" \
     "$ROOT/socketley/runtime/stream/kafka/kafka_messages.cpp" "$ROOT/socketley/shared/util/crc.cpp"
 want fuzz_stream_cluster && build fuzz_stream_cluster "$ROOT/test/fuzz/fuzz_stream_cluster.cpp" \
-    "$ROOT/socketley/runtime/stream/stream_nodes.cpp" "$ROOT/socketley/runtime/stream/stream_consumer_protocol.cpp" \
+    "$ROOT/socketley/shared/cluster/nodes_file.cpp" "$ROOT/socketley/runtime/stream/stream_consumer_protocol.cpp" \
     "$ROOT/socketley/runtime/stream/stream_txn.cpp" "$ROOT/socketley/runtime/stream/stream_share.cpp" \
     "$ROOT/socketley/runtime/stream/stream_tier_manifest.cpp" "$ROOT/socketley/runtime/stream/stream_mirror_sources.cpp" -lcrypto
 want fuzz_stream_config && build fuzz_stream_config "$ROOT/test/fuzz/fuzz_stream_config.cpp" \
@@ -746,7 +747,7 @@ else
                 "$ROOT/socketley/runtime/sql/db_btree.cpp" "$ROOT/socketley/runtime/sql/db_pages.cpp" \
                 "$ROOT/socketley/runtime/sql/db_versions.cpp" "$ROOT/socketley/runtime/sql/db_wal.cpp" \
                 "$ROOT/socketley/runtime/sql/db_checkpoint.cpp" "$ROOT/socketley/runtime/sql/db_keys.cpp" \
-                "$ROOT/socketley/runtime/sql/db_bulk.cpp" "$sdk_lib" "${RT_LINK[@]}"
+                "$ROOT/socketley/runtime/sql/db_bulk.cpp" "$ROOT/socketley/shared/util/lz4.cpp" "$sdk_lib" "${RT_LINK[@]}"
             want fuzz_sqldb_expr_ops && build fuzz_sqldb_expr_ops \
                 -I"$ROOT/test/unit" "$ROOT/test/fuzz/fuzz_sqldb_expr_ops.cpp" \
                 "$ROOT/socketley/runtime/sql/db_exec.cpp" "$ROOT/socketley/runtime/sql/db_exec_eval.cpp" \
@@ -775,6 +776,7 @@ else
                 "$ROOT/socketley/shared/util/crc.cpp" "$ROOT/socketley/shared/util/base64.cpp" \
                 "$ROOT/socketley/shared/util/unicode.cpp" "$ROOT/socketley/shared/util/regex.cpp" \
                 "$ROOT/socketley/shared/sql/sql_parse.cpp" "$ROOT/socketley/shared/sql/sql_deparse.cpp" \
+                "$ROOT/socketley/runtime/sql/db_gin.cpp" "$ROOT/socketley/shared/util/lz4.cpp" \
                 "$sdk_lib" "${RT_LINK[@]}"
         fi
     fi
