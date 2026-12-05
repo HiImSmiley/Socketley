@@ -3588,9 +3588,18 @@ bool parse(std::string_view text, std::string& canonical, db_error& e)
 outcome run(std::string_view path, std::string_view doc, const std::string_view* vars, const run_options& o,
             std::vector<std::string>* found, db_error& e)
 {
-    tree t;
-    if (!parse_tree(path, t, e))
-        return outcome::error;
+    // The last path read stays parsed: a scan runs one path over each of its rows.
+    thread_local std::string last_path;
+    thread_local tree last;
+    if (last.root < 0 || path != last_path)
+    {
+        tree fresh;
+        if (!parse_tree(path, fresh, e))
+            return outcome::error;
+        last = std::move(fresh);
+        last_path.assign(path);
+    }
+    const tree& t = last;
     json::jvalue root_doc, vars_doc;
     jsonb::read(doc, root_doc);
     if (vars)
@@ -3622,6 +3631,174 @@ outcome run(std::string_view path, std::string_view doc, const std::string_view*
         e = f.e;
         return outcome::error;
     }
+}
+
+namespace
+{
+
+// extract_jsp_query's walk over the parse tree.
+struct gin_draw
+{
+    const tree& t;
+    bool path_ops;
+    std::vector<gin_node>& out;
+    // The path so far: per item its kind and a key's name.
+    using path = std::vector<std::pair<op, std::string>>;
+
+    int add(gin_node n)
+    {
+        out.push_back(std::move(n));
+        return static_cast<int>(out.size() - 1);
+    }
+    int combine(gin_node::kind k, std::vector<int> args)
+    {
+        if (args.size() == 1)
+            return args[0];
+        gin_node n;
+        n.k = k;
+        n.args = std::move(args);
+        return add(std::move(n));
+    }
+    static bool scalar(const node& n) { return (n.k == op::null_ || n.k == op::boolean || n.k == op::number ||
+                                                n.k == op::string) && n.next < 0; }
+    // add_path_item of the class; false for an item it does not follow.
+    bool step(path& p, const node& n) const
+    {
+        switch (n.k)
+        {
+        case op::root: p.clear(); return true;
+        case op::key: p.emplace_back(op::key, n.s); return true;
+        case op::index_array:
+        case op::any_array:
+            if (!path_ops)
+                p.emplace_back(n.k, std::string());
+            return true;
+        case op::any:
+        case op::any_key:
+            if (path_ops)
+                return false;
+            p.emplace_back(n.k, std::string());
+            return true;
+        default: return false;
+        }
+    }
+    gin_node scalar_node(const node& v, bool as_key) const
+    {
+        gin_node g;
+        g.k = gin_node::kind::scalar;
+        g.as_key = as_key;
+        switch (v.k)
+        {
+        case op::null_: g.sk = gin_node::scalar_kind::null; break;
+        case op::boolean: g.sk = gin_node::scalar_kind::boolean, g.b = v.b; break;
+        case op::number: g.sk = gin_node::scalar_kind::number, g.s = v.n.text(); break;
+        default: g.sk = gin_node::scalar_kind::string, g.s = v.s; break;
+        }
+        return g;
+    }
+    // extract_nodes: the path's own entries after the filters', only for `path == scalar`.
+    void own(const path& p, const node* v, std::vector<int>& nodes)
+    {
+        if (!v)
+            return;
+        if (path_ops)
+        {
+            gin_node g = scalar_node(*v, false);
+            for (const auto& [k, name] : p)
+                if (k == op::key)
+                    g.path.push_back(name);
+            nodes.push_back(add(std::move(g)));
+            return;
+        }
+        for (const auto& [k, name] : p)
+            if (k == op::key)
+            {
+                gin_node g;
+                g.s = name;
+                nodes.push_back(add(std::move(g)));
+            }
+        if (v->k != op::string)
+        {
+            nodes.push_back(add(scalar_node(*v, false)));
+            return;
+        }
+        // A string may be stored as a key (an array's element, a root scalar) or as a value: both, where either fits.
+        const op last = p.empty() ? op::root : p.back().first;
+        const bool maybe = t.lax || last == op::any;
+        const bool as_key = p.empty() || last == op::any_array || last == op::index_array;
+        if (maybe)
+            nodes.push_back(combine(gin_node::kind::or_, {add(scalar_node(*v, true)), add(scalar_node(*v, false))}));
+        else
+            nodes.push_back(add(scalar_node(*v, as_key)));
+    }
+    // extract_jsp_path_expr: EXISTS(path), or `path == scalar` with `v`.
+    int path_expr(path p, int at, const node* v)
+    {
+        std::vector<int> nodes;
+        for (; at >= 0; at = t.nodes[static_cast<size_t>(at)].next)
+        {
+            const node& n = t.nodes[static_cast<size_t>(at)];
+            if (n.k == op::current)
+                continue;
+            if (n.k == op::filter)
+            {
+                if (const int f = bool_expr(p, n.a, false); f >= 0)
+                    nodes.push_back(f);
+                continue;
+            }
+            if (!step(p, n))
+                return nodes.empty() ? -1 : combine(gin_node::kind::and_, std::move(nodes));
+        }
+        own(p, v, nodes);
+        return nodes.empty() ? -1 : combine(gin_node::kind::and_, std::move(nodes));
+    }
+    // extract_jsp_bool_expr.
+    int bool_expr(const path& p, int at, bool negated)
+    {
+        if (at < 0)
+            return -1;
+        const node& n = t.nodes[static_cast<size_t>(at)];
+        switch (n.k)
+        {
+        case op::and_:
+        case op::or_:
+        {
+            const bool is_and = negated != (n.k == op::and_);
+            const int l = bool_expr(p, n.a, negated), r = bool_expr(p, n.c, negated);
+            if (l < 0 || r < 0)
+                return is_and ? std::max(l, r) : -1;
+            return combine(is_and ? gin_node::kind::and_ : gin_node::kind::or_, {l, r});
+        }
+        case op::not_: return bool_expr(p, n.a, !negated);
+        case op::exists: return negated ? -1 : path_expr(p, n.a, nullptr);
+        case op::eq:
+        {
+            if (negated || n.a < 0 || n.c < 0)
+                return -1;
+            const node& l = t.nodes[static_cast<size_t>(n.a)];
+            const node& r = t.nodes[static_cast<size_t>(n.c)];
+            if (scalar(l))
+                return path_expr(p, n.c, &l);
+            if (scalar(r))
+                return path_expr(p, n.a, &r);
+            return -1;
+        }
+        default: return -1;
+        }
+    }
+};
+
+}   // namespace
+
+int gin_query(std::string_view path, bool exists, bool path_ops, std::vector<gin_node>& out)
+{
+    out.clear();
+    tree t;
+    db_error e;
+    if (!parse_tree(path, t, e) || t.root < 0)
+        return -1;
+    gin_draw d{t, path_ops, out};
+    return exists ? d.path_expr({}, t.root, nullptr) : d.bool_expr({}, t.root, false);
 }
 
 }   // namespace socketley::sql::db::jsonpath

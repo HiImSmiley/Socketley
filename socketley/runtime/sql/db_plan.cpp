@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <set>
 
+#include "db_jsonpath.h"
 #include "db_pgcatalog.h"
 #include "db_plan_internal.h"
 #include "db_plpgsql.h"
@@ -361,8 +362,10 @@ bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::s
                                  : k < exprs.size() && exprs[k] && same(col, *exprs[k]);
             if (!part || !gin::operator_serves(classes[k], op))
                 continue;
-            // The value's type is the one the class reads: the column's, text for ?, text[] for ?| and ?&.
-            const type_oid want = op == "?" ? types::text : op == "?|" || op == "?&" ? types::text_array : col.type.oid;
+            // The value's type is the one the class reads: the column's, text for ?, text[] for ?| and ?&, jsonpath.
+            const type_oid want = op == "?" ? types::text : op == "?|" || op == "?&" ? types::text_array
+                                : op == "@?" || op == "@@"           ? types::jsonpath
+                                                                     : col.type.oid;
             if (other.type.oid != want)
                 continue;
             out.part = static_cast<uint8_t>(k);
@@ -1803,7 +1806,13 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         for (size_t i = 0; i < es.size(); ++i)
         {
             gin_cond g;
-            if (!as_gin_cond(*es[i], rte, *gi.idx, gi.classes, gi.exprs, g) || !at_open(*g.value))
+            // A constant jsonpath the index draws nothing from reads every row: no condition of the index then.
+            const auto draws = [](const gin_cond& c) {
+                std::vector<jsonpath::gin_node> nodes;
+                const auto text = (c.op == "@?" || c.op == "@@") ? constant_text(*c.value) : std::nullopt;
+                return !text || jsonpath::gin_query(*text, c.op == "@?", c.cls == gin::opclass::jsonb_path_ops, nodes) >= 0;
+            };
+            if (!as_gin_cond(*es[i], rte, *gi.idx, gi.classes, gi.exprs, g) || !at_open(*g.value) || !draws(g))
             {
                 if (whole)
                     return false;

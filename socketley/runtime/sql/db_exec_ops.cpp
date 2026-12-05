@@ -597,6 +597,31 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
     }
 }
 
+// A jsonpath search's tree over its items' table keys, each list sorted: ANDs intersect, ORs unite.
+std::vector<std::string> tree_keys(const gin::search& q, int at, const std::vector<std::vector<std::string>>& lists)
+{
+    const gin::search::node& n = q.nodes[static_cast<size_t>(at)];
+    if (n.key >= 0)
+        return lists[static_cast<size_t>(n.key)];
+    std::vector<std::string> acc, next;
+    for (size_t i = 0; i < n.args.size(); ++i)
+    {
+        std::vector<std::string> x = tree_keys(q, n.args[i], lists);
+        if (i == 0)
+        {
+            acc = std::move(x);
+            continue;
+        }
+        next.clear();
+        if (n.or_)
+            std::set_union(acc.begin(), acc.end(), x.begin(), x.end(), std::back_inserter(next));
+        else
+            std::set_intersection(acc.begin(), acc.end(), x.begin(), x.end(), std::back_inserter(next));
+        acc.swap(next);
+    }
+    return acc;
+}
+
 stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
@@ -687,7 +712,9 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                         required.emplace_back(c.index, std::move(k));
                     continue;
                 }
+                // Each item's table keys: united, or for a jsonpath's search kept apart for its tree.
                 std::vector<std::string> found;
+                std::vector<std::vector<std::string>> per_item;
                 for (const std::string& item : q.keys)
                 {
                     list.clear();
@@ -717,10 +744,18 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                         }
                         list.emplace_back(table_key);
                     }
+                    if (q.k == gin::search::kind::tree)
+                    {
+                        per_item.push_back(std::move(list));
+                        list.clear();
+                        continue;
+                    }
                     merged.clear();
                     std::set_union(found.begin(), found.end(), list.begin(), list.end(), std::back_inserter(merged));
                     found.swap(merged);
                 }
+                if (q.k == gin::search::kind::tree)
+                    found = tree_keys(q, q.root, per_item);
                 if (found.empty())
                 {
                     arm_none = true;

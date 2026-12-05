@@ -30,8 +30,17 @@ void value_items(opclass c, uint8_t part, type_oid t, const datum& v, std::vecto
 // What a condition `column op value` reads of the index.
 struct search
 {
-    enum class kind : uint8_t { all_of, any_of, everything, nothing } k{kind::all_of};
+    enum class kind : uint8_t { all_of, any_of, everything, nothing, tree } k{kind::all_of};
     std::vector<std::string> keys;      // the item prefixes, sorted and unique
+    // kind::tree (a jsonpath's): ANDs and ORs over the items, a leaf naming its item's place in `keys`.
+    struct node
+    {
+        bool or_{false};
+        int key{-1};
+        std::vector<int> args;
+    };
+    std::vector<node> nodes;
+    int root{-1};
 };
 // The search of operator `op` with `value` (of type `t`) on a part of class `c`; false for an operator the class does
 // not serve.

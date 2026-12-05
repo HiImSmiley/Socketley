@@ -21,6 +21,9 @@
 #     (BitmapOr); two indexes' conditions ANDed where one leaves many rows, read through one index alone (BitmapAnd)
 #   * a GIN index over an expression ((d -> 'k')) that the planner does not match to the same expression in WHERE
 #   * one condition read through both of two indexes over its column (a BitmapAnd that narrows nothing)
+#   * a jsonpath (@?, @@) read by a scan where Postgres' GIN draws items from it, or its items drawn too narrow (a
+#     string read only as a key or only as a value in lax mode, an OR's branch dropped, 1.0 not finding 1), and a
+#     path it draws nothing from (NOT, >, a bare path in jsonb_path_ops) read through the index
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -265,6 +268,73 @@ ok "$(q "SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c
 ok "$(q "SELECT o.opcname FROM pg_index i JOIN pg_opclass o ON o.oid = i.indclass[0] WHERE i.indexrelid IN ('j_d'::regclass, 'j_e'::regclass, 'j_nums'::regclass) ORDER BY 1")" \
    "array_ops jsonb_ops jsonb_path_ops" "pg_index.indclass names the GIN classes"
 ok "$(q "SELECT count(*) FROM pg_opclass c JOIN pg_am a ON a.oid = c.opcmethod WHERE a.amname = 'gin' AND c.opcname IN ('array_ops', 'jsonb_ops', 'jsonb_path_ops')")" "3" "pg_opclass lists the GIN classes"
+
+# ── jsonpath through both classes, as Postgres 18.7 answers (each row checked again after the index) ────────
+while IFS= read -r line; do
+    cond="${line%% ## *}"; rest="${line#* ## }"; name="${rest%% ## *}"; want="${rest##* ## }"
+    ok "$(q "SELECT count(*), coalesce(sum(id), 0) FROM j WHERE $cond" </dev/null)" "$want" "$name"
+done <<'JP'
+d @? '$.a ? (@ == 1)' ## jsonb_ops @? a filter on a key's value ## 402|414410
+e @? '$.a ? (@ == 1)' ## jsonb_path_ops @? a filter on a key's value ## 402|414410
+d @@ '$.a == 1' ## jsonb_ops @@ equality ## 402|414410
+e @@ '$.a == 1' ## jsonb_path_ops @@ equality ## 402|414410
+d @@ '$.a == 1.0' ## jsonb_ops @@ 1.0 finds 1 ## 402|414410
+e @@ '$.b == "x1"' ## jsonb_path_ops @@ a string ## 666|666993
+d @@ '$.b == "x1"' ## jsonb_ops @@ a string, lax: key or value ## 666|666993
+d @@ 'strict $.b == "x1"' ## jsonb_ops @@ a string, strict: a value ## 666|666993
+d @@ '$.arr[*] == "k1"' ## jsonb_ops @@ a string element of an array ## 997|999979
+e @@ '$.arr[*] == "k1"' ## jsonb_path_ops @@ a string element of an array ## 999|999993
+d @@ 'strict $.arr[*] == "k1"' ## jsonb_ops @@ strict string element: a key ## 0|0
+d @? '$.arr[*] ? (@ == 2)' ## jsonb_ops @? a number element ## 500|508999
+e @? '$.arr ? (@ == 2)' ## jsonb_path_ops @? lax unwraps the array ## 500|508999
+d @@ '$.n == null' ## jsonb_ops @@ null ## 284|285278
+e @@ '$.n == null' ## jsonb_path_ops @@ null ## 284|285278
+e @@ '$.late == true' ## jsonb_path_ops @@ true ## 10|40055
+d @@ '$.a == 1 && $.b == "x1"' ## jsonb_ops @@ AND ## 134|133799
+e @@ '$.a == 1 && $.b == "x1"' ## jsonb_path_ops @@ AND ## 134|133799
+e @@ '$.a == 1 || $.a == 2' ## jsonb_path_ops @@ OR ## 801|814203
+d @@ '$.a == 1 || $.late == true' ## jsonb_ops @@ OR ## 412|454465
+e @@ '($.a == 1 && $.b == "x1") || $.late == true' ## jsonb_path_ops @@ an OR over an AND ## 144|173854
+d @@ '($.a == 1 && $.b == "x2") || ($.a == 7 && $.late == true)' ## jsonb_ops @@ an OR over ANDs ## 143|173188
+e @@ '!($.a == 1)' ## jsonb_path_ops @@ NOT reads every row ## 1613|1653662
+e @@ '$.a == 1 && !($.b == "x1")' ## jsonb_path_ops @@ AND with a NOT ## 268|280611
+d @@ '$.a > 3' ## jsonb_ops @@ a comparison reads every row ## 410|440655
+e @? '$.a ? (@ > 3 && @ < 5)' ## jsonb_path_ops @? a range reads every row ## 400|400600
+d @? '$ ? (@.a == 1 && @.b == "x1")' ## jsonb_ops @? filter on @ with AND ## 134|133799
+e @? '$ ? (@.a == 1 && @.b == "x1")' ## jsonb_path_ops @? filter on @ with AND ## 134|133799
+d @? '$.a.a ? (@ == 1)' ## jsonb_ops @? nested keys ## 1|3007
+e @@ '$.a.a == 1' ## jsonb_path_ops @@ nested keys ## 1|3007
+d @@ '$[*].a == 1' ## jsonb_ops @@ an array's objects ## 402|414410
+e @@ '$[*].a == 1' ## jsonb_path_ops @@ an array's objects ## 402|414410
+d @@ '$ == "scal"' ## jsonb_ops @@ a root scalar ## 2|6003
+e @@ '$ == "scal"' ## jsonb_path_ops @@ a root scalar ## 2|6003
+d @? '$.** ? (@ == 1)' ## jsonb_ops @? .** any level ## 803|820810
+e @? '$.** ? (@ == 1)' ## jsonb_path_ops @? .** reads every row ## 804|820819
+d @? '$.* ? (@ == "x1")' ## jsonb_ops @? .* any key ## 666|666993
+d @? '$.late' ## jsonb_ops @? a bare path reads every row ## 10|40055
+e @? '$.late' ## jsonb_path_ops @? a bare path reads every row ## 10|40055
+d @@ 'exists($.late)' ## jsonb_ops @@ exists ## 10|40055
+d @? '$.a ? (@ == 1) ? (@ == 2)' ## jsonb_ops @? two filters that never meet ## 0|0
+e @@ '1 == $.a' ## jsonb_path_ops @@ the scalar on the left ## 402|414410
+d @@ '$.a == $.a' ## jsonb_ops @@ no scalar side ## 2010|2056053
+JP
+# The index serves what Postgres' extract_jsp_query draws; a path it draws nothing from is a scan, as Postgres plans it.
+jp_plan() { plan "SELECT id FROM j WHERE $1" </dev/null | grep -oE 'Bitmap Index Scan on j_[a-z]+|Seq Scan on j' | paste -sd' ' -; }
+ok "$(jp_plan "e @@ '\$.a == 1'")" "Bitmap Index Scan on j_e" "plan: jsonb_path_ops @@"
+ok "$(jp_plan "d @? '\$ ? (@.a == 1 && @.b == \"x1\")'")" "Bitmap Index Scan on j_d" "plan: jsonb_ops @? with a filter"
+ok "$(jp_plan "e @@ '(\$.a == 1 && \$.b == \"x1\") || \$.late == true'")" "Bitmap Index Scan on j_e" "plan: an OR over an AND"
+ok "$(jp_plan "d @? '\$.** ? (@ == 1)'")" "Bitmap Index Scan on j_d" "plan: jsonb_ops .**"
+ok "$(jp_plan "e @@ '!(\$.a == 1)'")" "Seq Scan on j" "plan: NOT draws nothing"
+ok "$(jp_plan "e @? '\$.late'")" "Seq Scan on j" "plan: jsonb_path_ops draws nothing for a bare path"
+ok "$(jp_plan "d @@ '\$.a > 3'")" "Seq Scan on j" "plan: a comparison draws nothing"
+# A parameter's path is drawn when the scan opens: one that draws nothing reads every row, and answers as Postgres.
+ok "$(s <<'SQL'
+PREPARE jp(jsonpath) AS SELECT count(*), coalesce(sum(id), 0) FROM j WHERE e @@ $1;
+EXECUTE jp('$.a == 1 && $.b == "x1"');
+EXECUTE jp('!($.a == 1)');
+EXECUTE jp('$.late == true || $.a == 9');
+SQL
+)" "134|133799 1613|1653662 10|40055" "jsonb_path_ops @@ a parameter's path"
 
 # ── refusals ─────────────────────────────────────────────────────────────────
 ok "$(err "CREATE INDEX ON j USING gin (id)")" \

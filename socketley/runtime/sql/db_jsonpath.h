@@ -39,4 +39,20 @@ struct run_options
 outcome run(std::string_view path, std::string_view doc, const std::string_view* vars, const run_options& o,
             std::vector<std::string>* found, db_error& e);
 
+// A GIN search drawn from a jsonpath as Postgres' extract_jsp_query draws it (jsonb_gin.c): entries ANDed and ORed.
+// What it cannot read leaves the rows open; the rows found are checked by the operator again.
+struct gin_node
+{
+    enum class kind : uint8_t { key, scalar, and_, or_ } k{kind::key};
+    enum class scalar_kind : uint8_t { null, boolean, number, string } sk{scalar_kind::null};
+    bool b{false};
+    bool as_key{false};                // jsonb_ops: a string read as a key, as an array's string element is stored
+    std::string s;                     // key: the member's name; scalar: a number's or a string's text
+    std::vector<std::string> path;     // jsonb_path_ops: the member names from $ to the scalar
+    std::vector<int> args;             // and_, or_
+};
+// The search of `path` (a jsonpath datum's text) for @? (`exists`) or @@, for jsonb_path_ops or jsonb_ops; the root's
+// index in `out`, or -1 when nothing is drawn and every row may match.
+int gin_query(std::string_view path, bool exists, bool path_ops, std::vector<gin_node>& out);
+
 }   // namespace socketley::sql::db::jsonpath

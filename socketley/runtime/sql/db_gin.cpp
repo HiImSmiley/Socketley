@@ -4,6 +4,7 @@
 
 #include "../../shared/util/xxhash.h"
 #include "db_json.h"
+#include "db_jsonpath.h"
 #include "db_keys.h"
 
 namespace socketley::sql::db::gin
@@ -203,13 +204,94 @@ bool operator_serves(opclass c, std::string_view op)
     if (c == opclass::array_ops)
         return op == "@>" || op == "<@" || op == "&&" || op == "=";
     if (c == opclass::jsonb_ops)
-        return op == "@>" || op == "?" || op == "?|" || op == "?&";
-    return op == "@>";
+        return op == "@>" || op == "?" || op == "?|" || op == "?&" || op == "@?" || op == "@@";
+    return op == "@>" || op == "@?" || op == "@@";
 }
+
+namespace
+{
+
+// A jsonpath's search: its leaves' items, the tree over them, collapsed to all_of or any_of where it is flat.
+void jsonpath_query(opclass c, uint8_t part, bool exists, std::string_view path, search& out)
+{
+    std::vector<jsonpath::gin_node> g;
+    const int root = jsonpath::gin_query(path, exists, c == opclass::jsonb_path_ops, g);
+    if (root < 0)
+    {
+        out.k = search::kind::everything;
+        return;
+    }
+    std::vector<std::string> item(g.size());
+    for (size_t i = 0; i < g.size(); ++i)
+    {
+        const jsonpath::gin_node& n = g[i];
+        if (n.k == jsonpath::gin_node::kind::and_ || n.k == jsonpath::gin_node::kind::or_)
+            continue;
+        item[i] = prefix(part, item_key);
+        if (n.k == jsonpath::gin_node::kind::key)
+        {
+            keys::put_bytes(item[i], "K" + n.s);
+            continue;
+        }
+        jv v;
+        using sk = jsonpath::gin_node::scalar_kind;
+        v.k = n.sk == sk::null ? jkind::null : n.sk == sk::boolean ? jkind::boolean
+            : n.sk == sk::number ? jkind::number : jkind::string;
+        v.b = n.b;
+        v.s = n.s;
+        std::string t;
+        scalar_text(v, n.as_key, t);
+        if (c == opclass::jsonb_ops)
+        {
+            keys::put_bytes(item[i], t);
+            continue;
+        }
+        uint64_t h = 0;
+        for (const std::string& name : n.path)
+            h = xxhash::xxh64(name.data(), name.size(), h ^ 0x6b);
+        keys::put_int(item[i], static_cast<int64_t>(xxhash::xxh64(t.data(), t.size(), h)));
+    }
+    std::vector<std::string> all;
+    for (size_t i = 0; i < g.size(); ++i)
+        if (!item[i].empty())
+            all.push_back(item[i]);
+    sort_unique(all);
+    out.keys = std::move(all);
+    const auto place = [&](size_t i) {
+        return static_cast<int>(std::lower_bound(out.keys.begin(), out.keys.end(), item[i]) - out.keys.begin());
+    };
+    const jsonpath::gin_node& top = g[static_cast<size_t>(root)];
+    const bool flat = std::all_of(top.args.begin(), top.args.end(), [&](int a) { return !item[static_cast<size_t>(a)].empty(); });
+    if (!item[static_cast<size_t>(root)].empty() || (flat && top.k == jsonpath::gin_node::kind::and_))
+    {
+        out.k = search::kind::all_of;
+        return;
+    }
+    if (flat)
+    {
+        out.k = search::kind::any_of;
+        return;
+    }
+    out.k = search::kind::tree;
+    out.nodes.resize(g.size());
+    for (size_t i = 0; i < g.size(); ++i)
+    {
+        search::node& n = out.nodes[i];
+        if (!item[i].empty())
+            n.key = place(i);
+        n.or_ = g[i].k == jsonpath::gin_node::kind::or_;
+        n.args = g[i].args;
+    }
+    out.root = root;
+}
+
+}   // namespace
 
 void query(opclass c, uint8_t part, std::string_view op, type_oid t, const datum& value, search& out)
 {
     out = search{};
+    if (op == "@?" || op == "@@")
+        return jsonpath_query(c, part, op == "@?", value.s.view(), out);
     if (c == opclass::array_ops)
     {
         arena a;
