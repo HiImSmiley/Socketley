@@ -1276,8 +1276,8 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
 
 bool txn::spill()
 {
-    // Called at every write past spill_at(): a store without loads is answered before any tree's rows are walked.
-    if (m_mgr.mirror() || m_stmt_view || m_state != state::active || !m_mgr.m_store.takes_loads())
+    // Called at every write past spill_at(): a store without runs is answered before any tree's rows are walked.
+    if (m_mgr.mirror() || m_stmt_view || m_state != state::active || !m_mgr.m_store.takes_runs())
         return false;
     // A tree of few own rows stays (a sequence's, the catalog's): its run would cost more than it saves.
     constexpr size_t min_rows = 256;
@@ -1295,7 +1295,7 @@ bool txn::spill()
                 ++it;
                 continue;
             }
-            auto load = m_mgr.m_store.load(true);
+            auto load = m_mgr.m_store.spill_run();
             if (!load)
                 break;
             // The row locks of this tree taken at this level go with the run, those of keys it did not write too.
@@ -1722,7 +1722,18 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state != state::active)
         return done(usable(), 0);
-    if ((!m_loads.empty() || m_spilled) && !m_loads_ready)
+    // A log of every row cannot name a run's pages, which no other node and no restore holds: its rows go in.
+    if (m_spilled && !m_runs_read && m_mgr.m_store.logs_rows())
+    {
+        auto runs = std::make_shared<run_list>();
+        for (const layer& l : m_layers)
+            for (const auto& [t, st] : l.spilled)
+                for (const auto& r : st->runs)
+                    runs->emplace_back(t, r);
+        return read_runs(std::move(runs), 0, nullptr, std::move(done));
+    }
+    const bool runs_read = std::exchange(m_runs_read, false);
+    if ((!m_loads.empty() || (m_spilled && !runs_read)) && !m_loads_ready)
         return seal_loads(std::move(done));
     m_loads_ready = false;
     db::commit c;
@@ -1753,6 +1764,14 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
         created.insert(created.end(), l.created.begin(), l.created.end());
         dropped_trees.insert(dropped_trees.end(), l.dropped.begin(), l.dropped.end());
     }
+    // Every in-memory change left is newer than any run's cell of its key.
+    for (auto& [t, rows] : m_run_rows)
+    {
+        auto& to = flat[t];
+        while (!rows.empty())
+            to.insert(rows.extract(rows.begin()));
+    }
+    m_run_rows.clear();
     const auto in = [](const std::vector<tree_id>& v, tree_id t) { return std::find(v.begin(), v.end(), t) != v.end(); };
     for (const tree_id t : created)
         if (!in(dropped_trees, t))
@@ -1777,7 +1796,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     // The loads, sealed and synced by now; one of a tree dropped again gives its pages back as it goes.
     std::vector<std::shared_ptr<bulk_load>> kept;
     for (const auto& st : runs)
-        if (!in(dropped_trees, st->tree))
+        if (!runs_read && !in(dropped_trees, st->tree))
             for (const auto& r : st->runs)
             {
                 c.deltas.push_back(loaded_tree{st->tree, r->root(), r->pages(), r->id()});
@@ -2270,6 +2289,52 @@ void txn::finish_load(tree_id t, std::function<void(db_error, std::optional<bulk
     if (!it->second.failed.empty())
         return done(fail("XX000", it->second.failed), std::nullopt);
     done({}, std::nullopt);
+}
+
+void txn::read_runs(std::shared_ptr<run_list> runs, size_t i, std::shared_ptr<cursor> cur,
+                    std::function<void(db_error, uint64_t)> done)
+{
+    for (; i < runs->size(); ++i, cur.reset())
+    {
+        if (m_state != state::active)
+        {
+            m_run_rows.clear();
+            return done(usable(), 0);
+        }
+        const auto& [t, run] = (*runs)[i];
+        if (!cur)
+            cur = m_mgr.m_store.scan_at(run->root(), {}, false);
+        auto& rows = m_run_rows[t];
+        for (step st = step::row; cur && st != step::end;)
+        {
+            std::string_view k;
+            row_view v;
+            st = cur->next(k, v);
+            if (st == step::wait)
+            {
+                std::weak_ptr<txn> self = weak_from_this();
+                cursor& c = *cur;
+                return c.when_ready([self, runs, i, cur = std::move(cur), done = std::move(done)]() mutable {
+                    if (auto p = self.lock())
+                        p->read_runs(std::move(runs), i, std::move(cur), std::move(done));
+                });
+            }
+            if (st == step::error)
+                cur.reset();
+            else if (st == step::row && !v.bytes.empty())
+                rows.insert_or_assign(std::string(k), v.bytes[0] == spill_deleted
+                                                          ? std::nullopt
+                                                          : std::optional<std::string>(v.bytes.substr(1)));
+        }
+        if (!cur)
+        {
+            m_run_rows.clear();
+            rollback();
+            return done(err_of("XX000", "could not read the rows this transaction moved to pages"), 0);
+        }
+    }
+    m_runs_read = true;
+    commit_now(std::move(done));
 }
 
 void txn::seal_loads(std::function<void(db_error, uint64_t)> done)

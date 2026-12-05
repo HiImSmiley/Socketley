@@ -167,6 +167,11 @@ public:
     virtual std::shared_ptr<bulk_load> load(bool /*ascending*/) { return nullptr; }
     // Whether load() can give a load at all, asked before any work that only a load would use.
     virtual bool takes_loads() const { return false; }
+    // A load for a transaction's spilled rows, which no commit carries as pages where the log holds every row.
+    virtual std::shared_ptr<bulk_load> spill_run() { return load(true); }
+    virtual bool takes_runs() const { return takes_loads(); }
+    // Whether the log holds every row (--archive, a node of --nodes): a commit names rows there, never pages.
+    virtual bool logs_rows() const { return false; }
     // A load's tree read before its commit, by its root: as get() and scan() read a snapshot's tree.
     virtual step get_at(uint32_t /*root*/, std::string_view /*key*/, row_view& /*out*/, std::function<void()> /*ready*/)
     {

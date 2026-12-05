@@ -436,6 +436,12 @@ private:
     // The write set's large trees moved to pages; false when nothing could move (a mirror, an archived database).
     bool spill();
     bool m_spilled{false};
+    // Where the log holds every row: the spilled runs' cells read back before the commit, the newest of each key.
+    decltype(layer::rows) m_run_rows;
+    bool m_runs_read{false};
+    using run_list = std::vector<std::pair<tree_id, std::shared_ptr<bulk_load>>>;
+    void read_runs(std::shared_ptr<run_list> runs, size_t i, std::shared_ptr<cursor> cur,
+                   std::function<void(db_error, uint64_t)> done);
     uint64_t spill_at() const { return std::max<uint64_t>(uint64_t{1} << 20, m_mgr.m_opt.max_tx_bytes / 8); }
     std::optional<bool> m_all_deferred;              // SET CONSTRAINTS ALL
     std::map<std::string, bool, std::less<>> m_named_deferred;

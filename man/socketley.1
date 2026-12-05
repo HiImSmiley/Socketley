@@ -27954,10 +27954,11 @@ The pages kept in memory, 256M unless given.
 The memory the open transactions' changes may hold together until they commit.
 A transaction whose changes pass an eighth of it moves them to pages of the
 database file, sorted, and keeps only their keys in memory, about 20 bytes a
-changed row or index entry; its commit applies them from those pages.  Past the
-bound with the keys alone, or in a database under \-\-archive, which logs every
-row, the statement that writes ends with SQLSTATE 54000 instead of ending the
-runtime.  A statement with a change in WITH cannot change a row its transaction
+changed row or index entry; its commit applies them from those pages.  Under
+\-\-archive and on a node of \-\-nodes, whose log holds every row, the commit
+reads them back from the pages and logs them, so the rows are in memory once
+while it commits.  Past the bound with the keys alone the statement that writes
+ends with SQLSTATE 54000 instead of ending the runtime.  A statement with a change in WITH cannot change a row its transaction
 moved to pages (54000).
 Half the machine's memory unless given.
 .TP

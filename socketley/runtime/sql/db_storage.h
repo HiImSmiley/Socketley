@@ -94,6 +94,9 @@ public:
                  const std::function<bool(const pending_row&)>& each) override;
     std::shared_ptr<bulk_load> load(bool ascending) override;
     bool takes_loads() const override { return !m_reader && m_pool && !m_opts.archived; }
+    std::shared_ptr<bulk_load> spill_run() override;
+    bool takes_runs() const override { return !m_reader && m_pool; }
+    bool logs_rows() const override { return m_opts.archived; }
     step get_at(uint32_t root, std::string_view key, row_view& out, std::function<void()> ready) override;
     std::unique_ptr<cursor> scan_at(uint32_t root, std::string_view from, bool reverse) override;
     void sync_loads(std::function<void(bool)> then) override;
@@ -195,6 +198,7 @@ public:
     const shared_reader* reader() const { return m_reader.get(); }
 
 private:
+    std::shared_ptr<bulk_load> new_load(bool ascending);
     friend class disk_cursor;
     void release(uint64_t epoch) override;
 

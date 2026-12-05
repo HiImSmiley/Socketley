@@ -14,6 +14,7 @@
 #   * a bucket that refuses the upload reported as a complete backup
 #   * a restore that cannot end leaving the runtime up, its clients waiting on a port nobody answers
 #   * a restore into a runtime that already holds databases
+#   * a large transaction whose moved rows the log names as pages of the source's file, missing from every restore
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -44,7 +45,7 @@ printf 'access_key = %s\nsecret_key = %s\n' "$AK" "$SK" > "$T/s3"; chmod 600 "$T
 printf 'access_key = %s\nsecret_key = wrongSecret0123456789\n' "$AK" > "$T/s3bad"; chmod 600 "$T/s3bad"
 sql_users "$T/users" app app-pw --admin; chmod 600 "$T/users"
 URL="http://127.0.0.1:$SP/arch/sql"
-"$BIN" create sql db -p "$P" --shards 2 --users "$T/users" --dir "$T/db" --fsync always \
+"$BIN" create sql db -p "$P" --shards 2 --users "$T/users" --dir "$T/db" --fsync always --max-tx-bytes 16M \
     --archive "$URL" --archive-credentials "$T/s3" -s >/dev/null 2>&1 || bad "create sql" "$(tail -3 "$SOCKETLEY_DLOG")"
 sql_ready "$P" || bad "sql" "no answer"
 q() { sql_psql "${2:-$P}" app app-pw "${3:-shop}" "$1"; }
@@ -83,6 +84,11 @@ seen=$(q 'SELECT count(*) FROM t')
 for _ in $(seq 1 300); do [ "$(q 'SELECT count(*) FROM t')" -gt "$seen" ] 2>/dev/null && break; sleep 0.1; done
 touch "$T/stop"; wait "$LP"; LP=""
 rm -f "$T/stop"
+# One transaction of about 20 MB, past the 2 MB at which its rows move to pages: the log holds its rows, not pages.
+out=$(q "BEGIN; INSERT INTO t SELECT g, g % 7, repeat(md5(g::text), 4) FROM generate_series(10000000, 10150000) g;
+         UPDATE t SET v = v + 100 WHERE id >= 10000000 AND id % 100 = 3; DELETE FROM t WHERE id >= 10000000 AND id % 100 = 5; COMMIT")
+same "a transaction of about 20 MB commits under --archive" "$out" ""
+same "its rows as its statements left them" "$(q "SELECT count(*), count(*) FILTER (WHERE v >= 100) FROM t WHERE id >= 10000000")" "148501|1500"
 rows=$(q 'SELECT count(*) FROM t')
 [ "$rows" -gt 5000 ] 2>/dev/null || bad "load" "only $rows rows"
 same "the load committed past the base (the log carries the rest)" "$([ "$(cat "$T/load.end")" -gt 5 ] && echo yes)" "yes"

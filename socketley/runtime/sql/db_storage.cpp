@@ -1092,6 +1092,16 @@ std::shared_ptr<bulk_load> disk_store::load(bool ascending)
     // An archived database logs every row, as Postgres' wal_level replica does for COPY: a load's pages are no record.
     if (!takes_loads())
         return nullptr;
+    return new_load(ascending);
+}
+
+std::shared_ptr<bulk_load> disk_store::spill_run()
+{
+    return takes_runs() ? new_load(true) : nullptr;
+}
+
+std::shared_ptr<bulk_load> disk_store::new_load(bool ascending)
+{
     // Its rows carry the newest commit_ts now, older than the commit's own: no snapshot without that commit sees them.
     const uint64_t id = ++m_next_load;
     m_load_pages[id];
