@@ -11,6 +11,7 @@
 #   * a second scan of that statement (the subquery on ticket) taking a newer snapshot of its own: REPEATABLE READ's
 #     second statement sees another ticket than its first
 #   * the bound never reached (the case is not tested), or every statement refused (the reads are not served)
+#   * a ROLLBACK through the extended protocol refused in the block the 72000 failed (25P02 among the other errors)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -97,8 +98,12 @@ def holder():
             again = h.execute(Q).fetchone()
             h.execute("COMMIT")
         except psycopg.Error as e:
-            h.execute("ROLLBACK")
             refused(e)
+            try:
+                h.execute("ROLLBACK")
+            except psycopg.Error as r:
+                refused(r)
+                return
             continue
         served[0] += 2
         if first != again or first[0] != ROWS * 100 or first[1] != ROWS:

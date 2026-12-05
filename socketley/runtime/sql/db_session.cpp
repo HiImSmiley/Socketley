@@ -5305,7 +5305,8 @@ bool db_session::bind_portal(std::string_view portal, std::string_view statement
         err = pg::sql_error{"26000", "prepared statement \"" + std::string(statement) + "\" does not exist", "", "", 0};
         return false;
     }
-    if (m_failed)
+    // ROLLBACK and COMMIT end a failed block through Bind as through Parse, which psycopg and JDBC send them by.
+    if (m_failed && (it->second->ast.empty() || it->second->ast[0]->kind != ast::stmt_kind::transaction))
     {
         err = pg::sql_error{"25P02", "current transaction is aborted, commands ignored until end of transaction block",
                             "", "", 0};

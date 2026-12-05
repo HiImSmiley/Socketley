@@ -204,6 +204,11 @@ SCENARIOS = {
     'transaction_failed': ([Q('BEGIN'), Q('SELECT 1/0'), Q('SELECT 1'), Q('ROLLBACK'), Q('SELECT 2 AS after')], 5),
     'transaction_extended': ([Q('BEGIN'), P('', 'SELECT 1/0'), B('', ''), E(''), S, P('', 'SELECT 1'), B('', ''), E(''),
                               S, Q('COMMIT')], 4),
+    # ROLLBACK through Parse/Bind/Execute ends the failed block, and a COMMIT prepared before it says ROLLBACK.
+    'transaction_failed_extended_rollback': ([Q('BEGIN'), P('', 'SELECT 1/0'), B('', ''), E(''), S,
+                                              P('', 'ROLLBACK'), B('', ''), E(''), S, Q('SELECT 2 AS after')], 4),
+    'transaction_failed_prepared_commit': ([P('cm', 'COMMIT'), S, Q('BEGIN'), Q('SELECT 1/0'), B('', 'cm'), E(''), S,
+                                            Q('SELECT 3 AS after')], 5),
     'copy_in': ([Q(f'CREATE TABLE {T}_c (id int4, v text)'), Q(f'COPY {T}_c FROM STDIN'),
                  CD(b'1\tone\n2\t'), CD(b'\\N\n3\tthree\n'), CDONE,
                  Q(f'COPY {T}_c TO STDOUT'), Q(f"COPY (SELECT id FROM {T}_c ORDER BY id) TO STDOUT WITH (FORMAT csv, HEADER)"),
