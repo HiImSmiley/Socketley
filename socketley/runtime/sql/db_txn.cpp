@@ -2120,8 +2120,13 @@ void txn::start_loads(const std::vector<tree_id>& trees)
     {
         // The table's keys come in order; its index entries in any.
         auto l = m_mgr.m_store.load(k == 0);
+        // A store that logs every row takes no loads now or later: asked again at each row, the look over the own
+        // rows before it made a large COPY quadratic.
         if (!l)
+        {
+            m_load_refused[trees[0]] = SIZE_MAX / 2;
             return;
+        }
         loads.push_back(std::move(l));
     }
     constexpr uint64_t entry_cost = 448;
