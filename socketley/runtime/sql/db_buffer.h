@@ -84,9 +84,10 @@ public:
     size_t free_count() const { return m_free.size(); }
     uint32_t file_pages() const { return m_file_pages; }
 
-    // Clean pages evicted until the frames are within the bound; answers how many dirty ones stand over it (the
-    // checkpoint's to write).
-    size_t trim();
+    // Clean pages evicted until the frames are within the bound (or `to`, below it); answers how many dirty ones stand
+    // over it (the checkpoint's to write).
+    size_t trim() { return trim(m_bound); }
+    size_t trim(size_t to);
 
     size_t resident() const { return m_map.size(); }
     size_t dirty_count() const { return m_dirty; }

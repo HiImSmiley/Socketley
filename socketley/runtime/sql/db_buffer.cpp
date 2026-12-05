@@ -318,6 +318,10 @@ void buffer_pool::fetch(page_no p, std::function<void(bool, const std::string&)>
         }
         if (ok && !find(p))
         {
+            // A read comes from the loop, where no one holds a view into a page: a scan of more than the cache
+            // makes room as it goes, not in frames from the heap until the next tick; a 32nd at a time.
+            if (m_map.size() >= m_bound && m_map.size() > m_dirty + m_bound / 32)
+                trim(m_bound - m_bound / 32);
             slot& s = m_map[p];
             give_frame(s);
             std::memcpy(s.bytes, f->bytes, page_size);
@@ -476,11 +480,11 @@ void buffer_pool::sync(std::function<void(bool)> done)
         done(false);
 }
 
-size_t buffer_pool::trim()
+size_t buffer_pool::trim(size_t to)
 {
     // Entries of pages gone (released, evicted) are dropped from the clock as the hand passes them.
     size_t passes = 0;
-    while (m_map.size() > m_bound && !m_clock.empty() && passes < 2 * m_clock.size() + 2)
+    while (m_map.size() > to && !m_clock.empty() && passes < 2 * m_clock.size() + 2)
     {
         if (m_hand >= m_clock.size())
             m_hand = 0;

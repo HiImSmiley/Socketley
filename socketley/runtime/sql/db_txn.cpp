@@ -65,10 +65,10 @@ bool txn_manager::spilled_lock(tree_id t, std::string_view key, uint64_t& owner,
     // The lock goes back into the table: the directory no longer answers for it.
     const auto take = [&](spilled_tree& st) {
         for (auto& d : st.dirs)
-            if (const size_t i = d.find(key); i < d.size() && (d.flags[i] >> 2) != 0)
+            if (const size_t i = d.find(key); i < d.size() && (d.flag(i) >> 2) != 0)
             {
-                mode = static_cast<uint8_t>((d.flags[i] >> 2) - 1);
-                d.flags[i] &= 3;
+                mode = static_cast<uint8_t>((d.flag(i) >> 2) - 1);
+                d.flag(i) &= 3;
                 return true;
             }
         return false;
@@ -90,6 +90,28 @@ bool txn_manager::spilled_lock(tree_id t, std::string_view key, uint64_t& owner,
                 return true;
             }
     return false;
+}
+
+std::vector<bool> spilled_tree::runs_between(std::string_view lo, std::string_view hi, bool hi_inclusive) const
+{
+    // Past this many entries the range is wide, and every run likely holds part of it.
+    constexpr size_t most = 64;
+    if (hi.empty())
+        return {};
+    std::vector<bool> in(runs.size(), false);
+    size_t seen = 0;
+    for (const dir& d : dirs)
+        for (size_t i = d.lower_bound(lo); i < d.size(); ++i)
+        {
+            const std::string_view k = d.key(i);
+            if (hi_inclusive ? k > hi : k >= hi)
+                break;
+            if (++seen > most)
+                return {};
+            if (kind_of(d.flag(i)) != lock_only)
+                in[d.run_at(i)] = true;
+        }
+    return in;
 }
 
 size_t spilled_tree::dir::lower_bound(std::string_view k) const
@@ -117,9 +139,43 @@ size_t spilled_tree::dir::find(std::string_view k) const
 bool spilled_tree::find(std::string_view k, size_t& d, size_t& i) const
 {
     for (d = dirs.size(); d-- > 0;)
-        if (i = dirs[d].find(k); i < dirs[d].size() && kind_of(dirs[d].flags[i]) != lock_only)
+        if (i = dirs[d].find(k); i < dirs[d].size() && kind_of(dirs[d].flag(i)) != lock_only)
             return true;
     return false;
+}
+
+void spilled_tree::dir::push(std::string_view k, uint32_t r, uint8_t f)
+{
+    if (!(count & (block_entries - 1)))
+    {
+        if (!blocks.empty())
+            blocks.back().keys.shrink_to_fit();
+        block& b = blocks.emplace_back();
+        b.ends.reserve(block_entries);
+        b.run.reserve(block_entries);
+        b.flags.reserve(block_entries);
+    }
+    block& b = blocks.back();
+    b.keys += k;
+    b.ends.push_back(static_cast<uint32_t>(b.keys.size()));
+    b.run.push_back(r);
+    b.flags.push_back(f);
+    ++count;
+}
+
+void spilled_tree::dir::shift_runs(uint32_t by)
+{
+    for (block& b : blocks)
+        for (uint32_t& r : b.run)
+            r += by;
+}
+
+uint64_t spilled_tree::dir::bytes() const
+{
+    uint64_t n = 0;
+    for (const block& b : blocks)
+        n += b.keys.capacity() + b.ends.capacity() * 9;
+    return n;
 }
 
 void spilled_tree::add(dir n)
@@ -127,36 +183,37 @@ void spilled_tree::add(dir n)
     dirs.push_back(std::move(n));
     while (dirs.size() >= 2 && dirs[dirs.size() - 2].size() <= 2 * dirs.back().size())
     {
-        const dir& a = dirs[dirs.size() - 2];
-        const dir& b = dirs.back();
+        dir& a = dirs[dirs.size() - 2];
+        dir& b = dirs.back();
         dir m;
-        m.keys.reserve(a.keys.size() + b.keys.size());
-        m.ends.reserve(a.size() + b.size());
-        m.run.reserve(a.size() + b.size());
-        m.flags.reserve(a.size() + b.size());
+        // An input block passed is given back at once: the merge holds about its output, not twice its inputs.
+        const auto pass = [](dir& d, size_t& i) {
+            if (!(++i & (dir::block_entries - 1)))
+                d.blocks[(i >> dir::block_bits) - 1] = dir::block{};
+        };
         size_t x = 0, y = 0;
         while (x < a.size() || y < b.size())
         {
             const int c = x == a.size() ? 1 : y == b.size() ? -1 : a.key(x).compare(b.key(y));
             if (c < 0)
             {
-                m.push(a.key(x), a.run[x], a.flags[x]);
-                ++x;
+                m.push(a.key(x), a.run_at(x), a.flag(x));
+                pass(a, x);
             }
             else if (c > 0)
             {
-                m.push(b.key(y), b.run[y], b.flags[y]);
-                ++y;
+                m.push(b.key(y), b.run_at(y), b.flag(y));
+                pass(b, y);
             }
             else
             {
                 // The newer cell wins; a lock either one took out stays, the stronger mode.
-                const bool newer = kind_of(b.flags[y]) != lock_only;
-                const uint8_t f = static_cast<uint8_t>((newer ? kind_of(b.flags[y]) : kind_of(a.flags[x])) |
-                                                       (std::max(a.flags[x] >> 2, b.flags[y] >> 2) << 2));
-                m.push(b.key(y), newer ? b.run[y] : a.run[x], f);
-                ++x;
-                ++y;
+                const bool newer = kind_of(b.flag(y)) != lock_only;
+                const uint8_t f = static_cast<uint8_t>((newer ? kind_of(b.flag(y)) : kind_of(a.flag(x))) |
+                                                       (std::max(a.flag(x) >> 2, b.flag(y) >> 2) << 2));
+                m.push(b.key(y), newer ? b.run_at(y) : a.run_at(x), f);
+                pass(a, x);
+                pass(b, y);
             }
         }
         dirs.pop_back();
@@ -168,7 +225,7 @@ uint64_t spilled_tree::bytes() const
 {
     uint64_t b = 128 * runs.size();
     for (const dir& d : dirs)
-        b += d.keys.size() + d.size() * 9;
+        b += d.bytes();
     return b;
 }
 
@@ -251,35 +308,30 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
                 m_have = true;
             }
         }
-        // The spilled runs' heads, and the newest run's first key in the scan's direction.
-        run_source* best = nullptr;
-        for (run_source& r : m_runs)
+        // The spilled runs' heads: a scan over many runs pays a heap step per row, not a comparison per run.
+        const auto later = [this](uint32_t a, uint32_t b) { return after(a, b); };
+        for (; !m_refill.empty(); m_refill.pop_back())
         {
-            if (!r.have && !r.end)
+            run_source& r = m_runs[m_refill.back()];
+            std::string_view k;
+            row_view v;
+            const step st = r.cur->next(k, v);
+            if (st == step::wait)
             {
-                std::string_view k;
-                row_view v;
-                const step st = r.cur->next(k, v);
-                if (st == step::wait)
-                {
-                    m_waiting = r.cur.get();
-                    return st;
-                }
-                if (st == step::error)
-                    return st;
-                if (st == step::end || v.bytes.empty())
-                    r.end = true;
-                else
-                {
-                    r.key.assign(k);
-                    r.cell.assign(v.bytes);
-                    r.have = true;
-                }
+                m_waiting = r.cur.get();
+                return st;
             }
-            if (r.have && (!best || (m_reverse ? r.key >= best->key : r.key <= best->key)))
-                best = &r;
+            if (st == step::error)
+                return st;
+            if (st == step::end || v.bytes.empty())
+                continue;
+            r.key.assign(k);
+            r.cell.assign(v.bytes);
+            m_heap.push_back(m_refill.back());
+            std::push_heap(m_heap.begin(), m_heap.end(), later);
         }
         m_waiting = nullptr;
+        run_source* best = m_heap.empty() ? nullptr : &m_runs[m_heap.front()];
         bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
         const auto* entry = own ? (m_reverse ? &*m_rev : &*m_fwd) : nullptr;
         // A run's key the in-memory changes hold as well is older than them.
@@ -336,11 +388,23 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
     }
 }
 
+bool txn_cursor::after(uint32_t a, uint32_t b) const
+{
+    const int c = m_runs[a].key.compare(m_runs[b].key);
+    if (c)
+        return m_reverse ? c < 0 : c > 0;
+    return a < b;
+}
+
 void txn_cursor::pass_run_key(std::string_view k)
 {
-    for (run_source& r : m_runs)
-        if (r.have && r.key == k)
-            r.have = false;
+    const auto later = [this](uint32_t a, uint32_t b) { return after(a, b); };
+    while (!m_heap.empty() && m_runs[m_heap.front()].key == k)
+    {
+        std::pop_heap(m_heap.begin(), m_heap.end(), later);
+        m_refill.push_back(m_heap.back());
+        m_heap.pop_back();
+    }
 }
 
 void txn_cursor::when_ready(std::function<void()> ready)
@@ -530,8 +594,8 @@ bool txn::own_at(tree_id t, std::string_view key, own_ref& out) const
             if (size_t d = 0, x = 0; sp->second->find(key, d, x))
             {
                 const auto& dir = sp->second->dirs[d];
-                out.run = &sp->second->runs[dir.run[x]];
-                out.deleted = spilled_tree::kind_of(dir.flags[x]) == spilled_tree::deleted;
+                out.run = &sp->second->runs[dir.run_at(x)];
+                out.deleted = spilled_tree::kind_of(dir.flag(x)) == spilled_tree::deleted;
                 return true;
             }
     }
@@ -588,16 +652,28 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
     }
     if (dropped(t))
         return step::end;
-    const std::optional<std::optional<std::string>>* before = nullptr;
+    const before_image* before = nullptr;
     if (as_of_statement && m_stmt_view)
         if (const auto tr = m_before.find(t); tr != m_before.end())
             if (const auto k = tr->second.find(key); k != tr->second.end())
                 before = &k->second;
-    if (before && *before)
-    {
-        if (!**before)
+    const auto from_run = [&](const bulk_load& run) {
+        row_view rv;
+        const step st = m_mgr.m_store.get_at(run.root(), key, rv, std::move(ready));
+        if (st != step::row)
+            return st;
+        if (rv.bytes.empty() || rv.bytes[0] != spill_row)
             return step::end;
-        row = ***before;
+        row.assign(rv.bytes.substr(1));
+        return step::row;
+    };
+    if (before && before->own)
+    {
+        if (before->run)
+            return from_run(*before->run);
+        if (!before->row)
+            return step::end;
+        row = *before->row;
         return step::row;
     }
     if (own_ref o; !before && own_at(t, key, o))
@@ -609,14 +685,7 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
             row = **o.mem;
             return step::row;
         }
-        row_view rv;
-        const step st = m_mgr.m_store.get_at((*o.run)->root(), key, rv, std::move(ready));
-        if (st != step::row)
-            return st;
-        if (rv.bytes.empty() || rv.bytes[0] != spill_row)
-            return step::end;
-        row.assign(rv.bytes.substr(1));
-        return step::row;
+        return from_run(**o.run);
     }
     // A loaded tree's base is its load, as the table was empty under this transaction's lock.
     if (const auto l = m_loads.find(t); l != m_loads.end())
@@ -667,13 +736,22 @@ std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool rev
                     size_t d = 0, x = 0;
                     return sp->second->find(e.first, d, x);
                 });
-                for (const auto& r : sp->second->runs)
+                // A bounded scan reads only the runs its keys are in: a probe would otherwise descend into each.
+                const std::vector<bool> in = sp->second->runs_between(reverse ? stop : from, reverse ? from : stop,
+                                                                      reverse);
+                for (size_t i = 0; i < sp->second->runs.size(); ++i)
                 {
+                    if (!in.empty() && !in[i])
+                        continue;
+                    const auto& r = sp->second->runs[i];
                     txn_cursor::run_source src;
                     src.run = r;
                     src.cur = m_mgr.m_store.scan_at(r->root(), from, reverse);
                     if (src.cur)
+                    {
+                        c->m_refill.push_back(static_cast<uint32_t>(c->m_runs.size()));
                         c->m_runs.push_back(std::move(src));
+                    }
                 }
             }
             const auto tr = l.rows.find(t);
@@ -687,8 +765,9 @@ std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool rev
             tr != m_before.end())
             for (auto [it, end] = in_range(tr->second); it != end; ++it)
             {
-                if (it->second)
-                    c->m_own[it->first] = *it->second;
+                // A spilled row's run is still among the scan's runs, unchanged while the statement cannot spill.
+                if (it->second.own && !it->second.run)
+                    c->m_own[it->first] = it->second.row;
                 else
                     c->m_own.erase(it->first);
             }
@@ -1072,7 +1151,7 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
         if (const auto sp = l.spilled.find(index); sp != l.spilled.end())
             for (const auto& d : sp->second->dirs)
                 for (size_t i = d.lower_bound(prefix); i < d.size() && d.key(i).starts_with(prefix); ++i)
-                    if (const uint8_t k = spilled_tree::kind_of(d.flags[i]); k != spilled_tree::lock_only)
+                    if (const uint8_t k = spilled_tree::kind_of(d.flag(i)); k != spilled_tree::lock_only)
                         mine[std::string(d.key(i))] =
                             k == spilled_tree::row ? std::optional<std::string>(std::string()) : std::nullopt;
         const auto tr = l.rows.find(index);
@@ -1159,14 +1238,16 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
         if (auto& b = m_before[t]; b.find(key) == b.end())
         {
             own_ref o;
-            const bool has = own_at(t, key, o);
-            // The statement's own reads would need the spilled row's bytes, which are on a page.
-            if (has && o.run && !o.deleted)
-                return fail("54000", "a statement with a change in WITH cannot change a row this transaction moved to "
-                                     "disk past --max-tx-bytes / 8");
-            b.emplace(std::string(key), has ? std::optional<std::optional<std::string>>(
-                                                  o.mem ? *o.mem : std::optional<std::string>())
-                                            : std::nullopt);
+            before_image im;
+            if (own_at(t, key, o))
+            {
+                im.own = true;
+                if (o.mem)
+                    im.row = *o.mem;
+                else if (!o.deleted)
+                    im.run = *o.run;
+            }
+            b.emplace(std::string(key), std::move(im));
         }
     set_bytes(m_bytes + add);
     layer& top = m_layers.back();
@@ -1177,7 +1258,7 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
         it->second = std::move(row);
     else
         rows.emplace(std::string(key), std::move(row));
-    if (m_bytes > spill_at())
+    if (m_bytes > m_kept_bytes + spill_at())
         spill();
     return {};
 }
@@ -1217,15 +1298,6 @@ bool txn::spill()
             }
             const auto r = static_cast<uint32_t>(st->runs.size());
             spilled_tree::dir d;
-            size_t key_bytes = 0;
-            for (const auto& [k, v] : rows)
-                key_bytes += k.size();
-            for (const auto& [k, m] : locks)
-                key_bytes += k.size();
-            d.keys.reserve(key_bytes);
-            d.ends.reserve(rows.size() + locks.size());
-            d.run.reserve(rows.size() + locks.size());
-            d.flags.reserve(rows.size() + locks.size());
             const auto lock_bits = [](uint8_t mode) { return static_cast<uint8_t>((mode + 1) << 2); };
             auto lk = locks.begin();
             std::string cell;
@@ -1276,6 +1348,7 @@ bool txn::spill()
         total += b;
     }
     set_bytes(total);
+    m_kept_bytes = total;
     return true;
 }
 
@@ -1363,7 +1436,7 @@ db_error txn::release(std::string_view name)
             if (const auto br = below.rows.find(t); br != below.rows.end())
                 for (const auto& d : up->dirs)
                     for (size_t x = 0; x < d.size(); ++x)
-                        if (spilled_tree::kind_of(d.flags[x]) != spilled_tree::lock_only)
+                        if (spilled_tree::kind_of(d.flag(x)) != spilled_tree::lock_only)
                             if (const auto e = br->second.find(d.key(x)); e != br->second.end())
                                 br->second.erase(e);
             auto& to = below.spilled[t];
@@ -1376,8 +1449,7 @@ db_error txn::release(std::string_view name)
             to->runs.insert(to->runs.end(), up->runs.begin(), up->runs.end());
             for (auto& d : up->dirs)
             {
-                for (uint32_t& r : d.run)
-                    r += shift;
+                d.shift_runs(shift);
                 to->add(std::move(d));
             }
         }
@@ -1549,7 +1621,7 @@ void txn::recheck_unique(tree_id index, std::string prefix, std::function<void(d
         if (const auto sp = l.spilled.find(index); sp != l.spilled.end())
             for (const auto& d : sp->second->dirs)
                 for (size_t i = d.lower_bound(prefix); i < d.size() && d.key(i).starts_with(prefix); ++i)
-                    if (const uint8_t k = spilled_tree::kind_of(d.flags[i]); k != spilled_tree::lock_only)
+                    if (const uint8_t k = spilled_tree::kind_of(d.flag(i)); k != spilled_tree::lock_only)
                         mine[std::string(d.key(i))] =
                             k == spilled_tree::row ? std::optional<std::string>(std::string()) : std::nullopt;
         const auto tr = l.rows.find(index);

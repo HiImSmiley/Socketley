@@ -17,6 +17,10 @@
 #   * a spilled run's pages that recovery does not read, or hands out again (the values after kill -9)
 #   * a row lock that went to disk with its row and that another session then takes (55P03 under lock_timeout)
 #   * a ROLLBACK of a spilled transaction that leaves any of its rows
+#   * a write set that spills again every few hundred rows once its keys alone pass --max-tx-bytes / 8: its scans
+#     pass over a thousand runs (15x the committed scan before the fix, 1.7x after; the bound is 5x)
+#   * a change in WITH over spilled rows refused with 54000, or whose other parts read the rows as it left them
+#     instead of as they were when the statement began (w1-w5, by key, by index and by scan)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -144,6 +148,53 @@ ok "$(q "SELECT v FROM t WHERE id = 7")" 8 "a reader sees the committed row mean
 wait "$A"
 ok "$(q "UPDATE t SET v = v + 100 WHERE id = 7 RETURNING v")" 109 "once it committed the row is free, its change there"
 ok "$(q "SELECT count(*), sum(v) FROM t")" "399002|119999048611" "the spilled commit's change and the waiting one's both there"
+# The keys of an UPDATE of every row outgrow --max-tx-bytes / 8 by themselves; the runs stay few, so its scan costs
+# about what the committed one does.
+ms() { echo "$1" | grep -o 'Time: [0-9.]*' | sed -n "${2}p" | cut -d' ' -f2; }
+out=$(run <<'SQL'
+BEGIN;
+UPDATE t SET v = v + 1, s = s || 'z';
+\timing on
+SELECT 'r1', count(*), sum(v) FROM t;
+\timing off
+ROLLBACK;
+\timing on
+SELECT 'r2', count(*), sum(v) FROM t;
+SQL
+)
+ok "$(line "$out" r1)" "r1|399002|119999447613" "a scan over an UPDATE's spilled runs"
+ok "$(line "$out" r2)" "r2|399002|119999048611" "and its ROLLBACK"
+a=$(ms "$out" 1); b=$(ms "$out" 2)
+echo "    the scan over the spilled runs: ${a} ms, the committed scan: ${b} ms"
+ok "$(awk -v a="$a" -v b="$b" 'BEGIN { print (a != "" && b != "" && a < 5 * b) ? "few runs" : a " ms against " b " ms" }')" \
+   "few runs" "the scan over the spilled runs takes less than five times the committed scan"
+
+# A change in WITH over rows the transaction spilled: the statement's other parts read them as they were before it.
+out=$(run <<'SQL'
+CREATE TABLE w (id int PRIMARY KEY, v int, s text);
+CREATE INDEX w_v ON w (v);
+INSERT INTO w SELECT g, g, repeat('y', 100) FROM generate_series(1, 200000) g;
+BEGIN;
+UPDATE w SET v = v + 1;
+WITH u AS (UPDATE w SET v = v + 10 WHERE id BETWEEN 100 AND 109 RETURNING v) SELECT 'w1', (SELECT count(*) FROM u), (SELECT sum(v) FROM u), (SELECT sum(v) FROM w WHERE id BETWEEN 100 AND 109);
+SELECT 'w2', sum(v) FROM w WHERE id BETWEEN 100 AND 109;
+WITH u AS (UPDATE w SET v = -1 WHERE id = 105 RETURNING v) SELECT 'w3', (SELECT v FROM u), (SELECT v FROM w WHERE id = 105);
+WITH d AS (DELETE FROM w WHERE id BETWEEN 200 AND 204 RETURNING v) SELECT 'w4', (SELECT sum(v) FROM d), (SELECT count(*) FROM w WHERE id BETWEEN 200 AND 204), (SELECT count(*) FROM w WHERE v BETWEEN 201 AND 205);
+WITH u AS (UPDATE w SET v = v * 2 WHERE id > 199995 RETURNING id, v) SELECT 'w5', string_agg(w.id || ':' || w.v || '>' || u.v, ',' ORDER BY w.id) FROM w JOIN u USING (id);
+SELECT 'w6', count(*), sum(v) FROM w;
+COMMIT;
+SELECT 'w7', count(*), sum(v) FROM w;
+SQL
+)
+echo "$out" | grep -q 'max-tx-bytes' && echo "    $(echo "$out" | grep -m1 'max-tx-bytes')"
+ok "$(line "$out" w1)" "w1|10|1155|1055" "a change in WITH over spilled rows; a scan beside it reads them as before it"
+ok "$(line "$out" w2)" "w2|1155" "the next statement reads the change"
+ok "$(line "$out" w3)" "w3|-1|116" "a read by key beside the change reads the spilled row as before it"
+ok "$(line "$out" w4)" "w4|1015|5|5" "a DELETE in WITH over spilled rows; key and index scans beside it still find them"
+ok "$(line "$out" w5)" "w5|199996:199997>399994,199997:199998>399996,199998:199999>399998,199999:200000>400000,200000:200001>400002" \
+   "a join of the change with its table pairs each spilled row before it with after it"
+ok "$(line "$out" w6)" "w6|199995|20001298963" "the transaction sees every change of the WITH statements"
+ok "$(line "$out" w7)" "w7|199995|20001298963" "and commits them"
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

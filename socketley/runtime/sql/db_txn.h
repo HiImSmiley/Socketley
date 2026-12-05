@@ -65,25 +65,33 @@ class txn;
 struct spilled_tree
 {
     enum kind : uint8_t { lock_only = 0, row = 1, deleted = 2 };
+    // In blocks of a fixed count of entries, so a merge gives each block of its inputs back once it passed it.
     struct dir
     {
-        std::string keys;             // packed, in key order
-        std::vector<uint32_t> ends;   // where each key ends in `keys`
-        std::vector<uint32_t> run;    // the run holding its cell
-        std::vector<uint8_t> flags;   // its kind, and the lock's row_mode + 1 shifted by 2 (0: the lock is in the table)
-        size_t size() const { return ends.size(); }
-        std::string_view key(size_t i) const
+        static constexpr size_t block_bits = 12, block_entries = size_t{1} << block_bits;
+        struct block
         {
-            const size_t b = i ? ends[i - 1] : 0;
-            return std::string_view(keys).substr(b, ends[i] - b);
-        }
-        void push(std::string_view k, uint32_t r, uint8_t f)
-        {
-            keys += k;
-            ends.push_back(static_cast<uint32_t>(keys.size()));
-            run.push_back(r);
-            flags.push_back(f);
-        }
+            std::string keys;             // packed, in key order
+            std::vector<uint32_t> ends;   // where each key ends in `keys`
+            std::vector<uint32_t> run;    // the run holding its cell
+            std::vector<uint8_t> flags;   // its kind, and the lock's row_mode + 1 shifted by 2 (0: the lock is in the table)
+            std::string_view key(size_t i) const
+            {
+                const size_t b = i ? ends[i - 1] : 0;
+                return std::string_view(keys).substr(b, ends[i] - b);
+            }
+        };
+        std::vector<block> blocks;
+        size_t count{0};
+        size_t size() const { return count; }
+        std::string_view key(size_t i) const { return blocks[i >> block_bits].key(i & (block_entries - 1)); }
+        uint32_t& run_at(size_t i) { return blocks[i >> block_bits].run[i & (block_entries - 1)]; }
+        uint32_t run_at(size_t i) const { return blocks[i >> block_bits].run[i & (block_entries - 1)]; }
+        uint8_t& flag(size_t i) { return blocks[i >> block_bits].flags[i & (block_entries - 1)]; }
+        uint8_t flag(size_t i) const { return blocks[i >> block_bits].flags[i & (block_entries - 1)]; }
+        void push(std::string_view k, uint32_t r, uint8_t f);
+        void shift_runs(uint32_t by);
+        uint64_t bytes() const;
         size_t lower_bound(std::string_view k) const;
         // The key's index, or size() for none.
         size_t find(std::string_view k) const;
@@ -95,6 +103,8 @@ struct spilled_tree
     bool find(std::string_view k, size_t& d, size_t& i) const;
     // A directory for runs added last, merged with the older ones while they are no more than twice its size.
     void add(dir d);
+    // Which runs hold a cell of a key in [lo, hi) ([lo, hi] when hi_inclusive); empty for all of them.
+    std::vector<bool> runs_between(std::string_view lo, std::string_view hi, bool hi_inclusive) const;
     uint64_t bytes() const;
     static uint8_t kind_of(uint8_t f) { return f & 3; }
 };
@@ -179,9 +189,12 @@ private:
         std::shared_ptr<bulk_load> run;
         std::unique_ptr<cursor> cur;
         std::string key, cell;
-        bool have{false}, end{false};
     };
     std::vector<run_source> m_runs;
+    // The runs with a head, as a heap whose top is the scan's next key (the newest run's among equal ones), and the
+    // runs whose next head is still to be read.
+    std::vector<uint32_t> m_heap, m_refill;
+    bool after(uint32_t a, uint32_t b) const;
     cursor* m_waiting{nullptr};
     std::string m_run_key, m_run_row;
     void pass_run_key(std::string_view k);
@@ -500,17 +513,26 @@ private:
     std::shared_ptr<bool> m_snap_gone;   // the cursors' flag over m_snap, set when it goes
     std::vector<layer> m_layers;
     uint64_t m_bytes{0}, m_peak{0};
+    // What stayed in memory after the last spill, the spilled keys among it: the next spill waits for spill_at() more.
+    uint64_t m_kept_bytes{0};
     // The write set's memory now `b`, the manager's sum of them with it.
     void set_bytes(uint64_t b)
     {
         m_mgr.m_open_bytes = m_mgr.m_open_bytes - m_bytes + b;
         m_bytes = b;
         m_peak = std::max(m_peak, b);
+        m_kept_bytes = std::min(m_kept_bytes, b);
     }
-    // Under statement_view(): each key's own version before the statement first wrote it (null: none of its own).
+    // Under statement_view(): each key's own version before the statement first wrote it.
+    struct before_image
+    {
+        bool own{false};                 // false: none of its own, the snapshot's row
+        std::optional<std::string> row;  // null with no run: deleted
+        std::shared_ptr<bulk_load> run;  // the spilled run holding it, read from its page
+    };
     bool m_stmt_view{false};
     bool m_writes_checked{false};
-    std::map<tree_id, std::map<std::string, std::optional<std::optional<std::string>>, std::less<>>> m_before;
+    std::map<tree_id, std::map<std::string, before_image, std::less<>>> m_before;
     bool m_capture{false}, m_capture_held{false}, m_capture_lost{false};
     std::vector<captured> m_captured;
     uint64_t m_captured_bytes{0};
