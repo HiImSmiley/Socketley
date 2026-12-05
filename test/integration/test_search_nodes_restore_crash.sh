@@ -49,8 +49,9 @@ F=$(for n in a b c; do [ $n != "$L" ] && { echo $n; break; }; done)
 # Many writes, a batch of documents each, so the copy the node takes back is more than an instant's work.
 for i in $(seq 1 120); do
     docs=$(python3 -c "import json,sys; i=int(sys.argv[1]); print(json.dumps([{'id': i*100+k, 't': 'w %d %d ' % (i, k) + 'x' * 2000} for k in range(50)]))" $i)
-    tl=$(api "${PORT[$L]}" POST /indexes/books/documents --data "$docs" | task_of)
+    tl=$(leader_write /indexes/books/documents "$docs")
 done
+L=$(leader)
 same "the writes while it is away succeed" "$(wait_task "${PORT[$L]}" "$tl") $(wait_docs "${PORT[$L]}" books 6001 300)" "succeeded 6001"
 # A snapshot past the first (snap-<index>-<term>, index 0 the one the log was made with).
 compacted() { ls "$T/$L/raft" 2>/dev/null | grep '^snap-' | grep -v -c '^snap-0000000000000000-'; }
@@ -82,7 +83,7 @@ echo "  (it had $(grep -c "search s$F: the snapshot is in" "$SOCKETLEY_DLOG") re
 # The leader's worker was frozen for the kill, which under load can last an election: the write goes to the node that
 # leads now.
 L=none; for _ in $(seq 1 150); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
-t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":999999,"t":"after"}]' | task_of)
+t=$(leader_write /indexes/books/documents '[{"id":999999,"t":"after"}]')
 same "then follows the log" "$(wait_task "${PORT[$L]}" "$t") $(for n in a b c; do wait_docs "${PORT[$n]}" books 6002 300; done | tr '\n' ' ')" "succeeded 6002 6002 6002 "
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

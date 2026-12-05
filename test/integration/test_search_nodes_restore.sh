@@ -122,7 +122,8 @@ same "a node joins" "$(stat_of s$L cluster_members)" "4"
 same "and holds every document" "$(wait_docs "${PORT[d]}" books 85 300)" "85"
 wait_restored d "by a copy of every index" 1
 same "by a copy of the index" "$(restored d "by a copy of every index")" "1"
-t=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":100,"t":"after the join"}]' | task_of)
+# The join can move the leadership after L was read: the write follows it, as a client does.
+t=$(leader_write /indexes/books/documents '[{"id":100,"t":"after the join"}]'); L=$(leader)
 same "then follows the log" "$(wait_task "${PORT[$L]}" "$t") $(for n in a b c d; do wait_docs "${PORT[$n]}" books 86 100; done | tr '\n' ' ')" "succeeded 86 86 86 86 "
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"

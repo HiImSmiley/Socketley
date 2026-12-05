@@ -39,6 +39,20 @@ wait_task() {
 # The task uid a write's answer names.
 task_of() { jq_py 'print(d.get("taskUid",""))'; }
 
+# A cluster write as a client makes it: to the node the caller's leader() names, following a follower's 307 to the
+# leader and asked again after a refusal (503 while there is none), so leadership moving under load loses no write.
+# Prints the task uid, nothing after 100 refusals; each refusal goes to stderr. Needs the caller's leader and PORT.
+leader_write() {
+    local path=$1 data=$2 l a t
+    for _ in $(seq 1 100); do
+        l=$(leader); [ "$l" = none ] && { sleep 0.1; continue; }
+        a=$(api "${PORT[$l]}" POST "$path" -L --data "$data"); t=$(task_of <<<"$a")
+        [ -n "$t" ] && { echo "$t"; return 0; }
+        echo "    (a write refused at $l: ${a:0:160})" >&2; sleep 0.1
+    done
+    return 1
+}
+
 # Waits until no task on port $1 is enqueued or processing.
 wait_idle() {
     for _ in $(seq 1 200); do
