@@ -138,4 +138,269 @@ bool read_identify_system(const std::vector<std::string_view>& row, system_id& o
     return true;
 }
 
+const std::string* repl_command::option(std::string_view name) const
+{
+    for (const auto& [k, v] : options)
+        if (k == name)
+            return &v;
+    return nullptr;
+}
+
+namespace
+{
+
+// repl_scanner.l's tokens: words (folded to lower case), "identifiers", 'strings', LSNs and numbers, ( ) , ;.
+struct repl_lexer
+{
+    std::string_view in;
+    size_t at{0};
+    enum class tk : uint8_t { end, word, ident, string, other, bad };
+    tk t{tk::end};
+    std::string text;
+
+    void next()
+    {
+        while (at < in.size() && (in[at] == ' ' || in[at] == '\t' || in[at] == '\n' || in[at] == '\r'))
+            ++at;
+        text.clear();
+        if (at >= in.size())
+        {
+            t = tk::end;
+            return;
+        }
+        const char c = in[at];
+        if (c == '"' || c == '\'')
+        {
+            ++at;
+            for (;;)
+            {
+                if (at >= in.size())
+                {
+                    t = tk::bad;
+                    return;
+                }
+                if (in[at] == c)
+                {
+                    if (at + 1 < in.size() && in[at + 1] == c)
+                    {
+                        text += c;
+                        at += 2;
+                        continue;
+                    }
+                    ++at;
+                    break;
+                }
+                text += in[at++];
+            }
+            t = c == '"' ? tk::ident : tk::string;
+            return;
+        }
+        const auto word_char = [](char x) {
+            return (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '_' || x == '/' ||
+                   x == '.' || x == '-' || static_cast<unsigned char>(x) >= 0x80;
+        };
+        if (word_char(c))
+        {
+            while (at < in.size() && word_char(in[at]))
+            {
+                char x = in[at++];
+                if (x >= 'A' && x <= 'Z')
+                    x = static_cast<char>(x - 'A' + 'a');
+                text += x;
+            }
+            t = tk::word;
+            return;
+        }
+        text.assign(1, c);
+        ++at;
+        t = tk::other;
+    }
+    bool is(std::string_view w) const { return t == tk::word && text == w; }
+    bool name() const { return t == tk::word || t == tk::ident; }
+};
+
+}   // namespace
+
+bool read_repl_command(std::string_view text, repl_command& out, std::string& why)
+{
+    out = repl_command{};
+    repl_lexer x{text};
+    x.next();
+    using tk = repl_lexer::tk;
+    using kind = repl_command::kind;
+    const auto fail = [&](std::string w) {
+        why = "syntax error at or near \"" + (x.t == tk::end ? std::string("end of input") : x.text) + "\"" +
+              (w.empty() ? std::string() : ": " + w);
+        return false;
+    };
+    // The command's end: an optional semicolon and nothing after it.
+    const auto end = [&] {
+        if (x.t == tk::other && x.text == ";")
+            x.next();
+        return x.t == tk::end ? true : fail({});
+    };
+    const auto slot_name = [&](std::string& to) {
+        if (!x.name())
+            return false;
+        to = x.text;
+        x.next();
+        return true;
+    };
+    // ( name [value] [, ...] ): a value is a string, a word or a number.
+    const auto options = [&]() {
+        if (!(x.t == tk::other && x.text == "("))
+            return true;
+        x.next();
+        for (;;)
+        {
+            if (!x.name())
+                return fail("an option's name");
+            std::string n = x.text;
+            if (x.t == tk::ident)
+                for (char& ch : n)
+                    ch = static_cast<char>(ch >= 'A' && ch <= 'Z' ? ch - 'A' + 'a' : ch);
+            x.next();
+            std::string v;
+            if (x.t == tk::string || x.t == tk::word || x.t == tk::ident)
+            {
+                v = x.text;
+                x.next();
+            }
+            out.options.emplace_back(std::move(n), std::move(v));
+            if (x.t == tk::other && x.text == ",")
+            {
+                x.next();
+                continue;
+            }
+            if (x.t == tk::other && x.text == ")")
+            {
+                x.next();
+                return true;
+            }
+            return fail({});
+        }
+    };
+    if (x.is("identify_system"))
+    {
+        out.k = kind::identify_system;
+        x.next();
+        return end();
+    }
+    if (x.is("base_backup") || x.is("upload_manifest"))
+    {
+        out.k = x.is("base_backup") ? kind::base_backup : kind::upload_manifest;
+        return true;
+    }
+    if (x.is("timeline_history"))
+    {
+        out.k = kind::timeline_history;
+        x.next();
+        if (x.t != tk::word || std::from_chars(x.text.data(), x.text.data() + x.text.size(), out.timeline).ec != std::errc{})
+            return fail("a timeline");
+        x.next();
+        return end();
+    }
+    if (x.is("read_replication_slot"))
+    {
+        out.k = kind::read_slot;
+        x.next();
+        return slot_name(out.slot) ? end() : fail("a slot's name");
+    }
+    if (x.is("drop_replication_slot"))
+    {
+        out.k = kind::drop_slot;
+        x.next();
+        if (!slot_name(out.slot))
+            return fail("a slot's name");
+        if (x.is("wait"))
+        {
+            out.wait = true;
+            x.next();
+        }
+        return end();
+    }
+    if (x.is("alter_replication_slot"))
+    {
+        out.k = kind::alter_slot;
+        x.next();
+        if (!slot_name(out.slot))
+            return fail("a slot's name");
+        return options() && end();
+    }
+    if (x.is("create_replication_slot"))
+    {
+        out.k = kind::create_slot;
+        x.next();
+        if (!slot_name(out.slot))
+            return fail("a slot's name");
+        if (x.is("temporary"))
+        {
+            out.temporary = true;
+            x.next();
+        }
+        if (x.is("logical"))
+        {
+            out.logical = true;
+            x.next();
+            if (!slot_name(out.plugin))
+                return fail("an output plugin");
+        }
+        else if (x.is("physical"))
+            x.next();
+        else
+            return fail("LOGICAL or PHYSICAL");
+        // The words before options in parentheses: EXPORT_SNAPSHOT, NOEXPORT_SNAPSHOT, USE_SNAPSHOT, TWO_PHASE, RESERVE_WAL.
+        while (x.t == tk::word)
+        {
+            if (x.text == "export_snapshot" || x.text == "noexport_snapshot" || x.text == "use_snapshot")
+                out.options.emplace_back("snapshot", x.text == "export_snapshot" ? "export"
+                                                     : x.text == "use_snapshot"  ? "use"
+                                                                                 : "nothing");
+            else if (x.text == "two_phase" || x.text == "reserve_wal")
+                out.options.emplace_back(x.text, std::string());
+            else
+                return fail({});
+            x.next();
+        }
+        return options() && end();
+    }
+    if (x.is("start_replication"))
+    {
+        x.next();
+        if (x.is("slot"))
+        {
+            x.next();
+            if (!slot_name(out.slot))
+                return fail("a slot's name");
+        }
+        out.k = kind::start_physical;
+        if (x.is("logical"))
+        {
+            out.k = kind::start_logical;
+            x.next();
+        }
+        else if (x.is("physical"))
+            x.next();
+        if (x.t != tk::word || !parse_lsn(x.text, out.lsn))
+            return fail("an LSN");
+        x.next();
+        if (out.k == kind::start_logical)
+        {
+            if (out.slot.empty())
+                return fail("a logical start names its slot");
+            return options() && end();
+        }
+        if (x.is("timeline"))
+        {
+            x.next();
+            if (x.t != tk::word ||
+                std::from_chars(x.text.data(), x.text.data() + x.text.size(), out.timeline).ec != std::errc{})
+                return fail("a timeline");
+            x.next();
+        }
+        return end();
+    }
+    return true;
+}
+
 }   // namespace socketley::sql::pg

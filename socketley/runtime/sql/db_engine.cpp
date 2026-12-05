@@ -52,6 +52,9 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     m_txns = std::make_unique<txn_manager>(*m_store, *m_locks, to);
     m_catalog = std::make_unique<catalog>(*m_store);
     m_sequences = std::make_unique<block_allocator>(*m_store);
+    // A mirror writes nothing and so has no slots: they are the owner's.
+    if (!m_store->mirror())
+        m_logical.open(o.dir);
     // A follower's catalog changes with the leader's commits, read again once each is published.
     m_store->on_foreign_catalog = [this] {
         later([this] {
@@ -247,6 +250,7 @@ void db_engine::tick()
     if (!m_store)
         return;
     m_store->tick();
+    m_logical.tick();
     if (!m_told_broken && !m_store->broken().empty())
     {
         // Once: the store refuses every commit from here on, and the log says why.

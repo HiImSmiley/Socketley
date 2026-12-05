@@ -22,9 +22,10 @@ const std::string& stand_in_secret()
     return s;
 }
 
-bool replication_asked(std::string_view v)
+// Physical replication (a standby, pg_basebackup): logical replication alone is served, on replication=database.
+bool physical_asked(std::string_view v)
 {
-    return v == "true" || v == "on" || v == "yes" || v == "1" || v == "database";
+    return v == "true" || v == "on" || v == "yes" || v == "1";
 }
 
 // A message of `type` with an empty body.
@@ -321,8 +322,9 @@ bool server_session::startup_packet(std::string_view packet)
     m_startup_raw.assign(packet);
     if (m_direct_tls && m_io.alpn() != "postgresql")
         return refuse("08P01", "direct TLS without the ALPN protocol postgresql");
-    if (replication_asked(v.get("replication")))
-        return refuse("0A000", "replication connections are not served");
+    if (physical_asked(v.get("replication")))
+        return refuse("0A000", "physical replication is not served: connect with replication=database");
+    m_replication = v.get("replication") == "database";
     m_user = std::string(v.get("user"));
     if (m_user.empty())
         return refuse("28000", "no PostgreSQL user name specified in startup packet");
@@ -607,12 +609,19 @@ bool server_session::message(char type, std::string_view body)
         case 'S':
             // Flush and Sync are ignored during COPY IN, as Postgres does.
             return true;
-        default:
-            send_error(err("08P01", "unexpected message type during COPY from stdin"));
-            m_phase = phase::running;
-            m_exec->copy_done(true, "the client sent another message during COPY");
+        case 'X':
+            if (!m_copy_both)
+                break;
+            m_phase = phase::closed;
+            m_io.close();
             return false;
+        default:
+            break;
         }
+        send_error(err("08P01", "unexpected message type during COPY from stdin"));
+        m_phase = phase::running;
+        m_exec->copy_done(true, "the client sent another message during COPY");
+        return false;
     }
     if (type == 'X')
     {
@@ -1066,7 +1075,7 @@ void server_session::complete(std::string_view tag)
     m_out.clear();
     if (m_copy_out)
         empty_message(m_out, 'c');
-    m_copy_out = false;
+    m_copy_out = m_copy_both = false;
     build_command_complete(m_out, tag);
     m_io.send(m_out);
 }
@@ -1095,7 +1104,7 @@ void server_session::notice(const sql_error& n)
 void server_session::error(const sql_error& e)
 {
     sql_error sent = e;
-    m_copy_out = false;
+    m_copy_out = m_copy_both = false;
     if (m_keep && m_phase == phase::running && m_io.redirect(sent))
     {
         m_phase = phase::moved;
@@ -1133,6 +1142,20 @@ void server_session::copy_out(uint16_t columns, bool binary)
     end_message(m_out, at);
     m_io.send(m_out);
     m_copy_out = true;
+}
+
+void server_session::copy_both()
+{
+    m_out.clear();
+    size_t at;
+    begin_message(m_out, 'W', at);
+    m_out += '\0';
+    socketley::bytes::append_be16(m_out, 0);
+    end_message(m_out, at);
+    m_io.send(m_out);
+    m_copy_out = m_copy_both = true;
+    m_phase = phase::copy;
+    m_io.wake();
 }
 
 void server_session::copy_data(std::string_view bytes)

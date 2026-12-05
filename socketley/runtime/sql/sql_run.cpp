@@ -409,6 +409,12 @@ bool sql_run::kill_client(uint32_t id, std::string_view user, bool query_only)
     return true;
 }
 
+bool sql_run::client_room(uint32_t id) const
+{
+    const auto it = m_clients.find(id);
+    return it != m_clients.end() && !it->second->dead && it->second->out.size() < (4u << 20);
+}
+
 bool client_link::may_sign_in()
 {
     return local || net.empty() || run.m_bar.barred_for(net, clock::now()) == 0;
@@ -600,6 +606,7 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
         if (const auto it = s->startup_params().find("application_name"); it != s->startup_params().end())
             w.application = it->second;
         w.settings = startup_settings(s->startup_params());
+        w.replication = s->replication();
     }
     w.client = addr;
     w.peer = peer;

@@ -1709,6 +1709,23 @@ bool db_session::set_setting(std::string_view name, std::optional<std::string_vi
 
 // ── the transaction ─────────────────────────────────────────────────────────
 
+bool db_session::pin_snapshot(db_error& e)
+{
+    const char* what = "CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use')";
+    if (!m_txn || tx_status() != 'T')
+        e = db_error{"25001", std::string(what) + " must be called inside a transaction"};
+    else if (m_txn->level() == isolation::read_committed)
+        e = db_error{"25001", std::string(what) + " must be called in REPEATABLE READ isolation mode transaction"};
+    else if (m_txn->began())
+        e = db_error{"25001", std::string(what) + " must be called before any query"};
+    else
+    {
+        m_txn->pin_snapshot();
+        return true;
+    }
+    return false;
+}
+
 db_error db_session::ensure_txn()
 {
     if (m_txn)
@@ -1827,14 +1844,18 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     const uint64_t written = t->peak_bytes();
     // The change feed renders the rows against the catalog as this transaction left it, its own DDL in it.
     std::shared_ptr<const catalog_view> feed_view;
-    if (m_engine.changes().on())
+    if (m_engine.changes().on() || m_engine.logical().on() || t->captured_whole())
         feed_view = catalog_for_statement();
     // The store that answers the commit is the engine's, so the engine outlives the answer; the session may not.
     db_engine* eng = &m_engine;
     t->commit([this, t, catalog, seqs, alive, written, feed_view, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
         // The feed hears every commit in commit order, its session gone or not.
         if (e.sqlstate.empty() && !t->rolled_back() && ts)
-            eng->changes().committed(ts, t->id(), t->captured_whole(), t->take_captured(), feed_view);
+        {
+            auto cs = t->take_captured();
+            eng->logical().committed(ts, t->id(), t->captured_whole(), cs, feed_view);
+            eng->changes().committed(ts, t->id(), t->captured_whole(), std::move(cs), feed_view);
+        }
         if (alive.expired())
             return;
         const bool rolled = t->rolled_back();

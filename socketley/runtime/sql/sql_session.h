@@ -15,6 +15,7 @@
 #include "db_session.h"
 #include "../../shared/sql/my_dialect.h"
 #include "../../shared/sql/my_server.h"
+#include "../../shared/sql/pg_repl.h"
 #include "../../shared/sql/pg_server.h"
 
 namespace socketley::sql
@@ -34,6 +35,7 @@ struct session_who
     uint32_t id{0};       // the connection's number, 0 for a socketley.sql call
     // The startup's settings (DateStyle, TimeZone, options' -c name=value), applied as SET applies them.
     std::vector<std::pair<std::string, std::string>> settings;
+    bool replication{false};   // replication=database: a walsender's commands too
 };
 
 class sql_session final : public my::executor
@@ -197,6 +199,14 @@ private:
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     std::shared_ptr<db::db_engine> m_engine;
     std::unique_ptr<db::db_session> m_db;
+
+    // A replication connection's walsender commands (sql_session_repl.cpp); false for a text that is none.
+    bool repl_run(std::string_view sql, pg::result_sink& sink);
+    void repl_create(const pg::repl_command& c, pg::result_sink& sink);
+    void repl_start(const pg::repl_command& c, pg::result_sink& sink);
+    void repl_end(pg::result_sink& sink, const db::db_error& e);
+    std::unique_ptr<db::walsender> m_sender;
+    pg::result_sink* m_sender_sink{nullptr};
 };
 
 }   // namespace socketley::sql

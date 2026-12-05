@@ -154,6 +154,9 @@ public:
     void set_view_gen(uint64_t g) { m_view_gen = g; }
     uint64_t now() const { return m_opt.now_ms ? m_opt.now_ms() : 0; }
     size_t live() const { return m_live.size(); }
+    // The id the next transaction takes, and the oldest open one's (next_id() when none is open).
+    uint64_t next_id() const { return m_next; }
+    uint64_t oldest_live() const { return m_live.empty() ? m_next : m_live.begin()->first; }
     uint64_t snapshots_ended() const { return m_ended; }
     // The open transactions holding a snapshot.
     size_t snapshots_open() const;
@@ -263,6 +266,13 @@ public:
     // Whether a statement has run in it: SET TRANSACTION may change its level until then, as before Postgres' first
     // snapshot.
     bool began() const { return m_began; }
+    // CREATE_REPLICATION_SLOT ... (SNAPSHOT 'use'): the snapshot taken now, the slot's, before any statement.
+    void pin_snapshot()
+    {
+        if (!m_snap.valid())
+            take_snapshot();
+        m_began = true;
+    }
     void set_access(isolation level, bool read_only)
     {
         m_opt.level = level;

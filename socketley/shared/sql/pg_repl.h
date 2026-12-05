@@ -63,4 +63,22 @@ struct system_id
 };
 bool read_identify_system(const std::vector<std::string_view>& row, system_id& out);
 
+// A walsender's command on a replication connection, as repl_gram.y reads it; SHOW and SQL are none of these.
+struct repl_command
+{
+    enum class kind : uint8_t { none, identify_system, read_slot, timeline_history, create_slot, drop_slot, alter_slot,
+                                start_logical, start_physical, base_backup, upload_manifest };
+    kind k{kind::none};
+    std::string slot, plugin;
+    bool temporary{false}, logical{false}, wait{false};
+    uint64_t lsn{0};
+    uint32_t timeline{0};
+    // CREATE's and ALTER's options (SNAPSHOT 'use', TWO_PHASE, FAILOVER, RESERVE_WAL), START's plugin options, each
+    // name in lower case; a name without a value has an empty one.  The old CREATE words count as options too.
+    std::vector<std::pair<std::string, std::string>> options;
+    const std::string* option(std::string_view name) const;
+};
+// False with `why` for a walsender command that does not read; a text that is no such command is kind none.
+bool read_repl_command(std::string_view text, repl_command& out, std::string& why);
+
 }   // namespace socketley::sql::pg

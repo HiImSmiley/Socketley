@@ -1794,6 +1794,8 @@ project "test_sqldb_session"
         "socketley/runtime/sql/db_pgcatalog.cpp",
         "socketley/runtime/sql/db_notify.cpp",
         "socketley/runtime/sql/db_changes.cpp",
+        "socketley/runtime/sql/db_logical.cpp",
+        "socketley/shared/sql/pg_logical.cpp",
         "socketley/shared/sql/change_event.cpp",
         "socketley/shared/sql/pg_types.cpp"
     }

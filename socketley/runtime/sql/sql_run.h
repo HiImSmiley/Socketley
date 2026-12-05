@@ -224,6 +224,8 @@ public:
     size_t client_count() const { return m_clients.size(); }
     // KILL [QUERY] `id` from `user`'s session: false where there is no such connection or it is not hers to end.
     bool kill_client(uint32_t id, std::string_view user, bool query_only);
+    // Whether connection `id` has sent most of what it was given: a walsender sends more only then.
+    bool client_room(uint32_t id) const;
 
     // ── the change feed (sql_changes.h) ──
     const std::vector<socketley::service_key>& feed_keys() const { return m_keys.value(); }

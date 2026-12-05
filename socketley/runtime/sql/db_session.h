@@ -90,6 +90,8 @@ public:
     void copy_data(std::string_view bytes);
     void copy_done(bool fail, std::string_view message);
     char tx_status() const;
+    // The open transaction block's snapshot taken now, for a replication slot made inside it; false with `e`.
+    bool pin_snapshot(db_error& e);
     // MySQL's front: the catalog its translation and SHOW read, and the first sequence value a statement took, which
     // its OK packet and LAST_INSERT_ID() report.
     std::shared_ptr<const catalog_view> my_catalog() { return catalog_for_statement(); }

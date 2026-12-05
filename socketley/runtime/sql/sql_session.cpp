@@ -35,6 +35,9 @@ sql_session::sql_session(sql_run& run, session_who who, std::shared_ptr<db::db_e
 sql_session::~sql_session()
 {
     *m_alive = false;
+    m_sender.reset();
+    if (m_who.replication && m_engine)
+        m_engine->logical().session_ended(m_who.id);
 }
 
 bool sql_session::judged(std::string_view text, pg::sql_error& why)
@@ -163,6 +166,8 @@ void sql_session::run(std::string_view sql, pg::result_sink& sink)
 {
     if (m_my.on)
         return my_run(sql, sink);
+    if (m_who.replication && repl_run(sql, sink))
+        return;
     pg::sql_error why;
     if (!judged(sql, why))
     {
@@ -260,11 +265,15 @@ void sql_session::sync()
 
 void sql_session::copy_data(std::string_view bytes)
 {
+    if (m_sender)
+        return m_sender->feedback(bytes);
     m_db->copy_data(bytes);
 }
 
 void sql_session::copy_done(bool fail, std::string_view message)
 {
+    if (m_sender && m_sender_sink)
+        return repl_end(*m_sender_sink, {});
     m_db->copy_done(fail, message);
 }
 

@@ -82,6 +82,9 @@ public:
     virtual void copy_in(uint16_t columns, bool binary) = 0;
     virtual void copy_out(uint16_t columns, bool binary) = 0;
     virtual void copy_data(std::string_view bytes) = 0;
+    // START_REPLICATION on a replication connection: both sides send CopyData until one sends CopyDone; the client's
+    // reach the executor's copy_data and copy_done, as a COPY FROM's do.
+    virtual void copy_both() {}
     // The statement (or the whole simple query) is over; the session answers the next message.
     virtual void finished() = 0;
 };
@@ -237,6 +240,8 @@ public:
     const std::string& database() const { return m_database; }
     // The parameters the startup asked for (application_name, client_encoding, DateStyle, options' -c ...).
     const std::unordered_map<std::string, std::string>& startup_params() const { return m_startup; }
+    // The startup asked for replication=database: a walsender's commands as well as SQL.
+    bool replication() const { return m_replication; }
 
 private:
     enum class phase : uint8_t { startup, auth, checking, ready, running, copy, closed, moved };
@@ -280,6 +285,7 @@ private:
     void copy_in(uint16_t columns, bool binary) override;
     void copy_out(uint16_t columns, bool binary) override;
     void copy_data(std::string_view bytes) override;
+    void copy_both() override;
     void finished() override;
 
     server_io& m_io;
@@ -293,6 +299,8 @@ private:
     std::string* last_reported(std::string_view name);
     uint32_t m_version{0};
     bool m_copy_out{false};   // CopyOutResponse sent: CopyDone goes before the statement's CommandComplete
+    bool m_copy_both{false};  // CopyBothResponse sent: the client's CopyData reach the executor until its CopyDone
+    bool m_replication{false};
     bool m_direct_tls{false};
     bool m_handed{false};
     bool m_resuming{false};
