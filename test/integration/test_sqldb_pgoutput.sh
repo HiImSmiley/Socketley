@@ -134,6 +134,31 @@ on_skl "INSERT INTO t VALUES (9999, 'after', 1, 1)" >/dev/null
 agree "and follows what comes after" "SELECT id, md5(v), n, z FROM t ORDER BY id"
 grep -q "duplicate key" "$T/pg.log" && bad "no change was applied twice" "$(grep 'duplicate key' "$T/pg.log" | head -2)" || ok "no change was applied twice"
 
+# A reader that stops reading: the walsender fills the socket and waits; once the reader drains it, the rest follows
+# without waiting for the next commit or keepalive. pg_recvlogical sends its status once a minute here.
+R="host=127.0.0.1 port=$P user=postgres dbname=postgres sslmode=disable replication=database"
+PGPASSWORD=postgres "$(pg_bin)/pg_recvlogical" -d "$R" --slot r1 --create-slot -P pgoutput >"$T/r1.log" 2>&1
+PGPASSWORD=postgres "$(pg_bin)/pg_recvlogical" -d "$R" --slot r1 --start -o proto_version=1 -o publication_names=p \
+    -f "$T/r1.bin" -s 60 -F 0 -v >>"$T/r1.log" 2>&1 &
+reader=$!
+for _ in $(seq 1 50); do [ "$(on_skl "SELECT active FROM pg_replication_slots WHERE slot_name = 'r1'")" = t ] && break; sleep 0.1; done
+kill -STOP "$reader"
+# Commits one by one, so the sender stops between them once the socket's buffer is full.
+for i in $(seq 20001 23000); do echo "INSERT INTO t VALUES ($i, repeat('r', 20000), $i, $i);"; done > "$T/fill.sql"
+PGPASSWORD=postgres "$(psql_bin)" -Xq "host=127.0.0.1 port=$P user=postgres dbname=postgres sslmode=disable" -f "$T/fill.sql" >/dev/null 2>&1
+sleep 1
+kill -CONT "$reader"
+t0=$(date +%s%N)
+for _ in $(seq 1 1000); do [ "$(stat -c %s "$T/r1.bin" 2>/dev/null || echo 0)" -ge 60000000 ] && break; sleep 0.01; done
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+got=$(stat -c %s "$T/r1.bin" 2>/dev/null || echo 0)
+# Drained in some 35 ms; a sender woken only by the 100 ms tick takes over a second for the 15 fills of its 4 MB.
+[ "$got" -ge 60000000 ] && [ "$ms" -lt 600 ] && ok "a reader that drains a full socket gets the rest at once ($got bytes in $ms ms)" ||
+    bad "a reader that drains a full socket gets the rest at once" "$got bytes after $ms ms; slot $(on_skl "SELECT active, confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 'r1'"); reader: $(tail -4 "$T/r1.log" | tr '\n' ' ')"
+kill "$reader" 2>/dev/null; wait "$reader" 2>/dev/null
+for _ in $(seq 1 40); do [ "$(on_skl "SELECT active FROM pg_replication_slots WHERE slot_name = 'r1'")" = f ] && break; sleep 0.1; done
+PGPASSWORD=postgres "$(psql_bin)" -XAtq "$R" -c "DROP_REPLICATION_SLOT r1" >/dev/null 2>&1
+
 on_pg "DROP SUBSCRIPTION s" >/dev/null
 out=$(on_skl "SELECT count(*) FROM pg_replication_slots")
 [ "$out" = 0 ] && ok "DROP SUBSCRIPTION drops the slot on the runtime" || bad "DROP SUBSCRIPTION drops the slot" "$out"
