@@ -386,7 +386,11 @@ bool sql_lua_fn::compile(const function_desc& f, sol::protected_function& out, d
             names += n++ ? ", " : "";
             names += lua_name(a.name) ? a.name : "_";
         }
-    text += n ? names + " = ... " : "_ = nil ";
+    // A trigger's function sees the trigger and its rows, as pllua names them.
+    if (f.result.oid == trigger_type_oid)
+        text += "trigger, old, new = ... ";
+    else
+        text += n ? names + " = ... " : "_ = nil ";
     text += f.body;
     text += "\nend";
     lua_State* L = m_box.state();
@@ -530,6 +534,89 @@ bool sql_lua_fn::call_rows(const function_desc& f, eval_context& cx, std::span<c
     else if (!lua_isnil(L, at))
         ok = false, err = db_error{"42804", std::string("a LANGUAGE lua function returning a set returns a table of its "
                                                         "rows, not a ") + lua_typename(L, lua_type(L, at))};
+    lua_settop(L, top);
+    return ok;
+}
+
+bool sql_lua_fn::call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
+                              std::vector<bool>& nulls, bool& skip, db_error& err)
+{
+    skip = false;
+    int top = 0;
+    if (!push_call(f, cx, {}, {}, top, err))
+        return false;
+    lua_State* L = m_box.state();
+    // A row as a table of its columns by name, a NULL absent.
+    const auto push_row = [&](bool has, const std::vector<datum>& v, const std::vector<bool>& n) {
+        if (!has)
+            return lua_pushnil(L);
+        lua_createtable(L, 0, static_cast<int>(t.columns.size()));
+        for (size_t c = 0; c < t.columns.size() && c < v.size(); ++c)
+            if (!n[c])
+            {
+                push_value(L, t.types[c].oid, v[c], cx.tz, 0);
+                lua_setfield(L, -2, t.columns[c].c_str());
+            }
+    };
+    lua_createtable(L, 0, 9);
+    const auto field = [&](const char* k, std::string_view v) {
+        lua_pushlstring(L, v.data(), v.size());
+        lua_setfield(L, -2, k);
+    };
+    field("name", t.name);
+    field("when", t.when);
+    field("level", t.level);
+    field("op", t.op);
+    field("table", t.table);
+    field("schema", t.schema);
+    lua_createtable(L, static_cast<int>(t.args.size()), 0);
+    for (size_t i = 0; i < t.args.size(); ++i)
+    {
+        lua_pushlstring(L, t.args[i].data(), t.args[i].size());
+        lua_rawseti(L, -2, static_cast<int>(i + 1));
+    }
+    lua_setfield(L, -2, "args");
+    push_row(t.has_old, t.old_values, t.old_nulls);
+    lua_pushvalue(L, -1);
+    lua_setfield(L, -3, "old");
+    push_row(t.has_new, t.new_values, t.new_nulls);
+    lua_pushvalue(L, -1);
+    lua_setfield(L, -4, "new");
+    // The new row stays below the call, so what the function changed in it in place is read after.
+    lua_pushvalue(L, -1);
+    const int kept = top + 1;
+    lua_insert(L, kept);
+    if (!run(cx, 3, top + 1, err))
+    {
+        lua_settop(L, top);
+        return false;
+    }
+    const int at = lua_gettop(L);
+    bool ok = true;
+    // false drops the row, a table is the row kept, nil keeps `new` as the function left it.
+    if (lua_isboolean(L, at) && !lua_toboolean(L, at))
+        skip = true;
+    else if (t.has_new && (lua_istable(L, at) || lua_isnil(L, at)))
+    {
+        const int from = lua_istable(L, at) ? at : kept;
+        row.clear();
+        nulls.clear();
+        if (lua_istable(L, from))
+            for (size_t c = 0; ok && c < t.columns.size(); ++c)
+            {
+                lua_getfield(L, from, t.columns[c].c_str());
+                row.emplace_back();
+                bool null = false;
+                ok = to_datum(L, lua_gettop(L), t.types[c], cx, row.back(), null, err);
+                nulls.push_back(null);
+                lua_pop(L, 1);
+            }
+        else
+            skip = true;
+    }
+    else if (!lua_isnil(L, at) && !lua_istable(L, at) && !lua_isboolean(L, at))
+        ok = false, err = db_error{"42804", std::string("a trigger's LANGUAGE lua function returns a table, nil or false, "
+                                                        "not a ") + lua_typename(L, lua_type(L, at))};
     lua_settop(L, top);
     return ok;
 }

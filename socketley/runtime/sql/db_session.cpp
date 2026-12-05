@@ -1248,6 +1248,18 @@ bool db_session::call_routine(const function_desc& f, eval_context& cx, std::spa
     return r->call(f, cx, args, nulls, out, out_null, err);
 }
 
+bool db_session::call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
+                              std::vector<bool>& nulls, bool& skip, db_error& err)
+{
+    routine_runner* r = m_engine.options().routines;
+    if (!r || f.language != "lua")
+    {
+        err = db_error{"0A000", "a trigger function in language " + f.language + " is not supported"};
+        return false;
+    }
+    return r->call_trigger(f, cx, t, row, nulls, skip, err);
+}
+
 bool db_session::call_routine_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
                                    std::span<const bool> nulls, std::span<const std::string> names,
                                    std::span<const type_ref> cols, std::vector<datum>& values,
@@ -6184,6 +6196,60 @@ void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_err
     // A trigger dropped by the statement that fired it fires no more.
     if (!f || !rel)
         return done({});
+    if (f->language == "lua")
+    {
+        // Its rows from their text, by the table's columns; what it returns an AFTER trigger does not read.
+        arena a;
+        eval_context cx{&a, &m_zone, m_xact_start, m_id};
+        cx.statement_ts = pg_now_us();
+        cx.host = this;
+        const std::function<uint64_t()> clock = mono_us;
+        if (uint64_t timeout = 0; duration_ms(setting("statement_timeout"), timeout) && timeout)
+        {
+            cx.deadline_us = mono_us() + timeout * 1000;
+            cx.now_us = &clock;
+        }
+        std::vector<std::string> columns;
+        std::vector<type_ref> types;
+        for (const column_desc& c : rel->columns)
+            columns.push_back(c.name), types.push_back(c.type);
+        trigger_args ta;
+        const schema_desc* sc = cat->schema(rel->schema);
+        const std::string op = ev.op == 'I' ? "INSERT" : ev.op == 'U' ? "UPDATE" : ev.op == 'D' ? "DELETE" : "TRUNCATE";
+        ta.name = ev.name;
+        ta.when = ev.type & trigger_before ? "BEFORE" : "AFTER";
+        ta.level = ev.type & trigger_row ? "ROW" : "STATEMENT";
+        ta.op = op;
+        ta.table = rel->name;
+        ta.schema = sc ? std::string_view(sc->name) : std::string_view();
+        ta.args = ev.args;
+        ta.columns = columns;
+        ta.types = types;
+        const auto row = [&](const std::vector<std::optional<std::string>>& text, std::vector<datum>& v,
+                             std::vector<bool>& n, db_error& e) {
+            for (size_t c = 0; c < columns.size(); ++c)
+            {
+                v.emplace_back();
+                n.push_back(c >= text.size() || !text[c]);
+                if (!n.back() && !from_text(types[c], *text[c], a, v.back(), e, &m_zone))
+                    return false;
+            }
+            return true;
+        };
+        db_error e;
+        ta.has_new = !ev.new_row.empty();
+        ta.has_old = !ev.old_row.empty();
+        if ((ta.has_new && !row(ev.new_row, ta.new_values, ta.new_nulls, e)) ||
+            (ta.has_old && !row(ev.old_row, ta.old_values, ta.old_nulls, e)))
+            return done(e);
+        std::vector<datum> kept;
+        std::vector<bool> kept_nulls;
+        bool skip = false;
+        ++m_trigger_depth;
+        const bool ok = call_trigger(*f, cx, ta, kept, kept_nulls, skip, e);
+        --m_trigger_depth;
+        return done(ok ? db_error{} : e);
+    }
     auto& cached = m_pl_cache[f->id];
     if (!cached.second || cached.first != f->body)
     {

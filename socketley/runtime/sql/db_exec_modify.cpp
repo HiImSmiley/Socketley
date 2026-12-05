@@ -1673,6 +1673,54 @@ task<bool> before_rows(env& e, const modify_node& n, uint16_t op, table_row* nw,
                 co_return false;
             if (!holds)
                 continue;
+            if (t.lua)
+            {
+                trigger_args ta;
+                ta.name = t.name;
+                ta.when = "BEFORE";
+                ta.level = "ROW";
+                ta.op = op == trigger_insert ? "INSERT" : op == trigger_update ? "UPDATE" : "DELETE";
+                ta.table = t.table;
+                ta.schema = t.schema;
+                ta.args = t.args;
+                ta.columns = t.columns;
+                ta.types = tt.columns;
+                ta.has_new = nw != nullptr;
+                ta.has_old = old != nullptr;
+                // The frame is the environment's while swapped in.
+                const row_ref& fr = e.params;
+                for (size_t c = 0; c < cols; ++c)
+                {
+                    ta.new_values.push_back(fr.values[c]);
+                    ta.new_nulls.push_back(fr.nulls[c]);
+                    ta.old_values.push_back(fr.values[cols + c]);
+                    ta.old_nulls.push_back(fr.nulls[cols + c]);
+                }
+                eval_context cx = e.cx;
+                cx.out = &a;
+                std::vector<datum> row;
+                std::vector<bool> rn;
+                bool skip = false;
+                db_error fe{"0A000", "a trigger's LANGUAGE lua function needs a session to run"};
+                if (!e.cx.host || !e.cx.host->call_trigger(*t.lua, cx, ta, row, rn, skip, fe))
+                {
+                    e.fail(fe);
+                    co_return false;
+                }
+                if (skip)
+                {
+                    keep = false;
+                    co_return true;
+                }
+                if (nw && row.size() == cols)
+                    for (size_t c = 0; c < cols; ++c)
+                    {
+                        nw->null[c] = rn[c];
+                        if (!rn[c])
+                            copy_value(tt.columns[c], row[c], nw->a, nw->v[c]);
+                    }
+                continue;
+            }
             for (size_t i = 0; i < t.var_init.size(); ++i)
                 if (t.var_init[i])
                 {

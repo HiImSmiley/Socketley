@@ -652,6 +652,9 @@ struct row_trigger
     uint32_t subplans_from{0}, subplans_to{0};
     // TG_TABLE_NAME, TG_TABLE_SCHEMA
     std::string table, schema;
+    // A BEFORE ROW trigger's LANGUAGE lua function, which the session's host runs with the row by column names.
+    const function_desc* lua{nullptr};
+    std::vector<std::string> columns;
 };
 
 // What an AFTER trigger's call carries to the session, which runs its function once the statement ends: the trigger

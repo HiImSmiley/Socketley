@@ -4291,7 +4291,14 @@ bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, 
         rt.subplans_from = static_cast<uint32_t>(m_root.subplans.size());
         if (t.when_sql && !bind(*t.when_sql, type_ref{types::bool_, -1}, rt.when.emplace()))
             return false;
-        if (t.type & trigger_before)
+        if ((t.type & trigger_before) && f->language == "lua")
+        {
+            // The session's host runs it with the row by column names, past what the plan compiles.
+            rt.lua = routine_info(*f)->routine;
+            for (const column_desc& c : r.columns)
+                rt.columns.push_back(c.name);
+        }
+        else if (t.type & trigger_before)
         {
             if (f->language != "plpgsql")
                 return fail("0A000", "a trigger function in language " + f->language + " is not supported" + where);

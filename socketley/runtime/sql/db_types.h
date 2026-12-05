@@ -335,6 +335,7 @@ bool record_image_compare(bytes_view a, bytes_view b, int& out, db_error& err);
 enum class cast_context : uint8_t { implicit, assignment, explicit_ };
 
 struct eval_context;
+struct trigger_args;
 // A cast or a function over one row's arguments: false with `err` set to refuse; `null` in and out where the
 // function is not strict.
 using row_fn = bool (*)(eval_context& cx, std::span<const datum> args, std::span<const bool> nulls, datum& out,
@@ -537,6 +538,9 @@ public:
     // A function CREATE FUNCTION made in a language the runtime runs (LANGUAGE lua): 0A000 where there is none.
     virtual bool call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
                               std::span<const bool> nulls, datum& out, bool& out_null, db_error& err);
+    // A trigger's function in such a language, as routine_runner::call_trigger.
+    virtual bool call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
+                              std::vector<bool>& nulls, bool& skip, db_error& err);
     // Its rows in FROM, as routine_runner::call_rows.
     virtual bool call_routine_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
                                    std::span<const bool> nulls, std::span<const std::string> names,

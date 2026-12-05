@@ -27,6 +27,8 @@ public:
                    std::span<const db::type_ref> cols, std::vector<db::datum>& values, std::vector<bool>& out_nulls,
                    db::db_error& err) override;
     bool run_block(std::string_view code, db::eval_context& cx, db::db_error& err) override;
+    bool call_trigger(const db::function_desc& f, db::eval_context& cx, const db::trigger_args& t,
+                      std::vector<db::datum>& row, std::vector<bool>& nulls, bool& skip, db::db_error& err) override;
 
 private:
     void open();

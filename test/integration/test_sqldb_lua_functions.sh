@@ -16,6 +16,8 @@
 #   * a SETOF, RETURNS TABLE, OUT or record function refused or its rows shaped otherwise than Postgres' (a column
 #     named or typed otherwise, a field read from the wrong place); VARIADIC values not gathered into the array; DO in
 #     lua refused, run outside the sandbox or by a non-superuser
+#   * a trigger's function refused, its row changes lost, false not dropping the row, an AFTER trigger's error not
+#     failing the statement, triggers fired out of their names' order
 #   * a non-superuser allowed to create one; pg_language and pg_proc without the language; plpgsql under other OIDs
 #     than Postgres 18.7's (13681, its handlers 13678-13680, its extension 13677)
 set -uo pipefail
@@ -156,6 +158,37 @@ ok "$(q "DO LANGUAGE lua \$\$ local x = 1 + 1 \$\$")" "" "DO LANGUAGE lua runs a
 ok "$(q "DO LANGUAGE lua \$\$ error('boom') \$\$")" "ERROR: DO:1: boom" "an error in DO is Lua's words"
 ok "$(q "DO LANGUAGE lua 'x = 1'")" "ERROR: DO:1: Script attempted to create global variable 'x'" "DO in the same sandbox"
 ok "$(qa "DO LANGUAGE lua 'local x = 1'")" "ERROR: permission denied for language lua" "a non-superuser runs no DO in lua"
+
+# ── triggers ────────────────────────────────────────────────────────────────
+# A trigger's function sees `trigger` (name, when, level, op, table, schema, args), `old` and `new` by column name;
+# false drops the row, a table is the row kept, nil keeps `new` as the function left it.
+q "CREATE TABLE tt (id int PRIMARY KEY, name text, n int, note text)" >/dev/null
+q "CREATE FUNCTION stamp() RETURNS trigger LANGUAGE lua AS \$\$ new.name = string.upper(new.name) new.note = trigger.op .. ' ' .. trigger.when .. ' ' .. trigger.level .. ' ' .. trigger.table .. ' ' .. trigger.schema .. ' ' .. table.concat(trigger.args, ',') \$\$" >/dev/null
+q "CREATE TRIGGER t1 BEFORE INSERT OR UPDATE ON tt FOR EACH ROW EXECUTE FUNCTION stamp('a', 'b')" >/dev/null
+q "INSERT INTO tt VALUES (1, 'ann', 1), (2, 'bob', 2)" >/dev/null
+q "UPDATE tt SET name = 'carl' WHERE id = 2" >/dev/null
+ok "$(q "SELECT id, name, note FROM tt ORDER BY id")" "1|ANN|INSERT BEFORE ROW tt public a,b 2|CARL|UPDATE BEFORE ROW tt public a,b" \
+   "BEFORE ROW: new changed in place is the row stored, the trigger's fields and arguments"
+q "CREATE FUNCTION nodel() RETURNS trigger LANGUAGE lua AS 'if old.n == 1 then return false end'" >/dev/null
+q "CREATE TRIGGER t2 BEFORE DELETE ON tt FOR EACH ROW EXECUTE FUNCTION nodel()" >/dev/null
+ok "$(q "DELETE FROM tt RETURNING id")" "2" "false drops the row: its DELETE skipped"
+q "CREATE FUNCTION repl() RETURNS trigger LANGUAGE lua AS \$\$ return {id = new.id, name = 'replaced', n = new.n * 100} \$\$" >/dev/null
+q "CREATE TRIGGER t3 BEFORE INSERT ON tt FOR EACH ROW WHEN (NEW.n > 5) EXECUTE FUNCTION repl()" >/dev/null
+q "INSERT INTO tt VALUES (7, 'x', 7), (3, 'y', 3)" >/dev/null
+ok "$(q "SELECT id, name, n, note IS NULL FROM tt ORDER BY id")" "1|ANN|1|f 3|Y|3|f 7|replaced|700|t" \
+   "a table returned is the whole row; WHEN chooses the rows; triggers fire in their names' order"
+q "CREATE FUNCTION guard() RETURNS trigger LANGUAGE lua AS \$\$ if new.n > 1000 then error('n too large: ' .. new.n) end \$\$" >/dev/null
+q "CREATE TRIGGER t4 AFTER INSERT ON tt FOR EACH ROW EXECUTE FUNCTION guard()" >/dev/null
+ok "$(q "INSERT INTO tt VALUES (9, 'z', 2000)")" "ERROR: guard:1: n too large: 200000" "an error in an AFTER trigger fails the statement"
+ok "$(q "SELECT count(*) FROM tt WHERE id = 9")" "0" "and its row is not there"
+q "CREATE FUNCTION stmt() RETURNS trigger LANGUAGE lua AS \$\$ if new ~= nil or old ~= nil then error('a row') end error(trigger.level .. ' ' .. trigger.when .. ' ' .. trigger.op) \$\$" >/dev/null
+q "CREATE TRIGGER t5 AFTER TRUNCATE ON tt FOR EACH STATEMENT EXECUTE FUNCTION stmt()" >/dev/null
+ok "$(q "TRUNCATE tt")" "ERROR: stmt:1: STATEMENT AFTER TRUNCATE" "a statement trigger: no rows, its level and operation"
+q "CREATE FUNCTION badret() RETURNS trigger LANGUAGE lua AS 'return 5'" >/dev/null
+q "CREATE TRIGGER t6 BEFORE UPDATE ON tt FOR EACH ROW EXECUTE FUNCTION badret()" >/dev/null
+ok "$(q "UPDATE tt SET n = n WHERE id = 1")" "ERROR: a trigger's LANGUAGE lua function returns a table, nil or false, not a number" \
+   "a trigger's function returning something else"
+ok "$(q "SELECT badret()")" "ERROR: trigger functions can only be called as triggers" "a trigger's function called by a query"
 
 # ── the catalog ─────────────────────────────────────────────────────────────
 ok "$(q "SELECT lanname, lanispl, lanpltrusted FROM pg_language WHERE lanname = 'lua'")" "lua|t|f" "pg_language has lua, untrusted"

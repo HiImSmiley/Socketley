@@ -3532,15 +3532,13 @@ bool ddl::create_function(const ast::create_function_statement& s)
         // What a Lua function takes and gives here: values of concrete types, one at a time.
         if (!s.body)
             return fail("42P13", "no function body specified", s.loc);
-        if (d.result.oid == trigger_type_oid)
-            return fail("0A000", "a LANGUAGE lua function cannot be a trigger's", s.loc);
         if (s.procedure)
             return fail("0A000", "a LANGUAGE lua procedure is not supported", s.loc);
         for (const function_desc::arg& a : d.args)
             if (type_of(a.type.oid) && type_of(a.type.oid)->cat == category::pseudo)
                 return fail("0A000", "a LANGUAGE lua function takes no polymorphic arguments", s.loc);
         if (type_of(d.result.oid) && type_of(d.result.oid)->cat == category::pseudo && d.result.oid != void_type_oid &&
-            d.result.oid != types::record)
+            d.result.oid != types::record && d.result.oid != trigger_type_oid)
             return fail("0A000", "a LANGUAGE lua function cannot return a polymorphic type", s.loc);
         db_error e;
         if (m_cx.routines && !m_cx.routines->check(d, e))

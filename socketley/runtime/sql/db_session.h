@@ -145,6 +145,8 @@ public:
     bool currval(uint32_t seq, int64_t& out, db_error& err) override;
     bool call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
                       std::span<const bool> nulls, datum& out, bool& out_null, db_error& err) override;
+    bool call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
+                      std::vector<bool>& nulls, bool& skip, db_error& err) override;
     bool call_routine_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
                            std::span<const bool> nulls, std::span<const std::string> names,
                            std::span<const type_ref> cols, std::vector<datum>& values, std::vector<bool>& out_nulls,

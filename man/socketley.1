@@ -37065,8 +37065,16 @@ form. A sequence is returned as an array, a table as json or jsonb (an empty one
 the runtime's own: base, string, table and math, no io, os, require, load, ffi or
 socketley.*, no global written, 256 MiB per call, stopped at statement_timeout
 (else the Lua callback deadline) with 57014; an error in it is 38000 with Lua's
-message. Not there (0A000): SETOF and record results, VARIADIC and polymorphic
-arguments, trigger functions, procedures and DO in Lua, and SQL run from Lua.
+message. A set (SETOF, RETURNS TABLE) is the sequence it returns, a row of several
+columns (OUT arguments, RETURNS TABLE, a composite type, SETOF record with a column
+definition list) a table by the columns' names or a sequence in their order, nil a
+row of NULLs; FROM, the select list, WITH ORDINALITY and LATERAL take them. VARIADIC
+values come as the parameter's array. DO LANGUAGE lua runs a block in the same
+sandbox, a superuser's only. A trigger's function (RETURNS trigger) sees trigger
+(name, when, level, op, table, schema, args), old and new, a row by column name:
+false drops the row, a table is the row kept, nil keeps new as the function left
+it. Not there (0A000): polymorphic arguments, procedures, a composite-typed result
+in the select list (FROM takes it), and SQL run from Lua.
 .IP \(bu 2
 Triggers: BEFORE and AFTER, FOR EACH ROW and FOR EACH STATEMENT, on INSERT,
 UPDATE [OF columns], DELETE and TRUNCATE, with WHEN and arguments, as Postgres

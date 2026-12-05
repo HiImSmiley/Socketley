@@ -309,6 +309,17 @@ struct function_desc
 };
 inline constexpr type_oid trigger_type_oid = 2279, void_type_oid = 2278;
 
+// What a trigger's function is called with: the trigger, and its rows as values of the table's columns.
+struct trigger_args
+{
+    std::string_view name, when, level, op, table, schema;
+    std::span<const std::string> args, columns;
+    std::span<const type_ref> types;
+    bool has_new{false}, has_old{false};
+    std::vector<datum> new_values, old_values;
+    std::vector<bool> new_nulls, old_nulls;
+};
+
 // What runs the functions CREATE FUNCTION made in a language the engine does not run itself (LANGUAGE lua), handed
 // to the engine by the runtime that opens it; without one they are refused.
 class routine_runner
@@ -328,6 +339,9 @@ public:
                            db_error& err) = 0;
     // DO's block, compiled for this one run.
     virtual bool run_block(std::string_view code, eval_context& cx, db_error& err) = 0;
+    // A trigger's function: `skip` when it drops the row, else the row it keeps in `row` and `nulls` (BEFORE ROW).
+    virtual bool call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
+                              std::vector<bool>& nulls, bool& skip, db_error& err) = 0;
 };
 // pg_language's row of plpgsql as Postgres 18 numbers it (its extension 13677, its handlers 13678-13680).
 inline constexpr oid plpgsql_language_oid = 13681;
