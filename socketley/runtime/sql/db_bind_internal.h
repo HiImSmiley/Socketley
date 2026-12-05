@@ -215,6 +215,7 @@ public:
     bool m_in_aggregate{false};
     uint16_t m_outer_ids{0};   // the outer_id the next outer level's aggregate gets
     bool m_set_leaf{false};   // the next select() is a UNION's side: its unknown literals stay unknown for the UNION
+    bool m_insert_leaf{false};   // the next select() is an INSERT's source: its unknown literals take the column's type
     uint32_t m_volatile_calls{0};            // volatile functions bound so far
     uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments
 };

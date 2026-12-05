@@ -1385,6 +1385,7 @@ bool binder::search_cycle(const ast::cte& c, const std::vector<std::string>& nam
 bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up)
 {
     const bool set_leaf = std::exchange(m_set_leaf, false);
+    const bool insert_leaf = std::exchange(m_insert_leaf, false);
     auto q = std::make_unique<query>();
     scope sc;
     sc.q = q.get();
@@ -1592,7 +1593,9 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             if (!expr(*t.value, sc, place::target, te.e))
                 return false;
             // An unknown literal in the output is text, as Postgres resolves it there, but not yet in a UNION's side.
-            if (!set_leaf && te.e->type.oid == types::unknown &&
+            // An INSERT's source keeps a bare literal unknown for the column, as transformInsertStmt.
+            if (!set_leaf && !(insert_leaf && t.value->kind == ast::expr_kind::constant) &&
+                te.e->type.oid == types::unknown &&
                 !coerce(te.e, {types::text, -1}, cast_context::implicit, t.loc))
                 return false;
             te.name = t.alias.empty() ? column_name(*t.value) : t.alias;
@@ -1682,6 +1685,9 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
     if (s.dist == ast::select_stmt::distinct::distinct)
     {
         q->distinct = true;
+        for (auto& t : q->targets)
+            if (t.e->type.oid == types::unknown && !coerce(t.e, {types::text, -1}, cast_context::implicit, s.loc))
+                return false;
         for (const order_key& k : q->order_by)
             if (q->targets[k.target].junk)
                 return fail("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
@@ -1960,6 +1966,12 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
 // no input column has it), else an expression over the input; a window's items take SQL99's rules, expressions only.
 bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out, bool sql99)
 {
+    // A grouped or sorted output's unknown literal (kept for a UNION or an INSERT) is text from here on.
+    const auto at_target = [&](size_t i) {
+        out = static_cast<uint16_t>(i);
+        return q.targets[i].e->type.oid != types::unknown ||
+               coerce(q.targets[i].e, {types::text, -1}, cast_context::implicit, e.loc);
+    };
     if (!sql99 && e.kind == ast::expr_kind::constant &&
         static_cast<const ast::constant&>(e).t == ast::constant::type::integer)
     {
@@ -1967,7 +1979,7 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
         size_t seen = 0;
         for (size_t i = 0; i < q.targets.size(); ++i)
             if (!q.targets[i].junk && ++seen == static_cast<size_t>(n))
-                return out = static_cast<uint16_t>(i), true;
+                return at_target(i);
         return fail("42P10", std::string(p == place::group_by ? "GROUP BY" : "ORDER BY") + " position " +
                                  std::to_string(n) + " is not in select list", e.loc);
     }
@@ -1990,7 +2002,7 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
                 }
             // ORDER BY prefers the output name; GROUP BY an input column of the name first.
             if (match >= 0 && p == place::order_by)
-                return out = static_cast<uint16_t>(match), true;
+                return at_target(static_cast<size_t>(match));
             if (match >= 0 && p == place::group_by)
             {
                 bound::expr_ptr probe;
@@ -1998,7 +2010,7 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
                 if (!column_ref(c, sc, p, probe))
                 {
                     m_err = saved;
-                    return out = static_cast<uint16_t>(match), true;
+                    return at_target(static_cast<size_t>(match));
                 }
                 return out = target_of(q, std::move(probe), c.fields[0]), true;
             }
@@ -2621,17 +2633,18 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             range_entry e;
             e.t = range_entry::type::subquery;
             e.alias = "*SELECT*";
+            m_insert_leaf = true;
             if (!select(*s.source, nullptr, e.sub, &sc))
                 return false;
             std::vector<target_entry*> ts;
             for (auto& t : e.sub->targets)
                 if (!t.junk)
                     ts.push_back(&t);
-            const size_t entries = paths ? entry_slot.size() : q->insert_columns.size();
-            if (ts.size() > entries)
+            if (ts.size() > (paths ? entry_slot.size() : q->insert_columns.size()))
                 return fail("42601", "INSERT has more expressions than target columns", s.loc);
             if (s.columns.empty() && ts.size() < q->insert_columns.size())
                 q->insert_columns.resize(ts.size());
+            const size_t entries = paths ? entry_slot.size() : q->insert_columns.size();
             if (!view_columns_reached())
                 return false;
             if (ts.size() < entries)
@@ -2641,6 +2654,9 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 // The query's columns as they are, put together into the slots by the targets above them.
                 for (size_t i = 0; i < ts.size(); ++i)
                 {
+                    if (ts[i]->e->type.oid == types::unknown &&
+                        !coerce(ts[i]->e, {types::text, -1}, cast_context::implicit, s.loc))
+                        return false;
                     e.names.push_back(s.columns[i]);
                     e.types.push_back(ts[i]->e->type);
                 }
