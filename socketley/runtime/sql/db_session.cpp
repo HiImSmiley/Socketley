@@ -6,6 +6,7 @@
 #include <chrono>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <malloc.h>
 #include <set>
@@ -197,6 +198,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"transaction_isolation", "read committed"},
         {"transaction_read_only", "off"},
         {"work_mem", "4MB"},
+        {"hash_mem_multiplier", "2"},
     };
     return d;
 }
@@ -2721,6 +2723,8 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         o.io = m_engine.io();
         if (uint64_t wm = 0; size_setting(setting("work_mem"), wm) && wm)
             o.work_mem = wm;
+        if (const double m = std::strtod(setting("hash_mem_multiplier").c_str(), nullptr); m >= 1)
+            o.hash_mem = static_cast<uint64_t>(static_cast<double>(o.work_mem) * m);
         o.now_us = mono_us;
         o.analyze = w.p->analyze;
         uint64_t timeout = 0;
@@ -3123,6 +3127,18 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         }
         m_zone.bytea_escape = v == "escape";
         value = v;
+    }
+    else if (name == "hash_mem_multiplier")
+    {
+        char* end = nullptr;
+        const double v = std::strtod(value.c_str(), &end);
+        if (value.empty() || *end || !std::isfinite(v))
+            return db_error{"22023", "invalid value for parameter \"hash_mem_multiplier\": \"" + value + "\""};
+        char g[32];
+        std::snprintf(g, sizeof g, "%g", v);
+        if (v < 1 || v > 1000)
+            return db_error{"22023", std::string(g) + " is outside the valid range for parameter \"hash_mem_multiplier\" (1 .. 1000)"};
+        value = g;
     }
     else if (name == "extra_float_digits")
     {

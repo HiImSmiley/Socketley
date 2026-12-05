@@ -821,6 +821,7 @@ struct exec_options
 {
     uint64_t budget_us{2000};             // the turn's share before a statement parks
     uint64_t work_mem{64u << 20};         // a sort, hash or aggregate past it spills, or ends with 53200
+    uint64_t hash_mem{0};                 // a hash aggregate's instead: work_mem times hash_mem_multiplier
     std::string temp_dir;                 // where it spills
     std::function<uint64_t()> now_us;     // the clock of the budget and of statement_timeout
     uint64_t deadline_us{0};              // statement_timeout: 57014 past it, 0 for none

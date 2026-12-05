@@ -489,6 +489,16 @@ for q in "SELECT * FROM nt WHERE id <= 11" "SELECT id, x::text, y::text, z::text
     same_rows "stored numeric: ${q:0:60}" "$q"
 done
 
+# hash_mem_multiplier: Postgres' setting, a hash aggregate's bound before it spills.
+hm() {   # hm <port>: SHOW, a value, two refusals, and the same groups under a bound far below and far above them
+    run "$1" -v ON_ERROR_STOP=0 -At -c "SHOW hash_mem_multiplier" -c "SET hash_mem_multiplier = 1.50" -c "SHOW hash_mem_multiplier" \
+        -c "SET hash_mem_multiplier = 0.5" -c "SET hash_mem_multiplier = 'x'" -c "SET work_mem = '64kB'" \
+        -c "SET hash_mem_multiplier = 1" -c "SELECT md5(string_agg(g::text || ':' || n || ':' || s, ',' ORDER BY g))
+            FROM (SELECT b % 5000 g, count(*) n, sum(c) s FROM ga GROUP BY 1) x" -c "SET hash_mem_multiplier = 1000" \
+        -c "SELECT md5(string_agg(g::text || ':' || n || ':' || s, ',' ORDER BY g))
+            FROM (SELECT b % 5000 g, count(*) n, sum(c) s FROM ga GROUP BY 1) x" 2>&1 | sed 's/^psql:[^E]*ERROR/ERROR/'
+}
+ok "$(hm "$P")" "$(hm "$PGP")" "hash_mem_multiplier as Postgres keeps it, the groups the same under either bound"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"

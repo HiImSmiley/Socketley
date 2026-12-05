@@ -35,6 +35,9 @@ void shape(batch& b, const std::vector<type_ref>& types)
         b.cols[i].type = types[i];
 }
 
+// What a hash aggregate holds before it spills, Postgres' hash_mem.
+uint64_t hash_mem(const exec_options& o) { return o.hash_mem ? o.hash_mem : o.work_mem; }
+
 // A batch's rows where `keep` holds, moved to the front.
 void compact(batch& b, const column& keep)
 {
@@ -2538,7 +2541,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                             copy_value(ktypes[k], in_row.keys[k], p.key_arena, kv[k]);
                                     g = static_cast<uint32_t>(new_group(std::move(kv), in_row.key_nulls));
                                     index_group();
-                                    if (depth < 4 && e.opt.work_mem && p.bytes(per_group) > e.opt.work_mem)
+                                    if (depth < 4 && e.opt.work_mem && p.bytes(per_group) > hash_mem(e.opt))
                                         spilling = true;
                                 }
                             }
@@ -2804,7 +2807,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                     copy_value(ktypes[k], in_row.keys[k], p.key_arena, kv[k]);
                             gi = new_group(std::move(kv), in_row.key_nulls);
                             index_group();
-                            if (!sorted && depth < 4 && e.opt.work_mem && p.bytes(per_group) > e.opt.work_mem)
+                            if (!sorted && depth < 4 && e.opt.work_mem && p.bytes(per_group) > hash_mem(e.opt))
                                 spilling = true;
                         }
                     }
