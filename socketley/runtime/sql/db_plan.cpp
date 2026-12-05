@@ -10,7 +10,9 @@
 #include <set>
 
 #include "db_plan_internal.h"
+#include "db_plpgsql.h"
 #include "db_stats.h"
+#include "db_trigger.h"
 
 namespace socketley::sql::db
 {
@@ -645,6 +647,12 @@ private:
     double estimate(const query& q, uint16_t rte) const;
     const table_stats* stats_of(const relation_desc& r) const;
     bool make_target(const relation_desc& r, target_table& out);
+    // The triggers of `r` a change of kind `k` (INSERT, UPDATE, DELETE, by query `q` or COPY's) fires: its BEFORE ROW
+    // bodies compiled, its AFTER ROW ones' WHEN, the statement-level ones to the plan's lists.
+    bool row_triggers(const relation_desc& r, const query* q, node_kind k, modify_node& m);
+    bool pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, const bind_context& cx,
+                  const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind,
+                  std::vector<pl_step>& out, const std::string& where);
     std::shared_ptr<target_table> fk_target(const relation_desc& r);
     // The table's secondary indexes into `t`: their shapes, partial predicates and expressions.
     bool index_targets(const relation_desc& r, target_table& t);
@@ -3689,6 +3697,242 @@ bool planner::plan_changes(const query& q)
     return true;
 }
 
+// ── triggers ────────────────────────────────────────────────────────────────
+
+bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, modify_node& m)
+{
+    if (r.triggers.empty() || !m_o.bind || !m_o.bind->catalog)
+        return true;
+    const catalog_view& cat = *m_o.bind->catalog;
+    const uint16_t op = k == node_kind::insert ? trigger_insert : k == node_kind::update ? trigger_update : trigger_delete;
+    const bool conflict_update = q && k == node_kind::insert && q->on_conflict && q->on_conflict->do_update;
+    const auto* set = !q ? nullptr : k == node_kind::update ? &q->set : conflict_update ? &q->on_conflict->set : nullptr;
+    const schema_desc* sc = cat.schema(r.schema);
+    for (const trigger_desc& t : r.triggers)
+    {
+        if (t.enabled == 'D' || t.enabled == 'R')
+            continue;
+        // UPDATE OF: the SET must name one of its columns.
+        bool on_update = true;
+        if (!t.columns.empty())
+        {
+            on_update = false;
+            if (set)
+                for (const auto& [col, e] : *set)
+                    for (const int16_t a : t.columns)
+                        on_update = on_update || r.columns[col].attnum == a;
+        }
+        const bool fires = (t.type & op) || (conflict_update && (t.type & trigger_update) && on_update);
+        if (!fires || (k == node_kind::update && !on_update))
+            continue;
+        const function_desc* f = cat.function(t.function);
+        if (!f)
+            return fail("XX000", "trigger \"" + t.name + "\" runs a function that is gone");
+        if (!(t.type & trigger_row))
+        {
+            trigger_event ev;
+            ev.function = f->id;
+            ev.relation = r.id;
+            ev.name = t.name;
+            ev.type = t.type;
+            ev.op = op == trigger_insert ? 'I' : op == trigger_update ? 'U' : 'D';
+            ev.args = t.args;
+            auto& to = t.type & trigger_before ? m_root.before_statement : m_root.after_statement;
+            // A trigger once per statement, however many of its changes reach it (WITH's).
+            bool seen = false;
+            for (const trigger_event& x : to)
+                seen = seen || (x.relation == ev.relation && x.name == ev.name && x.op == ev.op);
+            if (!seen)
+                to.push_back(std::move(ev));
+            continue;
+        }
+        row_trigger rt;
+        rt.id = t.id;
+        rt.function = f->id;
+        rt.relation = r.id;
+        rt.name = t.name;
+        rt.function_name = f->name;
+        rt.type = t.type;
+        rt.on_update = on_update;
+        rt.args = t.args;
+        rt.table = r.name;
+        rt.schema = sc ? sc->name : std::string();
+        auto frame = std::make_shared<pl_frame>(trigger_frame(r, row_type_of(r), true, true, true));
+        bind_context cx = *m_o.bind;
+        cx.frame = frame.get();
+        const std::string where = " (in trigger \"" + t.name + "\" of \"" + r.name + "\", function " + f->name + "())";
+        const auto bind = [&](const std::string& text, std::optional<type_ref> want, program& out) -> bool {
+            bound::expr_ptr e;
+            bind_error be;
+            if (!bind_expression(text, nullptr, cx, want, e, be, expression_kind::plpgsql))
+            {
+                fail(be.sqlstate, be.message + where);
+                m_err.detail = be.detail;
+                m_err.hint = be.hint;
+                return false;
+            }
+            const layout none;
+            const bool ok = compile(*e, none, out);
+            m_kept.push_back(std::move(e));
+            return ok;
+        };
+        rt.subplans_from = static_cast<uint32_t>(m_root.subplans.size());
+        if (t.when_sql && !bind(*t.when_sql, type_ref{types::bool_, -1}, rt.when.emplace()))
+            return false;
+        if (t.type & trigger_before)
+        {
+            if (f->language != "plpgsql")
+                return fail("0A000", "a trigger function in language " + f->language + " is not supported" + where);
+            pl_block blk;
+            db_error pe;
+            if (!parse_plpgsql(f->body, blk, pe))
+                return fail(pe.sqlstate, pe.message + where);
+            if (const std::string why = before_row_refusal(blk); !why.empty())
+                return fail("0A000", why + where);
+            rt.vars_first = static_cast<uint32_t>(frame->slots.size());
+            bind_error be;
+            if (!declare_vars(blk, cx, *frame, be))
+                return fail(be.sqlstate, be.message + where);
+            for (const pl_var& v : blk.vars)
+            {
+                const size_t slot = rt.vars_first + rt.var_init.size();
+                rt.var_names.push_back(v.name);
+                rt.var_not_null.push_back(v.not_null);
+                auto& init = rt.var_init.emplace_back();
+                if (v.init && !bind(*v.init, frame->slots[slot].type, init.emplace()))
+                    return false;
+            }
+            if (!pl_steps(blk.body, *frame, cx, bind, rt.body, where))
+                return false;
+        }
+        for (const pl_frame::slot& s : frame->slots)
+            rt.frame.push_back(s.type);
+        rt.subplans_to = static_cast<uint32_t>(m_root.subplans.size());
+        (t.type & trigger_before ? m.before_row : m.after_row).push_back(std::move(rt));
+    }
+    return true;
+}
+
+bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, const bind_context& cx,
+                       const std::function<bool(const std::string&, std::optional<type_ref>, program&)>& bind,
+                       std::vector<pl_step>& out, const std::string& where)
+{
+    using K = pl_stmt::kind;
+    const type_ref text{types::text, -1}, boolean{types::bool_, -1}, int8{types::int8, -1};
+    const auto slot_of = [&](const std::string& target, uint32_t& at) {
+        const size_t dot = target.find('.');
+        const int s = dot == std::string::npos ? frame.find("", target)
+                                               : frame.find(target.substr(0, dot), target.substr(dot + 1));
+        if (s < 0)
+            return fail("42601", "\"" + target + "\" is not a known variable" + where);
+        at = static_cast<uint32_t>(s);
+        return true;
+    };
+    for (const pl_stmt& st : in)
+    {
+        pl_step x;
+        switch (st.k)
+        {
+        case K::assign:
+            x.k = pl_step::kind::assign;
+            if (!slot_of(st.targets[0], x.slot) || !bind(st.text, frame.slots[x.slot].type, x.value))
+                return false;
+            break;
+        case K::if_:
+            x.k = pl_step::kind::if_;
+            for (const auto& [cond, body] : st.branches)
+            {
+                auto& b = x.branches.emplace_back();
+                if (!bind(cond, boolean, b.first) || !pl_steps(body, frame, cx, bind, b.second, where))
+                    return false;
+            }
+            if (!pl_steps(st.otherwise, frame, cx, bind, x.otherwise, where))
+                return false;
+            break;
+        case K::return_:
+        {
+            std::string w;
+            for (const char c : st.text)
+                if (!std::isspace(static_cast<unsigned char>(c)))
+                    w += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            if (w.empty())
+                return fail("42601", "missing expression at or near \";\"" + where);
+            x.k = w == "new" ? pl_step::kind::return_new : w == "old" ? pl_step::kind::return_old
+                                                                      : pl_step::kind::return_null;
+            break;
+        }
+        case K::raise:
+            x.k = pl_step::kind::raise;
+            x.level = st.level;
+            x.format = st.format;
+            x.sqlstate = st.condition.size() == 5 && pl_condition_state(st.condition).empty()
+                             ? st.condition
+                             : pl_condition_state(st.condition);
+            for (const std::string& a : st.args)
+                if (!bind(a, text, x.args.emplace_back()))
+                    return false;
+            for (const auto& [name, v] : st.options)
+                if (!bind(v, text, x.options.emplace_back(name, program{}).second))
+                    return false;
+            break;
+        case K::assert_:
+            x.k = pl_step::kind::assert_;
+            if (!bind(st.text, boolean, x.branches.emplace_back().first))
+                return false;
+            for (const std::string& a : st.args)
+                if (!bind(a, text, x.args.emplace_back()))
+                    return false;
+            break;
+        case K::perform:
+            x.k = pl_step::kind::perform;
+            if (!bind("(SELECT count(*) FROM (" + st.text + ") AS pl_perform)", int8, x.value))
+                return false;
+            break;
+        case K::select_into:
+        {
+            // The query's columns, each target taking its own from the first row.
+            std::vector<ast::statement_ptr> stmts;
+            ast::parse_error pe;
+            std::unique_ptr<query> bq;
+            bind_error be;
+            if (!ast::parse(st.text, stmts, pe) || stmts.size() != 1)
+                return fail(pe.sqlstate.empty() ? "42601" : pe.sqlstate, pe.message + where);
+            if (!db::bind(*stmts[0], cx, bq, be))
+                return fail(be.sqlstate, be.message + where);
+            size_t n = 0;
+            for (const target_entry& te : bq->targets)
+                n += !te.junk;
+            std::string names;
+            for (size_t i = 1; i <= n; ++i)
+                names += (i > 1 ? ", c" : "c") + std::to_string(i);
+            x.k = pl_step::kind::into;
+            for (size_t i = 0; i < st.targets.size(); ++i)
+            {
+                uint32_t at = 0;
+                if (!slot_of(st.targets[i], at))
+                    return false;
+                const std::string col = i < n ? "pl_into.c" + std::to_string(i + 1) : std::string("NULL");
+                auto& [slot, p] = x.into.emplace_back(at, program{});
+                if (!bind("(SELECT " + col + " FROM (" + st.text + ") AS pl_into(" + names + ") LIMIT 1)",
+                          frame.slots[at].type, p))
+                    return false;
+            }
+            if (!bind("EXISTS (" + st.text + ")", boolean, x.found.emplace()))
+                return false;
+            if (st.strict &&
+                !bind("(SELECT count(*) FROM (SELECT 1 FROM (" + st.text + ") AS pl_a LIMIT 2) AS pl_b)", int8,
+                      x.strict_count.emplace()))
+                return false;
+            break;
+        }
+        case K::sql:
+            return fail("0A000", "a statement in a BEFORE ROW trigger's function" + where);
+        }
+        out.push_back(std::move(x));
+    }
+    return true;
+}
+
 bool planner::plan_dml(const query& q, node_ptr& out)
 {
     const range_entry& target = q.rtable[q.result_rte];
@@ -3700,7 +3944,7 @@ bool planner::plan_dml(const query& q, node_ptr& out)
                         : q.cmd == query::command::update ? node_kind::update
                                                           : node_kind::delete_;
     auto m = make<modify_node>(k);
-    if (!make_target(r, m->table))
+    if (!make_target(r, m->table) || !row_triggers(r, &q, k, *m))
         return false;
     m->label = " on " + r.name + (target.alias != r.name && !target.through_view ? " " + target.alias : "");
     // A view's WITH CHECK OPTION: its condition over the new row, after the table's own checks.
@@ -3913,7 +4157,7 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
             return false;
         }
     auto m = make<modify_node>(node_kind::insert);
-    if (!make_target(r, m->table))
+    if (!make_target(r, m->table) || !row_triggers(r, nullptr, node_kind::insert, *m))
         return false;
     m->label = " on " + r.name;
     m->copy = true;

@@ -1,5 +1,6 @@
 // DDL into catalog descriptors, as Postgres' tablecmds.c, indexcmds.c, sequence.c and dependency.c decide it.
 #include "db_ddl.h"
+#include "db_trigger.h"
 #include "db_pgcatalog.h"
 
 #include <cctype>
@@ -180,6 +181,16 @@ private:
     bool alter_sequence(const ast::alter_sequence_statement& s);
     bool alter_rename(const ast::alter_rename_statement& s);
     bool drop(const ast::drop_statement& s);
+    bool create_function(const ast::create_function_statement& s);
+    bool create_trigger(const ast::create_trigger_statement& s);
+    bool drop_functions(const ast::drop_statement& s);
+    bool alter_function(const ast::alter_function_statement& s);
+    // The function a name and maybe a signature name; null without an error for none when `missing_ok`.
+    bool function_named(const ast::qname& n, const std::vector<ast::type_name>* signature,
+                        bool missing_ok, const function_desc*& out, std::string& shown);
+    bool drop_trigger(const ast::drop_statement& s);
+    // A type of a function's argument or result: trigger, void and record beside the catalog's types.
+    bool function_type(const ast::type_name& t, type_ref& out);
     bool truncate(const ast::truncate_statement& s);
     bool comment(const ast::comment_statement& s);
     bool grant(const ast::grant_statement& s);
@@ -3122,6 +3133,10 @@ bool ddl::drop(const ast::drop_statement& s)
     for (char& c : upper)
         c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     m_out.tag = "DROP " + upper;
+    if (what == "function" || what == "procedure")
+        return drop_functions(s);
+    if (what == "trigger")
+        return drop_trigger(s);
     std::set<oid> gone;
     // The tables the statement names all go: a foreign key between two of them needs no CASCADE.
     if (what == "table")
@@ -3316,6 +3331,460 @@ bool ddl::drop(const ast::drop_statement& s)
         if (!drop_relation(copy, s.cascade, gone))
             return false;
     }
+    m_out.view = m_cur;
+    return true;
+}
+
+bool ddl::function_type(const ast::type_name& t, type_ref& out)
+{
+    if (t.name.parts.size() == 1 && t.array_dims == 0 && t.mods.empty())
+    {
+        const std::string& n = t.name.parts[0];
+        if (n == "trigger" || n == "void" || n == "record")
+        {
+            out = {n == "trigger" ? trigger_type_oid : n == "void" ? void_type_oid : types::record, -1};
+            return true;
+        }
+    }
+    return m_binder.type_of_name(t, out);
+}
+
+bool ddl::create_function(const ast::create_function_statement& s)
+{
+    m_out.tag = s.procedure ? "CREATE PROCEDURE" : "CREATE FUNCTION";
+    function_desc d;
+    std::string name;
+    bool temp = false;
+    if (!creation_schema(s.name, d.schema, name, temp))
+        return false;
+    d.name = name;
+    d.owner = m_cx.user;
+    d.procedure = s.procedure;
+    std::string lang;
+    for (const char c : s.language)
+        lang += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (lang.empty() && !s.sql_body.empty())
+        lang = "sql";
+    if (lang.empty())
+        return fail("42P13", "no language specified", s.loc);
+    if (lang != "plpgsql" && lang != "sql")
+    {
+        if (lang == "c" || lang == "internal" || lang.starts_with("plpython") || lang.starts_with("plperl") ||
+            lang == "pltcl" || lang == "plv8")
+            return fail("0A000", "functions in language \"" + lang + "\" are not supported", s.loc);
+        return fail("42704", "language \"" + lang + "\" does not exist", s.loc);
+    }
+    d.language = lang;
+    bool outs = false;
+    for (const ast::function_arg& a : s.args)
+    {
+        function_desc::arg x;
+        x.name = a.name;
+        if (!function_type(a.type, x.type))
+            return false;
+        using M = ast::function_arg::mode;
+        x.mode = s.returns_table && a.m == M::out ? 't'
+                 : a.m == M::out                  ? 'o'
+                 : a.m == M::inout                ? 'b'
+                 : a.m == M::variadic             ? 'v'
+                                                  : 'i';
+        outs |= x.mode == 'o' || x.mode == 'b';
+        if (a.default_)
+            x.default_sql = ast::to_sql(*a.default_);
+        if (x.type.oid == trigger_type_oid)
+            return fail("42P13", lang == "sql" ? "SQL functions cannot have arguments of type trigger"
+                                               : "PL/pgSQL functions cannot accept type trigger", a.type.loc);
+        d.args.push_back(std::move(x));
+    }
+    if (s.returns)
+    {
+        if (!function_type(*s.returns, d.result))
+            return false;
+        d.returns_set = s.returns->setof;
+    }
+    else if (s.returns_table)
+    {
+        d.result = {types::record, -1};
+        d.returns_set = true;
+    }
+    else if (s.procedure)
+        d.result = {void_type_oid, -1};
+    else if (outs)
+    {
+        size_t n = 0;
+        for (const function_desc::arg& a : d.args)
+            if (a.mode == 'o' || a.mode == 'b')
+            {
+                ++n;
+                d.result = a.type;
+            }
+        if (n > 1)
+            d.result = {types::record, -1};
+    }
+    else
+        return fail("42P13", "function result type must be specified", s.loc);
+    if (d.result.oid == trigger_type_oid)
+    {
+        if (!d.signature().empty())
+            return fail("42P13", "trigger functions cannot have declared arguments\nHINT:  The arguments of the trigger "
+                                 "can be accessed through TG_NARGS and TG_ARGV instead.", s.loc);
+        if (lang == "sql")
+            return fail("42P13", "SQL functions cannot return type trigger", s.loc);
+    }
+    if (s.body)
+        d.body = *s.body;
+    else if (!s.sql_body.empty())
+        d.body = s.sql_body;
+    else
+        return fail("42P13", "no function body specified", s.loc);
+    if (lang == "plpgsql")
+    {
+        if (!s.body)
+            return fail("42P13", "no function body specified", s.loc);
+        pl_block blk;
+        db_error e;
+        if (!parse_plpgsql(d.body, blk, e))
+            return fail(e.sqlstate, e.message + (e.hint.empty() ? std::string() : "\nHINT:  " + e.hint), s.loc);
+    }
+    else
+    {
+        std::vector<ast::statement_ptr> stmts;
+        ast::parse_error pe;
+        const std::string text = s.body ? d.body : "SELECT " + d.body.substr(d.body.find_first_of(" \t\n") + 1);
+        if (!ast::parse(text, stmts, pe))
+            return fail(pe.sqlstate.empty() ? "42601" : pe.sqlstate, pe.message, s.loc);
+    }
+    d.volatility = s.volatility ? s.volatility : 'v';
+    d.strict = s.strict > 0;
+    d.security_definer = s.security_definer > 0;
+    d.leakproof = s.leakproof > 0;
+    d.parallel = s.parallel.empty() ? 'u' : s.parallel[0];
+    d.cost = s.cost.value_or(100);
+    d.rows = d.returns_set ? s.rows.value_or(1000) : 0;
+    for (const auto& [n, v] : s.set)
+    {
+        std::string val = v;
+        if (val.size() >= 2 && val.front() == '\'' && val.back() == '\'')
+            val = val.substr(1, val.size() - 2);
+        d.config.push_back(n + "=" + val);
+    }
+    // The function of the same name and argument types is replaced, or the name is refused.
+    const std::vector<type_oid> sig = d.signature();
+    const function_desc* old = nullptr;
+    for (const function_desc& f : m_cur->functions())
+        if (f.schema == d.schema && f.name == d.name && f.signature() == sig)
+            old = &f;
+    if (old)
+    {
+        if (!s.or_replace)
+            return fail("42723", "function \"" + name + "\" already exists with same argument types", s.loc);
+        if (!must_own(old->owner, "function", name))
+            return false;
+        if (old->procedure != d.procedure)
+            return fail("42809", std::string("cannot change routine kind\nDETAIL:  \"") + name + "\" is a " +
+                                     (old->procedure ? "procedure." : "function."), s.loc);
+        if (old->result != d.result || old->returns_set != d.returns_set)
+            return fail("42P13", "cannot change return type of existing function\nHINT:  Use DROP FUNCTION " +
+                                     function_signature(*m_cur, *old, m_cx.search_path) + " first.", s.loc);
+        d.id = old->id;
+        d.owner = old->owner;
+    }
+    else
+        d.id = m_env.new_oid();
+    std::vector<catalog_change> ch;
+    catalog::put_function(d, ch);
+    apply(std::move(ch));
+    return true;
+}
+
+bool ddl::create_trigger(const ast::create_trigger_statement& s)
+{
+    m_out.tag = "CREATE TRIGGER";
+    const relation_desc* t = lookup(s.table, false, "relation");
+    if (!t)
+        return false;
+    using T = ast::create_trigger_statement::timing;
+    const bool view = t->k == relation_desc::kind::view;
+    if (t->k != relation_desc::kind::table && !view)
+        return fail("42809", "\"" + t->name + "\" is not a table or view", s.table.loc);
+    if (view && s.when_ != T::instead_of && s.row)
+        return fail("42809", "\"" + t->name + "\" is a view\nDETAIL:  Views cannot have row-level BEFORE or AFTER triggers.",
+                    s.table.loc);
+    if (view && s.when_ != T::instead_of && (s.events & trigger_truncate))
+        return fail("42809", "\"" + t->name + "\" is a view\nDETAIL:  Views cannot have TRUNCATE triggers.", s.table.loc);
+    if (!view && s.when_ == T::instead_of)
+        return fail("42809", "\"" + t->name + "\" is a table\nDETAIL:  Tables cannot have INSTEAD OF triggers.",
+                    s.table.loc);
+    if (s.when_ == T::instead_of)
+    {
+        if (!s.row)
+            return fail("0A000", "INSTEAD OF triggers must be FOR EACH ROW", s.loc);
+        if (s.when)
+            return fail("0A000", "INSTEAD OF triggers cannot have WHEN conditions", s.when_loc);
+        if (!s.update_columns.empty())
+            return fail("0A000", "INSTEAD OF triggers cannot have column lists", s.loc);
+    }
+    if (s.row && (s.events & trigger_truncate))
+        return fail("0A000", "TRUNCATE FOR EACH ROW triggers are not supported", s.loc);
+    if (!s.referencing.empty())
+        return fail("0A000", "transition tables (REFERENCING) are not supported", s.loc);
+    if (s.constraint && (s.when_ != T::after || !s.row))
+        return fail("42601", "constraint triggers must be AFTER ROW", s.loc);
+    if (s.constraint && s.initially_deferred)
+        return fail("0A000", "deferred constraint triggers are not supported: they fire at the statement's end", s.loc);
+    if (view)
+        return fail("0A000", "triggers on views are not supported yet", s.table.loc);
+    if (!must_own(t->owner, "table", t->name))
+        return false;
+    int matches = 0;
+    const std::vector<type_oid> none;
+    const function_desc* f = find_function(*m_cur, m_cx.search_path, s.function.parts, &none, matches);
+    if (!f)
+        return fail("42883", "function " + s.function.last() + "() does not exist", s.function.loc);
+    if (f->result.oid != trigger_type_oid)
+        return fail("42P17", "function " + f->name + " must return type trigger", s.function.loc);
+    trigger_desc d;
+    d.name = s.name.substr(0, std::min(s.name.size(), name_max));
+    d.function = f->id;
+    d.type = static_cast<uint16_t>((s.row ? trigger_row : 0) | (s.when_ == T::before ? trigger_before : 0) |
+                                   (s.when_ == T::instead_of ? trigger_instead : 0) | s.events);
+    for (const std::string& col : s.update_columns)
+    {
+        const column_desc* c = t->column(col);
+        if (!c)
+            return fail("42703", "column \"" + col + "\" of relation \"" + t->name + "\" does not exist", s.loc);
+        if (std::find(d.columns.begin(), d.columns.end(), c->attnum) != d.columns.end())
+            return fail("42701", "column \"" + col + "\" specified more than once", s.loc);
+        d.columns.push_back(c->attnum);
+    }
+    d.args = s.args;
+    if (s.when)
+    {
+        const std::string sql = ast::to_sql(*s.when);
+        const bool ins = s.events & trigger_insert, del = s.events & trigger_delete;
+        const auto binds = [&](bool with_new, bool with_old, bind_error& be) {
+            pl_frame fr = trigger_frame(*t, row_type_of(*t), with_new, with_old, false);
+            bind_context cx = m_cx;
+            cx.frame = &fr;
+            bound::expr_ptr e;
+            return bind_expression(sql, nullptr, cx, type_ref{types::bool_, -1}, e, be);
+        };
+        bind_error be;
+        if (!binds(s.row, s.row, be))
+        {
+            if (!s.row)
+                return fail("42P17", "statement trigger's WHEN condition cannot reference column values", s.when_loc);
+            return fail(be.sqlstate, be.message, s.when_loc);
+        }
+        if (ins && !binds(true, false, be))
+            return fail("42P17", "INSERT trigger's WHEN condition cannot reference OLD values", s.when_loc);
+        if (del && !binds(false, true, be))
+            return fail("42P17", "DELETE trigger's WHEN condition cannot reference NEW values", s.when_loc);
+        d.when_sql = sql;
+    }
+    // A BEFORE ROW body runs inside the change, as expressions: a statement there is refused now.
+    if (s.when_ == T::before && s.row && f->language == "plpgsql")
+    {
+        pl_block blk;
+        db_error e;
+        if (parse_plpgsql(f->body, blk, e))
+            if (const std::string why = before_row_refusal(blk); !why.empty())
+                return fail("0A000", why, s.loc);
+    }
+    relation_desc r = *t;
+    bool replaced = false;
+    for (trigger_desc& x : r.triggers)
+        if (x.name == d.name)
+        {
+            if (!s.or_replace)
+                return fail("42710", "trigger \"" + d.name + "\" for relation \"" + t->name + "\" already exists", s.loc);
+            d.id = x.id;
+            d.enabled = x.enabled;
+            x = d;
+            replaced = true;
+        }
+    if (!replaced)
+    {
+        d.id = m_env.new_oid();
+        r.triggers.push_back(std::move(d));
+        std::sort(r.triggers.begin(), r.triggers.end(),
+                  [](const trigger_desc& a, const trigger_desc& b) { return a.name < b.name; });
+    }
+    put(r);
+    return true;
+}
+
+bool ddl::drop_trigger(const ast::drop_statement& s)
+{
+    const std::string n = s.names.empty() ? std::string() : s.names[0].last();
+    const relation_desc* t = lookup(s.on, true, "relation");
+    if (!m_err.sqlstate.empty())
+        return false;
+    if (!t)
+    {
+        if (s.if_exists)
+        {
+            notice("relation \"" + s.on.last() + "\" does not exist, skipping");
+            return true;
+        }
+        return fail("42P01", "relation \"" + s.on.last() + "\" does not exist", s.on.loc);
+    }
+    relation_desc r = *t;
+    const auto it = std::find_if(r.triggers.begin(), r.triggers.end(), [&](const trigger_desc& x) { return x.name == n; });
+    if (it == r.triggers.end())
+    {
+        if (s.if_exists)
+        {
+            notice("trigger \"" + n + "\" for relation \"" + t->name + "\" does not exist, skipping");
+            return true;
+        }
+        return fail("42704", "trigger \"" + n + "\" for table \"" + t->name + "\" does not exist", s.loc);
+    }
+    if (!must_own(t->owner, "relation", t->name))
+        return false;
+    r.triggers.erase(it);
+    put(r);
+    return true;
+}
+
+bool ddl::drop_functions(const ast::drop_statement& s)
+{
+    for (size_t i = 0; i < s.names.size(); ++i)
+    {
+        const ast::qname& n = s.names[i];
+        const function_desc* f = nullptr;
+        std::string shown;
+        const auto* sig = i < s.signatures.size() && s.signatures[i] ? &*s.signatures[i] : nullptr;
+        if (!function_named(n, sig, s.if_exists, f, shown))
+            return false;
+        if (!f)
+        {
+            notice("function " + shown + " does not exist, skipping");
+            continue;
+        }
+        if (!must_own(f->owner, "function", n.last()))
+            return false;
+        const oid id = f->id;
+        const std::string text = function_signature(*m_cur, *f, m_cx.search_path);
+        std::vector<std::pair<oid, std::string>> users;
+        std::string detail;
+        for (const auto& r : m_cur->relations())
+            for (const trigger_desc& t : r->triggers)
+                if (t.function == id)
+                {
+                    users.emplace_back(r->id, t.name);
+                    detail += (detail.empty() ? "" : "\n") + std::string("trigger ") + t.name + " on table " + r->name +
+                              " depends on function " + text;
+                }
+        if (!users.empty() && !s.cascade)
+            return fail("2BP01", "cannot drop function " + text + " because other objects depend on it\nDETAIL:  " +
+                                     detail + "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
+        for (const auto& [rel, trig] : users)
+        {
+            const relation_desc* r = m_cur->relation(rel);
+            if (!r)
+                continue;
+            relation_desc copy = *r;
+            notice("drop cascades to trigger " + trig + " on table " + r->name);
+            std::erase_if(copy.triggers, [&](const trigger_desc& x) { return x.name == trig; });
+            put(copy);
+        }
+        std::vector<catalog_change> ch;
+        catalog::drop_function(id, ch);
+        apply(std::move(ch));
+    }
+    return true;
+}
+
+bool ddl::function_named(const ast::qname& n, const std::vector<ast::type_name>* signature,
+                         bool missing_ok, const function_desc*& out, std::string& shown)
+{
+    std::optional<std::vector<type_oid>> sig;
+    shown = n.last() + "(";
+    if (signature)
+    {
+        sig.emplace();
+        for (const ast::type_name& tn : *signature)
+        {
+            type_ref t;
+            if (!function_type(tn, t))
+                return false;
+            shown += (sig->empty() ? "" : ", ") +
+                     (t.oid == trigger_type_oid ? std::string("trigger") : format_type(t.oid, -1));
+            sig->push_back(t.oid);
+        }
+    }
+    shown += ")";
+    int matches = 0;
+    out = find_function(*m_cur, m_cx.search_path, n.parts, sig ? &*sig : nullptr, matches);
+    if (!out)
+    {
+        if (missing_ok)
+            return true;
+        if (!sig)
+            return fail("42883", "could not find a function named \"" + n.last() + "\"", n.loc);
+        return fail("42883", "function " + shown + " does not exist", n.loc);
+    }
+    if (!sig && matches > 1)
+        return fail("42725", "function name \"" + n.last() + "\" is not unique\nHINT:  Specify the argument list "
+                             "to select the function unambiguously.", n.loc);
+    return true;
+}
+
+bool ddl::alter_function(const ast::alter_function_statement& s)
+{
+    using A = ast::alter_function_statement::action;
+    m_out.tag = s.procedure ? "ALTER PROCEDURE" : "ALTER FUNCTION";
+    const function_desc* found = nullptr;
+    std::string shown;
+    if (!function_named(s.name, s.signature ? &*s.signature : nullptr, false, found, shown))
+        return false;
+    function_desc d = *found;
+    if (s.act == A::owner)
+    {
+        std::string to;
+        if (!role_name(*s.owner, to, false))
+            return false;
+        if (to == d.owner)
+        {
+            m_out.view = m_cur;
+            return true;
+        }
+        const principal p = who();
+        if (!p.superuser)
+        {
+            if (!must_own(d.owner, "function", d.name))
+                return false;
+            if (!member_of(rcat(), p.user, to, false))
+                return fail("42501", "must be able to SET ROLE \"" + to + "\"");
+        }
+        d.owner = to;
+    }
+    else
+    {
+        if (!must_own(d.owner, "function", d.name))
+            return false;
+        if (s.act == A::rename)
+            d.name = s.new_name;
+        else
+        {
+            const schema_desc* sc = find_schema(m_cx, s.new_name);
+            if (!sc)
+                return fail("3F000", "schema \"" + s.new_name + "\" does not exist", s.loc);
+            d.schema = sc->id;
+        }
+        // Another of that name and signature where it would land.
+        for (const function_desc& o : m_cur->functions())
+            if (o.id != d.id && o.schema == d.schema && o.name == d.name && o.signature() == d.signature())
+            {
+                const schema_desc* sc = m_cur->schema(d.schema);
+                return fail("42723", "function " + function_signature(*m_cur, d, {}) + " already exists in schema \"" +
+                                         (sc ? sc->name : std::string()) + "\"");
+            }
+    }
+    std::vector<catalog_change> ch;
+    catalog::put_function(d, ch);
+    apply(std::move(ch));
     m_out.view = m_cur;
     return true;
 }
@@ -3931,9 +4400,26 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         case T::enable_trigger:
         case T::disable_trigger:
         {
-            // There are no user triggers: a named one does not exist, USER is none, ALL is the foreign keys' own.
+            // A trigger by its name, USER's are the table's own, ALL theirs and the foreign keys'.
+            const char state = c.t == T::disable_trigger            ? 'D'
+                               : c.text.find("replica") == 0        ? 'R'
+                               : c.text.find("always") == 0         ? 'A'
+                                                                    : 'O';
             if (!c.name.empty())
-                return fail("42704", "trigger \"" + c.name + "\" for table \"" + r.name + "\" does not exist");
+            {
+                bool found = false;
+                for (trigger_desc& t : r.triggers)
+                    if (t.name == c.name)
+                    {
+                        t.enabled = state;
+                        found = true;
+                    }
+                if (!found)
+                    return fail("42704", "trigger \"" + c.name + "\" for table \"" + r.name + "\" does not exist");
+                break;
+            }
+            for (trigger_desc& t : r.triggers)
+                t.enabled = state;
             if (c.text.find("all") == std::string::npos)
                 break;
             bool has_fk = false;
@@ -4075,6 +4561,30 @@ bool ddl::alter_rename(const ast::alter_rename_statement& s)
     for (char& c : upper)
         c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     m_out.tag = "ALTER " + upper;
+    if (s.object == "trigger")
+    {
+        const relation_desc* r = lookup(s.on, false, "relation");
+        if (!r)
+            return false;
+        auto it = std::find_if(r->triggers.begin(), r->triggers.end(),
+                               [&](const trigger_desc& t) { return t.name == s.name.last(); });
+        if (it == r->triggers.end())
+            return fail("42704", "trigger \"" + s.name.last() + "\" for table \"" + r->name + "\" does not exist");
+        if (!must_own(r->owner, "relation", r->name))
+            return false;
+        for (const trigger_desc& t : r->triggers)
+            if (t.name == s.new_name)
+                return fail("42710", "trigger \"" + s.new_name + "\" for relation \"" + r->name + "\" already exists");
+        relation_desc copy = *r;
+        for (trigger_desc& t : copy.triggers)
+            if (t.name == s.name.last())
+                t.name = s.new_name;
+        std::sort(copy.triggers.begin(), copy.triggers.end(),
+                  [](const trigger_desc& a, const trigger_desc& b) { return a.name < b.name; });
+        put(copy);
+        m_out.view = m_cur;
+        return true;
+    }
     if (s.object == "schema")
     {
         const schema_desc* sc = m_cur->schema(s.name.last());
@@ -4204,6 +4714,19 @@ bool ddl::comment(const ast::comment_statement& s)
         if (!must_own(r->owner, "relation", r->name))
             return false;
         d.object = it->id;
+    }
+    else if (s.object == "trigger")
+    {
+        const relation_desc* r = lookup(s.name, false, "relation");
+        if (!r)
+            return false;
+        for (const trigger_desc& t : r->triggers)
+            if (t.name == s.constraint)
+                d.object = t.id;
+        if (!d.object)
+            return fail("42704", "trigger \"" + s.constraint + "\" for table \"" + r->name + "\" does not exist");
+        if (!must_own(r->owner, "relation", r->name))
+            return false;
     }
     else if (s.object == "domain constraint")
     {
@@ -5325,6 +5848,9 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::alter_sequence: return alter_sequence(static_cast<const ast::alter_sequence_statement&>(s));
     case ast::stmt_kind::alter_rename: return alter_rename(static_cast<const ast::alter_rename_statement&>(s));
     case ast::stmt_kind::drop: return drop(static_cast<const ast::drop_statement&>(s));
+    case ast::stmt_kind::create_function: return create_function(static_cast<const ast::create_function_statement&>(s));
+    case ast::stmt_kind::create_trigger: return create_trigger(static_cast<const ast::create_trigger_statement&>(s));
+    case ast::stmt_kind::alter_function: return alter_function(static_cast<const ast::alter_function_statement&>(s));
     case ast::stmt_kind::truncate: return truncate(static_cast<const ast::truncate_statement&>(s));
     case ast::stmt_kind::refresh_matview: return refresh(static_cast<const ast::refresh_statement&>(s));
     case ast::stmt_kind::comment: return comment(static_cast<const ast::comment_statement&>(s));
@@ -5355,6 +5881,9 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::alter_sequence:
     case ast::stmt_kind::alter_rename:
     case ast::stmt_kind::drop:
+    case ast::stmt_kind::create_function:
+    case ast::stmt_kind::create_trigger:
+    case ast::stmt_kind::alter_function:
     case ast::stmt_kind::truncate:
     case ast::stmt_kind::refresh_matview:
     case ast::stmt_kind::comment:
@@ -5384,6 +5913,11 @@ std::string ddl_command(const ast::statement& s)
     case ast::stmt_kind::create_type: return "CREATE TYPE";
     case ast::stmt_kind::alter_type: return "ALTER TYPE";
     case ast::stmt_kind::create_domain: return "CREATE DOMAIN";
+    case ast::stmt_kind::create_function:
+        return static_cast<const ast::create_function_statement&>(s).procedure ? "CREATE PROCEDURE" : "CREATE FUNCTION";
+    case ast::stmt_kind::create_trigger: return "CREATE TRIGGER";
+    case ast::stmt_kind::alter_function:
+        return static_cast<const ast::alter_function_statement&>(s).procedure ? "ALTER PROCEDURE" : "ALTER FUNCTION";
     case ast::stmt_kind::alter_domain: return "ALTER DOMAIN";
     case ast::stmt_kind::alter_table:
         switch (static_cast<const ast::alter_table_statement&>(s).obj)

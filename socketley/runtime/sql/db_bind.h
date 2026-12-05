@@ -366,6 +366,35 @@ struct query
     std::vector<const query*> sublinks;      // the queries of its expressions' sublinks, for the rights they need
 };
 
+// The variables of a PL/pgSQL function a statement or an expression of its body reads, each a parameter ($n for slot
+// n - 1): a name alone (a declared variable, TG_OP, FOUND) or a record's field (new.x); a record (NEW, OLD) read
+// whole is the row of its fields.
+struct pl_frame
+{
+    struct slot
+    {
+        std::string record;                  // "new", "old", or empty for a variable
+        std::string name;
+        type_ref type;
+    };
+    std::vector<slot> slots;
+    struct record
+    {
+        std::string name;
+        oid row_type{0};
+        size_t first{0}, count{0};
+    };
+    std::vector<record> records;
+    // The slot of `record.name` (record empty: a variable), -1 for none.
+    int find(std::string_view rec, std::string_view name) const
+    {
+        for (size_t i = slots.size(); i-- > 0;)
+            if (slots[i].record == rec && slots[i].name == name)
+                return static_cast<int>(i);
+        return -1;
+    }
+};
+
 // What the binder needs of the session.
 struct bind_context
 {
@@ -388,6 +417,7 @@ struct bind_context
     // Each column reference of the statement itself that names a relation's column, with that column's attnum.
     std::function<void(const ast::column_ref&, const relation_desc&, int16_t)> on_column;
     bool fill_view{false};                   // the INSERT CREATE MATERIALIZED VIEW and REFRESH fill one with
+    const pl_frame* frame{nullptr};          // a function body's statement: its variables, read as parameters
 };
 
 // What Postgres calls a relation of this kind in its messages: table, view, sequence ...
@@ -410,7 +440,9 @@ struct bind_error
 };
 
 // Where a catalog expression stands, for what it may hold and the messages, as Postgres' ParseExprKind.
-enum class expression_kind : uint8_t { check, column_default, index_expression, index_predicate, generated, copy_where };
+// plpgsql: an expression of a function's body, which may hold subqueries as a query's target list may.
+enum class expression_kind : uint8_t { check, column_default, index_expression, index_predicate, generated, copy_where,
+                                       plpgsql };
 
 // An expression kept as text in the catalog (a column's DEFAULT, a CHECK, an index's WHERE) bound over `rel`'s columns
 // as range entry 0, made `want` by an assignment cast when `want` is given.

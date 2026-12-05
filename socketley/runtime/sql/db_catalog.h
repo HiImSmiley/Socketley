@@ -153,6 +153,22 @@ struct sequence_desc
     tree_id state{0};                       // the tree holding its last value (not transactional, as in Postgres)
 };
 
+// A trigger of a table (pg_trigger): its function run before or after each row or statement of the events it names.
+struct trigger_desc
+{
+    oid id{0};
+    std::string name;
+    oid function{0};
+    // Postgres' tgtype bits: row 1, before 2, insert 4, delete 8, update 16, truncate 32, instead 64.
+    uint16_t type{0};
+    std::vector<int16_t> columns;           // UPDATE OF, by attnum
+    std::optional<std::string> when_sql;    // WHEN, over NEW and OLD as written
+    std::vector<std::string> args;
+    char enabled{'O'};                      // O origin, D disabled, R replica, A always
+};
+inline constexpr uint16_t trigger_row = 1, trigger_before = 2, trigger_insert = 4, trigger_delete = 8,
+                          trigger_update = 16, trigger_truncate = 32, trigger_instead = 64;
+
 struct relation_desc
 {
     oid id{0};
@@ -181,6 +197,7 @@ struct relation_desc
     // Its row type's OID (pg_class.reltype), the database's own in its bits, as db_types knows a type for every
     // database of the process; 0 for a relation stored before row format 8, whose row type is 0x80000000 + 2 * id.
     oid row_type{0};
+    std::vector<trigger_desc> triggers;     // in the order of their names, as Postgres fires them
 
     const column_desc* column(std::string_view name) const;
     const index_desc* primary() const;
@@ -237,6 +254,42 @@ struct relation_desc;
 std::shared_ptr<const relation_desc> domain_value_relation(const domain_desc& d);
 // A domain CHECK's text as Postgres shows it, the bare word value spelled VALUE.
 std::string domain_check_text(std::string_view sql);
+
+// A function CREATE FUNCTION made (pg_proc): its arguments, its result, its language and its body as written.
+struct function_desc
+{
+    oid id{0};
+    oid schema{public_namespace};
+    std::string name, owner;
+    struct arg
+    {
+        std::string name;
+        type_ref type;
+        char mode{'i'};                     // i, o, b (INOUT), v (VARIADIC), t (a RETURNS TABLE column)
+        std::optional<std::string> default_sql;
+    };
+    std::vector<arg> args;
+    type_ref result;                        // trigger (2279), void (2278), record for several OUT, or a type
+    bool returns_set{false};
+    bool procedure{false};
+    std::string language;                   // plpgsql, sql, lua
+    std::string body;
+    char volatility{'v'};
+    bool strict{false}, security_definer{false}, leakproof{false};
+    char parallel{'u'};
+    double cost{100}, rows{0};
+    std::vector<std::string> config;        // SET name=value
+    // The input arguments' types, as the signature that names it.
+    std::vector<type_oid> signature() const
+    {
+        std::vector<type_oid> out;
+        for (const arg& a : args)
+            if (a.mode == 'i' || a.mode == 'b' || a.mode == 'v')
+                out.push_back(a.type.oid);
+        return out;
+    }
+};
+inline constexpr type_oid trigger_type_oid = 2279, void_type_oid = 2278;
 
 // An extension CREATE EXTENSION recorded (pg_extension): one of those built in, with the schema it was put in.
 struct extension_desc
@@ -337,6 +390,8 @@ public:
     const std::vector<std::shared_ptr<const relation_desc>>& relations() const { return m_relations; }
     const std::vector<enum_desc>& enums() const { return m_enums; }
     const std::vector<domain_desc>& domains() const { return m_domains; }
+    const std::vector<function_desc>& functions() const { return m_functions; }
+    const function_desc* function(oid id) const;
     const std::vector<extension_desc>& extensions() const { return m_extensions; }
     const extension_desc* extension(std::string_view name) const;
     // socketley_global's: the runtime's databases.
@@ -351,6 +406,7 @@ private:
     std::vector<std::shared_ptr<const relation_desc>> m_relations;
     std::vector<enum_desc> m_enums;
     std::vector<domain_desc> m_domains;
+    std::vector<function_desc> m_functions;
     std::vector<extension_desc> m_extensions;
     std::vector<comment_desc> m_comments;
     std::vector<privilege_desc> m_privileges;
@@ -404,6 +460,8 @@ public:
     static void drop_enum(oid id, std::vector<catalog_change>& out);
     static void put_domain(const domain_desc& d, std::vector<catalog_change>& out);
     static void drop_domain(oid id, std::vector<catalog_change>& out);
+    static void put_function(const function_desc& d, std::vector<catalog_change>& out);
+    static void drop_function(oid id, std::vector<catalog_change>& out);
     static void put_extension(const extension_desc& d, std::vector<catalog_change>& out);
     static void drop_extension(oid id, std::vector<catalog_change>& out);
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);

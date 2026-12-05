@@ -1405,6 +1405,8 @@ public:
         case stmt_kind::alter_rename:
         {
             const auto& s = static_cast<const alter_rename_statement&>(st);
+            if (s.object == "trigger")
+                return "ALTER TRIGGER " + name(s.name) + " ON " + name(s.on) + " RENAME TO " + ident(s.new_name);
             if (s.owner)
                 return "ALTER SCHEMA " + name(s.name) + " OWNER TO " + role(*s.owner);
             return "ALTER SCHEMA " + name(s.name) + " RENAME TO " + ident(s.new_name);
@@ -1417,7 +1419,18 @@ public:
                 c = static_cast<char>(c >= 'a' && c <= 'z' ? c - 32 : c);
             std::string q = "DROP " + o + (s.concurrently ? " CONCURRENTLY" : "") + (s.if_exists ? " IF EXISTS " : " ");
             for (size_t i = 0; i < s.names.size(); ++i)
+            {
                 q += (i ? ", " : "") + name(s.names[i]);
+                if (i < s.signatures.size() && s.signatures[i])
+                {
+                    q += "(";
+                    for (size_t k = 0; k < s.signatures[i]->size(); ++k)
+                        q += (k ? ", " : "") + to_sql((*s.signatures[i])[k]);
+                    q += ")";
+                }
+            }
+            if (!s.on.parts.empty())
+                q += " ON " + name(s.on);
             return q + (s.cascade ? " CASCADE" : s.restrict ? " RESTRICT" : "") + (s.force ? " WITH (FORCE)" : "");
         }
         case stmt_kind::create_database:
@@ -1564,6 +1577,114 @@ public:
             const auto& s = static_cast<const refresh_statement&>(st);
             return std::string("REFRESH MATERIALIZED VIEW ") + (s.concurrently ? "CONCURRENTLY " : "") + name(s.name) +
                    (s.no_data ? " WITH NO DATA" : "");
+        }
+        case stmt_kind::create_function:
+        {
+            const auto& s = static_cast<const create_function_statement&>(st);
+            std::string q = std::string("CREATE ") + (s.or_replace ? "OR REPLACE " : "") +
+                            (s.procedure ? "PROCEDURE " : "FUNCTION ") + name(s.name) + "(";
+            bool first = true;
+            for (const function_arg& a : s.args)
+            {
+                if (s.returns_table && a.m == function_arg::mode::out)
+                    continue;
+                static const char* modes[] = {"", "OUT ", "INOUT ", "VARIADIC "};
+                q += (first ? "" : ", ") + std::string(modes[static_cast<int>(a.m)]) +
+                     (a.name.empty() ? "" : ident(a.name) + " ") + to_sql(a.type) +
+                     (a.default_ ? " DEFAULT " + to_sql(*a.default_) : std::string());
+                first = false;
+            }
+            q += ")";
+            if (s.returns_table)
+            {
+                q += " RETURNS TABLE(";
+                first = true;
+                for (const function_arg& a : s.args)
+                    if (a.m == function_arg::mode::out)
+                    {
+                        q += (first ? "" : ", ") + ident(a.name) + " " + to_sql(a.type);
+                        first = false;
+                    }
+                q += ")";
+            }
+            else if (s.returns)
+                q += " RETURNS " + to_sql(*s.returns);
+            if (!s.language.empty())
+                q += " LANGUAGE " + ident(s.language);
+            if (s.volatility)
+                q += s.volatility == 'i' ? " IMMUTABLE" : s.volatility == 's' ? " STABLE" : " VOLATILE";
+            if (s.strict >= 0)
+                q += s.strict ? " STRICT" : " CALLED ON NULL INPUT";
+            if (s.security_definer >= 0)
+                q += s.security_definer ? " SECURITY DEFINER" : " SECURITY INVOKER";
+            if (s.leakproof >= 0)
+                q += s.leakproof ? " LEAKPROOF" : " NOT LEAKPROOF";
+            if (!s.parallel.empty())
+                q += " PARALLEL " + s.parallel;
+            for (const auto& [n, v] : s.set)
+                q += " SET " + n + (v == "FROM CURRENT" ? " " : " TO ") + v;
+            if (s.body)
+                q += " AS " + literal(*s.body);
+            if (!s.sql_body.empty())
+                q += " " + s.sql_body;
+            return q;
+        }
+        case stmt_kind::alter_function:
+        {
+            const auto& s = static_cast<const alter_function_statement&>(st);
+            using A = alter_function_statement::action;
+            std::string q = std::string(s.procedure ? "ALTER PROCEDURE " : "ALTER FUNCTION ") + name(s.name);
+            if (s.signature)
+            {
+                q += "(";
+                for (size_t k = 0; k < s.signature->size(); ++k)
+                    q += (k ? ", " : "") + to_sql((*s.signature)[k]);
+                q += ")";
+            }
+            switch (s.act)
+            {
+            case A::owner: return q + " OWNER TO " + role(*s.owner);
+            case A::rename: return q + " RENAME TO " + ident(s.new_name);
+            case A::set_schema: return q + " SET SCHEMA " + ident(s.new_name);
+            }
+            return q;
+        }
+        case stmt_kind::create_trigger:
+        {
+            const auto& s = static_cast<const create_trigger_statement&>(st);
+            using T = create_trigger_statement::timing;
+            std::string q = std::string("CREATE ") + (s.or_replace ? "OR REPLACE " : "") +
+                            (s.constraint ? "CONSTRAINT " : "") + "TRIGGER " + ident(s.name) +
+                            (s.when_ == T::before ? " BEFORE" : s.when_ == T::after ? " AFTER" : " INSTEAD OF");
+            bool first = true;
+            for (const auto& [bit, word] : {std::pair<int, const char*>{4, "INSERT"}, {8, "DELETE"}, {16, "UPDATE"},
+                                            {32, "TRUNCATE"}})
+                if (s.events & bit)
+                {
+                    q += std::string(first ? " " : " OR ") + word;
+                    first = false;
+                    if (bit == 16 && !s.update_columns.empty())
+                        for (size_t i = 0; i < s.update_columns.size(); ++i)
+                            q += (i ? ", " : " OF ") + ident(s.update_columns[i]);
+                }
+            q += " ON " + name(s.table);
+            if (s.deferrable)
+                q += " DEFERRABLE";
+            if (s.initially_deferred)
+                q += " INITIALLY DEFERRED";
+            if (!s.referencing.empty())
+            {
+                q += " REFERENCING";
+                for (const auto& [nw, n] : s.referencing)
+                    q += std::string(nw ? " NEW" : " OLD") + " TABLE AS " + ident(n);
+            }
+            q += s.row ? " FOR EACH ROW" : " FOR EACH STATEMENT";
+            if (s.when)
+                q += " WHEN (" + to_sql(*s.when) + ")";
+            q += " EXECUTE FUNCTION " + name(s.function) + "(";
+            for (size_t i = 0; i < s.args.size(); ++i)
+                q += (i ? ", " : "") + literal(s.args[i]);
+            return q + ")";
         }
         case stmt_kind::create_domain:
         {

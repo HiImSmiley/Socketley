@@ -9,6 +9,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <unordered_map>
 #include <string_view>
 #include <vector>
 
@@ -52,7 +53,9 @@ public:
     virtual int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) = 0;
 };
 
-struct do_step;
+struct pl_stmt;
+struct pl_block;
+struct trigger_event;
 
 // Whether an encoding's name is UTF8, as pg_char_to_encoding reads it (case and anything not alphanumeric ignored).
 bool utf8_encoding(std::string_view name);
@@ -152,6 +155,7 @@ public:
     struct prepared;
     struct portal_state;
     struct work;
+    struct pl_run;
 
 private:
     // The statements of a simple query, one after the other; each ends with next().
@@ -168,14 +172,32 @@ private:
     void run_sql_execute(const ast::statement& st, std::function<void(db_error, std::string)> done);
     // DECLARE, FETCH/MOVE and CLOSE: a cursor's rows are read at DECLARE, as Postgres' snapshot of it, and kept here.
     void run_declare(const ast::statement& st, std::function<void(db_error, std::string)> done);
-    // DO: its block's steps one after the other, each statement on a turn of its own, in the session's transaction.
+    // DO: its block run by the PL/pgSQL interpreter below, each statement on a turn of its own, in the session's
+    // transaction; AFTER and statement-level triggers run their functions through it too.
     void run_do(const ast::statement& st, std::function<void(db_error, std::string)> done);
-    void run_do_steps(std::shared_ptr<const std::vector<do_step>> root, const std::vector<do_step>* steps, size_t i,
-                      std::function<void(db_error)> done);
-    void run_do_if(std::shared_ptr<const std::vector<do_step>> root, const do_step* st, size_t branch,
-                   std::function<void(db_error)> done);
-    // One statement of a DO block; `truth` whether a query's first value is true.
-    void run_do_sql(const std::string& sql, std::function<void(db_error, bool truth)> done);
+    // A body's steps from `i` on; `returned` once a RETURN ended it.
+    void pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>* steps, size_t i,
+                  std::function<void(db_error, bool returned)> done);
+    void pl_step(std::shared_ptr<pl_run> r, const pl_stmt& st, std::function<void(db_error, bool returned)> done);
+    void pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t branch, std::function<void(db_error, bool)> done);
+    void pl_raise(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done);
+    // The declared variables' initial values, in order.
+    void pl_init(std::shared_ptr<pl_run> r, size_t i, std::function<void(db_error)> done);
+    // Slot `at` set to the value of `expr` cast to its type, as an assignment casts.
+    void pl_assign(std::shared_ptr<pl_run> r, size_t at, const std::string& expr, std::function<void(db_error)> done);
+    void pl_set(std::shared_ptr<pl_run> r, size_t at, std::optional<std::string> v, db_error& err);
+    // One statement with the frame's values as its parameters: its tag, its rows and the first of them; `command`
+    // refuses rows, as a statement without INTO does.
+    void pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
+                  std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done);
+    // Statement-level and queued AFTER ROW triggers one after the other, each its function's run.
+    void fire_triggers(std::shared_ptr<std::vector<trigger_event>> evs, size_t i, std::function<void(db_error)> done);
+    void fire_trigger(const trigger_event& ev, std::function<void(db_error)> done);
+    // After a statement's BEFORE STATEMENT triggers: the statement, or their error as its.
+    void finish_before(const db_error& e, std::shared_ptr<prepared> p,
+                       std::shared_ptr<std::vector<std::pair<datum, bool>>> params, pg::result_sink* out,
+                       bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
+                       std::function<void()> parked, std::function<void(work&)> prepare);
     void run_fetch(const ast::statement& st, std::function<void(db_error, std::string)> done);
     void run_close(const ast::statement& st, std::function<void(db_error, std::string)> done);
     // A transaction ended: cursors without HOLD go, and with a rollback those it declared.
@@ -366,6 +388,19 @@ private:
     std::string m_query;                  // the last statement's text, for pg_stat_activity
     int64_t m_query_start{0}, m_xact_start{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+    // COPY FROM's data that came while its BEFORE STATEMENT triggers ran.
+    struct copy_held
+    {
+        bool on{false};
+        std::string bytes;
+        bool ended{false};
+        std::optional<std::string> failed;
+    } m_copy_hold;
+    uint32_t m_trigger_depth{0};             // trigger functions running inside each other
+    const plan* m_before_fired{nullptr};     // the plan whose BEFORE STATEMENT triggers just ran
+    bool m_truncate_fired{false};            // the TRUNCATE about to run has had its BEFORE triggers
+    // Trigger functions' bodies read once, by function and text.
+    std::unordered_map<oid, std::pair<std::string, std::shared_ptr<const pl_block>>> m_pl_cache;
 };
 
 }   // namespace socketley::sql::db

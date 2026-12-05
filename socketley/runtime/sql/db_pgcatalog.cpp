@@ -7,6 +7,7 @@
 #include <set>
 
 #include "db_datetime.h"
+#include "db_trigger.h"
 #include "db_types.h"
 #include "../../shared/sql/sql_parse.h"
 
@@ -586,9 +587,6 @@ std::string constraint_def(const catalog_view& cat, const relation_desc& r, cons
 
 }   // namespace
 
-namespace
-{
-
 // A name as text, maybe qualified and quoted, into its parts: unquoted ones folded to lower case.
 std::vector<std::string> name_parts(std::string_view text)
 {
@@ -615,6 +613,9 @@ std::vector<std::string> name_parts(std::string_view text)
     }
     return out;
 }
+
+namespace
+{
 
 // A column's pg_attrdef text: its generation expression or its DEFAULT; an identity's sequence is no default there.
 // Views and materialized views hold a _RETURN rule (pg_rewrite); its OID is apart from every attrdef's (id * 1000 + attnum).
@@ -1267,7 +1268,30 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
             out = "standard public schema";
     }
     else if (name.starts_with("pg_get_function"))
-        out = std::nullopt;   // pg_proc holds no function of a user's, and Postgres gives NULL for an OID that is none
+    {
+        // A user's function; NULL for a built-in's OID, as for one that is none.
+        if (const function_desc* f = cat.function(static_cast<oid>(num(0))))
+        {
+            if (name == "pg_get_functiondef")
+                out = function_definition(cat, *f, cx.search_path);
+            else if (name == "pg_get_function_result")
+                out = function_result(cat, *f, cx.search_path);
+            else if (name == "pg_get_function_sqlbody")
+            {
+                if (sql_standard_body(*f))
+                    out = f->body;
+            }
+            else
+                out = function_arguments(cat, *f, cx.search_path, name == "pg_get_function_identity_arguments");
+        }
+    }
+    else if (name == "pg_get_triggerdef")
+    {
+        for (const auto& r : cat.relations())
+            for (const trigger_desc& tg : r->triggers)
+                if (tg.id == static_cast<oid>(num(0)))
+                    out = trigger_definition(cat, *r, tg, cx.search_path);
+    }
     else if (name == "pg_get_viewdef")
     {
         if (const relation_desc* r = relation_of(0);
@@ -1449,7 +1473,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            n(r->id), n(0),
                            n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0), n(0),
                            b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
-                           n(static_cast<int64_t>(r->columns.size())), n(checks), b(has_rule(*r)), b(false), b(false),
+                           n(static_cast<int64_t>(r->columns.size())), n(checks), b(has_rule(*r)), b(!r->triggers.empty()), b(false),
                            b(false), b(false), b(r->populated), t("d"), b(false), n(0), n(0), n(0),
                            acl_text(cat, r->id,
                                     r->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table,
@@ -1648,7 +1672,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     }
     else if (name == "pg_description")
     {
-        // classoid names the catalog that holds the object: pg_class, pg_constraint, pg_type or pg_namespace.
+        // classoid names the catalog that holds the object: pg_class, pg_constraint, pg_trigger, pg_proc, pg_type or
+        // pg_namespace.
         std::map<oid, int64_t> class_of;
         for (const auto& r : cat.relations())
         {
@@ -1657,7 +1682,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 class_of[x.id] = 1259;
             for (const constraint_desc& c : r->constraints)
                 class_of[c.id] = 2606;
+            for (const trigger_desc& t : r->triggers)
+                class_of[t.id] = 2620;
         }
+        for (const function_desc& f : cat.functions())
+            class_of[f.id] = 1255;
         for (const enum_desc& e : cat.enums())
             class_of[e.id] = 1247;
         for (const domain_desc& d : cat.domains())
@@ -2077,6 +2106,50 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            n(static_cast<int64_t>(f.args.size())), n(0), n(f.result), t(argtypes), all, modes, names,
                            null, null, t(std::string(f.name)), null, null, null, null});
         }
+        // A user's functions, as CREATE FUNCTION made them.
+        for (const function_desc& f : cat.functions())
+        {
+            std::string argtypes, defaults;
+            std::vector<int64_t> all;
+            std::vector<std::string> names;
+            std::string modes = "{";
+            bool named = false, outs = false;
+            int64_t nargs = 0, ndefaults = 0;
+            for (const function_desc::arg& a : f.args)
+            {
+                all.push_back(a.type.oid);
+                names.push_back(a.name);
+                named = named || !a.name.empty();
+                outs = outs || (a.mode != 'i');
+                modes += (modes.size() > 1 ? "," : "") + std::string(1, a.mode);
+                if (a.mode == 'i' || a.mode == 'b' || a.mode == 'v')
+                {
+                    argtypes += (argtypes.empty() ? "" : " ") + std::to_string(a.type.oid);
+                    ++nargs;
+                    ndefaults += a.default_sql ? 1 : 0;
+                }
+            }
+            out.push_back({n(f.id), t(f.name), n(f.schema), n(role_oid(role_catalog(cat, cx.global.get()), f.owner)),
+                           n(f.language == "plpgsql" ? 13617 : 14), t(std::to_string(f.cost)), t(std::to_string(f.rows)),
+                           n(0), n(0), ch(f.procedure ? 'p' : 'f'), b(f.security_definer), b(f.leakproof), b(f.strict),
+                           b(f.returns_set), ch(f.volatility), ch(f.parallel), n(nargs), n(ndefaults), n(f.result.oid),
+                           t(argtypes), outs ? array(all) : null, outs ? t(modes + "}") : null,
+                           named ? t(text_array(names)) : null, null, null, t(sql_standard_body(f) ? std::string() : f.body), null, null,
+                           f.config.empty() ? null : t(text_array(f.config)), null});
+        }
+    }
+    else if (name == "pg_trigger")
+    {
+        for (const auto& r : cat.relations())
+            for (const trigger_desc& tg : r->triggers)
+            {
+                std::string args;
+                for (const std::string& a : tg.args)
+                    args += a + "\\000";
+                out.push_back({n(tg.id), n(r->id), n(0), t(tg.name), n(tg.function), n(tg.type), ch(tg.enabled), b(false),
+                               n(0), n(0), n(0), b(false), b(false), n(static_cast<int64_t>(tg.args.size())),
+                               array(tg.columns), t(args), tg.when_sql ? t(*tg.when_sql) : null, null, null});
+            }
     }
     // pg_inherits, pg_partitioned_table and pg_range are empty: there is no inheritance, partitioning or range type.
     return true;

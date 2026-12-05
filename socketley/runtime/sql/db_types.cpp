@@ -84,6 +84,7 @@ const type_info builtin[] = {
     {types::any, "any", C::pseudo, false, phys::bytes, 0, 0, 4},
     {types::anyarray, "anyarray", C::pseudo, false, phys::bytes, 0, 0, -1},
     {types::void_, "void", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {2279, "trigger", C::pseudo, false, phys::bytes, 0, 0, 4},
     {types::anyelement, "anyelement", C::pseudo, false, phys::bytes, 0, 0, 4},
     {types::anyenum, "anyenum", C::pseudo, false, phys::int32, 0, 0, 4},
     {types::anynonarray, "anynonarray", C::pseudo, false, phys::bytes, 0, 0, 4},

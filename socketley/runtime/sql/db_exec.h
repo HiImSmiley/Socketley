@@ -562,6 +562,61 @@ struct target_table
     std::vector<referencing> referenced_by;
 };
 
+// A trigger function's step compiled for a change to run it per row (BEFORE ROW): programs over the trigger's frame,
+// which the run gives as the parameters $1 ... (NEW's columns, OLD's, TG_*, FOUND, the declared variables).
+struct pl_step
+{
+    enum class kind : uint8_t { assign, if_, return_new, return_old, return_null, raise, assert_, perform, into }
+        k{kind::assign};
+    uint32_t slot{0};                     // assign: the frame's slot it sets
+    program value;                        // assign: the value; if_, assert_: unused; perform: the rows' count
+    std::vector<std::pair<program, std::vector<pl_step>>> branches;   // if_: condition, steps
+    std::vector<pl_step> otherwise;
+    // raise: its level, the SQLSTATE of its condition, its format's arguments and USING's options; assert_: the
+    // condition in `branches[0].first` and the message in `args`.
+    std::string level, sqlstate;
+    std::optional<std::string> format;
+    std::vector<program> args;
+    std::vector<std::pair<std::string, program>> options;
+    // into: each target's slot with the value its query gives, then FOUND's, and with STRICT the rows' count (to 2)
+    std::vector<std::pair<uint32_t, program>> into;
+    std::optional<program> found, strict_count;
+};
+
+// A trigger as a change runs it.
+struct row_trigger
+{
+    oid id{0}, function{0}, relation{0};
+    std::string name, function_name;
+    uint16_t type{0};                     // tgtype bits (db_catalog.h's trigger_*)
+    bool on_update{true};                 // an UPDATE OF trigger that the statement's SET reaches
+    std::vector<std::string> args;
+    std::optional<program> when;          // over the frame
+    // BEFORE ROW: the body, the frame's types, the declared variables' first slot and their initial values.
+    std::vector<pl_step> body;
+    std::vector<type_ref> frame;
+    uint32_t vars_first{0};
+    std::vector<std::optional<program>> var_init;
+    std::vector<bool> var_not_null;
+    std::vector<std::string> var_names;
+    // The plan's subplans its programs call, read again for each row, whose frame differs.
+    uint32_t subplans_from{0}, subplans_to{0};
+    // TG_TABLE_NAME, TG_TABLE_SCHEMA
+    std::string table, schema;
+};
+
+// What an AFTER trigger's call carries to the session, which runs its function once the statement ends: the trigger
+// and its table, the operation, and the rows as text (none for a statement-level one).
+struct trigger_event
+{
+    oid function{0}, relation{0};
+    std::string name;
+    uint16_t type{0};
+    char op{'I'};                         // I, U, D, T
+    std::vector<std::string> args;
+    std::vector<std::optional<std::string>> new_row, old_row;
+};
+
 // insert: the child's rows (VALUES or a query) are the new rows' `columns`, the rest take `defaults`.  update: the
 // child gives the old rows (their key columns at `key_from`) and `set` computes the new values.  delete: the child
 // gives the rows' keys.  RETURNING over the new (old for delete) row.
@@ -588,6 +643,7 @@ struct modify_node final : node
     bool returning_joined{false};
     // COPY's: an empty table it fills may be loaded from the bottom under a lock that keeps other writers out.
     bool copy{false};
+    std::vector<row_trigger> before_row, after_row;   // in the order of their names
     explicit modify_node(node_kind k) : node(k) {}   // insert, update or delete_
 };
 
@@ -622,6 +678,8 @@ struct plan
     bool writes{false};                   // changes a table that is not temporary (in WITH too)
     bool writes_temp{false};              // changes a temporary table
     std::string unpopulated;              // a materialized view it reads that has no rows yet: 55000 when run
+    // Statement-level triggers of its changes: the session runs the first before the statement, the second after it.
+    std::vector<trigger_event> before_statement, after_statement;
 };
 
 // The bytes every statement of the process spilled to temp files so far (metrics, EXPLAIN ANALYZE).
@@ -691,6 +749,8 @@ public:
     void copy_data(std::string_view bytes);
     void copy_done();
     void copy_fail(std::string message);
+    // The AFTER ROW triggers' calls its changes queued, in their order, taken once it ended.
+    std::vector<trigger_event> take_events();
 
 private:
     struct state;

@@ -37,7 +37,7 @@ namespace
 enum class row_kind : uint8_t
 {
     schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
-    extension = 9, domain = 10
+    extension = 9, domain = 10, function = 11
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -148,8 +148,9 @@ std::string encode(const relation_desc& d)
     writer w;
     // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
-    // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated.
-    w.u(9);
+    // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated,
+    // 10 the triggers.
+    w.u(10);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -240,6 +241,16 @@ std::string encode(const relation_desc& d)
     w.list(d.indexes, [&](const index_desc& x) { w.s(x.method); });
     w.u(d.row_type);
     w.b(d.populated);
+    w.list(d.triggers, [&](const trigger_desc& t) {
+        w.u(t.id);
+        w.s(t.name);
+        w.u(t.function);
+        w.u(t.type);
+        w.list(t.columns, [&](int16_t c) { w.i(c); });
+        w.os(t.when_sql);
+        w.list(t.args, [&](const std::string& a) { w.s(a); });
+        w.u(static_cast<uint8_t>(t.enabled));
+    });
     return w.out;
 }
 
@@ -247,7 +258,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 9)
+    if (version < 1 || version > 10)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -402,6 +413,25 @@ bool decode(std::string_view row, relation_desc& d)
         d.row_type = static_cast<oid>(r.u());
     if (version >= 9)
         d.populated = r.b();
+    if (version >= 10)
+    {
+        d.triggers.resize(r.count());
+        for (trigger_desc& t : d.triggers)
+        {
+            t.id = static_cast<oid>(r.u());
+            t.name = r.s();
+            t.function = static_cast<oid>(r.u());
+            t.type = static_cast<uint16_t>(r.u());
+            t.columns.resize(r.count());
+            for (int16_t& c : t.columns)
+                c = static_cast<int16_t>(r.i());
+            t.when_sql = r.os();
+            t.args.resize(r.count());
+            for (std::string& a : t.args)
+                a = r.s();
+            t.enabled = static_cast<char>(r.u());
+        }
+    }
     return r.ok && r.at == row.size();
 }
 
@@ -410,7 +440,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
 {
     keys::reader r(key);
     int64_t kind = 0, o = 0;
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 10 || o < 0 || o > UINT32_MAX)
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 11 || o < 0 || o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
     id = static_cast<oid>(o);
@@ -722,6 +752,51 @@ void catalog::put_domain(const domain_desc& d, std::vector<catalog_change>& out)
     if (d.base_domain)
         w.u(d.base_domain);
     out.push_back({key_of(row_kind::domain, d.id), w.out});
+}
+
+void catalog::put_function(const function_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.schema);
+    w.s(d.name);
+    w.s(d.owner);
+    w.list(d.args, [&](const function_desc::arg& a) {
+        w.s(a.name);
+        w.t(a.type);
+        w.u(static_cast<uint8_t>(a.mode));
+        w.os(a.default_sql);
+    });
+    w.t(d.result);
+    w.b(d.returns_set);
+    w.b(d.procedure);
+    w.s(d.language);
+    w.s(d.body);
+    w.u(static_cast<uint8_t>(d.volatility));
+    w.b(d.strict);
+    w.b(d.security_definer);
+    w.b(d.leakproof);
+    w.u(static_cast<uint8_t>(d.parallel));
+    uint64_t bits;
+    std::memcpy(&bits, &d.cost, 8);
+    w.u(bits);
+    std::memcpy(&bits, &d.rows, 8);
+    w.u(bits);
+    w.list(d.config, [&](const std::string& c) { w.s(c); });
+    out.push_back({key_of(row_kind::function, d.id), w.out});
+}
+
+void catalog::drop_function(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::function, id), std::nullopt});
+}
+
+const function_desc* catalog_view::function(oid id) const
+{
+    for (const function_desc& f : m_functions)
+        if (f.id == id)
+            return &f;
+    return nullptr;
 }
 
 void catalog::drop_domain(oid id, std::vector<catalog_change>& out)
@@ -1123,6 +1198,49 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
             return false;
         register_domain(d);
         v.m_domains.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::function:
+    {
+        std::erase_if(v.m_functions, [&](const function_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        function_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.schema = static_cast<oid>(r.u());
+        d.name = r.s();
+        d.owner = r.s();
+        d.args.resize(r.count());
+        for (function_desc::arg& a : d.args)
+        {
+            a.name = r.s();
+            a.type = r.t();
+            a.mode = static_cast<char>(r.u());
+            a.default_sql = r.os();
+        }
+        d.result = r.t();
+        d.returns_set = r.b();
+        d.procedure = r.b();
+        d.language = r.s();
+        d.body = r.s();
+        d.volatility = static_cast<char>(r.u());
+        d.strict = r.b();
+        d.security_definer = r.b();
+        d.leakproof = r.b();
+        d.parallel = static_cast<char>(r.u());
+        uint64_t bits = r.u();
+        std::memcpy(&d.cost, &bits, 8);
+        bits = r.u();
+        std::memcpy(&d.rows, &bits, 8);
+        d.config.resize(r.count());
+        for (std::string& c : d.config)
+            c = r.s();
+        if (!r.ok)
+            return false;
+        v.m_functions.push_back(std::move(d));
         return true;
     }
     case row_kind::extension:
@@ -1565,7 +1683,7 @@ const std::vector<system_table>& system_tables()
           {"datacl", TA}}},
         {1255, pc, "pg_proc",
          {{"oid", O}, {"proname", N}, {"pronamespace", O}, {"proowner", O}, {"prolang", O}, {"procost", F4},
-          {"prorows", F4}, {"provariadic", O}, {"prosupport", O}, {"prokind", C}, {"prosecdef", B},
+          {"prorows", F4}, {"provariadic", O}, {"prosupport", types::regproc}, {"prokind", C}, {"prosecdef", B},
           {"proleakproof", B}, {"proisstrict", B}, {"proretset", B}, {"provolatile", C}, {"proparallel", C},
           {"pronargs", I2}, {"pronargdefaults", I2}, {"prorettype", O}, {"proargtypes", types::oidvector}, {"proallargtypes", OA},
           {"proargmodes", T}, {"proargnames", TA}, {"proargdefaults", T}, {"protrftypes", OA}, {"prosrc", T},

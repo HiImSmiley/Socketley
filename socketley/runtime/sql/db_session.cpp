@@ -10,10 +10,11 @@
 #include <set>
 
 #include "db_bind_internal.h"
-#include "db_do.h"
+#include "db_plpgsql.h"
 #include "db_pgcatalog.h"
 #include "db_ruleutils.h"
 #include "db_stats.h"
+#include "db_trigger.h"
 #include "../../shared/sql/pg_format.h"
 #include "../../shared/util/byte_codec.h"
 #include "../../shared/util/logging.h"
@@ -119,6 +120,8 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
     {
         if (id == 0)
             return "-";
+        if (const function_desc* f = cat ? cat->function(id) : nullptr)
+            return t == types::regproc ? quote_identifier(f->name) : function_signature(*cat, *f, path);
         std::string_view sig = io_proc_signature(id);
         if (sig.empty())
             if (const func_info* f = function_of(id))
@@ -2350,6 +2353,35 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             m_txn->abort_with(e);
             return done(e, {});
         }
+    // BEFORE STATEMENT triggers run first, then the statement as if it came now.
+    if (p->p && !p->p->before_statement.empty() && std::exchange(m_before_fired, nullptr) != p->p.get())
+    {
+        auto evs = std::make_shared<std::vector<trigger_event>>(p->p->before_statement);
+        auto held = std::make_shared<std::vector<std::pair<datum, bool>>>(std::move(params));
+        auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
+        std::weak_ptr<bool> alive = m_alive;
+        pg::result_sink* to = &out;
+        // COPY FROM's data, which the client sends from its CopyInResponse on, waits for the statement's run.
+        const bool outer = !std::exchange(m_copy_hold.on, true);
+        return fire_triggers(evs, 0, [this, alive, p, held, saved, to, send_columns, max_rows, done, parked, prepare,
+                                      outer](db_error e) {
+            if (alive.expired())
+                return;
+            m_work = std::move(*saved);
+            if (!outer)
+                return finish_before(e, p, held, to, send_columns, max_rows, done, parked, prepare);
+            m_copy_hold.on = false;
+            auto data = std::make_shared<copy_held>(std::exchange(m_copy_hold, {}));
+            auto with_data = [prepare, data](work& w) {
+                if (prepare)
+                    prepare(w);
+                w.copy_pending = std::move(data->bytes);
+                w.copy_ended = data->ended;
+                w.copy_failed = std::move(data->failed);
+            };
+            finish_before(e, p, held, to, send_columns, max_rows, done, parked, with_data);
+        });
+    }
     if (send_columns && (p->shape.rows || !p->shape.columns.empty()))
         out.columns(p->shape.columns);
     m_work = std::make_unique<work>();
@@ -2429,7 +2461,30 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             // The rows it changed count toward its table's next analyze once the transaction commits.
             if (const tree_id t = n ? modified_tree(*w.keep->root) : 0)
                 m_txn_changes[t] += n;
-            d({}, tag_of(*w.keep, w.keep->tag == "SELECT" ? w.out.sent : n));
+            std::string tag = tag_of(*w.keep, w.keep->tag == "SELECT" ? w.out.sent : n);
+            // AFTER ROW triggers in the order their rows changed, then AFTER STATEMENT, all before the statement ends.
+            std::vector<trigger_event> queued = w.run->take_events();
+            if (queued.empty() && w.keep->after_statement.empty())
+                return d({}, std::move(tag));
+            auto evs = std::make_shared<std::vector<trigger_event>>(std::move(queued));
+            evs->insert(evs->end(), w.keep->after_statement.begin(), w.keep->after_statement.end());
+            auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
+            m_engine.later([this, alive, evs, saved, d = std::move(d), tag = std::move(tag)] {
+                if (alive.expired())
+                    return;
+                fire_triggers(evs, 0, [this, alive, saved, d, tag](db_error e) {
+                    if (alive.expired())
+                        return;
+                    m_work = std::move(*saved);
+                    if (!e.sqlstate.empty())
+                    {
+                        if (m_txn)
+                            m_txn->abort_with(e);
+                        return d(e, {});
+                    }
+                    d({}, tag);
+                });
+            });
         });
         // COPY's data that came while the locks were taken.
         if (m_work && m_work->run.get() == run)
@@ -2444,6 +2499,21 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         }
     };
     (*step)(0);
+}
+
+void db_session::finish_before(const db_error& e, std::shared_ptr<prepared> p,
+                               std::shared_ptr<std::vector<std::pair<datum, bool>>> params, pg::result_sink* out,
+                               bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
+                               std::function<void()> parked, std::function<void(work&)> prepare)
+{
+    if (!e.sqlstate.empty())
+    {
+        if (m_txn)
+            m_txn->abort_with(e);
+        return done(e, {});
+    }
+    m_before_fired = p->p.get();
+    run_query(p, std::move(*params), *out, send_columns, max_rows, std::move(done), std::move(parked), std::move(prepare));
 }
 
 // ── transaction commands, SET, SHOW, EXPLAIN ────────────────────────────────
@@ -3531,6 +3601,8 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
 
 void db_session::copy_data(std::string_view bytes)
 {
+    if (m_copy_hold.on)
+        return void(m_copy_hold.bytes.append(bytes));
     if (!m_work)
         return;
     if (m_work->run)
@@ -3541,6 +3613,14 @@ void db_session::copy_data(std::string_view bytes)
 
 void db_session::copy_done(bool fail, std::string_view message)
 {
+    if (m_copy_hold.on)
+    {
+        if (fail)
+            m_copy_hold.failed = std::string(message);
+        else
+            m_copy_hold.ended = true;
+        return;
+    }
     if (!m_work)
         return;
     if (!m_work->run)
@@ -3565,6 +3645,61 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         return done(e, {});
     if (m_txn->read_only())
         return done(db_error{"25006", "cannot execute " + ddl_command(s) + " in a read-only transaction"}, {});
+    // TRUNCATE's statement triggers: BEFORE ones first, then the TRUNCATE, then AFTER ones, as for a change.
+    if (s.kind == ast::stmt_kind::truncate && !std::exchange(m_truncate_fired, false))
+    {
+        auto before = std::make_shared<std::vector<trigger_event>>(), after = std::make_shared<std::vector<trigger_event>>();
+        auto cat = catalog_for_statement();
+        const auto path = binding(*cat).search_path;
+        for (const ast::qname& n : static_cast<const ast::truncate_statement&>(s).tables)
+        {
+            const schema_desc* sc = n.parts.size() > 1 ? cat->schema(n.parts[n.parts.size() - 2]) : nullptr;
+            const relation_desc* r = sc ? cat->relation(sc->id, n.last()) : cat->resolve(n.last(), path);
+            if (!r)
+                continue;
+            for (const trigger_desc& t : r->triggers)
+                if ((t.type & trigger_truncate) && !(t.type & trigger_row) && t.enabled != 'D' && t.enabled != 'R')
+                {
+                    trigger_event ev;
+                    ev.function = t.function;
+                    ev.relation = r->id;
+                    ev.name = t.name;
+                    ev.type = t.type;
+                    ev.op = 'T';
+                    ev.args = t.args;
+                    (t.type & trigger_before ? before : after)->push_back(std::move(ev));
+                }
+        }
+        if (!before->empty() || !after->empty())
+        {
+            std::weak_ptr<bool> alive = m_alive;
+            const ast::statement* st = &s;
+            return fire_triggers(before, 0, [this, alive, st, after, done](db_error e) {
+                if (alive.expired())
+                    return;
+                if (!e.sqlstate.empty())
+                {
+                    if (m_txn)
+                        m_txn->abort_with(e);
+                    return done(e, {});
+                }
+                m_truncate_fired = true;
+                run_ddl(*st, [this, alive, after, done](db_error e, std::string tag) {
+                    if (alive.expired())
+                        return;
+                    if (!e.sqlstate.empty() || after->empty())
+                        return done(e, tag);
+                    fire_triggers(after, 0, [this, done, tag](db_error e) {
+                        if (e.sqlstate.empty())
+                            return done({}, tag);
+                        if (m_txn)
+                            m_txn->abort_with(e);
+                        done(e, {});
+                    });
+                });
+            });
+        }
+    }
     // What frees room (DROP, TRUNCATE) and a comment run past --max-bytes; what makes or changes does not.
     if (s.kind != ast::stmt_kind::drop && s.kind != ast::stmt_kind::truncate && s.kind != ast::stmt_kind::comment)
         if (db_error e = room_to_write(); !e.sqlstate.empty())
@@ -5150,19 +5285,18 @@ struct cursor_sink final : pg::result_sink
     void finished() override {}
 };
 
-// A DO block's condition: the first value of its query.
-struct first_value_sink final : pg::result_sink
+// A PL/pgSQL statement's rows: how many, and the first one's values.
+struct pl_rows_sink final : pg::result_sink
 {
-    std::optional<std::string> first;
-    bool seen{false};
+    uint64_t rows{0};
+    std::vector<std::optional<std::string>> first;
     void columns(std::span<const pg::column>) override {}
     void row(std::span<const pg::text_value> v) override
     {
-        if (seen || v.empty())
+        if (rows++)
             return;
-        seen = true;
-        if (!v[0].null)
-            first = std::string(v[0].text);
+        for (const pg::text_value& x : v)
+            first.push_back(x.null ? std::nullopt : std::optional<std::string>(std::string(x.text)));
     }
     void complete(std::string_view) override {}
     void suspended() override {}
@@ -5175,96 +5309,500 @@ struct first_value_sink final : pg::result_sink
     void finished() override {}
 };
 
+// The rows a command tag counts: its last number.
+uint64_t tag_rows(std::string_view tag)
+{
+    const size_t sp = tag.rfind(' ');
+    uint64_t n = 0;
+    if (sp == std::string_view::npos)
+        return 0;
+    for (const char c : tag.substr(sp + 1))
+        if (c >= '0' && c <= '9')
+            n = n * 10 + static_cast<uint64_t>(c - '0');
+        else
+            return 0;
+    return n;
+}
+
+// The SQLSTATE a RAISE's condition or ERRCODE names: a condition name, or five characters of SQLSTATE.
+bool raise_state(const std::string& name, std::string& out, db_error& err)
+{
+    std::string s = pl_condition_state(name);
+    if (s.empty() && name.size() == 5 &&
+        std::all_of(name.begin(), name.end(), [](char c) { return std::isdigit(static_cast<unsigned char>(c)) ||
+                                                                  std::isupper(static_cast<unsigned char>(c)); }))
+        s = name;
+    if (s.empty())
+    {
+        err = db_error{"42704", "unrecognized exception condition \"" + name + "\""};
+        return false;
+    }
+    out = std::move(s);
+    return true;
+}
+
 }   // namespace
+
+// A PL/pgSQL body as the session runs it: its tree, its frame's slots and their values as text.
+struct db_session::pl_run
+{
+    std::shared_ptr<const pl_block> block;
+    std::shared_ptr<pl_frame> frame;
+    std::vector<std::optional<std::string>> values;
+    size_t vars_first{0};
+};
 
 void db_session::run_do(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::do_statement&>(st);
     if (!s.language.empty() && s.language != "plpgsql")
         return done(db_error{"0A000", "language \"" + s.language + "\" is not supported in DO"}, {});
-    auto steps = std::make_shared<std::vector<do_step>>();
+    auto blk = std::make_shared<pl_block>();
     db_error err;
-    if (!parse_do_block(s.code, *steps, err))
+    if (!parse_plpgsql(s.code, *blk, err))
         return done(err, {});
-    const std::vector<do_step>* first = steps.get();
+    auto r = std::make_shared<pl_run>();
+    r->block = blk;
+    r->frame = std::make_shared<pl_frame>(block_frame());
+    r->vars_first = r->frame->slots.size();
+    auto cat = catalog_for_statement();
+    bind_error be;
+    if (!declare_vars(*blk, binding(*cat), *r->frame, be))
+        return done(failed(be), {});
+    r->values.assign(r->frame->slots.size(), std::nullopt);
+    r->values[0] = "f";
     // The query string's text, which its later statements read their own from, comes back after the block.
-    run_do_steps(std::move(steps), first, 0, [this, text = m_query_text, done = std::move(done)](db_error e) {
+    auto finish = [this, text = m_query_text, done = std::move(done)](db_error e, bool) {
         m_query_text = text;
         done(e, e.sqlstate.empty() ? "DO" : std::string());
+    };
+    std::weak_ptr<bool> alive = m_alive;
+    pl_init(r, 0, [this, alive, r, finish](db_error e) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return finish(e, false);
+        pl_steps(r, &r->block->body, 0, finish);
     });
 }
 
-void db_session::run_do_steps(std::shared_ptr<const std::vector<do_step>> root, const std::vector<do_step>* steps,
-                              size_t i, std::function<void(db_error)> done)
+void db_session::pl_init(std::shared_ptr<pl_run> r, size_t i, std::function<void(db_error)> done)
 {
-    if (i == steps->size())
+    const auto& vars = r->block->vars;
+    while (i < vars.size() && !vars[i].init)
+    {
+        if (vars[i].not_null)
+            return done(db_error{"22004", "variable \"" + vars[i].name + "\" must have a default value, since it's "
+                                          "declared NOT NULL"});
+        ++i;
+    }
+    if (i == vars.size())
         return done({});
     std::weak_ptr<bool> alive = m_alive;
+    pl_assign(r, r->vars_first + i, *vars[i].init, [this, alive, r, i, done](db_error e) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return done(e);
+        pl_init(r, i + 1, done);
+    });
+}
+
+void db_session::pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>* steps, size_t i,
+                          std::function<void(db_error, bool)> done)
+{
+    if (i == steps->size())
+        return done({}, false);
+    std::weak_ptr<bool> alive = m_alive;
     // The next step on a later turn, so a run never starts inside the callback of the one before.
-    auto next = [this, alive, root, steps, i, done](db_error e) {
-        m_engine.later([this, alive, root, steps, i, done, e] {
+    pl_step(r, (*steps)[i], [this, alive, r, steps, i, done](db_error e, bool returned) {
+        m_engine.later([this, alive, r, steps, i, done, e, returned] {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty() || returned)
+                return done(e, returned);
+            if (m_cancel)
+                return done(cancelled(), false);
+            pl_steps(r, steps, i + 1, done);
+        });
+    });
+}
+
+namespace
+{
+
+// The frame's slot a target names: a variable, or a field of NEW or OLD.
+int pl_target(const pl_frame& f, const std::string& name)
+{
+    const size_t dot = name.find('.');
+    if (dot == std::string::npos)
+        return f.find("", name);
+    return f.find(name.substr(0, dot), name.substr(dot + 1));
+}
+
+}   // namespace
+
+void db_session::pl_set(std::shared_ptr<pl_run> r, size_t at, std::optional<std::string> v, db_error& err)
+{
+    if (at >= r->vars_first && at - r->vars_first < r->block->vars.size())
+    {
+        const pl_var& var = r->block->vars[at - r->vars_first];
+        if (!v && var.not_null)
+        {
+            err = db_error{"22004", "null value cannot be assigned to variable \"" + var.name + "\" declared NOT NULL"};
+            return;
+        }
+    }
+    r->values[at] = std::move(v);
+}
+
+void db_session::pl_assign(std::shared_ptr<pl_run> r, size_t at, const std::string& expr, std::function<void(db_error)> done)
+{
+    auto cat = catalog_for_statement();
+    const type_ref t = r->frame->slots[at].type;
+    const std::string sql = "SELECT CAST((" + expr + ") AS " + format_type(*cat, t.oid, t.typmod, binding(*cat).search_path) + ")";
+    pl_query(r, sql, false, [this, r, at, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> first) {
+        if (!e.sqlstate.empty())
+            return done(e);
+        pl_set(r, at, first.empty() ? std::nullopt : first[0], e);
+        done(e);
+    });
+}
+
+void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
+                          std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done)
+{
+    std::vector<ast::statement_ptr> stmts;
+    pg::sql_error perr;
+    if (!parse_one(sql, stmts, perr) || stmts.size() != 1)
+        return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, {}, 0, {});
+    const ast::stmt_kind k = stmts[0]->kind;
+    const bool plans = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
+                       k == ast::stmt_kind::delete_;
+    if (!plans)
+    {
+        // A command (DDL, SET ...) runs as the statement it is, without the frame.
+        auto p = std::make_shared<prepared>();
+        p->sql = sql;
+        p->ast = std::move(stmts);
+        const std::string text = std::exchange(m_query_text, sql);
+        return run_statement(*p->ast[0], [this, p, text, done](db_error e, std::string tag) {
+            m_query_text = text;
+            done(std::move(e), std::move(tag), 0, {});
+        });
+    }
+    if (command && k == ast::stmt_kind::select)
+    {
+        db_error e{"42601", "query has no destination for result data"};
+        e.hint = "If you want to discard the results of a SELECT, use PERFORM instead.";
+        return done(e, {}, 0, {});
+    }
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {}, 0, {});
+    auto cat = catalog_for_statement();
+    auto p = std::make_shared<prepared>();
+    p->sql = sql;
+    for (const pl_frame::slot& s : r->frame->slots)
+        p->client_types.push_back(s.type.oid);
+    bind_context cx = binding(*cat, p->client_types);
+    cx.frame = r->frame.get();
+    bind_error be;
+    if (!db::bind(*stmts[0], cx, p->q, be))
+        return done(failed(be), {}, 0, {});
+    p->p = std::make_shared<plan>();
+    plan_error pe;
+    if (!make_plan(*p->q, planning(cx), *p->p, pe))
+        return done(failed(pe), {}, 0, {});
+    p->made_at = cat;
+    p->runs_plan = true;
+    // The frame's values made the slots' types, each statement's parameters.
+    auto args = std::make_shared<arena>();
+    std::vector<std::pair<datum, bool>> params;
+    for (size_t i = 0; i < r->values.size(); ++i)
+    {
+        datum d{};
+        db_error e;
+        if (r->values[i] && !from_text(r->frame->slots[i].type, *r->values[i], *args, d, e, &m_zone))
+            return done(e, {}, 0, {});
+        params.emplace_back(d, !r->values[i]);
+    }
+    auto c = std::make_shared<pl_rows_sink>();
+    auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
+    run_query(p, std::move(params), *c, false, 0, [this, c, saved, args, p, command, done](db_error e, std::string tag) {
+        m_work = std::move(*saved);
+        if (e.sqlstate.empty() && command && c->rows)
+            e = db_error{"42601", "query has no destination for result data"};
+        done(std::move(e), std::move(tag), c->rows, std::move(c->first));
+    });
+}
+
+void db_session::pl_step(std::shared_ptr<pl_run> r, const pl_stmt& st, std::function<void(db_error, bool)> done)
+{
+    using K = pl_stmt::kind;
+    const size_t found = static_cast<size_t>(r->frame->find("", "found"));
+    switch (st.k)
+    {
+    case K::sql:
+    case K::perform:
+        return pl_query(r, st.text, st.k == K::sql,
+                        [this, r, found, done](db_error e, std::string tag, uint64_t rows, auto) {
+                            if (e.sqlstate.empty() && (tag.starts_with("INSERT") || tag.starts_with("UPDATE") ||
+                                                       tag.starts_with("DELETE") || tag.starts_with("SELECT")))
+                                r->values[found] = rows || tag_rows(tag) ? "t" : "f";
+                            done(std::move(e), false);
+                        });
+    case K::assign:
+    {
+        const int at = pl_target(*r->frame, st.targets.empty() ? std::string() : st.targets[0]);
+        if (at < 0)
+            return done(db_error{"42601", "\"" + (st.targets.empty() ? std::string() : st.targets[0]) +
+                                              "\" is not a known variable"}, false);
+        if (static_cast<size_t>(at) >= r->vars_first && r->block->vars[static_cast<size_t>(at) - r->vars_first].constant)
+            return done(db_error{"22005", "variable \"" + st.targets[0] + "\" is declared CONSTANT"}, false);
+        return pl_assign(r, static_cast<size_t>(at), st.text, [done](db_error e) { done(std::move(e), false); });
+    }
+    case K::if_:
+        return pl_if(r, &st, 0, std::move(done));
+    case K::return_:
+        return done({}, true);
+    case K::select_into:
+    {
+        // The targets' values cast to their types, each a column of the statement's first row.
+        auto cat = catalog_for_statement();
+        const auto path = binding(*cat).search_path;
+        std::string cols, casts;
+        std::vector<size_t> slots;
+        for (size_t i = 0; i < st.targets.size(); ++i)
+        {
+            const int at = pl_target(*r->frame, st.targets[i]);
+            if (at < 0)
+                return done(db_error{"42601", "\"" + st.targets[i] + "\" is not a known variable"}, false);
+            slots.push_back(static_cast<size_t>(at));
+            const type_ref t = r->frame->slots[static_cast<size_t>(at)].type;
+            cols += (i ? ", c" : "c") + std::to_string(i + 1);
+            casts += (i ? ", CAST(pl_into.c" : "CAST(pl_into.c") + std::to_string(i + 1) + " AS " +
+                     format_type(*cat, t.oid, t.typmod, path) + ")";
+        }
+        const std::string sql = "WITH pl_into(" + cols + ") AS (" + st.text + ") SELECT " + casts + " FROM pl_into";
+        const bool strict = st.strict;
+        return pl_query(r, sql, false,
+                        [this, r, found, slots, strict, done](db_error e, std::string, uint64_t rows,
+                                                              std::vector<std::optional<std::string>> first) {
+                            if (!e.sqlstate.empty())
+                                return done(e, false);
+                            if (strict && rows != 1)
+                            {
+                                db_error s = rows ? db_error{"P0003", "query returned more than one row"}
+                                                  : db_error{"P0002", "query returned no rows"};
+                                if (rows)
+                                    s.hint = "Make sure the query returns a single row, or use LIMIT 1.";
+                                return done(s, false);
+                            }
+                            for (size_t i = 0; i < slots.size(); ++i)
+                            {
+                                pl_set(r, slots[i], i < first.size() ? first[i] : std::nullopt, e);
+                                if (!e.sqlstate.empty())
+                                    return done(e, false);
+                            }
+                            r->values[found] = rows ? "t" : "f";
+                            done({}, false);
+                        });
+    }
+    case K::raise:
+    case K::assert_:
+        return pl_raise(r, &st, std::move(done));
+    }
+    done({}, false);
+}
+
+void db_session::pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t branch, std::function<void(db_error, bool)> done)
+{
+    if (branch == st->branches.size())
+        return pl_steps(r, &st->otherwise, 0, std::move(done));
+    std::weak_ptr<bool> alive = m_alive;
+    pl_query(r, "SELECT (" + st->branches[branch].first + ")::boolean", false,
+             [this, alive, r, st, branch, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> v) {
+                 m_engine.later([this, alive, r, st, branch, done, e, truth = !v.empty() && v[0] && *v[0] == "t"] {
+                     if (alive.expired())
+                         return;
+                     if (!e.sqlstate.empty())
+                         return done(e, false);
+                     if (truth)
+                         return pl_steps(r, &st->branches[branch].second, 0, done);
+                     pl_if(r, st, branch + 1, done);
+                 });
+             });
+}
+
+void db_session::pl_raise(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done)
+{
+    if (st->k == pl_stmt::kind::assert_)
+    {
+        // ASSERT: the message read only when the condition does not hold.
+        std::string sql = "SELECT (" + st->text + ")::boolean";
+        if (!st->args.empty())
+            sql += ", CASE WHEN (" + st->text + ") THEN NULL ELSE (" + st->args[0] + ")::text END";
+        return pl_query(r, sql, false, [done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> v) {
+            if (!e.sqlstate.empty())
+                return done(e, false);
+            if (!v.empty() && v[0] && *v[0] == "t")
+                return done({}, false);
+            done(db_error{"P0004", v.size() > 1 && v[1] ? *v[1] : std::string("assertion failed")}, false);
+        });
+    }
+    if (st->level == "log" || st->level == "debug")
+        return done({}, false);
+    // The format's arguments and USING's options, each a text column of one row.
+    std::string sql;
+    for (const std::string& a : st->args)
+        sql += (sql.empty() ? "SELECT (" : ", (") + a + ")::text";
+    for (const auto& [name, value] : st->options)
+        sql += (sql.empty() ? "SELECT (" : ", (") + value + ")::text";
+    auto raise = [this, st](std::vector<std::optional<std::string>> v) -> db_error {
+        const bool exception = st->level.empty() || st->level == "exception";
+        db_error out;
+        std::string state;
+        if (!st->condition.empty() && !raise_state(st->condition, state, out))
+            return out;
+        std::optional<std::string> message;
+        if (st->format)
+            message = pl_format(*st->format, std::vector<std::optional<std::string>>(
+                                                 v.begin(), v.begin() + static_cast<std::ptrdiff_t>(std::min(v.size(), st->args.size()))));
+        std::string detail, hint;
+        for (size_t i = 0; i < st->options.size(); ++i)
+        {
+            const std::optional<std::string>& x = st->args.size() + i < v.size() ? v[st->args.size() + i] : std::nullopt;
+            const std::string& name = st->options[i].first;
+            if (!x)
+                return db_error{"22004", "RAISE statement option cannot be null"};
+            if (name == "errcode")
+            {
+                if (!raise_state(*x, state, out))
+                    return out;
+            }
+            else if (name == "message")
+            {
+                if (message)
+                    return db_error{"42601", "RAISE option already specified: MESSAGE"};
+                message = *x;
+            }
+            else if (name == "detail")
+                detail = *x;
+            else if (name == "hint")
+                hint = *x;
+        }
+        if (!message)
+            message = !st->condition.empty() ? st->condition : state.empty() ? std::string() : state;
+        if (exception)
+        {
+            out = db_error{state.empty() ? "P0001" : state, *message, detail};
+            out.hint = hint;
+            return out;
+        }
+        if (m_out)
+            m_out->notice(pg::sql_error{state.empty() ? (st->level == "warning" ? "01000" : "00000") : state, *message,
+                                        detail, hint, 0, {}, st->level == "warning"});
+        return {};
+    };
+    if (sql.empty())
+        return done(raise({}), false);
+    pl_query(r, sql, false, [raise, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> v) {
+        if (!e.sqlstate.empty())
+            return done(e, false);
+        done(raise(std::move(v)), false);
+    });
+}
+
+// ── triggers ────────────────────────────────────────────────────────────────
+
+void db_session::fire_triggers(std::shared_ptr<std::vector<trigger_event>> evs, size_t i, std::function<void(db_error)> done)
+{
+    if (i == evs->size())
+        return done({});
+    std::weak_ptr<bool> alive = m_alive;
+    fire_trigger((*evs)[i], [this, alive, evs, i, done](db_error e) {
+        m_engine.later([this, alive, evs, i, done, e] {
             if (alive.expired())
                 return;
             if (!e.sqlstate.empty())
                 return done(e);
             if (m_cancel)
                 return done(cancelled());
-            run_do_steps(root, steps, i + 1, done);
+            fire_triggers(evs, i + 1, done);
         });
-    };
-    const do_step& st = (*steps)[i];
-    if (st.k == do_step::kind::if_)
-        return run_do_if(root, &st, 0, std::move(next));
-    run_do_sql(st.sql, [next](db_error e, bool) { next(std::move(e)); });
+    });
 }
 
-void db_session::run_do_if(std::shared_ptr<const std::vector<do_step>> root, const do_step* st, size_t branch,
-                           std::function<void(db_error)> done)
+void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_error)> done)
 {
-    if (branch == st->branches.size())
-        return run_do_steps(root, &st->otherwise, 0, std::move(done));
-    std::weak_ptr<bool> alive = m_alive;
-    run_do_sql("SELECT (" + st->branches[branch].first + ")::boolean",
-               [this, alive, root, st, branch, done](db_error e, bool truth) {
-                   m_engine.later([this, alive, root, st, branch, done, e, truth] {
-                       if (alive.expired())
-                           return;
-                       if (!e.sqlstate.empty())
-                           return done(e);
-                       if (truth)
-                           return run_do_steps(root, &st->branches[branch].second, 0, done);
-                       run_do_if(root, st, branch + 1, done);
-                   });
-               });
-}
-
-void db_session::run_do_sql(const std::string& sql, std::function<void(db_error, bool)> done)
-{
-    auto p = std::make_shared<prepared>();
-    p->sql = sql;
-    pg::sql_error perr;
-    if (!parse_one(p->sql, p->ast, perr) || p->ast.size() != 1)
-        return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, false);
-    const ast::stmt_kind k = p->ast[0]->kind;
-    if (k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
-        k == ast::stmt_kind::delete_)
+    // Postgres' recursion ends at max_stack_depth; here at a count of nested calls, with its error.
+    static constexpr uint32_t depth_max = 256;
+    if (m_trigger_depth >= depth_max)
     {
-        if (db_error e = ensure_txn(); !e.sqlstate.empty())
-            return done(e, false);
-        p->runs_plan = true;
-        if (!plan_prepared(*p, perr))
-        {
-            db_error e{perr.sqlstate, perr.message, perr.detail};
-            e.hint = perr.hint;
-            return done(e, false);
-        }
-        auto sink = std::make_shared<first_value_sink>();
-        return run_query(p, {}, *sink, true, 0, [p, sink, done](db_error e, std::string) {
-            done(std::move(e), sink->first && *sink->first == "t");
-        });
+        db_error e{"54001", "stack depth limit exceeded"};
+        e.hint = "Increase the configuration parameter \"max_stack_depth\" (currently 2048kB), after ensuring the "
+                 "platform's stack depth limit is adequate.";
+        return done(e);
     }
-    m_query_text = p->sql;
-    run_statement(*p->ast[0], [p, done](db_error e, std::string) { done(std::move(e), false); });
+    auto cat = catalog_for_statement();
+    const function_desc* f = cat->function(ev.function);
+    const relation_desc* rel = cat->relation(ev.relation);
+    // A trigger dropped by the statement that fired it fires no more.
+    if (!f || !rel)
+        return done({});
+    auto& cached = m_pl_cache[f->id];
+    if (!cached.second || cached.first != f->body)
+    {
+        auto b = std::make_shared<pl_block>();
+        db_error err;
+        if (!parse_plpgsql(f->body, *b, err))
+            return done(err);
+        cached = {f->body, std::move(b)};
+    }
+    auto r = std::make_shared<pl_run>();
+    r->block = cached.second;
+    r->frame = std::make_shared<pl_frame>(trigger_frame(*rel, row_type_of(*rel), true, true, true));
+    r->vars_first = r->frame->slots.size();
+    bind_error be;
+    if (!declare_vars(*r->block, binding(*cat), *r->frame, be))
+        return done(failed(be));
+    r->values.assign(r->frame->slots.size(), std::nullopt);
+    const size_t n = rel->columns.size();
+    for (size_t c = 0; c < n; ++c)
+    {
+        if (c < ev.new_row.size())
+            r->values[c] = ev.new_row[c];
+        if (c < ev.old_row.size())
+            r->values[n + c] = ev.old_row[c];
+    }
+    const size_t g = 2 * n;
+    const schema_desc* sc = cat->schema(rel->schema);
+    r->values[g + tg_op] = ev.op == 'I' ? "INSERT" : ev.op == 'U' ? "UPDATE" : ev.op == 'D' ? "DELETE" : "TRUNCATE";
+    r->values[g + tg_name] = ev.name;
+    r->values[g + tg_when] = ev.type & trigger_before ? "BEFORE" : "AFTER";
+    r->values[g + tg_level] = ev.type & trigger_row ? "ROW" : "STATEMENT";
+    r->values[g + tg_table_name] = rel->name;
+    r->values[g + tg_table_schema] = sc ? sc->name : std::string();
+    r->values[g + tg_relid] = std::to_string(rel->id);
+    r->values[g + tg_relname] = rel->name;
+    r->values[g + tg_nargs] = std::to_string(ev.args.size());
+    r->values[g + tg_argv] = trigger_argv(ev.args);
+    r->values[g + tg_found] = "f";
+    ++m_trigger_depth;
+    std::weak_ptr<bool> alive = m_alive;
+    auto end = [this, alive, done](db_error e, bool) {
+        if (alive.expired())
+            return;
+        --m_trigger_depth;
+        done(std::move(e));
+    };
+    pl_init(r, 0, [this, alive, r, end](db_error e) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return end(e, false);
+        pl_steps(r, &r->block->body, 0, end);
+    });
 }
 
 void db_session::run_declare(const ast::statement& st, std::function<void(db_error, std::string)> done)

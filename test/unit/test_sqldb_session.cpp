@@ -2587,7 +2587,11 @@ TEST_CASE("DO runs a block of SQL statements, PERFORM, NULL and IF / ELSIF / ELS
     a = f.run(s, "DO $$ BEGIN INSERT INTO dt VALUES ('a'); INSERT INTO dt VALUES ('zz'); END $$");
     CHECK(a.state == "22P02");
     CHECK(f.run(s, "SELECT count(*) FROM dt").rows == rows{{"2"}});
-    CHECK(f.run(s, "DO $$ BEGIN RAISE NOTICE 'x'; END $$").state == "0A000");
+    a = f.run(s, "DO $$ DECLARE n int := 2; BEGIN n := n * 3; RAISE NOTICE 'x % %', n, NULL; END $$");
+    REQUIRE_MESSAGE(a.state.empty(), a.detail);
+    CHECK(a.notices == std::vector<std::string>{"x 6 <NULL>"});
+    CHECK(f.run(s, "DO $$ BEGIN RAISE EXCEPTION 'bad %', 1 USING ERRCODE = 'check_violation'; END $$").state == "23514");
+    CHECK(f.run(s, "DO $$ BEGIN FOR i IN 1..2 LOOP NULL; END LOOP; END $$").state == "0A000");
     CHECK(f.run(s, "DO LANGUAGE sql $$ SELECT 1 $$").state == "0A000");
     CHECK(f.run(s, "DO $$ BEGIN SELECT 1; $$").state == "42601");
 }

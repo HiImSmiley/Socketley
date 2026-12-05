@@ -5,6 +5,7 @@
 
 #include "db_bind_internal.h"
 #include "db_pgcatalog.h"
+#include "db_trigger.h"
 #include "db_txn.h"
 
 namespace socketley::sql::db
@@ -863,6 +864,21 @@ bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
         text = std::to_string(io);
         return true;
     }
+    // A function of a user's by its name, or with "()" by its empty signature.
+    if (m_cx.catalog)
+    {
+        const size_t open = text.find('(');
+        const std::string args = open == std::string::npos ? std::string() : flat.substr(flat.find('('));
+        std::vector<type_oid> none;
+        int matches = 0;
+        if (const function_desc* f = find_function(*m_cx.catalog, m_cx.search_path, name_parts(text.substr(0, open)),
+                                                   args == "()" ? &none : nullptr, matches);
+            f && (open != std::string::npos || matches == 1) && (!signature || args == "()"))
+        {
+            text = std::to_string(f->id);
+            return true;
+        }
+    }
     // A built-in function by its name alone, when one function has it.
     const std::string name = flat.substr(0, flat.find('('));
     uint32_t found = 0;
@@ -1323,7 +1339,9 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
     if (p == place::column_default)
         return fail("0A000", "cannot use column reference in DEFAULT expression", c.loc);
     if (f.size() == 2 && f.back() == "*")
-        return whole_row(sc, f[0], c.loc, out) ? true : fail("42601", "\"*\" is not allowed here", c.loc);
+        return whole_row(sc, f[0], c.loc, out) || (m_cx.frame && frame_ref("", f[0], c.loc, out))
+                   ? true
+                   : fail("42601", "\"*\" is not allowed here", c.loc);
     if (f.empty() || f.back() == "*")
         return fail("42601", "\"*\" is not allowed here", c.loc);
     if (f.size() > 3)
@@ -1432,12 +1450,53 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                 return fail("42703", "column " + rel + "." + col + " does not exist", c.loc);
         }
     }
+    // A function body's variable where no column of the statement has the name (variable_conflict use_column).
+    if (m_cx.frame && f.size() <= 2 && frame_ref(rel, col, c.loc, out))
+        return true;
     if (!rel.empty())
         return missing_rte(sc, rel, c.loc);
     // A table's name alone, where no column has it, is its whole row (Postgres' transformColumnRef).
     if (whole_row(sc, col, c.loc, out))
         return true;
     return fail("42703", "column \"" + col + "\" does not exist", c.loc);
+}
+
+bool binder::frame_ref(const std::string& rec, const std::string& name, ast::loc_t loc, bound::expr_ptr& out)
+{
+    const pl_frame& fr = *m_cx.frame;
+    const auto param = [&](size_t i) {
+        if (i + 1 > m_params.size())
+            m_params.resize(i + 1, {types::unknown, -1});
+        m_params[i] = fr.slots[i].type;
+        auto b = make<bound::param>();
+        b->number = static_cast<int>(i + 1);
+        b->type = fr.slots[i].type;
+        b->loc = loc;
+        return b;
+    };
+    if (const int at = fr.find(rec, name); at >= 0)
+    {
+        out = param(static_cast<size_t>(at));
+        return true;
+    }
+    if (!rec.empty())
+        return false;
+    for (const pl_frame::record& r : fr.records)
+        if (r.name == name)
+        {
+            auto row = make<bound::list>(bound::kind::row);
+            for (size_t i = r.first; i < r.first + r.count; ++i)
+                if (!fr.slots[i].name.empty())
+                {
+                    row->args.push_back(param(i));
+                    row->names.push_back(fr.slots[i].name);
+                }
+            row->type = {r.row_type ? r.row_type : types::record, -1};
+            row->loc = loc;
+            out = std::move(row);
+            return true;
+        }
+    return false;
 }
 
 bool binder::whole_row(scope& sc, const std::string& name, ast::loc_t loc, bound::expr_ptr& out)
@@ -1901,6 +1960,17 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             if (fields_of(*args[0], sc, fields) &&
                 std::any_of(fields.begin(), fields.end(), [&](const auto& x) { return x.first == name; }))
                 return select_field(std::move(args[0]), name, sc, f.loc, out);
+        }
+        // A function CREATE FUNCTION made: a trigger's, or one a query cannot call here.
+        int matches = 0;
+        if (const function_desc* uf = m_cx.catalog ? find_function(*m_cx.catalog, m_cx.search_path, f.name.parts,
+                                                                   nullptr, matches)
+                                                   : nullptr)
+        {
+            if (uf->result.oid == trigger_type_oid)
+                return fail("0A000", "trigger functions can only be called as triggers", f.loc);
+            return fail("0A000", "function " + uf->name + " was made by CREATE FUNCTION, which the sql runtime runs "
+                                 "only as a trigger's; a query cannot call it", f.loc);
         }
         // A record goes to a string type through its text form, which a call's syntax does not take for a cast.
         const bool record_to_string = ti && ti->cat == category::string && is_row_type(args[0]->type.oid);

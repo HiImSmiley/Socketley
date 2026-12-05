@@ -4516,6 +4516,271 @@ private:
         return s;
     }
 
+    // A function's argument list: [mode] [name] type [DEFAULT expr | = expr], each.
+    void function_args(std::vector<function_arg>& out)
+    {
+        expect(tk::lparen);
+        if (accept(tk::rparen))
+            return;
+        do
+        {
+            function_arg a;
+            if (accept("in"))
+                a.m = accept("out") ? function_arg::mode::inout : function_arg::mode::in;
+            else if (accept("out"))
+                a.m = function_arg::mode::out;
+            else if (accept("inout"))
+                a.m = function_arg::mode::inout;
+            else if (accept("variadic"))
+                a.m = function_arg::mode::variadic;
+            // A name comes before the type when two names follow each other (or a name and a type keyword).
+            bool named = (at(tk::word) || at(tk::ident)) && (at(tk::word, 1) || at(tk::ident, 1));
+            for (const char* w : {"precision", "varying", "with", "without", "character", "char", "year", "month", "day",
+                                  "hour", "minute", "second", "zone"})
+                named = named && !kw(w, 1);
+            if (named)
+                a.name = col_id();
+            a.type = type_();
+            if (accept("default") || accept_op("="))
+                a.default_ = a_expr();
+            out.push_back(std::move(a));
+        } while (accept(tk::comma));
+        expect(tk::rparen);
+    }
+
+    statement_ptr create_function(loc_t at0, bool or_replace)
+    {
+        auto s = mk<create_function_statement>(at0);
+        s->or_replace = or_replace;
+        s->procedure = accept("procedure");
+        if (!s->procedure)
+            expect("function");
+        s->name = qualified_name();
+        function_args(s->args);
+        if (!s->procedure && accept("returns"))
+        {
+            if (accept("table"))
+            {
+                s->returns_table = true;
+                expect(tk::lparen);
+                do
+                {
+                    function_arg a;
+                    a.m = function_arg::mode::out;
+                    a.name = col_id();
+                    a.type = type_();
+                    s->args.push_back(std::move(a));
+                } while (accept(tk::comma));
+                expect(tk::rparen);
+            }
+            else
+                s->returns = type_();
+        }
+        for (;;)
+        {
+            if (accept("language"))
+                s->language = at_sconst() ? sconst() : name(nm::non_reserved);
+            else if (accept("as"))
+            {
+                s->body = sconst();
+                if (accept(tk::comma))
+                    sconst();
+            }
+            else if (accept("immutable"))
+                s->volatility = 'i';
+            else if (accept("stable"))
+                s->volatility = 's';
+            else if (accept("volatile"))
+                s->volatility = 'v';
+            else if (accept("strict"))
+                s->strict = 1;
+            else if (accept2("called", "on"))
+            {
+                expect("null");
+                expect("input");
+                s->strict = 0;
+            }
+            else if (accept2("returns", "null"))
+            {
+                expect("on");
+                expect("null");
+                expect("input");
+                s->strict = 1;
+            }
+            else if (accept2("not", "leakproof"))
+                s->leakproof = 0;
+            else if (accept("leakproof"))
+                s->leakproof = 1;
+            else if (accept("external") || kw("security"))
+            {
+                expect("security");
+                if (accept("definer"))
+                    s->security_definer = 1;
+                else
+                {
+                    expect("invoker");
+                    s->security_definer = 0;
+                }
+            }
+            else if (accept("parallel"))
+                s->parallel = name(nm::non_reserved);
+            else if (accept("cost"))
+                s->cost = std::stod(numeric_only());
+            else if (accept("rows"))
+                s->rows = std::stod(numeric_only());
+            else if (accept("window"))
+                fail(here(), "WINDOW functions of a user are not supported", "0A000");
+            else if (accept("set"))
+            {
+                std::string n = col_label();
+                while (accept_op("."))
+                    n += "." + col_label();
+                std::string v;
+                if (accept("from"))
+                {
+                    expect("current");
+                    v = "FROM CURRENT";
+                }
+                else
+                {
+                    if (!accept("to"))
+                        expect(tk::op);
+                    const size_t first = m_p;
+                    do
+                        advance();
+                    while (accept(tk::comma));
+                    v = text_since(first);
+                }
+                s->set.emplace_back(std::move(n), std::move(v));
+            }
+            else if (kw("return"))
+            {
+                const size_t first = m_p;
+                advance();
+                a_expr();
+                s->sql_body = text_since(first);
+            }
+            else if (kw("begin") && kw("atomic", 1))
+                fail(here(), "BEGIN ATOMIC bodies are not supported: write AS $$ ... $$", "0A000");
+            else
+                break;
+        }
+        return s;
+    }
+
+    statement_ptr create_trigger(loc_t at0, bool or_replace)
+    {
+        auto s = mk<create_trigger_statement>(at0);
+        s->or_replace = or_replace;
+        s->constraint = accept("constraint");
+        expect("trigger");
+        s->name = col_id();
+        using T = create_trigger_statement::timing;
+        if (accept("before"))
+            s->when_ = T::before;
+        else if (accept("after"))
+            s->when_ = T::after;
+        else
+        {
+            expect("instead");
+            expect("of");
+            s->when_ = T::instead_of;
+        }
+        do
+        {
+            if (accept("insert"))
+                s->events |= 4;
+            else if (accept("delete"))
+                s->events |= 8;
+            else if (accept("truncate"))
+                s->events |= 32;
+            else
+            {
+                expect("update");
+                s->events |= 16;
+                if (accept("of"))
+                    do
+                        s->update_columns.push_back(col_id());
+                    while (accept(tk::comma));
+            }
+        } while (accept("or"));
+        expect("on");
+        s->table = qualified_name();
+        if (s->constraint && accept("from"))
+            qualified_name();
+        for (;;)
+        {
+            if (accept("deferrable"))
+                s->deferrable = true;
+            else if (accept2("not", "deferrable"))
+                s->deferrable = false;
+            else if (accept("initially"))
+            {
+                if (accept("deferred"))
+                    s->initially_deferred = true;
+                else
+                    expect("immediate");
+            }
+            else
+                break;
+        }
+        if (accept("referencing"))
+            while (kw("new") || kw("old"))
+            {
+                const bool nw = kw("new");
+                advance();
+                if (!accept("table"))
+                    expect("row");
+                accept("as");
+                s->referencing.emplace_back(nw, col_id());
+            }
+        if (accept("for"))
+        {
+            accept("each");
+            if (accept("row"))
+                s->row = true;
+            else
+                expect("statement");
+        }
+        if (accept("when"))
+        {
+            expect(tk::lparen);
+            s->when_loc = here();
+            s->when = a_expr();
+            expect(tk::rparen);
+        }
+        expect("execute");
+        if (!accept("function"))
+            expect("procedure");
+        s->function = qualified_name();
+        expect(tk::lparen);
+        if (!accept(tk::rparen))
+        {
+            do
+            {
+                const ptok* t = peek();
+                if (!t || t->k == tk::rparen || t->k == tk::comma)
+                    fail();
+                if (at_sconst())
+                    s->args.push_back(sconst());
+                else
+                {
+                    // A number, a name or a keyword: its text as written (Postgres keeps identifiers lower-cased).
+                    std::string sign;
+                    if (at_op("-"))
+                    {
+                        sign = "-";
+                        advance();
+                    }
+                    s->args.push_back(sign + m_v[m_p]);
+                    advance();
+                }
+            } while (accept(tk::comma));
+            expect(tk::rparen);
+        }
+        return s;
+    }
+
     statement_ptr create_()
     {
         const loc_t at0 = here();
@@ -4530,6 +4795,10 @@ private:
             unlogged = true;
         if (kw("view") || kw("recursive"))
             return create_view(at0, or_replace, temp, false);
+        if (!temp && !unlogged && (kw("function") || kw("procedure")))
+            return create_function(at0, or_replace);
+        if (!temp && !unlogged && (kw("trigger") || (kw("constraint") && kw("trigger", 1))))
+            return create_trigger(at0, or_replace);
         if (or_replace)
             fail();
         if (!temp && !unlogged && (kw("role") || kw("user") || kw("group")))
@@ -4731,6 +5000,45 @@ private:
         }
         else
             fail();
+        return s;
+    }
+
+    statement_ptr alter_function(loc_t at0)
+    {
+        using A = alter_function_statement::action;
+        auto s = mk<alter_function_statement>(at0);
+        s->procedure = accept("procedure");
+        if (!s->procedure)
+            expect("function");
+        s->name = any_name();
+        if (at(tk::lparen))
+        {
+            std::vector<function_arg> args;
+            function_args(args);
+            s->signature.emplace();
+            for (function_arg& a : args)
+                if (a.m != function_arg::mode::out)
+                    s->signature->push_back(std::move(a.type));
+        }
+        if (accept2("owner", "to"))
+        {
+            s->act = A::owner;
+            s->owner = role_spec_();
+        }
+        else if (accept("rename"))
+        {
+            expect("to");
+            s->act = A::rename;
+            s->new_name = col_id();
+        }
+        else if (accept2("set", "schema"))
+        {
+            s->act = A::set_schema;
+            s->new_name = col_id();
+        }
+        else
+            fail(here(), "ALTER FUNCTION takes OWNER TO, RENAME TO and SET SCHEMA here; to change a function's body or "
+                         "options, CREATE OR REPLACE it", "0A000");
         return s;
     }
 
@@ -5204,8 +5512,23 @@ private:
             return alter_role(at0);
         else if (accept("type"))
             return alter_type(at0);
+        else if (kw("function") || kw("procedure"))
+            return alter_function(at0);
         else if (accept("domain"))
             return alter_domain(at0);
+        else if (accept("trigger"))
+        {
+            auto s = mk<alter_rename_statement>(at0);
+            s->object = "trigger";
+            s->name.loc = here();
+            s->name.parts.push_back(col_id());
+            expect("on");
+            s->on = qualified_name();
+            expect("rename");
+            expect("to");
+            s->new_name = col_id();
+            return s;
+        }
         else if (accept("schema"))
         {
             auto s = mk<alter_rename_statement>(at0);
@@ -5294,7 +5617,8 @@ private:
         auto s = mk<drop_statement>(here());
         expect("drop");
         static constexpr std::string_view plain[] = {"table", "sequence", "view", "index", "schema", "type",
-                                                     "domain", "extension", "collation", "database"};
+                                                     "domain", "extension", "collation", "database", "function",
+                                                     "procedure", "trigger"};
         if (accept2("materialized", "view"))
             s->object = "materialized view";
         else if (accept2("foreign", "table"))
@@ -5325,9 +5649,32 @@ private:
             }
             return s;
         }
-        do
-            s->names.push_back(any_name());
-        while (accept(tk::comma));
+        if (s->object == "trigger")
+        {
+            s->names.push_back(qname{{col_id()}});
+            expect("on");
+            s->on = qualified_name();
+        }
+        else if (s->object == "function" || s->object == "procedure")
+            do
+            {
+                s->names.push_back(any_name());
+                std::optional<std::vector<type_name>> sig;
+                if (at(tk::lparen))
+                {
+                    std::vector<function_arg> args;
+                    function_args(args);
+                    sig.emplace();
+                    for (function_arg& a : args)
+                        if (a.m != function_arg::mode::out)
+                            sig->push_back(std::move(a.type));
+                }
+                s->signatures.push_back(std::move(sig));
+            } while (accept(tk::comma));
+        else
+            do
+                s->names.push_back(any_name());
+            while (accept(tk::comma));
         if (accept("cascade"))
             s->cascade = true;
         else if (accept("restrict"))
@@ -5931,6 +6278,12 @@ private:
             expect("on");
             if (accept("domain"))
                 s->object = "domain constraint";
+        }
+        else if (accept("trigger"))
+        {
+            s->object = "trigger";
+            s->constraint = col_id();
+            expect("on");
         }
         else if (at(tk::word) && std::find(std::begin(plain), std::end(plain), v()) != std::end(plain))
         {

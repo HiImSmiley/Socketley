@@ -706,3 +706,32 @@ TEST_CASE("what Django and Rails send parses and writes back to the same tree")
         CHECK(sql(once) == once);
     }
 }
+
+TEST_CASE("functions and triggers parse and write back to the same tree")
+{
+    static const char* const statements[] = {
+        "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.updated := now(); RETURN NEW; END $$",
+        "CREATE OR REPLACE FUNCTION public.add(a integer, b integer DEFAULT 1, OUT s integer) LANGUAGE sql IMMUTABLE "
+        "STRICT AS 'SELECT a + b'",
+        "CREATE FUNCTION inc(i int) RETURNS int LANGUAGE sql RETURN i + 1",
+        "CREATE TRIGGER t BEFORE INSERT OR UPDATE OF a, b ON s.tab FOR EACH ROW WHEN (NEW.a IS DISTINCT FROM OLD.a) "
+        "EXECUTE FUNCTION touch('x', '2')",
+        "CREATE OR REPLACE TRIGGER t2 AFTER DELETE ON tab FOR EACH STATEMENT EXECUTE PROCEDURE f()",
+        "DROP FUNCTION IF EXISTS add(int, int), touch CASCADE",
+        "DROP TRIGGER IF EXISTS t ON s.tab",
+        "ALTER FUNCTION add(int, int) OWNER TO bob",
+        "ALTER PROCEDURE p RENAME TO q",
+        "ALTER FUNCTION touch() SET SCHEMA other",
+        "ALTER TRIGGER t ON tab RENAME TO t3",
+        "COMMENT ON TRIGGER t ON tab IS 'stamps rows'",
+    };
+    for (const char* s : statements)
+    {
+        INFO(s);
+        const std::string once = sql(s);
+        CHECK(sql(once) == once);
+    }
+    CHECK(bad("CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END").sqlstate == "0A000");
+    CHECK(bad("ALTER FUNCTION f() IMMUTABLE").sqlstate == "0A000");
+    CHECK(bad("CREATE TRIGGER t ON tab EXECUTE FUNCTION f()").sqlstate == "42601");
+}

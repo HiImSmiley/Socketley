@@ -3382,7 +3382,7 @@ bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> re
     }
     using P = detail::place;
     static constexpr P places[] = {P::check, P::column_default, P::index_expression, P::index_predicate, P::generated,
-                                   P::copy_where};
+                                   P::copy_where, P::target};
     if (!b.expr(e, sc, places[static_cast<size_t>(kind)], out))
         return false;
     if (want)

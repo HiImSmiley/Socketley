@@ -9,6 +9,8 @@
 #include <unordered_set>
 
 #include "db_exec_internal.h"
+#include "db_plpgsql.h"
+#include "db_trigger.h"
 #include "db_keys.h"
 
 namespace socketley::sql::db
@@ -1238,6 +1240,440 @@ std::string stored_detail(const target_table& t, size_t x, std::string_view tabl
     return key_detail(t, t.indexes[x].columns, *rs, cx.tz, tail);
 }
 
+// ── triggers ────────────────────────────────────────────────────────────────
+
+// Whether trigger `t` fires for the operation (trigger_insert, _update or _delete).
+bool fires(const row_trigger& t, uint16_t op)
+{
+    return (t.type & op) && (op != trigger_update || t.on_update);
+}
+
+char op_char(uint16_t op)
+{
+    return op == trigger_insert ? 'I' : op == trigger_update ? 'U' : 'D';
+}
+
+void put_text(type_ref t, std::string_view s, arena& a, row_ref& f, size_t at)
+{
+    db_error err;
+    datum d{};
+    if (at < f.values.size() && from_text(t, s, a, d, err))
+    {
+        f.values[at] = d;
+        f.nulls[at] = false;
+    }
+}
+
+// A row's frame: NEW's and OLD's values (NULL where the operation has none), TG_*, FOUND false, the variables NULL.
+void frame_of(const row_trigger& t, const target_table& tt, uint16_t op, const table_row* nw, const table_row* old,
+              arena& a, row_ref& f)
+{
+    const size_t n = tt.columns.size();
+    f.values.assign(t.frame.size(), datum{});
+    f.nulls.assign(t.frame.size(), true);
+    for (size_t c = 0; c < n && 2 * n <= f.values.size(); ++c)
+    {
+        if (nw && !nw->null[c])
+        {
+            copy_value(tt.columns[c], nw->v[c], a, f.values[c]);
+            f.nulls[c] = false;
+        }
+        if (old && !old->null[c])
+        {
+            copy_value(tt.columns[c], old->v[c], a, f.values[n + c]);
+            f.nulls[n + c] = false;
+        }
+    }
+    const size_t g = 2 * n;
+    if (f.values.size() < g + tg_count)
+        return;
+    const type_ref text{types::text, -1}, name{types::name, -1};
+    put_text(text, op == trigger_insert ? "INSERT" : op == trigger_update ? "UPDATE" : "DELETE", a, f, g + tg_op);
+    put_text(name, t.name, a, f, g + tg_name);
+    put_text(text, t.type & trigger_before ? "BEFORE" : "AFTER", a, f, g + tg_when);
+    put_text(text, "ROW", a, f, g + tg_level);
+    put_text(name, t.table, a, f, g + tg_table_name);
+    put_text(name, t.schema, a, f, g + tg_table_schema);
+    put_text({types::oid, -1}, std::to_string(t.relation), a, f, g + tg_relid);
+    put_text(name, t.table, a, f, g + tg_relname);
+    put_text({types::int4, -1}, std::to_string(t.args.size()), a, f, g + tg_nargs);
+    put_text({types::text_array, -1}, trigger_argv(t.args), a, f, g + tg_argv);
+    put_text({types::bool_, -1}, "f", a, f, g + tg_found);
+}
+
+// The cached runs of the trigger's sublinks: its frame is another for each row.
+void forget_sublinks(env& e, const row_trigger& t)
+{
+    if (t.subplans_from == t.subplans_to)
+        return;
+    std::erase_if(e.sublinks, [&](const auto& kv) {
+        const auto* in = static_cast<const instruction*>(kv.first.first);
+        return in->b >= t.subplans_from && in->b < t.subplans_to;
+    });
+}
+
+// The statement's parameters while a trigger's frame stands in for them, given back however the run ends.
+struct frame_swap
+{
+    env& e;
+    row_ref& f;
+    frame_swap(env& en, row_ref& fr) : e(en), f(fr) { std::swap(e.params, f); }
+    ~frame_swap() { std::swap(e.params, f); }
+};
+
+std::string datum_text(type_ref t, const datum& d)
+{
+    std::string s;
+    to_text(type_ref{t.oid, -1}, d, s, nullptr);
+    return s;
+}
+
+// A value into the frame's slot `at`, its bytes into `a`.
+bool set_slot(env& e, const row_trigger& t, uint32_t at, const datum& d, bool null, arena& a)
+{
+    if (at >= e.params.values.size())
+        return true;
+    if (null && at >= t.vars_first && at - t.vars_first < t.var_not_null.size() && t.var_not_null[at - t.vars_first])
+    {
+        e.fail("22004", "null value cannot be assigned to variable \"" + t.var_names[at - t.vars_first] +
+                            "\" declared NOT NULL");
+        return false;
+    }
+    e.params.nulls[at] = null;
+    if (!null)
+        copy_value(t.frame[at], d, a, e.params.values[at]);
+    return true;
+}
+
+// A RAISE or a failed ASSERT as the error or notice it is.
+task<bool> raise_of(env& e, const pl_step& st)
+{
+    std::vector<std::optional<std::string>> args;
+    for (const program& p : st.args)
+    {
+        evaluator ev;
+        datum d{};
+        bool null = false;
+        TASK_TRY_EVAL(run_scalar(p, nullptr, e, ev, d, null));
+        args.push_back(null ? std::nullopt : std::optional<std::string>(datum_text(p.type, d)));
+    }
+    db_error err;
+    err.sqlstate = st.sqlstate;
+    if (st.k == pl_step::kind::assert_)
+    {
+        err.sqlstate = "P0004";
+        err.message = !args.empty() && args[0] ? *args[0] : std::string("assertion failed");
+        e.fail(std::move(err));
+        co_return false;
+    }
+    if (st.format)
+        err.message = pl_format(*st.format, args);
+    for (const auto& [name, p] : st.options)
+    {
+        evaluator ev;
+        datum d{};
+        bool null = false;
+        TASK_TRY_EVAL(run_scalar(p, nullptr, e, ev, d, null));
+        if (null)
+        {
+            e.fail("22004", "RAISE statement option cannot be null");
+            co_return false;
+        }
+        std::string v = datum_text(p.type, d);
+        if (name == "errcode")
+        {
+            std::string state = pl_condition_state(v);
+            if (state.empty() && v.size() == 5)
+                state = v;
+            if (state.empty())
+            {
+                e.fail("42704", "unrecognized exception condition \"" + v + "\"");
+                co_return false;
+            }
+            err.sqlstate = state;
+        }
+        else if (name == "message")
+            err.message = v;
+        else if (name == "detail")
+            err.detail = v;
+        else if (name == "hint")
+            err.hint = v;
+    }
+    if (err.message.empty() && !st.format)
+        err.message = !st.sqlstate.empty() && st.level == "exception" && err.sqlstate == st.sqlstate
+                          ? st.sqlstate
+                          : err.sqlstate;
+    if (st.level == "exception")
+    {
+        if (err.sqlstate.empty())
+            err.sqlstate = "P0001";
+        e.fail(std::move(err));
+        co_return false;
+    }
+    if (st.level == "log" || st.level == "debug")
+        co_return true;
+    err.sqlstate = st.level == "warning" ? "01000" : "00000";
+    err.warning = st.level == "warning";
+    if (e.cx.host)
+        e.cx.host->notice(err);
+    co_return true;
+}
+
+// A BEFORE ROW body's steps over the frame in e.params; `ret` 1 NEW, 2 OLD, 3 NULL once a RETURN ran.
+task<bool> run_steps(env& e, const row_trigger& t, const std::vector<pl_step>& steps, arena& a, int& ret)
+{
+    using K = pl_step::kind;
+    const uint32_t found = static_cast<uint32_t>(t.vars_first - 1);
+    for (const pl_step& st : steps)
+    {
+        if (ret)
+            co_return true;
+        switch (st.k)
+        {
+        case K::assign:
+        {
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(st.value, nullptr, e, ev, d, null));
+            if (!set_slot(e, t, st.slot, d, null, a))
+                co_return false;
+            break;
+        }
+        case K::perform:
+        {
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(st.value, nullptr, e, ev, d, null));
+            datum f{};
+            f.b = !null && d.i64 > 0;
+            set_slot(e, t, found, f, false, a);
+            break;
+        }
+        case K::into:
+        {
+            if (st.strict_count)
+            {
+                evaluator ev;
+                datum d{};
+                bool null = false;
+                TASK_TRY_EVAL(run_scalar(*st.strict_count, nullptr, e, ev, d, null));
+                if (null || d.i64 == 0)
+                {
+                    e.fail("P0002", "query returned no rows");
+                    co_return false;
+                }
+                if (d.i64 > 1)
+                {
+                    db_error more{"P0003", "query returned more than one row"};
+                    more.hint = "Make sure the query returns a single row, or use LIMIT 1.";
+                    e.fail(std::move(more));
+                    co_return false;
+                }
+            }
+            // The values first, then the slots: a target the query reads keeps its old value for the others.
+            std::vector<std::pair<datum, bool>> got;
+            arena tmp;
+            for (const auto& [slot, p] : st.into)
+            {
+                evaluator ev;
+                datum d{};
+                bool null = false;
+                TASK_TRY_EVAL(run_scalar(p, nullptr, e, ev, d, null));
+                datum kept{};
+                if (!null)
+                    copy_value(p.type, d, tmp, kept);
+                got.emplace_back(kept, null);
+            }
+            for (size_t i = 0; i < got.size(); ++i)
+                if (!set_slot(e, t, st.into[i].first, got[i].first, got[i].second, a))
+                    co_return false;
+            if (st.found)
+            {
+                evaluator ev;
+                datum d{};
+                bool null = false;
+                TASK_TRY_EVAL(run_scalar(*st.found, nullptr, e, ev, d, null));
+                set_slot(e, t, found, d, null, a);
+            }
+            break;
+        }
+        case K::if_:
+        {
+            const std::vector<pl_step>* take = &st.otherwise;
+            for (const auto& [cond, body] : st.branches)
+            {
+                evaluator ev;
+                datum d{};
+                bool null = false;
+                TASK_TRY_EVAL(run_scalar(cond, nullptr, e, ev, d, null));
+                if (!null && d.b)
+                {
+                    take = &body;
+                    break;
+                }
+            }
+            if (!co_await run_steps(e, t, *take, a, ret))
+                co_return false;
+            break;
+        }
+        case K::assert_:
+        {
+            evaluator ev;
+            datum d{};
+            bool null = false;
+            TASK_TRY_EVAL(run_scalar(st.branches[0].first, nullptr, e, ev, d, null));
+            if (null || !d.b)
+            {
+                co_await raise_of(e, st);
+                co_return false;
+            }
+            break;
+        }
+        case K::raise:
+            if (!co_await raise_of(e, st))
+                co_return false;
+            break;
+        case K::return_new: ret = 1; break;
+        case K::return_old: ret = 2; break;
+        case K::return_null: ret = 3; break;
+        }
+    }
+    co_return true;
+}
+
+// Whether a trigger's WHEN holds for the frame in e.params.
+task<bool> when_holds(env& e, const row_trigger& t, bool& holds)
+{
+    holds = true;
+    if (!t.when)
+        co_return true;
+    evaluator ev;
+    datum d{};
+    bool null = false;
+    TASK_TRY_EVAL(run_scalar(*t.when, nullptr, e, ev, d, null));
+    holds = !null && d.b;
+    co_return true;
+}
+
+// The BEFORE ROW triggers of the operation over the row, in their order: NEW as they leave it in `nw`; `keep` false
+// once one returned NULL (the row is skipped).
+task<bool> before_rows(env& e, const modify_node& n, uint16_t op, table_row* nw, const table_row* old, bool& keep)
+{
+    keep = true;
+    const target_table& tt = n.table;
+    const size_t cols = tt.columns.size();
+    for (const row_trigger& t : n.before_row)
+    {
+        if (!fires(t, op))
+            continue;
+        arena a;
+        row_ref frame;
+        frame_of(t, tt, op, nw, old, a, frame);
+        forget_sublinks(e, t);
+        int ret = 0;
+        {
+            frame_swap swap(e, frame);
+            bool holds = true;
+            if (!co_await when_holds(e, t, holds))
+                co_return false;
+            if (!holds)
+                continue;
+            for (size_t i = 0; i < t.var_init.size(); ++i)
+                if (t.var_init[i])
+                {
+                    evaluator ev;
+                    datum d{};
+                    bool null = false;
+                    TASK_TRY_EVAL(run_scalar(*t.var_init[i], nullptr, e, ev, d, null));
+                    if (!set_slot(e, t, static_cast<uint32_t>(t.vars_first + i), d, null, a))
+                        co_return false;
+                }
+                else if (i < t.var_not_null.size() && t.var_not_null[i])
+                {
+                    e.fail("22004", "variable \"" + t.var_names[i] + "\" must have a default value, since it's "
+                                    "declared NOT NULL");
+                    co_return false;
+                }
+            if (!co_await run_steps(e, t, t.body, a, ret))
+                co_return false;
+        }
+        if (!ret)
+        {
+            e.fail("2F005", "control reached end of trigger procedure without RETURN");
+            co_return false;
+        }
+        // NULL skips the row, and so does the record the operation has none of (OLD of an INSERT, NEW of a DELETE).
+        if (ret == 3 || (ret == 2 && op == trigger_insert) || (ret == 1 && op == trigger_delete))
+        {
+            keep = false;
+            co_return true;
+        }
+        if (!nw)
+            continue;
+        const size_t from = ret == 2 ? cols : 0;
+        for (size_t c = 0; c < cols; ++c)
+        {
+            nw->null[c] = frame.nulls[from + c];
+            if (!nw->null[c])
+                copy_value(tt.columns[c], frame.values[from + c], nw->a, nw->v[c]);
+        }
+    }
+    co_return true;
+}
+
+std::vector<std::optional<std::string>> row_texts(const target_table& tt, const table_row* r, const zone* tz)
+{
+    std::vector<std::optional<std::string>> out;
+    if (!r)
+        return out;
+    for (size_t c = 0; c < tt.columns.size(); ++c)
+        if (r->null[c])
+            out.emplace_back(std::nullopt);
+        else
+        {
+            std::string s;
+            to_text(type_ref{tt.columns[c].oid, -1}, r->v[c], s, tz);
+            out.emplace_back(std::move(s));
+        }
+    return out;
+}
+
+// The AFTER ROW triggers of the operation whose WHEN holds, queued with the row's images for the statement's end.
+task<bool> queue_after(env& e, const modify_node& n, uint16_t op, const table_row* nw, const table_row* old)
+{
+    for (const row_trigger& t : n.after_row)
+    {
+        if (!fires(t, op))
+            continue;
+        if (t.when)
+        {
+            arena a;
+            row_ref frame;
+            frame_of(t, n.table, op, nw, old, a, frame);
+            forget_sublinks(e, t);
+            frame_swap swap(e, frame);
+            bool holds = true;
+            if (!co_await when_holds(e, t, holds))
+                co_return false;
+            if (!holds)
+                continue;
+        }
+        trigger_event ev;
+        ev.function = t.function;
+        ev.relation = t.relation;
+        ev.name = t.name;
+        ev.type = t.type;
+        ev.op = op_char(op);
+        ev.args = t.args;
+        ev.new_row = row_texts(n.table, nw, e.cx.tz);
+        ev.old_row = row_texts(n.table, old, e.cx.tz);
+        e.events.push_back(std::move(ev));
+    }
+    co_return true;
+}
+
 stream build_modify(const modify_node& n, env& e, const row_ref* outer)
 {
     stream child = build(*n.children[0], e, outer);
@@ -1375,6 +1811,14 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         if (!nr.null[c])
                             copy_value(t.columns[c], d.values[r], nr.a, nr.v[c]);
                     }
+                if (!n.before_row.empty())
+                {
+                    bool keep = true;
+                    if (!co_await before_rows(e, n, trigger_insert, &nr, nullptr, keep))
+                        SQL_FAIL();
+                    if (!keep)
+                        continue;
+                }
                 SQL_TRY_EVAL(check_row(t, nr, e, cs.cev));
                 for (const uint16_t c : t.key)
                     if (nr.null[c])
@@ -1536,6 +1980,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 {
                     if (!co_await write_change(e, t, nullptr, &nr, cs, row_written))
                         SQL_FAIL();
+                    if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_insert, &nr, nullptr))
+                        SQL_FAIL();
                     // Only ON CONFLICT DO UPDATE asks whether a row was touched before: a COPY of 10M rows held them all.
                     if (n.on_conflict)
                         cs.touched.insert(nr.key);
@@ -1598,13 +2044,21 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                             if (!v.null(0))
                                 copy_value(t.columns[col], v.values[0], nw.a, nw.v[col]);
                         }
-                        SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
-                        nw.key = hidden ? old.key : table_key_of(t, nw);
-                        if (!co_await write_change(e, t, &old, &nw, cs, false))
+                        bool keep = true;
+                        if (!n.before_row.empty() && !co_await before_rows(e, n, trigger_update, &nw, &old, keep))
                             SQL_FAIL();
-                        ++e.affected;
-                        result.copy_from(t, nw);
-                        gave = true;
+                        if (keep)
+                        {
+                            SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
+                            nw.key = hidden ? old.key : table_key_of(t, nw);
+                            if (!co_await write_change(e, t, &old, &nw, cs, false))
+                                SQL_FAIL();
+                            if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_update, &nw, &old))
+                                SQL_FAIL();
+                            ++e.affected;
+                            result.copy_from(t, nw);
+                            gave = true;
+                        }
                     }
                 }
             }
@@ -1687,17 +2141,37 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                             if (!v.null(r))
                                 copy_value(t.columns[col], v.values[r], nw.a, nw.v[col]);
                         }
+                    if (!n.before_row.empty())
+                    {
+                        bool keep = true;
+                        if (!co_await before_rows(e, n, trigger_update, &nw, &old, keep))
+                            SQL_FAIL();
+                        if (!keep)
+                            continue;
+                    }
                     SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
                     nw.key = hidden ? old.key : table_key_of(t, nw);
                     if (nw.key != old.key)
                         cs.touched.insert(nw.key);
                     if (!co_await write_change(e, t, &old, &nw, cs, false))
                         SQL_FAIL();
+                    if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_update, &nw, &old))
+                        SQL_FAIL();
                     result.copy_from(t, nw);
                 }
                 else
                 {
+                    if (!n.before_row.empty())
+                    {
+                        bool keep = true;
+                        if (!co_await before_rows(e, n, trigger_delete, nullptr, &old, keep))
+                            SQL_FAIL();
+                        if (!keep)
+                            continue;
+                    }
                     if (!co_await write_change(e, t, &old, nullptr, cs, false))
+                        SQL_FAIL();
+                    if (!n.after_row.empty() && !co_await queue_after(e, n, trigger_delete, nullptr, &old))
                         SQL_FAIL();
                     result.copy_from(t, old);
                 }

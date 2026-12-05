@@ -111,6 +111,8 @@ CATALOG_FN(f_get_functiondef, "pg_get_functiondef", text)
 CATALOG_FN(f_get_function_arguments, "pg_get_function_arguments", text)
 CATALOG_FN(f_get_function_identity_arguments, "pg_get_function_identity_arguments", text)
 CATALOG_FN(f_get_function_result, "pg_get_function_result", text)
+CATALOG_FN(f_get_triggerdef, "pg_get_triggerdef", text)
+CATALOG_FN(f_get_function_sqlbody, "pg_get_function_sqlbody", text)
 CATALOG_FN(f_has_table_tt, "has_table_privilege#tt", bool_)
 CATALOG_FN(f_has_table_ot, "has_table_privilege#ot", bool_)
 CATALOG_FN(f_has_table_ntt, "has_table_privilege#ntt", bool_)
@@ -305,6 +307,7 @@ void register_catalog(registry& g)
     add_fn(g, "pg_get_function_arguments", {oid}, text, f_get_function_arguments, true, S);
     add_fn(g, "pg_get_function_identity_arguments", {oid}, text, f_get_function_identity_arguments, true, S);
     add_fn(g, "pg_get_function_result", {oid}, text, f_get_function_result, true, S);
+    add_fn(g, "pg_get_function_sqlbody", {oid}, text, f_get_function_sqlbody, true, S);
     // The privilege tests: their argument kinds after the '#', for the session to tell a name from an OID.
     add_fn(g, "has_table_privilege", {text, text}, bool_, f_has_table_tt, true, S);
     add_fn(g, "has_table_privilege", {oid, text}, bool_, f_has_table_ot, true, S);
@@ -359,8 +362,8 @@ void register_catalog(registry& g)
     add_fn(g, "pg_size_pretty", {int8}, text, size_pretty_fn);
     // No extended statistics, publications or triggers here: their catalogs are empty, these never see a row.
     add_fn(g, "pg_get_statisticsobjdef_columns", {oid}, text, f_get_expr_none, true, S);
-    add_fn(g, "pg_get_triggerdef", {oid, bool_}, text, f_get_expr_none, true, S);
-    add_fn(g, "pg_get_triggerdef", {oid}, text, f_get_expr_none, true, S);
+    add_fn(g, "pg_get_triggerdef", {oid, bool_}, text, f_get_triggerdef, true, S);
+    add_fn(g, "pg_get_triggerdef", {oid}, text, f_get_triggerdef, true, S);
     add_fn(g, "pg_relation_is_publishable", {regclass}, bool_, f_publishable, true, S);
     add_srf(g, "pg_partition_ancestors", {regclass}, regclass);
 }

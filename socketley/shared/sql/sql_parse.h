@@ -455,7 +455,7 @@ enum class stmt_kind : uint8_t
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock,
-    create_domain, alter_domain, refresh_matview,
+    create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function,
 };
 
 struct statement
@@ -740,8 +740,9 @@ struct alter_table_statement final : statement
 // ALTER SCHEMA / INDEX / SEQUENCE / VIEW ... RENAME TO, which take no other command here.
 struct alter_rename_statement final : statement
 {
-    std::string object;   // "schema", "index", "sequence", "view"
+    std::string object;   // "schema", "trigger"
     qname name;
+    qname on;                  // a trigger's table
     std::string new_name;      // RENAME TO, empty for OWNER TO
     std::optional<role_spec> owner;
     bool if_exists{false};
@@ -752,6 +753,9 @@ struct drop_statement final : statement
 {
     std::string object;   // "table", "index", "sequence", "view", "materialized view", "schema", "type", ...
     std::vector<qname> names;
+    // DROP FUNCTION: per name its argument types when written, as (type, ...); DROP TRIGGER: the table it is ON.
+    std::vector<std::optional<std::vector<type_name>>> signatures;
+    qname on;
     bool if_exists{false}, cascade{false}, restrict{false}, concurrently{false};
     bool force{false};    // DROP DATABASE ... WITH (FORCE)
     drop_statement() : statement(stmt_kind::drop) {}
@@ -876,7 +880,7 @@ struct comment_statement final : statement
 {
     std::string object;   // "table", "column", "index", ...
     qname name;
-    std::string constraint;   // COMMENT ON CONSTRAINT c ON t
+    std::string constraint;   // COMMENT ON CONSTRAINT c ON t, COMMENT ON TRIGGER c ON t
     std::string text;
     bool null_text{false};
     comment_statement() : statement(stmt_kind::comment) {}
@@ -992,7 +996,69 @@ struct alter_type_statement final : statement
     alter_type_statement() : statement(stmt_kind::alter_type) {}
 };
 
+// ALTER FUNCTION | PROCEDURE name[(args)] OWNER TO | RENAME TO | SET SCHEMA.
+struct alter_function_statement final : statement
+{
+    enum class action : uint8_t { owner, rename, set_schema } act{action::owner};
+    bool procedure{false};
+    qname name;
+    std::optional<std::vector<type_name>> signature;
+    std::string new_name;   // RENAME TO's name, SET SCHEMA's schema
+    std::optional<role_spec> owner;
+    alter_function_statement() : statement(stmt_kind::alter_function) {}
+};
+
 // DO [LANGUAGE l] 'code': the code kept as a string, which the language's own parser reads.
+// CREATE [OR REPLACE] FUNCTION name (args) RETURNS type | TABLE (...) with its options in any order, AS 'body'.
+struct function_arg
+{
+    std::string name;                        // empty when not named
+    enum class mode : uint8_t { in, out, inout, variadic } m{mode::in};
+    type_name type;
+    expr_ptr default_;                       // DEFAULT or = expr
+};
+struct create_function_statement final : statement
+{
+    bool or_replace{false};
+    bool procedure{false};
+    qname name;
+    std::vector<function_arg> args;
+    std::optional<type_name> returns;        // none for a procedure, or RETURNS TABLE (its columns as OUT args)
+    bool returns_table{false};
+    std::string language;                    // as written, lower case
+    std::optional<std::string> body;         // AS 'body'
+    std::string sql_body;                    // RETURN expr or BEGIN ATOMIC ... END, as text
+    char volatility{0};                      // 'i', 's', 'v', 0 for not written
+    int8_t strict{-1};                       // 1 STRICT / RETURNS NULL ON NULL INPUT, 0 CALLED ON NULL INPUT
+    int8_t security_definer{-1};
+    int8_t leakproof{-1};
+    std::string parallel;
+    std::optional<double> cost, rows;
+    std::vector<std::pair<std::string, std::string>> set;   // SET name = value, as written
+    create_function_statement() : statement(stmt_kind::create_function) {}
+};
+
+// CREATE [OR REPLACE] [CONSTRAINT] TRIGGER name {BEFORE | AFTER | INSTEAD OF} event [OR ...] ON table
+// [REFERENCING ...] [FOR [EACH] {ROW | STATEMENT}] [WHEN (cond)] EXECUTE {FUNCTION | PROCEDURE} f(args).
+struct create_trigger_statement final : statement
+{
+    bool or_replace{false}, constraint{false};
+    std::string name;
+    enum class timing : uint8_t { before, after, instead_of } when_{timing::after};
+    // Postgres' TRIGGER_TYPE bits of the events: insert 4, delete 8, update 16, truncate 32.
+    uint16_t events{0};
+    std::vector<std::string> update_columns;   // UPDATE OF
+    qname table;
+    std::vector<std::pair<bool, std::string>> referencing;   // (NEW TABLE?, its name)
+    bool row{false};
+    expr_ptr when;
+    qname function;
+    std::vector<std::string> args;             // as text, string literals unquoted
+    bool deferrable{false}, initially_deferred{false};
+    loc_t when_loc{0};
+    create_trigger_statement() : statement(stmt_kind::create_trigger) {}
+};
+
 struct do_statement final : statement
 {
     std::string language;   // empty for the default, plpgsql

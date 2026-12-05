@@ -36885,12 +36885,26 @@ JSON_ARRAYAGG) are a syntax error, and the jsonpath type with its functions
 (jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators is not
 there (42704, 42883); the jsonb operators and json_agg do the same work.
 .IP \(bu 2
-CREATE FUNCTION and CREATE PROCEDURE, in SQL and PL/pgSQL alike, are a syntax
-error; a trigger language comes later.
+CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql
+(pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO,
+SET SCHEMA); triggers run them, but a query cannot call one (0A000), and
+LANGUAGE c, plpython and the other languages are refused (0A000).
 .IP \(bu 2
-DO runs the part of PL/pgSQL that ORMs send: SQL statements, PERFORM, NULL,
-nested BEGIN ... END and IF ... ELSIF ... ELSE ... END IF; DECLARE, loops,
-EXECUTE, RAISE and EXCEPTION are refused with 0A000. The system catalogs are
+Triggers: BEFORE and AFTER, FOR EACH ROW and FOR EACH STATEMENT, on INSERT,
+UPDATE [OF columns], DELETE and TRUNCATE, with WHEN and arguments, as Postgres
+fires them (pg_trigger, pg_get_triggerdef, ENABLE and DISABLE TRIGGER, pg_dump).
+A trigger firing itself ends at a depth of 256 with 54001. Not there (0A000):
+INSTEAD OF triggers and triggers on views, transition tables (REFERENCING),
+deferred constraint triggers, and SQL statements other than SELECT ... INTO and
+PERFORM in a BEFORE ROW trigger's function (an AFTER trigger runs them).
+.IP \(bu 2
+DO and trigger functions run this part of PL/pgSQL: DECLARE (with %TYPE, NOT
+NULL, CONSTANT and a default), :=, IF ... ELSIF ... ELSE, nested BEGIN ... END,
+RETURN, RAISE with its levels, format and USING options, ASSERT, PERFORM,
+SELECT ... INTO [STRICT] and FOUND, NEW, OLD and the TG_ variables, and SQL
+statements; loops, EXECUTE, EXCEPTION, GET DIAGNOSTICS and record variables are
+refused with 0A000, and an error carries no CONTEXT line naming the function's
+line. The system catalogs are
 read only, so Rails' verify_foreign_keys_for_fixtures, which writes pg_constraint
 from such a loop, wants
 .B config.active_record.verify_foreign_keys_for_fixtures = false
