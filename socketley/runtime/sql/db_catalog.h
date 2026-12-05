@@ -321,6 +321,8 @@ public:
     virtual bool call(const function_desc& f, eval_context& cx, std::span<const datum> args,
                       std::span<const bool> nulls, datum& out, bool& out_null, db_error& err) = 0;
 };
+// pg_language's row of plpgsql as Postgres 18 numbers it (its extension 13677, its handlers 13678-13680).
+inline constexpr oid plpgsql_language_oid = 13681;
 // pg_language's row of LANGUAGE lua.
 inline constexpr oid lua_language_oid = 13700;
 // The func_info a call of `f` binds to: one per version of a function (its body, arguments and result), kept for

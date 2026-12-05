@@ -13,7 +13,8 @@
 #   * STRICT not honoured (the body called with nil), an overload chosen against the argument types
 #   * a replaced body still running the old compiled function; a function lost on restart
 #   * the sandbox open: io, os or require reachable, a global left for the next call, a loop never ended
-#   * a non-superuser allowed to create one; pg_language and pg_proc without the language
+#   * a non-superuser allowed to create one; pg_language and pg_proc without the language; plpgsql under other OIDs
+#     than Postgres 18.7's (13681, its handlers 13678-13680, its extension 13677)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -114,6 +115,10 @@ ok "$(qa "SELECT add_l(20, 22)")" "42" "a non-superuser calls one"
 
 # ── the catalog ─────────────────────────────────────────────────────────────
 ok "$(q "SELECT lanname, lanispl, lanpltrusted FROM pg_language WHERE lanname = 'lua'")" "lua|t|f" "pg_language has lua, untrusted"
+# plpgsql numbered as Postgres 18.7 numbers it, which tools that compare catalogs read.
+q "CREATE FUNCTION pl_one() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'" >/dev/null
+ok "$(q "SELECT l.oid, l.lanplcallfoid, l.laninline, l.lanvalidator, e.oid, p.prolang FROM pg_language l, pg_extension e, pg_proc p WHERE l.lanname = 'plpgsql' AND e.extname = 'plpgsql' AND p.proname = 'pl_one'")" \
+   "13681|13678|13679|13680|13677|13681" "plpgsql's OIDs as Postgres 18.7's"
 ok "$(q "SELECT p.provolatile, l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'add_l'")" \
    "i|lua" "pg_proc names the language and the volatility"
 

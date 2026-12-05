@@ -1450,7 +1450,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     else if (name == "pg_extension")
     {
         // plpgsql is in every database, as Postgres installs it; the others are what CREATE EXTENSION recorded.
-        out.push_back({n(13600), t("plpgsql"), n(10), n(pg_catalog_namespace), b(false), t("1.0"), null, null});
+        out.push_back({n(13677), t("plpgsql"), n(10), n(pg_catalog_namespace), b(false), t("1.0"), null, null});
         for (const extension_desc& x : cat.extensions())
             out.push_back({n(x.id), t(x.name), n(role_oid(role_catalog(cat, cx.global.get()), x.owner)), n(x.schema),
                            b(true), t(x.version), null, null});
@@ -1782,7 +1782,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         out.push_back({n(12), t("internal"), n(10), b(false), b(false), n(0), n(0), n(2246), null});
         out.push_back({n(13), t("c"), n(10), b(false), b(false), n(0), n(0), n(2247), null});
         out.push_back({n(14), t("sql"), n(10), b(false), b(true), n(0), n(0), n(2248), null});
-        out.push_back({n(13617), t("plpgsql"), n(10), b(true), b(true), n(13614), n(13615), n(13616), null});
+        out.push_back({n(plpgsql_language_oid), t("plpgsql"), n(10), b(true), b(true), n(13678), n(13679), n(13680), null});
         // Untrusted, as plpython3u: only a superuser makes a function in it.
         out.push_back({n(lua_language_oid), t("lua"), n(10), b(true), b(false), n(0), n(0), n(0), null});
     }
@@ -2149,7 +2149,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 }
             }
             out.push_back({n(f.id), t(f.name), n(f.schema), n(role_oid(role_catalog(cat, cx.global.get()), f.owner)),
-                           n(f.language == "plpgsql" ? 13617 : f.language == "lua" ? lua_language_oid : 14), t(std::to_string(f.cost)), t(std::to_string(f.rows)),
+                           n(f.language == "plpgsql" ? plpgsql_language_oid : f.language == "lua" ? lua_language_oid : 14), t(std::to_string(f.cost)), t(std::to_string(f.rows)),
                            n(0), n(0), ch(f.procedure ? 'p' : 'f'), b(f.security_definer), b(f.leakproof), b(f.strict),
                            b(f.returns_set), ch(f.volatility), ch(f.parallel), n(nargs), n(ndefaults), n(f.result.oid),
                            t(argtypes), outs ? array(all) : null, outs ? t(modes + "}") : null,
