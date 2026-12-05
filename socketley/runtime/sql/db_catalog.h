@@ -416,6 +416,27 @@ struct extension_desc
     oid schema{public_namespace};
 };
 
+// A publication (pg_publication) with its tables (pg_publication_rel: columns, row filter) and schemas
+// (pg_publication_namespace), each with an OID of its own as Postgres gives them.
+struct publication_desc
+{
+    oid id{0};
+    std::string name, owner;
+    bool all_tables{false};
+    bool insert{true}, update{true}, remove{true}, truncate{true};
+    bool via_root{false};
+    char generated{'n'};                    // publish_generated_columns: 'n' none, 's' stored
+    struct table
+    {
+        oid id{0};
+        oid relation{0};
+        std::vector<int16_t> columns;       // empty: every column
+        std::optional<std::string> where;   // the row filter as Postgres prints it
+    };
+    std::vector<table> tables;
+    std::vector<std::pair<oid, oid>> schemas;   // (its OID, the schema's)
+};
+
 // The comments (COMMENT ON) and privileges (GRANT) of an object, for pg_description and the binder's checks.
 struct comment_desc
 {
@@ -511,6 +532,8 @@ public:
     const function_desc* function(oid id) const;
     const std::vector<extension_desc>& extensions() const { return m_extensions; }
     const extension_desc* extension(std::string_view name) const;
+    const std::vector<publication_desc>& publications() const { return m_publications; }
+    const publication_desc* publication(std::string_view name) const;
     // socketley_global's: the runtime's databases.
     const std::vector<database_desc>& databases() const { return m_databases; }
     const database_desc* database(std::string_view name) const;
@@ -525,6 +548,7 @@ private:
     std::vector<domain_desc> m_domains;
     std::vector<function_desc> m_functions;
     std::vector<extension_desc> m_extensions;
+    std::vector<publication_desc> m_publications;
     std::vector<comment_desc> m_comments;
     std::vector<privilege_desc> m_privileges;
     std::vector<role_desc> m_roles;
@@ -581,6 +605,8 @@ public:
     static void drop_function(oid id, std::vector<catalog_change>& out);
     static void put_extension(const extension_desc& d, std::vector<catalog_change>& out);
     static void drop_extension(oid id, std::vector<catalog_change>& out);
+    static void put_publication(const publication_desc& d, std::vector<catalog_change>& out);
+    static void drop_publication(oid id, std::vector<catalog_change>& out);
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);
     // A privilege row; one with no rights stays, as what makes an object's empty ACL differ from its default one.
     static void put_privilege(const privilege_desc& d, std::vector<catalog_change>& out);

@@ -5003,6 +5003,21 @@ private:
         // ICU collations are P3 (the plan's 6.3): refused as a feature, not as a syntax error.
         if (kw("collation"))
             fail(here(), "CREATE COLLATION is not supported yet", "0A000");
+        if (accept("publication"))
+        {
+            auto s = mk<publication_statement>(at0);
+            s->name = col_id();
+            if (accept("for"))
+            {
+                if (accept2("all", "tables"))
+                    s->all_tables = true;
+                else
+                    publication_objects(*s, true);
+            }
+            if (accept("with"))
+                s->options = reloptions();
+            return s;
+        }
         if (accept("extension"))
         {
             auto s = mk<create_extension_statement>(at0);
@@ -5023,6 +5038,91 @@ private:
             return s;
         }
         fail();
+    }
+
+    // TABLE [ONLY] t [*] [(cols)] [WHERE (e)] | TABLES IN SCHEMA s | CURRENT_SCHEMA, each after a comma taking the
+    // kind before it when it names none, as Postgres' pubobj_expr does.
+    void publication_objects(publication_statement& s, bool details)
+    {
+        bool schema = false;
+        do
+        {
+            if (accept("table"))
+                schema = false;
+            else if (accept("tables"))
+            {
+                expect("in");
+                expect("schema");
+                schema = true;
+            }
+            else if (s.objects.empty())
+                fail();
+            publication_object o;
+            o.schema = schema;
+            if (schema)
+            {
+                o.name.loc = here();
+                if (!accept("current_schema"))
+                    o.name.parts.push_back(col_id());
+            }
+            else
+            {
+                o.only = accept("only");
+                const bool paren = o.only && accept(tk::lparen);
+                o.name = qualified_name();
+                if (paren)
+                    expect(tk::rparen);
+                accept_op("*");
+                if (details && at(tk::lparen))
+                    o.columns = paren_names();
+                if (details && accept("where"))
+                    o.where = expr_in_parens();
+            }
+            s.objects.push_back(std::move(o));
+        } while (accept(tk::comma));
+    }
+
+    statement_ptr alter_publication(loc_t at0)
+    {
+        using A = publication_statement::act;
+        auto s = mk<publication_statement>(at0);
+        s->name = col_id();
+        if (accept("add"))
+        {
+            s->a = A::add;
+            publication_objects(*s, true);
+        }
+        else if (accept("drop"))
+        {
+            s->a = A::drop;
+            publication_objects(*s, false);
+        }
+        else if (accept("set"))
+        {
+            if (at(tk::lparen))
+            {
+                s->a = A::options;
+                s->options = reloptions();
+            }
+            else
+            {
+                s->a = A::set;
+                publication_objects(*s, true);
+            }
+        }
+        else if (accept2("owner", "to"))
+        {
+            s->a = A::owner;
+            s->owner = role_spec_();
+        }
+        else
+        {
+            expect("rename");
+            expect("to");
+            s->a = A::rename;
+            s->new_name = col_id();
+        }
+        return s;
     }
 
     statement_ptr alter_type(loc_t at0)
@@ -5596,6 +5696,8 @@ private:
             return alter_function(at0);
         else if (accept("domain"))
             return alter_domain(at0);
+        else if (accept("publication"))
+            return alter_publication(at0);
         else if (kw("policy"))
             return policy(at0, false);
         else if (accept("trigger"))
@@ -5700,7 +5802,7 @@ private:
         expect("drop");
         static constexpr std::string_view plain[] = {"table", "sequence", "view", "index", "schema", "type",
                                                      "domain", "extension", "collation", "database", "function",
-                                                     "procedure", "trigger", "policy"};
+                                                     "procedure", "trigger", "policy", "publication"};
         if (accept2("materialized", "view"))
             s->object = "materialized view";
         else if (accept2("foreign", "table"))

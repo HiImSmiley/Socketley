@@ -127,7 +127,7 @@ namespace
 enum class row_kind : uint8_t
 {
     schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
-    extension = 9, domain = 10, function = 11
+    extension = 9, domain = 10, function = 11, publication = 12
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -769,6 +769,14 @@ std::vector<const privilege_desc*> catalog_view::privileges(oid object) const
     return out;
 }
 
+const publication_desc* catalog_view::publication(std::string_view name) const
+{
+    for (const publication_desc& p : m_publications)
+        if (p.name == name)
+            return &p;
+    return nullptr;
+}
+
 const extension_desc* catalog_view::extension(std::string_view name) const
 {
     for (const extension_desc& x : m_extensions)
@@ -1193,6 +1201,41 @@ void catalog::drop_extension(oid id, std::vector<catalog_change>& out)
     out.push_back({key_of(row_kind::extension, id), std::nullopt});
 }
 
+void catalog::put_publication(const publication_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.s(d.name);
+    w.s(d.owner);
+    w.u((d.all_tables ? 1u : 0u) | (d.insert ? 2u : 0u) | (d.update ? 4u : 0u) | (d.remove ? 8u : 0u) |
+        (d.truncate ? 16u : 0u) | (d.via_root ? 32u : 0u));
+    w.u(static_cast<uint8_t>(d.generated));
+    w.u(d.tables.size());
+    for (const auto& t : d.tables)
+    {
+        w.u(t.id);
+        w.u(t.relation);
+        w.u(t.columns.size());
+        for (const int16_t c : t.columns)
+            w.u(static_cast<uint16_t>(c));
+        w.u(t.where ? 1 : 0);
+        if (t.where)
+            w.s(*t.where);
+    }
+    w.u(d.schemas.size());
+    for (const auto& [id, nsp] : d.schemas)
+    {
+        w.u(id);
+        w.u(nsp);
+    }
+    out.push_back({key_of(row_kind::publication, d.id), w.out});
+}
+
+void catalog::drop_publication(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::publication, id), std::nullopt});
+}
+
 void catalog::put_comment(const comment_desc& d, std::vector<catalog_change>& out)
 {
     // An empty comment is COMMENT ... IS NULL: the row goes.
@@ -1404,6 +1447,48 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         if (!r.ok)
             return false;
         v.m_functions.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::publication:
+    {
+        std::erase_if(v.m_publications, [&](const publication_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        publication_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.name = r.s();
+        d.owner = r.s();
+        const uint64_t f = r.u();
+        d.all_tables = f & 1;
+        d.insert = f & 2;
+        d.update = f & 4;
+        d.remove = f & 8;
+        d.truncate = f & 16;
+        d.via_root = f & 32;
+        d.generated = static_cast<char>(r.u());
+        d.tables.resize(r.count());
+        for (auto& t : d.tables)
+        {
+            t.id = static_cast<oid>(r.u());
+            t.relation = static_cast<oid>(r.u());
+            t.columns.resize(r.count());
+            for (int16_t& c : t.columns)
+                c = static_cast<int16_t>(r.u());
+            if (r.u())
+                t.where = r.s();
+        }
+        d.schemas.resize(r.count());
+        for (auto& [sid, nsp] : d.schemas)
+        {
+            sid = static_cast<oid>(r.u());
+            nsp = static_cast<oid>(r.u());
+        }
+        if (!r.ok)
+            return false;
+        v.m_publications.push_back(std::move(d));
         return true;
     }
     case row_kind::extension:

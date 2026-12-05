@@ -1455,6 +1455,25 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({n(x.id), t(x.name), n(role_oid(role_catalog(cat, cx.global.get()), x.owner)), n(x.schema),
                            b(true), t(x.version), null, null});
     }
+    else if (name == "pg_publication")
+    {
+        for (const publication_desc& x : cat.publications())
+            out.push_back({n(x.id), t(x.name), n(role_oid(role_catalog(cat, cx.global.get()), x.owner)), b(x.all_tables),
+                           b(x.insert), b(x.update), b(x.remove), b(x.truncate), b(x.via_root), ch(x.generated)});
+    }
+    else if (name == "pg_publication_rel")
+    {
+        for (const publication_desc& x : cat.publications())
+            for (const auto& r : x.tables)
+                out.push_back({n(r.id), n(x.id), n(r.relation), r.where ? t(*r.where) : null,
+                               r.columns.empty() ? null : array(r.columns)});
+    }
+    else if (name == "pg_publication_namespace")
+    {
+        for (const publication_desc& x : cat.publications())
+            for (const auto& [id, nsp] : x.schemas)
+                out.push_back({n(id), n(x.id), n(nsp)});
+    }
     else if (name == "pg_enum")
     {
         for (const enum_desc& e : cat.enums())

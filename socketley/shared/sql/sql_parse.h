@@ -456,6 +456,7 @@ enum class stmt_kind : uint8_t
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock,
     create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy, call,
+    publication,
 };
 
 struct statement
@@ -941,6 +942,28 @@ struct set_constraints_statement final : statement
     std::vector<qname> names;   // empty for ALL
     bool deferred{false};
     set_constraints_statement() : statement(stmt_kind::set_constraints) {}
+};
+
+// CREATE PUBLICATION and ALTER PUBLICATION (Postgres 18): FOR ALL TABLES, or tables with their columns and row
+// filters and schemas; WITH (publish = '...', publish_via_partition_root = ...).
+struct publication_object
+{
+    bool schema{false};                     // TABLES IN SCHEMA
+    qname name;                             // the table, or the schema (empty parts: CURRENT_SCHEMA)
+    bool only{false};
+    std::vector<std::string> columns;
+    expr_ptr where;
+};
+
+struct publication_statement final : statement
+{
+    enum class act : uint8_t { create, add, set, drop, options, owner, rename } a{act::create};
+    std::string name, new_name;
+    bool all_tables{false};
+    std::vector<publication_object> objects;
+    std::vector<option> options;
+    role_spec owner;
+    publication_statement() : statement(stmt_kind::publication) {}
 };
 
 struct create_extension_statement final : statement
