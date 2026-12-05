@@ -436,6 +436,39 @@ ins_rows() {   # ins_rows <port>: INSERT ... SELECT of some columns, then the co
 }
 ok "$(ins_rows "$P")" "$(ins_rows "$PGP")" "unread columns: INSERT ... SELECT of some columns"
 
+# Index scans, point reads and FOR UPDATE leave unread columns undecoded; filters and top-n over scans keep their rows.
+run "$P" -c "CREATE INDEX ga_b ON ga (b)" >/dev/null
+run "$PGP" -c "CREATE INDEX ga_b ON ga (b)" >/dev/null
+plan late_index "SELECT t FROM ga WHERE b BETWEEN -200 AND 200" 'Index Scan using ga_b'
+for q in "SELECT t FROM ga WHERE b BETWEEN -200 AND 200" "SELECT id, d FROM ga WHERE id = 4242" \
+         "SELECT d, t FROM ga WHERE id IN (5, 77, 1999, 20001)" "SELECT b, t FROM ga WHERE id BETWEEN 100 AND 140 FOR UPDATE" \
+         "SELECT a FROM ga WHERE b BETWEEN -300 AND 300 ORDER BY b FOR UPDATE" "SELECT * FROM ga WHERE b % 97 = 3" \
+         "SELECT id, t, ts FROM ga WHERE t LIKE 'k1_'" "SELECT * FROM ga WHERE id > 5" \
+         "SELECT id, c FROM ga WHERE d IS NULL OR f8 > 9.5" \
+         "SELECT * FROM ga x WHERE x.b > (SELECT avg(b) + 40000 FROM ga y WHERE y.a = x.a)" \
+         "SELECT x.id, (SELECT y.id FROM ga y WHERE y.a = x.a ORDER BY y.c DESC NULLS LAST LIMIT 1) FROM ga x WHERE x.id < 30"; do
+    same_rows "late decoding: ${q:0:60}" "$q"
+done
+for q in "SELECT * FROM ga ORDER BY b DESC NULLS LAST, id LIMIT 10" "SELECT * FROM ga ORDER BY c LIMIT 15" \
+         "SELECT * FROM ga ORDER BY c DESC NULLS LAST LIMIT 15" "SELECT * FROM ga ORDER BY f8 NULLS FIRST, id LIMIT 700" \
+         "SELECT id, t, d FROM ga ORDER BY t DESC, id LIMIT 40 OFFSET 25" \
+         "SELECT * FROM ga WHERE a > 0 ORDER BY ts DESC NULLS LAST, id LIMIT 12" \
+         "SELECT * FROM ga WHERE t LIKE 'k2%' ORDER BY d, id LIMIT 9"; do
+    same_order "top-n bound: ${q:0:60}" "$q"
+done
+newer_row() {   # newer_row <port>: FOR UPDATE waits for a change of a row it reads and gives the newer row
+    local port=$1 bg a
+    run "$port" -At -c "BEGIN" -c "UPDATE ga SET t = 'newer', b = b + 1 WHERE id = 50" -c "SELECT pg_sleep(1.5)" \
+        -c "COMMIT" >/dev/null &
+    bg=$!
+    sleep 0.5
+    a=$(run "$port" -At -c "SELECT id, b, t, d FROM ga WHERE id BETWEEN 48 AND 52 FOR UPDATE" | sort | md5sum | cut -c1-12)
+    wait "$bg"
+    run "$port" -At -c "UPDATE ga SET t = 'k50', b = b - 1 WHERE id = 50" >/dev/null
+    echo "$a"
+}
+ok "$(newer_row "$P")" "$(newer_row "$PGP")" "late decoding: FOR UPDATE takes the newer row's columns"
+
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

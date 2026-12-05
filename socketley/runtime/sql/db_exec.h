@@ -247,7 +247,7 @@ struct index_scan_node final : node
     key_range range;
     bool reverse{false};
     std::optional<program> filter;
-    std::vector<bool> unread;             // per given column: nothing reads it (MySQL's EXPLAIN asks what an index covers)
+    std::vector<bool> unread;             // per given column of the table row: as scan_node's, MySQL's EXPLAIN reads it too
     index_scan_node() : node(node_kind::index_scan) {}
 };
 

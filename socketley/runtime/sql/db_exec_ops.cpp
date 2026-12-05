@@ -424,6 +424,55 @@ bool read_entry(std::string_view row, std::string_view& table_key, std::string_v
 
 // ── scans ───────────────────────────────────────────────────────────────────
 
+// A scan's stored rows into its batch: one decoder for the columns read, the hidden row id from the key, a column
+// nothing reads left NULL undecoded.
+struct row_reader
+{
+    row_reader(const std::vector<type_ref>& table_columns, std::vector<uint16_t> columns, const std::vector<bool>& skip,
+               const missing_values* missing)
+    {
+        for (size_t i = 0; i < columns.size(); ++i)
+            if (columns[i] == hidden_row_id)
+                row_ids.push_back(static_cast<uint16_t>(i));
+            else if (i < skip.size() && skip[i])
+            {
+                columns[i] = UINT16_MAX - 1;
+                unread.push_back(static_cast<uint16_t>(i));
+            }
+        dec = row_decoder(table_columns, columns, missing);
+        targets.resize(columns.size());
+    }
+    // `out` emptied to the scan's columns, the unread ones NULL in every row.
+    void reshape(batch& out, const std::vector<type_ref>& types)
+    {
+        shape(out, types);
+        for (size_t i = 0; i < targets.size(); ++i)
+            targets[i] = decode_target{out.cols[i].values, out.cols[i].nulls};
+        for (const uint16_t c : unread)
+            std::fill(std::begin(out.cols[c].nulls), std::end(out.cols[c].nulls), ~uint64_t{0});
+    }
+    // The row under `key` as the batch's next row; false for bytes that are no row.
+    [[gnu::always_inline]] bool put(std::string_view row, std::string_view key, batch& out) const
+    {
+        if (!dec.decode(row, out.values, targets.data(), out.rows))
+            return false;
+        for (const uint16_t c : row_ids)
+        {
+            keys::reader rd(key);
+            int64_t id = 0;
+            rd.take_int(id);
+            out.cols[c].values[out.rows].i64 = id;
+            out.cols[c].set_null(out.rows, false);
+        }
+        ++out.rows;
+        return true;
+    }
+
+    std::vector<uint16_t> row_ids, unread;
+    row_decoder dec;
+    std::vector<decode_target> targets;
+};
+
 stream scan_op(const scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
@@ -481,12 +530,21 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 }
                 if (g == step::row)
                 {
-                    db_error err;
-                    if (!decode_into(n.table_columns, n.columns, row, *rc.lo, out, err, n.missing.get()))
+                    // A point read decodes only the columns read, as the range scan below.
+                    if (!dec.decode(row, out.values, targets.data(), out.rows))
                     {
-                        e.fail(err);
+                        e.fail(db_error{"XX001", "a stored row that does not decode"});
                         SQL_FAIL();
                     }
+                    for (const uint16_t c : row_ids)
+                    {
+                        keys::reader rd(*rc.lo);
+                        int64_t id = 0;
+                        rd.take_int(id);
+                        out.cols[c].values[out.rows].i64 = id;
+                        out.cols[c].set_null(out.rows, false);
+                    }
+                    ++out.rows;
                 }
             }
             else
@@ -577,10 +635,11 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
     std::vector<uint16_t> all(n.index_columns.size());
     std::iota(all.begin(), all.end(), uint16_t{0});
     std::vector<range_check> probes;
+    row_reader rr(n.table_columns, n.index_only ? std::vector<uint16_t>{} : n.columns, n.unread, n.missing.get());
     for (;;)
     {
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
-        shape(out, n.out);
+        rr.reshape(out, n.out);
         for (size_t pi = 0; pi < probes.size(); ++pi)
         {
             const range_check& rc = probes[n.reverse ? probes.size() - 1 - pi : pi];
@@ -644,9 +703,9 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                     }
                     if (g == step::end)
                         continue;
-                    if (!decode_into(n.table_columns, n.columns, trow, tkey, out, err, n.missing.get()))
+                    if (!rr.put(trow, tkey, out))
                     {
-                        e.fail(err);
+                        e.fail(db_error{"XX001", "a stored row that does not decode"});
                         SQL_FAIL();
                     }
                 }
@@ -656,7 +715,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                         SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                     if (out.rows)
                         co_yield &out;
-                    shape(out, n.out);
+                    rr.reshape(out, n.out);
                     co_await checkpoint_awaiter{e};
                 }
             }

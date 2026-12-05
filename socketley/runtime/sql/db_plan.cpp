@@ -851,6 +851,11 @@ public:
     };
     // Each scan of the plan its columns nothing read marked, to stay NULL undecoded.
     void mark_unread(plan& p) const;
+    // Only a SELECT's level has no program-less reader of a column but FOR UPDATE's keys, which it notes itself.
+    bool reads_noted(const query& q) const
+    {
+        return q.cmd == query::command::select && !m_reads.levels.empty() && m_reads.levels.back() == &q;
+    }
 
     // A query into a node whose output is its non-junk targets in order.
     // `extra`: conditions from the level above, already in this query's terms.
@@ -995,7 +1000,7 @@ private:
     std::vector<bound::expr_ptr> m_kept;                       // an earlier INSERT's defaults, alive with its plan
     int m_rowid_rte{-1};                                       // the change's target without a primary key
     column_reads m_reads;
-    // A scan of a SELECT without FOR UPDATE: its query level and range entry, the key of its columns' reads.
+    // A scan of a SELECT: its query level and range entry, the key of its columns' reads.
     std::map<const node*, std::pair<const void*, uint16_t>> m_scan_levels;
     // An index scan's entry: the table's attno of each of its columns, 0 for an expression or the row id; the first
     // `second` are the index's own, the rest the primary key's.
@@ -2413,8 +2418,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->filter = std::move(filter);
         s->label = keyed && pk ? " using " + pk->name + on : on;
         filter_detail(*s, "Index Cond", key_conds, q);
-        // Only there no program-less reader (FOR UPDATE's keys, a change's row) takes a column by its place.
-        if (q.cmd == query::command::select && q.locks.empty() && !m_reads.levels.empty() && m_reads.levels.back() == &q)
+        if (reads_noted(q))
             m_scan_levels[s.get()] = {&q, rte};
         out.reverse = &s->reverse;
         out.n = std::move(s);
@@ -2439,9 +2443,11 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->filter = std::move(filter);
         s->label = " using " + best->idx->name + on;
         filter_detail(*s, "Index Cond", key_conds, q);
-        if (q.cmd == query::command::select && q.locks.empty() && !m_reads.levels.empty() && m_reads.levels.back() == &q)
-        {
+        if (reads_noted(q))
             m_scan_levels[s.get()] = {&q, rte};
+        // FOR UPDATE locks the stored row, so only a plain SELECT may read the entry alone.
+        if (reads_noted(q) && q.locks.empty())
+        {
             auto& [at, own] = m_entry_attnos[s.get()];
             own = best->key.size();
             for (const int16_t a : best->key)
@@ -3521,6 +3527,7 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
             tg.tree = r.tree;
             for (const int16_t a : pk->columns)
             {
+                m_reads.note(0, l.rte, static_cast<uint16_t>(a));
                 tg.key_columns.push_back(cur.l.cols.at({l.rte, static_cast<uint16_t>(a)}));
                 tg.key_types.push_back(r.columns[static_cast<size_t>(a - 1)].type);
             }
@@ -3617,17 +3624,17 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
 void planner::mark_unread(plan& p) const
 {
     const auto mark = [&](const node& n, const std::vector<uint16_t>& columns, std::vector<bool>& unread) {
-        if (const auto it = m_scan_levels.find(&n); it != m_scan_levels.end())
+        const auto it = m_scan_levels.find(&n);
+        if (it == m_scan_levels.end())
+            return;
+        const auto [level, rte] = it->second;
+        unread.assign(columns.size(), false);
+        for (size_t i = 0; i < columns.size(); ++i)
         {
-            const auto [level, rte] = it->second;
-            unread.assign(columns.size(), false);
-            for (size_t i = 0; i < columns.size(); ++i)
-            {
-                if (columns[i] == hidden_row_id)
-                    continue;
-                const auto attno = static_cast<uint16_t>(columns[i] + 1);
-                unread[i] = !m_reads.read.count({level, rte, attno}) && !m_reads.read_outer.count({rte, attno});
-            }
+            if (columns[i] == hidden_row_id)
+                continue;
+            const auto attno = static_cast<uint16_t>(columns[i] + 1);
+            unread[i] = !m_reads.read.count({level, rte, attno}) && !m_reads.read_outer.count({rte, attno});
         }
     };
     // What reads only columns the entry holds reads the entry alone, as Postgres' Index Only Scan.
