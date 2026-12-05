@@ -376,6 +376,14 @@ spill_rows() {   # spill_rows <port>: a GROUP BY of 20000 groups under a work_me
         sort | md5sum | cut -c1-12
 }
 ok "$(spill_rows "$P")" "$(spill_rows "$PGP")" "hash aggregate past work_mem: its groups are Postgres'"
+same_rows "DISTINCT on the group table" "SELECT a, count(DISTINCT b), count(DISTINCT t), sum(DISTINCT c),
+  string_agg(DISTINCT t, ',' ORDER BY t), count(DISTINCT d) FROM ga GROUP BY a"
+same_rows "DISTINCT of one group" "SELECT count(DISTINCT b), count(DISTINCT t), count(DISTINCT f8) FROM ga"
+spill_held() {   # spill_held <port>: numeric and text states, ORDER BY and DISTINCT through a pass that spills
+    run "$1" -At -c "SET work_mem = '64kB'" -c "SELECT id % 7000, avg(c), sum(c), string_agg(t, ',' ORDER BY t, id),
+        count(DISTINCT b % 10), max(t) FROM ga GROUP BY 1" | sort | md5sum | cut -c1-12
+}
+ok "$(spill_held "$P")" "$(spill_held "$PGP")" "hash aggregate past work_mem: numeric, text, ORDER BY and DISTINCT states"
 for q in "SELECT x.t, count(*), sum(y.b) FROM ga x JOIN ga y ON x.t = y.t WHERE x.id < 500 GROUP BY 1" \
          "SELECT x.id, y.id FROM ga x JOIN ga y ON x.a = y.a AND x.d = y.d WHERE x.id < 300" \
          "SELECT x.id, y.id, y.c FROM ga x LEFT JOIN ga y ON x.b = y.c AND y.id < 3000 WHERE x.id < 400" \

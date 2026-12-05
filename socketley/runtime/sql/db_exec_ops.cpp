@@ -1844,134 +1844,6 @@ stream unique_op(const unique_node& n, env& e, const row_ref* outer)
 // ── aggregates ──────────────────────────────────────────────────────────────
 
 // One aggregate's state, its bytes and numeric owned by the group.
-struct agg_state
-{
-    datum v{};
-    bool null{true};
-    std::string bytes;
-    numeric num;
-    // DISTINCT's arguments already stepped, and ORDER BY's arguments stepped at the end: made for a call that has
-    // either, so a plain aggregate's state stays small.
-    struct extra
-    {
-        std::unordered_set<std::string> seen;
-        row_buffer ordered;
-    };
-    std::unique_ptr<extra> more;
-    extra& kept()
-    {
-        if (!more)
-            more = std::make_unique<extra>();
-        return *more;
-    }
-};
-
-struct group
-{
-    std::vector<datum> keys;
-    std::vector<bool> key_nulls;
-    std::vector<agg_state> aggs;
-};
-
-void keep_state(const type_ref& t, agg_state& s, const datum& v, bool null)
-{
-    s.null = null;
-    if (null)
-        return;
-    // count's, sum's and avg's usual states are held in the datum itself: no look at the type per row.
-    if (t.oid == types::int8 || t.oid == types::int4 || t.oid == types::float8 || t.oid == types::bool_)
-    {
-        s.v = v;
-        return;
-    }
-    const type_info* i = type_of(t.oid);
-    const phys rep = i ? i->rep : phys::bytes;
-    if (rep == phys::bytes)
-    {
-        // A step that appended in place (agg_target) left the state where it is.
-        if (v.s.p != s.bytes.data() || v.s.n != s.bytes.size())
-            s.bytes.assign(v.s.p, v.s.n);
-        s.v.s = bytes_view{s.bytes.data(), static_cast<uint32_t>(s.bytes.size())};
-    }
-    else if (rep == phys::numeric)
-    {
-        s.num = *v.num;
-        s.v.num = &s.num;
-    }
-    else
-        s.v = v;
-}
-
-bool step_agg(const agg_call& c, agg_state& s, std::span<const datum> args, std::span<const bool> nulls,
-              std::span<const type_oid> types, eval_context& cx, db_error& err)
-{
-    const agg_info* ai = c.func->agg;
-    if (c.func->strict && std::any_of(nulls.begin(), nulls.end(), [](bool b) { return b; }))
-        return true;
-    if (!ai || !ai->step)
-    {
-        err = db_error{"0A000", "aggregate " + std::string(c.func->name) + " is not supported here"};
-        return false;
-    }
-    socketley::small_vector<datum, 8> av{s.v};
-    av.insert(av.end(), args.begin(), args.end());
-    socketley::small_vector<bool, 8> nb{s.null};
-    nb.insert(nb.end(), nulls.begin(), nulls.end());
-    datum out{};
-    bool out_null = false;
-    cx.types = types;
-    cx.agg_state = &s.bytes;
-    const bool ok = ai->step(cx, std::span<const datum>(av.data(), av.size()), std::span<const bool>(nb.data(), nb.size()),
-                             out, out_null, err);
-    cx.agg_state = nullptr;
-    if (!ok)
-        return false;
-    keep_state(ai->state, s, out, out_null);
-    return true;
-}
-
-void init_state(const agg_call& c, agg_state& s)
-{
-    const agg_info* ai = c.func->agg;
-    s = agg_state{};
-    if (ai && !ai->init_null)
-    {
-        s.null = false;
-        // Every byte: datum{} zeroes only the union's first member, a bool, and count reads its state as i64.
-        std::memset(&s.v, 0, sizeof s.v);
-    }
-}
-
-bool final_agg(const agg_call& c, agg_state& s, eval_context& cx, std::span<const type_oid> types, datum& out,
-               bool& null, db_error& err)
-{
-    const agg_info* ai = c.func->agg;
-    if (s.null)
-        return null = true, true;
-    if (!ai->final)
-    {
-        out = s.v;
-        null = false;
-        return true;
-    }
-    const bool nb[1] = {false};
-    cx.types = types;
-    null = false;
-    return ai->final(cx, std::span<const datum>(&s.v, 1), std::span<const bool>(nb, 1), out, null, err);
-}
-
-// One row's input to the aggregates: its group key and each call's arguments, evaluated, and whether the call's
-// FILTER left the row out.
-struct agg_input
-{
-    std::vector<datum> keys;
-    std::vector<bool> key_nulls;
-    std::vector<std::vector<datum>> args;   // each call's arguments, then its ORDER BY keys
-    std::vector<std::vector<bool>> arg_nulls;
-    std::vector<bool> skip;
-};
-
-// The groups of one pass over the input (the child's rows, or a spilled partition's).
 // The groups of a pass by their key: an open-addressing table of hash tags and group numbers.  A key of integer kinds
 // only (at most two) is compared as its values, any other as its encoding, which is GROUP BY's equality.
 class group_index
@@ -2093,6 +1965,151 @@ private:
     std::vector<std::string_view> m_bkeys;
 };
 
+struct agg_state
+{
+    datum v{};
+    bool null{true};
+    // Where a state of bytes or a numeric keeps its value, made for such a state only: an integer state stays small.
+    struct held_value
+    {
+        std::string bytes;
+        numeric num;
+    };
+    std::unique_ptr<held_value> held;
+    held_value& hold()
+    {
+        if (!held)
+            held = std::make_unique<held_value>();
+        return *held;
+    }
+    // DISTINCT's arguments already stepped, and ORDER BY's arguments stepped at the end: made for a call that has
+    // either, so a plain aggregate's state stays small.
+    struct extra
+    {
+        group_index seen;   // DISTINCT's argument lists so far, set up at the first
+        bool seen_ready{false};
+        std::vector<type_ref> seen_types;
+        arena seen_bytes;
+        std::string buf;
+        row_buffer ordered;
+    };
+    std::unique_ptr<extra> more;
+    extra& kept()
+    {
+        if (!more)
+            more = std::make_unique<extra>();
+        return *more;
+    }
+};
+
+struct group
+{
+    std::vector<datum> keys;
+    std::vector<bool> key_nulls;
+    std::vector<agg_state> aggs;
+};
+
+void keep_state(const type_ref& t, agg_state& s, const datum& v, bool null)
+{
+    s.null = null;
+    if (null)
+        return;
+    // count's, sum's and avg's usual states are held in the datum itself: no look at the type per row.
+    if (t.oid == types::int8 || t.oid == types::int4 || t.oid == types::float8 || t.oid == types::bool_)
+    {
+        s.v = v;
+        return;
+    }
+    const type_info* i = type_of(t.oid);
+    const phys rep = i ? i->rep : phys::bytes;
+    if (rep == phys::bytes)
+    {
+        // A step that appended in place (agg_target) left the state where it is.
+        std::string& b = s.hold().bytes;
+        if (v.s.p != b.data() || v.s.n != b.size())
+            b.assign(v.s.p, v.s.n);
+        s.v.s = bytes_view{b.data(), static_cast<uint32_t>(b.size())};
+    }
+    else if (rep == phys::numeric)
+    {
+        numeric& num = s.hold().num;
+        num = *v.num;
+        s.v.num = &num;
+    }
+    else
+        s.v = v;
+}
+
+bool step_agg(const agg_call& c, agg_state& s, std::span<const datum> args, std::span<const bool> nulls,
+              std::span<const type_oid> types, eval_context& cx, db_error& err)
+{
+    const agg_info* ai = c.func->agg;
+    if (c.func->strict && std::any_of(nulls.begin(), nulls.end(), [](bool b) { return b; }))
+        return true;
+    if (!ai || !ai->step)
+    {
+        err = db_error{"0A000", "aggregate " + std::string(c.func->name) + " is not supported here"};
+        return false;
+    }
+    socketley::small_vector<datum, 8> av{s.v};
+    av.insert(av.end(), args.begin(), args.end());
+    socketley::small_vector<bool, 8> nb{s.null};
+    nb.insert(nb.end(), nulls.begin(), nulls.end());
+    datum out{};
+    bool out_null = false;
+    cx.types = types;
+    cx.agg_state = s.held ? &s.held->bytes : nullptr;
+    const bool ok = ai->step(cx, std::span<const datum>(av.data(), av.size()), std::span<const bool>(nb.data(), nb.size()),
+                             out, out_null, err);
+    cx.agg_state = nullptr;
+    if (!ok)
+        return false;
+    keep_state(ai->state, s, out, out_null);
+    return true;
+}
+
+void init_state(const agg_call& c, agg_state& s)
+{
+    const agg_info* ai = c.func->agg;
+    s = agg_state{};
+    if (ai && !ai->init_null)
+    {
+        s.null = false;
+        // Every byte: datum{} zeroes only the union's first member, a bool, and count reads its state as i64.
+        std::memset(&s.v, 0, sizeof s.v);
+    }
+}
+
+bool final_agg(const agg_call& c, agg_state& s, eval_context& cx, std::span<const type_oid> types, datum& out,
+               bool& null, db_error& err)
+{
+    const agg_info* ai = c.func->agg;
+    if (s.null)
+        return null = true, true;
+    if (!ai->final)
+    {
+        out = s.v;
+        null = false;
+        return true;
+    }
+    const bool nb[1] = {false};
+    cx.types = types;
+    null = false;
+    return ai->final(cx, std::span<const datum>(&s.v, 1), std::span<const bool>(nb, 1), out, null, err);
+}
+
+// One row's input to the aggregates: its group key and each call's arguments, evaluated, and whether the call's
+// FILTER left the row out.
+struct agg_input
+{
+    std::vector<datum> keys;
+    std::vector<bool> key_nulls;
+    std::vector<std::vector<datum>> args;   // each call's arguments, then its ORDER BY keys
+    std::vector<std::vector<bool>> arg_nulls;
+    std::vector<bool> skip;
+};
+
+// The groups of one pass over the input (the child's rows, or a spilled partition's).
 struct agg_pass
 {
     std::deque<group> groups;
@@ -2108,15 +2125,40 @@ bool feed(const agg_call& c, agg_state& s, const std::vector<datum>& av, const s
 {
     if (c.distinct)
     {
-        std::vector<type_ref> at;
-        for (const program& p : c.args)
-            at.push_back(p.type);
-        const std::vector<datum> a0(av.begin(), av.begin() + static_cast<ptrdiff_t>(c.args.size()));
-        const std::vector<bool> n0(an.begin(), an.begin() + static_cast<ptrdiff_t>(c.args.size()));
-        std::string k = encode_values(at, a0, n0);
-        state_bytes += k.size() + 32;
-        if (!s.kept().seen.insert(std::move(k)).second)
-            return true;
+        // The argument list's equality is the key encoding's, as GROUP BY's.
+        agg_state::extra& x = s.kept();
+        if (!x.seen_ready)
+        {
+            for (const program& p : c.args)
+                x.seen_types.push_back(p.type);
+            x.seen.setup(x.seen_types);
+            x.seen_ready = true;
+        }
+        if (x.seen.ints())
+        {
+            group_index::ikey k;
+            for (size_t j = 0; j < c.args.size(); ++j)
+            {
+                if (an[j])
+                    k.nulls |= 1u << j;
+                else
+                    k.w[j] = x.seen.word(j, av[j]);
+            }
+            const uint64_t h = x.seen.hash(k);
+            if (x.seen.find(h, k) != group_index::none)
+                return true;
+            x.seen.add(h, k);
+            state_bytes += sizeof(k) + 16;
+        }
+        else
+        {
+            encode_values_to(x.seen_types, std::span<const datum>(av.data(), c.args.size()), an, x.buf);
+            const uint64_t h = group_index::hash(x.buf);
+            if (x.seen.find(h, x.buf) != group_index::none)
+                return true;
+            x.seen.add(h, x.seen_bytes.copy(x.buf).view());
+            state_bytes += x.buf.size() + 32;
+        }
     }
     if (!c.order.empty())
     {
@@ -2140,11 +2182,12 @@ bool feed(const agg_call& c, agg_state& s, const std::vector<datum>& av, const s
     socketley::small_vector<bool, 8> nb(an.size());
     for (size_t j = 0; j < an.size(); ++j)
         nb[j] = an[j];
-    const size_t before = s.bytes.size();
+    const bool had = s.held != nullptr;
+    const size_t before = had ? s.held->bytes.size() : 0;
     if (!step_agg(c, s, av, std::span<const bool>(nb.data(), nb.size()), types, cx, err))
         return false;
-    if (s.bytes.size() > before)
-        state_bytes += s.bytes.size() - before;
+    if (s.held)
+        state_bytes += (had ? 0 : sizeof(agg_state::held_value)) + (s.held->bytes.size() > before ? s.held->bytes.size() - before : 0);
     return true;
 }
 
@@ -2339,6 +2382,9 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                     p.index.add(kh, p.key_arena.copy(key_buf).view());
             };
             agg_state* states[batch_rows];   // each row's calls' states, by the batch path
+            std::vector<datum> spill_vals(spill_types.size());   // a spilled row's values, kept from row to row
+            const std::unique_ptr<bool[]> spill_nulls(new bool[spill_types.size() + 1]);
+            std::string spill_row;
             std::vector<datum> call_args;       // a call's arguments for its step function, kept from row to row
             std::vector<bool> call_nulls;
             // A set without keys is a group even over no rows, made in the first pass alone.
@@ -2625,33 +2671,31 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                             gi = found;
                         else if (spilling)
                         {
-                            // A row of a group not in memory: its partition, by the key's hash at this depth.
-                            if (p.index.ints())
-                                encode_values_to(ktypes, in_row.keys, in_row.key_nulls, key_buf);
-                            const std::string& key = key_buf;
-                            const size_t part = std::hash<std::string>{}(key + static_cast<char>('A' + depth)) % agg_partitions;
+                            // A row of a group not in memory: its partition, by the key's hash mixed anew at each depth.
+                            const size_t part =
+                                nh_detail::fmix(kh ^ (0x9E3779B97F4A7C15ull * static_cast<uint64_t>(depth + 1))) % agg_partitions;
                             agg_partition& pt = parts[part];
-                            std::vector<datum> vals = in_row.keys;
-                            std::vector<bool> nulls = in_row.key_nulls;
+                            size_t at = 0;
+                            const auto put = [&](const datum& v, bool null) {
+                                spill_vals[at] = v;
+                                spill_nulls[at++] = null;
+                            };
+                            for (size_t k = 0; k < nkeys; ++k)
+                                put(in_row.keys[k], in_row.key_nulls[k]);
                             for (size_t a = 0; a < n.aggs.size(); ++a)
-                            {
-                                vals.insert(vals.end(), in_row.args[a].begin(), in_row.args[a].end());
-                                nulls.insert(nulls.end(), in_row.arg_nulls[a].begin(), in_row.arg_nulls[a].end());
-                            }
+                                for (size_t j = 0; j < in_row.args[a].size(); ++j)
+                                    put(in_row.args[a][j], in_row.arg_nulls[a][j]);
                             for (size_t a = 0; a < n.aggs.size(); ++a)
                             {
                                 datum b{};
                                 b.b = in_row.skip[a];
-                                vals.push_back(b);
-                                nulls.push_back(false);
+                                put(b, false);
                             }
-                            const std::unique_ptr<bool[]> nb(new bool[nulls.size() + 1]);
-                            for (size_t k = 0; k < nulls.size(); ++k)
-                                nb[k] = nulls[k];
-                            std::string row;
-                            encode_row(spill_types, vals, std::span<const bool>(nb.get(), nulls.size()), row);
-                            put_varint(pt.chunk, row.size());
-                            pt.chunk += row;
+                            spill_row.clear();
+                            encode_row(spill_types, std::span<const datum>(spill_vals.data(), at),
+                                       std::span<const bool>(spill_nulls.get(), at), spill_row);
+                            put_varint(pt.chunk, spill_row.size());
+                            pt.chunk += spill_row;
                             if (pt.chunk.size() >= (1u << 20))
                             {
                                 if (!pt.file)
