@@ -2652,6 +2652,32 @@ row_decoder::row_decoder(std::span<const type_ref> types, std::span<const uint16
             if (missing && want[w] < missing->has.size() && missing->has[want[w]])
                 m_added.emplace_back(want[w], static_cast<uint16_t>(w));
         }
+    m_all_fixed = last <= 64;
+    uint32_t offset = 0;
+    for (size_t i = 0; i < last && m_all_fixed; ++i)
+    {
+        uint16_t width = 0;
+        switch (m_fields[i].rep)
+        {
+        case phys::boolean: width = 1; break;
+        case phys::int16: width = 2; break;
+        case phys::int32:
+        case phys::float32: width = 4; break;
+        case phys::int64:
+        case phys::float64: width = 8; break;
+        case phys::interval:
+        case phys::uuid: width = 16; break;
+        case phys::numeric:
+        case phys::bytes: m_all_fixed = false; continue;
+        }
+        if (m_fields[i].out >= 0)
+            m_fixed.push_back(fixed_out{static_cast<uint16_t>(m_fields[i].out),
+                                        m_fields[i].rep == phys::boolean ? uint16_t{0} : width, offset});
+        offset += width;
+    }
+    m_fixed_width = offset;
+    m_null_mask = last == 64 ? ~uint64_t{0} : (uint64_t{1} << last) - 1;
+    m_bits_bytes = static_cast<uint8_t>((last + 7) / 8);
 }
 
 bool row_decoder::decode(std::string_view row, arena& a, const decode_target* targets, uint16_t r) const
@@ -2662,8 +2688,36 @@ bool row_decoder::decode(std::string_view row, arena& a, const decode_target* ta
         return false;
     const size_t bits_at = at;
     at += (n + 7) / 8;
+    if (m_fields.empty())
+        return true;
     const uint64_t bit = uint64_t{1} << (r & 63);
     const size_t word = r >> 6;
+    if (m_all_fixed && n >= m_fields.size() && m_fixed_width <= row.size() - at)
+    {
+        // A byte loop, not memcpy: a length known only at run time is a call per row.
+        uint64_t bits = 0;
+        for (uint8_t k = 0; k < m_bits_bytes; ++k)
+            bits |= uint64_t{static_cast<uint8_t>(row[bits_at + k])} << (8 * k);
+        if (!(bits & m_null_mask))
+        {
+            const char* const base = row.data() + at;
+            for (const fixed_out& f : m_fixed)
+            {
+                const decode_target& t = targets[f.out];
+                datum& d = t.values[r];
+                switch (f.width)
+                {
+                case 0: d.b = base[f.offset] != 0; break;
+                case 2: std::memcpy(&d.i16, base + f.offset, 2); break;
+                case 4: std::memcpy(&d.i32, base + f.offset, 4); break;
+                case 8: std::memcpy(&d.i64, base + f.offset, 8); break;
+                default: std::memcpy(static_cast<void*>(&d), base + f.offset, 16); break;   // interval, uuid
+                }
+                t.nulls[word] &= ~bit;
+            }
+            return true;
+        }
+    }
     for (const uint16_t w : m_outs)
         targets[w].nulls[word] |= bit;
     const size_t stop = std::min<size_t>(n, m_fields.size());

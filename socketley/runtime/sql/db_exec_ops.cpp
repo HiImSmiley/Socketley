@@ -2197,6 +2197,11 @@ struct agg_pass
     group_index index;
     arena key_arena;
     size_t state_bytes{0};
+    // One integer key's groups by the key's distance from `dense_lo`, for keys within dense_n of the first one; its
+    // fixed 64 KB stay outside work_mem, as Postgres' bucket array does.
+    static constexpr uint64_t dense_n = 16384;
+    std::vector<uint32_t> dense;
+    uint64_t dense_lo{0};
     size_t bytes(size_t per_group) const { return key_arena.bytes() + state_bytes + groups.size() * per_group; }
 };
 
@@ -2521,6 +2526,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                     {
                         // The batch's rest at once, per grouping set: each row's group, then every call stepped over the rows.
                         uint16_t stop = r;
+                        const bool one_int_key = n.grouping_sets.empty() && nkeys == 1 && p.index.ints();
                         for (size_t set = 0; set < std::max<size_t>(1, n.grouping_sets.size()); ++set)
                         {
                             stop = r;
@@ -2528,7 +2534,21 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                             {
                                 const uint16_t i = stop++;
                                 uint32_t g = 0;
-                                if (nkeys)
+                                bool dense_key = false, hit = false;
+                                uint64_t kw = 0;
+                                if (one_int_key)
+                                {
+                                    const column& c = kev[0].regs[n.keys[0].result];
+                                    if (!c.null(i))
+                                    {
+                                        dense_key = true;
+                                        kw = p.index.word(0, c.values[i]);
+                                        const uint64_t d = kw - p.dense_lo;
+                                        if (d < agg_pass::dense_n && !p.dense.empty() && p.dense[d] != group_index::none)
+                                            g = p.dense[d], hit = true;
+                                    }
+                                }
+                                if (nkeys && !hit)
                                 {
                                     std::vector<datum>& rk = n.grouping_sets.empty() ? in_row.keys : row_keys;
                                     std::vector<bool>& rn = n.grouping_sets.empty() ? in_row.key_nulls : row_nulls;
@@ -2555,6 +2575,16 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                         if (depth < 4 && e.opt.work_mem && p.bytes(per_group) > hash_mem(e.opt))
                                             spilling = true;
                                     }
+                                    if (dense_key)
+                                    {
+                                        if (p.dense.empty())
+                                        {
+                                            p.dense_lo = kw & ~(agg_pass::dense_n - 1);
+                                            p.dense.assign(agg_pass::dense_n, group_index::none);
+                                        }
+                                        if (kw - p.dense_lo < agg_pass::dense_n)
+                                            p.dense[kw - p.dense_lo] = g;
+                                    }
                                 }
                                 states[i] = p.groups[g].aggs.data();
                                 // A grouping set's batch runs whole, past the bound by at most a batch of groups per set.
@@ -2571,6 +2601,13 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                 switch (fast)
                                 {
                                 case agg_fast::count_star:
+                                    // Without keys every row has the one group: the batch counts at once.
+                                    if (nkeys == 0 && n.grouping_sets.empty() && !f)
+                                    {
+                                        if (stop > r)
+                                            states[r][a].v.i64 += stop - r;
+                                        break;
+                                    }
                                     for (uint16_t i = r; i < stop; ++i)
                                         if (!skip(i))
                                             ++states[i][a].v.i64;
@@ -2806,6 +2843,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                     SQL_FAIL();
                                 p.groups.clear();
                                 p.index.clear();
+                                p.dense.clear();
                                 p.key_arena.clear();
                                 p.state_bytes = 0;
                                 if (out.rows == batch_rows)

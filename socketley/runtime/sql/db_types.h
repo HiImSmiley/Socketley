@@ -357,6 +357,18 @@ private:
     std::vector<uint16_t> m_outs;     // every target this decoder writes
     std::vector<std::pair<uint16_t, uint16_t>> m_added;   // (table column, target) read from `missing` when absent
     const missing_values* m_missing{nullptr};
+    // Every field up to the last one read has a fixed width: a row with no NULL among them has each at its offset.
+    struct fixed_out
+    {
+        uint16_t out;
+        uint16_t width;   // 0: a boolean's one byte
+        uint32_t offset;
+    };
+    std::vector<fixed_out> m_fixed;
+    bool m_all_fixed{false};
+    uint64_t m_null_mask{0};   // the bitmap's bits of the fields up to the last one read
+    uint32_t m_fixed_width{0};
+    uint8_t m_bits_bytes{0};   // the bitmap's bytes that cover m_null_mask
 };
 // A key's columns as db_keys writes them, for a primary key or an index entry.
 void encode_key(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
