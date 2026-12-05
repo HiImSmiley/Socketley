@@ -100,6 +100,29 @@ void index_entry(const target_table::index& ix, std::span<const type_ref> table_
     entry += values;
 }
 
+void gin_entries(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
+                 std::span<const bool> nulls, std::string_view table_key, std::vector<std::string>& keys,
+                 std::string& entry)
+{
+    keys.clear();
+    for (size_t k = 0; k < ix.columns.size() && k < ix.gin.size(); ++k)
+        if (const uint16_t c = ix.columns[k]; !nulls[c])
+            gin::value_items(ix.gin[k], static_cast<uint8_t>(k), table_types[c].oid, row[c], keys);
+    std::sort(keys.begin(), keys.end());
+    keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
+    for (std::string& k : keys)
+        k.append(table_key);
+    entry.clear();
+    uint64_t n = table_key.size();
+    while (n >= 0x80)
+    {
+        entry += static_cast<char>((n & 0x7f) | 0x80);
+        n >>= 7;
+    }
+    entry += static_cast<char>(n);
+    entry.append(table_key);
+}
+
 }   // namespace socketley::sql::db
 
 namespace socketley::sql::db::exec
@@ -1167,6 +1190,34 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
     for (size_t x = 0; x < t.indexes.size(); ++x)
     {
         const auto& ix = t.indexes[x];
+        if (!ix.gin.empty())
+        {
+            // The keys the row loses and those it gains; both lists come sorted.
+            std::vector<std::string> ok, nk;
+            std::string entry;
+            if (old && old_takes[x])
+                gin_entries(ix, slot_types, os->v, nulls_of(*os, on_), old->key, ok, entry);
+            if (nw && new_takes[x])
+                gin_entries(ix, slot_types, ns->v, nulls_of(*ns, nn_), nw->key, nk, entry);
+            size_t i = 0, j = 0;
+            while (i < ok.size() || j < nk.size())
+            {
+                const int c = i == ok.size() ? 1 : j == nk.size() ? -1 : ok[i].compare(nk[j]);
+                db_error err;
+                if (c < 0)
+                    err = e.t->erase(ix.tree, ok[i++]);
+                else if (c > 0)
+                    err = e.t->put(ix.tree, nk[j++], entry);
+                else
+                    ++i, ++j;
+                if (err)
+                {
+                    e.fail(err);
+                    co_return false;
+                }
+            }
+            continue;
+        }
         std::string ok, oe, nk, ne;
         if (old && old_takes[x])
             index_entry(ix, slot_types, os->v, nulls_of(*os, on_), t.key, old->key, ok, oe);
@@ -1195,7 +1246,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
 
 bool stored_entry(const target_table& t, size_t x, std::string_view table_key, std::string_view row, eval_context cx,
                   std::shared_ptr<txn> tx, bool& takes, bool& unique, std::string& prefix, std::string& key,
-                  std::string& entry, db_error& err)
+                  std::string& entry, db_error& err, std::vector<std::string>* gin_keys)
 {
     table_row r;
     if (!decode_all(t, row, r))
@@ -1229,6 +1280,13 @@ bool stored_entry(const target_table& t, size_t x, std::string_view table_key, s
         t.exprs.empty() ? std::span<const type_ref>(t.columns) : std::span<const type_ref>(t.slot_types);
     std::unique_ptr<bool[]> nb;
     const std::span<const bool> nulls = nulls_of(*rs, nb);
+    if (!ix.gin.empty())
+    {
+        unique = false;
+        if (gin_keys)
+            gin_entries(ix, types, rs->v, nulls, table_key, *gin_keys, entry);
+        return true;
+    }
     unique = unique_applies(ix, *rs);
     prefix = unique_prefix(ix, types, rs->v, nulls);
     index_entry(ix, types, rs->v, nulls, t.key, table_key, key, entry);
@@ -2363,9 +2421,11 @@ namespace socketley::sql::db
 
 bool stored_index_entry(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
                         eval_context cx, std::shared_ptr<txn> tx, bool& takes, bool& unique, std::string& prefix,
-                        std::string& key, std::string& entry, db_error& err)
+                        std::string& key, std::string& entry, db_error& err,
+                        std::vector<std::string>* gin_keys)
 {
-    return exec::stored_entry(t, x, table_key, row, std::move(cx), std::move(tx), takes, unique, prefix, key, entry, err);
+    return exec::stored_entry(t, x, table_key, row, std::move(cx), std::move(tx), takes, unique, prefix, key, entry, err,
+                              gin_keys);
 }
 
 std::string stored_key_detail(const target_table& t, size_t x, std::string_view table_key, std::string_view row,

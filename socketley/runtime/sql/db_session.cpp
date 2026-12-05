@@ -566,6 +566,7 @@ void tables_of(const node& n, std::map<tree_id, table_mode>& out)
     {
     case node_kind::scan: at_least(static_cast<const scan_node&>(n).tree, table_mode::access_share); break;
     case node_kind::index_scan: at_least(static_cast<const index_scan_node&>(n).table, table_mode::access_share); break;
+    case node_kind::gin_scan: at_least(static_cast<const gin_scan_node&>(n).table, table_mode::access_share); break;
     case node_kind::insert:
     case node_kind::update:
     case node_kind::delete_: at_least(static_cast<const modify_node&>(n).table.tree, table_mode::row_exclusive); break;
@@ -4305,10 +4306,18 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                 db_error err;
                 eval_context cx{nullptr, &m_zone, m_xact_start, m_id};
                 cx.host = this;
-                if (!stored_index_entry(fs->tt, fs->ix, key, row, cx, m_txn, takes, unique, prefix, k, entry, err))
+                std::vector<std::string> gk;
+                if (!stored_index_entry(fs->tt, fs->ix, key, row, cx, m_txn, takes, unique, prefix, k, entry, err, &gk))
                     return done(err);
                 if (!takes)
                     continue;
+                if (!fs->tt.indexes[fs->ix].gin.empty())
+                {
+                    for (std::string& g : gk)
+                        if (db_error e = m_txn->load_put(fs->tt.indexes[fs->ix].tree, g, entry, 0); !e.sqlstate.empty())
+                            return done(e);
+                    continue;
+                }
                 const bool checks = fs->tt.indexes[fs->ix].unique && unique;
                 if (checks && !fs->load && !fs->seen.insert(prefix).second)
                     return done(db_error{"23505", "could not create unique index \"" + fs->name + "\"",
@@ -4343,6 +4352,15 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                 }
             }
             std::string k, entry;
+            if (!ix.gin.empty())
+            {
+                std::vector<std::string> gk;
+                gin_entries(ix, fs->types, vals, ns, key, gk, entry);
+                for (std::string& g : gk)
+                    if (db_error e = m_txn->load_put(ix.tree, g, entry, 0); !e.sqlstate.empty())
+                        return done(e);
+                continue;
+            }
             index_entry(ix, fs->types, vals, ns, fs->tt.key, key, k, entry);
             if (db_error e = m_txn->load_put(ix.tree, k, std::move(entry), unique); !e.sqlstate.empty())
                 return done(e);

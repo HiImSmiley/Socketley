@@ -13,6 +13,7 @@
 
 #include "db_catalog.h"
 #include "db_copy.h"
+#include "db_gin.h"
 #include "db_locks.h"
 #include "db_store.h"
 #include "db_txn.h"
@@ -163,7 +164,7 @@ enum class node_kind : uint8_t
 {
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
-    cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source, zip, unique,
+    cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source, zip, unique, gin_scan, gin_index,
 };
 
 struct node
@@ -238,6 +239,32 @@ struct index_scan_node final : node
     bool reverse{false};
     std::optional<program> filter;
     index_scan_node() : node(node_kind::index_scan) {}
+};
+
+// A GIN index read (Postgres' Bitmap Heap Scan): each condition's items looked up in the index, their table keys
+// intersected or united, the rows read in table key order and checked by `filter`, which holds the conditions again.
+struct gin_scan_node final : node
+{
+    tree_id index{0}, table{0};
+    struct condition
+    {
+        uint8_t part{0};
+        gin::opclass cls{};
+        std::string op;
+        type_oid type{0};
+        program value;
+    };
+    std::vector<condition> conds;
+    std::vector<type_ref> table_columns;
+    std::shared_ptr<const missing_values> missing;
+    std::vector<uint16_t> columns;
+    std::optional<program> filter;
+    gin_scan_node() : node(node_kind::gin_scan) {}
+};
+// Its one child, which EXPLAIN shows as the Bitmap Index Scan; the scan above counts its rows into it.
+struct gin_index_node final : node
+{
+    gin_index_node() : node(node_kind::gin_index) {}
 };
 
 // A set-returning function in FROM (generate_series, unnest, json_each ...), WITH ORDINALITY as a last column.
@@ -505,6 +532,7 @@ struct target_table
         std::optional<program> where;               // a partial index
         std::string name;
         bool deferrable{false}, initially_deferred{false};   // its UNIQUE constraint's
+        std::vector<gin::opclass> gin;              // a GIN index: each part's class (empty for a B+-tree's)
     };
     std::vector<index> indexes;
     // An index's expression (lower(email)): its value is the row's slot columns.size() + its place here.
@@ -703,6 +731,11 @@ uint64_t spill_bytes_written();
 void index_entry(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
                  std::span<const bool> nulls, std::span<const uint16_t> key_columns, std::string_view table_key,
                  std::string& key, std::string& entry);
+// A GIN index's keys for a table row (db_gin.h), sorted, each with the table key after it; the entry is the table
+// key's length and bytes alone.
+void gin_entries(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
+                 std::span<const bool> nulls, std::string_view table_key, std::vector<std::string>& keys,
+                 std::string& entry);
 // The index's columns alone, as a unique index checks them (txn::check_unique's prefix).
 std::string unique_prefix(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
                           std::span<const bool> nulls);
@@ -712,7 +745,8 @@ std::string unique_prefix(const target_table::index& ix, std::span<const type_re
 // checks it (no NULL, or NULLS NOT DISTINCT), `prefix` what it checks.  False with `err` when an expression fails.
 bool stored_index_entry(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
                         eval_context cx, std::shared_ptr<txn> tx, bool& takes, bool& unique, std::string& prefix,
-                        std::string& key, std::string& entry, db_error& err);
+                        std::string& key, std::string& entry, db_error& err,
+                        std::vector<std::string>* gin_keys = nullptr);
 // "Key (cols)=(values) <tail>" of index `x` over a stored row, for CREATE UNIQUE INDEX's duplicate.
 std::string stored_key_detail(const target_table& t, size_t x, std::string_view table_key, std::string_view row,
                               eval_context cx, std::shared_ptr<txn> tx, const std::string& tail);

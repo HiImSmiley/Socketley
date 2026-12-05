@@ -1,5 +1,6 @@
 // DDL into catalog descriptors, as Postgres' tablecmds.c, indexcmds.c, sequence.c and dependency.c decide it.
 #include "db_ddl.h"
+#include "db_gin.h"
 #include "db_trigger.h"
 #include "db_pgcatalog.h"
 
@@ -1672,9 +1673,36 @@ bool ddl::create_index(const ast::create_index_statement& s)
         return fail("42809", "cannot create index on relation \"" + t->name + "\"", s.table.loc);
     if (!owner(*t))
         return false;
-    const bool hash = s.method == "hash";
-    if (!s.method.empty() && s.method != "btree" && !hash)
+    const bool hash = s.method == "hash", gin = s.method == "gin";
+    if (!s.method.empty() && s.method != "btree" && !hash && !gin)
         return fail("0A000", "access method \"" + s.method + "\" is not supported yet", s.loc);
+    if (gin)
+    {
+        if (s.unique)
+            return fail("0A000", "access method \"gin\" does not support unique indexes", s.loc);
+        if (!s.include.empty())
+            return fail("0A000", "access method \"gin\" does not support included columns", s.loc);
+        for (const ast::option& o : s.with)
+            if (o.name == "fastupdate")
+            {
+                static constexpr std::string_view words[] = {"on", "off", "true", "false", "yes", "no", "1", "0", "t", "f"};
+                if (o.k != ast::option::kind::none &&
+                    std::find(std::begin(words), std::end(words), o.value) == std::end(words))
+                    return fail("22023", "invalid value for boolean option \"fastupdate\": " + o.value, o.loc);
+            }
+            else if (o.name == "gin_pending_list_limit")
+            {
+                int64_t v = 0;
+                const auto [p, ec] = std::from_chars(o.value.data(), o.value.data() + o.value.size(), v);
+                if (o.k != ast::option::kind::number || ec != std::errc{} || p != o.value.data() + o.value.size())
+                    return fail("22023", "invalid value for integer option \"gin_pending_list_limit\": " + o.value, o.loc);
+                if (v < 64 || v > 2147483647)
+                    return fail("22023", "value " + o.value + " out of bounds for option \"gin_pending_list_limit\"\n"
+                                         "DETAIL:  Valid values are between \"64\" and \"2147483647\".", o.loc);
+            }
+            else
+                return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+    }
     // A hash index is a B+-tree here, held to what Postgres' hash access method takes: one key, equality alone.
     if (hash)
     {
@@ -1700,12 +1728,13 @@ bool ddl::create_index(const ast::create_index_statement& s)
     }
     relation_desc r = *t;
     index_desc x;
-    if (hash)
-        x.method = "hash";
+    if (hash || gin)
+        x.method = s.method;
     bool ok = true;
     std::string cols;
     for (const ast::index_elem& e : s.elems)
     {
+        type_oid part_type = 0;
         if (!e.column.empty())
         {
             const column_desc* c = r.column(e.column);
@@ -1714,6 +1743,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
             x.columns.push_back(c->attnum);
             x.exprs.emplace_back();
             cols += (cols.empty() ? "" : "_") + e.column;
+            part_type = c->type.oid;
         }
         else
         {
@@ -1728,10 +1758,31 @@ bool ddl::create_index(const ast::create_index_statement& s)
                 return false;
             }
             cols += (cols.empty() ? "" : "_") + index_column_name(x.exprs.back());
+            part_type = b->type.oid;
+        }
+        if (gin)
+        {
+            // The part's class, then its order options, as ComputeIndexAttrs takes them.
+            gin::opclass c{};
+            std::string state, msg;
+            if (!gin::class_for(e.opclass.parts.empty() ? std::string() : e.opclass.last(), part_type,
+                                format_type(part_type, -1), c, state, msg))
+                return fail(state, msg + (state == "42704" && e.opclass.parts.empty()
+                                              ? "\nHINT:  You must specify an operator class for the index or define a "
+                                                "default operator class for the data type."
+                                              : ""),
+                            s.loc);
+            if (e.d != ast::sort_by::dir::none)
+                return fail("0A000", "access method \"gin\" does not support ASC/DESC options", s.loc);
+            if (e.n != ast::sort_by::nulls::none)
+                return fail("0A000", "access method \"gin\" does not support NULLS FIRST/LAST options", s.loc);
         }
         x.desc.push_back(e.d == ast::sort_by::dir::desc);
         x.nulls_first.push_back(e.n == ast::sort_by::nulls::none ? x.desc.back() : e.n == ast::sort_by::nulls::first);
         x.opclass.push_back(e.opclass.parts.empty() ? std::string() : e.opclass.last());
+        // A GIN part's default class is not named, as pg_get_indexdef leaves it out.
+        if (gin && !x.opclass.back().empty() && x.opclass.back() != "jsonb_path_ops")
+            x.opclass.back().clear();
         x.collation.push_back(e.collation.parts.empty() ? std::string() : e.collation.last());
     }
     x.include = attnums(r, s.include, s.loc, ok);
@@ -1739,7 +1790,10 @@ bool ddl::create_index(const ast::create_index_statement& s)
         return false;
     for (const std::string& n : s.include)
         cols += (cols.empty() ? "" : "_") + n;
-    if (!index_options(s.with, x.options))
+    if (gin)
+        for (const ast::option& o : s.with)
+            x.options.push_back(o.name + "=" + (o.k == ast::option::kind::none ? std::string("true") : o.value));
+    else if (!index_options(s.with, x.options))
         return false;
     x.unique = s.unique;
     x.nulls_not_distinct = s.nulls_not_distinct;

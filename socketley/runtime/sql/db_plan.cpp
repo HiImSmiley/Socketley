@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <set>
 
+#include "db_pgcatalog.h"
 #include "db_plan_internal.h"
 #include "db_plpgsql.h"
 #include "db_stats.h"
@@ -288,6 +289,66 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out)
     return false;
 }
 
+// A condition a GIN index's column part serves: `column op value`, or the value on the left of a commutable one.
+struct gin_cond
+{
+    size_t pred{0};
+    uint8_t part{0};
+    gin::opclass cls{};
+    std::string op;
+    const bound::expr* value{nullptr};
+    type_oid type{0};
+};
+
+bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::span<const gin::opclass> classes,
+                 gin_cond& out)
+{
+    if (e.k != bound::kind::call)
+        return false;
+    const auto& c = static_cast<const bound::call&>(e);
+    if (c.args.size() != 2 || !c.args[0] || !c.args[1])
+        return false;
+    for (size_t side = 0; side < 2; ++side)
+    {
+        const bound::expr& col = *c.args[side];
+        const bound::expr& other = *c.args[1 - side];
+        if (col.k != bound::kind::column)
+            continue;
+        const auto& cc = static_cast<const bound::column&>(col);
+        if (cc.levels_up != 0 || cc.rte != rte)
+            continue;
+        std::string op = c.op;
+        if (side == 1)
+        {
+            if (op == "@>" || op == "<@")
+                op = op == "@>" ? "<@" : "@>";
+            else if (op != "&&" && op != "=")
+                continue;
+        }
+        std::set<uint16_t> used;
+        bool opaque = false;
+        rtes_of(other, used, opaque);
+        if (used.count(rte) || opaque)
+            continue;
+        for (size_t k = 0; k < x.columns.size() && k < classes.size(); ++k)
+        {
+            if (x.columns[k] != static_cast<int16_t>(cc.attno) || !gin::operator_serves(classes[k], op))
+                continue;
+            // The value's type is the one the class reads: the column's, text for ?, text[] for ?| and ?&.
+            const type_oid want = op == "?" ? types::text : op == "?|" || op == "?&" ? types::text_array : col.type.oid;
+            if (other.type.oid != want)
+                continue;
+            out.part = static_cast<uint8_t>(k);
+            out.cls = classes[k];
+            out.op = std::move(op);
+            out.value = &other;
+            out.type = other.type.oid;
+            return true;
+        }
+    }
+    return false;
+}
+
 // A copy of `e` with each column of `rte` at this level replaced by a copy of that target's expression, and the
 // columns of outer levels moved `shift` further out; null for what cannot be copied (sublinks, aggregates, windows,
 // a volatile call), which then stays where it is.
@@ -451,11 +512,10 @@ std::optional<std::string> constant_text(const bound::expr& e)
     return static_cast<const bound::constant&>(e).text;
 }
 
+// A type as EXPLAIN's casts show it: format_type's name (text[], character varying), as ruleutils writes a Const.
 std::string type_name(type_ref t)
 {
-    if (const type_info* i = type_of(t.oid))
-        return std::string(i->name);
-    return std::to_string(t.oid);
+    return format_type(t.oid, t.typmod);
 }
 
 uint16_t width_of(const std::vector<type_ref>& v)
@@ -1519,7 +1579,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     }
     if (m_o.enable_indexscan)
         for (const index_desc& x : r.indexes)
-            if (!x.primary && x.valid && !x.where_sql &&
+            if (!x.primary && x.valid && !x.where_sql && x.method != "gin" &&
                 std::none_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; }))
             {
                 path p;
@@ -1622,6 +1682,54 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     for (const path& p : paths)
         if ((!p.eqs.empty() || p.lo || p.hi) && cost(p) < cost(*best))
             best = &p;
+    // A GIN index, when no tree key narrows the read as much: its conditions' default shares, as Postgres' matchingsel
+    // (jsonb) and arraycontsel (arrays) take them without figures.
+    const index_desc* gin_idx = nullptr;
+    std::vector<gin_cond> gin_conds;
+    double gin_rows = total;
+    if (m_o.enable_indexscan)
+        for (const index_desc& x : r.indexes)
+        {
+            if (x.method != "gin" || !x.valid || x.where_sql)
+                continue;
+            // An expression's part takes no condition here (its number matches no column), so its class is moot.
+            std::vector<gin::opclass> classes;
+            bool usable = true;
+            for (size_t k = 0; k < x.columns.size() && usable; ++k)
+            {
+                gin::opclass c{};
+                std::string state, msg;
+                if (x.columns[k] > 0)
+                    usable = gin::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(),
+                                            r.columns[static_cast<size_t>(x.columns[k] - 1)].type.oid, std::string(), c,
+                                            state, msg);
+                classes.push_back(c);
+            }
+            if (!usable)
+                continue;
+            std::vector<gin_cond> cs;
+            double rows = total;
+            for (size_t i = 0; i < preds.size(); ++i)
+            {
+                gin_cond g;
+                if (!as_gin_cond(*preds[i], rte, x, classes, g) || !at_open(*g.value))
+                    continue;
+                g.pred = i;
+                rows *= g.cls == gin::opclass::array_ops ? 0.005 : 0.01;
+                cs.push_back(std::move(g));
+            }
+            rows = std::max(1.0, rows);
+            if (!cs.empty() && (!gin_idx || rows < gin_rows))
+            {
+                gin_idx = &x;
+                gin_conds = std::move(cs);
+                gin_rows = rows;
+            }
+        }
+    const bool by_gin = gin_idx && ((best->idx == nullptr && best->eqs.empty() && !best->lo && !best->hi) ||
+                                    gin_rows * 2.2 + 2 < cost(*best));
+    if (by_gin)
+        best = &paths[0];
     // The range's bounds; on a descending column the column's lower bound is the key's upper one.
     key_range range;
     std::set<size_t> used;
@@ -1685,10 +1793,10 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         into = std::move(kb);
         return true;
     };
-    if (!best->eqs.empty() || key_lo)
+    if (!by_gin && (!best->eqs.empty() || key_lo))
         if (!bound_of(key_lo, range.lower))
             return false;
-    if (!best->eqs.empty() || key_hi)
+    if (!by_gin && (!best->eqs.empty() || key_hi))
         if (!bound_of(key_hi, range.upper))
             return false;
     for (size_t k = 0; k < best->eqs.size() + (key_lo || key_hi ? 1 : 0) && k < best->desc.size(); ++k)
@@ -1698,11 +1806,22 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     for (size_t k = 0; k < best->eqs.size() && ordered_from == best->eqs.size(); ++k)
         if (best->eqs[k].list)
             ordered_from = k;
-    for (size_t k = ordered_from; k < best->key.size(); ++k)
+    for (size_t k = ordered_from; k < best->key.size() && !by_gin; ++k)
         out.order.emplace_back(rte, static_cast<uint16_t>(best->key[k]), best->desc[k]);
     std::vector<const bound::expr*> rest, key_conds;
     for (size_t i = 0; i < preds.size(); ++i)
         (used.count(i) ? key_conds : rest).push_back(preds[i]);
+    // A GIN read keeps every condition in its filter: the rows its keys find are rechecked (Postgres' Recheck Cond).
+    std::vector<const bound::expr*> recheck;
+    if (by_gin)
+    {
+        rest.clear();
+        for (size_t i = 0; i < preds.size(); ++i)
+            if (std::any_of(gin_conds.begin(), gin_conds.end(), [&](const gin_cond& g) { return g.pred == i; }))
+                recheck.push_back(preds[i]);
+            else
+                rest.push_back(preds[i]);
+    }
     if (r.k == relation_desc::kind::materialized_view && !r.populated && m_root.unpopulated.empty())
         m_root.unpopulated = r.name;
     // The scan gives every column of the stored row, and the row id when a change needs it as its key.
@@ -1724,16 +1843,47 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         out.width = static_cast<uint16_t>(out.width + 1);
     }
     std::optional<program> filter;
-    if (!rest.empty())
+    if (!rest.empty() || !recheck.empty())
     {
+        std::vector<const bound::expr*> all = recheck;
+        all.insert(all.end(), rest.begin(), rest.end());
         program pr;
-        if (!compile_all(rest, with_outer(out.l, outer), pr))
+        if (!compile_all(all, with_outer(out.l, outer), pr))
             return false;
         filter = std::move(pr);
     }
     const std::string& alias = e.through_view ? e.view_from_alias : e.alias;
     const std::string on = " on " + r.name + (!alias.empty() && alias != r.name ? " " + alias : "");
-    if (!best->idx)
+    if (by_gin)
+    {
+        auto s = make<gin_scan_node>();
+        s->index = gin_idx->tree;
+        s->table = r.tree;
+        for (const gin_cond& g : gin_conds)
+        {
+            gin_scan_node::condition c;
+            if (!compile(*g.value, outer, c.value))
+                return false;
+            c.part = g.part;
+            c.cls = g.cls;
+            c.op = g.op;
+            c.type = g.type;
+            s->conds.push_back(std::move(c));
+        }
+        s->table_columns = table_columns;
+        s->missing = missing_values_of(r);
+        s->columns = columns;
+        s->filter = std::move(filter);
+        s->label = on;
+        filter_detail(*s, "Recheck Cond", recheck, q);
+        auto ix = make<gin_index_node>();
+        ix->label = " on " + gin_idx->name;
+        ix->rows = gin_rows;
+        filter_detail(*ix, "Index Cond", recheck, q);
+        s->children.push_back(std::move(ix));
+        out.n = std::move(s);
+    }
+    else if (!best->idx)
     {
         auto s = make<scan_node>();
         s->tree = r.tree;
@@ -1772,10 +1922,11 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         out.n = std::move(s);
     }
     filter_detail(*out.n, "Filter", rest, q);
+    const double found = by_gin ? gin_rows : best->rows;
     out.n->out = given;
-    out.n->rows = best->rows;
+    out.n->rows = found;
     out.n->width = width_of(given);
-    out.rows = times_other(best->rows, rest.size());
+    out.rows = times_other(found, rest.size());
     out.own = preds;
     return true;
 }
@@ -3533,6 +3684,17 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                 return false;
             ix.where = std::move(p);
         }
+        if (x.method == "gin")
+            for (size_t k = 0; k < ix.columns.size(); ++k)
+            {
+                const type_oid ty = t.slot_types[ix.columns[k]].oid;
+                gin::opclass c{};
+                std::string state, msg;
+                if (!gin::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(), ty, format_type(ty, -1), c,
+                                    state, msg))
+                    return fail(state, msg);
+                ix.gin.push_back(c);
+            }
         t.indexes.push_back(std::move(ix));
     }
     return true;
@@ -3708,7 +3870,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
                 order[k] = k;
             for (const index_desc& x : child->indexes)
             {
-                if (expression_index(x) || x.columns.size() < c.columns.size() ||
+                if (expression_index(x) || x.method == "gin" || x.columns.size() < c.columns.size() ||
                     !std::is_permutation(x.columns.begin(), x.columns.begin() + static_cast<ptrdiff_t>(c.columns.size()),
                                          c.columns.begin()))
                     continue;
@@ -4523,6 +4685,8 @@ std::string name_of(const node& n)
         return std::string(s.range.lower || s.range.upper ? "Index Scan" : "Seq Scan") + (s.reverse ? " Backward" : "");
     }
     case node_kind::index_scan: return static_cast<const index_scan_node&>(n).reverse ? "Index Scan Backward" : "Index Scan";
+    case node_kind::gin_scan: return "Bitmap Heap Scan";
+    case node_kind::gin_index: return "Bitmap Index Scan";
     case node_kind::function_scan: return "Function Scan";
     case node_kind::zip: return static_cast<const zip_node&>(n).project_set ? "ProjectSet" : "Function Scan";
     case node_kind::values: return "Values Scan";

@@ -1,4 +1,5 @@
 #include "db_pgcatalog.h"
+#include "db_gin.h"
 
 #include <algorithm>
 #include <cctype>
@@ -941,8 +942,14 @@ constexpr opclass_row btree_opclasses[] = {
 };
 
 // An index part's operator class: the one it names, else its type's default as Postgres picks it.
-oid opclass_of(const catalog_view& cat, const std::string& named, type_oid t)
+oid opclass_of(const catalog_view& cat, const std::string& named, type_oid t, const std::string& method = {})
 {
+    if (method == "gin")
+    {
+        gin::opclass c{};
+        std::string state, msg;
+        return gin::class_for(named, t, std::string(), c, state, msg) ? gin::class_oid(c) : 0;
+    }
     if (!named.empty())
     {
         for (const opclass_row& o : btree_opclasses)
@@ -1482,7 +1489,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            null, null});
             // An index counts its table's rows, none before an ANALYZE, as CREATE INDEX leaves it; its metapage is one.
             for (const index_desc& x : r->indexes)
-                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : 403), n(x.id),
+                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : x.method == "gin" ? 2742 : 403), n(x.id),
                                n(0), n(1), t(r->rows < 0 ? "0" : std::to_string(r->rows)), n(0), n(0), n(0),
                                b(false), b(false), t("p"), t("i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
@@ -1607,8 +1614,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                     if (!c && k < x.columns.size() && k < x.exprs.size() && cx.expr_type)
                         et = cx.expr_type(r, x.exprs[k]);
                     cls.push_back(k >= x.columns.size() ? 0
-                                  : c                   ? opclass_of(cat, named, c->type.oid)
-                                  : et                  ? opclass_of(cat, named, *et)
+                                  : c                   ? opclass_of(cat, named, c->type.oid, x.method)
+                                  : et                  ? opclass_of(cat, named, *et, x.method)
                                                         : 0);
                     const bool desc = k < x.desc.size() && x.desc[k];
                     opt.push_back(static_cast<int16_t>((desc ? 1 : 0) |
@@ -1764,6 +1771,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const opclass_row& o : btree_opclasses)
             out.push_back({n(o.id), n(403), t(o.name), n(pg_catalog_namespace), n(10), n(o.family), n(o.intype),
                            b(o.def), n(0)});
+        for (const gin::opclass c : {gin::opclass::array_ops, gin::opclass::jsonb_ops, gin::opclass::jsonb_path_ops})
+            out.push_back({n(gin::class_oid(c)), n(2742), t(gin::class_name(c)), n(pg_catalog_namespace), n(10),
+                           n(c == gin::opclass::array_ops ? 2745 : c == gin::opclass::jsonb_ops ? 4036 : 4037),
+                           n(c == gin::opclass::array_ops ? 2277 : 3802), b(gin::class_default(c)),
+                           n(c == gin::opclass::array_ops ? 2283 : c == gin::opclass::jsonb_ops ? 25 : 23)});
     }
     else if (name == "pg_language")
     {
@@ -1778,12 +1790,16 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const opclass_row& o : btree_opclasses)
             if (seen.insert(o.family).second)
                 out.push_back({n(o.family), n(403), t(o.name), n(pg_catalog_namespace), n(10)});
+        for (const gin::opclass c : {gin::opclass::array_ops, gin::opclass::jsonb_ops, gin::opclass::jsonb_path_ops})
+            out.push_back({n(c == gin::opclass::array_ops ? 2745 : c == gin::opclass::jsonb_ops ? 4036 : 4037), n(2742),
+                           t(gin::class_name(c)), n(pg_catalog_namespace), n(10)});
     }
     else if (name == "pg_am")
     {
         out.push_back({n(2), t("heap"), n(3), t("t")});
         out.push_back({n(403), t("btree"), n(330), t("i")});
         out.push_back({n(405), t("hash"), n(331), t("i")});
+        out.push_back({n(2742), t("gin"), n(333), t("i")});
     }
     else if (name == "pg_tablespace")
     {

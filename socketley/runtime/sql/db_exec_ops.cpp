@@ -597,6 +597,263 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
     }
 }
 
+stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
+{
+    evaluator kev, fev;
+    batch out;
+    for (;;)
+    {
+        // The items every row must hold (all_of conditions, and each condition is ANDed), and per any_of condition
+        // the table keys of its items united; `all` while no condition narrowed the rows.
+        std::vector<std::string> required, keys, list, merged;
+        std::vector<std::vector<std::string>> unions;
+        bool all = true, none = false;
+        for (const gin_scan_node::condition& c : n.conds)
+        {
+            datum v{};
+            bool null = false;
+            SQL_TRY_EVAL(run_scalar(c.value, outer, e, kev, v, null));
+            if (null)
+            {
+                none = true;
+                break;
+            }
+            gin::search q;
+            gin::query(c.cls, c.part, c.op, c.type, v, q);
+            if (q.k == gin::search::kind::everything)
+                continue;
+            all = false;
+            if (q.k == gin::search::kind::nothing)
+            {
+                none = true;
+                break;
+            }
+            if (q.k == gin::search::kind::all_of)
+            {
+                required.insert(required.end(), q.keys.begin(), q.keys.end());
+                continue;
+            }
+            std::vector<std::string> found;
+            for (const std::string& item : q.keys)
+            {
+                list.clear();
+                auto cur = e.t->scan(n.index, item, false, keys::prefix_end(item), true);
+                for (;;)
+                {
+                    std::string_view k, row;
+                    const step st = cur->next(k, row);
+                    if (st == step::wait)
+                    {
+                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        continue;
+                    }
+                    if (st == step::error)
+                    {
+                        e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                        SQL_FAIL();
+                    }
+                    // The stop bounds the write set's rows, not the pages': past the item ends its rows.
+                    if (st == step::end || !k.starts_with(item))
+                        break;
+                    std::string_view table_key, values;
+                    if (!read_entry(row, table_key, values))
+                    {
+                        e.fail("XX001", "an index entry that does not decode");
+                        SQL_FAIL();
+                    }
+                    list.emplace_back(table_key);
+                }
+                merged.clear();
+                std::set_union(found.begin(), found.end(), list.begin(), list.end(), std::back_inserter(merged));
+                found.swap(merged);
+            }
+            if (found.empty())
+            {
+                none = true;
+                break;
+            }
+            unions.push_back(std::move(found));
+        }
+        std::sort(required.begin(), required.end());
+        required.erase(std::unique(required.begin(), required.end()), required.end());
+        if (!none && !all)
+        {
+            // A leapfrog join of the required items and the unions: each source moves to the least key all may still
+            // hold, a tree item by a few steps and then by a cursor opened at that key, so a frequent item is skipped
+            // over rather than read whole (Postgres' GIN fast scan does the same over its posting trees).
+            struct source
+            {
+                const std::string* item{nullptr};           // a required item, read from the tree
+                const std::vector<std::string>* list{nullptr};
+                size_t at{0};
+                std::unique_ptr<txn_cursor> cur;
+                std::string key;
+                bool have{false};
+            };
+            std::vector<source> src;
+            for (const std::string& item : required)
+                src.push_back(source{&item, nullptr, 0, nullptr, {}, false});
+            for (const auto& u : unions)
+                src.push_back(source{nullptr, &u, 0, nullptr, {}, false});
+            std::string target;
+            size_t agree = 0;
+            bool ended = false;
+            for (size_t i = 0; !ended; i = (i + 1) % src.size())
+            {
+                source& x = src[i];
+                if (x.list)
+                {
+                    const auto it = std::lower_bound(x.list->begin() + static_cast<ptrdiff_t>(x.at), x.list->end(), target);
+                    x.at = static_cast<size_t>(it - x.list->begin());
+                    if (it == x.list->end())
+                        break;
+                    x.key = *it;
+                }
+                else
+                {
+                    for (int steps = 0; !(x.have && x.key >= target); ++steps)
+                    {
+                        if (!x.cur || steps == 8)
+                            x.cur = e.t->scan(n.index, *x.item + target, false, keys::prefix_end(*x.item), true);
+                        std::string_view k, row;
+                        const step st = x.cur->next(k, row);
+                        if (st == step::wait)
+                        {
+                            co_await wait_awaiter{e, [&](std::function<void()> cb) { x.cur->when_ready(std::move(cb)); }};
+                            continue;
+                        }
+                        if (st == step::error)
+                        {
+                            e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                            SQL_FAIL();
+                        }
+                        if (st == step::end || !k.starts_with(*x.item))
+                        {
+                            ended = true;
+                            break;
+                        }
+                        std::string_view table_key, values;
+                        if (!read_entry(row, table_key, values))
+                        {
+                            e.fail("XX001", "an index entry that does not decode");
+                            SQL_FAIL();
+                        }
+                        x.key.assign(table_key);
+                        x.have = true;
+                    }
+                    if (ended)
+                        break;
+                }
+                if (agree == 0 || x.key != target)
+                {
+                    target = x.key;
+                    agree = 1;
+                }
+                else
+                    ++agree;
+                if (agree == src.size())
+                {
+                    keys.push_back(target);
+                    // The least key past this one.
+                    target.push_back('\0');
+                    agree = 0;
+                }
+            }
+            if (keys.empty())
+                none = true;
+        }
+        if (e.opt.analyze && !n.children.empty())
+        {
+            ++n.children[0]->loops;
+            n.children[0]->actual_rows += none ? 0 : all ? 0 : keys.size();
+        }
+        shape(out, n.out);
+        const auto flush = [&]() { return n.filter && out.rows; };
+        if (!none && all)
+        {
+            // No condition narrows the rows (an empty @>, ?& of nothing): every row, each checked.
+            auto cur = e.t->scan(n.table, {}, false, {}, true);
+            for (;;)
+            {
+                std::string_view k, row;
+                const step st = cur->next(k, row);
+                if (st == step::wait)
+                {
+                    co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                    continue;
+                }
+                if (st == step::error)
+                {
+                    e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                    SQL_FAIL();
+                }
+                if (st == step::end)
+                    break;
+                db_error err;
+                if (!decode_into(n.table_columns, n.columns, row, k, out, err, n.missing.get()))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+                if (out.rows == batch_rows)
+                {
+                    if (flush())
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                    if (out.rows)
+                        co_yield &out;
+                    shape(out, n.out);
+                    co_await checkpoint_awaiter{e};
+                }
+            }
+        }
+        else if (!none)
+            for (const std::string& tkey : keys)
+            {
+                // The row by its key, as this transaction sees it; an entry whose row is gone is skipped.
+                std::string trow;
+                step g;
+                for (;;)
+                {
+                    auto ready = std::make_shared<std::function<void()>>();
+                    g = e.t->get(n.table, tkey, trow, [ready] {
+                        if (*ready)
+                            (*ready)();
+                    }, true);
+                    if (g != step::wait)
+                        break;
+                    co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                }
+                if (g == step::error)
+                {
+                    e.fail(e.t->read_error());
+                    SQL_FAIL();
+                }
+                if (g == step::end)
+                    continue;
+                db_error err;
+                if (!decode_into(n.table_columns, n.columns, trow, tkey, out, err, n.missing.get()))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+                if (out.rows == batch_rows)
+                {
+                    if (flush())
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                    if (out.rows)
+                        co_yield &out;
+                    shape(out, n.out);
+                    co_await checkpoint_awaiter{e};
+                }
+            }
+        if (flush())
+            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+        if (out.rows)
+            co_yield &out;
+        co_yield nullptr;
+    }
+}
+
 // ── values, project, filter ─────────────────────────────────────────────────
 
 stream values_op(const values_node& n, env& e, const row_ref* outer)
@@ -4352,6 +4609,8 @@ stream build_op(const node& n, env& e, const row_ref* outer)
     {
     case node_kind::scan: return scan_op(static_cast<const scan_node&>(n), e, outer);
     case node_kind::index_scan: return index_scan_op(static_cast<const index_scan_node&>(n), e, outer);
+    case node_kind::gin_scan: return gin_scan_op(static_cast<const gin_scan_node&>(n), e, outer);
+    case node_kind::gin_index: break;
     case node_kind::function_scan: return function_scan_op(static_cast<const function_scan_node&>(n), e, outer);
     case node_kind::values: return values_op(static_cast<const values_node&>(n), e, outer);
     case node_kind::project: return project_op(static_cast<const project_node&>(n), e, outer);
