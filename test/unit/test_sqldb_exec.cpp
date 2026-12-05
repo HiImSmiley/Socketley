@@ -745,10 +745,12 @@ TEST_CASE("a TimeZone offset past tzcode's bounds is refused, not wrapped")
 TEST_CASE("statement_timeout ends numeric math inside its call, not after the batch of calls")
 {
     fixture f(0);
-    // power at 1000 digits costs ~0.36 s a call in Release, so the 20 calls of one batch ran ~7 s past the timeout.
+    // power, exp and ln at 1000 digits cost ~17 ms a row in Release since 1539b0348 (power alone was 0.36 s), so a
+    // batch of 256 rows checked only after its calls runs ~4.4 s past the timeout.
     f.timeout_us = 300'000;
     const auto t0 = std::chrono::steady_clock::now();
-    CHECK(f.run("SELECT sum(power(round(g, 1000), 1.5)) FROM generate_series(1, 20) g") == "ERROR 57014");
+    CHECK(f.run("SELECT sum(power(round(g, 1000), 1.5) + exp(round(g / 100.0, 1000)) + ln(round(g, 1000))) "
+                "FROM generate_series(1, 256) g") == "ERROR 57014");
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
     // And with no timeout the same math answers.
     f.timeout_us = 0;

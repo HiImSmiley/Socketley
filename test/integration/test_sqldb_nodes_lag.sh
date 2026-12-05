@@ -65,12 +65,13 @@ for n in a b c; do
 done
 for n in a b c; do sql_ready "${PORT[$n]}" >/dev/null 2>&1 || bad "node $n answers" "no answer"; done
 q() { PGPASSWORD=app-pw PGCONNECT_TIMEOUT=5 timeout 20 "$(psql_bin)" -XAtq "host=127.0.0.1 port=${PORT[$1]} user=app dbname=${3:-shop}" -c "$2" 2>&1; }
-leader_of() {
-    local n; for n in a b c; do "$BIN" "$n" nodes 2>/dev/null | awk -F'\t' '$1=="shop" && $3=="leader" {f=1} END {exit !f}' && { echo "$n"; return; }; done
+leader_of() {   # [database]
+    local n; for n in a b c; do "$BIN" "$n" nodes 2>/dev/null | awk -F'\t' -v d="${1:-shop}" '$1==d && $3=="leader" {f=1} END {exit !f}' && { echo "$n"; return; }; done
     echo none
 }
 for _ in $(seq 1 150); do for n in a b c; do [ -z "$(q $n "CREATE DATABASE shop" postgres)" ] && break 2; done; sleep 0.2; done
-L=none; for _ in $(seq 1 150); do L=$(leader_of); [ "$L" != none ] && break; sleep 0.2; done
+# shop's leadership moves to the node that leads the catalog (test_sqldb_nodes): the load starts once it is there.
+L=none; for _ in $(seq 1 150); do L=$(leader_of); [ "$L" != none ] && [ "$L" = "$(leader_of socketley_global)" ] && break; sleep 0.2; done
 same "shop has a leader" "$([ "$L" != none ] && echo yes)" "yes"
 F1=""; F2=""; for n in a b c; do [ $n = "$L" ] && continue; [ -z "$F1" ] && F1=$n || F2=$n; done
 DSN="host=127.0.0.1 port=${PORT[$L]} user=app dbname=shop sslmode=disable"
