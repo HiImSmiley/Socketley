@@ -433,7 +433,7 @@ void client_link::open(std::string_view u, std::string_view db, std::string_view
     {
         pg::sql_error why;
         auto e = executor_for(u, db, why);
-        done(std::move(e), why);
+        opened(std::move(e), std::move(why), std::move(done));
         return;
     }
     auto me = std::weak_ptr<client_link>(run.shared_of(*this));
@@ -451,8 +451,26 @@ void client_link::open(std::string_view u, std::string_view db, std::string_view
                        }
                        pg::sql_error why;
                        auto e = c->executor_for(u, db, why);
-                       done(std::move(e), why);
+                       c->opened(std::move(e), std::move(why), std::move(done));
                    });
+}
+
+void client_link::opened(std::unique_ptr<pg::executor> e, pg::sql_error why,
+                         std::function<void(std::unique_ptr<pg::executor>, pg::sql_error)> done)
+{
+    // Signed in once the database's catalog is read, as Parse and Describe answer at once and need it.
+    db::db_engine* eng = e && exec && static_cast<pg::executor*>(exec) == e.get() ? &exec->engine() : nullptr;
+    if (!eng || eng->ready() || !eng->failure().empty())
+        return done(std::move(e), std::move(why));
+    opening = std::move(e);
+    auto me = std::weak_ptr<client_link>(run.shared_of(*this));
+    eng->when_ready([me, done = std::move(done)] {
+        auto c = me.lock();
+        if (!c || c->dead || !c->opening)
+            return;
+        done(std::move(c->opening), {});
+        c->wake();
+    });
 }
 // The startup packet's settings: every parameter but the ones that name the connection, and options' -c name=value
 // and --name=value as pg_split_opts reads them (blanks split, a backslash keeps the next character).

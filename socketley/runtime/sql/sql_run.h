@@ -56,6 +56,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     std::unique_ptr<pg::server_session> s;
     std::unique_ptr<my::server_session> my;   // in place of s under --protocol mysql
     sql_session* exec{nullptr};   // the session's executor when it is the database's, not the console's
+    std::unique_ptr<pg::executor> opening;   // signed in, its database's catalog still being read
     bool flush_queued{false};
     bool ending{false};           // closes once what is queued is sent
     bool tls_asked{false};        // start_tls() was asked inside feed(), begun once its bytes are consumed
@@ -118,6 +119,8 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     void sign_in_failed(std::string_view user, std::string_view method) override;
     void open(std::string_view user, std::string_view database, std::string_view method,
               std::function<void(std::unique_ptr<pg::executor>, pg::sql_error)> done) override;
+    void opened(std::unique_ptr<pg::executor> e, pg::sql_error why,
+                std::function<void(std::unique_ptr<pg::executor>, pg::sql_error)> done);
     uint32_t process_id() const override { return number; }
     std::string_view secret() const override { return key_secret; }
     void cancel(uint32_t pid, std::string_view secret) override;

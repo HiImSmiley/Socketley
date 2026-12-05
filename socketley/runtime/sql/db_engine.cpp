@@ -169,6 +169,11 @@ void db_engine::read_catalog()
                 if (!ok)
                 {
                     m_failure = "the new database's catalog could not be written";
+                    // Whoever waits for the catalog goes on, to be refused with the failure.
+                    auto w = std::move(m_waiting);
+                    m_waiting.clear();
+                    for (auto& f : w)
+                        f();
                     return;
                 }
                 read_catalog();

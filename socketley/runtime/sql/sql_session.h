@@ -84,6 +84,7 @@ public:
     const session_who& who() const { return m_who; }
     // Reading on another shard's mirror of the database (plan 13.x), and what replays this session on its owner.
     bool on_mirror() const { return m_engine->mirror(); }
+    db::db_engine& engine() { return *m_engine; }
     std::vector<std::string> replay_state(char tx_at_start) const { return m_db->replay_state(tx_at_start); }
     db::db_session& database() { return *m_db; }
     // A statement is running: since when, and the deadline a rule gave it (0 for --query-timeout).
