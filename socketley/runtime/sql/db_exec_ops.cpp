@@ -2517,152 +2517,161 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                         }
                         step_arena.clear();
                     }
-                    if (in && !sorted && !spilling && n.grouping_sets.empty())
+                    if (in && !sorted && !spilling)
                     {
-                        // The batch's rest at once: each row's group, then every call stepped over the rows in turn.
+                        // The batch's rest at once, per grouping set: each row's group, then every call stepped over the rows.
                         uint16_t stop = r;
-                        while (stop < in->rows)
+                        for (size_t set = 0; set < std::max<size_t>(1, n.grouping_sets.size()); ++set)
                         {
-                            const uint16_t i = stop++;
-                            uint32_t g = 0;
-                            if (!n.keys.empty())
+                            stop = r;
+                            while (stop < in->rows)
                             {
-                                in_row.keys.assign(n.keys.size(), datum{});
-                                in_row.key_nulls.assign(n.keys.size(), false);
-                                for (size_t k = 0; k < n.keys.size(); ++k)
+                                const uint16_t i = stop++;
+                                uint32_t g = 0;
+                                if (nkeys)
                                 {
-                                    const column& c = kev[k].regs[n.keys[k].result];
-                                    in_row.key_nulls[k] = c.null(i);
-                                    if (!c.null(i))
-                                        in_row.keys[k] = c.values[i];
+                                    std::vector<datum>& rk = n.grouping_sets.empty() ? in_row.keys : row_keys;
+                                    std::vector<bool>& rn = n.grouping_sets.empty() ? in_row.key_nulls : row_nulls;
+                                    rk.assign(n.keys.size(), datum{});
+                                    rn.assign(n.keys.size(), false);
+                                    for (size_t k = 0; k < n.keys.size(); ++k)
+                                    {
+                                        const column& c = kev[k].regs[n.keys[k].result];
+                                        rn[k] = c.null(i);
+                                        if (!c.null(i))
+                                            rk[k] = c.values[i];
+                                    }
+                                    if (!n.grouping_sets.empty())
+                                        set_row(set, row_keys, row_nulls, in_row.keys, in_row.key_nulls);
+                                    g = find_group();
+                                    if (g == group_index::none)
+                                    {
+                                        std::vector<datum> kv = in_row.keys;
+                                        for (size_t k = 0; k < kv.size(); ++k)
+                                            if (!in_row.key_nulls[k])
+                                                copy_value(ktypes[k], in_row.keys[k], p.key_arena, kv[k]);
+                                        g = static_cast<uint32_t>(new_group(std::move(kv), in_row.key_nulls));
+                                        index_group();
+                                        if (depth < 4 && e.opt.work_mem && p.bytes(per_group) > hash_mem(e.opt))
+                                            spilling = true;
+                                    }
                                 }
-                                g = find_group();
-                                if (g == group_index::none)
-                                {
-                                    std::vector<datum> kv = in_row.keys;
-                                    for (size_t k = 0; k < kv.size(); ++k)
-                                        if (!in_row.key_nulls[k])
-                                            copy_value(ktypes[k], in_row.keys[k], p.key_arena, kv[k]);
-                                    g = static_cast<uint32_t>(new_group(std::move(kv), in_row.key_nulls));
-                                    index_group();
-                                    if (depth < 4 && e.opt.work_mem && p.bytes(per_group) > hash_mem(e.opt))
-                                        spilling = true;
-                                }
+                                states[i] = p.groups[g].aggs.data();
+                                // A grouping set's batch runs whole, past the bound by at most a batch of groups per set.
+                                if (spilling && n.grouping_sets.empty())
+                                    break;
                             }
-                            states[i] = p.groups[g].aggs.data();
-                            if (spilling)
-                                break;
-                        }
-                        for (size_t a = 0; a < n.aggs.size(); ++a)
-                        {
-                            const agg_call& c = n.aggs[a];
-                            const column* f = c.filter ? &fev[a].regs[c.filter->result] : nullptr;
-                            const auto skip = [&](uint16_t i) { return f && (f->null(i) || !f->values[i].b); };
-                            const agg_fast fast = c.distinct || !c.order.empty() ? agg_fast::none : c.func->agg->fast;
-                            const column* x = c.args.empty() ? nullptr : &aev[a][0].regs[c.args[0].result];
-                            switch (fast)
+                            for (size_t a = 0; a < n.aggs.size(); ++a)
                             {
-                            case agg_fast::count_star:
-                                for (uint16_t i = r; i < stop; ++i)
-                                    if (!skip(i))
-                                        ++states[i][a].v.i64;
-                                break;
-                            case agg_fast::count_any:
-                                for (uint16_t i = r; i < stop; ++i)
-                                    if (!skip(i) && !x->null(i))
-                                        ++states[i][a].v.i64;
-                                break;
-                            case agg_fast::sum_i16:
-                            case agg_fast::sum_i32:
-                                for (uint16_t i = r; i < stop; ++i)
+                                const agg_call& c = n.aggs[a];
+                                const column* f = c.filter ? &fev[a].regs[c.filter->result] : nullptr;
+                                const auto skip = [&](uint16_t i) { return f && (f->null(i) || !f->values[i].b); };
+                                const agg_fast fast = c.distinct || !c.order.empty() ? agg_fast::none : c.func->agg->fast;
+                                const column* x = c.args.empty() ? nullptr : &aev[a][0].regs[c.args[0].result];
+                                switch (fast)
                                 {
-                                    if (skip(i) || x->null(i))
-                                        continue;
-                                    agg_state& st = states[i][a];
-                                    const int64_t v = fast == agg_fast::sum_i16 ? x->values[i].i16 : x->values[i].i32;
-                                    if (st.null)
+                                case agg_fast::count_star:
+                                    for (uint16_t i = r; i < stop; ++i)
+                                        if (!skip(i))
+                                            ++states[i][a].v.i64;
+                                    break;
+                                case agg_fast::count_any:
+                                    for (uint16_t i = r; i < stop; ++i)
+                                        if (!skip(i) && !x->null(i))
+                                            ++states[i][a].v.i64;
+                                    break;
+                                case agg_fast::sum_i16:
+                                case agg_fast::sum_i32:
+                                    for (uint16_t i = r; i < stop; ++i)
                                     {
-                                        st.v.i64 = v;
-                                        st.null = false;
-                                    }
-                                    else if (__builtin_add_overflow(st.v.i64, v, &st.v.i64))
-                                    {
-                                        e.fail("22003", "bigint out of range");
-                                        SQL_FAIL();
-                                    }
-                                }
-                                break;
-                            case agg_fast::sum_f32:
-                                for (uint16_t i = r; i < stop; ++i)
-                                    if (!skip(i) && !x->null(i))
-                                    {
+                                        if (skip(i) || x->null(i))
+                                            continue;
                                         agg_state& st = states[i][a];
-                                        st.v.f32 = (st.null ? 0.0f : st.v.f32) + x->values[i].f32;
-                                        st.null = false;
+                                        const int64_t v = fast == agg_fast::sum_i16 ? x->values[i].i16 : x->values[i].i32;
+                                        if (st.null)
+                                        {
+                                            st.v.i64 = v;
+                                            st.null = false;
+                                        }
+                                        else if (__builtin_add_overflow(st.v.i64, v, &st.v.i64))
+                                        {
+                                            e.fail("22003", "bigint out of range");
+                                            SQL_FAIL();
+                                        }
                                     }
-                                break;
-                            case agg_fast::sum_f64:
-                                for (uint16_t i = r; i < stop; ++i)
-                                    if (!skip(i) && !x->null(i))
+                                    break;
+                                case agg_fast::sum_f32:
+                                    for (uint16_t i = r; i < stop; ++i)
+                                        if (!skip(i) && !x->null(i))
+                                        {
+                                            agg_state& st = states[i][a];
+                                            st.v.f32 = (st.null ? 0.0f : st.v.f32) + x->values[i].f32;
+                                            st.null = false;
+                                        }
+                                    break;
+                                case agg_fast::sum_f64:
+                                    for (uint16_t i = r; i < stop; ++i)
+                                        if (!skip(i) && !x->null(i))
+                                        {
+                                            agg_state& st = states[i][a];
+                                            st.v.f64 = (st.null ? 0.0 : st.v.f64) + x->values[i].f64;
+                                            st.null = false;
+                                        }
+                                    break;
+                                case agg_fast::min_i16:
+                                case agg_fast::min_i32:
+                                case agg_fast::min_i64:
+                                case agg_fast::max_i16:
+                                case agg_fast::max_i32:
+                                case agg_fast::max_i64:
+                                {
+                                    const bool max = fast >= agg_fast::max_i16;
+                                    const auto val = [&](const datum& d) -> int64_t {
+                                        if (fast == agg_fast::min_i16 || fast == agg_fast::max_i16)
+                                            return d.i16;
+                                        if (fast == agg_fast::min_i32 || fast == agg_fast::max_i32)
+                                            return d.i32;
+                                        return d.i64;
+                                    };
+                                    for (uint16_t i = r; i < stop; ++i)
                                     {
+                                        if (skip(i) || x->null(i))
+                                            continue;
                                         agg_state& st = states[i][a];
-                                        st.v.f64 = (st.null ? 0.0 : st.v.f64) + x->values[i].f64;
+                                        const int64_t v = val(x->values[i]);
+                                        if (st.null || (max ? v > val(st.v) : v < val(st.v)))
+                                            st.v = x->values[i];
                                         st.null = false;
                                     }
-                                break;
-                            case agg_fast::min_i16:
-                            case agg_fast::min_i32:
-                            case agg_fast::min_i64:
-                            case agg_fast::max_i16:
-                            case agg_fast::max_i32:
-                            case agg_fast::max_i64:
-                            {
-                                const bool max = fast >= agg_fast::max_i16;
-                                const auto val = [&](const datum& d) -> int64_t {
-                                    if (fast == agg_fast::min_i16 || fast == agg_fast::max_i16)
-                                        return d.i16;
-                                    if (fast == agg_fast::min_i32 || fast == agg_fast::max_i32)
-                                        return d.i32;
-                                    return d.i64;
-                                };
-                                for (uint16_t i = r; i < stop; ++i)
-                                {
-                                    if (skip(i) || x->null(i))
-                                        continue;
-                                    agg_state& st = states[i][a];
-                                    const int64_t v = val(x->values[i]);
-                                    if (st.null || (max ? v > val(st.v) : v < val(st.v)))
-                                        st.v = x->values[i];
-                                    st.null = false;
+                                    break;
                                 }
-                                break;
-                            }
-                            case agg_fast::none:
-                            {
-                                const size_t na = c.args.size();
-                                std::vector<datum>& av = call_args;
-                                std::vector<bool>& an = call_nulls;
-                                for (uint16_t i = r; i < stop; ++i)
+                                case agg_fast::none:
                                 {
-                                    if (skip(i))
-                                        continue;
-                                    av.clear();
-                                    an.clear();
-                                    for (size_t j = 0; j < na + c.order.size(); ++j)
+                                    const size_t na = c.args.size();
+                                    std::vector<datum>& av = call_args;
+                                    std::vector<bool>& an = call_nulls;
+                                    for (uint16_t i = r; i < stop; ++i)
                                     {
-                                        const program& prog = j < na ? c.args[j] : c.order[j - na];
-                                        const column& col = aev[a][j].regs[prog.result];
-                                        an.push_back(col.null(i));
-                                        av.push_back(col.null(i) ? datum{} : col.values[i]);
+                                        if (skip(i))
+                                            continue;
+                                        av.clear();
+                                        an.clear();
+                                        for (size_t j = 0; j < na + c.order.size(); ++j)
+                                        {
+                                            const program& prog = j < na ? c.args[j] : c.order[j - na];
+                                            const column& col = aev[a][j].regs[prog.result];
+                                            an.push_back(col.null(i));
+                                            av.push_back(col.null(i) ? datum{} : col.values[i]);
+                                        }
+                                        if (!feed(c, states[i][a], av, an, arg_types[a], cx, p.state_bytes, err))
+                                        {
+                                            e.fail(err);
+                                            SQL_FAIL();
+                                        }
                                     }
-                                    if (!feed(c, states[i][a], av, an, arg_types[a], cx, p.state_bytes, err))
-                                    {
-                                        e.fail(err);
-                                        SQL_FAIL();
-                                    }
+                                    break;
                                 }
-                                break;
-                            }
+                                }
                             }
                         }
                         r = stop;
