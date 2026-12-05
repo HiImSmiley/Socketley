@@ -1059,150 +1059,157 @@ void disk_store::pump()
 {
     // The bundles on the disk and not yet applied, applied together in log order on the state before them, as one
     // version: a page the batch changes many times is made once (a hot row's leaf and every root above it).
-    size_t first = 0, last = 0;
-    while (first < m_jobs.size() && m_jobs[first]->applied)
-        ++first;
-    for (last = first; last < m_jobs.size() && m_jobs[last]->durable; ++last) {}
-    // A bundle alone is applied at once, while its sync runs (one client waits for nothing else).
-    if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied)
-        last = 1;
-    // A batch applied in part goes on as it began, whatever became durable since.
-    if (m_partial)
-        for (last = first; last < m_jobs.size(); ++last)
-            if (m_jobs[last]->lsn == m_partial->lsn)
-            {
-                ++last;
-                break;
-            }
-    // While an apply waits for its pages only their arrival tries it again, as each try walks the whole batch.
-    if (first < last && !m_apply_reading)
+    for (bool again = true; again;)
     {
-        std::vector<const db::commit*> commits;
-        std::vector<uint64_t> ts;
-        for (size_t i = first; i < last; ++i)
-            for (size_t k = 0; k < m_jobs[i]->commits.size(); ++k)
-            {
-                commits.push_back(&m_jobs[i]->commits[k]);
-                ts.push_back(m_jobs[i]->ts[k]);
-            }
-        auto& j = m_jobs[last - 1];
-        root out;
-        std::vector<page_no> missing;
-        std::string why;
-        if (!apply_bundle(m_working, commits, ts, j->lsn, out, missing, why))
+        again = false;
+        size_t first = 0, last = 0;
+        while (first < m_jobs.size() && m_jobs[first]->applied)
+            ++first;
+        for (last = first; last < m_jobs.size() && m_jobs[last]->durable; ++last) {}
+        // A bundle alone is applied at once, while its sync runs (one client waits for nothing else).
+        if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied)
+            last = 1;
+        // A batch applied in part goes on as it began, whatever became durable since.
+        if (m_partial)
+            for (last = first; last < m_jobs.size(); ++last)
+                if (m_jobs[last]->lsn == m_partial->lsn)
+                {
+                    ++last;
+                    break;
+                }
+        // While an apply waits for its pages only their arrival tries it again, as each try walks the whole batch.
+        if (first < last && !m_apply_reading)
         {
-            if (!why.empty())
+            std::vector<const db::commit*> commits;
+            std::vector<uint64_t> ts;
+            for (size_t i = first; i < last; ++i)
+                for (size_t k = 0; k < m_jobs[i]->commits.size(); ++k)
+                {
+                    commits.push_back(&m_jobs[i]->commits[k]);
+                    ts.push_back(m_jobs[i]->ts[k]);
+                }
+            auto& j = m_jobs[last - 1];
+            root out;
+            std::vector<page_no> missing;
+            std::string why;
+            if (!apply_bundle(m_working, commits, ts, j->lsn, out, missing, why))
             {
-                fail_all(why);
-                return;
-            }
-            if (!j->waited)
-                ++m_apply_waits;
-            ++m_apply_tries;
-            j->waited = true;
-            if (missing.empty())
-            {
-                // Paused over the bound: what stands over it and an eighth more written, then the apply goes on.
-                m_apply_reading = true;
-                const std::vector<page_no> d = m_pool->dirty();
-                const size_t n = std::min(d.size(), m_pool->trim() + m_pool->frames_bound() / 8);
-                auto left = std::make_shared<size_t>(n + 1);
-                auto failed = std::make_shared<bool>(false);
-                const auto one = [this, left, failed, alive = std::weak_ptr<bool>(m_alive)](bool ok) {
-                    *failed = *failed || !ok;
-                    if (!alive.lock() || --*left != 0)
-                        return;
-                    m_apply_reading = false;
-                    // A write the disk refused (full) leaves its page dirty, as tick()'s do: this apply goes on unpaused.
-                    m_pause_off = *failed;
-                    m_pool->trim();
-                    pump();
-                };
-                for (size_t i = 0; i < n; ++i)
-                    m_pool->write(d[i], one);
-                one(true);
-                return;
-            }
-            m_apply_reading = true;
-            auto left = std::make_shared<size_t>(missing.size());
-            for (const page_no p : missing)
-                bring(p, [this, left] {
-                    if (--*left == 0)
-                    {
+                if (!why.empty())
+                {
+                    fail_all(why);
+                    return;
+                }
+                if (!j->waited)
+                    ++m_apply_waits;
+                ++m_apply_tries;
+                j->waited = true;
+                if (missing.empty())
+                {
+                    // Paused over the bound: what stands over it and an eighth more written, then the apply goes on.
+                    m_apply_reading = true;
+                    const std::vector<page_no> d = m_pool->dirty();
+                    const size_t n = std::min(d.size(), m_pool->trim() + m_pool->frames_bound() / 8);
+                    auto left = std::make_shared<size_t>(n + 1);
+                    auto failed = std::make_shared<bool>(false);
+                    const auto one = [this, left, failed, alive = std::weak_ptr<bool>(m_alive)](bool ok) {
+                        *failed = *failed || !ok;
+                        if (!alive.lock() || --*left != 0)
+                            return;
                         m_apply_reading = false;
+                        // A write the disk refused (full) leaves its page dirty, as tick()'s do: this apply goes on unpaused.
+                        m_pause_off = *failed;
+                        m_pool->trim();
                         pump();
-                    }
-                });
-            return;
-        }
-        for (size_t i = first; i + 1 < last; ++i)
-        {
-            m_jobs[i]->applied = true;
-            m_jobs[i]->merged = true;
-        }
-        m_pause_off = false;
-        j->applied = true;
-        j->after = out;
-        m_working = out;
-        j->replaced = m_pool->take_replaced();
-        j->version = m_next_version++;
-        // A load's pages are the batch's version's now: free in `control` until a checkpoint holds that version.
-        for (size_t i = first; i < last; ++i)
-            for (const db::commit& cm : m_jobs[i]->commits)
-                for (const loaded_tree& l : cm.loaded)
-                    if (const auto it = m_load_pages.find(l.load); it != m_load_pages.end())
-                    {
-                        m_loads_published.emplace_back(j->version, std::vector<page_no>(it->second.begin(), it->second.end()));
-                        m_load_pages.erase(it);
-                    }
-        for (const page_no p : m_pool->take_fresh())
-            note_born(p, j->version);
-    }
-    // Published from the front, each once it is applied and on the disk; answered after, as an answer may commit.
-    std::vector<std::shared_ptr<job>> answered;
-    while (!m_jobs.empty() && m_jobs.front()->applied && m_jobs.front()->durable)
-    {
-        auto j = m_jobs.front();
-        m_jobs.pop_front();
-        // A page made after the last checkpoint and the running one is on no disk's path: it waits for readers alone,
-        // other shards' pins and frame epochs as any freed page does.
-        std::vector<page_no> young;
-        std::erase_if(j->replaced, [&](page_no p) {
-            const auto b = m_born.find(p);
-            if (b == m_born.end() || (m_ckpt_running && b->second <= m_ckpt_version))
-                return false;
-            young.push_back(p);
-            return true;
-        });
-        // A bundle applied with later ones is published with the last of them.
-        if (!j->merged)
-            m_versions->publish(j->after, std::move(j->replaced), std::move(young));
-        // Another shard reads the catalog again when a bundle wrote its rows; its snapshots hold across ANALYZE's.
-        bool cat = false, schema = false;
-        for (const db::commit& cm : j->commits)
-            if (std::any_of(cm.changes.begin(), cm.changes.end(), [](const change& x) { return x.tree == catalog_tree; }))
-            {
-                cat = true;
-                schema = schema || !cm.statistics_only;
+                    };
+                    for (size_t i = 0; i < n; ++i)
+                        m_pool->write(d[i], one);
+                    one(true);
+                    return;
+                }
+                m_apply_reading = true;
+                auto left = std::make_shared<size_t>(missing.size());
+                for (const page_no p : missing)
+                    bring(p, [this, left] {
+                        if (--*left == 0)
+                        {
+                            m_apply_reading = false;
+                            pump();
+                        }
+                    });
+                return;
             }
-        m_catalog_gen += cat;
-        m_schema_gen += schema;
-        for (size_t i = 0; i < j->commits.size(); ++i)
-            for (const change& x : j->commits[i].changes)
-                if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
-                    it != m_inflight.end() && it->second.commit_ts == j->ts[i])
-                    m_inflight.erase(it);
-        m_commits += j->commits.size();
-        ++m_bundles;
-        m_log_to_answer_us += now_us() - j->logged_us;
-        answered.push_back(std::move(j));
+            for (size_t i = first; i + 1 < last; ++i)
+            {
+                m_jobs[i]->applied = true;
+                m_jobs[i]->merged = true;
+            }
+            m_pause_off = false;
+            j->applied = true;
+            j->after = out;
+            m_working = out;
+            j->replaced = m_pool->take_replaced();
+            j->version = m_next_version++;
+            // A load's pages are the batch's version's now: free in `control` until a checkpoint holds that version.
+            for (size_t i = first; i < last; ++i)
+                for (const db::commit& cm : m_jobs[i]->commits)
+                    for (const loaded_tree& l : cm.loaded)
+                        if (const auto it = m_load_pages.find(l.load); it != m_load_pages.end())
+                        {
+                            m_loads_published.emplace_back(j->version, std::vector<page_no>(it->second.begin(), it->second.end()));
+                            m_load_pages.erase(it);
+                        }
+            for (const page_no p : m_pool->take_fresh())
+                note_born(p, j->version);
+            // What became durable while this batch read was passed over then, and no later call is owed for it.
+            again = true;
+        }
+        // Published from the front, each once it is applied and on the disk; answered after, as an answer may commit.
+        std::vector<std::shared_ptr<job>> answered;
+        while (!m_jobs.empty() && m_jobs.front()->applied && m_jobs.front()->durable)
+        {
+            auto j = m_jobs.front();
+            m_jobs.pop_front();
+            // A page made after the last checkpoint and the running one is on no disk's path: it waits for readers
+            // alone, other shards' pins and frame epochs as any freed page does.
+            std::vector<page_no> young;
+            std::erase_if(j->replaced, [&](page_no p) {
+                const auto b = m_born.find(p);
+                if (b == m_born.end() || (m_ckpt_running && b->second <= m_ckpt_version))
+                    return false;
+                young.push_back(p);
+                return true;
+            });
+            // A bundle applied with later ones is published with the last of them.
+            if (!j->merged)
+                m_versions->publish(j->after, std::move(j->replaced), std::move(young));
+            // Another shard reads the catalog again when a bundle wrote its rows; its snapshots hold across ANALYZE's.
+            bool cat = false, schema = false;
+            for (const db::commit& cm : j->commits)
+                if (std::any_of(cm.changes.begin(), cm.changes.end(),
+                                [](const change& x) { return x.tree == catalog_tree; }))
+                {
+                    cat = true;
+                    schema = schema || !cm.statistics_only;
+                }
+            m_catalog_gen += cat;
+            m_schema_gen += schema;
+            for (size_t i = 0; i < j->commits.size(); ++i)
+                for (const change& x : j->commits[i].changes)
+                    if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
+                        it != m_inflight.end() && it->second.commit_ts == j->ts[i])
+                        m_inflight.erase(it);
+            m_commits += j->commits.size();
+            ++m_bundles;
+            m_log_to_answer_us += now_us() - j->logged_us;
+            answered.push_back(std::move(j));
+        }
+        if (!answered.empty())
+            show_published();
+        collect();
+        for (auto& j : answered)
+            if (j->done)
+                j->done(true, j->ts);
     }
-    if (!answered.empty())
-        show_published();
-    collect();
-    for (auto& j : answered)
-        if (j->done)
-            j->done(true, j->ts);
 }
 
 void disk_store::tick()

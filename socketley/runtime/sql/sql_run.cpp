@@ -1791,7 +1791,8 @@ std::string sql_run::stats() const
     // Summed over the databases (socketley_global's own engine among them).
     uint64_t cached = 0, dirty = 0, reads = 0, reads_waiting = 0, commits = 0, checkpoints = 0, analyzes = 0,
              hits = 0, plans = 0, plan_text = 0, wal = 0, writes = 0, writes_waiting = 0, parked = 0, lock_waits = 0,
-             lock_wait_us = 0, file_pages = 0, free_pages = 0, retained = 0, ended = 0, pins = 0, open_snaps = 0;
+             lock_wait_us = 0, file_pages = 0, free_pages = 0, retained = 0, ended = 0, pins = 0, open_snaps = 0, queued = 0,
+             not_durable = 0, apply_waiting = 0, wal_syncing = 0;
     db::disk_store::timing ct{};
     std::string broken, read_only;
     each_engine([&](db::db_engine& e) {
@@ -1812,6 +1813,11 @@ std::string sql_run::stats() const
         ct.apply_tries += t.apply_tries;
         ct.syncs += t.syncs;
         ct.sync_us += t.sync_us;
+        const db::disk_store::queue q = st->commit_queue();
+        queued += q.jobs;
+        not_durable += q.not_durable;
+        apply_waiting += q.apply_waiting;
+        wal_syncing += q.wal_syncing;
         cached += st->pool().resident();
         retained += st->retained_bytes();
         ended += e.txns().snapshots_ended();
@@ -1867,6 +1873,10 @@ std::string sql_run::stats() const
         line(o, "db_file_pages", file_pages);
         line(o, "db_free_pages", free_pages);
         line(o, "db_io_in_flight", m_fio.inflight());
+        line(o, "db_commits_queued", queued);
+        line(o, "db_commits_not_durable", not_durable);
+        line(o, "db_apply_waiting", apply_waiting);
+        line(o, "db_wal_syncing", wal_syncing);
         line(o, "db_page_writes", writes);
         line(o, "db_page_writes_waiting", writes_waiting);
         line(o, "db_parked", parked);

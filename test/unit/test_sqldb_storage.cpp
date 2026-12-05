@@ -651,3 +651,113 @@ TEST_CASE("a page the running checkpoint reaches is not reused while it runs, th
     auto back = open_store(d.path);
     CHECK(scan(*back, back->latest(), t) == want);
 }
+
+// W3 oltp_read_write hung every client in COMMIT (2026-12-04): commits that became durable while an apply read its
+// pages were passed over, and the apply that went on after the reads stopped at its own batch.
+TEST_CASE("commits made durable while an apply reads its pages are applied and answered once the reads end")
+{
+    // The rig holds the page reads back while it says so, as a slow disk would, and lets everything else through.
+    struct rig : io_handler
+    {
+        event_loop loop{64};
+        std::unique_ptr<socketley::file_io> io;
+        bool hold = false;
+        std::vector<io_uring_cqe> held;
+        void on_cqe(struct io_uring_cqe* cqe) override
+        {
+            auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
+            if (!req || !socketley::file_io::owns_type(req->type))
+                return;
+            if (hold && req->type == op_file_read)
+                held.push_back(*cqe);
+            else
+                io->on_cqe(cqe);
+        }
+    } r;
+    REQUIRE(r.loop.init());
+    r.io = std::make_unique<socketley::file_io>(r.loop, &r);
+    tmpdir d;
+    // A tree eight times the cache, written without the ring, then opened on it with all its leaves on the disk.
+    db::tree_id t = 0;
+    {
+        auto w = open_store(d.path, 1ull << 40, 64u << 20);
+        t = w->new_tree();
+        db::commit c;
+        c.created = {t};
+        for (int i = 0; i < 40000; ++i)
+            c.changes.push_back({t, key(i), std::string(200, 'x')});
+        REQUIRE(commit(*w, std::move(c)));
+        bool written = false;
+        w->checkpoint([&](bool ok) { written = ok; });
+        REQUIRE(written);
+    }
+    auto s = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = d.path;
+    o.cache_bytes = 1u << 20;
+    o.checkpoint_bytes = 1ull << 40;
+    o.checkpoint_dirty_share = 0;
+    o.sync_each_commit = true;
+    std::string why;
+    REQUIRE_MESSAGE(s->open(o, r.io.get(), why), why);
+    const auto until = [&](const auto& done) {
+        for (int i = 0; i < 20000 && !done(); ++i)
+            r.loop.poll_completions(1);
+        return done();
+    };
+    const auto put = [&](std::vector<db::change> changes, int& answered) {
+        db::commit c;
+        c.changes = std::move(changes);
+        std::vector<db::commit> v;
+        v.push_back(std::move(c));
+        s->commit(std::move(v), [&answered](bool ok, std::vector<uint64_t>) { answered += ok ? 1 : 100; });
+    };
+    REQUIRE(s->pool().resident() < 64);
+    // One commit whose leaf is out of memory, applied at once while its sync runs: its reads are held.
+    r.hold = true;
+    int first = 0;
+    put({{t, key(20000), std::string(200, 'a')}}, first);
+    REQUIRE(until([&] { return !r.held.empty(); }));
+    // Two more behind it, their syncs done while the reads are still held.
+    int later = 0;
+    put({{t, key(20001), std::string(200, 'b')}}, later);
+    put({{t, key(39999), std::string(200, 'c')}}, later);
+    REQUIRE(until([&] { return s->commit_queue().not_durable == 0; }));
+    CHECK(first == 0);
+    CHECK(later == 0);
+    // The reads end, and nothing else happens: no commit comes after them to call the store again.
+    r.hold = false;
+    auto held = std::move(r.held);
+    for (auto& c : held)
+        r.io->on_cqe(&c);
+    CHECK(until([&] { return first != 0 && later == 2; }));
+    CHECK(first == 1);
+    CHECK(later == 2);
+    CHECK(s->commit_queue().jobs == 0);
+    // Read back on the ring: a page out of memory is waited for in the loop, as scan() waits without one.
+    std::map<std::string, std::string> all;
+    {
+        auto c = s->scan(s->latest(), t, {}, false);
+        std::string_view k;
+        db::row_view rv;
+        for (;;)
+        {
+            const db::step st = c->next(k, rv);
+            if (st == db::step::end)
+                break;
+            if (st == db::step::wait)
+            {
+                bool ready = false;
+                c->when_ready([&ready] { ready = true; });
+                REQUIRE(until([&] { return ready; }));
+                continue;
+            }
+            REQUIRE(st == db::step::row);
+            all[std::string(k)] = std::string(rv.bytes);
+        }
+    }
+    CHECK(all.size() == 40000);
+    CHECK(all.at(key(20000)) == std::string(200, 'a'));
+    CHECK(all.at(key(20001)) == std::string(200, 'b'));
+    CHECK(all.at(key(39999)) == std::string(200, 'c'));
+}

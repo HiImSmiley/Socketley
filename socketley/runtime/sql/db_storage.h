@@ -111,6 +111,20 @@ public:
         return {m_bundles, m_log_to_durable_us, m_log_to_answer_us, m_apply_waits, m_apply_tries, m_wal.syncs(), m_wal.sync_us()};
     }
     uint64_t wal_end() const { return m_wal.end(); }
+    // The commits logged and not yet answered, those of them not yet on the disk, whether an apply waits for pages
+    // and whether the log's sync runs or is owed: where a commit that is not answered stands.
+    struct queue
+    {
+        uint64_t jobs, not_durable;
+        bool apply_waiting, wal_syncing;
+    };
+    queue commit_queue() const
+    {
+        uint64_t nd = 0;
+        for (const auto& j : m_jobs)
+            nd += !j->durable;
+        return {m_jobs.size(), nd, m_apply_reading, m_wal.syncing()};
+    }
     // What the database takes on the disk: the page file and the log a recovery would read.
     uint64_t bytes() const { return (m_pool ? uint64_t(m_pool->file_pages()) * page_size : 0) + (m_wal.end() - m_ckpt_lsn); }
     const buffer_pool& pool() const { return *m_pool; }
