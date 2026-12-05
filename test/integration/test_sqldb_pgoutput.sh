@@ -16,6 +16,11 @@
 #   * a crash of the runtime losing the changes the subscriber had not confirmed yet (the slot's ring), or sending
 #     ones it had confirmed again (a duplicate key on the subscriber stops its apply worker)
 #   * pg_replication_slots not showing the slot, or keeping it after DROP SUBSCRIPTION
+#   * LSNs in another unit than the log's bytes: pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) not the
+#     bytes written since the subscriber confirmed, or not 0 once it caught up
+#   * a slot further behind than the changes kept in memory refused or served from a gap (the log not read)
+#   * a transaction past the memory bound lost or invalidating the slots; a streaming subscriber's blocks or stream
+#     commit malformed; the transaction's file kept after every slot confirmed it
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -158,6 +163,57 @@ got=$(stat -c %s "$T/r1.bin" 2>/dev/null || echo 0)
 kill "$reader" 2>/dev/null; wait "$reader" 2>/dev/null
 for _ in $(seq 1 40); do [ "$(on_skl "SELECT active FROM pg_replication_slots WHERE slot_name = 'r1'")" = f ] && break; sleep 0.1; done
 PGPASSWORD=postgres "$(psql_bin)" -XAtq "$R" -c "DROP_REPLICATION_SLOT r1" >/dev/null 2>&1
+
+# LSNs count the log's bytes, as Postgres' do: a subscriber held back lags by the bytes written since, which
+# pg_wal_lsn_diff over pg_replication_slots says as a monitoring tool asks it.
+TQ5="SELECT id, md5(v), n FROM t ORDER BY id"
+on_pg "ALTER SUBSCRIPTION s DISABLE" >/dev/null
+for _ in $(seq 1 40); do [ "$(on_skl "SELECT active FROM pg_replication_slots WHERE slot_name = 's'")" = f ] && break; sleep 0.25; done
+before=$(on_skl "SELECT pg_current_wal_lsn()")
+# 100 MB in single-row commits: far past the changes kept in memory (64 MB), so the slot reads them from the log.
+for i in $(seq 30001 35000); do echo "INSERT INTO t VALUES ($i, repeat('w', 20000), $i, $i);"; done > "$T/far.sql"
+PGPASSWORD=postgres "$(psql_bin)" -Xq "host=127.0.0.1 port=$P user=postgres dbname=postgres sslmode=disable" -f "$T/far.sql" >/dev/null 2>&1
+wrote=$(on_skl "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), '$before')::bigint")
+lag=$(on_skl "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint FROM pg_replication_slots WHERE slot_name = 's'")
+# 5000 rows of 20 kB are 100 MB of the log and a little more; counted in commits they would be 5000.
+[ "${wrote:-0}" -ge 100000000 ] && [ "$wrote" -lt 120000000 ] && [ "${lag:-0}" -ge "$wrote" ] &&
+    ok "the slot's lag is the bytes written since it was confirmed ($lag behind, $wrote written)" ||
+    bad "the slot's lag is the bytes written since it was confirmed" "lag $lag, written $wrote since $before"
+on_pg "ALTER SUBSCRIPTION s ENABLE" >/dev/null
+agree "a slot 100 MB behind the changes in memory gets them from the log" "$TQ5" "" 120
+lag=
+for _ in $(seq 1 60); do
+    lag=$(on_skl "SELECT pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn)::bigint FROM pg_replication_slots WHERE slot_name = 's'")
+    [ "$lag" = 0 ] && break; sleep 0.5
+done
+[ "$lag" = 0 ] && ok "once the subscriber confirmed the last commit, the lag is 0" || bad "the lag after catching up is 0" "$lag"
+
+# One transaction of 110 MB: its changes go to a file past the memory bound and reach a subscriber with streaming on
+# in blocks before the commit, and one without streaming whole after it; the file goes once both confirmed.
+on_pgd() { PGPASSWORD=postgres "$(pg_bin)/psql" -XAtq -v ON_ERROR_STOP=1 -h "$PG_SOCK" -p "$PGP" -U postgres -d "$1" -c "$2" 2>&1; }
+on_skl "CREATE TABLE big (id int PRIMARY KEY, v text); CREATE PUBLICATION pb FOR TABLE big" >/dev/null
+on_pg "CREATE TABLE big (id int PRIMARY KEY, v text)" >/dev/null
+on_pg "CREATE DATABASE sub2" >/dev/null
+on_pgd sub2 "CREATE TABLE big (id int PRIMARY KEY, v text)" >/dev/null
+CONN="host=127.0.0.1 port=$P user=postgres password=postgres dbname=postgres sslmode=disable"
+out=$(on_pg "CREATE SUBSCRIPTION sb_on CONNECTION '$CONN' PUBLICATION pb WITH (streaming = on)")
+out+=$(on_pgd sub2 "CREATE SUBSCRIPTION sb_off CONNECTION '$CONN' PUBLICATION pb WITH (streaming = off)")
+grep -q ERROR <<<"$out" && bad "subscriptions with streaming on and off" "$out" || ok "subscriptions with streaming on and off"
+for _ in $(seq 1 60); do [ "$(on_skl "SELECT count(*) FROM pg_replication_slots WHERE slot_name IN ('sb_on', 'sb_off') AND active")" = 2 ] && break; sleep 0.5; done
+on_skl "INSERT INTO big SELECT g, repeat(md5(g::text), 32) FROM generate_series(1, 110000) g" >/dev/null
+spills=$(find "$T/db" -name '*.spill' | wc -l)
+[ "$spills" -ge 1 ] && ok "the transaction's changes went to a file" || bad "the transaction's changes went to a file" "$spills files"
+BQ="SELECT count(*), sum(length(v)), md5(string_agg(md5(v), ',' ORDER BY id)) FROM big"
+agree "a transaction of 110 MB reaches a subscriber with streaming on whole" "$BQ" "" 240
+until=$(( SECONDS + 240 ))
+while [ "$SECONDS" -lt "$until" ] && [ "$(on_skl "$BQ")" != "$(on_pgd sub2 "$BQ")" ]; do sleep 1; done
+[ "$(on_skl "$BQ")" = "$(on_pgd sub2 "$BQ")" ] && ok "and one without streaming whole after its commit" ||
+    bad "a transaction of 110 MB reaches a subscriber without streaming" "runtime $(on_skl "$BQ"), Postgres $(on_pgd sub2 "$BQ"); $(grep -E 'ERROR|FATAL' "$T/pg.log" | tail -2 | tr '\n' ' ')"
+for _ in $(seq 1 60); do [ "$(find "$T/db" -name '*.spill' | wc -l)" = 0 ] && break; sleep 0.5; done
+[ "$(find "$T/db" -name '*.spill' | wc -l)" = 0 ] && ok "the file goes once every slot confirmed the commit" ||
+    bad "the file goes once every slot confirmed the commit" "$(find "$T/db" -name '*.spill'); $(on_skl "SELECT slot_name, confirmed_flush_lsn FROM pg_replication_slots")"
+on_pgd sub2 "DROP SUBSCRIPTION sb_off" >/dev/null
+on_pg "DROP SUBSCRIPTION sb_on" >/dev/null
 
 on_pg "DROP SUBSCRIPTION s" >/dev/null
 out=$(on_skl "SELECT count(*) FROM pg_replication_slots")

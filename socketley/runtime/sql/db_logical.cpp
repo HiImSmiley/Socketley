@@ -737,6 +737,18 @@ void logical_log::save_shape(const logical_rel& r)
 
 void logical_log::tell()
 {
+    // Once per turn of the loop, after the commits' answers: a sender renders and sends what they all brought.
+    if (m_telling)
+        return;
+    m_telling = true;
+    m_e.later([this] {
+        m_telling = false;
+        tell_now();
+    });
+}
+
+void logical_log::tell_now()
+{
     std::vector<uint64_t> ids;
     ids.reserve(m_listeners.size());
     for (const auto& [id, f] : m_listeners)
@@ -1181,7 +1193,8 @@ void walsender::send_change(const logical_change& c, uint64_t lsn)
     const bool full = rel.replica_identity == 'f';
     if ((op != 'd' && op != 't' && !render(c.after, 0)) || (op != 'c' && !c.before.empty() && !render(c.before, ncol)))
         return;
-    std::vector<pg::tuple_value> row, old;
+    std::vector<pg::tuple_value>& row = m_row;
+    std::vector<pg::tuple_value>& old = m_old;
     const auto tuple = [&](size_t base, bool keys_only, std::vector<pg::tuple_value>& out) {
         out.clear();
         for (size_t i = 0; i < ncol; ++i)

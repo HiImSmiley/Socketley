@@ -14,6 +14,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../../shared/sql/pg_logical.h"
 #include "db_catalog.h"
 #include "db_storage.h"
 #include "db_txn.h"
@@ -165,6 +166,7 @@ private:
     void save_shape(const logical_rel& r);
     void trim();
     void tell();
+    void tell_now();
     // The spill files no slot needs any more (every one confirmed past their commit) unlinked.
     void drop_spills(uint64_t confirmed);
 
@@ -184,6 +186,7 @@ private:
     bool m_shapes_broken{false};   // a shape the file could not take: what names it cannot be read back
     // The spill files of committed transactions by their commit's LSN (UINT64_MAX: one found at the start).
     std::multimap<uint64_t, std::string> m_spills;
+    bool m_telling{false};
     std::map<uint64_t, std::function<void()>> m_listeners;
     uint64_t m_next_listener{1};
     // Slots being made: each waits for the transactions begun before its changes were kept.
@@ -280,6 +283,7 @@ private:
     bool m_pumping{false};
     std::string m_buf, m_msg, m_text;
     std::vector<std::pair<uint32_t, uint32_t>> m_cols;
+    std::vector<pg::tuple_value> m_row, m_old;
     std::vector<datum> m_vals;
     std::unique_ptr<bool[]> m_nulls;
     size_t m_nulls_n{0};
