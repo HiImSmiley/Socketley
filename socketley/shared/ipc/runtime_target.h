@@ -10,6 +10,7 @@
 //   mqtt://<runtime>/<topic>              a message on a broker
 //   stream://<runtime>/<topic>[?key=<key>]  a record in a stream's topic
 //   mail://<runtime>/<address>[,<address>...]  a mail
+//   sql://<runtime>/<database>[/<schema.table>[,...]]  a sql database's tables, as a source of their changes
 //   http(s)://host[:port]/path            a webhook
 //
 // A caller says which kinds it sends to and whether its fields may hold a rule's placeholders (%1-%9 for what a '+'
@@ -24,7 +25,7 @@
 namespace socketley
 {
 
-enum class target_kind : uint8_t { cache_stream, cache_channel, db, storage, server, mqtt, webhook, stream, mail, search };
+enum class target_kind : uint8_t { cache_stream, cache_channel, db, storage, server, mqtt, webhook, stream, mail, search, sql };
 
 const char* target_kind_name(target_kind k);
 constexpr uint32_t kind_bit(target_kind k) { return 1u << static_cast<unsigned>(k); }
@@ -33,9 +34,10 @@ struct runtime_target
 {
     target_kind kind{target_kind::webhook};
     std::string runtime;
-    // The stream key, channel, collection, bucket, topic or addresses, with their placeholders.
+    // The stream key, channel, collection, bucket, topic, addresses or database, with their placeholders.
     std::string name;
-    // A db document's id, a storage prefix (ending in '/') or a stream record's key; empty where there is none.
+    // A db document's id, a storage prefix (ending in '/'), a stream record's key or a sql source's tables; empty where
+    // there is none.
     std::string detail;
     // A stream target said ?key=, so its records have a key (which may expand to empty).
     bool keyed{false};

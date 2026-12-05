@@ -367,6 +367,10 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
         sq.set_archive(cfg.sql_archive);
     if (asked("archive_credentials", !cfg.sql_archive_credentials.empty()))
         sq.set_archive_credentials(cfg.sql_archive_credentials);
+    if (asked("web", cfg.sql_web != 0))
+        sq.set_web_port(cfg.sql_web);
+    if (asked("keys", !cfg.sql_keys.empty()))
+        sq.set_keys_path(cfg.sql_keys);
     if (asked("idp", !cfg.idp.empty()))
         sq.set_idp(cfg.idp);
     if (asked("idp_audience", !cfg.idp_audience.empty()))

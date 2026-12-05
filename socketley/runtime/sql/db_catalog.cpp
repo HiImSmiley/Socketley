@@ -149,8 +149,8 @@ std::string encode(const relation_desc& d)
     // The row format's version: 2 adds the indexes' collations, 3 triggers_disabled, 4 the columns' domains, the
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
     // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated,
-    // 10 the triggers.
-    w.u(10);
+    // 10 the triggers, 11 the replica identity.
+    w.u(11);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -251,6 +251,7 @@ std::string encode(const relation_desc& d)
         w.list(t.args, [&](const std::string& a) { w.s(a); });
         w.u(static_cast<uint8_t>(t.enabled));
     });
+    w.u(static_cast<uint8_t>(d.replica_identity));
     return w.out;
 }
 
@@ -258,7 +259,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 10)
+    if (version < 1 || version > 11)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -431,6 +432,13 @@ bool decode(std::string_view row, relation_desc& d)
                 a = r.s();
             t.enabled = static_cast<char>(r.u());
         }
+    }
+    if (version >= 11)
+    {
+        const uint64_t ri = r.u();
+        if (ri != 'd' && ri != 'f' && ri != 'n' && ri != 'i')
+            return false;
+        d.replica_identity = static_cast<char>(ri);
     }
     return r.ok && r.at == row.size();
 }

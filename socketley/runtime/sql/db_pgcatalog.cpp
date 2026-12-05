@@ -1474,7 +1474,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0), n(0),
                            b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
                            n(static_cast<int64_t>(r->columns.size())), n(checks), b(has_rule(*r)), b(!r->triggers.empty()), b(false),
-                           b(false), b(false), b(r->populated), t("d"), b(false), n(0), n(0), n(0),
+                           b(false), b(false), b(r->populated), t(std::string(1, r->replica_identity)), b(false), n(0), n(0), n(0),
                            acl_text(cat, r->id,
                                     r->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table,
                                     r->owner),

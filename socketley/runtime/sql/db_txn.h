@@ -67,6 +67,9 @@ public:
         std::function<uint64_t()> now_ms;           // the clock lock deadlines are set and checked against
         bool mirror{false};                         // another shard's: it reads, and what writes needs the owner
     };
+    // Whether new transactions keep their row changes for the database's change feed (db_changes.h).
+    void set_capture(bool on) { m_capture = on; }
+    bool capture() const { return m_capture; }
 
     txn_manager(store& s, lock_manager& l, options o);
     txn_manager(const txn_manager&) = delete;
@@ -104,6 +107,7 @@ private:
     std::map<uint64_t, txn*> m_live;
     std::unordered_set<tree_id> m_gone;   // trees a commit handed to the store has dropped; tree numbers are never reused
     uint64_t m_open_bytes{0};             // the memory of every open transaction's write set together
+    bool m_capture{false};
 };
 
 // A merged scan: the transaction's own changes over its snapshot, in key order.
@@ -270,6 +274,26 @@ public:
     // A catalog row of ANALYZE's (a table's statistics and counts), which leaves another shard's snapshots standing.
     db_error put_statistics(std::string_view key, std::optional<std::string> row);
 
+    // ── the change feed (db_changes.h) ───────────────────────────────────────
+    // A row change of a table as its statement made it: the op (c, u, d, or t for a truncate with no rows), the rows as
+    // stored before and after (empty where there is none).
+    struct captured
+    {
+        tree_id tree{0};
+        char op{'c'};
+        std::string before, after;
+    };
+    // Whether this transaction keeps its row changes: the feed was on when it began, and no DDL step runs now.
+    bool captures() const { return m_capture && !m_capture_held && !m_capture_lost; }
+    void capture(tree_id t, char op, std::string_view before, std::string_view after);
+    // A DDL step's own statements (a rewrite, a fill) change rows no client asked to change: none is kept meanwhile.
+    void hold_capture(bool on) { m_capture_held = on; }
+    // Every change it committed is in captured(): it began with the feed on and kept less than capture_bound.
+    bool captured_whole() const { return m_capture && !m_capture_lost; }
+    std::vector<captured> take_captured() { return std::exchange(m_captured, {}); }
+    // Past this many bytes a transaction keeps none, and the feed's readers copy the tables again after its commit.
+    static constexpr uint64_t capture_bound = 32u << 20;
+
     // ── DDL ──────────────────────────────────────────────────────────────────
     // A tree the transaction makes (a table, an index); it exists for others once the commit is applied.
     tree_id create_tree();
@@ -313,6 +337,7 @@ private:
             deferred_check check;
         };
         std::vector<pending> deferred;
+        size_t captured_from{0};   // the captured changes made before this layer began
     };
     std::optional<bool> m_all_deferred;              // SET CONSTRAINTS ALL
     std::map<std::string, bool, std::less<>> m_named_deferred;
@@ -409,6 +434,9 @@ private:
     bool m_stmt_view{false};
     bool m_writes_checked{false};
     std::map<tree_id, std::map<std::string, std::optional<std::optional<std::string>>, std::less<>>> m_before;
+    bool m_capture{false}, m_capture_held{false}, m_capture_lost{false};
+    std::vector<captured> m_captured;
+    uint64_t m_captured_bytes{0};
 };
 
 }   // namespace socketley::sql::db

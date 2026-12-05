@@ -544,6 +544,10 @@ private:
         // A db of this daemon by name: asked over the request channel, its answers read as the thread's are.
         std::string runtime;
         std::unique_ptr<cdc_reader> reader;
+        // A sql runtime's database by name (sql://): its tables, and where the topic stands, (written, written_skip).
+        std::unique_ptr<sql_cdc_reader> sql;
+        std::string tables;
+        uint32_t written_skip{0};
         bool asking{false};
         int64_t ask_at_ms{0};
         std::string after;

@@ -19,18 +19,26 @@ struct change_column
     uint32_t type_oid{0};
     std::string type_name;
     bool key{false};
+    // atttypmod (numeric's precision and scale, a time's fraction digits), -1 for none; and NOT NULL, where known.
+    int32_t typmod{-1};
+    bool not_null{false};
+    // Its DEFAULT: a constant's value as JSON (empty for none), or an expression such as now() or nextval().
+    std::string default_json;
+    bool default_expr{false};
 };
 
 struct change_relation
 {
     std::string db, schema, table;
     std::vector<change_column> columns;
+    char replica_identity{'d'};   // relreplident: f gives a change's whole old row
 };
 
-// A column's value in a change: NULL, a TOASTed value the server did not send because it did not change, or its text.
+// A column's value in a change: NULL, a TOASTed value the server did not send because it did not change, its text,
+// or its JSON as the database's to_json makes it (a sql runtime's own feed).
 struct change_value
 {
-    enum class kind : uint8_t { null, unchanged, text };
+    enum class kind : uint8_t { null, unchanged, text, json };
     kind k{kind::null};
     std::string_view text;
 };
@@ -66,6 +74,11 @@ struct change_record
     std::vector<change_column> columns;           // empty when the line carries none
 };
 bool read_json(std::string_view line, change_record& out, std::string& why);
+// The same line already parsed, as a page of the cdc call carries it.
+bool read_json(const socketley::json::jvalue& doc, change_record& out, std::string& why);
+
+// A feed's tables from a comma list of schema.table (a bare name is public's); false with `why` for a bad one.
+bool feed_tables_of(std::string_view list, std::vector<std::pair<std::string, std::string>>& out, std::string& why);
 
 // From pgoutput: a relation as a change names it, and a row's values as views into the message's body.
 change_relation relation_of(const pg::relation_info& r, std::string_view db);

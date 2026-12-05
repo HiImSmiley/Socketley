@@ -1,5 +1,6 @@
 #include "change_event.h"
 
+#include <algorithm>
 #include <charconv>
 
 #include "pg_types.h"
@@ -30,6 +31,8 @@ void object(std::string& out, const change_relation& rel, std::span<const change
         out += ':';
         if (vals[i].k == change_value::kind::null)
             out += "null";
+        else if (vals[i].k == change_value::kind::json)
+            out += vals[i].text;
         else
             pg::to_json(col.type_oid, vals[i].text, out);
     }
@@ -109,8 +112,16 @@ void write_json(const change& c, std::string& out)
             out += ",\"type\":";
             str(out, col.type_name.empty() ? pg::type_name(col.type_oid) : col.type_name);
             out += ",\"oid\":" + std::to_string(col.type_oid);
+            if (col.typmod >= 0)
+                out += ",\"typmod\":" + std::to_string(col.typmod);
             if (col.key)
                 out += ",\"key\":true";
+            if (col.not_null)
+                out += ",\"not_null\":true";
+            if (!col.default_json.empty())
+                out += ",\"default\":" + col.default_json;
+            else if (col.default_expr)
+                out += ",\"default_expr\":true";
             out += '}';
         }
         out += ']';
@@ -139,11 +150,21 @@ bool unsigned_of(const socketley::json::jvalue* v, uint64_t& out)
 
 bool read_json(std::string_view line, change_record& out, std::string& why)
 {
-    using socketley::json::jvalue;
-    out = change_record{};
-    jvalue doc;
+    socketley::json::jvalue doc;
     socketley::json::json_reader rd(line, {.max_depth = socketley::json::document_depth});
     if (!rd.document(doc))
+    {
+        out = change_record{};
+        return fail(why, "not a JSON object");
+    }
+    return read_json(doc, out, why);
+}
+
+bool read_json(const socketley::json::jvalue& doc, change_record& out, std::string& why)
+{
+    using socketley::json::jvalue;
+    out = change_record{};
+    if (doc.k != jvalue::kind::object)
         return fail(why, "not a JSON object");
     const auto op = socketley::json::string_of(doc, "op");
     if (op.size() != 1 || std::string_view("cudtrBC").find(op[0]) == std::string_view::npos)
@@ -212,6 +233,14 @@ bool read_json(std::string_view line, change_record& out, std::string& why)
             col.type_oid = static_cast<uint32_t>(o);
             const jvalue* k = socketley::json::member(c, "key");
             col.key = k && k->k == jvalue::kind::boolean && k->b;
+            const jvalue* nn = socketley::json::member(c, "not_null");
+            col.not_null = nn && nn->k == jvalue::kind::boolean && nn->b;
+            if (const jvalue* d = socketley::json::member(c, "default"))
+                socketley::json::write_into(col.default_json, *d);
+            const jvalue* de = socketley::json::member(c, "default_expr");
+            col.default_expr = de && de->k == jvalue::kind::boolean && de->b;
+            if (const jvalue* tm = socketley::json::member(c, "typmod"); tm && tm->k == jvalue::kind::number)
+                std::from_chars(tm->s.data(), tm->s.data() + tm->s.size(), col.typmod);
             out.columns.push_back(std::move(col));
         }
     }
@@ -220,10 +249,10 @@ bool read_json(std::string_view line, change_record& out, std::string& why)
 
 change_relation relation_of(const pg::relation_info& r, std::string_view db)
 {
-    change_relation out{std::string(db), r.schema, r.table, {}};
+    change_relation out{std::string(db), r.schema, r.table, {}, r.replica_identity == 'f' ? 'f' : 'd'};
     out.columns.reserve(r.columns.size());
     for (const auto& c : r.columns)
-        out.columns.push_back({c.name, c.type_oid, pg::type_name(c.type_oid), c.key});
+        out.columns.push_back({c.name, c.type_oid, pg::type_name(c.type_oid), c.key, c.typmod, false, {}, false});
     return out;
 }
 
@@ -241,6 +270,34 @@ void values_of(const pg::tuple_view& t, std::vector<change_value>& out)
         else
             out.push_back({change_value::kind::text, v.bytes});
     }
+}
+
+bool feed_tables_of(std::string_view list, std::vector<std::pair<std::string, std::string>>& out, std::string& why)
+{
+    out.clear();
+    for (size_t at = 0; at <= list.size();)
+    {
+        const size_t comma = std::min(list.find(',', at), list.size());
+        const std::string_view item = list.substr(at, comma - at);
+        at = comma + 1;
+        if (item.empty())
+        {
+            if (comma == list.size())
+                break;
+            why = "an empty table name";
+            return false;
+        }
+        const size_t dot = item.find('.');
+        std::string schema = dot == std::string_view::npos ? std::string("public") : std::string(item.substr(0, dot));
+        std::string table(dot == std::string_view::npos ? item : item.substr(dot + 1));
+        if (schema.empty() || table.empty() || table.find('.') != std::string::npos)
+        {
+            why = "a table is schema.table or a name in public: " + std::string(item);
+            return false;
+        }
+        out.emplace_back(std::move(schema), std::move(table));
+    }
+    return true;
 }
 
 }   // namespace socketley::sql

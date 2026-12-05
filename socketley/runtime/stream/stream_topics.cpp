@@ -12,6 +12,7 @@
 #include "../../shared/ipc/runtime_target.h"
 #include "../../shared/persist/read_file.h"
 #include "../../shared/persist/replaced_file.h"
+#include "../../shared/sql/change_event.h"
 #include "../../shared/util/base64.h"
 #include "../../shared/util/duration_parse.h"
 #include "../../shared/util/hex.h"
@@ -307,9 +308,20 @@ std::string config_value_refusal(const config_key& k, std::string_view value)
                         return "source: " + why;
                     return {};
                 }
+                // A sql runtime's database, and the tables whose changes are written (all of them when none).
+                if (value.starts_with("sql://"))
+                {
+                    if (!socketley::parse_runtime_target(value, {socketley::kind_bit(socketley::target_kind::sql), false, 0},
+                                                         t, why))
+                        return "source: " + why;
+                    std::vector<std::pair<std::string, std::string>> tables;
+                    if (!socketley::sql::feed_tables_of(t.detail, tables, why))
+                        return "source: " + why;
+                    return {};
+                }
                 if (!value.starts_with("db://"))
-                    return "source is db://<runtime>/<collection>, storage://<runtime>/<bucket>[/<prefix>], or a db's "
-                           "address, http:// or https://";
+                    return "source is db://<runtime>/<collection>, sql://<runtime>/<database>[/<schema.table>,...], "
+                           "storage://<runtime>/<bucket>[/<prefix>], or a db's address, http:// or https://";
                 if (!socketley::parse_runtime_target(value, {socketley::kind_bit(socketley::target_kind::db), false, 0}, t,
                                                      why))
                     return "source: " + why;

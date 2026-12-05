@@ -186,9 +186,21 @@ void txn_cursor::when_ready(std::function<void()> ready)
 // ── transaction ─────────────────────────────────────────────────────────────
 
 txn::txn(txn_manager& m, uint64_t id, uint64_t session, const txn_options& o)
-    : m_mgr(m), m_id(id), m_session(session), m_opt(o)
+    : m_mgr(m), m_id(id), m_session(session), m_opt(o), m_capture(m.m_capture)
 {
     m_layers.emplace_back();
+}
+
+void txn::capture(tree_id t, char op, std::string_view before, std::string_view after)
+{
+    m_captured_bytes += before.size() + after.size() + sizeof(captured);
+    if (m_captured_bytes > capture_bound)
+    {
+        m_capture_lost = true;
+        m_captured = {};
+        return;
+    }
+    m_captured.push_back(captured{t, op, std::string(before), std::string(after)});
 }
 
 txn::~txn()
@@ -216,6 +228,7 @@ void txn::abort_level()
     drop_loads(depth());
     layer& top = m_layers.back();
     set_bytes(m_bytes - top.bytes);
+    m_captured.resize(std::min(m_captured.size(), top.captured_from));
     top.rows.clear();
     top.created.clear();
     top.dropped.clear();
@@ -955,7 +968,7 @@ db_error txn::savepoint(std::string name)
 {
     if (db_error e = usable())
         return e;
-    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0, {}});
+    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0, {}, m_captured.size()});
     return {};
 }
 
@@ -1007,6 +1020,7 @@ db_error txn::rollback_to(std::string_view name)
     statement_view(false);
     drop_loads(static_cast<uint32_t>(i));
     m_layers.resize(i + 1);
+    m_captured.resize(std::min(m_captured.size(), m_layers[i].captured_from));
     m_layers[i].rows.clear();
     m_layers[i].created.clear();
     m_layers[i].dropped.clear();
@@ -1369,6 +1383,7 @@ void txn::rollback()
     m_loads.clear();
     m_layers.clear();
     m_layers.emplace_back();
+    m_captured = {};
     set_bytes(0);
     drop_snapshot();
     m_state = state::rolled_back;
@@ -1389,6 +1404,7 @@ void txn::end_snapshot()
     while (m_layers.size() > 1)
         m_layers.pop_back();
     m_layers[0] = layer{};
+    m_captured = {};
     set_bytes(0);
     m_mgr.m_locks.release_transaction(m_session);
 }

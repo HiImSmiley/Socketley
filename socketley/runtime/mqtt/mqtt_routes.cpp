@@ -289,6 +289,7 @@ std::string route_table::request_for(const route& r, const message& m, const std
         case target_kind::storage:
         case target_kind::mail:
         case target_kind::search:
+        case target_kind::sql:
             break;
     }
     return {};

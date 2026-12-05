@@ -28,9 +28,11 @@ std::string sql_instance::config_refusal() const
 {
     if (m_protocol != protocol::postgres)
         return "sql: --protocol mysql is not served yet\n";
-    for (const std::string* p : {&m_users, &m_rules})
+    for (const std::string* p : {&m_users, &m_rules, &m_keys})
         if (!p->empty() && p->front() != '/')
-            return "sql: --users and --rules require absolute paths\n";
+            return "sql: --users, --rules and --keys require absolute paths\n";
+    if (m_web && m_web == effective_port())
+        return "sql: --web needs a port of its own, not the database's\n";
     if (!m_idp.empty() && m_idp_audience.empty())
         return "sql: --idp requires --idp-audience, the idp's clients whose tokens it takes\n";
     return {};

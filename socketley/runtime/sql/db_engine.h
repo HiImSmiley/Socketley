@@ -13,6 +13,7 @@
 
 #include "db_acl.h"
 #include "db_catalog.h"
+#include "db_changes.h"
 #include "db_locks.h"
 #include "db_notify.h"
 #include "db_sequence.h"
@@ -114,6 +115,9 @@ public:
     block_allocator& sequences() { return *m_sequences; }
     // LISTEN and NOTIFY between the sessions of the process.
     notify_hub& notifications() { return m_notify; }
+    // The change feed of /_changes and the cdc call (db_changes.h).
+    change_feed& changes() { return m_feed; }
+    const change_feed& changes() const { return m_feed; }
     const engine_options& options() const { return m_opt; }
     // --max-bytes as an edit changes it while the database runs.
     void set_max_bytes(uint64_t b) { m_opt.max_bytes = b; }
@@ -170,6 +174,7 @@ private:
     std::unique_ptr<catalog> m_catalog;
     std::unique_ptr<block_allocator> m_sequences;
     notify_hub m_notify;
+    change_feed m_feed{*this};
     std::shared_ptr<const catalog_view> m_view;
     snapshot m_reading;                     // the snapshot the catalog is being read at
     uint64_t m_view_gen{0}, m_reading_gen{0};   // a mirror: the catalog generations of the view and of m_reading

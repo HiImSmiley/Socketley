@@ -36,7 +36,8 @@ bool plain_topic(std::string_view t)
 
 std::string kinds_text(uint32_t kinds)
 {
-    static constexpr const char* scheme[] = {"cache", "", "db", "storage", "server", "mqtt", "", "stream", "mail", "search"};
+    static constexpr const char* scheme[] = {"cache", "", "db", "storage", "server", "mqtt", "", "stream", "mail", "search",
+                                             "sql"};
     std::string out;
     for (unsigned k = 0; k < sizeof scheme / sizeof scheme[0]; ++k)
         if ((kinds & (1u << k)) && scheme[k][0] && out.find(std::string(scheme[k]) + "://") == std::string::npos)
@@ -62,6 +63,7 @@ const char* target_kind_name(target_kind k)
         case target_kind::stream:        return "stream";
         case target_kind::mail:          return "mail";
         case target_kind::search:        return "search";
+        case target_kind::sql:           return "sql";
     }
     return "?";
 }
@@ -224,6 +226,17 @@ bool parse_runtime_target(std::string_view url, const target_rules& rules, runti
         out.name = std::string(path);
         return true;
     }
+    if (scheme == "sql" && takes(target_kind::sql))
+    {
+        // A database of a sql runtime and, after it, the tables whose changes are read (all of them when none).
+        const std::string_view database = take_item(path, '/');
+        if (database.empty() || path.find_first_of("/ \t?#") != std::string_view::npos)
+            return refuse(form("a sql source is sql://<runtime>/<database>[/<schema.table>[,...]]"));
+        out.kind = target_kind::sql;
+        out.name = std::string(database);
+        out.detail = std::string(path);
+        return true;
+    }
     if (scheme == "mail" && takes(target_kind::mail))
     {
         if (path.find('@') == std::string_view::npos || path.find_first_of(" \t") != std::string_view::npos)
@@ -305,6 +318,10 @@ reply_verdict judge_reply(target_kind k, std::string_view reply, std::string& wh
             if (!reply.starts_with("error"))
                 return reply_verdict::delivered;
             why = std::string(reply.substr(0, 200));
+            return reply_verdict::refused;
+        // A source, which nothing is sent to.
+        case target_kind::sql:
+            why = "a sql:// target is a source of changes, not a destination";
             return reply_verdict::refused;
         case target_kind::webhook:
         {

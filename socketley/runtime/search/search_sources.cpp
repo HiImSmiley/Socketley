@@ -57,6 +57,7 @@ void search_run::pump_sources()
             auto it = m_sources.find(key);
             if (it != m_sources.end() && (it->second.runtime != line.source_runtime ||
                                           it->second.collection != line.source_collection ||
+                                          it->second.table != line.source_table ||
                                           it->second.sharded != line.source_sharded))
             {
                 m_sources.erase(it);
@@ -67,6 +68,7 @@ void search_run::pump_sources()
             db_source s;
             s.runtime = line.source_runtime;
             s.collection = line.source_collection;
+            s.table = line.source_table;
             s.index_uid = uid;
             s.target = target;
             s.shard = j;
@@ -74,18 +76,26 @@ void search_run::pump_sources()
             s.live = line.settings.find("x-socketley-live") != std::string::npos;
             s.created_ms = now;
             // Where the index stood, else a copy of the whole collection first.
+            // A sql table's place is "<since> <skip>".
             std::optional<uint64_t> since;
             std::string saved;
             if (socketley::read_file(m_dir + "/sources/" + key, saved))
             {
                 uint64_t n = 0;
-                if (std::from_chars(saved.data(), saved.data() + saved.size(), n).ec == std::errc{})
+                const auto r = std::from_chars(saved.data(), saved.data() + saved.size(), n);
+                if (r.ec == std::errc{})
                 {
                     since = n;
                     s.applied = n;
+                    if (r.ptr < saved.data() + saved.size() && *r.ptr == ' ')
+                        std::from_chars(r.ptr + 1, saved.data() + saved.size(), s.applied_skip);
                 }
             }
-            s.reader = std::make_unique<socketley::stream::cdc_reader>(s.collection, since);
+            if (!s.table.empty())
+                s.sql = std::make_unique<socketley::stream::sql_cdc_reader>(
+                    since ? std::optional<std::pair<uint64_t, uint32_t>>({*since, s.applied_skip}) : std::nullopt, true);
+            else
+                s.reader = std::make_unique<socketley::stream::cdc_reader>(s.collection, since);
             m_sources.emplace(key, std::move(s));
         }
     }
@@ -108,7 +118,23 @@ void search_run::pump_sources()
 
 void search_run::ask_source(const std::string& uid, db_source& s)
 {
-    std::string q = std::string(socketley::db::call_marker) + "{\"cdc\":{\"collection\":";
+    std::string q = std::string(socketley::db::call_marker);
+    if (s.sql)
+    {
+        q += s.sql->query(s.collection, s.table);
+        auto* mgr = m_owner.get_runtime_manager();
+        const uint64_t cookie = m_next_cookie++;
+        if (!mgr || !mgr->requests().post(this, cookie, s.target, q, request_class::background))
+        {
+            s.state = "no runtime called " + s.target + " answers";
+            s.ask_at_ms = wall_now_ms() + 1000;
+            return;
+        }
+        s.asking = true;
+        m_source_asks.emplace(cookie, uid);
+        return;
+    }
+    q += "{\"cdc\":{\"collection\":";
     json::quote_into(q, s.collection);
     if (!s.after.empty())
     {
@@ -179,6 +205,8 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
         s.live_synced = false;
         return;
     }
+    if (s.sql)
+        return took_sql_source(uid, s, reply);
     source_reply page;
     read_source_reply(reply, page);
     if (page.k == source_reply::kind::not_json)
@@ -246,6 +274,46 @@ void search_run::took_source(const std::string& uid, request_status st, std::str
         apply_source(uid, s);
 }
 
+void search_run::took_sql_source(const std::string& uid, db_source& s, std::string_view reply)
+{
+    const int64_t now = wall_now_ms();
+    json::jvalue v;
+    const json::jvalue* body = nullptr;
+    const std::string where = s.runtime + "/" + s.collection + "/" + s.table;
+    if (!json::json_reader(reply).document(v) || !(body = json::member(v, "body")))
+    {
+        s.state = s.runtime + " is not a sql runtime";
+        return;
+    }
+    if (json::int_of(v, "status") != 200)
+    {
+        const std::string_view msg = json::string_of(*body, "message");
+        s.state = s.runtime + " refused: " + (msg.empty() ? "status " + std::to_string(json::int_of(v, "status")) : std::string(msg));
+        return;
+    }
+    std::vector<socketley::stream::db_change> got;
+    std::string why;
+    s.sql->take(*body, {}, false, 0, got, why);
+    // A copy begins: what it does not bring is deleted at its end.
+    if (s.sql->reset_seen())
+    {
+        s.copying = true;
+        s.seen.clear();
+    }
+    size_t changes = 0;
+    for (auto& c : got)
+    {
+        changes += c.synced ? 0 : 1;
+        s.pending.push_back(std::move(c));
+    }
+    s.state = !why.empty() ? "a change of " + where + " not read: " + why
+              : s.sql->in_snapshot() ? "copying " + where : "following " + where;
+    s.changes += changes;
+    s.ask_at_ms = changes || s.sql->more() ? now : now + 250;
+    if (!m_busy && find_index(s.index_uid))
+        apply_source(uid, s);
+}
+
 void search_run::apply_source(const std::string& key, db_source& s)
 {
     const std::string& uid = s.index_uid;
@@ -259,6 +327,7 @@ void search_run::apply_source(const std::string& key, db_source& s)
     size_t ndocs = 0;
     std::vector<std::string> gone;
     uint64_t last = s.applied;
+    uint32_t last_skip = s.applied_skip;
     bool copy_done = false;
     const auto flush_docs = [&] {
         if (!ndocs)
@@ -295,12 +364,33 @@ void search_run::apply_source(const std::string& key, db_source& s)
     {
         if (c.synced)
         {
-            last = std::max(last, c.seq);
+            // A sql table's place is the marker's (since, skip), each further on than the one before.
+            if (s.sql)
+            {
+                last = c.seq;
+                last_skip = c.skip;
+            }
+            else
+                last = std::max(last, c.seq);
             if (s.copying)
                 copy_done = true;
             continue;
         }
         last = std::max(last, c.seq);
+        if (c.truncate)
+        {
+            // Every row gone: the index emptied where the truncate stands among the changes.
+            flush_docs();
+            flush_gone();
+            task t;
+            t.index_uid = uid;
+            t.type = "documentDeletion";
+            t.body = "clear\n";
+            t.details = "{\"deletedDocuments\":null}";
+            enqueue(std::move(t));
+            tasks.push_back(m_next_task - 1);
+            continue;
+        }
         if (c.del)
         {
             flush_docs();
@@ -362,16 +452,22 @@ void search_run::apply_source(const std::string& key, db_source& s)
         s.copying = false;
         s.seen.clear();
     }
-    if (tasks.empty() && last == s.applied)
+    if (tasks.empty() && last == s.applied && last_skip == s.applied_skip)
         return;
     // Where the index stands is written once its tasks are done, so a crash between reads the changes again.
-    const auto save = [this, key, last] {
+    const bool sql = s.sql != nullptr;
+    const auto save = [this, key, last, last_skip, sql] {
         auto it = m_sources.find(key);
-        if (it != m_sources.end())
+        if (it != m_sources.end() && sql)
+        {
+            it->second.applied = last;
+            it->second.applied_skip = last_skip;
+        }
+        else if (it != m_sources.end())
             it->second.applied = std::max(it->second.applied, last);
         const std::string dir = m_dir + "/sources";
         const std::string path = dir + "/" + key;
-        const std::string text = std::to_string(last);
+        const std::string text = std::to_string(last) + (sql ? " " + std::to_string(last_skip) : std::string());
         m_lane.submit(0, [dir, path, text] {
             ::mkdir(dir.c_str(), 0700);
             replace_file(path, text, durability::data_and_dir);

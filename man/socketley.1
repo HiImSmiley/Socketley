@@ -28045,6 +28045,81 @@ when the bucket wants one, as
 .B \-\-archive
 of the metrics runtime reads it; a runtime that only restores needs this
 flag alone.
+.TP
+.BI \-\-web " port"
+.B /_changes
+on HTTP at 127.0.0.1, which the entrance reaches by
+.BR \-\-domain :
+each committed row change of a database as a server-sent event, as the db
+runtime's
+.B /_feed
+sends documents.
+.B GET /_changes?db=\fIname\fB&tables=\fIschema.table\fR[,...]
+follows one database (postgres unless named), all its tables or those listed.
+An event is named by its op:
+.B c
+insert,
+.B u
+update,
+.B d
+delete,
+.B t
+truncate,
+.B r
+a row of a copy; its data is one JSON line
+.RB { op ,
+.BR pos ,
+.BR xid ,
+.BR ts ,
+.BR db ,
+.BR schema ,
+.BR table ,
+.BR key ,
+.BR before ,
+.BR after ,
+.BR columns },
+numbers and booleans typed, the columns with their types sent with a table's
+first change on the stream.
+Its
+.B id
+is the commit's position, written on a transaction's last change only, so a
+reader cut inside one reads it again.
+Without
+.B since
+the stream starts now;
+.B ?since=
+or
+.B Last-Event-ID
+resumes after that position while it is kept (32 MiB of changes per database
+while a reader was seen within two minutes, 1 MiB otherwise), and otherwise
+the stream says
+.BR reset ,
+copies the tables as
+.B r
+events, says
+.B synced
+with the copy's position and goes on from there.
+As Postgres' REPLICA IDENTITY DEFAULT, a delete's
+.B before
+is its key and an update's only when the key changed;
+.B ?before=1
+gives the whole old row, as FULL does.
+Rows a DDL statement writes itself (a rewrite, a materialized view's refresh)
+and temporary tables are not in it.
+The runtime keeps changes from its start on; stream's and search's
+.B sql://
+sources read the same feed inside the daemon without this flag.
+.TP
+.BI \-\-keys " file"
+The keys a reader of
+.B /_changes
+sends as
+.BR "Authorization: Bearer" ,
+one
+.I name secret
+a line as the db runtime's; without it only
+.B \-\-anonymous
+lets this machine's readers in.
 .PP
 .B The console
 is the database

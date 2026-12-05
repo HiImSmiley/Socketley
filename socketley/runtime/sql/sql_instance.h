@@ -69,6 +69,14 @@ public:
     void set_archive_credentials(std::string_view p) { m_archive_credentials = std::string(p); }
     std::string_view get_archive_credentials() const { return m_archive_credentials; }
 
+    // --web: the port of /_changes, HTTP on 127.0.0.1 behind the entrance; 0 for none.
+    void set_web_port(uint16_t p) { m_web = p; }
+    uint16_t get_web_port() const { return m_web; }
+    uint16_t web_port() const override { return m_web; }
+    // --keys: the keys a reader of /_changes shows as Bearer, `name secret` a line.
+    void set_keys_path(std::string_view p) { m_keys = std::string(p); }
+    std::string_view get_keys_path() const { return m_keys; }
+
     socketley::sql::sql_run* run() const { return m_run.get(); }
 
     // socketley.sql's calls and the shards' own (cancel, budgets, console), on the request channel.
@@ -99,6 +107,8 @@ private:
     uint64_t m_cache_bytes{0}, m_max_tx_bytes{0}, m_max_bytes{0};
     bool m_anonymous{false};
     std::string m_archive, m_archive_credentials;
+    uint16_t m_web{0};
+    std::string m_keys;
 
     socketley::run_holder<socketley::sql::sql_run> m_run;
 };

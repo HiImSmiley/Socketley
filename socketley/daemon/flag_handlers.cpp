@@ -4448,6 +4448,24 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
         case fnv1a("--archive-credentials"):
             return path("--archive-credentials requires the absolute path of a file of the bucket's access_key and secret_key\n",
                         [&](std::string_view v) { sq->set_archive_credentials(v); });
+        // /_changes on HTTP behind the entrance, as stream's and mail's --web.
+        case fnv1a("--web"):
+        {
+            uint64_t p = 0;
+            const auto r = std::from_chars(next.data(), next.data() + next.size(), p);
+            if (next.empty() || r.ec != std::errc() || r.ptr != next.data() + next.size() || p < 1 || p > 65535)
+            {
+                flag_out() << "--web requires a port from 1 to 65535, such as 5480\n";
+                return 1;
+            }
+            ++i;
+            sq->set_web_port(static_cast<uint16_t>(p));
+            return 0;
+        }
+        // The keys a reader of /_changes shows, db's format.
+        case fnv1a("--keys"):
+            return path("--keys requires the absolute path of a file with one key a line: name secret\n",
+                        [&](std::string_view v) { sq->set_keys_path(v); });
     }
     return -1;
 }

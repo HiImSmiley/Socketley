@@ -1106,7 +1106,10 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 co_return false;
             }
         }
-    // The row.
+    // The row; the change feed keeps it as stored, both sides, when the transaction captures.
+    const bool feed = e.t->captures();
+    std::string nrow = nw && (feed || !row_written) ? encode_table_row(t, *nw) : std::string();
+    const auto row_bytes = [&] { return feed ? nrow : std::move(nrow); };
     if (!nw)
     {
         if (db_error err = e.t->erase(t.tree, old->key))
@@ -1117,7 +1120,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
     }
     else if (old && old->key == nw->key)
     {
-        if (db_error err = e.t->put(t.tree, nw->key, encode_table_row(t, *nw)))
+        if (db_error err = e.t->put(t.tree, nw->key, row_bytes()))
         {
             e.fail(err);
             co_return false;
@@ -1133,7 +1136,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             }
         reply<db_error> rp;
         // A table without a primary key is keyed by a new row id here, which no other transaction holds.
-        e.t->insert(t.tree, nw->key, encode_table_row(t, *nw), rp.sink(), false, !old && t.rowid_state != 0,
+        e.t->insert(t.tree, nw->key, row_bytes(), rp.sink(), false, !old && t.rowid_state != 0,
                     !old && cs.load && cs.load_table == t.tree ? &*cs.load : nullptr);
         SQL_AWAIT_REPLY(rp);
         db_error err = **rp.v;
@@ -1148,6 +1151,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             co_return false;
         }
     }
+    if (feed)
+        e.t->capture(t.tree, !old ? 'c' : !nw ? 'd' : 'u', old ? encode_table_row(t, *old) : std::string(), nrow);
     // The index entries that come and go with it.
     for (size_t x = 0; x < t.indexes.size(); ++x)
     {

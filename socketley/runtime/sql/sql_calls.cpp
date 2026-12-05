@@ -137,6 +137,15 @@ bool sql_run::serve_deferred(uint64_t ticket, std::string_view, std::string_view
         shard_call(ticket, payload);
         return true;
     }
+    // stream's and search's sql:// sources ask on the db's call, as they ask a db, idp, mail or storage.
+    if (payload.starts_with(socketley::db::call_marker))
+    {
+        if (!m_accepting && !m_stopped && m_early_calls.size() < 1024)
+            m_early_calls.emplace_back(ticket, std::string(payload));
+        else
+            cdc_call(ticket, payload.substr(socketley::db::call_marker.size()));
+        return true;
+    }
     if (!payload.starts_with(socketley::sql::call_marker))
         return false;
     // A call right after `create -s` waits for the databases to open, as a client's connection waits in the backlog.

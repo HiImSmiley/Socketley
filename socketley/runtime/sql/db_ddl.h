@@ -33,6 +33,7 @@ struct ddl_effect
     // catalogs are not.
     std::vector<catalog_change> global_changes;
     std::vector<tree_id> dropped;                      // trees that go with the commit
+    std::vector<tree_id> truncated;                    // TRUNCATE: each table's new tree, for the change feed
     // An index of a table with rows already: filled from them (and a unique one checked) before the commit.
     struct fill
     {

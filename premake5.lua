@@ -1777,7 +1777,10 @@ project "test_sqldb_session"
         "socketley/runtime/sql/db_ruleutils.cpp",
         "socketley/runtime/sql/db_plpgsql.cpp",
         "socketley/runtime/sql/db_pgcatalog.cpp",
-        "socketley/runtime/sql/db_notify.cpp"
+        "socketley/runtime/sql/db_notify.cpp",
+        "socketley/runtime/sql/db_changes.cpp",
+        "socketley/shared/sql/change_event.cpp",
+        "socketley/shared/sql/pg_types.cpp"
     }
 
     filter "configurations:Release"
@@ -2551,7 +2554,8 @@ project "test_sql_pg_logical"
         "socketley/shared/sql/pg_logical.cpp",
         "socketley/shared/sql/pg_repl.cpp",
         "socketley/shared/sql/pg_types.cpp",
-        "socketley/shared/sql/change_event.cpp"
+        "socketley/shared/sql/change_event.cpp",
+        "socketley/shared/util/base64.cpp"
     }
 
     filter "configurations:Debug"
@@ -4961,7 +4965,8 @@ project "fuzz_sql_pg_logical_ops"
         "socketley/shared/sql/pg_logical.cpp",
         "socketley/shared/sql/pg_repl.cpp",
         "socketley/shared/sql/pg_types.cpp",
-        "socketley/shared/sql/change_event.cpp"
+        "socketley/shared/sql/change_event.cpp",
+        "socketley/shared/util/base64.cpp"
     }
 
     fuzz_target_settings()
@@ -4980,7 +4985,8 @@ project "fuzz_sql_change_event_ops"
         "test/fuzz/fuzz_common.h",
         "socketley/shared/sql/pg_logical.cpp",
         "socketley/shared/sql/pg_types.cpp",
-        "socketley/shared/sql/change_event.cpp"
+        "socketley/shared/sql/change_event.cpp",
+        "socketley/shared/util/base64.cpp"
     }
 
     fuzz_target_settings()
@@ -8840,7 +8846,8 @@ project "test_stream"
             "socketley/shared/util/uuid.cpp",
             "socketley/runtime/stream/stream_acl.cpp", "socketley/runtime/stream/stream_quota.cpp", "socketley/shared/util/regex.cpp", "socketley/shared/util/unicode.cpp",
             "socketley/shared/util/crc.cpp", "socketley/shared/util/base64.cpp", "socketley/shared/ipc/runtime_target.cpp",
-            "socketley/shared/http/http_url.cpp" }
+            "socketley/shared/http/http_url.cpp", "socketley/shared/sql/change_event.cpp",
+            "socketley/shared/sql/pg_types.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }

@@ -3838,6 +3838,7 @@ bool ddl::truncate(const ast::truncate_statement& s)
             }
         }
         r.rows = -1;
+        m_out.truncated.push_back(r.tree);
         put(r);
         if (s.restart_identity)
             for (const auto& q : m_cur->relations())
@@ -4433,13 +4434,23 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             r.triggers_disabled = c.t == T::disable_trigger;
             break;
         }
+        // What a change's before holds in the change feed: the key, the whole row, nothing, or an index's columns.
+        case T::replica_identity:
+        {
+            std::string how = c.text;
+            std::transform(how.begin(), how.end(), how.begin(), [](unsigned char ch) { return std::tolower(ch); });
+            r.replica_identity = how == "full" ? 'f' : how == "nothing" ? 'n' : how == "default" ? 'd' : 'i';
+            if (r.replica_identity == 'i' &&
+                std::none_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& x) { return x.name == c.name; }))
+                return fail("42704", "index \"" + c.name + "\" for table \"" + r.name + "\" does not exist");
+            break;
+        }
         // What only tunes how Postgres stores or plans the table: accepted, as pg_dump and ORMs write them.
         case T::set_statistics:
         case T::set_storage:
         case T::set_compression:
         case T::set_options:
         case T::reset_options:
-        case T::replica_identity:
         case T::cluster_on:
         case T::set_without_cluster:
         case T::set_without_oids:

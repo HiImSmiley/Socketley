@@ -681,16 +681,20 @@ void stream_run::pump_cdc(int64_t now_ms)
             return it == t.configs.end() ? std::string() : it->second;
         };
         const std::string url = get("source"), key = get("source.key");
-        std::string coll = get("source.collection"), runtime;
-        // db://<runtime>/<collection>: the db is named, its collection in the address, and no key is asked.
-        if (url.starts_with("db://"))
+        std::string coll = get("source.collection"), runtime, tables;
+        // db://<runtime>/<collection>: the db is named, its collection in the address, and no key is asked; and
+        // sql://<runtime>/<database>[/<tables>] likewise, the database standing for the collection.
+        const bool sql = url.starts_with("sql://");
+        if (url.starts_with("db://") || sql)
         {
             socketley::runtime_target target;
             std::string why;
-            if (socketley::parse_runtime_target(url, {socketley::kind_bit(socketley::target_kind::db), false, 0}, target, why))
+            const auto kind = sql ? socketley::target_kind::sql : socketley::target_kind::db;
+            if (socketley::parse_runtime_target(url, {socketley::kind_bit(kind), false, 0}, target, why))
             {
                 runtime = target.runtime;
                 coll = target.name;
+                tables = target.detail;
             }
         }
         auto it = m_cdc.find(name);
@@ -703,7 +707,8 @@ void stream_run::pump_cdc(int64_t now_ms)
                 m_cdc.erase(it);
             continue;
         }
-        if (it != m_cdc.end() && (it->second.url != url || it->second.collection != coll || it->second.key_file != key))
+        if (it != m_cdc.end() && (it->second.url != url || it->second.collection != coll || it->second.key_file != key ||
+                                  it->second.tables != tables))
         {
             m_cdc.erase(it);
             it = m_cdc.end();
@@ -715,26 +720,36 @@ void stream_run::pump_cdc(int64_t now_ms)
             ct.collection = coll;
             ct.key_file = key;
             ct.runtime = runtime;
-            // No cursor yet: the topic begins with a snapshot of the collection.
+            ct.tables = tables;
+            // No cursor yet: the topic begins with a snapshot of the collection.  A sql source's is "<since> <skip>".
             std::string saved;
             std::optional<uint64_t> since;
             if (socketley::read_file(m_state_dir + "/meta/cdc-" + name, saved))
             {
-                std::from_chars(saved.data(), saved.data() + saved.size(), ct.written);
+                const auto r = std::from_chars(saved.data(), saved.data() + saved.size(), ct.written);
+                if (sql && r.ptr < saved.data() + saved.size() && *r.ptr == ' ')
+                    std::from_chars(r.ptr + 1, saved.data() + saved.size(), ct.written_skip);
                 since = ct.written;
             }
             // Where the node that followed it before stood, when that is further on.
             if (const std::string shared = shared_cursor(name); shared.starts_with("cdc:"))
             {
                 uint64_t at = 0;
-                if (std::from_chars(shared.data() + 4, shared.data() + shared.size(), at).ec == std::errc() &&
-                    (!since || at > *since))
+                uint32_t skip = 0;
+                const auto r = std::from_chars(shared.data() + 4, shared.data() + shared.size(), at);
+                if (sql && r.ptr < shared.data() + shared.size() && *r.ptr == ' ')
+                    std::from_chars(r.ptr + 1, shared.data() + shared.size(), skip);
+                if (r.ec == std::errc() && (!since || at > *since || (at == *since && skip > ct.written_skip)))
                 {
                     ct.written = at;
+                    ct.written_skip = skip;
                     since = at;
                 }
             }
-            if (runtime.empty())
+            if (sql)
+                ct.sql = std::make_unique<sql_cdc_reader>(
+                    since ? std::optional<std::pair<uint64_t, uint32_t>>({*since, ct.written_skip}) : std::nullopt);
+            else if (runtime.empty())
                 ct.follower = std::make_unique<db_follower>(url, coll, key, since);
             else
                 ct.reader = std::make_unique<cdc_reader>(coll, since);
@@ -751,7 +766,7 @@ void stream_run::pump_cdc(int64_t now_ms)
         if (ct.follower && ct.pending.size() < 1000)
             for (auto& c : ct.follower->take(1000 - ct.pending.size()))
                 ct.pending.push_back(std::move(c));
-        if (ct.reader && !ct.asking && ct.pending.size() < 1000 && now_ms >= ct.ask_at_ms)
+        if ((ct.reader || ct.sql) && !ct.asking && ct.pending.size() < 1000 && now_ms >= ct.ask_at_ms)
             ask_cdc(name, ct);
         if (!ct.inflight && !ct.pending.empty())
             cdc_next(name);
@@ -765,18 +780,25 @@ void stream_run::pump_cdc(int64_t now_ms)
 void stream_run::ask_cdc(const std::string& topic, cdc_topic& t)
 {
     // The db's own call, as a script of this daemon makes one: no key, and the db found by its name wherever it runs.
-    std::string q = std::string(socketley::db::call_marker) + "{\"cdc\":{\"collection\":";
-    socketley::json::quote_into(q, t.collection);
-    if (!t.after.empty())
-    {
-        q += ",\"after\":";
-        socketley::json::quote_into(q, t.after);
-        q += ",\"at\":" + std::to_string(t.at);
-    }
+    // A sql runtime answers the same call for a database's tables.
+    std::string q = std::string(socketley::db::call_marker);
+    if (t.sql)
+        q += t.sql->query(t.collection, t.tables);
     else
-        q += ",\"since\":\"" + t.reader->since_query() + "\"";
-    // Each change with the version it replaced, for Debezium's `before`.
-    q += ",\"before\":true,\"limit\":500}}";
+    {
+        q += "{\"cdc\":{\"collection\":";
+        socketley::json::quote_into(q, t.collection);
+        if (!t.after.empty())
+        {
+            q += ",\"after\":";
+            socketley::json::quote_into(q, t.after);
+            q += ",\"at\":" + std::to_string(t.at);
+        }
+        else
+            q += ",\"since\":\"" + t.reader->since_query() + "\"";
+        // Each change with the version it replaced, for Debezium's `before`.
+        q += ",\"before\":true,\"limit\":500}}";
+    }
     auto* mgr = m_owner.get_runtime_manager();
     const uint64_t cookie = m_next_cookie++;
     if (!mgr || !mgr->requests().post(this, cookie, t.runtime, std::move(q), request_class::background))
@@ -792,7 +814,7 @@ void stream_run::ask_cdc(const std::string& topic, cdc_topic& t)
 void stream_run::took_cdc(const std::string& topic, request_status st, std::string_view reply)
 {
     auto it = m_cdc.find(topic);
-    if (it == m_cdc.end() || !it->second.reader)
+    if (it == m_cdc.end() || (!it->second.reader && !it->second.sql))
         return;
     cdc_topic& t = it->second;
     t.asking = false;
@@ -815,6 +837,21 @@ void stream_run::took_cdc(const std::string& topic, request_status st, std::stri
     {
         const std::string_view msg = socketley::json::string_of(*body, "message");
         t.state = t.runtime + " refused: " + (msg.empty() ? std::string("status ") + std::to_string(socketley::json::int_of(v, "status")) : std::string(msg));
+        return;
+    }
+    if (t.sql)
+    {
+        // The topic's settings name the schemas (Debezium's topic.prefix); the runtime's name when they do not.
+        const size_t before = t.pending.size();
+        std::vector<db_change> got;
+        std::string why;
+        t.sql->take(*body, t.server.empty() ? t.runtime : t.server, t.schemas, now, got, why);
+        for (auto& c : got)
+            t.pending.push_back(std::move(c));
+        const std::string where = t.runtime + "/" + t.collection;
+        t.state = !why.empty() ? "a change of " + where + " not read: " + why
+                  : t.sql->in_snapshot() ? "copying " + where : "following " + where;
+        t.ask_at_ms = t.sql->more() || t.pending.size() > before + 1 ? now : now + 250;
         return;
     }
     const socketley::json::jvalue* events = socketley::json::member(*body, "events");
@@ -853,10 +890,16 @@ void stream_run::cdc_next(const std::string& topic)
     if (it == m_cdc.end() || it->second.pending.empty())
         return;
     cdc_topic& ct = it->second;
-    // The snapshot's end is where the topic stands, though nothing is written for it.
+    // The snapshot's end is where the topic stands, though nothing is written for it; a sql page's end the same.
     while (!ct.pending.empty() && ct.pending.front().synced)
     {
-        ct.written = std::max(ct.written, ct.pending.front().seq);
+        if (ct.sql)
+        {
+            ct.written = ct.pending.front().seq;
+            ct.written_skip = ct.pending.front().skip;
+        }
+        else
+            ct.written = std::max(ct.written, ct.pending.front().seq);
         ct.pending.pop_front();
         ct.dirty = true;
     }
@@ -865,11 +908,17 @@ void stream_run::cdc_next(const std::string& topic)
     const db_change& c = ct.pending.front();
     std::string key, value;
     // The db is named by its address in the envelope's source, as Debezium names a server.
-    debezium_record(c, ct.url, ct.server, ct.collection, wall::now_ms(), ct.schemas, key, value);
-    const std::string lines = "socketley-db-seq=" + std::to_string(c.seq) + "\n";
+    if (c.rendered)
+    {
+        key = c.id;
+        value = c.doc;
+    }
+    else
+        debezium_record(c, ct.url, ct.server, ct.collection, wall::now_ms(), ct.schemas, key, value);
+    const std::string lines = c.rendered ? std::string() : "socketley-db-seq=" + std::to_string(c.seq) + "\n";
     const bool tombstone = ct.tombstone_due;
-    std::string record = tombstone ? publish_request(topic, key, false, {}, lines, true)
-                                   : publish_request(topic, key, false, value, lines);
+    std::string record = tombstone ? publish_request(topic, key, c.key_null, {}, lines, true)
+                                   : publish_request(topic, key, c.key_null, value, lines);
     ct.inflight = true;
     ask(m_shard, std::move(record), [this, topic, tombstone](bool ok, std::string_view reply) {
         auto it2 = m_cdc.find(topic);
@@ -887,7 +936,7 @@ void stream_run::cdc_next(const std::string& topic)
             return;
         }
         t.tombstone_due = false;
-        if (!t.pending.front().snapshot)
+        if (!t.pending.front().snapshot && !t.sql)
             t.written = std::max(t.written, t.pending.front().seq);
         t.pending.pop_front();
         t.dirty = true;
@@ -900,10 +949,10 @@ void stream_run::cdc_next(const std::string& topic)
 void stream_run::save_cdc(const std::string& topic, cdc_topic& t)
 {
     std::string why;
-    if (socketley::replace_file(m_state_dir + "/meta/cdc-" + topic, std::to_string(t.written) + "\n",
-                                socketley::durability::data, &why))
+    const std::string at = std::to_string(t.written) + (t.sql ? " " + std::to_string(t.written_skip) : std::string());
+    if (socketley::replace_file(m_state_dir + "/meta/cdc-" + topic, at + "\n", socketley::durability::data, &why))
         t.dirty = false;
-    share_cursor(topic, "cdc:" + std::to_string(t.written));
+    share_cursor(topic, "cdc:" + at);
 }
 
 void stream_run::share_cursor(const std::string& topic, const std::string& value)

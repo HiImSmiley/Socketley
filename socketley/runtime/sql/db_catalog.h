@@ -191,6 +191,8 @@ struct relation_desc
     bool populated{true};                   // a materialized view's rows are its query's (relispopulated)
     // ALTER TABLE ... DISABLE TRIGGER ALL: its foreign keys go unchecked, as Postgres' RI triggers on it then are.
     bool triggers_disabled{false};
+    // REPLICA IDENTITY: d its key, f the whole row, n nothing, i an index (relreplident); what a change's before holds.
+    char replica_identity{'d'};
     // What ANALYZE found (db_stats): rows and pages, for the planner and pg_class.reltuples.
     double rows{-1};
     uint64_t pages{0};

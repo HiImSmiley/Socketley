@@ -1713,7 +1713,16 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     m_seq_written.clear();
     std::weak_ptr<bool> alive = m_alive;
     const uint64_t written = t->peak_bytes();
-    t->commit([this, t, catalog, seqs, alive, written, done = std::move(done)](db_error e, uint64_t) mutable {
+    // The change feed renders the rows against the catalog as this transaction left it, its own DDL in it.
+    std::shared_ptr<const catalog_view> feed_view;
+    if (m_engine.changes().on())
+        feed_view = catalog_for_statement();
+    // The store that answers the commit is the engine's, so the engine outlives the answer; the session may not.
+    db_engine* eng = &m_engine;
+    t->commit([this, t, catalog, seqs, alive, written, feed_view, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
+        // The feed hears every commit in commit order, its session gone or not.
+        if (e.sqlstate.empty() && !t->rolled_back() && ts)
+            eng->changes().committed(ts, t->id(), t->captured_whole(), t->take_captured(), feed_view);
         if (alive.expired())
             return;
         const bool rolled = t->rolled_back();
@@ -3815,6 +3824,11 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
         m_cat_changes.insert(m_cat_changes.end(), eff->changes.begin(), eff->changes.end());
         m_cat_written = m_cat_written || !eff->changes.empty();
         m_cat_view.reset();
+        if (m_txn->captures())
+            for (const tree_id t : eff->truncated)
+                m_txn->capture(t, 't', {}, {});
+        // The rows a DDL step writes itself (a rewrite, a fill, a view's query) are none a reader of the feed asked for.
+        m_txn->hold_capture(true);
         // The indexes to fill and the constraints to check, one after the other, over the rows the table has.
         auto rewrites = std::make_shared<size_t>(0);
         auto conversions = std::make_shared<size_t>(0);
@@ -3828,6 +3842,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                 return;
             auto finish = weak_finish.lock();
             auto fail = [this, done](db_error e) {
+                m_txn->hold_capture(false);
                 m_txn->abort_with(e);
                 done(e, {});
             };
@@ -3900,6 +3915,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             for (const tree_id t : eff->dropped)
                 if (db_error e = m_txn->drop_tree(t); !e.sqlstate.empty())
                     return fail(e);
+            m_txn->hold_capture(false);
             done({}, eff->tag);
         };
         (*finish)();

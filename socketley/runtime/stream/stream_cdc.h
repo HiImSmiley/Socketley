@@ -7,6 +7,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -15,6 +16,8 @@
 #include <vector>
 
 #include "../../shared/http/sse.h"
+#include "../../shared/json/json_doc.h"
+#include "../../shared/sql/change_event.h"
 
 namespace socketley::stream
 {
@@ -31,6 +34,12 @@ struct db_change
     // The document before the change (a db asked ?before=1 gives it), empty when the db did not say.
     std::string before;
     uint64_t version{0};
+    // A sql source's record, made whole by its reader: `id` the key (none when key_null), `doc` the value; and where
+    // the topic stands, (seq, skip), once a marker of it is reached.  `truncate`: every row of the table is gone.
+    bool rendered{false};
+    bool key_null{false};
+    bool truncate{false};
+    uint32_t skip{0};
 };
 
 // The record Debezium's envelope makes of a change of `collection` in the db named `db`.
@@ -62,6 +71,58 @@ private:
     bool m_fresh{false};
     bool m_snapshot{false};
     uint64_t m_reset_at{0};
+};
+
+// A sql runtime's changes (source=sql://<runtime>/<database>[/<schema.table>,...]) as Debezium's Postgres connector
+// writes them with its defaults: per table a key of its primary key's columns (null without one) and the envelope
+// {"before","after","source","transaction","op","ts_ms","ts_us","ts_ns"}, a key's change as d, its tombstone and c,
+// a truncate as op t.  Where it stands is the feed's (since, skip): each page ends with a marker of its next place,
+// so a restart in a page reads it again (at least once, as Debezium).
+class sql_cdc_reader
+{
+public:
+    // From the place `at` (since, skip), or with none from a copy of the tables (Debezium's initial snapshot).
+    // `rows`: a search index's form instead, a row's key as `id` (its columns' values joined by '-'), its new row as
+    // `doc` as to_json writes it, a delete as `del`, a truncate as `truncate`.
+    explicit sql_cdc_reader(std::optional<std::pair<uint64_t, uint32_t>> at, bool rows = false);
+
+    // The cdc call's question for the next page.
+    std::string query(std::string_view db, std::string_view tables) const;
+    // One page's answer: its records appended to `out`, then the marker of its next place.  `server` names the
+    // schemas and the source (Debezium's topic.prefix).
+    void take(const socketley::json::jvalue& body, std::string_view server, bool schemas, int64_t now_ms,
+              std::vector<db_change>& out, std::string& why);
+    bool in_snapshot() const { return m_snapshot; }
+    bool more() const { return m_more; }
+    // The last page began a copy (a reset).
+    bool reset_seen() const { return m_reset_seen; }
+
+private:
+    struct table
+    {
+        std::vector<socketley::sql::change_column> columns;
+        std::string server;                   // the schemas below are for it
+        std::string key_schema, value_schema;
+        // Per column what a null is written as: its default, or a NOT NULL column's zero; empty for null itself.
+        std::vector<std::string> instead_of_null;
+    };
+    void record(const socketley::sql::change_record& r, std::string_view server, bool schemas, int64_t now_ms,
+                std::vector<db_change>& out);
+    void row(const socketley::sql::change_record& r, std::vector<db_change>& out);
+    table* table_of(const socketley::sql::change_record& r, std::string_view server);
+
+    bool m_rows{false};
+    uint64_t m_since{0};
+    uint32_t m_skip{0};
+    bool m_fresh{false};
+    std::string m_after;
+    uint64_t m_at{0};
+    bool m_snapshot{false};
+    bool m_first{false};
+    bool m_more{false};
+    bool m_reset_seen{false};
+    uint64_t m_last_commit{0};
+    std::map<std::string, table> m_tables;
 };
 
 // One db followed on a thread of its own; the loop takes what came.

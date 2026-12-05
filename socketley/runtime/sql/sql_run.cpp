@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "sql_calls.h"
+#include "sql_changes.h"
 #include "sql_instance.h"
 #include "../../shared/crypto/mac.h"
 #include "../../shared/crypto/password_hash.h"
@@ -572,6 +573,14 @@ bool sql_run::start(std::string& why)
     m_loop.register_owner(this);
     if (!load_users(why))
         return false;
+    if (!m_owner.get_keys_path().empty())
+    {
+        m_keys.set_path(std::string(m_owner.get_keys_path()));
+        std::string w;
+        refresh_keys(&w);
+        if (!w.empty())
+            return why = w, false;
+    }
     if (!m_owner.get_rules_path().empty())
     {
         m_rules.set_path(std::string(m_owner.get_rules_path()));
@@ -609,6 +618,12 @@ bool sql_run::start(std::string& why)
                                             : !m_front.listen_tcp(any ? std::string_view{} : std::string_view(bind), port,
                                                                   true, lo, why))
         return false;
+    if (const uint16_t web = m_owner.get_web_port())
+    {
+        m_web = std::make_unique<changes_front>(*this);
+        if (!m_web->start(web, m_owner.get_shards() > 1, why))
+            return why = "--web: " + why, false;
+    }
     // The databases: socketley_global under <dir>/global names them, each under <dir>/db/<oid>; clients are taken
     // once every one is opened.
     m_eo.dir = m_owner.data_dir();
@@ -1252,6 +1267,8 @@ void sql_run::stop()
     m_front.stop();
     if (m_pumps)
         m_pumps->stop();
+    if (m_web)
+        m_web->stop();
     stop_shards();
     if (m_archive)
         m_archive->stop();
@@ -1285,6 +1302,8 @@ void sql_run::on_loop_turn()
     m_front.on_loop_turn();
     if (m_pumps)
         m_pumps->on_loop_turn();
+    if (m_web)
+        m_web->on_loop_turn();
     std::vector<std::weak_ptr<client_link>> now;
     now.swap(m_resume);
     for (auto& w : now)
@@ -1776,6 +1795,7 @@ void sql_run::refresh_files()
     else if (m_rules.just_read())
         m_rules_error.clear();
     refresh_users();
+    refresh_keys(nullptr);
 }
 
 void sql_run::refresh_users()
@@ -1801,6 +1821,16 @@ void sql_run::tick()
         e->set_max_bytes(m_owner.get_max_bytes());
     each_engine([](db::db_engine& e) { e.tick(); });
     archive_tick();
+    // --web: every database this shard owns keeps its changes from its open on, for /_changes.
+    const int64_t now_ms = wall::now_ms();
+    for (auto& [name, e] : m_dbs)
+    {
+        if (m_web && e->ready())
+            e->changes().enable(name);
+        e->changes().tick(now_ms / 1000);
+    }
+    if (m_web)
+        m_web->tick(now_ms);
     send_warm();
     const auto now = clock::now();
     if (now >= m_next_refresh)
@@ -1881,6 +1911,8 @@ void sql_run::on_cqe(struct io_uring_cqe* cqe)
     }
     if (m_pumps && m_pumps->on_cqe(req, cqe))
         return;
+    if (m_web && m_web->on_cqe(req, cqe))
+        return;
     m_front.on_cqe(req, cqe);
 }
 
@@ -1903,6 +1935,16 @@ std::string sql_run::stats() const
     line(o, "transactions", m_c.transactions);
     line(o, "queries", m_c.queries);
     line(o, "query_timeouts", m_c.query_timeouts);
+    line(o, "cdc_calls", m_c.cdc_calls);
+    line(o, "feed_streams", m_web ? m_web->streams() : 0);
+    uint64_t resets = 0, kept = 0;
+    for (const auto& [name, e] : m_dbs)
+    {
+        resets += e->changes().resets();
+        kept += e->changes().kept_bytes();
+    }
+    line(o, "feed_resets", resets);
+    line(o, "feed_kept_bytes", kept);
     line(o, "cancels", m_c.cancels);
     line(o, "kills", m_c.kills);
     line(o, "slow", m_c.slow);

@@ -19,6 +19,7 @@
 #include "sql_session.h"
 #include "sql_stmt_stats.h"
 #include "../../shared/crypto/password_file.h"
+#include "../../shared/crypto/service_keys.h"
 #include "../../shared/crypto/tls_context.h"
 #include "../../shared/http/conn_server.h"
 #include "../../shared/loop/event_loop.h"
@@ -38,6 +39,7 @@ namespace socketley::sql
 
 class sql_run;
 struct core_call;
+class changes_front;
 
 // An error as a refusal sends it: its sqlstate and message alone.
 pg::sql_error refusal(std::string_view sqlstate, std::string message);
@@ -166,11 +168,23 @@ public:
         uint64_t cancels{0}, kills{0}, slow{0}, violations{0}, rule_refusals{0}, calls{0};
         uint64_t handed_out{0}, handed_in{0}, handed_tls{0}, relayed{0};
         uint64_t mirror_sessions{0}, moved_out{0}, moved_in{0}, move_refused{0};
+        uint64_t cdc_calls{0};
     };
     counters& counts() { return m_c; }
 
+    // ── the change feed (sql_changes.h) ──
+    const std::vector<socketley::service_key>& feed_keys() const { return m_keys.value(); }
+    // Whether `db` is a database of the runtime, which a stream may follow; false with `why`.
+    bool feed_known(const std::string& db, std::string& why) const;
+    // A listener of the feed of `db` when this shard owns it, else 0.
+    uint64_t listen_feed(const std::string& db, std::function<void()> f);
+    void unlisten_feed(const std::string& db, uint64_t id);
+    // A page of `db`'s feed, from its engine here or by the cdc call of the shard that owns it.
+    void fetch_page(const std::string& db, db::feed_query q, std::function<void(db::feed_page)> done);
+
 private:
     friend struct client_link;
+    friend class changes_front;
     friend struct core_call;
     friend class console_session;
 
@@ -301,6 +315,13 @@ private:
     // `answer` to a peer's CREATE or DROP DATABASE, while which `pid` counts as an asker that is still there.
     std::function<void(db::db_error)> peer_asks(uint32_t pid, std::function<void(db::db_error)> answer);
     void answer_call(core_call& c, std::string reply);
+    // The cdc call of stream's and search's sql:// sources, on the db call's marker.
+    void cdc_call(uint64_t ticket, std::string_view payload);
+    // --web's /_changes and --keys, read again when the file changes.
+    std::unique_ptr<changes_front> m_web;
+    watched<std::vector<socketley::service_key>> m_keys;
+    std::string m_keys_error;
+    void refresh_keys(std::string* why);
 
     sql_instance& m_owner;
     event_loop& m_loop;

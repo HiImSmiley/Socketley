@@ -848,6 +848,11 @@ private:
     struct db_source
     {
         std::string runtime, collection;
+        // A sql runtime's table (source=sql://): its reader instead of `reader`, where the index stands kept as
+        // (applied, applied_skip).
+        std::string table;
+        std::unique_ptr<socketley::stream::sql_cdc_reader> sql;
+        uint32_t applied_skip{0};
         // The index it fills, and whom it asks: the runtime, or one shard of it (`<runtime>#<shard>`) where each shard
         // keeps its own (source=storage://), whose documents' ids begin with the shard and a '-'.
         std::string index_uid, target;
@@ -877,6 +882,7 @@ private:
     void pump_sources();
     void ask_source(const std::string& uid, db_source& s);
     void took_source(const std::string& uid, request_status st, std::string_view reply);
+    void took_sql_source(const std::string& uid, db_source& s, std::string_view reply);
     void apply_source(const std::string& uid, db_source& s);
     // Keyed by the index, and `<index>#<shard>` for a shard after the first.
     std::map<std::string, db_source> m_sources;

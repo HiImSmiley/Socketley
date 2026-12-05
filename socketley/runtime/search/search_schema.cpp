@@ -1,6 +1,7 @@
 #include "search_schema.h"
 
 #include "../../shared/ipc/runtime_target.h"
+#include "../../shared/sql/change_event.h"
 
 #include <algorithm>
 #include <charconv>
@@ -216,6 +217,24 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                 l.source_collection = "users";
                 l.source_stream = false;
             }
+            else if (k == "source" && v.starts_with("sql://"))
+            {
+                // source=sql://<sql runtime>/<database>/<schema.table>: one table's rows, followed through the sql
+                // runtime's change feed as a db collection is.
+                socketley::runtime_target t;
+                std::string why;
+                std::vector<std::pair<std::string, std::string>> tables;
+                if (!socketley::parse_runtime_target(v, {socketley::kind_bit(socketley::target_kind::sql), false, 0}, t,
+                                                     why) ||
+                    !socketley::sql::feed_tables_of(t.detail, tables, why) || tables.size() != 1)
+                    return fail("source=sql:// takes sql://<sql runtime>/<database>/<schema.table>, one table" +
+                                (why.empty() ? std::string() : ": " + why));
+                l.source_runtime = t.runtime;
+                l.source_collection = t.name;
+                l.source_table = tables[0].first + "." + tables[0].second;
+                l.source_stream = false;
+                l.source_kind = "sql";
+            }
             else if (k == "source")
             {
                 socketley::runtime_target t;
@@ -226,7 +245,7 @@ bool parse_schema(std::string_view text, schema_lines& out, std::string& why)
                         v, {socketley::kind_bit(stream ? socketley::target_kind::stream : socketley::target_kind::db), false, 0},
                         t, why) ||
                     t.name.empty() || t.keyed || t.name.find('%') != std::string::npos)
-                    return fail("source= takes db://<db runtime>/<collection>, stream://<stream runtime>/<topic>, idp://<idp runtime>/users, storage://<storage runtime>/<bucket> or mail://<mail runtime>" +
+                    return fail("source= takes db://<db runtime>/<collection>, stream://<stream runtime>/<topic>, idp://<idp runtime>/users, storage://<storage runtime>/<bucket>, mail://<mail runtime> or sql://<sql runtime>/<database>/<schema.table>" +
                                 (why.empty() ? std::string() : ": " + why));
                 l.source_runtime = t.runtime;
                 l.source_collection = t.name;
