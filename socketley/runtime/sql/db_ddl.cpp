@@ -4,6 +4,7 @@
 #include "db_gin.h"
 #include "db_trigger.h"
 #include "db_pgcatalog.h"
+#include "db_partition.h"
 
 #include <cctype>
 #include <cerrno>
@@ -102,10 +103,11 @@ private:
     void put(const relation_desc& r)
     {
         std::vector<catalog_change> ch;
-        if (r.k == relation_desc::kind::table || (has_row_type(r) && !r.row_type))
+        if (r.k == relation_desc::kind::table || r.k == relation_desc::kind::partitioned ||
+            (has_row_type(r) && !r.row_type))
         {
             relation_desc named = r;
-            if (r.k == relation_desc::kind::table)
+            if (r.k == relation_desc::kind::table || r.k == relation_desc::kind::partitioned)
                 sync_not_null(named);
             if (has_row_type(named) && !named.row_type)
                 named.row_type = row_type_oid();
@@ -208,6 +210,17 @@ private:
     // A composite type by its name, by its schema or the search path.
     const relation_desc* composite_named(const ast::qname& n) const;
     bool alter_table(const ast::alter_table_statement& s);
+    // ALTER TABLE's commands on one relation; `child`: a partition the commands reach through its table, which takes
+    // only those Postgres recurses.
+    bool alter_relation(const ast::alter_table_statement& s, const relation_desc& self, bool child);
+    bool attach_partition(relation_desc& parent, const ast::alter_table_cmd& c);
+    // A partition's indexes like one of its parent's become part of it (index_desc::parent), as Postgres attaches them.
+    static void link_indexes(relation_desc& part, const relation_desc& parent);
+    // Whether index `y` of `b` is made as index `x` of `a`: its parts by name, its kind (Postgres' CompareIndexInfo).
+    static bool same_index(const relation_desc& a, const index_desc& x, const relation_desc& b, const index_desc& y);
+    bool detach_partition(relation_desc& parent, const ast::alter_table_cmd& c);
+    // A default partition of `parent` is checked for rows that bound `b` takes (its validation queued).
+    bool default_keeps_none(const relation_desc& parent, const partition_bound& b, oid self);
     bool alter_index(const ast::alter_table_statement& s);
     bool alter_sequence(const ast::alter_sequence_statement& s);
     bool alter_rename(const ast::alter_rename_statement& s);
@@ -293,6 +306,15 @@ private:
     };
     bool like_table(relation_desc& r, const ast::qname& src, const std::string& how,
                     std::vector<ast::constraint>& table_constraints, like_rest& rest);
+    // PARTITION BY's key over `r`'s columns, checked as Postgres' ComputePartitionAttrs checks it.
+    bool partition_key_of(relation_desc& r, const ast::create_table_statement& s);
+    // A partition's bound against `parent`'s key, each value made the key column's type and kept in its text form.
+    bool partition_bound_of(const relation_desc& parent, const ast::partition_bound_spec& b, partition_bound& out);
+    // A partition's own column options (PARTITION OF p (a NOT NULL, b DEFAULT 1, CHECK ...)) over the columns it took.
+    bool partition_column_options(relation_desc& r, const ast::create_table_statement& s,
+                                  std::vector<ast::constraint>& table_constraints);
+    // A unique index of a partitioned table holds every column of its key (Postgres' DefineIndex).
+    bool unique_covers_key(const relation_desc& r);
     // A DEFAULT binds as Postgres binds it at CREATE, over `e` as written when there is one.
     bool check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e);
     bool on_update(const relation_desc& r, column_desc& c, const ast::expr& e, ast::loc_t loc);
@@ -818,7 +840,7 @@ void ddl::follow_sequence(const relation_desc& before, const relation_desc& afte
     const std::string from = nextval_text(before.schema, before.name), to = nextval_text(after.schema, after.name);
     for (const auto& rel : m_cur->relations())
     {
-        if (rel->k != relation_desc::kind::table)
+        if (rel->k != relation_desc::kind::table && rel->k != relation_desc::kind::partitioned)
             continue;
         relation_desc copy;
         bool changed = false;
@@ -1082,7 +1104,7 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             return fail("42P07", "relation \"" + x.name + "\" already exists", c.loc);
         if (constraint_named(r, x.name))
             return fail("42710", "constraint \"" + x.name + "\" for relation \"" + r.name + "\" already exists");
-        if (pk && existing)
+        if (pk && existing && r.k != relation_desc::kind::partitioned)
         {
             // The rows are kept by the new key in a tree of their own; the indexes, whose entries end with the
             // table's key, are made again over it.  The old trees go once the rows have moved.
@@ -1118,7 +1140,7 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             x.tree = m_env.create_tree();
             x.id = first_user_oid + x.tree;
             r.indexes.push_back(x);
-            if (existing)
+            if (existing && r.k != relation_desc::kind::partitioned)
                 m_out.fills.push_back({nullptr, x.id});
         }
         constraint_desc d;
@@ -1235,6 +1257,9 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         }
         if (!ref)
             return false;
+        if (ref->k == relation_desc::kind::partitioned)
+            return fail("0A000", "a foreign key referencing partitioned table \"" + ref->name + "\" is not supported yet",
+                        c.loc);
         if (ref->k != relation_desc::kind::table)
             return fail("42809", "referenced relation \"" + ref->name + "\" is not a table", c.loc);
         // Neither side may outlive the other, as in Postgres: a read-only transaction then writes only temporary rows.
@@ -1435,8 +1460,20 @@ void ddl::sync_not_null(relation_desc& r)
         d.k = constraint_desc::kind::not_null;
         d.columns = {c.attnum};
         const auto w = m_nn_wishes.find({r.id, c.attnum});
+        // A partition's takes its table's name for the column, as MergeAttributes inherits it.
+        const relation_desc* up = r.partition_of ? m_cur->relation(r.partition_of) : nullptr;
+        const constraint_desc* from = nullptr;
+        if (up)
+            for (const constraint_desc& k : up->constraints)
+                if (k.k == constraint_desc::kind::not_null && !k.columns.empty() && k.columns[0] >= 1 &&
+                    static_cast<size_t>(k.columns[0]) <= up->columns.size() &&
+                    up->columns[static_cast<size_t>(k.columns[0] - 1)].name == c.name)
+                    from = &k;
         if (w != m_nn_wishes.end() && !w->second.name.empty())
             d.name = w->second.name;
+        else if (from && std::none_of(r.constraints.begin(), r.constraints.end(),
+                                      [&](const constraint_desc& x) { return x.name == from->name; }))
+            d.name = from->name;
         else
         {
             // ChooseConstraintName: <table>_<column>_not_null, cut to fit, numbered past the table's names.
@@ -1581,6 +1618,7 @@ bool ddl::like_table(relation_desc& r, const ast::qname& src, const std::string&
         for (int16_t& a : y.include)
             a = at[static_cast<size_t>(a)];
         y.name = cols;
+        y.parent = 0;
         rest.indexes.push_back(std::move(y));
     }
     return true;
@@ -1591,8 +1629,6 @@ bool ddl::create_table(const ast::create_table_statement& s)
     m_out.tag = "CREATE TABLE";
     if (s.as_query || s.as_execute)
         return fail("0A000", "CREATE TABLE AS is not supported yet", s.loc);
-    if (!s.partition_by.empty() || !s.partition_of.parts.empty())
-        return fail("0A000", "partitioned tables are not supported yet", s.loc);
     if (!s.inherits.empty())
         return fail("0A000", "INHERITS is not supported", s.loc);
     relation_desc r;
@@ -1612,11 +1648,35 @@ bool ddl::create_table(const ast::create_table_statement& s)
         }
         return fail("42P07", "relation \"" + r.name + "\" already exists", s.name.loc);
     }
-    r.k = relation_desc::kind::table;
+    const relation_desc* parent = nullptr;
+    if (!s.partition_of.parts.empty())
+    {
+        parent = lookup(s.partition_of, false, "relation");
+        if (!parent)
+            return false;
+        if (parent->k != relation_desc::kind::partitioned)
+            return fail("42809", "\"" + parent->name + "\" is not partitioned", s.partition_of.loc);
+        if (parent->temporary && !temp)
+            return fail("42P16", "cannot create a permanent relation as partition of temporary relation \"" +
+                                     parent->name + "\"", s.loc);
+        if (!parent->temporary && temp)
+            return fail("42P16", "cannot create a temporary relation as partition of permanent relation \"" +
+                                     parent->name + "\"", s.loc);
+    }
     r.owner = m_cx.user;
     r.temporary = temp;
-    r.tree = m_env.create_tree();
-    r.id = first_user_oid + r.tree;
+    if (!s.partition_by.empty())
+    {
+        // A partitioned table keeps no rows: no tree, its OID one of its own.
+        r.k = relation_desc::kind::partitioned;
+        r.id = m_env.new_oid();
+    }
+    else
+    {
+        r.k = relation_desc::kind::table;
+        r.tree = m_env.create_tree();
+        r.id = first_user_oid + r.tree;
+    }
     // Never analyzed, as Postgres 14 marks reltuples: the planner's defaults, not "no rows".
     r.rows = -1;
     if (s.commit == oc::drop || s.commit == oc::delete_rows)
@@ -1631,8 +1691,19 @@ bool ddl::create_table(const ast::create_table_statement& s)
             (void)given_back;
         }
     };
+    // A partition takes its parent's columns, defaults, constraints and indexes; its own list only adds to them.
+    if (parent)
+    {
+        if (!like_table(r, s.partition_of, "including defaults including constraints including indexes including generated",
+                        table_constraints, rest) ||
+            !partition_column_options(r, s, table_constraints))
+        {
+            give_back();
+            return false;
+        }
+    }
     // LIKE's columns go in where the clause stands among the table's own.
-    for (size_t i = 0; i <= s.columns.size(); ++i)
+    for (size_t i = 0; !parent && i <= s.columns.size(); ++i)
     {
         for (size_t l = 0; l < s.like.size(); ++l)
             if (s.like_at[l] == i && !like_table(r, s.like[l].first, s.like[l].second, table_constraints, rest))
@@ -1711,12 +1782,19 @@ bool ddl::create_table(const ast::create_table_statement& s)
                     ok = add_constraint(r, c, false);
             }
     };
+    if (r.k == relation_desc::kind::partitioned && !partition_key_of(r, s))
+    {
+        give_back();
+        return false;
+    }
     each(true);
     if (ok && !r.primary())
     {
-        // Without a primary key the rows are kept by a hidden row id, given out from a tree of its own.
+        // Without a primary key the rows are kept by a hidden row id, given out from a tree of its own; a
+        // partitioned table's are its partitions'.
         r.hidden_key = true;
-        r.rowid_state = m_env.create_tree();
+        if (r.k != relation_desc::kind::partitioned)
+            r.rowid_state = m_env.create_tree();
     }
     if (ok)
         each(false);
@@ -1729,6 +1807,29 @@ bool ddl::create_table(const ast::create_table_statement& s)
         x.tree = m_env.create_tree();
         x.id = first_user_oid + x.tree;
         r.indexes.push_back(std::move(x));
+    }
+    if (r.k == relation_desc::kind::partitioned && !unique_covers_key(r))
+        return false;
+    // Its partitions would not check it: a row goes to them, not to the table.
+    if (r.k == relation_desc::kind::partitioned)
+        for (const constraint_desc& k : r.constraints)
+            if (k.k == constraint_desc::kind::foreign)
+                return fail("0A000", "a foreign key on a partitioned table is not supported yet");
+    if (parent)
+    {
+        if (!partition_bound_of(*parent, s.bound, r.bound))
+            return false;
+        r.partition_of = parent->id;
+        link_indexes(r, *parent);
+        std::string code, message, detail;
+        if (!bound_fits(*m_cur, *parent, r.bound, r.id, r.name, m_cx.time_zone, code, message, detail))
+        {
+            fail(code, message, s.bound.loc);
+            m_err.detail = detail;
+            return false;
+        }
+        if (!default_keeps_none(*parent, r.bound, r.id))
+            return false;
     }
     put(r);
     if (!rest.comments.empty())
@@ -1771,6 +1872,81 @@ bool ddl::gin_options(const std::vector<ast::option>& with, std::vector<std::str
     return true;
 }
 
+bool ddl::partition_key_of(relation_desc& r, const ast::create_table_statement& s)
+{
+    partition_key k;
+    std::string strategy = s.partition_strategy;
+    for (char& ch : strategy)
+        ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (strategy == "range")
+        k.strategy = 'r';
+    else if (strategy == "list")
+        k.strategy = 'l';
+    else if (strategy == "hash")
+        k.strategy = 'h';
+    else
+        return fail("22023", "unrecognized partitioning strategy \"" + s.partition_strategy + "\"", s.partition_loc);
+    if (k.strategy == 'l' && s.partition_key.size() != 1)
+        return fail("42P16", "cannot use \"list\" partition strategy with more than one column", s.partition_loc);
+    if (s.partition_key.size() > 32)
+        return fail("54011", "cannot partition using more than 32 columns", s.partition_loc);
+    for (const ast::index_elem& e : s.partition_key)
+    {
+        if (e.column.empty())
+            return fail("0A000", "partition keys over expressions are not supported yet", s.partition_loc);
+        const column_desc* c = r.column(e.column);
+        if (!c || c->dropped)
+            return fail("42703", "column \"" + e.column + "\" named in partition key does not exist", s.partition_loc);
+        if (c->generated_sql)
+            return fail("42P16", "cannot use generated column in partition key", s.partition_loc);
+        if (!e.opclass.parts.empty())
+            return fail("0A000", "operator classes in a partition key are not supported", s.partition_loc);
+        if ((!e.collation.parts.empty() && e.collation.parts.back() != "C" && e.collation.parts.back() != "default") ||
+            c->collation)
+            return fail("0A000", "a partition key compares in the C collation only", s.partition_loc);
+        if (k.strategy == 'h' && !hashable_for_partitions(c->type))
+            return fail("42704", "data type " + format_type(c->type.oid, c->type.typmod) +
+                                     " has no default operator class for access method \"hash\"" +
+                                     "\nHINT:  You must specify a hash operator class or define a default hash "
+                                     "operator class for the data type.",
+                        s.partition_loc);
+        if (k.strategy != 'h' && (!btree_family(c->type.oid) || c->type.oid == types::json))
+            return fail("42704", "data type " + format_type(c->type.oid, c->type.typmod) +
+                                     " has no default operator class for access method \"btree\"" +
+                                     "\nHINT:  You must specify a btree operator class or define a default btree "
+                                     "operator class for the data type.",
+                        s.partition_loc);
+        // Postgres takes a column twice in a key (RANGE (a, a)), as a key of two parts.
+        k.columns.push_back(c->attnum);
+    }
+    r.partitioning = std::move(k);
+    return true;
+}
+
+bool ddl::unique_covers_key(const relation_desc& r)
+{
+    for (const index_desc& x : r.indexes)
+    {
+        if (!x.unique)
+            continue;
+        for (const int16_t a : r.partitioning->columns)
+            if (std::find(x.columns.begin(), x.columns.end(), a) == x.columns.end())
+            {
+                const column_desc* c = nullptr;
+                for (const column_desc& y : r.columns)
+                    if (y.attnum == a)
+                        c = &y;
+                const bool pk = x.primary;
+                fail("0A000", "unique constraint on partitioned table must include all partitioning columns");
+                m_err.detail = std::string(pk ? "PRIMARY KEY" : "UNIQUE") + " constraint on table \"" + r.name +
+                               "\" lacks column \"" + (c ? c->name : std::string()) +
+                               "\" which is part of the partition key.";
+                return false;
+            }
+    }
+    return true;
+}
+
 // An hnsw index's WITH options (m 2 to 100, ef_construction 4 to 1000) or an ivfflat one's (lists 1 to 32768), as
 // pgvector's reloptions take them.
 bool ddl::vector_options(const std::string& method, const std::vector<ast::option>& with, std::vector<std::string>& out)
@@ -1799,6 +1975,174 @@ bool ddl::vector_options(const std::string& method, const std::vector<ast::optio
                         o.loc);
         out.push_back(o.name + "=" + o.value);
     }
+    return true;
+}
+
+bool ddl::partition_column_options(relation_desc& r, const ast::create_table_statement& s,
+                                   std::vector<ast::constraint>& table_constraints)
+{
+    for (const ast::column_def& cd : s.columns)
+    {
+        column_desc* c = nullptr;
+        for (column_desc& y : r.columns)
+            if (!y.dropped && y.name == cd.name)
+                c = &y;
+        if (!c)
+            return fail("42703", "column \"" + cd.name + "\" does not exist", cd.loc);
+        for (const ast::constraint& k : cd.constraints)
+            switch (k.t)
+            {
+            case ast::constraint::type::not_null: c->not_null = true; break;
+            case ast::constraint::type::null: break;
+            case ast::constraint::type::default_: c->default_sql = default_text(*k.e, c->type, *m_cur); break;
+            case ast::constraint::type::check:
+            case ast::constraint::type::primary_key:
+            case ast::constraint::type::unique:
+            {
+                ast::constraint t;
+                t.t = k.t;
+                t.name = k.name;
+                t.loc = k.loc;
+                if (k.e)
+                    t.e = ast::expr_ptr(k.e.get());
+                t.columns = {c->name};
+                t.include = k.include;
+                t.nulls_not_distinct = k.nulls_not_distinct;
+                t.deferrable = k.deferrable;
+                t.initially_deferred = k.initially_deferred;
+                t.not_valid = k.not_valid;
+                table_constraints.push_back(std::move(t));
+                break;
+            }
+            default: return fail("0A000", "this column option of a partition is not supported", k.loc);
+            }
+    }
+    return true;
+}
+
+bool ddl::partition_bound_of(const relation_desc& parent, const ast::partition_bound_spec& b, partition_bound& out)
+{
+    using K = ast::partition_bound_spec::kind;
+    const partition_key& key = *parent.partitioning;
+    const char st = key.strategy;
+    if (b.k == K::default_)
+    {
+        if (st == 'h')
+            return fail("42P16", "a hash-partitioned table may not have a default partition", b.loc);
+        out.k = partition_bound::kind::default_;
+        return true;
+    }
+    if ((st == 'r' && b.k != K::range) || (st == 'l' && b.k != K::list) || (st == 'h' && b.k != K::hash))
+        return fail("42P16", std::string("invalid bound specification for a ") +
+                                 (st == 'r' ? "range" : st == 'l' ? "list" : "hash") + " partition", b.loc);
+    std::vector<type_ref> types;
+    for (const int16_t a : key.columns)
+        for (const column_desc& c : parent.columns)
+            if (c.attnum == a)
+                types.push_back(c.type);
+    auto none = std::make_shared<relation_desc>();
+    // One value made the key column's type, in its text form; MINVALUE and MAXVALUE in a range only.
+    const auto value = [&](const ast::expr& e, type_ref t, bool range, partition_bound::value& v) {
+        if (e.kind == ast::expr_kind::column)
+        {
+            const auto& c = static_cast<const ast::column_ref&>(e);
+            if (range && c.fields.size() == 1 && (c.fields[0] == "minvalue" || c.fields[0] == "maxvalue"))
+            {
+                v.inf = c.fields[0] == "minvalue" ? -1 : 1;
+                return true;
+            }
+            return fail("42P17", "cannot use column reference in partition bound expression", e.loc);
+        }
+        bound::expr_ptr x;
+        bind_error be;
+        if (!bind_expression(e, none, m_cx, t, x, be, expression_kind::column_default))
+        {
+            m_err = be;
+            return false;
+        }
+        if (x->k != bound::kind::constant)
+            return fail("42P17", "partition bound expression must be a constant", e.loc);
+        const auto& k = static_cast<const bound::constant&>(*x);
+        if (k.null)
+        {
+            if (range)
+                return fail("22004", "cannot specify NULL in range bound", e.loc);
+            return true;
+        }
+        arena a;
+        datum d{};
+        db_error de;
+        if (!from_text(t, k.text, a, d, de, m_cx.time_zone))
+            return fail(de.sqlstate.empty() ? "22P02" : de.sqlstate, de.message, e.loc);
+        std::string text;
+        to_text(t, d, text, m_cx.time_zone);
+        v.text = std::move(text);
+        return true;
+    };
+    if (b.k == K::list)
+    {
+        out.k = partition_bound::kind::list;
+        for (const auto& e : b.in)
+        {
+            partition_bound::value v;
+            if (!value(*e, types[0], false, v))
+                return false;
+            // A value listed twice is one value.
+            if (std::find(out.in.begin(), out.in.end(), v) == out.in.end())
+                out.in.push_back(std::move(v));
+        }
+        return true;
+    }
+    if (b.k == K::range)
+    {
+        out.k = partition_bound::kind::range;
+        if (b.from.size() != types.size())
+            return fail("42P16", "FROM must specify exactly one value per partitioning column", b.loc);
+        if (b.to.size() != types.size())
+            return fail("42P16", "TO must specify exactly one value per partitioning column", b.loc);
+        for (int side = 0; side < 2; ++side)
+        {
+            const auto& in = side ? b.to : b.from;
+            auto& vs = side ? out.to : out.from;
+            for (size_t i = 0; i < in.size(); ++i)
+            {
+                partition_bound::value v;
+                if (!value(*in[i], types[i], true, v))
+                    return false;
+                // After MINVALUE or MAXVALUE every later column takes it too, as Postgres requires it written.
+                if (i && vs.back().inf && v.inf != vs.back().inf)
+                    return fail("42P16", std::string("every bound following ") +
+                                             (vs.back().inf < 0 ? "MINVALUE" : "MAXVALUE") + " must also be " +
+                                             (vs.back().inf < 0 ? "MINVALUE" : "MAXVALUE"),
+                                b.loc);
+                vs.push_back(std::move(v));
+            }
+        }
+        return true;
+    }
+    out.k = partition_bound::kind::hash;
+    const auto number = [&](const std::string& t, uint32_t& n, const char* what) {
+        int64_t v = 0;
+        const auto [p, ec] = std::from_chars(t.data(), t.data() + t.size(), v);
+        if (t.empty() || t[0] == '?' || ec != std::errc() || p != t.data() + t.size() || v < 0 || v > INT32_MAX)
+            return fail("42P16", std::string(what), b.loc);
+        n = static_cast<uint32_t>(v);
+        return true;
+    };
+    if (!b.modulus.empty() && b.modulus[0] == '?')
+        return fail("42P16", "unrecognized hash partition bound specification \"" + b.modulus.substr(1) + "\"", b.loc);
+    if (b.modulus.empty())
+        return fail("42P16", "modulus for hash partition must be specified", b.loc);
+    if (b.remainder.empty())
+        return fail("42P16", "remainder for hash partition must be specified", b.loc);
+    if (!number(b.modulus, out.modulus, "modulus for hash partition must be an integer value greater than zero") ||
+        out.modulus == 0)
+        return fail("42P16", "modulus for hash partition must be an integer value greater than zero", b.loc);
+    if (!number(b.remainder, out.remainder,
+                "remainder for hash partition must be an integer value greater than or equal to zero"))
+        return false;
+    if (out.remainder >= out.modulus)
+        return fail("42P16", "remainder for hash partition must be less than modulus", b.loc);
     return true;
 }
 
@@ -1837,7 +2181,8 @@ bool ddl::create_index(const ast::create_index_statement& s)
     const relation_desc* t = lookup(s.table, false, "relation");
     if (!t)
         return false;
-    if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::materialized_view)
+    if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::materialized_view &&
+        t->k != relation_desc::kind::partitioned)
         return fail("42809", "cannot create index on relation \"" + t->name + "\"", s.table.loc);
     if (!owner(*t))
         return false;
@@ -2022,7 +2367,64 @@ bool ddl::create_index(const ast::create_index_statement& s)
     }
     x.tree = m_env.create_tree();
     x.id = first_user_oid + x.tree;
+    // ON ONLY: invalid until each partition's index is attached to it, as Postgres marks it.
+    if (r.k == relation_desc::kind::partitioned && s.only && !m_cur->partitions(r.id).empty())
+        x.valid = false;
     r.indexes.push_back(x);
+    if (r.k == relation_desc::kind::partitioned)
+    {
+        // A partitioned table's index is its partitions' (Postgres' partitioned index), each made on them.
+        if (!unique_covers_key(r))
+            return false;
+        put(r);
+        if (s.only)
+        {
+            m_out.view = m_cur;
+            return true;
+        }
+        const oid parent_id = r.id;
+        for (const relation_desc* p : m_cur->partitions(parent_id))
+        {
+            ast::create_index_statement c;
+            c.loc = s.loc;
+            c.unique = s.unique;
+            c.table.parts = {schema_of(p->schema), p->name};
+            c.method = s.method;
+            c.include = s.include;
+            c.nulls_not_distinct = s.nulls_not_distinct;
+            c.with = s.with;
+            // The expressions are borrowed from the statement and given back below.
+            for (const ast::index_elem& e : s.elems)
+            {
+                ast::index_elem y;
+                y.column = e.column;
+                y.e = ast::expr_ptr(e.e.get());
+                y.collation = e.collation;
+                y.opclass = e.opclass;
+                y.d = e.d;
+                y.n = e.n;
+                c.elems.push_back(std::move(y));
+            }
+            c.where = ast::expr_ptr(s.where.get());
+            const bool ok = create_index(c);
+            for (ast::index_elem& y : c.elems)
+            {
+                ast::expr* given_back = y.e.release();
+                (void)given_back;
+            }
+            ast::expr* given_back = c.where.release();
+            (void)given_back;
+            if (!ok)
+                return false;
+            // The partition's new index is the last it holds: it is part of this one (pg_inherits, ATTACH PARTITION).
+            relation_desc pr = *m_cur->relation(p->id);
+            pr.indexes.back().parent = x.id;
+            put(pr);
+        }
+        m_out.tag = "CREATE INDEX";
+        m_out.view = m_cur;
+        return true;
+    }
     put(r);
     m_out.fills.push_back({shared(r), x.id});
     m_out.view = m_cur;
@@ -3571,6 +3973,11 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
                          0))
         return false;
     gone.insert(r.id);
+    // A partitioned table's partitions go with it, as their dependency is automatic.
+    if (r.k == relation_desc::kind::partitioned)
+        for (const relation_desc* p : m_cur->partitions(r.id))
+            if (!drop_relation(*p, cascade, gone))
+                return false;
     // The foreign keys of other tables that reference this one.
     for (const relation_desc* child : m_cur->referencing(r.id))
     {
@@ -3633,6 +4040,10 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
     }
     else if (r.k == relation_desc::kind::sequence)
         m_out.dropped.push_back(r.tree);
+    else if (r.k == relation_desc::kind::partitioned)
+        for (const index_desc& x : r.indexes)
+            if (x.tree)
+                m_out.dropped.push_back(x.tree);
     std::vector<catalog_change> ch;
     catalog::drop_relation(r, ch);
     for (const comment_desc* c : m_cur->comments(r.id))
@@ -3845,7 +4256,7 @@ bool ddl::drop(const ast::drop_statement& s)
             }
             return fail("42P01", what + " \"" + n.last() + "\" does not exist");   // without a place, as in Postgres
         }
-        if (r->k != want)
+        if (r->k != want && !(want == relation_desc::kind::table && r->k == relation_desc::kind::partitioned))
             return fail("42809", "\"" + r->name + "\" is not a " + what, n.loc);
         if (!owner(*r))
             return false;
@@ -4595,15 +5006,31 @@ bool ddl::truncate(const ast::truncate_statement& s)
         const relation_desc* r = lookup(n, false, "relation");
         if (!r)
             return false;
-        if (r->k != relation_desc::kind::table)
+        if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::partitioned)
             return fail("42809", "\"" + r->name + "\" is not a table", n.loc);
         // TRUNCATE is a right of its own, as in Postgres, not the owner's alone.
         bind_error re;
         if (!check_relation_rights(m_cx, *r, acl::truncate, re))
             return fail(re.sqlstate, re.message);
-        if (!not_in_use(*r, "TRUNCATE"))
+        if (r->k == relation_desc::kind::table && !not_in_use(*r, "TRUNCATE"))
             return false;
-        tables.push_back(r);
+        // A partitioned table is truncated as its partitions, the ones below them too.
+        std::vector<const relation_desc*> todo{r};
+        while (!todo.empty())
+        {
+            const relation_desc* t = todo.back();
+            todo.pop_back();
+            if (std::find(tables.begin(), tables.end(), t) != tables.end())
+                continue;
+            tables.push_back(t);
+            if (t->k == relation_desc::kind::partitioned)
+                for (const relation_desc* p : m_cur->partitions(t->id))
+                {
+                    if (p->k == relation_desc::kind::table && !not_in_use(*p, "TRUNCATE"))
+                        return false;
+                    todo.push_back(p);
+                }
+        }
     }
     // A table another one references can only go with it (or with CASCADE, which takes the other along).
     for (size_t i = 0; i < tables.size(); ++i)
@@ -4621,6 +5048,14 @@ bool ddl::truncate(const ast::truncate_statement& s)
     // Each table and index gets a new, empty tree; the old ones go with the commit, as a new relfilenode in Postgres.
     for (const relation_desc* t : tables)
     {
+        if (t->k == relation_desc::kind::partitioned)
+        {
+            if (s.restart_identity)
+                for (const auto& q : m_cur->relations())
+                    if (q->k == relation_desc::kind::sequence && q->sequence && q->sequence->owned_by_relation == t->id)
+                        m_out.sequence_sets.emplace_back(q->sequence->state, q->sequence->start);
+            continue;
+        }
         relation_desc r = *t;
         m_out.dropped.push_back(r.tree);
         r.tree = m_env.create_tree();
@@ -5118,6 +5553,53 @@ bool ddl::alter_index(const ast::alter_table_statement& s)
         // What only tunes how Postgres stores the index: accepted, as pg_dump writes it.
         case T::set_tablespace:
         case T::set_statistics: break;
+        // A partition's index becomes part of this partitioned one (pg_dump writes each so), as ATExecAttachPartitionIdx.
+        case T::attach_partition:
+        {
+            const relation_desc* child_rel = nullptr;
+            const index_desc* y = index_named(c.target, child_rel);
+            if (!y)
+                return fail("42P01", "relation \"" + c.target.last() + "\" does not exist", c.target.loc);
+            const std::string head = "cannot attach index \"" + y->name + "\" as a partition of index \"" + x->name + "\"";
+            const auto refuse = [&](std::string detail) {
+                fail("42P17", head);
+                m_err.detail = std::move(detail);
+                return false;
+            };
+            if (r.k != relation_desc::kind::partitioned)
+                return fail("42809", "\"" + x->name + "\" is not a partitioned index");
+            if (y->parent == id)
+                break;
+            if (y->parent)
+                return refuse("Index \"" + y->name + "\" is already attached to another index.");
+            if (child_rel->partition_of != r.id)
+                return refuse("Index \"" + y->name + "\" is not an index on any partition of table \"" + r.name + "\".");
+            for (const index_desc& o : child_rel->indexes)
+                if (o.parent == id)
+                    return refuse("Another index is already attached for partition \"" + child_rel->name + "\".");
+            if (!same_index(r, *x, *child_rel, *y))
+                return refuse("The index definitions do not match.");
+            const auto holds = [](const relation_desc& t, oid ix) {
+                return std::any_of(t.constraints.begin(), t.constraints.end(), [&](const constraint_desc& k) { return k.index == ix; });
+            };
+            if (holds(r, id) && !holds(*child_rel, y->id))
+                return refuse("The index \"" + x->name + "\" belongs to a constraint in table \"" + r.name +
+                              "\" but no constraint exists for index \"" + y->name + "\".");
+            relation_desc cr = *child_rel;
+            for (index_desc& i : cr.indexes)
+                if (i.id == y->id)
+                    i.parent = id;
+            put(cr);
+            // Valid once every partition holds a valid index attached to it, as validatePartitionedIndex.
+            bool all = true;
+            for (const relation_desc* p : m_cur->partitions(r.id))
+                all = all && std::any_of(p->indexes.begin(), p->indexes.end(),
+                                         [&](const index_desc& i) { return i.parent == id && i.valid; });
+            for (index_desc& i : r.indexes)
+                if (i.id == id)
+                    i.valid = all;
+            break;
+        }
         default: return fail("0A000", "this form of ALTER INDEX is not supported yet");
         }
     }
@@ -5192,6 +5674,64 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                                          : "cannot alter table \"" + t->name + "\" because column \"" + u->name + "." +
                                                uc->name + "\" uses its row type");
     }
+    return alter_relation(s, *t, false);
+}
+
+// The ALTER TABLE commands Postgres runs on a partitioned table's partitions as well (ATSimpleRecursion and its kin).
+static bool recurses(const ast::alter_table_cmd& c)
+{
+    using T = ast::alter_table_cmd::type;
+    switch (c.t)
+    {
+    case T::add_column:
+    case T::drop_column:
+    case T::alter_type:
+    case T::set_default:
+    case T::drop_default:
+    case T::set_not_null:
+    case T::drop_not_null:
+    case T::drop_constraint:
+    case T::rename_column:
+    case T::set_statistics:
+    case T::set_storage:
+    case T::set_compression: return true;
+    case T::add_constraint:
+        return c.con.t == ast::constraint::type::check || c.con.t == ast::constraint::type::not_null;
+    default: return false;
+    }
+}
+
+bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_desc& self, bool child)
+{
+    const relation_desc* t = &self;
+    // A partition's columns are its table's: they change there, for every partition at once.
+    if (!child && t->partition_of)
+        for (const ast::alter_table_cmd& c : s.cmds)
+        {
+            using T = ast::alter_table_cmd::type;
+            if (c.t == T::add_column)
+                return fail("42P16", "cannot add column to a partition");
+            if (c.t == T::drop_column && t->column(c.name))
+                return fail("42P16", "cannot drop inherited column \"" + c.name + "\"");
+            if (c.t == T::alter_type && t->column(c.name))
+                return fail("42P16", "cannot alter inherited column \"" + c.name + "\"");
+            if (c.t == T::rename_column && t->column(c.name))
+                return fail("42P16", "cannot rename inherited column \"" + c.name + "\"");
+            if (c.t == T::drop_not_null)
+                if (const relation_desc* up = m_cur->relation(t->partition_of))
+                    if (const column_desc* pc = up->column(c.name); pc && pc->not_null)
+                        return fail("42P16", "column \"" + c.name + "\" is marked NOT NULL in parent table");
+        }
+    // A key added with ONLY is the partitioned table's alone, its partitions' indexes attached to it after (pg_dump).
+    if (t->k == relation_desc::kind::partitioned)
+        for (const ast::alter_table_cmd& c : s.cmds)
+            if (c.t == ast::alter_table_cmd::type::add_constraint && !recurses(c) &&
+                (c.con.t == ast::constraint::type::foreign_key || (!s.only && !m_cur->partitions(t->id).empty())))
+                return fail("0A000", c.con.t == ast::constraint::type::foreign_key
+                                         ? "a foreign key on a partitioned table is not supported yet"
+                                         : "a unique constraint added to a partitioned table with partitions is not "
+                                           "supported yet without ONLY: add it with ONLY and attach each partition's "
+                                           "index with ALTER INDEX ... ATTACH PARTITION");
     relation_desc r = *t;
     const auto column = [&](const std::string& name, bool if_exists, column_desc*& out) {
         out = nullptr;
@@ -5209,8 +5749,18 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
     {
         using T = ast::alter_table_cmd::type;
         column_desc* col = nullptr;
+        if (child && !recurses(c))
+            continue;
         switch (c.t)
         {
+        case T::attach_partition:
+            if (!attach_partition(r, c))
+                return false;
+            break;
+        case T::detach_partition:
+            if (!detach_partition(r, c))
+                return false;
+            break;
         case T::add_column:
         {
             if (c.if_not_exists && r.column(c.column.name, m_cx.mysql))
@@ -5415,6 +5965,17 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         case T::add_constraint:
             if (!add_constraint(r, c.con, true))
                 return false;
+            if (r.k == relation_desc::kind::partitioned && (c.con.t == ast::constraint::type::primary_key ||
+                                                            c.con.t == ast::constraint::type::unique))
+            {
+                if (!unique_covers_key(r))
+                    return false;
+                // Invalid until each partition's index is attached to it, as an index made ON ONLY.
+                const oid made = r.constraints.back().index;
+                for (index_desc& x : r.indexes)
+                    if (x.id == made)
+                        x.valid = m_cur->partitions(r.id).empty();
+            }
             break;
         case T::drop_constraint:
         {
@@ -5722,8 +6283,177 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             // The INSERT that moves the rows fills every index of the table as it is now.
             std::erase_if(m_out.fills, [&](const ddl_effect::fill& f) { return f.table == now; });
         }
+    if (r.k == relation_desc::kind::partitioned)
+    {
+        // A partitioned table keeps no rows: what is filled, rewritten or converted is in its partitions.
+        std::erase_if(m_out.fills, [&](const ddl_effect::fill& f) { return f.table == now; });
+        std::erase_if(m_out.rewrites, [&](const auto& w) { return w.table == now; });
+        std::erase_if(m_out.conversions, [&](const auto& cv) { return cv.table == now; });
+        std::erase_if(m_out.column_fills, [&](const auto& f) { return f.relation == r.id; });
+        if (!s.only)
+        {
+            std::vector<relation_desc> parts;
+            for (const relation_desc* p : m_cur->partitions(r.id))
+                parts.push_back(*p);
+            for (const relation_desc& p : parts)
+                if (!alter_relation(s, p, true))
+                    return false;
+        }
+    }
     m_out.view = m_cur;
     return true;
+}
+
+bool ddl::attach_partition(relation_desc& parent, const ast::alter_table_cmd& c)
+{
+    if (parent.k != relation_desc::kind::partitioned)
+        return fail("42809", "table \"" + parent.name + "\" is not partitioned");
+    const relation_desc* t = lookup(c.target, false, "relation");
+    if (!t)
+        return false;
+    if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::partitioned)
+        return fail("42809", "\"" + t->name + "\" is not a table");
+    if (t->partition_of)
+        return fail("42P17", "\"" + t->name + "\" is already a partition");
+    if (t->id == parent.id)
+        return fail("42P17", "circular inheritance not allowed");
+    if (t->temporary != parent.temporary)
+        return fail("42P17", std::string("cannot attach a ") + (t->temporary ? "temporary" : "permanent") +
+                                 " relation as partition of " + (parent.temporary ? "temporary" : "permanent") +
+                                 " relation \"" + parent.name + "\"");
+    if (!owner(*t) || !not_in_use(*t, "ALTER TABLE"))
+        return false;
+    // MergeAttributesIntoExisting: the same columns by name and type, NOT NULL where the table's are, nothing more.
+    for (const column_desc& tc : t->columns)
+        if (!tc.dropped && !parent.column(tc.name))
+        {
+            fail("42804", "table \"" + t->name + "\" contains column \"" + tc.name + "\" not found in parent \"" +
+                              parent.name + "\"");
+            m_err.detail = "The new partition may contain only the columns present in parent.";
+            return false;
+        }
+    for (const column_desc& pc : parent.columns)
+    {
+        if (pc.dropped)
+            continue;
+        const column_desc* tc = t->column(pc.name);
+        if (!tc)
+            return fail("42804", "child table is missing column \"" + pc.name + "\"");
+        if (tc->type.oid != pc.type.oid || tc->type.typmod != pc.type.typmod)
+            return fail("42804", "child table \"" + t->name + "\" has different type for column \"" + pc.name + "\"");
+        if (pc.not_null && !tc->not_null)
+            return fail("42804", "column \"" + pc.name + "\" in child table \"" + t->name + "\" must be marked NOT NULL");
+    }
+    for (const constraint_desc& k : parent.constraints)
+        if (k.k == constraint_desc::kind::check &&
+            std::none_of(t->constraints.begin(), t->constraints.end(),
+                         [&](const constraint_desc& x) { return x.name == k.name && x.check_sql == k.check_sql; }))
+            return fail("42804", "child table is missing constraint \"" + k.name + "\"");
+    // The table's indexes must already hold the parent's: this engine does not build one while attaching.
+    for (const index_desc& x : parent.indexes)
+        if (std::none_of(t->indexes.begin(), t->indexes.end(), [&](const index_desc& y) {
+                std::vector<std::string> a, b;
+                for (const int16_t i : x.columns)
+                    a.push_back(i > 0 ? parent.columns[static_cast<size_t>(i - 1)].name : std::string());
+                for (const int16_t i : y.columns)
+                    b.push_back(i > 0 ? t->columns[static_cast<size_t>(i - 1)].name : std::string());
+                return a == b && x.unique == y.unique && x.exprs.empty() && y.exprs.empty();
+            }))
+            return fail("0A000", "ATTACH PARTITION of a table without an index like \"" + x.name +
+                                     "\" of its parent is not supported yet: create the index first");
+    relation_desc a = *t;
+    if (!partition_bound_of(parent, c.bound, a.bound))
+        return false;
+    std::string code, message, detail;
+    if (!bound_fits(*m_cur, parent, a.bound, a.id, a.name, m_cx.time_zone, code, message, detail))
+    {
+        fail(code, message, c.bound.loc);
+        m_err.detail = detail;
+        return false;
+    }
+    a.partition_of = parent.id;
+    link_indexes(a, parent);
+    // Its rows lie in its bound, and a default partition keeps none that now belong to it.
+    ddl_effect::validation v;
+    v.table = std::make_shared<relation_desc>(a);
+    v.k = ddl_effect::validation::kind::rows;
+    v.condition = "NOT (" + bound_condition(*m_cur, parent, a.bound, a.id) + ")";
+    v.constraint = "partition constraint of relation \"" + a.name + "\" is violated by some row";
+    m_out.validations.push_back(std::move(v));
+    if (!default_keeps_none(parent, a.bound, a.id))
+        return false;
+    put(a);
+    return true;
+}
+
+bool ddl::default_keeps_none(const relation_desc& parent, const partition_bound& b, oid self)
+{
+    if (b.k == partition_bound::kind::default_)
+        return true;
+    for (const relation_desc* d : m_cur->partitions(parent.id))
+        if (d->id != self && d->bound.k == partition_bound::kind::default_)
+        {
+            ddl_effect::validation v;
+            v.table = std::make_shared<relation_desc>(*d);
+            v.k = ddl_effect::validation::kind::rows;
+            v.condition = bound_condition(*m_cur, parent, b, self);
+            v.constraint = "updated partition constraint for default partition \"" + d->name +
+                           "\" would be violated by some row";
+            m_out.validations.push_back(std::move(v));
+        }
+    return true;
+}
+
+bool ddl::detach_partition(relation_desc& parent, const ast::alter_table_cmd& c)
+{
+    if (parent.k != relation_desc::kind::partitioned)
+        return fail("42809", "table \"" + parent.name + "\" is not partitioned");
+    const relation_desc* t = lookup(c.target, false, "relation");
+    if (!t)
+        return false;
+    if (t->partition_of != parent.id)
+        return fail("42P01", "relation \"" + t->name + "\" is not a partition of relation \"" + parent.name + "\"");
+    if (!not_in_use(*t, "ALTER TABLE"))
+        return false;
+    relation_desc d = *t;
+    d.partition_of = 0;
+    d.bound = {};
+    for (index_desc& x : d.indexes)
+        x.parent = 0;
+    put(d);
+    return true;
+}
+
+bool ddl::same_index(const relation_desc& a, const index_desc& x, const relation_desc& b, const index_desc& y)
+{
+    // An index's parts by name (an expression as its text), so the two tables' attnums need not agree.
+    const auto parts = [](const relation_desc& r, const index_desc& i) {
+        std::vector<std::string> out;
+        for (size_t k = 0; k < i.columns.size(); ++k)
+            out.push_back(i.columns[k] > 0 ? r.columns[static_cast<size_t>(i.columns[k] - 1)].name
+                                           : "(" + (k < i.exprs.size() ? i.exprs[k] : std::string()) + ")");
+        for (const int16_t c : i.include)
+            out.push_back("+" + r.columns[static_cast<size_t>(c - 1)].name);
+        return out;
+    };
+    return y.unique == x.unique && y.where_sql == x.where_sql && y.method == x.method &&
+           y.nulls_not_distinct == x.nulls_not_distinct && y.desc == x.desc && y.opclass == x.opclass &&
+           y.collation == x.collation && parts(b, y) == parts(a, x);
+}
+
+void ddl::link_indexes(relation_desc& part, const relation_desc& parent)
+{
+    for (const index_desc& x : parent.indexes)
+    {
+        if (std::any_of(part.indexes.begin(), part.indexes.end(), [&](const index_desc& y) { return y.parent == x.id; }))
+            continue;
+        for (index_desc& y : part.indexes)
+            if (!y.parent && y.primary == x.primary && same_index(parent, x, part, y))
+            {
+                y.parent = x.id;
+                break;
+            }
+    }
 }
 
 bool ddl::convert_column(relation_desc& r, const column_desc& col, const ast::alter_table_cmd& c)
@@ -6952,7 +7682,8 @@ bool ddl::drop_owned(const ast::role_statement& s)
             write_acl(d.id, d.owner, std::move(items), true);
         }
     for (const relation_desc::kind k : {relation_desc::kind::view, relation_desc::kind::materialized_view,
-                                        relation_desc::kind::table, relation_desc::kind::sequence})
+                                        relation_desc::kind::partitioned, relation_desc::kind::table,
+                                        relation_desc::kind::sequence})
     {
         std::vector<ast::qname> names;
         for (const auto& r : m_cur->relations())
@@ -6967,7 +7698,7 @@ bool ddl::drop_owned(const ast::role_statement& s)
         ast::drop_statement d;
         d.object = k == relation_desc::kind::view                ? "view"
                    : k == relation_desc::kind::materialized_view ? "materialized view"
-                   : k == relation_desc::kind::table             ? "table"
+                   : k == relation_desc::kind::table || k == relation_desc::kind::partitioned ? "table"
                                                                  : "sequence";
         d.names = std::move(names);
         d.if_exists = true;

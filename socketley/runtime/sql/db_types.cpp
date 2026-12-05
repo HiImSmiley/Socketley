@@ -647,6 +647,13 @@ bool session_host::publication_tables(const std::vector<std::string>&, std::vect
     return false;
 }
 
+bool session_host::catalog_rows(std::string_view name, std::span<const std::optional<std::string>>,
+                                std::vector<std::vector<std::optional<std::string>>>&, db_error& err)
+{
+    err = db_error{"0A000", std::string(name) + "() needs a session"};
+    return false;
+}
+
 bool session_host::catalog_call(std::string_view name, std::span<const std::optional<std::string>>,
                                 std::optional<std::string>&, db_error& err)
 {

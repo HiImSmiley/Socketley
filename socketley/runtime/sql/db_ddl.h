@@ -64,9 +64,10 @@ struct ddl_effect
     struct validation
     {
         std::shared_ptr<const relation_desc> table;
-        enum class kind : uint8_t { check, not_null, foreign, domain_not_null, domain_check } k{kind::check};
+        // rows: any row meeting `condition` is the error 23514 `constraint` names (a partition's bound).
+        enum class kind : uint8_t { check, not_null, foreign, domain_not_null, domain_check, rows } k{kind::check};
         std::string constraint;                        // its name (check, foreign), or the column (not_null, domain_*)
-        std::string condition{};                       // domain_check: the CHECK over the column
+        std::string condition{};                       // domain_check: the CHECK over the column; rows: the WHERE
     };
     std::vector<validation> validations;
     // A sequence set to a value (RESTART, TRUNCATE ... RESTART IDENTITY): its state tree and the next value.

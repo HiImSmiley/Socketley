@@ -1636,6 +1636,29 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                 range_entry& r = s->q->rtable[static_cast<size_t>(at)];
                 if (level > 0)
                     sc.q->has_sublinks = true;
+                const bool target = s->q->cmd != query::command::select && at == s->q->result_rte;
+                if (col == "tableoid" && r.rel->k == relation_desc::kind::partitioned &&
+                    (target || !r.inh_children.empty()))
+                {
+                    // A partitioned table's row is its leaf's, as Postgres' Append gives each child's own tableoid: a
+                    // scan's hidden column each leaf fills, or past the target's columns, the leaf's oid in its program.
+                    if (!r.tableoid_attno && !target)
+                    {
+                        r.types.push_back({types::oid, -1});
+                        r.names.emplace_back();
+                        r.hidden = static_cast<uint16_t>(r.hidden + 1);
+                    }
+                    if (!r.tableoid_attno)
+                        r.tableoid_attno = static_cast<uint16_t>(r.types.size() + (target ? 1 : 0));
+                    auto k = make<bound::column>();
+                    k->rte = static_cast<uint16_t>(at);
+                    k->attno = r.tableoid_attno;
+                    k->levels_up = level;
+                    k->type = {types::oid, -1};
+                    k->loc = c.loc;
+                    out = std::move(k);
+                    return true;
+                }
                 if (col == "tableoid")
                 {
                     out = typed_constant(std::to_string(r.rel->id), {types::oid, -1}, c.loc);
@@ -1723,8 +1746,17 @@ bool binder::whole_row(scope& sc, const std::string& name, ast::loc_t loc, bound
         {
             if (!v.by_alias || s->q->rtable[v.rte].alias != name)
                 continue;
-            auto r = make<bound::list>(bound::kind::row);
             const range_entry& re = s->q->rtable[v.rte];
+            // A function of one scalar value is that value whole, as Postgres' makeWholeRowVar makes it.
+            if (re.t == range_entry::type::function && re.functions.size() == 1 && !re.ordinality && !re.record_columns &&
+                !re.expand_row && re.types.size() == 1 && re.types[0].oid != types::record && !is_row_type(re.types[0].oid))
+            {
+                out = visible_column(*s->q, v.rte, 1, level, loc);
+                if (level > 0)
+                    sc.q->has_sublinks = true;
+                return true;
+            }
+            auto r = make<bound::list>(bound::kind::row);
             // A table's or a view's whole row is of its row type, its fields named as the type's whatever the alias.
             // An updatable view's target reads its base table's row, as the view's own type.
             const relation_desc* of = re.through_view ? re.through_view.get()

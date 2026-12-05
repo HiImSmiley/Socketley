@@ -29,6 +29,8 @@ class file_io;
 namespace socketley::sql::db
 {
 
+class partition_router;
+
 inline constexpr uint16_t batch_rows = 256;
 
 // ── batches ─────────────────────────────────────────────────────────────────
@@ -627,6 +629,8 @@ struct target_table
         bool rls{false};
         std::string policy;
         uint8_t paths{3};
+        // A partition's bound over the row ON CONFLICT DO UPDATE makes: a row that would leave it is refused.
+        bool stays{false};
     };
     std::vector<check> checks;
     std::vector<std::string> domain_not_null;         // per column, its domain's name when the domain is NOT NULL
@@ -790,6 +794,17 @@ struct modify_node final : node
     // COPY's: an empty table it fills may be loaded from the bottom under a lock that keeps other writers out.
     bool copy{false};
     std::vector<row_trigger> before_row, after_row;   // in the order of their names
+    // INSERT into a partitioned table: its child gives every column of the table, each row goes to the leaf the
+    // router names, as a row of that leaf's columns (per leaf, its column per table column, -1 none), whose own
+    // insert writes it.
+    std::vector<std::unique_ptr<modify_node>> leaves;
+    std::shared_ptr<const partition_router> router;
+    std::vector<std::vector<int16_t>> leaf_maps;
+    // UPDATE of a leaf whose SET reaches the partition key: a row the router sends to another leaf leaves this one and
+    // is inserted by `move`, the table's routed insert; `move_map` is this leaf's column per table column.
+    std::shared_ptr<const modify_node> move;
+    std::vector<int16_t> move_map;
+    int move_leaf{-1};
     explicit modify_node(node_kind k) : node(k) {}   // insert, update or delete_
 };
 

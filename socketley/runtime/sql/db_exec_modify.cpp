@@ -14,6 +14,7 @@
 #include "db_trigger.h"
 #include "db_hnsw.h"
 #include "db_keys.h"
+#include "db_partition.h"
 
 namespace socketley::sql::db
 {
@@ -590,6 +591,13 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
             e.fail(db_error{"42501", "new row violates row-level security policy " +
                                          (t.checks[k].policy.empty() ? std::string() : "\"" + t.checks[k].policy + "\" ") +
                                          "for table \"" + t.checks[k].name + "\""});
+            return eval_status::error;
+        }
+        // ExecPartitionCheck: NULL leaves the partition as false does.
+        if (t.checks[k].stays && (c.null(0) || !c.values[0].b))
+        {
+            e.fail(db_error{"0A000", "invalid ON UPDATE specification",
+                            "The result tuple would appear in a different partition than the original tuple."});
             return eval_status::error;
         }
         if (!c.null(0) && !c.values[0].b)
@@ -2073,9 +2081,110 @@ stream build_routine(const routine_node& n, env& e, const row_ref* outer)
     }
 }
 
+namespace
+{
+
+stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream child);
+
+// One batch as a stream, for a leaf's insert.
+stream one_batch(const batch* b)
+{
+    co_yield b;
+    co_yield nullptr;
+}
+
+// INSERT into a partitioned table: each row of the table's columns to the leaf the router names, a batch per leaf
+// written by that leaf's own insert, whose RETURNING rows pass up.
+stream route_over(const modify_node& n, env& e, const row_ref* outer, stream child)
+{
+    const size_t width = n.table.columns.size();
+    std::vector<batch> parts(n.leaves.size());
+    std::vector<datum> row(width);
+    std::unique_ptr<bool[]> nulls(new bool[width]);
+    for (;;)
+    {
+        const batch* in = co_await child.next();
+        if (e.failed())
+            SQL_FAIL();
+        if (!in)
+            break;
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            parts[i].reset(n.leaves[i]->table.columns.size());
+            for (size_t c = 0; c < parts[i].cols.size(); ++c)
+                parts[i].cols[c].type = n.leaves[i]->table.columns[c];
+        }
+        for (uint16_t r = 0; r < in->rows; ++r)
+        {
+            for (size_t c = 0; c < width; ++c)
+            {
+                nulls[c] = in->cols[c].null(r);
+                row[c] = in->cols[c].values[r];
+            }
+            const partition_router::level* failed = nullptr;
+            const int leaf = n.router->route(std::span<const datum>(row.data(), width),
+                                             std::span<const bool>(nulls.get(), width), &failed);
+            if (leaf < 0)
+            {
+                // Postgres names the partitioned table where no partition took the row, and that table's key.
+                const partition_router::level& top = failed ? *failed : n.router->top();
+                std::string cols, vals;
+                for (size_t k = 0; k < top.key.size(); ++k)
+                {
+                    const uint16_t c = top.key[k];
+                    cols += (k ? ", " : "") + quote_identifier(n.router->parent().columns[c].name);
+                    vals += (k ? ", " : "") + (nulls[c] ? std::string("null") : value_text(n.table.columns[c], row[c], false, e.cx.tz));
+                }
+                e.fail(db_error{"23514", "no partition of relation \"" + (top.rel ? top.rel->name : n.router->parent().name) + "\" found for row",
+                                "Partition key of the failing row contains (" + cols + ") = (" + vals + ")."});
+                SQL_FAIL();
+            }
+            batch& b = parts[static_cast<size_t>(leaf)];
+            const std::vector<int16_t>& map = n.leaf_maps[static_cast<size_t>(leaf)];
+            for (size_t c = 0; c < b.cols.size(); ++c)
+                b.cols[c].set_null(b.rows, true);
+            for (size_t c = 0; c < width; ++c)
+                if (map[c] >= 0 && !nulls[c])
+                {
+                    column& col = b.cols[static_cast<size_t>(map[c])];
+                    col.set_null(b.rows, false);
+                    copy_value(col.type, row[c], b.values, col.values[b.rows]);
+                }
+            ++b.rows;
+        }
+        for (size_t i = 0; i < parts.size(); ++i)
+        {
+            if (!parts[i].rows)
+                continue;
+            stream leaf = modify_over(*n.leaves[i], e, outer, one_batch(&parts[i]));
+            for (;;)
+            {
+                const batch* got = co_await leaf.next();
+                if (e.failed())
+                    SQL_FAIL();
+                if (!got)
+                    break;
+                co_yield got;
+            }
+        }
+    }
+    co_yield nullptr;
+}
+
+}   // namespace
+
 stream build_modify(const modify_node& n, env& e, const row_ref* outer)
 {
-    stream child = build(*n.children[0], e, outer);
+    if (n.router)
+        return route_over(n, e, outer, build(*n.children[0], e, outer));
+    return modify_over(n, e, outer, build(*n.children[0], e, outer));
+}
+
+namespace
+{
+
+stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream child)
+{
     const target_table& t = n.table;
     std::vector<evaluator> dev(t.columns.size()), sev(n.set.size()), rev(n.returning.size()), cset;
     // Row by row defaults (volatile ones of two columns): each column's value per row, kept in row_values.
@@ -2086,6 +2195,23 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
     std::vector<evaluator> cexist, ouev;
     change_state cs;
     batch out;
+    // Rows that leave this leaf for another, in the table's columns, inserted by n.move.
+    batch moved;
+    std::vector<datum> pv(n.move_map.size());
+    std::unique_ptr<bool[]> pn(new bool[n.move_map.size() + 1]);
+    const auto fresh_moved = [&] {
+        moved.reset(n.move_map.size());
+        for (size_t k = 0; k < n.move_map.size(); ++k)
+            moved.cols[k].type = n.move->table.columns[k];
+    };
+    if (n.move)
+    {
+        fresh_moved();
+        // A row moved to a partition the statement reaches later is not read there again, as Postgres' command id
+        // hides it from that scan.
+        if (!e.t->statement_viewing())
+            e.t->statement_view(true);
+    }
     const auto fresh = [&] {
         out.reset(n.returning.size());
         for (size_t k = 0; k < n.returning.size(); ++k)
@@ -2122,10 +2248,14 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
         row_batch(t, r, b);
         return eval_status::ok;
     };
-    const node& child_node = *n.children[0];
-    child_node.track_reads = e.p->mysql && !is_insert;
-    child_node.read = 0;
-    child_node.read_at.clear();
+    // A partition's insert under a routed one has no child node: its rows come from the router.
+    const node* child_node = n.children.empty() ? nullptr : n.children[0].get();
+    if (child_node)
+    {
+        child_node->track_reads = e.p->mysql && !is_insert;
+        child_node->read = 0;
+        child_node->read_at.clear();
+    }
     uint64_t consumed = 0, consumed_next = 0;   // the input rows before this batch
     for (;;)
     {
@@ -2680,8 +2810,53 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                     }
                     // MySQL names the row of an error by the rows its UPDATE read, the ones WHERE passed over too.
                     if (e.p->mysql)
-                        e.row_no = child_node.read_at.size() == in->rows ? child_node.read_base + child_node.read_at[r] + 1
-                                                                          : consumed + r + 1;
+                        e.row_no = child_node && child_node->read_at.size() == in->rows
+                                       ? child_node->read_base + child_node->read_at[r] + 1
+                                       : consumed + r + 1;
+                    int to = n.move_leaf;
+                    if (n.move)
+                    {
+                        for (size_t k = 0; k < n.move_map.size(); ++k)
+                        {
+                            const int16_t m = n.move_map[k];
+                            pn[k] = m < 0 || nw.null[static_cast<size_t>(m)];
+                            pv[k] = m < 0 ? datum{} : nw.v[static_cast<size_t>(m)];
+                        }
+                        to = n.move->router->route(std::span<const datum>(pv.data(), pv.size()),
+                                                   std::span<const bool>(pn.get(), pv.size()));
+                    }
+                    if (to != n.move_leaf)
+                    {
+                        // The row leaves this leaf; the table's routed insert puts it where its key belongs.
+                        if (!co_await write_change(e, t, &old, nullptr, cs, false))
+                            SQL_FAIL();
+                        if (moved.rows == batch_rows)
+                        {
+                            // The UPDATE counts the rows it moves; their inserts do not count again.
+                            const auto counts = std::pair{e.affected, e.changed};
+                            stream s = route_over(*n.move, e, outer, one_batch(&moved));
+                            while (co_await s.next())
+                                if (e.failed())
+                                    SQL_FAIL();
+                            if (e.failed())
+                                SQL_FAIL();
+                            std::tie(e.affected, e.changed) = counts;
+                            fresh_moved();
+                        }
+                        for (size_t k = 0; k < pv.size(); ++k)
+                        {
+                            moved.cols[k].set_null(moved.rows, pn[k]);
+                            if (!pn[k])
+                                copy_value(moved.cols[k].type, pv[k], moved.values, moved.cols[k].values[moved.rows]);
+                        }
+                        ++moved.rows;
+                        if (!n.returning.empty())
+                            result.copy_from(t, nw);
+                        ++e.affected;
+                        ++e.changed;
+                        gave = true;
+                        goto returned;
+                    }
                     SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
                     e.row_no = 0;
                     nw.key = hidden ? old.key : table_key_of(t, nw);
@@ -2715,6 +2890,7 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                 ++e.affected;
                 gave = true;
             }
+        returned:
             if (gave && !n.returning.empty())
             {
                 batch b;
@@ -2749,6 +2925,17 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
             }
         }
     }
+    if (moved.rows)
+    {
+        const auto counts = std::pair{e.affected, e.changed};
+        stream s = route_over(*n.move, e, outer, one_batch(&moved));
+        while (co_await s.next())
+            if (e.failed())
+                SQL_FAIL();
+        if (e.failed())
+            SQL_FAIL();
+        std::tie(e.affected, e.changed) = counts;
+    }
     // The foreign keys not deferred, at the statement's end.
     for (auto& c : cs.at_end)
         if (!co_await run_check(e, std::move(c)))
@@ -2759,6 +2946,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
     for (;;)
         co_yield nullptr;
 }
+
+}   // namespace
 
 // SELECT ... FOR UPDATE/SHARE: each row of the child locked by its targets' keys; a newer row under READ COMMITTED
 // takes its place in the output and is tested against the WHERE again; a row gone or skipped is left out.

@@ -656,7 +656,15 @@ void tables_of(const node& n, std::map<tree_id, table_mode>& out)
     case node_kind::vector_scan: at_least(static_cast<const vector_scan_node&>(n).table, table_mode::access_share); break;
     case node_kind::insert:
     case node_kind::update:
-    case node_kind::delete_: at_least(static_cast<const modify_node&>(n).table.tree, table_mode::row_exclusive); break;
+    case node_kind::delete_:
+        if (static_cast<const modify_node&>(n).table.tree)
+            at_least(static_cast<const modify_node&>(n).table.tree, table_mode::row_exclusive);
+        for (const auto& l : static_cast<const modify_node&>(n).leaves)
+            at_least(l->table.tree, table_mode::row_exclusive);
+        if (const auto& mv = static_cast<const modify_node&>(n).move)
+            for (const auto& l : mv->leaves)
+                at_least(l->table.tree, table_mode::row_exclusive);
+        break;
     case node_kind::lock_rows:
         for (const auto& t : static_cast<const lock_rows_node&>(n).targets)
             at_least(t.tree, table_mode::row_share);
@@ -1708,6 +1716,12 @@ bool db_session::publication_tables(const std::vector<std::string>& names,
         return true;
     err = db_error{"42704", "publication \"" + missing + "\" does not exist"};
     return false;
+}
+
+bool db_session::catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args,
+                              std::vector<std::vector<std::optional<std::string>>>& out, db_error& err)
+{
+    return db::catalog_rows(name, args, *catalog_for_statement(), out, err);
 }
 
 void db_session::listen_through(uint32_t pid, notify_hub::deliver d)
@@ -4020,6 +4034,14 @@ void db_session::run_lock(const ast::statement& st, std::function<void(db_error,
             trees.push_back(r.tree);
             return {};
         }
+        // A partitioned table locks its partitions, each checked as Postgres' LockTableRecurse checks a child.
+        if (r.k == relation_desc::kind::partitioned && depth <= 32)
+        {
+            for (const relation_desc* part : cat->partitions(r.id))
+                if (db_error err = add(*part, depth + 1); !err.sqlstate.empty())
+                    return err;
+            return {};
+        }
         if (r.k != relation_desc::kind::view || depth > 32)
             return db_error{"42809", "cannot lock relation \"" + r.name + "\"",
                             "This operation is not supported for " + relation_kind_name(r) + "s."};
@@ -4683,7 +4705,9 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
                     return done(we, {});
                 }
             }
-            if (r->k != relation_desc::kind::table)
+            if (r->k == relation_desc::kind::partitioned && opts.freeze)
+                return done(db_error{"0A000", "cannot perform COPY FREEZE on a partitioned table"}, {});
+            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::partitioned)
             {
                 const char* what = r->k == relation_desc::kind::view                ? "view"
                                    : r->k == relation_desc::kind::materialized_view ? "materialized view"
@@ -5722,6 +5746,11 @@ void db_session::validate(const ddl_effect::validation& v, std::function<void(db
         sql = "SELECT 1 FROM " + table + " WHERE " + quote(v.constraint) + " IS NULL LIMIT 1";
         state = "23502";
         message = "column \"" + v.constraint + "\" of table \"" + r->name + "\" contains null values";
+        break;
+    case ddl_effect::validation::kind::rows:
+        sql = "SELECT 1 FROM " + table + " WHERE " + v.condition + " LIMIT 1";
+        state = "23514";
+        message = v.constraint;
         break;
     case ddl_effect::validation::kind::domain_check:
         sql = "SELECT 1 FROM " + table + " WHERE NOT (" + v.condition + ") LIMIT 1";

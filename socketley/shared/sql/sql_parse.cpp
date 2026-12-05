@@ -4305,37 +4305,51 @@ private:
     }
 
     // FOR VALUES IN (...) / FROM (...) TO (...) / WITH (MODULUS m, REMAINDER r), or DEFAULT, kept as written.
-    std::string partition_bound()
+    std::string partition_bound(partition_bound_spec& b)
     {
         const size_t first = m_p;
+        b.loc = here();
+        using K = partition_bound_spec::kind;
         if (accept("default"))
+        {
+            b.k = K::default_;
             return text_since(first);
+        }
         expect("for");
         expect("values");
         if (accept("in"))
         {
+            b.k = K::list;
             expect(tk::lparen);
-            expr_list();
+            b.in = expr_list();
             expect(tk::rparen);
         }
         else if (accept("from"))
         {
+            b.k = K::range;
             expect(tk::lparen);
-            expr_list();
+            b.from = expr_list();
             expect(tk::rparen);
             expect("to");
             expect(tk::lparen);
-            expr_list();
+            b.to = expr_list();
             expect(tk::rparen);
         }
         else
         {
+            b.k = K::hash;
             expect("with");
             expect(tk::lparen);
             do
             {
-                col_label();
-                numeric_only();
+                const std::string label = col_label();
+                const std::string n = numeric_only();
+                if (label == "modulus")
+                    b.modulus = n;
+                else if (label == "remainder")
+                    b.remainder = n;
+                else
+                    b.modulus = "?" + label;   // the DDL names the option it does not know
             } while (accept(tk::comma));
             expect(tk::rparen);
         }
@@ -4372,7 +4386,7 @@ private:
                 } while (accept(tk::comma));
                 expect(tk::rparen);
             }
-            s->partition_bound = partition_bound();
+            s->partition_bound = partition_bound(s->bound);
         }
         else if (accept(tk::lparen))
         {
@@ -4428,8 +4442,9 @@ private:
         {
             m_p += 2;
             const size_t first = m_p;
-            col_id();
-            index_elems();
+            s->partition_loc = here();
+            s->partition_strategy = col_id();
+            s->partition_key = index_elems();
             s->partition_by = text_since(first);
         }
         if (accept("using"))
@@ -5632,7 +5647,7 @@ private:
             c.t = T::attach_partition;
             c.target = qualified_name();
             if (kw("for") || kw("default"))
-                c.text = partition_bound();
+                c.text = partition_bound(c.bound);
             return c;
         }
         if (accept2("detach", "partition"))

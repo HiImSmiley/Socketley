@@ -13,6 +13,7 @@
 #include "db_jsonpath.h"
 #include "db_pgcatalog.h"
 #include "db_plan_internal.h"
+#include "db_partition.h"
 #include "db_plpgsql.h"
 #include "db_regex.h"
 #include "db_stats.h"
@@ -120,6 +121,19 @@ bool reads_row_id(const bound::expr& e)
         return static_cast<const bound::column&>(e).attno == 0;
     bool found = false;
     each_child(e, [&](const bound::expr& x) { found = found || reads_row_id(x); });
+    return found;
+}
+
+// Whether the expression reads column `attno` of `rte` at its own level.
+bool reads_column(const bound::expr& e, uint16_t rte, uint16_t attno)
+{
+    if (e.k == bound::kind::column)
+    {
+        const auto& c = static_cast<const bound::column&>(e);
+        return c.levels_up == 0 && c.rte == rte && c.attno == attno;
+    }
+    bool found = false;
+    each_child(e, [&](const bound::expr& x) { found = found || reads_column(x, rte, attno); });
     return found;
 }
 
@@ -758,6 +772,29 @@ bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<targ
     return out;
 }
 
+// A partitioned target's expression with its tableoid the leaf's oid; null for what cannot be copied.
+bound::expr_ptr with_leaf_oid(const bound::expr& e, const range_entry& t, uint16_t rte, uint32_t leaf)
+{
+    std::vector<target_entry> targets(t.tableoid_attno);
+    for (size_t k = 0; k < targets.size(); ++k)
+    {
+        if (k + 1 == t.tableoid_attno)
+        {
+            auto n = std::make_unique<bound::constant>();
+            n->text = std::to_string(leaf);
+            n->type = {types::oid, -1};
+            targets[k].e = std::move(n);
+            continue;
+        }
+        auto col = std::make_unique<bound::column>();
+        col->rte = rte;
+        col->attno = static_cast<uint16_t>(k + 1);
+        col->type = t.types[k];
+        targets[k].e = std::move(col);
+    }
+    return substitute(e, rte, &targets, 0);
+}
+
 // WHERE conditions on a subquery's output may go into it when that keeps their meaning: no LIMIT, no grouping, no
 // windows, no DISTINCT, no set operation.
 bool pushdown_safe(const query& q)
@@ -928,6 +965,14 @@ public:
     bool plan_query_at(const query& q, const layout& outer, node_ptr& out, double& rows,
                        const std::vector<const bound::expr*>& extra);
     bool plan_dml(const query& q, node_ptr& out);
+    bool plan_dml_as(const query& q, const relation_desc& r, int leaf_rte, node_ptr& out);
+    // A routed insert's leaves, each its own insert of the leaf's columns; `q` gives RETURNING and row security.
+    bool route_leaves(const relation_desc& r, modify_node& m, const query* q);
+    // An INSERT's ON CONFLICT on one leaf: the table's arbiters as the leaf's attached indexes, SET over its columns.
+    bool conflict_on_leaf(const relation_desc& r, const partition_router::leaf& l, const layout& row, const query& q,
+                          modify_node& lm);
+    bool copy_routed(const relation_desc& r, const std::vector<uint16_t>& cols, std::unique_ptr<modify_node> m,
+                     node_ptr src, node_ptr& out);
     bool target(const relation_desc& r, target_table& out) { return make_target(r, out); }
     // WITH's changes of `q`, each planned once into a subplan the statement runs before its root.
     bool plan_changes(const query& q);
@@ -944,6 +989,8 @@ private:
     }
     // `qual`: a condition that keeps a row only where true (compiler::qual).
     bool compile(const bound::expr& e, const layout& l, program& out, bool qual = false);
+    // As compile, a partitioned target's tableoid read as the oid of `leaf`, the partition the program serves.
+    bool compile_leaf(const bound::expr& e, const query& q, uint32_t leaf, const layout& l, program& out);
     // json_populate_recordset's domain rules, compiled into its scan.
     bool call_domains(const bound::call& c, const layout& l, function_scan_node& f)
     {
@@ -999,6 +1046,9 @@ private:
                                               std::vector<const bound::expr*>& preds);
     bool base(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds, const layout& outer,
               rel_plan& out);
+    // A partitioned table: an Append of its leaves that its conditions on the key leave, each read with them.
+    bool partitioned(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds, const layout& outer,
+                     rel_plan& out);
     bool relation_access(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds,
                          const layout& outer, rel_plan& out);
     bool join(const query& q, rel_plan left, rel_plan right, range_entry::join_type t,
@@ -1104,6 +1154,12 @@ private:
     std::vector<bound::expr_ptr> m_kept;                       // an earlier INSERT's defaults, alive with its plan
     int m_rowid_rte{-1};                                       // the change's target without a primary key
     int m_values_named{0};                                     // the multi-row VALUES named "*VALUES*" so far
+    // UPDATE or DELETE of a partitioned table, planned leaf by leaf: the target and the one leaf read now, and
+    // whether its conditions pruned it.
+    int m_leaf_rte{-1}, m_leaf{-1};
+    bool m_leaf_pruned{false};
+    bool plan_routed_insert(const query& q, node_ptr& out);
+    bool plan_leaf_changes(const query& q, node_ptr& out);
     column_reads m_reads;
     // A scan of a SELECT: its query level and range entry, the key of its columns' reads.
     std::map<const node*, std::pair<const void*, uint16_t>> m_scan_levels;
@@ -1589,6 +1645,17 @@ bool planner::compile(const bound::expr& e, const layout& l, program& out, bool 
     if (!fold_constant(out, m_o.time_zone, &err) && whole && !err.sqlstate.empty())
         return fold_failed(err);
     return true;
+}
+
+bool planner::compile_leaf(const bound::expr& e, const query& q, uint32_t leaf, const layout& l, program& out)
+{
+    const range_entry& t = q.rtable[q.result_rte];
+    if (!t.tableoid_attno || !reads_column(e, q.result_rte, t.tableoid_attno))
+        return compile(e, l, out);
+    bound::expr_ptr x = with_leaf_oid(e, t, q.result_rte, leaf);
+    if (!x)
+        return fail("0A000", "tableoid of a partitioned table beside a volatile call or a sub-select is not supported yet");
+    return compile(*x, l, out);
 }
 
 bool planner::fold_failed(const db_error& err)
@@ -2705,6 +2772,8 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
     switch (e.t)
     {
     case range_entry::type::relation:
+        if (e.rel->k == relation_desc::kind::partitioned)
+            return partitioned(q, rte, preds, outer, out);
         if (e.rel->k != relation_desc::kind::system)
         {
             if (e.security_quals.empty())
@@ -3276,6 +3345,289 @@ bool planner::from_item(const query& q, uint16_t rte, std::vector<const bound::e
     return join(q, std::move(l), std::move(r), t, at_join, outer, out);
 }
 
+namespace
+{
+
+// Types whose constants are read as the column's own for pruning: the same type, or integers of any width.
+bool prunes_as(type_oid column, type_oid constant)
+{
+    const auto integer = [](type_oid t) { return t == types::int2 || t == types::int4 || t == types::int8; };
+    return column == constant || (integer(column) && integer(constant)) ||
+           ((column == types::text || column == types::varchar) && (constant == types::text || constant == types::varchar));
+}
+
+}   // namespace
+
+bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds,
+                          const layout& outer, rel_plan& out)
+{
+    const range_entry& e = q.rtable[rte];
+    std::vector<const bound::expr*> all;
+    for (const auto& x : e.security_quals)
+        all.push_back(x.get());
+    all.insert(all.end(), preds.begin(), preds.end());
+    // What the conditions say of the key: `column op constant`, either way round.
+    partition_router::limits lim(e.types.size());
+    arena values;
+    for (const bound::expr* p : all)
+    {
+        if (p->k != bound::kind::call)
+            continue;
+        const auto& c = static_cast<const bound::call&>(*p);
+        if (c.args.size() != 2 || !c.args[0] || !c.args[1])
+            continue;
+        std::string op = c.op;
+        const bound::expr* col = c.args[0].get();
+        const bound::expr* k = c.args[1].get();
+        if (col->k == bound::kind::constant)
+        {
+            std::swap(col, k);
+            op = op == "<" ? ">" : op == ">" ? "<" : op == "<=" ? ">=" : op == ">=" ? "<=" : op;
+        }
+        if (col->k != bound::kind::column || k->k != bound::kind::constant)
+            continue;
+        const auto& cc = static_cast<const bound::column&>(*col);
+        const auto& kc = static_cast<const bound::constant&>(*k);
+        if (cc.levels_up || cc.rte != rte || cc.attno == 0 || cc.attno > e.types.size() || kc.null ||
+            !prunes_as(e.types[cc.attno - 1u].oid, kc.type.oid))
+            continue;
+        const size_t a = cc.attno - 1u;
+        datum d{};
+        db_error de;
+        if (!from_text(e.types[a], kc.text, values, d, de, m_o.time_zone))
+            continue;
+        if (op == "=")
+        {
+            lim.eq_known[a] = true;
+            lim.eq[a] = d;
+            continue;
+        }
+        std::string key;
+        row_part_key(e.types[a], d, key);
+        if ((op == ">" || op == ">=") && (lim.lo[a].empty() || key > lim.lo[a]))
+        {
+            lim.lo[a] = key;
+            lim.lo_incl[a] = op == ">=";
+        }
+        else if ((op == "<" || op == "<=") && (lim.hi[a].empty() || key < lim.hi[a]))
+        {
+            lim.hi[a] = key;
+            lim.hi_incl[a] = op == "<=";
+        }
+    }
+    const std::vector<bool> keep = e.router ? e.router->prune(lim) : std::vector<bool>(e.inh_children.size(), true);
+    auto ap = make<append_node>();
+    ap->out = e.types;
+    std::vector<const bound::expr*> above;
+    bool first = true;
+    double rows = 0;
+    const bool one_leaf = m_leaf_rte == static_cast<int>(rte) && m_leaf >= 0;
+    if (one_leaf)
+    {
+        // A change's leaf: read in its own columns, the table's mapped onto them, so its key and row are its own.
+        const size_t li = static_cast<size_t>(m_leaf);
+        const uint16_t c = e.inh_children[li];
+        const std::vector<int16_t>& map = e.inh_maps[li];
+        if (li < keep.size() && !keep[li])
+        {
+            m_leaf_pruned = true;
+            out.n = make<append_node>();
+            out.n->out = q.rtable[c].types;
+            add_columns(out, c, q.rtable[c].types);
+        }
+        else
+        {
+            // Past the table's columns, a target's tableoid: the leaf's oid.
+            std::vector<target_entry> targets(std::max<size_t>(e.types.size(), e.tableoid_attno));
+            if (e.tableoid_attno > e.types.size())
+            {
+                auto n = std::make_unique<bound::constant>();
+                n->text = std::to_string(q.rtable[c].rel->id);
+                n->type = {types::oid, -1};
+                targets[e.tableoid_attno - 1u].e = std::move(n);
+            }
+            for (size_t k = 0; k < e.types.size(); ++k)
+            {
+                if (k < map.size() && map[k] >= 0)
+                {
+                    auto col = std::make_unique<bound::column>();
+                    col->rte = c;
+                    col->attno = static_cast<uint16_t>(map[k] + 1);
+                    col->type = q.rtable[c].types[static_cast<size_t>(map[k])];
+                    targets[k].e = std::move(col);
+                }
+                else
+                {
+                    auto n = std::make_unique<bound::constant>();
+                    n->null = true;
+                    n->type = e.types[k];
+                    targets[k].e = std::move(n);
+                }
+            }
+            std::vector<const bound::expr*> mine, above;
+            for (const bound::expr* p : all)
+            {
+                bound::expr_ptr x = substitute(*p, rte, &targets, 0);
+                if (!x)
+                {
+                    above.push_back(p);
+                    continue;
+                }
+                mine.push_back(x.get());
+                m_owned.push_back(std::move(x));
+            }
+            const int was_rowid = m_rowid_rte;
+            if (m_rowid_rte == static_cast<int>(rte))
+                m_rowid_rte = c;
+            const bool ok = relation_access(q, c, mine, outer, out);
+            m_rowid_rte = was_rowid;
+            if (!ok)
+                return false;
+            if (!above.empty())
+            {
+                for (size_t k = 0; k < e.types.size(); ++k)
+                    if (k < map.size() && map[k] >= 0)
+                        out.l.cols[{rte, static_cast<uint16_t>(k + 1)}] = out.l.cols.at({c, static_cast<uint16_t>(map[k] + 1)});
+                auto f = make<filter_node>();
+                if (!compile_all(above, out.l, f->predicate))
+                    return false;
+                f->out = out.n->out;
+                f->rows = out.rows;
+                f->children.push_back(std::move(out.n));
+                out.n = std::move(f);
+            }
+        }
+        for (size_t k = 0; k < e.types.size(); ++k)
+            if (k < map.size() && map[k] >= 0)
+                out.l.cols[{rte, static_cast<uint16_t>(k + 1)}] = out.l.cols.at({c, static_cast<uint16_t>(map[k] + 1)});
+        if (const auto it = out.l.cols.find({c, 0}); it != out.l.cols.end())
+            out.l.cols[{rte, 0}] = it->second;
+        out.rtes.insert(rte);
+        out.base_rte = -1;
+        return true;
+    }
+    bool row_id = false;
+    for (size_t i = 0; i < e.inh_children.size(); ++i)
+    {
+        if ((i < keep.size() && !keep[i]) || (one_leaf && static_cast<int>(i) != m_leaf))
+            continue;
+        const uint16_t c = e.inh_children[i];
+        const std::vector<int16_t>& map = e.inh_maps[i];
+        // The parent's columns as the leaf's, NULL for one it lacks.
+        std::vector<target_entry> targets(e.types.size());
+        bool same = q.rtable[c].types.size() == e.types.size();
+        for (size_t k = 0; k < e.types.size(); ++k)
+        {
+            if (k < map.size() && map[k] >= 0)
+            {
+                auto col = std::make_unique<bound::column>();
+                col->rte = c;
+                col->attno = static_cast<uint16_t>(map[k] + 1);
+                col->type = q.rtable[c].types[static_cast<size_t>(map[k])];
+                targets[k].e = std::move(col);
+                same = same && map[k] == static_cast<int16_t>(k);
+            }
+            else
+            {
+                auto n = std::make_unique<bound::constant>();
+                n->null = k + 1 != e.tableoid_attno;
+                if (!n->null)
+                    n->text = std::to_string(q.rtable[c].rel->id);
+                n->type = e.types[k];
+                targets[k].e = std::move(n);
+                same = false;
+            }
+        }
+        std::vector<const bound::expr*> mine;
+        for (const bound::expr* p : all)
+        {
+            bound::expr_ptr x = substitute(*p, rte, &targets, 0);
+            if (!x)
+            {
+                // What cannot be read as the leaf's (a sublink, a volatile call) is applied above the Append.
+                if (first)
+                    above.push_back(p);
+                continue;
+            }
+            mine.push_back(x.get());
+            m_owned.push_back(std::move(x));
+        }
+        first = false;
+        rel_plan cp;
+        // The change's own leaf gives its row id when it has no primary key.
+        const int was_rowid = m_rowid_rte;
+        if (m_rowid_rte == static_cast<int>(rte))
+            m_rowid_rte = c;
+        const bool ok = relation_access(q, c, mine, outer, cp);
+        m_rowid_rte = was_rowid;
+        if (!ok)
+            return false;
+        rows += cp.rows;
+        const bool gives_row_id = cp.l.cols.count({c, 0}) > 0;
+        bool in_order = same && cp.width == e.types.size() && !gives_row_id;
+        for (size_t k = 0; in_order && k < e.types.size(); ++k)
+        {
+            const auto it = cp.l.cols.find({c, static_cast<uint16_t>(k + 1)});
+            in_order = it != cp.l.cols.end() && it->second == k;
+        }
+        if (in_order)
+        {
+            ap->children.push_back(std::move(cp.n));
+            continue;
+        }
+        auto pr = make<project_node>();
+        for (size_t k = 0; k < e.types.size(); ++k)
+        {
+            program pg;
+            if (!compile(*targets[k].e, cp.l, pg))
+                return false;
+            pr->exprs.push_back(std::move(pg));
+        }
+        pr->out = e.types;
+        if (gives_row_id)
+        {
+            bound::column id;
+            id.rte = c;
+            id.attno = 0;
+            id.type = {types::int8, -1};
+            program pg;
+            if (!compile(id, cp.l, pg))
+                return false;
+            pr->exprs.push_back(std::move(pg));
+            pr->out.push_back(id.type);
+            row_id = true;
+        }
+        pr->rows = cp.rows;
+        pr->children.push_back(std::move(cp.n));
+        ap->children.push_back(std::move(pr));
+    }
+    ap->rows = rows;
+    out.rows = rows;
+    add_columns(out, rte, e.types);
+    if (row_id)
+    {
+        ap->out.push_back({types::int8, -1});
+        out.l.cols[{rte, 0}] = out.width;
+        out.width = static_cast<uint16_t>(out.width + 1);
+    }
+    // One leaf left is read alone, as Postgres drops an Append of one.
+    if (ap->children.size() == 1)
+        out.n = std::move(ap->children[0]);
+    else
+        out.n = std::move(ap);
+    if (!above.empty())
+    {
+        auto f = make<filter_node>();
+        if (!compile_all(above, out.l, f->predicate))
+            return false;
+        f->out = out.n->out;
+        f->rows = rows;
+        f->children.push_back(std::move(out.n));
+        out.n = std::move(f);
+    }
+    return true;
+}
+
 std::vector<const bound::expr*> planner::push_into(const query& sub, uint16_t rte, uint16_t shift,
                                                    std::vector<const bound::expr*>& preds)
 {
@@ -3837,13 +4189,31 @@ void planner::mark_unread(plan& p) const
         if (it == m_scan_levels.end())
             return;
         const auto [level, rte] = it->second;
+        // A partition's columns are read under its table's range entry: per leaf column, the table's it holds.
+        const query& q = *static_cast<const query*>(level);
+        const range_entry& e = q.rtable[rte];
+        const std::vector<int16_t>* map = nullptr;
+        if (e.inh_parent >= 0)
+        {
+            const range_entry& up = q.rtable[static_cast<size_t>(e.inh_parent)];
+            for (size_t j = 0; j < up.inh_children.size(); ++j)
+                if (up.inh_children[j] == rte)
+                    map = &up.inh_maps[j];
+        }
+        const auto read = [&](uint16_t r, uint16_t attno) {
+            return m_reads.read.count({level, r, attno}) || m_reads.read_outer.count({r, attno});
+        };
         unread.assign(columns.size(), false);
         for (size_t i = 0; i < columns.size(); ++i)
         {
             if (columns[i] == hidden_row_id)
                 continue;
             const auto attno = static_cast<uint16_t>(columns[i] + 1);
-            unread[i] = !m_reads.read.count({level, rte, attno}) && !m_reads.read_outer.count({rte, attno});
+            bool r = read(rte, attno);
+            for (size_t k = 0; map && !r && k < map->size(); ++k)
+                if ((*map)[k] == static_cast<int16_t>(columns[i]))
+                    r = read(static_cast<uint16_t>(e.inh_parent), static_cast<uint16_t>(k + 1));
+            unread[i] = !r;
         }
     };
     // What reads only columns the entry holds reads the entry alone, as Postgres' Index Only Scan.
@@ -5568,8 +5938,335 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
 
 bool planner::plan_dml(const query& q, node_ptr& out)
 {
+    const range_entry& t0 = q.rtable[q.result_rte];
+    if (t0.rel->k == relation_desc::kind::partitioned)
+        return q.cmd == query::command::insert ? plan_routed_insert(q, out) : plan_leaf_changes(q, out);
+    return plan_dml_as(q, *t0.rel, -1, out);
+}
+
+// Whether a partitioned table's key, at this level or one below, reads table column `c`.
+static bool keys_column(const partition_router::level& l, uint16_t c)
+{
+    if (std::find(l.key.begin(), l.key.end(), c) != l.key.end())
+        return true;
+    for (const auto& p : l.parts)
+        if (p.sub && keys_column(*p.sub, c))
+            return true;
+    return false;
+}
+
+bool planner::plan_leaf_changes(const query& q, node_ptr& out)
+{
     const range_entry& target = q.rtable[q.result_rte];
     const relation_desc& r = *target.rel;
+    // An UPDATE whose SET reaches the key may move rows: the table's routed insert takes them.
+    std::shared_ptr<modify_node> move;
+    if (q.cmd == query::command::update)
+    {
+        auto router = partition_router::build(*m_o.bind->catalog, r, m_o.time_zone);
+        bool keyed = false;
+        for (const auto& [col, v] : q.set)
+            keyed = keyed || keys_column(router->top(), col);
+        if (keyed)
+        {
+            move = make<modify_node>(node_kind::insert);
+            move->label = " on " + r.name;
+            for (const column_desc& c : r.columns)
+                move->table.columns.push_back(c.type);
+            move->table.relation = r.name;
+            if (!route_leaves(r, *move, nullptr))
+                return false;
+        }
+    }
+    auto ap = make<append_node>();
+    for (const target_entry& t : q.returning)
+        ap->out.push_back(t.e->type);
+    for (size_t i = 0; i < target.inh_children.size(); ++i)
+    {
+        m_leaf_rte = q.result_rte;
+        m_leaf = static_cast<int>(i);
+        m_leaf_pruned = false;
+        node_ptr n;
+        const uint16_t c = target.inh_children[i];
+        const bool ok = plan_dml_as(q, *q.rtable[c].rel, c, n);
+        m_leaf_rte = m_leaf = -1;
+        if (!ok)
+            return false;
+        if (m_leaf_pruned)
+            continue;
+        if (move)
+        {
+            auto& lm = static_cast<modify_node&>(*n);
+            lm.move = move;
+            lm.move_map = target.inh_maps[i];
+            const auto& ls = move->router->leaves();
+            for (size_t j = 0; j < ls.size(); ++j)
+                if (ls[j].rel->id == q.rtable[c].rel->id)
+                    lm.move_leaf = static_cast<int>(j);
+        }
+        ap->out = n->out;
+        ap->children.push_back(std::move(n));
+    }
+    if (ap->children.size() == 1)
+        out = std::move(ap->children[0]);
+    else
+        out = std::move(ap);
+    return true;
+}
+
+bool planner::plan_routed_insert(const query& q, node_ptr& out)
+{
+    const range_entry& target = q.rtable[q.result_rte];
+    const relation_desc& r = *target.rel;
+    (r.temporary ? m_root.writes_temp : m_root.writes) = true;
+    auto m = make<modify_node>(node_kind::insert);
+    m->label = " on " + r.name + (target.alias != r.name ? " " + target.alias : "");
+    for (const column_desc& c : r.columns)
+        m->table.columns.push_back(c.type);
+    m->table.relation = r.name;
+    // Every column of the table over the source's: a given one read, the others their default, or NULL.
+    for (auto& d : m_defaults)
+        if (d)
+            m_kept.push_back(std::move(d));
+    m_defaults.clear();
+    m_defaults.resize(r.columns.size());
+    std::vector<int> given(r.columns.size(), -1);
+    for (size_t i = 0; i < q.insert_columns.size(); ++i)
+        given[q.insert_columns[i]] = static_cast<int>(i);
+    const layout none;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        if (!r.columns[i].dropped && default_of(r.columns[i]) &&
+            !bind_text(*default_of(r.columns[i]), r, r.columns[i].type, m_defaults[i]))
+            return false;
+    m_dml = &q;
+    node_ptr src;
+    double rows = 0;
+    const bool ok = plan_query(q, none, src, rows);
+    m_dml = nullptr;
+    if (!ok)
+        return false;
+    constexpr uint16_t source = UINT16_MAX;
+    layout sl;
+    for (size_t i = 0; i < q.insert_columns.size(); ++i)
+        sl.cols[{source, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    auto pr = make<project_node>();
+    for (size_t i = 0; i < r.columns.size(); ++i)
+    {
+        program p;
+        if (given[i] >= 0)
+        {
+            bound::column c;
+            c.rte = source;
+            c.attno = static_cast<uint16_t>(given[i] + 1);
+            c.type = src->out[static_cast<size_t>(given[i])];
+            if (!compile(c, sl, p))
+                return false;
+        }
+        else if (m_defaults[i])
+        {
+            if (!compile(*m_defaults[i], none, p))
+                return false;
+        }
+        else
+        {
+            bound::constant null;
+            null.null = true;
+            null.type = r.columns[i].type;
+            if (!compile(null, none, p))
+                return false;
+        }
+        pr->exprs.push_back(std::move(p));
+        pr->out.push_back(r.columns[i].type);
+    }
+    pr->rows = rows;
+    pr->children.push_back(std::move(src));
+    m->children.push_back(std::move(pr));
+    m->rows = rows;
+    if (!route_leaves(r, *m, &q))
+        return false;
+    for (const target_entry& t : q.returning)
+        m->out.push_back(t.e->type);
+    m->width = width_of(m->out);
+    out = std::move(m);
+    return true;
+}
+
+bool planner::route_leaves(const relation_desc& r, modify_node& m, const query* qp)
+{
+    m.router = partition_router::build(*m_o.bind->catalog, r, m_o.time_zone);
+    for (const partition_router::leaf& l : m.router->leaves())
+    {
+        const relation_desc& lr = *l.rel;
+        auto lm = make<modify_node>(node_kind::insert);
+        if (!make_target(lr, lm->table) || !row_triggers(lr, nullptr, node_kind::insert, *lm) ||
+            !published_identity(lr, node_kind::insert))
+            return false;
+        lm->label = " on " + lr.name;
+        for (size_t c = 0; c < lr.columns.size(); ++c)
+            lm->columns.push_back(static_cast<uint16_t>(c));
+        lm->defaults.resize(lr.columns.size());
+        m.leaf_maps.push_back(l.from_parent);
+        if (!qp)
+        {
+            m.leaves.push_back(std::move(lm));
+            continue;
+        }
+        const query& q = *qp;
+        // The table's row as the leaf holds it: RETURNING and the table's row security read it.
+        layout row;
+        for (size_t k = 0; k < r.columns.size(); ++k)
+            if (l.from_parent[k] >= 0)
+                row.cols[{q.result_rte, static_cast<uint16_t>(k + 1)}] = static_cast<uint16_t>(l.from_parent[k]);
+        std::vector<target_table::check> first;
+        for (const auto& pc : q.policy_checks)
+        {
+            if (pc.w == query::policy_check::when::conflict_existing)
+                continue;
+            target_table::check ck;
+            if (!pc.cond || !compile(*pc.cond, row, ck.expr))
+                return fail("XX000", "a policy of table \"" + pc.relation + "\" does not compile");
+            ck.name = pc.relation;
+            ck.rls = true;
+            ck.policy = pc.policy;
+            ck.paths = pc.w == query::policy_check::when::row ? 1 : 2;
+            first.push_back(std::move(ck));
+        }
+        lm->table.checks.insert(lm->table.checks.begin(), std::make_move_iterator(first.begin()),
+                                std::make_move_iterator(first.end()));
+        for (const target_entry& t : q.returning)
+        {
+            program p;
+            if (!compile_leaf(*t.e, q, lr.id, row, p))
+                return false;
+            lm->out.push_back(p.type);
+            lm->returning.push_back(std::move(p));
+        }
+        if (q.on_conflict && !conflict_on_leaf(r, l, row, q, *lm))
+            return false;
+        lm->width = width_of(lm->out);
+        m.leaves.push_back(std::move(lm));
+    }
+    return true;
+}
+
+bool planner::conflict_on_leaf(const relation_desc& r, const partition_router::leaf& l, const layout& row, const query& q,
+                               modify_node& lm)
+{
+    const relation_desc& lr = *l.rel;
+    const conflict_clause& cc = *q.on_conflict;
+    const catalog_view& cat = *m_o.bind->catalog;
+    const layout none;
+    modify_node::conflict c;
+    oid primary = 0;
+    for (const index_desc& x : r.indexes)
+        if (x.primary)
+            primary = x.id;
+    for (size_t ai = 0; ai < cc.arbiters.size(); ++ai)
+    {
+        const int a = cc.arbiters[ai];
+        std::vector<program> guard;
+        if (ai < cc.guards.size())
+            for (const bound::expr_ptr& g : cc.guards[ai])
+            {
+                program p;
+                if (!compile(*g, none, p))
+                    return false;
+                guard.push_back(std::move(p));
+            }
+        // The table's arbiter is, in the leaf, the index attached to it (pg_inherits), as ExecInitPartitionInfo maps it.
+        const oid want = a < 0 || static_cast<size_t>(a) >= r.indexes.size() ? primary : r.indexes[static_cast<size_t>(a)].id;
+        for (const constraint_desc& k : r.constraints)
+            if (k.index == want && k.deferrable)
+                return fail("55000", "ON CONFLICT does not support deferrable unique constraints/exclusion constraints as "
+                                     "arbiters");
+        const index_desc* li = nullptr;
+        for (const index_desc& x : lr.indexes)
+            if (want && x.parent == want)
+                li = &x;
+        if (!li)
+            return fail("XX000", "partition \"" + lr.name + "\" has no index attached to the arbiter of ON CONFLICT");
+        if (li->primary)
+        {
+            c.indexes.push_back(-1);
+            c.guards.push_back(std::move(guard));
+            continue;
+        }
+        for (size_t x = 0; x < lm.table.indexes.size(); ++x)
+            if (lm.table.indexes[x].tree == li->tree)
+            {
+                c.indexes.push_back(static_cast<int>(x));
+                c.guards.push_back(guard);
+            }
+    }
+    c.do_update = cc.do_update;
+    // The existing row as the leaf holds it, then EXCLUDED's: the leaf's row the insert proposed.
+    layout both = row;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        if (l.from_parent[i] >= 0)
+            both.cols[{cc.excluded, static_cast<uint16_t>(i + 1)}] =
+                static_cast<uint16_t>(lr.columns.size() + static_cast<size_t>(l.from_parent[i]));
+    for (const auto& [col, v] : cc.set)
+    {
+        program p;
+        if (!compile(*v, both, p))
+            return false;
+        c.set.emplace_back(static_cast<uint16_t>(l.from_parent[col]), std::move(p));
+    }
+    if (cc.where)
+    {
+        program p;
+        if (!compile(*cc.where, both, p))
+            return false;
+        c.where = std::move(p);
+    }
+    for (const auto& pc : q.policy_checks)
+        if (pc.w == query::policy_check::when::conflict_existing)
+        {
+            target_table::check ck;
+            if (!pc.cond || !compile(*pc.cond, both, ck.expr))
+                return fail("XX000", "a policy of table \"" + pc.relation + "\" does not compile");
+            ck.name = pc.relation;
+            ck.rls = true;
+            ck.policy = pc.policy;
+            c.existing.push_back(std::move(ck));
+        }
+    lm.on_conflict = std::move(c);
+    if (!cc.do_update)
+        return true;
+    // The row DO UPDATE makes stays in the leaf: its bound and its tables' above it, over the leaf's columns.
+    std::string cond;
+    for (const relation_desc* at = &lr; at->partition_of;)
+    {
+        const relation_desc* up = cat.relation(at->partition_of);
+        if (!up)
+            break;
+        cond += (cond.empty() ? "" : " AND ") + ("(" + bound_condition(cat, *up, at->bound, at->id) + ")");
+        at = up;
+    }
+    if (cond.empty())
+        return true;
+    layout own;
+    for (size_t i = 0; i < lr.columns.size(); ++i)
+        own.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    bound::expr_ptr e;
+    target_table::check ck;
+    if (!bind_text(cond, lr, type_ref{types::bool_, -1}, e) || !compile(*e, own, ck.expr))
+        return false;
+    ck.name = lr.name;
+    ck.stays = true;
+    ck.paths = 2;
+    lm.table.checks.push_back(std::move(ck));
+    return true;
+}
+
+bool planner::plan_dml_as(const query& q, const relation_desc& r, int leaf_rte, node_ptr& out)
+{
+    const range_entry& target = q.rtable[q.result_rte];
+    // A leaf's change reads the table's columns where the leaf has them; its key and row are the leaf's own.
+    const std::vector<int16_t>* map = leaf_rte >= 0 ? &target.inh_maps[static_cast<size_t>(m_leaf)] : nullptr;
+    const size_t ncols = map ? map->size() : r.columns.size();
+    const auto at = [&](size_t k) { return map ? static_cast<int>((*map)[k]) : static_cast<int>(k); };
+    const uint16_t src_rte = leaf_rte >= 0 ? static_cast<uint16_t>(leaf_rte) : q.result_rte;
     if (r.k != relation_desc::kind::table && r.k != relation_desc::kind::materialized_view)
         return fail("42809", "cannot change relation \"" + r.name + "\"");
     (r.temporary ? m_root.writes_temp : m_root.writes) = true;
@@ -5584,8 +6281,9 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     // CONFLICT DO UPDATE makes.
     {
         layout own;
-        for (size_t i = 0; i < r.columns.size(); ++i)
-            own.cols[{q.result_rte, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+        for (size_t i = 0; i < ncols; ++i)
+            if (at(i) >= 0)
+                own.cols[{q.result_rte, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(at(i));
         std::vector<target_table::check> first;
         for (const auto& pc : q.policy_checks)
         {
@@ -5621,8 +6319,9 @@ bool planner::plan_dml(const query& q, node_ptr& out)
     }
     // A row of the table as RETURNING, the recheck and ON CONFLICT read it: the target's columns at their places.
     layout row;
-    for (size_t i = 0; i < r.columns.size(); ++i)
-        row.cols[{q.result_rte, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    for (size_t i = 0; i < ncols; ++i)
+        if (at(i) >= 0)
+            row.cols[{q.result_rte, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(at(i));
     const layout none;
     if (q.cmd == query::command::insert)
     {
@@ -5766,17 +6465,21 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         m_rowid_rte = -1;
         if (!ok)
             return false;
+        // A partition the conditions rule out changes nothing: plan_leaf_changes leaves it out.
+        if (leaf_rte >= 0 && m_leaf_pruned)
+            return true;
         // The child's places of the target's key and row.
         if (const index_desc* pk = r.primary())
             for (const int16_t a : pk->columns)
-                m->key_from.push_back(from.l.cols.at({q.result_rte, static_cast<uint16_t>(a)}));
+                m->key_from.push_back(from.l.cols.at({src_rte, static_cast<uint16_t>(a)}));
         else
-            m->key_from.push_back(from.l.cols.at({q.result_rte, 0}));
+            m->key_from.push_back(from.l.cols.at({src_rte, 0}));
         for (size_t i = 0; i < r.columns.size(); ++i)
-            m->row_from.push_back(from.l.cols.at({q.result_rte, static_cast<uint16_t>(i + 1)}));
-        for (const auto& [col, v] : q.set)
+            m->row_from.push_back(from.l.cols.at({src_rte, static_cast<uint16_t>(i + 1)}));
+        for (const auto& [set_col, v] : q.set)
         {
             program p;
+            const uint16_t col = static_cast<uint16_t>(at(set_col));
             const column_desc& c = r.columns[col];
             if (v->k != bound::kind::default_)
             {
@@ -5819,16 +6522,16 @@ bool planner::plan_dml(const query& q, node_ptr& out)
         for (const target_entry& t : q.returning)
             m->returning_joined = m->returning_joined || !reads_only(*t.e, self);
         if (m->returning_joined)
-            for (const auto& [k, at] : from.l.cols)
-                if (k.first != q.result_rte)
-                    row.cols[k] = static_cast<uint16_t>(r.columns.size() + at);
+            for (const auto& [key, place] : from.l.cols)
+                if (key.first != q.result_rte)
+                    row.cols[key] = static_cast<uint16_t>(r.columns.size() + place);
     }
     for (const target_entry& t : q.returning)
     {
         if (reads_row_id(*t.e))
             return fail("0A000", "RETURNING ctid is not supported yet");
         program p;
-        if (!compile(*t.e, row, p))
+        if (!compile_leaf(*t.e, q, r.id, row, p))
             return false;
         m->out.push_back(p.type);
         m->returning.push_back(std::move(p));
@@ -5841,7 +6544,8 @@ bool planner::plan_dml(const query& q, node_ptr& out)
 bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& cols, const copy_options& opts,
                         const bound::expr* where, node_ptr& out)
 {
-    if (r.k != relation_desc::kind::table)
+    const bool routed = r.k == relation_desc::kind::partitioned;
+    if (r.k != relation_desc::kind::table && !routed)
         return fail("42809", "cannot copy to relation \"" + r.name + "\"");
     for (const uint16_t c : cols)
         if (r.columns[c].generated_sql)
@@ -5851,7 +6555,7 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
             return false;
         }
     auto m = make<modify_node>(node_kind::insert);
-    if (!make_target(r, m->table) || !row_triggers(r, nullptr, node_kind::insert, *m))
+    if (!routed && (!make_target(r, m->table) || !row_triggers(r, nullptr, node_kind::insert, *m)))
         return false;
     m->label = " on " + r.name;
     m->copy = true;
@@ -5941,8 +6645,59 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
         src->where = std::move(p);
     }
     src->width = width_of(src->out);
+    if (routed)
+        return copy_routed(r, cols, std::move(m), std::move(src), out);
     m->columns = cols;
     m->children.push_back(std::move(src));
+    out = std::move(m);
+    return true;
+}
+
+bool planner::copy_routed(const relation_desc& r, const std::vector<uint16_t>& cols, std::unique_ptr<modify_node> m,
+                          node_ptr src, node_ptr& out)
+{
+    // The table's row over the data's: a column it gives read, the others their default, or NULL.
+    std::vector<int> given(r.columns.size(), -1);
+    for (size_t i = 0; i < cols.size(); ++i)
+        given[cols[i]] = static_cast<int>(i);
+    layout sl;
+    for (size_t i = 0; i < cols.size(); ++i)
+        sl.cols[{0, static_cast<uint16_t>(cols[i] + 1)}] = static_cast<uint16_t>(i);
+    const layout none;
+    auto pr = make<project_node>();
+    for (size_t i = 0; i < r.columns.size(); ++i)
+    {
+        program p;
+        if (given[i] >= 0)
+        {
+            bound::column c;
+            c.rte = 0;
+            c.attno = static_cast<uint16_t>(i + 1);
+            c.type = r.columns[i].type;
+            if (!compile(c, sl, p))
+                return false;
+        }
+        else if (m->defaults[i])
+            p = std::move(*m->defaults[i]);
+        else
+        {
+            bound::constant null;
+            null.null = true;
+            null.type = r.columns[i].type;
+            if (!compile(null, none, p))
+                return false;
+        }
+        pr->exprs.push_back(std::move(p));
+        pr->out.push_back(r.columns[i].type);
+        m->table.columns.push_back(r.columns[i].type);
+    }
+    pr->children.push_back(std::move(src));
+    m->defaults.clear();
+    m->table.relation = r.name;
+    m->children.push_back(std::move(pr));
+    // The leaves insert as an INSERT does: a bottom load is a table's, and each routed batch would open its own.
+    if (!route_leaves(r, *m, nullptr))
+        return false;
     out = std::move(m);
     return true;
 }
@@ -5970,6 +6725,8 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
             name = "ctid";
         else if (r.rel && c.attno <= r.rel->columns.size())
             name = r.rel->columns[c.attno - 1].name;
+        else if (c.attno == r.tableoid_attno)
+            name = "tableoid";
         else if (c.attno <= r.names.size())
             name = r.names[c.attno - 1];
         return q.rtable.size() > 1 || m_qualify ? r.alias + "." + name : name;

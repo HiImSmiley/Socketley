@@ -738,6 +738,10 @@ public:
     // int2vector text and the row filter (db_pgcatalog's publication_tables).
     virtual bool publication_tables(const std::vector<std::string>& names,
                                     std::vector<std::vector<std::optional<std::string>>>& out, db_error& err);
+    // A set-returning function that reads the catalog (pg_partition_tree, pg_partition_ancestors): its rows' values
+    // in text form, NULL as none.
+    virtual bool catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args,
+                              std::vector<std::vector<std::optional<std::string>>>& out, db_error& err);
     // A function that reads the catalog or the session (format_type, pg_get_indexdef, current_schemas ...): its
     // arguments and its answer in text form, NULL as none.
     virtual bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,

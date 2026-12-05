@@ -361,6 +361,7 @@ public:
         m_stmt_view = on;
         m_before.clear();
     }
+    bool statement_viewing() const { return m_stmt_view; }
     // A plan that changes only temporary tables was let through a read-only transaction, as Postgres lets it.
     void writes_checked() { m_writes_checked = true; }
     // A row the statement under statement_view() changed already, which a later part of it leaves alone.

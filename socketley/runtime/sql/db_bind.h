@@ -19,6 +19,8 @@
 namespace socketley::sql::db
 {
 
+class partition_router;
+
 struct query;
 
 namespace bound
@@ -288,6 +290,14 @@ struct range_entry
     // A view straight over the table: its parsed query, and per column the expression a sub-select is bound from again.
     std::shared_ptr<const std::vector<ast::statement_ptr>> view_query;
     std::vector<const ast::expr*> view_sources;
+    // relation, a partitioned table: its leaf partitions, each a range entry of its own read in its place, with per
+    // parent column the leaf's column index (-1 none), and the router that prunes them; a leaf names its parent.
+    std::vector<uint16_t> inh_children;
+    std::vector<std::vector<int16_t>> inh_maps;
+    std::shared_ptr<const partition_router> router;
+    int inh_parent{-1};
+    // relation, a partitioned table read as its leaves: the hidden trailing column each leaf fills with its oid, 0 none.
+    uint16_t tableoid_attno{0};
 };
 
 // The join tree: the FROM list's top-level items (cross-joined) and WHERE.

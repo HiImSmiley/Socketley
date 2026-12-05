@@ -86,6 +86,10 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
 // qual (its row filter, NULL for none), as Postgres 18 answers it; false with 42704 for a publication that is not.
 bool publication_tables(const catalog_view& cat, const std::vector<std::string>& names, std::vector<system_row>& out,
                         std::string& missing);
+// pg_partition_tree(rel): relid, parentrelid, isleaf, level of the relation and every partition below it;
+// pg_partition_ancestors(rel): relid of the relation and each table above it. No rows for a relation that is neither.
+bool catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
+                  std::vector<system_row>& out, db_error& err);
 
 // A function that reads the catalog or the session (db_funcs_catalog's): false with `err`.
 bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,

@@ -1,5 +1,6 @@
 #include "db_pgcatalog.h"
 #include "db_collation.h"
+#include "db_partition.h"
 #include "db_gin.h"
 #include "db_hnsw.h"
 
@@ -124,6 +125,7 @@ const char* relkind(const relation_desc& r)
     case relation_desc::kind::materialized_view: return "m";
     case relation_desc::kind::sequence: return "S";
     case relation_desc::kind::composite: return "c";
+    case relation_desc::kind::partitioned: return "p";
     case relation_desc::kind::system: return r.schema == information_schema_namespace || r.id >= 12000 ? "v" : "r";
     }
     return "r";
@@ -380,8 +382,9 @@ std::string index_def(const catalog_view& cat, const system_context& cx, const s
                       const index_desc& x, bool pretty)
 {
     const relation_desc& r = *rp;
+    // An index of a partitioned table is its own alone (ON ONLY), as ruleutils prints it.
     std::string s = std::string("CREATE ") + (x.unique ? "UNIQUE " : "") + "INDEX " + quote_ident(x.name) + " ON " +
-                    quote_ident(schema_name(cat, r.schema)) + "." + quote_ident(r.name) + " USING " +
+                    (r.k == relation_desc::kind::partitioned ? "ONLY " : "") + quote_ident(schema_name(cat, r.schema)) + "." + quote_ident(r.name) + " USING " +
                     (x.method.empty() ? "btree" : x.method) + " (";
     for (size_t i = 0; i < x.columns.size(); ++i)
     {
@@ -1125,6 +1128,35 @@ std::optional<oid> reg_lookup(const catalog_view& cat, const system_context& cx,
 
 }   // namespace
 
+bool catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
+                  std::vector<system_row>& out, db_error&)
+{
+    const relation_desc* r = args.empty() || !args[0] ? nullptr
+                                                      : cat.relation(static_cast<oid>(std::strtoull(args[0]->c_str(), nullptr, 10)));
+    // Postgres answers nothing for a relation that takes no part in partitioning.
+    if (!r || (r->k != relation_desc::kind::partitioned && !r->partition_of))
+        return true;
+    if (name == "pg_partition_ancestors")
+    {
+        for (const relation_desc* a = r; a; a = a->partition_of ? cat.relation(a->partition_of) : nullptr)
+            out.push_back({std::to_string(a->id)});
+        return true;
+    }
+    // pg_partition_tree: breadth first, as find_all_inheritors lists them.
+    std::vector<std::pair<const relation_desc*, int>> todo{{r, 0}};
+    for (size_t i = 0; i < todo.size(); ++i)
+    {
+        const auto [t, level] = todo[i];
+        out.push_back({std::to_string(t->id),
+                       t == r || !t->partition_of ? std::nullopt : std::optional<std::string>(std::to_string(t->partition_of)),
+                       t->k == relation_desc::kind::partitioned ? "f" : "t", std::to_string(level)});
+        if (t->k == relation_desc::kind::partitioned)
+            for (const relation_desc* p : cat.partitions(t->id))
+                todo.emplace_back(p, level + 1);
+    }
+    return true;
+}
+
 bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
                   const system_context& cx, std::optional<std::string>& out, db_error& err)
 {
@@ -1270,6 +1302,57 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     }
     else if (name == "pg_get_expr")
         out = args.empty() ? std::nullopt : args[0];
+    // The top of the tree a partition is in; NULL for a relation that takes no part in partitioning.
+    else if (name == "pg_partition_root")
+    {
+        const relation_desc* r = relation_of(0);
+        if (r && (r->k == relation_desc::kind::partitioned || r->partition_of))
+        {
+            while (r->partition_of)
+                if (const relation_desc* up = cat.relation(r->partition_of))
+                    r = up;
+                else
+                    break;
+            out = std::to_string(r->id);
+        }
+    }
+    else if (name == "satisfies_hash_partition")
+    {
+        const relation_desc* r = relation_of(0);
+        if (!r || r->k != relation_desc::kind::partitioned || !r->partitioning || r->partitioning->strategy != 'h')
+        {
+            err = db_error{"22023", "\"" + (r ? r->name : arg(0)) + "\" is not a hash partitioned table"};
+            return false;
+        }
+        if (num(1) <= 0)
+        {
+            err = db_error{"22023", "modulus for hash partition must be an integer value greater than zero"};
+            return false;
+        }
+        if (num(2) < 0 || num(2) >= num(1))
+        {
+            err = db_error{"22023", "remainder for hash partition must be less than modulus"};
+            return false;
+        }
+        bool ok = false;
+        if (!satisfies_hash(*r, static_cast<uint32_t>(num(1)), static_cast<uint32_t>(num(2)), args.subspan(3), nullptr, ok,
+                            err))
+            return false;
+        out = ok ? "t" : "f";
+    }
+    // NULL for a relation that is not a partition.
+    else if (name == "pg_get_partition_constraintdef")
+    {
+        if (const relation_desc* r = relation_of(0))
+            out = partition_constraint_def(cat, *r);
+    }
+    // NULL for a table that is not partitioned, as Postgres gives.
+    else if (name == "pg_get_partkeydef")
+    {
+        const relation_desc* r = relation_of(0);
+        if (r && r->k == relation_desc::kind::partitioned)
+            out = partition_key_text(*r);
+    }
     // FULL and NOTHING have no index, as Postgres' rd_replidindex.
     else if (name == "pg_get_replica_identity_index")
     {
@@ -2000,23 +2083,27 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             for (const constraint_desc& c : r->constraints)
                 checks += c.k == constraint_desc::kind::check;
             const char* kind = relkind(*r);
+            const relation_desc* part_parent = r->partition_of ? cat.relation(r->partition_of) : nullptr;
+            const bool parted = r->k == relation_desc::kind::partitioned;
             out.push_back({n(r->id), t(r->name), n(r->schema), n(has_row_type(*r) ? row_type_of(*r) : 0), n(0),
                            n(role_oid(role_catalog(cat, cx.global.get()), r->owner)),
                            n(r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view ? 2 : 0),
                            n(r->id), n(0),
                            n(static_cast<int64_t>(r->pages)), t(r->rows < 0 ? "-1" : std::to_string(r->rows)), n(0), n(0), n(0),
                            b(!r->indexes.empty()), b(false), t(r->temporary ? "t" : "p"), t(kind),
-                           n(static_cast<int64_t>(r->columns.size())), n(checks), b(has_rule(*r)), b(!r->triggers.empty()), b(false),
-                           b(r->row_security), b(r->force_row_security), b(r->populated), t(std::string(1, r->replica_identity)), b(false), n(0), n(0), n(0),
+                           n(static_cast<int64_t>(r->columns.size())), n(checks), b(has_rule(*r)), b(!r->triggers.empty()),
+                           b(parted && !cat.partitions(r->id).empty()),
+                           b(r->row_security), b(r->force_row_security), b(r->populated), t(std::string(1, r->replica_identity)),
+                           b(part_parent != nullptr), n(0), n(0), n(0),
                            acl_text(cat, r->id,
                                     r->k == relation_desc::kind::sequence ? acl::object::sequence : acl::object::table,
                                     r->owner),
-                           null, null});
+                           null, part_parent ? t(bound_text(*part_parent, r->bound)) : null});
             // An index counts its table's rows, none before an ANALYZE, as CREATE INDEX leaves it; its metapage is one.
             for (const index_desc& x : r->indexes)
                 out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : x.method == "gin" ? 2742 : x.method == "hnsw" ? vec::hnsw_am : x.method == "ivfflat" ? vec::ivfflat_am : 403), n(x.id),
                                n(0), n(1), t(r->rows < 0 ? "0" : std::to_string(r->rows)), n(0), n(0), n(0),
-                               b(false), b(false), t("p"), t("i"),
+                               b(false), b(false), t("p"), t(parted ? "I" : "i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
                                b(false), b(false), b(false), b(true), t("n"), b(false), n(0), n(0), n(0), null,
                                x.options.empty() ? null : t(options_text(x.options)), null});
@@ -2191,11 +2278,31 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                   : c.k == constraint_desc::kind::foreign ? 'f'
                                                                           : 'n';
                 const bool fk = c.k == constraint_desc::kind::foreign;
+                // A partition's constraint its table's gives it: a key's through its attached index (conparentid), a
+                // CHECK or NOT NULL by its name; inherited, not its own.
+                oid parent_con = 0;
+                bool inherited = false;
+                if (const relation_desc* up = r->partition_of ? cat.relation(r->partition_of) : nullptr)
+                {
+                    const index_desc* ix = nullptr;
+                    for (const index_desc& x : r->indexes)
+                        if (x.id == c.index && c.k != constraint_desc::kind::foreign)
+                            ix = &x;
+                    for (const constraint_desc& k : up->constraints)
+                        if (ix && ix->parent && k.index == ix->parent)
+                        {
+                            parent_con = k.id;
+                            inherited = true;
+                        }
+                        else if (!ix && k.k == c.k && k.name == c.name &&
+                                 (c.k == constraint_desc::kind::check || c.k == constraint_desc::kind::not_null))
+                            inherited = true;
+                }
                 out.push_back({n(c.id), t(c.name), n(r->schema), ch(type), b(c.deferrable), b(c.initially_deferred),
                                b(c.enforced), b(c.validated), n(r->id), n(0),
-                               n(fk ? referenced_index(cat, c) : c.index), n(0), n(fk ? c.ref_relation : 0),
+                               n(fk ? referenced_index(cat, c) : c.index), n(parent_con), n(fk ? c.ref_relation : 0),
                                fk ? ch(fk_char(c.on_update)) : t(" "), fk ? ch(fk_char(c.on_delete)) : t(" "),
-                               fk ? t(c.match_full ? "f" : "s") : t(" "), b(true), n(0),
+                               fk ? t(c.match_full ? "f" : "s") : t(" "), b(!inherited), n(inherited ? 1 : 0),
                                b(c.k != constraint_desc::kind::check && c.k != constraint_desc::kind::not_null), b(false),
                                array(c.columns), fk ? array(c.ref_columns) : null, null, null, null,
                                c.set_columns.empty() ? null : array(c.set_columns), null,
@@ -2314,6 +2421,28 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({n(1259), n(r->id), n(0), n(1259), n(r->sequence->owned_by_relation),
                                n(r->sequence->owned_by_column), t(ident ? "i" : "a")});
             }
+        // A partition's index and key on its table's (P) and on the partition (S): pg_dump puts the table's first.
+        for (const auto& r : cat.relations())
+        {
+            const relation_desc* up = r->partition_of ? cat.relation(r->partition_of) : nullptr;
+            if (!up)
+                continue;
+            for (const index_desc& x : r->indexes)
+            {
+                if (!x.parent)
+                    continue;
+                out.push_back({n(1259), n(x.id), n(0), n(1259), n(x.parent), n(0), t("P")});
+                out.push_back({n(1259), n(x.id), n(0), n(1259), n(r->id), n(0), t("S")});
+                for (const constraint_desc& c : r->constraints)
+                    if (c.index == x.id && c.k != constraint_desc::kind::foreign)
+                        for (const constraint_desc& k : up->constraints)
+                            if (k.index == x.parent && k.k != constraint_desc::kind::foreign)
+                            {
+                                out.push_back({n(2606), n(c.id), n(0), n(2606), n(k.id), n(0), t("P")});
+                                out.push_back({n(2606), n(c.id), n(0), n(1259), n(r->id), n(0), t("S")});
+                            }
+            }
+        }
         // A DEFAULT on its column, and on the sequence its nextval names: pg_dump then sets a serial's default
         // after the sequence it makes after the table.
         for (const auto& r : cat.relations())
@@ -2898,7 +3027,42 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                t(p.roles.empty() ? std::string("{public}") : text_array(p.roles)), t(cmd), qual, check});
             }
     }
-    // pg_inherits, pg_partitioned_table and pg_range are empty: there is no inheritance, partitioning or range type.
+    else if (name == "pg_inherits")
+    {
+        for (const auto& r : cat.relations())
+        {
+            if (r->partition_of)
+                out.push_back({n(r->id), n(r->partition_of), n(1), b(false)});
+            // A partition's index attached to its table's partitioned index.
+            for (const index_desc& x : r->indexes)
+                if (x.parent)
+                    out.push_back({n(x.id), n(x.parent), n(1), b(false)});
+        }
+    }
+    else if (name == "pg_partitioned_table")
+    {
+        for (const auto& r : cat.relations())
+            if (r->k == relation_desc::kind::partitioned && r->partitioning)
+            {
+                std::vector<int16_t> attrs = r->partitioning->columns;
+                std::vector<int64_t> cls, coll;
+                oid def = 0;
+                for (const relation_desc* p : cat.partitions(r->id))
+                    if (p->bound.k == partition_bound::kind::default_)
+                        def = p->id;
+                for (const int16_t a : attrs)
+                {
+                    const column_desc* c = a > 0 ? &r->columns[static_cast<size_t>(a - 1)] : nullptr;
+                    cls.push_back(c ? opclass_of(cat, std::string(), c->type.oid,
+                                                 r->partitioning->strategy == 'h' ? "hash" : std::string())
+                                    : 0);
+                    coll.push_back(c && texty(c->type.oid) ? 100 : 0);
+                }
+                out.push_back({n(r->id), ch(r->partitioning->strategy), n(static_cast<int64_t>(attrs.size())), n(def),
+                               array(attrs), array(cls), array(coll), null});
+            }
+    }
+    // pg_range is empty: there is no range type.
     return true;
 }
 

@@ -1825,6 +1825,8 @@ project "test_sqldb_session"
         "socketley/shared/sql/sql_deparse.cpp",
         "socketley/runtime/sql/db_stats.cpp",
         "socketley/runtime/sql/db_ddl.cpp",
+        "socketley/runtime/sql/db_partition.cpp",
+        "socketley/shared/sql/pg_hash.cpp",
         "socketley/runtime/sql/db_engine.cpp",
         "socketley/runtime/sql/db_session.cpp",
         "socketley/runtime/sql/db_ruleutils.cpp",

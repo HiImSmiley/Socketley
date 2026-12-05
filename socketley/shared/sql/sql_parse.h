@@ -627,6 +627,15 @@ struct column_def
     loc_t compression_loc{0};
 };
 
+// A partition's bound (FOR VALUES ... or DEFAULT): its values as expressions, MINVALUE and MAXVALUE as the names.
+struct partition_bound_spec
+{
+    enum class kind : uint8_t { none, default_, list, range, hash } k{kind::none};
+    std::vector<expr_ptr> in, from, to;
+    std::string modulus, remainder;   // WITH (MODULUS m, REMAINDER r), as written
+    loc_t loc{0};
+};
+
 struct create_table_statement final : statement
 {
     qname name;
@@ -639,8 +648,12 @@ struct create_table_statement final : statement
     std::vector<size_t> like_at;                       // how many columns precede each LIKE
     // PARTITION BY RANGE (a) / PARTITION OF parent FOR VALUES ...
     std::string partition_by;   // as written after PARTITION BY, kept as text
+    std::string partition_strategy;           // range, list or hash, as written
+    std::vector<index_elem> partition_key;    // its columns and expressions
+    loc_t partition_loc{0};
     qname partition_of;
     std::string partition_bound;   // FOR VALUES ... or DEFAULT, as written
+    partition_bound_spec bound;
     std::string access_method;
     std::vector<option> with;
     enum class on_commit : uint8_t { none, preserve_rows, delete_rows, drop } commit{on_commit::none};
@@ -730,6 +743,7 @@ struct alter_table_cmd
     qname target;              // ATTACH PARTITION, INHERIT, SET SCHEMA
     role_spec owner;           // OWNER TO
     std::string text;          // what a command keeps as written (a partition bound, a replica identity)
+    partition_bound_spec bound;   // ATTACH PARTITION's
     // ALTER CONSTRAINT: which clauses were written, as alter_attr bits.
     unsigned attrs{0};
     enum alter_attr : unsigned { deferrability = 1, enforceability = 2, not_valid = 4, inheritability = 8 };

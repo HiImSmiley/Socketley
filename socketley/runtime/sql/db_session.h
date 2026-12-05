@@ -214,6 +214,8 @@ public:
                       std::optional<std::string>& out, db_error& err) override;
     bool publication_tables(const std::vector<std::string>& names,
                             std::vector<std::vector<std::optional<std::string>>>& out, db_error& err) override;
+    bool catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args,
+                      std::vector<std::vector<std::optional<std::string>>>& out, db_error& err) override;
 
     // Where this session's notifications go (the protocol's NotificationResponse), as backend `pid`.
     void listen_through(uint32_t pid, notify_hub::deliver d);

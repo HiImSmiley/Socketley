@@ -241,8 +241,9 @@ std::string encode(const relation_desc& d)
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
     // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated,
     // 10 the triggers, 11 the replica identity, 12 row security and the policies, 13 the columns' compression, 14
-    // their ON UPDATE, 15 the replica identity's index, 16 the clustered index.
-    w.u(16);
+    // their ON UPDATE, 15 the replica identity's index, 16 the clustered index, 17 the partitioning and a partition's
+    // bound, 18 the indexes' parent index.
+    w.u(18);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -359,6 +360,26 @@ std::string encode(const relation_desc& d)
     w.list(d.columns, [&](const column_desc& c) { w.os(c.on_update_sql); });
     w.u(d.replica_index);
     w.u(d.cluster_index);
+    w.b(d.partitioning.has_value());
+    if (d.partitioning)
+    {
+        w.u(static_cast<uint8_t>(d.partitioning->strategy));
+        w.list(d.partitioning->columns, [&](int16_t c) { w.i(c); });
+    }
+    w.u(d.partition_of);
+    const auto values = [&](const std::vector<partition_bound::value>& v) {
+        w.list(v, [&](const partition_bound::value& x) {
+            w.os(x.text);
+            w.i(x.inf);
+        });
+    };
+    w.u(static_cast<uint8_t>(d.bound.k));
+    values(d.bound.in);
+    values(d.bound.from);
+    values(d.bound.to);
+    w.u(d.bound.modulus);
+    w.u(d.bound.remainder);
+    w.list(d.indexes, [&](const index_desc& x) { w.u(x.parent); });
     return w.out;
 }
 
@@ -366,7 +387,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 16)
+    if (version < 1 || version > 18)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -585,6 +606,40 @@ bool decode(std::string_view row, relation_desc& d)
         d.replica_index = static_cast<oid>(r.u());
     if (version >= 16)
         d.cluster_index = static_cast<oid>(r.u());
+    if (version >= 17)
+    {
+        if (r.b())
+        {
+            partition_key k;
+            k.strategy = static_cast<char>(r.u());
+            k.columns.resize(r.count());
+            for (int16_t& c : k.columns)
+                c = static_cast<int16_t>(r.i());
+            d.partitioning = std::move(k);
+        }
+        d.partition_of = static_cast<oid>(r.u());
+        const auto values = [&](std::vector<partition_bound::value>& v) {
+            v.resize(r.count());
+            for (partition_bound::value& x : v)
+            {
+                x.text = r.os();
+                x.inf = static_cast<int8_t>(r.i());
+            }
+        };
+        d.bound.k = static_cast<partition_bound::kind>(r.u());
+        values(d.bound.in);
+        values(d.bound.from);
+        values(d.bound.to);
+        d.bound.modulus = static_cast<uint32_t>(r.u());
+        d.bound.remainder = static_cast<uint32_t>(r.u());
+    }
+    if (version >= 18)
+    {
+        if (r.count() != d.indexes.size())
+            return false;
+        for (index_desc& x : d.indexes)
+            x.parent = static_cast<oid>(r.u());
+    }
     return r.ok && r.at == row.size();
 }
 
@@ -755,6 +810,15 @@ const enum_desc* catalog_view::enum_type(oid schema_id, std::string_view name) c
         if (e.schema == schema_id && e.name == name)
             return &e;
     return nullptr;
+}
+
+std::vector<const relation_desc*> catalog_view::partitions(oid parent) const
+{
+    std::vector<const relation_desc*> out;
+    if (const auto it = m_partitions.find(parent); it != m_partitions.end())
+        for (const size_t i : it->second)
+            out.push_back(m_relations[i].get());
+    return out;
 }
 
 std::vector<const relation_desc*> catalog_view::referencing(oid id) const
@@ -1195,7 +1259,7 @@ void catalog::own_row_types(const catalog_view& v, oid db, std::vector<catalog_c
 
 bool has_row_type(const relation_desc& r)
 {
-    return r.k == relation_desc::kind::table || r.k == relation_desc::kind::view ||
+    return r.k == relation_desc::kind::table || r.k == relation_desc::kind::partitioned || r.k == relation_desc::kind::view ||
            r.k == relation_desc::kind::materialized_view || r.k == relation_desc::kind::composite;
 }
 
@@ -1775,10 +1839,13 @@ void catalog::reindex(catalog_view& v)
     v.m_by_oid.clear();
     v.m_by_tree.clear();
     v.m_by_row_type.clear();
+    v.m_partitions.clear();
     for (size_t i = 0; i < v.m_relations.size(); ++i)
     {
         const relation_desc& r = *v.m_relations[i];
         v.m_by_oid[r.id] = i;
+        if (r.partition_of)
+            v.m_partitions[r.partition_of].push_back(i);
         if (has_row_type(r))
             v.m_by_row_type[row_type_of(r)] = i;
         if (r.tree)

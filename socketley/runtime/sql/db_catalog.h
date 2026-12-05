@@ -91,6 +91,7 @@ struct index_desc
     std::optional<std::string> where_sql;   // a partial index
     bool valid{true};                       // false while CREATE INDEX builds it
     std::string method;                     // "hash" for USING hash, which the same B+-tree serves; empty for btree
+    oid parent{0};                          // a partition's index: the partitioned table's index it is part of
 };
 
 // pgvector's access methods: their tree holds an entry per row under its table key, never in the order of a value.
@@ -186,6 +187,28 @@ struct policy_desc
 inline constexpr uint16_t trigger_row = 1, trigger_before = 2, trigger_insert = 4, trigger_delete = 8,
                           trigger_update = 16, trigger_truncate = 32, trigger_instead = 64;
 
+// PARTITION BY (pg_partitioned_table): r range, l list or h hash, over a key whose parts are columns by attnum.
+struct partition_key
+{
+    char strategy{'r'};
+    std::vector<int16_t> columns;
+};
+// A partition's bound (relpartbound): per key part a value in its type's text form, NULL as none; a range's sides
+// take MINVALUE (inf -1) and MAXVALUE (inf 1).
+struct partition_bound
+{
+    enum class kind : uint8_t { none, default_, list, range, hash } k{kind::none};
+    struct value
+    {
+        std::optional<std::string> text;
+        int8_t inf{0};
+        bool operator==(const value&) const = default;
+    };
+    std::vector<value> in;            // list
+    std::vector<value> from, to;      // range, one per key part
+    uint32_t modulus{0}, remainder{0};   // hash
+};
+
 struct relation_desc
 {
     oid id{0};
@@ -193,7 +216,8 @@ struct relation_desc
     std::string name;
     // system: a catalog of Postgres' made from the descriptors when read (db_pgcatalog), never stored.
     // composite: CREATE TYPE AS, a row type with no rows (relkind c).
-    enum class kind : uint8_t { table, view, materialized_view, sequence, system, composite } k{kind::table};
+    // partitioned: PARTITION BY, a table whose rows are its partitions' (relkind p), with no tree of its own.
+    enum class kind : uint8_t { table, view, materialized_view, sequence, system, composite, partitioned } k{kind::table};
     std::string owner;
     tree_id tree{0};                        // a table's rows by its primary key, or by its hidden row id without one
     bool hidden_key{false};                 // no PRIMARY KEY: the rows' key is a 64-bit row id ctid is made from
@@ -222,6 +246,9 @@ struct relation_desc
     // database of the process; 0 for a relation stored before row format 8, whose row type is 0x80000000 + 2 * id.
     oid row_type{0};
     std::vector<trigger_desc> triggers;     // in the order of their names, as Postgres fires them
+    std::optional<partition_key> partitioning;   // partitioned: how its rows go to its partitions
+    oid partition_of{0};                    // a partition: the table it is one of (pg_inherits), with its bound
+    partition_bound bound;
 
     const column_desc* column(std::string_view name) const;
     // With `fold` (a MySQL session) the name compares without case, as MySQL's column names do.
@@ -550,6 +577,8 @@ public:
     const collation_desc* collation(oid id) const;
     const collation_desc* collation(oid schema, std::string_view name) const;
     const std::vector<collation_desc>& collations() const { return m_collations; }
+    // A partitioned table's partitions, in the order they were made; none for another relation.
+    std::vector<const relation_desc*> partitions(oid parent) const;
     // The relations whose foreign keys reference `id`, for the actions of a delete or an update of it.
     std::vector<const relation_desc*> referencing(oid id) const;
     std::vector<const comment_desc*> comments(oid object) const;
@@ -595,6 +624,7 @@ private:
     std::unordered_map<oid, size_t> m_by_oid;
     std::unordered_map<tree_id, size_t> m_by_tree;
     std::unordered_map<oid, size_t> m_by_row_type;
+    std::unordered_map<oid, std::vector<size_t>> m_partitions;
     oid m_next_oid{first_user_oid};
 };
 

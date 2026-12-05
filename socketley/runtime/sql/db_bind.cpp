@@ -9,6 +9,7 @@
 #include <utility>
 
 #include "db_bind_internal.h"
+#include "db_partition.h"
 #include "db_plan_internal.h"
 #include "db_pgcatalog.h"
 #include "db_txn.h"
@@ -307,8 +308,30 @@ struct from_binder
                     if (!e.names[j].empty())
                         e.names[j] = t.alias.columns[i++];
             }
+            const bool parted = e.t == range_entry::type::relation && e.rel &&
+                                e.rel->k == relation_desc::kind::partitioned;
             out = add(std::move(e));
             names.push_back({out, true, true});
+            // A partitioned table is read as its leaf partitions (none for ONLY), each a range entry of its own.
+            if (parted)
+            {
+                auto router = partition_router::build(*b.cx().catalog, *q.rtable[out].rel, b.cx().time_zone);
+                if (!t.only)
+                    for (const partition_router::leaf& l : router->leaves())
+                    {
+                        range_entry c;
+                        c.t = range_entry::type::relation;
+                        c.rel = l.rel;
+                        c.alias = l.rel->name;
+                        c.in_from = false;
+                        c.inh_parent = out;
+                        relation_columns(*l.rel, c);
+                        const uint16_t at = add(std::move(c));
+                        q.rtable[out].inh_children.push_back(at);
+                        q.rtable[out].inh_maps.push_back(l.from_parent);
+                    }
+                q.rtable[out].router = std::move(router);
+            }
             return b.from_security(q, out, false);
         }
         case ast::from_kind::subselect:
@@ -1933,13 +1956,14 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                     if (c.levels_up == 0 && !grouped_cols.count({c.rte, c.attno}) && !grouped_by_pk.count(c.rte))
                     {
                         ok = false;
-                        bad = q->rtable[c.rte].alias + "." +
-                              (c.attno ? q->rtable[c.rte].names[c.attno - 1] : std::string("ctid"));
-                        // MySQL names it database.table.column.
                         const range_entry& re = q->rtable[c.rte];
+                        const std::string col = !c.attno                     ? std::string("ctid")
+                                                : c.attno == re.tableoid_attno ? std::string("tableoid")
+                                                                               : re.names[c.attno - 1];
+                        bad = re.alias + "." + col;
+                        // MySQL names it database.table.column.
                         const schema_desc* sd = re.rel && m_cx.catalog ? m_cx.catalog->schema(re.rel->schema) : nullptr;
-                        my_bad = (sd ? sd->name + "." : std::string()) + (re.rel ? re.rel->name : re.alias) + "." +
-                                 (c.attno ? re.names[c.attno - 1] : std::string("ctid"));
+                        my_bad = (sd ? sd->name + "." : std::string()) + (re.rel ? re.rel->name : re.alias) + "." + col;
                     }
                     else if (c.levels_up == 0 && !grouped_cols.count({c.rte, c.attno}))
                         dependent.insert({c.rte, c.attno});
@@ -2170,7 +2194,8 @@ const relation_desc* target_relation(binder& b, const ast::qname& n, std::shared
         b.fail("42P01", "relation \"" + n.last() + "\" does not exist", n.loc);
         return nullptr;
     }
-    if (r->k != relation_desc::kind::table && !(views && r->k == relation_desc::kind::view) &&
+    if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::partitioned &&
+        !(views && r->k == relation_desc::kind::view) &&
         !(b.cx().fill_view && r->k == relation_desc::kind::materialized_view))
     {
         b.fail("42809", "cannot change " + std::string(r->k == relation_desc::kind::materialized_view ? "materialized view" : "relation") + " \"" + r->name + "\"", n.loc);
@@ -2257,13 +2282,34 @@ bool binder::dml_target(const ast::qname& n, char verb, query& q, bound::expr_pt
     const relation_desc* r = target_relation(*this, n, rel, true);
     if (!r)
         return false;
-    if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view)
+    if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view ||
+        r->k == relation_desc::kind::partitioned)
     {
         range_entry target;
         target.t = range_entry::type::relation;
         target.rel = rel;
         relation_columns(*r, target);
         q.rtable.push_back(std::move(target));
+        // UPDATE and DELETE read a partitioned table's rows from its leaves, each a range entry of its own.
+        if (r->k == relation_desc::kind::partitioned && verb != 'i')
+        {
+            const uint16_t out = static_cast<uint16_t>(q.rtable.size() - 1);
+            auto router = partition_router::build(*cx().catalog, *r, cx().time_zone);
+            for (const partition_router::leaf& l : router->leaves())
+            {
+                range_entry c;
+                c.t = range_entry::type::relation;
+                c.rel = l.rel;
+                c.alias = l.rel->name;
+                c.in_from = false;
+                c.inh_parent = out;
+                relation_columns(*l.rel, c);
+                q.rtable.push_back(std::move(c));
+                q.rtable[out].inh_children.push_back(static_cast<uint16_t>(q.rtable.size() - 1));
+                q.rtable[out].inh_maps.push_back(l.from_parent);
+            }
+            q.rtable[out].router = std::move(router);
+        }
         return true;
     }
     if (view_target(rel, q, qual, 0))

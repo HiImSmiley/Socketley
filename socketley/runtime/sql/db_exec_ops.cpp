@@ -6301,8 +6301,6 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 }
             }
         }
-        else if (f == "pg_partition_ancestors")
-            emit({{args[0], false}});   // no table is a partition: the ancestors are the table itself
         else if (f == "pg_get_keywords")
         {
             for (size_t at = 0; at < pg_keywords.size();)
@@ -6472,6 +6470,45 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                     vals.emplace_back(d, c >= r.size() || !r[c]);
                 }
                 emit({vals[0], vals[1], vals[2], vals[3]});
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        }
+        else if (f == "pg_partition_tree" || f == "pg_partition_ancestors")
+        {
+            std::vector<std::optional<std::string>> in(1);
+            if (!nulls[0])
+                in[0] = std::to_string(static_cast<uint32_t>(args[0].i32));
+            std::vector<std::vector<std::optional<std::string>>> rows;
+            db_error err;
+            if (!e.cx.host || !e.cx.host->catalog_rows(f, in, rows, err))
+            {
+                e.fail(err.sqlstate.empty() ? db_error{"0A000", std::string(f) + "() needs a session"} : err);
+                SQL_FAIL();
+            }
+            const size_t w = f == "pg_partition_tree" ? 4 : 1;
+            static const type_ref kinds[4] = {{types::regclass, -1}, {types::regclass, -1}, {types::bool_, -1}, {types::int4, -1}};
+            for (const auto& r : rows)
+            {
+                std::pair<datum, bool> vals[4];
+                for (size_t c = 0; c < w; ++c)
+                {
+                    datum d{};
+                    const bool null = c >= r.size() || !r[c];
+                    if (!null && !from_text(c < 2 ? type_ref{types::oid, -1} : kinds[c], *r[c], out.values, d, err))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
+                    vals[c] = {d, null};
+                }
+                if (w == 4)
+                    emit({vals[0], vals[1], vals[2], vals[3]});
+                else
+                    emit({vals[0]});
                 if (out.rows == batch_rows)
                 {
                     co_yield &out;

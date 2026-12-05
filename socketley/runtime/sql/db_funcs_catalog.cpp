@@ -116,14 +116,10 @@ CATALOG_FN(f_to_regtype, "to_regtype", regtype)
 CATALOG_FN(f_to_regclass, "to_regclass", regclass)
 CATALOG_FN(f_text_regclass, "text_regclass", regclass)
 
-// pg_get_partkeydef: NULL, as Postgres gives for a table that is not partitioned, and none is here.
-ROW_FN(f_partkeydef)
-{
-    UNUSED_ROW;
-    on = true;
-    o = datum{};
-    return true;
-}
+CATALOG_FN(f_partkeydef, "pg_get_partkeydef", text)
+CATALOG_FN(f_partition_root, "pg_partition_root", regclass)
+CATALOG_FN(f_partition_constraintdef, "pg_get_partition_constraintdef", text)
+CATALOG_FN(f_satisfies_hash, "satisfies_hash_partition", bool_)
 CATALOG_FN(f_to_regnamespace, "to_regnamespace", oid)
 CATALOG_FN(f_to_regrole, "to_regrole", regrole)
 CATALOG_FN(f_to_regdatabase, "to_regdatabase", regdatabase)
@@ -339,6 +335,22 @@ void register_catalog(registry& g)
     add_fn(g, "to_regtype", {text}, regtype, f_to_regtype, true, S);
     add_fn(g, "to_regclass", {text}, regclass, f_to_regclass, true, S);
     add_fn(g, "pg_get_partkeydef", {oid}, text, f_partkeydef, true, S);
+    add_fn(g, "pg_partition_root", {regclass}, regclass, f_partition_root, true, S);
+    add_fn(g, "pg_get_partition_constraintdef", {oid}, text, f_partition_constraintdef, true, S);
+    add_fn(g, "satisfies_hash_partition", {oid, int4, int4, any}, bool_, f_satisfies_hash, false, S, true);
+    add_srf(g, "pg_partition_tree", {regclass}, record);
+    {
+        auto& f = const_cast<func_info&>(*g.by_name["pg_partition_tree"].back());
+        f.vol = S;
+        f.out_columns = {{"relid", regclass}, {"parentrelid", regclass}, {"isleaf", bool_}, {"level", int4}};
+    }
+    add_srf(g, "pg_partition_ancestors", {regclass}, regclass);
+    {
+        // Its column is its OUT parameter's, relid, which psql's \d joins on.
+        auto& f = const_cast<func_info&>(*g.by_name["pg_partition_ancestors"].back());
+        f.vol = S;
+        f.out_name = "relid";
+    }
     add_fn(g, "pg_get_replica_identity_index", {regclass}, regclass, f_replica_identity_index, true, S);
     // setval(pg_get_serial_sequence(...), n): text reaches regclass implicitly, as Postgres' text_regclass cast.
     add_cast(g, text, regclass, cast_context::implicit, f_text_regclass);
@@ -437,9 +449,6 @@ void register_catalog(registry& g)
     add_fn(g, "pg_get_triggerdef", {oid, bool_}, text, f_get_triggerdef, true, S);
     add_fn(g, "pg_get_triggerdef", {oid}, text, f_get_triggerdef, true, S);
     add_fn(g, "pg_relation_is_publishable", {regclass}, bool_, f_publishable, true, S);
-    add_srf(g, "pg_partition_ancestors", {regclass}, regclass);
-    // pg_partition_root: NULL for a relation outside a partition tree, which every one is here (psql 19's \d reads it).
-    add_fn(g, "pg_partition_root", {regclass}, regclass, f_partkeydef, true, S);
 }
 
 }   // namespace socketley::sql::db::fn
