@@ -536,6 +536,7 @@ TEST_CASE("change_event: a column named with the empty string reads back, a colu
 
 TEST_CASE("logical_writer: every message the walsender sends reads back as Postgres' pgoutput bytes")
 {
+    using namespace std::string_view_literals;
     std::string out;
     pg::logical_writer w{out};
     using K = pg::tuple_value::kind;
