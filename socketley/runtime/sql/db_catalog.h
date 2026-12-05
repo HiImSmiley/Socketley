@@ -207,6 +207,7 @@ struct relation_desc
     bool triggers_disabled{false};
     // REPLICA IDENTITY: d its key, f the whole row, n nothing, i an index (relreplident); what a change's before holds.
     char replica_identity{'d'};
+    oid replica_index{0};                   // REPLICA IDENTITY USING INDEX: that index (pg_index.indisreplident)
     // ENABLE and FORCE ROW LEVEL SECURITY, and its policies by name.
     bool row_security{false}, force_row_security{false};
     std::vector<policy_desc> policies;
@@ -222,6 +223,8 @@ struct relation_desc
     // With `fold` (a MySQL session) the name compares without case, as MySQL's column names do.
     const column_desc* column(std::string_view name, bool fold) const;
     const index_desc* primary() const;
+    // The index whose columns identify a row to a subscriber: the key's, USING INDEX's, none for NOTHING.
+    const index_desc* identity_index() const;
 };
 
 // Two names equal letter by letter after Unicode's simple case folding, as MySQL compares column names.

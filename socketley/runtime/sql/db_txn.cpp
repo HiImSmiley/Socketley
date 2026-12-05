@@ -246,6 +246,24 @@ uint64_t spilled_tree::bytes() const
     return b;
 }
 
+void txn_manager::set_capture(bool on)
+{
+    m_capture = on;
+    if (on)
+        for (auto& [id, t] : m_live)
+            t->m_capture |= !t->m_wrote;
+}
+
+bool txn_manager::captures_since(uint64_t before) const
+{
+    for (const auto& [id, t] : m_live)
+        if (id >= before)
+            break;
+        else if (!t->m_capture)
+            return false;
+    return true;
+}
+
 std::shared_ptr<txn> txn_manager::begin(uint64_t session, const txn_options& o)
 {
     auto t = std::make_shared<txn>(*this, m_next++, session, o);

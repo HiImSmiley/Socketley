@@ -4355,13 +4355,18 @@ bool planner::generated_targets(const relation_desc& r, target_table& t)
 bool planner::published_identity(const relation_desc& r, node_kind k)
 {
     const catalog_view* cat = m_o.bind ? m_o.bind->catalog : nullptr;
-    if (!cat || r.temporary || r.replica_identity == 'f' || (k != node_kind::update && k != node_kind::delete_))
+    if (!cat || r.temporary || (k != node_kind::update && k != node_kind::delete_))
         return true;
     const bool update = k == node_kind::update;
-    // The identity's columns: the primary key's (an index's identity is held to the key here too), none for NOTHING.
     std::vector<bool> ident(r.columns.size() + 1, false);
     bool has = false;
-    if (const index_desc* pk = r.replica_identity == 'n' || r.hidden_key ? nullptr : r.primary())
+    if (r.replica_identity == 'f')
+    {
+        for (size_t a = 1; a <= r.columns.size(); ++a)
+            if (!r.columns[a - 1].dropped)
+                ident[a] = has = true;
+    }
+    else if (const index_desc* pk = r.identity_index())
         for (const int16_t a : pk->columns)
             if (a > 0 && static_cast<size_t>(a) <= r.columns.size())
                 ident[static_cast<size_t>(a)] = has = true;

@@ -127,8 +127,11 @@ public:
         bool mirror{false};                         // another shard's: it reads, and what writes needs the owner
     };
     // Whether new transactions keep their row changes for the database's change feed (db_changes.h).
-    void set_capture(bool on) { m_capture = on; }
+    // An open transaction that has written nothing yet keeps its changes from now on as well, its feed whole.
+    void set_capture(bool on);
     bool capture() const { return m_capture; }
+    // Whether every open transaction begun before `before` keeps its changes, or none is open.
+    bool captures_since(uint64_t before) const;
 
     txn_manager(store& s, lock_manager& l, options o);
     txn_manager(const txn_manager&) = delete;
@@ -385,6 +388,8 @@ public:
     };
     // Whether this transaction keeps its row changes: the feed was on when it began, and no DDL step runs now.
     bool captures() const { return m_capture && !m_capture_held && !m_capture_lost; }
+    // A row change the feed would keep was made: capture turned on later cannot make its feed whole.
+    void changed() { m_wrote = true; }
     void capture(tree_id t, char op, std::string_view before, std::string_view after,
                  std::vector<std::pair<uint32_t, uint8_t>> passes = {});
     // A DDL step's own statements (a rewrite, a fill) change rows no client asked to change: none is kept meanwhile.
@@ -574,6 +579,7 @@ private:
     bool m_writes_checked{false};
     std::map<tree_id, std::map<std::string, before_image, std::less<>>> m_before;
     bool m_capture{false}, m_capture_held{false}, m_capture_lost{false};
+    bool m_wrote{false};
     std::vector<captured> m_captured;
     uint64_t m_captured_bytes{0};
     std::string m_feed;

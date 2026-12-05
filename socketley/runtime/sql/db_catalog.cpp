@@ -240,8 +240,8 @@ std::string encode(const relation_desc& d)
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
     // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated,
     // 10 the triggers, 11 the replica identity, 12 row security and the policies, 13 the columns' compression, 14
-    // their ON UPDATE.
-    w.u(14);
+    // their ON UPDATE, 15 the replica identity's index.
+    w.u(15);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -356,6 +356,7 @@ std::string encode(const relation_desc& d)
     });
     w.list(d.columns, [&](const column_desc& c) { w.u(static_cast<uint8_t>(c.compression)); });
     w.list(d.columns, [&](const column_desc& c) { w.os(c.on_update_sql); });
+    w.u(d.replica_index);
     return w.out;
 }
 
@@ -363,7 +364,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 14)
+    if (version < 1 || version > 15)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -576,6 +577,8 @@ bool decode(std::string_view row, relation_desc& d)
         for (column_desc& c : d.columns)
             c.on_update_sql = r.os();
     }
+    if (version >= 15)
+        d.replica_index = static_cast<oid>(r.u());
     return r.ok && r.at == row.size();
 }
 
@@ -634,6 +637,16 @@ const index_desc* relation_desc::primary() const
 {
     for (const index_desc& x : indexes)
         if (x.primary)
+            return &x;
+    return nullptr;
+}
+
+const index_desc* relation_desc::identity_index() const
+{
+    if (replica_identity == 'n' || (replica_identity != 'i' && hidden_key))
+        return nullptr;
+    for (const index_desc& x : indexes)
+        if (replica_identity == 'i' ? x.id == replica_index : x.primary)
             return &x;
     return nullptr;
 }

@@ -1150,6 +1150,14 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     }
     else if (name == "pg_get_expr")
         out = args.empty() ? std::nullopt : args[0];
+    // FULL and NOTHING have no index, as Postgres' rd_replidindex.
+    else if (name == "pg_get_replica_identity_index")
+    {
+        const relation_desc* r = relation_of(0);
+        const index_desc* x = r && r->replica_identity != 'f' ? r->identity_index() : nullptr;
+        if (x)
+            out = std::to_string(x->id);
+    }
     else if (name == "pg_get_indexdef")
     {
         const oid id = static_cast<oid>(num(0));
@@ -1544,8 +1552,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                         first = false;
                     }
                 const schema_desc* sc = cat.schema(pt.rel->schema);
-                out.push_back({t(p.name), t(sc ? sc->name : std::string()), t(pt.rel->name), t(names + "}"),
-                               pt.own && pt.own->where ? t(*pt.own->where) : null});
+                // The row filter as pg_get_expr prints it, which the view's definition calls.
+                cell filter = null;
+                if (pt.own && pt.own->where)
+                    for (const auto& r : cat.relations())
+                        if (r.get() == pt.rel)
+                            filter = t(index_expr(cx, r, *pt.own->where, false, true));
+                out.push_back({t(p.name), t(sc ? sc->name : std::string()), t(pt.rel->name), t(names + "}"), filter});
             }
     }
     else if (name == "pg_replication_slots")
@@ -1758,7 +1771,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({n(x.id), n(r->id), n(static_cast<int64_t>(key.size())),
                                n(static_cast<int64_t>(x.columns.size())), b(x.unique), b(x.nulls_not_distinct),
                                b(x.primary), b(false), b(!deferrable), b(false), b(x.valid), b(false), b(true), b(true),
-                               b(false), array(key), array(coll), array(cls), array(opt),
+                               b(r->replica_identity == 'i' && r->replica_index == x.id), array(key), array(coll), array(cls), array(opt),
                                exprs.empty() ? null : t(exprs), x.where_sql ? t(*x.where_sql) : null});
             }
     }
@@ -2220,9 +2233,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             if (!f.oid || !seen.insert(f.oid).second)
                 continue;
             std::string argtypes;
-            for (const type_oid a : f.args)
-                argtypes += (argtypes.empty() ? "" : " ") + std::to_string(a);
             const type_info* last = f.variadic && !f.args.empty() ? info(f.args.back()) : nullptr;
+            // A variadic parameter of an element type is declared as its array, as VARIADIC text[] is.
+            for (size_t i = 0; i < f.args.size(); ++i)
+                argtypes += (argtypes.empty() ? "" : " ") +
+                            std::to_string(i + 1 == f.args.size() && last && !last->element && last->array ? last->array : f.args[i]);
             cell all = null, modes = null, names = null;
             if (!f.out_columns.empty())
             {
@@ -2243,7 +2258,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             }
             out.push_back({n(f.oid), t(std::string(f.name)), n(pg_catalog_namespace), n(10), n(12), n(1),
                            n(f.set_returning ? 1000 : 0),
-                           n(last && last->element ? last->element : f.variadic ? 2276 : 0), n(0),
+                           n(last && last->element ? last->element : f.variadic ? f.args.back() : 0), n(0),
                            ch(f.agg ? 'a' : f.window ? 'w' : 'f'), b(false), b(false),
                            b(f.strict && !f.agg && !f.window),
                            b(f.set_returning),

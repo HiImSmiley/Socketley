@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# suite: isolated -- its own daemon, socket, Postgres and port window, so it runs beside the others
+# A real Postgres 18 subscribes to the runtime over pgoutput: CREATE SUBSCRIPTION copies the published tables (one
+# whole, one with a row filter, one with a column list), then follows INSERT, UPDATE, DELETE and TRUNCATE, a column
+# added on both sides, the subscription disabled and enabled again, and the runtime's worker killed in the middle of a
+# stream of commits. Each check reads the rows on the Postgres side and compares them with the runtime's.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * a replication connection, slot or tablesync step Postgres' subscriber needs and the runtime does not serve
+#   * an initial copy that misses rows, ignores the row filter or sends columns the column list leaves out
+#   * a change sent twice, lost, or sent with the wrong old key (an UPDATE of the key, a DELETE)
+#   * an UPDATE across a row filter not turned into the INSERT or DELETE Postgres sends
+#   * TRUNCATE not followed; a column added not described again in a Relation message
+#   * a reconnect that starts anywhere but after what the subscriber confirmed
+#   * a crash of the runtime losing the changes the subscriber had not confirmed yet (the slot's ring), or sending
+#     ones it had confirmed again (a duplicate key on the subscriber stops its apply worker)
+#   * pg_replication_slots not showing the slot, or keeping it after DROP SUBSCRIPTION
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+PASS=0; FAIL=0; TOTAL=0
+ok()  { TOTAL=$((TOTAL+1)); PASS=$((PASS+1)); echo "  PASS: $1"; }
+bad() { TOTAL=$((TOTAL+1)); FAIL=$((FAIL+1)); echo "  FAIL [$1]: $2"; }
+
+echo "=== Integration: a Postgres 18 subscriber follows the runtime over pgoutput ==="
+[ -n "$(pg_bin)" ] || { echo "  SKIP: no Postgres server to subscribe with"; exit 0; }
+daemon_isolate sqldb_pgoutput
+unset SOCKETLEY_CONFIG
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 2371)); PGP=$((SL_PORT_BASE + 2372))
+trap 'pg_stop; daemon_stop' EXIT
+pg_start "$PGP" || { echo "  SKIP: Postgres did not start"; exit 0; }
+sql_users "$T/users" postgres postgres --admin; chmod 600 "$T/users"
+daemon_start "$BIN"
+"$BIN" create sql pub -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { bad "the runtime starts" "$(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
+sql_ready "$P" >/dev/null || { bad "the runtime answers" "no answer"; exit 1; }
+
+on_pg()  { PGPASSWORD=postgres "$(pg_bin)/psql" -XAtq -v ON_ERROR_STOP=1 -h "$PG_SOCK" -p "$PGP" -U postgres -d postgres -c "$1" 2>&1; }
+on_skl() { sql_psql "$P" postgres postgres postgres "$1"; }
+# The same rows on both sides: the runtime's for `$1`, Postgres' for `$2` (default the same query).
+same() { [ "$(on_skl "$1")" = "$(on_pg "${2:-$1}")" ]; }
+# Until the rows agree, `$3` seconds at most; then a check that says how they differ.
+agree() {  # <name> <runtime query> [postgres query] [seconds]
+    local until=$(( SECONDS + ${4:-30} ))
+    while [ "$SECONDS" -lt "$until" ]; do same "$2" "${3:-$2}" && { ok "$1"; return 0; }; sleep 0.5; done
+    bad "$1" "runtime $(on_skl "$2" | wc -l) rows, Postgres $(on_pg "${3:-$2}" | wc -l); first difference: $(diff <(on_skl "$2") <(on_pg "${3:-$2}") | head -4 | tr '\n' ' ') -- subscriber log: $(grep -E 'ERROR|FATAL' "$SOCKETLEY_TMPD/pg.log" | tail -2 | tr '\n' ' ')"
+    return 1
+}
+TQ="SELECT id, v, n FROM t ORDER BY id"
+FQ="SELECT id, w FROM f ORDER BY id"
+FQ_SKL="SELECT id, w FROM f WHERE id > 10 ORDER BY id"
+CQ_SKL="SELECT id, a, NULL::text FROM c ORDER BY id"
+CQ_PG="SELECT id, a, b FROM c ORDER BY id"
+
+schema="CREATE TABLE t (id int PRIMARY KEY, v text, n int); CREATE TABLE f (id int PRIMARY KEY, w int); CREATE TABLE c (id int PRIMARY KEY, a text, b text)"
+out=$(on_skl "$schema; INSERT INTO t SELECT g, 'v' || g, g * 2 FROM generate_series(1, 200) g; INSERT INTO f SELECT g, g FROM generate_series(1, 50) g; INSERT INTO c SELECT g, 'a' || g, 'b' || g FROM generate_series(1, 20) g; CREATE PUBLICATION p FOR TABLE t, f WHERE (id > 10), c (id, a)")
+[ -z "$out" ] && ok "tables and a publication with a row filter and a column list are made" || bad "tables and a publication are made" "$out"
+on_pg "$schema" >/dev/null
+out=$(on_pg "CREATE SUBSCRIPTION s CONNECTION 'host=127.0.0.1 port=$P user=postgres password=postgres dbname=postgres sslmode=disable' PUBLICATION p")
+grep -q "ERROR" <<<"$out" && bad "CREATE SUBSCRIPTION connects and makes its slot" "$out" || ok "CREATE SUBSCRIPTION connects and makes its slot"
+synced() { [ "$(on_pg "SELECT count(*) FROM pg_subscription_rel WHERE srsubstate <> 'r'")" = 0 ] && [ "$(on_pg "SELECT count(*) FROM pg_subscription_rel")" = 3 ]; }
+for _ in $(seq 1 120); do synced && break; sleep 0.5; done
+synced && ok "the three tables are copied and ready" || bad "the three tables are copied and ready" "$(on_pg "SELECT srrelid::regclass, srsubstate FROM pg_subscription_rel") $(grep -E 'ERROR|FATAL' "$T/pg.log" | tail -3 | tr '\n' ' ')"
+agree "the initial copy of t is whole" "$TQ"
+agree "the copy of f holds only the rows its filter passes" "$FQ_SKL" "$FQ"
+agree "the copy of c holds only its listed columns" "$CQ_SKL" "$CQ_PG"
+out=$(on_skl "SELECT slot_name, plugin, slot_type, active FROM pg_replication_slots WHERE slot_name = 's'")
+[ "$out" = "s|pgoutput|logical|t" ] && ok "pg_replication_slots shows the subscription's slot, active" || bad "pg_replication_slots shows the slot" "$out"
+
+# Row changes, the key among them, and updates across f's filter.
+on_skl "INSERT INTO t SELECT g, 'v' || g, g * 2 FROM generate_series(201, 300) g" >/dev/null
+on_skl "UPDATE t SET v = v || 'x' WHERE id % 3 = 0" >/dev/null
+on_skl "DELETE FROM t WHERE id % 7 = 0" >/dev/null
+on_skl "UPDATE t SET id = id + 1000 WHERE id BETWEEN 10 AND 12" >/dev/null
+on_skl "BEGIN; INSERT INTO t VALUES (5000, 'tx', 1); UPDATE t SET n = -1 WHERE id = 5000; DELETE FROM t WHERE id = 1; COMMIT" >/dev/null
+agree "inserts, updates (of the key too) and deletes of t are followed" "$TQ"
+# 5 fails the filter and 105 passes it: an insert there; 20 passes and 3 fails: a delete; 30 stays in and changes.
+on_skl "UPDATE f SET id = 105 WHERE id = 5; UPDATE f SET id = 3 WHERE id = 20; UPDATE f SET w = -30 WHERE id = 30; INSERT INTO f VALUES (7, 7), (77, 77)" >/dev/null
+agree "an update into f's filter arrives as an insert, one out of it as a delete" "$FQ_SKL" "$FQ"
+on_skl "UPDATE c SET a = a || '!', b = 'not sent' WHERE id <= 5" >/dev/null
+agree "an update of c sends its listed columns alone" "$CQ_SKL" "$CQ_PG"
+on_skl "TRUNCATE f" >/dev/null
+agree "TRUNCATE is followed" "$FQ_SKL" "$FQ"
+on_skl "INSERT INTO f SELECT g, g FROM generate_series(1, 40) g" >/dev/null
+agree "rows after the truncate are followed" "$FQ_SKL" "$FQ"
+
+# A column added on both sides, the subscriber's first: the next Relation message names it.
+on_pg "ALTER TABLE t ADD COLUMN z int" >/dev/null
+on_skl "ALTER TABLE t ADD COLUMN z int" >/dev/null
+on_skl "UPDATE t SET z = id * 10 WHERE id <= 50; INSERT INTO t VALUES (6000, 'z', 6, 60)" >/dev/null
+agree "after ADD COLUMN the new column's values arrive" "SELECT id, v, n, z FROM t ORDER BY id"
+
+# Disabled and enabled: the stream ends, changes go on, and the reconnect starts after what was confirmed.
+on_pg "ALTER SUBSCRIPTION s DISABLE" >/dev/null
+for _ in $(seq 1 40); do [ "$(on_skl "SELECT active FROM pg_replication_slots WHERE slot_name = 's'")" = f ] && break; sleep 0.25; done
+on_skl "INSERT INTO t SELECT g, 'd' || g, g, g FROM generate_series(7001, 7100) g; DELETE FROM t WHERE id BETWEEN 7001 AND 7010" >/dev/null
+on_pg "ALTER SUBSCRIPTION s ENABLE" >/dev/null
+agree "after the subscription is enabled again it catches up, nothing twice" "SELECT id, v, n, z FROM t ORDER BY id"
+
+# The runtime's worker killed in the middle of a stream of single-row commits: what the subscriber had not confirmed
+# comes again from the slot after the restart, what it had does not. A lock on t on the subscriber holds its apply
+# worker at the stream's first change, so none of the stream is confirmed when the worker goes.
+( printf 'BEGIN;\nLOCK TABLE t IN ACCESS EXCLUSIVE MODE;\n'; while [ ! -e "$T/unlock" ]; do sleep 0.1; done; printf 'COMMIT;\n' ) |
+    PGPASSWORD=postgres "$(pg_bin)/psql" -Xq -h "$PG_SOCK" -p "$PGP" -U postgres -d postgres >/dev/null 2>&1 &
+locker=$!
+for _ in $(seq 1 50); do [ "$(on_pg "SELECT count(*) FROM pg_locks WHERE relation = 't'::regclass AND mode = 'AccessExclusiveLock' AND granted")" = 1 ] && break; sleep 0.1; done
+# Rows of 20 kB, so the stream outgrows the sockets' buffers: the walsender waits on a full socket, and most of the
+# stream is still unsent when the worker goes.
+for i in $(seq 8001 9500); do echo "INSERT INTO t VALUES ($i, repeat('k$i', 4000), $i, $i);"; done > "$T/stream.sql"
+( PGPASSWORD=postgres "$(psql_bin)" -Xq "host=127.0.0.1 port=$P user=postgres dbname=postgres sslmode=disable" -f "$T/stream.sql" >"$T/stream.out" 2>&1 ) &
+loader=$!
+for _ in $(seq 1 100); do [ "$(on_skl "SELECT count(*) FROM t WHERE id > 8000")" -ge 300 ] 2>/dev/null && break; sleep 0.1; done
+w=$(ss -Hltnp "sport = :$P" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+[ -n "$w" ] && kill -9 "$w"
+wait "$loader"
+for _ in $(seq 1 40); do sql_ready "$P" >/dev/null && break; sleep 0.25; done
+sql_ready "$P" >/dev/null || "$BIN" start pub >/dev/null 2>&1
+confirmed=$(on_skl "SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 's'")
+touch "$T/unlock"; wait "$locker"
+w2=$(ss -Hltnp "sport = :$P" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)
+[ -n "$w" ] && [ -n "$w2" ] && [ "$w" != "$w2" ] && sql_ready "$P" >/dev/null && ok "the runtime is back in a new worker after its worker was killed mid-stream" ||
+    bad "the runtime is back in a new worker" "worker $w, now ${w2:-none}: $(tail -3 "$SOCKETLEY_DLOG")"
+committed=$(on_skl "SELECT count(*) FROM t WHERE id > 8000")
+[ "${committed:-0}" -gt 300 ] && ok "commits went on until the kill ($committed rows, the slot confirmed at $confirmed)" || bad "commits went on until the kill" "$committed"
+agree "after the restart the subscriber holds every committed row once" "SELECT id, md5(v), n, z FROM t ORDER BY id" "" 60
+on_skl "INSERT INTO t VALUES (9999, 'after', 1, 1)" >/dev/null
+agree "and follows what comes after" "SELECT id, md5(v), n, z FROM t ORDER BY id"
+grep -q "duplicate key" "$T/pg.log" && bad "no change was applied twice" "$(grep 'duplicate key' "$T/pg.log" | head -2)" || ok "no change was applied twice"
+
+on_pg "DROP SUBSCRIPTION s" >/dev/null
+out=$(on_skl "SELECT count(*) FROM pg_replication_slots")
+[ "$out" = 0 ] && ok "DROP SUBSCRIPTION drops the slot on the runtime" || bad "DROP SUBSCRIPTION drops the slot" "$out"
+
+echo ""
+echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
+[ "$FAIL" -eq 0 ]

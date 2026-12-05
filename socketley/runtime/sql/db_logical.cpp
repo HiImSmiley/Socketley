@@ -150,7 +150,7 @@ void logical_log::create(replication_slot s, std::function<void(db_error, uint64
     if (s.plugin != "pgoutput")
         return done(db_error{"58P01", "could not access file \"" + s.plugin + "\": No such file or directory"}, 0);
     capture(true);
-    // A transaction begun before its changes were kept commits without them: the slot is consistent once none is open.
+    // A transaction that wrote before its changes were kept commits without them: the slot is consistent once none is open.
     pending p{std::move(s), m_e.txns().next_id(), std::move(done)};
     m_pending.push_back(std::move(p));
     tick();
@@ -231,7 +231,7 @@ logical_log::shape* logical_log::shape_of(const relation_desc& r, const std::sha
     rel->table = r.name;
     rel->replica_identity = r.replica_identity;
     std::vector<bool> key(r.columns.size() + 1, false);
-    if (const index_desc* pk = r.hidden_key ? nullptr : r.primary())
+    if (const index_desc* pk = r.identity_index())
         for (const int16_t a : pk->columns)
             if (a > 0 && static_cast<size_t>(a) <= r.columns.size())
                 key[static_cast<size_t>(a - 1)] = true;
@@ -249,8 +249,8 @@ logical_log::shape* logical_log::shape_of(const relation_desc& r, const std::sha
             continue;
         }
         s.column_of.push_back(static_cast<int>(rel->columns.size()));
-        // A replica identity of the primary key (default, or USING INDEX of it) marks its columns; FULL marks them too.
-        rel->columns.push_back({c.name, c.type.oid, c.type.typmod, key[i] && r.replica_identity != 'n'});
+        // The identity index's columns are the key; FULL makes every column one, as Postgres' Relation message does.
+        rel->columns.push_back({c.name, c.type.oid, c.type.typmod, key[i] || r.replica_identity == 'f'});
     }
     const bool same = s.rel && s.rel->schema == rel->schema && s.rel->table == rel->table &&
                       s.rel->replica_identity == rel->replica_identity && s.rel->columns.size() == rel->columns.size() &&
@@ -597,7 +597,7 @@ void logical_log::trim()
 void logical_log::tick()
 {
     // The slots being made: consistent once every transaction begun before capture went on has ended.
-    if (!m_pending.empty() && m_e.txns().oldest_live() >= m_pending.front().before)
+    if (!m_pending.empty() && m_e.txns().captures_since(m_pending.front().before))
     {
         auto ready = std::move(m_pending);
         m_pending.clear();

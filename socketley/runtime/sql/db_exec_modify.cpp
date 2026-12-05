@@ -1219,6 +1219,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             }
         }
     // The row; the change feed keeps it as stored, both sides, when the transaction captures.
+    e.t->changed();
     const bool feed = e.t->captures();
     std::string nrow = nw && (feed || !row_written) ? encode_table_row(t, *nw) : std::string();
     const auto row_bytes = [&] { return feed ? nrow : std::move(nrow); };

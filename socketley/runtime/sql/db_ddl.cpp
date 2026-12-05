@@ -5149,9 +5149,32 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             std::string how = c.text;
             std::transform(how.begin(), how.end(), how.begin(), [](unsigned char ch) { return std::tolower(ch); });
             r.replica_identity = how == "full" ? 'f' : how == "nothing" ? 'n' : how == "default" ? 'd' : 'i';
-            if (r.replica_identity == 'i' &&
-                std::none_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& x) { return x.name == c.name; }))
+            r.replica_index = 0;
+            if (r.replica_identity != 'i')
+                break;
+            const index_desc* x = nullptr;
+            for (const index_desc& i : r.indexes)
+                if (i.name == c.name)
+                    x = &i;
+            if (!x)
                 return fail("42704", "index \"" + c.name + "\" for table \"" + r.name + "\" does not exist");
+            const std::string q = "\"" + x->name + "\"";
+            if (!x->unique)
+                return fail("42809", "cannot use non-unique index " + q + " as replica identity");
+            for (const constraint_desc& k : r.constraints)
+                if (k.index == x->id && k.deferrable)
+                    return fail("42809", "cannot use non-immediate index " + q + " as replica identity");
+            if (std::find(x->columns.begin(), x->columns.end(), int16_t{0}) != x->columns.end())
+                return fail("0A000", "cannot use expression index " + q + " as replica identity");
+            if (x->where_sql)
+                return fail("0A000", "cannot use partial index " + q + " as replica identity");
+            if (!x->valid)
+                return fail("42809", "cannot use invalid index " + q + " as replica identity");
+            for (const int16_t a : x->columns)
+                if (!x->primary && !r.columns[static_cast<size_t>(a - 1)].not_null)
+                    return fail("42809", "index " + q + " cannot be used as replica identity because column \"" +
+                                             r.columns[static_cast<size_t>(a - 1)].name + "\" is nullable");
+            r.replica_index = x->id;
             break;
         }
         case T::row_security:

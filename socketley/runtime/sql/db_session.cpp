@@ -4277,6 +4277,8 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
         m_cat_changes.insert(m_cat_changes.end(), eff->changes.begin(), eff->changes.end());
         m_cat_written = m_cat_written || !eff->changes.empty();
         m_cat_view.reset();
+        if (!eff->truncated.empty())
+            m_txn->changed();
         if (m_txn->captures())
             for (const tree_id t : eff->truncated)
                 m_txn->capture(t, 't', {}, {});

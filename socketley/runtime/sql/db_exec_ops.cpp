@@ -4760,14 +4760,21 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         }
         else if (f == "pg_get_publication_tables")
         {
+            // VARIADIC arr hands the names as one array, a plain call as one text each.
             std::vector<std::string> names;
+            for (size_t i = 0; i < n.args.size(); ++i)
             {
+                if (n.args[i].type.oid != types::text_array)
+                {
+                    names.emplace_back(args[i].s.view());
+                    continue;
+                }
                 array_value v;
                 arena a;
-                array_read(args[0].s, a, v);
-                for (size_t i = 0; i < v.items.size(); ++i)
-                    if (!v.nulls[i])
-                        names.emplace_back(v.items[i].s.view());
+                array_read(args[i].s, a, v);
+                for (size_t k = 0; k < v.items.size(); ++k)
+                    if (!v.nulls[k])
+                        names.emplace_back(v.items[k].s.view());
             }
             std::vector<std::vector<std::optional<std::string>>> rows;
             db_error err;
