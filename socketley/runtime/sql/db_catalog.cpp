@@ -584,7 +584,9 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
 {
     keys::reader r(key);
     int64_t kind = 0, o = 0;
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > 11 || o < 0 || o > UINT32_MAX)
+    // The newest kind bounds what a key may name.
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::publication) || o < 0 ||
+        o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
     id = static_cast<oid>(o);
