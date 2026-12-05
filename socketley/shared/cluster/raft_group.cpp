@@ -1,5 +1,6 @@
 #include "raft_group.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
@@ -28,7 +29,9 @@ bool raft_group::open(event_loop& loop, const std::string& dir, const options& o
     }
     data = rec.state.snap.data;
     m_applied = m_snap_index = rec.state.snap.index;
-    m_node = std::make_unique<node>(o, std::move(rec.state));
+    options async = o;
+    async.async_writes = true;
+    m_node = std::make_unique<node>(async, std::move(rec.state));
     m_soft = soft_state{m_node->current_role(), m_node->leader(), m_node->term()};
     if (!m_wal->open(loop, dir, rec, why))
     {
@@ -73,6 +76,7 @@ bool raft_group::refound(event_loop& loop, const std::string& dir, const options
     m_wal = std::make_unique<storage::wal>();
     m_node.reset();
     m_pending = ready{};
+    m_reads.clear();
     m_pumping = m_again = m_stopped = m_deferred = false;
     std::string ignored;
     hooks h = m_hooks;
@@ -168,30 +172,76 @@ bool raft_group::compact(index_t index, std::string data)
 
 void raft_group::pump()
 {
-    // One ready at a time, as the WAL takes one: what comes while one is written waits for its end.
-    if (m_pumping || m_wal->busy())
+    // A hook that steps, proposes or ticks from inside comes back here and is picked up by the loop below.
+    if (m_pumping)
     {
         m_again = true;
         return;
     }
-    if (m_stopped || (!m_deferred && !m_node->has_ready()))
+    if (m_stopped || !m_node)
         return;
     m_pumping = true;
-    // A ready the ring had no room for is asked again as it was: nothing of it was written, nothing sent.
-    if (!m_deferred)
+    do
     {
-        m_pending = m_node->take_ready();
-        if (m_pending.soft && !(*m_pending.soft == m_soft))
-        {
-            m_soft = *m_pending.soft;
-            if (m_hooks.on_soft)
-                m_hooks.on_soft(m_soft);
-        }
-    }
-    const bool writing = m_wal->persist(m_pending, *m_node, [this](bool ok) { after_persist(ok); });
+        m_again = false;
+        if (m_node->has_now())
+            take_now();
+        // One write at a time, as the WAL takes one: what comes meanwhile goes into the next.
+        if (!m_stopped && !m_wal->busy() && (m_deferred || m_node->has_write()))
+            start_write();
+    } while (m_again && !m_stopped);
     m_pumping = false;
+}
+
+void raft_group::take_now()
+{
+    ready r = m_node->take_now();
+    if (r.soft && !(*r.soft == m_soft))
+    {
+        m_soft = *r.soft;
+        if (m_hooks.on_soft)
+            m_hooks.on_soft(m_soft);
+    }
+    for (const message& m : r.messages)
+        if (m_hooks.send)
+            m_hooks.send(m);
+    if (!r.committed.empty())
+    {
+        m_applied = r.committed.back().index;
+        if (m_hooks.apply)
+            m_hooks.apply(nullptr, r.committed);
+    }
+    m_reads.insert(m_reads.end(), r.reads.begin(), r.reads.end());
+    release_reads();
+    if (m_hooks.snapshot_of && m_applied >= m_snap_index + compact_every)
+        if (m_node->compact(m_applied, m_hooks.snapshot_of()))
+            m_snap_index = m_applied;
+}
+
+void raft_group::release_reads()
+{
+    if (m_reads.empty() || !m_hooks.reads)
+        return;
+    std::vector<read_state> ready_now;
+    std::erase_if(m_reads, [&](const read_state& rs)
+    {
+        if (rs.index > m_applied)
+            return false;
+        ready_now.push_back(rs);
+        return true;
+    });
+    if (!ready_now.empty())
+        m_hooks.reads(ready_now);
+}
+
+void raft_group::start_write()
+{
+    // A write the ring had no room for is asked again as it was: nothing of it was written, nothing sent.
+    if (!m_deferred)
+        m_pending = m_node->take_write();
+    const bool writing = m_wal->persist(m_pending, *m_node, [this](bool ok) { after_persist(ok); });
     m_deferred = !writing && m_wal->deferred();
-    // The ring full this moment: the same ready at the next tick, step or proposal, none taken before it.
+    // The ring full this moment: the same write at the next tick, step or proposal, none taken before it.
     if (writing || m_deferred)
         return;
     if (m_wal->failed())
@@ -201,7 +251,9 @@ void raft_group::pump()
             m_hooks.on_fatal(m_wal->error());
         return;
     }
-    after_persist(true);
+    // Nothing in it for the disk: only messages that waited on an earlier write.
+    finish_write();
+    m_again = true;
 }
 
 void raft_group::stop()
@@ -227,28 +279,30 @@ void raft_group::after_persist(bool ok)
             m_hooks.on_fatal(m_wal->error());
         return;
     }
-    if (m_stopped)
-        return;
-    ready r = std::move(m_pending);
+    // What the hooks call from inside waits for the core to hear of the write first.
+    m_pumping = true;
+    finish_write();
+    m_pumping = false;
+    pump();
+}
+
+void raft_group::finish_write()
+{
+    ready w = std::move(m_pending);
     m_pending = ready{};
-    for (const message& m : r.messages)
+    for (const message& m : w.messages)
         if (m_hooks.send)
             m_hooks.send(m);
-    if (r.snap)
-        m_snap_index = r.snap->index;
-    if (r.restore)
-        m_applied = r.restore->index;
-    if (!r.committed.empty())
-        m_applied = r.committed.back().index;
-    if ((r.restore || !r.committed.empty()) && m_hooks.apply)
-        m_hooks.apply(r.restore, r.committed);
-    if (!r.reads.empty() && m_hooks.reads)
-        m_hooks.reads(r.reads);
-    if (m_hooks.snapshot_of && m_applied >= m_snap_index + compact_every)
-        if (m_node->compact(m_applied, m_hooks.snapshot_of()))
-            m_snap_index = m_applied;
-    m_again = false;
-    pump();
+    if (w.snap)
+        m_snap_index = std::max(m_snap_index, w.snap->index);
+    if (w.restore)
+    {
+        m_applied = w.restore->index;
+        if (m_hooks.apply)
+            m_hooks.apply(w.restore, {});
+        release_reads();
+    }
+    m_node->write_done(w);
 }
 
 }   // namespace socketley::raft

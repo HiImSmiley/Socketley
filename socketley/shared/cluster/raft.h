@@ -152,6 +152,9 @@ enum fault : uint32_t
     fault_learner_votes       = 1u << 9,
     fault_transfer_revotes    = 1u << 10,
     fault_transfer_in_lease   = 1u << 11,
+    fault_count_unstable_self = 1u << 12,
+    fault_send_before_write   = 1u << 13,
+    fault_apply_over_restore  = 1u << 14,
 };
 #endif
 
@@ -168,6 +171,9 @@ struct options
     // The commit index written with the entries the host persists anyway, so a node started alone applies what it
     // knew committed rather than waiting for a leader to tell it again (etcd's HardState.Commit).
     bool     persist_commit     = false;
+    // The host writes while the node goes on (etcd's async storage writes): take_now() and take_write() instead of
+    // take_ready(), and write_done() at each write's end; a leader counts itself only through what it made durable.
+    bool     async_writes       = false;
 #ifdef SOCKETLEY_RAFT_FAULTS
     uint32_t faults             = 0;
 #endif
@@ -227,6 +233,17 @@ public:
 
     bool  has_ready() const;
     ready take_ready();
+
+    // With async_writes: what needs no disk -- a leader's messages, committed entries (durable on a quorum, so applied
+    // while this node's own write runs, Raft thesis 10.2.1), reads, the soft state -- handled at once.
+    bool  has_now() const;
+    ready take_now();
+    // With async_writes: the state to make durable and the messages that wait for it; taken when no write is in flight.
+    bool  has_write() const;
+    ready take_write();
+    // With async_writes: the write taken by take_write() is durable.
+    void  write_done(const ready& write);
+    index_t stable_index() const { return m_stable; }
 
     node_id    id() const { return m_opts.id; }
     raft::role current_role() const { return m_role; }
@@ -290,7 +307,11 @@ private:
     void tick_election();
     void tick_leader();
 
-    void send(message m) { m_msgs.push_back(std::move(m)); }
+    void send(message m);
+    // The highest index this node counts as its own match: what it made durable when the host writes asynchronously.
+    index_t own_match() const;
+    // The highest committed index take_now() may hand out.
+    index_t applicable() const;
     void send_append(node_id to, progress& p);
     void send_heartbeat(node_id to, const progress& p);
     void bcast_append();
@@ -364,7 +385,14 @@ private:
     index_t    m_truncate_from = 0;
     std::shared_ptr<const snapshot> m_pending_restore;
     std::vector<message>    m_msgs;
+    // async_writes: messages that leave only once the next write is durable (a vote, an acknowledged append).
+    std::vector<message>    m_msgs_after;
     std::vector<read_state> m_reads;
+    // async_writes: the log is durable through m_stable, and m_durable_hard is the hard state on disk.
+    index_t    m_stable = 0;
+    hard_state m_durable_hard;
+    // async_writes: a snapshot installed and not yet written, whose restore must reach the host before any entry above it.
+    bool       m_restore_unwritten = false;
 };
 
 }   // namespace socketley::raft

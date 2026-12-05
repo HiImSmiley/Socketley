@@ -85,7 +85,9 @@ node::node(const options& opts, persisted state)
     if (m_opts.persist_commit)
         m_commit = std::max(m_commit, std::min(state.commit, last_index()));
     m_last_hard = state.hard;
+    m_durable_hard = state.hard;
     m_unstable_from = last_index() + 1;
+    m_stable        = last_index();
 
     reset(m_term);
     refresh_config();
@@ -158,6 +160,9 @@ void node::reset(term_t term)
     {
         m_term = term;
         m_vote = no_node;
+        // A vote of the old term still waiting for its write would leave with the new term on disk, never its own.
+        std::erase_if(m_msgs_after, [&](const message& m)
+                      { return m.type == msg_type::vote_resp && !m.reject && m.term < term; });
     }
     m_leader             = no_node;
     m_election_elapsed   = 0;
@@ -562,6 +567,11 @@ void node::handle_snapshot(const message& m)
     m_pending_restore = m.snap;
     m_truncate_from   = m_truncate_from ? std::min(m_truncate_from, s.index + 1) : s.index + 1;
     m_unstable_from   = s.index + 1;
+    // Nothing above the snapshot is held any more, and it reaches the state machine as the restore, not as entries.
+    m_stable          = s.index;
+    std::erase_if(m_msgs_after, [&](const message& w)
+                  { return w.type == msg_type::append_resp && !w.reject && w.hint_index > s.index; });
+    m_restore_unwritten = m_opts.async_writes;
     refresh_config();
 
     r.hint_index = s.index;
@@ -669,7 +679,7 @@ index_t node::match_index(node_id id) const
     if (m_role != role::leader)
         return 0;
     if (id == m_opts.id)
-        return last_index();
+        return own_match();
     auto it = m_progress.find(id);
     return it == m_progress.end() ? 0 : it->second.match;
 }
@@ -808,6 +818,10 @@ void node::truncate_from(index_t i)
 {
     while (!m_log.empty() && m_log.back().index >= i)
         m_log.pop_back();
+    m_stable = std::min(m_stable, i - 1);
+    // An acknowledgement still waiting for its write no longer holds for what this cut away.
+    std::erase_if(m_msgs_after, [&](const message& m)
+                  { return m.type == msg_type::append_resp && !m.reject && m.hint_index >= i; });
     if (i < m_unstable_from)
     {
         m_unstable_from = i;
@@ -815,6 +829,22 @@ void node::truncate_from(index_t i)
     }
     if (m_conf_index >= i)
         refresh_config();
+}
+
+void node::send(message m)
+{
+    // A leader's message needs nothing of a write in flight: it counts itself only through write_done(), and its term
+    // and vote are on disk (a lone voter wins its election before its vote is).
+    const hard_state hs{m_term, RAFT_FAULT(fault_forget_vote) ? no_node : m_vote};
+    if (m_opts.async_writes && !(m_role == role::leader && m_durable_hard == hs) && !RAFT_FAULT(fault_send_before_write))
+        m_msgs_after.push_back(std::move(m));
+    else
+        m_msgs.push_back(std::move(m));
+}
+
+index_t node::own_match() const
+{
+    return m_opts.async_writes && !RAFT_FAULT(fault_count_unstable_self) ? m_stable : last_index();
 }
 
 void node::commit_to(index_t i)
@@ -837,7 +867,7 @@ bool node::maybe_commit()
     {
         if (v == m_opts.id)
         {
-            match.push_back(last_index());
+            match.push_back(own_match());
             continue;
         }
         auto it = m_progress.find(v);
@@ -1157,6 +1187,7 @@ bool node::has_ready() const
         || m_truncate_from != 0
         || m_unstable_from <= last_index()
         || !m_msgs.empty()
+        || !m_msgs_after.empty()
         || m_pending_restore
         || m_commit > m_applied
         || !m_reads.empty()
@@ -1188,6 +1219,9 @@ ready node::take_ready()
 
     r.messages = std::move(m_msgs);
     m_msgs.clear();
+    for (message& m : m_msgs_after)
+        r.messages.push_back(std::move(m));
+    m_msgs_after.clear();
 
     r.restore = std::move(m_pending_restore);
     m_pending_restore.reset();
@@ -1210,6 +1244,102 @@ ready node::take_ready()
         m_last_soft = ss;
     }
     return r;
+}
+
+index_t node::applicable() const
+{
+    return m_restore_unwritten && !RAFT_FAULT(fault_apply_over_restore) ? m_applied : m_commit;
+}
+
+bool node::has_now() const
+{
+    return !m_msgs.empty()
+        || applicable() > m_applied
+        || !m_reads.empty()
+        || soft_state{m_role, m_leader, m_term} != m_last_soft;
+}
+
+ready node::take_now()
+{
+    ready r;
+    r.messages = std::move(m_msgs);
+    m_msgs.clear();
+    for (index_t i = m_applied + 1; i <= applicable(); ++i)
+    {
+        const entry* e = entry_at(i);
+        if (!e)
+            break;
+        r.committed.push_back(*e);
+        m_applied = i;
+    }
+    r.reads = std::move(m_reads);
+    m_reads.clear();
+    const soft_state ss{m_role, m_leader, m_term};
+    if (ss != m_last_soft)
+    {
+        r.soft      = ss;
+        m_last_soft = ss;
+    }
+    return r;
+}
+
+bool node::has_write() const
+{
+    const hard_state hs{m_term, RAFT_FAULT(fault_forget_vote) ? no_node : m_vote};
+    return hs != m_last_hard
+        || m_snap_dirty
+        || m_truncate_from != 0
+        || m_unstable_from <= last_index()
+        || !m_msgs_after.empty()
+        || m_pending_restore;
+}
+
+ready node::take_write()
+{
+    ready r;
+    const hard_state hs{m_term, RAFT_FAULT(fault_forget_vote) ? no_node : m_vote};
+    if (hs != m_last_hard)
+    {
+        r.hard      = hs;
+        m_last_hard = hs;
+    }
+    if (m_snap_dirty)
+    {
+        r.snap       = m_snap;
+        m_snap_dirty = false;
+    }
+    r.truncate_from = m_truncate_from;
+    m_truncate_from = 0;
+    for (index_t i = m_unstable_from; i <= last_index(); ++i)
+        r.append.push_back(*entry_at(i));
+    m_unstable_from = last_index() + 1;
+    r.messages = std::move(m_msgs_after);
+    m_msgs_after.clear();
+    r.restore = std::move(m_pending_restore);
+    m_pending_restore.reset();
+    return r;
+}
+
+void node::write_done(const ready& write)
+{
+    if (!m_opts.async_writes)
+        return;
+    if (write.hard)
+        m_durable_hard = *write.hard;
+    if (write.restore)
+        m_restore_unwritten = false;
+    // A snapshot written holds everything through its index, entries compacted unwritten included.
+    if (write.snap && write.snap->index > m_stable && term_at(write.snap->index) == write.snap->term)
+        m_stable = write.snap->index;
+    // An entry truncated and written again since keeps its index but not its term, and is not yet durable.
+    if (!write.append.empty())
+    {
+        const entry& last = write.append.back();
+        if (last.index > m_stable && term_at(last.index) == last.term)
+            m_stable = last.index;
+    }
+    if (m_role == role::leader && maybe_commit() && m_role == role::leader)
+        bcast_append();
 }
 
 }   // namespace socketley::raft

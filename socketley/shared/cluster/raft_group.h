@@ -1,8 +1,8 @@
 #pragma once
-// A Raft group hosted on a loop: the pure core (raft.h), its WAL (raft_storage.h), and the one order of work a ready
-// asks — written and synced, then its messages sent, then its committed entries applied — that the daemon's Raft host
-// follows (raft_host.cpp pump/after_persist), lifted (L18 with peer_link.h) so the stream's controller hosts a group
-// of its own the same way. Who the messages go to and what an entry means are the owner's.
+// A Raft group hosted on a loop: the pure core (raft.h) and its WAL (raft_storage.h), written asynchronously as etcd
+// does -- a leader's messages leave and entries committed and durable here are applied while the next write is on its
+// way; a follower's answers wait for the write they acknowledge. Who the messages go to and what an entry means are
+// the owner's.
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -22,7 +22,7 @@ class raft_group
 public:
     struct hooks
     {
-        // A message for another member, sent once what came before it is durable.
+        // A message for another member, sent once what it stands on is durable.
         std::function<void(const message&)> send;
         // A snapshot to load (restore) and committed entries, in order.
         std::function<void(const std::shared_ptr<const snapshot>& restore, const std::vector<entry>& committed)> apply;
@@ -80,18 +80,25 @@ public:
 
 private:
     void pump();
+    void take_now();
+    void start_write();
     void after_persist(bool ok);
+    void finish_write();
+    void release_reads();
 
     std::unique_ptr<node> m_node;
     std::unique_ptr<storage::wal> m_wal{std::make_unique<storage::wal>()};
     // WALs a refound left, retired from the loop, freed with the group.
     std::vector<std::unique_ptr<storage::wal>> m_old_wals;
+    // The write on its way, handed back to the core once durable.
     ready m_pending;
+    // Read rounds whose index is not applied yet.
+    std::vector<read_state> m_reads;
     hooks m_hooks;
     soft_state m_soft;
     index_t m_applied{0}, m_snap_index{0};
     bool m_pumping{false}, m_again{false}, m_stopped{false};
-    // m_pending is a ready the WAL deferred, to be persisted before any other is taken.
+    // m_pending is a write the WAL deferred, to be persisted before any other is taken.
     bool m_deferred{false};
 };
 

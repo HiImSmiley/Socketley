@@ -459,11 +459,11 @@ TEST_CASE("a member stopped with its snapshot's chain on the ring and opened aga
     }
 }
 
-TEST_CASE("a leader whose ring has no room defers its ready: nothing of it is sent or applied until it is written")
+TEST_CASE("a leader whose ring has no room defers its write: it does not count itself until it is written")
 {
     // A WAL that finds the ring full this moment defers (storage::wal::deferred()); a group that took that for "nothing
-    // to write" sent the ready's messages and went on as though it were durable, so followers could commit an entry
-    // the leader's own disk did not hold.
+    // to write" went on as though it were durable, so the leader counted its own disk toward a commit it did not hold.
+    // The followers' quorum may commit it meanwhile, and every member apply it: their disks hold it.
     cluster c;
     for (raft::node_id id : {1, 2, 3})
         REQUIRE(c.open(id));
@@ -481,19 +481,22 @@ TEST_CASE("a leader whose ring has no room defers its ready: nothing of it is se
     for (int i = 0; i < 20; ++i)
         c.settle();
     CHECK(c.leader() == l);
+    CHECK(g.core().stable_index() < g.core().last_index());
     for (auto& [id, x] : c.m)
     {
         CAPTURE(id);
         CHECK_FALSE(x.fatal);
-        CHECK(std::find(x.sm.begin(), x.sm.end(), "held") == x.sm.end());
     }
 
     g.wal_for_test().room_for_test = nullptr;
+    // Every member applied it already, so only a tick, step or proposal asks the leader's WAL again.
+    c.run(5);
     c.caught_up();
     for (auto& [id, x] : c.m)
     {
         CAPTURE(id);
         CHECK_FALSE(x.fatal);
-        CHECK(std::find(x.sm.begin(), x.sm.end(), "held") != x.sm.end());
+        CHECK(std::count(x.sm.begin(), x.sm.end(), "held") == 1);
     }
+    CHECK(g.core().stable_index() == g.core().last_index());
 }

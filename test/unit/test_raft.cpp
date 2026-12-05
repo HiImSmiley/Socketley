@@ -175,6 +175,8 @@ struct sim_options
     int      liveness_bound = 300;
     bool     check_contract = true;
     bool     trace          = false;
+    // The host of raft_group: writes take ticks to become durable while the node goes on (options::async_writes).
+    bool     async          = false;
 };
 
 struct stats
@@ -222,6 +224,10 @@ struct sim_node
     raft::term_t             shadow_term = 0;
     raft::index_t            shadow_base = 0;
     std::vector<raft::entry> shadow;
+
+    // async: the write on its way to the disk, durable at tick write_at.
+    std::optional<raft::ready> writing;
+    uint64_t                   write_at = 0;
 };
 
 struct flight
@@ -345,6 +351,7 @@ private:
         opts.max_uncommitted    = m_p.backlog;
         opts.seed               = m_rng.next();
         opts.faults             = m_o.faults;
+        opts.async_writes       = m_o.async;
 
         raft::persisted p;
         p.hard = sn.disk.hard;
@@ -373,6 +380,10 @@ private:
         if (!sn.n)
             return;
         trace("crash " + std::to_string(sn.id));
+        // A write on its way may have reached the platter before the power went, or not.
+        if (sn.writing && m_rng.below(2))
+            write_disk(sn, *sn.writing);
+        sn.writing.reset();
         sn.n.reset();
         sn.shadow_term = 0;
         sn.restart_at  = static_cast<int64_t>(m_tick + 1 + m_rng.below(m_p.max_down));
@@ -395,6 +406,13 @@ private:
 
         if (m_p.partition_every && m_tick % m_p.partition_every == 0)
             reshape_network();
+
+        for (size_t k : shuffled(m_nodes.size()))
+        {
+            sim_node& sn = m_nodes[k];
+            if (sn.n && sn.writing && sn.write_at <= m_tick)
+                finish_write(sn);
+        }
 
         deliver_due();
 
@@ -623,10 +641,83 @@ private:
             return;
         ++m_step;
         f(*sn.n);
-        for (int guard = 0; sn.n && sn.n->has_ready() && !m_fail && guard < 8; ++guard)
-            process_ready(sn);
+        settle(sn);
+    }
+
+    void settle(sim_node& sn)
+    {
+        if (m_o.async)
+        {
+            for (int guard = 0; sn.n && !m_fail && guard < 8; ++guard)
+            {
+                const bool now = sn.n->has_now(), write = !sn.writing && sn.n->has_write();
+                if (!now && !write)
+                    break;
+                if (now)
+                    process_now(sn);
+                if (write && sn.n && !m_fail)
+                {
+                    sn.writing  = sn.n->take_write();
+                    sn.write_at = m_tick + 1 + m_rng.below(3);
+                }
+            }
+            // The write taken or still to take is this host's ready: the log may have changed under it.
+            if (sn.n && (sn.writing || sn.n->has_write()))
+                sn.log_dirty = true;
+        }
+        else
+        {
+            for (int guard = 0; sn.n && sn.n->has_ready() && !m_fail && guard < 8; ++guard)
+                process_ready(sn);
+        }
         if (!m_fail)
             check();
+    }
+
+    // async: what needs no disk, handled the moment the node has it.
+    void process_now(sim_node& sn)
+    {
+        raft::ready r = sn.n->take_now();
+        note_soft(sn, r);
+        if (m_o.check_contract && !check_messages(sn, r.messages))
+            return;
+        for (const raft::message& m : r.messages)
+            send(m);
+        consume(sn, r);
+    }
+
+    // async: the write durable, then its messages, its restore, and the node told.
+    void finish_write(sim_node& sn)
+    {
+        if (m_fail)
+            return;
+        ++m_step;
+        raft::ready w = std::move(*sn.writing);
+        sn.writing.reset();
+        write_disk(sn, w);
+        if (m_fail || crash_point(sn))
+            return;
+        if (m_o.check_contract && !check_messages(sn, w.messages))
+            return;
+        for (const raft::message& m : w.messages)
+            send(m);
+        if (crash_point(sn))
+            return;
+        consume(sn, w);
+        if (m_fail || !sn.n)
+            return;
+        sn.n->write_done(w);
+        settle(sn);
+    }
+
+    void note_soft(const sim_node& sn, const raft::ready& r)
+    {
+        if (!r.soft)
+            return;
+        trace("node " + std::to_string(sn.id) + " is " + role_name(r.soft->role)
+              + " term " + std::to_string(r.soft->term) + " leader " + std::to_string(r.soft->leader));
+        if (r.soft->role == raft::role::leader)
+            ++m_stats.leaders;
     }
 
     // A crash inside the host's handling of a ready, where the contract says what may have happened.
@@ -641,17 +732,32 @@ private:
     void process_ready(sim_node& sn)
     {
         raft::ready r = sn.n->take_ready();
-        if (r.soft)
-        {
-            trace("node " + std::to_string(sn.id) + " is " + role_name(r.soft->role)
-                  + " term " + std::to_string(r.soft->term) + " leader " + std::to_string(r.soft->leader));
-            if (r.soft->role == raft::role::leader)
-                ++m_stats.leaders;
-        }
+        note_soft(sn, r);
 
         if (crash_point(sn))
             return;
 
+        write_disk(sn, r);
+        if (m_fail)
+            return;
+
+        if (m_o.check_contract && !check_contract(sn, r))
+            return;
+
+        if (crash_point(sn))
+            return;
+
+        for (const raft::message& m : r.messages)
+            send(m);
+
+        if (crash_point(sn))
+            return;
+
+        consume(sn, r);
+    }
+
+    void write_disk(sim_node& sn, const raft::ready& r)
+    {
         durable& d = sn.disk;
         if (r.snap || r.truncate_from || !r.append.empty() || r.restore)
             sn.log_dirty = true;
@@ -675,19 +781,11 @@ private:
         }
         if (!d.log.empty() && d.log.front().index != d.snap.index + 1)
             return fail("persistence contract", "node " + std::to_string(sn.id) + " durable log does not continue its snapshot");
+    }
 
-        if (m_o.check_contract && !check_contract(sn, r))
-            return;
-
-        if (crash_point(sn))
-            return;
-
-        for (const raft::message& m : r.messages)
-            send(m);
-
-        if (crash_point(sn))
-            return;
-
+    // A ready's restore, committed entries and reads reach the state machine and the clients.
+    void consume(sim_node& sn, const raft::ready& r)
+    {
         if (r.restore)
         {
             ++m_stats.restores;
@@ -760,7 +858,14 @@ private:
                  + " but the durable one at " + std::to_string(d.last()));
             return false;
         }
-        for (const raft::message& m : r.messages)
+        return check_messages(sn, r.messages);
+    }
+
+    bool check_messages(const sim_node& sn, const std::vector<raft::message>& msgs)
+    {
+        const durable& d = sn.disk;
+        const std::string who = node_name(sn.id);
+        for (const raft::message& m : msgs)
         {
             const bool future = m.type == raft::msg_type::pre_vote || m.type == raft::msg_type::pre_vote_resp;
             if (!future && m.term > d.hard.term)
@@ -1120,9 +1225,10 @@ uint64_t env_u64(const char* name, uint64_t fallback)
     return v && *v ? std::strtoull(v, nullptr, 10) : fallback;
 }
 
-outcome run_seed(int voters, uint64_t seed, uint32_t faults = 0, bool contract = true)
+outcome run_seed(int voters, uint64_t seed, uint32_t faults = 0, bool contract = true, bool async = false)
 {
     sim_options o;
+    o.async          = async;
     o.voters         = voters;
     o.spares         = voters == 3 ? 1 : 2;
     o.seed           = seed;
@@ -1139,7 +1245,7 @@ std::string describe(const outcome& r, uint64_t seed)
          + ": " + r.invariant + ": " + r.detail;
 }
 
-void sweep(int voters)
+void sweep(int voters, bool async = false)
 {
     const uint64_t first = env_u64("RAFT_SEED", 1);
     const uint64_t count = env_u64("RAFT_SEED", 0) ? 1 : env_u64("RAFT_SEEDS", default_seeds);
@@ -1149,7 +1255,7 @@ void sweep(int voters)
     uint64_t worst_liveness = 0, worst_seed = 0;
     for (uint64_t seed = first; seed < first + count; ++seed)
     {
-        const outcome r = run_seed(voters, seed);
+        const outcome r = run_seed(voters, seed, 0, true, async);
         if (!r.ok)
         {
             FAIL_CHECK(describe(r, seed));
@@ -1175,7 +1281,7 @@ void sweep(int voters)
     }
     const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
-    MESSAGE(voters << " nodes, " << count << " seeds from " << first << " in " << secs << " s: "
+    MESSAGE(voters << std::string(async ? " nodes writing asynchronously" : " nodes") << ", " << count << " seeds from " << first << " in " << secs << " s: "
             << total.steps << " steps, " << total.delivered << " delivered, " << total.dropped << " dropped, "
             << total.crashes << " crashes, " << total.leaders << " leaderships, " << total.committed
             << " committed, " << total.compactions << " compactions, " << total.restores
@@ -1208,6 +1314,12 @@ TEST_CASE("five-node clusters keep every safety invariant and recover once heale
     sweep(5);
 }
 
+TEST_CASE("clusters whose hosts write asynchronously keep every safety invariant and recover once healed")
+{
+    sweep(3, true);
+    sweep(5, true);
+}
+
 // ─── the harness's own teeth ───
 
 // Defects real Raft implementations have shipped, each of which the sweep must turn red.
@@ -1219,18 +1331,19 @@ struct planted
     const char* name;
     uint32_t    fault;
     bool        contract;
+    bool        async = false;
 };
 
 // The first seed that breaks a safety invariant, with a liveness failure on the way reported but not accepted.
 void hunt(const planted& d, int voters, uint64_t budget)
 {
     const std::string name = std::string(d.name) + " (" + std::to_string(voters) + " nodes"
-                           + (d.contract ? "" : ", contract checks off") + ")";
+                           + (d.contract ? "" : ", contract checks off") + (d.async ? ", asynchronous writes" : "") + ")";
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t stalled = 0;
     for (uint64_t seed = 1; seed <= budget; ++seed)
     {
-        const outcome r = run_seed(voters, seed, d.fault, d.contract);
+        const outcome r = run_seed(voters, seed, d.fault, d.contract, d.async);
         if (r.ok)
             continue;
         if (r.invariant == "liveness")
@@ -1262,6 +1375,10 @@ TEST_CASE("every planted safety defect is caught by the sweep")
         {"count a learner's log toward the commit",     raft::fault_learner_in_quorum,   true},
         {"count a learner's vote toward an election",   raft::fault_learner_votes,       true},
         {"grant a handed-over vote a second time",      raft::fault_transfer_revotes,    true},
+        {"count the leader's own unwritten entries",   raft::fault_count_unstable_self, true,  true},
+        {"answer before the write is durable",           raft::fault_send_before_write,   true,  true},
+        {"answer before the write is durable",           raft::fault_send_before_write,   false, true},
+        {"apply above a restore not yet written",        raft::fault_apply_over_restore,  true,  true},
     };
     // Five nodes take thousands of seeds to stage Figure 8, so they are opt-in with RAFT_DEFECT_SEEDS.
     const uint64_t budget = env_u64("RAFT_DEFECT_SEEDS", 5000);
