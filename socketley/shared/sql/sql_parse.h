@@ -455,7 +455,7 @@ enum class stmt_kind : uint8_t
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock,
-    create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy,
+    create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy, call,
 };
 
 struct statement
@@ -1074,6 +1074,13 @@ struct policy_statement final : statement
     expr_ptr using_, check;
     loc_t using_loc{0}, check_loc{0};
     policy_statement() : statement(stmt_kind::policy) {}
+};
+
+// CALL procedure(args).
+struct call_statement final : statement
+{
+    expr_ptr call;   // the func_call
+    call_statement() : statement(stmt_kind::call) {}
 };
 
 struct do_statement final : statement

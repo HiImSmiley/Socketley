@@ -320,6 +320,35 @@ struct trigger_args
     std::vector<bool> new_nulls, old_nulls;
 };
 
+// A statement a run in Lua asks its session for: sql.query's or sql.exec's text and parameters.
+struct routine_ask
+{
+    std::string sql;
+    std::vector<std::optional<std::string>> params;   // as text, nullopt for NULL
+    bool rows{true};                                  // sql.query; sql.exec answers without them
+    std::vector<type_oid> types;                      // the parameters' types where known, else inferred
+};
+
+// What the session answers a routine_ask with: the statement's columns, its rows as text, its tag and the rows it
+// counts.
+struct routine_answer
+{
+    std::vector<std::pair<std::string, type_oid>> columns;
+    std::vector<std::vector<std::optional<std::string>>> rows;
+    std::string tag;
+    uint64_t count{0};
+};
+
+// A run that may stop to ask its session for a statement (DO, a procedure, an AFTER or statement trigger): its state
+// lives in the runner, and dropping the handle ends it.
+class routine_task
+{
+public:
+    virtual ~routine_task() = default;
+};
+
+enum class routine_step : uint8_t { done, asks, failed };
+
 // What runs the functions CREATE FUNCTION made in a language the engine does not run itself (LANGUAGE lua), handed
 // to the engine by the runtime that opens it; without one they are refused.
 class routine_runner
@@ -337,11 +366,25 @@ public:
                            std::span<const bool> nulls, std::span<const std::string> names,
                            std::span<const type_ref> cols, std::vector<datum>& values, std::vector<bool>& out_nulls,
                            db_error& err) = 0;
-    // DO's block, compiled for this one run.
-    virtual bool run_block(std::string_view code, eval_context& cx, db_error& err) = 0;
     // A trigger's function: `skip` when it drops the row, else the row it keeps in `row` and `nulls` (BEFORE ROW).
     virtual bool call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
                               std::vector<bool>& nulls, bool& skip, db_error& err) = 0;
+    // A run that may ask: DO's block, a trigger's function whose result nobody reads, or a procedure with its
+    // arguments (cx.types); null with the compiler's error.
+    virtual std::unique_ptr<routine_task> start_block(std::string_view code, db_error& err) = 0;
+    virtual std::unique_ptr<routine_task> start_trigger(const function_desc& f, eval_context& cx, const trigger_args& t,
+                                                        db_error& err) = 0;
+    virtual std::unique_ptr<routine_task> start_call(const function_desc& f, eval_context& cx,
+                                                     std::span<const datum> args, std::span<const bool> nulls,
+                                                     db_error& err) = 0;
+    // The task run on, with the answer to what it asked (null at its start), until it ends or asks again in `ask`.
+    virtual routine_step resume(routine_task& t, eval_context& cx, const routine_answer* answer, routine_ask& ask,
+                                db_error& err) = 0;
+    // A procedure's OUT and INOUT values from what its ended task returned: by `names` from a table, in their order,
+    // or the one value itself.
+    virtual bool results(routine_task& t, eval_context& cx, std::span<const std::string> names,
+                         std::span<const type_ref> cols, std::vector<datum>& values, std::vector<bool>& nulls,
+                         db_error& err) = 0;
 };
 // pg_language's row of plpgsql as Postgres 18 numbers it (its extension 13677, its handlers 13678-13680).
 inline constexpr oid plpgsql_language_oid = 13681;
@@ -350,6 +393,14 @@ inline constexpr oid lua_language_oid = 13700;
 // The func_info a call of `f` binds to: one per version of a function (its body, arguments and result), kept for
 // the process so the plans that hold it never outlive it.
 const func_info* routine_info(const function_desc& f);
+// Postgres' polymorphic pseudo-types a function CREATE FUNCTION made may take: the any family (anyelement, anyarray,
+// anynonarray, anyenum) bound to one type, the anycompatible family to the common type of its arguments.
+bool polymorphic_any(type_oid t);
+bool polymorphic_compatible(type_oid t);
+// The concrete type `t` stands for in a call whose polymorphic parameters `params` took values of `actual` types
+// (the any family's element and the anycompatible family's, each from the first argument that sets it); `t` itself
+// when it is not polymorphic, 0 when the call does not decide it.
+type_oid polymorphic_type(type_oid t, std::span<const type_oid> params, std::span<const type_oid> actual);
 
 // An extension CREATE EXTENSION recorded (pg_extension): one of those built in, with the schema it was put in.
 struct extension_desc

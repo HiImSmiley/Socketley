@@ -67,6 +67,41 @@ const func_info* routine_info(const function_desc& f)
     return &k.info;
 }
 
+bool polymorphic_any(type_oid t)
+{
+    return t == types::anyelement || t == types::anyarray || t == types::anynonarray || t == types::anyenum;
+}
+
+bool polymorphic_compatible(type_oid t)
+{
+    return t == types::anycompatible || t == types::anycompatiblearray || t == types::anycompatiblenonarray;
+}
+
+type_oid polymorphic_type(type_oid t, std::span<const type_oid> params, std::span<const type_oid> actual)
+{
+    const bool any = polymorphic_any(t);
+    if (!any && !polymorphic_compatible(t))
+        return t;
+    // The element type the family's parameters were bound to.
+    type_oid elem = 0;
+    for (size_t i = 0; i < params.size() && i < actual.size() && !elem; ++i)
+    {
+        if (any ? !polymorphic_any(params[i]) : !polymorphic_compatible(params[i]))
+            continue;
+        const bool array = params[i] == types::anyarray || params[i] == types::anycompatiblearray;
+        const type_info* ti = type_of(actual[i]);
+        elem = array ? (ti ? ti->element : 0) : actual[i];
+    }
+    if (!elem)
+        return 0;
+    if (t == types::anyarray || t == types::anycompatiblearray)
+    {
+        const type_info* ei = type_of(elem);
+        return ei ? ei->array : 0;
+    }
+    return elem;
+}
+
 std::shared_ptr<const missing_values> missing_values_of(const relation_desc& r)
 {
     if (std::none_of(r.columns.begin(), r.columns.end(), [](const column_desc& c) { return c.missing_text.has_value(); }))

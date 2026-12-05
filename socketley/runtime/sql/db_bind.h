@@ -444,6 +444,15 @@ struct bind_context
     std::function<void(const ast::column_ref&, const relation_desc&, int16_t)> on_column;
     bool fill_view{false};                   // the INSERT CREATE MATERIALIZED VIEW and REFRESH fill one with
     const pl_frame* frame{nullptr};          // a function body's statement: its variables, read as parameters
+    struct routine_pick* calling{nullptr};   // CALL's: the statement's outermost call resolved as a procedure, here
+};
+
+// The procedure a CALL resolves to, and the SQL of each argument it is called with, in its parameters' order (OUT
+// ones too, as Postgres 14 on takes them), each cast to its parameter's type.
+struct routine_pick
+{
+    const function_desc* func{nullptr};
+    std::vector<std::string> args_sql;
 };
 
 // What Postgres calls a relation of this kind in its messages: table, view, sequence ...

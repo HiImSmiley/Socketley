@@ -1817,6 +1817,7 @@ public:
             const auto& s = static_cast<const notify_statement&>(st);
             return "NOTIFY " + ident(s.channel) + (s.has_payload ? ", " + literal(s.payload) : std::string());
         }
+        case stmt_kind::call: return "CALL " + to_sql(*static_cast<const call_statement&>(st).call);
         case stmt_kind::do_:
         {
             const auto& s = static_cast<const do_statement&>(st);

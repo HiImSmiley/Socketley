@@ -1932,6 +1932,8 @@ bool binder::outer_call(const ast::func_call& f, scope& sc, uint16_t level, boun
 bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out)
 {
     const std::string name = f.name.last();
+    // CALL's procedure is the outermost call; the calls among its arguments are functions.
+    routine_pick* const calling = std::exchange(m_calling, nullptr);
     // GROUPING(a, b): the grouping set of the row, read off the aggregate above (db_plan.cpp).
     if (f.name.parts.size() == 1 && name == "grouping")
     {
@@ -2009,9 +2011,13 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         args.push_back(std::move(b));
     }
     const bool srf_in_args = m_srfs != srfs_before;
+    // A name CREATE FUNCTION made, which a CALL and a call with named arguments look for before the built-in ones.
+    int user_matches = 0;
+    const function_desc* const user_fn =
+        m_cx.catalog ? find_function(*m_cx.catalog, m_cx.search_path, f.name.parts, nullptr, user_matches) : nullptr;
+    const bool named = std::any_of(f.arg_names.begin(), f.arg_names.end(), [](const std::string& n) { return !n.empty(); });
     // Named arguments in the places pg_proc's names give them, the parameters skipped taking their defaults.
-    if (std::any_of(f.arg_names.begin(), f.arg_names.end(), [](const std::string& n) { return !n.empty(); }) &&
-        !named_args(f, args))
+    if (named && !calling && !user_fn && !named_args(f, args))
         return false;
     std::vector<type_oid> types_in;
     for (const auto& a : args)
@@ -2054,127 +2060,273 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     resolved r;
     db_error e;
     const std::string lookup = f.agg_star ? name : name;
-    if (!resolve_function(lookup, types_in, r, e) ||
+    if (calling || (named && user_fn) || !resolve_function(lookup, types_in, r, e) ||
         (variadic_array && (!r.func->variadic || args.size() != r.func->args.size())))
     {
         if (variadic_array && e.message.empty())
             e = db_error{"42883", "function " + name + " with a VARIADIC array argument does not exist"};
         // A type's name applied to one value is a cast to it when no function fits, as func_get_detail finds.
-        const type_info* ti = args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star ? type_by_name(name) : nullptr;
+        // A call's signature as Postgres prints it in its messages: the written order, named ones as name => type.
+        const auto written = [&] {
+            std::string sig;
+            for (size_t i = 0; i < args.size(); ++i)
+                sig += (i ? ", " : "") + (i < f.arg_names.size() && !f.arg_names[i].empty() ? f.arg_names[i] + " => " : "") +
+                       (is_unknown(*args[i]) ? std::string("unknown")
+                        : m_cx.catalog ? format_type(*m_cx.catalog, args[i]->type.oid, -1, m_cx.search_path)
+                                       : std::string(message_type_name(args[i]->type.oid)));
+            return sig;
+        };
+        if (calling && !user_fn)
+            return fail("42883", "procedure " + name + "(" + written() + ") does not exist", f.loc,
+                        "No procedure matches the given name and argument types. You might need to add explicit type "
+                        "casts.");
+        const type_info* ti = args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star && !calling && !named
+                                  ? type_by_name(name) : nullptr;
         // f(x) of a composite x is its field f when no function fits, as Postgres' ParseFuncOrColumn projects it.
-        if (args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star && is_row_type(args[0]->type.oid))
+        if (args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star && !calling && !named &&
+            is_row_type(args[0]->type.oid))
         {
             std::vector<std::pair<std::string, type_ref>> fields;
             if (fields_of(*args[0], sc, fields) &&
                 std::any_of(fields.begin(), fields.end(), [&](const auto& x) { return x.first == name; }))
                 return select_field(std::move(args[0]), name, sc, f.loc, out);
         }
-        // A function CREATE FUNCTION made: a trigger's, or one a query cannot call here.
-        int matches = 0;
-        if (const function_desc* uf = m_cx.catalog ? find_function(*m_cx.catalog, m_cx.search_path, f.name.parts,
-                                                                   nullptr, matches)
-                                                   : nullptr)
+        // A function CREATE FUNCTION made (a procedure for CALL): the one of the name's in the schema that has it
+        // first that these arguments reach, implicit casts allowed, the most exact matches first, as
+        // func_select_candidate; positional arguments first, then named ones, the parameters left taking defaults.
+        if (const function_desc* uf = user_fn)
         {
-            if (uf->result.oid == trigger_type_oid)
+            if (!calling && uf->result.oid == trigger_type_oid)
                 return fail("0A000", "trigger functions can only be called as triggers", f.loc);
-            // The name's LANGUAGE lua functions in the schema that has it first: the one these arguments reach,
-            // implicit casts allowed, the most exact matches first, as func_select_candidate.
-            const function_desc* pick = nullptr;
-            int best = -1, ties = 0, lua = 0;
-            // f(a, b, c) spreads over a VARIADIC parameter, each value one of its array's elements; f(VARIADIC arr)
-            // passes the array.
-            const auto spreads = [&](const function_desc& c) {
-                return !variadic_array && !c.args.empty() && std::any_of(c.args.begin(), c.args.end(), [](const auto& a) {
-                    return a.mode == 'v';
-                });
+            bool after_named = false;
+            for (size_t i = 0; i < args.size(); ++i)
+            {
+                const bool has = i < f.arg_names.size() && !f.arg_names[i].empty();
+                if (!has && after_named)
+                    return fail("42601", "positional argument cannot follow named argument", f.args[i]->loc);
+                after_named |= has;
+                for (size_t j = 0; has && j < i; ++j)
+                    if (f.arg_names[j] == f.arg_names[i])
+                        return fail("42601", "argument name \"" + f.arg_names[i] + "\" used more than once",
+                                    f.args[i]->loc);
+            }
+            // The parameter argument i fills among `params` of `c`: its place, or the one its name names.
+            const auto slot_of = [&](const function_desc& c, const std::vector<size_t>& params, size_t i) {
+                if (i >= f.arg_names.size() || f.arg_names[i].empty())
+                    return std::min(i, params.size() - 1);
+                for (size_t j = 0; j < params.size(); ++j)
+                    if (c.args[params[j]].name == f.arg_names[i])
+                        return j;
+                return params.size();
             };
+            const function_desc* pick = nullptr;
+            const function_desc* other = nullptr;   // one of the name the call cannot reach
+            std::vector<int> pick_slot;
+            std::vector<size_t> pick_params;
+            bool pick_spread = false;
+            // The polymorphic parameters' binding of the pick: the any family's element type and the anycompatible
+            // family's common type, 0 where no argument decides it.
+            type_oid pick_elem = 0, pick_compat = 0;
+            int best = -1, ties = 0, callable = 0;
             for (const function_desc& c : m_cx.catalog->functions())
             {
-                if (c.schema != uf->schema || c.name != uf->name || c.language != "lua")
+                if (c.schema != uf->schema || c.name != uf->name)
                     continue;
-                ++lua;
-                const std::vector<type_oid> sig = c.signature();
-                const bool spread = spreads(c);
-                if (spread ? args.size() < sig.size() : sig.size() != args.size())
+                if (calling ? !c.procedure : c.procedure || c.language != "lua")
+                {
+                    other = other ? other : &c;
                     continue;
-                if (variadic_array && (c.args.empty() || c.args.back().mode != 'v'))
+                }
+                ++callable;
+                // The parameters a call names: the inputs, and for CALL the OUT ones too.
+                std::vector<size_t> params;
+                for (size_t j = 0; j < c.args.size(); ++j)
+                    if (c.args[j].mode == 'i' || c.args[j].mode == 'b' || c.args[j].mode == 'v' ||
+                        (calling && c.args[j].mode == 'o'))
+                        params.push_back(j);
+                const bool ends_variadic = !params.empty() && c.args[params.back()].mode == 'v';
+                if (variadic_array && !ends_variadic)
                     continue;
-                const type_info* vt = spread ? type_of(sig.back()) : nullptr;
-                int exact = 0;
-                bool fits = true;
+                if (params.empty() && !args.empty())
+                    continue;
+                // f(a, b, c) spreads over a VARIADIC parameter, each value one of its array's elements.
+                const bool spread = !variadic_array && !named && ends_variadic && args.size() >= params.size();
+                std::vector<int> slot(params.size(), -1);
+                bool fits = spread || args.size() <= params.size();
                 for (size_t i = 0; fits && i < args.size(); ++i)
                 {
-                    const type_oid want = spread && i + 1 >= sig.size() ? (vt ? vt->element : 0) : sig[i];
+                    const size_t at = slot_of(c, params, i);
+                    fits = at < params.size() && (slot[at] < 0 || (spread && at + 1 == params.size()));
+                    if (fits && slot[at] < 0)
+                        slot[at] = static_cast<int>(i);
+                }
+                for (size_t j = 0; fits && j < params.size(); ++j)
+                    fits = slot[j] >= 0 || c.args[params[j]].default_sql;
+                int exact = 0;
+                type_oid elem = 0, compat = 0;
+                std::vector<type_oid> compat_in;
+                for (size_t i = 0; fits && i < args.size(); ++i)
+                {
+                    const size_t at = slot_of(c, params, i);
+                    const type_ref pt = c.args[params[at]].type;
+                    const type_info* vt = spread && at + 1 == params.size() ? type_of(pt.oid) : nullptr;
+                    const type_oid want = !vt ? pt.oid
+                                          : pt.oid == types::anyarray ? types::anyelement
+                                          : pt.oid == types::anycompatiblearray ? types::anycompatible
+                                                                                : vt->element;
+                    if (polymorphic_any(want) || polymorphic_compatible(want))
+                    {
+                        // A polymorphic parameter binds its family to the argument's type, an unknown literal
+                        // taking the type the others decide.
+                        if (is_unknown(*args[i]))
+                            continue;
+                        type_oid t = args[i]->type.oid;
+                        const type_info* ti = type_of(t);
+                        const bool is_array = ti && ti->cat == category::array;
+                        if (want == types::anyarray || want == types::anycompatiblearray)
+                            fits = is_array, t = is_array ? ti->element : 0;
+                        else if (want == types::anynonarray || want == types::anycompatiblenonarray)
+                            fits = !is_array;
+                        else if (want == types::anyenum)
+                            fits = ti && ti->cat == category::enumeration;
+                        if (fits && polymorphic_any(want))
+                            fits = !elem || elem == t, elem = t;
+                        else if (fits)
+                            compat_in.push_back(t);
+                        continue;
+                    }
+                    // A row goes to a parameter of a composite type, as Postgres coerces a record to one.
+                    if (args[i]->type.oid == types::record && composite_of(want))
+                        continue;
                     // An unknown literal is text's first, as the string category's preferred type.
                     exact += args[i]->type.oid == want || (is_unknown(*args[i]) && want == types::text);
                     fits = want && (args[i]->type.oid == want || is_unknown(*args[i]) ||
                                     can_coerce(args[i]->type.oid, want, cast_context::implicit));
                 }
+                if (fits && !compat_in.empty())
+                {
+                    db_error ce;
+                    fits = common_type(compat_in, "anycompatible", compat, ce);
+                }
                 if (!fits)
                     continue;
                 if (exact > best)
+                {
                     pick = &c, best = exact, ties = 0;
+                    pick_slot = std::move(slot), pick_params = std::move(params), pick_spread = spread;
+                    pick_elem = elem, pick_compat = compat;
+                }
                 else if (exact == best)
                     ++ties;
             }
-            if (lua && (!pick || ties))
+            const std::string what = calling ? "procedure" : "function";
+            if (!callable && other && other->procedure != (calling != nullptr))
+                return calling ? fail("42809", uf->name + "(" + written() + ") is not a procedure", f.loc,
+                                      "To call a function, use SELECT.")
+                               : fail("42809", uf->name + "(" + written() + ") is a procedure", f.loc,
+                                      "To call a procedure, use CALL.");
+            if (!callable)
+                return fail("0A000", "function " + uf->name + " in language " + (other ? other->language : uf->language) +
+                                     " cannot be called in a query: the sql runtime runs LANGUAGE lua functions there, "
+                                     "SQL and PL/pgSQL ones as triggers and procedures", f.loc);
+            if (ties)
+                return fail("42725", what + " " + uf->name + "(" + written() + ") is not unique", f.loc,
+                            "Could not choose a best candidate " + what + ". You might need to add explicit type casts.");
+            if (!pick)
+                return fail("42883", what + " " + uf->name + "(" + written() + ") does not exist", f.loc,
+                            "No " + what + " matches the given name and argument types. You might need to add explicit "
+                            "type casts.");
+            // A spread VARIADIC parameter gathers the arguments from its place on.
+            const size_t last = pick_params.empty() ? 0 : pick_params.size() - 1;
+            // A polymorphic type made the one this call binds it to.
+            bool undecided = false;
+            const auto concrete = [&](type_ref t) -> type_ref {
+                if (!polymorphic_any(t.oid) && !polymorphic_compatible(t.oid))
+                    return t;
+                const type_oid e = polymorphic_any(t.oid) ? pick_elem : pick_compat ? pick_compat : types::text;
+                undecided |= !e;
+                const type_info* ei = type_of(e);
+                if (t.oid == types::anyarray || t.oid == types::anycompatiblearray)
+                    return {ei ? ei->array : 0, -1};
+                return {e, -1};
+            };
+            for (const size_t j : pick_params)
+                concrete(pick->args[j].type);
+            if (undecided)
+                return fail("42804", "could not determine polymorphic type because input has type unknown", f.loc);
+            if (calling)
             {
-                std::string sig;
-                for (const auto& a : args)
-                    sig += (sig.empty() ? "" : ", ") + std::string(is_unknown(*a) ? "unknown" : message_type_name(a->type.oid));
-                if (ties)
-                    return fail("42725", "function " + uf->name + "(" + sig + ") is not unique\nHINT:  Could not choose a "
-                                "best candidate function. You might need to add explicit type casts.", f.loc);
-                return fail("42883", "function " + uf->name + "(" + sig + ") does not exist\nHINT:  No function matches "
-                            "the given name and argument types. You might need to add explicit type casts.", f.loc);
-            }
-            if (pick)
-            {
-                size_t k = 0;
-                std::vector<bound::expr_ptr> in;
-                const bool spread = spreads(*pick);
-                for (const function_desc::arg& a : pick->args)
+                // CALL: each parameter's value as SQL cast to its type, which the session evaluates in a query.
+                calling->func = pick;
+                calling->args_sql.clear();
+                for (size_t j = 0; j < pick_params.size(); ++j)
                 {
-                    if (a.mode != 'i' && a.mode != 'b' && a.mode != 'v')
-                        continue;
-                    if (a.mode == 'v' && spread)
+                    const function_desc::arg& a = pick->args[pick_params[j]];
+                    const type_ref at = concrete(a.type);
+                    const std::string type = format_type(*m_cx.catalog, at.oid, at.typmod, m_cx.search_path);
+                    std::string v;
+                    if (pick_spread && j == last)
                     {
-                        auto arr = make<bound::list>(bound::kind::array);
-                        arr->loc = f.loc;
-                        const type_info* at = type_of(a.type.oid);
-                        for (; k < args.size(); ++k)
-                        {
-                            if (!coerce(args[k], {at->element, -1}, cast_context::implicit, f.loc))
-                                return false;
-                            arr->args.push_back(std::move(args[k]));
-                        }
-                        arr->type = {a.type.oid, -1};
-                        in.push_back(std::move(arr));
-                        continue;
+                        v = "ARRAY[";
+                        for (size_t i = last; i < f.args.size(); ++i)
+                            v += (i > last ? ", " : "") + ast::to_sql(*f.args[i]);
+                        v += "]";
                     }
-                    if (!coerce(args[k], a.type, cast_context::implicit, f.loc))
-                        return false;
-                    in.push_back(std::move(args[k++]));
+                    else
+                        v = pick_slot[j] >= 0 ? ast::to_sql(*f.args[static_cast<size_t>(pick_slot[j])]) : *a.default_sql;
+                    calling->args_sql.push_back("CAST((" + v + ") AS " + type + ")");
                 }
-                args = std::move(in);
-                const func_info* fi = routine_info(*pick);
-                if (fi->set_returning && !srf_placed())
-                    return false;
-                if (fi->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
-                    return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
-                if (fi->vol != volatility::immutable && p == place::generated)
-                    return fail("42P17", "generation expression is not immutable", 0);
-                m_volatile_calls += fi->vol == volatility::volatile_;
-                auto c = make<bound::call>();
-                c->func = fi;
-                c->args = std::move(args);
-                c->type = pick->result;
-                c->loc = f.loc;
-                out = std::move(c);
+                out = typed_constant("", {types::text, -1}, f.loc, true);
                 return true;
             }
-            return fail("0A000", "function " + uf->name + " was made by CREATE FUNCTION, which the sql runtime runs "
-                                 "only as a trigger's; a query cannot call it", f.loc);
+            std::vector<bound::expr_ptr> in;
+            for (size_t j = 0; j < pick_params.size(); ++j)
+            {
+                function_desc::arg a = pick->args[pick_params[j]];
+                a.type = concrete(a.type);
+                if (pick_spread && j == last)
+                {
+                    auto arr = make<bound::list>(bound::kind::array);
+                    arr->loc = f.loc;
+                    const type_info* at = type_of(a.type.oid);
+                    for (size_t k = last; k < args.size(); ++k)
+                    {
+                        if (!coerce(args[k], {at->element, -1}, cast_context::implicit, f.loc))
+                            return false;
+                        arr->args.push_back(std::move(args[k]));
+                    }
+                    arr->type = {a.type.oid, -1};
+                    in.push_back(std::move(arr));
+                    continue;
+                }
+                bound::expr_ptr v;
+                if (pick_slot[j] >= 0)
+                {
+                    v = std::move(args[static_cast<size_t>(pick_slot[j])]);
+                    if (!coerce(v, a.type, cast_context::implicit, f.loc))
+                        return false;
+                }
+                else if (!bind_expression(*a.default_sql, nullptr, m_cx, a.type, v, m_err,
+                                          expression_kind::column_default))
+                    return false;
+                in.push_back(std::move(v));
+            }
+            args = std::move(in);
+            const func_info* fi = routine_info(*pick);
+            if (fi->set_returning && !srf_placed())
+                return false;
+            if (fi->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
+                return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
+            if (fi->vol != volatility::immutable && p == place::generated)
+                return fail("42P17", "generation expression is not immutable", 0);
+            m_volatile_calls += fi->vol == volatility::volatile_;
+            auto c = make<bound::call>();
+            c->func = fi;
+            c->args = std::move(args);
+            c->type = concrete(pick->result);
+            c->loc = f.loc;
+            out = std::move(c);
+            return true;
         }
         // A record goes to a string type through its text form, which a call's syntax does not take for a cast.
         const bool record_to_string = ti && ti->cat == category::string && is_row_type(args[0]->type.oid);

@@ -216,6 +216,23 @@ private:
     // refuses rows, as a statement without INTO does.
     void pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
                   std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done);
+    // LANGUAGE lua's runs that may ask (DO, procedures, AFTER and statement triggers): the context its resumes read,
+    // then the run on, each statement it asks for run in the session's transaction, until it ends with `done`.
+    struct lua_run;
+    std::shared_ptr<lua_run> lua_start();
+    void lua_drive(std::shared_ptr<lua_run> r, std::shared_ptr<routine_answer> answer, std::function<void(db_error)> done);
+    // One statement a Lua run asked for, its parameters' types inferred from their text, answered with all its rows.
+    void routine_query(const routine_ask& ask, std::function<void(db_error, routine_answer)> done);
+    // CALL: the procedure the binder picks, its arguments evaluated in one query, its body run by its language and
+    // its OUT and INOUT values answered as a row.
+    void run_call(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    // CALL's procedure and its arguments' SQL, its $n typed as `types` (Parse's), the error pointing into `text`.
+    bool call_resolve(const ast::statement& s, const std::string& text, std::span<const type_oid> types,
+                      routine_pick& pick, db_error& err);
+    // Parse of a CALL: its parameters' types from its arguments' query and its OUT and INOUT parameters as columns.
+    bool call_shape(prepared& p, pg::sql_error& err);
+    void call_body(const function_desc& f, std::vector<std::optional<std::string>> args,
+                   std::function<void(db_error, std::vector<std::optional<std::string>>)> done);
     // Statement-level and queued AFTER ROW triggers one after the other, each its function's run.
     void fire_triggers(std::shared_ptr<std::vector<trigger_event>> evs, size_t i, std::function<void(db_error)> done);
     void fire_trigger(const trigger_event& ev, std::function<void(db_error)> done);

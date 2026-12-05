@@ -6917,6 +6917,15 @@ private:
                 fail();
             return s;
         }
+        if (w == "call")
+        {
+            advance();
+            auto s = mk<call_statement>(at0);
+            s->call = a_expr();
+            if (!s->call || s->call->kind != expr_kind::func)
+                fail();
+            return s;
+        }
         if (w == "checkpoint")
         {
             advance();

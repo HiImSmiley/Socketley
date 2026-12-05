@@ -7,6 +7,7 @@
 #include <cstring>
 
 #include "../../shared/lua/lua_context.h"
+#include "../../shared/sql/pg_types.h"
 
 namespace socketley::sql
 {
@@ -96,6 +97,23 @@ void push_value(lua_State* L, type_oid t, const datum& d, const zone* tz, int de
     case types::name:
     case types::json: lua_pushlstring(L, d.s.p, d.s.n); return;
     default: break;
+    }
+    // A record, named or not, is a table of its fields by name.
+    if ((t == types::record || composite_of(t)) && depth < 32)
+    {
+        arena a;
+        record_value rv;
+        if (record_read(d.s, a, rv))
+        {
+            lua_createtable(L, 0, static_cast<int>(rv.values.size()));
+            for (size_t k = 0; k < rv.values.size() && k < rv.names.size(); ++k)
+                if (!rv.nulls[k])
+                {
+                    push_value(L, rv.types[k].oid, rv.values[k], tz, depth + 1);
+                    lua_setfield(L, -2, rv.names[k].c_str());
+                }
+            return;
+        }
     }
     const type_info* ti = type_of(t);
     if (ti && ti->cat == category::array && depth < 32)
@@ -291,6 +309,30 @@ bool to_datum(lua_State* L, int at, type_ref r, eval_context& cx, datum& out, bo
     {
         const type_info* ti = type_of(r.oid);
         bool ok;
+        if (const auto shape = composite_of(r.oid))
+        {
+            // A named composite's fields by name, or in their order from a sequence.
+            const bool by_place = lua_objlen(L, at) > 0;
+            record_value v;
+            v.names = shape->names;
+            v.types = shape->types;
+            for (size_t c = 0; c < shape->names.size(); ++c)
+            {
+                if (by_place)
+                    lua_rawgeti(L, at, static_cast<int>(c + 1));
+                else
+                    lua_getfield(L, at, shape->names[c].c_str());
+                v.values.emplace_back();
+                bool null = false;
+                const bool fine = to_datum(L, lua_gettop(L), shape->types[c], cx, v.values.back(), null, err);
+                lua_pop(L, 1);
+                v.nulls.push_back(null);
+                if (!fine)
+                    return false;
+            }
+            out.s = record_write(v, *cx.out);
+            return true;
+        }
         if (r.oid == types::json || r.oid == types::jsonb)
             ok = json_text(L, at, text, 0, why);
         else if (ti && ti->cat == category::array)
@@ -370,6 +412,17 @@ void sql_lua_fn::open()
         return;
     m_open = true;
     m_box.open(heap_max);
+    // sql.query and sql.exec, which a run that may ask yields with.
+    lua_State* L = m_box.state();
+    lua_createtable(L, 0, 2);
+    for (const bool rows : {true, false})
+    {
+        lua_pushlightuserdata(L, this);
+        lua_pushboolean(L, rows);
+        lua_pushcclosure(L, &sql_lua_fn::lua_ask, 2);
+        lua_setfield(L, -2, rows ? "query" : "exec");
+    }
+    lua_setglobal(L, "sql");
     m_box.seal();
 }
 
@@ -436,9 +489,8 @@ bool sql_lua_fn::push_call(const function_desc& f, eval_context& cx, std::span<c
     return true;
 }
 
-bool sql_lua_fn::run(eval_context& cx, int nargs, int top, db_error& err)
+uint32_t sql_lua_fn::limit_ms(const eval_context& cx)
 {
-    lua_State* L = m_box.state();
     // The statement's deadline where it has one, else the runtime's for a script's callback.
     uint32_t limit = lua_deadline::default_ms();
     if (cx.deadline_us && cx.now_us && *cx.now_us)
@@ -447,9 +499,27 @@ bool sql_lua_fn::run(eval_context& cx, int nargs, int top, db_error& err)
         const uint64_t left = cx.deadline_us > now ? (cx.deadline_us - now) / 1000 + 1 : 1;
         limit = static_cast<uint32_t>(std::min<uint64_t>(left, limit ? limit : left));
     }
+    return limit;
+}
+
+db_error sql_lua_fn::lua_failure(eval_context& cx, std::string msg)
+{
+    if (msg.find("not enough memory") != std::string::npos)
+        return db_error{"53200", "out of memory", "a LANGUAGE lua function may allocate " +
+                                                      std::to_string(heap_max >> 20) + " MiB in one call"};
+    if (msg.find("deadline") != std::string::npos && msg.find("exceeded the") != std::string::npos)
+        return db_error{"57014", cx.deadline_us ? "canceling statement due to statement timeout" : msg};
+    if (msg.find(" runs only in DO, a procedure") != std::string::npos)
+        return db_error{"0A000", std::move(msg)};
+    return db_error{"38000", std::move(msg)};
+}
+
+bool sql_lua_fn::run(eval_context& cx, int nargs, int top, db_error& err)
+{
+    lua_State* L = m_box.state();
     int rc;
     {
-        lua_deadline::scope deadline(L, "a LANGUAGE lua function", limit, "sql");
+        lua_deadline::scope deadline(L, "a LANGUAGE lua function", limit_ms(cx), "sql");
         lua_sandbox::heap_scope heap(m_box);
         rc = lua_pcall(L, nargs, 1, 0);
     }
@@ -457,13 +527,7 @@ bool sql_lua_fn::run(eval_context& cx, int nargs, int top, db_error& err)
         return true;
     std::string msg = lua_sandbox::one_line(lua_tostring(L, -1));
     lua_settop(L, top);
-    if (msg.find("not enough memory") != std::string::npos)
-        err = db_error{"53200", "out of memory", "a LANGUAGE lua function may allocate " +
-                                                     std::to_string(heap_max >> 20) + " MiB in one call"};
-    else if (msg.find("deadline") != std::string::npos && msg.find("exceeded the") != std::string::npos)
-        err = db_error{"57014", cx.deadline_us ? "canceling statement due to statement timeout" : msg};
-    else
-        err = db_error{"38000", msg};
+    err = lua_failure(cx, std::move(msg));
     return false;
 }
 
@@ -503,7 +567,12 @@ bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const 
         }
     }
     else
-        ok = to_datum(L, at, f.result, cx, out, out_null, err);
+    {
+        // A polymorphic result is of the type this call's arguments bound it to.
+        type_ref rt = f.result;
+        rt.oid = polymorphic_type(rt.oid, f.signature(), cx.types);
+        ok = to_datum(L, at, rt, cx, out, out_null, err);
+    }
     lua_settop(L, top);
     return ok;
 }
@@ -538,14 +607,8 @@ bool sql_lua_fn::call_rows(const function_desc& f, eval_context& cx, std::span<c
     return ok;
 }
 
-bool sql_lua_fn::call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
-                              std::vector<bool>& nulls, bool& skip, db_error& err)
+void sql_lua_fn::push_trigger(lua_State* L, eval_context& cx, const trigger_args& t)
 {
-    skip = false;
-    int top = 0;
-    if (!push_call(f, cx, {}, {}, top, err))
-        return false;
-    lua_State* L = m_box.state();
     // A row as a table of its columns by name, a NULL absent.
     const auto push_row = [&](bool has, const std::vector<datum>& v, const std::vector<bool>& n) {
         if (!has)
@@ -582,6 +645,17 @@ bool sql_lua_fn::call_trigger(const function_desc& f, eval_context& cx, const tr
     push_row(t.has_new, t.new_values, t.new_nulls);
     lua_pushvalue(L, -1);
     lua_setfield(L, -4, "new");
+}
+
+bool sql_lua_fn::call_trigger(const function_desc& f, eval_context& cx, const trigger_args& t, std::vector<datum>& row,
+                              std::vector<bool>& nulls, bool& skip, db_error& err)
+{
+    skip = false;
+    int top = 0;
+    if (!push_call(f, cx, {}, {}, top, err))
+        return false;
+    lua_State* L = m_box.state();
+    push_trigger(L, cx, t);
     // The new row stays below the call, so what the function changed in it in place is read after.
     lua_pushvalue(L, -1);
     const int kept = top + 1;
@@ -621,7 +695,31 @@ bool sql_lua_fn::call_trigger(const function_desc& f, eval_context& cx, const tr
     return ok;
 }
 
-bool sql_lua_fn::run_block(std::string_view code, eval_context& cx, db_error& err)
+struct sql_lua_fn::task final : routine_task
+{
+    sql_lua_fn* owner{nullptr};
+    lua_State* th{nullptr};
+    int ref{LUA_NOREF};
+    int nargs{0};
+    bool started{false};
+    bool rows{true};   // what the ask it waits on wants: sql.query's rows or sql.exec's count
+    ~task() override { luaL_unref(owner->m_box.state(), LUA_REGISTRYINDEX, ref); }
+};
+
+std::unique_ptr<routine_task> sql_lua_fn::make_task(int top, int nargs)
+{
+    lua_State* L = m_box.state();
+    auto k = std::make_unique<task>();
+    k->owner = this;
+    k->th = lua_newthread(L);
+    k->ref = luaL_ref(L, LUA_REGISTRYINDEX);
+    k->nargs = nargs;
+    lua_xmove(L, k->th, nargs + 1);
+    lua_settop(L, top);
+    return k;
+}
+
+std::unique_ptr<routine_task> sql_lua_fn::start_block(std::string_view code, db_error& err)
 {
     open();
     lua_State* L = m_box.state();
@@ -631,12 +729,194 @@ bool sql_lua_fn::run_block(std::string_view code, eval_context& cx, db_error& er
     {
         err = db_error{"42601", lua_sandbox::one_line(lua_tostring(L, -1))};
         lua_settop(L, top);
-        return false;
+        return nullptr;
     }
-    if (!run(cx, 0, top, err))
-        return false;
-    lua_settop(L, top);
-    return true;
+    return make_task(top, 0);
+}
+
+std::unique_ptr<routine_task> sql_lua_fn::start_trigger(const function_desc& f, eval_context& cx,
+                                                        const trigger_args& t, db_error& err)
+{
+    int top = 0;
+    if (!push_call(f, cx, {}, {}, top, err))
+        return nullptr;
+    push_trigger(m_box.state(), cx, t);
+    return make_task(top, 3);
+}
+
+std::unique_ptr<routine_task> sql_lua_fn::start_call(const function_desc& f, eval_context& cx,
+                                                     std::span<const datum> args, std::span<const bool> nulls,
+                                                     db_error& err)
+{
+    int top = 0;
+    if (!push_call(f, cx, args, nulls, top, err))
+        return nullptr;
+    return make_task(top, static_cast<int>(args.size()));
+}
+
+namespace
+{
+
+// A statement's answer as sql.query or sql.exec gives it, as socketley.sql's: count, command, and with rows its
+// columns and its rows by column name.
+void push_answer(lua_State* L, const routine_answer& a, bool rows, const zone* tz)
+{
+    lua_createtable(L, 0, 4);
+    lua_pushnumber(L, static_cast<lua_Number>(rows ? a.rows.size() : a.count));
+    lua_setfield(L, -2, "count");
+    const std::string_view command = std::string_view(a.tag).substr(0, a.tag.find(' '));
+    lua_pushlstring(L, command.data(), command.size());
+    lua_setfield(L, -2, "command");
+    if (!rows)
+        return;
+    lua_createtable(L, static_cast<int>(a.columns.size()), 0);
+    for (size_t c = 0; c < a.columns.size(); ++c)
+    {
+        lua_createtable(L, 0, 2);
+        lua_pushlstring(L, a.columns[c].first.data(), a.columns[c].first.size());
+        lua_setfield(L, -2, "name");
+        const std::string type = pg::type_name(a.columns[c].second);
+        lua_pushlstring(L, type.data(), type.size());
+        lua_setfield(L, -2, "type");
+        lua_rawseti(L, -2, static_cast<int>(c + 1));
+    }
+    lua_setfield(L, -2, "columns");
+    lua_createtable(L, static_cast<int>(a.rows.size()), 0);
+    arena ar;
+    for (size_t r = 0; r < a.rows.size(); ++r)
+    {
+        lua_createtable(L, 0, static_cast<int>(a.columns.size()));
+        for (size_t c = 0; c < a.columns.size() && c < a.rows[r].size(); ++c)
+        {
+            const std::optional<std::string>& v = a.rows[r][c];
+            if (!v)
+                continue;
+            // The types Lua holds as its own values read back from their text; the rest stay text.
+            const type_oid t = a.columns[c].second;
+            const type_info* ti = type_of(t);
+            datum d{};
+            db_error e;
+            const bool own = t == types::bool_ || t == types::int2 || t == types::int4 || t == types::int8 ||
+                             t == types::oid || t == types::float4 || t == types::float8 ||
+                             (ti && ti->cat == category::array);
+            if (own && from_text({t, -1}, *v, ar, d, e, tz))
+                push_value(L, t, d, tz, 0);
+            else
+                lua_pushlstring(L, v->data(), v->size());
+            lua_setfield(L, -2, a.columns[c].first.c_str());
+        }
+        lua_rawseti(L, -2, static_cast<int>(r + 1));
+        ar.clear();
+    }
+    lua_setfield(L, -2, "rows");
+}
+
+}   // namespace
+
+int sql_lua_fn::lua_ask(lua_State* L)
+{
+    auto* self = static_cast<sql_lua_fn*>(lua_touserdata(L, lua_upvalueindex(1)));
+    const bool rows = lua_toboolean(L, lua_upvalueindex(2));
+    const char* what = rows ? "query" : "exec";
+    if (!self->m_running || self->m_running->th != L || !self->m_ask)
+        return luaL_error(L, "sql.%s runs only in DO, a procedure and an AFTER or statement-level trigger, not in a "
+                             "function a query calls or a BEFORE ROW trigger", what);
+    size_t n = 0;
+    const char* q = luaL_checklstring(L, 1, &n);
+    routine_ask& ask = *self->m_ask;
+    ask.sql.assign(q, n);
+    ask.params.clear();
+    ask.rows = rows;
+    if (!lua_isnoneornil(L, 2))
+    {
+        luaL_checktype(L, 2, LUA_TTABLE);
+        // Parameter n is the table's [n]; a hole is a NULL, so the highest index counts, not the border.
+        size_t most = 0;
+        lua_pushnil(L);
+        while (lua_next(L, 2) != 0)
+        {
+            lua_pop(L, 1);
+            if (lua_type(L, -1) == LUA_TNUMBER)
+            {
+                const lua_Number k = lua_tonumber(L, -1);
+                if (k >= 1 && k <= 65535 && k == std::floor(k))
+                    most = std::max(most, static_cast<size_t>(k));
+            }
+        }
+        for (size_t i = 1; i <= most; ++i)
+        {
+            lua_rawgeti(L, 2, static_cast<int>(i));
+            std::string text, why;
+            switch (lua_type(L, -1))
+            {
+            case LUA_TNIL: ask.params.emplace_back(); lua_pop(L, 1); continue;
+            case LUA_TBOOLEAN: text = lua_toboolean(L, -1) ? "true" : "false"; break;
+            case LUA_TNUMBER: number_text(lua_tonumber(L, -1), text); break;
+            case LUA_TSTRING:
+            {
+                size_t len = 0;
+                const char* p = lua_tolstring(L, -1, &len);
+                text.assign(p, len);
+                break;
+            }
+            case LUA_TTABLE:
+                if (!array_text(L, lua_gettop(L), text, 0, why))
+                    return luaL_error(L, "sql.%s's parameter %d: %s", what, static_cast<int>(i), why.c_str());
+                break;
+            default:
+                return luaL_error(L, "sql.%s's parameter %d is a %s, not a value", what, static_cast<int>(i),
+                                  luaL_typename(L, -1));
+            }
+            ask.params.emplace_back(std::move(text));
+            lua_pop(L, 1);
+        }
+    }
+    self->m_running->rows = rows;
+    return lua_yield(L, 0);
+}
+
+routine_step sql_lua_fn::resume(routine_task& t, eval_context& cx, const routine_answer* answer, routine_ask& ask,
+                                db_error& err)
+{
+    auto& k = static_cast<task&>(t);
+    lua_State* th = k.th;
+    int nargs = 0;
+    if (!k.started)
+        k.started = true, nargs = k.nargs;
+    else if (answer)
+    {
+        push_answer(th, *answer, k.rows, cx.tz);
+        nargs = 1;
+    }
+    task* const outer = std::exchange(m_running, &k);
+    routine_ask* const outer_ask = std::exchange(m_ask, &ask);
+    int rc;
+    {
+        lua_deadline::scope deadline(th, "a LANGUAGE lua function", limit_ms(cx), "sql");
+        lua_sandbox::heap_scope heap(m_box);
+        // Three arguments: sol's 5.1 compatibility layer defines lua_resume with 5.4's signature.
+        rc = lua_resume(th, nullptr, nargs);
+    }
+    m_running = outer;
+    m_ask = outer_ask;
+    if (rc == LUA_YIELD)
+        return routine_step::asks;
+    if (rc == 0)
+        return routine_step::done;
+    err = lua_failure(cx, lua_sandbox::one_line(lua_tostring(th, -1)));
+    return routine_step::failed;
+}
+
+bool sql_lua_fn::results(routine_task& t, eval_context& cx, std::span<const std::string> names,
+                         std::span<const type_ref> cols, std::vector<datum>& values, std::vector<bool>& nulls,
+                         db_error& err)
+{
+    auto& k = static_cast<task&>(t);
+    lua_State* th = k.th;
+    // What the body returned is on the thread; nothing returned is nil.
+    if (lua_gettop(th) == 0)
+        lua_pushnil(th);
+    return row_values(th, lua_gettop(th), names, cols, cx, values, nulls, err);
 }
 
 }   // namespace socketley::sql

@@ -45,7 +45,7 @@ struct scope
 class binder
 {
 public:
-    binder(const bind_context& cx, bind_error& err) : m_cx(cx), m_err(err) {}
+    binder(const bind_context& cx, bind_error& err) : m_cx(cx), m_err(err), m_calling(cx.calling) {}
 
     // ── statements (db_bind.cpp) ─────────────────────────────────────────────
     bool select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
@@ -192,6 +192,7 @@ private:
 
     const bind_context& m_cx;
     bind_error& m_err;
+    routine_pick* m_calling;   // CALL's pick, taken by the outermost call
 
 public:
     // The statement's parameters' types as given or inferred, shared by every query level.

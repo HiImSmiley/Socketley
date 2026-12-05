@@ -3532,14 +3532,35 @@ bool ddl::create_function(const ast::create_function_statement& s)
         // What a Lua function takes and gives here: values of concrete types, one at a time.
         if (!s.body)
             return fail("42P13", "no function body specified", s.loc);
-        if (s.procedure)
-            return fail("0A000", "a LANGUAGE lua procedure is not supported", s.loc);
+        // The any and anycompatible families, each bound per call; the other pseudo-types refused.
+        const auto poly = [](type_oid t) { return polymorphic_any(t) || polymorphic_compatible(t); };
+        bool takes_any = false, takes_compatible = false;
         for (const function_desc::arg& a : d.args)
-            if (type_of(a.type.oid) && type_of(a.type.oid)->cat == category::pseudo)
-                return fail("0A000", "a LANGUAGE lua function takes no polymorphic arguments", s.loc);
+        {
+            if (type_of(a.type.oid) && type_of(a.type.oid)->cat == category::pseudo && !poly(a.type.oid))
+                return fail("0A000", "a LANGUAGE lua function takes no argument of type " +
+                                         std::string(type_of(a.type.oid)->name), s.loc);
+            if (a.mode == 'i' || a.mode == 'b' || a.mode == 'v')
+                takes_any |= polymorphic_any(a.type.oid), takes_compatible |= polymorphic_compatible(a.type.oid);
+        }
         if (type_of(d.result.oid) && type_of(d.result.oid)->cat == category::pseudo && d.result.oid != void_type_oid &&
-            d.result.oid != types::record && d.result.oid != trigger_type_oid)
-            return fail("0A000", "a LANGUAGE lua function cannot return a polymorphic type", s.loc);
+            d.result.oid != types::record && d.result.oid != trigger_type_oid && !poly(d.result.oid))
+            return fail("0A000", "a LANGUAGE lua function cannot return type " + std::string(type_of(d.result.oid)->name),
+                        s.loc);
+        for (const function_desc::arg& a : d.args)
+            if ((a.mode == 'o' || a.mode == 'b' || a.mode == 't') &&
+                ((polymorphic_any(a.type.oid) && !takes_any) || (polymorphic_compatible(a.type.oid) && !takes_compatible)))
+                return fail("42P13", "cannot determine result data type", s.loc);
+        if ((polymorphic_any(d.result.oid) && !takes_any) || (polymorphic_compatible(d.result.oid) && !takes_compatible))
+        {
+            const std::string t(type_of(d.result.oid)->name);
+            return fail("42P13", "cannot determine result data type\nDETAIL:  A result of type " + t +
+                                     (polymorphic_any(d.result.oid)
+                                          ? " requires at least one input of type anyelement, anyarray, anynonarray, "
+                                            "anyenum, anyrange, or anymultirange."
+                                          : " requires at least one input of type anycompatible, anycompatiblearray, "
+                                            "anycompatiblenonarray, or anycompatiblerange."), s.loc);
+        }
         db_error e;
         if (m_cx.routines && !m_cx.routines->check(d, e))
             return fail(e.sqlstate, e.message, s.loc);

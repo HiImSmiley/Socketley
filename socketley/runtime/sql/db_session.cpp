@@ -2411,6 +2411,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         return run_sql_execute(s, std::move(done));
     case K::declare_cursor: return run_declare(s, std::move(done));
     case K::do_: return run_do(s, std::move(done));
+    case K::call: return run_call(s, std::move(done));
     case K::fetch: return run_fetch(s, std::move(done));
     case K::close_cursor: return run_close(s, std::move(done));
     case K::deallocate:
@@ -5086,7 +5087,12 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
     {
         for (const uint32_t t : param_types)
             p->shape.param_types.push_back(t);
-        if (!p->ast.empty() && (p->ast[0]->kind == ast::stmt_kind::show || p->ast[0]->kind == ast::stmt_kind::explain))
+        if (!p->ast.empty() && p->ast[0]->kind == ast::stmt_kind::call && m_engine.ready())
+        {
+            if (!call_shape(*p, err))
+                return false;
+        }
+        else if (!p->ast.empty() && (p->ast[0]->kind == ast::stmt_kind::show || p->ast[0]->kind == ast::stmt_kind::explain))
         {
             p->shape.columns = utility_columns(*p->ast[0]);
             p->shape.rows = true;
@@ -5787,6 +5793,17 @@ struct db_session::pl_run
     size_t vars_first{0};
 };
 
+// A LANGUAGE lua run that may ask: its task, and the context and arena every resume of it reads.
+struct db_session::lua_run
+{
+    std::unique_ptr<routine_task> task;
+    arena a;
+    std::function<uint64_t()> clock{mono_us};
+    std::vector<type_oid> types;
+    eval_context cx;
+    explicit lua_run(db_session& s) : cx{&a, &s.m_zone, s.m_xact_start, s.m_id} {}
+};
+
 void db_session::run_do(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::do_statement&>(st);
@@ -5799,20 +5816,16 @@ void db_session::run_do(const ast::statement& st, std::function<void(db_error, s
         auto cat = catalog_for_statement();
         if (!who(*cat).superuser)
             return done(db_error{"42501", "permission denied for language lua"}, {});
-        arena a;
-        eval_context cx{&a, &m_zone, m_xact_start, m_id};
-        cx.statement_ts = pg_now_us();
-        cx.host = this;
-        const std::function<uint64_t()> clock = mono_us;
-        if (uint64_t timeout = 0; duration_ms(setting("statement_timeout"), timeout) && timeout)
-        {
-            cx.deadline_us = mono_us() + timeout * 1000;
-            cx.now_us = &clock;
-        }
+        // A run of its own, which sql.query and sql.exec stop to ask the session for their statements.
+        auto r = lua_start();
         db_error e;
-        if (!lua->run_block(s.code, cx, e))
+        r->task = lua->start_block(s.code, e);
+        if (!r->task)
             return done(e, {});
-        return done({}, "DO");
+        return lua_drive(r, nullptr, [this, text = m_query_text, done](db_error e) {
+            m_query_text = text;
+            done(e, e.sqlstate.empty() ? "DO" : std::string());
+        });
     }
     if (!s.language.empty() && s.language != "plpgsql")
         return done(db_error{"0A000", "language \"" + s.language + "\" is not supported in DO"}, {});
@@ -6255,13 +6268,22 @@ void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_err
         if ((ta.has_new && !row(ev.new_row, ta.new_values, ta.new_nulls, e)) ||
             (ta.has_old && !row(ev.old_row, ta.old_values, ta.old_nulls, e)))
             return done(e);
-        std::vector<datum> kept;
-        std::vector<bool> kept_nulls;
-        bool skip = false;
+        // A run that may ask, as nothing reads what an AFTER or statement-level trigger returns.
+        routine_runner* lua = m_engine.options().routines;
+        if (!lua)
+            return done(db_error{"0A000", "a trigger function in language lua is not supported"});
+        auto r = lua_start();
+        r->task = lua->start_trigger(*routine_info(*f)->routine, cx, ta, e);
+        if (!r->task)
+            return done(e);
         ++m_trigger_depth;
-        const bool ok = call_trigger(*f, cx, ta, kept, kept_nulls, skip, e);
-        --m_trigger_depth;
-        return done(ok ? db_error{} : e);
+        std::weak_ptr<bool> alive = m_alive;
+        return lua_drive(r, nullptr, [this, alive, done](db_error e) {
+            if (alive.expired())
+                return;
+            --m_trigger_depth;
+            done(std::move(e));
+        });
     }
     auto& cached = m_pl_cache[f->id];
     if (!cached.second || cached.first != f->body)
@@ -6485,6 +6507,463 @@ void db_session::end_cursors(bool committed)
         }
         else
             (it++)->second.this_txn = false;
+}
+
+
+std::shared_ptr<db_session::lua_run> db_session::lua_start()
+{
+    auto r = std::make_shared<lua_run>(*this);
+    r->cx.statement_ts = pg_now_us();
+    r->cx.host = this;
+    if (uint64_t timeout = 0; duration_ms(setting("statement_timeout"), timeout) && timeout)
+    {
+        r->cx.deadline_us = mono_us() + timeout * 1000;
+        r->cx.now_us = &r->clock;
+    }
+    return r;
+}
+
+void db_session::lua_drive(std::shared_ptr<lua_run> r, std::shared_ptr<routine_answer> answer,
+                           std::function<void(db_error)> done)
+{
+    routine_runner* lua = m_engine.options().routines;
+    routine_ask ask;
+    db_error e;
+    const routine_step st = lua->resume(*r->task, r->cx, answer.get(), ask, e);
+    if (st == routine_step::done)
+        return done({});
+    if (st == routine_step::failed)
+        return done(e);
+    if (m_cancel)
+        return done(cancelled());
+    std::weak_ptr<bool> alive = m_alive;
+    routine_query(ask, [this, alive, r, done](db_error e, routine_answer a) {
+        // The run goes on on a later turn, so it never resumes inside the callback of the statement it asked for.
+        m_engine.later([this, alive, r, done, e = std::move(e), a = std::make_shared<routine_answer>(std::move(a))] {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e);
+            lua_drive(r, a, done);
+        });
+    });
+}
+
+namespace
+{
+
+// The rows a statement sql.query asked for gives, all of them as text, up to what a Lua run may hold.
+struct routine_rows_sink final : pg::result_sink
+{
+    routine_answer* out{nullptr};
+    size_t bytes{0};
+    bool over{false};
+    static constexpr size_t most_bytes = size_t{256} << 20;
+    void columns(std::span<const pg::column>) override {}
+    void row(std::span<const pg::text_value> v) override
+    {
+        if (over)
+            return;
+        std::vector<std::optional<std::string>> r;
+        r.reserve(v.size());
+        for (const pg::text_value& x : v)
+        {
+            bytes += x.text.size() + 16;
+            r.push_back(x.null ? std::nullopt : std::optional<std::string>(std::string(x.text)));
+        }
+        over = bytes > most_bytes;
+        out->rows.push_back(std::move(r));
+    }
+    void complete(std::string_view) override {}
+    void suspended() override {}
+    void empty() override {}
+    void notice(const pg::sql_error&) override {}
+    void error(const pg::sql_error&) override {}
+    void copy_in(uint16_t, bool) override {}
+    void copy_out(uint16_t, bool) override {}
+    void copy_data(std::string_view) override {}
+    void finished() override {}
+};
+
+}   // namespace
+
+void db_session::routine_query(const routine_ask& ask, std::function<void(db_error, routine_answer)> done)
+{
+    std::vector<ast::statement_ptr> stmts;
+    pg::sql_error perr;
+    if (!parse_one(ask.sql, stmts, perr) || stmts.size() != 1)
+        return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate,
+                             perr.message.empty() ? "sql.query and sql.exec take one statement" : perr.message}, {});
+    const ast::stmt_kind k = stmts[0]->kind;
+    // A transaction is the statement's that runs the block, as in a procedure Postgres calls inside one.
+    if (k == ast::stmt_kind::transaction)
+        return done(db_error{"2D000", "invalid transaction termination"}, {});
+    const bool plans = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
+                       k == ast::stmt_kind::delete_;
+    if (!plans)
+    {
+        if (!ask.params.empty())
+            return done(db_error{"08P01", "bind message supplies " + std::to_string(ask.params.size()) +
+                                          " parameters, but prepared statement \"\" requires 0"}, {});
+        auto p = std::make_shared<prepared>();
+        p->sql = ask.sql;
+        p->ast = std::move(stmts);
+        const std::string text = std::exchange(m_query_text, ask.sql);
+        return run_statement(*p->ast[0], [this, p, text, done](db_error e, std::string tag) {
+            m_query_text = text;
+            routine_answer a;
+            a.count = tag_rows(tag);
+            a.tag = std::move(tag);
+            done(std::move(e), std::move(a));
+        });
+    }
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    auto p = std::make_shared<prepared>();
+    p->sql = ask.sql;
+    p->ast = std::move(stmts);
+    p->client_types.assign(ask.params.size(), 0);
+    std::copy_n(ask.types.begin(), std::min(ask.types.size(), ask.params.size()), p->client_types.begin());
+    p->runs_plan = true;
+    pg::sql_error err;
+    if (!plan_prepared(*p, err))
+        return done(db_error{err.sqlstate, err.message, err.detail}, {});
+    if (p->shape.param_types.size() != ask.params.size())
+        return done(db_error{"08P01", "bind message supplies " + std::to_string(ask.params.size()) +
+                                      " parameters, but prepared statement \"\" requires " +
+                                      std::to_string(p->shape.param_types.size())}, {});
+    auto args = std::make_shared<arena>();
+    std::vector<pg::text_value> text(ask.params.size());
+    for (size_t i = 0; i < text.size(); ++i)
+        text[i] = {!ask.params[i], ask.params[i] ? std::string_view(*ask.params[i]) : std::string_view()};
+    std::vector<std::pair<datum, bool>> params;
+    if (!param_values(*p, text, *args, params, err))
+        return done(db_error{err.sqlstate, err.message, err.detail}, {});
+    auto c = std::make_shared<routine_rows_sink>();
+    auto a = std::make_shared<routine_answer>();
+    c->out = a.get();
+    for (const pg::column& col : p->shape.columns)
+        a->columns.emplace_back(col.name, col.type_oid);
+    auto saved = std::make_shared<std::unique_ptr<work>>(std::move(m_work));
+    run_query(p, std::move(params), *c, false, 0, [this, c, a, saved, args, p, done](db_error e, std::string tag) {
+        m_work = std::move(*saved);
+        if (e.sqlstate.empty() && c->over)
+            e = db_error{"53200", "out of memory", "sql.query's answer may hold 256 MiB; read it in parts with "
+                                                   "LIMIT and OFFSET or a cursor"};
+        a->count = tag_rows(tag);
+        a->tag = std::move(tag);
+        done(std::move(e), std::move(*a));
+    });
+}
+
+bool db_session::call_resolve(const ast::statement& st, const std::string& query_text, std::span<const type_oid> types,
+                              routine_pick& pick, db_error& err)
+{
+    const auto& s = static_cast<const ast::call_statement&>(st);
+    auto cat = catalog_for_statement();
+    // The call bound as a select of it, which resolves the procedure and its arguments as a function call is; the
+    // statement's own text where it has it, so an error points into what the client wrote.
+    std::string text;
+    size_t shift = 0;
+    const std::string own = st.loc + st.len <= query_text.size() ? query_text.substr(st.loc, st.len) : std::string();
+    if (own.size() > 4 && lower(own.substr(0, 4)) == "call")
+        text = "SELECT" + own.substr(4), shift = st.loc;
+    else
+        text = "SELECT " + ast::to_sql(*s.call);
+    std::vector<ast::statement_ptr> stmts;
+    pg::sql_error perr;
+    if (!parse_one(text, stmts, perr) || stmts.size() != 1)
+    {
+        err = db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message};
+        return false;
+    }
+    bind_context cx = binding(*cat, std::vector<type_oid>(types.begin(), types.end()));
+    cx.calling = &pick;
+    std::unique_ptr<query> q;
+    bind_error be;
+    if (!db::bind(*stmts[0], cx, q, be))
+    {
+        err = failed(be);
+        err.position = shift && err.position > 2 ? static_cast<uint32_t>(err.position - 2 + shift) : 0;
+        return false;
+    }
+    if (!pick.func)
+    {
+        err = db_error{"42809", "CALL calls a procedure"};
+        return false;
+    }
+    return true;
+}
+
+bool db_session::call_shape(prepared& p, pg::sql_error& err)
+{
+    routine_pick pick;
+    db_error e;
+    if (!call_resolve(*p.ast[0], p.sql, p.client_types, pick, e))
+    {
+        err = pg::sql_error{e.sqlstate, e.message, e.detail, e.hint, e.position};
+        return false;
+    }
+    if (!pick.args_sql.empty())
+    {
+        prepared inner;
+        inner.sql = "SELECT ";
+        for (size_t i = 0; i < pick.args_sql.size(); ++i)
+            inner.sql += (i ? ", " : "") + pick.args_sql[i];
+        if (!parse_one(inner.sql, inner.ast, err))
+            return false;
+        inner.client_types = p.client_types;
+        inner.runs_plan = true;
+        if (!plan_prepared(inner, err))
+            return false;
+        p.shape.param_types = inner.shape.param_types;
+    }
+    for (const function_desc::arg& a : pick.func->args)
+        if (a.mode == 'o' || a.mode == 'b')
+        {
+            pg::column c;
+            c.name = a.name.empty() ? "column" + std::to_string(p.shape.columns.size() + 1) : a.name;
+            c.type_oid = a.type.oid;
+            c.type_mod = a.type.typmod;
+            p.shape.columns.push_back(std::move(c));
+        }
+    p.shape.rows = !p.shape.columns.empty();
+    return true;
+}
+
+void db_session::run_call(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    // Through the extended protocol: the portal's parameters, which its arguments' query reads as $n.
+    std::shared_ptr<portal_state> from = std::move(m_stmt_portal);
+    routine_ask ask;
+    if (from)
+    {
+        ask.types.assign(from->st->shape.param_types.begin(), from->st->shape.param_types.end());
+        for (size_t i = 0; i < from->params.size() && i < ask.types.size(); ++i)
+        {
+            if (from->params[i].second)
+            {
+                ask.params.emplace_back();
+                continue;
+            }
+            std::string t;
+            to_text({ask.types[i], -1}, from->params[i].first, t, &m_zone);
+            ask.params.emplace_back(std::move(t));
+        }
+    }
+    routine_pick pick;
+    if (db_error e; !call_resolve(st, m_query_text, ask.types, pick, e))
+        return done(e, {});
+    // The procedure as the process keeps it, so a Lua body is compiled once per version of it.
+    const function_desc& f = *routine_info(*pick.func)->routine;
+    std::string sql = "SELECT ";
+    for (size_t i = 0; i < pick.args_sql.size(); ++i)
+        sql += (i ? ", " : "") + pick.args_sql[i];
+    std::weak_ptr<bool> alive = m_alive;
+    auto body = [this, alive, &f, done](std::vector<std::optional<std::string>> args) {
+        call_body(f, std::move(args), [this, alive, &f, done](db_error e, std::vector<std::optional<std::string>> outs) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            // OUT and INOUT values are one row, columns named as the parameters.
+            std::vector<pg::column> cols;
+            for (const function_desc::arg& a : f.args)
+                if (a.mode == 'o' || a.mode == 'b')
+                {
+                    cols.emplace_back();
+                    cols.back().name = a.name.empty() ? "column" + std::to_string(cols.size()) : a.name;
+                    cols.back().type_oid = a.type.oid;
+                    cols.back().type_mod = a.type.typmod;
+                }
+            if (!cols.empty())
+            {
+                std::vector<pg::text_value> row(cols.size());
+                for (size_t i = 0; i < row.size(); ++i)
+                    row[i] = {i >= outs.size() || !outs[i], i < outs.size() && outs[i] ? std::string_view(*outs[i])
+                                                                                       : std::string_view()};
+                m_out->columns(cols);
+                m_out->row(row);
+            }
+            done({}, "CALL");
+        });
+    };
+    if (pick.args_sql.empty())
+    {
+        if (!ask.params.empty())
+            return done(db_error{"08P01", "bind message supplies " + std::to_string(ask.params.size()) +
+                                          " parameters, but prepared statement \"\" requires 0"}, {});
+        return body({});
+    }
+    // Its arguments, evaluated once, as their parameters' types.
+    ask.sql = std::move(sql);
+    routine_query(ask, [this, alive, body, done](db_error e, routine_answer a) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return done(e, {});
+        body(a.rows.empty() ? std::vector<std::optional<std::string>>() : std::move(a.rows[0]));
+    });
+}
+
+void db_session::call_body(const function_desc& f, std::vector<std::optional<std::string>> args,
+                           std::function<void(db_error, std::vector<std::optional<std::string>>)> done)
+{
+    auto cat = catalog_for_statement();
+    std::weak_ptr<bool> alive = m_alive;
+    // The OUT and INOUT values out of what the body left in the slots of its parameters.
+    const auto outs_of = [&f](const std::vector<std::optional<std::string>>& values) {
+        std::vector<std::optional<std::string>> outs;
+        for (size_t j = 0; j < f.args.size(); ++j)
+            if (f.args[j].mode == 'o' || f.args[j].mode == 'b')
+                outs.push_back(j < values.size() ? values[j] : std::nullopt);
+        return outs;
+    };
+    if (f.language == "lua")
+    {
+        routine_runner* lua = m_engine.options().routines;
+        if (!lua)
+            return done(db_error{"42704", "language \"lua\" does not exist"}, {});
+        auto r = lua_start();
+        std::vector<datum> in;
+        std::vector<bool> nulls;
+        for (size_t j = 0; j < f.args.size(); ++j)
+        {
+            const function_desc::arg& a = f.args[j];
+            if (a.mode == 'o')
+                continue;
+            in.emplace_back();
+            nulls.push_back(j >= args.size() || !args[j]);
+            r->types.push_back(a.type.oid);
+            db_error e;
+            if (!nulls.back() && !from_text(a.type, *args[j], r->a, in.back(), e, &m_zone))
+                return done(e, {});
+        }
+        r->cx.types = r->types;
+        db_error e;
+        auto flags = std::make_unique<bool[]>(nulls.size() + 1);
+        std::copy(nulls.begin(), nulls.end(), flags.get());
+        r->task = lua->start_call(f, r->cx, in, std::span<const bool>(flags.get(), nulls.size()), e);
+        if (!r->task)
+            return done(e, {});
+        return lua_drive(r, nullptr, [this, alive, r, &f, lua, done](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            std::vector<std::string> names;
+            std::vector<type_ref> cols;
+            for (const function_desc::arg& a : f.args)
+                if (a.mode == 'o' || a.mode == 'b')
+                    names.push_back(a.name), cols.push_back(a.type);
+            std::vector<datum> values;
+            std::vector<bool> nulls;
+            if (!cols.empty() && !lua->results(*r->task, r->cx, names, cols, values, nulls, e))
+                return done(e, {});
+            std::vector<std::optional<std::string>> outs;
+            for (size_t i = 0; i < cols.size(); ++i)
+            {
+                outs.emplace_back();
+                if (!nulls[i])
+                    to_text(cols[i], values[i], outs.back().emplace(), &m_zone);
+            }
+            done({}, std::move(outs));
+        });
+    }
+    // PL/pgSQL and SQL read the parameters as variables of the body's frame, by name or as $n.
+    auto r = std::make_shared<pl_run>();
+    r->frame = std::make_shared<pl_frame>();
+    for (size_t j = 0; j < f.args.size(); ++j)
+        r->frame->slots.push_back({"", f.args[j].name.empty() ? "$" + std::to_string(j + 1) : f.args[j].name,
+                                   f.args[j].type});
+    r->frame->slots.push_back({"", "found", {types::bool_, -1}});
+    r->vars_first = r->frame->slots.size();
+    if (f.language == "plpgsql")
+    {
+        auto& cached = m_pl_cache[f.id];
+        if (!cached.second || cached.first != f.body)
+        {
+            auto b = std::make_shared<pl_block>();
+            db_error err;
+            if (!parse_plpgsql(f.body, *b, err))
+                return done(err, {});
+            cached = {f.body, std::move(b)};
+        }
+        r->block = cached.second;
+        bind_error be;
+        if (!declare_vars(*r->block, binding(*cat), *r->frame, be))
+            return done(failed(be), {});
+    }
+    else
+        r->block = std::make_shared<pl_block>();
+    r->values.assign(r->frame->slots.size(), std::nullopt);
+    for (size_t j = 0; j < f.args.size() && j < args.size(); ++j)
+        if (f.args[j].mode != 'o')
+            r->values[j] = args[j];
+    r->values[f.args.size()] = "f";
+    if (f.language == "plpgsql")
+    {
+        auto finish = [this, alive, r, outs_of, text = m_query_text, done](db_error e, bool) {
+            if (alive.expired())
+                return;
+            m_query_text = text;
+            done(e, e.sqlstate.empty() ? outs_of(r->values) : std::vector<std::optional<std::string>>());
+        };
+        return pl_init(r, 0, [this, alive, r, finish](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return finish(e, false);
+            pl_steps(r, &r->block->body, 0, finish);
+        });
+    }
+    if (f.language != "sql")
+        return done(db_error{"0A000", "a procedure in language " + f.language + " is not supported"}, {});
+    // SQL: the body's statements one after the other; the last one's first row gives the OUT values.
+    auto texts = std::make_shared<std::vector<std::string>>();
+    {
+        std::vector<ast::statement_ptr> stmts;
+        pg::sql_error perr;
+        if (!parse_one(f.body, stmts, perr))
+            return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate, perr.message}, {});
+        for (const auto& x : stmts)
+        {
+            if (x->kind == ast::stmt_kind::transaction)
+                return done(db_error{"2D000", "invalid transaction termination"}, {});
+            texts->push_back(f.body.substr(x->loc, x->len));
+        }
+    }
+    auto step = std::make_shared<std::function<void(size_t, std::vector<std::optional<std::string>>)>>();
+    *step = [this, alive, r, texts, step, outs_of, done](size_t i, std::vector<std::optional<std::string>> last) mutable {
+        if (i == texts->size())
+        {
+            // The final statement's row in the OUT parameters' order.
+            std::vector<std::optional<std::string>> outs = outs_of(r->values);
+            for (size_t k = 0; k < outs.size(); ++k)
+                outs[k] = k < last.size() ? last[k] : std::nullopt;
+            // The closure ends itself here, so what it still needs is taken out of it first.
+            auto finish = std::move(done);
+            *step = nullptr;
+            return finish({}, std::move(outs));
+        }
+        pl_query(r, (*texts)[i], false,
+                 [this, alive, step, i, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> first) {
+                     m_engine.later([alive, step, i, done, e = std::move(e), first = std::move(first)]() mutable {
+                         if (alive.expired() || !*step)
+                         {
+                             *step = nullptr;
+                             return;
+                         }
+                         if (!e.sqlstate.empty())
+                         {
+                             *step = nullptr;
+                             return done(e, {});
+                         }
+                         (*step)(i + 1, std::move(first));
+                     });
+                 });
+    };
+    (*step)(0, {});
 }
 
 }   // namespace socketley::sql::db
