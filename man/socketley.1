@@ -36973,6 +36973,11 @@ One GIN index is read per table: BitmapAnd and BitmapOr over two indexes are not
 there, the other index's condition is a Filter; a GIN index on an expression is
 kept but not read, and the jsonpath operators @? and @@ do not use one.
 .IP \(bu 2
+A row longer than 2048 bytes is stored LZ4-compressed when that makes it at
+least an eighth shorter, and read back whole; the compression is per row, not per
+value as Postgres' TOAST: pg_column_compression, default_toast_compression and
+ALTER TABLE ... SET COMPRESSION are not there.
+.IP \(bu 2
 CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql
 (pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO,
 SET SCHEMA); triggers run them, but a query cannot call one (0A000), and
@@ -37000,8 +37005,8 @@ in its test environment; ALTER TABLE ... DISABLE TRIGGER ALL, which its fixtures
 use, is there.
 .IP \(bu 2
 The range and multirange types (int4range, tstzrange, datemultirange ...) are
-not there (42704), nor are GIN and GiST indexes (USING gin is 0A000; a btree
-index serves equality on an array column).
+not there (42704), nor are GiST, SP-GiST and BRIN indexes (USING gist is
+0A000).
 .IP \(bu 2
 A regular expression (~, regexp_replace ...) is matched in linear time, without
 back-references (\\1): one is refused with 2201B.

@@ -3,6 +3,7 @@
 #include <cstring>
 
 #include "../../shared/util/crc.h"
+#include "../../shared/util/lz4.h"
 
 namespace socketley::sql::db
 {
@@ -15,6 +16,9 @@ namespace
 constexpr size_t leaf_head = 2 + 2 + 1 + 6;
 constexpr size_t inner_head = 2 + 4;
 constexpr uint8_t flag_overflow = 1;
+constexpr uint8_t flag_packed = 2;
+// The longest row a packed cell opens to: a stored row is bounded by its varint lengths far below this.
+constexpr uint32_t packed_max = uint32_t(1) << 30;
 constexpr uint64_t ts_mask = (uint64_t(1) << 48) - 1;
 
 template <class T>
@@ -26,6 +30,33 @@ T load(const char* p)
 }
 
 }   // namespace
+
+bool pack_row(std::string_view row, std::string& out)
+{
+    if (row.size() > packed_max)
+        return false;
+    std::string b(4 + lz4::bound(row.size()), '\0');
+    const auto n = static_cast<uint32_t>(row.size());
+    std::memcpy(b.data(), &n, 4);
+    const size_t z = lz4::compress(reinterpret_cast<const uint8_t*>(row.data()), row.size(),
+                                   reinterpret_cast<uint8_t*>(b.data() + 4));
+    if (4 + z > row.size() - row.size() / 8)
+        return false;
+    b.resize(4 + z);
+    out = std::move(b);
+    return true;
+}
+
+bool unpack_row(std::string_view stored, std::string& out)
+{
+    uint32_t n = 0;
+    if (stored.size() < 4 || (std::memcpy(&n, stored.data(), 4), n > packed_max))
+        return false;
+    out.resize(n);
+    const long got = lz4::decompress(reinterpret_cast<const uint8_t*>(stored.data() + 4), stored.size() - 4,
+                                     reinterpret_cast<uint8_t*>(out.data()), n);
+    return got == static_cast<long>(n);
+}
 
 // ── reading ─────────────────────────────────────────────────────────────────
 
@@ -50,6 +81,7 @@ leaf_row page_view::row(uint16_t i) const
     std::memcpy(&r.commit_ts, c + 5, 6);   // six bytes, little-endian, into the low ones of a zeroed word
     r.inline_bytes = std::string_view(c + leaf_head + klen, ilen);
     r.total = ilen;
+    r.packed = (flags & flag_packed) != 0;
     if (flags & flag_overflow)
     {
         r.total = load<uint32_t>(c + leaf_head + klen + ilen);
@@ -130,7 +162,7 @@ bool page_view::check(std::string& why) const
         {
             const size_t ilen = load<uint16_t>(m_p + off + 2);
             const uint8_t flags = static_cast<uint8_t>(m_p[off + 4]);
-            if (ilen > inline_max || (flags & ~flag_overflow))
+            if (ilen > inline_max || (flags & ~(flag_overflow | flag_packed)))
                 return why = "cell " + std::to_string(i) + " bad row length or flags", false;
             size += ilen + ((flags & flag_overflow) ? 8 : 0);
             if (off + size > page_size)
@@ -226,7 +258,7 @@ bool page_builder::insert_leaf(uint16_t pos, std::string_view key, const leaf_ro
     const auto ilen = static_cast<uint16_t>(row.inline_bytes.size());
     std::memcpy(c, &klen, 2);
     std::memcpy(c + 2, &ilen, 2);
-    c[4] = static_cast<char>(overflow ? flag_overflow : 0);
+    c[4] = static_cast<char>((overflow ? flag_overflow : 0) | (row.packed ? flag_packed : 0));
     const uint64_t ts = row.commit_ts & ts_mask;
     std::memcpy(c + 5, &ts, 6);
     std::memcpy(c + leaf_head, key.data(), key.size());

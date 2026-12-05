@@ -1489,6 +1489,7 @@ project "test_sqldb_txn"
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/shared/util/crc.cpp",
         "socketley/runtime/sql/db_locks.cpp",
         "socketley/runtime/sql/db_store.cpp",
@@ -1547,6 +1548,7 @@ project "test_sqldb_isolation"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -1595,6 +1597,7 @@ project "test_sqldb_catalog"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -1672,6 +1675,7 @@ project "test_sqldb_exec"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -1759,6 +1763,7 @@ project "test_sqldb_session"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -1855,6 +1860,7 @@ project "test_sqldb_plan"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -1940,6 +1946,7 @@ project "test_sqldb_rewrite"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -2026,6 +2033,7 @@ project "test_sqldb_stats"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -2112,6 +2120,7 @@ project "test_sqldb_ddl"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -2151,7 +2160,8 @@ project "test_sqldb_pages"
 
     includedirs { "thirdparty/doctest", "socketley" }
 
-    files { "test/unit/test_sqldb_pages.cpp", "socketley/runtime/sql/db_pages.cpp", "socketley/shared/util/crc.cpp" }
+    files { "test/unit/test_sqldb_pages.cpp", "socketley/runtime/sql/db_pages.cpp", "socketley/shared/util/crc.cpp",
+            "socketley/shared/util/lz4.cpp" }
 
     filter "configurations:Debug"
         defines { "DEBUG" }
@@ -2186,6 +2196,7 @@ project "test_sqldb_btree"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/shared/util/crc.cpp"
     }
 
@@ -2295,6 +2306,7 @@ project "test_sqldb_storage"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -4881,6 +4893,7 @@ project "fuzz_sqldb_expr_ops"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",
@@ -5010,6 +5023,7 @@ project "fuzz_sqldb_page_ops"
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/shared/util/crc.cpp"
     }
 
@@ -5051,6 +5065,7 @@ project "fuzz_sqldb_wal_ops"
         "socketley/runtime/sql/db_btree.cpp",
         "socketley/runtime/sql/db_bulk.cpp",
         "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/runtime/sql/db_versions.cpp",
         "socketley/runtime/sql/db_wal.cpp",
         "socketley/runtime/sql/db_checkpoint.cpp",

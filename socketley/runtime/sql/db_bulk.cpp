@@ -121,6 +121,13 @@ void bulk_load::when_written(std::function<void(bool)> then)
 void bulk_load::put(builder& b, std::string_view key, std::string_view row)
 {
     leaf_row r;
+    // A long row packed when that saves, as an applied change packs it.
+    std::string packed;
+    if (row.size() > inline_max && pack_row(row, packed))
+    {
+        row = packed;
+        r.packed = true;
+    }
     r.commit_ts = m_ts;
     r.total = static_cast<uint32_t>(row.size());
     r.inline_bytes = row.substr(0, inline_max);

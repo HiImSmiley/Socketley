@@ -1,6 +1,7 @@
 #include "db_btree.h"
 
 #include <algorithm>
+#include <deque>
 
 namespace socketley::sql::db::btree
 {
@@ -41,7 +42,16 @@ step read_row(page_source& s, const leaf_row& r, std::string& out, page_no& miss
         out.append(o.overflow_data().substr(0, r.total - out.size()));
         next = o.link();
     }
-    return out.size() == r.total ? step::row : step::error;
+    if (out.size() != r.total)
+        return step::error;
+    if (r.packed)
+    {
+        std::string open;
+        if (!unpack_row(out, open))
+            return step::error;
+        out.swap(open);
+    }
+    return step::row;
 }
 
 // One cell of a node being rebuilt: its key and its row, both viewing bytes that outlive the rebuild (the old page,
@@ -66,13 +76,22 @@ struct ctx
     page_source& s;
     uint64_t lsn;
     std::string& why;
+    std::deque<std::string> packed{};   // the packed rows the rebuilt cells point into
 };
 
 // The overflow pages of a row past inline_max, written now; the row's leaf cell then points to the first.
-leaf_row write_row(ctx& c, const std::string& row, uint64_t commit_ts)
+leaf_row write_row(ctx& c, const std::string& given, uint64_t commit_ts)
 {
     leaf_row r;
     r.commit_ts = commit_ts;
+    // A long row packed when that saves, which may bring it back inline.
+    const std::string* stored = &given;
+    if (std::string p; given.size() > inline_max && pack_row(given, p))
+    {
+        stored = &c.packed.emplace_back(std::move(p));
+        r.packed = true;
+    }
+    const std::string& row = *stored;
     r.total = static_cast<uint32_t>(row.size());
     if (row.size() <= inline_max)
     {
@@ -369,7 +388,7 @@ bool apply(page_source& s, page_no root, std::span<const tree_change> changes, u
             return why = "a key of " + std::to_string(x.key.size()) + " bytes, over " + std::to_string(max_key), false;
     if (changes.empty())
         return new_root = root, true;
-    ctx c{s, lsn, why};
+    ctx c{s, lsn, why, {}};
     std::vector<entry> top;
     if (!apply_node(c, root, changes, top))
         return false;

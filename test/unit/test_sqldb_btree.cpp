@@ -302,9 +302,14 @@ TEST_CASE("rows past inline_max go to overflow chains, read back whole, and thei
     mem_source s;
     db::page_no root = bt::create(s, 1);
     std::map<std::string, std::optional<std::string>> b;
+    // Bytes LZ4 cannot shrink, so the row keeps its whole length on the chain.
     std::string big(30000, 'x');
+    uint64_t x = 88172645463325252ull;
     for (size_t i = 0; i < big.size(); ++i)
-        big[i] = static_cast<char>('a' + i % 23);
+    {
+        x ^= x << 13, x ^= x >> 7, x ^= x << 17;
+        big[i] = static_cast<char>(x);
+    }
     b["big"] = big;
     b["small"] = "s";
     root = apply(s, root, b, 2);
@@ -324,6 +329,25 @@ TEST_CASE("rows past inline_max go to overflow chains, read back whole, and thei
     REQUIRE(bt::get(s, root, "big", row, ts, miss) == db::step::row);
     CHECK(row == "now small");
     CHECK(reachable(s, root).size() == s.pages.size());
+}
+
+TEST_CASE("a long row LZ4 shrinks is kept packed in its leaf and read back whole")
+{
+    mem_source s;
+    db::page_no root = bt::create(s, 1);
+    std::string big(30000, 'x');
+    for (size_t i = 0; i < big.size(); ++i)
+        big[i] = static_cast<char>('a' + i % 23);
+    std::map<std::string, std::optional<std::string>> b{{"big", big}};
+    root = apply(s, root, b, 2);
+    std::string row;
+    uint64_t ts;
+    db::page_no miss;
+    REQUIRE(bt::get(s, root, "big", row, ts, miss) == db::step::row);
+    CHECK(row == big);
+    bt::shape sh;
+    REQUIRE(bt::measure(s, root, sh, miss));
+    CHECK(sh.overflow == 0);
 }
 
 TEST_CASE("deleting every row leaves one empty leaf and no other page")

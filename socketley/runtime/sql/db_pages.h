@@ -28,7 +28,14 @@ struct leaf_row
     uint64_t commit_ts{0};
     uint32_t total{0};          // the row's whole length
     page_no overflow{0};        // the first overflow page, 0 when the row is all inline
+    bool packed{false};         // the bytes are pack_row's, not the row's
 };
+
+// A row past inline_max as a leaf keeps it when LZ4 makes it an eighth shorter: its length (4 bytes, little-endian)
+// and the LZ4 block; false, `out` untouched, to keep the row as it is.
+bool pack_row(std::string_view row, std::string& out);
+// A packed row opened into `out`; false for bytes that are not one.
+bool unpack_row(std::string_view stored, std::string& out);
 
 // A read-only look at one page's bytes; the accessors trust check() to have passed.
 class page_view
