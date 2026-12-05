@@ -1802,6 +1802,30 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
                 return false;
         }
     }
+    // MySQL reads a DATE, TIME or DATETIME beside a number as the number its digits spell: CURDATE() + 0 is 20261205.
+    if (m_cx.mysql && left && (name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" ||
+                               name == ">=" || name == "+" || name == "-" || name == "*" || name == "/" || name == "%"))
+    {
+        const auto temporal = [](const bound::expr& e) {
+            return e.type.oid == types::date || e.type.oid == types::time || e.type.oid == types::timestamp ||
+                   e.type.oid == types::timestamptz;
+        };
+        const auto number = [](const bound::expr& e) {
+            const type_info* t = type_of(e.type.oid);
+            return t && t->cat == category::numeric;
+        };
+        for (auto [x, other] : {std::pair{&left, &right}, std::pair{&right, &left}})
+            if (temporal(**x) && number(**other))
+            {
+                const int fsp = (*x)->type.oid == types::date ? 0 : std::clamp((*x)->type.typmod, 0, 6);
+                std::vector<bound::expr_ptr> arg;
+                arg.push_back(std::move(*x));
+                if (!call_of("socketley_my_number", std::move(arg), loc, *x))
+                    return false;
+                (*x)->type.typmod = my_decimals(fsp);
+                break;
+            }
+    }
     if (m_cx.mysql && left && (name == "/" || name == "%"))
         return my_divide(name, std::move(left), std::move(right), loc, out);
     // MySQL's bit operators work on the 64 bits of any value and answer a BIGINT UNSIGNED.

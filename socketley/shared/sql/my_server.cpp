@@ -1,4 +1,5 @@
 #include "my_server.h"
+#include "pg_types.h"
 
 #include <algorithm>
 #include <charconv>
@@ -834,6 +835,9 @@ void server_session::prepare(std::string_view text)
         return;
     }
     st.params = static_cast<uint16_t>(shape.param_types.size());
+    st.text.assign(text);
+    st.inferred = shape.param_types;
+    st.param_oids = shape.param_types;
     // Each definition's views point into a string of its own, good until the definitions are sent below.
     std::vector<std::string> names(shape.columns.size());
     st.columns.resize(shape.columns.size());
@@ -899,6 +903,8 @@ void server_session::execute(std::string_view payload)
     {
         st.types.assign(ev.types);
         st.named = ev.named;
+        if (!fit_params(st))
+            return;
     }
     // Every value as text, the form the executor binds as Postgres' text parameters.
     std::vector<std::string> texts(st.params);
@@ -1052,6 +1058,49 @@ void server_session::execute(std::string_view payload)
     m_pending.clear();
     m_phase = phase::running;
     m_exec->execute("", 0, *this);
+}
+
+// As MySQL 8 prepares again for the types an execution binds: a number bound where a DATETIME was inferred stays one.
+bool server_session::fit_params(statement& st)
+{
+    std::vector<uint32_t> want = st.inferred;
+    std::string_view types = st.types;
+    for (size_t i = 0; i < want.size(); ++i)
+    {
+        uint16_t type = 0;
+        std::string_view name;
+        if (!next_param_type(types, st.named, type, name))
+            return true;
+        const uint32_t t = want[i];
+        if (t != pg::oid::date && t != pg::oid::time && t != pg::oid::timestamp && t != pg::oid::timestamptz)
+            continue;
+        switch (static_cast<field_type>(type & 0xff))
+        {
+        case field_type::tiny:
+        case field_type::short_:
+        case field_type::long_:
+        case field_type::int24:
+        case field_type::year: want[i] = pg::oid::int8; break;
+        case field_type::longlong: want[i] = type & 0x8000 ? pg::oid::numeric : pg::oid::int8; break;
+        case field_type::float_:
+        case field_type::double_: want[i] = pg::oid::float8; break;
+        case field_type::decimal:
+        case field_type::newdecimal: want[i] = pg::oid::numeric; break;
+        default: break;
+        }
+    }
+    if (want == st.param_oids)
+        return true;
+    m_exec->close('S', st.name);
+    pg::statement_shape shape;
+    pg::sql_error e;
+    if (!m_exec->prepare(st.name, st.text, want, shape, e))
+    {
+        send_error(e);
+        return false;
+    }
+    st.param_oids = std::move(want);
+    return true;
 }
 
 void server_session::field_list(std::string_view payload)

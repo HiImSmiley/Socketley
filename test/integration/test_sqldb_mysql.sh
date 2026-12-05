@@ -254,6 +254,59 @@ ok "$(q "CREATE DATABASE h2b; USE h2b; CREATE TABLE b (x int); INSERT INTO b VAL
    "18446744073709551615|9223372036854775808|1|7|4|18446744073709551610|15|0|3|7|1|1 8|14|6 18446744073709551615|0|0" "the bit operators work on 64 bits and answer a BIGINT UNSIGNED, BIT_AND/OR/XOR all ones or none over no rows"
 ok "$(q "CREATE DATABASE h2i; USE h2i; CREATE TABLE t (id int PRIMARY KEY, a int, b varchar(9), KEY ka (a), KEY kab (a, b)); INSERT INTO t VALUES (1, 1, 'x'), (2, 1, 'y'), (3, 2, 'x'); ANALYZE TABLE t; SHOW INDEX FROM t; DROP DATABASE h2i")" \
    "h2i.t|analyze|status|OK t|0|PRIMARY|1|id|A|3|NULL|NULL||BTREE|||YES|NULL t|1|ka|1|a|A|2|NULL|NULL|YES|BTREE|||YES|NULL t|1|kab|1|a|A|2|NULL|NULL|YES|BTREE|||YES|NULL t|1|kab|2|b|A|3|NULL|NULL|YES|BTREE|||YES|NULL" "SHOW INDEX counts each leading part's distinct values once ANALYZE TABLE has run"
+ok "$(q "SELECT DATE '2020-01-02' + 0, DATE '2020-01-02' + 1, DATE '2020-01-02' - 1, DATE '2020-01-02' * 2, TIMESTAMP '2020-01-02 03:04:05' + 0, TIMESTAMP '2020-01-02 03:04:05' - 1, TIME '01:02:03' + 0, TIME '01:02:03' * 1.5; SELECT DATE '2020-01-02' = 20200102, DATE '2020-01-02' > 20200101.5, TIMESTAMP '2020-01-02 03:04:05' = 20200102030405, TIME '01:02:03' > 10202, 20200102 = DATE '2020-01-02', DATE '2020-01-02' <> 1; SELECT CAST('2020-01-02 03:04:05.25' AS DATETIME(2)) + 0, CAST('2020-01-02 03:04:05.25' AS DATETIME(6)) + 0, CAST('01:02:03.5' AS TIME(1)) + 0, DATE '2020-01-02' / 2, DATE '2020-01-02' % 7")" \
+   "20200102|20200103|20200101|40400204|20200102030405|20200102030404|10203|15304.5 1|1|1|1|1|1 20200102030405.25|20200102030405.250000|10203.5|10100051.0000|6" \
+   "a DATE, TIME or DATETIME beside a number is the number its digits spell, its fractional digits shown"
+# ── prepared statements: the binary protocol by libmysqlclient, through sysbench ─────────────────────────────────
+if command -v sysbench >/dev/null 2>&1; then
+    cat > "$T/ps.lua" <<'LUA'
+-- Each prepared statement with its integer parameters, executed twice, and the rows the client stored.
+local cases = {
+  {"SELECT k, c FROM sbtest1 WHERE id = ?", 3},
+  {"SELECT k, c FROM sbtest1 WHERE id = ?", 99},
+  {"SELECT id, c FROM sbtest1 WHERE id BETWEEN 1 AND ? ORDER BY id", 4},
+  {"SELECT SUM(k), COUNT(*), AVG(k) FROM sbtest1 WHERE id <= ?", 4},
+  {"SELECT DISTINCT c FROM sbtest1 WHERE id <= ? ORDER BY c", 5},
+  {"SELECT NOW() > ?, 1.5 * ?, 'x'", 0},
+  {"UPDATE sbtest1 SET k = k + 1 WHERE id = ?", 3},
+  {"SELECT k FROM sbtest1 WHERE id = ?", 3},
+}
+function event()
+  local con = sysbench.sql.driver():connect()
+  for i, cs in ipairs(cases) do
+    local st = con:prepare(cs[1])
+    local n = select(2, cs[1]:gsub("%?", "?"))
+    local ps = {}
+    for j = 1, n do ps[j] = st:bind_create(sysbench.sql.type.INT) end
+    st:bind_param(unpack(ps))
+    local out = {}
+    for rep = 1, 2 do
+      for j = 1, n do ps[j]:set(cs[2]) end
+      local okx, rs = pcall(st.execute, st)
+      if not okx then out[#out + 1] = "err" end
+      if okx then out[#out + 1] = cs[1]:sub(1, 6) == "SELECT" and tostring(rs.nrows) or "ok" end
+    end
+    print(i .. ":" .. table.concat(out, ","))
+    st:close()
+  end
+  local r = con:query("SELECT k FROM sbtest1 WHERE id = 3"):fetch_row()
+  print("k:" .. r[1])
+end
+LUA
+    q "CREATE DATABASE pst; USE pst; CREATE TABLE sbtest1 (id int PRIMARY KEY, k int, c varchar(20)); INSERT INTO sbtest1 VALUES (1, 5, 'b'), (2, 6, 'a'), (3, 7, 'b'), (4, 8, 'c'), (5, 9, 'a')" >/dev/null
+    sb() { (cd "$T" && timeout 60 sysbench "$@" --db-driver=mysql --mysql-host=127.0.0.1 --mysql-port="$P" --mysql-user=u1 \
+            --mysql-password=pw1 --mysql-ssl=off 2>&1); }
+    ok "$(sb ./ps.lua --mysql-db=pst --events=1 run | grep -E '^[0-9k]+:|FATAL' | tr '\n' ' ' | sed 's/ $//')" \
+       "1:1,1 2:0,0 3:4,4 4:1,1 5:3,3 6:1,1 7:ok,ok 8:1,1 k:9" \
+       "prepared statements: each result's columns before its rows, none or several rows, an UPDATE between them"
+    sb oltp_read_only --mysql-db=pst --tables=1 --table-size=200 prepare >/dev/null
+    ok "$(sb oltp_read_only --mysql-db=pst --tables=1 --table-size=200 --events=50 run |
+          grep -oE 'FATAL.*|transactions: +[0-9]+|ignored errors: +[0-9]+' | tr -s ' ' | tr '\n' ' ' | sed 's/ $//')" \
+       "transactions: 50 ignored errors: 0" "sysbench's oltp_read_only over prepared statements"
+    q "DROP DATABASE pst" >/dev/null
+else
+    echo "  SKIP: prepared statements need sysbench"
+fi
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -gt 0 ]

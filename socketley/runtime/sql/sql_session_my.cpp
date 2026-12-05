@@ -703,8 +703,19 @@ struct sql_session::my_chain final : pg::result_sink
     std::vector<std::optional<std::string>> captured;
     uint64_t captured_rows{0};
 
+    // A portal's execution describes no columns, which MySQL's binary result sends before its first row.
+    pg::statement_shape portal_shape;
+    bool shape_owed{false};
+
+    void owe_columns()
+    {
+        if (shape_owed && now.r == role::main && now.report)
+            to->columns(portal_shape.columns);
+        shape_owed = false;
+    }
     void columns(std::span<const pg::column> cols) override
     {
+        shape_owed = false;
         if (now.r == role::main && now.report)
             to->columns(cols);
     }
@@ -713,6 +724,7 @@ struct sql_session::my_chain final : pg::result_sink
         if (now.r == role::main)
         {
             ++rows;
+            owe_columns();
             if (now.report)
                 to->row(values);
         }
@@ -727,6 +739,7 @@ struct sql_session::my_chain final : pg::result_sink
     {
         if (now.r != role::main)
             return;
+        owe_columns();
         const std::string mine = s.my_completed(tag, rows);
         if (now.report)
         {
@@ -865,6 +878,8 @@ struct sql_session::my_chain final : pg::result_sink
                 s.m_db->my_statement();
             inside = true;
             step_done = false;
+            shape_owed = now.portal && s.m_db->portal(now.sql, portal_shape) &&
+                         (portal_shape.rows || !portal_shape.columns.empty());
             if (now.portal)
                 s.m_db->execute(now.sql, 0, *this);
             else
@@ -1651,8 +1666,8 @@ void sql_session::my_run(std::string_view sql, pg::result_sink& sink)
              translated ? std::nullopt : std::optional<pg::sql_error>(std::move(why)));
 }
 
-bool sql_session::my_prepare(std::string_view name, std::string_view sql, pg::statement_shape& out,
-                             pg::sql_error& err)
+bool sql_session::my_prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> types,
+                             pg::statement_shape& out, pg::sql_error& err)
 {
     std::vector<my::translated> pieces;
     if (!my::translate(sql, my_context(), pieces, err))
@@ -1662,7 +1677,7 @@ bool sql_session::my_prepare(std::string_view name, std::string_view sql, pg::st
         err = my_code(1295, "HY000", "This command is not supported in the prepared statement protocol yet");
         return false;
     }
-    if (!m_db->prepare(name, pieces[0].sql, {}, out, err))
+    if (!m_db->prepare(name, pieces[0].sql, types, out, err))
     {
         if (err.position)
             err.position = my::source_position(pieces[0], sql, err.position);

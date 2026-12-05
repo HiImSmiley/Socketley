@@ -126,6 +126,8 @@ private:
         uint16_t params{0};
         std::vector<column_def> columns;
         std::string types;            // the parameter types of the execution that last bound them
+        std::string text;             // prepared again where a bound type does not fit the one inferred
+        std::vector<uint32_t> inferred, param_oids;   // the Postgres types of the first preparation, and of the last
         bool named{false};
         std::vector<std::string> long_data;   // COM_STMT_SEND_LONG_DATA, by parameter
     };
@@ -141,6 +143,7 @@ private:
     void query(std::string_view text);
     void prepare(std::string_view text);
     void execute(std::string_view payload);
+    bool fit_params(statement& st);
     void field_list(std::string_view payload);
     void change_user(std::string_view payload);
 

@@ -163,7 +163,8 @@ private:
     };
     my::dialect_context my_context();
     void my_run(std::string_view sql, pg::result_sink& sink);
-    bool my_prepare(std::string_view name, std::string_view sql, pg::statement_shape& out, pg::sql_error& err);
+    bool my_prepare(std::string_view name, std::string_view sql, std::span<const uint32_t> types, pg::statement_shape& out,
+                    pg::sql_error& err);
     void my_execute(std::string_view portal, pg::result_sink& sink);
     void my_start(pg::result_sink& sink, std::string text, std::vector<my::translated> pieces,
                   std::optional<pg::sql_error> pending);

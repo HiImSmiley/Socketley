@@ -1128,6 +1128,39 @@ ROW_FN(my_to_days_fn)
     return true;
 }
 
+// A DATE, TIME or DATETIME as the number its digits spell where MySQL meets it beside a number: 20261205.
+ROW_FN(my_number_fn)
+{
+    UNUSED_ROW;
+    const type_oid t = arg_type(cx, 0);
+    int64_t whole = 0, us = 0;
+    if (t == date)
+        whole = my_ymd(a[0].i32);
+    else
+    {
+        int64_t ts = 0, days = 0;
+        if (t == types::time)
+            ts = a[0].i64;
+        else if (!my_when(cx, 0, a[0], ts))
+            return on = true, true;
+        my_split(ts, days, us);
+        const int64_t secs = us / dt::usecs_per_sec;
+        whole = secs / 3600 * 10000 + secs / 60 % 60 * 100 + secs % 60 + (t == types::time ? 0 : my_ymd(days) * 1000000);
+        us %= dt::usecs_per_sec;
+    }
+    std::string text = std::to_string(whole);
+    if (us)
+    {
+        char frac[8];
+        std::snprintf(frac, sizeof frac, ".%06lld", static_cast<long long>(us));
+        text += frac;
+    }
+    numeric x;
+    numeric::parse(text, x);
+    o.num = cx.out->own(std::move(x));
+    return true;
+}
+
 ROW_FN(my_from_days_fn)
 {
     UNUSED_ROW;
@@ -1910,6 +1943,8 @@ void register_mysql(registry& g)
     add_fn(g, "socketley_my_yearweek", {any}, int4, my_week_fn<true>, true, S);
     add_fn(g, "socketley_my_yearweek", {any, int8}, int4, my_week_fn<true>, true, S);
     add_fn(g, "socketley_my_to_days", {any}, int8, my_to_days_fn, true, S);
+    for (const type_oid t : {date, types::time, timestamp, timestamptz})
+        add_fn(g, "socketley_my_number", {t}, types::numeric, my_number_fn, true, S);
     add_fn(g, "socketley_my_from_days", {int8}, date, my_from_days_fn);
     add_fn(g, "socketley_my_makedate", {int8, int8}, date, my_makedate_fn);
     add_fn(g, "socketley_my_time_to_sec", {any}, int8, my_time_to_sec_fn, true, S);

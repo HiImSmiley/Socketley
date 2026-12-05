@@ -180,7 +180,7 @@ bool sql_session::prepare(std::string_view name, std::string_view sql, std::span
     if (!judged(sql, err))
         return false;
     m_engine->mirror_refresh();
-    if (m_my.on ? !my_prepare(name, sql, out, err) : !m_db->prepare(name, sql, types, out, err))
+    if (m_my.on ? !my_prepare(name, sql, types, out, err) : !m_db->prepare(name, sql, types, out, err))
         return false;
     // A name SQL's DEALLOCATE dropped leaves its entry here: past 1024, those whose statement is gone go.
     if (m_prepared.size() >= 1024)
