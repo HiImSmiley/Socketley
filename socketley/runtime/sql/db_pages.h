@@ -87,6 +87,10 @@ public:
     void init(page_kind kind, page_no number, uint8_t level = 0);
     // A copy of `from` at number `number`, compacted, to change.
     void copy(const page_view& from, page_no number);
+    // A copy of `from` at number `number` byte for byte, its free space as fragmented as it was, to change in place.
+    void clone(const page_view& from, page_no number);
+    // An inner page's child at `pos`, -1 the leftmost.
+    void set_child(int pos, page_no child);
     void set_link(page_no p);
     // The page's number in its header, for a page built outside its frame.
     void set_number(page_no p);

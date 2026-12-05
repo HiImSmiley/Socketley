@@ -206,6 +206,19 @@ void page_builder::copy(const page_view& from, page_no number)
     compact();
 }
 
+void page_builder::clone(const page_view& from, page_no number)
+{
+    std::memcpy(m_p, from.bytes(), page_size);
+    put32(8, number);
+}
+
+void page_builder::set_child(int pos, page_no child)
+{
+    if (pos < 0)
+        return set_link(child);
+    std::memcpy(m_p + load<uint16_t>(m_p + page_head + 2 * size_t(pos)) + 2, &child, 4);
+}
+
 void page_builder::set_number(page_no p)
 {
     put32(8, p);

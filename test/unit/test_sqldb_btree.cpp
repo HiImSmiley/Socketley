@@ -242,6 +242,55 @@ TEST_CASE("bundles of inserts, replaces and deletes match a map, and no page is 
             " fill ", (sh.leaf_bytes_used * 100) / (sh.leaves * (db::page_size - db::page_head)), "%");
 }
 
+TEST_CASE("a change that fits its leaf edits a copy in place: the other cells keep their bytes where they were")
+{
+    mem_source s;
+    db::page_no root = bt::create(s, 1);
+    std::map<std::string, std::optional<std::string>> load;
+    for (int i = 0; i < 20000; ++i)
+        load[key_of(static_cast<uint32_t>(i))] = std::string(40, 'a');
+    root = apply(s, root, load, 2);
+    s.free_replaced();
+    // The leaf of one key, found down from the root.
+    const auto leaf_of = [&](db::page_no r, const std::string& k) {
+        for (;;)
+        {
+            const db::page_view v(s.page(r));
+            if (v.kind() == db::page_kind::leaf)
+                return r;
+            r = v.child_for(k);
+        }
+    };
+    const std::string k = key_of(7777);
+    const db::page_view before(s.page(leaf_of(root, k)));
+    std::map<std::string, size_t> offsets;
+    for (uint16_t i = 0; i < before.cells(); ++i)
+        offsets[std::string(before.key(i))] = static_cast<size_t>(before.key(i).data() - before.bytes());
+    const size_t fresh = s.fresh_count;
+    std::map<std::string, std::optional<std::string>> one;
+    one[k] = std::string(60, 'b');
+    root = apply(s, root, one, 3);
+    bt::shape sh;
+    db::page_no miss = 0;
+    REQUIRE(bt::measure(s, root, sh, miss));
+    // One new page per level: the leaf and each inner page above it, none split.
+    CHECK(s.fresh_count - fresh == sh.height);
+    const db::page_view after(s.page(leaf_of(root, k)));
+    REQUIRE(after.cells() == before.cells());
+    size_t kept = 0;
+    for (uint16_t i = 0; i < after.cells(); ++i)
+        if (after.key(i) != k && static_cast<size_t>(after.key(i).data() - after.bytes()) == offsets[std::string(after.key(i))])
+            ++kept;
+    CHECK(kept == after.cells() - 1u);
+    std::string row;
+    uint64_t ts = 0;
+    REQUIRE(bt::get(s, root, k, row, ts, miss) == db::step::row);
+    CHECK(row == std::string(60, 'b'));
+    CHECK(ts == 3);
+    const auto live = reachable(s, root);
+    CHECK(live.size() + s.replaced_set.size() == s.pages.size());
+}
+
 TEST_CASE("an old root reads its own state while newer bundles are applied (copy-on-write)")
 {
     mem_source s;

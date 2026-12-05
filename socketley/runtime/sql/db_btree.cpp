@@ -192,8 +192,63 @@ void pack_inners(ctx& c, const std::vector<entry>& es, uint8_t level, std::vecto
 
 bool apply_node(ctx& c, page_no p, std::span<const tree_change> ch, std::vector<entry>& out);
 
+// Changes whose rows still fit the one page edit a copy of it in place, as LMDB does: no cell read out and written
+// again; false (nothing done) when they do not fit.
+bool edit_leaf(ctx& c, page_no p, const page_view& v, std::span<const tree_change> ch, std::vector<entry>& out)
+{
+    size_t total = capacity - v.free_bytes();
+    size_t count = v.cells();
+    for (const tree_change& x : ch)
+    {
+        bool exact = false;
+        const uint16_t at = v.lower_bound(x.key, exact);
+        if (exact)
+        {
+            const leaf_row r = v.row(at);
+            total -= leaf_cost(cell{v.key(at), r});
+            --count;
+        }
+        if (x.row)
+        {
+            const bool spill = x.row->size() > inline_max;
+            total += page_builder::leaf_cell_size(x.key.size(), spill ? inline_max : x.row->size(), spill) + 2;
+            ++count;
+        }
+    }
+    if (total > capacity || count == 0)
+        return false;
+    page_no no = 0;
+    page_builder b(c.s.fresh(no));
+    b.clone(v, no);
+    // Every old row out before any new one goes in: in key order an insert can come before a delete it needs room from.
+    for (const tree_change& x : ch)
+    {
+        bool exact = false;
+        const uint16_t at = b.view().lower_bound(x.key, exact);
+        if (exact)
+        {
+            free_overflow(c, b.view().row(at).overflow);
+            b.remove(at);
+        }
+    }
+    for (const tree_change& x : ch)
+    {
+        bool exact = false;
+        if (x.row && !b.insert_leaf(b.view().lower_bound(x.key, exact), x.key, write_row(c, *x.row, x.commit_ts)))
+            return c.why = "a leaf edited in place had no room for its row", false;
+    }
+    b.seal(c.lsn);
+    c.s.replaced(p);
+    out.push_back({std::string(b.view().key(0)), no, 0, true});
+    return true;
+}
+
 bool apply_leaf(ctx& c, page_no p, const page_view& v, std::span<const tree_change> ch, std::vector<entry>& out)
 {
+    if (const size_t before = out.size(); edit_leaf(c, p, v, ch, out))
+        return true;
+    else if (out.size() != before || !c.why.empty())
+        return false;
     std::vector<cell> cells;
     cells.reserve(v.cells() + ch.size());
     uint16_t i = 0;
@@ -257,12 +312,17 @@ void merge_small_leaves(ctx& c, std::vector<entry>& es)
 
 bool apply_inner(ctx& c, page_no p, const page_view& v, std::span<const tree_change> ch, std::vector<entry>& out)
 {
-    std::vector<entry> es;
-    es.reserve(v.cells() + 2);
-    size_t j = 0;
-    for (int k = -1; k < static_cast<int>(v.cells()); ++k)
+    // Each child the changes reach, and the pages it became.
+    struct changed
+    {
+        int k;
+        std::vector<entry> got;
+    };
+    std::vector<changed> done;
+    for (size_t j = 0; j < ch.size();)
     {
         // The changes of this child: below the next cell's key.
+        const int k = child_index(v, ch[j].key);
         size_t end = ch.size();
         if (k + 1 < static_cast<int>(v.cells()))
         {
@@ -272,19 +332,43 @@ bool apply_inner(ctx& c, page_no p, const page_view& v, std::span<const tree_cha
                                  [](const tree_change& x, std::string_view u) { return x.key < u; }) -
                 ch.begin());
         }
-        const std::string own = k < 0 ? std::string() : std::string(v.key(static_cast<uint16_t>(k)));
-        if (end == j)
+        done.push_back({k, {}});
+        if (!apply_node(c, child_at(v, k), ch.subspan(j, end - j), done.back().got))
+            return false;
+        j = end;
+    }
+    // Every child one page again, none a small leaf to merge: a copy of this page with their numbers changed.
+    bool in_place = true;
+    for (const changed& d : done)
+        in_place = in_place && d.got.size() == 1 &&
+                   (v.level() != 1 || capacity - page_view(c.s.page(d.got[0].child)).free_bytes() >= capacity / 4);
+    if (in_place)
+    {
+        page_no no = 0;
+        page_builder b(c.s.fresh(no));
+        b.clone(v, no);
+        for (const changed& d : done)
+            b.set_child(d.k, d.got[0].child);
+        b.seal(c.lsn);
+        c.s.replaced(p);
+        out.push_back({std::string(), no, v.level(), true});
+        return true;
+    }
+    std::vector<entry> es;
+    es.reserve(v.cells() + 2);
+    size_t d = 0;
+    for (int k = -1; k < static_cast<int>(v.cells()); ++k)
+    {
+        std::string own = k < 0 ? std::string() : std::string(v.key(static_cast<uint16_t>(k)));
+        if (d == done.size() || done[d].k != k)
         {
-            es.push_back({own, child_at(v, k), static_cast<uint8_t>(v.level() - 1)});
+            es.push_back({std::move(own), child_at(v, k), static_cast<uint8_t>(v.level() - 1)});
             continue;
         }
-        std::vector<entry> got;
-        if (!apply_node(c, child_at(v, k), ch.subspan(j, end - j), got))
-            return false;
         // The first page keeps this child's own lower bound; the ones a split added bring their first keys.
+        const std::vector<entry>& got = done[d++].got;
         for (size_t g = 0; g < got.size(); ++g)
             es.push_back({g == 0 ? own : got[g].key, got[g].child, got[g].level, true});
-        j = end;
     }
     if (v.level() == 1)
         merge_small_leaves(c, es);
