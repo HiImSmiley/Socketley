@@ -901,7 +901,7 @@ void server_session::send_ready()
     m_out.clear();
     if (status == 'I')
         flush_notifications();
-    if (m_exec)
+    if (m_exec && m_exec->take_report_pending())
     {
         std::vector<std::pair<std::string, std::string>> now;
         m_exec->reported(now);

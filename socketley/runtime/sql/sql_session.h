@@ -58,6 +58,7 @@ public:
         if (m_db)
             m_db->reported(out);
     }
+    bool take_report_pending() override { return m_db && m_db->take_report_pending(); }
     void cancel() override;
     void time_out();   // the runtime's deadline passed
     bool text_binary(uint32_t type_oid, uint32_t& element) override

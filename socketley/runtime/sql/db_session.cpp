@@ -1011,6 +1011,14 @@ std::string db_session::setting(std::string_view name) const
     return it == m_gucs.end() ? std::string() : it->second;
 }
 
+bool db_session::take_report_pending()
+{
+    const bool standby_now = standby();
+    const bool pending = std::exchange(m_report_dirty, false) || standby_now != m_reported_standby;
+    m_reported_standby = standby_now;
+    return pending;
+}
+
 void db_session::reported(std::vector<std::pair<std::string, std::string>>& out) const
 {
     // Postgres 18's GUC_REPORT settings.
@@ -2057,6 +2065,7 @@ db_error db_session::set_role(bool authorization, std::string value)
         m_gucs["role"] = value.empty() ? "none" : value;
     }
     m_gucs["is_superuser"] = who(*cat).superuser ? "on" : "off";
+    m_report_dirty = true;
     return {};
 }
 
@@ -2783,6 +2792,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
                     continue;
             keep_gucs_at_begin();
             m_gucs = m_reset;
+            m_report_dirty = true;
         }
         else if (m_reset.count(r.name) && !read_only_guc(r.name))
         {
@@ -2838,6 +2848,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
                 m_next_txn = m_default_txn;
             m_gucs["default_transaction_isolation"] = level_name(m_default_txn);
             m_gucs["default_transaction_read_only"] = m_default_txn.read_only ? "on" : "off";
+            m_report_dirty = true;
         }
         if (!m_txn)
             m_gucs["transaction_isolation"] = level_name(m_next_txn);
@@ -2882,6 +2893,7 @@ void db_session::restore_gucs(const std::map<std::string, std::string>& to)
             if (!read_only_guc(k) && !set_guc(k, v).sqlstate.empty())
                 continue;
     m_gucs = to;
+    m_report_dirty = true;
     m_local_saved.clear();
 }
 
@@ -3059,6 +3071,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         }
     }
     m_gucs[name] = value;
+    m_report_dirty = true;
     return {};
 }
 

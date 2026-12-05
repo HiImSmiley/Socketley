@@ -117,6 +117,8 @@ public:
     // The settings Postgres reports as they change (GUC_REPORT), as they are now: the session sends ParameterStatus
     // for each that changed since it last did, before ReadyForQuery, as ReportChangedGUCOptions does.
     virtual void reported(std::vector<std::pair<std::string, std::string>>& out) const { (void)out; }
+    // Whether reported() may differ from its last answer; asked at each ReadyForQuery before reported() is.
+    virtual bool take_report_pending() { return true; }
     // The client asked to stop the running statement (its cancel key matched).
     virtual void cancel() = 0;
     // A type the binary format does not know whose binary form is its text (an enum, or an array of one with

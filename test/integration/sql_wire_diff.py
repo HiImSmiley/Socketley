@@ -172,6 +172,8 @@ SCENARIOS = {
     'unknown_column_position': ([Q('SELECT nosuch FROM pg_class')], 1),
     'notice': ([Q(f'DROP TABLE IF EXISTS {T}_nosuch')], 1),
     'set_parameter_status': ([Q("SET application_name = 'wire-diff'"), Q("RESET application_name")], 2),
+    'set_local_reset_all_status': ([Q('BEGIN'), Q("SET LOCAL application_name = 'wire-local'"), Q('COMMIT'),
+                                    Q("SET TimeZone = 'Europe/Berlin'"), Q('RESET ALL'), Q('SELECT 1')], 6),
     'ddl_dml_tags': ([Q(f'CREATE TABLE {T}_t (id int4 PRIMARY KEY, v text)'),
                       Q(f"INSERT INTO {T}_t VALUES (1, 'a'), (2, 'b'), (3, NULL)"),
                       Q(f"UPDATE {T}_t SET v = 'z' WHERE id > 1 RETURNING id, v"),

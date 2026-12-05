@@ -103,6 +103,8 @@ public:
     std::string setting(std::string_view name) const;
     // The settings the protocol reports as they change, under the names ParameterStatus gives them.
     void reported(std::vector<std::pair<std::string, std::string>>& out) const;
+    // Whether a reported setting may have changed since the last call (a SET, a RESET, a role, standby or not).
+    bool take_report_pending();
     // A setting as SET gives it (the startup's parameters too): checked, applied, and shown by SHOW; empty for done.
     db_error set_guc(const std::string& name, std::string value);
     // The settings as they are now are what RESET goes back to (called once the startup's are applied).
@@ -375,6 +377,8 @@ private:
 
     // Settings by lower-case name; the session's, and those the open transaction changed (rolled back with it).
     std::map<std::string, std::string> m_gucs, m_reset;
+    // Set by each change of m_gucs but the per-transaction isolation and read-only ones, which Postgres does not report.
+    bool m_report_dirty{true}, m_reported_standby{false};
     // The settings as the transaction found them, taken at its first change of one (a rollback puts them back).
     std::optional<std::map<std::string, std::string>> m_gucs_at_begin;
     void keep_gucs_at_begin()
