@@ -67,7 +67,7 @@ w() {   # <statement> [database] -> the answer
     for i in $(seq 1 60); do
         for n in $UP; do
             out=$(q "$n" "$1" "${2:-shop}")
-            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"does not exist"*|*"too many entries"*) continue;; esac
+            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"does not exist"*|*"too many entries"*|*"leadership is moving"*) continue;; esac
             echo "$out"; return 0
         done
         sleep 0.25
@@ -128,7 +128,8 @@ same "every database is led by the node that leads socketley_global" "$(echo $go
 # Commits answered under load, then the leader killed: every answered one is on the new leader.
 L=$(leader_of shop)
 [ -n "$L" ] && ok "a node leads shop ($L)" || bad "a node leads shop" "$("$BIN" a nodes 2>&1)"
-for i in $(seq 101 160); do w "INSERT INTO acct VALUES ($i, 1)" > /dev/null && echo $i; done > "$T/acked"
+# Only an empty answer is a commit: an error the retries gave up on is no acknowledgement.
+for i in $(seq 101 160); do [ -z "$(w "INSERT INTO acct VALUES ($i, 1)")" ] && echo $i; done > "$T/acked"
 pids_of() { "$BIN" stats "$1" 2>/dev/null | awk -F: '/^pid:/ {print $2}' | tr ',' ' '; }
 sig() {   # <signal> <node>: to its worker processes
     local p; for p in $(pids_of "$2"); do grep -qa socketley "/proc/$p/cmdline" 2>/dev/null && kill "-$1" "$p" 2>/dev/null; done
