@@ -29,22 +29,57 @@ std::unique_ptr<bool[]> flags(const std::vector<bool>& v)
 
 }   // namespace
 
+namespace
+{
+
+// The columns of a key or a stored row, gathered per row into memory the row before kept.
+struct columns_scratch
+{
+    std::vector<type_ref> types;
+    std::vector<datum> values;
+    std::unique_ptr<bool[]> nulls, desc;
+    size_t cap{0}, n{0};
+    void reset(size_t want)
+    {
+        types.clear();
+        values.clear();
+        n = 0;
+        if (want > cap)
+        {
+            cap = std::max(want, 2 * cap);
+            nulls.reset(new bool[cap]);
+            desc.reset(new bool[cap]);
+        }
+    }
+    void add(type_ref t, const datum& v, bool null, bool d)
+    {
+        types.push_back(t);
+        values.push_back(v);
+        nulls[n] = null;
+        desc[n++] = d;
+    }
+    std::span<const bool> null_span() const { return {nulls.get(), n}; }
+    std::span<const bool> desc_span() const { return {desc.get(), n}; }
+};
+thread_local columns_scratch t_key_cols, t_entry_cols;
+
+void append_unique_prefix(const target_table::index& ix, std::span<const type_ref> table_types,
+                          std::span<const datum> row, std::span<const bool> nulls, std::string& k)
+{
+    columns_scratch& c = t_key_cols;
+    c.reset(ix.columns.size());
+    for (size_t i = 0; i < ix.columns.size(); ++i)
+        c.add(table_types[ix.columns[i]], row[ix.columns[i]], nulls[ix.columns[i]], i < ix.desc.size() && ix.desc[i]);
+    encode_key(c.types, c.values, c.null_span(), c.desc_span(), k);
+}
+
+}   // namespace
+
 std::string unique_prefix(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,
                           std::span<const bool> nulls)
 {
-    std::vector<type_ref> it;
-    std::vector<datum> iv;
-    const std::unique_ptr<bool[]> nb(new bool[ix.columns.size() + 1]);
-    const std::unique_ptr<bool[]> db(new bool[ix.columns.size() + 1]);
-    for (size_t i = 0; i < ix.columns.size(); ++i)
-    {
-        it.push_back(table_types[ix.columns[i]]);
-        iv.push_back(row[ix.columns[i]]);
-        nb[i] = nulls[ix.columns[i]];
-        db[i] = i < ix.desc.size() && ix.desc[i];
-    }
     std::string k;
-    encode_key(it, iv, std::span<const bool>(nb.get(), it.size()), std::span<const bool>(db.get(), it.size()), k);
+    append_unique_prefix(ix, table_types, row, nulls, k);
     return k;
 }
 
@@ -53,7 +88,8 @@ void index_entry(const target_table::index& ix, std::span<const type_ref> table_
                  std::string& key, std::string& entry)
 {
     // The key: the index's columns in its directions, then the table's key, so equal values stay apart.
-    key = unique_prefix(ix, table_types, row, nulls);
+    key.clear();
+    append_unique_prefix(ix, table_types, row, nulls, key);
     key.append(table_key);
     // The entry's row: the table key's length and bytes, then the index's columns and the key's as a stored row.
     entry.clear();
@@ -65,15 +101,10 @@ void index_entry(const target_table::index& ix, std::span<const type_ref> table_
     }
     entry += static_cast<char>(n);
     entry.append(table_key);
-    std::vector<type_ref> et;
-    std::vector<datum> ev;
-    std::vector<bool> en;
-    for (const uint16_t c : ix.columns)
-    {
-        et.push_back(table_types[c]);
-        ev.push_back(row[c]);
-        en.push_back(nulls[c]);
-    }
+    columns_scratch& c = t_entry_cols;
+    c.reset(ix.columns.size() + std::max<size_t>(key_columns.size(), 1));
+    for (const uint16_t col : ix.columns)
+        c.add(table_types[col], row[col], nulls[col], false);
     if (key_columns.empty())
     {
         // No primary key: the row id, which the table key is.
@@ -82,22 +113,11 @@ void index_entry(const target_table::index& ix, std::span<const type_ref> table_
         rd.take_int(id);
         datum d{};
         d.i64 = id;
-        et.push_back(type_ref{types::int8, -1});
-        ev.push_back(d);
-        en.push_back(false);
+        c.add(type_ref{types::int8, -1}, d, false, false);
     }
-    for (const uint16_t c : key_columns)
-    {
-        et.push_back(table_types[c]);
-        ev.push_back(row[c]);
-        en.push_back(nulls[c]);
-    }
-    const std::unique_ptr<bool[]> enb(new bool[en.size() + 1]);
-    for (size_t i = 0; i < en.size(); ++i)
-        enb[i] = en[i];
-    std::string values;
-    encode_row(et, ev, std::span<const bool>(enb.get(), en.size()), values);
-    entry += values;
+    for (const uint16_t col : key_columns)
+        c.add(table_types[col], row[col], nulls[col], false);
+    encode_row(c.types, c.values, c.null_span(), entry);
 }
 
 void gin_entries(const target_table::index& ix, std::span<const type_ref> table_types, std::span<const datum> row,

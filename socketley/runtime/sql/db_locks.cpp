@@ -188,7 +188,11 @@ void lock_manager::take_rows(uint64_t owner, uint32_t tree, uint32_t level,
     const auto o = m_owned.find(owner);
     if (o == m_owned.end())
         return;
+    // Another tree's or kind's lock is told by its name, before any lookup.
+    const std::string mine = name_of(lock_kind::row, tree, {});
     std::erase_if(o->second, [&](const std::string& n) {
+        if (!n.starts_with(mine))
+            return false;
         const auto it = m_targets.find(n);
         if (it == m_targets.end())
             return false;

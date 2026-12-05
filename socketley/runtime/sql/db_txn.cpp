@@ -198,6 +198,17 @@ void spilled_tree::add(dir n)
                 d.blocks[(i >> dir::block_bits) - 1] = dir::block{};
         };
         size_t x = 0, y = 0;
+        if (a.size() && b.size() && a.key(a.size() - 1) < b.key(0))
+        {
+            // Apart, as ascending keys come: the newer entries follow the older ones, no key compared.
+            while (y < b.size())
+            {
+                a.push(b.key(y), b.run_at(y), b.flag(y));
+                pass(b, y);
+            }
+            dirs.pop_back();
+            continue;
+        }
         while (x < a.size() || y < b.size())
         {
             const int c = x == a.size() ? 1 : y == b.size() ? -1 : a.key(x).compare(b.key(y));
@@ -1237,7 +1248,10 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
 {
     const auto& top_rows = m_layers.back().rows;
     const auto in_top = top_rows.find(t);
-    const bool fresh = in_top == top_rows.end() || in_top->second.find(key) == in_top->second.end();
+    // A key past the tree's last one, as ascending keys come, is new without a search.
+    const bool fresh = in_top == top_rows.end() || in_top->second.empty() ||
+                       std::string_view(in_top->second.rbegin()->first) < key ||
+                       in_top->second.find(key) == in_top->second.end();
     const uint64_t add = (fresh ? entry_cost + key.size() : 0) + (row ? row->size() : 0);
     // The bound holds for the open transactions together, so the worker's memory is bounded, not each one's; this
     // one's write set moves to pages first, which leaves its keys in memory.
@@ -1264,11 +1278,12 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
     layer& top = m_layers.back();
     top.bytes += add;
     auto& rows = top.rows[t];
-    const auto it = rows.find(key);
-    if (it != rows.end())
+    if (rows.empty() || std::string_view(rows.rbegin()->first) < key)
+        rows.emplace_hint(rows.end(), std::string(key), std::move(row));
+    else if (const auto it = rows.lower_bound(key); it != rows.end() && it->first == key)
         it->second = std::move(row);
     else
-        rows.emplace(std::string(key), std::move(row));
+        rows.emplace_hint(it, std::string(key), std::move(row));
     if (m_bytes > m_kept_bytes + spill_at())
         spill();
     return {};

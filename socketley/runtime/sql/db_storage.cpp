@@ -787,6 +787,8 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     // Each tree a span at a time: a span's pages read, then the span applied; the first span whose pages are out
     // stops that tree, and the others go on, so one round of reads serves them all.
     const size_t span = std::max<size_t>(16, m_pool->frames_bound() / 8);
+    std::vector<std::string> keys, cells;   // a delta span's, reused by the next
+    std::vector<tree_change> changes;
     // A running store stops between spans while the pool stands a quarter over its bound, for pump() to write first.
     const size_t bound = m_pool->frames_bound();
     bool paused = false;
@@ -827,11 +829,18 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
                 const auto [dt, dts] = d->second[at];
                 std::string& from = ps.delta_from[t];
                 btree::cursor cur(*m_pool, dt->root, from, false);
-                std::vector<std::string> keys, cells;
+                size_t n = 0;
                 bool end = false;
-                while (keys.size() < span)
+                while (n < span)
                 {
-                    std::string k, r;
+                    // The strings of the span before are written over, so a row costs no allocation of its own.
+                    if (n == keys.size())
+                    {
+                        keys.emplace_back();
+                        cells.emplace_back();
+                    }
+                    std::string& k = keys[n];
+                    std::string& r = cells[n];
                     uint64_t cts = 0;
                     page_no miss = 0;
                     const step st = cur.next(k, r, cts, miss);
@@ -848,18 +857,17 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
                     }
                     if (r.empty() || (r[0] != spill_row && r[0] != spill_deleted))
                         return failed("a cell of a delta tree of tree " + std::to_string(t) + " does not read");
-                    keys.push_back(std::move(k));
-                    cells.push_back(std::move(r));
+                    ++n;
                 }
                 if (stop)
                     break;
-                std::vector<std::string> rows(cells.size());
-                std::vector<tree_change> s;
-                s.reserve(cells.size());
-                for (size_t i = 0; i < cells.size(); ++i)
+                std::vector<tree_change>& s = changes;
+                s.clear();
+                for (size_t i = 0; i < n; ++i)
                 {
-                    rows[i].assign(cells[i], 1);
-                    s.push_back({keys[i], cells[i][0] == spill_row ? &rows[i] : nullptr, dts});
+                    const bool row = cells[i][0] == spill_row;
+                    cells[i].erase(0, 1);
+                    s.push_back({keys[i], row ? &cells[i] : nullptr, dts});
                 }
                 const size_t before = missing.size();
                 btree::missing(*m_pool, ps.roots[t], s, missing);
@@ -880,7 +888,7 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
                 }
                 else
                 {
-                    from = keys.back();
+                    from = keys[n - 1];
                     from.push_back('\0');
                 }
             }
