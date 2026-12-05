@@ -627,7 +627,9 @@ bool binder::record_fields(const bound::column& c, const scope& sc, std::vector<
         if (src->k == bound::kind::call)
         {
             const auto& f = static_cast<const bound::call&>(*src);
-            if (!f.func || !f.func->set_returning || f.func->out_columns.size() < 2 || f.out_column >= 0)
+            // A Lua function's OUT arguments name the fields of the record it returns, a set or not.
+            if (!f.func || !(f.func->set_returning || f.func->routine) || f.func->out_columns.size() < 2 ||
+                f.out_column >= 0)
                 return false;
             for (size_t i = 0; i < f.func->out_columns.size(); ++i)
                 out.emplace_back(std::string(f.func->out_columns[i].first), bound::srf_column_type(f, i));
@@ -674,7 +676,7 @@ bool binder::fields_of(const bound::expr& b, const scope& sc, std::vector<std::p
     if (b.k == bound::kind::call)
     {
         const auto& c = static_cast<const bound::call&>(b);
-        if (c.func && c.func->set_returning && c.func->out_columns.size() > 1 && c.out_column < 0)
+        if (c.func && (c.func->set_returning || c.func->routine) && c.func->out_columns.size() > 1 && c.out_column < 0)
         {
             for (size_t i = 0; i < c.func->out_columns.size(); ++i)
                 out.emplace_back(std::string(c.func->out_columns[i].first), bound::srf_column_type(c, i));
@@ -2026,6 +2028,29 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             return fail("42804", "VARIADIC argument must be an array", last.loc);
         types_in.back() = ti->element;
     }
+    // check_srf_call_placement: a select list (ORDER BY's targets with it) and FROM take them, the rest refuses.
+    const auto srf_placed = [&]() -> bool {
+        if (catalog_place(p))
+            return fail("0A000", std::string("set-returning functions are not allowed in ") + place_name(p), f.loc);
+        ++m_srfs;
+        if (m_in_aggregate)
+            return fail("0A000", "aggregate function calls cannot contain set-returning function calls", f.loc);
+        switch (p)
+        {
+        case place::where:
+        case place::join_on:
+        case place::having:
+        case place::limit:
+        case place::values:
+        case place::set:
+        case place::conflict:
+        case place::group_by:
+        case place::returning:
+            return fail("0A000", std::string("set-returning functions are not allowed in ") + place_name(p), f.loc);
+        default:
+            return true;
+        }
+    };
     resolved r;
     db_error e;
     const std::string lookup = f.agg_star ? name : name;
@@ -2056,22 +2081,34 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             // implicit casts allowed, the most exact matches first, as func_select_candidate.
             const function_desc* pick = nullptr;
             int best = -1, ties = 0, lua = 0;
+            // f(a, b, c) spreads over a VARIADIC parameter, each value one of its array's elements; f(VARIADIC arr)
+            // passes the array.
+            const auto spreads = [&](const function_desc& c) {
+                return !variadic_array && !c.args.empty() && std::any_of(c.args.begin(), c.args.end(), [](const auto& a) {
+                    return a.mode == 'v';
+                });
+            };
             for (const function_desc& c : m_cx.catalog->functions())
             {
                 if (c.schema != uf->schema || c.name != uf->name || c.language != "lua")
                     continue;
                 ++lua;
                 const std::vector<type_oid> sig = c.signature();
-                if (sig.size() != args.size())
+                const bool spread = spreads(c);
+                if (spread ? args.size() < sig.size() : sig.size() != args.size())
                     continue;
+                if (variadic_array && (c.args.empty() || c.args.back().mode != 'v'))
+                    continue;
+                const type_info* vt = spread ? type_of(sig.back()) : nullptr;
                 int exact = 0;
                 bool fits = true;
-                for (size_t i = 0; fits && i < sig.size(); ++i)
+                for (size_t i = 0; fits && i < args.size(); ++i)
                 {
+                    const type_oid want = spread && i + 1 >= sig.size() ? (vt ? vt->element : 0) : sig[i];
                     // An unknown literal is text's first, as the string category's preferred type.
-                    exact += args[i]->type.oid == sig[i] || (is_unknown(*args[i]) && sig[i] == types::text);
-                    fits = args[i]->type.oid == sig[i] || is_unknown(*args[i]) ||
-                           can_coerce(args[i]->type.oid, sig[i], cast_context::implicit);
+                    exact += args[i]->type.oid == want || (is_unknown(*args[i]) && want == types::text);
+                    fits = want && (args[i]->type.oid == want || is_unknown(*args[i]) ||
+                                    can_coerce(args[i]->type.oid, want, cast_context::implicit));
                 }
                 if (!fits)
                     continue;
@@ -2094,11 +2131,35 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             if (pick)
             {
                 size_t k = 0;
+                std::vector<bound::expr_ptr> in;
+                const bool spread = spreads(*pick);
                 for (const function_desc::arg& a : pick->args)
-                    if ((a.mode == 'i' || a.mode == 'b' || a.mode == 'v') &&
-                        !coerce(args[k++], a.type, cast_context::implicit, f.loc))
+                {
+                    if (a.mode != 'i' && a.mode != 'b' && a.mode != 'v')
+                        continue;
+                    if (a.mode == 'v' && spread)
+                    {
+                        auto arr = make<bound::list>(bound::kind::array);
+                        arr->loc = f.loc;
+                        const type_info* at = type_of(a.type.oid);
+                        for (; k < args.size(); ++k)
+                        {
+                            if (!coerce(args[k], {at->element, -1}, cast_context::implicit, f.loc))
+                                return false;
+                            arr->args.push_back(std::move(args[k]));
+                        }
+                        arr->type = {a.type.oid, -1};
+                        in.push_back(std::move(arr));
+                        continue;
+                    }
+                    if (!coerce(args[k], a.type, cast_context::implicit, f.loc))
                         return false;
+                    in.push_back(std::move(args[k++]));
+                }
+                args = std::move(in);
                 const func_info* fi = routine_info(*pick);
+                if (fi->set_returning && !srf_placed())
+                    return false;
                 if (fi->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
                     return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
                 if (fi->vol != volatility::immutable && p == place::generated)
@@ -2247,30 +2308,8 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     }
     if (f.agg_star || f.agg_distinct || !f.agg_order.empty() || f.filter)
         return fail("42809", name + " is not an aggregate function", f.loc);
-    if (r.func->set_returning && catalog_place(p))
-        return fail("0A000", std::string("set-returning functions are not allowed in ") + place_name(p), f.loc);
-    // check_srf_call_placement: a select list (ORDER BY's targets with it) and FROM take them, the rest refuses.
-    if (r.func->set_returning)
-    {
-        ++m_srfs;
-        if (m_in_aggregate)
-            return fail("0A000", "aggregate function calls cannot contain set-returning function calls", f.loc);
-        switch (p)
-        {
-        case place::where:
-        case place::join_on:
-        case place::having:
-        case place::limit:
-        case place::values:
-        case place::set:
-        case place::conflict:
-        case place::group_by:
-        case place::returning:
-            return fail("0A000", std::string("set-returning functions are not allowed in ") + place_name(p), f.loc);
-        default:
-            break;
-        }
-    }
+    if (r.func->set_returning && !srf_placed())
+        return false;
     // An index's and a generated column's expressions give the same value for the same row, ever.
     if (r.func->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
         return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);

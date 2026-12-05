@@ -13,6 +13,9 @@
 #   * STRICT not honoured (the body called with nil), an overload chosen against the argument types
 #   * a replaced body still running the old compiled function; a function lost on restart
 #   * the sandbox open: io, os or require reachable, a global left for the next call, a loop never ended
+#   * a SETOF, RETURNS TABLE, OUT or record function refused or its rows shaped otherwise than Postgres' (a column
+#     named or typed otherwise, a field read from the wrong place); VARIADIC values not gathered into the array; DO in
+#     lua refused, run outside the sandbox or by a non-superuser
 #   * a non-superuser allowed to create one; pg_language and pg_proc without the language; plpgsql under other OIDs
 #     than Postgres 18.7's (13681, its handlers 13678-13680, its extension 13677)
 set -uo pipefail
@@ -112,6 +115,47 @@ ok "$(q "SELECT add_l(1, 1)")" "2" "the runtime answers after the loop"
 ok "$(qa "CREATE FUNCTION mine() RETURNS int LANGUAGE lua AS 'return 1'")" \
    "ERROR: permission denied for language lua" "a non-superuser may not create one"
 ok "$(qa "SELECT add_l(20, 22)")" "42" "a non-superuser calls one"
+
+# ── sets, records, VARIADIC and DO ──────────────────────────────────────────
+# Each answer is Postgres 18.7's for the same function in LANGUAGE sql.
+q "CREATE FUNCTION nums(n int) RETURNS SETOF int LANGUAGE lua AS \$\$ local t = {} for i = 1, n do t[i] = i * 10 end return t \$\$" >/dev/null
+ok "$(q "SELECT * FROM nums(3)")" "10 20 30" "SETOF int: a sequence's elements are its rows"
+ok "$(q "SELECT nums(2), 'x'")" "10|x 20|x" "a set in the select list, a row per element"
+ok "$(q "SELECT v, o FROM nums(2) WITH ORDINALITY AS t(v, o)")" "10|1 20|2" "WITH ORDINALITY over one"
+ok "$(q "SELECT g, n FROM generate_series(1, 2) g, LATERAL nums(g) n")" "1|10 2|10 2|20" "LATERAL: called per outer row"
+q "CREATE FUNCTION pairs_t(n int) RETURNS TABLE(k int, v text) LANGUAGE lua AS \$\$ local t = {} for i = 1, n do t[i] = {k = i, v = 'v' .. i} end return t \$\$" >/dev/null
+ok "$(q "SELECT * FROM pairs_t(2)")" "1|v1 2|v2" "RETURNS TABLE: a row's fields by their names"
+ok "$(q "SELECT pairs_t(2)")" "(1,v1) (2,v2)" "RETURNS TABLE in the select list: a record per row"
+ok "$(q "SELECT (pairs_t(2)).v")" "v1 v2" "a field of its rows"
+ok "$(q "SELECT pg_get_function_result('pairs_t'::regproc)")" "TABLE(k integer, v text)" "pg_get_function_result says TABLE"
+q "CREATE FUNCTION one_t() RETURNS TABLE(x int) LANGUAGE lua AS 'return {1, 2}'" >/dev/null
+ok "$(q "SELECT prorettype::regtype, proretset, string_agg(x::text, ',') FROM pg_proc, one_t() WHERE proname = 'one_t' GROUP BY 1, 2")" \
+   "integer|t|1,2" "RETURNS TABLE of one column: the result type is that column's, as prorettype"
+q "CREATE FUNCTION outs(a int, OUT s int, OUT d int) LANGUAGE lua AS 'return {a + 1, a * 2}'" >/dev/null
+ok "$(q "SELECT * FROM outs(5)")" "6|10" "OUT arguments: a sequence's values in their order"
+ok "$(q "SELECT outs(5), (outs(5)).d")" "(6,10)|10" "OUT arguments in the select list: a record and its field"
+q "CREATE FUNCTION recs() RETURNS SETOF record LANGUAGE lua AS \$\$ return {{1, 'a'}, {2, 'b'}} \$\$" >/dev/null
+ok "$(q "SELECT * FROM recs() AS r(i int, t text)")" "1|a 2|b" "SETOF record: the column definition list types it"
+ok "$(q "SELECT * FROM recs()")" 'ERROR: a column definition list is required for functions returning "record"' \
+   "SETOF record without a column definition list"
+q "CREATE TYPE pt AS (x int, y int)" >/dev/null
+q "CREATE FUNCTION pts() RETURNS SETOF pt LANGUAGE lua AS \$\$ return {{x = 1, y = 2}, {y = 4}, nil} \$\$" >/dev/null
+ok "$(q "SELECT coalesce(x, -1), y FROM pts()")" "1|2 -1|4" "SETOF a composite type: its fields by name, a missing one NULL"
+q "CREATE FUNCTION bad_set() RETURNS SETOF int LANGUAGE lua AS 'return 5'" >/dev/null
+ok "$(q "SELECT * FROM bad_set()")" "ERROR: a LANGUAGE lua function returning a set returns a table of its rows, not a number" \
+   "a set that is not a table"
+ok "$(q "SELECT * FROM nums(2) WHERE nums(1) = 10")" "ERROR: set-returning functions are not allowed in WHERE" \
+   "a set in WHERE refused, as Postgres"
+ok "$(q "SELECT * FROM add_l(40, 2)")" "42" "a scalar function in FROM: one row of its value"
+q "CREATE FUNCTION vsum(VARIADIC xs int[]) RETURNS int LANGUAGE lua AS \$\$ local s = 0 for _, x in ipairs(xs) do s = s + x end return s \$\$" >/dev/null
+ok "$(q "SELECT vsum(1, 2, 3), vsum(VARIADIC ARRAY[4, 5]), vsum(7)")" "6|9|7" "VARIADIC: spread values and an array alike"
+ok "$(q "SELECT vsum()")" "ERROR: function vsum() does not exist" "VARIADIC takes at least one value"
+q "CREATE FUNCTION vcat(sep text, VARIADIC xs text[]) RETURNS text LANGUAGE lua AS 'return table.concat(xs, sep)'" >/dev/null
+ok "$(q "SELECT vcat('-', 'a', 'b', 'c')")" "a-b-c" "VARIADIC after a plain argument"
+ok "$(q "DO LANGUAGE lua \$\$ local x = 1 + 1 \$\$")" "" "DO LANGUAGE lua runs a block"
+ok "$(q "DO LANGUAGE lua \$\$ error('boom') \$\$")" "ERROR: DO:1: boom" "an error in DO is Lua's words"
+ok "$(q "DO LANGUAGE lua 'x = 1'")" "ERROR: DO:1: Script attempted to create global variable 'x'" "DO in the same sandbox"
+ok "$(qa "DO LANGUAGE lua 'local x = 1'")" "ERROR: permission denied for language lua" "a non-superuser runs no DO in lua"
 
 # ── the catalog ─────────────────────────────────────────────────────────────
 ok "$(q "SELECT lanname, lanispl, lanpltrusted FROM pg_language WHERE lanname = 'lua'")" "lua|t|f" "pg_language has lua, untrusted"

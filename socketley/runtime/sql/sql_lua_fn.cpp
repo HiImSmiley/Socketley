@@ -271,6 +271,97 @@ bool json_text(lua_State* L, int idx, std::string& out, int depth, std::string& 
     }
 }
 
+// A Lua value as a SQL value of type `r`, its bytes in cx.out: nil NULL, a table json or an array, a string, number
+// or boolean through the type's input.
+bool to_datum(lua_State* L, int at, type_ref r, eval_context& cx, datum& out, bool& out_null, db_error& err)
+{
+    out_null = false;
+    out = datum{};
+    const int kind = lua_type(L, at);
+    std::string text, why;
+    if (r.oid == types::void_)
+        return true;
+    if (kind == LUA_TNIL)
+        return out_null = true, true;
+    if (r.oid == types::bool_ && kind == LUA_TBOOLEAN)
+        return out.b = lua_toboolean(L, at) != 0, true;
+    if (r.oid == types::float8 && kind == LUA_TNUMBER)
+        return out.f64 = lua_tonumber(L, at), true;
+    if (kind == LUA_TTABLE)
+    {
+        const type_info* ti = type_of(r.oid);
+        bool ok;
+        if (r.oid == types::json || r.oid == types::jsonb)
+            ok = json_text(L, at, text, 0, why);
+        else if (ti && ti->cat == category::array)
+            ok = array_text(L, at, text, 0, why);
+        else
+            ok = false, why = "a Lua table cannot be a value of type " + std::string(ti ? ti->name : "record");
+        ok = ok && from_text(r, text, *cx.out, out, err, cx.tz);
+        if (!ok && !why.empty())
+            err = db_error{"42804", why};
+        return ok;
+    }
+    if (kind == LUA_TSTRING || kind == LUA_TNUMBER || kind == LUA_TBOOLEAN)
+    {
+        if (kind == LUA_TNUMBER)
+            number_text(lua_tonumber(L, at), text);
+        else if (kind == LUA_TBOOLEAN)
+            text = lua_toboolean(L, at) ? "true" : "false";
+        else
+        {
+            size_t len = 0;
+            const char* p = lua_tolstring(L, at, &len);
+            text.assign(p, len);
+        }
+        return from_text(r, text, *cx.out, out, err, cx.tz);
+    }
+    err = db_error{"42804", std::string("a Lua ") + lua_typename(L, kind) + " is not a SQL value"};
+    return false;
+}
+
+// One row of `cols` values appended: one column's the value itself, more a table's fields in order (a sequence) or
+// by `names`, nil a row of NULLs.
+bool row_values(lua_State* L, int at, std::span<const std::string> names, std::span<const type_ref> cols,
+                eval_context& cx, std::vector<datum>& values, std::vector<bool>& nulls, db_error& err)
+{
+    bool null = false;
+    if (cols.size() == 1)
+    {
+        values.emplace_back();
+        const bool ok = to_datum(L, at, cols[0], cx, values.back(), null, err);
+        nulls.push_back(null);
+        return ok;
+    }
+    if (lua_isnil(L, at))
+    {
+        values.resize(values.size() + cols.size());
+        nulls.resize(nulls.size() + cols.size(), true);
+        return true;
+    }
+    if (!lua_istable(L, at))
+    {
+        err = db_error{"42804", std::string("a row of a LANGUAGE lua function is a table, not a ") +
+                                    lua_typename(L, lua_type(L, at))};
+        return false;
+    }
+    const bool by_place = lua_objlen(L, at) > 0 || names.size() != cols.size();
+    for (size_t c = 0; c < cols.size(); ++c)
+    {
+        if (by_place)
+            lua_rawgeti(L, at, static_cast<int>(c + 1));
+        else
+            lua_getfield(L, at, names[c].c_str());
+        values.emplace_back();
+        const bool ok = to_datum(L, lua_gettop(L), cols[c], cx, values.back(), null, err);
+        lua_pop(L, 1);
+        nulls.push_back(null);
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
 }   // namespace
 
 void sql_lua_fn::open()
@@ -317,8 +408,8 @@ bool sql_lua_fn::check(const function_desc& f, db_error& err)
     return compile(f, fn, err);
 }
 
-bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const datum> args, std::span<const bool> nulls,
-                      datum& out, bool& out_null, db_error& err)
+bool sql_lua_fn::push_call(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                           std::span<const bool> nulls, int& top, db_error& err)
 {
     auto it = m_fns.find(&f);
     if (it == m_fns.end())
@@ -329,7 +420,7 @@ bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const 
         it = m_fns.emplace(&f, std::move(fn)).first;
     }
     lua_State* L = m_box.state();
-    const int top = lua_gettop(L);
+    top = lua_gettop(L);
     it->second.push(L);
     for (size_t i = 0; i < args.size(); ++i)
     {
@@ -338,6 +429,12 @@ bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const 
         else
             push_value(L, i < cx.types.size() ? cx.types[i] : types::text, args[i], cx.tz, 0);
     }
+    return true;
+}
+
+bool sql_lua_fn::run(eval_context& cx, int nargs, int top, db_error& err)
+{
+    lua_State* L = m_box.state();
     // The statement's deadline where it has one, else the runtime's for a script's callback.
     uint32_t limit = lua_deadline::default_ms();
     if (cx.deadline_us && cx.now_us && *cx.now_us)
@@ -350,70 +447,109 @@ bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const 
     {
         lua_deadline::scope deadline(L, "a LANGUAGE lua function", limit, "sql");
         lua_sandbox::heap_scope heap(m_box);
-        rc = lua_pcall(L, static_cast<int>(args.size()), 1, 0);
+        rc = lua_pcall(L, nargs, 1, 0);
     }
-    if (rc != 0)
-    {
-        std::string msg = lua_sandbox::one_line(lua_tostring(L, -1));
-        lua_settop(L, top);
-        if (msg.find("not enough memory") != std::string::npos)
-            err = db_error{"53200", "out of memory", "a LANGUAGE lua function may allocate " +
-                                                         std::to_string(heap_max >> 20) + " MiB in one call"};
-        else if (msg.find("deadline") != std::string::npos && msg.find("exceeded the") != std::string::npos)
-            err = db_error{"57014", cx.deadline_us ? "canceling statement due to statement timeout" : msg};
-        else
-            err = db_error{"38000", msg};
+    if (rc == 0)
+        return true;
+    std::string msg = lua_sandbox::one_line(lua_tostring(L, -1));
+    lua_settop(L, top);
+    if (msg.find("not enough memory") != std::string::npos)
+        err = db_error{"53200", "out of memory", "a LANGUAGE lua function may allocate " +
+                                                     std::to_string(heap_max >> 20) + " MiB in one call"};
+    else if (msg.find("deadline") != std::string::npos && msg.find("exceeded the") != std::string::npos)
+        err = db_error{"57014", cx.deadline_us ? "canceling statement due to statement timeout" : msg};
+    else
+        err = db_error{"38000", msg};
+    return false;
+}
+
+bool sql_lua_fn::call(const function_desc& f, eval_context& cx, std::span<const datum> args, std::span<const bool> nulls,
+                      datum& out, bool& out_null, db_error& err)
+{
+    int top = 0;
+    if (!push_call(f, cx, args, nulls, top, err) || !run(cx, static_cast<int>(args.size()), top, err))
         return false;
-    }
-    const type_ref r = f.result;
-    out_null = false;
-    out = datum{};
+    lua_State* L = m_box.state();
     const int at = lua_gettop(L);
-    const int kind = lua_type(L, at);
-    std::string text, why;
-    bool ok = true;
-    if (r.oid == types::void_)
-        ;
-    else if (kind == LUA_TNIL)
-        out_null = true;
-    else if (r.oid == types::bool_ && kind == LUA_TBOOLEAN)
-        out.b = lua_toboolean(L, at) != 0;
-    else if (r.oid == types::float8 && kind == LUA_TNUMBER)
-        out.f64 = lua_tonumber(L, at);
-    else if (kind == LUA_TTABLE)
+    bool ok;
+    if (f.result.oid == types::record)
     {
-        const type_info* ti = type_of(r.oid);
-        if (r.oid == types::json || r.oid == types::jsonb)
-            ok = json_text(L, at, text, 0, why);
-        else if (ti && ti->cat == category::array)
-            ok = array_text(L, at, text, 0, why);
-        else
-            ok = false, why = "a Lua table cannot be a value of type " + std::string(ti ? ti->name : "record");
-        ok = ok && from_text(r, text, *cx.out, out, err, cx.tz);
-        if (!ok && !why.empty())
-            err = db_error{"42804", why};
-    }
-    else if (kind == LUA_TSTRING || kind == LUA_TNUMBER || kind == LUA_TBOOLEAN)
-    {
-        if (kind == LUA_TNUMBER)
-            number_text(lua_tonumber(L, at), text);
-        else if (kind == LUA_TBOOLEAN)
-            text = lua_toboolean(L, at) ? "true" : "false";
-        else
+        // Several OUT arguments: a record of them, from a table by their names or in their order.
+        std::vector<std::string> names;
+        std::vector<type_ref> cols;
+        for (const function_desc::arg& a : f.args)
+            if (a.mode == 'o' || a.mode == 'b' || a.mode == 't')
+                names.push_back(a.name), cols.push_back(a.type);
+        record_value v;
+        std::vector<datum> vals;
+        std::vector<bool> vnull;
+        out_null = lua_isnil(L, at);
+        ok = names.size() > 1 || (err = db_error{"0A000", "function " + f.name + " returns a record whose columns only a "
+                                                                                  "column definition list in FROM names"},
+                                  false);
+        ok = ok && (out_null || row_values(L, at, names, cols, cx, vals, vnull, err));
+        if (ok && !out_null)
         {
-            size_t len = 0;
-            const char* p = lua_tolstring(L, at, &len);
-            text.assign(p, len);
+            v.names = std::move(names);
+            v.types = std::move(cols);
+            v.values = std::move(vals);
+            v.nulls = std::move(vnull);
+            out = datum{};
+            out.s = record_write(v, *cx.out);
         }
-        ok = from_text(r, text, *cx.out, out, err, cx.tz);
     }
     else
-    {
-        ok = false;
-        err = db_error{"42804", std::string("a Lua ") + lua_typename(L, kind) + " is not a SQL value"};
-    }
+        ok = to_datum(L, at, f.result, cx, out, out_null, err);
     lua_settop(L, top);
     return ok;
+}
+
+bool sql_lua_fn::call_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                           std::span<const bool> nulls, std::span<const std::string> names, std::span<const type_ref> cols,
+                           std::vector<datum>& values, std::vector<bool>& out_nulls, db_error& err)
+{
+    int top = 0;
+    if (!push_call(f, cx, args, nulls, top, err) || !run(cx, static_cast<int>(args.size()), top, err))
+        return false;
+    lua_State* L = m_box.state();
+    const int at = lua_gettop(L);
+    bool ok = true;
+    if (!f.returns_set)
+        ok = row_values(L, at, names, cols, cx, values, out_nulls, err);
+    else if (lua_istable(L, at))
+    {
+        // A set is a sequence of its rows.
+        const size_t n = lua_objlen(L, at);
+        for (size_t i = 1; ok && i <= n; ++i)
+        {
+            lua_rawgeti(L, at, static_cast<int>(i));
+            ok = row_values(L, lua_gettop(L), names, cols, cx, values, out_nulls, err);
+            lua_pop(L, 1);
+        }
+    }
+    else if (!lua_isnil(L, at))
+        ok = false, err = db_error{"42804", std::string("a LANGUAGE lua function returning a set returns a table of its "
+                                                        "rows, not a ") + lua_typename(L, lua_type(L, at))};
+    lua_settop(L, top);
+    return ok;
+}
+
+bool sql_lua_fn::run_block(std::string_view code, eval_context& cx, db_error& err)
+{
+    open();
+    lua_State* L = m_box.state();
+    const int top = lua_gettop(L);
+    const std::string text = "return function(...) " + std::string(code) + "\nend";
+    if (luaL_loadbuffer(L, text.data(), text.size(), "=DO") != 0 || lua_pcall(L, 0, 1, 0) != 0)
+    {
+        err = db_error{"42601", lua_sandbox::one_line(lua_tostring(L, -1))};
+        lua_settop(L, top);
+        return false;
+    }
+    if (!run(cx, 0, top, err))
+        return false;
+    lua_settop(L, top);
+    return true;
 }
 
 }   // namespace socketley::sql

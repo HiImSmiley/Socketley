@@ -537,6 +537,11 @@ public:
     // A function CREATE FUNCTION made in a language the runtime runs (LANGUAGE lua): 0A000 where there is none.
     virtual bool call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
                               std::span<const bool> nulls, datum& out, bool& out_null, db_error& err);
+    // Its rows in FROM, as routine_runner::call_rows.
+    virtual bool call_routine_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                                   std::span<const bool> nulls, std::span<const std::string> names,
+                                   std::span<const type_ref> cols, std::vector<datum>& values,
+                                   std::vector<bool>& out_nulls, db_error& err);
 };
 
 // float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the

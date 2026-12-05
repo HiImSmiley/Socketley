@@ -22,9 +22,20 @@ public:
     bool check(const db::function_desc& f, db::db_error& err) override;
     bool call(const db::function_desc& f, db::eval_context& cx, std::span<const db::datum> args,
               std::span<const bool> nulls, db::datum& out, bool& out_null, db::db_error& err) override;
+    bool call_rows(const db::function_desc& f, db::eval_context& cx, std::span<const db::datum> args,
+                   std::span<const bool> nulls, std::span<const std::string> names,
+                   std::span<const db::type_ref> cols, std::vector<db::datum>& values, std::vector<bool>& out_nulls,
+                   db::db_error& err) override;
+    bool run_block(std::string_view code, db::eval_context& cx, db::db_error& err) override;
 
 private:
     void open();
+    // The function `f` and its arguments pushed above `top`; false with the compiler's error.
+    bool push_call(const db::function_desc& f, db::eval_context& cx, std::span<const db::datum> args,
+                   std::span<const bool> nulls, int& top, db::db_error& err);
+    // The function and its `nargs` arguments on the stack run under the deadline and the heap bound, its one result
+    // left above `top`; false with the stack back at `top`.
+    bool run(db::eval_context& cx, int nargs, int top, db::db_error& err);
     // The function `f`'s body as a Lua function, compiled on its first call; false with 42P13 and Lua's words.
     bool compile(const db::function_desc& f, sol::protected_function& out, db::db_error& err);
 

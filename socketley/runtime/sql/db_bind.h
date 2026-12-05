@@ -255,6 +255,7 @@ struct range_entry
     bool ordinality{false};
     bool record_columns{false};   // its names and types are a column definition list's, json_to_record's keys
     bool expand_row{false};       // function: its one value is a record whose fields are the columns
+    std::vector<std::string> routine_names;   // function: a CREATE FUNCTION one's columns by its own names
     bool lateral{false};
     bool in_from{true};                      // false for the target of UPDATE/DELETE when not also in FROM
     bool wants_row_id{false};                // relation: ctid is read, so its scan gives the row id

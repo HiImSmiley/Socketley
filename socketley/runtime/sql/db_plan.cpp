@@ -2323,7 +2323,9 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
         f->out = e.types;
         if (!call_domains(c, outer, *f))
             return false;
-        if (e.record_columns)
+        if (c.func && c.func->routine)
+            f->record_names = e.routine_names;
+        else if (e.record_columns)
             f->record_names.assign(e.names.begin(), e.names.end() - (e.ordinality ? 1 : 0));
         f->expand_row = e.expand_row;
         f->rows = default_rows;

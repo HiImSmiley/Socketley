@@ -26,7 +26,8 @@ const func_info* routine_info(const function_desc& f)
     static std::deque<kept> all;
     static std::unordered_map<oid, std::vector<const kept*>> by_id;
     const auto same = [&](const function_desc& d) {
-        if (d.body != f.body || d.result != f.result || d.strict != f.strict || d.volatility != f.volatility ||
+        if (d.body != f.body || d.result != f.result || d.returns_set != f.returns_set || d.strict != f.strict ||
+            d.volatility != f.volatility ||
             d.name != f.name || d.language != f.language || d.args.size() != f.args.size())
             return false;
         for (size_t i = 0; i < d.args.size(); ++i)
@@ -49,6 +50,19 @@ const func_info* routine_info(const function_desc& f)
     k.info.vol = f.volatility == 'i' ? volatility::immutable : f.volatility == 's' ? volatility::stable
                                                                                    : volatility::volatile_;
     k.info.routine = &k.desc;
+    k.info.set_returning = f.returns_set;
+    // Its OUT and RETURNS TABLE arguments are its columns, as FROM names them.
+    size_t outs = 0;
+    for (const function_desc::arg& a : k.desc.args)
+        outs += a.mode == 'o' || a.mode == 'b' || a.mode == 't';
+    for (const function_desc::arg& a : k.desc.args)
+        if (a.mode == 'o' || a.mode == 'b' || a.mode == 't')
+        {
+            if (outs > 1)
+                k.info.out_columns.emplace_back(a.name, a.type.oid);
+            else
+                k.info.out_name = a.name;
+        }
     v.push_back(&k);
     return &k.info;
 }

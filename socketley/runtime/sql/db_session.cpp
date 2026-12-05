@@ -1248,6 +1248,20 @@ bool db_session::call_routine(const function_desc& f, eval_context& cx, std::spa
     return r->call(f, cx, args, nulls, out, out_null, err);
 }
 
+bool db_session::call_routine_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                                   std::span<const bool> nulls, std::span<const std::string> names,
+                                   std::span<const type_ref> cols, std::vector<datum>& values,
+                                   std::vector<bool>& out_nulls, db_error& err)
+{
+    routine_runner* r = m_engine.options().routines;
+    if (!r || f.language != "lua")
+    {
+        err = db_error{"0A000", "function " + f.name + " in language " + f.language + " cannot be called here"};
+        return false;
+    }
+    return r->call_rows(f, cx, args, nulls, names, cols, values, out_nulls, err);
+}
+
 bool db_session::catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,
                               std::optional<std::string>& out, db_error& err)
 {
@@ -5751,6 +5765,30 @@ struct db_session::pl_run
 void db_session::run_do(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::do_statement&>(st);
+    if (s.language == "lua")
+    {
+        // An untrusted language: only a superuser runs a block in it, as Postgres' DO checks lanpltrusted.
+        routine_runner* lua = m_engine.options().routines;
+        if (!lua)
+            return done(db_error{"42704", "language \"lua\" does not exist"}, {});
+        auto cat = catalog_for_statement();
+        if (!who(*cat).superuser)
+            return done(db_error{"42501", "permission denied for language lua"}, {});
+        arena a;
+        eval_context cx{&a, &m_zone, m_xact_start, m_id};
+        cx.statement_ts = pg_now_us();
+        cx.host = this;
+        const std::function<uint64_t()> clock = mono_us;
+        if (uint64_t timeout = 0; duration_ms(setting("statement_timeout"), timeout) && timeout)
+        {
+            cx.deadline_us = mono_us() + timeout * 1000;
+            cx.now_us = &clock;
+        }
+        db_error e;
+        if (!lua->run_block(s.code, cx, e))
+            return done(e, {});
+        return done({}, "DO");
+    }
     if (!s.language.empty() && s.language != "plpgsql")
         return done(db_error{"0A000", "language \"" + s.language + "\" is not supported in DO"}, {});
     auto blk = std::make_shared<pl_block>();

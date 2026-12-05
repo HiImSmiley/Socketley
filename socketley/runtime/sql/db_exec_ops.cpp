@@ -3970,7 +3970,61 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         };
         const std::string_view f = n.func ? n.func->name : std::string_view();
         const bool strict_null = std::any_of(nulls.begin(), nulls.end(), [](bool b) { return b; });
-        if (n.func && !n.func->set_returning && n.func->fn && !f.ends_with("_populate_record"))
+        if (n.func && n.func->routine)
+        {
+            // A function CREATE FUNCTION made: the session runs it and hands its rows, a value per column each.
+            std::vector<datum> vals;
+            std::vector<bool> vnull;
+            if (!(strict_null && n.func->strict))
+            {
+                eval_context cx = e.cx;
+                cx.out = &keep;
+                std::vector<type_oid> tt;
+                for (const auto& a : n.args)
+                    tt.push_back(a.type.oid);
+                cx.types = tt;
+                std::vector<std::string> names = n.record_names;
+                if (names.empty() && n.func->out_columns.size() > 1)
+                    for (const auto& oc : n.func->out_columns)
+                        names.emplace_back(oc.first);
+                const std::unique_ptr<bool[]> an(new bool[nulls.size() + 1]);
+                for (size_t i = 0; i < nulls.size(); ++i)
+                    an[i] = nulls[i];
+                db_error fe;
+                if (!e.cx.host)
+                    fe = db_error{"0A000", "a function CREATE FUNCTION made needs a session to run"};
+                if (!e.cx.host || !e.cx.host->call_routine_rows(*n.func->routine, cx, args,
+                                                                std::span<const bool>(an.get(), nulls.size()), names,
+                                                                std::span<const type_ref>(n.out.data(), vcols), vals,
+                                                                vnull, fe))
+                {
+                    e.fail(fe);
+                    SQL_FAIL();
+                }
+            }
+            for (size_t at = 0; vcols && at + vcols <= vals.size(); at += vcols)
+            {
+                const uint16_t r = out.rows++;
+                for (size_t c = 0; c < vcols; ++c)
+                {
+                    out.cols[c].set_null(r, vnull[at + c]);
+                    if (!vnull[at + c])
+                        copy_value(out.cols[c].type, vals[at + c], out.values, out.cols[c].values[r]);
+                }
+                if (n.ordinality)
+                {
+                    out.cols[vcols].values[r].i64 = ++ordinal;
+                    out.cols[vcols].set_null(r, false);
+                }
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                    co_await checkpoint_awaiter{e};
+                }
+            }
+        }
+        else if (n.func && !n.func->set_returning && n.func->fn && !f.ends_with("_populate_record"))
         {
             // A scalar function in FROM is one row of its value, NULL for a strict one of a NULL.
             datum d{};

@@ -320,6 +320,14 @@ public:
     // One call, the arguments of the function's input types (cx.types), the result of its result type in cx.out.
     virtual bool call(const function_desc& f, eval_context& cx, std::span<const datum> args,
                       std::span<const bool> nulls, datum& out, bool& out_null, db_error& err) = 0;
+    // A call in FROM: a set's rows, else its one row, each `cols` values (a table's fields by `names` where it names
+    // them) flat in `values` and `out_nulls`, their bytes in cx.out.
+    virtual bool call_rows(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                           std::span<const bool> nulls, std::span<const std::string> names,
+                           std::span<const type_ref> cols, std::vector<datum>& values, std::vector<bool>& out_nulls,
+                           db_error& err) = 0;
+    // DO's block, compiled for this one run.
+    virtual bool run_block(std::string_view code, eval_context& cx, db_error& err) = 0;
 };
 // pg_language's row of plpgsql as Postgres 18 numbers it (its extension 13677, its handlers 13678-13680).
 inline constexpr oid plpgsql_language_oid = 13681;

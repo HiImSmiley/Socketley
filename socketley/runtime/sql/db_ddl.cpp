@@ -3488,7 +3488,13 @@ bool ddl::create_function(const ast::create_function_statement& s)
     }
     else if (s.returns_table)
     {
-        d.result = {types::record, -1};
+        // One column is the result type itself, as prorettype has it; more are a record.
+        size_t n = 0;
+        for (const function_desc::arg& a : d.args)
+            if (a.mode == 't')
+                ++n, d.result = a.type;
+        if (n != 1)
+            d.result = {types::record, -1};
         d.returns_set = true;
     }
     else if (s.procedure)
@@ -3528,13 +3534,13 @@ bool ddl::create_function(const ast::create_function_statement& s)
             return fail("42P13", "no function body specified", s.loc);
         if (d.result.oid == trigger_type_oid)
             return fail("0A000", "a LANGUAGE lua function cannot be a trigger's", s.loc);
-        if (d.returns_set || d.result.oid == types::record || s.procedure)
-            return fail("0A000", std::string("a LANGUAGE lua ") + (s.procedure ? "procedure" : "function returning a set or a "
-                                 "record") + " is not supported", s.loc);
+        if (s.procedure)
+            return fail("0A000", "a LANGUAGE lua procedure is not supported", s.loc);
         for (const function_desc::arg& a : d.args)
-            if (a.mode == 'v' || (type_of(a.type.oid) && type_of(a.type.oid)->cat == category::pseudo))
-                return fail("0A000", "a LANGUAGE lua function takes no VARIADIC or polymorphic arguments", s.loc);
-        if (type_of(d.result.oid) && type_of(d.result.oid)->cat == category::pseudo && d.result.oid != void_type_oid)
+            if (type_of(a.type.oid) && type_of(a.type.oid)->cat == category::pseudo)
+                return fail("0A000", "a LANGUAGE lua function takes no polymorphic arguments", s.loc);
+        if (type_of(d.result.oid) && type_of(d.result.oid)->cat == category::pseudo && d.result.oid != void_type_oid &&
+            d.result.oid != types::record)
             return fail("0A000", "a LANGUAGE lua function cannot return a polymorphic type", s.loc);
         db_error e;
         if (m_cx.routines && !m_cx.routines->check(d, e))

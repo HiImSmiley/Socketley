@@ -424,6 +424,11 @@ struct from_binder
             }
             else if (record)
                 return b.fail("42601", "a column definition list is required for functions returning \"record\"", f.loc);
+            // A Lua function's table names its fields by these, before an alias renames them.
+            if (fn.funcs.size() == 1 && e.functions[0]->k == bound::kind::call &&
+                static_cast<const bound::call&>(*e.functions[0]).func &&
+                static_cast<const bound::call&>(*e.functions[0]).func->routine)
+                e.routine_names = e.names;
             if (fn.ordinality)
             {
                 e.names.push_back("ordinality");
