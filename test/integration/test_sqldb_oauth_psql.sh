@@ -33,7 +33,7 @@ ver=$("$PSQL" --version | sed -E 's/.* ([0-9]+).*/\1/')
 # libpq loads libpq-oauth-NN.so by name, so the library path finds it as it finds libpq itself.
 oauth_lib() {
     local d
-    for d in ${LD_LIBRARY_PATH//:/ } /usr/lib/*/ /usr/lib/ /usr/local/lib/; do
+    for d in ${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH//:/ }} /usr/lib/*/ /usr/lib/ /usr/local/lib/; do
         compgen -G "$d/libpq-oauth*.so*" >/dev/null && return 0
     done
     return 1
