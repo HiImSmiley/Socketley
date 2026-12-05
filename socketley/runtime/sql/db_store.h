@@ -96,6 +96,10 @@ struct loaded_tree
     uint64_t load{0};   // the store's number of the load, not in the log
 };
 
+// The first byte of a cell of a commit's delta tree: the key's row follows, or it is deleted.
+inline constexpr char spill_deleted = 0;
+inline constexpr char spill_row = 1;
+
 // A commit as the transaction layer hands it over: its changes in any order, and what it allocated.
 struct commit
 {
@@ -103,6 +107,9 @@ struct commit
     std::vector<change> changes;
     // Trees loaded whole, the changes of the same tree applied over them.
     std::vector<loaded_tree> loaded;
+    // Parts of the write set a large transaction moved to pages (db_txn.h): trees of their own whose cells are a
+    // change each (spill_row or spill_deleted, then the row), applied in order before `changes`, which win over them.
+    std::vector<loaded_tree> deltas;
     // Trees made or dropped by DDL in this commit (their pages come and go with the commit).
     std::vector<tree_id> created, dropped;
     // Its catalog rows are ANALYZE's figures alone, which bind no statement otherwise (not in the log).

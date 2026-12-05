@@ -58,6 +58,47 @@ struct txn_options
 
 class txn;
 
+// What a layer's write set of one tree moved to pages once the open write sets outgrew --max-tx-bytes / 8: runs, each
+// a tree of its own whose cells are spill_row or spill_deleted and the row, oldest first; and their keys in memory, in
+// directories merged as a binary counter merges (at most log2 of them), each key with the run of its newest cell, what
+// it is, and the row lock taken out of the lock table with it.
+struct spilled_tree
+{
+    enum kind : uint8_t { lock_only = 0, row = 1, deleted = 2 };
+    struct dir
+    {
+        std::string keys;             // packed, in key order
+        std::vector<uint32_t> ends;   // where each key ends in `keys`
+        std::vector<uint32_t> run;    // the run holding its cell
+        std::vector<uint8_t> flags;   // its kind, and the lock's row_mode + 1 shifted by 2 (0: the lock is in the table)
+        size_t size() const { return ends.size(); }
+        std::string_view key(size_t i) const
+        {
+            const size_t b = i ? ends[i - 1] : 0;
+            return std::string_view(keys).substr(b, ends[i] - b);
+        }
+        void push(std::string_view k, uint32_t r, uint8_t f)
+        {
+            keys += k;
+            ends.push_back(static_cast<uint32_t>(keys.size()));
+            run.push_back(r);
+            flags.push_back(f);
+        }
+        size_t lower_bound(std::string_view k) const;
+        // The key's index, or size() for none.
+        size_t find(std::string_view k) const;
+    };
+    tree_id tree{0};
+    std::vector<std::shared_ptr<bulk_load>> runs;
+    std::vector<dir> dirs;   // oldest first; a newer one's entry of a key wins
+    // The newest entry of `k` that is a cell (not a lock alone): its directory and index.
+    bool find(std::string_view k, size_t& d, size_t& i) const;
+    // A directory for runs added last, merged with the older ones while they are no more than twice its size.
+    void add(dir d);
+    uint64_t bytes() const;
+    static uint8_t kind_of(uint8_t f) { return f & 3; }
+};
+
 class txn_manager
 {
 public:
@@ -106,6 +147,11 @@ private:
     uint64_t m_ended{0};
     std::map<uint64_t, txn*> m_live;
     std::unordered_set<tree_id> m_gone;   // trees a commit handed to the store has dropped; tree numbers are never reused
+    // The transactions holding spilled runs, and the runs of commits on their way, whose row locks the lock table asks
+    // for (lock_manager::set_spilled) until those commits are published.
+    std::set<txn*> m_spilling;
+    std::map<uint64_t, std::vector<std::shared_ptr<spilled_tree>>> m_spill_held;
+    bool spilled_lock(tree_id t, std::string_view key, uint64_t& owner, uint8_t& mode, uint32_t& level);
     uint64_t m_open_bytes{0};             // the memory of every open transaction's write set together
     bool m_capture{false};
 };
@@ -127,6 +173,18 @@ private:
     std::map<std::string, std::optional<std::string>> m_own;
     std::map<std::string, std::optional<std::string>>::const_iterator m_fwd;
     std::map<std::string, std::optional<std::string>>::const_reverse_iterator m_rev;
+    // The transaction's spilled runs of the tree, oldest first: the newest run's cell of a key wins, and m_own over all.
+    struct run_source
+    {
+        std::shared_ptr<bulk_load> run;
+        std::unique_ptr<cursor> cur;
+        std::string key, cell;
+        bool have{false}, end{false};
+    };
+    std::vector<run_source> m_runs;
+    cursor* m_waiting{nullptr};
+    std::string m_run_key, m_run_row;
+    void pass_run_key(std::string_view k);
     std::unique_ptr<cursor> m_store;
     // Set once the transaction lets the snapshot go: its pages may be freed and used again, so none is read after.
     std::shared_ptr<const bool> m_gone;
@@ -338,7 +396,26 @@ private:
         };
         std::vector<pending> deferred;
         size_t captured_from{0};   // the captured changes made before this layer began
+        // Each tree's part of this layer moved to pages; `rows` is newer than all of it.
+        std::map<tree_id, std::shared_ptr<spilled_tree>> spilled;
     };
+    // What the write set holds in memory for a key besides its bytes: its entry, and the row lock taken with it
+    // (measured: a COPY of 6M rows of 42 bytes held 500 bytes a row until its commit).
+    static constexpr uint64_t entry_cost = 448;
+    // The newest own version of a key: in memory (`mem`), or in a spilled run (`run`), or a deletion.
+    struct own_ref
+    {
+        const std::optional<std::string>* mem{nullptr};
+        const std::shared_ptr<bulk_load>* run{nullptr};
+        bool deleted{false};
+    };
+    bool own_at(tree_id t, std::string_view key, own_ref& out) const;
+    // The row of `key` a spilled run holds: step::row with it, or end for a deletion.
+    void read_run(std::shared_ptr<bulk_load> run, std::string key, std::function<void(step, std::string)> done);
+    // The write set's large trees moved to pages; false when nothing could move (a mirror, an archived database).
+    bool spill();
+    bool m_spilled{false};
+    uint64_t spill_at() const { return std::max<uint64_t>(uint64_t{1} << 20, m_mgr.m_opt.max_tx_bytes / 8); }
     std::optional<bool> m_all_deferred;              // SET CONSTRAINTS ALL
     std::map<std::string, bool, std::less<>> m_named_deferred;
     // The checks one after the other; done gets the first error, or none after the last (not called once the txn is gone).

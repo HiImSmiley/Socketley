@@ -1,0 +1,149 @@
+#!/bin/bash
+# suite: isolated -- its own daemon, socket and port window, so it runs beside the others
+# A write set past --max-tx-bytes / 8 moves to pages (sqldb_P61 8.4, P2): a transaction larger than --max-tx-bytes
+# commits instead of ending with 54000, reads its own spilled rows by key, by scan and by index, keeps its savepoints,
+# holds its row locks against another session, and its commit survives kill -9.  The values are Postgres 18.7's for
+# the same statements.
+#
+# ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
+#
+#   * a write set refused with 54000 past --max-tx-bytes, or kept whole in memory (the worker's peak RSS)
+#   * a spilled row its own transaction no longer sees, or sees in its older version (a1, a2, a4: a second UPDATE
+#     over rows the first one spilled)
+#   * an index scan over spilled index entries that misses or repeats rows (a3)
+#   * ROLLBACK TO a savepoint that keeps the spilled rows after it, RELEASE that loses them (a5, a6, a7)
+#   * a unique check or a duplicate key that passes over a spilled entry (the two 23505)
+#   * a commit that applies the runs in the wrong order, or the in-memory changes before them (a8, a9, a10)
+#   * a spilled run's pages that recovery does not read, or hands out again (the values after kill -9)
+#   * a row lock that went to disk with its row and that another session then takes (55P03 under lock_timeout)
+#   * a ROLLBACK of a spilled transaction that leaves any of its rows
+set -uo pipefail
+
+BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
+BIN=$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")
+HERE=$(cd "$(dirname "$0")" && pwd)
+. "$HERE/lib_ports.sh"
+. "$HERE/lib_daemon.sh"
+. "$HERE/lib_sql.sh"
+
+[ -n "$(psql_bin)" ] || { echo "  SKIP: psql is required"; exit 0; }
+
+daemon_isolate sqldb_spill
+T="$SOCKETLEY_TMPD"
+P=$((SL_PORT_BASE + 1979))
+
+PASS=0; FAIL=0; TOTAL=0
+ok()  { TOTAL=$((TOTAL+1))
+        if [ "$1" = "$2" ]; then PASS=$((PASS+1)); echo "  PASS: $3"
+        else FAIL=$((FAIL+1)); echo "  FAIL [$3]: got '$1', want '$2'"; fi; }
+trap 'daemon_stop' EXIT
+
+echo "=== Integration: write sets past --max-tx-bytes moved to pages ==="
+sql_users "$T/users" app app-pw --admin || { echo "  FAIL: no users line written"; exit 1; }
+chmod 600 "$T/users"
+daemon_start "$BIN"
+"$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" --fsync always --cache 32M --max-tx-bytes 96M -s \
+    >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
+sql_ready "$P" || { echo "  FAIL: the runtime does not answer"; exit 1; }
+# Each statement's answer, and its errors, in order; a script goes on past an error as a client's would.
+run() { PGPASSWORD=app-pw PGCONNECT_TIMEOUT=5 timeout 300 "$(psql_bin)" -XAtq \
+        "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" -f - 2>&1; }
+q() { PGPASSWORD=app-pw PGCONNECT_TIMEOUT=5 timeout 300 "$(psql_bin)" -XAtq \
+        "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" -c "$1" 2>&1; }
+wpid() { "$BIN" stats db 2>/dev/null | sed -n 's/^pid://p'; }
+line() { echo "$1" | grep "^$2|" | head -1; }
+
+# 400k rows into a table that is not empty: the INSERT's write set (~220 MB) spills itself.
+out=$(run <<'SQL'
+CREATE TABLE t (id int PRIMARY KEY, v int, u int UNIQUE, s text);
+CREATE INDEX t_v ON t (v);
+INSERT INTO t VALUES (0, 0, 0, '');
+INSERT INTO t SELECT g, g, g, repeat('x', 100) FROM generate_series(1, 400000) g;
+SELECT 's1', count(*), sum(v) FROM t;
+SQL
+)
+ok "$(line "$out" s1)" "s1|400001|80000200000" "an INSERT of 400k rows past --max-tx-bytes 96M commits every row"
+
+out=$(run <<'SQL'
+BEGIN;
+UPDATE t SET v = v + 1;
+UPDATE t SET v = v * 2, u = -u WHERE id % 2 = 0;
+SELECT 'a1', count(*), sum(v), sum(u) FROM t;
+SELECT 'a2', v, u FROM t WHERE id = 123456;
+SELECT 'a3', count(*), sum(v) FROM t WHERE v BETWEEN 1000 AND 3000;
+SELECT 'a4', id, v FROM t WHERE id > 399990 ORDER BY id DESC LIMIT 3;
+SAVEPOINT a;
+DELETE FROM t WHERE id > 150000;
+SELECT 'a5', count(*) FROM t;
+ROLLBACK TO a;
+SELECT 'a6', count(*), sum(v) FROM t;
+SAVEPOINT b;
+DELETE FROM t WHERE id BETWEEN 1000 AND 1999;
+RELEASE b;
+SAVEPOINT c;
+INSERT INTO t VALUES (2000000, 0, -2002, 'dup');
+ROLLBACK TO c;
+SAVEPOINT d;
+INSERT INTO t VALUES (2, 0, 7, 'dup');
+ROLLBACK TO d;
+INSERT INTO t VALUES (1500, 7, 9999999, 'back');
+SELECT 'a7', count(*), sum(v), sum(u) FROM t;
+COMMIT;
+SQL
+)
+echo "$out" | grep -q 'max-tx-bytes' && echo "    $(echo "$out" | grep -m1 'max-tx-bytes')"
+ok "$(line "$out" a1)" "a1|400001|120001000002|-200000" "two UPDATEs of every row, the second over the first one's spilled rows"
+ok "$(line "$out" a2)" "a2|246914|-123456" "a spilled row read by its key"
+ok "$(line "$out" a3)" "a3|1501|3002000" "an index scan over spilled index entries"
+ok "$(echo "$out" | grep '^a4|' | tr '\n' ' ')" "a4|400000|800002 a4|399999|400000 a4|399998|799998 " \
+   "a descending scan over spilled rows"
+ok "$(line "$out" a5)" "a5|150001" "a DELETE in a savepoint over spilled rows"
+ok "$(line "$out" a6)" "a6|400001|120001000002" "ROLLBACK TO the savepoint brings the spilled rows back"
+ok "$(echo "$out" | grep -c 'duplicate key value violates unique constraint')" 2 \
+   "a duplicate of a spilled index entry and of a spilled row is refused"
+ok "$(line "$out" a7)" "a7|399002|119998749509|9799499" "RELEASE keeps the savepoint's deletions; a deleted key inserted again"
+
+check() { q "SELECT 'a8', count(*), sum(v), sum(u), sum(length(s)) FROM t; SELECT 'a9', count(*), sum(v) FROM t WHERE v BETWEEN 1000 AND 3000; SELECT 'a10', count(*) FROM t WHERE u < 0" | tr '\n' ' '; }
+want="a8|399002|119998749509|9799499|39900004 a9|751|1626500 a10|199500 "
+ok "$(check)" "$want" "the commit holds every change once, the index with it"
+W=$(wpid)
+hwm=$(( $(awk '/^VmHWM/{print $2}' "/proc/$W/status" 2>/dev/null || echo 0) / 1024 ))
+echo "    the worker's peak RSS: ${hwm} MB (a write set of ~220 MB, --cache 32M)"
+ok "$([ "$hwm" -gt 0 ] && [ "$hwm" -lt 400 ] && echo bounded || echo "${hwm} MB")" bounded \
+   "the write sets went to pages: the worker's peak stays under 400 MB, a third of the write set held in memory"
+
+# Killed right after the commit, before a checkpoint: recovery applies the spilled runs from their pages.
+kill -9 "$W"; sleep 0.3
+"$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
+sql_ready "$P" || { echo "  FAIL: the runtime does not answer after kill -9"; exit 1; }
+ok "$(check)" "$want" "after kill -9 the spilled commit is there whole"
+
+# A ROLLBACK of a spilled transaction leaves nothing.
+run <<'SQL' >/dev/null
+BEGIN;
+UPDATE t SET v = 0, s = 'gone';
+ROLLBACK;
+SQL
+ok "$(check)" "$want" "a ROLLBACK of a spilled UPDATE leaves every row as it was"
+
+# The row locks went to disk with the rows: another session waits for them, not for the others.
+( run <<SQL > "$T/a.out"
+BEGIN;
+UPDATE t SET v = v + 1 WHERE id <= 300000;
+\! touch $T/a_ready
+SELECT pg_sleep(4);
+COMMIT;
+SQL
+) &
+A=$!
+for i in $(seq 1 300); do [ -e "$T/a_ready" ] && break; sleep 0.1; done
+ok "$(q "SET lock_timeout = '300ms'; UPDATE t SET v = 0 WHERE id = 7" | grep -c 'lock timeout')" 1 \
+   "a row the spilled transaction updated stays locked to another session (55P03)"
+ok "$(q "SET lock_timeout = '300ms'; UPDATE t SET v = v WHERE id = 350000")" "" "a row it did not touch is not"
+ok "$(q "SELECT v FROM t WHERE id = 7")" 8 "a reader sees the committed row meanwhile"
+wait "$A"
+ok "$(q "UPDATE t SET v = v + 100 WHERE id = 7 RETURNING v")" 109 "once it committed the row is free, its change there"
+ok "$(q "SELECT count(*), sum(v) FROM t")" "399002|119999048611" "the spilled commit's change and the waiting one's both there"
+echo ""
+echo "Results: $PASS/$TOTAL passed"
+[ "$FAIL" -eq 0 ]

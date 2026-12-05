@@ -53,7 +53,124 @@ bool isolation_of(std::string_view name, isolation& out, db_error& err)
 
 // ── manager ─────────────────────────────────────────────────────────────────
 
-txn_manager::txn_manager(store& s, lock_manager& l, options o) : m_store(s), m_locks(l), m_opt(std::move(o)) {}
+txn_manager::txn_manager(store& s, lock_manager& l, options o) : m_store(s), m_locks(l), m_opt(std::move(o))
+{
+    m_locks.set_spilled([this](uint32_t t, std::string_view key, uint64_t& owner, uint8_t& mode, uint32_t& level) {
+        return spilled_lock(t, key, owner, mode, level);
+    });
+}
+
+bool txn_manager::spilled_lock(tree_id t, std::string_view key, uint64_t& owner, uint8_t& mode, uint32_t& level)
+{
+    // The lock goes back into the table: the directory no longer answers for it.
+    const auto take = [&](spilled_tree& st) {
+        for (auto& d : st.dirs)
+            if (const size_t i = d.find(key); i < d.size() && (d.flags[i] >> 2) != 0)
+            {
+                mode = static_cast<uint8_t>((d.flags[i] >> 2) - 1);
+                d.flags[i] &= 3;
+                return true;
+            }
+        return false;
+    };
+    for (txn* x : m_spilling)
+        for (size_t l = 0; l < x->m_layers.size(); ++l)
+            if (const auto sp = x->m_layers[l].spilled.find(t); sp != x->m_layers[l].spilled.end() && take(*sp->second))
+            {
+                owner = x->m_session;
+                level = static_cast<uint32_t>(l);
+                return true;
+            }
+    for (auto& [session, trees] : m_spill_held)
+        for (const auto& st : trees)
+            if (st->tree == t && take(*st))
+            {
+                owner = session;
+                level = 0;
+                return true;
+            }
+    return false;
+}
+
+size_t spilled_tree::dir::lower_bound(std::string_view k) const
+{
+    size_t lo = 0, hi = size();
+    while (lo < hi)
+    {
+        const size_t mid = (lo + hi) / 2;
+        if (key(mid) < k)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+size_t spilled_tree::dir::find(std::string_view k) const
+{
+    if (!size() || k < key(0) || k > key(size() - 1))
+        return size();
+    const size_t i = lower_bound(k);
+    return i < size() && key(i) == k ? i : size();
+}
+
+bool spilled_tree::find(std::string_view k, size_t& d, size_t& i) const
+{
+    for (d = dirs.size(); d-- > 0;)
+        if (i = dirs[d].find(k); i < dirs[d].size() && kind_of(dirs[d].flags[i]) != lock_only)
+            return true;
+    return false;
+}
+
+void spilled_tree::add(dir n)
+{
+    dirs.push_back(std::move(n));
+    while (dirs.size() >= 2 && dirs[dirs.size() - 2].size() <= 2 * dirs.back().size())
+    {
+        const dir& a = dirs[dirs.size() - 2];
+        const dir& b = dirs.back();
+        dir m;
+        m.keys.reserve(a.keys.size() + b.keys.size());
+        m.ends.reserve(a.size() + b.size());
+        m.run.reserve(a.size() + b.size());
+        m.flags.reserve(a.size() + b.size());
+        size_t x = 0, y = 0;
+        while (x < a.size() || y < b.size())
+        {
+            const int c = x == a.size() ? 1 : y == b.size() ? -1 : a.key(x).compare(b.key(y));
+            if (c < 0)
+            {
+                m.push(a.key(x), a.run[x], a.flags[x]);
+                ++x;
+            }
+            else if (c > 0)
+            {
+                m.push(b.key(y), b.run[y], b.flags[y]);
+                ++y;
+            }
+            else
+            {
+                // The newer cell wins; a lock either one took out stays, the stronger mode.
+                const bool newer = kind_of(b.flags[y]) != lock_only;
+                const uint8_t f = static_cast<uint8_t>((newer ? kind_of(b.flags[y]) : kind_of(a.flags[x])) |
+                                                       (std::max(a.flags[x] >> 2, b.flags[y] >> 2) << 2));
+                m.push(b.key(y), newer ? b.run[y] : a.run[x], f);
+                ++x;
+                ++y;
+            }
+        }
+        dirs.pop_back();
+        dirs.back() = std::move(m);
+    }
+}
+
+uint64_t spilled_tree::bytes() const
+{
+    uint64_t b = 128 * runs.size();
+    for (const dir& d : dirs)
+        b += d.keys.size() + d.size() * 9;
+    return b;
+}
 
 std::shared_ptr<txn> txn_manager::begin(uint64_t session, const txn_options& o)
 {
@@ -134,7 +251,45 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
                 m_have = true;
             }
         }
-        const bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
+        // The spilled runs' heads, and the newest run's first key in the scan's direction.
+        run_source* best = nullptr;
+        for (run_source& r : m_runs)
+        {
+            if (!r.have && !r.end)
+            {
+                std::string_view k;
+                row_view v;
+                const step st = r.cur->next(k, v);
+                if (st == step::wait)
+                {
+                    m_waiting = r.cur.get();
+                    return st;
+                }
+                if (st == step::error)
+                    return st;
+                if (st == step::end || v.bytes.empty())
+                    r.end = true;
+                else
+                {
+                    r.key.assign(k);
+                    r.cell.assign(v.bytes);
+                    r.have = true;
+                }
+            }
+            if (r.have && (!best || (m_reverse ? r.key >= best->key : r.key <= best->key)))
+                best = &r;
+        }
+        m_waiting = nullptr;
+        bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
+        const auto* entry = own ? (m_reverse ? &*m_rev : &*m_fwd) : nullptr;
+        // A run's key the in-memory changes hold as well is older than them.
+        if (best && entry && entry->first == best->key)
+        {
+            pass_run_key(entry->first);
+            continue;
+        }
+        const bool from_run = best && (!entry || (m_reverse ? best->key > entry->first : best->key < entry->first));
+        own = own || from_run;
         if (!own && !m_have)
             return step::end;
         if (!own)
@@ -144,23 +299,34 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
             row = m_row;
             return step::row;
         }
-        // Read only while an own change is left: the end iterator is no entry, and crend() runs off the tree.
-        const auto& entry = m_reverse ? *m_rev : *m_fwd;
+        const std::string_view okey = from_run ? std::string_view(best->key) : std::string_view(entry->first);
         // Which comes first in the scan's direction: our own change, or the store's row.
-        const bool own_first = !m_have || (m_reverse ? entry.first > m_key : entry.first < m_key);
-        const bool same = m_have && entry.first == m_key;
+        const bool own_first = !m_have || (m_reverse ? okey > m_key : okey < m_key);
+        const bool same = m_have && okey == m_key;
         if (own_first || same)
         {
             if (same)
                 m_have = false;
+            if (from_run)
+            {
+                const bool deleted = best->cell[0] == spill_deleted;
+                m_run_key = best->key;
+                m_run_row.assign(best->cell, 1);
+                pass_run_key(m_run_key);
+                if (deleted)
+                    continue;
+                key = m_run_key;
+                row = m_run_row;
+                return step::row;
+            }
             if (m_reverse)
                 ++m_rev;
             else
                 ++m_fwd;
-            if (!entry.second)
+            if (!entry->second)
                 continue;
-            key = entry.first;
-            row = *entry.second;
+            key = entry->first;
+            row = *entry->second;
             return step::row;
         }
         m_have = false;
@@ -170,8 +336,17 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
     }
 }
 
+void txn_cursor::pass_run_key(std::string_view k)
+{
+    for (run_source& r : m_runs)
+        if (r.have && r.key == k)
+            r.have = false;
+}
+
 void txn_cursor::when_ready(std::function<void()> ready)
 {
+    if (m_waiting)
+        return m_waiting->when_ready(std::move(ready));
     if (m_load && !m_store)
     {
         auto p = m_txn.lock();
@@ -209,6 +384,7 @@ txn::~txn()
         rollback();
     set_bytes(0);
     m_mgr.m_live.erase(m_id);
+    m_mgr.m_spilling.erase(this);
 }
 
 db_error txn::fail(std::string sqlstate, std::string message)
@@ -230,6 +406,7 @@ void txn::abort_level()
     set_bytes(m_bytes - top.bytes);
     m_captured.resize(std::min(m_captured.size(), top.captured_from));
     top.rows.clear();
+    top.spilled.clear();
     top.created.clear();
     top.dropped.clear();
     top.bytes = 0;
@@ -315,16 +492,65 @@ void txn::statement_end()
 
 const std::optional<std::string>* txn::own(tree_id t, std::string_view key) const
 {
+    if (!m_spilled)
+    {
+        for (auto l = m_layers.rbegin(); l != m_layers.rend(); ++l)
+        {
+            const auto tr = l->rows.find(t);
+            if (tr == l->rows.end())
+                continue;
+            const auto k = tr->second.find(key);
+            if (k != tr->second.end())
+                return &k->second;
+        }
+        return nullptr;
+    }
+    own_ref r;
+    if (!own_at(t, key, r))
+        return nullptr;
+    if (r.mem)
+        return r.mem;
+    // A spilled row's bytes are on a page: this says only that it stands (get() and lock_row() read it).
+    static const std::optional<std::string> gone, stands{std::string()};
+    return r.deleted ? &gone : &stands;
+}
+
+bool txn::own_at(tree_id t, std::string_view key, own_ref& out) const
+{
     for (auto l = m_layers.rbegin(); l != m_layers.rend(); ++l)
     {
-        const auto tr = l->rows.find(t);
-        if (tr == l->rows.end())
-            continue;
-        const auto k = tr->second.find(key);
-        if (k != tr->second.end())
-            return &k->second;
+        if (const auto tr = l->rows.find(t); tr != l->rows.end())
+            if (const auto k = tr->second.find(key); k != tr->second.end())
+            {
+                out.mem = &k->second;
+                out.deleted = !k->second;
+                return true;
+            }
+        if (const auto sp = l->spilled.find(t); sp != l->spilled.end())
+            if (size_t d = 0, x = 0; sp->second->find(key, d, x))
+            {
+                const auto& dir = sp->second->dirs[d];
+                out.run = &sp->second->runs[dir.run[x]];
+                out.deleted = spilled_tree::kind_of(dir.flags[x]) == spilled_tree::deleted;
+                return true;
+            }
     }
-    return nullptr;
+    return false;
+}
+
+void txn::read_run(std::shared_ptr<bulk_load> run, std::string key, std::function<void(step, std::string)> done)
+{
+    row_view rv;
+    std::weak_ptr<txn> self = weak_from_this();
+    const step st = m_mgr.m_store.get_at(run->root(), key, rv, [self, run, key, done]() mutable {
+        if (auto p = self.lock())
+            p->read_run(std::move(run), std::move(key), std::move(done));
+    });
+    if (st == step::wait)
+        return;
+    if (st == step::row && !rv.bytes.empty() && rv.bytes[0] == spill_row)
+        return done(step::row, std::string(rv.bytes.substr(1)));
+    done(st == step::error ? step::error : step::end, std::string());
 }
 
 bool txn::created_here(tree_id t) const
@@ -340,7 +566,7 @@ bool txn::changed(tree_id t) const
     if (m_loads.count(t))
         return true;
     for (const layer& l : m_layers)
-        if (l.rows.count(t))
+        if (l.rows.count(t) || l.spilled.count(t))
             return true;
     return created_here(t);
 }
@@ -374,11 +600,22 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
         row = ***before;
         return step::row;
     }
-    if (const auto* o = before ? nullptr : own(t, key))
+    if (own_ref o; !before && own_at(t, key, o))
     {
-        if (!*o)
+        if (o.deleted)
             return step::end;
-        row = **o;
+        if (o.mem)
+        {
+            row = **o.mem;
+            return step::row;
+        }
+        row_view rv;
+        const step st = m_mgr.m_store.get_at((*o.run)->root(), key, rv, std::move(ready));
+        if (st != step::row)
+            return st;
+        if (rv.bytes.empty() || rv.bytes[0] != spill_row)
+            return step::end;
+        row.assign(rv.bytes.substr(1));
         return step::row;
     }
     // A loaded tree's base is its load, as the table was empty under this transaction's lock.
@@ -423,6 +660,22 @@ std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool rev
         };
         for (const layer& l : m_layers)
         {
+            // A spilled run is newer than the layers below it: their in-memory changes of its keys go, its cells come.
+            if (const auto sp = none ? l.spilled.end() : l.spilled.find(t); sp != l.spilled.end())
+            {
+                std::erase_if(c->m_own, [&](const auto& e) {
+                    size_t d = 0, x = 0;
+                    return sp->second->find(e.first, d, x);
+                });
+                for (const auto& r : sp->second->runs)
+                {
+                    txn_cursor::run_source src;
+                    src.run = r;
+                    src.cur = m_mgr.m_store.scan_at(r->root(), from, reverse);
+                    if (src.cur)
+                        c->m_runs.push_back(std::move(src));
+                }
+            }
             const auto tr = l.rows.find(t);
             if (none || tr == l.rows.end())
                 continue;
@@ -543,11 +796,18 @@ void txn::lock_row(tree_id t, std::string_view key, row_mode mode, lock_wait wai
         return done(std::move(out));
     }
     // A row this transaction wrote is locked already, and its own version is the one to go on with.
-    if (const auto* o = own(t, key))
+    if (own_ref o; own_at(t, key, o))
     {
-        out.k = *o ? lock_outcome::kind::ok : lock_outcome::kind::gone;
-        if (*o)
-            out.row = **o;
+        if (o.run && !o.deleted)
+            return read_run(*o.run, std::string(key), [done](step s, std::string row) {
+                lock_outcome x;
+                x.k = s == step::row ? lock_outcome::kind::ok : lock_outcome::kind::gone;
+                x.row = std::move(row);
+                done(std::move(x));
+            });
+        out.k = o.deleted ? lock_outcome::kind::gone : lock_outcome::kind::ok;
+        if (!o.deleted)
+            out.row = **o.mem;
         return done(std::move(out));
     }
     // So is a row of a tree it loads, which no one else writes.
@@ -809,6 +1069,12 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
     std::map<std::string, std::optional<std::string>> mine;
     for (const layer& l : m_layers)
     {
+        if (const auto sp = l.spilled.find(index); sp != l.spilled.end())
+            for (const auto& d : sp->second->dirs)
+                for (size_t i = d.lower_bound(prefix); i < d.size() && d.key(i).starts_with(prefix); ++i)
+                    if (const uint8_t k = spilled_tree::kind_of(d.flags[i]); k != spilled_tree::lock_only)
+                        mine[std::string(d.key(i))] =
+                            k == spilled_tree::row ? std::optional<std::string>(std::string()) : std::nullopt;
         const auto tr = l.rows.find(index);
         if (tr == l.rows.end())
             continue;
@@ -879,24 +1145,30 @@ void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tr
 
 db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> row)
 {
-    // What the write set holds in memory: the bytes, and for a new key its entry and the row lock taken with it
-    // (measured: a COPY of 6M rows of 42 bytes held 500 bytes a row until its commit).
-    constexpr uint64_t entry_cost = 448;
     const auto& top_rows = m_layers.back().rows;
     const auto in_top = top_rows.find(t);
     const bool fresh = in_top == top_rows.end() || in_top->second.find(key) == in_top->second.end();
     const uint64_t add = (fresh ? entry_cost + key.size() : 0) + (row ? row->size() : 0);
-    // The bound holds for the open transactions together, so the worker's memory is bounded, not each one's.
-    if (m_mgr.m_open_bytes + add > m_mgr.m_opt.max_tx_bytes)
+    // The bound holds for the open transactions together, so the worker's memory is bounded, not each one's; this
+    // one's write set moves to pages first, which leaves its keys in memory.
+    if (m_mgr.m_open_bytes + add > m_mgr.m_opt.max_tx_bytes &&
+        (!spill() || m_mgr.m_open_bytes + add > m_mgr.m_opt.max_tx_bytes))
         return fail("54000", "the open transactions' changes exceed --max-tx-bytes (" +
                                  std::to_string(m_mgr.m_opt.max_tx_bytes) + " bytes)");
-    set_bytes(m_bytes + add);
     if (m_stmt_view)
         if (auto& b = m_before[t]; b.find(key) == b.end())
         {
-            const auto* o = own(t, key);
-            b.emplace(std::string(key), o ? std::optional<std::optional<std::string>>(*o) : std::nullopt);
+            own_ref o;
+            const bool has = own_at(t, key, o);
+            // The statement's own reads would need the spilled row's bytes, which are on a page.
+            if (has && o.run && !o.deleted)
+                return fail("54000", "a statement with a change in WITH cannot change a row this transaction moved to "
+                                     "disk past --max-tx-bytes / 8");
+            b.emplace(std::string(key), has ? std::optional<std::optional<std::string>>(
+                                                  o.mem ? *o.mem : std::optional<std::string>())
+                                            : std::nullopt);
         }
+    set_bytes(m_bytes + add);
     layer& top = m_layers.back();
     top.bytes += add;
     auto& rows = top.rows[t];
@@ -905,7 +1177,106 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
         it->second = std::move(row);
     else
         rows.emplace(std::string(key), std::move(row));
+    if (m_bytes > spill_at())
+        spill();
     return {};
+}
+
+bool txn::spill()
+{
+    if (m_mgr.mirror() || m_stmt_view || m_state != state::active)
+        return false;
+    // A tree of few own rows stays (a sequence's, the catalog's): its run would cost more than it saves.
+    constexpr size_t min_rows = 256;
+    bool moved = false;
+    for (size_t level = 0; level < m_layers.size() && m_state == state::active; ++level)
+    {
+        layer& l = m_layers[level];
+        for (auto it = l.rows.begin(); it != l.rows.end();)
+        {
+            const tree_id t = it->first;
+            const auto& rows = it->second;
+            if (t == catalog_tree || rows.size() < min_rows || m_loads.count(t) ||
+                std::any_of(rows.begin(), rows.end(), [](const auto& e) { return e.first.size() > max_key; }))
+            {
+                ++it;
+                continue;
+            }
+            auto load = m_mgr.m_store.load(true);
+            if (!load)
+                break;
+            // The row locks of this tree taken at this level go with the run, those of keys it did not write too.
+            std::vector<std::pair<std::string, uint8_t>> locks;
+            m_mgr.m_locks.take_rows(m_session, t, static_cast<uint32_t>(level), locks);
+            std::sort(locks.begin(), locks.end());
+            auto& st = l.spilled[t];
+            if (!st)
+            {
+                st = std::make_shared<spilled_tree>();
+                st->tree = t;
+            }
+            const auto r = static_cast<uint32_t>(st->runs.size());
+            spilled_tree::dir d;
+            size_t key_bytes = 0;
+            for (const auto& [k, v] : rows)
+                key_bytes += k.size();
+            for (const auto& [k, m] : locks)
+                key_bytes += k.size();
+            d.keys.reserve(key_bytes);
+            d.ends.reserve(rows.size() + locks.size());
+            d.run.reserve(rows.size() + locks.size());
+            d.flags.reserve(rows.size() + locks.size());
+            const auto lock_bits = [](uint8_t mode) { return static_cast<uint8_t>((mode + 1) << 2); };
+            auto lk = locks.begin();
+            std::string cell;
+            for (const auto& [k, v] : rows)
+            {
+                for (; lk != locks.end() && lk->first < k; ++lk)
+                    d.push(lk->first, r, spilled_tree::lock_only | lock_bits(lk->second));
+                uint8_t f = v ? spilled_tree::row : spilled_tree::deleted;
+                if (lk != locks.end() && lk->first == k)
+                    f |= lock_bits((lk++)->second);
+                d.push(k, r, f);
+                cell.assign(1, v ? spill_row : spill_deleted);
+                if (v)
+                    cell += *v;
+                load->add(k, &cell);
+            }
+            for (; lk != locks.end(); ++lk)
+                d.push(lk->first, r, spilled_tree::lock_only | lock_bits(lk->second));
+            std::string why;
+            load->seal([&why](std::string w, std::optional<bulk_load::duplicate>) { why = std::move(w); });
+            st->runs.push_back(std::move(load));
+            st->add(std::move(d));
+            if (!why.empty())
+            {
+                // The locks it took out are gone with the transaction, which ends here.
+                if (fail("XX000", "could not move the write set to disk: " + why)) {}
+                return true;
+            }
+            it = l.rows.erase(it);
+            moved = true;
+        }
+    }
+    if (!moved)
+        return false;
+    m_spilled = true;
+    m_mgr.m_spilling.insert(this);
+    // The bytes counted again: what stays in memory, and the spilled runs' keys.
+    uint64_t total = 0;
+    for (layer& l : m_layers)
+    {
+        uint64_t b = 0;
+        for (const auto& [t, rows] : l.rows)
+            for (const auto& [k, v] : rows)
+                b += entry_cost + k.size() + (v ? v->size() : 0);
+        for (const auto& [t, st] : l.spilled)
+            b += st->bytes();
+        l.bytes = b;
+        total += b;
+    }
+    set_bytes(total);
+    return true;
 }
 
 db_error txn::put(tree_id t, std::string_view key, std::string row)
@@ -968,7 +1339,7 @@ db_error txn::savepoint(std::string name)
 {
     if (db_error e = usable())
         return e;
-    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0, {}, m_captured.size()});
+    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0, {}, m_captured.size(), {}});
     return {};
 }
 
@@ -986,6 +1357,30 @@ db_error txn::release(std::string_view name)
     layer& below = m_layers[i - 1];
     for (size_t k = i; k < m_layers.size(); ++k)
     {
+        // Its spilled runs are newer than what the layer below holds in memory of their keys, which goes.
+        for (auto& [t, up] : m_layers[k].spilled)
+        {
+            if (const auto br = below.rows.find(t); br != below.rows.end())
+                for (const auto& d : up->dirs)
+                    for (size_t x = 0; x < d.size(); ++x)
+                        if (spilled_tree::kind_of(d.flags[x]) != spilled_tree::lock_only)
+                            if (const auto e = br->second.find(d.key(x)); e != br->second.end())
+                                br->second.erase(e);
+            auto& to = below.spilled[t];
+            if (!to)
+            {
+                to = up;
+                continue;
+            }
+            const auto shift = static_cast<uint32_t>(to->runs.size());
+            to->runs.insert(to->runs.end(), up->runs.begin(), up->runs.end());
+            for (auto& d : up->dirs)
+            {
+                for (uint32_t& r : d.run)
+                    r += shift;
+                to->add(std::move(d));
+            }
+        }
         for (auto& [t, rows] : m_layers[k].rows)
             for (auto& [key, row] : rows)
                 below.rows[t][key] = std::move(row);
@@ -1022,6 +1417,7 @@ db_error txn::rollback_to(std::string_view name)
     m_layers.resize(i + 1);
     m_captured.resize(std::min(m_captured.size(), m_layers[i].captured_from));
     m_layers[i].rows.clear();
+    m_layers[i].spilled.clear();
     m_layers[i].created.clear();
     m_layers[i].dropped.clear();
     m_layers[i].deferred.clear();
@@ -1150,6 +1546,12 @@ void txn::recheck_unique(tree_id index, std::string prefix, std::function<void(d
     std::map<std::string, std::optional<std::string>> mine;
     for (const layer& l : m_layers)
     {
+        if (const auto sp = l.spilled.find(index); sp != l.spilled.end())
+            for (const auto& d : sp->second->dirs)
+                for (size_t i = d.lower_bound(prefix); i < d.size() && d.key(i).starts_with(prefix); ++i)
+                    if (const uint8_t k = spilled_tree::kind_of(d.flags[i]); k != spilled_tree::lock_only)
+                        mine[std::string(d.key(i))] =
+                            k == spilled_tree::row ? std::optional<std::string>(std::string()) : std::nullopt;
         const auto tr = l.rows.find(index);
         if (tr == l.rows.end())
             continue;
@@ -1236,17 +1638,31 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state != state::active)
         return done(usable(), 0);
-    if (!m_loads.empty() && !m_loads_ready)
+    if ((!m_loads.empty() || m_spilled) && !m_loads_ready)
         return seal_loads(std::move(done));
     m_loads_ready = false;
     db::commit c;
     c.txid = m_id;
     c.statistics_only = !m_schema_written;
+    // A layer's in-memory change of a key a higher layer's spilled run holds is older than the run: it goes, as the
+    // runs are applied before the in-memory changes.
+    if (m_spilled)
+        for (size_t lo = 0; lo + 1 < m_layers.size(); ++lo)
+            for (auto& [t, rows] : m_layers[lo].rows)
+                for (size_t hi = lo + 1; hi < m_layers.size(); ++hi)
+                    if (const auto sp = m_layers[hi].spilled.find(t); sp != m_layers[hi].spilled.end())
+                        std::erase_if(rows, [&](const auto& e) {
+                            size_t d = 0, x = 0;
+                            return sp->second->find(e.first, d, x);
+                        });
     // The write set moved, not copied: a load of millions of rows holds each key and row once.
     decltype(layer::rows) flat = std::move(m_layers.front().rows);
     std::vector<tree_id> created, dropped_trees;
+    std::vector<std::shared_ptr<spilled_tree>> runs;
     for (layer& l : m_layers)
     {
+        for (auto& [t, st] : l.spilled)
+            runs.push_back(st);
         for (auto& [t, rows] : l.rows)
             for (auto& [k, v] : rows)
                 flat[t][k] = std::move(v);
@@ -1276,6 +1692,13 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     }
     // The loads, sealed and synced by now; one of a tree dropped again gives its pages back as it goes.
     std::vector<std::shared_ptr<bulk_load>> kept;
+    for (const auto& st : runs)
+        if (!in(dropped_trees, st->tree))
+            for (const auto& r : st->runs)
+            {
+                c.deltas.push_back(loaded_tree{st->tree, r->root(), r->pages(), r->id()});
+                kept.push_back(r);
+            }
     for (auto& [t, l] : m_loads)
     {
         if (in(dropped_trees, t))
@@ -1285,7 +1708,8 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     }
     m_loads.clear();
     // A load's rows and a catalog change are not pending ones: a waiter for its locks reads the published state.
-    const bool late_locks = !c.loaded.empty() ||
+    // Nor are a spilled run's rows, which the store reads from their pages only as it applies them.
+    const bool late_locks = !c.loaded.empty() || !c.deltas.empty() ||
                             std::any_of(c.changes.begin(), c.changes.end(), [](const change& x) { return x.tree == catalog_tree; });
     for (const loaded_tree& l : c.loaded)
         if (m_mgr.m_gone.count(l.tree))
@@ -1300,14 +1724,25 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             rollback();
             return done(err_of("40001", "could not serialize access: a table this transaction changed has been dropped"), 0);
         }
+    for (const loaded_tree& x : c.deltas)
+        if (m_mgr.m_gone.count(x.tree))
+        {
+            rollback();
+            return done(err_of("40001", "could not serialize access: a table this transaction changed has been dropped"), 0);
+        }
     m_mgr.m_gone.insert(c.dropped.begin(), c.dropped.end());
     m_layers.clear();
     m_layers.emplace_back();
     set_bytes(0);
+    // The spilled runs answer for their row locks until the commit is published and the locks go.
+    m_mgr.m_spilling.erase(this);
+    m_spilled = false;
+    if (!runs.empty())
+        m_mgr.m_spill_held[m_session] = std::move(runs);
     drop_snapshot();
     lock_manager& locks = m_mgr.m_locks;
     const uint64_t session = m_session;
-    if (c.changes.empty() && c.created.empty() && c.dropped.empty() && c.loaded.empty())
+    if (c.changes.empty() && c.created.empty() && c.dropped.empty() && c.loaded.empty() && c.deltas.empty())
     {
         m_state = state::committed;
         locks.release_transaction(session);
@@ -1333,6 +1768,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
                 l->keep();
         if (auto p = self.lock())
             p->m_state = ok ? state::committed : state::rolled_back;
+        mgr.m_spill_held.erase(session);
         if (!*early)
             locks.release_transaction(session);
         if (ok)
@@ -1383,6 +1819,8 @@ void txn::rollback()
     m_loads.clear();
     m_layers.clear();
     m_layers.emplace_back();
+    m_spilled = false;
+    m_mgr.m_spilling.erase(this);
     m_captured = {};
     set_bytes(0);
     drop_snapshot();
@@ -1404,6 +1842,8 @@ void txn::end_snapshot()
     while (m_layers.size() > 1)
         m_layers.pop_back();
     m_layers[0] = layer{};
+    m_spilled = false;
+    m_mgr.m_spilling.erase(this);
     m_captured = {};
     set_bytes(0);
     m_mgr.m_locks.release_transaction(m_session);
@@ -1507,7 +1947,8 @@ void txn::try_load(tree_id t, load_hint hint, std::function<void()> then)
     // Every own row of the trees is in the newest layer, which the loads then belong to; no key is too long for one.
     for (const tree_id x : *trees)
     {
-        if (m_loads.count(x) || dropped(x))
+        if (m_loads.count(x) || dropped(x) ||
+            std::ranges::any_of(m_layers, [x](const layer& l) { return l.spilled.count(x) != 0; }))
             return refuse();
         for (size_t k = 0; k + 1 < m_layers.size(); ++k)
             if (m_layers[k].rows.count(x))
@@ -1690,7 +2131,7 @@ bool txn::load_behind(std::function<void()> then)
 bool txn::load_tree(tree_id t, bool ascending)
 {
     if (m_state != state::active || m_stmt_view || m_mgr.mirror() || !created_here(t) || m_loads.count(t) ||
-        std::ranges::any_of(m_layers, [t](const layer& l) { return l.rows.count(t) != 0; }))
+        std::ranges::any_of(m_layers, [t](const layer& l) { return l.rows.count(t) != 0 || l.spilled.count(t) != 0; }))
         return false;
     auto l = m_mgr.m_store.load(ascending);
     if (!l)
@@ -1760,7 +2201,11 @@ void txn::seal_loads(std::function<void(db_error, uint64_t)> done)
         }
     }
     // Every page on the disk and synced before the commit that names them goes into the log.
-    auto left = std::make_shared<size_t>(m_loads.size() + 1);
+    std::vector<std::shared_ptr<bulk_load>> runs;
+    for (const layer& l : m_layers)
+        for (const auto& [t, st] : l.spilled)
+            runs.insert(runs.end(), st->runs.begin(), st->runs.end());
+    auto left = std::make_shared<size_t>(m_loads.size() + runs.size() + 1);
     auto good = std::make_shared<bool>(true);
     const auto full = [] {
         return err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space");
@@ -1794,6 +2239,8 @@ void txn::seal_loads(std::function<void(db_error, uint64_t)> done)
     };
     for (auto& [t, l] : m_loads)
         l.load->when_written(all);
+    for (const auto& r : runs)
+        r->when_written(all);
     all(true);
 }
 

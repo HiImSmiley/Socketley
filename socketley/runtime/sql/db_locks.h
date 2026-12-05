@@ -82,6 +82,15 @@ public:
     // The session's end: everything it holds or waits for.
     void release_session(uint64_t owner);
 
+    // Row locks a transaction took out of the table with its write set (db_txn's spilled runs): asked for a row target
+    // the table lacks, `owner`, `mode` and `level` of one held there, which then goes into the table as it was.
+    using spilled_fn = std::function<bool(uint32_t tree, std::string_view key, uint64_t& owner, uint8_t& mode,
+                                          uint32_t& level)>;
+    void set_spilled(spilled_fn f) { m_spilled = std::move(f); }
+    // The row locks of `tree` that `owner` holds alone at `level`, none waiting, taken out of the table: each key with
+    // its mode.
+    void take_rows(uint64_t owner, uint32_t tree, uint32_t level, std::vector<std::pair<std::string, uint8_t>>& out);
+
     // Waits whose deadline is at or before `now_ms` end with timeout.
     void expire(uint64_t now_ms);
     // Ends `owner`'s wait, if it waits, with `status`.
@@ -153,6 +162,7 @@ private:
     std::unordered_map<uint64_t, std::vector<std::string>> m_owned;   // the targets an owner holds a lock on
     uint64_t m_waits{0}, m_wait_us{0};
     std::unordered_map<uint64_t, std::string> m_waiting;              // the target an owner waits for
+    spilled_fn m_spilled;
 };
 
 }   // namespace socketley::sql::db

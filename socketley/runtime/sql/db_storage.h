@@ -258,6 +258,11 @@ private:
         std::map<tree_id, const loaded_tree*> loaded;
         std::map<tree_id, page_no> roots;
         std::map<tree_id, size_t> done;
+        // Each tree's delta trees with their commit_ts, applied in order before its changes; the one being applied
+        // and the key it goes on from.
+        std::map<tree_id, std::vector<std::pair<const loaded_tree*, uint64_t>>> deltas;
+        std::map<tree_id, size_t> delta_at;
+        std::map<tree_id, std::string> delta_from;
     };
     std::unique_ptr<partial> m_partial;
     // The pages of each open load; a commit's are kept by the version that published it until a checkpoint holds

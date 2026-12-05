@@ -141,6 +141,11 @@ lock_status lock_manager::acquire(const lock_request& r, done_fn done)
         t.kind = r.kind;
         t.tree = r.tree;
         t.key.assign(r.key);
+        uint64_t owner = 0;
+        uint8_t mode = 0;
+        uint32_t level = 0;
+        if (r.kind == lock_kind::row && m_spilled && m_spilled(r.tree, r.key, owner, mode, level))
+            grant(t, owner, mode, false, level);
     }
     // A row or table lock already held as strongly needs nothing more.
     if (r.kind != lock_kind::advisory)
@@ -175,6 +180,28 @@ lock_status lock_manager::acquire(const lock_request& r, done_fn done)
     m_waiting[r.owner] = name;
     ++m_waits;
     return lock_status::waiting;
+}
+
+void lock_manager::take_rows(uint64_t owner, uint32_t tree, uint32_t level,
+                             std::vector<std::pair<std::string, uint8_t>>& out)
+{
+    const auto o = m_owned.find(owner);
+    if (o == m_owned.end())
+        return;
+    std::erase_if(o->second, [&](const std::string& n) {
+        const auto it = m_targets.find(n);
+        if (it == m_targets.end())
+            return false;
+        const target& t = it->second;
+        if (t.kind != lock_kind::row || t.tree != tree || !t.waiters.empty() || t.holders.size() != 1 ||
+            t.holders[0].owner != owner || t.holders[0].level != level || t.holders[0].session)
+            return false;
+        out.emplace_back(t.key, t.holders[0].mode);
+        m_targets.erase(it);
+        return true;
+    });
+    if (o->second.empty())
+        m_owned.erase(o);
 }
 
 bool lock_manager::holds(uint64_t owner, lock_kind kind, uint32_t tree, std::string_view key, uint8_t mode) const

@@ -352,7 +352,7 @@ constexpr row rows[] = {
     {"--anonymous", "Q", "switch", "Anonymous", "Let clients on the unix socket or the loopback in without a password; only where no one else reaches them.", "SQL"},
     {"--dir", "Q", "path", "Directory", "Where the databases live; <state>/sql/<name> unless given.", "Database", {}, "/var/lib/socketley/sql/app"},
     {"--cache", "Q", "size", "Cache", "The pages kept in memory; 256M unless given.", "Database", {}, "256M"},
-    {"--max-tx-bytes", "Q", "size", "Transaction memory", "The memory the open transactions' changes may hold together before a write is refused; half the machine's unless given.", "Database", {}, "4G"},
+    {"--max-tx-bytes", "Q", "size", "Transaction memory", "The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given.", "Database", {}, "4G"},
     {"--max-bytes", "Q", "size", "Quota", "The disk the databases may take before a write is refused; no bound unless given.", "Database", {}, "100G"},
     {"--archive", "Q", "text", "Archive", "An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`.", "Archive", {}, "https://s3.example.com/sql/app"},
     {"--archive-credentials", "Q", "path", "Archive keys", "A file with the bucket's access_key and secret_key, in the form sync reads.", "Archive", {}, "/etc/socketley/sql.s3"},

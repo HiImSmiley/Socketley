@@ -80,14 +80,15 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
     }
     // The next tree number, since ids are handed out as object ids too (a database's, a type's) that no commit creates.
     socketley::bytes::append_uvarint(out, next_tree);
-    // The trees loaded whole, each with its commit, root and pages as runs of numbers.
-    size_t loaded = 0;
-    for (const db::commit& c : commits)
-        loaded += c.loaded.size();
-    socketley::bytes::append_uvarint(out, loaded);
-    {
+    // The trees loaded whole, then after the wall clock the delta trees, each with its commit, root and pages as runs
+    // of numbers.
+    const auto trees = [&](std::vector<loaded_tree> db::commit::*which) {
+        size_t n = 0;
+        for (const db::commit& c : commits)
+            n += (c.*which).size();
+        socketley::bytes::append_uvarint(out, n);
         for (size_t i = 0; i < commits.size(); ++i)
-            for (const loaded_tree& l : commits[i].loaded)
+            for (const loaded_tree& l : commits[i].*which)
             {
                 socketley::bytes::append_uvarint(out, i);
                 socketley::bytes::append_uvarint(out, l.tree);
@@ -107,8 +108,12 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
                     socketley::bytes::append_uvarint(out, n);
                 }
             }
-    }
+    };
+    trees(&db::commit::loaded);
     socketley::bytes::append_uvarint(out, wall_us);
+    // A bundle with no delta trees ends here, as one written before they were carried.
+    if (std::any_of(commits.begin(), commits.end(), [](const db::commit& c) { return !c.deltas.empty(); }))
+        trees(&db::commit::deltas);
     return out;
 }
 
@@ -169,12 +174,11 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
     if (at < b.size() && (!num(nt) || nt > UINT32_MAX))
         return false;
     next_tree = static_cast<tree_id>(nt);
-    if (at < b.size())
-    {
-        uint64_t loaded = 0;
-        if (!num(loaded) || loaded > b.size())
+    const auto trees = [&](std::vector<loaded_tree> db::commit::*which) {
+        uint64_t count = 0;
+        if (!num(count) || count > b.size())
             return false;
-        for (uint64_t k = 0; k < loaded; ++k)
+        for (uint64_t k = 0; k < count; ++k)
         {
             uint64_t i = 0, t = 0, rt = 0, runs = 0;
             if (!num(i) || i >= out.size() || !num(t) || t > UINT32_MAX || !num(rt) || rt > UINT32_MAX || !num(runs) ||
@@ -191,15 +195,20 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
                 for (uint64_t p = first; p < first + n; ++p)
                     l.pages.push_back(static_cast<page_no>(p));
             }
-            out[i].loaded.push_back(std::move(l));
+            (out[i].*which).push_back(std::move(l));
         }
-    }
+        return true;
+    };
+    if (at < b.size() && !trees(&db::commit::loaded))
+        return false;
     // A bundle written before the wall clock was carried ends before it.
     uint64_t wall = 0;
     if (at < b.size() && !num(wall))
         return false;
     if (wall_us)
         *wall_us = wall;
+    if (at < b.size() && !trees(&db::commit::deltas))
+        return false;
     return at == b.size();
 }
 
@@ -352,8 +361,12 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
                 if (!decode_bundle(bundle, commits, first, next))
                     return;
                 for (const db::commit& cm : commits)
+                {
                     for (const loaded_tree& l : cm.loaded)
                         held.insert(held.end(), l.pages.begin(), l.pages.end());
+                    for (const loaded_tree& l : cm.deltas)
+                        held.insert(held.end(), l.pages.begin(), l.pages.end());
+                }
             },
             scanned, scan_why);
         if (ok)
@@ -724,7 +737,14 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
             m_partial->dropped.insert(commits[i]->dropped.begin(), commits[i]->dropped.end());
             for (const loaded_tree& l : commits[i]->loaded)
                 m_partial->loaded[l.tree] = &l;
+            for (const loaded_tree& d : commits[i]->deltas)
+                m_partial->deltas[d.tree].emplace_back(&d, ts[i]);
         }
+        for (const tree_id t : m_partial->dropped)
+            m_partial->deltas.erase(t);
+        // A tree with delta trees alone is changed all the same: its root row is written.
+        for (const auto& [t, d] : m_partial->deltas)
+            m_partial->changes[t];
         for (const tree_id t : m_partial->dropped)
             if (t != catalog_tree)
                 by_tree.erase(t);
@@ -780,6 +800,81 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
             if (st != step::row)
                 return failed("a change of tree " + std::to_string(t) + ", which does not exist");
             ps.roots[t] = rt;
+        }
+        // Its delta trees first, each read a span at a time from its own pages.
+        if (const auto d = ps.deltas.find(t); d != ps.deltas.end())
+        {
+            size_t& at = ps.delta_at[t];
+            bool stop = false;
+            while (at < d->second.size() && !stop)
+            {
+                if (over_bound())
+                {
+                    paused = true;
+                    break;
+                }
+                const auto [dt, dts] = d->second[at];
+                std::string& from = ps.delta_from[t];
+                btree::cursor cur(*m_pool, dt->root, from, false);
+                std::vector<std::string> keys, cells;
+                bool end = false;
+                while (keys.size() < span)
+                {
+                    std::string k, r;
+                    uint64_t cts = 0;
+                    page_no miss = 0;
+                    const step st = cur.next(k, r, cts, miss);
+                    if (st == step::wait)
+                    {
+                        missing.push_back(miss);
+                        stop = true;
+                        break;
+                    }
+                    if (st != step::row)
+                    {
+                        end = true;
+                        break;
+                    }
+                    if (r.empty() || (r[0] != spill_row && r[0] != spill_deleted))
+                        return failed("a cell of a delta tree of tree " + std::to_string(t) + " does not read");
+                    keys.push_back(std::move(k));
+                    cells.push_back(std::move(r));
+                }
+                if (stop)
+                    break;
+                std::vector<std::string> rows(cells.size());
+                std::vector<tree_change> s;
+                s.reserve(cells.size());
+                for (size_t i = 0; i < cells.size(); ++i)
+                {
+                    rows[i].assign(cells[i], 1);
+                    s.push_back({keys[i], cells[i][0] == spill_row ? &rows[i] : nullptr, dts});
+                }
+                const size_t before = missing.size();
+                btree::missing(*m_pool, ps.roots[t], s, missing);
+                if (missing.size() != before)
+                    break;
+                if (!s.empty())
+                {
+                    page_no nr = 0;
+                    std::string w;
+                    if (!btree::apply(*m_pool, ps.roots[t], s, lsn, nr, w))
+                        return failed(std::move(w));
+                    ps.roots[t] = nr;
+                }
+                if (end)
+                {
+                    ++at;
+                    from.clear();
+                }
+                else
+                {
+                    from = keys.back();
+                    from.push_back('\0');
+                }
+            }
+            if (at < d->second.size())
+                continue;
         }
         size_t& done = ps.done[t];
         while (done < v.size())
@@ -900,6 +995,11 @@ bool disk_store::apply_bundle(const root& base, const std::vector<const db::comm
     if (!btree::apply(*m_pool, catalog, cv, lsn, new_catalog, w))
         return failed(std::move(w));
     out = root{new_catalog, last_ts, lsn};
+    // A delta tree's pages are read by no one after its apply, and free once a checkpoint holds it.
+    for (const auto& [t, d] : ps.deltas)
+        for (const auto& [dt, dts] : d)
+            for (const page_no p : dt->pages)
+                m_pool->replaced(p);
     m_drop_walks.clear();
     m_partial.reset();
     return true;
@@ -1090,6 +1190,14 @@ void disk_store::pump()
         // A bundle alone is applied at once, while its sync runs (one client waits for nothing else).
         if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied)
             last = 1;
+        // A commit with delta trees is applied alone, after the ones before it: its trees are read a span at a time.
+        for (size_t i = first; i < last; ++i)
+            if (std::any_of(m_jobs[i]->commits.begin(), m_jobs[i]->commits.end(),
+                            [](const db::commit& c) { return !c.deltas.empty(); }))
+            {
+                last = i == first ? first + 1 : i;
+                break;
+            }
         // A batch applied in part goes on as it began, whatever became durable since.
         if (m_partial)
             for (last = first; last < m_jobs.size(); ++last)
@@ -1179,6 +1287,11 @@ void disk_store::pump()
                             m_loads_published.emplace_back(j->version, std::vector<page_no>(it->second.begin(), it->second.end()));
                             m_load_pages.erase(it);
                         }
+            // A delta tree's pages went with the apply's replaced ones.
+            for (size_t i = first; i < last; ++i)
+                for (const db::commit& cm : m_jobs[i]->commits)
+                    for (const loaded_tree& l : cm.deltas)
+                        m_load_pages.erase(l.load);
             for (const page_no p : m_pool->take_fresh())
                 note_born(p, j->version);
             // What became durable while this batch read was passed over then, and no later call is owed for it.
