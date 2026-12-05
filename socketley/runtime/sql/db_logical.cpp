@@ -115,6 +115,8 @@ void logical_log::open(std::string dir)
             continue;
         s.two_phase = tp != 0;
         s.failover = fo != 0;
+        m_saved_restart = std::min(m_saved_restart, s.restart);
+        m_saved_confirmed = std::min(m_saved_confirmed, s.confirmed);
         m_slots[s.name] = s;
     }
     // A spill file of a transaction that may have committed: kept until every slot is past the log's end now.
@@ -182,10 +184,21 @@ void logical_log::save()
             out += n + " " + s.plugin + " " + std::to_string(s.confirmed) + " " + std::to_string(s.restart) + " " +
                    (s.two_phase ? "1" : "0") + " " + (s.failover ? "1" : "0") + "\n";
     std::string why;
+    m_saved_us = now_us();
     if (!replace_file(m_dir + "/slots", out, durability::data_and_dir, &why))
+    {
         m_dirty = true;   // the next tick writes it again
-    else
-        m_dirty = false;
+        return;
+    }
+    m_dirty = false;
+    // What a restart reads back: the log and the spill files stay for these, not for the positions confirmed since.
+    m_saved_restart = m_saved_confirmed = UINT64_MAX;
+    for (const auto& [n, s] : m_slots)
+        if (!s.temporary)
+        {
+            m_saved_restart = std::min(m_saved_restart, s.restart);
+            m_saved_confirmed = std::min(m_saved_confirmed, s.confirmed);
+        }
 }
 
 void logical_log::create(replication_slot s, std::function<void(db_error, uint64_t)> done)
@@ -832,21 +845,24 @@ void logical_log::tick()
         if (!m_e.after(50, [this] { tick(); }))
             m_e.later([this] { tick(); });
     }
-    if (m_dirty)
+    // Confirmed positions reach the disk every few seconds, as Postgres' reach it at a checkpoint: a restart may send
+    // a subscriber commits it confirmed since, which its origin skips.
+    if (m_dirty && now_us() - m_saved_us >= save_every_us)
         save();
     trim();
     if (!m_slots.empty())
     {
-        // The log stays from the oldest slot's place on, and a spill file until every slot is past its commit.
-        uint64_t restart = UINT64_MAX, confirmed = UINT64_MAX;
+        // The log stays from the oldest place a slot may restart from, as written or still only in memory (a
+        // temporary slot's); a spill file until every slot is past its commit.
+        uint64_t restart = m_saved_restart, confirmed = m_saved_confirmed;
         for (const auto& [n, s] : m_slots)
-        {
-            restart = std::min(restart, s.restart);
-            confirmed = std::min(confirmed, s.confirmed);
-        }
+            if (s.temporary)
+            {
+                restart = std::min(restart, s.restart);
+                confirmed = std::min(confirmed, s.confirmed);
+            }
         m_e.store().keep_for_slots(restart);
-        if (!m_dirty)
-            drop_spills(confirmed);
+        drop_spills(confirmed);
     }
     const int64_t now = now_us();
     for (walsender* w : std::vector<walsender*>(m_senders.begin(), m_senders.end()))

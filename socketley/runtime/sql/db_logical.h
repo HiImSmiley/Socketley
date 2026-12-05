@@ -174,6 +174,9 @@ private:
     std::string m_dir;
     std::map<std::string, replication_slot> m_slots;
     bool m_dirty{false};
+    int64_t m_saved_us{0};
+    uint64_t m_saved_restart{UINT64_MAX}, m_saved_confirmed{UINT64_MAX};
+    static constexpr int64_t save_every_us = 5'000'000;
     std::deque<logical_change> m_ring;
     size_t m_bytes{0};
     uint64_t m_from{0}, m_head{0};

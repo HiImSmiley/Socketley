@@ -599,3 +599,47 @@ TEST_CASE("logical_writer: every message the walsender sends reads back as Postg
     REQUIRE(d.read(out, m, why));
     CHECK((m.type == pg::logical::commit && m.lsn == 0x100 && m.end_lsn == 0x180));
 }
+
+TEST_CASE("logical_writer: a streamed transaction's blocks carry its xid, as Postgres' pgoutput sends them")
+{
+    using namespace std::string_view_literals;
+    std::string out;
+    using K = pg::tuple_value::kind;
+    const pg::tuple_value row[] = {{K::text, "7"}};
+    pg::relation_info r{16400, "public", "big", 'd', {{true, "id", 23, -1}}};
+    pg::logical_decoder d(2);
+    pg::logical_msg m;
+    std::string why;
+
+    pg::logical_writer{out}.stream_start(901, true);
+    CHECK(out == "S" + be32(901) + "\x01");
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::stream_start && m.xid == 901 && m.first_segment));
+
+    out.clear();
+    pg::logical_writer w{out, 901};
+    w.relation(r);
+    CHECK(out.substr(0, 5) == "R" + be32(901));
+    REQUIRE(d.read(out, m, why));
+    CHECK(m.xid == 901);
+    out.clear();
+    w.insert(16400, row);
+    CHECK(out == "I" + be32(901) + be32(16400) + "N" + be16(1) + "t" + be32(1) + "7");
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::insert && m.xid == 901 && m.new_row.values[0].bytes == "7"));
+
+    out.clear();
+    pg::logical_writer{out}.stream_stop();
+    CHECK(out == "E");
+    REQUIRE(d.read(out, m, why));
+    out.clear();
+    pg::logical_writer{out}.stream_start(901, false);
+    REQUIRE(d.read(out, m, why));
+    CHECK_FALSE(m.first_segment);
+
+    out.clear();
+    pg::logical_writer{out}.stream_commit(901, 0x2000, 0x2000, 555);
+    CHECK(out == "c" + be32(901) + "\x00"s + be64(0x2000) + be64(0x2000) + be64(555));
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::stream_commit && m.xid == 901 && m.lsn == 0x2000 && m.ts == 555));
+}
