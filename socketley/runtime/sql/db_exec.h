@@ -566,6 +566,7 @@ struct target_table
         program expr;
         std::string name;
         std::string domain;                           // a domain's CHECK over its column, named in the message
+        std::string column;                           // and that column
         std::string view;                             // a view's WITH CHECK OPTION, named in the message
         // Row security's: the policy named in the message (empty for the permissive ones together), and on which
         // rows it runs, 1 a row inserted or updated, 2 the row ON CONFLICT DO UPDATE makes.

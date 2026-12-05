@@ -919,6 +919,7 @@ pg::sql_error db_session::to_pg(const db_error& e)
     out.position = e.position;
     out.context = e.context;
     out.warning = e.warning;
+    out.column = e.column;
     return out;
 }
 
@@ -1085,12 +1086,18 @@ session_host::answer db_session::nextval(uint32_t seq, int64_t& out, db_error& e
         if (!block_allocator::next_in(*m_txn, r->sequence->state, *r->sequence, r->name, out, err))
             return answer::error;
         m_seqs.used(seq, out);
+        if (!m_my_insert_id)
+            m_my_insert_id = out;
         return answer::ok;
     }
     const auto a = static_cast<answer>(m_engine.sequences().next(r->sequence->state, *r->sequence, r->name, out, err,
                                                                  std::move(ready)));
     if (a == answer::ok)
+    {
         m_seqs.used(seq, out);
+        if (!m_my_insert_id)
+            m_my_insert_id = out;
+    }
     return a;
 }
 
@@ -2096,6 +2103,8 @@ bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> 
     if (own_groups())
         cx.groups = m_groups;
     cx.row_security = setting("row_security") == "on";
+    cx.mysql = m_mysql;
+    cx.mysql_full_group_by = m_mysql_full_group_by;
     if (m_cluster)
         cx.global = m_cluster->global_view();
     cx.param_types = std::move(params);
@@ -4896,6 +4905,8 @@ std::string db_session::plan_key(const bind_context& cx) const
     std::string k = cx.user;
     k += cx.superuser ? '\1' : '\0';
     k += cx.row_security ? '\1' : '\0';
+    // MySQL's front binds otherwise: its ON DUPLICATE KEY, its comparisons, its DISTINCT by sql_mode.
+    k += static_cast<char>('0' + (cx.mysql ? 1 : 0) + (cx.mysql_full_group_by ? 2 : 0));
     if (cx.groups)
         for (const std::string& g : *cx.groups)
             k += g + ',';

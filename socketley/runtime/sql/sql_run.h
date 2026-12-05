@@ -31,6 +31,7 @@
 #include "../../shared/net/conn_handover.h"
 #include "../../shared/net/failure_bar.h"
 #include "../../shared/persist/watched_file.h"
+#include "../../shared/sql/my_server.h"
 #include "../../shared/sql/pg_server.h"
 
 class sql_instance;
@@ -48,11 +49,12 @@ class changes_front;
 pg::sql_error refusal(std::string_view sqlstate, std::string message);
 
 // A client connection: conn_server's, with the protocol's session and what the runtime knows of it.
-struct client_link final : socketley::http::server_conn, pg::server_io
+struct client_link final : socketley::http::server_conn, pg::server_io, my::server_io
 {
     explicit client_link(sql_run& r) : run(r) {}
     sql_run& run;
     std::unique_ptr<pg::server_session> s;
+    std::unique_ptr<my::server_session> my;   // in place of s under --protocol mysql
     sql_session* exec{nullptr};   // the session's executor when it is the database's, not the console's
     bool flush_queued{false};
     bool ending{false};           // closes once what is queued is sent
@@ -126,6 +128,34 @@ struct client_link final : socketley::http::server_conn, pg::server_io
     void wake() override;
     void close() override;
 
+    // my::server_io, where it differs from pg::server_io.
+    bool start_tls() override { return start_tls(std::string_view()); }
+    const std::string* sha2_cached(std::string_view user) override;
+    void sha2_cache(std::string_view user, std::string verifier) override;
+    const my::auth::rsa_key* rsa() override;
+    void open(std::string_view user, std::string_view database,
+              std::function<void(std::unique_ptr<my::executor>, pg::sql_error)> done) override;
+    uint32_t connection_id() const override { return number; }
+    bool kill(uint32_t id, bool query_only) override;
+
+    // Whichever protocol's session the connection has.
+    bool session_busy() const { return s ? s->busy() : my && my->busy(); }
+    bool session_signed_in() const { return s ? s->signed_in() : my && my->signed_in(); }
+    void terminate(const pg::sql_error& why)
+    {
+        if (s)
+            s->terminate(why);
+        else if (my)
+            my->terminate(why);
+    }
+    void cancel_statement()
+    {
+        if (s)
+            s->cancel();
+        else if (my)
+            my->cancel();
+    }
+
     // The executor for a session signed in as `user` to `database`: the console's or the database's.
     std::unique_ptr<pg::executor> executor_for(std::string_view user, std::string_view database,
                                                pg::sql_error& refusal);
@@ -187,6 +217,10 @@ public:
         uint64_t cdc_calls{0};
     };
     counters& counts() { return m_c; }
+    event_loop& loop() { return m_loop; }
+    size_t client_count() const { return m_clients.size(); }
+    // KILL [QUERY] `id` from `user`'s session: false where there is no such connection or it is not hers to end.
+    bool kill_client(uint32_t id, std::string_view user, bool query_only);
 
     // ── the change feed (sql_changes.h) ──
     const std::vector<socketley::service_key>& feed_keys() const { return m_keys.value(); }
@@ -405,6 +439,14 @@ private:
     std::unordered_map<core_call*, std::unique_ptr<core_call>> m_calls;
 
     user_table m_users;
+    // --protocol mysql: caching_sha2_password's verifiers of full sign-ins, each beside the password form it was
+    // checked against so a changed password drops it, and the key a client without TLS encrypts its password with.
+    struct sha2_entry
+    {
+        std::string form, verifier;
+    };
+    std::unordered_map<std::string, sha2_entry> m_sha2;
+    std::unique_ptr<my::auth::rsa_key> m_rsa;
     // --idp: the provider whose access tokens sign clients in, by OAUTHBEARER or as a --users name's password.
     std::unique_ptr<socketley::idp::session_verifier> m_idp;
     socketley::file_stamp m_users_stamp;  // what the --users file was when last read

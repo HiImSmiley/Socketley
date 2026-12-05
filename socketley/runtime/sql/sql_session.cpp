@@ -40,10 +40,11 @@ sql_session::~sql_session()
 bool sql_session::judged(std::string_view text, pg::sql_error& why)
 {
     statement_info info;
-    analyze(text, dialect::postgres, info);
+    const dialect d = m_my.on ? dialect::mysql : dialect::postgres;
+    analyze(text, d, info);
     m_fingerprint = info.fingerprint;
     m_normalized = std::make_shared<const std::string>(info.unanalysed ? std::string(text.substr(0, 1024))
-                                                                     : normalize(text, dialect::postgres));
+                                                                     : normalize(text, d));
     std::string tables;
     for (size_t i = 0; i < info.table_count; ++i)
     {
@@ -160,6 +161,8 @@ void sql_session::measure::finished()
 
 void sql_session::run(std::string_view sql, pg::result_sink& sink)
 {
+    if (m_my.on)
+        return my_run(sql, sink);
     pg::sql_error why;
     if (!judged(sql, why))
     {
@@ -177,7 +180,7 @@ bool sql_session::prepare(std::string_view name, std::string_view sql, std::span
     if (!judged(sql, err))
         return false;
     m_engine->mirror_refresh();
-    if (!m_db->prepare(name, sql, types, out, err))
+    if (m_my.on ? !my_prepare(name, sql, out, err) : !m_db->prepare(name, sql, types, out, err))
         return false;
     // A name SQL's DEALLOCATE dropped leaves its entry here: past 1024, those whose statement is gone go.
     if (m_prepared.size() >= 1024)
@@ -197,6 +200,16 @@ bool sql_session::statement(std::string_view name, pg::statement_shape& out)
 bool sql_session::bind(std::string_view portal, std::string_view statement, std::span<const pg::text_value> params,
                        pg::sql_error& err)
 {
+    if (m_my.on)
+    {
+        // MySQL's zero date is the day before every other, as '-infinity' sorts and compares.
+        m_my_params.assign(params.begin(), params.end());
+        for (auto& v : m_my_params)
+            if (!v.null && v.text.starts_with("0000-00-00"))
+                v.text = "-infinity";
+        params = m_my_params;
+        m_my.portals[std::string(portal)] = std::string(statement);
+    }
     if (!m_db->bind(portal, statement, params, err))
         return false;
     if (const auto it = m_prepared.find(std::string(statement)); it != m_prepared.end())
@@ -222,6 +235,8 @@ void sql_session::execute(std::string_view portal, uint32_t max_rows, pg::result
         m_fingerprint = it->second.fingerprint;
         m_normalized = it->second.normalized;
     }
+    if (m_my.on)
+        return my_execute(portal, sink);
     m_db->execute(portal, max_rows, begin({}, sink));
 }
 
@@ -229,6 +244,10 @@ void sql_session::close(char kind, std::string_view name)
 {
     m_db->close(kind, name);
     (kind == 'S' ? m_prepared : m_portals).erase(std::string(name));
+    if (m_my.on && kind == 'S')
+        m_my.prepared.erase(std::string(name));
+    else if (m_my.on)
+        m_my.portals.erase(std::string(name));
 }
 
 void sql_session::sync()

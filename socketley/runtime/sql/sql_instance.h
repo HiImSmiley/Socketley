@@ -22,7 +22,7 @@ public:
     explicit sql_instance(std::string_view name);
     ~sql_instance() override;
 
-    // What the port speaks (--protocol); postgres alone until the MySQL front comes.
+    // What the port speaks (--protocol): Postgres' protocol, or MySQL's over the schemas of database postgres.
     void set_protocol(protocol p) { m_protocol = p; }
     protocol get_protocol() const { return m_protocol; }
     static const char* protocol_name(protocol p) { return p == protocol::mysql ? "mysql" : "postgres"; }

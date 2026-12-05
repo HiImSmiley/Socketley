@@ -168,7 +168,7 @@ void console_session::run(std::string_view text, pg::result_sink& sink)
         const auto now = clock::now();
         for (const auto& [id, c] : m_run.m_clients)
             t.row({n(id), c->user, c->database, c->exec ? c->exec->who().application : std::string(),
-                   !c->signed_in_ok ? "login" : c->s && c->s->busy() ? "active" : "idle",
+                   !c->signed_in_ok ? "login" : c->session_busy() ? "active" : "idle",
                    c->addr, c->is_tls() ? "tls" : "-",
                    n(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(now - c->since).count()))});
         return answer(t, "SHOW", sink);

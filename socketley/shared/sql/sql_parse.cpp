@@ -3484,6 +3484,7 @@ private:
             m_p += 2;
             s->conflict = std::make_unique<on_conflict>();
             on_conflict& c = *s->conflict;
+            c.loc = clause;
             if (at(tk::lparen))
             {
                 c.target = index_elems();
@@ -3500,10 +3501,8 @@ private:
                 c.do_update = false;
             else
             {
+                // DO UPDATE without a target is refused by the binder: MySQL's front binds it as ON DUPLICATE KEY.
                 expect("update");
-                if (c.target.empty() && c.constraint.empty())
-                    throw failure{clause, "ON CONFLICT DO UPDATE requires inference specification or constraint name",
-                                  "42601", "For example, ON CONFLICT (column_name)."};
                 expect("set");
                 c.do_update = true;
                 set_clauses(c.set);

@@ -44,6 +44,7 @@ struct db_error
     uint32_t position{0}; // the P field, 1-based in the statement's text, 0 for none
     std::string context;  // the W field
     bool warning{false};  // a notice sent as WARNING
+    std::string column;   // the column a domain's check failed in, for MySQL's message; never on Postgres' wire
     explicit operator bool() const { return !sqlstate.empty(); }
 };
 

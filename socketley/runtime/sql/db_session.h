@@ -90,6 +90,16 @@ public:
     void copy_data(std::string_view bytes);
     void copy_done(bool fail, std::string_view message);
     char tx_status() const;
+    // MySQL's front: the catalog its translation and SHOW read, and the first sequence value a statement took, which
+    // its OK packet and LAST_INSERT_ID() report.
+    std::shared_ptr<const catalog_view> my_catalog() { return catalog_for_statement(); }
+    void my_statement() { m_my_insert_id = 0; }
+    void set_mysql(bool on, bool full_group_by = false)
+    {
+        m_mysql = on;
+        m_mysql_full_group_by = full_group_by;
+    }
+    int64_t my_insert_id() const { return m_my_insert_id; }
     // What pg_stat_activity shows of this session beside what the runtime knows: its query, its times, its
     // application_name.
     backend_activity activity() const;
@@ -109,6 +119,7 @@ public:
     db_error set_guc(const std::string& name, std::string value);
     // The settings as they are now are what RESET goes back to (called once the startup's are applied).
     void keep_as_reset() { m_reset = m_gucs; }
+    const std::map<std::string, std::string>& reset_gucs() const { return m_reset; }
     // Where CREATE and DROP DATABASE go and pg_database reads from; without one only the session's database is shown.
     void set_cluster(cluster_host* c) { m_cluster = c; }
     // The statements that make a fresh session on the owner this one as its pipeline began (plan 13.x): its settings
@@ -423,6 +434,8 @@ private:
     zone m_zone;
     ast::parse_options m_parse;   // standard_conforming_strings and escape_string_warning, as the scanner reads them
     std::vector<std::string> m_search_path{"public"};
+    int64_t m_my_insert_id{0};
+    bool m_mysql{false}, m_mysql_full_group_by{false};
 
     std::map<std::string, std::shared_ptr<prepared>, std::less<>> m_prepared;
     std::map<std::string, std::shared_ptr<portal_state>, std::less<>> m_portals;

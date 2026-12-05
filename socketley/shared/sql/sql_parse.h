@@ -518,6 +518,7 @@ struct on_conflict
     bool do_update{false};
     std::vector<set_clause> set;
     expr_ptr where;
+    loc_t loc{0};   // ON CONFLICT's own, where Postgres points at a DO UPDATE without a target
 };
 
 struct insert_statement final : statement

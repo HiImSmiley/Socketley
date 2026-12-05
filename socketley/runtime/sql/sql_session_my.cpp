@@ -1,0 +1,1695 @@
+// The MySQL front's side of a session (plan sqldb_P61 P2): MySQL's text translated (shared/sql/my_dialect) and run
+// as a chain of Postgres statements, with what MySQL keeps beside them -- autocommit, a statement that fails inside a
+// transaction rolling back alone, DDL committing first, its variables, SHOW and DESCRIBE answered from the catalog.
+#include "sql_session.h"
+
+#include <algorithm>
+#include <charconv>
+#include <deque>
+
+#include "db_catalog.h"
+#include "sql_run.h"
+#include "../../shared/sql/my_wire.h"
+#include "../../shared/sql/my_types.h"
+
+namespace socketley::sql
+{
+
+namespace
+{
+
+pg::sql_error my_err(std::string state, std::string message)
+{
+    pg::sql_error e;
+    e.sqlstate = std::move(state);
+    e.message = std::move(message);
+    return e;
+}
+
+// An error MySQL has a number for that no SQLSTATE of Postgres' says: my::error_of reads "MY<code>", detail the state.
+pg::sql_error my_code(uint16_t code, std::string_view state, std::string message)
+{
+    pg::sql_error e = my_err("MY" + std::to_string(code), std::move(message));
+    e.detail.assign(state);
+    return e;
+}
+
+std::string lower(std::string_view s)
+{
+    std::string r(s);
+    for (char& c : r)
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return r;
+}
+
+std::string upper(std::string_view s)
+{
+    std::string r(s);
+    for (char& c : r)
+        c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return r;
+}
+
+std::string literal(std::string_view s)
+{
+    std::string r = "'";
+    for (const char c : s)
+    {
+        if (c == '\'')
+            r += '\'';
+        r += c;
+    }
+    r += '\'';
+    return r;
+}
+
+std::string ident(std::string_view s)
+{
+    std::string r = "\"";
+    for (const char c : s)
+    {
+        if (c == '"')
+            r += '"';
+        r += c;
+    }
+    r += '"';
+    return r;
+}
+
+std::string backtick(std::string_view s)
+{
+    std::string r = "`";
+    for (const char c : s)
+    {
+        if (c == '`')
+            r += '`';
+        r += c;
+    }
+    r += '`';
+    return r;
+}
+
+// MySQL's LIKE over a name: % and _ with \ escaping them, by bytes; `fold` compares without case.
+bool like(std::string_view p, std::string_view s, bool fold)
+{
+    const auto eq = [fold](char a, char b) {
+        return fold ? std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b))
+                    : a == b;
+    };
+    size_t pi = 0, si = 0, star = std::string_view::npos, mark = 0;
+    while (si < s.size())
+    {
+        if (pi < p.size() && p[pi] == '%')
+        {
+            star = pi++;
+            mark = si;
+            continue;
+        }
+        if (pi < p.size())
+        {
+            char c = p[pi];
+            size_t w = 1;
+            if (c == '\\' && pi + 1 < p.size())
+            {
+                c = p[pi + 1];
+                w = 2;
+            }
+            if ((w == 1 && c == '_') || eq(c, s[si]))
+            {
+                pi += w;
+                ++si;
+                continue;
+            }
+        }
+        if (star == std::string_view::npos)
+            return false;
+        pi = star + 1;
+        si = ++mark;
+    }
+    while (pi < p.size() && p[pi] == '%')
+        ++pi;
+    return pi == p.size();
+}
+
+// The first statement word of Postgres' text, lower case.
+std::string first_word(std::string_view sql)
+{
+    size_t i = 0;
+    while (i < sql.size() && (std::isspace(static_cast<unsigned char>(sql[i])) || sql[i] == '('))
+        ++i;
+    size_t j = i;
+    while (j < sql.size() && std::isalpha(static_cast<unsigned char>(sql[j])))
+        ++j;
+    return lower(sql.substr(i, j - i));
+}
+
+// A statement that begins, ends or marks a transaction, or sets the session, opens no transaction of autocommit=0.
+bool transaction_control(std::string_view sql)
+{
+    const std::string w = first_word(sql);
+    return w == "begin" || w == "start" || w == "commit" || w == "rollback" || w == "savepoint" || w == "release" ||
+           w == "set" || w == "end" || w == "abort" || w == "prepare" || w == "deallocate" || w == "lock" ||
+           w == "show" || w == "discard" || w == "reset";
+}
+
+// A value of SET written as a literal: its text without a statement; false for an expression to evaluate.
+bool literal_value(std::string_view e, my::var_value& v)
+{
+    v = my::var_value{};
+    v.known = true;
+    if (e.empty())
+        return false;
+    if (e == "NULL" || e == "null")
+        return true;
+    if (e.size() >= 2 && e.front() == '\'' && e.back() == '\'')
+    {
+        std::string t;
+        for (size_t i = 1; i + 1 < e.size(); ++i)
+        {
+            if (e[i] == '\'')
+            {
+                if (i + 2 < e.size() && e[i + 1] == '\'')
+                    ++i;
+                else
+                    return false;
+            }
+            t += e[i];
+        }
+        v.null = false;
+        v.text = std::move(t);
+        return true;
+    }
+    size_t i = e[0] == '-' ? 1 : 0;
+    if (i == e.size())
+        return false;
+    bool dot = false;
+    for (; i < e.size(); ++i)
+    {
+        if (e[i] == '.' && !dot)
+            dot = true;
+        else if (!std::isdigit(static_cast<unsigned char>(e[i])))
+            return false;
+    }
+    v.null = false;
+    v.number = true;
+    v.text.assign(e);
+    return true;
+}
+
+bool truthy(const my::var_value& v)
+{
+    const std::string t = lower(v.text);
+    return !v.null && (t == "1" || t == "on" || t == "true" || t == "yes");
+}
+
+struct sys_default
+{
+    std::string_view name, value;
+    bool number;
+};
+
+// The variables a client reads at sign-in and after, as MySQL 8.4 answers them here.
+constexpr sys_default sys_defaults[] = {
+    {"auto_increment_increment", "1", true},
+    {"auto_increment_offset", "1", true},
+    {"autocommit", "1", true},
+    {"character_set_client", "utf8mb4", false},
+    {"character_set_connection", "utf8mb4", false},
+    {"character_set_database", "utf8mb4", false},
+    {"character_set_filesystem", "binary", false},
+    {"character_set_results", "utf8mb4", false},
+    {"character_set_server", "utf8mb4", false},
+    {"character_set_system", "utf8mb3", false},
+    {"collation_connection", "utf8mb4_0900_ai_ci", false},
+    {"collation_database", "utf8mb4_0900_ai_ci", false},
+    {"collation_server", "utf8mb4_0900_ai_ci", false},
+    {"default_storage_engine", "InnoDB", false},
+    {"div_precision_increment", "4", true},
+    {"error_count", "0", true},
+    {"explicit_defaults_for_timestamp", "1", true},
+    {"foreign_key_checks", "1", true},
+    {"group_concat_max_len", "1024", true},
+    {"have_ssl", "YES", false},
+    {"init_connect", "", false},
+    {"interactive_timeout", "28800", true},
+    {"license", "GPL", false},
+    {"lower_case_table_names", "0", true},
+    {"max_allowed_packet", "67108864", true},
+    {"max_execution_time", "0", true},
+    {"net_buffer_length", "16384", true},
+    {"net_read_timeout", "30", true},
+    {"net_write_timeout", "60", true},
+    {"performance_schema", "0", true},
+    {"protocol_version", "10", true},
+    {"query_cache_size", "0", true},
+    {"query_cache_type", "OFF", false},
+    {"sql_auto_is_null", "0", true},
+    {"sql_mode", "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,"
+                 "NO_ENGINE_SUBSTITUTION", false},
+    {"sql_require_primary_key", "0", true},
+    {"sql_safe_updates", "0", true},
+    {"sql_select_limit", "18446744073709551615", true},
+    {"storage_engine", "InnoDB", false},
+    {"system_time_zone", "UTC", false},
+    {"time_zone", "SYSTEM", false},
+    {"transaction_isolation", "READ-COMMITTED", false},
+    {"transaction_read_only", "0", true},
+    {"tx_isolation", "READ-COMMITTED", false},
+    {"tx_read_only", "0", true},
+    {"unique_checks", "1", true},
+    {"version", "8.4.0-socketley", false},
+    {"version_comment", "socketley", false},
+    {"version_compile_machine", "x86_64", false},
+    {"version_compile_os", "Linux", false},
+    {"wait_timeout", "28800", true},
+    {"warning_count", "0", true},
+};
+
+const sys_default* sys_default_of(std::string_view name)
+{
+    for (const auto& d : sys_defaults)
+        if (d.name == name)
+            return &d;
+    return nullptr;
+}
+
+// A column's type in MySQL's words, from Postgres' type and modifier.
+std::string mysql_type_text(const db::type_ref& t)
+{
+    const int32_t m = t.typmod;
+    switch (t.oid)
+    {
+    case 16: return "tinyint(1)";
+    case 21: return "smallint";
+    case 23: return "int";
+    case 20: return "bigint";
+    case 700: return "float";
+    case 701: return "double";
+    case 1700:
+        if (m >= 4)
+            return "decimal(" + std::to_string(((m - 4) >> 16) & 0xffff) + "," + std::to_string((m - 4) & 0xffff) + ")";
+        return "decimal(65,30)";
+    case 1043: return m >= 4 ? "varchar(" + std::to_string(m - 4) + ")" : "longtext";
+    case 1042: return m >= 4 ? "char(" + std::to_string(m - 4) + ")" : "char(1)";
+    case 25: return "longtext";
+    case 17: return "longblob";
+    case 1082: return "date";
+    case 1083: return m > 0 ? "time(" + std::to_string(m) + ")" : "time";
+    case 1114: return m > 0 ? "datetime(" + std::to_string(m) + ")" : "datetime";
+    case 1184: return m > 0 ? "timestamp(" + std::to_string(m) + ")" : "timestamp";
+    case 114:
+    case 3802: return "json";
+    case 2950: return "char(36)";
+    default: return "text";
+    }
+}
+
+// The type a column of schema mysql's domain was declared with: the domain's name, or for a long enum or set its
+// values read back from the CHECK.
+std::string domain_type_text(const db::domain_desc& d)
+{
+    const size_t hash = d.name.find('#');
+    if (hash == std::string::npos)
+        return d.name;
+    for (const auto& c : d.checks)
+    {
+        const size_t in = c.sql.find("IN (");
+        if (in != std::string::npos)
+            return d.name.substr(0, hash) + c.sql.substr(in + 3, c.sql.rfind(')') - in - 2);
+    }
+    return d.name.substr(0, hash);
+}
+
+// A column's type as MySQL declared it.
+std::string column_type_text(const db::catalog_view& cat, const db::column_desc& c)
+{
+    if (c.domain)
+        if (const db::domain_desc* d = cat.domain(c.domain))
+            if (const db::schema_desc* sc = cat.schema(d->schema); sc && sc->name == "mysql")
+                return domain_type_text(*d);
+    return mysql_type_text(c.type);
+}
+
+// A DEFAULT's text as DESCRIBE shows it: a literal without its quotes and cast, CURRENT_TIMESTAMP by that name.
+std::optional<std::string> mysql_default(const db::column_desc& c, bool& generated)
+{
+    generated = false;
+    if (!c.default_sql || c.ident != db::column_desc::identity::none)
+        return std::nullopt;
+    std::string_view d = *c.default_sql;
+    if (const size_t cast = d.rfind("::"); cast != std::string_view::npos && d.substr(0, 1) == "'")
+        d = d.substr(0, cast);
+    if (d == "NULL")
+        return std::nullopt;
+    if (d.size() >= 2 && d.front() == '\'' && d.back() == '\'')
+    {
+        std::string r;
+        for (size_t i = 1; i + 1 < d.size(); ++i)
+        {
+            if (d[i] == '\'' && i + 2 < d.size() && d[i + 1] == '\'')
+                ++i;
+            r += d[i];
+        }
+        if (r == "-infinity")
+            return std::string(c.type.oid == 1082 ? "0000-00-00" : "0000-00-00 00:00:00");
+        return r;
+    }
+    const std::string l = lower(d);
+    if (l == "now()" || l == "current_timestamp" || l.starts_with("current_timestamp(") || l == "localtimestamp")
+    {
+        generated = true;
+        return std::string("CURRENT_TIMESTAMP");
+    }
+    if (l == "true")
+        return std::string("1");
+    if (l == "false")
+        return std::string("0");
+    if (!d.empty() && (std::isdigit(static_cast<unsigned char>(d[0])) || d[0] == '-'))
+        return std::string(d);
+    generated = true;
+    return "(" + std::string(d) + ")";
+}
+
+// An index's name as MySQL's: "t.key" without its table, PRIMARY for the primary key.
+std::string mysql_index_name(const db::relation_desc& r, const db::index_desc& ix)
+{
+    if (ix.primary)
+        return "PRIMARY";
+    const std::string prefix = r.name + ".";
+    return ix.name.starts_with(prefix) ? ix.name.substr(prefix.size()) : ix.name;
+}
+
+}   // namespace
+
+// The statements one MySQL statement became, run one after another on the session's database.
+struct sql_session::my_chain final : pg::result_sink
+{
+    enum class role : uint8_t
+    {
+        helper,    // its result is the session's own (BEGIN, SAVEPOINT): only an error reaches the client
+        main,      // the client's statement
+        capture,   // its first row is read by `then`
+        call,      // no statement: `then` alone
+    };
+    struct step
+    {
+        role r{role::main};
+        std::string sql;               // the statement, or the portal of an execution
+        bool portal{false};
+        bool report{true};             // main: its result goes to the client
+        bool exists_ok{false};         // helper: "already exists" is no error (another session made it first)
+        const my::translated* piece{nullptr};   // main: where its error positions map back to
+        std::function<void()> then;    // after it succeeded
+    };
+
+    explicit my_chain(sql_session& s) : s(s) {}
+
+    sql_session& s;
+    pg::result_sink* to{nullptr};
+    std::string text;                        // the MySQL text, which error positions count in
+    std::vector<my::translated> pieces;
+    size_t next_piece{0};
+    // The translation's error at a later statement, answered once those before it ran; and where the text is
+    // translated again because a SET or USE before it changed what its translation reads.
+    std::optional<pg::sql_error> pending;
+    size_t again_from{SIZE_MAX};
+    std::deque<step> steps;
+    step now;
+    bool savepoint{false};                   // the piece running set a savepoint to roll back to
+    bool failed{false};
+    bool inside{false};                      // drive() is running a step
+    bool step_done{false};
+    bool reported_any{false};
+    uint64_t rows{0};
+    std::vector<std::optional<std::string>> captured;
+
+    void columns(std::span<const pg::column> cols) override
+    {
+        if (now.r == role::main && now.report)
+            to->columns(cols);
+    }
+    void row(std::span<const pg::text_value> values) override
+    {
+        if (now.r == role::main)
+        {
+            ++rows;
+            if (now.report)
+                to->row(values);
+        }
+        else if (now.r == role::capture && captured.empty())
+        {
+            captured.reserve(values.size());
+            for (const auto& v : values)
+                captured.push_back(v.null ? std::nullopt : std::optional<std::string>(std::string(v.text)));
+        }
+    }
+    void complete(std::string_view tag) override
+    {
+        if (now.r != role::main)
+            return;
+        s.my_completed(tag, rows);
+        if (now.report)
+        {
+            reported_any = true;
+            to->complete(tag);
+        }
+    }
+    void suspended() override
+    {
+        if (now.r == role::main && now.report)
+            to->suspended();
+    }
+    void empty() override
+    {
+        if (now.r == role::main && now.report)
+            to->empty();
+    }
+    void notice(const pg::sql_error& n) override
+    {
+        if (now.r == role::main && now.report)
+            to->notice(n);
+    }
+    void error(const pg::sql_error& e) override
+    {
+        if (now.exists_ok && (e.sqlstate == "42710" || e.sqlstate == "42P06"))
+            return;
+        failed = true;
+        pg::sql_error m = e;
+        if (m.position && now.piece)
+            m.position = my::source_position(*now.piece, text, m.position);
+        else if (now.r != role::main)
+            m.position = 0;
+        to->error(m);
+        // The statement alone rolls back inside a transaction, as InnoDB's does; the rest of the text does not run.
+        steps.clear();
+        next_piece = pieces.size();
+        if (savepoint)
+        {
+            savepoint = false;
+            step back;
+            back.r = role::helper;
+            back.sql = "ROLLBACK TO SAVEPOINT socketley_my";
+            steps.push_back(std::move(back));
+        }
+    }
+    void copy_in(uint16_t columns, bool binary) override { to->copy_in(columns, binary); }
+    void copy_out(uint16_t columns, bool binary) override { to->copy_out(columns, binary); }
+    void copy_data(std::string_view bytes) override { to->copy_data(bytes); }
+    void finished() override
+    {
+        if (inside)
+        {
+            step_done = true;
+            return;
+        }
+        // An answer that came later, from inside the database's own callbacks: the next step starts after them.
+        std::weak_ptr<bool> alive = s.m_alive;
+        sql_session* self = &s;
+        s.m_run.loop().after_batch([alive, self] {
+            if (!alive.expired() && self->m_chain)
+                self->m_chain->after_step();
+        });
+    }
+
+    void after_step()
+    {
+        if (!failed && now.then)
+            now.then();
+        now = step{};
+        drive();
+    }
+
+    void drive()
+    {
+        for (;;)
+        {
+            if (steps.empty() && !failed)
+            {
+                if (again_from != SIZE_MAX)
+                {
+                    std::vector<my::translated> fresh;
+                    pg::sql_error e;
+                    const bool ok = my::translate(text, s.my_context(), fresh, e, again_from);
+                    again_from = SIZE_MAX;
+                    pieces.resize(next_piece);
+                    std::move(fresh.begin(), fresh.end(), std::back_inserter(pieces));
+                    pending = ok ? std::nullopt : std::optional<pg::sql_error>(std::move(e));
+                }
+                if (next_piece < pieces.size())
+                {
+                    const my::translated& p = pieces[next_piece++];
+                    if (p.a == my::action::set || p.a == my::action::use)
+                        again_from = next_piece < pieces.size() ? pieces[next_piece].from
+                                     : pending                  ? p.to
+                                                                : SIZE_MAX;
+                    s.my_plan(p);
+                }
+                else if (pending)
+                {
+                    const pg::sql_error e = std::move(*pending);
+                    pending.reset();
+                    now = step{};
+                    error(e);
+                }
+            }
+            if (steps.empty())
+            {
+                pg::result_sink* t = to;
+                if (!reported_any && !failed)
+                    s.my_done(*this, "SET");
+                s.m_chain_done = true;
+                t->finished();
+                return;
+            }
+            now = std::move(steps.front());
+            steps.pop_front();
+            captured.clear();
+            rows = 0;
+            if (now.r == role::call)
+            {
+                s.m_db->my_statement();
+                if (now.then)
+                    now.then();
+                now = step{};
+                continue;
+            }
+            if (now.r == role::main)
+                s.m_db->my_statement();
+            inside = true;
+            step_done = false;
+            if (now.portal)
+                s.m_db->execute(now.sql, 0, *this);
+            else
+                s.m_db->run(now.sql, *this);
+            inside = false;
+            if (!step_done)
+                return;
+            if (!failed && now.then)
+                now.then();
+            now = step{};
+        }
+    }
+};
+
+void sql_session::my_chain_free::operator()(my_chain* c) const
+{
+    delete c;
+}
+
+void sql_session::mysql(bool on)
+{
+    m_my.on = on;
+    m_db->set_mysql(on, m_my.sql_mode.find("ONLY_FULL_GROUP_BY") != std::string::npos);
+    if (!on)
+        return;
+    // No database selected: nothing is found or made without a name of a database, as in MySQL.
+    if (!m_db->set_guc("search_path", "pg_catalog").sqlstate.empty())
+    {
+    }
+    m_db->keep_as_reset();
+}
+
+uint64_t sql_session::insert_id() const
+{
+    return m_my.statement_insert_id;
+}
+
+std::string_view sql_session::info() const
+{
+    return m_my.info;
+}
+
+bool sql_session::use(std::string_view schema, pg::sql_error& err)
+{
+    const auto cat = m_db->my_catalog();
+    if (!cat || !cat->schema(schema) || schema == "public" || schema.starts_with("pg_"))
+    {
+        err = my_code(1049, "42000", "Unknown database '" + std::string(schema) + "'");
+        return false;
+    }
+    if (const db::db_error e = m_db->set_guc("search_path", ident(schema)); !e.sqlstate.empty())
+    {
+        err = my_err(e.sqlstate, e.message);
+        return false;
+    }
+    m_my.schema.assign(schema);
+    return true;
+}
+
+void sql_session::reset()
+{
+    std::string schema = std::move(m_my.schema);
+    m_my = my_state{};
+    m_my.on = true;
+    m_db->set_mysql(true, true);
+    m_db->restore_gucs(m_db->reset_gucs());
+    pg::sql_error ignored;
+    if (!schema.empty() && !use(schema, ignored))
+        m_my.schema.clear();
+}
+
+my::var_value sql_session::my_sys_var(std::string_view scope, std::string_view name) const
+{
+    my::var_value v;
+    if (scope != "global")
+        if (const auto it = m_my.sys_vars.find(std::string(name)); it != m_my.sys_vars.end())
+            return it->second;
+    if (name == "autocommit")
+    {
+        v.known = true;
+        v.null = false;
+        v.number = true;
+        v.text = m_my.autocommit ? "1" : "0";
+        return v;
+    }
+    if (name == "sql_mode")
+    {
+        v.known = true;
+        v.null = false;
+        v.text = m_my.sql_mode;
+        return v;
+    }
+    if (name == "pseudo_thread_id")
+    {
+        v.known = v.number = true;
+        v.null = false;
+        v.text = std::to_string(m_who.id);
+        return v;
+    }
+    if (name == "last_insert_id" || name == "identity")
+    {
+        v.known = v.number = true;
+        v.null = false;
+        v.text = std::to_string(m_my.last_insert_id);
+        return v;
+    }
+    if (const sys_default* d = sys_default_of(name))
+    {
+        v.known = true;
+        v.null = false;
+        v.number = d->number;
+        v.text.assign(d->value);
+    }
+    return v;
+}
+
+my::dialect_context sql_session::my_context()
+{
+    my::dialect_context cx;
+    cx.schema = m_my.schema;
+    cx.user = m_who.user;
+    cx.connection_id = m_who.id;
+    cx.last_insert_id = m_my.last_insert_id;
+    cx.found_rows = m_my.found_rows;
+    cx.row_count = m_my.row_count;
+    const std::string mode = upper(m_my.sql_mode);
+    cx.ansi_quotes = mode.find("ANSI_QUOTES") != std::string::npos || mode.find("ANSI") == 0;
+    cx.pipes_as_concat = mode.find("PIPES_AS_CONCAT") != std::string::npos;
+    cx.backslash_escapes = mode.find("NO_BACKSLASH_ESCAPES") == std::string::npos;
+    cx.sys_var = [this](std::string_view scope, std::string_view name) { return my_sys_var(scope, name); };
+    cx.user_var = [this](std::string_view name) {
+        const auto it = m_my.user_vars.find(std::string(name));
+        if (it != m_my.user_vars.end())
+            return it->second;
+        my::var_value v;
+        v.known = true;   // an unset user variable is NULL
+        return v;
+    };
+    cx.columns = [this](std::string_view schema, std::string_view table, std::vector<std::string>& out) {
+        const auto cat = m_db->my_catalog();
+        const db::schema_desc* sc = cat ? cat->schema(schema.empty() ? std::string_view(m_my.schema) : schema)
+                                        : nullptr;
+        const db::relation_desc* r = sc ? cat->relation(sc->id, table) : nullptr;
+        if (!r)
+            return false;
+        for (const auto& c : r->columns)
+            if (!c.dropped)
+                out.push_back(c.name);
+        return true;
+    };
+    cx.primary_key = [this](std::string_view schema, std::string_view table, std::vector<std::string>& out) {
+        const auto cat = m_db->my_catalog();
+        const db::schema_desc* sc = cat ? cat->schema(schema) : nullptr;
+        const db::relation_desc* r = sc ? cat->relation(sc->id, table) : nullptr;
+        const db::index_desc* pk = r ? r->primary() : nullptr;
+        if (!pk)
+            return;
+        for (const int16_t a : pk->columns)
+            for (const auto& c : r->columns)
+                if (c.attnum == a)
+                    out.push_back(c.name);
+    };
+    return cx;
+}
+
+// What one statement left for the next: ROW_COUNT(), FOUND_ROWS(), LAST_INSERT_ID() and the OK packet's insert id.
+void sql_session::my_completed(std::string_view tag, uint64_t rows)
+{
+    const int64_t id = m_db->my_insert_id();
+    m_my.statement_insert_id = static_cast<uint64_t>(id > 0 ? id : 0);
+    if (id > 0)
+        m_my.last_insert_id = static_cast<uint64_t>(id);
+    m_my.info.clear();
+    const size_t sp = tag.rfind(' ');
+    uint64_t n = 0;
+    const bool counted = sp != std::string_view::npos &&
+                         std::from_chars(tag.data() + sp + 1, tag.data() + tag.size(), n).ec == std::errc{};
+    if (tag.starts_with("SELECT") || tag.starts_with("SHOW") || tag.starts_with("FETCH"))
+    {
+        m_my.row_count = -1;
+        m_my.found_rows = rows;
+    }
+    else if (counted && (tag.starts_with("INSERT") || tag.starts_with("UPDATE") || tag.starts_with("DELETE") ||
+                         tag.starts_with("MERGE")))
+    {
+        m_my.row_count = static_cast<int64_t>(n);
+        if (tag.starts_with("UPDATE"))
+            m_my.info = "Rows matched: " + std::to_string(n) + "  Changed: " + std::to_string(n) + "  Warnings: 0";
+    }
+    else
+        m_my.row_count = 0;
+}
+
+// A system variable's new value, as SET gives it; false with `err` for one refused.
+bool sql_session::my_set_sys(const std::string& name, const my::var_value& v, pg::sql_error& err)
+{
+    if (name == "names")
+    {
+        for (const char* n : {"character_set_client", "character_set_connection", "character_set_results"})
+            m_my.sys_vars[n] = v;
+        return true;
+    }
+    if (name == "autocommit")
+    {
+        const bool on = truthy(v);
+        // Turning autocommit on commits the transaction open, as MySQL does.
+        if (on && !m_my.autocommit && m_db->tx_status() != 'I')
+        {
+            my_chain::step c;
+            c.r = my_chain::role::helper;
+            c.sql = "COMMIT";
+            m_chain->steps.push_front(std::move(c));
+        }
+        m_my.autocommit = on;
+        return true;
+    }
+    if (name == "sql_mode")
+    {
+        m_my.sql_mode = v.null ? std::string() : upper(v.text);
+        m_db->set_mysql(true, m_my.sql_mode.find("ONLY_FULL_GROUP_BY") != std::string::npos);
+        return true;
+    }
+    if (name == "time_zone")
+    {
+        std::string z = v.text;
+        if (upper(z) == "SYSTEM")
+            z = "UTC";
+        else if (z.size() == 6 && (z[0] == '+' || z[0] == '-') && z[3] == ':')
+        {
+            // An offset is hours east of UTC, as Postgres' SET TIME ZONE 5.5 reads a number.
+            const int h = std::atoi(z.substr(1, 2).c_str()), mi = std::atoi(z.substr(4, 2).c_str());
+            z = (z[0] == '-' ? "-" : "") + std::to_string(h) + "." + std::to_string(mi * 100 / 60 / 10) +
+                std::to_string(mi * 100 / 60 % 10);
+        }
+        if (const db::db_error e = m_db->set_guc("timezone", z); !e.sqlstate.empty())
+        {
+            err = my_code(1298, "HY000", "Unknown or incorrect time zone: '" + v.text + "'");
+            return false;
+        }
+    }
+    else if (name == "transaction_isolation" || name == "tx_isolation")
+    {
+        std::string l = lower(v.text);
+        std::replace(l.begin(), l.end(), '-', ' ');
+        if (const db::db_error e = m_db->set_guc("default_transaction_isolation", l); !e.sqlstate.empty())
+        {
+            err = my_code(1231, "42000", "Variable '" + name + "' can't be set to the value of '" + v.text + "'");
+            return false;
+        }
+    }
+    else if (name == "max_execution_time")
+    {
+        if (const db::db_error e = m_db->set_guc("statement_timeout", v.text); !e.sqlstate.empty())
+        {
+            err = my_code(1231, "42000", "Variable '" + name + "' can't be set to the value of '" + v.text + "'");
+            return false;
+        }
+    }
+    else if (!sys_default_of(name) && name != "pseudo_thread_id")
+    {
+        err = my_code(1193, "HY000", "Unknown system variable '" + name + "'");
+        return false;
+    }
+    m_my.sys_vars[name] = v;
+    return true;
+}
+
+// A statement answered without one of the database's: its OK, as MySQL's SET and USE give.
+void sql_session::my_done(my_chain& c, std::string_view tag)
+{
+    my_completed(tag, 0);
+    c.reported_any = true;
+    c.to->complete(tag);
+}
+
+void sql_session::my_plan(const my::translated& t)
+{
+    using role = my_chain::role;
+    my_chain& c = *m_chain;
+    const auto fail = [&c](pg::sql_error e) {
+        my_chain::step f;
+        f.r = role::call;
+        f.then = [&c, e = std::move(e)] { c.error(e); };
+        c.steps.push_back(std::move(f));
+    };
+    switch (t.a)
+    {
+    case my::action::use:
+    {
+        pg::sql_error e;
+        if (!use(t.name, e))
+            return fail(e);
+        my_chain::step d;
+        d.r = role::call;
+        d.then = [this, &c] {
+            my_done(c, "USE");
+        };
+        c.steps.push_back(std::move(d));
+        return;
+    }
+    case my::action::set:
+    {
+        for (const my::set_item& it : t.sets)
+        {
+            my::var_value v;
+            const bool lit = it.expr.empty() || literal_value(it.expr, v);
+            const auto apply = [this, &c, it](my::var_value v) {
+                if (it.s == my::set_item::scope::user)
+                {
+                    m_my.user_vars[it.name] = std::move(v);
+                    return;
+                }
+                if (it.expr.empty())
+                {
+                    m_my.sys_vars.erase(it.name);
+                    if (it.name == "autocommit")
+                        m_my.autocommit = true;
+                    else if (it.name == "sql_mode")
+                    {
+                        m_my.sql_mode = my_state{}.sql_mode;
+                        m_db->set_mysql(true, true);
+                    }
+                    return;
+                }
+                pg::sql_error e;
+                if (!my_set_sys(it.name, v, e))
+                    c.error(e);
+            };
+            my_chain::step s;
+            if (lit)
+            {
+                s.r = role::call;
+                s.then = [apply, v] { apply(v); };
+            }
+            else
+            {
+                s.r = role::capture;
+                s.sql = "SELECT " + it.expr;
+                s.then = [apply, &c] {
+                    my::var_value v;
+                    v.known = true;
+                    if (!c.captured.empty() && c.captured[0])
+                    {
+                        v.null = false;
+                        v.text = *c.captured[0];
+                    }
+                    apply(std::move(v));
+                };
+            }
+            c.steps.push_back(std::move(s));
+        }
+        my_chain::step d;
+        d.r = role::call;
+        d.then = [this, &c] { my_done(c, "SET"); };
+        c.steps.push_back(std::move(d));
+        return;
+    }
+    case my::action::kill:
+    {
+        my_chain::step k;
+        k.r = role::call;
+        k.then = [this, &c, id = t.id, q = t.query_only] {
+            if (!m_run.kill_client(static_cast<uint32_t>(id), m_who.user, q))
+                return c.error(my_code(1094, "HY000", "Unknown thread id: " + std::to_string(id)));
+            my_done(c, "KILL");
+        };
+        c.steps.push_back(std::move(k));
+        return;
+    }
+    case my::action::show:
+    {
+        std::string sql;
+        pg::sql_error e;
+        if (!my_show_sql(t.show, sql, e))
+            return fail(e);
+        my_chain::step s;
+        s.sql = std::move(sql);
+        c.steps.push_back(std::move(s));
+        return;
+    }
+    case my::action::sql:
+        break;
+    }
+    const char tx = m_db->tx_status();
+    const bool control = transaction_control(t.sql);
+    bool in_tx = tx != 'I';
+    if (t.ddl && in_tx)
+    {
+        // DDL commits the transaction around it first, as MySQL's does.
+        my_chain::step cm;
+        cm.r = role::helper;
+        cm.sql = "COMMIT";
+        c.steps.push_back(std::move(cm));
+        in_tx = false;
+    }
+    else if (!t.ddl && !control && !m_my.autocommit && !in_tx)
+    {
+        my_chain::step b;
+        b.r = role::helper;
+        b.sql = "BEGIN";
+        c.steps.push_back(std::move(b));
+        in_tx = true;
+    }
+    if (!t.domains.empty())
+    {
+        // The types Postgres has no name for, made the first time a table declares them.
+        const auto cat = m_db->my_catalog();
+        const db::schema_desc* sc = cat ? cat->schema("mysql") : nullptr;
+        if (!sc)
+        {
+            my_chain::step s;
+            s.r = role::helper;
+            s.exists_ok = true;
+            s.sql = "CREATE SCHEMA mysql";
+            c.steps.push_back(std::move(s));
+        }
+        std::vector<std::string_view> made;
+        for (const my::type_domain& d : t.domains)
+        {
+            if ((sc && cat->domain(sc->id, d.name)) || std::find(made.begin(), made.end(), d.name) != made.end())
+                continue;
+            made.push_back(d.name);
+            my_chain::step s;
+            s.r = role::helper;
+            s.exists_ok = true;
+            s.sql = "CREATE DOMAIN mysql." + ident(d.name) + " AS " + d.base +
+                    (d.check.empty() ? std::string() : " CHECK (" + d.check + ")");
+            c.steps.push_back(std::move(s));
+        }
+    }
+    const bool guard = in_tx && !t.ddl && !control;
+    if (guard)
+    {
+        my_chain::step sp;
+        sp.r = role::helper;
+        sp.sql = "SAVEPOINT socketley_my";
+        sp.then = [&c] { c.savepoint = true; };
+        c.steps.push_back(std::move(sp));
+    }
+    if (t.late)
+    {
+        my_chain::step v;
+        v.r = role::call;
+        v.then = [this] {
+            if (!m_db->set_guc("socketley_my.last_insert_id", std::to_string(m_my.last_insert_id)).sqlstate.empty() ||
+                !m_db->set_guc("socketley_my.found_rows", std::to_string(m_my.found_rows)).sqlstate.empty() ||
+                !m_db->set_guc("socketley_my.row_count", std::to_string(m_my.row_count)).sqlstate.empty())
+            {
+            }
+        };
+        c.steps.push_back(std::move(v));
+    }
+    my_chain::step m;
+    m.sql = t.sql;
+    m.report = t.report;
+    m.piece = &t;
+    c.steps.push_back(std::move(m));
+    if (guard)
+    {
+        my_chain::step rl;
+        rl.r = role::helper;
+        rl.sql = "RELEASE SAVEPOINT socketley_my";
+        rl.then = [&c] { c.savepoint = false; };
+        c.steps.push_back(std::move(rl));
+    }
+    if (t.found_rows && !t.count_sql.empty())
+    {
+        my_chain::step n;
+        n.r = role::capture;
+        n.sql = t.count_sql;
+        n.then = [this, &c] {
+            uint64_t v = 0;
+            if (!c.captured.empty() && c.captured[0])
+                std::from_chars(c.captured[0]->data(), c.captured[0]->data() + c.captured[0]->size(), v);
+            m_my.found_rows = v;
+        };
+        c.steps.push_back(std::move(n));
+    }
+}
+
+void sql_session::my_start(pg::result_sink& sink, std::string text, std::vector<my::translated> pieces,
+                           std::optional<pg::sql_error> pending)
+{
+    m_chain.reset(new my_chain(*this));
+    m_chain_done = false;
+    m_chain->to = &sink;
+    m_chain->text = std::move(text);
+    m_chain->pieces = std::move(pieces);
+    m_chain->pending = std::move(pending);
+    m_chain->drive();
+}
+
+void sql_session::my_run(std::string_view sql, pg::result_sink& sink)
+{
+    pg::sql_error why;
+    if (!judged(sql, why))
+    {
+        sink.error(why);
+        sink.finished();
+        return;
+    }
+    std::vector<my::translated> pieces;
+    const bool translated = my::translate(sql, my_context(), pieces, why);
+    if (!translated && pieces.empty())
+    {
+        pg::result_sink& out = begin(sql, sink);
+        out.error(why);
+        out.finished();
+        return;
+    }
+    if (pieces.empty())
+    {
+        pg::result_sink& out = begin(sql, sink);
+        out.empty();
+        out.finished();
+        return;
+    }
+    m_engine->mirror_refresh();
+    my_start(begin(sql, sink), std::string(sql), std::move(pieces),
+             translated ? std::nullopt : std::optional<pg::sql_error>(std::move(why)));
+}
+
+bool sql_session::my_prepare(std::string_view name, std::string_view sql, pg::statement_shape& out,
+                             pg::sql_error& err)
+{
+    std::vector<my::translated> pieces;
+    if (!my::translate(sql, my_context(), pieces, err))
+        return false;
+    if (pieces.size() != 1 || pieces[0].a != my::action::sql || !pieces[0].report)
+    {
+        err = my_code(1295, "HY000", "This command is not supported in the prepared statement protocol yet");
+        return false;
+    }
+    if (!m_db->prepare(name, pieces[0].sql, {}, out, err))
+    {
+        if (err.position)
+            err.position = my::source_position(pieces[0], sql, err.position);
+        return false;
+    }
+    auto& p = m_my.prepared[std::string(name)];
+    p.piece = std::move(pieces[0]);
+    p.text.assign(sql);
+    return true;
+}
+
+void sql_session::my_execute(std::string_view portal, pg::result_sink& sink)
+{
+    const auto pit = m_my.portals.find(std::string(portal));
+    const my_state::prepared_of* p = nullptr;
+    if (pit != m_my.portals.end())
+        if (const auto it = m_my.prepared.find(pit->second); it != m_my.prepared.end())
+            p = &it->second;
+    // The execution runs as its statement's text would, with the portal in the statement's place.
+    std::vector<my::translated> pieces(1);
+    if (p)
+        pieces[0] = p->piece;
+    pieces[0].a = my::action::sql;
+    pieces[0].report = true;
+    m_chain.reset(new my_chain(*this));
+    m_chain_done = false;
+    m_chain->to = &begin({}, sink);
+    m_chain->text = p ? p->text : std::string();
+    m_chain->pieces = std::move(pieces);
+    // my_plan makes the statement's steps; its main step becomes the portal's execution.
+    my_plan(m_chain->pieces[0]);
+    m_chain->next_piece = 1;
+    for (auto& s : m_chain->steps)
+        if (s.r == my_chain::role::main)
+        {
+            s.sql.assign(portal);
+            s.portal = true;
+        }
+    m_chain->drive();
+}
+
+// A SHOW as a query over a table of its answer, so its WHERE and its LIKE run as any other condition does.
+bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_error& err)
+{
+    using K = my::show_what::kind;
+    std::vector<std::string> names;
+    std::vector<std::vector<std::optional<std::string>>> rows;
+    const auto cat = m_db->my_catalog();
+    const std::string schema = w.schema.empty() ? m_my.schema : w.schema;
+    const auto need_schema = [&]() -> const db::schema_desc* {
+        if (schema.empty())
+        {
+            err = my_code(1046, "3D000", "No database selected");
+            return nullptr;
+        }
+        const db::schema_desc* sc = cat ? cat->schema(schema) : nullptr;
+        if (!sc || schema == "public")
+            err = my_code(1049, "42000", "Unknown database '" + schema + "'");
+        return sc && schema != "public" ? sc : nullptr;
+    };
+    const auto need_table = [&]() -> const db::relation_desc* {
+        const db::schema_desc* sc = need_schema();
+        if (!sc)
+            return nullptr;
+        const db::relation_desc* r = cat->relation(sc->id, w.table);
+        if (!r || (r->k != db::relation_desc::kind::table && r->k != db::relation_desc::kind::view))
+        {
+            err = my_code(1146, "42S02", "Table '" + schema + "." + w.table + "' doesn't exist");
+            return nullptr;
+        }
+        return r;
+    };
+    const auto like_ok = [&](std::string_view s, bool fold) { return !w.has_like || like(w.like, s, fold); };
+    const auto user_schema = [](std::string_view n) {
+        return n != "public" && !n.starts_with("pg_") && n != "information_schema";
+    };
+    switch (w.k)
+    {
+    case K::databases:
+        names = {w.has_like ? "Database (" + w.like + ")" : std::string("Database")};
+        if (like_ok("information_schema", true))
+            rows.push_back({std::string("information_schema")});
+        if (cat)
+            for (const auto& sc : cat->schemas())
+                if (user_schema(sc.name) && like_ok(sc.name, false))
+                    rows.push_back({sc.name});
+        std::sort(rows.begin(), rows.end());
+        break;
+    case K::tables:
+    {
+        const db::schema_desc* sc = need_schema();
+        if (!sc)
+            return false;
+        names = {"Tables_in_" + schema + (w.has_like ? " (" + w.like + ")" : std::string())};
+        if (w.full)
+            names.push_back("Table_type");
+        for (const auto& r : cat->relations())
+            if (r->schema == sc->id && !r->temporary &&
+                (r->k == db::relation_desc::kind::table || r->k == db::relation_desc::kind::view) &&
+                like_ok(r->name, false))
+            {
+                rows.push_back({r->name});
+                if (w.full)
+                    rows.back().push_back(std::string(r->k == db::relation_desc::kind::view ? "VIEW" : "BASE TABLE"));
+            }
+        std::sort(rows.begin(), rows.end());
+        break;
+    }
+    case K::columns:
+    {
+        const db::relation_desc* r = need_table();
+        if (!r)
+            return false;
+        names = w.full ? std::vector<std::string>{"Field", "Type", "Collation", "Null", "Key", "Default", "Extra",
+                                                  "Privileges", "Comment"}
+                       : std::vector<std::string>{"Field", "Type", "Null", "Key", "Default", "Extra"};
+        for (const auto& col : r->columns)
+        {
+            if (col.dropped || !like_ok(col.name, true) || (!w.column.empty() && lower(col.name) != lower(w.column)))
+                continue;
+            std::string key;
+            for (const auto& ix : r->indexes)
+            {
+                if (ix.columns.empty() || ix.columns[0] != col.attnum)
+                    continue;
+                const std::string k = ix.primary ? "PRI" : ix.unique && ix.columns.size() == 1 ? "UNI" : "MUL";
+                if (key.empty() || k == "PRI" || (k == "UNI" && key == "MUL"))
+                    key = k;
+            }
+            bool generated = false;
+            const auto def = mysql_default(col, generated);
+            std::string extra = col.ident != db::column_desc::identity::none ? "auto_increment"
+                                : generated                                 ? "DEFAULT_GENERATED"
+                                                                            : "";
+            const bool text_type = col.type.oid == 25 || col.type.oid == 1043 || col.type.oid == 1042;
+            std::vector<std::optional<std::string>> row{col.name, column_type_text(*cat, col)};
+            if (w.full)
+                row.push_back(text_type ? std::optional<std::string>("utf8mb4_0900_ai_ci") : std::nullopt);
+            row.push_back(std::string(col.not_null ? "NO" : "YES"));
+            row.push_back(key);
+            row.push_back(def);
+            row.push_back(extra);
+            if (w.full)
+            {
+                row.push_back(std::string("select,insert,update,references"));
+                row.push_back(std::string());
+            }
+            rows.push_back(std::move(row));
+        }
+        break;
+    }
+    case K::index:
+    {
+        const db::relation_desc* r = need_table();
+        if (!r)
+            return false;
+        names = {"Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality",
+                 "Sub_part", "Packed", "Null", "Index_type", "Comment", "Index_comment", "Visible", "Expression"};
+        for (const auto& ix : r->indexes)
+            for (size_t i = 0; i < ix.columns.size(); ++i)
+            {
+                const db::column_desc* col = nullptr;
+                for (const auto& cd : r->columns)
+                    if (cd.attnum == ix.columns[i])
+                        col = &cd;
+                rows.push_back({r->name, std::string(ix.unique || ix.primary ? "0" : "1"), mysql_index_name(*r, ix),
+                                std::to_string(i + 1),
+                                col ? std::optional<std::string>(col->name) : std::nullopt,
+                                std::string(i < ix.desc.size() && ix.desc[i] ? "D" : "A"), std::string("0"),
+                                std::nullopt, std::nullopt,
+                                std::string(col && !col->not_null ? "YES" : ""), std::string("BTREE"), std::string(),
+                                std::string(), std::string("YES"),
+                                col || i >= ix.exprs.size() ? std::nullopt : std::optional<std::string>(ix.exprs[i])});
+            }
+        break;
+    }
+    case K::create_table:
+    case K::create_view:
+    {
+        const db::relation_desc* r = need_table();
+        if (!r)
+            return false;
+        if (r->k == db::relation_desc::kind::view)
+        {
+            names = {"View", "Create View", "character_set_client", "collation_connection"};
+            rows.push_back({r->name, "CREATE ALGORITHM=UNDEFINED DEFINER=" + backtick(r->owner) +
+                                         "@`%` SQL SECURITY DEFINER VIEW " + backtick(r->name) + " AS " + r->view_sql,
+                            std::string("utf8mb4"), std::string("utf8mb4_0900_ai_ci")});
+            break;
+        }
+        std::string d = "CREATE TABLE " + backtick(r->name) + " (\n";
+        bool first = true;
+        for (const auto& col : r->columns)
+        {
+            if (col.dropped)
+                continue;
+            if (!first)
+                d += ",\n";
+            first = false;
+            d += "  " + backtick(col.name) + " " + column_type_text(*cat, col);
+            if (col.not_null)
+                d += " NOT NULL";
+            bool generated = false;
+            if (const auto def = mysql_default(col, generated))
+                d += " DEFAULT " + (generated ? *def : literal(*def));
+            else if (!col.not_null && col.ident == db::column_desc::identity::none)
+                d += " DEFAULT NULL";
+            if (col.ident != db::column_desc::identity::none)
+                d += " AUTO_INCREMENT";
+        }
+        for (const auto& ix : r->indexes)
+        {
+            d += ",\n  ";
+            d += ix.primary ? "PRIMARY KEY" : ix.unique ? "UNIQUE KEY " + backtick(mysql_index_name(*r, ix))
+                                                        : "KEY " + backtick(mysql_index_name(*r, ix));
+            d += " (";
+            for (size_t i = 0; i < ix.columns.size(); ++i)
+            {
+                if (i)
+                    d += ',';
+                for (const auto& cd : r->columns)
+                    if (cd.attnum == ix.columns[i])
+                        d += backtick(cd.name);
+            }
+            d += ")";
+        }
+        d += "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+        names = {"Table", "Create Table"};
+        rows.push_back({r->name, d});
+        break;
+    }
+    case K::create_database:
+    {
+        const db::schema_desc* sc = need_schema();
+        if (!sc)
+            return false;
+        names = {"Database", "Create Database"};
+        rows.push_back({schema, "CREATE DATABASE " + backtick(schema) +
+                                    " /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ "
+                                    "/*!80016 DEFAULT ENCRYPTION='N' */"});
+        break;
+    }
+    case K::variables:
+    {
+        names = {"Variable_name", "Value"};
+        for (const auto& d : sys_defaults)
+            if (like_ok(d.name, true))
+            {
+                const my::var_value v = my_sys_var(w.global ? "global" : "session", d.name);
+                rows.push_back({std::string(d.name), v.null ? std::nullopt : std::optional<std::string>(v.text)});
+            }
+        break;
+    }
+    case K::status:
+        names = {"Variable_name", "Value"};
+        for (const auto& [k, v] : std::initializer_list<std::pair<const char*, std::string>>{
+                 {"Questions", std::to_string(m_run.counts().queries)},
+                 {"Threads_connected", std::to_string(m_run.client_count())}})
+            if (like_ok(k, true))
+                rows.push_back({std::string(k), v});
+        break;
+    case K::warnings:
+    case K::errors:
+        names = {"Level", "Code", "Message"};
+        break;
+    case K::count_warnings:
+        names = {"@@session.warning_count"};
+        rows.push_back({std::string("0")});
+        break;
+    case K::count_errors:
+        names = {"@@session.error_count"};
+        rows.push_back({std::string("0")});
+        break;
+    case K::table_status:
+    {
+        const db::schema_desc* sc = need_schema();
+        if (!sc)
+            return false;
+        names = {"Name", "Engine", "Version", "Row_format", "Rows", "Avg_row_length", "Data_length",
+                 "Max_data_length", "Index_length", "Data_free", "Auto_increment", "Create_time", "Update_time",
+                 "Check_time", "Collation", "Checksum", "Create_options", "Comment"};
+        for (const auto& r : cat->relations())
+            if (r->schema == sc->id && !r->temporary &&
+                (r->k == db::relation_desc::kind::table || r->k == db::relation_desc::kind::view) &&
+                like_ok(r->name, false))
+            {
+                const bool view = r->k == db::relation_desc::kind::view;
+                rows.push_back({r->name, view ? std::nullopt : std::optional<std::string>("InnoDB"),
+                                view ? std::nullopt : std::optional<std::string>("10"),
+                                view ? std::nullopt : std::optional<std::string>("Dynamic"),
+                                std::to_string(r->rows < 0 ? 0 : static_cast<uint64_t>(r->rows)), std::string("0"),
+                                std::to_string(r->pages * 8192), std::string("0"), std::string("0"), std::string("0"),
+                                std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                                view ? std::nullopt : std::optional<std::string>("utf8mb4_0900_ai_ci"), std::nullopt,
+                                std::string(), std::string(view ? "VIEW" : "")});
+            }
+        std::sort(rows.begin(), rows.end());
+        break;
+    }
+    case K::processlist:
+        sql = "SELECT pid AS \"Id\", usename AS \"User\", coalesce(client_addr::text, 'localhost') AS \"Host\", "
+              "NULL::text AS \"db\", CASE WHEN state = 'active' THEN 'Query' ELSE 'Sleep' END AS \"Command\", "
+              "0 AS \"Time\", ''::text AS \"State\", CASE WHEN state = 'active' THEN query END AS \"Info\" "
+              "FROM pg_stat_activity ORDER BY pid";
+        return true;
+    case K::engines:
+        names = {"Engine", "Support", "Comment", "Transactions", "XA", "Savepoints"};
+        rows.push_back({std::string("InnoDB"), std::string("DEFAULT"),
+                        std::string("Supports transactions, row-level locking, and foreign keys"), std::string("YES"),
+                        std::string("NO"), std::string("YES")});
+        break;
+    case K::collation:
+        names = {"Collation", "Charset", "Id", "Default", "Compiled", "Sortlen", "Pad_attribute"};
+        for (const auto& [n, cs, id, def] : std::initializer_list<std::tuple<const char*, const char*, const char*, bool>>{
+                 {"binary", "binary", "63", true},
+                 {"utf8mb4_0900_ai_ci", "utf8mb4", "255", true},
+                 {"utf8mb4_0900_bin", "utf8mb4", "309", false},
+                 {"utf8mb4_bin", "utf8mb4", "46", false},
+                 {"utf8mb4_general_ci", "utf8mb4", "45", false},
+                 {"utf8mb4_unicode_520_ci", "utf8mb4", "246", false},
+                 {"utf8mb4_unicode_ci", "utf8mb4", "224", false}})
+            if (like_ok(n, true))
+                rows.push_back({std::string(n), std::string(cs), std::string(id), std::string(def ? "Yes" : ""),
+                                std::string("Yes"), std::string("0"), std::string("NO PAD")});
+        break;
+    case K::charset:
+        names = {"Charset", "Description", "Default collation", "Maxlen"};
+        for (const auto& [n, d, c, l] : std::initializer_list<std::tuple<const char*, const char*, const char*, const char*>>{
+                 {"ascii", "US ASCII", "ascii_general_ci", "1"},
+                 {"binary", "Binary pseudo charset", "binary", "1"},
+                 {"latin1", "cp1252 West European", "latin1_swedish_ci", "1"},
+                 {"utf8mb3", "UTF-8 Unicode", "utf8mb3_general_ci", "3"},
+                 {"utf8mb4", "UTF-8 Unicode", "utf8mb4_0900_ai_ci", "4"}})
+            if (like_ok(n, true))
+                rows.push_back({std::string(n), std::string(d), std::string(c), std::string(l)});
+        break;
+    case K::grants:
+        names = {"Grants for " + m_who.user + "@%"};
+        rows.push_back({"GRANT ALL PRIVILEGES ON *.* TO " + backtick(m_who.user) + "@`%`"});
+        break;
+    case K::triggers:
+        names = {"Trigger", "Event", "Table", "Statement", "Timing", "Created", "sql_mode", "Definer",
+                 "character_set_client", "collation_connection", "Database Collation"};
+        break;
+    }
+    sql = "SELECT * FROM (VALUES ";
+    if (rows.empty())
+    {
+        sql += '(';
+        for (size_t i = 0; i < names.size(); ++i)
+            sql += i ? ", NULL::text" : "NULL::text";
+        sql += ')';
+    }
+    for (size_t r = 0; r < rows.size(); ++r)
+    {
+        sql += r ? ", (" : "(";
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            if (i)
+                sql += ", ";
+            const auto& v = i < rows[r].size() ? rows[r][i] : std::nullopt;
+            sql += v ? literal(*v) : std::string("NULL");
+            if (r == 0)
+                sql += "::text";
+        }
+        sql += ')';
+    }
+    sql += ") AS t(";
+    for (size_t i = 0; i < names.size(); ++i)
+    {
+        if (i)
+            sql += ", ";
+        sql += ident(names[i]);
+    }
+    sql += ')';
+    if (rows.empty())
+        sql += " WHERE false";
+    else if (!w.where.empty())
+        sql += " WHERE " + w.where;
+    return true;
+}
+
+void sql_session::describe(const pg::column& c, my::column_def& out, std::string& names)
+{
+    using my::field_type;
+    namespace flag = my::column_flag;
+    out = my::column_def{};
+    const db::relation_desc* r = nullptr;
+    const db::column_desc* col = nullptr;
+    std::string_view schema;
+    if (c.table_oid)
+        if (const auto cat = m_db->my_catalog())
+        {
+            r = cat->relation(c.table_oid);
+            if (r)
+            {
+                for (const auto& cd : r->columns)
+                    if (cd.attnum == static_cast<int16_t>(c.table_column))
+                        col = &cd;
+                if (const db::schema_desc* sc = cat->schema(r->schema))
+                    schema = sc->name;
+            }
+        }
+    // The views point into `names`, written whole before any is taken.
+    names.clear();
+    names.reserve(c.name.size() * 2 + (r ? r->name.size() * 2 : 0) + schema.size());
+    names += c.name;
+    const size_t org_at = names.size();
+    if (col)
+        names += col->name;
+    const size_t table_at = names.size();
+    if (r)
+        names += r->name;
+    const size_t schema_at = names.size();
+    names += schema;
+    const std::string_view all = names;
+    out.name = all.substr(0, org_at);
+    out.org_name = all.substr(org_at, table_at - org_at);
+    out.table = out.org_table = all.substr(table_at, schema_at - table_at);
+    out.schema = all.substr(schema_at);
+    const int32_t m = c.type_mod;
+    const auto number = [&](field_type t, uint32_t len) {
+        out.type = t;
+        out.length = len;
+        out.charset = 63;
+        out.flags |= flag::binary | 32768;   // NUM_FLAG
+    };
+    switch (c.type_oid)
+    {
+    case 16: number(field_type::tiny, 1); break;
+    case 21: number(field_type::short_, 6); break;
+    case 23:
+    case 26: number(field_type::long_, 11); break;
+    case 20: number(field_type::longlong, 20); break;
+    case 700: number(field_type::float_, 12); out.decimals = 31; break;
+    case 701: number(field_type::double_, 22); out.decimals = 31; break;
+    case 1700:
+        if (m >= 4)
+        {
+            const uint32_t p = static_cast<uint32_t>(((m - 4) >> 16) & 0xffff), s = static_cast<uint32_t>((m - 4) & 0xffff);
+            number(field_type::newdecimal, p + (s ? 2 : 1));
+            out.decimals = static_cast<uint8_t>(s);
+        }
+        else
+        {
+            number(field_type::newdecimal, 67);
+            out.decimals = 30;
+        }
+        break;
+    case 1082:
+        out.type = field_type::date;
+        out.length = 10;
+        out.charset = 63;
+        out.flags |= flag::binary;
+        break;
+    case 1114:
+    case 1184:
+        out.type = c.type_oid == 1114 ? field_type::datetime : field_type::timestamp;
+        out.length = 19 + (m > 0 ? static_cast<uint32_t>(m) + 1 : 0);
+        out.decimals = static_cast<uint8_t>(m > 0 ? m : 0);
+        out.charset = 63;
+        out.flags |= flag::binary;
+        break;
+    case 1083:
+        out.type = field_type::time;
+        out.length = 10 + (m > 0 ? static_cast<uint32_t>(m) + 1 : 0);
+        out.decimals = static_cast<uint8_t>(m > 0 ? m : 0);
+        out.charset = 63;
+        out.flags |= flag::binary;
+        break;
+    case 17:
+        out.type = field_type::blob;
+        out.length = 4294967295u;
+        out.charset = 63;
+        out.flags |= flag::binary | 16;   // BLOB_FLAG
+        break;
+    case 114:
+    case 3802:
+        out.type = field_type::json;
+        out.length = 4294967295u;
+        out.charset = 63;
+        out.flags |= flag::binary | 16;
+        break;
+    case 1043:
+        out.type = field_type::var_string;
+        out.length = m >= 4 ? static_cast<uint32_t>(m - 4) * 4 : 262140;
+        out.charset = 255;
+        break;
+    case 1042:
+        out.type = field_type::string;
+        out.length = m >= 4 ? static_cast<uint32_t>(m - 4) * 4 : 4;
+        out.charset = 255;
+        break;
+    case 25:
+        // A table's text column is MySQL's LONGTEXT; an expression's text is a VARCHAR.
+        out.type = col ? field_type::blob : field_type::var_string;
+        out.length = col ? 4294967295u : 262140;
+        out.charset = 255;
+        if (col)
+            out.flags |= 16;
+        break;
+    default:
+        out.type = field_type::var_string;
+        out.length = 262140;
+        out.charset = 255;
+        break;
+    }
+    // A type of schema mysql's says what Postgres' base type cannot: TINYINT, UNSIGNED, YEAR, CHAR, a TEXT, an ENUM.
+    if (col && col->domain)
+        if (const auto cat = m_db->my_catalog())
+            if (const db::domain_desc* d = cat->domain(col->domain))
+                if (const db::schema_desc* sc = cat->schema(d->schema); sc && sc->name == "mysql")
+                {
+                    const std::string_view n = d->name;
+                    if (n.find("unsigned") != std::string_view::npos)
+                        out.flags |= flag::unsigned_;
+                    if (n.starts_with("tinyint"))
+                    {
+                        out.type = field_type::tiny;
+                        out.length = n.starts_with("tinyint(1)") ? 1 : 4;
+                    }
+                    else if (n.starts_with("mediumint"))
+                    {
+                        out.type = field_type::int24;
+                        out.length = 9;
+                    }
+                    else if (n.starts_with("smallint"))
+                        out.length = 5;
+                    else if (n.starts_with("int"))
+                        out.length = 10;
+                    else if (n == "year")
+                    {
+                        out.type = field_type::year;
+                        out.length = 4;
+                        out.flags |= 64;   // ZEROFILL_FLAG
+                    }
+                    else if (n.starts_with("char("))
+                        out.type = field_type::string;
+                    else if (n.starts_with("binary("))
+                    {
+                        out.type = field_type::string;
+                        out.charset = 63;
+                        out.flags |= flag::binary;
+                    }
+                    else if (n.starts_with("varbinary("))
+                    {
+                        out.type = field_type::var_string;
+                        out.charset = 63;
+                        out.flags |= flag::binary;
+                    }
+                    else if (n.ends_with("text") || n.ends_with("blob"))
+                    {
+                        out.type = field_type::blob;
+                        out.length = n.starts_with("tiny") ? 255 : n.starts_with("medium") ? 16777215 : 65535;
+                        if (n.ends_with("text"))
+                            out.length *= 4;
+                        out.flags |= 16;
+                    }
+                    else if (n.starts_with("enum"))
+                    {
+                        out.type = field_type::string;
+                        out.flags |= flag::enum_;
+                    }
+                    else if (n.starts_with("set"))
+                    {
+                        out.type = field_type::string;
+                        out.flags |= 2048;   // SET_FLAG
+                    }
+                }
+    if (col)
+    {
+        if (col->not_null)
+            out.flags |= flag::not_null;
+        if (col->ident != db::column_desc::identity::none)
+            out.flags |= 512;   // AUTO_INCREMENT_FLAG
+        for (const auto& ix : r->indexes)
+            if (!ix.columns.empty() && ix.columns[0] == col->attnum)
+                out.flags |= ix.primary ? flag::primary_key : ix.unique ? 4 : 8;
+    }
+}
+
+}   // namespace socketley::sql

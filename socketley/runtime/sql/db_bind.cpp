@@ -1695,8 +1695,24 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                 return false;
         for (const order_key& k : q->order_by)
             if (q->targets[k.target].junk)
-                return fail("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
-                            s.order_by[&k - q->order_by.data()].e->loc);
+            {
+                const bool strict = m_cx.mysql_full_group_by;
+                if (!m_cx.mysql || strict)
+                    return fail("42P10", "for SELECT DISTINCT, ORDER BY expressions must appear in select list",
+                                s.order_by[&k - q->order_by.data()].e->loc);
+                q->distinct_resort = true;
+            }
+        if (q->distinct_resort)
+            for (uint16_t i = 0; i < q->targets.size(); ++i)
+                if (!q->targets[i].junk)
+                {
+                    order_key k;
+                    k.target = i;
+                    k.cmp = ordering(q->targets[i].e->type.oid, {}, s.loc);
+                    if (!k.cmp)
+                        return false;
+                    q->distinct_on.push_back(k);
+                }
     }
     else if (s.dist == ast::select_stmt::distinct::on)
     {
@@ -2822,9 +2838,9 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             // The planner's error in Postgres, so it comes after every error of the statement's analysis.
             no_arbiter = cc.arbiters.empty();
         }
-        else if (s.conflict->do_update)
-            return fail("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name", s.loc,
-                        "For example, ON CONFLICT (column_name).");
+        else if (s.conflict->do_update && !m_cx.mysql)
+            return fail("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+                        s.conflict->loc, "For example, ON CONFLICT (column_name).");
         else
             for (size_t i = 0; i < r->indexes.size(); ++i)
                 if (r->indexes[i].unique && r->indexes[i].valid)

@@ -7,11 +7,14 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
 
 #include "db_session.h"
+#include "../../shared/sql/my_dialect.h"
+#include "../../shared/sql/my_server.h"
 #include "../../shared/sql/pg_server.h"
 
 namespace socketley::sql
@@ -33,7 +36,7 @@ struct session_who
     std::vector<std::pair<std::string, std::string>> settings;
 };
 
-class sql_session final : public pg::executor
+class sql_session final : public my::executor
 {
 public:
     // A session on database `engine` (sql_run::engine_of), which it keeps open while it lives.
@@ -65,6 +68,18 @@ public:
     {
         return m_db && m_db->text_binary(type_oid, element);
     }
+
+    // my::executor: the MySQL front's session (sql_session_my.cpp).
+    void mysql(bool on);
+    uint64_t insert_id() const override;
+    uint16_t warning_count() const override { return 0; }
+    std::string_view info() const override;
+    bool autocommit() const override { return m_my.autocommit; }
+    std::string_view schema() const override { return m_my.schema; }
+    bool use(std::string_view schema, pg::sql_error& err) override;
+    void reset() override;
+    void describe(const pg::column& c, my::column_def& out, std::string& names) override;
+    void found_rows(bool on) override { m_my.client_found_rows = on; }
 
     const session_who& who() const { return m_who; }
     // Reading on another shard's mirror of the database (plan 13.x), and what replays this session on its owner.
@@ -111,8 +126,54 @@ private:
         std::shared_ptr<const std::string> normalized;
     };
 
+    // What the MySQL front keeps beside the database's session: its variables and the values its functions answer.
+    struct my_state
+    {
+        bool on{false};
+        std::string schema;
+        bool autocommit{true};
+        bool client_found_rows{false};
+        uint64_t last_insert_id{0};
+        uint64_t statement_insert_id{0};   // the OK packet's: the last statement's first generated value
+        std::string info;
+        uint64_t found_rows{0};
+        int64_t row_count{-1};
+        std::string sql_mode{"ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,"
+                             "ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"};
+        std::unordered_map<std::string, my::var_value> user_vars, sys_vars;
+        // A prepared statement's translation and text, which its errors' positions map back to; portals by statement.
+        struct prepared_of
+        {
+            my::translated piece;
+            std::string text;
+        };
+        std::unordered_map<std::string, prepared_of> prepared;
+        std::unordered_map<std::string, std::string> portals;
+    };
+    struct my_chain;
+    struct my_chain_free
+    {
+        void operator()(my_chain* c) const;
+    };
+    my::dialect_context my_context();
+    void my_run(std::string_view sql, pg::result_sink& sink);
+    bool my_prepare(std::string_view name, std::string_view sql, pg::statement_shape& out, pg::sql_error& err);
+    void my_execute(std::string_view portal, pg::result_sink& sink);
+    void my_start(pg::result_sink& sink, std::string text, std::vector<my::translated> pieces,
+                  std::optional<pg::sql_error> pending);
+    void my_plan(const my::translated& t);
+    void my_done(my_chain& c, std::string_view tag);
+    void my_completed(std::string_view tag, uint64_t rows);
+    bool my_set_sys(const std::string& name, const my::var_value& v, pg::sql_error& err);
+    my::var_value my_sys_var(std::string_view scope, std::string_view name) const;
+    bool my_show_sql(const my::show_what& w, std::string& sql, pg::sql_error& err);
+
     sql_run& m_run;
     session_who m_who;
+    my_state m_my;
+    std::unique_ptr<my_chain, my_chain_free> m_chain;
+    bool m_chain_done{true};
+    std::vector<pg::text_value> m_my_params;
     uint32_t m_timeout_ms{0};
     uint8_t m_log{0};
     uint64_t m_fingerprint{0};

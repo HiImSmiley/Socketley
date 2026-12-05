@@ -358,6 +358,9 @@ struct query
     std::vector<order_key> order_by;
     bool distinct{false};
     std::vector<order_key> distinct_on;
+    // MySQL's DISTINCT with an ORDER BY of what it does not select: one row per distinct output, the first of the
+    // ORDER BY, the result sorted by the ORDER BY after.
+    bool distinct_resort{false};
     bound::expr_ptr limit, offset;
     bool with_ties{false};
     std::vector<cte_entry> ctes;
@@ -441,6 +444,10 @@ struct bind_context
     // The idp groups of the account signed in, roles it is a member of; null for none.
     std::shared_ptr<const std::vector<std::string>> groups;
     bool row_security{true};                 // the row_security setting: off refuses what a policy would filter
+    // A session of the MySQL front: ON CONFLICT DO UPDATE without a target is ON DUPLICATE KEY UPDATE, every unique
+    // index its arbiter.
+    bool mysql{false};
+    bool mysql_full_group_by{false};   // its sql_mode's ONLY_FULL_GROUP_BY
     std::vector<type_oid> param_types;       // as the client sent them; 0 for one to infer
     const zone* time_zone{nullptr};
     // The session's temporary schema (pg_temp_N), whether made yet or not; empty for a session that has none.

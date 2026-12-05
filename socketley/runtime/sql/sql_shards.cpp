@@ -414,8 +414,8 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         const auto users = m_dbs.count(name) ? std::vector<client_link*>{} : sessions_on(name, 0, asker);
         if (force)
             for (client_link* c : users)
-                if (c->s)
-                    c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+                if (c->s || c->my)
+                    c->terminate(refusal("57P01", "terminating connection due to administrator command"));
         if (users.empty())
         {
             m_mirrors.erase(name);

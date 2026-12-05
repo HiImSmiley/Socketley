@@ -320,6 +320,40 @@ ROW_FN(octet_length_fn)
     return true;
 }
 
+// MySQL's string as a number: the number it begins with (spaces before it skipped), 0 for none.
+ROW_FN(my_double_fn)
+{
+    UNUSED_ROW;
+    const std::string_view s = sv(a[0]);
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r'))
+        ++i;
+    const size_t from = i;
+    if (i < s.size() && (s[i] == '-' || s[i] == '+'))
+        ++i;
+    const size_t digits = i;
+    while (i < s.size() && s[i] >= '0' && s[i] <= '9')
+        ++i;
+    if (i < s.size() && s[i] == '.')
+        for (++i; i < s.size() && s[i] >= '0' && s[i] <= '9';)
+            ++i;
+    if (i > digits && i < s.size() && (s[i] == 'e' || s[i] == 'E'))
+    {
+        size_t j = i + 1;
+        if (j < s.size() && (s[j] == '-' || s[j] == '+'))
+            ++j;
+        if (j < s.size() && s[j] >= '0' && s[j] <= '9')
+        {
+            while (j < s.size() && s[j] >= '0' && s[j] <= '9')
+                ++j;
+            i = j;
+        }
+    }
+    const std::string num(s.substr(from, i - from));
+    o.f64 = i > digits && !(i == digits + 1 && s[digits] == '.') ? std::strtod(num.c_str(), nullptr) : 0.0;
+    return true;
+}
+
 ROW_FN(lower_fn)
 {
     UNUSED_ROW;
@@ -2502,6 +2536,7 @@ registry& reg()
         add_fn(g, "octet_length", {text}, int4, octet_length_fn);
         add_fn(g, "octet_length", {bytea}, int4, octet_length_fn);
         add_fn(g, "lower", {text}, text, lower_fn);
+        add_fn(g, "socketley_my_double", {text}, types::float8, my_double_fn);
         add_fn(g, "upper", {text}, text, upper_fn);
         add_fn(g, "substring", {text, int4, int4}, text, substr_fn);
         add_fn(g, "substring", {text, int4}, text, substr_fn);

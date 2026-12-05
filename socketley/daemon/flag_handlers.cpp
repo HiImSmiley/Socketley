@@ -4345,7 +4345,7 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
             sql_instance::protocol p{};
             if (!sql_instance::protocol_of(next, p))
             {
-                flag_out() << "--protocol on a sql runtime requires postgres; mysql is not served yet\n";
+                flag_out() << "--protocol on a sql runtime requires postgres or mysql\n";
                 return 1;
             }
             ++i;

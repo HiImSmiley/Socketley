@@ -328,6 +328,87 @@ void client_link::check_password(std::string_view u, std::string_view password, 
         });
 }
 
+// What an account's password is checked against now: a --users line or a role's verifier.
+static std::string password_form(sql_run& run, std::string_view u)
+{
+    std::string f;
+    if (const std::string* h = run.users().hash_of(u))
+        f = "h:" + *h;
+    else if (const std::string* sc = run.users().scram_of(u, false))
+        f = "s:" + *sc;
+    std::shared_ptr<const db::catalog_view> hold;
+    if (const db::role_desc* r = catalog_role(run, u, hold); r && !r->password.empty())
+        f = "r:" + r->password;
+    return f;
+}
+
+const std::string* client_link::sha2_cached(std::string_view u)
+{
+    const auto it = run.m_sha2.find(std::string(u));
+    if (it == run.m_sha2.end())
+        return nullptr;
+    if (it->second.form != password_form(run, u))
+    {
+        run.m_sha2.erase(it);
+        return nullptr;
+    }
+    return &it->second.verifier;
+}
+
+void client_link::sha2_cache(std::string_view u, std::string verifier)
+{
+    std::string form = password_form(run, u);
+    // An idp token stood in for the password: nothing to remember it by.
+    if (form.empty())
+        return;
+    run.m_sha2[std::string(u)] = {std::move(form), std::move(verifier)};
+}
+
+const my::auth::rsa_key* client_link::rsa()
+{
+    return run.m_rsa.get();
+}
+
+void client_link::open(std::string_view u, std::string_view schema,
+                       std::function<void(std::unique_ptr<my::executor>, pg::sql_error)> done)
+{
+    // MySQL's databases are the schemas of database postgres: one database, so a statement joins across them.
+    open(u, "postgres", "caching_sha2_password",
+         [this, schema = std::string(schema), done = std::move(done)](std::unique_ptr<pg::executor> e,
+                                                                        pg::sql_error why) {
+             if (!e || !exec)
+                 return done(nullptr, why.message.empty() ? refusal("3D000", "database \"postgres\" does not exist")
+                                                          : why);
+             e.release();
+             std::unique_ptr<sql_session> me(exec);
+             me->mysql(true);
+             if (!schema.empty() && !me->use(schema, why))
+                 return done(nullptr, why);
+             done(std::move(me), {});
+         });
+}
+
+bool client_link::kill(uint32_t id, bool query_only)
+{
+    return run.kill_client(id, user, query_only);
+}
+
+bool sql_run::kill_client(uint32_t id, std::string_view user, bool query_only)
+{
+    const auto it = m_clients.find(id);
+    if (it == m_clients.end() || !it->second->signed_in_ok)
+        return false;
+    client_link& c = *it->second;
+    // A connection of another account takes an admin to kill it, as MySQL asks for CONNECTION_ADMIN.
+    if (c.user != user && !m_users.is_admin(user))
+        return false;
+    if (query_only)
+        c.cancel_statement();
+    else
+        c.terminate(refusal("57P01", "terminating connection due to administrator command"));
+    return true;
+}
+
 bool client_link::may_sign_in()
 {
     return local || net.empty() || run.m_bar.barred_for(net, clock::now()) == 0;
@@ -655,6 +736,13 @@ bool sql_run::start(std::string& why)
         // A connection may go to its database's shard with both keys in the kernel rather than through a relay here.
         if (m_owner.get_shards() > 1 && !m_tls->keep_receive_keys()) {}
     }
+    // caching_sha2_password's key for a client without TLS, made once at start: a few tens of milliseconds.
+    if (m_owner.get_protocol() == sql_instance::protocol::mysql)
+    {
+        m_rsa = std::make_unique<my::auth::rsa_key>();
+        if (!m_rsa->generate(why))
+            return false;
+    }
     if (!m_hash.attach(m_fio))
         m_hash.stop();
     // Without TLS the port answers this machine alone unless --bind says otherwise, as data and passwords go in the
@@ -954,8 +1042,8 @@ void sql_run::install_copy(uint64_t key, const std::string& dir, std::string con
             return;
         bool asker = false;
         for (client_link* c : sessions_on(name, 0, asker))
-            if (c->s)
-                c->s->terminate(refusal("57P01", "terminating connection: this node takes its leader's copy of "
+            if (c->s || c->my)
+                c->terminate(refusal("57P01", "terminating connection: this node takes its leader's copy of "
                                                  "database \"" + name + "\", being too far behind its log"));
         m_nodes->attach(key, nullptr);
         m_dropped.erase(name);
@@ -1068,8 +1156,8 @@ void sql_run::close_gone(const db::catalog_view& v)
     {
         bool asker = false;
         for (client_link* c : sessions_on(name, 0, asker))
-            if (c->s)
-                c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+            if (c->s || c->my)
+                c->terminate(refusal("57P01", "terminating connection due to administrator command"));
         const auto e = m_dbs.find(name);
         // Its group first, so no committed entry reaches the store it is letting go of.
         const std::string id = std::filesystem::path(e->second->options().dir).filename().string();
@@ -1332,7 +1420,7 @@ std::vector<db::backend_activity> sql_run::backends() const
         }
         a.backend_start = wall - duration_cast<microseconds>(now - c->since).count();
         const char tx = c->exec->tx_status();
-        a.state = c->s->busy() ? "active"
+        a.state = c->session_busy() ? "active"
                   : tx == 'T'  ? "idle in transaction"
                   : tx == 'E'  ? "idle in transaction (aborted)"
                                : "idle";
@@ -1351,12 +1439,12 @@ int sql_run::signal_backend(uint32_t pid, bool terminate, const std::string& use
     // After this statement's answer, since the session signalled can be the one asking.
     after(0, [this, pid, terminate] {
         const auto c = m_clients.find(pid);
-        if (c == m_clients.end() || !c->second->s)
+        if (c == m_clients.end() || (!c->second->s && !c->second->my))
             return;
         if (terminate)
-            c->second->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+            c->second->terminate(refusal("57P01", "terminating connection due to administrator command"));
         else
-            c->second->s->cancel();
+            c->second->cancel_statement();
     });
     return 1;
 }
@@ -1409,8 +1497,8 @@ void sql_run::drop_counted(const std::string& name, bool force, uint32_t pid, in
     {
         if (force && tries == 0)
             for (client_link* c : others)
-                if (c->s)
-                    c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+                if (c->s || c->my)
+                    c->terminate(refusal("57P01", "terminating connection due to administrator command"));
         // Postgres gives them five seconds to go, while the session that asks is still there to be answered.
         if (asker && tries < 50)
         {
@@ -1475,8 +1563,8 @@ void sql_run::stop()
     for (auto& [num, c] : m_clients)
         all.push_back(c);
     for (auto& c : all)
-        if (c->s && !c->dead)
-            c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+        if ((c->s || c->my) && !c->dead)
+            c->terminate(refusal("57P01", "terminating connection due to administrator command"));
     m_front.stop();
     if (m_nodes)
         m_nodes->stop();
@@ -1625,6 +1713,12 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
         run.close_client(*l);
         return;
     }
+    if (run.m_owner.get_protocol() == sql_instance::protocol::mysql)
+    {
+        l->my = std::make_unique<my::server_session>(*l);
+        l->my->start();
+        return;
+    }
     l->s = std::make_unique<pg::server_session>(*l);
     if (m && m->resumed)
     {
@@ -1646,6 +1740,25 @@ void sql_run::front_hooks::serve(const std::shared_ptr<http::server_conn>& c)
         // Asked for inside a statement that ended on a later turn: the move begins here, once.
         if (!std::exchange(l->move_begun, true))
             run.move(std::static_pointer_cast<client_link>(c));
+        return;
+    }
+    if (l->my)
+    {
+        if (l->dead || l->ending)
+            return;
+        const size_t n = l->my->feed(c->in.view());
+        if (l->dead)
+            return;
+        c->in.consume(std::min(n, c->in.size()));
+        if (l->tls_asked)
+        {
+            l->tls_asked = false;
+            if (!run.m_front.start_tls(c, *run.m_tls, {}, !run.m_owner.get_ca_path().empty()))
+                run.close_client(*l);
+            return;
+        }
+        if (l->my->busy() && !l->ending)
+            l->waiting = true;
         return;
     }
     if (!l->s || l->dead || l->ending)
@@ -1722,7 +1835,7 @@ bool sql_run::front_hooks::closes_idle(const http::server_conn& c) const
 {
     // --idle-timeout ends a client with no statement running; a relayed one's shard decides that.
     const auto& l = static_cast<const client_link&>(c);
-    return !l.relaying && (!l.s || !l.s->busy());
+    return !l.relaying && !l.session_busy();
 }
 
 bool sql_run::front_hooks::exchange_of(const http::server_conn& c, bool& half_closed, bool& answer_owed) const
@@ -1731,7 +1844,7 @@ bool sql_run::front_hooks::exchange_of(const http::server_conn& c, bool& half_cl
     if (l.relaying)
         return false;
     half_closed = c.read_eof;
-    answer_owed = l.s && l.s->busy();
+    answer_owed = l.session_busy();
     return true;
 }
 
@@ -1739,10 +1852,10 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
 {
     auto* l = static_cast<client_link*>(c.get());
     // The session goes first, so its executor's running statement is cancelled while the link still stands.
-    if (l->s)
-        l->s->cancel();
+    l->cancel_statement();
     l->exec = nullptr;
     l->s.reset();
+    l->my.reset();
     run.m_clients.erase(l->number);
     if (auto p = l->pump.lock(); p && run.m_pumps)
         run.m_pumps->close_conn(p);
@@ -1785,7 +1898,7 @@ std::string sql_run::verb(const std::vector<std::string>& words)
     {
         for (const auto& [id, c] : m_clients)
         {
-            const char* st = !c->signed_in_ok ? "login" : c->s && c->s->busy() ? "active" : "idle";
+            const char* st = !c->signed_in_ok ? "login" : c->session_busy() ? "active" : "idle";
             std::string app;
             if (c->exec)
                 app = c->exec->who().application;
@@ -1953,8 +2066,8 @@ std::string sql_run::verb(const std::vector<std::string>& words)
         if (it == m_clients.end())
             return {};
         ++m_c.kills;
-        if (it->second->s)
-            it->second->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+        if (it->second->s || it->second->my)
+            it->second->terminate(refusal("57P01", "terminating connection due to administrator command"));
         else
             close_client(*it->second);
         return {};
@@ -2107,8 +2220,8 @@ void sql_run::tick()
             }
         }
         for (auto& [c, why] : ending)
-            if (c->s && !c->dead)
-                c->s->terminate(why);
+            if ((c->s || c->my) && !c->dead)
+                c->terminate(why);
     }
     for (auto& [num, c] : m_clients)
     {
@@ -2191,7 +2304,7 @@ std::string sql_run::stats() const
     std::string o = "protocol:postgres\n";
     uint64_t active = 0;
     for (const auto& [num, c] : m_clients)
-        active += c->s && c->s->busy();
+        active += c->session_busy();
     line(o, "clients", m_clients.size());
     line(o, "clients_active", active);
     line(o, "accepted", m_c.accepted);

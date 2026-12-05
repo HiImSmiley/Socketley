@@ -1635,6 +1635,27 @@ bool binder::row_compare(std::string_view name, const ast::list_expr& a, const a
 bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
                 bound::expr_ptr& out)
 {
+    // MySQL compares and computes a string with a number as two doubles, the string read as the number it begins with.
+    if (m_cx.mysql && left && (name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" ||
+                               name == ">=" || name == "+" || name == "-" || name == "*" || name == "/"))
+    {
+        const auto cat = [](const bound::expr& e) {
+            const type_info* t = type_of(e.type.oid);
+            return t ? t->cat : category::unknown;
+        };
+        const bool ls = cat(*left) == category::string, rs = cat(*right) == category::string;
+        const bool ln = cat(*left) == category::numeric, rn = cat(*right) == category::numeric;
+        if ((ls && rn) || (rs && ln))
+        {
+            bound::expr_ptr& str = ls ? left : right;
+            if (!coerce(str, {types::text, -1}, cast_context::assignment, str->loc))
+                return false;
+            std::vector<bound::expr_ptr> arg;
+            arg.push_back(std::move(str));
+            if (!call_of("socketley_my_double", std::move(arg), loc, str))
+                return false;
+        }
+    }
     resolved r;
     db_error e;
     const type_oid lt = left ? left->type.oid : 0;

@@ -3967,7 +3967,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
         u->children.push_back(std::move(s));
         cur.rows = u->rows;
         cur.n = std::move(u);
-        sorted_by_scan = true;
+        sorted_by_scan = !q.distinct_resort;
     }
     else if (q.distinct)
     {
@@ -4218,6 +4218,7 @@ bool planner::domain_targets(const relation_desc& r, target_table& t)
                 return false;
             ck.name = d->name;
             ck.domain = d->name;
+            ck.column = c.name;
             t.checks.push_back(std::move(ck));
             continue;
         }
@@ -4234,6 +4235,7 @@ bool planner::domain_targets(const relation_desc& r, target_table& t)
                 return false;
             ck.name = k.name;
             ck.domain = d->name;
+            ck.column = c.name;
             t.checks.push_back(std::move(ck));
         }
     }

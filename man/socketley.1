@@ -27914,8 +27914,22 @@ the clear;
 .B \-\-bind
 opens it to other machines.
 .TP
-.BI \-\-protocol " postgres"
-What the port speaks; postgres, the only one for now.
+.BI \-\-protocol " postgres|mysql"
+What the port speaks; postgres unless given.
+.B mysql
+speaks MySQL 8.4's protocol and dialect to the mysql client, PHP's mysqlnd and
+the connectors: sign-in by caching_sha2_password (a client without TLS fetches
+the server's RSA key for its first sign-in, as with MySQL), MySQL's databases
+as the schemas of database postgres, its CREATE TABLE with AUTO_INCREMENT and
+its keys, SHOW and DESCRIBE, ON DUPLICATE KEY UPDATE, REPLACE, UPDATE and DELETE
+with ORDER BY and LIMIT, autocommit, a failed statement rolled back alone inside
+a transaction, user and system variables, several statements in one packet and
+prepared statements. A type Postgres has no name for (UNSIGNED, TINYINT, YEAR,
+CHAR, the TEXT and BLOB sizes, ENUM) is a domain of schema mysql. Refused with
+MySQL's 1235: FULLTEXT, LOCK TABLES, GRANT, PARTITION, SET GLOBAL. Runs on one
+shard: with
+.B \-\-shards
+above 1 it is refused.
 .TP
 .BI \-p " port"
 The port clients connect to; 5432 unless given.
