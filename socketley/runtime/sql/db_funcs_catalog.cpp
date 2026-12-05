@@ -259,6 +259,13 @@ void register_catalog(registry& g)
     add_srf(g, "pg_get_keywords", {}, record);
     const_cast<func_info&>(*g.by_name["pg_get_keywords"].back()).out_columns = {
         {"word", text}, {"catcode", char_}, {"barelabel", bool_}, {"catdesc", text}, {"baredesc", text}};
+    add_srf(g, "pg_get_publication_tables", {text_array}, record);
+    {
+        auto& f = const_cast<func_info&>(*g.by_name["pg_get_publication_tables"].back());
+        f.variadic = true;
+        f.vol = volatility::stable;
+        f.out_columns = {{"pubid", types::oid}, {"relid", types::oid}, {"attrs", types::int2vector}, {"qual", types::text}};
+    }
     add_srf(g, "pg_get_sequence_data", {regclass}, record);
     const_cast<func_info&>(*g.by_name["pg_get_sequence_data"].back()).out_columns = {
         {"last_value", int8}, {"is_called", bool_}};

@@ -381,12 +381,12 @@ public:
         char op{'c'};
         std::string before, after;
         // Per publication with a row filter on the table: 1 the old row passes it, 2 the new one.
-        std::vector<std::pair<oid, uint8_t>> passes;
+        std::vector<std::pair<uint32_t, uint8_t>> passes;
     };
     // Whether this transaction keeps its row changes: the feed was on when it began, and no DDL step runs now.
     bool captures() const { return m_capture && !m_capture_held && !m_capture_lost; }
     void capture(tree_id t, char op, std::string_view before, std::string_view after,
-                 std::vector<std::pair<oid, uint8_t>> passes = {});
+                 std::vector<std::pair<uint32_t, uint8_t>> passes = {});
     // A DDL step's own statements (a rewrite, a fill) change rows no client asked to change: none is kept meanwhile.
     void hold_capture(bool on) { m_capture_held = on; }
     // Every change it committed is in captured(): it began with the feed on and kept less than capture_bound.

@@ -1961,6 +1961,8 @@ const std::vector<system_table>& system_tables()
         {12008, pc, "pg_cursors",
          {{"name", T}, {"statement", T}, {"is_holdable", B}, {"is_binary", B}, {"is_scrollable", B},
           {"creation_time", types::timestamptz}}},
+        {12015, pc, "pg_publication_tables",
+         {{"pubname", N}, {"schemaname", N}, {"tablename", N}, {"attnames", types::name_array}, {"rowfilter", T}}},
         {12014, pc, "pg_replication_slots",
          {{"slot_name", N}, {"plugin", N}, {"slot_type", T}, {"datoid", O}, {"database", N}, {"temporary", B},
           {"active", B}, {"active_pid", I4}, {"xmin", T}, {"catalog_xmin", T},

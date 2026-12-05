@@ -471,7 +471,7 @@ txn::txn(txn_manager& m, uint64_t id, uint64_t session, const txn_options& o)
 }
 
 void txn::capture(tree_id t, char op, std::string_view before, std::string_view after,
-                  std::vector<std::pair<oid, uint8_t>> passes)
+                  std::vector<std::pair<uint32_t, uint8_t>> passes)
 {
     m_captured_bytes += before.size() + after.size() + sizeof(captured);
     if (m_captured_bytes > capture_bound)

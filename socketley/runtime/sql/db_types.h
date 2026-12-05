@@ -636,6 +636,10 @@ public:
     // value in its text form, NULL as none; 0A000 where the session keeps none.
     virtual bool system_rows(uint32_t relation, std::vector<std::vector<std::optional<std::string>>>& out,
                              db_error& err);
+    // pg_get_publication_tables: per publication named and table it publishes, its OID, the table's, the columns as
+    // int2vector text and the row filter (db_pgcatalog's publication_tables).
+    virtual bool publication_tables(const std::vector<std::string>& names,
+                                    std::vector<std::vector<std::optional<std::string>>>& out, db_error& err);
     // A function that reads the catalog or the session (format_type, pg_get_indexdef, current_schemas ...): its
     // arguments and its answer in text form, NULL as none.
     virtual bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,

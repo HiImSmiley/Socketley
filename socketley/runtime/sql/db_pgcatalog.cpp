@@ -1389,6 +1389,89 @@ oid role_oid(std::string_view name)
     return 16384 + h % 1000000;
 }
 
+namespace
+{
+
+// The tables a publication publishes, as Postgres' GetPublicationRelations finds them: its own, those of its
+// schemas, or every table outside the system schemas; each with its column list and row filter, if it names one.
+struct published_table
+{
+    const relation_desc* rel;
+    const publication_desc::table* own;
+};
+
+// An element of an array's text form, quoted as array_out quotes it.
+std::string quote_array_item(std::string_view v)
+{
+    const bool plain = !v.empty() && v.find_first_of("{},\"\\ \t\n") == std::string_view::npos &&
+                       !(v.size() == 4 && (v[0] | 0x20) == 'n' && (v[1] | 0x20) == 'u' && (v[2] | 0x20) == 'l' &&
+                         (v[3] | 0x20) == 'l');
+    if (plain)
+        return std::string(v);
+    std::string q = "\"";
+    for (const char c : v)
+    {
+        if (c == '"' || c == '\\')
+            q += '\\';
+        q += c;
+    }
+    return q + "\"";
+}
+
+std::vector<published_table> tables_of(const catalog_view& cat, const publication_desc& p)
+{
+    std::vector<published_table> out;
+    for (const auto& sp : cat.relations())
+    {
+        const relation_desc& r = *sp;
+        if (r.k != relation_desc::kind::table || r.temporary || r.schema == pg_catalog_namespace ||
+            r.schema == information_schema_namespace)
+            continue;
+        const publication_desc::table* own = nullptr;
+        for (const auto& pt : p.tables)
+            if (pt.relation == r.id)
+                own = &pt;
+        const bool schema = std::any_of(p.schemas.begin(), p.schemas.end(), [&](const auto& x) { return x.second == r.schema; });
+        if (own || schema || p.all_tables)
+            out.push_back({&r, own});
+    }
+    return out;
+}
+
+// The columns a publication sends of `r`: its list, else every column but the dropped (and the generated ones,
+// unless it publishes stored generated columns).
+std::vector<int16_t> published_columns(const relation_desc& r, const publication_desc& p, const publication_desc::table* own)
+{
+    if (own && !own->columns.empty())
+        return own->columns;
+    std::vector<int16_t> cols;
+    for (const column_desc& c : r.columns)
+        if (!c.dropped && (!c.generated_sql || p.generated == 's'))
+            cols.push_back(c.attnum);
+    return cols;
+}
+
+}   // namespace
+
+bool publication_tables(const catalog_view& cat, const std::vector<std::string>& names, std::vector<system_row>& out,
+                        std::string& missing)
+{
+    for (const std::string& name : names)
+    {
+        const publication_desc* p = cat.publication(name);
+        if (!p)
+            return missing = name, false;
+        for (const published_table& pt : tables_of(cat, *p))
+        {
+            std::string attrs;
+            for (const int16_t a : published_columns(*pt.rel, *p, pt.own))
+                attrs += (attrs.empty() ? "" : " ") + std::to_string(a);
+            out.push_back({n(p->id), n(pt.rel->id), t(std::move(attrs)), pt.own && pt.own->where ? t(*pt.own->where) : null});
+        }
+    }
+    return true;
+}
+
 bool system_rows(uint32_t relation, const catalog_view& cat, const system_context& cx, std::vector<system_row>& out)
 {
     const auto sys = system_relation(relation);
@@ -1446,6 +1529,24 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            see ? when(a.state_change) : null, null, null, see ? t(a.state) : null, null, null, null,
                            t(see ? a.query : "<insufficient privilege>"), t("client backend")});
         }
+    }
+    else if (name == "pg_publication_tables")
+    {
+        for (const publication_desc& p : cat.publications())
+            for (const published_table& pt : tables_of(cat, p))
+            {
+                std::string names = "{";
+                bool first = true;
+                for (const int16_t a : published_columns(*pt.rel, p, pt.own))
+                    if (a > 0 && static_cast<size_t>(a) <= pt.rel->columns.size())
+                    {
+                        names += (first ? "" : ",") + quote_array_item(pt.rel->columns[static_cast<size_t>(a - 1)].name);
+                        first = false;
+                    }
+                const schema_desc* sc = cat.schema(pt.rel->schema);
+                out.push_back({t(p.name), t(sc ? sc->name : std::string()), t(pt.rel->name), t(names + "}"),
+                               pt.own && pt.own->where ? t(*pt.own->where) : null});
+            }
     }
     else if (name == "pg_replication_slots")
     {

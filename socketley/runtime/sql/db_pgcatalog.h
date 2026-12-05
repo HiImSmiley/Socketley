@@ -73,6 +73,10 @@ using system_row = std::vector<std::optional<std::string>>;
 // The rows of system relation `relation` (db_catalog's system_relation), its columns in order; false for one that
 // is none.
 bool system_rows(uint32_t relation, const catalog_view& cat, const system_context& cx, std::vector<system_row>& out);
+// pg_get_publication_tables(names): per publication and table it publishes, pubid, relid, attrs (int2vector text) and
+// qual (its row filter, NULL for none), as Postgres 18 answers it; false with 42704 for a publication that is not.
+bool publication_tables(const catalog_view& cat, const std::vector<std::string>& names, std::vector<system_row>& out,
+                        std::string& missing);
 
 // A function that reads the catalog or the session (db_funcs_catalog's): false with `err`.
 bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,

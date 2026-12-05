@@ -614,6 +614,13 @@ bool session_host::system_rows(uint32_t, std::vector<std::vector<std::optional<s
     return false;
 }
 
+bool session_host::publication_tables(const std::vector<std::string>&, std::vector<std::vector<std::optional<std::string>>>&,
+                                      db_error& err)
+{
+    err = db_error{"0A000", "pg_get_publication_tables() needs a session"};
+    return false;
+}
+
 bool session_host::catalog_call(std::string_view name, std::span<const std::optional<std::string>>,
                                 std::optional<std::string>&, db_error& err)
 {

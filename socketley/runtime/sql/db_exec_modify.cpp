@@ -1266,7 +1266,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
     if (feed)
     {
         // Per publication with a row filter on the table: whether the old row (1) and the new one (2) pass it.
-        std::vector<std::pair<oid, uint8_t>> passes;
+        std::vector<std::pair<uint32_t, uint8_t>> passes;
         for (const auto& [pub, f] : t.row_filters)
         {
             uint8_t bits = 0;

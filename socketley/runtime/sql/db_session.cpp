@@ -1573,6 +1573,16 @@ bool db_session::system_rows(uint32_t relation, std::vector<std::vector<std::opt
     return true;
 }
 
+bool db_session::publication_tables(const std::vector<std::string>& names,
+                                    std::vector<std::vector<std::optional<std::string>>>& out, db_error& err)
+{
+    std::string missing;
+    if (db::publication_tables(*catalog_for_statement(), names, out, missing))
+        return true;
+    err = db_error{"42704", "publication \"" + missing + "\" does not exist"};
+    return false;
+}
+
 void db_session::listen_through(uint32_t pid, notify_hub::deliver d)
 {
     if (m_hub)

@@ -4758,6 +4758,46 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 }
             }
         }
+        else if (f == "pg_get_publication_tables")
+        {
+            std::vector<std::string> names;
+            {
+                array_value v;
+                arena a;
+                array_read(args[0].s, a, v);
+                for (size_t i = 0; i < v.items.size(); ++i)
+                    if (!v.nulls[i])
+                        names.emplace_back(v.items[i].s.view());
+            }
+            std::vector<std::vector<std::optional<std::string>>> rows;
+            db_error err;
+            if (!e.cx.host || !e.cx.host->publication_tables(names, rows, err))
+            {
+                e.fail(err.sqlstate.empty() ? db_error{"0A000", "pg_get_publication_tables needs a session"} : err);
+                SQL_FAIL();
+            }
+            static const type_ref kinds[4] = {{types::oid, -1}, {types::oid, -1}, {types::int2vector, -1}, {types::text, -1}};
+            for (const auto& r : rows)
+            {
+                std::vector<std::pair<datum, bool>> vals;
+                for (size_t c = 0; c < 4; ++c)
+                {
+                    datum d{};
+                    if (c < r.size() && r[c] && !from_text(kinds[c], *r[c], out.values, d, err))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
+                    vals.emplace_back(d, c >= r.size() || !r[c]);
+                }
+                emit({vals[0], vals[1], vals[2], vals[3]});
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+        }
         else if (f == "pg_get_sequence_data")
         {
             std::optional<int64_t> last;
