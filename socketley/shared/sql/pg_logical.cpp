@@ -280,4 +280,115 @@ bool logical_decoder::read(std::string_view body, logical_msg& out, std::string&
     return true;
 }
 
+void logical_writer::tuple(std::span<const tuple_value> row)
+{
+    socketley::bytes::append_be16(out, static_cast<uint16_t>(row.size()));
+    for (const tuple_value& v : row)
+    {
+        out += static_cast<char>(v.k);
+        if (v.k == tuple_value::kind::text || v.k == tuple_value::kind::binary)
+        {
+            socketley::bytes::append_be32(out, static_cast<uint32_t>(v.bytes.size()));
+            out += v.bytes;
+        }
+    }
+}
+
+void logical_writer::begin(uint64_t final_lsn, int64_t ts, uint32_t xid)
+{
+    out += 'B';
+    socketley::bytes::append_be64(out, final_lsn);
+    socketley::bytes::append_be64(out, static_cast<uint64_t>(ts));
+    socketley::bytes::append_be32(out, xid);
+}
+
+void logical_writer::commit(uint64_t lsn, uint64_t end_lsn, int64_t ts)
+{
+    out += 'C';
+    out += '\0';
+    socketley::bytes::append_be64(out, lsn);
+    socketley::bytes::append_be64(out, end_lsn);
+    socketley::bytes::append_be64(out, static_cast<uint64_t>(ts));
+}
+
+void logical_writer::relation(const relation_info& r)
+{
+    out += 'R';
+    socketley::bytes::append_be32(out, r.id);
+    out += r.schema;
+    out += '\0';
+    out += r.table;
+    out += '\0';
+    out += r.replica_identity;
+    socketley::bytes::append_be16(out, static_cast<uint16_t>(r.columns.size()));
+    for (const relation_column& c : r.columns)
+    {
+        out += static_cast<char>(c.key ? 1 : 0);
+        out += c.name;
+        out += '\0';
+        socketley::bytes::append_be32(out, c.type_oid);
+        socketley::bytes::append_be32(out, static_cast<uint32_t>(c.typmod));
+    }
+}
+
+void logical_writer::type(uint32_t oid, std::string_view schema, std::string_view name)
+{
+    out += 'Y';
+    socketley::bytes::append_be32(out, oid);
+    out += schema;
+    out += '\0';
+    out += name;
+    out += '\0';
+}
+
+void logical_writer::insert(uint32_t rel, std::span<const tuple_value> row)
+{
+    out += 'I';
+    socketley::bytes::append_be32(out, rel);
+    out += 'N';
+    tuple(row);
+}
+
+void logical_writer::update(uint32_t rel, char old_kind, std::span<const tuple_value> old_row,
+                            std::span<const tuple_value> row)
+{
+    out += 'U';
+    socketley::bytes::append_be32(out, rel);
+    if (old_kind)
+    {
+        out += old_kind;
+        tuple(old_row);
+    }
+    out += 'N';
+    tuple(row);
+}
+
+void logical_writer::remove(uint32_t rel, char old_kind, std::span<const tuple_value> old_row)
+{
+    out += 'D';
+    socketley::bytes::append_be32(out, rel);
+    out += old_kind ? old_kind : 'K';
+    tuple(old_row);
+}
+
+void logical_writer::truncate(std::span<const uint32_t> rels, bool cascade, bool restart_identity)
+{
+    out += 'T';
+    socketley::bytes::append_be32(out, static_cast<uint32_t>(rels.size()));
+    out += static_cast<char>((cascade ? 1 : 0) | (restart_identity ? 2 : 0));
+    for (const uint32_t r : rels)
+        socketley::bytes::append_be32(out, r);
+}
+
+void logical_writer::message(bool transactional, uint64_t lsn, std::string_view prefix, std::string_view content)
+{
+    out += 'M';
+    out += static_cast<char>(transactional ? 1 : 0);
+    socketley::bytes::append_be64(out, lsn);
+    out += prefix;
+    out += '\0';
+    socketley::bytes::append_be32(out, static_cast<uint32_t>(content.size()));
+    out += content;
+}
+
 }   // namespace socketley::sql::pg

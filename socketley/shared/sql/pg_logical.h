@@ -2,6 +2,7 @@
 // pgoutput, Postgres' logical replication output (protocol versions 1 to 4), read from the body of an XLogData: every
 // message as views into that body, and the relations it announces kept by id so a row can be named and typed.
 #include <cstdint>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -83,6 +84,26 @@ private:
     size_t m_max_relations;
     bool m_in_stream{false};
     std::unordered_map<uint32_t, relation_info> m_rels;
+};
+
+// The walsender's side: pgoutput messages appended to `out` as Postgres' pgoutput writes them.  No transaction is
+// streamed (each is sent at its commit), so no message but Begin carries an xid; the decoder above reads them back.
+struct logical_writer
+{
+    std::string& out;
+    void begin(uint64_t final_lsn, int64_t ts, uint32_t xid);
+    void commit(uint64_t lsn, uint64_t end_lsn, int64_t ts);
+    void relation(const relation_info& r);
+    void type(uint32_t oid, std::string_view schema, std::string_view name);
+    void insert(uint32_t rel, std::span<const tuple_value> row);
+    // `old_kind` 'K' (the key's columns, the others null), 'O' (the whole old row), or 0 for none.
+    void update(uint32_t rel, char old_kind, std::span<const tuple_value> old_row, std::span<const tuple_value> row);
+    void remove(uint32_t rel, char old_kind, std::span<const tuple_value> old_row);
+    void truncate(std::span<const uint32_t> rels, bool cascade, bool restart_identity);
+    void message(bool transactional, uint64_t lsn, std::string_view prefix, std::string_view content);
+
+private:
+    void tuple(std::span<const tuple_value> row);
 };
 
 }   // namespace socketley::sql::pg

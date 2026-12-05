@@ -533,3 +533,68 @@ TEST_CASE("change_event: a column named with the empty string reads back, a colu
     CHECK_MESSAGE(sql::read_json(empty_table + R"("after":{"a":"1"}})", r, why), why);
     CHECK_FALSE(sql::read_json(R"({"op":"c","pos":"0/0","xid":0,"ts":0,"db":"db","after":{"a":"1"}})", r, why));
 }
+
+TEST_CASE("logical_writer: every message the walsender sends reads back as Postgres' pgoutput bytes")
+{
+    std::string out;
+    pg::logical_writer w{out};
+    using K = pg::tuple_value::kind;
+    const pg::tuple_value row[] = {{K::text, "1"}, {K::null, {}}, {K::text, "a\0b"sv}};
+    const pg::tuple_value key[] = {{K::text, "1"}, {K::null, {}}, {K::null, {}}};
+    pg::relation_info r{16385, "public", "t", 'd', {{true, "id", 23, -1}, {false, "v", 25, -1}, {false, "w", 17, -1}}};
+    pg::logical_decoder d(4);
+    pg::logical_msg m;
+    std::string why;
+
+    w.begin(0x16B374D848ull, 777, 42);
+    CHECK(out == "B" + be64(0x16B374D848ull) + be64(777) + be32(42));
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::begin && m.lsn == 0x16B374D848ull && m.ts == 777 && m.xid == 42));
+
+    out.clear();
+    w.relation(r);
+    CHECK(out == "R" + be32(16385) + cstr("public") + cstr("t") + "d" + be16(3) + "\x01" + cstr("id") + be32(23) +
+                     be32(0xffffffffu) + "\x00"s + cstr("v") + be32(25) + be32(0xffffffffu) + "\x00"s + cstr("w") +
+                     be32(17) + be32(0xffffffffu));
+    REQUIRE(d.read(out, m, why));
+    REQUIRE(d.relation(16385));
+    CHECK(d.relation(16385)->columns[0].key);
+
+    out.clear();
+    w.insert(16385, row);
+    CHECK(out == "I" + be32(16385) + "N" + be16(3) + "t" + be32(1) + "1" + "n" + "t" + be32(3) + "a\0b"s);
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::insert && m.new_row.values.size() == 3 && m.new_row.values[2].bytes == "a\0b"sv));
+
+    out.clear();
+    w.update(16385, 'K', key, row);
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::update && m.old_kind == 'K' && m.old_row.values[0].bytes == "1"));
+    out.clear();
+    w.update(16385, 0, {}, row);
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::update && m.old_kind == 0 && m.new_row.values.size() == 3));
+
+    out.clear();
+    w.remove(16385, 'O', row);
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::remove && m.old_kind == 'O'));
+
+    out.clear();
+    const uint32_t rels[] = {16385, 16390};
+    w.truncate(rels, true, true);
+    CHECK(out == "T" + be32(2) + "\x03" + be32(16385) + be32(16390));
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::truncate && m.rels.size() == 2 && m.flags == 3));
+
+    out.clear();
+    w.message(true, 99, "app", "hello");
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::message && m.prefix == "app" && m.content == "hello" && m.lsn == 99));
+
+    out.clear();
+    w.commit(0x100, 0x180, 777);
+    CHECK(out == "C" + "\x00"s + be64(0x100) + be64(0x180) + be64(777));
+    REQUIRE(d.read(out, m, why));
+    CHECK((m.type == pg::logical::commit && m.lsn == 0x100 && m.end_lsn == 0x180));
+}
