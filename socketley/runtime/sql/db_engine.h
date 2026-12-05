@@ -1,6 +1,7 @@
 #pragma once
 // One database of a sql runtime (plan sqldb_P61 8.13): its store on the disk, its locks and transactions and its
 // catalog, as every session of the process shares them, and the turns of the loop the sessions' parked work runs on.
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <list>
@@ -146,9 +147,10 @@ public:
     // The tables past 50 + 10 % of their rows changed since their last analyze (autovacuum_analyze_threshold and
     // _scale_factor), their counts taken back to zero; temporary ones are the sessions' own, as autovacuum skips them.
     // A table being analyzed is not due again before analysis_done(), and at most max_auto_analyses run at once
-    // (autovacuum_max_workers): a load's tables would otherwise be scanned many times over, side by side.
-    std::vector<oid> due_analyses();
-    void analysis_done(oid table) { m_analyzing.erase(table); }
+    // (autovacuum_max_workers): a load's tables would otherwise be scanned many times over, side by side.  A table is
+    // not due before nine times its last analysis has passed after it, so analyses take a tenth of the loop at most.
+    std::vector<oid> due_analyses(std::chrono::steady_clock::time_point now);
+    void analysis_done(oid table);
     static constexpr size_t max_auto_analyses = 3;
     uint64_t auto_analyses() const { return m_auto_analyses; }
     // The plans of the simple protocol's statements, by their full text and what their binding read (the session's
@@ -195,7 +197,7 @@ private:
     timer_fn m_timer;
     uint64_t m_sessions{0}, m_temps{0}, m_auto_analyses{0};
     std::map<tree_id, uint64_t> m_changes;
-    std::set<oid> m_analyzing;
+    std::map<oid, std::chrono::steady_clock::time_point> m_analyzing, m_analyze_after;   // since, not before
     struct cached
     {
         std::shared_ptr<const catalog_view> at;     // held, so a later view never reuses its address

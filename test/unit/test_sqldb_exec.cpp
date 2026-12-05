@@ -697,6 +697,30 @@ TEST_CASE("sequences give each value once, from blocks reserved before they are 
     }
 }
 
+TEST_CASE("a sequence drawn fast reserves growing blocks: 10000 values in a few commits, each value once")
+{
+    fixture f(0);
+    db::block_allocator a(f.store);
+    db::sequence_desc d;
+    int64_t want = 1, waits = 0;
+    while (want <= 10000)
+    {
+        int64_t v = 0;
+        db::db_error e;
+        const auto r = a.next(987655, d, "load", v, e, [] {});
+        REQUIRE(r != db::block_allocator::answer::error);
+        if (r == db::block_allocator::answer::wait)
+        {
+            ++waits;
+            f.settle();
+            continue;
+        }
+        REQUIRE(v == want);
+        ++want;
+    }
+    CHECK(waits <= 10);
+}
+
 TEST_CASE("statements answer as Postgres does while reads wait for their pages") { run_all(0.3); }
 
 TEST_CASE("a window's PARTITION BY and ORDER BY read SQL99's way: a number is a constant, a bare name an input column")

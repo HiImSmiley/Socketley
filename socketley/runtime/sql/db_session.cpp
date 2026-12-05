@@ -814,12 +814,12 @@ void drop_temp_schemas(db_engine& e, std::vector<std::string> names)
     st->s.run(sql, *st);
 }
 
-void run_due_analyses(db_engine& e)
+void run_due_analyses(db_engine& e, std::chrono::steady_clock::time_point now)
 {
     if (!e.ready())
         return;
     const auto v = e.catalog_now();
-    for (const oid id : e.due_analyses())
+    for (const oid id : e.due_analyses(now))
     {
         const relation_desc* r = v ? v->relation(id) : nullptr;
         const schema_desc* s = r ? v->schema(r->schema) : nullptr;

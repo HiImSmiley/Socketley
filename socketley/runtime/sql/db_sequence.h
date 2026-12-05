@@ -2,6 +2,7 @@
 // Sequences and the row ids of tables without a primary key (plan sqldb_P61 6.4): values given out from blocks, each
 // block reserved by a commit of its own before any value of it is handed out, so a crash leaves a gap and never gives
 // a value twice.  Not transactional, as Postgres' sequences are not: a rolled back nextval keeps its value used.
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -57,7 +58,8 @@ private:
         int64_t left{0};        // how many of it are left
         bool reserving{false};
         bool row_ids{false};
-        uint8_t blocks{0};      // row ids: blocks reserved so far, each twice the last, so a COPY commits a few
+        uint8_t blocks{0};      // blocks reserved in a row, each twice the last, so a load commits a few
+        std::chrono::steady_clock::time_point reserved_at{};   // when the block in hand was asked for
         std::vector<std::function<void()>> waiters;
         db_error failed;        // the reservation's error, handed to the next caller once
     };

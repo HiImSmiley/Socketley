@@ -99,6 +99,7 @@ block_allocator::answer block_allocator::next_row_id(tree_id state, int64_t& out
 
 void block_allocator::reserve(tree_id state, sequence_desc d, std::string name)
 {
+    const auto now = std::chrono::steady_clock::now();
     m_slots[state].reserving = true;
     // The next value no block took yet, as the newest committed state says.
     snapshot snap = m_store.latest();
@@ -135,12 +136,17 @@ void block_allocator::reserve(tree_id state, sequence_desc d, std::string name)
                                   : (static_cast<__int128>(first) - d.min) / -inc + 1;
     // Row ids, of which gaps cost nothing, come in growing blocks: a block's commit replaces pages that a long
     // statement's snapshot keeps (1M rows of a keyless COPY in blocks of 1024 passed the version store's bound).
+    // A sequence's blocks grow while each lasts under a second, so a load waits on a few syncs, not one per 32 rows,
+    // and a crash skips about a second of its values at most.
     int64_t block = std::max<int64_t>(d.cache, min_block);
-    if (slot& s = m_slots[state]; s.row_ids)
+    if (slot& s = m_slots[state]; s.row_ids || s.blocks == 0 || now - s.reserved_at < std::chrono::seconds(1))
     {
         block <<= std::min<uint8_t>(s.blocks, 10);
         s.blocks = static_cast<uint8_t>(std::min(s.blocks + 1, 10));
     }
+    else
+        s.blocks = 1;
+    m_slots[state].reserved_at = now;
     const int64_t count = static_cast<int64_t>(std::min<__int128>(block, room));
     const __int128 after = static_cast<__int128>(first) + static_cast<__int128>(inc) * count;
     const int64_t next = after > INT64_MAX ? INT64_MAX : after < INT64_MIN ? INT64_MIN : static_cast<int64_t>(after);

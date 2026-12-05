@@ -2882,11 +2882,7 @@ int compare(type_oid t, const datum& a, const datum& b)
         return c < 0 ? -1 : c > 0 ? 1 : 0;
     }
     if (ci_text(t))
-    {
-        std::string x, y;
-        const int c = ci_key(t, a.s.view(), x).compare(ci_key(t, b.s.view(), y));
-        return c < 0 ? -1 : c > 0 ? 1 : 0;
-    }
+        return ci_compare(t, a.s.view(), b.s.view());
     if (t == types::oid)
         return cmp3(static_cast<uint32_t>(a.i32), static_cast<uint32_t>(b.i32));
     if (t == types::pg_lsn)
@@ -2935,6 +2931,33 @@ int compare(type_oid t, const datum& a, const datum& b)
     }
     }
     return 0;
+}
+
+int ci_compare(type_oid t, std::string_view a, std::string_view b)
+{
+    // ci_key folds ASCII byte by byte and keeps it in place, so an ASCII prefix is compared as it is read.
+    const size_t n = std::min(a.size(), b.size());
+    size_t i = 0;
+    for (; i < n; ++i)
+    {
+        auto x = static_cast<unsigned char>(a[i]), y = static_cast<unsigned char>(b[i]);
+        if ((x | y) >= 0x80)
+            break;
+        x = static_cast<unsigned char>(x + (static_cast<unsigned char>(x - 'A') < 26 ? 32 : 0));
+        y = static_cast<unsigned char>(y + (static_cast<unsigned char>(y - 'A') < 26 ? 32 : 0));
+        if (x != y)
+            return x < y ? -1 : 1;
+    }
+    const std::string_view ra = a.substr(i), rb = b.substr(i);
+    const auto ascii = [](std::string_view r) {
+        return std::all_of(r.begin(), r.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
+    };
+    // One side ended: the other's rest is greater unless it folds to nothing, which only a non-ASCII rest can.
+    if (i == n && (ra.empty() ? ascii(rb) : ascii(ra)))
+        return cmp3(a.size(), b.size());
+    std::string x, y;
+    const int c = ci_key(t, ra, x).compare(ci_key(t, rb, y));
+    return c < 0 ? -1 : c > 0 ? 1 : 0;
 }
 
 std::string_view ci_key(type_oid t, std::string_view s, std::string& buf)
@@ -3001,7 +3024,7 @@ uint64_t hash(type_oid t, const datum& d)
         return hash_bytes(unpad(d.s));
     if (ci_text(t))
     {
-        std::string k;
+        thread_local std::string k;
         return hash_bytes(ci_key(t, d.s.view(), k));
     }
     switch (phys_of(t))

@@ -852,8 +852,9 @@ TEST_CASE("auto-analyze: a table changed past 50 + 10 % of its rows is analyzed 
     fixture f;
     db::db_session s(*f.e, "app", "app", true);
     const auto reltuples = [&] { return f.run(s, "SELECT reltuples FROM pg_class WHERE relname = 'a'").rows; };
+    // An hour on, past the time a table waits after its last analysis.
     const auto analyze_due = [&] {
-        db::run_due_analyses(*f.e);
+        db::run_due_analyses(*f.e, std::chrono::steady_clock::now() + std::chrono::hours(1));
         f.pump([] { return false; });
     };
     REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, v int)").state.empty());
@@ -879,6 +880,29 @@ TEST_CASE("auto-analyze: a table changed past 50 + 10 % of its rows is analyzed 
     REQUIRE(f.run(s, "CREATE TEMP TABLE t AS SELECT generate_series(1, 500) AS g").state.empty());
     analyze_due();
     CHECK(f.e->auto_analyses() == 2);
+}
+
+TEST_CASE("auto-analyze: a table waits nine times its last analysis before the next, so a load is not scanned on")
+{
+    using rows = std::vector<std::vector<std::string>>;
+    fixture f;
+    db::db_session s(*f.e, "app", "app", true);
+    REQUIRE(f.run(s, "CREATE TABLE a (id int PRIMARY KEY, v text)").state.empty());
+    REQUIRE(f.run(s, "INSERT INTO a SELECT g, repeat('x', 100) FROM generate_series(1, 20000) g").state.empty());
+    const auto t0 = std::chrono::steady_clock::now();
+    db::run_due_analyses(*f.e, t0);
+    f.pump([] { return false; });
+    const auto done = std::chrono::steady_clock::now();
+    const auto took = done - t0;
+    CHECK(f.e->auto_analyses() == 1);
+    REQUIRE(f.run(s, "INSERT INTO a SELECT g, 'y' FROM generate_series(20001, 40000) g").state.empty());
+    db::run_due_analyses(*f.e, done);
+    f.pump([] { return false; });
+    CHECK(f.e->auto_analyses() == 1);
+    db::run_due_analyses(*f.e, std::chrono::steady_clock::now() + 10 * took);
+    f.pump([] { return false; });
+    CHECK(f.e->auto_analyses() == 2);
+    CHECK(f.run(s, "SELECT reltuples FROM pg_class WHERE relname = 'a'").rows == rows{{"40000"}});
 }
 
 TEST_CASE("auto-analyze: at most three tables at once, the others when those are done")

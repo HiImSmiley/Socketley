@@ -2,6 +2,7 @@
 // One session's database side (plan sqldb_P61 8.13): its settings, its transaction, its prepared statements and
 // portals, and each statement through parse, bind, plan and db_exec -- or through db_ddl, the transaction commands,
 // SET/SHOW, EXPLAIN -- with its rows and tags reported as Postgres reports them.
+#include <chrono>
 #include <deque>
 #include <functional>
 #include <map>
@@ -30,7 +31,7 @@ void drop_leftover_temp_schemas(db_engine& e);
 // The catalog's legacy row types made the database's own (catalog::own_row_types), written once at open.
 void own_row_types(db_engine& e, oid db);
 // ANALYZE of the tables db_engine::due_analyses names, each by a session of the engine's own.
-void run_due_analyses(db_engine& e);
+void run_due_analyses(db_engine& e, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
 // The runtime's databases as a session reaches them (sql_run, which owns their engines): socketley_global's view,
 // and what CREATE and DROP DATABASE ask of the runtime.

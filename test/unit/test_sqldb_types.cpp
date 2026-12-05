@@ -145,3 +145,20 @@ TEST_CASE("a stored row reads back, columns picked and skipped, a short row's ne
     CHECK_FALSE(n2[2]);
     CHECK(o2[2].i32 == 42);
 }
+
+TEST_CASE("ci_compare orders as the ci_keys do, ASCII compared in place and the rest by its key")
+{
+    const std::vector<std::string> v{"", "a", "A", "ab", "aB", "Ab", "abc", "abd", "ABD", "b", "Z", "z", "[", "_", "`",
+                                     "68487932199-96439406143", "68487932199-96439406144", "e", "é", "É", "ée", "ef",
+                                     "e\xcc\x81", "e\xcc\x81x", "ex", "\xcc\x81", "a\xcc\x81", "ß", "ss", "SS", "sß",
+                                     "straße", "STRASSE", "strasse", "Ω", "ω", "naïve", "NAIVE", "naive", "\xc3"};
+    for (const type_oid t : {types::citext, types::text_ai_ci})
+        for (const std::string& a : v)
+            for (const std::string& b : v)
+            {
+                std::string x, y;
+                const int c = ci_key(t, a, x).compare(ci_key(t, b, y));
+                INFO(t, " ", a, " ", b);
+                CHECK(ci_compare(t, a, b) == (c < 0 ? -1 : c > 0 ? 1 : 0));
+            }
+}

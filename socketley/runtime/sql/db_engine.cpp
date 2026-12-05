@@ -322,9 +322,20 @@ void db_engine::cache_plan(std::string key, std::shared_ptr<const catalog_view> 
     m_plans.emplace(std::move(key), cached{std::move(at), std::move(p), m_plan_lru.begin()});
 }
 
-std::vector<oid> db_engine::due_analyses()
+void db_engine::analysis_done(oid table)
+{
+    const auto it = m_analyzing.find(table);
+    if (it == m_analyzing.end())
+        return;
+    const auto now = std::chrono::steady_clock::now();
+    m_analyze_after[table] = now + 9 * (now - it->second);
+    m_analyzing.erase(it);
+}
+
+std::vector<oid> db_engine::due_analyses(std::chrono::steady_clock::time_point now)
 {
     std::vector<oid> out;
+    std::erase_if(m_analyze_after, [now](const auto& a) { return now >= a.second; });
     if (!m_view || m_changes.empty())
         return out;
     std::map<tree_id, const relation_desc*> by_tree;
@@ -341,9 +352,9 @@ std::vector<oid> db_engine::due_analyses()
         }
         const double rows = std::max(0.0, r->second->rows);
         if (static_cast<double>(it->second) > 50 + 0.1 * rows && !m_analyzing.contains(r->second->id) &&
-            m_analyzing.size() < max_auto_analyses)
+            m_analyzing.size() < max_auto_analyses && !m_analyze_after.contains(r->second->id))
         {
-            m_analyzing.insert(r->second->id);
+            m_analyzing.emplace(r->second->id, std::chrono::steady_clock::now());
             out.push_back(r->second->id);
             ++m_auto_analyses;
             it = m_changes.erase(it);

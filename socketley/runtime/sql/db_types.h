@@ -280,6 +280,8 @@ inline bool ci_text(type_oid t) { return t == types::citext || t == types::text_
 // What a value of ci_text type `t` compares, sorts, hashes and matches a pattern by: citext lower()ed, text_ai_ci
 // without its accents and fully case-folded; `s` itself where that changes nothing, else `buf`.
 std::string_view ci_key(type_oid t, std::string_view s, std::string& buf);
+// -1, 0, 1 as the ci_keys of `a` and `b` compare, neither key built while both stay ASCII.
+int ci_compare(type_oid t, std::string_view a, std::string_view b);
 
 // DateStyle's output style and field order, and IntervalStyle, as Postgres names them.
 enum class date_style : uint8_t { iso, sql, postgres, german };
