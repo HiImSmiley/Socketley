@@ -139,6 +139,8 @@ plans/
 /thirdparty/openssl/
 /thirdparty/ngtcp2/
 /thirdparty/nghttp3/
+# Built by scripts/build-thirdparty.sh icu, headers and archives alike.
+/thirdparty/icu/
 
 # scripts/update.sh: which pins of scripts/build-thirdparty.sh the archives here were built from
 thirdparty/.built-versions

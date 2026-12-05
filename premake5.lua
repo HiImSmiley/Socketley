@@ -104,6 +104,17 @@ workspace "Socketley"
         defines { "SOCKETLEY_STEMMER=1" }
     end
 
+    -- ICU's collation, as scripts/build-thirdparty.sh icu leaves it; without it the sql runtime has the C collation
+    -- alone, and an ICU name or provider is refused.
+    icu = os.isfile("thirdparty/icu/lib/libicui18n.a") and os.isfile("thirdparty/icu/lib/libicuuc.a")
+        and os.isfile("thirdparty/icu/lib/libicudata.a")
+    if icu then
+        externalincludedirs { "thirdparty/icu/include" }
+        libdirs { "thirdparty/icu/lib" }
+        links { "icui18n", "icuuc", "icudata" }
+        defines { "SOCKETLEY_ICU=1" }
+    end
+
     -- ccache when it is present.  The workflow this pays for is toggling
     -- CPPFLAGS (trace, invariants): make does not notice that change, so the
     -- objects have to be deleted and everything recompiled although no source
@@ -1255,6 +1266,7 @@ project "test_sqldb_numeric"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
@@ -1362,6 +1374,7 @@ project "test_sqldb_types"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
@@ -1401,6 +1414,7 @@ project "test_sqldb_funcs"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_keys.cpp",
@@ -1690,6 +1704,7 @@ project "test_sqldb_exec"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",
@@ -1779,6 +1794,7 @@ project "test_sqldb_session"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",
@@ -1879,6 +1895,7 @@ project "test_sqldb_plan"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",
@@ -1966,6 +1983,7 @@ project "test_sqldb_rewrite"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",
@@ -2054,6 +2072,7 @@ project "test_sqldb_stats"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",
@@ -2142,6 +2161,7 @@ project "test_sqldb_ddl"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",
@@ -4852,6 +4872,7 @@ project "fuzz_sqldb_copy_ops"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/shared/util/unicode.cpp",
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
@@ -4917,6 +4938,7 @@ project "fuzz_sqldb_expr_ops"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/runtime/sql/db_collation.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_funcs.cpp",
         "socketley/shared/util/unicode.cpp",

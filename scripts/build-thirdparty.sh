@@ -16,7 +16,11 @@
 # `stemmer` builds Snowball's libstemmer_c, its UTF-8 stemmers alone (29 languages, some 570 KB linked), into
 # thirdparty/libstemmer/, for the search library's stemming; without it the library has its own light stemmers only.
 #
-#   ./scripts/build-thirdparty.sh [liburing|luajit|http3|premake|stemmer|all]
+# `icu` builds ICU's common and i18n libraries statically, with its data cut to collation alone, into thirdparty/icu/,
+# for the sql runtime's ICU collations ("de-x-icu", CREATE COLLATION ... provider = icu); without it only "C",
+# "POSIX" and the default exist.  It needs python3, which builds the filtered data.
+#
+#   ./scripts/build-thirdparty.sh [liburing|luajit|http3|premake|stemmer|icu|all]
 set -eu
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WHAT=${1:-all}
@@ -33,6 +37,10 @@ LUAJIT_TAG=63c8f1a9b479ba5518cf6a170ff7729178bc3cfd
 LUAJIT_RELVER=2.1.1794386141
 STEMMER_VER=2.2.0
 STEMMER_SHA256=b941d9fe9cf36b4e2f8d3873cd4d8b8775bd94867a1df8d8c001bb8b688377c3
+# PostgreSQL 18's images link ICU 78, whose collation an ICU collation here is to match.
+ICU_VER=78.1
+ICU_SRC_SHA256=6217f58ca39b23127605cfc6c7e0d3475fe4b0d63157011383d716cb41617886
+ICU_DATA_SHA256=e7b652244f27194e0ea46a0d21cfc714ee8a818e1fd82d51a93bc91516fdcf65
 PREMAKE_REF=v5.0.0-beta8   # scripts/premake5's version; not a _TAG, so a change here rebuilds no library in scripts/update.sh
 
 build_liburing() {
@@ -138,6 +146,57 @@ build_stemmer() {
   echo "   libstemmer.a $(stat -c%s "$dest/lib/libstemmer.a") bytes"
 }
 
+build_icu() {
+  echo "== icu $ICU_VER"
+  local dest="$ROOT/thirdparty/icu"
+  if [ "$(cat "$dest/.built" 2>/dev/null)" = "$ICU_VER" ] && [ -f "$dest/lib/libicudata.a" ]; then
+    echo "   already built, left alone"
+    return 0
+  fi
+  local tmp; tmp=$(mktemp -d)
+  trap 'rm -rf "$tmp"' RETURN
+  local url="https://github.com/unicode-org/icu/releases/download/release-$ICU_VER"
+  # ICU_ARCHIVES names a directory that holds the two archives already, which the checksums hold to the same pins.
+  if [ -n "${ICU_ARCHIVES:-}" ]; then
+    cp "$ICU_ARCHIVES/icu4c-$ICU_VER-sources.tgz" "$tmp/src.tgz" && cp "$ICU_ARCHIVES/icu4c-$ICU_VER-data.zip" "$tmp/data.zip" \
+      || { echo "   FAILED: no ICU $ICU_VER archives in $ICU_ARCHIVES"; return 2; }
+  else
+    curl -sfL --max-time 900 -o "$tmp/src.tgz" "$url/icu4c-$ICU_VER-sources.tgz" \
+      && curl -sfL --max-time 900 -o "$tmp/data.zip" "$url/icu4c-$ICU_VER-data.zip" \
+      || { echo "   FAILED: could not fetch ICU $ICU_VER"; return 2; }
+  fi
+  printf '%s  %s\n%s  %s\n' "$ICU_SRC_SHA256" "$tmp/src.tgz" "$ICU_DATA_SHA256" "$tmp/data.zip" | sha256sum -c - >/dev/null 2>&1 \
+    || { echo "   REFUSED: the archives are not the ICU $ICU_VER pinned here"; return 2; }
+  tar xzf "$tmp/src.tgz" -C "$tmp"
+  # The data from its sources, so the filter below can cut it: the collation tree, the root's weights, and what
+  # opening a collator by a BCP 47 name reads (normalization, likely subtags, keyword types).
+  rm -rf "$tmp/icu/source/data"
+  python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extractall(sys.argv[2])' "$tmp/data.zip" "$tmp/icu/source"
+  cat > "$tmp/filter.json" <<'JSON'
+{
+  "strategy": "additive",
+  "featureFilters": {
+    "coll_tree": "include",
+    "coll_ucadata": "include",
+    "normalization": "include",
+    "misc": "include"
+  }
+}
+JSON
+  local jobs; jobs=${JOBS:-$(nproc)}
+  ( cd "$tmp/icu/source" && ICU_DATA_FILTER_FILE="$tmp/filter.json" CFLAGS="-O2 -fPIC" CXXFLAGS="-O2 -fPIC" \
+      ./configure --prefix="$tmp/out" --enable-static --disable-shared --with-data-packaging=static \
+        --disable-tests --disable-samples --disable-extras --disable-icuio --disable-layoutex >/dev/null \
+      && make -j"$jobs" >/dev/null 2>&1 && make install >/dev/null 2>&1 ) \
+    || { echo "   FAILED: ICU did not build"; return 2; }
+  rm -rf "$dest" && mkdir -p "$dest/lib"
+  cp -r "$tmp/out/include" "$dest/include"
+  cp "$tmp/out/lib/libicui18n.a" "$tmp/out/lib/libicuuc.a" "$tmp/out/lib/libicudata.a" "$dest/lib/"
+  cp "$tmp/icu/LICENSE" "$dest/LICENSE"
+  echo "$ICU_VER" > "$dest/.built"
+  echo "   libicui18n.a + libicuuc.a + libicudata.a $(du -cb "$dest"/lib/*.a | tail -1 | cut -f1) bytes"
+}
+
 build_premake() {
   echo "== premake"
   if "$ROOT/scripts/premake5" --version >/dev/null 2>&1; then
@@ -228,6 +287,7 @@ case "$WHAT" in
   http3)    build_http3 ;;
   premake)  build_premake ;;
   stemmer)  build_stemmer ;;
-  all)      build_liburing; build_luajit; build_luajit_pic; build_http3; build_premake; build_stemmer ;;
-  *) echo "usage: $0 [liburing|luajit|http3|premake|stemmer|all]"; exit 1 ;;
+  icu)      build_icu ;;
+  all)      build_liburing; build_luajit; build_luajit_pic; build_http3; build_premake; build_stemmer; build_icu ;;
+  *) echo "usage: $0 [liburing|luajit|http3|premake|stemmer|icu|all]"; exit 1 ;;
 esac
