@@ -241,13 +241,15 @@ struct index_scan_node final : node
     index_scan_node() : node(node_kind::index_scan) {}
 };
 
-// A GIN index read (Postgres' Bitmap Heap Scan): each condition's items looked up in the index, their table keys
+// A GIN index read (Postgres' Bitmap Heap Scan): each condition's items looked up in its index, their table keys
 // intersected or united, the rows read in table key order and checked by `filter`, which holds the conditions again.
+// The conditions of one arm meet in one leapfrog over every index they read (BitmapAnd); arms are united (BitmapOr).
 struct gin_scan_node final : node
 {
-    tree_id index{0}, table{0};
+    tree_id table{0};
     struct condition
     {
+        tree_id index{0};
         uint8_t part{0};
         gin::opclass cls{};
         std::string op;
@@ -255,15 +257,18 @@ struct gin_scan_node final : node
         program value;
     };
     std::vector<condition> conds;
+    std::vector<uint16_t> arm_end;   // where each arm's conditions end in `conds`; empty for one arm
     std::vector<type_ref> table_columns;
     std::shared_ptr<const missing_values> missing;
     std::vector<uint16_t> columns;
     std::optional<program> filter;
     gin_scan_node() : node(node_kind::gin_scan) {}
 };
-// Its one child, which EXPLAIN shows as the Bitmap Index Scan; the scan above counts its rows into it.
+// Its one child, which EXPLAIN shows as the Bitmap Index Scan, or as a BitmapAnd/BitmapOr over one such per index or
+// arm; the scan above counts its rows into them.
 struct gin_index_node final : node
 {
+    enum class combine : uint8_t { none, and_, or_ } how{combine::none};
     gin_index_node() : node(node_kind::gin_index) {}
 };
 

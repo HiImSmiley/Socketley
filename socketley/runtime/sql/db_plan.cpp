@@ -300,8 +300,18 @@ struct gin_cond
     type_oid type{0};
 };
 
+// An index expression bound alone, its columns moved to the query's range entry `rte`; the tree is its own.
+void move_to_rte(const bound::expr& e, uint16_t rte)
+{
+    if (e.k == bound::kind::column)
+        if (auto& c = const_cast<bound::column&>(static_cast<const bound::column&>(e)); c.levels_up == 0)
+            c.rte = rte;
+    each_child(e, [rte](const bound::expr& x) { move_to_rte(x, rte); });
+}
+
+// `exprs` holds an expression part's bound expression at its place, null for a column's.
 bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::span<const gin::opclass> classes,
-                 gin_cond& out)
+                 std::span<const bound::expr_ptr> exprs, gin_cond& out)
 {
     if (e.k != bound::kind::call)
         return false;
@@ -312,10 +322,8 @@ bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::s
     {
         const bound::expr& col = *c.args[side];
         const bound::expr& other = *c.args[1 - side];
-        if (col.k != bound::kind::column)
-            continue;
-        const auto& cc = static_cast<const bound::column&>(col);
-        if (cc.levels_up != 0 || cc.rte != rte)
+        const auto* cc = col.k == bound::kind::column ? &static_cast<const bound::column&>(col) : nullptr;
+        if (cc && (cc->levels_up != 0 || cc->rte != rte))
             continue;
         std::string op = c.op;
         if (side == 1)
@@ -332,7 +340,9 @@ bool as_gin_cond(const bound::expr& e, uint16_t rte, const index_desc& x, std::s
             continue;
         for (size_t k = 0; k < x.columns.size() && k < classes.size(); ++k)
         {
-            if (x.columns[k] != static_cast<int16_t>(cc.attno) || !gin::operator_serves(classes[k], op))
+            const bool part = cc ? x.columns[k] == static_cast<int16_t>(cc->attno)
+                                 : k < exprs.size() && exprs[k] && same(col, *exprs[k]);
+            if (!part || !gin::operator_serves(classes[k], op))
                 continue;
             // The value's type is the one the class reads: the column's, text for ?, text[] for ?| and ?&.
             const type_oid want = op == "?" ? types::text : op == "?|" || op == "?&" ? types::text_array : col.type.oid;
@@ -1683,51 +1693,154 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         if ((!p.eqs.empty() || p.lo || p.hi) && cost(p) < cost(*best))
             best = &p;
     // A GIN index, when no tree key narrows the read as much: its conditions' default shares, as Postgres' matchingsel
-    // (jsonb) and arraycontsel (arrays) take them without figures.
-    const index_desc* gin_idx = nullptr;
-    std::vector<gin_cond> gin_conds;
-    double gin_rows = total;
+    // (jsonb) and arraycontsel (arrays) take them without figures.  Each index's conditions are one arm.
+    struct gin_arm
+    {
+        const index_desc* idx{nullptr};
+        std::vector<gin_cond> conds;
+        std::vector<const bound::expr*> exprs;   // what EXPLAIN shows as its Index Cond
+        double rows{0};
+    };
+    std::vector<gin_arm> gin_cands;
+    struct gin_index
+    {
+        const index_desc* idx{nullptr};
+        std::vector<gin::opclass> classes;
+        std::vector<bound::expr_ptr> exprs;   // an expression part's, bound for the comparison with a condition's side
+    };
+    std::vector<gin_index> gin_indexes;
     if (m_o.enable_indexscan)
         for (const index_desc& x : r.indexes)
         {
             if (x.method != "gin" || !x.valid || x.where_sql)
                 continue;
-            // An expression's part takes no condition here (its number matches no column), so its class is moot.
-            std::vector<gin::opclass> classes;
+            gin_index gi;
+            gi.idx = &x;
             bool usable = true;
             for (size_t k = 0; k < x.columns.size() && usable; ++k)
             {
                 gin::opclass c{};
                 std::string state, msg;
+                type_oid t = 0;
+                bound::expr_ptr b;
                 if (x.columns[k] > 0)
-                    usable = gin::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(),
-                                            r.columns[static_cast<size_t>(x.columns[k] - 1)].type.oid, std::string(), c,
-                                            state, msg);
-                classes.push_back(c);
+                    t = r.columns[static_cast<size_t>(x.columns[k] - 1)].type.oid;
+                else if (k < x.exprs.size() && bind_text(x.exprs[k], r, std::nullopt, b))
+                {
+                    move_to_rte(*b, rte);
+                    t = b->type.oid;
+                }
+                else
+                    return false;
+                usable = gin::class_for(k < x.opclass.size() ? x.opclass[k] : std::string(), t, std::string(), c, state,
+                                        msg);
+                gi.classes.push_back(c);
+                gi.exprs.push_back(std::move(b));
             }
-            if (!usable)
-                continue;
-            std::vector<gin_cond> cs;
-            double rows = total;
-            for (size_t i = 0; i < preds.size(); ++i)
-            {
-                gin_cond g;
-                if (!as_gin_cond(*preds[i], rte, x, classes, g) || !at_open(*g.value))
-                    continue;
-                g.pred = i;
-                rows *= g.cls == gin::opclass::array_ops ? 0.005 : 0.01;
-                cs.push_back(std::move(g));
-            }
-            rows = std::max(1.0, rows);
-            if (!cs.empty() && (!gin_idx || rows < gin_rows))
-            {
-                gin_idx = &x;
-                gin_conds = std::move(cs);
-                gin_rows = rows;
-            }
+            if (usable)
+                gin_indexes.push_back(std::move(gi));
         }
-    const bool by_gin = gin_idx && ((best->idx == nullptr && best->eqs.empty() && !best->lo && !best->hi) ||
-                                    gin_rows * 2.2 + 2 < cost(*best));
+    // The conditions of `es` one index serves, all of them or (`whole`) none.
+    const auto arm_of = [&](const gin_index& gi, const std::vector<const bound::expr*>& es, bool whole, gin_arm& arm) {
+        arm = gin_arm{gi.idx, {}, {}, total};
+        for (size_t i = 0; i < es.size(); ++i)
+        {
+            gin_cond g;
+            if (!as_gin_cond(*es[i], rte, *gi.idx, gi.classes, gi.exprs, g) || !at_open(*g.value))
+            {
+                if (whole)
+                    return false;
+                continue;
+            }
+            g.pred = i;
+            arm.rows *= g.cls == gin::opclass::array_ops ? 0.005 : 0.01;
+            arm.conds.push_back(std::move(g));
+            arm.exprs.push_back(es[i]);
+        }
+        arm.rows = std::max(1.0, arm.rows);
+        return !arm.conds.empty();
+    };
+    for (const gin_index& gi : gin_indexes)
+        if (gin_arm arm; arm_of(gi, preds, false, arm))
+            gin_cands.push_back(std::move(arm));
+    // The most narrowing index first; another joins it (BitmapAnd) while it spares at least 50 rows' rechecks, as
+    // Postgres adds an index to a BitmapAnd only while it costs less than the heap reads it saves.
+    // Between equals, jsonb_path_ops: its index holds one item per value rather than one per key and value.
+    const auto path_only = [](const gin_arm& a) {
+        return std::all_of(a.conds.begin(), a.conds.end(),
+                           [](const gin_cond& g) { return g.cls == gin::opclass::jsonb_path_ops; });
+    };
+    std::stable_sort(gin_cands.begin(), gin_cands.end(), [&](const gin_arm& a, const gin_arm& b) {
+        return a.rows < b.rows || (a.rows == b.rows && path_only(a) && !path_only(b));
+    });
+    std::vector<gin_arm> gin_arms;
+    double gin_rows = total;
+    std::set<size_t> covered;
+    for (gin_arm& a : gin_cands)
+    {
+        // Only conditions no index before it serves: a second index over the same column narrows nothing more.
+        gin_arm fresh{a.idx, {}, {}, total};
+        for (size_t c = 0; c < a.conds.size(); ++c)
+            if (!covered.count(a.conds[c].pred))
+            {
+                fresh.rows *= a.conds[c].cls == gin::opclass::array_ops ? 0.005 : 0.01;
+                fresh.conds.push_back(a.conds[c]);
+                fresh.exprs.push_back(a.exprs[c]);
+            }
+        if (fresh.conds.empty())
+            continue;
+        fresh.rows = std::max(1.0, fresh.rows);
+        const double share = fresh.rows / std::max(1.0, total);
+        if (!gin_arms.empty() && gin_rows * (1 - share) < 50)
+            break;
+        gin_rows = gin_arms.empty() ? fresh.rows : std::max(1.0, gin_rows * share);
+        for (const gin_cond& g : fresh.conds)
+            covered.insert(g.pred);
+        gin_arms.push_back(std::move(fresh));
+    }
+    // An OR whose every branch one GIN index serves whole: a BitmapOr of them, when it reads fewer rows.
+    bool gin_or = false;
+    size_t or_pred = 0;
+    std::vector<gin_arm> or_arms;
+    double or_rows = total;
+    for (size_t i = 0; i < preds.size() && !gin_indexes.empty(); ++i)
+    {
+        if (preds[i]->k != bound::kind::or_)
+            continue;
+        std::vector<gin_arm> arms;
+        double rows = 0;
+        for (const auto& b : static_cast<const bound::list&>(*preds[i]).args)
+        {
+            std::vector<const bound::expr*> es;
+            conjuncts(b.get(), es);
+            gin_arm best_arm;
+            for (const gin_index& gi : gin_indexes)
+                if (gin_arm arm; arm_of(gi, es, true, arm) && (!best_arm.idx || arm.rows < best_arm.rows))
+                    best_arm = std::move(arm);
+            if (!best_arm.idx)
+            {
+                arms.clear();
+                break;
+            }
+            rows += best_arm.rows;
+            arms.push_back(std::move(best_arm));
+        }
+        rows = std::min(rows, total);
+        if (!arms.empty() && rows < or_rows && (gin_arms.empty() || rows < gin_rows))
+        {
+            or_arms = std::move(arms);
+            or_rows = rows;
+            or_pred = i;
+            gin_or = true;
+        }
+    }
+    if (gin_or)
+    {
+        gin_arms = std::move(or_arms);
+        gin_rows = or_rows;
+    }
+    const bool by_gin = !gin_arms.empty() && ((best->idx == nullptr && best->eqs.empty() && !best->lo && !best->hi) ||
+                                              gin_rows * 2.2 + 2 < cost(*best));
     if (by_gin)
         best = &paths[0];
     // The range's bounds; on a descending column the column's lower bound is the key's upper one.
@@ -1816,10 +1929,22 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     if (by_gin)
     {
         rest.clear();
+        // In the arms' order, as Postgres lists a BitmapAnd's conditions.
+        std::set<size_t> taken;
+        if (gin_or)
+            taken.insert(or_pred);
+        else
+            for (const gin_arm& a : gin_arms)
+                for (const gin_cond& g : a.conds)
+                    taken.insert(g.pred);
+        if (gin_or)
+            recheck.push_back(preds[or_pred]);
+        else
+            for (const gin_arm& a : gin_arms)
+                for (const gin_cond& g : a.conds)
+                    recheck.push_back(preds[g.pred]);
         for (size_t i = 0; i < preds.size(); ++i)
-            if (std::any_of(gin_conds.begin(), gin_conds.end(), [&](const gin_cond& g) { return g.pred == i; }))
-                recheck.push_back(preds[i]);
-            else
+            if (!taken.count(i))
                 rest.push_back(preds[i]);
     }
     if (r.k == relation_desc::kind::materialized_view && !r.populated && m_root.unpopulated.empty())
@@ -1857,18 +1982,29 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     if (by_gin)
     {
         auto s = make<gin_scan_node>();
-        s->index = gin_idx->tree;
         s->table = r.tree;
-        for (const gin_cond& g : gin_conds)
+        std::vector<std::unique_ptr<node>> index_nodes;
+        for (const gin_arm& a : gin_arms)
         {
-            gin_scan_node::condition c;
-            if (!compile(*g.value, outer, c.value))
-                return false;
-            c.part = g.part;
-            c.cls = g.cls;
-            c.op = g.op;
-            c.type = g.type;
-            s->conds.push_back(std::move(c));
+            for (const gin_cond& g : a.conds)
+            {
+                gin_scan_node::condition c;
+                if (!compile(*g.value, outer, c.value))
+                    return false;
+                c.index = a.idx->tree;
+                c.part = g.part;
+                c.cls = g.cls;
+                c.op = g.op;
+                c.type = g.type;
+                s->conds.push_back(std::move(c));
+            }
+            if (gin_or)
+                s->arm_end.push_back(static_cast<uint16_t>(s->conds.size()));
+            auto ix = make<gin_index_node>();
+            ix->label = " on " + a.idx->name;
+            ix->rows = a.rows;
+            filter_detail(*ix, "Index Cond", a.exprs, q);
+            index_nodes.push_back(std::move(ix));
         }
         s->table_columns = table_columns;
         s->missing = missing_values_of(r);
@@ -1876,10 +2012,17 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->filter = std::move(filter);
         s->label = on;
         filter_detail(*s, "Recheck Cond", recheck, q);
-        auto ix = make<gin_index_node>();
-        ix->label = " on " + gin_idx->name;
-        ix->rows = gin_rows;
-        filter_detail(*ix, "Index Cond", recheck, q);
+        std::unique_ptr<node> ix;
+        if (index_nodes.size() == 1)
+            ix = std::move(index_nodes[0]);
+        else
+        {
+            auto both = make<gin_index_node>();
+            both->how = gin_or ? gin_index_node::combine::or_ : gin_index_node::combine::and_;
+            both->rows = gin_rows;
+            both->children = std::move(index_nodes);
+            ix = std::move(both);
+        }
         s->children.push_back(std::move(ix));
         out.n = std::move(s);
     }
@@ -4686,7 +4829,14 @@ std::string name_of(const node& n)
     }
     case node_kind::index_scan: return static_cast<const index_scan_node&>(n).reverse ? "Index Scan Backward" : "Index Scan";
     case node_kind::gin_scan: return "Bitmap Heap Scan";
-    case node_kind::gin_index: return "Bitmap Index Scan";
+    case node_kind::gin_index:
+        switch (static_cast<const gin_index_node&>(n).how)
+        {
+        case gin_index_node::combine::and_: return "BitmapAnd";
+        case gin_index_node::combine::or_: return "BitmapOr";
+        case gin_index_node::combine::none: break;
+        }
+        return "Bitmap Index Scan";
     case node_kind::function_scan: return "Function Scan";
     case node_kind::zip: return static_cast<const zip_node&>(n).project_set ? "ProjectSet" : "Function Scan";
     case node_kind::values: return "Values Scan";

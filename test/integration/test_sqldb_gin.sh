@@ -17,6 +17,10 @@
 #   * the planner reading a GIN index as a B+-tree, or not taking it for a selective condition
 #   * CREATE INDEX USING gin over a type with no class, a class of another type, UNIQUE, DESC or INCLUDE accepted
 #   * pg_am, pg_class.relam, pg_index.indclass or pg_get_indexdef without the GIN index's method and class
+#   * an OR of conditions two indexes serve read as a Seq Scan, or its arms' keys intersected instead of united
+#     (BitmapOr); two indexes' conditions ANDed where one leaves many rows, read through one index alone (BitmapAnd)
+#   * a GIN index over an expression ((d -> 'k')) that the planner does not match to the same expression in WHERE
+#   * one condition read through both of two indexes over its column (a BitmapAnd that narrows nothing)
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -182,6 +186,53 @@ ok "$(plan "SELECT id FROM j WHERE d @> '{\"a\": 1}' AND d @> '{\"b\": \"x2\"}'"
 ok "$(plan "SELECT id FROM j WHERE tags && '{t9}' AND id > 5")" \
    "Bitmap Heap Scan on j Recheck Cond: (tags && '{t9}'::text[]) Filter: (id > 5) -> Bitmap Index Scan on j_tags Index Cond: (tags && '{t9}'::text[])" \
    "EXPLAIN: a condition the index does not serve is a Filter"
+
+# ── BitmapOr, BitmapAnd, an index over an expression ─────────────────────────
+ok "$(q "SELECT count(*), sum(id) FROM j WHERE d @> '{\"a\": 1}' OR d @> '{\"a\": 2}'")" "801|802203" "an OR of two conditions on one index"
+ok "$(q "SELECT count(*), sum(id) FROM j WHERE d @> '{\"a\": 1}' OR tags @> '{t3}'")" "934|936264" "an OR over two indexes"
+ok "$(q "SELECT count(*), sum(id) FROM j WHERE (d @> '{\"a\": 1}' AND d @> '{\"b\": \"x1\"}') OR nums @> '{4}'")" "662|664259" \
+   "an OR whose arm is an AND on one index"
+ok "$(plan "SELECT id FROM j WHERE d @> '{\"a\": 1}' OR tags @> '{t3}'")" \
+   "Bitmap Heap Scan on j Recheck Cond: ((d @> '{\"a\": 1}'::jsonb) OR (tags @> '{t3}'::text[])) -> BitmapOr -> Bitmap Index Scan on j_d Index Cond: (d @> '{\"a\": 1}'::jsonb) -> Bitmap Index Scan on j_tags Index Cond: (tags @> '{t3}'::text[])" \
+   "EXPLAIN: a BitmapOr over two indexes"
+ok "$(plan "SELECT id FROM j WHERE (d @> '{\"a\": 1}' AND d @> '{\"b\": \"x1\"}') OR nums @> '{4}'")" \
+   "Bitmap Heap Scan on j Recheck Cond: (((d @> '{\"a\": 1}'::jsonb) AND (d @> '{\"b\": \"x1\"}'::jsonb)) OR (nums @> '{4}'::integer[])) -> BitmapOr -> Bitmap Index Scan on j_d Index Cond: ((d @> '{\"a\": 1}'::jsonb) AND (d @> '{\"b\": \"x1\"}'::jsonb)) -> Bitmap Index Scan on j_nums Index Cond: (nums @> '{4}'::integer[])" \
+   "EXPLAIN: a BitmapOr whose arm is two conditions of one index"
+ok "$(plan "SELECT id FROM j WHERE d @> '{\"a\": 1}' AND tags @> '{t1}'")" \
+   "Bitmap Heap Scan on j Recheck Cond: (tags @> '{t1}'::text[]) Filter: (d @> '{\"a\": 1}'::jsonb) -> Bitmap Index Scan on j_tags Index Cond: (tags @> '{t1}'::text[])" \
+   "EXPLAIN: a second index that would spare few rows is a Filter"
+s >/dev/null <<'SQL'
+CREATE TABLE gb (id int PRIMARY KEY, d jsonb, tags text[]);
+INSERT INTO gb SELECT i, jsonb_build_object('tag', 't' || (i % 100), 'cat', i % 10, 'k', jsonb_build_array('x' || (i % 3))), ARRAY['a' || (i % 50), 'b' || (i % 7)] FROM generate_series(1, 20000) i;
+CREATE INDEX gb_d ON gb USING gin (d);
+CREATE INDEX gb_t ON gb USING gin (tags);
+CREATE INDEX gb_k ON gb USING gin ((d -> 'k'));
+ANALYZE gb;
+SQL
+ok "$(q "SELECT count(*), sum(id) FROM gb WHERE tags @> '{a7}' AND d @> '{\"tag\": \"t7\"}'")" "200|1991400" "a BitmapAnd of two indexes"
+ok "$(q "SELECT count(*), sum(id) FROM gb WHERE d @> '{\"cat\": 4}' AND tags @> '{a7}'")" "0|" "a BitmapAnd that finds no row"
+ok "$(q "SELECT count(*), sum(id) FROM gb WHERE d @> '{\"tag\": \"t42\"}' AND tags @> '{b3}'")" "28|279776" "a BitmapAnd of a small and a large arm"
+ok "$(plan "SELECT id FROM gb WHERE tags @> '{a7}' AND d @> '{\"tag\": \"t7\"}'")" \
+   "Bitmap Heap Scan on gb Recheck Cond: ((tags @> '{a7}'::text[]) AND (d @> '{\"tag\": \"t7\"}'::jsonb)) -> BitmapAnd -> Bitmap Index Scan on gb_t Index Cond: (tags @> '{a7}'::text[]) -> Bitmap Index Scan on gb_d Index Cond: (d @> '{\"tag\": \"t7\"}'::jsonb)" \
+   "EXPLAIN: a BitmapAnd, the narrower index first"
+ok "$(q "SELECT count(*), sum(id) FROM gb WHERE d -> 'k' @> '[\"x2\"]'")" "6667|66676667" "an index over an expression"
+ok "$(q "SELECT count(*), sum(id) FROM gb WHERE d -> 'k' @> '[\"x2\"]' AND d @> '{\"cat\": 4}'")" "667|6672668" \
+   "an expression's index and a column's together"
+ok "$(q "SELECT count(*), sum(id) FROM gb WHERE d -> 'k' ? 'x1' OR tags @> '{a7}'")" "6933|69325212" "an OR of an expression's index and a column's"
+ok "$(plan "SELECT id FROM gb WHERE d -> 'k' @> '[\"x2\"]'")" \
+   "Bitmap Heap Scan on gb Recheck Cond: ((d -> 'k'::text) @> '[\"x2\"]'::jsonb) -> Bitmap Index Scan on gb_k Index Cond: ((d -> 'k'::text) @> '[\"x2\"]'::jsonb)" \
+   "EXPLAIN: the index over the expression"
+ok "$(plan "SELECT id FROM gb WHERE d -> 'k' ? 'x1' OR tags @> '{a7}'")" \
+   "Bitmap Heap Scan on gb Recheck Cond: (((d -> 'k'::text) ? 'x1'::text) OR (tags @> '{a7}'::text[])) -> BitmapOr -> Bitmap Index Scan on gb_k Index Cond: ((d -> 'k'::text) ? 'x1'::text) -> Bitmap Index Scan on gb_t Index Cond: (tags @> '{a7}'::text[])" \
+   "EXPLAIN: a BitmapOr of the expression's index and a column's"
+ok "$(q "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id FROM gb WHERE d -> 'k' ? 'x1' OR tags @> '{a7}'" | grep -o 'Bitmap Index Scan on gb_[kt] (actual rows=[0-9.]*' | tr '\n' ' ')" \
+   "Bitmap Index Scan on gb_k (actual rows=6667.00 Bitmap Index Scan on gb_t (actual rows=400.00 " "EXPLAIN ANALYZE: each arm's rows"
+q "CREATE INDEX gb_p ON gb USING gin (d jsonb_path_ops)" >/dev/null
+ok "$(plan "SELECT id FROM gb WHERE d @> '{\"tag\": \"t7\"}'")" \
+   "Bitmap Heap Scan on gb Recheck Cond: (d @> '{\"tag\": \"t7\"}'::jsonb) -> Bitmap Index Scan on gb_p Index Cond: (d @> '{\"tag\": \"t7\"}'::jsonb)" \
+   "EXPLAIN: of two indexes over one column, one condition is read once, through jsonb_path_ops"
+ok "$(q "SELECT count(*), sum(id) FROM gb WHERE d @> '{\"tag\": \"t7\"}'")" "200|1991400" "the condition through jsonb_path_ops"
+q "DROP INDEX gb_p" >/dev/null
 
 # ── changes: an update, a key change, a delete, a rollback ───────────────────
 s >/dev/null <<'SQL'
