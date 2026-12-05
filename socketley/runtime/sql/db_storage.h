@@ -83,6 +83,8 @@ public:
 
     // ── store ────────────────────────────────────────────────────────────────
     snapshot latest() override;
+    // On a mirror, the state `v` another shard took and keeps until this returned; an empty snapshot for none.
+    snapshot taken_at(const shared_pages::published& v);
     step get(const snapshot& s, tree_id t, std::string_view key, row_view& out, std::function<void()> ready) override;
     // The pages tree `t` holds at `s` (btree::count_pages); `end` for a tree not made durable yet.
     step tree_pages(const snapshot& s, tree_id t, uint64_t& pages, std::function<void()> ready);

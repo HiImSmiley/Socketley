@@ -137,6 +137,9 @@ public:
 
     // The newest published state, pinned until give_back(version); false while the owner has published none.
     bool take(shared_pages::published& out);
+    // `v`, which another shard took and keeps pinned until this call returned (a fragment of its query), pinned here
+    // too until give_back(v.version); false for no version.
+    bool take_at(const shared_pages::published& v);
     void give_back(uint64_t version);
     // The version the next page() calls read for.
     void reading(uint64_t version) { m_version = version; }

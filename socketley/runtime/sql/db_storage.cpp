@@ -572,6 +572,13 @@ snapshot disk_store::latest()
     return make_snapshot(m_versions->current(), m_versions->pin());
 }
 
+snapshot disk_store::taken_at(const shared_pages::published& v)
+{
+    if (!m_reader || !m_reader->take_at(v))
+        return make_snapshot(root{}, 0);
+    return make_snapshot(v.r, v.version);
+}
+
 void disk_store::bring(page_no p, std::function<void()> then)
 {
     // Page 0 is no page of a tree: a cursor asked before it waited for anything has nothing to bring.

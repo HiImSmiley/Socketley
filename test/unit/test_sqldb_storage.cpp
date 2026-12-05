@@ -19,6 +19,7 @@
 
 #include "runtime/sql/db_buffer.h"
 #include "runtime/sql/db_keys.h"
+#include "runtime/sql/db_shared.h"
 #include "runtime/sql/db_storage.h"
 #include "shared/loop/event_loop.h"
 #include "shared/loop/file_io.h"
@@ -837,4 +838,34 @@ TEST_CASE("a proposal whose index the log holds with another leader's entry is r
     // The same index and term as proposed: the proposal itself, answered.
     b->committed(1, 1, lb.bundles[0]);
     CHECK(got_b == 1);
+}
+
+TEST_CASE("a mirror takes an older version at another shard's word and keeps its frames from its oldest pin's epoch")
+{
+    db::shared_pages sh;
+    std::string why;
+    REQUIRE(sh.create(16, why));
+    sh.publish(db::root{}, 1, 0, 0);
+    db::shared_reader caller(sh, ::open("/dev/null", O_RDONLY | O_CLOEXEC), 1);
+    db::shared_reader part(sh, ::open("/dev/null", O_RDONLY | O_CLOEXEC), 2);
+    db::shared_pages::published v1;
+    REQUIRE(caller.take(v1));
+    CHECK(v1.version == 1);
+    sh.publish(db::root{}, 2, 0, 0);
+    db::shared_pages::published v2;
+    REQUIRE(part.take(v2));
+    CHECK(v2.version == 2);
+    // A frame retired after the part's first take: its reads of version 2 may still be in it.
+    const uint64_t tag = sh.retire();
+    REQUIRE(part.take_at(v1));
+    caller.give_back(1);
+    CHECK(sh.oldest_pin() == 1);
+    CHECK_FALSE(sh.quiet_since(tag));
+    part.give_back(1);
+    CHECK(sh.oldest_pin() == 2);
+    CHECK_FALSE(sh.quiet_since(tag));
+    part.give_back(2);
+    CHECK(sh.oldest_pin() == 0);
+    CHECK(sh.quiet_since(tag));
+    CHECK_FALSE(part.take_at(db::shared_pages::published{}));
 }

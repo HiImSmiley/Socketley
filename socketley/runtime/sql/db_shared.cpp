@@ -166,6 +166,21 @@ bool shared_reader::take(shared_pages::published& out)
     return false;
 }
 
+bool shared_reader::take_at(const shared_pages::published& v)
+{
+    if (v.version == 0)
+        return false;
+    pin& p = m_pins[v.version];
+    if (p.count++ == 0)
+    {
+        p.epoch = m_sh.epoch_now();
+        // The other shard's pin keeps its pages until this floor is shown.
+        if (m_pins.begin()->first == v.version)
+            floor_moved();
+    }
+    return true;
+}
+
 void shared_reader::give_back(uint64_t version)
 {
     const auto it = m_pins.find(version);
@@ -188,8 +203,12 @@ void shared_reader::floor_moved()
         m_copies.clear();
         return;
     }
-    const auto& [floor, p] = *m_pins.begin();
-    m_sh.set_active(m_shard, p.epoch);
+    // A version taken at another shard's word can be older than one taken before it: the oldest epoch of any pin counts.
+    const uint64_t floor = m_pins.begin()->first;
+    uint64_t epoch = UINT64_MAX;
+    for (const auto& [v, p] : m_pins)
+        epoch = std::min(epoch, p.epoch);
+    m_sh.set_active(m_shard, epoch);
     m_sh.set_pin(m_shard, floor);
     // A copy no pinned version read may be a page number the owner has freed and used again.
     std::erase_if(m_copies, [floor](const auto& c) { return c.second.tag < floor; });
