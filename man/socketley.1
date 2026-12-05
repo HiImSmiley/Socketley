@@ -37050,8 +37050,14 @@ shortens, else NULL.
 .IP \(bu 2
 CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql
 (pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO,
-SET SCHEMA); triggers run them, but a query cannot call one (0A000), and
+SET SCHEMA); triggers run them and CALL runs a procedure in any of plpgsql, sql
+and lua, but a query cannot call a plpgsql or sql function (0A000), and
 LANGUAGE c, plpython and the other languages but lua are refused (0A000).
+CALL resolves the procedure as Postgres does (overloads, named arguments,
+defaults, VARIADIC, OUT arguments given in the list) and answers its INOUT and
+OUT values as one row; it runs in the caller's transaction, so COMMIT and
+ROLLBACK inside a procedure are refused with 2D000, as Postgres refuses them in a
+transaction block.
 .IP \(bu 2
 CREATE FUNCTION ... LANGUAGE lua makes a function any query calls (an IMMUTABLE
 one in an index expression too); only a superuser makes one, as in an untrusted
@@ -37073,8 +37079,17 @@ values come as the parameter's array. DO LANGUAGE lua runs a block in the same
 sandbox, a superuser's only. A trigger's function (RETURNS trigger) sees trigger
 (name, when, level, op, table, schema, args), old and new, a row by column name:
 false drops the row, a table is the row kept, nil keeps new as the function left
-it. Not there (0A000): polymorphic arguments, procedures, a composite-typed result
-in the select list (FROM takes it), and SQL run from Lua.
+it. Arguments take defaults and names; the polymorphic anyelement, anyarray,
+anynonarray, anyenum and the anycompatible family are bound per call as Postgres
+binds them; a composite argument is a table of its fields, a composite result a
+table by field names or a sequence in their order. A procedure (CREATE PROCEDURE
+... LANGUAGE lua) returns its INOUT and OUT values as a row. In DO, a procedure and
+an AFTER or statement-level trigger, sql.query(text, params) and sql.exec(text,
+params) run a statement in the caller's transaction, $1 ... from the params
+sequence (nil a NULL), and answer as socketley.sql does: count, command, and for
+sql.query columns (name, type) and rows by column name; the statement's error ends
+the block with that error. A function a query calls and a BEFORE ROW trigger
+cannot wait for a statement: sql.* there is 0A000.
 .IP \(bu 2
 Triggers: BEFORE and AFTER, FOR EACH ROW and FOR EACH STATEMENT, on INSERT,
 UPDATE [OF columns], DELETE and TRUNCATE, with WHEN and arguments, as Postgres
