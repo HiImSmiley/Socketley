@@ -48,6 +48,8 @@ password_encryption = 'scram-sha-256'
 log_min_messages = warning
 # A Postgres packaged without its LLVM library refuses a costly query with JIT on; the answers are what is compared.
 jit = off
+# The runtime's own: a publication made on it warns of nothing, as on a Postgres that can publish.
+wal_level = logical
 CONF
     printf 'local all all scram-sha-256\nhost all all 127.0.0.1/32 scram-sha-256\n' > "$dir/pg_hba.conf"
     "$bin/postgres" -D "$dir" >"$SOCKETLEY_TMPD/pg.log" 2>&1 &

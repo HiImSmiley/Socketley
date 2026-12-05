@@ -1849,7 +1849,7 @@ const std::vector<system_table>& system_tables()
          {{"oid", O}, {"pubname", N}, {"pubowner", O}, {"puballtables", B}, {"pubinsert", B}, {"pubupdate", B},
           {"pubdelete", B}, {"pubtruncate", B}, {"pubviaroot", B}, {"pubgencols", C}}},
         {6237, pc, "pg_publication_namespace", {{"oid", O}, {"pnpubid", O}, {"pnnspid", O}}},
-        {6106, pc, "pg_publication_rel", {{"oid", O}, {"prpubid", O}, {"prrelid", O}, {"prqual", T}, {"prattrs", I2A}}},
+        {6106, pc, "pg_publication_rel", {{"oid", O}, {"prpubid", O}, {"prrelid", O}, {"prqual", T}, {"prattrs", types::int2vector}}},
         {2620, pc, "pg_trigger",
          {{"oid", O}, {"tgrelid", O}, {"tgparentid", O}, {"tgname", N}, {"tgfoid", O}, {"tgtype", I2},
           {"tgenabled", C}, {"tgisinternal", B}, {"tgconstrrelid", O}, {"tgconstrindid", O}, {"tgconstraint", O},

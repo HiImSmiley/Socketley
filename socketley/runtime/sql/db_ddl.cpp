@@ -2247,26 +2247,24 @@ bool ddl::publication_objects(const ast::publication_statement& s, publication_d
         if (o.schema)
         {
             if (!who().superuser)
-                return fail("42501", "must be superuser to add or set schemas", o.name.loc);
+                return fail("42501", "must be superuser to add or set schemas");
             const std::string nm = o.name.parts.empty() ? (m_cx.search_path.empty() ? "" : m_cx.search_path.front())
                                                         : o.name.parts.back();
             const schema_desc* sc = find_schema(m_cx, nm);
             if (!sc)
-                return fail("3F000", "schema \"" + nm + "\" does not exist", o.name.loc);
+                return fail("3F000", "schema \"" + nm + "\" does not exist");
             const auto has = std::ranges::find_if(d.schemas, [&](const auto& x) { return x.second == sc->id; });
             if (s.a == A::drop)
             {
                 if (has == d.schemas.end())
-                    return fail("42704", "tables from schema \"" + sc->name + "\" are not part of the publication",
-                                o.name.loc);
+                    return fail("42704", "tables from schema \"" + sc->name + "\" are not part of the publication");
                 d.schemas.erase(has);
                 continue;
             }
             if (has != d.schemas.end())
             {
                 if (s.a == A::add)
-                    return fail("42710", "schema \"" + sc->name + "\" is already member of publication \"" + d.name + "\"",
-                                o.name.loc);
+                    return fail("42710", "schema \"" + sc->name + "\" is already member of publication \"" + d.name + "\"");
                 continue;
             }
             d.schemas.emplace_back(m_env.new_oid(), sc->id);
@@ -2279,7 +2277,7 @@ bool ddl::publication_objects(const ast::publication_statement& s, publication_d
         if (s.a == A::drop)
         {
             if (has == d.tables.end())
-                return fail("42704", "relation \"" + r->name + "\" is not part of the publication", o.name.loc);
+                return fail("42704", "relation \"" + r->name + "\" is not part of the publication");
             d.tables.erase(has);
             continue;
         }
@@ -2290,11 +2288,11 @@ bool ddl::publication_objects(const ast::publication_statement& s, publication_d
                                : r->k == relation_desc::kind::sequence          ? "sequences"
                                                                                 : "this kind of relation";
             return fail("42809", "cannot add relation \"" + r->name + "\" to publication\nDETAIL:  This operation is not "
-                                 "supported for " + what + ".", o.name.loc);
+                                 "supported for " + what + ".");
         }
         if (r->temporary)
             return fail("42809", "cannot add relation \"" + r->name + "\" to publication\nDETAIL:  This operation is not "
-                                 "supported for temporary tables.", o.name.loc);
+                                 "supported for temporary tables.");
         if (!must_own(r->owner, "table", r->name))
             return false;
         publication_desc::table t;
@@ -2303,9 +2301,9 @@ bool ddl::publication_objects(const ast::publication_statement& s, publication_d
         {
             const column_desc* cd = r->column(c);
             if (!cd || cd->dropped)
-                return fail("42703", "column \"" + c + "\" of relation \"" + r->name + "\" does not exist", o.name.loc);
+                return fail("42703", "column \"" + c + "\" of relation \"" + r->name + "\" does not exist");
             if (std::ranges::find(t.columns, cd->attnum) != t.columns.end())
-                return fail("42701", "duplicate column \"" + c + "\" in publication column list", o.name.loc);
+                return fail("42701", "duplicate column \"" + c + "\" in publication column list");
             t.columns.push_back(cd->attnum);
         }
         std::ranges::sort(t.columns);
@@ -2324,8 +2322,7 @@ bool ddl::publication_objects(const ast::publication_statement& s, publication_d
         if (has != d.tables.end())
         {
             if (s.a != A::set)
-                return fail("42710", "relation \"" + r->name + "\" is already member of publication \"" + d.name + "\"",
-                            o.name.loc);
+                return fail("42710", "relation \"" + r->name + "\" is already member of publication \"" + d.name + "\"");
             t.id = has->id;
             *has = std::move(t);
             continue;
@@ -2344,9 +2341,9 @@ bool ddl::publication(const ast::publication_statement& s)
     if (s.a == A::create)
     {
         if (m_cur->publication(s.name))
-            return fail("42710", "publication \"" + s.name + "\" already exists", s.loc);
+            return fail("42710", "publication \"" + s.name + "\" already exists");
         if (s.all_tables && !who().superuser)
-            return fail("42501", "must be superuser to create FOR ALL TABLES publication", s.loc);
+            return fail("42501", "must be superuser to create FOR ALL TABLES publication");
         d.id = m_env.new_oid();
         d.name = s.name;
         d.owner = m_cx.user;
@@ -2356,7 +2353,7 @@ bool ddl::publication(const ast::publication_statement& s)
     {
         const publication_desc* x = m_cur->publication(s.name);
         if (!x)
-            return fail("42704", "publication \"" + s.name + "\" does not exist", s.loc);
+            return fail("42704", "publication \"" + s.name + "\" does not exist");
         if (!must_own(x->owner, "publication", x->name))
             return false;
         d = *x;
@@ -2364,7 +2361,7 @@ bool ddl::publication(const ast::publication_statement& s)
     if (s.a == A::rename)
     {
         if (m_cur->publication(s.new_name))
-            return fail("42710", "publication \"" + s.new_name + "\" already exists", s.loc);
+            return fail("42710", "publication \"" + s.new_name + "\" already exists");
         d.name = s.new_name;
     }
     else if (s.a == A::owner)
@@ -2377,8 +2374,8 @@ bool ddl::publication(const ast::publication_statement& s)
         d.owner = to;
     }
     else if ((s.a == A::add || s.a == A::set || s.a == A::drop) && d.all_tables)
-        return fail("55000", "publication \"" + d.name + "\" is defined as FOR ALL TABLES\nDETAIL:  Tables or sequences "
-                             "cannot be added to or dropped from FOR ALL TABLES publications.", s.loc);
+        return fail("55000", "publication \"" + d.name + "\" is defined as FOR ALL TABLES\nDETAIL:  Tables "
+                             "cannot be added to or dropped from FOR ALL TABLES publications.");
     if (s.a == A::set)
     {
         // SET replaces the publication's objects of each kind it names.
@@ -2409,7 +2406,7 @@ bool ddl::publication(const ast::publication_statement& s)
                 out = o.k == ast::option::kind::none || v == "true" || v == "on" || v == "1" || v == "yes";
                 if (out || v == "false" || v == "off" || v == "0" || v == "no")
                     return true;
-                return fail("22023", o.name + " requires a Boolean value", o.loc);
+                return fail("22023", o.name + " requires a Boolean value");
             };
             if (o.name == "publish")
             {
@@ -2437,7 +2434,7 @@ bool ddl::publication(const ast::publication_statement& s)
                     else if (w == "truncate")
                         d.truncate = true;
                     else if (!w.empty() || v.empty())
-                        return fail("22023", "unrecognized value for publication option \"publish\": \"" + w + "\"", o.loc);
+                        return fail("22023", "unrecognized value for publication option \"publish\": \"" + w + "\"");
                     at = end + 1;
                 }
             }
@@ -2454,10 +2451,10 @@ bool ddl::publication(const ast::publication_statement& s)
                     d.generated = 's';
                 else
                     return fail("22023", "invalid value for publication parameter \"publish_generated_columns\": \"" +
-                                             o.value + "\"\nDETAIL:  Valid values are \"none\" and \"stored\".", o.loc);
+                                             o.value + "\"\nDETAIL:  Valid values are \"none\" and \"stored\".");
             }
             else
-                return fail("42601", "unrecognized publication parameter: \"" + o.name + "\"", o.loc);
+                return fail("42601", "unrecognized publication parameter: \"" + o.name + "\"");
         }
     }
     std::vector<catalog_change> ch;
@@ -3598,7 +3595,7 @@ bool ddl::drop(const ast::drop_statement& s)
                     notice("publication \"" + n.last() + "\" does not exist, skipping");
                     continue;
                 }
-                return fail("42704", "publication \"" + n.last() + "\" does not exist", n.loc);
+                return fail("42704", "publication \"" + n.last() + "\" does not exist");
             }
             if (!must_own(x->owner, "publication", x->name))
                 return false;
