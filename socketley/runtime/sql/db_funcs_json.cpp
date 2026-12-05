@@ -12,6 +12,7 @@
 #include "db_funcs_registry.h"
 #include "db_json.h"
 #include "db_jsonpath.h"
+#include "db_pages.h"
 
 namespace socketley::sql::db::fn
 {
@@ -1384,6 +1385,25 @@ ROW_FN(column_size_fn)
     return true;
 }
 
+// pg_column_compression: lz4 for a stored value past a leaf's inline bytes that LZ4 shortens, as its row is packed;
+// NULL otherwise, and for any value not read from a column (the binder answers those).
+ROW_FN(column_compression_fn)
+{
+    UNUSED_ROW;
+    const type_info* info = type_of(arg_type(cx, 0));
+    if (!info || info->length > 0)
+        return on = true, true;
+    std::string s, packed;
+    if (info->rep == phys::bytes)
+        s.assign(a[0].s.view());
+    else
+        to_text({arg_type(cx, 0), -1}, a[0], s, &session_zone(cx));
+    if (s.size() <= inline_max || !pack_row(s, packed))
+        return on = true, true;
+    o = bytes_out(cx, "lz4");
+    return true;
+}
+
 // array_to_json(a, pretty): with pretty, the outer dimension's elements each on a line of their own.
 ROW_FN(array_to_json_pretty_fn)
 {
@@ -1856,6 +1876,7 @@ void register_json(registry& g)
     add_fn(g, "jsonb_delete", {jsonb, text_array}, jsonb, delete_keys_fn);
     add_fn(g, "jsonb_delete_path", {jsonb, text_array}, jsonb, delete_path_fn);
     add_fn(g, "pg_column_size", {any}, int4, column_size_fn, true, volatility::stable);
+    add_fn(g, "pg_column_compression", {any}, text, column_compression_fn, true, volatility::stable);
     add_cast(g, jsonb, bool_, cast_context::explicit_, jsonb_to_scalar<bool_>);
     add_cast(g, jsonb, int2, cast_context::explicit_, jsonb_to_scalar<int2>);
     add_cast(g, jsonb, int4, cast_context::explicit_, jsonb_to_scalar<int4>);

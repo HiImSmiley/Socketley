@@ -241,6 +241,8 @@ private:
                      oid* domain = nullptr);
     bool add_column(relation_desc& r, const ast::column_def& c, std::vector<ast::constraint>& table_constraints,
                     bool existing);
+    // GetAttributeCompression: a column's attcompression for its COMPRESSION clause, false with Postgres' refusal.
+    bool compression_of(const std::string& method, type_ref t, char& out, ast::loc_t loc);
     bool add_constraint(relation_desc& r, const ast::constraint& c, bool existing);
     // The primary key dropped: the rows move to a hidden row id and the other indexes are filled again for it.
     bool drop_primary_key(relation_desc& r);
@@ -807,6 +809,20 @@ std::string default_text(const ast::expr& e, type_ref t, const catalog_view& cat
 
 }   // namespace
 
+bool ddl::compression_of(const std::string& method, type_ref t, char& out, ast::loc_t loc)
+{
+    out = 0;
+    if (method.empty() || method == "default")
+        return true;
+    // Only a value of variable length is ever compressed (Postgres' TypeIsToastable).
+    if (const type_info* i = type_of(t.oid); !i || i->length > 0)
+        return fail("0A000", "column data type " + format_type(t.oid, t.typmod) + " does not support compression", loc);
+    if (method != "pglz" && method != "lz4")
+        return fail("22023", "invalid compression method \"" + method + "\"", loc);
+    out = method == "pglz" ? 'p' : 'l';
+    return true;
+}
+
 bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<ast::constraint>& table_constraints,
                      bool existing)
 {
@@ -823,6 +839,8 @@ bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<as
         return false;
     if (const domain_desc* d = c.domain ? m_cur->domain(c.domain) : nullptr)
         c.collation = d->collation;
+    if (!compression_of(cd.compression, c.type, c.compression, cd.compression_loc))
+        return false;
     // transformColumnDefinition: a column's NOT NULL, PRIMARY KEY, identity and serial agree on NO INHERIT.
     std::optional<bool> no_inherit;
     if (serial)
@@ -4770,9 +4788,12 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 r.force_row_security = c.text == "force";
             break;
         // What only tunes how Postgres stores or plans the table: accepted, as pg_dump and ORMs write them.
+        case T::set_compression:
+            if (!column(c.name, false, col) || !compression_of(c.text, col->type, col->compression, {}))
+                return false;
+            break;
         case T::set_statistics:
         case T::set_storage:
-        case T::set_compression:
         case T::set_options:
         case T::reset_options:
         case T::cluster_on:

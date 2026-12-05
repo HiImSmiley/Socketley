@@ -2283,6 +2283,12 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     c->variadic_array = variadic_array;
     c->type = r.result;
     c->loc = f.loc;
+    // A value not read from a column was never stored, so Postgres finds it not compressed.
+    if (r.func->name == "pg_column_compression" && c->args.size() == 1 && c->args[0]->k != bound::kind::column)
+    {
+        out = typed_constant({}, c->type, f.loc, true);
+        return true;
+    }
     if (r.func->name == "pg_typeof" && f.args.size() == 1 && c->args.size() == 1)
         c->arg_domain = declared_domain(f.args[0].get(), *c->args[0], sc.q);
     if (r.func->name.find("_populate_record") != std::string::npos && !c->args.empty() &&

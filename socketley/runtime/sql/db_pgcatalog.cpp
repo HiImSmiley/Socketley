@@ -1515,7 +1515,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({n(r->id), t(c.name), n(c.dropped ? 0 : declared), n(len), n(c.attnum),
                                n(c.domain ? -1 : c.type.typmod),
                                n(i && i->element ? 1 : 0), b(len > 0 && len <= 8), ch(type_align(ty)),
-                               t(type_storage(ty)), ch(0), b(c.not_null), b(attrdef_text(c) != nullptr),
+                               t(type_storage(ty)), ch(c.compression), b(c.not_null), b(attrdef_text(c) != nullptr),
                                b(c.missing_text.has_value()), ch(ident), ch(c.generated_sql ? 's' : 0), b(c.dropped),
                                b(true), n(0), n(c.collation ? c.collation : texty(ty) ? 100 : 0), null, null, null, null,
                                c.missing_text ? t("{" + *c.missing_text + "}") : null});

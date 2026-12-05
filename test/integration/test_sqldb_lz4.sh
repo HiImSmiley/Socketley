@@ -13,6 +13,9 @@
 #   * an update or delete of a packed row leaving its overflow chain or reading its old bytes
 #   * the pages of a restarted runtime read without the flag (the cell's flags refused by the page check)
 #   * long compressible rows stored whole, the table as large as its rows
+#   * COMPRESSION accepted on a fixed-length type or for a method that does not exist, attcompression empty after
+#     CREATE TABLE or ALTER ... SET COMPRESSION or lost at a restart, \d+ and pg_dump without it, default_toast_compression
+#     set to anything, pg_column_compression lz4 for a value never stored (Postgres: NULL) or NULL for a packed one
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -87,6 +90,35 @@ SQL
 after="SELECT count(*), sum(length(body)), md5(string_agg(md5(body), '' ORDER BY id)) FROM big"
 ok "$(q "$after")" "312|4614635|18cec872d56f09f6c0a2d28eb89d2200" "after updates that shrink and grow rows and a delete"
 
+# ── the SQL side: COMPRESSION, attcompression, default_toast_compression, pg_column_compression, as Postgres 18.7 ──
+err() { timeout 60 "$PSQL" -X "host=127.0.0.1 port=$P user=postgres dbname=postgres" -c "$1" 2>&1 | grep -E '^(ERROR|HINT):' | sed -E 's/^(ERROR|HINT):  /\1: /' | tr '\n' ' ' | sed 's/ $//'; }
+# Rows past 2 KiB are packed with LZ4 whatever the setting says, so it reports lz4 (Postgres' default is pglz).
+ok "$(q "SHOW default_toast_compression")" "lz4" "default_toast_compression names what rows are packed with"
+ok "$(err "SET default_toast_compression = ''")" \
+   "ERROR: invalid value for parameter \"default_toast_compression\": \"\" HINT: Available values: pglz, lz4." "SET to nothing"
+ok "$(err "SET default_toast_compression = 'I do not exist compression'")" \
+   "ERROR: invalid value for parameter \"default_toast_compression\": \"I do not exist compression\" HINT: Available values: pglz, lz4." \
+   "SET to a method that does not exist"
+ok "$(err "CREATE TABLE bad (f1 int COMPRESSION pglz)")" "ERROR: column data type integer does not support compression" \
+   "COMPRESSION on a fixed-length type"
+ok "$(err "CREATE TABLE bad (a text COMPRESSION I_Do_Not_Exist_Compression)")" \
+   "ERROR: invalid compression method \"i_do_not_exist_compression\"" "COMPRESSION of a method that does not exist"
+q "CREATE TABLE cm (id int, f1 text COMPRESSION pglz, f2 text COMPRESSION lz4, f3 text, f4 bytea COMPRESSION default, f5 int)" >/dev/null
+q "ALTER TABLE cm ALTER f3 SET COMPRESSION lz4, ALTER f1 SET COMPRESSION default" >/dev/null
+ok "$(err "ALTER TABLE cm ALTER f5 SET COMPRESSION lz4")" "ERROR: column data type integer does not support compression" \
+   "SET COMPRESSION on a fixed-length type"
+ok "$(err "ALTER TABLE cm ALTER f3 SET COMPRESSION zz")" "ERROR: invalid compression method \"zz\"" "SET COMPRESSION of a method that does not exist"
+attc="SELECT string_agg(attname || '=' || attcompression, ',' ORDER BY attnum) FROM pg_attribute WHERE attrelid = 'cm'::regclass AND attnum > 0"
+ok "$(q "$attc")" "id=,f1=,f2=l,f3=l,f4=,f5=" "attcompression after CREATE and ALTER"
+q "INSERT INTO cm VALUES (1, repeat('1234567890', 1000), repeat('1234567890', 1000), 'short', NULL, 5)" >/dev/null
+ok "$(q "SELECT pg_column_compression(f1), pg_column_compression(f2), pg_column_compression(f3), pg_column_compression(f5), pg_column_compression(repeat('x', 5000)), pg_column_compression(f2 || 'x') FROM cm")" \
+   "lz4|lz4||||" "pg_column_compression of stored, short, fixed-length and computed values"
+ok "$(timeout 60 "$PSQL" -X "host=127.0.0.1 port=$P user=postgres dbname=postgres" -c '\d+ cm' 2>&1 | awk -F'|' '$1 ~ /^ f[0-9]/ {gsub(/ /, "", $1); gsub(/ /, "", $7); printf "%s=%s,", $1, $7}')" \
+   "f1=,f2=lz4,f3=lz4,f4=,f5=," "psql's \\d+ shows each column's compression"
+ok "$(PGPASSWORD=postgres timeout 60 "$(pg_tool pg_dump)" --schema-only -t cm "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 | grep -i 'SET COMPRESSION' | tr '\n' ' ' | sed 's/ $//')" \
+   "ALTER TABLE ONLY public.cm ALTER COLUMN f2 SET COMPRESSION lz4; ALTER TABLE ONLY public.cm ALTER COLUMN f3 SET COMPRESSION lz4;" \
+   "pg_dump writes each column's compression"
+
 # ── after a restart: every row from the pages ────────────────────────────────
 "$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
 sql_ready "$P" || echo "  FAIL: the runtime does not answer after its restart"
@@ -94,6 +126,7 @@ ok "$(q "$after")" "312|4614635|18cec872d56f09f6c0a2d28eb89d2200" "the changed t
 ok "$(q "SELECT count(*), md5(string_agg(md5(body), '' ORDER BY id)) FROM big3")" "323|8d3cea78a1553c7ac973db45c5b9d6c7" "the loaded table after a restart"
 ok "$(q "SELECT count(*), md5(string_agg(md5(body) || coalesce(md5(doc::text), ''), '' ORDER BY id)) FROM big2")" \
    "323|194b006201becd2c3285203c67c52e13" "CREATE TABLE AS's copy after a restart"
+ok "$(q "$attc")" "id=,f1=,f2=l,f3=l,f4=,f5=" "attcompression after a restart"
 
 echo ""
 echo "=== $PASS/$TOTAL passed ==="

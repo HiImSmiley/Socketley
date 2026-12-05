@@ -159,6 +159,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"bytea_output", "hex"},
         {"client_encoding", "UTF8"},
         {"datestyle", "ISO, MDY"},
+        {"default_toast_compression", "lz4"},   // what rows past 2 KiB are packed with; Postgres' default is pglz
         {"default_transaction_isolation", "read committed"},
         {"default_transaction_read_only", "off"},
         {"extra_float_digits", "1"},
@@ -2916,6 +2917,17 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         {
             db_error e{"22023", "invalid value for parameter \"IntervalStyle\": \"" + value + "\""};
             e.hint = "Available values: postgres, postgres_verbose, sql_standard, iso_8601.";
+            return e;
+        }
+        value = v;
+    }
+    else if (name == "default_toast_compression")
+    {
+        const std::string v = lower(value);
+        if (v != "pglz" && v != "lz4")
+        {
+            db_error e{"22023", "invalid value for parameter \"default_toast_compression\": \"" + value + "\""};
+            e.hint = "Available values: pglz, lz4.";
             return e;
         }
         value = v;

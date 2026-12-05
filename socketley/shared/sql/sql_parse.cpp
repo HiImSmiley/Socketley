@@ -4162,8 +4162,12 @@ private:
         c.type = type_();
         if (accept("storage"))
             name(nm::label);
-        if (accept("compression"))
-            name(nm::label);
+        if (kw("compression"))
+        {
+            c.compression_loc = here();
+            ++m_p;
+            c.compression = name(nm::label);
+        }
         column_constraints(c);
         return c;
     }

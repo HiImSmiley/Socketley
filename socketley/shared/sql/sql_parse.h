@@ -618,6 +618,8 @@ struct column_def
     type_name type;
     std::vector<constraint> constraints;
     loc_t loc{0};
+    std::string compression;   // COMPRESSION m, as written; empty for none
+    loc_t compression_loc{0};
 };
 
 struct create_table_statement final : statement
