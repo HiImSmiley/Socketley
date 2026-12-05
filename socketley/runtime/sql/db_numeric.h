@@ -28,6 +28,10 @@ public:
     void append_text(std::string& out) const;
 
     static numeric from_int(int64_t v);
+    // A finite value of at most 18 digits as its digits without the point (scale() places it); false for any other.
+    bool unscaled(int64_t& out) const;
+    // v / 10^scale, as unscaled() gave it.
+    static numeric from_unscaled(int64_t v, int32_t scale);
     // float8_numeric and float4_numeric: the double's text with 15 (or 6) significant digits.
     static numeric from_double(double v, int digits = 15);
     // Rounded half away from zero; false past int64 (or for NaN and the infinities).

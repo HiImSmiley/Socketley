@@ -572,6 +572,22 @@ void numeric::append_text(std::string& out) const
     }
 }
 
+bool numeric::unscaled(int64_t& out) const
+{
+    if (m_kind != kind::finite || m_mag.size() > 2)
+        return false;
+    const uint64_t u = m_mag.empty() ? 0 : m_mag[0] + (m_mag.size() == 2 ? uint64_t{m_mag[1]} * base : 0);
+    out = m_neg ? -static_cast<int64_t>(u) : static_cast<int64_t>(u);
+    return true;
+}
+
+numeric numeric::from_unscaled(int64_t v, int32_t scale)
+{
+    numeric n = from_int(v);
+    n.m_scale = scale;
+    return n;
+}
+
 numeric numeric::from_int(int64_t v)
 {
     const bool neg = v < 0;

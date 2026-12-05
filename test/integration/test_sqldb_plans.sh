@@ -469,6 +469,27 @@ newer_row() {   # newer_row <port>: FOR UPDATE waits for a change of a row it re
 }
 ok "$(newer_row "$P")" "$(newer_row "$PGP")" "late decoding: FOR UPDATE takes the newer row's columns"
 
+# A stored numeric of up to 18 digits is kept as its digits and scale, any other as its text: both read back as written.
+# A group of equal numerics shows one of its rows' scales, which Postgres' unstable sort leaves open: trim_scale names it.
+NT="CREATE TABLE nt (id int PRIMARY KEY, x numeric, y numeric(12,2), z numeric[], r numeric(30,10));
+INSERT INTO nt VALUES (1, 0, 0, '{0,1.5}', 0), (2, -0.00, -0.5, '{-1.25,NULL}', -1), (3, 12.50, 12.5, '{12.50}', 1e-10),
+  (4, 999999999999999999, 9999999999.99, NULL, 12345678901234567890.0123456789),
+  (5, 1000000000000000000, -9999999999.99, '{1000000000000000000.5}', -0.0000000001),
+  (6, 'NaN', NULL, '{NaN,Infinity,-Infinity}', NULL), (7, 'Infinity', 1, '{}', 2), (8, '-Infinity', 2, '{3}', 3),
+  (9, 1.000000000000000000001, 3.1, '{1e20}', 4), (10, -123456789.987654321, 0.01, '{-0.01}', 5),
+  (11, 0.000000000000000001, -0.01, '{2.0}', 6);
+CREATE INDEX nt_x ON nt (x); INSERT INTO nt SELECT g, g / 7.0, g % 1000 + 0.25, ARRAY[g / 3.0], g * 1.5 FROM generate_series(12, 3000) g;
+UPDATE nt SET y = y + 1 WHERE id % 5 = 0; ANALYZE nt;"
+run "$P" -c "$NT" >/dev/null
+run "$PGP" -c "$NT" >/dev/null
+for q in "SELECT * FROM nt WHERE id <= 11" "SELECT id, x::text, y::text, z::text, r::text FROM nt WHERE id <= 11" \
+         "SELECT sum(x), sum(y), avg(r), max(y), min(x) FROM nt WHERE id > 11" "SELECT id FROM nt WHERE x = 12.5" \
+         "SELECT id, y FROM nt WHERE y BETWEEN 100.25 AND 101.25" "SELECT trim_scale(x), count(*) FROM nt WHERE id <= 11 GROUP BY x" \
+         "SELECT id, z[1] + 1 FROM nt WHERE id % 97 = 1" "SELECT row(x, y)::text FROM nt WHERE id <= 11"; do
+    same_rows "stored numeric: ${q:0:60}" "$q"
+done
+
+
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ]

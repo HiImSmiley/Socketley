@@ -21,6 +21,7 @@
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/sql/pg_format.h"
+#include "../../shared/util/byte_codec.h"
 #include "../../shared/util/unicode.h"
 #include "../../shared/util/utf8.h"
 #include "db_datetime.h"
@@ -2230,6 +2231,9 @@ phys phys_of(type_oid t)
     return i ? i->rep : phys::bytes;
 }
 
+// A stored numeric's first byte when it is kept as its digits without the point and its scale.
+constexpr char num_unscaled = 1;
+
 void put_value(type_oid t, const datum& d, std::string& out)
 {
     switch (phys_of(t))
@@ -2244,6 +2248,17 @@ void put_value(type_oid t, const datum& d, std::string& out)
     case phys::uuid: put_le(out, d.uuid, 16); break;
     case phys::numeric:
     {
+        // Up to 18 digits as a marker byte, the digits without the point and the scale; text never starts below 0x20.
+        if (int64_t u = 0; d.num->scale() >= 0 && d.num->unscaled(u))
+        {
+            char buf[24];
+            buf[0] = num_unscaled;
+            char* end = socketley::bytes::store_uvarint(buf + 1, socketley::bytes::zigzag(u));
+            end = socketley::bytes::store_uvarint(end, static_cast<uint64_t>(d.num->scale()));
+            put_varint(out, static_cast<uint64_t>(end - buf));
+            out.append(buf, static_cast<size_t>(end - buf));
+            break;
+        }
         const std::string s = d.num->text();
         put_varint(out, s.size());
         out += s;
@@ -2288,7 +2303,15 @@ bool get_phys(phys rep, std::string_view s, size_t& at, arena& a, datum& out)
         if (!get_varint(s, at, n) || at + n > s.size())
             return false;
         numeric v;
-        if (!numeric::parse(s.substr(at, n), v))
+        if (n && s[at] == num_unscaled)
+        {
+            size_t p = at + 1;
+            uint64_t u = 0, scale = 0;
+            if (!get_varint(s, p, u) || !get_varint(s, p, scale) || p != at + n || scale > 16383)
+                return false;
+            v = numeric::from_unscaled(socketley::bytes::unzigzag(u), static_cast<int32_t>(scale));
+        }
+        else if (!numeric::parse(s.substr(at, n), v))
             return false;
         at += n;
         out.num = a.own(std::move(v));
