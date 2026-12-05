@@ -78,6 +78,9 @@ for _ in $(seq 1 300); do
     case "$st" in *running*|*asked*|"") sleep 0.1;; *) break;; esac
 done
 same "the bases end while the writes go on" "$st" "-=done postgres=done shop=done "
+# The load commits past the bases' end before it stops, however fast they ended.
+seen=$(q 'SELECT count(*) FROM t')
+for _ in $(seq 1 300); do [ "$(q 'SELECT count(*) FROM t')" -gt "$seen" ] 2>/dev/null && break; sleep 0.1; done
 touch "$T/stop"; wait "$LP"; LP=""
 rm -f "$T/stop"
 rows=$(q 'SELECT count(*) FROM t')
