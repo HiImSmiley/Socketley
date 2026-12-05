@@ -1,6 +1,7 @@
 #include "db_buffer.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -212,6 +213,28 @@ std::vector<page_no> buffer_pool::take_fresh()
     std::vector<page_no> out;
     out.swap(m_fresh);
     return out;
+}
+
+uint32_t buffer_pool::cut_tail()
+{
+    // Sorted ascending, the free pages are a min-heap still.
+    std::sort(m_free.begin(), m_free.end());
+    m_free.erase(std::unique(m_free.begin(), m_free.end()), m_free.end());
+    while (!m_free.empty() && m_file_pages > 1 && m_free.back() == m_file_pages - 1)
+    {
+        m_free.pop_back();
+        --m_file_pages;
+    }
+    return m_file_pages;
+}
+
+bool buffer_pool::truncate_file()
+{
+    struct stat st{};
+    if (m_fd < 0 || ::fstat(m_fd, &st) != 0)
+        return false;
+    const off_t want = static_cast<off_t>(uint64_t(m_file_pages) * page_size);
+    return st.st_size <= want || ::ftruncate(m_fd, want) == 0;
 }
 
 void buffer_pool::release(const std::vector<page_no>& pages)

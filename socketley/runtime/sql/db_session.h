@@ -233,13 +233,18 @@ private:
     // A plan's EXPLAIN as rows of `cols`: one per line of text, or the whole document in a structured format.
     void send_explain(const plan& pl, const explain_options& eo, const std::vector<pg::column>& cols,
                       const std::function<void(db_error, std::string)>& done);
-    void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done, bool rebuilt = false);
     void run_lock(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_copy(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_set_constraints(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done);
     void convert_table(const ddl_effect::conversion& cv, std::function<void(db_error)> done);
-    void rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, std::function<void(db_error)> done);
+    void rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, bool same_key,
+                       std::function<void(db_error)> done);
+    // Every row of `from` into the load of `to`, this transaction's new tree, under the key it had.
+    void copy_tree(tree_id from, tree_id to, std::function<void(db_error)> done);
+    // VACUUM FULL: each table rebuilt in a transaction of its own, then the page file cut to what is in use.
+    void vacuum_full(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done);
     void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);
     // A statement of ours over the transaction (a constraint's check): `found` when it gives a row.
     void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);

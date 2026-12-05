@@ -159,6 +159,8 @@ CATALOG_FN(f_has_role_ont, "pg_has_role#ont", bool_)
 CATALOG_FN(f_has_role_oot, "pg_has_role#oot", bool_)
 CATALOG_FN(f_encoding_to_char, "pg_encoding_to_char", name)
 CATALOG_FN(f_get_serial_sequence, "pg_get_serial_sequence", text)
+CATALOG_FN(f_database_size_name, "pg_database_size", int8)
+CATALOG_FN(f_database_size_oid, "pg_database_size_oid", int8)
 CATALOG_FN(f_my_temp_schema, "pg_my_temp_schema", oid)
 CATALOG_FN(f_other_temp_schema, "pg_is_other_temp_schema", bool_)
 
@@ -359,6 +361,8 @@ void register_catalog(registry& g)
     add_fn(g, "pg_total_relation_size", {regclass}, int8, f_relation_bytes<1>, true, volatility::volatile_);
     add_fn(g, "pg_table_size", {regclass}, int8, f_relation_bytes<2>, true, volatility::volatile_);
     add_fn(g, "pg_indexes_size", {regclass}, int8, f_relation_bytes<3>, true, volatility::volatile_);
+    add_fn(g, "pg_database_size", {name}, int8, f_database_size_name, true, volatility::volatile_);
+    add_fn(g, "pg_database_size", {oid}, int8, f_database_size_oid, true, volatility::volatile_);
     add_fn(g, "pg_size_pretty", {int8}, text, size_pretty_fn);
     // No extended statistics, publications or triggers here: their catalogs are empty, these never see a row.
     add_fn(g, "pg_get_statisticsobjdef_columns", {oid}, text, f_get_expr_none, true, S);

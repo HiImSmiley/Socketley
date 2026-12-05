@@ -200,6 +200,7 @@ private:
     // A type of a function's argument or result: trigger, void and record beside the catalog's types.
     bool function_type(const ast::type_name& t, type_ref& out);
     bool truncate(const ast::truncate_statement& s);
+    bool vacuum_full(const ast::vacuum_statement& s);
     bool comment(const ast::comment_statement& s);
     bool grant(const ast::grant_statement& s);
     bool grant_role(const ast::grant_role_statement& s);
@@ -4111,6 +4112,44 @@ bool ddl::truncate(const ast::truncate_statement& s)
     return true;
 }
 
+bool ddl::vacuum_full(const ast::vacuum_statement& s)
+{
+    m_out.tag = "VACUUM";
+    if (!s.full || s.tables.size() != 1)
+        return fail("XX000", "VACUUM FULL rebuilds one table at a time");
+    const relation_desc* t = lookup(s.tables[0].first, false, "relation");
+    if (!t)
+        return false;
+    if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::materialized_view)
+        return fail("42809", "\"" + t->name + "\" is not a table");
+    if (!not_in_use(*t, "VACUUM"))
+        return false;
+    // The table and each index in trees of their own, as cluster_rel gives them a new relfilenode; the rows move
+    // under the keys they had, the indexes are filled again, and the old trees go with the commit.
+    relation_desc r = *t;
+    m_out.rewrites.push_back({nullptr, r.tree, true});
+    m_out.dropped.push_back(r.tree);
+    r.tree = m_env.create_tree();
+    for (index_desc& x : r.indexes)
+    {
+        if (x.primary)
+            x.tree = r.tree;
+        else
+        {
+            m_out.dropped.push_back(x.tree);
+            x.tree = m_env.create_tree();
+            m_out.fills.push_back({nullptr, x.id});
+        }
+    }
+    put(r);
+    const auto now = shared(r);
+    m_out.rewrites.back().table = now;
+    for (auto& f : m_out.fills)
+        f.table = now;
+    m_out.view = m_cur;
+    return true;
+}
+
 bool ddl::drop_primary_key(relation_desc& r)
 {
     const index_desc* pk = r.primary();
@@ -6157,6 +6196,7 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::policy: return policy(static_cast<const ast::policy_statement&>(s));
     case ast::stmt_kind::alter_function: return alter_function(static_cast<const ast::alter_function_statement&>(s));
     case ast::stmt_kind::truncate: return truncate(static_cast<const ast::truncate_statement&>(s));
+    case ast::stmt_kind::vacuum: return vacuum_full(static_cast<const ast::vacuum_statement&>(s));
     case ast::stmt_kind::refresh_matview: return refresh(static_cast<const ast::refresh_statement&>(s));
     case ast::stmt_kind::comment: return comment(static_cast<const ast::comment_statement&>(s));
     case ast::stmt_kind::grant: return grant(static_cast<const ast::grant_statement&>(s));
@@ -6210,6 +6250,7 @@ std::string ddl_command(const ast::statement& s)
     switch (s.kind)
     {
     case ast::stmt_kind::create_table: return "CREATE TABLE";
+    case ast::stmt_kind::vacuum: return "VACUUM";
     case ast::stmt_kind::create_index: return "CREATE INDEX";
     case ast::stmt_kind::create_sequence: return "CREATE SEQUENCE";
     case ast::stmt_kind::create_view:

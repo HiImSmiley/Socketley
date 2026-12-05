@@ -76,6 +76,11 @@ public:
     void sync(std::function<void(bool ok)> done);
     // The free pages and the file's length in pages, as the checkpoint records them.
     std::vector<page_no> free_pages() const { return m_free; }
+    // The free pages at the file's end given up: the file holds the pages up to the last one in use from here on,
+    // which the next checkpoint records; answers the new length in pages.
+    uint32_t cut_tail();
+    // The file cut to its length in pages, once a checkpoint recorded it; false where the disk refused.
+    bool truncate_file();
     size_t free_count() const { return m_free.size(); }
     uint32_t file_pages() const { return m_file_pages; }
 

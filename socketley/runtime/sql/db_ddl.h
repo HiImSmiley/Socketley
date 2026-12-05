@@ -47,6 +47,7 @@ struct ddl_effect
     {
         std::shared_ptr<const relation_desc> table;
         tree_id from{0};
+        bool same_key{false};   // VACUUM FULL: each row under the key it had, copied as stored
     };
     std::vector<rewrite> rewrites;
     // ALTER COLUMN TYPE that changes stored values: the rows stay under `hidden` (the table as stored, its old trees)

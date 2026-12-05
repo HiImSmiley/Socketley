@@ -1,6 +1,7 @@
 #include "db_session.h"
 
 #include <algorithm>
+#include <filesystem>
 #include <cctype>
 #include <chrono>
 #include <climits>
@@ -1258,6 +1259,34 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
                                                     : types::regnamespace;
         if (!args.empty() && args[0])
             out = reg_name(t, *args[0], cat.get(), system().search_path);
+        return true;
+    }
+    // calculate_database_size: the bytes of the database's directory but its log, which Postgres keeps in pg_wal.
+    if ((name == "pg_database_size" || name == "pg_database_size_oid") && !args.empty() && args[0])
+    {
+        const auto g = m_cluster ? m_cluster->global_view() : m_engine.catalog_now();
+        const database_desc* d = nullptr;
+        for (const database_desc& x : g->databases())
+            if (name == "pg_database_size" ? x.name == *args[0] : std::to_string(x.id) == *args[0])
+                d = &x;
+        if (!d)
+        {
+            err = db_error{"3D000", name == "pg_database_size_oid"
+                                        ? "database with OID " + *args[0] + " does not exist"
+                                        : "database \"" + *args[0] + "\" does not exist"};
+            return false;
+        }
+        std::error_code ec;
+        const std::filesystem::path dir =
+            std::filesystem::path(m_engine.options().dir).parent_path() / std::to_string(d->id);
+        uint64_t bytes = 0;
+        for (auto it = std::filesystem::recursive_directory_iterator(dir, ec);
+             !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+            if (std::error_code fe; it->path().filename() == "wal")
+                it.disable_recursion_pending();
+            else if (it->is_regular_file(fe))
+                bytes += it->file_size(fe);
+        out = std::to_string(bytes);
         return true;
     }
     // INSERT (8), UPDATE (4) and DELETE (16) as Postgres' relation_is_updatable counts them: a table all three, an
@@ -3294,12 +3323,156 @@ void db_session::run_lock(const ast::statement& st, std::function<void(db_error,
     (*step)(0);
 }
 
-void db_session::run_vacuum(const ast::statement& st, std::function<void(db_error, std::string)> done)
+void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done)
+{
+    if (m_engine.mirror())
+        return done(owner_needed("VACUUM FULL"), {});
+    auto cat = catalog_for_statement();
+    const bind_context cx = binding(*cat);
+    // The tables by name, each looked up again when its turn comes, as get_all_vacuum_rels lists them.
+    auto todo = std::make_shared<std::vector<ast::qname>>();
+    const auto take = [&](const relation_desc& r, bool named) -> bool {
+        const schema_desc* sc = cat->schema(r.schema);
+        if (!sc)
+            return false;
+        if (r.k != relation_desc::kind::table && r.k != relation_desc::kind::materialized_view)
+        {
+            if (named)
+                m_out->notice(pg::sql_error{"01000", "skipping \"" + r.name + "\" --- cannot vacuum non-tables or "
+                                            "special system tables", "", "", 0, {}, true});
+            return true;
+        }
+        if (bind_error re; !check_relation_rights(cx, r, acl::maintain, re))
+        {
+            m_out->notice(pg::sql_error{"01000", "permission denied to vacuum \"" + r.name + "\", skipping it", "",
+                                            "", 0, {}, true});
+            return true;
+        }
+        ast::qname q;
+        q.parts = {sc->name, r.name};
+        todo->push_back(std::move(q));
+        return true;
+    };
+    if (s.tables.empty())
+    {
+        for (const auto& r : cat->relations())
+        {
+            const schema_desc* sc = cat->schema(r->schema);
+            // Another session's temporary tables are its own, as vacuum_rel skips them.
+            if (!sc || r->schema == pg_catalog_namespace || r->schema == information_schema_namespace ||
+                (sc->name.starts_with("pg_temp_") && sc->name != m_temp_name))
+                continue;
+            if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view)
+                take(*r, false);
+        }
+    }
+    else
+        for (const auto& [n, cols] : s.tables)
+        {
+            const relation_desc* r = nullptr;
+            if (n.parts.size() == 1)
+                r = cat->resolve(n.parts[0], cx.search_path);
+            else if (const schema_desc* sc = n.parts.size() == 2 ? find_schema(cx, n.parts[0]) : nullptr)
+                r = cat->relation(sc->id, n.parts[1]);
+            if (!r)
+                return done(db_error{"42P01", "relation \"" + n.last() + "\" does not exist"}, {});
+            if (!cols.empty())
+                return done(db_error{"0A000", "ANALYZE option must be specified when a column list is provided"}, {});
+            take(*r, true);
+        }
+    // A table whose new trees had to grow the file sits at its end: once the old pages are free it is rebuilt again,
+    // into them, so the end can be cut.
+    struct run
+    {
+        std::vector<ast::qname> list, grew;
+        size_t at{0};
+        int round{0};
+    };
+    auto r = std::make_shared<run>();
+    r->list = std::move(*todo);
+    std::weak_ptr<bool> alive = m_alive;
+    auto step = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_step = step;
+    *step = [this, alive, r, weak_step, done]() {
+        if (alive.expired())
+            return;
+        auto step = weak_step.lock();
+        disk_store& st = m_engine.store();
+        if (r->at == r->list.size())
+        {
+            if (!r->grew.empty() && r->round < 2)
+            {
+                r->list = std::exchange(r->grew, {});
+                r->at = 0;
+                ++r->round;
+                return st.checkpoint_after([this, alive, step, done](bool ok) {
+                    if (alive.expired())
+                        return;
+                    if (!ok)
+                        return done(db_error{"58030", "could not complete the checkpoint: the disk refused a write"}, {});
+                    (*step)();
+                });
+            }
+            return st.shrink([alive, done](bool ok) {
+                if (alive.expired())
+                    return;
+                if (!ok)
+                    return done(db_error{"58030", "could not shorten the database's file: the disk refused it"}, {});
+                done({}, "VACUUM");
+            });
+        }
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {});
+        auto v = std::make_shared<ast::vacuum_statement>();
+        v->vacuum = v->full = true;
+        v->tables.emplace_back(r->list[r->at], std::vector<std::string>{});
+        const uint32_t before = st.pool().file_pages();
+        const size_t free_before = st.pool().free_count();
+        run_ddl(*v, [this, alive, v, r, step, before, free_before, done](db_error e, std::string) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, {});
+            commit_txn([this, alive, r, step, before, free_before, done](db_error e, bool rolled_back) {
+                if (alive.expired())
+                    return;
+                if (!e.sqlstate.empty())
+                    return done(e, {});
+                if (rolled_back)
+                    return done(db_error{"40001", "VACUUM FULL's transaction was rolled back"}, {});
+                const buffer_pool& pool = m_engine.store().pool();
+                if (pool.file_pages() > before)
+                    r->grew.push_back(r->list[r->at]);
+                ++r->at;
+                // A table of many pages leaves as many when its commit is checkpointed, for the next one to take.
+                const int64_t took = int64_t(pool.file_pages()) - before + int64_t(free_before) - int64_t(pool.free_count());
+                if (took >= 128 && r->at < r->list.size())
+                    return m_engine.store().checkpoint_after([alive, step](bool) {
+                        if (!alive.expired())
+                            (*step)();
+                    });
+                m_engine.later([alive, step] {
+                    if (!alive.expired())
+                        (*step)();
+                });
+            });
+        });
+    };
+    (*step)();
+}
+
+void db_session::run_vacuum(const ast::statement& st, std::function<void(db_error, std::string)> done, bool rebuilt)
 {
     const auto& s = static_cast<const ast::vacuum_statement&>(st);
     const std::string tag = s.vacuum ? "VACUUM" : "ANALYZE";
     if (s.vacuum && m_explicit)
         return done(db_error{"25001", "VACUUM cannot run inside a transaction block"}, {});
+    if (s.vacuum && s.full && !rebuilt)
+        return vacuum_full(s, [this, &st, done](db_error e, std::string t) {
+            if (!e.sqlstate.empty() || !static_cast<const ast::vacuum_statement&>(st).analyze)
+                return done(e, t);
+            run_vacuum(st, done, true);
+        });
     // The trees are copy-on-write and old versions go with their last reader: VACUUM has nothing to reclaim.
     if (!s.analyze)
         return done({}, tag);
@@ -3750,8 +3923,9 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
             });
         }
     }
-    // What frees room (DROP, TRUNCATE) and a comment run past --max-bytes; what makes or changes does not.
-    if (s.kind != ast::stmt_kind::drop && s.kind != ast::stmt_kind::truncate && s.kind != ast::stmt_kind::comment)
+    // What frees room (DROP, TRUNCATE, VACUUM FULL) and a comment run past --max-bytes; what makes or changes does not.
+    if (s.kind != ast::stmt_kind::drop && s.kind != ast::stmt_kind::truncate && s.kind != ast::stmt_kind::comment &&
+        s.kind != ast::stmt_kind::vacuum)
         if (db_error e = room_to_write(); !e.sqlstate.empty())
         {
             m_txn->abort_with(e);
@@ -3890,7 +4064,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             if (*rewrites < eff->rewrites.size())
             {
                 const auto& w = eff->rewrites[(*rewrites)++];
-                return rewrite_table(w.table, w.from, [finish, fail](db_error e) mutable {
+                return rewrite_table(w.table, w.from, w.same_key, [finish, fail](db_error e) mutable {
                     if (!e.sqlstate.empty())
                         return fail(e);
                     (*finish)();
@@ -4050,10 +4224,13 @@ void db_session::convert_table(const ddl_effect::conversion& cv, std::function<v
     });
 }
 
-void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, std::function<void(db_error)> done)
+void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_id from, bool same_key,
+                               std::function<void(db_error)> done)
 {
     auto cat = catalog_for_statement();
     const relation_desc* r = table ? cat->relation(table->id) : nullptr;
+    if (r && same_key)
+        return copy_tree(from, r->tree, std::move(done));
     const index_desc* pk = r ? r->primary() : nullptr;
     // Without a primary key (it was dropped) each row takes a hidden row id from the table's new allocator.
     const bool hidden = r && !pk && r->hidden_key && m_txn->created_here(r->rowid_state);
@@ -4184,6 +4361,49 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
             if (dup == step::row)
                 return done(db_error{"23505", "could not create unique index \"" + st->pk_name + "\"", "Key is duplicated."});
             if (db_error e = m_txn->put(st->to, k, std::string(row)); !e.sqlstate.empty())
+                return done(e);
+        }
+    };
+    (*loop)();
+}
+
+void db_session::copy_tree(tree_id from, tree_id to, std::function<void(db_error)> done)
+{
+    // The keys come in order from the scan, so the load builds the tree from the bottom without sorting.
+    if (!m_txn->load_tree(to, true))
+        return done(db_error{"XX000", "VACUUM FULL could not load a new tree"});
+    struct state
+    {
+        std::unique_ptr<txn_cursor> cur;
+    };
+    auto st = std::make_shared<state>();
+    st->cur = m_txn->scan(from, {}, false);
+    std::weak_ptr<bool> alive = m_alive;
+    auto loop = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak_loop = loop;
+    *loop = [this, alive, st, to, weak_loop, done]() {
+        if (alive.expired())
+            return;
+        auto loop = weak_loop.lock();
+        const auto again = [this, alive, loop] {
+            m_engine.later([alive, loop] {
+                if (!alive.expired())
+                    (*loop)();
+            });
+        };
+        for (;;)
+        {
+            if (m_txn->load_behind(again))
+                return;
+            std::string_view key, row;
+            const step got = st->cur->next(key, row);
+            if (got == step::wait)
+                return st->cur->when_ready(again);
+            if (got == step::error)
+                return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
+            if (got == step::end)
+                return m_txn->finish_load(to, [done](db_error e, std::optional<bulk_load::duplicate>) { done(std::move(e)); });
+            if (db_error e = m_txn->load_put(to, key, std::string(row)); !e.sqlstate.empty())
                 return done(e);
         }
     };

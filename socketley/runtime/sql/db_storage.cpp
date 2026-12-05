@@ -1350,6 +1350,7 @@ void disk_store::tick()
 {
     if (!m_pool || m_reader)
         return;
+    relocate_when_idle();
     // Pages other shards stopped reading since the last bundle.
     if (m_shared)
         collect();
@@ -1398,6 +1399,187 @@ void disk_store::checkpoint_after(std::function<void(bool)> done)
     if (!m_ckpt_running)
         return checkpoint(std::move(done));
     m_ckpt_next.push_back(std::move(done));
+}
+
+void disk_store::shrink(std::function<void(bool)> done)
+{
+    std::weak_ptr<bool> alive = m_alive;
+    checkpoint_after([this, alive, done](bool ok) {
+        if (!alive.lock())
+            return;
+        if (!ok)
+            return done(false);
+        // The pages in use, and a sixteenth beside them, are where every small tree can go.
+        const uint32_t used = m_pool->file_pages() - static_cast<uint32_t>(m_pool->free_count());
+        m_relocate_limit = used + used / 16 + 16;
+        m_relocated = [this, alive, done](bool ok) {
+            if (!alive.lock())
+                return;
+            if (!ok)
+                return done(false);
+            // Once more, so the pages the moved trees left are free before the end is cut.
+            checkpoint_after([this, alive, done](bool ok) {
+                if (!alive.lock())
+                    return;
+                if (!ok)
+                    return done(false);
+                m_pool->cut_tail();
+                checkpoint_after([this, alive, done](bool ok) {
+                    if (!alive.lock())
+                        return;
+                    // A cut the disk refused leaves free pages past the end, which later pages reuse.
+                    done(ok && m_pool->truncate_file());
+                });
+            });
+        };
+        relocate_when_idle();
+    });
+}
+
+void disk_store::relocate_when_idle()
+{
+    if (!m_relocated)
+        return;
+    if (!m_jobs.empty() || m_partial || m_ckpt_running || !m_broken.empty())
+        return;   // tick() asks again
+    std::vector<page_no> missing;
+    std::string why;
+    if (!relocate_small(m_relocate_limit, missing, why))
+    {
+        if (!why.empty() || ++m_relocate_tries > 10000)
+        {
+            refused(why.empty() ? std::string("VACUUM FULL found no end of pages to read") : why);
+            return std::exchange(m_relocated, {})(false);
+        }
+        auto left = std::make_shared<size_t>(missing.size());
+        std::weak_ptr<bool> alive = m_alive;
+        for (const page_no p : missing)
+            m_pool->fetch(p, [this, alive, left](bool ok, const std::string& e) {
+                if (!alive.lock())
+                    return;
+                if (!ok && m_broken.empty())
+                    refused(e);
+                if (--*left == 0)
+                    relocate_when_idle();
+            });
+        return;
+    }
+    m_relocate_tries = 0;
+    std::exchange(m_relocated, {})(true);
+}
+
+bool disk_store::relocate_small(uint32_t limit, std::vector<page_no>& missing, std::string& why)
+{
+    // A tree of the newest state is rebuilt into the lowest free pages when one of its pages lies at or past `limit` and
+    // it is small enough to hold in memory; the big ones are VACUUM FULL's tables, rebuilt as loads before.  Nothing in
+    // the log changes: the rows are the same, and a crash before the next checkpoint finds the old pages intact.
+    constexpr size_t small = 1024;
+    const root at = m_working;
+    const auto pages_of = [&](page_no rt, std::vector<page_no>& all) {
+        std::vector<page_no> todo{rt}, miss;
+        while (!todo.empty() && miss.empty())
+            btree::gather(*m_pool, todo, all, miss);
+        missing.insert(missing.end(), miss.begin(), miss.end());
+        return miss.empty();
+    };
+    const auto rows_of = [&](page_no rt, std::vector<std::tuple<std::string, std::string, uint64_t>>& out) {
+        btree::cursor c(*m_pool, rt, std::string(), false);
+        std::string k, r;
+        uint64_t ts = 0;
+        page_no miss = 0;
+        for (;;)
+        {
+            const step st = c.next(k, r, ts, miss);
+            if (st == step::row)
+                out.emplace_back(k, r, ts);
+            else if (st == step::wait)
+                return missing.push_back(miss), false;
+            else
+                return st == step::end;
+        }
+    };
+    const auto rebuild = [&](const std::vector<std::tuple<std::string, std::string, uint64_t>>& rows, page_no& out) {
+        std::vector<tree_change> ch;
+        ch.reserve(rows.size());
+        for (const auto& [k, r, ts] : rows)
+            ch.push_back({k, &r, ts});
+        out = btree::create(*m_pool, at.lsn);
+        return btree::apply(*m_pool, out, ch, at.lsn, out, why);
+    };
+    std::vector<page_no> cat_pages;
+    std::vector<std::tuple<std::string, std::string, uint64_t>> cat_rows;
+    if (!pages_of(at.catalog_page, cat_pages) || !rows_of(at.catalog_page, cat_rows))
+        return false;
+    // Every tree's root is a row of the catalog's tree, under a key of its own.
+    struct moved
+    {
+        size_t row;
+        std::vector<page_no> old;
+        std::vector<std::tuple<std::string, std::string, uint64_t>> rows;
+    };
+    std::vector<moved> todo;
+    for (size_t i = 0; i < cat_rows.size(); ++i)
+    {
+        const auto& [k, r, ts] = cat_rows[i];
+        if (k.size() != 5 || k[0] != '\0' || r.size() != 4)
+            continue;
+        page_no rt = 0;
+        std::memcpy(&rt, r.data(), 4);
+        moved m{i, {}, {}};
+        if (!pages_of(rt, m.old))
+            continue;
+        if (m.old.size() > small || std::ranges::none_of(m.old, [limit](page_no p) { return p >= limit; }))
+            continue;
+        if (rows_of(rt, m.rows))
+            todo.push_back(std::move(m));
+    }
+    const bool cat_high = std::ranges::any_of(cat_pages, [limit](page_no p) { return p >= limit; });
+    if (!missing.empty())
+        return false;
+    if (todo.empty() && !cat_high)
+        return true;
+    // The trees first, then the catalog with their new roots: rebuilt whole when it reaches past `limit` too.
+    for (moved& m : todo)
+    {
+        page_no rt = 0;
+        if (!rebuild(m.rows, rt))
+            return false;
+        std::get<1>(cat_rows[m.row]) = root_row(rt);
+        for (const page_no p : m.old)
+            m_pool->replaced(p);
+    }
+    page_no cat = at.catalog_page;
+    if (cat_high)
+    {
+        if (!rebuild(cat_rows, cat))
+            return false;
+        for (const page_no p : cat_pages)
+            m_pool->replaced(p);
+    }
+    else
+    {
+        std::vector<tree_change> ch;
+        for (const moved& m : todo)
+            ch.push_back({std::get<0>(cat_rows[m.row]), &std::get<1>(cat_rows[m.row]), std::get<2>(cat_rows[m.row])});
+        if (!btree::apply(*m_pool, cat, ch, at.lsn, cat, why))
+            return false;
+    }
+    // Published as pump() publishes a bundle: a page made since the last checkpoint and replaced again is free at once.
+    m_working = root{cat, at.commit_ts, at.lsn};
+    const uint64_t version = m_next_version++;
+    for (const page_no p : m_pool->take_fresh())
+        note_born(p, version);
+    std::vector<page_no> replaced = m_pool->take_replaced(), young;
+    std::erase_if(replaced, [&](page_no p) {
+        const auto b = m_born.find(p);
+        if (b == m_born.end())
+            return false;
+        young.push_back(p);
+        return true;
+    });
+    m_versions->publish(m_working, std::move(replaced), std::move(young));
+    collect();
+    return true;
 }
 
 void disk_store::hold_checkpoints()

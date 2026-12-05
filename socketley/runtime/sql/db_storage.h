@@ -96,6 +96,9 @@ public:
     bool checkpointing() const { return m_ckpt_running; }
     // A checkpoint begun after the running one, if any, so it holds every commit answered before the call.
     void checkpoint_after(std::function<void(bool ok)> done);
+    // VACUUM FULL's end: a checkpoint frees what the rebuilt trees replaced, the free pages at the file's end are given
+    // up, a second checkpoint records the shorter file and the file is cut to it; `done(ok)`.
+    void shrink(std::function<void(bool ok)> done);
     // While held (a base backup copies the last checkpoint's pages), no checkpoint runs: those asked for wait for the
     // last release.
     void hold_checkpoints();
@@ -246,6 +249,12 @@ private:
         std::vector<page_no> todo, all;
     };
     std::map<page_no, drop_walk> m_drop_walks;
+    // VACUUM FULL's move of the small trees past the limit, run once no bundle is being applied.
+    void relocate_when_idle();
+    bool relocate_small(uint32_t limit, std::vector<page_no>& missing, std::string& why);
+    std::function<void(bool)> m_relocated;
+    uint32_t m_relocate_limit{0};
+    uint32_t m_relocate_tries{0};
     page_no m_drop_base{0};
     // The batch being applied in spans: each tree's changes, views into the batch's commits, how far each is done and
     // the roots that made.  A 200k-row UPDATE over a table four times the pool waited 6 min for all its pages at once.
