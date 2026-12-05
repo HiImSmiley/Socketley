@@ -39,105 +39,25 @@ constexpr int64_t tick_ms = 100;
 }
 
 stream_cluster::stream_cluster(stream_run& run, event_loop& loop, const nodes_config& nodes)
-    : m_run(run), m_loop(loop), m_nodes(nodes)
+    : m_run(run), m_loop(loop), m_nodes(nodes),
+      m_links(loop, "socketley-stream-node", "stream " + std::string(run.m_owner.get_name()))
 {
     m_self = m_nodes.self_node();
 }
 
-stream_cluster::~stream_cluster()
-{
-    if (m_listen_fd >= 0)
-        ::close(m_listen_fd);
-}
+stream_cluster::~stream_cluster() = default;
 
 bool stream_cluster::start(const std::string& dir, std::string& why)
 {
     const std::string me = "stream " + std::string(m_run.m_owner.get_name()) + ": ";
-    // TLS between the nodes where the file gives this node a CA, presenting this runtime's own certificate.
-    if (!m_self->ca.empty())
     {
-        const std::string cert(m_run.m_owner.get_cert_path()), key(m_run.m_owner.get_key_path());
-        if (cert.empty() || key.empty())
-            return why = "the nodes file gives " + m_self->name + " a ca=, which needs --cert and --key to present", false;
-        if (!m_server_tls.init_server(cert, key, m_self->ca) || !m_client_tls.init_client(m_self->ca, cert, key))
-            return why = "the node link's TLS could not be set up from --cert, --key and " + m_self->ca, false;
-        m_tls = true;
+        socketley::cluster::node_links::hooks lh;
+        lh.on_frame = [this](uint32_t from, char tag, std::string_view body) { return on_link_frame(from, tag, body); };
+        lh.member = [this](uint32_t number) { return !m_run.node_removed(number); };
+        if (!m_links.start(m_nodes, std::string(m_run.m_owner.get_cert_path()), std::string(m_run.m_owner.get_key_path()),
+                           std::string(m_run.m_owner.get_bind_address()), std::move(lh), why))
+            return false;
     }
-    for (const auto& n : m_nodes.nodes)
-    {
-        if (n.number == m_self->number)
-            continue;
-        auto eps = resolve_all(n.node_host, std::to_string(n.node_port).c_str(), AF_UNSPEC);
-        if (eps.empty())
-            return why = "the node " + n.name + "'s address " + n.node_host + " does not resolve", false;
-        // A node link without TLS carries the cluster's metadata and records in the clear: only to an address that
-        // is not public.
-        if (!m_tls && socketley::is_public_address(reinterpret_cast<const sockaddr*>(&eps.front().addr)))
-            return why = "the node " + n.name + " is at a public address (" + n.node_host +
-                         ") and the nodes file gives no ca=, so its link would be cleartext over the Internet", false;
-        m_addr[n.number] = eps.front().addr;
-        m_addr_len[n.number] = eps.front().len;
-    }
-    // The node port, on every address of this machine (the file's address is where the others dial, maybe through NAT).
-    auto self_eps = resolve_all(m_self->node_host, std::to_string(m_self->node_port).c_str(), AF_UNSPEC);
-    const int family = !self_eps.empty() ? self_eps.front().addr.ss_family : AF_INET;
-    m_listen_fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    sockaddr_storage any{};
-    socklen_t any_len = 0;
-    if (family == AF_INET6)
-    {
-        auto* a = reinterpret_cast<sockaddr_in6*>(&any);
-        a->sin6_family = AF_INET6;
-        a->sin6_addr = in6addr_any;
-        a->sin6_port = htons(m_self->node_port);
-        any_len = sizeof(sockaddr_in6);
-    }
-    else
-    {
-        auto* a = reinterpret_cast<sockaddr_in*>(&any);
-        a->sin_family = AF_INET;
-        a->sin_addr.s_addr = htonl(INADDR_ANY);
-        a->sin_port = htons(m_self->node_port);
-        any_len = sizeof(sockaddr_in);
-    }
-    // Under --bind on that address alone, as the Kafka port is: a stream bound to one interface opens no other.
-    if (const std::string b(m_run.m_owner.get_bind_address()); !b.empty())
-    {
-        sockaddr_in a4{};
-        sockaddr_in6 a6{};
-        int fam = 0;
-        if (::inet_pton(AF_INET, b.c_str(), &a4.sin_addr) == 1)
-        {
-            fam = AF_INET;
-            a4.sin_family = AF_INET;
-            a4.sin_port = htons(m_self->node_port);
-            std::memcpy(&any, &a4, sizeof a4);
-            any_len = sizeof a4;
-        }
-        else if (::inet_pton(AF_INET6, b.c_str(), &a6.sin6_addr) == 1)
-        {
-            fam = AF_INET6;
-            a6.sin6_family = AF_INET6;
-            a6.sin6_port = htons(m_self->node_port);
-            std::memcpy(&any, &a6, sizeof a6);
-            any_len = sizeof a6;
-        }
-        if (!fam)
-            return why = "--bind " + b + " is no IP address", false;
-        if (fam != family)
-        {
-            if (m_listen_fd >= 0)
-                ::close(m_listen_fd);
-            m_listen_fd = ::socket(fam, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        }
-    }
-    int on = 1;
-    if (m_listen_fd < 0 || ::setsockopt(m_listen_fd, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on) != 0 ||
-        ::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&any), any_len) != 0 || ::listen(m_listen_fd, 64) != 0)
-        return why = "the node port " + std::to_string(m_self->node_port) + " cannot be listened on: " + std::strerror(errno),
-               false;
-    m_owner_token = m_loop.register_owner(this);
-    arm_accept();
 
     // The controller: every node's shard 0, the voters the file names, the rest learners; founded alike by each
     // node from the file, so no node joins through another.
@@ -206,9 +126,7 @@ bool stream_cluster::start(const std::string& dir, std::string& why)
         return false;
     if (const auto records = decode_snapshot(data); !records.empty() && on_snapshot)
         on_snapshot(records);
-    for (const auto& n : m_nodes.nodes)
-        if (n.number != m_self->number)
-            dial(n);
+    m_links.dial_all();
     return true;
 }
 
@@ -221,216 +139,22 @@ void stream_cluster::stop()
     for (auto& [i, fn] : waiting)
         fn(false);
     fail_forwarded(std::numeric_limits<int64_t>::max());
-    for (auto& [n, l] : m_out)
-        if (l && l->state != link::phase::dead)
-            l->fail("stopping");
-    for (auto& l : m_in)
-        if (l && l->state != link::phase::dead)
-            l->fail("stopping");
-    if (m_listen_fd >= 0)
-    {
-        ::shutdown(m_listen_fd, SHUT_RDWR);
-        m_loop.close_fd(m_listen_fd);
-        m_listen_fd = -1;
-    }
+    m_links.stop();
 }
 
 bool stream_cluster::drained() const
 {
-    return m_loop.owner_drained(this);
+    return m_links.drained();
 }
 
-void stream_cluster::arm_accept()
+bool stream_cluster::on_link_frame(uint32_t from_node, char tag, std::string_view body)
 {
-    if (m_accept_armed || m_stopped || m_listen_fd < 0)
-        return;
-    m_accept_len = sizeof m_accept_addr;
-    m_accept_req = io_request{this, nullptr, m_listen_fd, 0, op_accept};
-    m_accept_armed = m_loop.submit_accept(m_listen_fd, reinterpret_cast<sockaddr_in*>(&m_accept_addr), &m_accept_len,
-                                          &m_accept_req);
-}
-
-void stream_cluster::on_cqe(struct io_uring_cqe* cqe)
-{
-    auto* req = static_cast<io_request*>(io_uring_cqe_get_data(cqe));
-    if (req != &m_accept_req)
-        return;
-    m_accept_armed = false;
-    if (m_stopped)
-        return;
-    if (cqe->res >= 0)
-    {
-        if (m_in.size() >= 4 * m_nodes.nodes.size() + 8)
-            ::close(cqe->res);
-        else
-        {
-            auto l = std::make_unique<link>();
-            l->owner = this;
-            l->outbound = false;
-            l->fd = cqe->res;
-            l->sa = m_accept_addr;
-            l->salen = m_accept_len;
-            l->max_first_frame = 256;
-            int on = 1;
-            if (::setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
-            socket_tuning::keepalive_dead_peer(l->fd);
-            l->token = m_loop.register_owner(l.get());
-            link* raw = l.get();
-            // This link's challenge, which its greeting must sign: one recorded from another link answers none.
-            std::string challenge(node_frame::nonce_size, '\0');
-            socketley::random_bytes(challenge.data(), challenge.size());
-            l->queue = ipc_frame::encode("C" + challenge);
-            m_challenge[raw] = std::move(challenge);
-            m_in.push_back(std::move(l));
-            raw->begin();
-        }
-    }
-    arm_accept();
-}
-
-void stream_cluster::dial(const cluster_node& n)
-{
-    auto it = m_out.find(n.number);
-    if (it != m_out.end() && it->second && it->second->state != link::phase::dead)
-        return;
-    const auto now = std::chrono::steady_clock::now();
-    if (auto a = m_dial_after.find(n.number); a != m_dial_after.end() && now < a->second)
-        return;
-    m_dial_after[n.number] = now + std::chrono::milliseconds(500);
-    auto l = std::make_unique<link>();
-    l->owner = this;
-    l->outbound = true;
-    l->peer = raft_id(n.number);
-    l->name = n.name;
-    l->addr = n.node_host;
-    l->sa = m_addr[n.number];
-    l->salen = m_addr_len[n.number];
-    l->fd = ::socket(l->sa.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0);
-    if (l->fd < 0)
-        return;
-    int on = 1;
-    if (::setsockopt(l->fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof on) < 0) {}
-    socket_tuning::keepalive_dead_peer(l->fd);
-    l->token = m_loop.register_owner(l.get());
-    // It greets once the node it called has sent its challenge, so it reads.
-    l->answered = true;
-    l->conn_req = io_request{l.get(), nullptr, l->fd, 0, op_connect};
-    link* raw = l.get();
-    if (!m_loop.submit_connect(l->fd, reinterpret_cast<sockaddr*>(&l->sa), l->salen, &l->conn_req))
-    {
-        m_loop.deregister_owner(raw);
-        ::close(l->fd);
-        return;
-    }
-    if (it != m_out.end() && it->second)
-        m_retired.push_back(std::move(it->second));
-    m_out[n.number] = std::move(l);
-}
-
-stream_cluster::link* stream_cluster::to_node(uint32_t number)
-{
-    auto it = m_out.find(number);
-    if (it == m_out.end() || !it->second || it->second->state == link::phase::dead)
-    {
-        if (const cluster_node* n = [&]() -> const cluster_node* {
-                for (const auto& x : m_nodes.nodes)
-                    if (x.number == number)
-                        return &x;
-                return nullptr;
-            }())
-            dial(*n);
-        it = m_out.find(number);
-        if (it == m_out.end() || !it->second)
-            return nullptr;
-    }
-    return it->second.get();
-}
-
-void stream_cluster::send(link& l, char tag, std::string_view body)
-{
-    std::string payload(1, tag);
-    payload.append(body);
-    // Before its greeting a link sends nothing else: what is meant for it waits and follows the greeting.
-    if (l.outbound && !l.hello_seen)
-    {
-        std::string& held = m_held[&l];
-        if (held.size() + body.size() <= outbound_cap)
-            held += ipc_frame::encode(payload);
-        return;
-    }
-    if (l.queue.size() + body.size() > outbound_cap)
-        return;
-    l.queue += ipc_frame::encode(payload);
-    l.flush();
-}
-
-std::string stream_cluster::greeting(const std::string& to, std::string_view challenge) const
-{
-    std::string nonce(node_frame::nonce_size, '\0');
-    socketley::random_bytes(nonce.data(), nonce.size());
-    const std::string mac = socketley::crypto::hmac_sha256(
-        m_nodes.secret, "socketley-stream-node|" + m_self->name + "|" + to + "|" + nonce + "|" + std::string(challenge));
-    return node_frame::encode_greeting(m_self->name, nonce, mac);
-}
-
-bool stream_cluster::check_greeting(link& l, std::string_view body)
-{
-    node_frame::greeting g;
-    if (!node_frame::decode_greeting(body, g))
-        return false;
-    const std::string name(g.name);
-    const cluster_node* n = m_nodes.find(name);
-    // A removed node (`nodes remove`) is no longer one of the cluster's.
-    if (!n || n->number == m_self->number || m_run.node_removed(n->number))
-        return false;
-    const std::string_view nonce = g.nonce, mac = g.mac;
-    const auto challenge = m_challenge.find(&l);
-    if (challenge == m_challenge.end())
-        return false;
-    const std::string want = socketley::crypto::hmac_sha256(
-        m_nodes.secret,
-        "socketley-stream-node|" + name + "|" + m_self->name + "|" + std::string(nonce) + "|" + challenge->second);
-    if (!socketley::crypto::secure_equal(want, mac))
-    {
-        LOG_WARN(("stream " + std::string(m_run.m_owner.get_name()) + ": a link said it is node " + name +
-                  " and its greeting does not hold the cluster's key; refused").c_str());
-        return false;
-    }
-    l.peer = raft_id(n->number);
-    l.name = name;
-    l.hello_seen = true;
-    return true;
-}
-
-bool stream_cluster::on_link_frame(link& l, std::string_view payload)
-{
-    if (payload.empty())
-        return false;
-    const char tag = payload.front();
-    const std::string_view body = payload.substr(1);
-    if (l.outbound)
-    {
-        // The called node's challenge, once: signed into the greeting, and what waited for the link goes after it.
-        if (tag != 'C' || l.hello_seen || body.size() != node_frame::nonce_size)
-            return false;
-        l.hello_seen = true;
-        l.queue = ipc_frame::encode("H" + greeting(l.name, body));
-        if (auto held = m_held.find(&l); held != m_held.end())
-        {
-            l.queue += held->second;
-            m_held.erase(held);
-        }
-        l.flush();
-        return true;
-    }
-    if (!l.hello_seen)
-        return tag == 'H' && check_greeting(l, body);
     switch (tag)
     {
         case 'R':
         {
             raft::wire::frame f;
-            if (!raft::wire::decode(body, f) || f.kind != raft::wire::kind::message || f.msg.from != l.peer)
+            if (!raft::wire::decode(body, f) || f.kind != raft::wire::kind::message || f.msg.from != raft_id(from_node))
                 return false;
             m_group.step(f.msg);
             return true;
@@ -441,10 +165,9 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
             std::string record;
             if (!node_frame::decode_cookie_bytes(body, node_frame::record_cap, cookie, record))
                 return false;
-            const uint32_t from = static_cast<uint32_t>(l.peer - 1);
+            const uint32_t from = from_node;
             propose(std::move(record), [this, from, cookie](bool ok) {
-                if (link* back = to_node(from))
-                    send(*back, 'p', node_frame::encode_verdict(cookie, ok));
+                m_links.send(from, 'p', node_frame::encode_verdict(cookie, ok));
             });
             return true;
         }
@@ -469,11 +192,10 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
             if (!node_frame::decode_kafka_ask(body, ask))
                 return false;
             const uint64_t cookie = ask.cookie;
-            const uint32_t from = static_cast<uint32_t>(l.peer - 1);
+            const uint32_t from = from_node;
             m_run.serve_for_node(std::move(ask.principal), ask.admin, node_frame::address_of(ask.address), std::move(ask.frame),
                                  [this, from, cookie](bool ok, std::string_view answer) {
-                                     if (link* back = to_node(from))
-                                         send(*back, 'k', node_frame::encode_cookie_bytes(cookie, ok ? answer : std::string_view()));
+                                     m_links.send(from, 'k', node_frame::encode_cookie_bytes(cookie, ok ? answer : std::string_view()));
                                  });
             return true;
         }
@@ -483,10 +205,9 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
             std::string payload;
             if (!node_frame::decode_cookie_bytes(body, node_frame::payload_cap, cookie, payload))
                 return false;
-            const uint32_t from = static_cast<uint32_t>(l.peer - 1);
+            const uint32_t from = from_node;
             m_run.run_verb_local(std::move(payload), [this, from, cookie](bool, std::string_view answer) {
-                if (link* back = to_node(from))
-                    send(*back, 'v', node_frame::encode_cookie_bytes(cookie, answer));
+                m_links.send(from, 'v', node_frame::encode_cookie_bytes(cookie, answer));
             });
             return true;
         }
@@ -507,27 +228,13 @@ bool stream_cluster::on_link_frame(link& l, std::string_view payload)
             return true;
         }
         default:
-            return m_run.on_node_frame(static_cast<uint32_t>(l.peer - 1), tag, body);
+            return m_run.on_node_frame(from_node, tag, body);
     }
-}
-
-void stream_cluster::on_link_dead(link* l)
-{
-    m_challenge.erase(l);
-    m_held.erase(l);
-    for (auto it = m_in.begin(); it != m_in.end(); ++it)
-        if (it->get() == l)
-        {
-            m_retired.push_back(std::move(*it));
-            m_in.erase(it);
-            return;
-        }
 }
 
 void stream_cluster::on_raft_send(const raft::message& m)
 {
-    if (link* l = to_node(static_cast<uint32_t>(m.to - 1)))
-        send(*l, 'R', raft::wire::encode(m));
+    m_links.send(static_cast<uint32_t>(m.to - 1), 'R', raft::wire::encode(m));
 }
 
 void stream_cluster::applied(const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed)
@@ -551,18 +258,7 @@ void stream_cluster::tick(int64_t now_ms)
 {
     if (m_stopped)
         return;
-    // Links freed once the ring owes them nothing.
-    std::erase_if(m_retired, [&](const std::unique_ptr<link>& l) {
-        if (!m_loop.owner_drained(l.get()))
-            return false;
-        m_loop.deregister_owner(l.get());
-        if (l->fd >= 0)
-            ::close(l->fd);
-        return true;
-    });
-    for (auto& [n, l] : m_out)
-        if (l && l->state == link::phase::dead)
-            m_retired.push_back(std::move(l));
+    m_links.tick();
     while (now_ms - m_last_tick_ms >= tick_ms)
     {
         m_last_tick_ms = m_last_tick_ms ? m_last_tick_ms + tick_ms : now_ms;
@@ -570,9 +266,6 @@ void stream_cluster::tick(int64_t now_ms)
         if (m_group.is_open() && m_group.core().quorum_active())
             m_quorum_seen_ms = m_last_tick_ms;
     }
-    for (const auto& n : m_nodes.nodes)
-        if (n.number != m_self->number && !m_run.node_removed(n.number))
-            dial(n);
     // A record handed to the leader whose verdict did not come back in 3 s (the leader gone, its link dropped):
     // answered as not committed, so its asker asks again rather than waiting for good.
     fail_forwarded(now_ms);
@@ -646,32 +339,11 @@ bool stream_cluster::reload(const nodes_config& file, std::string& why)
     }
     if (file.voters.empty())
         return why = "the nodes file names no voter", false;
-    std::map<uint32_t, std::pair<sockaddr_storage, socklen_t>> fresh;
-    for (size_t i = m_nodes.nodes.size(); i < file.nodes.size(); ++i)
-    {
-        const cluster_node& n = file.nodes[i];
-        if (!n.ca.empty() != m_tls)
-            return why = "node " + n.name + (m_tls ? " has no ca=" : " has a ca=") + " where the others do" +
-                         (m_tls ? "" : " not") + "; the links of a cluster are all TLS or none", false;
-        auto eps = resolve_all(n.node_host, std::to_string(n.node_port).c_str(), AF_UNSPEC);
-        if (eps.empty())
-            return why = "the node " + n.name + "'s address " + n.node_host + " does not resolve", false;
-        if (!m_tls && socketley::is_public_address(reinterpret_cast<const sockaddr*>(&eps.front().addr)))
-            return why = "the node " + n.name + " is at a public address (" + n.node_host +
-                         ") and the nodes file gives no ca=, so its link would be cleartext over the Internet", false;
-        fresh[n.number] = {eps.front().addr, eps.front().len};
-    }
+    if (!m_links.add_nodes(file, why))
+        return false;
     const size_t added = file.nodes.size() - m_nodes.nodes.size();
     m_nodes = file;
     m_self = m_nodes.self_node();
-    for (const auto& [number, a] : fresh)
-    {
-        m_addr[number] = a.first;
-        m_addr_len[number] = a.second;
-    }
-    for (const auto& n : m_nodes.nodes)
-        if (fresh.contains(n.number))
-            dial(n);
     LOG_INFO(("stream " + std::string(m_run.m_owner.get_name()) + ": the nodes file was read again: " +
               std::to_string(added) + " node(s) added, voters " + [&] {
                   std::string v;
@@ -704,9 +376,7 @@ void stream_cluster::reconcile()
     const auto caught_up = [&](raft::node_id id) {
         if (id == core.id())
             return true;
-        const auto it = m_out.find(static_cast<uint32_t>(id - 1));
-        const bool up = it != m_out.end() && it->second && it->second->state == link::phase::ready;
-        return up && core.match_index(id) > 0 && core.match_index(id) + 64 >= core.last_index();
+        return m_links.up(static_cast<uint32_t>(id - 1)) && core.match_index(id) > 0 && core.match_index(id) + 64 >= core.last_index();
     };
     const auto said = [&](const std::string& what, raft::proposal p) {
         if (p.status == raft::propose_status::ok)
@@ -796,13 +466,12 @@ void stream_cluster::propose(std::string record, std::function<void(bool)> done)
         return;
     }
     const raft::node_id leader = m_group.core().leader();
-    link* l = leader != raft::no_node ? to_node(static_cast<uint32_t>(leader - 1)) : nullptr;
-    if (!l)
-        return done(false);
     const uint64_t cookie = m_next_cookie++;
+    if (leader == raft::no_node ||
+        !m_links.send(static_cast<uint32_t>(leader - 1), 'P', node_frame::encode_cookie_bytes(cookie, record)))
+        return done(false);
     m_forwarded[cookie] = std::move(done);
     m_forwarded_until[cookie] = socketley::wall::now_ms_coarse() + 3000;
-    send(*l, 'P', node_frame::encode_cookie_bytes(cookie, record));
 }
 
 bool stream_cluster::is_leader() const
@@ -839,15 +508,14 @@ int32_t stream_cluster::controller_broker() const
 void stream_cluster::ask_controller_verb(std::string payload, std::function<void(bool, std::string_view)> done)
 {
     const raft::node_id leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
-    link* l = leader != raft::no_node ? to_node(static_cast<uint32_t>(leader - 1)) : nullptr;
     // A leader whose link is down is not asked: a learner keeps a gone leader as its leader (it never times out), and
     // the question would wait out its 30 s for nobody.
-    if (!l || l->state != link::phase::ready)
+    if (leader == raft::no_node || !m_links.up(static_cast<uint32_t>(leader - 1)))
         return done(false, "error: no node leads the cluster's controller now; ask again");
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
     m_asked_of[cookie] = leader;
-    send(*l, 'V', node_frame::encode_cookie_bytes(cookie, payload));
+    m_links.send(static_cast<uint32_t>(leader - 1), 'V', node_frame::encode_cookie_bytes(cookie, payload));
 }
 
 void stream_cluster::asked(uint64_t cookie, std::function<void(bool, std::string_view)> done)
@@ -859,42 +527,33 @@ void stream_cluster::asked(uint64_t cookie, std::function<void(bool, std::string
 void stream_cluster::ask_node_verb(uint32_t node, std::string payload, std::function<void(bool, std::string_view)> done)
 {
     // Asked over a link that is up, or not at all: one still dialling may never come up to answer.
-    link* l = to_node(node);
-    if (!l || l->state != link::phase::ready)
+    if (!m_links.up(node))
         return done(false, "error: no link up to node " + std::to_string(node));
     const uint64_t cookie = m_next_cookie++;
     asked(cookie, std::move(done));
-    send(*l, 'V', node_frame::encode_cookie_bytes(cookie, payload));
+    m_links.send(node, 'V', node_frame::encode_cookie_bytes(cookie, payload));
 }
 
 bool stream_cluster::send_to(uint32_t node, char tag, std::string_view body)
 {
-    link* l = to_node(node);
-    if (!l)
-        return false;
-    send(*l, tag, body);
-    return true;
+    return m_links.send(node, tag, body);
 }
 
 void stream_cluster::ask_controller(const kconn& from, std::string frame, std::function<void(bool, std::string_view)> done)
 {
     const raft::node_id leader = m_group.is_open() ? m_group.core().leader() : raft::no_node;
-    link* l = leader != raft::no_node ? to_node(static_cast<uint32_t>(leader - 1)) : nullptr;
-    if (!l)
-        return done(false, {});
     const uint64_t cookie = m_next_cookie++;
+    if (leader == raft::no_node ||
+        !m_links.send(static_cast<uint32_t>(leader - 1), 'K',
+                      node_frame::encode_kafka_ask(cookie, stream_run::with_groups(from.principal, from.groups),
+                                                   from.admin || from.idp_admin, node_frame::address_bytes(from.peer), frame)))
+        return done(false, {});
     asked(cookie, std::move(done));
-    send(*l, 'K', node_frame::encode_kafka_ask(cookie, stream_run::with_groups(from.principal, from.groups), from.admin || from.idp_admin,
-                                               node_frame::address_bytes(from.peer), frame));
 }
 
 uint64_t stream_cluster::links_up() const
 {
-    uint64_t n = 0;
-    for (const auto& [k, l] : m_out)
-        if (l && l->state == link::phase::ready)
-            ++n;
-    return n;
+    return m_links.links_up();
 }
 
 bool stream_cluster::promote(const nodes_config& file, std::string& why)
@@ -911,8 +570,7 @@ bool stream_cluster::promote(const nodes_config& file, std::string& why)
     // node is gone: gone is its link down, which a voter that still runs never lets be for long.
     if (const raft::node_id leader = m_group.core().leader(); leader != raft::no_node)
     {
-        const auto it = m_out.find(static_cast<uint32_t>(leader - 1));
-        if (it != m_out.end() && it->second && it->second->state == socketley::cluster::peer_link::phase::ready)
+        if (m_links.up(static_cast<uint32_t>(leader - 1)))
             return why = "node " + std::to_string(leader - 1) + " leads the controller; promote only when it is gone",
                    false;
     }
@@ -966,10 +624,7 @@ std::string stream_cluster::describe_nodes() const
         std::string link = "self";
         if (n.number != m_self->number)
         {
-            const auto it = m_out.find(n.number);
-            link = it != m_out.end() && it->second && it->second->state == socketley::cluster::peer_link::phase::ready
-                       ? "up"
-                       : "down";
+            link = m_links.up(n.number) ? "up" : "down";
         }
         const bool member = !m_group.is_open() || m_group.core().is_member(id);
         const std::string state = m_run.node_state(n.number);

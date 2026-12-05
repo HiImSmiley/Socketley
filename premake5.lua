@@ -5184,7 +5184,7 @@ project "fuzz_stream_cluster"
         "test/fuzz/fuzz_stream_cluster.cpp",
         "test/fuzz/fuzz_replay_main.cpp",
         "test/fuzz/fuzz_common.h",
-        "socketley/runtime/stream/stream_nodes.cpp",
+        "socketley/shared/cluster/nodes_file.cpp",
         "socketley/runtime/stream/stream_consumer_protocol.cpp",
         "socketley/runtime/stream/stream_txn.cpp",
         "socketley/runtime/stream/stream_share.cpp",

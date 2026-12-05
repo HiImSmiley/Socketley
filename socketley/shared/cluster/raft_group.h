@@ -32,6 +32,8 @@ public:
         std::function<void(const soft_state&)> on_soft;
         // The disk refused: the group stops, and nothing more is sent.
         std::function<void(const std::string& why)> on_fatal;
+        // Read rounds answered (read_index), each once the entries before it are applied.
+        std::function<void(const std::vector<read_state>&)> reads;
     };
 
     raft_group() = default;
@@ -51,6 +53,11 @@ public:
     proposal propose_add_learner(node_id id);
     proposal propose_remove(node_id id);
     bool transfer_leadership(node_id to);
+    // A read round for `request` (Raft's ReadIndex), its read_state to hooks.reads; false when no leader is known.
+    bool read_index(uint64_t request);
+    // The owner's snapshot through `index`, which it has applied, the log before it dropped; for an owner whose
+    // snapshot is a checkpoint of its own rather than snapshot_of's. False when the core refuses it.
+    bool compact(index_t index, std::string data);
     node& core() { return *m_node; }
     const node& core() const { return *m_node; }
     bool is_open() const { return static_cast<bool>(m_node); }

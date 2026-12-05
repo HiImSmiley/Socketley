@@ -10,37 +10,18 @@
 #include <string_view>
 #include <sys/socket.h>
 
+#include "../../shared/cluster/node_greeting.h"
 #include "../../shared/util/byte_codec.h"
 
 namespace socketley::stream::node_frame
 {
 
-// The greeting's parts: the speaking node's name, its nonce and the HMAC over both names, the nonce and the challenge.
-constexpr size_t nonce_size = 16, mac_size = 32;
-struct greeting
-{
-    std::string_view name, nonce, mac;
-};
-
-inline std::string encode_greeting(std::string_view name, std::string_view nonce, std::string_view mac)
-{
-    std::string out(name);
-    out += '\0';
-    out.append(nonce);
-    out.append(mac);
-    return out;
-}
-
-inline bool decode_greeting(std::string_view body, greeting& g)
-{
-    const size_t z = body.find('\0');
-    if (z == std::string_view::npos || z == 0 || body.size() != z + 1 + nonce_size + mac_size)
-        return false;
-    g.name = body.substr(0, z);
-    g.nonce = body.substr(z + 1, nonce_size);
-    g.mac = body.substr(z + 1 + nonce_size, mac_size);
-    return true;
-}
+// The greeting is the node links' (shared/cluster/node_greeting.h).
+using socketley::cluster::node_greeting::decode_greeting;
+using socketley::cluster::node_greeting::encode_greeting;
+using socketley::cluster::node_greeting::greeting;
+using socketley::cluster::node_greeting::mac_size;
+using socketley::cluster::node_greeting::nonce_size;
 
 // 'P' a record for the controller's leader, 'V' a stream command, 'v' and 'k' an answer: a cookie and one field.
 constexpr size_t record_cap = 16u << 20, payload_cap = 256u << 20, principal_cap = 64u << 10;

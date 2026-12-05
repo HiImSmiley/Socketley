@@ -1,10 +1,10 @@
-#include "stream_nodes.h"
+#include "nodes_file.h"
 
 #include <charconv>
 
-#include "../../shared/persist/read_file.h"
+#include "../persist/read_file.h"
 
-namespace socketley::stream
+namespace socketley::cluster
 {
 
 namespace
@@ -160,4 +160,4 @@ bool load_nodes(const std::string& path, nodes_config& out, std::string& why)
     return true;
 }
 
-}   // namespace socketley::stream
+}   // namespace socketley::cluster

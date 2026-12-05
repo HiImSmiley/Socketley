@@ -4,15 +4,8 @@
 // cluster's metadata records — topics with their replicas, partition leaders, epochs and in-sync sets — so every node
 // applies the same metadata in the same order (8.5).
 //
-// The node link: TLS when the nodes file gives the node a ca= (this node's --cert and --key presented), otherwise
-// cleartext, which only an address that is not public may use (loopback, a private network, a mesh address). Every link
-// opens with the called node's challenge and the caller's greeting signed with the file's key: HMAC-SHA256 over the
-// speaking and the spoken-to node's names, a fresh nonce and that challenge, so a node that does not hold the key is
-// nobody, the key never crosses, and a greeting read off one link opens no other.
-//
-// Frames, each a tag and its body inside the daemon's IPC framing:
-//   'C' nonce(16)                      the called node's challenge, the first and only frame it sends on a link
-//   'H' name '\0' nonce(16) mac(32)    the greeting, the caller's first frame, after the challenge
+// The node links are shared/cluster/node_links.h's, signed for the domain "socketley-stream-node". Frames after the
+// greeting, each a tag and its body:
 //   'R' <raft wire message>            Raft between the controller's members
 //   'P' u64 cookie, record             a record for the controller, sent to its leader by a node that is not
 //   'p' u64 cookie, u8 ok              its answer, once the record is committed (or it is refused)
@@ -29,13 +22,9 @@
 #include <string_view>
 #include <vector>
 
-#include <netinet/in.h>
-
 #include "stream_nodes.h"
-#include "../../shared/cluster/peer_link.h"
+#include "../../shared/cluster/node_links.h"
 #include "../../shared/cluster/raft_group.h"
-#include "../../shared/crypto/tls_context.h"
-#include "../../shared/loop/event_loop_definitions.h"
 
 class event_loop;
 
@@ -45,11 +34,11 @@ namespace socketley::stream
 class stream_run;
 struct kconn;
 
-class stream_cluster : public socketley::cluster::link_owner, public io_handler
+class stream_cluster
 {
 public:
     stream_cluster(stream_run& run, event_loop& loop, const nodes_config& nodes);
-    ~stream_cluster() override;
+    ~stream_cluster();
 
     // The node port bound, the links dialled, the controller's group opened from `dir`; false with `why`.
     bool start(const std::string& dir, std::string& why);
@@ -87,15 +76,6 @@ public:
     // Told when this node becomes or stops being the controller's leader.
     std::function<void(bool leader)> on_leadership;
 
-    // link_owner
-    event_loop& link_loop() override { return m_loop; }
-    bool link_tls() const override { return m_tls; }
-    tls_context* link_server_tls() override { return &m_server_tls; }
-    tls_context* link_client_tls() override { return &m_client_tls; }
-    bool on_link_frame(socketley::cluster::peer_link& l, std::string_view payload) override;
-    void on_link_dead(socketley::cluster::peer_link* l) override;
-    void on_cqe(struct io_uring_cqe* cqe) override;
-
     uint64_t links_up() const;
     uint64_t raft_term() const;
     // `nodes promote`: this node, a learner of the controller, made its only voter while the voter is gone (two
@@ -130,18 +110,9 @@ public:
     std::string membership_line() const;
 
 private:
-    using link = socketley::cluster::peer_link;
     static raft::node_id raft_id(uint32_t number) { return static_cast<raft::node_id>(number) + 1; }
 
-    void dial(const cluster_node& n);
-    void arm_accept();
-    void send(link& l, char tag, std::string_view body);
-    link* to_node(uint32_t number);
-    std::string greeting(const std::string& to, std::string_view challenge) const;
-    // The challenge each inbound link was sent, and what an outbound one is to send once it has greeted.
-    std::map<const link*, std::string> m_challenge;
-    std::map<const link*, std::string> m_held;
-    bool check_greeting(link& l, std::string_view body);
+    bool on_link_frame(uint32_t from, char tag, std::string_view body);
     void on_raft_send(const raft::message& m);
     void applied(const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed);
     static std::string encode_snapshot(const std::vector<std::string>& records);
@@ -151,22 +122,8 @@ private:
     event_loop& m_loop;
     nodes_config m_nodes;
     const cluster_node* m_self{nullptr};
-    bool m_tls{false};
-    tls_context m_server_tls, m_client_tls;
-    int m_listen_fd{-1};
-    io_request m_accept_req{};
-    sockaddr_storage m_accept_addr{};
-    socklen_t m_accept_len{0};
-    bool m_accept_armed{false};
+    socketley::cluster::node_links m_links;
     bool m_stopped{false};
-    uint32_t m_owner_token{0};
-    // Each other node's address, resolved at start; its outbound link, and the inbound ones, by who they are.
-    std::map<uint32_t, sockaddr_storage> m_addr;
-    std::map<uint32_t, socklen_t> m_addr_len;
-    std::map<uint32_t, std::unique_ptr<link>> m_out;
-    std::vector<std::unique_ptr<link>> m_in;
-    std::vector<std::unique_ptr<link>> m_retired;
-    std::map<uint32_t, std::chrono::steady_clock::time_point> m_dial_after;
 
     raft::raft_group m_group;
     std::string m_dir;

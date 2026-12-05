@@ -147,6 +147,24 @@ bool raft_group::transfer_leadership(node_id to)
     return ok;
 }
 
+bool raft_group::read_index(uint64_t request)
+{
+    if (!m_node || m_stopped)
+        return false;
+    const bool ok = m_node->read_index(request);
+    pump();
+    return ok;
+}
+
+bool raft_group::compact(index_t index, std::string data)
+{
+    if (!m_node || m_stopped || !m_node->compact(index, std::move(data)))
+        return false;
+    m_snap_index = index;
+    pump();
+    return true;
+}
+
 void raft_group::pump()
 {
     // One ready at a time, as the WAL takes one: what comes while one is written waits for its end.
@@ -219,6 +237,8 @@ void raft_group::after_persist(bool ok)
         m_applied = r.committed.back().index;
     if ((r.restore || !r.committed.empty()) && m_hooks.apply)
         m_hooks.apply(r.restore, r.committed);
+    if (!r.reads.empty() && m_hooks.reads)
+        m_hooks.reads(r.reads);
     if (m_hooks.snapshot_of && m_applied >= m_snap_index + compact_every)
         if (m_node->compact(m_applied, m_hooks.snapshot_of()))
             m_snap_index = m_applied;
