@@ -157,6 +157,12 @@ const std::map<std::string, std::string>& default_gucs()
         {"application_name", ""},
         {"block_size", "8192"},
         {"bytea_output", "hex"},
+        // What replication clients ask before they stream (pg_recvlogical, a subscriber): a logical walsender's.
+        {"data_directory_mode", "0700"},
+        {"wal_level", "logical"},
+        {"max_replication_slots", "10"},
+        {"max_wal_senders", "10"},
+        {"wal_segment_size", "16MB"},
         {"client_encoding", "UTF8"},
         {"datestyle", "ISO, MDY"},
         {"default_toast_compression", "lz4"},   // what rows past 2 KiB are packed with; Postgres' default is pglz
@@ -197,7 +203,8 @@ bool read_only_guc(std::string_view n)
 {
     return n == "server_version" || n == "server_version_num" || n == "server_encoding" || n == "integer_datetimes" ||
            n == "max_identifier_length" || n == "max_prepared_transactions" || n == "is_superuser" ||
-           n == "max_index_keys" || n == "max_function_args" || n == "block_size";
+           n == "max_index_keys" || n == "max_function_args" || n == "block_size" || n == "data_directory_mode" ||
+           n == "wal_level" || n == "max_replication_slots" || n == "max_wal_senders" || n == "wal_segment_size";
 }
 
 std::string lower(std::string_view s)
