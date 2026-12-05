@@ -752,6 +752,10 @@ TEST_CASE("statement_timeout ends numeric math inside its call, not after the ba
     CHECK(f.run("SELECT sum(power(round(g, 1000), 1.5) + exp(round(g / 100.0, 1000)) + ln(round(g, 1000))) "
                 "FROM generate_series(1, 256) g") == "ERROR 57014");
     CHECK(std::chrono::steady_clock::now() - t0 < std::chrono::seconds(3));
+    // factorial(20000) costs ~0.6 s a call, so it looks at the deadline inside its own loop.
+    const auto t1 = std::chrono::steady_clock::now();
+    CHECK(f.run("SELECT sum(length(factorial(20000 + g)::text)) FROM generate_series(1, 20) g") == "ERROR 57014");
+    CHECK(std::chrono::steady_clock::now() - t1 < std::chrono::seconds(3));
     // And with no timeout the same math answers.
     f.timeout_us = 0;
     CHECK(f.run("SELECT power(round(2, 20), 0.5)") == "1.41421356237309504880");

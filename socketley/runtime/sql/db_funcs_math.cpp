@@ -178,8 +178,17 @@ ROW_FN(factorial_fn)
     if (v > 32177)
         return out_of_range(e, "value overflows numeric format");
     numeric r = numeric::from_int(v <= 1 ? 1 : v);
+    // Each product grows: the deadline is looked at every 64 of them, inside the call.
+    const numeric::watch w(cx.deadline_us, cx.now_us);
     for (--v; v > 1; --v)
+    {
+        if ((v & 63) == 0 && numeric::past_deadline())
+        {
+            e = err("57014", "canceling statement due to statement timeout");
+            return false;
+        }
         r = numeric::mul(r, numeric::from_int(v));
+    }
     o.num = cx.out->own(std::move(r));
     return true;
 }

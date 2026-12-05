@@ -135,6 +135,11 @@ private:
     static bool exp_at(const numeric& x, int32_t scale, numeric& out);
     static numeric ln_at(const numeric& x, int32_t scale);
     static int estimate_ln_dweight(const numeric& x);
+public:
+    // Whether the innermost watch's deadline is past, for math outside this class that loops (factorial).
+    static bool past_deadline();
+
+private:
     // Throws `stopped` once the innermost watch's deadline is past; the public math above answers it with 57014.
     struct stopped {};
     static void poll();

@@ -39,6 +39,11 @@ numeric::watch::watch(uint64_t deadline_us, const std::function<uint64_t()>* now
 
 numeric::watch::~watch() { watching = m_outer; }
 
+bool numeric::past_deadline()
+{
+    return watching && watching->m_at && watching->m_now && (*watching->m_now)() >= watching->m_at;
+}
+
 void numeric::poll()
 {
     if (watching && watching->m_at && watching->m_now && (*watching->m_now)() >= watching->m_at)
