@@ -156,6 +156,7 @@ struct printer
             case kind::coalesce:
             case kind::greatest:
             case kind::least:
+            case kind::grouping:
             case kind::nullif:
             case kind::aggregate:
             case kind::window:
@@ -216,6 +217,7 @@ struct printer
         case kind::nullif:
         case kind::greatest:
         case kind::least:
+        case kind::grouping:
         case kind::array:
         case kind::row:
         case kind::aggregate:
@@ -319,6 +321,7 @@ struct printer
         case kind::coalesce: return "COALESCE(" + list(static_cast<const bound::list&>(n).args) + ")";
         case kind::greatest: return "GREATEST(" + list(static_cast<const bound::list&>(n).args) + ")";
         case kind::least: return "LEAST(" + list(static_cast<const bound::list&>(n).args) + ")";
+        case kind::grouping: return "GROUPING(" + list(static_cast<const bound::list&>(n).args) + ")";
         case kind::nullif: return "NULLIF(" + list(static_cast<const bound::list&>(n).args) + ")";
         case kind::array: return "ARRAY[" + list(static_cast<const bound::list&>(n).args) + "]";
         case kind::case_:

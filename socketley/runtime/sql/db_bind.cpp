@@ -64,6 +64,7 @@ void walk(bound::expr& e, F&& f)
     case bound::kind::least:
     case bound::kind::array:
     case bound::kind::row:
+    case bound::kind::grouping:
         for (auto& a : static_cast<bound::list&>(e).args)
             walk(*a, f);
         break;
@@ -271,10 +272,14 @@ struct from_binder
                     --b.view_depth;
                     if (!bound)
                         return false;
+                    // A view's columns go by its own names: CREATE VIEW v (a, b) names them past its query's.
                     for (const target_entry& te : e.sub->targets)
                         if (!te.junk)
                         {
-                            e.names.push_back(te.name);
+                            const size_t k = e.names.size();
+                            e.names.push_back(r->k == relation_desc::kind::view && k < r->columns.size()
+                                                  ? r->columns[k].name
+                                                  : te.name);
                             e.types.push_back(te.e->type);
                         }
                 }
@@ -320,7 +325,10 @@ struct from_binder
             {
                 inner.names = sc.names;
                 inner.ctes = sc.ctes;
-                if (!b.select(*s.sub, &sc, e.sub))
+                const bool was = std::exchange(sc.in_from, true);
+                const bool bound = b.select(*s.sub, &sc, e.sub);
+                sc.in_from = was;
+                if (!bound)
                     return false;
             }
             else if (!b.select(*s.sub, sc.outer, e.sub, &sc))
@@ -1602,16 +1610,49 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
         }
         if (s.where && (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc)))
             return false;
-        // GROUP BY: an output name or ordinal, else an expression; ROLLUP, CUBE and GROUPING SETS as sets.
+        // GROUP BY: an output name or ordinal, else an expression; ROLLUP, CUBE and GROUPING SETS as sets, the
+        // items' sets multiplied as Postgres' expand_grouping_sets does.
+        std::vector<std::vector<uint16_t>> sets(1);
+        bool any_sets = false;
         for (const ast::grouping& g : s.group_by)
         {
-            if (g.t != ast::grouping::type::expr)
-                return fail("0A000", "ROLLUP, CUBE and GROUPING SETS are not supported yet", s.loc);
-            uint16_t at = 0;
-            if (!group_or_order_item(*g.e, *q, sc, place::group_by, at))
+            std::vector<std::vector<uint16_t>> mine;
+            if (!grouping_sets_of(g, *q, sc, mine))
                 return false;
-            if (std::find(q->group_by.begin(), q->group_by.end(), at) == q->group_by.end())
-                q->group_by.push_back(at);
+            any_sets = any_sets || g.t != ast::grouping::type::expr;
+            if (sets.size() * mine.size() > 4096)
+                return fail("54001", "too many grouping sets present (maximum 4096)", s.loc);
+            std::vector<std::vector<uint16_t>> product;
+            for (const auto& a : sets)
+                for (const auto& b : mine)
+                {
+                    product.push_back(a);
+                    product.back().insert(product.back().end(), b.begin(), b.end());
+                }
+            sets = std::move(product);
+        }
+        for (const auto& set : sets)
+            for (const uint16_t at : set)
+                if (std::find(q->group_by.begin(), q->group_by.end(), at) == q->group_by.end())
+                    q->group_by.push_back(at);
+        if (any_sets)
+        {
+            for (auto& set : sets)
+            {
+                std::sort(set.begin(), set.end());
+                set.erase(std::unique(set.begin(), set.end()), set.end());
+            }
+            // GROUP BY DISTINCT drops a set that came before, as Postgres does after its expansion.
+            if (s.group_distinct)
+            {
+                std::vector<std::vector<uint16_t>> once;
+                for (auto& set : sets)
+                    if (std::find(once.begin(), once.end(), set) == once.end())
+                        once.push_back(std::move(set));
+                sets = std::move(once);
+            }
+            q->grouping_sets = std::move(sets);
+            q->has_aggregates = true;
         }
         if (s.having && (!expr(*s.having, sc, place::having, q->having) || !boolean(q->having, "HAVING", s.having->loc)))
             return false;
@@ -1792,10 +1833,24 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                             q->aggregates[0]->loc);
     // A query with aggregates or GROUP BY: every column outside an aggregate is grouped, or its table's primary key
     // is (Postgres' functional dependency).
-    if (q->has_aggregates || !q->group_by.empty() || q->having)
+    if (q->has_aggregates || !q->group_by.empty() || q->having || !q->grouping_sets.empty())
     {
         std::set<std::pair<uint16_t, uint16_t>> grouped_cols, dependent;
         std::set<uint16_t> grouped_by_pk;
+        // A key decides other columns only where every grouping set holds it.
+        const auto in_every_set = [&](uint16_t g) {
+            return std::all_of(q->grouping_sets.begin(), q->grouping_sets.end(), [&](const std::vector<uint16_t>& set) {
+                return std::find(set.begin(), set.end(), g) != set.end();
+            });
+        };
+        std::set<std::pair<uint16_t, uint16_t>> common_cols;
+        for (const uint16_t g : q->group_by)
+            if (q->targets[g].e->k == bound::kind::column && in_every_set(g))
+            {
+                const auto& c = static_cast<const bound::column&>(*q->targets[g].e);
+                if (c.levels_up == 0)
+                    common_cols.insert({c.rte, c.attno});
+            }
         for (const uint16_t g : q->group_by)
             if (q->targets[g].e->k == bound::kind::column)
             {
@@ -1809,13 +1864,14 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                 {
                     bool all = true;
                     for (const int16_t a : pk->columns)
-                        all &= a > 0 && grouped_cols.count({i, static_cast<uint16_t>(a)}) > 0;
+                        all &= a > 0 && common_cols.count({i, static_cast<uint16_t>(a)}) > 0;
                     if (all)
                         grouped_by_pk.insert(i);
                 }
         const auto check = [&](bound::expr& e, ast::loc_t loc) {
             bool ok = true;
             std::string bad;
+            ast::loc_t grouping_arg = 0;
             // A grouped expression stands for itself; below it nothing more is looked at.
             std::function<void(const bound::expr&)> visit = [&](const bound::expr& x) {
                 if (!ok)
@@ -1825,6 +1881,20 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                         return;
                 if (x.k == bound::kind::aggregate || x.k == bound::kind::window || x.k == bound::kind::sublink)
                     return;
+                if (x.k == bound::kind::grouping)
+                {
+                    // One of an outer level is checked there.
+                    if (static_cast<const bound::list&>(x).levels_up)
+                        return;
+                    for (const auto& a : static_cast<const bound::list&>(x).args)
+                        if (std::none_of(q->group_by.begin(), q->group_by.end(),
+                                         [&](uint16_t g) { return same(*a, *q->targets[g].e); }))
+                        {
+                            ok = false;
+                            grouping_arg = a->loc;
+                        }
+                    return;
+                }
                 if (x.k == bound::kind::column)
                 {
                     const auto& c = static_cast<const bound::column&>(x);
@@ -1842,7 +1912,10 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                 detail::each_child(x, visit);
             };
             visit(e);
-            if (!ok)
+            if (!ok && bad.empty())
+                fail("42803", "arguments to GROUPING must be grouping expressions of the associated query level",
+                     grouping_arg);
+            else if (!ok)
                 fail("42803", "column \"" + bad + "\" must appear in the GROUP BY clause or be used in an aggregate function",
                      loc);
             return ok;
@@ -1852,20 +1925,26 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                 return false;
         if (q->having && !check(*q->having, q->having->loc))
             return false;
-        // A column its table's grouped key decides is grouped too, which keeps the groups and carries it to the output.
-        if (q->grouping_sets.empty())
-            for (const auto& [rte, attno] : dependent)
-            {
-                if (!attno || attno > q->rtable[rte].types.size())
-                    continue;
-                auto c = std::make_unique<bound::column>();
-                c->rte = rte;
-                c->attno = attno;
-                c->type = q->rtable[rte].types[attno - 1];
-                const uint16_t at = target_of(*q, std::move(c), q->rtable[rte].names[attno - 1]);
-                if (std::find(q->group_by.begin(), q->group_by.end(), at) == q->group_by.end())
-                    q->group_by.push_back(at);
-            }
+        for (const auto& [id, twin] : q->outer_owned)
+            if (!check(*twin, twin->loc))
+                return false;
+        // A column its table's grouped key decides is grouped too, which keeps the groups and carries it to the output;
+        // the key is in every grouping set, so the column joins each.
+        for (const auto& [rte, attno] : dependent)
+        {
+            if (!attno || attno > q->rtable[rte].types.size())
+                continue;
+            auto c = std::make_unique<bound::column>();
+            c->rte = rte;
+            c->attno = attno;
+            c->type = q->rtable[rte].types[attno - 1];
+            const uint16_t at = target_of(*q, std::move(c), q->rtable[rte].names[attno - 1]);
+            if (std::find(q->group_by.begin(), q->group_by.end(), at) == q->group_by.end())
+                q->group_by.push_back(at);
+            for (auto& set : q->grouping_sets)
+                if (std::find(set.begin(), set.end(), at) == set.end())
+                    set.push_back(at);
+        }
     }
     if (m_err.sqlstate.empty() && !outer)
         q->param_types = m_params;
@@ -1927,6 +2006,77 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
     if (b->type.oid == types::unknown && !coerce(b, {types::text, -1}, cast_context::implicit, e.loc))
         return false;
     out = target_of(q, std::move(b), column_name(e));
+    return true;
+}
+
+bool binder::grouping_sets_of(const ast::grouping& g, query& q, scope& sc, std::vector<std::vector<uint16_t>>& out)
+{
+    using gt = ast::grouping::type;
+    // An item's columns: (a, b) written without ROW stands for its parts, as Postgres flattens it.
+    const auto leaves = [&](const auto& self, const ast::expr& e, std::vector<uint16_t>& set) -> bool {
+        if (e.kind == ast::expr_kind::row && !static_cast<const ast::list_expr&>(e).explicit_row)
+        {
+            for (const auto& x : static_cast<const ast::list_expr&>(e).items)
+                if (!self(self, *x, set))
+                    return false;
+            return true;
+        }
+        uint16_t at = 0;
+        if (!group_or_order_item(e, q, sc, place::group_by, at))
+            return false;
+        set.push_back(at);
+        return true;
+    };
+    out.clear();
+    switch (g.t)
+    {
+    case gt::expr:
+        out.emplace_back();
+        return leaves(leaves, *g.e, out.back());
+    case gt::empty:
+        out.emplace_back();
+        return true;
+    case gt::rollup:
+    case gt::cube:
+    {
+        std::vector<std::vector<uint16_t>> parts(g.items.size());
+        for (size_t i = 0; i < g.items.size(); ++i)
+            if (!leaves(leaves, *g.items[i].e, parts[i]))
+                return false;
+        const size_t n = parts.size();
+        if (g.t == gt::cube && n > 12)
+            return fail("54001", "too many grouping sets present (maximum 4096)", 0);
+        if (g.t == gt::rollup)
+            for (size_t k = n + 1; k-- > 0;)
+            {
+                out.emplace_back();
+                for (size_t i = 0; i < k; ++i)
+                    out.back().insert(out.back().end(), parts[i].begin(), parts[i].end());
+            }
+        else
+            // CUBE(a, b, c) runs from (a, b, c) down to (), the first item the highest bit, as Postgres lists them.
+            for (size_t m = (size_t{1} << n); m-- > 0;)
+            {
+                out.emplace_back();
+                for (size_t i = 0; i < n; ++i)
+                    if (m & (size_t{1} << (n - 1 - i)))
+                        out.back().insert(out.back().end(), parts[i].begin(), parts[i].end());
+            }
+        return true;
+    }
+    case gt::sets:
+        for (const ast::grouping& x : g.items)
+        {
+            std::vector<std::vector<uint16_t>> mine;
+            if (!grouping_sets_of(x, q, sc, mine))
+                return false;
+            if (out.size() + mine.size() > 4096)
+                return fail("54001", "too many grouping sets present (maximum 4096)", 0);
+            for (auto& m : mine)
+                out.push_back(std::move(m));
+        }
+        return true;
+    }
     return true;
 }
 

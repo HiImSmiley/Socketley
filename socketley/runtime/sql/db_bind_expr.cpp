@@ -2,9 +2,11 @@
 // Postgres' rules, casts, CASE and its kin, IN, BETWEEN, LIKE, quantified comparisons, sublinks, aggregates, windows.
 #include <algorithm>
 #include <cstring>
+#include <functional>
 
 #include "db_bind_internal.h"
 #include "db_pgcatalog.h"
+#include "db_plan_internal.h"
 #include "db_trigger.h"
 #include "db_txn.h"
 
@@ -1213,11 +1215,12 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up, bool aggregates
         break;
     }
     case K::and_: case K::or_: case K::not_: case K::coalesce: case K::nullif: case K::greatest: case K::least:
-    case K::array: case K::row:
+    case K::array: case K::row: case K::grouping:
     {
         const auto& f = static_cast<const bound::list&>(e);
         auto n = std::make_unique<bound::list>(e.k);
         n->names = f.names;
+        n->levels_up = f.levels_up, n->outer_id = f.outer_id;
         ok = all(f.args, n->args);
         out = std::move(n);
         break;
@@ -1284,6 +1287,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up, bool aggregates
         const auto& f = static_cast<const bound::aggregate&>(e);
         auto n = std::make_unique<bound::aggregate>();
         n->func = f.func, n->star = f.star, n->distinct = f.distinct, n->index = f.index;
+        n->levels_up = f.levels_up, n->outer_id = f.outer_id;
         n->order_nulls_first = f.order_nulls_first;
         ok = all(f.args, n->args);
         n->filter = c(f.filter);
@@ -1675,7 +1679,10 @@ bool binder::sublink(const ast::sublink_expr& s, scope& sc, place p, bound::expr
         return fail("0A000", std::string("cannot use subquery in ") + where, s.loc);
     auto l = make<bound::sublink>();
     l->loc = s.loc;
-    if (!select(*s.sub, &sc, l->sub))
+    const place was = std::exchange(sc.at, p);
+    const bool bound = select(*s.sub, &sc, l->sub);
+    sc.at = was;
+    if (!bound)
         return false;
     sc.q->has_sublinks = true;
     sc.q->sublinks.push_back(l->sub.get());
@@ -1878,9 +1885,85 @@ bool binder::named_args(const ast::func_call& f, std::vector<bound::expr_ptr>& a
                 "No function matches the given name and argument types. You might need to add explicit type casts.");
 }
 
+namespace
+{
+
+// The nearest level a call's arguments read columns of, which Postgres makes the level of the aggregate or GROUPING;
+// 0 when they read none.
+uint16_t call_level(const std::vector<bound::expr_ptr>& args)
+{
+    int lowest = -1;
+    const std::function<void(const bound::expr&)> find = [&](const bound::expr& x) {
+        if (x.k == bound::kind::column)
+        {
+            const int l = static_cast<const bound::column&>(x).levels_up;
+            lowest = lowest < 0 ? l : std::min(lowest, l);
+        }
+        detail::each_child(x, find);
+    };
+    for (const auto& a : args)
+        if (a)
+            find(*a);
+    return static_cast<uint16_t>(std::max(lowest, 0));
+}
+
+}   // namespace
+
+bool binder::outer_call(const ast::func_call& f, scope& sc, uint16_t level, bound::expr_ptr& twin, uint16_t& id)
+{
+    scope* up = &sc;
+    for (uint16_t i = 0; i < level && up; ++i)
+        up = up->outer;
+    if (!up || !up->q)
+        return fail("XX000", "the level of an outer aggregate is not in reach", f.loc);
+    const bool grouping = f.name.last() == "grouping";
+    if (up->in_from)
+        return fail("42803", std::string(grouping ? "grouping operations" : "aggregate functions") +
+                                 " are not allowed in FROM clause of their own query level", f.loc);
+    if (!func(f, *up, up->at, twin))
+        return false;
+    id = ++m_outer_ids;
+    up->q->outer_owned.emplace_back(id, std::move(twin));
+    return true;
+}
+
 bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& out)
 {
     const std::string name = f.name.last();
+    // GROUPING(a, b): the grouping set of the row, read off the aggregate above (db_plan.cpp).
+    if (f.name.parts.size() == 1 && name == "grouping")
+    {
+        if (p == place::where || p == place::join_on || p == place::group_by || p == place::function_args ||
+            p == place::values || p == place::set || p == place::limit || catalog_place(p))
+            return fail("42803", std::string("grouping operations are not allowed in ") + place_name(p), f.loc);
+        if (f.args.size() > 31)
+            return fail("54011", "GROUPING must have fewer than 32 arguments", f.loc);
+        if (m_in_aggregate)
+            return fail("42803", "aggregate function calls cannot be nested", f.loc);
+        auto l = make<bound::list>(bound::kind::grouping);
+        l->loc = f.loc;
+        for (const auto& a : f.args)
+        {
+            bound::expr_ptr b;
+            if (!expr(*a, sc, p, b))
+                return false;
+            l->args.push_back(std::move(b));
+        }
+        l->type = type_ref{types::int4, -1};
+        // GROUPING of an outer level's columns is that level's, read here as one of its columns.
+        if (const uint16_t level = call_level(l->args))
+        {
+            bound::expr_ptr twin;
+            if (!outer_call(f, sc, level, twin, l->outer_id))
+                return false;
+            l->levels_up = level;
+            out = std::move(l);
+            return true;
+        }
+        sc.q->has_aggregates = true;
+        out = std::move(l);
+        return true;
+    }
     // The expressions Postgres writes as functions but are their own nodes.
     if (f.name.parts.size() == 1 && (name == "coalesce" || name == "nullif" || name == "greatest" || name == "least"))
     {
@@ -2041,6 +2124,23 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     }
     if (r.func->agg)
     {
+        // An aggregate of an outer level's columns alone is that level's, read here as one of its columns.
+        if (const uint16_t level = call_level(args); level && !m_in_aggregate)
+        {
+            auto a = make<bound::aggregate>();
+            a->func = r.func;
+            a->args = std::move(args);
+            a->star = f.agg_star;
+            a->distinct = f.agg_distinct;
+            a->type = r.result;
+            a->loc = f.loc;
+            bound::expr_ptr twin;
+            if (!outer_call(f, sc, level, twin, a->outer_id))
+                return false;
+            a->levels_up = level;
+            out = std::move(a);
+            return true;
+        }
         if (p == place::where || p == place::join_on || p == place::group_by || p == place::function_args ||
             p == place::values || p == place::set || p == place::limit || catalog_place(p))
             return fail("42803", std::string("aggregate functions are not allowed in ") + place_name(p), f.loc);
@@ -2048,6 +2148,17 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             return fail("42803", "aggregate function calls cannot be nested", f.loc);
         if (srf_in_args)
             return fail("0A000", "aggregate function calls cannot contain set-returning function calls", f.loc);
+        // GROUPING is of the aggregate's level, as Postgres counts it.
+        const bound::expr* grouping_in = nullptr;
+        const std::function<void(const bound::expr&)> find = [&](const bound::expr& x) {
+            if (x.k == bound::kind::grouping && !grouping_in)
+                grouping_in = &x;
+            detail::each_child(x, find);
+        };
+        for (const auto& x : args)
+            find(*x);
+        if (grouping_in)
+            return fail("42803", "aggregate function calls cannot be nested", grouping_in->loc);
         auto a = make<bound::aggregate>();
         a->func = r.func;
         a->args = std::move(args);
@@ -2968,10 +3079,11 @@ bool same(const bound::expr& a, const bound::expr& b)
     case bound::kind::least:
     case bound::kind::array:
     case bound::kind::row:
+    case bound::kind::grouping:
     {
         const auto& x = static_cast<const bound::list&>(a);
         const auto& y = static_cast<const bound::list&>(b);
-        if (x.args.size() != y.args.size())
+        if (x.args.size() != y.args.size() || x.levels_up != y.levels_up || x.outer_id != y.outer_id)
             return false;
         for (size_t i = 0; i < x.args.size(); ++i)
             if (!same(*x.args[i], *y.args[i]))
@@ -3023,7 +3135,8 @@ bool same(const bound::expr& a, const bound::expr& b)
         const auto& x = static_cast<const bound::aggregate&>(a);
         const auto& y = static_cast<const bound::aggregate&>(b);
         if (x.func != y.func || x.star != y.star || x.distinct != y.distinct || x.args.size() != y.args.size() ||
-            x.order.size() != y.order.size() || !x.filter != !y.filter || (x.filter && !same(*x.filter, *y.filter)))
+            x.order.size() != y.order.size() || !x.filter != !y.filter || (x.filter && !same(*x.filter, *y.filter)) ||
+            x.levels_up != y.levels_up || x.outer_id != y.outer_id)
             return false;
         for (size_t i = 0; i < x.args.size(); ++i)
             if (!same(*x.args[i], *y.args[i]))

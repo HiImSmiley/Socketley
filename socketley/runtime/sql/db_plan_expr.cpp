@@ -586,6 +586,27 @@ bool compiler::expr(const bound::expr& e, reg& out)
         return m_sublink ? m_sublink(static_cast<const bound::sublink&>(e), *this, out)
                          : fail("XX000", "a sublink where the planner takes none", e.loc);
     case bound::kind::aggregate:
+    case bound::kind::grouping:
+    {
+        // One of an outer level: the column the sublink was handed of it.
+        const uint16_t up = e.k == bound::kind::aggregate ? static_cast<const bound::aggregate&>(e).levels_up
+                                                          : static_cast<const bound::list&>(e).levels_up;
+        const uint16_t id = e.k == bound::kind::aggregate ? static_cast<const bound::aggregate&>(e).outer_id
+                                                          : static_cast<const bound::list&>(e).outer_id;
+        const auto it = up ? m_l.outer.find({up, bound::outer_column, id}) : m_l.outer.end();
+        if (it == m_l.outer.end())
+            return fail(e.k == bound::kind::grouping ? "42803" : "XX000",
+                        e.k == bound::kind::grouping ? "GROUPING is allowed only where its query's groups are"
+                                                     : "an aggregate call the planner did not place below",
+                        e.loc);
+        instruction i;
+        i.op = opcode::outer;
+        i.a = new_reg(e.type);
+        i.b = it->second;
+        i.type = e.type;
+        out = emit(std::move(i));
+        return true;
+    }
     case bound::kind::window:
         return fail("XX000", "an aggregate or window call the planner did not place below", e.loc);
     case bound::kind::default_:
@@ -734,6 +755,7 @@ bool compiler::reads_nothing(const bound::expr& e)
     case bound::kind::sublink:
     case bound::kind::aggregate:
     case bound::kind::window:
+    case bound::kind::grouping:
     case bound::kind::default_:
         return false;
     case bound::kind::call:

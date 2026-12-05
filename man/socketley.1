@@ -36885,6 +36885,12 @@ JSON_ARRAYAGG) are a syntax error, and the jsonpath type with its functions
 (jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators is not
 there (42704, 42883); the jsonb operators and json_agg do the same work.
 .IP \(bu 2
+GROUP BY ROLLUP, CUBE and GROUPING SETS are always hashed: EXPLAIN shows
+HashAggregate or MixedAggregate where Postgres may sort (GroupAggregate), and
+without ORDER BY the rows come in another order.
+A subquery as an argument of GROUPING is refused with 42803, since no two
+subqueries count as the same grouping expression here.
+.IP \(bu 2
 CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql
 (pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO,
 SET SCHEMA); triggers run them, but a query cannot call one (0A000), and

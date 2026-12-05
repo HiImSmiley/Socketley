@@ -133,6 +133,16 @@ program outer_program(uint16_t i, type_ref t)
     return p;
 }
 
+void groupings_in(const bound::expr& e, std::vector<const bound::list*>& out)
+{
+    if (e.k == bound::kind::grouping)
+    {
+        out.push_back(static_cast<const bound::list*>(&e));
+        return;
+    }
+    each_child(e, [&](const bound::expr& x) { groupings_in(x, out); });
+}
+
 void windows_in(const bound::expr& e, std::vector<const bound::window*>& out)
 {
     if (e.k == bound::kind::window)
@@ -159,6 +169,15 @@ void outer_refs(const bound::expr& e, uint16_t depth, std::map<outer_key, type_r
     }
     if (e.k == bound::kind::sublink)
         outer_refs(*static_cast<const bound::sublink&>(e).sub, static_cast<uint16_t>(depth + 1), out);
+    // An outer level's aggregate or GROUPING is one of that level's columns; its arguments are that level's.
+    const auto outer_call = [&](uint16_t levels_up, uint16_t id) {
+        if (levels_up >= depth)
+            out.emplace(outer_key{static_cast<uint16_t>(levels_up - depth), bound::outer_column, id}, e.type);
+    };
+    if (e.k == bound::kind::aggregate && static_cast<const bound::aggregate&>(e).levels_up)
+        return outer_call(static_cast<const bound::aggregate&>(e).levels_up, static_cast<const bound::aggregate&>(e).outer_id);
+    if (e.k == bound::kind::grouping && static_cast<const bound::list&>(e).levels_up)
+        return outer_call(static_cast<const bound::list&>(e).levels_up, static_cast<const bound::list&>(e).outer_id);
     each_child(e, [&](const bound::expr& x) { outer_refs(x, depth, out); });
 }
 
@@ -175,6 +194,8 @@ void outer_refs(const query& q, uint16_t depth, std::map<outer_key, type_ref>& o
     }
     for (const auto& t : q.targets)
         one(t.e);
+    for (const auto& t : q.outer_owned)
+        one(t.second);
     for (const auto& t : q.returning)
         one(t.e);
     one(q.from.where);
@@ -344,6 +365,7 @@ bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<targ
     case bound::kind::greatest:
     case bound::kind::least:
     case bound::kind::array:
+    case bound::kind::grouping:
     {
         auto x = std::make_unique<bound::list>(e.k);
         if (!all(static_cast<const bound::list&>(e).args, x->args))
@@ -3019,7 +3041,62 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
                 line += (i ? ", " : "") + deparse(*q.targets[q.group_by[i]].e, q);
             a->details.push_back(std::move(line));
         }
-        a->grouping_sets = q.grouping_sets;
+        // Grouping sets: each row joins a group of every set, the keys a set leaves out NULL; the set's number and
+        // each GROUPING() of it follow the keys as further keys (the number keeps a set written twice apart).
+        std::vector<const bound::list*> groupings;
+        for (const target_entry& t : q.targets)
+            groupings_in(*t.e, groupings);
+        if (q.having)
+            groupings_in(*q.having, groupings);
+        for (const auto& [id, twin] : q.outer_owned)
+            if (twin->k == bound::kind::grouping)
+                groupings.push_back(static_cast<const bound::list*>(twin.get()));
+        if (!q.grouping_sets.empty() || !groupings.empty())
+        {
+            std::vector<std::vector<uint16_t>> sets = q.grouping_sets;
+            if (sets.empty())
+                sets.push_back(q.group_by);
+            const auto key_of = [&](uint16_t target) {
+                return static_cast<uint16_t>(std::find(q.group_by.begin(), q.group_by.end(), target) - q.group_by.begin());
+            };
+            a->set_keys.resize(sets.size());
+            for (size_t s = 0; s < sets.size(); ++s)
+            {
+                std::vector<uint16_t> keys;
+                for (const uint16_t t : sets[s])
+                    keys.push_back(key_of(t));
+                a->grouping_sets.push_back(std::move(keys));
+                a->set_keys[s].push_back(static_cast<int32_t>(s));
+                for (const bound::list* g : groupings)
+                {
+                    int32_t bits = 0;
+                    for (const auto& x : g->args)
+                    {
+                        bits <<= 1;
+                        if (std::none_of(sets[s].begin(), sets[s].end(),
+                                         [&](uint16_t t) { return same(*x, *q.targets[t].e); }))
+                            bits |= 1;
+                    }
+                    a->set_keys[s].push_back(bits);
+                }
+            }
+            for (size_t k = 0; k <= groupings.size(); ++k)
+            {
+                a->out.push_back(type_ref{types::int4, -1});
+                if (k)
+                    above.computed.emplace_back(groupings[k - 1], static_cast<uint16_t>(col));
+                ++col;
+            }
+            if (!q.grouping_sets.empty())
+                for (size_t s = 0; s < sets.size(); ++s)
+                {
+                    // Postgres' hashed form: a Hash Key a set, the empty set a Group Key of its own.
+                    std::string line = sets[s].empty() ? "Group Key: ()" : "Hash Key: ";
+                    for (size_t i = 0; i < sets[s].size(); ++i)
+                        line += (i ? ", " : "") + deparse(*q.targets[sets[s][i]].e, q);
+                    a->details.push_back(std::move(line));
+                }
+        }
         std::vector<bound::expr_ptr> copies;
         std::vector<const bound::aggregate*> read;
         if (!aggregates_read(q, l, copies, read))
@@ -3062,11 +3139,16 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             a->aggs.push_back(std::move(c));
             above.computed.emplace_back(ag, col++);
         }
-        a->rows = q.group_by.empty() ? 1 : std::max(1.0, cur.rows / 10);
+        a->rows = q.group_by.empty() ? 1 : std::max(1.0, cur.rows / 10) * std::max<size_t>(1, a->grouping_sets.size());
         a->width = width_of(a->out);
         a->children.push_back(std::move(cur.n));
         cur.rows = a->rows;
         cur.n = std::move(a);
+        // What a sublink reads of this level's aggregates and GROUPINGs: their columns, under their outer_id.
+        for (const auto& [id, twin] : q.outer_owned)
+            for (const auto& [x, c] : above.computed)
+                if (x == twin.get())
+                    above.cols[{bound::outer_column, id}] = c;
         l = std::move(above);
         if (q.having)
         {
@@ -3197,7 +3279,11 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
     for (const target_entry& t : q.targets)
     {
         program p;
-        if (!compile(*t.e, l, p))
+        // A group key is read by its own target: GROUP BY a, ROLLUP (b) of two targets of one column NULLs only b's.
+        const auto key = std::find_if(l.computed.begin(), l.computed.end(), [&](const auto& c) { return c.first == t.e.get(); });
+        if (key != l.computed.end())
+            p = column_program(key->second, t.e->type);
+        else if (!compile(*t.e, l, p))
             return false;
         pr->out.push_back(p.type);
         pr->exprs.push_back(std::move(p));
@@ -4416,7 +4502,15 @@ std::string name_of(const node& n)
     }
     case node_kind::merge_join: return "Merge Join";
     case node_kind::hash_agg:
-        return static_cast<const aggregate_node&>(n).keys.empty() ? "Aggregate" : "HashAggregate";
+    {
+        const auto& a = static_cast<const aggregate_node&>(n);
+        if (a.keys.empty())
+            return "Aggregate";
+        // A set without keys is one group whether rows come or not, which Postgres' MixedAggregate names.
+        return std::any_of(a.grouping_sets.begin(), a.grouping_sets.end(), [](const auto& s) { return s.empty(); })
+                   ? "MixedAggregate"
+                   : "HashAggregate";
+    }
     case node_kind::sort_agg: return "GroupAggregate";
     case node_kind::sort:
     case node_kind::top_n: return "Sort";
@@ -4658,9 +4752,12 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         join = sp + 5 == type.size() ? "Inner" : type.substr(sp + 1, type.size() - sp - 6);
         type = type.substr(0, sp) + " Join";
     }
-    else if (type == "Aggregate" || type == "HashAggregate" || type == "GroupAggregate")
+    else if (type == "Aggregate" || type == "HashAggregate" || type == "GroupAggregate" || type == "MixedAggregate")
     {
-        strategy = type == "Aggregate" ? "Plain" : type == "HashAggregate" ? "Hashed" : "Sorted";
+        strategy = type == "Aggregate"        ? "Plain"
+                   : type == "HashAggregate"  ? "Hashed"
+                   : type == "MixedAggregate" ? "Mixed"
+                                              : "Sorted";
         type = "Aggregate";
     }
     else if (type == "HashSetOp")

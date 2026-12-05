@@ -37,6 +37,9 @@ struct scope
     std::vector<visible> names;
     const std::vector<cte_entry>* ctes{nullptr};   // this level's WITH, searched outward with the scopes
     const scope* cte_up{nullptr};   // where a WITH name is looked for next when that is not `outer` (FROM, UNION)
+    // Where the sublink being bound inside this level stands, the place an outer aggregate of it takes here.
+    place at{place::target};
+    bool in_from{false};   // the sub-select being bound is a LATERAL item of this level's FROM
 };
 
 class binder
@@ -70,6 +73,10 @@ public:
     bool check_rights(const query& q);
     bool check_rights(const query& q, const principal& p);
     bool group_or_order_item(const ast::expr& e, query& q, scope& sc, place p, uint16_t& out, bool sql99 = false);
+    // The grouping sets one GROUP BY item stands for, each a list of targets.
+    // `f` bound again `level` levels out, where it is computed: the twin kept by that level's query, its id.
+    bool outer_call(const ast::func_call& f, scope& sc, uint16_t level, bound::expr_ptr& twin, uint16_t& id);
+    bool grouping_sets_of(const ast::grouping& g, query& q, scope& sc, std::vector<std::vector<uint16_t>>& out);
     bool returning(const ast::returning_list& rl, query& q, scope& sc);
 
     // ── expressions (db_bind_expr.cpp) ───────────────────────────────────────
@@ -190,6 +197,7 @@ public:
         return false;
     }   // the CYCLE mark's type, as the rewritten query casts its values
     bool m_in_aggregate{false};
+    uint16_t m_outer_ids{0};   // the outer_id the next outer level's aggregate gets
     bool m_set_leaf{false};   // the next select() is a UNION's side: its unknown literals stay unknown for the UNION
     uint32_t m_volatile_calls{0};            // volatile functions bound so far
     uint32_t m_srfs{0};                      // set-returning calls bound so far, to find one in arguments

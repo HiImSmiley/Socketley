@@ -95,7 +95,8 @@ void each_child(const bound::expr& e, F&& f)
     case bound::kind::greatest:
     case bound::kind::least:
     case bound::kind::array:
-    case bound::kind::row: all(static_cast<const bound::list&>(e).args); break;
+    case bound::kind::row:
+    case bound::kind::grouping: all(static_cast<const bound::list&>(e).args); break;
     case bound::kind::case_:
     {
         const auto& c = static_cast<const bound::case_&>(e);

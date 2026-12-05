@@ -328,7 +328,10 @@ struct aggregate_node final : node
 {
     std::vector<program> keys;
     std::vector<agg_call> aggs;
-    std::vector<std::vector<uint16_t>> grouping_sets;   // empty: the keys are one set
+    // Grouping sets, each the keys it holds; a row joins a group of each, its other keys NULL and set_keys[set]'s
+    // numbers appended as further keys.  Empty: the keys are one set.
+    std::vector<std::vector<uint16_t>> grouping_sets;
+    std::vector<std::vector<int32_t>> set_keys;
     explicit aggregate_node(node_kind k) : node(k) {}    // hash_agg or sort_agg (input sorted on the keys)
 };
 

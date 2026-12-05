@@ -47,6 +47,7 @@ enum class kind : uint8_t
     aggregate,    // an aggregate call of this query level
     window,       // a window function call of this query level
     default_,     // DEFAULT in VALUES or SET, filled by the column's default when planned
+    grouping,     // GROUPING(a, b): a bit per argument, set where the row's grouping set leaves it out (a list)
 };
 
 struct expr
@@ -128,10 +129,11 @@ struct cast final : expr
     cast() : expr(kind::cast) {}
 };
 
-struct list final : expr   // and_, or_, not_, coalesce, nullif, greatest, least, array, row
+struct list final : expr   // and_, or_, not_, coalesce, nullif, greatest, least, array, row, grouping
 {
     std::vector<expr_ptr> args;
     std::vector<std::string> names;   // row: its fields' names, f1, f2 ... for ROW(...), the columns' for a whole row
+    uint16_t levels_up{0}, outer_id{0};   // grouping of an outer level: see aggregate
     explicit list(kind kk) : expr(kk) {}
 };
 
@@ -189,6 +191,9 @@ struct field final : expr
     field() : expr(kind::field) {}
 };
 
+// The range entry number an outer level's aggregate is read under, as a column whose attno is its outer_id.
+constexpr uint16_t outer_column = 0xFFFF;
+
 struct aggregate final : expr
 {
     const func_info* func{nullptr};
@@ -198,6 +203,9 @@ struct aggregate final : expr
     std::vector<std::pair<expr_ptr, bool>> order;   // ORDER BY inside the call, desc
     std::vector<bool> order_nulls_first;            // per key: NULLS FIRST, as given or DESC's default
     uint16_t index{0};             // its place in the query's aggregates
+    // An aggregate of the level `levels_up` out, whose columns are all there: that level computes its twin
+    // (query::outer_owned) and this one reads it as the column (outer_column, outer_id) of that level.
+    uint16_t levels_up{0}, outer_id{0};
     aggregate() : expr(kind::aggregate) {}
 };
 
@@ -338,6 +346,8 @@ struct query
     std::vector<std::vector<uint16_t>> grouping_sets;   // empty for a plain GROUP BY
     bound::expr_ptr having;
     std::vector<bound::aggregate*> aggregates;   // into the expressions, in order of their index
+    // The aggregates and GROUPINGs of this level a sublink inside it calls, bound here, each with its outer_id.
+    std::vector<std::pair<uint16_t, bound::expr_ptr>> outer_owned;
     std::vector<window_clause> windows;
     std::vector<order_key> order_by;
     bool distinct{false};
