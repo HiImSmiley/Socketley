@@ -666,15 +666,25 @@ TEST_CASE("a CancelRequest is handed on with its key and ends the connection")
     CHECK(io.closed);
 }
 
-TEST_CASE("replication connections, a missing user and a broken startup are refused")
+TEST_CASE("physical replication, a missing user and a broken startup are refused")
 {
     {
         fake_io io;
         pg::server_session s(io);
-        s.feed(startup("app", "app", pg::version_3_0, "replication", "database"));
+        s.feed(startup("app", "app", pg::version_3_0, "replication", "true"));
         const auto r = io.take();
         REQUIRE(types_of(r) == "E");
         CHECK(sqlstate_of(r[0]) == "0A000");
+    }
+    {
+        // Logical replication is served: the startup goes on to authentication.
+        fake_io io;
+        pg::server_session s(io);
+        s.feed(startup("app", "app", pg::version_3_0, "replication", "database"));
+        const auto r = io.take();
+        REQUIRE(!r.empty());
+        CHECK(types_of(r)[0] == 'R');
+        CHECK(s.replication());
     }
     {
         fake_io io;
