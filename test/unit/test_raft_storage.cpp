@@ -427,6 +427,59 @@ TEST_CASE("the io_uring writer leaves exactly the node's state behind, one fsync
     h.loop.shutdown_ring();
 }
 
+TEST_CASE("a node that persists its commit index applies what it knew committed when it starts again alone")
+{
+    for (bool on : {false, true})
+    {
+        tmpdir d;
+        std::string err;
+        REQUIRE(st::initialize(d.path, fresh({1}), err));
+        st::recovery rec;
+        REQUIRE(st::recover(d.path, rec, err));
+
+        harness h;
+        REQUIRE(h.loop.init());
+        REQUIRE(h.w.open(h.loop, d.path, rec, err));
+        raft::options o;
+        o.id = 1;
+        o.persist_commit = on;
+        h.n  = std::make_unique<raft::node>(o, rec.state);
+        for (int i = 0; i < 40 && h.n->current_role() != raft::role::leader; ++i)
+        {
+            h.n->tick();
+            h.pump();
+        }
+        REQUIRE(h.n->current_role() == raft::role::leader);
+        for (int i = 0; i < 10; ++i)
+            REQUIRE(h.n->propose("p" + std::to_string(i)).status == raft::propose_status::ok);
+        h.pump();
+        const uint64_t before = h.w.fsyncs();
+        // The commit index rides on the next batch of entries, never on a sync of its own.
+        REQUIRE(h.n->propose("q").status == raft::propose_status::ok);
+        h.pump();
+        CHECK(h.w.fsyncs() == before + 1);
+        const raft::index_t first = h.n->commit_index();
+        CHECK(first == h.n->last_index());
+        h.drain();
+        h.w.retire();
+        h.loop.shutdown_ring();
+
+        st::recovery back;
+        REQUIRE(st::recover(d.path, back, err));
+        CHECK(back.notes.empty());
+        CHECK(back.state.commit == (on ? first : 0));
+        raft::node again(o, back.state);
+        CHECK(again.commit_index() == (on ? first : back.state.snap.index));
+        if (on)
+        {
+            REQUIRE(again.has_ready());
+            raft::ready r = again.take_ready();
+            REQUIRE_FALSE(r.committed.empty());
+            CHECK(r.committed.back().index == first);
+        }
+    }
+}
+
 TEST_CASE("a ring with no room at the moment defers a ready rather than ending the WAL, and the same ready lands after")
 {
     // A full submission queue is a moment's (completions not yet reaped under load), and a WAL that took it for a

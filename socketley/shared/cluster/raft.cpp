@@ -81,6 +81,9 @@ node::node(const options& opts, persisted state)
     m_vote      = state.hard.vote;
     m_commit    = m_snap->index;
     m_applied   = m_snap->index;
+    // A commit index this node wrote names entries it holds and that no leader can take back; never past its log.
+    if (m_opts.persist_commit)
+        m_commit = std::max(m_commit, std::min(state.commit, last_index()));
     m_last_hard = state.hard;
     m_unstable_from = last_index() + 1;
 

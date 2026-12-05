@@ -92,6 +92,7 @@ void raft_group::tick()
         return;
     m_node->tick();
     pump();
+    m_wal->note_commit(*m_node);
 }
 
 void raft_group::step(const message& m)
@@ -207,7 +208,11 @@ void raft_group::stop()
 {
     m_stopped = true;
     if (m_wal)
+    {
+        if (m_node)
+            m_wal->note_commit(*m_node);
         m_wal->retire();
+    }
 }
 
 void raft_group::after_persist(bool ok)

@@ -165,6 +165,9 @@ struct options
     size_t   max_uncommitted    = 4096;
     // Seeds the election-timeout jitter, the only randomness in the core.
     uint64_t seed               = 0;
+    // The commit index written with the entries the host persists anyway, so a node started alone applies what it
+    // knew committed rather than waiting for a leader to tell it again (etcd's HardState.Commit).
+    bool     persist_commit     = false;
 #ifdef SOCKETLEY_RAFT_FAULTS
     uint32_t faults             = 0;
 #endif
@@ -176,6 +179,8 @@ struct persisted
     hard_state         hard;
     snapshot           snap;
     std::vector<entry> log;
+    // The newest commit index written (options::persist_commit), 0 when none was.
+    index_t            commit = 0;
 };
 
 struct membership
@@ -229,6 +234,7 @@ public:
     node_id    vote() const { return m_vote; }
     node_id    leader() const { return m_leader; }
     index_t    commit_index() const { return m_commit; }
+    bool       persists_commit() const { return m_opts.persist_commit; }
     index_t    applied_index() const { return m_applied; }
     // A leader's no-op of its term: once the host has applied through it, it has applied every entry it took over.
     index_t    term_start() const { return m_term_start; }

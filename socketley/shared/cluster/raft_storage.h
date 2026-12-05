@@ -15,7 +15,7 @@ class event_loop;
 namespace socketley::raft::storage
 {
 
-enum class record : uint8_t { hard = 1, entry = 2, truncate = 3, snapshot = 4 };
+enum class record : uint8_t { hard = 1, entry = 2, truncate = 3, snapshot = 4, commit = 7 };
 
 // Every record is u32 payload length, u32 CRC32C over the type byte and payload, the type byte, the payload.
 inline constexpr size_t record_header = 9;
@@ -26,6 +26,7 @@ inline constexpr uint32_t max_record = 64u * 1024u * 1024u;
 void append_hard(std::string& out, const hard_state& h);
 void append_entry(std::string& out, const entry& e);
 void append_truncate(std::string& out, index_t from);
+void append_commit(std::string& out, index_t commit);
 void append_snapshot(std::string& out, const snapshot& s);
 
 struct replay_result
@@ -79,6 +80,10 @@ public:
     // begun, and the caller asks again with the same `r`, sending nothing of it until then.
     // A snapshot starts a new segment holding `n`'s whole log, after which the older segments and snapshots are deleted.
     bool persist(const ready& r, const node& n, done_fn done);
+
+    // Writes `n`'s commit index into the page cache, unsynced, when it moved without entries to ride on and nothing is
+    // in flight: a process killed after it knows its commits, and a power cut loses only a hint (etcd's commit-only ready).
+    void note_commit(const node& n);
 
     bool busy() const { return m_inflight > 0 || m_done != nullptr; }
     // Set once a write or fsync failed; nothing more is written after that.
@@ -148,6 +153,8 @@ private:
     uint32_t    m_owner_token = 0;
     uint64_t    m_fsyncs = 0;
     uint64_t    m_bytes  = 0;
+    // The commit index last written with record::commit, so an unchanged one is not written again.
+    index_t     m_commit_written = 0;
 };
 
 std::string segment_name(uint64_t seq);

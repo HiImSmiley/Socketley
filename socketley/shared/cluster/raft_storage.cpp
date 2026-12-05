@@ -137,6 +137,7 @@ bool record_shaped(std::string_view bytes, size_t off, uint32_t len)
         case rec_base:
             return len == 16;
         case static_cast<uint8_t>(record::truncate):
+        case static_cast<uint8_t>(record::commit):
             return len == 8;
         case rec_seal:
             return len == 0;
@@ -204,6 +205,13 @@ void append_truncate(std::string& out, index_t from)
     std::string p;
     bytes::append64(p, from);
     frame(out, static_cast<uint8_t>(record::truncate), p);
+}
+
+void append_commit(std::string& out, index_t commit)
+{
+    std::string p;
+    bytes::append64(p, commit);
+    frame(out, static_cast<uint8_t>(record::commit), p);
 }
 
 void append_snapshot(std::string& out, const snapshot& s)
@@ -299,6 +307,14 @@ replay_result replay(std::string_view bytes, persisted& state)
             ok = c.u64(from) && c.done();
             if (ok)
                 std::erase_if(state.log, [from](const entry& e) { return e.index >= from; });
+            break;
+        }
+        case static_cast<uint8_t>(record::commit):
+        {
+            index_t commit = 0;
+            ok = c.u64(commit) && c.done();
+            if (ok)
+                state.commit = std::max(state.commit, commit);
             break;
         }
         case rec_base:
@@ -647,6 +663,12 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
             append_entry(m_buf, e);
         if (m_buf.empty())
             return false;
+        // Riding on a write made anyway: a commit index alone is never worth its own sync.
+        if (n.persists_commit() && n.commit_index() > m_commit_written)
+        {
+            append_commit(m_buf, n.commit_index());
+            m_commit_written = n.commit_index();
+        }
         // A ring without room this moment (its completions not yet reaped) is no failure: deferred, so the caller sends
         // nothing of `r` and asks again, rather than writing nothing and going on as though it were durable.
         if (!room(2))
@@ -677,6 +699,11 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
     append_hard(m_buf, hard_state{n.term(), n.vote()});
     for (index_t i = n.first_index(); i <= n.last_index(); ++i)
         append_entry(m_buf, *n.entry_at(i));
+    if (n.persists_commit())
+    {
+        append_commit(m_buf, n.commit_index());
+        m_commit_written = n.commit_index();
+    }
     append_seal(m_buf);
     m_next_len = m_buf.size();
 
@@ -712,6 +739,20 @@ bool wal::persist(const ready& r, const node& n, done_fn done)
     m_done     = std::move(done);
     m_bytes   += m_snap_buf.size() + m_buf.size();
     return true;
+}
+
+void wal::note_commit(const node& n)
+{
+    if (!n.persists_commit() || n.commit_index() <= m_commit_written || m_failed || busy() || m_fd < 0)
+        return;
+    std::string rec;
+    append_commit(rec, n.commit_index());
+    // A short or failed write is overwritten by the next chain, which starts at the same offset.
+    if (::pwrite(m_fd, rec.data(), rec.size(), static_cast<off_t>(m_off)) != static_cast<ssize_t>(rec.size()))
+        return;
+    m_off            += rec.size();
+    m_bytes          += rec.size();
+    m_commit_written  = n.commit_index();
 }
 
 void wal::on_cqe(struct io_uring_cqe* cqe)
