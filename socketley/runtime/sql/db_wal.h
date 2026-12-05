@@ -35,6 +35,9 @@ public:
     static bool replay(const std::string& dir, uint64_t from,
                        const std::function<void(uint64_t lsn, std::string_view bundle)>& apply, uint64_t& end,
                        std::string& why);
+    // The log in `dir` cut before its first record whose bundle `keep` refuses: that segment truncated there, every
+    // later one unlinked (a restore to a point in time).  False with `why` for a segment that does not read.
+    static bool cut_at(const std::string& dir, const std::function<bool(std::string_view bundle)>& keep, std::string& why);
 
     // Appending from here: the newest segment in `dir`, or a first one at `end` (replay's).  With `io` the syncs go
     // through the ring, else each append syncs at once.
@@ -55,8 +58,13 @@ public:
 
     // A new segment from the current end, for the checkpoint about to begin.
     bool rotate(std::string& why);
-    // The segments wholly before `lsn` unlinked (a checkpoint at `lsn` is durable).
+    // The segments wholly before `lsn` unlinked (a checkpoint at `lsn` is durable), none from `keep_from()` on.
     void drop_before(uint64_t lsn);
+    // The segments from `lsn` on stay until the archive has them; UINT64_MAX keeps none for it.
+    void keep_from(uint64_t lsn) { m_keep_from = lsn; }
+    // The LSN the open segment begins at, and the log's directory.
+    uint64_t open_start() const { return m_start; }
+    const std::string& dir() const { return m_dir; }
 
     uint64_t end() const { return m_end; }
     uint64_t durable() const { return m_durable; }
@@ -69,6 +77,12 @@ public:
     // What broke it, for the log.
     const std::string& error() const { return m_error; }
     static std::string segment_name(uint64_t start);
+    // The segments in `dir` by the LSN they begin at, oldest first.
+    static std::vector<uint64_t> segments(const std::string& dir);
+    // Of segments by the LSN they begin at, the first a replay from `lsn` reads: the one holding it.
+    static size_t first_needed(const std::vector<uint64_t>& starts, uint64_t lsn);
+    // A segment's header: its magic and the LSN it begins at.
+    static constexpr size_t header_bytes = 16;
 
 private:
     // The segment beginning at `start`, its next record at `at`: the one there, a spare renamed, or a new one.
@@ -85,6 +99,7 @@ private:
     uint64_t m_end{0};        // the LSN after the last record appended
     uint64_t m_flushed{0};    // the LSN the file holds, which a sync begun now covers
     uint64_t m_durable{0};
+    uint64_t m_keep_from{UINT64_MAX};
     uint64_t m_gen{0};
     uint64_t m_syncs{0}, m_sync_us{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};   // a sync in flight outlives a dropped database's log

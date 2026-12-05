@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
 #include <utility>
@@ -20,6 +21,7 @@
 #include "../../shared/net/address_key.h"
 #include "../../shared/ipc/shard_call.h"
 #include "../../shared/net/unix_listener.h"
+#include "../../shared/persist/read_file.h"
 #include "../../shared/persist/secret_file.h"
 #include "../../shared/util/logging.h"
 #include "../../shared/util/byte_codec.h"
@@ -628,6 +630,13 @@ bool sql_run::start(std::string& why)
         why = "the database directory " + m_eo.dir + " could not be made: " + ec.message();
         return false;
     }
+    m_eo.archived = !m_owner.get_archive().empty();
+    if (m_eo.archived)
+    {
+        m_archive = std::make_unique<db::archive>(m_loop, m_fio, m_hash, std::string(m_owner.get_name()));
+        if (!m_archive->configure(m_owner.get_archive(), std::string(m_owner.get_archive_credentials()), why))
+            return why = "--archive: " + why, false;
+    }
     if (!start_shards(why))
         return false;
     arm_tick();
@@ -637,6 +646,9 @@ bool sql_run::start(std::string& why)
         ask_rows();
         return true;
     }
+    std::error_code rq;
+    if (std::filesystem::exists(m_eo.dir + "/restore.request", rq))
+        return start_restore(why);
     db::engine_options go = m_eo;
     go.dir = m_eo.dir + "/global";
     go.cache_bytes = 4u << 20;
@@ -646,6 +658,70 @@ bool sql_run::start(std::string& why)
         return false;
     m_global->when_ready([this] { databases_ready(); });
     return true;
+}
+
+bool sql_run::start_restore(std::string& why)
+{
+    std::string text;
+    if (!socketley::read_file(m_eo.dir + "/restore.request", text, {}, &why))
+        return why = m_eo.dir + "/restore.request: " + why, false;
+    std::string url;
+    uint64_t at = 0;
+    for (size_t i = 0; i < text.size();)
+    {
+        const size_t nl = std::min(text.find('\n', i), text.size());
+        const std::string_view line = std::string_view(text).substr(i, nl - i);
+        i = nl + 1;
+        if (line.starts_with("url "))
+            url = std::string(line.substr(4));
+        else if (line.starts_with("at "))
+            std::from_chars(line.data() + 3, line.data() + line.size(), at);
+    }
+    if (url.empty())
+        return why = m_eo.dir + "/restore.request names no archive", false;
+    // What an earlier try left goes first: the restore begins from an empty directory each time.
+    std::error_code ec;
+    std::filesystem::remove_all(m_eo.dir + "/global", ec);
+    for (const auto& f : std::filesystem::directory_iterator(m_eo.dir + "/db", ec))
+    {
+        std::error_code rc;
+        std::filesystem::remove_all(f.path(), rc);
+    }
+    m_restore = std::make_unique<db::restore>(m_loop, m_fio, m_hash, std::string(m_owner.get_name()));
+    m_restore->start(url, std::string(m_owner.get_archive_credentials()), at, m_eo.dir, [this](bool ok, std::string w) {
+        if (m_stopped)
+            return;
+        if (!ok)
+            return restore_failed(std::move(w));
+        m_restored = true;
+        open_global();
+    });
+    return true;
+}
+
+void sql_run::restore_failed(std::string why)
+{
+    // As a Postgres whose recovery fails stops: the runtime failed and its port closed, so no client waits on it.
+    m_restore_error = std::move(why);
+    LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": the restore failed: " + m_restore_error).c_str());
+    m_front.stop();
+    m_owner.mark_failed();
+}
+
+void sql_run::open_global()
+{
+    db::engine_options go = m_eo;
+    go.dir = m_eo.dir + "/global";
+    go.cache_bytes = 4u << 20;
+    go.max_bytes = 0;
+    m_global = std::make_unique<db::db_engine>();
+    std::string why;
+    if (!open_engine(*m_global, go, why))
+    {
+        m_global.reset();
+        return restore_failed("the restored databases did not open: " + why);
+    }
+    m_global->when_ready([this] { databases_ready(); });
 }
 
 bool sql_run::open_engine(db::db_engine& e, const db::engine_options& o, std::string& why)
@@ -770,6 +846,18 @@ void sql_run::databases_ready()
         // template1 and template0 are rows alone: a database made from them starts empty.
         if (!db::row_only(d))
             keep.insert(std::to_string(d.id));
+    if (m_restored)
+    {
+        // A database the restored catalog names whose files the archive did not hold would open empty: refused.
+        std::error_code ec;
+        for (const db::database_desc& d : v->databases())
+            if (!db::row_only(d) && !std::filesystem::exists(m_eo.dir + "/db/" + std::to_string(d.id) + "/control", ec))
+                return restore_failed("database " + d.name +
+                                      " has no base backup in the archive at or before the time asked for");
+        m_restored = false;
+        if (::unlink((m_eo.dir + "/restore.request").c_str()) != 0) {}
+        LOG_INFO(("sql " + std::string(m_owner.get_name()) + ": restored from the archive").c_str());
+    }
     // A directory no row names is a database whose DROP or CREATE a stop cut short; shard 0 knows every row.
     std::error_code ec;
     for (const auto& f : std::filesystem::directory_iterator(m_eo.dir + "/db", ec))
@@ -809,6 +897,11 @@ void sql_run::open_owned()
 
 std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool superuser, pg::sql_error& out)
 {
+    if (!m_restore_error.empty())
+    {
+        out = refusal("57P03", "the database system is not accepting connections: the restore failed: " + m_restore_error);
+        return nullptr;
+    }
     if (!m_accepting || m_stopped)
     {
         out = refusal("57P03", "the database system is starting up");
@@ -1160,6 +1253,9 @@ void sql_run::stop()
     if (m_pumps)
         m_pumps->stop();
     stop_shards();
+    if (m_archive)
+        m_archive->stop();
+    m_restore.reset();
     m_clients.clear();
     m_calls.clear();
     for (const auto& [ticket, payload] : std::exchange(m_early_calls, {}))
@@ -1423,7 +1519,7 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
 bool sql_run::is_verb(std::string_view v)
 {
     return v == "sessions" || v == "kill-session" || v == "top" || v == "slow" || v == "databases" || v == "checkpoint" ||
-           v == "locks";
+           v == "locks" || v == "backup" || v == "backups";
 }
 
 std::string sql_run::verb_header(std::string_view v)
@@ -1438,6 +1534,8 @@ std::string sql_run::verb_header(std::string_view v)
         return "database\tshard\tsessions\tfile_bytes\tcached_bytes\tdirty_bytes\twal_bytes\tcommits\tcheckpoints\tstate\n";
     if (v == "locks")
         return "database\tsession\tkind\trelation\tmode\tstate\n";
+    if (v == "backups")
+        return "database\tkey\tbase\tstate\tarchived_to\tdurable\terror\n";
     return {};
 }
 
@@ -1582,6 +1680,31 @@ std::string sql_run::verb(const std::vector<std::string>& words)
                 e->store().checkpoint_after([](bool) {});
         return {};
     }
+    if (v == "backup" || v == "backups")
+    {
+        // backup [database]: a base of each database this shard writes (global on shard 0) begun on its next tick.
+        if (v == "backup" && !m_archive)
+            return "error: sql: a backup needs --archive, the bucket it goes to\n";
+        if (v == "backups" && m_restore)
+            o += "-\trestore\t-\t" + (m_restore_error.empty() ? m_restore->step() : "failed: " + m_restore_error) + "\t0\t0\t-\n";
+        if (!m_archive)
+            return o;
+        const auto one = [&](const std::string& name, db::db_engine& e) {
+            if (!e.store_if() || e.mirror())
+                return;
+            const std::string key = archive_key(e);
+            if (v == "backup")
+                m_archive->ask_base(key);
+            else
+                o += name + "\t" + m_archive->row(key, e.store());
+        };
+        if (m_global && (arg.empty() || arg == "global"))
+            one("-", *m_global);
+        for (auto& [name, e] : m_dbs)
+            if (arg.empty() || name == arg)
+                one(name, *e);
+        return o;
+    }
     if (v == "kill-session")
     {
         char* end = nullptr;
@@ -1599,6 +1722,33 @@ std::string sql_run::verb(const std::vector<std::string>& words)
         return {};
     }
     return "error: no such verb\n";
+}
+
+// ── the archive ─────────────────────────────────────────────────────────────
+
+std::string sql_run::archive_key(const db::db_engine& e) const
+{
+    const std::string& d = e.options().dir;
+    return d.size() > m_eo.dir.size() + 1 && d.starts_with(m_eo.dir) ? d.substr(m_eo.dir.size() + 1) : d;
+}
+
+void sql_run::archive_tick()
+{
+    if (!m_archive)
+        return;
+    std::set<std::string> live;
+    const auto one = [&](db::db_engine& e) {
+        if (!e.ready() || !e.store_if() || e.mirror())
+            return;
+        const std::string key = archive_key(e);
+        live.insert(key);
+        m_archive->tick(key, e.store());
+    };
+    if (m_global)
+        one(*m_global);
+    for (auto& [name, e] : m_dbs)
+        one(*e);
+    m_archive->keep_only(live);
 }
 
 // ── the tick: files, idle clients, deadlines ────────────────────────────────
@@ -1650,6 +1800,7 @@ void sql_run::tick()
     for (auto& [name, e] : m_dbs)
         e->set_max_bytes(m_owner.get_max_bytes());
     each_engine([](db::db_engine& e) { e.tick(); });
+    archive_tick();
     send_warm();
     const auto now = clock::now();
     if (now >= m_next_refresh)

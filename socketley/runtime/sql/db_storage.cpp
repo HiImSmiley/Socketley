@@ -47,8 +47,9 @@ std::string root_row(page_no p)
     return r;
 }
 
-// A bundle as the log holds it: the first commit_ts, then each commit's txid, changes, created and dropped trees.
-std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first_ts, tree_id next_tree)
+// A bundle as the log holds it: the first commit_ts, then each commit's txid, changes, created and dropped trees, the
+// next tree number, the loaded trees and the wall clock it was logged at.
+std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first_ts, tree_id next_tree, uint64_t wall_us)
 {
     std::string out;
     socketley::bytes::append_uvarint(out, first_ts);
@@ -83,9 +84,8 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
     size_t loaded = 0;
     for (const db::commit& c : commits)
         loaded += c.loaded.size();
-    if (loaded)
+    socketley::bytes::append_uvarint(out, loaded);
     {
-        socketley::bytes::append_uvarint(out, loaded);
         for (size_t i = 0; i < commits.size(); ++i)
             for (const loaded_tree& l : commits[i].loaded)
             {
@@ -108,10 +108,12 @@ std::string encode_bundle(const std::vector<db::commit>& commits, uint64_t first
                 }
             }
     }
+    socketley::bytes::append_uvarint(out, wall_us);
     return out;
 }
 
-bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& first_ts, tree_id& next_tree)
+bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& first_ts, tree_id& next_tree,
+                   uint64_t* wall_us = nullptr)
 {
     size_t at = 0;
     const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(b.data(), b.size(), at, v); };
@@ -192,6 +194,12 @@ bool decode_bundle(std::string_view b, std::vector<db::commit>& out, uint64_t& f
             out[i].loaded.push_back(std::move(l));
         }
     }
+    // A bundle written before the wall clock was carried ends before it.
+    uint64_t wall = 0;
+    if (at < b.size() && !num(wall))
+        return false;
+    if (wall_us)
+        *wall_us = wall;
     return at == b.size();
 }
 
@@ -204,6 +212,14 @@ std::string inflight_key(tree_id t, std::string_view key)
 }
 
 }   // namespace
+
+bool bundle_wall_us(std::string_view bundle, uint64_t& wall_us)
+{
+    std::vector<db::commit> commits;
+    uint64_t first = 0;
+    tree_id next = 0;
+    return decode_bundle(bundle, commits, first, next, &wall_us);
+}
 
 // A scan of one tree at one snapshot: its root found in the catalog first, then btree's cursor.
 class disk_cursor final : public cursor
@@ -902,7 +918,11 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
     for (uint64_t& t : j->ts)
         t = m_next_ts++;
     std::string why;
-    j->lsn = m_wal.append(encode_bundle(commits, j->ts.front(), m_next_tree), why);
+    // The wall clock a restore to a point in time cuts the log at; only an archived log is ever cut so.
+    const uint64_t wall = m_opts.archived ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::system_clock::now().time_since_epoch()).count())
+                                          : 0;
+    j->lsn = m_wal.append(encode_bundle(commits, j->ts.front(), m_next_tree, wall), why);
     j->logged_us = now_us();
     if (!j->lsn)
     {
@@ -949,7 +969,8 @@ void disk_store::pending(tree_id t, std::string_view prefix, bool exact,
 
 std::shared_ptr<bulk_load> disk_store::load(bool ascending)
 {
-    if (m_reader || !m_pool)
+    // An archived database logs every row, as Postgres' wal_level replica does for COPY: a load's pages are no record.
+    if (m_reader || !m_pool || m_opts.archived)
         return nullptr;
     // Its rows carry the newest commit_ts now, older than the commit's own: no snapshot without that commit sees them.
     const uint64_t id = ++m_next_load;
@@ -1250,7 +1271,7 @@ void disk_store::tick()
         if (m_wal.is_open() || m_wal.open(m_opts.dir + "/wal", m_wal.end(), m_io, why))
             m_full.clear();
     }
-    if (!m_ckpt_running && m_broken.empty() && m_full.empty() &&
+    if (!m_ckpt_running && !m_ckpt_holds && m_broken.empty() && m_full.empty() &&
         (m_wal.end() - m_ckpt_lsn > m_opts.checkpoint_bytes ||
          (m_opts.checkpoint_dirty_share &&
           m_pool->dirty_count() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share) ||
@@ -1266,8 +1287,26 @@ void disk_store::checkpoint_after(std::function<void(bool)> done)
     m_ckpt_next.push_back(std::move(done));
 }
 
+void disk_store::hold_checkpoints()
+{
+    ++m_ckpt_holds;
+}
+
+void disk_store::release_checkpoints()
+{
+    if (m_ckpt_holds && --m_ckpt_holds == 0)
+        for (auto& f : std::exchange(m_ckpt_held, {}))
+            checkpoint_after(std::move(f));
+}
+
 void disk_store::checkpoint(std::function<void(bool)> done)
 {
+    // A base backup reads the pages of the last checkpoint: none of them is freed for reuse until it is done.
+    if (m_ckpt_holds)
+    {
+        m_ckpt_held.push_back(std::move(done));
+        return;
+    }
     if (m_ckpt_running || !m_broken.empty() || !m_full.empty())
     {
         done(false);

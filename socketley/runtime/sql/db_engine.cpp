@@ -34,6 +34,7 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     so.cache_bytes = o.cache_bytes;
     so.sync_each_commit = o.sync_each_commit;
     so.shared_frames = o.shared_frames;
+    so.archived = o.archived;
     const bool opened = o.mirror_pages >= 0 ? m_store->open_mirror(o.dir, o.mirror_pages, o.shard, why)
                                             : m_store->open(so, io, why);
     m_opt.mirror_pages = -1;

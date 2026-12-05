@@ -1258,6 +1258,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC} Console: psql ... dbname=socketley, SHOW SESSIONS|STATS|...    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Verbs: query, psql, sessions, kill-session, top, slow,         ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}        databases, locks, checkpoint [database]                 ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Backup: --archive https://s3/bucket --archive-credentials f;   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   backup, backups; restore <url> [--at time] into an empty one ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Long form: ${BOLD}sql-query${NC} <sql> '<statement>' [--db ..]             ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Without --tls it listens on 127.0.0.1 unless --bind says so.   ${CYAN}│${NC}"
     echo -e "${CYAN}└─────────────────────────────────────────────────────────────────┘${NC}"

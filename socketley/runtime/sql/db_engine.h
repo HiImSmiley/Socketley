@@ -38,6 +38,7 @@ struct engine_options
     uint32_t shared_frames{0};              // the owner's frames other shards read in, 0 for none
     int mirror_pages{-1};                   // another shard's: the owner's shared pages, which open() takes
     uint32_t shard{0};                      // the shard a mirror reads on
+    bool archived{false};                   // --archive: the log carries every row for the archive's replay
 };
 
 class db_engine

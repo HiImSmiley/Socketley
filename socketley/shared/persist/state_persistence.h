@@ -390,6 +390,7 @@ struct runtime_config
     std::string sql_dir, sql_fsync = "always";
     uint64_t sql_cache = 0, sql_max_tx_bytes = 0, sql_max_bytes = 0;
     bool sql_anonymous = false;
+    std::string sql_archive, sql_archive_credentials;
     bool web_lua_pages = false;
 
     // Metrics

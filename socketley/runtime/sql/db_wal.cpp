@@ -24,14 +24,15 @@ namespace
 
 // A segment's first bytes: what it is, then the LSN its first record begins at.
 constexpr char magic[8] = {'S', 'K', 'L', 'S', 'Q', 'L', 'W', '2'};
-constexpr size_t header = 16;
+constexpr size_t header = wal::header_bytes;
 // A record: the persist frame (u32 length | u32 CRC-32C) around the LSN it begins at and the bundle.
 constexpr size_t record_over = persist::frame_head + 8;
 // Spare segments kept for reuse, past which a dropped one is unlinked.
 constexpr size_t max_spares = 4;
 
-// The segments in `dir` by the LSN they begin at, oldest first.
-std::vector<uint64_t> segments(const std::string& dir)
+}   // namespace
+
+std::vector<uint64_t> wal::segments(const std::string& dir)
 {
     std::vector<uint64_t> out;
     DIR* d = ::opendir(dir.c_str());
@@ -61,6 +62,9 @@ std::vector<uint64_t> segments(const std::string& dir)
     std::sort(out.begin(), out.end());
     return out;
 }
+
+namespace
+{
 
 // The spare segments in `dir`, by name.
 std::vector<std::string> spares(const std::string& dir)
@@ -205,6 +209,44 @@ bool wal::replay(const std::string& dir, uint64_t from,
     }
     if (end < from)
         end = from;
+    return true;
+}
+
+bool wal::cut_at(const std::string& dir, const std::function<bool(std::string_view)>& keep, std::string& why)
+{
+    const std::vector<uint64_t> segs = segments(dir);
+    std::string data;
+    for (size_t i = 0; i < segs.size(); ++i)
+    {
+        const std::string path = dir + "/" + segment_name(segs[i]);
+        if (!read_file(path, data))
+            return why = path + " could not be read: " + std::strerror(errno), false;
+        if (data.size() < header || std::memcmp(data.data(), magic, sizeof magic) != 0)
+            return why = path + " is not a segment of this log", false;
+        uint64_t at = segs[i];
+        size_t cut = std::string::npos;
+        persist::walk_frames(std::string_view(data), header, persist::frame_crc::crc32c,
+                                                persist::frame_limits{8, UINT32_MAX}, [&](std::string_view payload, size_t off) {
+                                                    if (socketley::bytes::load64(payload.data()) != at)
+                                                        return false;
+                                                    if (!keep(payload.substr(8)))
+                                                    {
+                                                        cut = off - persist::frame_head;
+                                                        return false;
+                                                    }
+                                                    at += record_over + payload.size() - 8;
+                                                    return true;
+                                                });
+        if (cut == std::string::npos)
+            continue;
+        // Zeros from the cut to the old end, so nothing a reader walks past it is a record.
+        if (::truncate(path.c_str(), static_cast<off_t>(cut)) != 0 || ::truncate(path.c_str(), static_cast<off_t>(data.size())) != 0)
+            return why = path + " could not be cut: " + std::strerror(errno), false;
+        for (size_t j = i + 1; j < segs.size(); ++j)
+            if (::unlink((dir + "/" + segment_name(segs[j])).c_str()) != 0)
+                return why = dir + "/" + segment_name(segs[j]) + " could not be removed: " + std::strerror(errno), false;
+        return sync_dir(dir) || (why = dir + " could not be synced", false);
+    }
     return true;
 }
 
@@ -422,13 +464,20 @@ bool wal::rotate(std::string& why)
     return open_segment(m_end, m_end, why);
 }
 
+size_t wal::first_needed(const std::vector<uint64_t>& starts, uint64_t lsn)
+{
+    // The one holding `lsn` may begin before it; each before that one ends where the next begins, at or before it.
+    const auto after = std::upper_bound(starts.begin(), starts.end(), lsn);
+    return after == starts.begin() ? 0 : static_cast<size_t>(after - starts.begin()) - 1;
+}
+
 void wal::drop_before(uint64_t lsn)
 {
     const std::vector<uint64_t> segs = segments(m_dir);
     size_t kept = spares(m_dir).size();
-    // A segment is wholly before `lsn` when the next one begins at or before it; it is kept as a spare to reuse.
-    for (size_t i = 0; i + 1 < segs.size(); ++i)
-        if (segs[i + 1] <= lsn && segs[i] != m_start)
+    // A segment wholly before `lsn` is kept as a spare to reuse.
+    for (size_t i = 0, need = first_needed(segs, lsn); i < need; ++i)
+        if (segs[i] != m_start && segs[i] < m_keep_from)
         {
             const std::string path = m_dir + "/" + segment_name(segs[i]);
             if (kept < max_spares && ::rename(path.c_str(), (m_dir + "/spare." + segment_name(segs[i])).c_str()) == 0)

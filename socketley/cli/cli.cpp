@@ -797,6 +797,7 @@ int cli_dispatch(int argc, char** argv)
         case fnv1a("verb"):
         case fnv1a("db-query"):
         case fnv1a("sql-query"):
+        case fnv1a("sql-restore"):
         case fnv1a("search"):
         case fnv1a("search-task"):
             return cli_forward(argc, argv);

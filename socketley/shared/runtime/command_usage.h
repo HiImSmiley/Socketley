@@ -65,6 +65,7 @@ inline constexpr std::string_view for_verb(std::string_view verb)
     if (verb == "stream-passwd") return "stream passwd <file> <user> [--admin|--delete]";
     if (verb == "sql-passwd") return "sql passwd <file> <user> [--delete]";
     if (verb == "sql-query") return "<sql> query '<statement>' [--db <database>] [--user <user>] [--json]";
+    if (verb == "sql-restore") return "<sql> restore <archive url> [--at <time>]";
     if (verb == "dnssec")        return "dnssec <dns>";
     if (verb == "tunnel")
         return "tunnel <edge> invite|set <agent> [--http <name>[=<auth>],...] [--tcp <name>:<port>,...] "

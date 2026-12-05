@@ -31,6 +31,9 @@ class file_io;
 namespace socketley::sql::db
 {
 
+// The wall clock a logged bundle was written at, in microseconds since the epoch; 0 for one logged before it was kept.
+bool bundle_wall_us(std::string_view bundle, uint64_t& wall_us);
+
 class disk_store final : public store, private load_pages
 {
 public:
@@ -42,6 +45,7 @@ public:
         uint64_t checkpoint_bytes{64u << 20};   // log written since the last checkpoint that begins the next
         size_t checkpoint_dirty_share{2};       // or dirty or newly made pages over 1/share of the frames; 0: the log alone
         uint32_t shared_frames{0};              // frames in shared memory other shards read the pages in, 0 for none
+        bool archived{false};                   // --archive: every row in the log, no load's pages instead
     };
 
     disk_store();
@@ -92,6 +96,13 @@ public:
     bool checkpointing() const { return m_ckpt_running; }
     // A checkpoint begun after the running one, if any, so it holds every commit answered before the call.
     void checkpoint_after(std::function<void(bool ok)> done);
+    // While held (a base backup copies the last checkpoint's pages), no checkpoint runs: those asked for wait for the
+    // last release.
+    void hold_checkpoints();
+    void release_checkpoints();
+    // The log, for the archive: its directory, segments and what is durable.
+    wal& log() { return m_wal; }
+    const std::string& dir() const { return m_opts.dir; }
 
     // Why the database takes no more writes (the disk refused one, a page did not read), empty while it does.
     const std::string& broken() const { return m_broken; }
@@ -220,6 +231,8 @@ private:
     std::string m_broken;
     std::string m_full;
     std::vector<std::function<void(bool)>> m_ckpt_next;   // CHECKPOINTs waiting for the running one to end
+    uint32_t m_ckpt_holds{0};
+    std::vector<std::function<void(bool)>> m_ckpt_held;   // checkpoints asked for while held
     std::string m_row;             // the bytes a get() answered, valid until the next call
     uint64_t m_commits{0}, m_checkpoints{0};
     uint64_t m_bundles{0}, m_log_to_durable_us{0}, m_log_to_answer_us{0}, m_apply_waits{0};

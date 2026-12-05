@@ -4429,6 +4429,25 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
         case fnv1a("--anonymous"):
             sq->set_anonymous(true);
             return 0;
+        // The bucket each database's log and base backups go to, a metrics runtime's names and form.
+        case fnv1a("--archive"):
+        {
+            socketley::http_target t;
+            std::string why;
+            if (next.empty() || !socketley::parse_http_url(next, t, why) || t.path.size() < 2)
+            {
+                flag_out() << "--archive requires the S3 bucket the databases' logs and base backups are copied to, as "
+                              "http[s]://host/bucket[/prefix]"
+                           << (why.empty() ? "" : ": " + why) << "\n";
+                return 1;
+            }
+            sq->set_archive(next);
+            ++i;
+            return 0;
+        }
+        case fnv1a("--archive-credentials"):
+            return path("--archive-credentials requires the absolute path of a file of the bucket's access_key and secret_key\n",
+                        [&](std::string_view v) { sq->set_archive_credentials(v); });
     }
     return -1;
 }

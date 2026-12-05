@@ -354,6 +354,8 @@ constexpr row rows[] = {
     {"--cache", "Q", "size", "Cache", "The pages kept in memory; 256M unless given.", "Database", {}, "256M"},
     {"--max-tx-bytes", "Q", "size", "Transaction memory", "The memory the open transactions' changes may hold together before a write is refused; half the machine's unless given.", "Database", {}, "4G"},
     {"--max-bytes", "Q", "size", "Quota", "The disk the databases may take before a write is refused; no bound unless given.", "Database", {}, "100G"},
+    {"--archive", "Q", "text", "Archive", "An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`.", "Archive", {}, "https://s3.example.com/sql/app"},
+    {"--archive-credentials", "Q", "path", "Archive keys", "A file with the bucket's access_key and secret_key, in the form sync reads.", "Archive", {}, "/etc/socketley/sql.s3"},
     {"--fsync", "Q", "choice", "Sync to disk", "always answers a commit once it is on the disk; interval and never once it is written, so a power loss can take the last ones.", "Durability", "always,interval,never"},
 
     // ── mqtt ────────────────────────────────────────────────────────────────

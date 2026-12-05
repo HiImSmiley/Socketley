@@ -1829,6 +1829,7 @@ int daemon_handler::dispatch_command(ipc_connection* conn, const parsed_args& pa
         case fnv1a("stream"):        return cmd_stream(conn, pa);
         case fnv1a("mesh"):          return cmd_mesh(conn, pa);
         case fnv1a("sql-query"):     return cmd_sql_query(conn, pa);
+        case fnv1a("sql-restore"):   return cmd_sql_restore(conn, pa);
         case fnv1a("verb"):          return cmd_verb(conn, pa);
         case fnv1a("metrics"):       return cmd_metrics(conn, pa);
         case fnv1a("startup"):       return cmd_startup(conn, pa);
@@ -4529,6 +4530,71 @@ int daemon_handler::cmd_mesh(ipc_connection* conn, const parsed_args& pa)
 }
 
 // One statement through a sql runtime's pool, as socketley.sql runs it, printed as a table or as its JSON.
+// A sql runtime without databases filled from an archive: the request is left in its directory and the runtime
+// started, whose first shard fetches every database before it opens any (db_archive.h).
+int daemon_handler::cmd_sql_restore(ipc_connection* conn, const parsed_args& pa)
+{
+    if (pa.count != 3 && !(pa.count == 5 && pa.args[3] == "--at"))
+    {
+        conn->write_buf = command_usage::line("sql-restore");
+        return 1;
+    }
+    const std::string name(pa.args[1]);
+    const std::string url(pa.args[2]);
+    auto* instance = m_manager.get(name);
+    if (!instance || instance->get_type() != runtime_sql)
+    {
+        conn->write_buf = "no sql runtime named " + name + "\n";
+        return 1;
+    }
+    socketley::http_target t;
+    std::string why;
+    if (!socketley::parse_http_url(url, t, why) || t.path.size() < 2)
+    {
+        conn->write_buf = "restore requires the archive as http[s]://host/bucket[/prefix]" + (why.empty() ? "" : ": " + why) + "\n";
+        return 1;
+    }
+    int64_t at_ms = 0;
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    if (pa.count == 5 && (!socketley::civil::parse_when(pa.args[4], now_ms, at_ms) || at_ms <= 0 || at_ms > now_ms))
+    {
+        conn->write_buf = "--at requires a time that has passed, such as 2026-12-05T10:30:00Z, 10:30 or 15m ago\n";
+        return 1;
+    }
+    const auto* sq = static_cast<const sql_instance*>(instance);
+    // The log after a point in time would be written over by the restored runtime's own, as Postgres needs a new timeline.
+    if (at_ms && sq->get_archive() == url)
+    {
+        conn->write_buf = "a restore to a point in time archives under another prefix: give " + name +
+                          " a new --archive first, so the log after that time stays in " + url + "\n";
+        return 1;
+    }
+    const std::string dir = sq->data_dir();
+    std::error_code ec;
+    if (std::filesystem::exists(dir + "/global/control", ec))
+    {
+        conn->write_buf = name + " holds databases already (" + dir + "); a restore goes into a sql runtime without any\n";
+        return 1;
+    }
+    return across_restart(
+        conn, "sql-restore", name,
+        [&]() -> int {
+            std::error_code e;
+            std::filesystem::create_directories(dir, e);
+            std::string w;
+            if (e || !socketley::replace_file(dir + "/restore.request",
+                                              "url " + url + "\nat " + std::to_string(at_ms * 1000) + "\n",
+                                              socketley::durability::data_and_dir, &w))
+            {
+                conn->write_buf = "the restore could not be asked for in " + dir + ": " + (e ? e.message() : w) + "\n";
+                return 2;
+            }
+            return 0;
+        },
+        true);
+}
+
 int daemon_handler::cmd_sql_query(ipc_connection* conn, const parsed_args& pa)
 {
     namespace js = socketley::json;

@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "db_archive.h"
 #include "db_engine.h"
 #include "sql_lua.h"
 #include "sql_rules.h"
@@ -322,6 +323,18 @@ private:
         uint32_t number{0};
         uint64_t silent{0};
     };
+    // --archive: the databases this shard writes, their logs and bases uploaded; a restore asked for, its errors.
+    std::unique_ptr<db::archive> m_archive;
+    std::unique_ptr<db::restore> m_restore;
+    std::string m_restore_error;
+    bool m_restored{false};
+    // The archive's key of an engine: its directory below the runtime's ("global", "db/<oid>").
+    std::string archive_key(const db::db_engine& e) const;
+    void archive_tick();
+    // Shard 0 at a start with <dir>/restore.request: every database fetched from the archive before any is opened.
+    bool start_restore(std::string& why);
+    void open_global();
+    void restore_failed(std::string why);
     // Mirrors of other shards' databases by name, and those asked for.
     std::map<std::string, std::shared_ptr<db::db_engine>, std::less<>> m_mirrors;
     std::set<std::string, std::less<>> m_mirror_asked;

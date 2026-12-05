@@ -63,6 +63,11 @@ public:
     // --anonymous: a connection over the Unix socket or loopback signs in by its name alone.
     void set_anonymous(bool on) { m_anonymous = on; }
     bool get_anonymous() const { return m_anonymous; }
+    // --archive: the S3 bucket each database's log and base backups go to, a metrics runtime's names and form.
+    void set_archive(std::string_view url) { m_archive = std::string(url); }
+    std::string_view get_archive() const { return m_archive; }
+    void set_archive_credentials(std::string_view p) { m_archive_credentials = std::string(p); }
+    std::string_view get_archive_credentials() const { return m_archive_credentials; }
 
     socketley::sql::sql_run* run() const { return m_run.get(); }
 
@@ -93,6 +98,7 @@ private:
     std::string m_dir, m_fsync{"always"};
     uint64_t m_cache_bytes{0}, m_max_tx_bytes{0}, m_max_bytes{0};
     bool m_anonymous{false};
+    std::string m_archive, m_archive_credentials;
 
     socketley::run_holder<socketley::sql::sql_run> m_run;
 };

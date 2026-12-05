@@ -363,6 +363,10 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
         sq.set_max_bytes(cfg.sql_max_bytes);
     if (asked("anonymous", cfg.sql_anonymous))
         sq.set_anonymous(cfg.sql_anonymous);
+    if (asked("archive", !cfg.sql_archive.empty()))
+        sq.set_archive(cfg.sql_archive);
+    if (asked("archive_credentials", !cfg.sql_archive_credentials.empty()))
+        sq.set_archive_credentials(cfg.sql_archive_credentials);
     if (asked("idp", !cfg.idp.empty()))
         sq.set_idp(cfg.idp);
     if (asked("idp_audience", !cfg.idp_audience.empty()))

@@ -233,3 +233,15 @@ TEST_CASE("a bundle past the segment's room begins the next segment; a bundle la
     CHECK(got.back().second.size() == big.size());
     CHECK(end == l);
 }
+
+TEST_CASE("a replay from an LSN inside a segment reads that segment, which begins before it")
+{
+    // A base backup's checkpoint LSN lies inside a segment when commits were logged and not yet applied at its rotate.
+    const std::vector<uint64_t> starts{100, 200, 300};
+    CHECK(db::wal::first_needed(starts, 250) == 1);
+    CHECK(db::wal::first_needed(starts, 200) == 1);
+    CHECK(db::wal::first_needed(starts, 50) == 0);
+    CHECK(db::wal::first_needed(starts, 300) == 2);
+    CHECK(db::wal::first_needed(starts, 1000) == 2);
+    CHECK(db::wal::first_needed({}, 1000) == 0);
+}

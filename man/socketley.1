@@ -28010,6 +28010,41 @@ client then gets SQLSTATE 57014.
 .BI \-\-slow " duration"
 A statement that takes longer is logged with its fingerprint; 1s unless given,
 as 250ms or 1s, and 0 for none.
+.TP
+.BI \-\-archive " url"
+An S3 bucket, with an optional key prefix, that each database's log and base
+backups are copied to, as with
+.BR archive_command
+and
+.BR pg_basebackup .
+The URL has the form
+.BI http[s]:// host / bucket\fR[/\fIprefix\fR]
+and may point at a storage runtime of this daemon or at any S3.
+A segment of the log is copied once the next one began, the open one's
+durable part every ten seconds; a base backup is taken at the first start and
+when
+.B backup
+asks for one.
+A base is whole only once its
+.B done
+object is in the bucket, written after its page file; one cut short is never
+restored.
+Bulk loads are logged in full while the flag is set, as Postgres does with
+.BR wal_level=replica .
+A refused copy is tried again after five seconds and shown in
+.BR backups .
+.TP
+.BI \-\-archive\-credentials " file"
+A file with the bucket's
+.B access_key
+and
+.BR secret_key ,
+and also
+.B region
+when the bucket wants one, as
+.B \-\-archive
+of the metrics runtime reads it; a runtime that only restores needs this
+flag alone.
 .PP
 .B The console
 is the database
@@ -28199,6 +28234,31 @@ Starts a checkpoint of every database, or of the one named;
 through
 .B query
 waits for it.
+.TP
+.BI "socketley " name " backup \fR[\fIdatabase\fR]"
+Starts a base backup of every database, or of the one named, into
+.BR \-\-archive .
+.TP
+.BI "socketley " name " backups \fR[\fIdatabase\fR]"
+Each database's archive: its newest whole base, the state of the one being
+taken
+.RB ( done ", " running ", " failed ),
+the log position archived and the one durable, and the last refusal.
+A restore under way is the row
+.BR restore .
+.TP
+.BI "socketley " name " restore " url " \fR[\fB\-\-at\fR \fItime\fR]"
+Fills the sql runtime
+.IR name ,
+which must hold no databases yet, from the archive at
+.IR url :
+each database from its newest whole base and the log after it, or with
+.B \-\-at
+(2026\-12\-05T10:30:00Z, 10:30 or 15m ago) as it was at that time.
+The runtime is started for it and answers 57P03 until the restore ends.
+A point in time needs a runtime whose own
+.B \-\-archive
+is another one, so the log after that time stays where it is.
 .PP
 The common flags
 .BR \-\-bind ,
