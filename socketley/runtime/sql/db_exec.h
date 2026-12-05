@@ -231,6 +231,7 @@ struct scan_node final : node
     bool point{false};                    // the range is one whole primary key, read by a lookup, not a cursor
     std::optional<program> filter;
     std::vector<bool> unread;             // per given column: nothing reads it, so it stays NULL undecoded
+    uint32_t yield_at{0};                 // the rows a LIMIT above takes: a batch goes up once it has them
     scan_node() : node(node_kind::scan) {}
 };
 
@@ -248,6 +249,7 @@ struct index_scan_node final : node
     bool reverse{false};
     std::optional<program> filter;
     std::vector<bool> unread;             // per given column of the table row: as scan_node's, MySQL's EXPLAIN reads it too
+    uint32_t yield_at{0};                 // as scan_node's
     index_scan_node() : node(node_kind::index_scan) {}
 };
 

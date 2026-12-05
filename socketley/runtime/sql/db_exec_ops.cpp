@@ -508,6 +508,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     {
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
         reshape();
+        uint32_t want = n.yield_at;   // a LIMIT's rows go up at once, then batches twice as big
         for (size_t pi = 0; pi < probes.size(); ++pi)
         {
             const range_check& rc = probes[n.reverse ? probes.size() - 1 - pi : pi];
@@ -556,7 +557,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 for (bool past = false; !past;)
                 {
                     // A run is decoded whole before the batch can be handed on: its rows view pages only until then.
-                    const step st = cur->next_run(run, batch_rows - out.rows);
+                    const step st = cur->next_run(run, (want ? want : batch_rows) - out.rows);
                     if (st == step::wait)
                     {
                         co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
@@ -602,13 +603,14 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                         e.fail(db_error{"XX001", "a stored row that does not decode"});
                         SQL_FAIL();
                     }
-                    if (out.rows == batch_rows)
+                    if (out.rows == batch_rows || (want && out.rows >= want))
                     {
                         if (n.filter)
                             SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                         if (out.rows)
                             co_yield &out;
                         reshape();
+                        want = std::min<uint32_t>(batch_rows, want * 2);
                         co_await checkpoint_awaiter{e};
                     }
                 }
@@ -643,6 +645,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
     {
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
         rr.reshape(out, n.out);
+        uint32_t want = n.yield_at;   // as scan_op's
         for (size_t pi = 0; pi < probes.size(); ++pi)
         {
             const range_check& rc = probes[n.reverse ? probes.size() - 1 - pi : pi];
@@ -712,13 +715,14 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                         SQL_FAIL();
                     }
                 }
-                if (out.rows == batch_rows)
+                if (out.rows == batch_rows || (want && out.rows >= want))
                 {
                     if (n.filter)
                         SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                     if (out.rows)
                         co_yield &out;
                     rr.reshape(out, n.out);
+                    want = std::min<uint32_t>(batch_rows, want * 2);
                     co_await checkpoint_awaiter{e};
                 }
             }

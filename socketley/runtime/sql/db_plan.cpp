@@ -3609,13 +3609,24 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
     };
     if (const int64_t l = count(q.limit.get()); q.limit && l >= 0)
         lim->rows = std::min(lim->rows, static_cast<double>(l));
-    // FOR UPDATE under a constant LIMIT locks only the rows the limit takes.
+    // FOR UPDATE under a constant LIMIT locks only the rows the limit takes, and the scan below hands them up at once.
     node* below = n.get();
     if (below->kind == node_kind::project && !below->children.empty())
         below = below->children[0].get();
-    if (const int64_t l = count(q.limit.get()), o = count(q.offset.get());
-        below->kind == node_kind::lock_rows && !q.with_ties && l > 0 && o >= 0)
-        static_cast<lock_rows_node*>(below)->budget = static_cast<uint64_t>(l + o);
+    if (const int64_t l = count(q.limit.get()), o = count(q.offset.get()); !q.with_ties && l > 0 && o >= 0)
+    {
+        const auto take = static_cast<uint64_t>(l + o);
+        if (below->kind == node_kind::lock_rows)
+        {
+            static_cast<lock_rows_node*>(below)->budget = take;
+            below = below->children.empty() ? below : below->children[0].get();
+        }
+        const auto at = static_cast<uint32_t>(std::min<uint64_t>(take, batch_rows));
+        if (below->kind == node_kind::scan)
+            static_cast<scan_node*>(below)->yield_at = at;
+        else if (below->kind == node_kind::index_scan)
+            static_cast<index_scan_node*>(below)->yield_at = at;
+    }
     lim->children.push_back(std::move(n));
     n = std::move(lim);
     return true;

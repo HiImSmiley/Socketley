@@ -489,6 +489,14 @@ for q in "SELECT * FROM nt WHERE id <= 11" "SELECT id, x::text, y::text, z::text
     same_rows "stored numeric: ${q:0:60}" "$q"
 done
 
+# A scan under a constant LIMIT hands its rows up once it has as many as the limit takes, then goes on if asked.
+for q in "SELECT * FROM ga WHERE id > 100 ORDER BY id LIMIT 5 OFFSET 3" "SELECT id, t FROM ga WHERE b BETWEEN -1000 AND 1000 ORDER BY b DESC LIMIT 7" \
+         "SELECT id FROM ga WHERE id > 10 AND t LIKE 'k1%' ORDER BY id LIMIT 30" "SELECT * FROM ga ORDER BY id LIMIT 300 OFFSET 2" \
+         "SELECT x.id, (SELECT y.t FROM ga y WHERE y.id > x.id ORDER BY y.id LIMIT 1) FROM ga x WHERE x.id < 50 ORDER BY 1" \
+         "SELECT id, b FROM ga WHERE b > 49000 ORDER BY b LIMIT 3" \
+         "SELECT id FROM ga WHERE b BETWEEN -5000 AND 5000 AND t LIKE 'k2%' ORDER BY b LIMIT 6"; do
+    same_order "limit hands up: ${q:0:60}" "$q"
+done
 # hash_mem_multiplier: Postgres' setting, a hash aggregate's bound before it spills.
 hm() {   # hm <port>: SHOW, a value, two refusals, and the same groups under a bound far below and far above them
     run "$1" -v ON_ERROR_STOP=0 -At -c "SHOW hash_mem_multiplier" -c "SET hash_mem_multiplier = 1.50" -c "SHOW hash_mem_multiplier" \
