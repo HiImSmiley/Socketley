@@ -10,8 +10,10 @@
 //   'P' u64 cookie, record             a record for the controller, sent to its leader by a node that is not
 //   'p' u64 cookie, u8 ok              its answer, once the record is committed (or it is refused)
 //   'K' u64 cookie, principal, flags, frame   a client's Kafka request only the controller's node answers
-//   'k' u64 cookie, answer bytes
-//   'V' u64 cookie, stream command   'v' u64 cookie, its answer: a CLI's or a script's topic change at the controller
+//   'k' u64 cookie, u64 index, answer bytes
+//   'V' u64 cookie, stream command   'v' u64 cookie, u64 index, its answer: a CLI's or a script's topic change at the
+//                                    controller, given by the asking node once it has applied the controller's log as
+//                                    far as the index (the leader's log end when it answered), so it reads its write
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -147,6 +149,11 @@ private:
     // "ask again" at the next tick, not after its 30 s (the leader stopped, paused or cut off, another elected).
     std::map<uint64_t, raft::node_id> m_asked_of;
     void asked(uint64_t cookie, std::function<void(bool, std::string_view)> done);
+    // Answers held until this node has applied the controller's log to an index, each with when it is given anyway.
+    std::multimap<uint64_t, std::pair<int64_t, std::function<void()>>> m_after_applied;
+    uint64_t answer_after() const;
+    void when_applied(uint64_t index, std::function<void()> fn);
+    void release_applied(uint64_t index, int64_t due_ms);
 };
 
 }   // namespace socketley::stream

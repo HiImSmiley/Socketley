@@ -517,7 +517,11 @@ void stream_run::nodes_verb(uint64_t ticket, std::string_view payload)
                     return answer("ok " + name + " serves already");
                 m_topics.set_broker("node." + name, "");
                 topics_saved();
-                return answer("ok " + name + " serves again; what moved off it stays where it went");
+                return when_meta_done([this, alive = m_alive, ticket, name](bool ok) {
+                    if (*alive)
+                        complete(ticket, ok ? "ok " + name + " serves again; what moved off it stays where it went"
+                                            : std::string("error: the controller did not take it"));
+                });
             }
             size_t replicas = 0, serving = 0;
             for (const auto& x : m_nodes.nodes)
@@ -532,8 +536,13 @@ void stream_run::nodes_verb(uint64_t ticket, std::string_view payload)
             if (replicas > 0)
                 ensure_move_throttle(throttle);
             topics_saved();
-            return answer("ok " + name + " drains: " + std::to_string(replicas) + " replicas move off it, " +
-                          std::to_string(moves_at_once) + " partitions at a time");
+            // Answered once the controller holds it, as a topic's change is.
+            return when_meta_done([this, alive = m_alive, ticket, a = "ok " + name + " drains: " + std::to_string(replicas) +
+                                                            " replicas move off it, " + std::to_string(moves_at_once) +
+                                                            " partitions at a time"](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? a : std::string("error: the controller did not take it"));
+            });
         }
         case verb::nodes_remove:
         {
@@ -563,8 +572,12 @@ void stream_run::nodes_verb(uint64_t ticket, std::string_view payload)
                                           "; its drain is not done");
             m_topics.set_broker("node." + name, "removed");
             topics_saved();
-            return answer("ok " + name + " is no longer one of the cluster's; its line stays in the nodes file, "
-                          "and the process may be stopped");
+            return when_meta_done([this, alive = m_alive, ticket, name](bool ok) {
+                if (*alive)
+                    complete(ticket, ok ? "ok " + name + " is no longer one of the cluster's; its line stays in the nodes "
+                                                         "file, and the process may be stopped"
+                                        : std::string("error: the controller did not take it"));
+            });
         }
         case verb::nodes_balance:
         {

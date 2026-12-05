@@ -263,6 +263,14 @@ void frame(std::string_view in)
             }
             break;
         }
+        case 6:
+        {
+            uint64_t cookie = 0, after = 0;
+            std::string answer;
+            if (nf::decode_answer(body, cookie, after, answer))
+                FUZZ_CHECK(nf::encode_answer(cookie, after, answer) == body, "an answer reads two ways");
+            break;
+        }
         default:
         {
             uint32_t node = 0;

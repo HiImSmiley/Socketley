@@ -23,7 +23,7 @@ using socketley::cluster::node_greeting::greeting;
 using socketley::cluster::node_greeting::mac_size;
 using socketley::cluster::node_greeting::nonce_size;
 
-// 'P' a record for the controller's leader, 'V' a stream command, 'v' and 'k' an answer: a cookie and one field.
+// 'P' a record for the controller's leader, 'V' a stream command: a cookie and one field.
 constexpr size_t record_cap = 16u << 20, payload_cap = 256u << 20, principal_cap = 64u << 10;
 
 inline std::string encode_cookie_bytes(uint64_t cookie, std::string_view field)
@@ -38,6 +38,23 @@ inline bool decode_cookie_bytes(std::string_view body, size_t cap, uint64_t& coo
 {
     socketley::bytes::reader r(body);
     return r.u64(cookie) && r.bytes(field, cap) && r.left() == 0;
+}
+
+// 'v' and 'k': an answer, and the controller's log index this node's answer is to be read after (0: none), so the
+// asking node gives it once its own metadata is as far.
+inline std::string encode_answer(uint64_t cookie, uint64_t after, std::string_view answer)
+{
+    socketley::bytes::writer w;
+    w.u64(cookie);
+    w.u64(after);
+    w.bytes(answer);
+    return w.take();
+}
+
+inline bool decode_answer(std::string_view body, uint64_t& cookie, uint64_t& after, std::string& answer)
+{
+    socketley::bytes::reader r(body);
+    return r.u64(cookie) && r.u64(after) && r.bytes(answer, payload_cap) && r.left() == 0;
 }
 
 // 'p': whether the forwarded record was committed.

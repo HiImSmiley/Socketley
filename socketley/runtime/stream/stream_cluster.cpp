@@ -138,6 +138,7 @@ void stream_cluster::stop()
     m_waiting.clear();
     for (auto& [i, fn] : waiting)
         fn(false);
+    release_applied(std::numeric_limits<uint64_t>::max(), 0);
     fail_forwarded(std::numeric_limits<int64_t>::max());
     m_links.stop();
 }
@@ -195,7 +196,7 @@ bool stream_cluster::on_link_frame(uint32_t from_node, char tag, std::string_vie
             const uint32_t from = from_node;
             m_run.serve_for_node(std::move(ask.principal), ask.admin, node_frame::address_of(ask.address), std::move(ask.frame),
                                  [this, from, cookie](bool ok, std::string_view answer) {
-                                     m_links.send(from, 'k', node_frame::encode_cookie_bytes(cookie, ok ? answer : std::string_view()));
+                                     m_links.send(from, 'k', node_frame::encode_answer(cookie, answer_after(), ok ? answer : std::string_view()));
                                  });
             return true;
         }
@@ -207,23 +208,24 @@ bool stream_cluster::on_link_frame(uint32_t from_node, char tag, std::string_vie
                 return false;
             const uint32_t from = from_node;
             m_run.run_verb_local(std::move(payload), [this, from, cookie](bool, std::string_view answer) {
-                m_links.send(from, 'v', node_frame::encode_cookie_bytes(cookie, answer));
+                m_links.send(from, 'v', node_frame::encode_answer(cookie, answer_after(), answer));
             });
             return true;
         }
         case 'v':
         case 'k':
         {
-            uint64_t cookie = 0;
+            uint64_t cookie = 0, after = 0;
             std::string answer;
-            if (!node_frame::decode_cookie_bytes(body, node_frame::payload_cap, cookie, answer))
+            if (!node_frame::decode_answer(body, cookie, after, answer))
                 return false;
             if (auto it = m_asked.find(cookie); it != m_asked.end())
             {
                 auto fn = std::move(it->second);
                 m_asked.erase(it);
                 m_asked_until.erase(cookie);
-                fn(!answer.empty(), answer);
+                m_asked_of.erase(cookie);
+                when_applied(after, [fn = std::move(fn), answer = std::move(answer)] { fn(!answer.empty(), answer); });
             }
             return true;
         }
@@ -252,6 +254,37 @@ void stream_cluster::applied(const std::shared_ptr<const raft::snapshot>& restor
             fn(true);
         }
     }
+    release_applied(applied_index(), 0);
+}
+
+uint64_t stream_cluster::answer_after() const
+{
+    // The leader's log as far as it is written: whatever the question changed is in it, the rest at most a moment more.
+    return is_leader() ? m_group.core().last_index() : 0;
+}
+
+void stream_cluster::when_applied(uint64_t index, std::function<void()> fn)
+{
+    if (index <= applied_index() || !m_group.is_open() || m_stopped)
+        return fn();
+    m_after_applied.emplace(index, std::make_pair(socketley::wall::now_ms_coarse() + 3000, std::move(fn)));
+}
+
+void stream_cluster::release_applied(uint64_t index, int64_t due_ms)
+{
+    std::vector<std::function<void()>> now;
+    for (auto it = m_after_applied.begin(); it != m_after_applied.end();)
+    {
+        if (it->first <= index || it->second.first <= due_ms)
+        {
+            now.push_back(std::move(it->second.second));
+            it = m_after_applied.erase(it);
+        }
+        else
+            ++it;
+    }
+    for (auto& fn : now)
+        fn();
 }
 
 void stream_cluster::tick(int64_t now_ms)
@@ -268,6 +301,9 @@ void stream_cluster::tick(int64_t now_ms)
         if (m_group.is_open() && m_group.core().quorum_active())
             m_quorum_seen_ms = m_last_tick_ms;
     }
+    // An answer held for the controller's log that has not come this far in 3 s (this node cut off): given as it is.
+    if (!m_after_applied.empty())
+        release_applied(applied_index(), now_ms);
     // A record handed to the leader whose verdict did not come back in 3 s (the leader gone, its link dropped):
     // answered as not committed, so its asker asks again rather than waiting for good.
     fail_forwarded(now_ms);

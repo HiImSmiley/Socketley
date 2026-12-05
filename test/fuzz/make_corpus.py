@@ -4532,7 +4532,8 @@ def streamcluster_seeds():
         "frame_kafka_ask": b"\x01\x03" + cookie + struct.pack(">I", 10) + b"User:alice" + b"\x00" + struct.pack(">I", 4) + b"\x00\x12\x00\x03",
         "frame_beat": b"\x01\x04" + b"2 1795408982635",
         "frame_beat_answer": b"\x01\x05" + b"1795408982635 0",
-        "frame_stopping": b"\x01\x06" + b"2",
+        "frame_answer": b"\x01\x06" + cookie + struct.pack(">Q", 41) + struct.pack(">I", 7) + b"ok done",
+        "frame_stopping": b"\x01\x07" + b"2",
         "assignment_v0": b"\x02" + _sc_assignment([("orders", [0, 1, 2]), ("payments", [5])]),
         "subscription_v1": b"\x02" + struct.pack(">hi", 1, 2) + _sc_str("orders") + _sc_str("payments") + struct.pack(">i", -1) +
                            struct.pack(">i", 1) + _sc_str("orders") + struct.pack(">ii", 1, 0),
