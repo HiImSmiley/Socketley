@@ -3470,6 +3470,7 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
     for (const privilege_desc* p : m_cur->privileges(r.id))
         catalog::drop_privilege(r.id, p->grantee, ch);
     apply(std::move(ch));
+    unpublish(r.id);
     return true;
 }
 
@@ -3550,6 +3551,7 @@ bool ddl::drop(const ast::drop_statement& s)
                     return false;
             }
             drop_acl(id);
+            unpublish(id);
             // A schema's row is deleted by writing it with no row.
             std::vector<catalog_change> ch;
             schema_desc d{id, name, ""};
