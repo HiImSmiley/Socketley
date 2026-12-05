@@ -259,9 +259,11 @@ void stream_cluster::tick(int64_t now_ms)
     if (m_stopped)
         return;
     m_links.tick();
-    while (now_ms - m_last_tick_ms >= tick_ms)
+    // One tick however long the loop was away: ticks it missed while blocked would count its own stall against the
+    // peers, whose messages are still unread, and a leader would step down for it.
+    if (now_ms - m_last_tick_ms >= tick_ms)
     {
-        m_last_tick_ms = m_last_tick_ms ? m_last_tick_ms + tick_ms : now_ms;
+        m_last_tick_ms = now_ms - m_last_tick_ms >= 2 * tick_ms ? now_ms : m_last_tick_ms + tick_ms;
         m_group.tick();
         if (m_group.is_open() && m_group.core().quorum_active())
             m_quorum_seen_ms = m_last_tick_ms;
