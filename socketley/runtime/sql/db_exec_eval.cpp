@@ -224,6 +224,13 @@ bool call_fn(const resolved* r, std::span<const datum> args, std::span<const boo
         return null = true, true;
     if (!f->fn)
     {
+        if (f->routine && cx.host)
+        {
+            cx.types = types;
+            null = false;
+            out = datum{};
+            return cx.host->call_routine(*f->routine, cx, args, nulls, out, null, e);
+        }
         e = db_error{"0A000", "function " + std::string(f->name) + " is not supported here"};
         return false;
     }

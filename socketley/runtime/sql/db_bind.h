@@ -423,6 +423,7 @@ struct bind_context
     std::vector<std::string> search_path{"public"};
     std::string user;
     bool superuser{false};
+    routine_runner* routines{nullptr};   // what runs LANGUAGE lua, from the engine's options
     // The current role and every role whose rights it uses; filled by binding(), or from user/superuser when empty.
     principal who;
     std::string session_user;                // who signed in, for SESSION_USER

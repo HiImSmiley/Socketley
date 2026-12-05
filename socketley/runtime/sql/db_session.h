@@ -137,6 +137,8 @@ public:
     answer sequence_data(uint32_t seq, std::optional<int64_t>& last, bool& called, db_error& err,
                          std::function<void()> ready) override;
     bool currval(uint32_t seq, int64_t& out, db_error& err) override;
+    bool call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                      std::span<const bool> nulls, datum& out, bool& out_null, db_error& err) override;
     bool lastval(int64_t& out, db_error& err) override;
     answer next_row_id(uint32_t rowid_state, int64_t& out, db_error& err, std::function<void()> ready) override;
     bool setting(std::string_view name, std::string& out) override;

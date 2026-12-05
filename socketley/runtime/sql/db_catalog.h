@@ -308,6 +308,24 @@ struct function_desc
 };
 inline constexpr type_oid trigger_type_oid = 2279, void_type_oid = 2278;
 
+// What runs the functions CREATE FUNCTION made in a language the engine does not run itself (LANGUAGE lua), handed
+// to the engine by the runtime that opens it; without one they are refused.
+class routine_runner
+{
+public:
+    virtual ~routine_runner() = default;
+    // The body compiled with the function's argument names: false with 42P13 and the compiler's words.
+    virtual bool check(const function_desc& f, db_error& err) = 0;
+    // One call, the arguments of the function's input types (cx.types), the result of its result type in cx.out.
+    virtual bool call(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                      std::span<const bool> nulls, datum& out, bool& out_null, db_error& err) = 0;
+};
+// pg_language's row of LANGUAGE lua.
+inline constexpr oid lua_language_oid = 13700;
+// The func_info a call of `f` binds to: one per version of a function (its body, arguments and result), kept for
+// the process so the plans that hold it never outlive it.
+const func_info* routine_info(const function_desc& f);
+
 // An extension CREATE EXTENSION recorded (pg_extension): one of those built in, with the schema it was put in.
 struct extension_desc
 {

@@ -40,6 +40,7 @@ struct engine_options
     int mirror_pages{-1};                   // another shard's: the owner's shared pages, which open() takes
     uint32_t shard{0};                      // the shard a mirror reads on
     bool archived{false};                   // --archive: the log carries every row for the archive's replay
+    routine_runner* routines{nullptr};      // the runtime's LANGUAGE lua, null where it has none
 };
 
 class db_engine

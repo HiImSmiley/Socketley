@@ -21,6 +21,7 @@ namespace socketley::sql::db
 {
 
 struct db_error;
+struct function_desc;
 
 // ── types ───────────────────────────────────────────────────────────────────
 
@@ -388,6 +389,7 @@ struct func_info
     // A set-returning function of a record (json_each: key, value): its columns' names and types, as FROM names them.
     std::vector<std::pair<std::string_view, type_oid>> out_columns;
     std::string_view out_name;   // a single OUT argument's name, which names its column in FROM (value)
+    const function_desc* routine;   // a function CREATE FUNCTION made, which the session's host runs (fn null)
 };
 
 struct operator_info
@@ -532,6 +534,9 @@ public:
     // arguments and its answer in text form, NULL as none.
     virtual bool catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,
                               std::optional<std::string>& out, db_error& err);
+    // A function CREATE FUNCTION made in a language the runtime runs (LANGUAGE lua): 0A000 where there is none.
+    virtual bool call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                              std::span<const bool> nulls, datum& out, bool& out_null, db_error& err);
 };
 
 // float8out and float4out with extra_float_digits 1 (Postgres' default): the shortest digits that read back to the

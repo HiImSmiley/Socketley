@@ -15,6 +15,7 @@
 #include "db_archive.h"
 #include "db_engine.h"
 #include "sql_lua.h"
+#include "sql_lua_fn.h"
 #include "sql_rules.h"
 #include "sql_session.h"
 #include "sql_stmt_stats.h"
@@ -399,6 +400,9 @@ private:
     clock::time_point m_next_standing{};   // when the idp's sessions are checked against its standing next
     stmt_stats m_stmts;
     sql_lua m_lua;
+#ifndef SOCKETLEY_NO_LUA
+    sql_lua_fn m_lua_fns;   // LANGUAGE lua's functions for every database, kept past the engines below
+#endif
     // The runtime's databases (plan 8.1/8.2): socketley_global's engine holds their rows, each has an engine.
     db::engine_options m_eo;                    // what each database's engine opens with, its directory aside
     std::unique_ptr<db::db_engine> m_global;

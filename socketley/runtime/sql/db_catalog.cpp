@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cstring>
+#include <deque>
 #include <map>
+#include <mutex>
 #include <set>
 
 #include "db_keys.h"
@@ -12,6 +14,44 @@
 
 namespace socketley::sql::db
 {
+
+const func_info* routine_info(const function_desc& f)
+{
+    struct kept
+    {
+        function_desc desc;
+        func_info info{};
+    };
+    static std::mutex m;
+    static std::deque<kept> all;
+    static std::unordered_map<oid, std::vector<const kept*>> by_id;
+    const auto same = [&](const function_desc& d) {
+        if (d.body != f.body || d.result != f.result || d.strict != f.strict || d.volatility != f.volatility ||
+            d.name != f.name || d.language != f.language || d.args.size() != f.args.size())
+            return false;
+        for (size_t i = 0; i < d.args.size(); ++i)
+            if (d.args[i].name != f.args[i].name || d.args[i].type != f.args[i].type || d.args[i].mode != f.args[i].mode)
+                return false;
+        return true;
+    };
+    std::lock_guard lock(m);
+    std::vector<const kept*>& v = by_id[f.id];
+    for (const kept* k : v)
+        if (same(k->desc))
+            return &k->info;
+    kept& k = all.emplace_back();
+    k.desc = f;
+    k.info.oid = f.id;
+    k.info.name = k.desc.name;
+    k.info.args = f.signature();
+    k.info.result = f.result.oid;
+    k.info.strict = f.strict;
+    k.info.vol = f.volatility == 'i' ? volatility::immutable : f.volatility == 's' ? volatility::stable
+                                                                                   : volatility::volatile_;
+    k.info.routine = &k.desc;
+    v.push_back(&k);
+    return &k.info;
+}
 
 std::shared_ptr<const missing_values> missing_values_of(const relation_desc& r)
 {

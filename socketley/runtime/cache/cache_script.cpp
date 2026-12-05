@@ -4,7 +4,6 @@
 
 #include "resp_parser.h"
 #include "../../shared/lua/lua_context.h"
-#include "../../shared/lua/lua_pattern.h"
 
 #include <openssl/evp.h>
 #include <cstdio>
@@ -33,7 +32,6 @@ std::string cache_script_engine::sha1_hex(std::string_view in)
     return out;
 }
 
-static std::string shape_lua_error(const char* what);
 
 bool cache_script_engine::compile(std::string_view body, std::string& err)
 {
@@ -44,11 +42,11 @@ bool cache_script_engine::compile(std::string_view body, std::string& err)
     // does, rather than at the script's own first line quoted back.
     // Text only, because LuaJIT runs bytecode unverified and a crafted
     // chunk from any client that can reach the port is native code.
-    sol::load_result lr = m_lua.load(std::string(body), "@user_script", sol::load_mode::text);
+    sol::load_result lr = m_box.lua().load(std::string(body), "@user_script", sol::load_mode::text);
     if (!lr.valid())
     {
         sol::error e = lr;
-        err = shape_lua_error(e.what());
+        err = lua_sandbox::one_line(e.what());
         return false;
     }
     m_compiled.emplace(std::string(body), lr.get<sol::protected_function>());
@@ -284,44 +282,7 @@ bool lua_to_resp(lua_State* L, int idx, std::string& out, size_t cap, int depth 
     }
 }
 
-// string.rep with its result's length known before it is built, so a count of billions is refused without a byte.
-int bounded_rep(lua_State* L)
-{
-    size_t len = 0, seplen = 0;
-    luaL_checklstring(L, 1, &len);
-    const lua_Integer n = luaL_checkinteger(L, 2);
-    if (!lua_isnoneornil(L, 3)) luaL_checklstring(L, 3, &seplen);
-    const size_t unit = len + seplen;
-    if (n <= 0 || unit == 0) { lua_pushliteral(L, ""); return 1; }
-    const auto max = static_cast<size_t>(cache_script_engine::script_heap_max);
-    if (static_cast<uint64_t>(n) > max / unit + 1 || len * static_cast<size_t>(n) + seplen * static_cast<size_t>(n - 1) > max)
-        return luaL_error(L, "string.rep would make more than the %d MiB a script may hold",
-                          static_cast<int>(max >> 20));
-    lua_pushvalue(L, lua_upvalueindex(1));
-    lua_insert(L, 1);
-    lua_call(L, lua_gettop(L) - 1, 1);
-    return 1;
-}
-
 }  // namespace
-
-// One line, no traceback, no doubled prefix.  A RESP error is ONE line: a
-// message carrying a newline -- which a traceback always does -- would end the
-// reply early and leave the rest of it read as the next one.  Measured as
-// exactly that: redis-cli answered "Bad simple string value" to a script whose
-// redis.call had failed.
-static std::string shape_lua_error(const char* what)
-{
-    std::string err(what ? what : "script failed");
-    if (const size_t tb = err.find("stack traceback:"); tb != std::string::npos)
-        err.resize(tb);
-    for (const std::string_view lead : {"lua: ", "error: "})
-        while (err.compare(0, lead.size(), lead) == 0) err.erase(0, lead.size());
-    for (char& c : err) if (c == '\r' || c == '\n') c = ' ';
-    while (!err.empty() && err.back() == ' ') err.pop_back();
-    if (err.size() > 512) { err.resize(509); err += "..."; }
-    return err;
-}
 
 // ─── redis.call ─────────────────────────────────────────────────────────────
 
@@ -418,63 +379,20 @@ int cache_script_engine::run_call(lua_State* L, bool raising)
 
 // ─── The state ──────────────────────────────────────────────────────────────
 
-cache_script_engine::~cache_script_engine()
-{
-    // LuaJIT tears down its own allocator only when it is the one installed.
-    if (m_alloc.inner) lua_setallocf(m_lua.lua_state(), m_alloc.inner, m_alloc.inner_ud);
-}
-
-void* cache_script_engine::budgeted_alloc(void* ud, void* ptr, size_t osize, size_t nsize)
-{
-    auto* b = static_cast<alloc_budget*>(ud);
-    const int64_t grow = static_cast<int64_t>(nsize) - static_cast<int64_t>(osize);
-    // A NULL for growth is LuaJIT's "not enough memory", raised inside the script's pcall.
-    if (grow > 0 && b->limit >= 0 && b->used + grow > b->limit) return nullptr;
-    void* p = b->inner(b->inner_ud, ptr, osize, nsize);
-    if (p != nullptr || nsize == 0) b->used += grow;
-    return p;
-}
+cache_script_engine::~cache_script_engine() = default;
 
 void cache_script_engine::ensure_state()
 {
     if (m_ready) return;
     m_ready = true;
-    lua_State* L = m_lua.lua_state();
-    m_alloc.inner = lua_getallocf(L, &m_alloc.inner_ud);
-    lua_setallocf(L, &cache_script_engine::budgeted_alloc, &m_alloc);
-
-    // Opened by name, and the list is the whole of the sandbox.  `io`, `os`,
-    // `package`, `debug` and `ffi` are absent because a script here came from
-    // a client: `io.open` is the filesystem, `os.execute` is the machine, and
-    // `require("ffi")` under LuaJIT is arbitrary memory.
-    m_lua.open_libraries(sol::lib::base, sol::lib::string,
-                         sol::lib::table, sol::lib::math);
-
-    // What `base` brings that a sandbox may not keep: every way to turn a
-    // string into a function reaches outside what was opened, and every way to
-    // reach a file does too.
-    for (const char* gone : {"dofile", "loadfile", "load", "loadstring",
-                             "require", "module", "print", "collectgarbage",
-                             "newproxy", "getfenv", "setfenv"})
-        m_lua[gone] = sol::nil;
-
-    // A client's pattern is matched by one that answers to the deadline, as LuaJIT's backtracks in C where no hook fires.
-    lua_getglobal(L, "string");
-    lua_pattern::install(L, -1);
-    lua_getfield(L, -1, "rep");
-    lua_pushcclosure(L, &bounded_rep, 1);
-    lua_setfield(L, -2, "rep");
-    lua_pop(L, 1);
-
-    // No `jit` here, unlike a runtime's script: a client's runaway script is
-    // then always interpreted and stopped by the deadline's hook, where a
-    // compiled one could only be ended by replacing the worker, and that
-    // would empty the shard's keyspace for one bad EVAL.
+    m_box.open(script_heap_max);
+    sol::state& lua = m_box.lua();
+    lua_State* L = m_box.state();
 
     // Built ONCE.  These closures read m_call rather than capturing it, so the
     // table survives between evals -- rebuilding it per call cost as much as
     // the script did.
-    sol::table redis = m_lua.create_table();
+    sol::table redis = lua.create_table();
     redis.push();
     lua_pushlightuserdata(L, this);
     lua_pushcclosure(L, &cache_script_engine::call_raising, 1);
@@ -484,25 +402,25 @@ void cache_script_engine::ensure_state()
     lua_setfield(L, -2, "pcall");
     lua_pop(L, 1);
     redis.set_function("error_reply", [this](std::string m) {
-        sol::table t = m_lua.create_table(); t["err"] = std::move(m); return t; });
+        sol::table t = m_box.lua().create_table(); t["err"] = std::move(m); return t; });
     redis.set_function("status_reply", [this](std::string m) {
-        sol::table t = m_lua.create_table(); t["ok"] = std::move(m); return t; });
+        sol::table t = m_box.lua().create_table(); t["ok"] = std::move(m); return t; });
     redis.set_function("sha1hex", [](std::string x) { return sha1_hex(x); });
     // Named for what it is rather than left out, so a script that logs does not
     // fail on an unknown field -- and nothing is written anywhere.
     redis.set_function("log", [](sol::variadic_args) {});
     redis["LOG_DEBUG"] = 0; redis["LOG_VERBOSE"] = 1;
     redis["LOG_NOTICE"] = 2; redis["LOG_WARNING"] = 3;
-    m_lua["redis"]  = redis;
-    m_lua["server"] = redis;      // Redis 7's second name for the same table
+    lua["redis"]  = redis;
+    lua["server"] = redis;      // Redis 7's second name for the same table
 
     // KEYS and ARGV are bound HERE, before the globals are sealed below, and
     // refilled per call thereafter.  Binding them lazily would mean the first
     // eval writing a global into a table that no longer accepts one.
-    m_keys_tbl = m_lua.create_table();
-    m_argv_tbl = m_lua.create_table();
-    m_lua["KEYS"] = m_keys_tbl;
-    m_lua["ARGV"] = m_argv_tbl;
+    m_keys_tbl = lua.create_table();
+    m_argv_tbl = lua.create_table();
+    lua["KEYS"] = m_keys_tbl;
+    lua["ARGV"] = m_argv_tbl;
 
     // ─── AND THEN THE GLOBALS ARE SEALED ────────────────────────────────────
     //
@@ -536,51 +454,7 @@ void cache_script_engine::ensure_state()
     // backing table behind __index, the libraries behind read-only proxies,
     // the string metatable behind __metatable, and rawset out of reach.
     // KEYS and ARGV get a protected metatable, since one planted there by a script would answer every later script's reads.
-    m_lua.script(
-        "local g = _G\n"
-        "local rawset, pairs, ipairs, setmetatable, getmetatable, type =\n"
-        "      rawset, pairs, ipairs, setmetatable, getmetatable, type\n"
-        "local ros = {}\n"
-        "local function ro(t)\n"
-        "  local p = setmetatable({}, { __index = t, __metatable = false,\n"
-        "    __newindex = function() error('Attempt to modify a readonly table', 2) end })\n"
-        "  ros[p] = true\n"
-        "  return p\n"
-        "end\n"
-        "local tbl = g.table\n"
-        "if type(tbl) == 'table' then\n"
-        "  for _, n in ipairs({ 'insert', 'remove', 'sort' }) do\n"
-        "    local f = tbl[n]\n"
-        "    if type(f) == 'function' then\n"
-        "      tbl[n] = function(t, ...)\n"
-        "        if ros[t] then error('Attempt to modify a readonly table', 2) end\n"
-        "        return f(t, ...)\n"
-        "      end\n"
-        "    end\n"
-        "  end\n"
-        "end\n"
-        "getmetatable('').__metatable = false\n"
-        "setmetatable(g.KEYS, { __metatable = false })\n"
-        "setmetatable(g.ARGV, { __metatable = false })\n"
-        "local backing = {}\n"
-        "for k, v in pairs(g) do backing[k] = v end\n"
-        "for n, v in pairs(backing) do\n"
-        "  if type(v) == 'table' and v ~= g.KEYS and v ~= g.ARGV then backing[n] = ro(v) end\n"
-        "end\n"
-        "backing.server = backing.redis\n"
-        "backing.rawset = nil\n"
-        "backing._G = nil\n"
-        "local names = {}\n"
-        "for k in pairs(g) do names[#names + 1] = k end\n"
-        "for _, k in ipairs(names) do rawset(g, k, nil) end\n"
-        "setmetatable(g, { __index = backing, __metatable = false,\n"
-        "  __newindex = function(_, n)\n"
-        "    if backing[n] ~= nil then\n"
-        "      error(\"Attempt to modify a readonly table: '\" .. tostring(n) .. \"'\", 2)\n"
-        "    end\n"
-        "    error(\"Script attempted to create global variable '\" ..\n"
-        "          tostring(n) .. \"'\", 2)\n"
-        "  end })\n");
+    m_box.seal({"KEYS", "ARGV"});
 }
 
 bool cache_script_engine::eval(std::string_view body,
@@ -597,7 +471,7 @@ bool cache_script_engine::eval(std::string_view body,
     // previous script left past its own end.
     // Every other entry is walked out of the table, since a script may write KEYS[5] itself and no length finds it.
     // Written raw, and no script can give either table a metatable: ensure_state() protects both.
-    lua_State* L = m_lua.lua_state();
+    lua_State* L = m_box.state();
     const auto refill = [L](const sol::table& t, std::span<const std::string_view> v)
     {
         t.push();
@@ -674,25 +548,18 @@ bool cache_script_engine::eval(std::string_view body,
     // by running past its own timeout while the cache stopped answering.
     lua_deadline::scope deadline(L, "a script", lua_deadline::default_ms(), "cache eval");
 
-    const int64_t used_before = m_alloc.used;
+    const int64_t used_before = m_box.used();
     bool ran = true;
     {
         // Armed for the script alone, since a refusal outside its pcall would be a panic that ends the worker.
-        struct heap_scope
-        {
-            alloc_budget& b;
-            bool          armed;
-            void close() { if (armed) { b.limit = -1; armed = false; } }
-            ~heap_scope() { close(); }
-        } heap{ m_alloc, m_alloc.limit < 0 };
-        if (heap.armed) m_alloc.limit = used_before + script_heap_max;
+        lua_sandbox::heap_scope heap(m_box);
         sol::protected_function_result r = cached->second();
         heap.close();
 
         if (!r.valid())
         {
             sol::error e = r;
-            err = shape_lua_error(e.what());
+            err = lua_sandbox::one_line(e.what());
             if (err.find("not enough memory") != std::string::npos)
                 err = "OOM the script asked for more than the " + std::to_string(script_heap_max >> 20)
                     + " MiB a script may hold";
@@ -712,7 +579,7 @@ bool cache_script_engine::eval(std::string_view body,
         else resp::encode_null_into(resp_out);
     }
     // A script that grew the state by much leaves it collected, so its garbage is not the next one's head start.
-    if (m_alloc.used - used_before > int64_t{16} << 20) lua_gc(L, LUA_GCCOLLECT, 0);
+    if (m_box.used() - used_before > int64_t{16} << 20) lua_gc(L, LUA_GCCOLLECT, 0);
     return ran;
 }
 

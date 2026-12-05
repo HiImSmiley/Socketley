@@ -3430,7 +3430,9 @@ bool ddl::create_function(const ast::create_function_statement& s)
         lang = "sql";
     if (lang.empty())
         return fail("42P13", "no language specified", s.loc);
-    if (lang != "plpgsql" && lang != "sql")
+    if (lang == "lua" && !who().superuser)
+        return fail("42501", "permission denied for language lua", s.loc);
+    if (lang != "plpgsql" && lang != "sql" && lang != "lua")
     {
         if (lang == "c" || lang == "internal" || lang.starts_with("plpython") || lang.starts_with("plperl") ||
             lang == "pltcl" || lang == "plv8")
@@ -3500,7 +3502,26 @@ bool ddl::create_function(const ast::create_function_statement& s)
         d.body = s.sql_body;
     else
         return fail("42P13", "no function body specified", s.loc);
-    if (lang == "plpgsql")
+    if (lang == "lua")
+    {
+        // What a Lua function takes and gives here: values of concrete types, one at a time.
+        if (!s.body)
+            return fail("42P13", "no function body specified", s.loc);
+        if (d.result.oid == trigger_type_oid)
+            return fail("0A000", "a LANGUAGE lua function cannot be a trigger's", s.loc);
+        if (d.returns_set || d.result.oid == types::record || s.procedure)
+            return fail("0A000", std::string("a LANGUAGE lua ") + (s.procedure ? "procedure" : "function returning a set or a "
+                                 "record") + " is not supported", s.loc);
+        for (const function_desc::arg& a : d.args)
+            if (a.mode == 'v' || (type_of(a.type.oid) && type_of(a.type.oid)->cat == category::pseudo))
+                return fail("0A000", "a LANGUAGE lua function takes no VARIADIC or polymorphic arguments", s.loc);
+        if (type_of(d.result.oid) && type_of(d.result.oid)->cat == category::pseudo && d.result.oid != void_type_oid)
+            return fail("0A000", "a LANGUAGE lua function cannot return a polymorphic type", s.loc);
+        db_error e;
+        if (m_cx.routines && !m_cx.routines->check(d, e))
+            return fail(e.sqlstate, e.message, s.loc);
+    }
+    else if (lang == "plpgsql")
     {
         if (!s.body)
             return fail("42P13", "no function body specified", s.loc);

@@ -33,6 +33,7 @@
 #include <vector>
 
 #include <sol/sol.hpp>
+#include "../../shared/lua/lua_sandbox.h"
 #include "../../shared/util/lru_index.h"
 #include "../../shared/util/transparent_string.h"
 
@@ -93,20 +94,9 @@ private:
     // Pushes the reply and answers 1, or pushes the error text and answers 0.
     int run_call(lua_State* L, bool raising);
 
-    // Counts what the state allocates and refuses growth past `limit` while a script runs, -1 being unarmed.
-    struct alloc_budget
-    {
-        lua_Alloc inner{nullptr};
-        void*     inner_ud{nullptr};
-        int64_t   used{0};
-        int64_t   limit{-1};
-    };
-    static void* budgeted_alloc(void* ud, void* ptr, size_t osize, size_t nsize);
-
     bool                m_ready{false};
-    // Declared before the state, so it outlives every allocation the state frees.
-    alloc_budget        m_alloc;
-    sol::state          m_lua;
+    // The state, before every table and function that lives in it.
+    lua_sandbox         m_box;
     // Transparent too: known() and body_of() take a view and used to build a
     // std::string for every EVALSHA just to look it up.
     std::unordered_map<std::string, std::string,

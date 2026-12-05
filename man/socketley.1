@@ -36981,7 +36981,22 @@ ALTER TABLE ... SET COMPRESSION are not there.
 CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql
 (pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO,
 SET SCHEMA); triggers run them, but a query cannot call one (0A000), and
-LANGUAGE c, plpython and the other languages are refused (0A000).
+LANGUAGE c, plpython and the other languages but lua are refused (0A000).
+.IP \(bu 2
+CREATE FUNCTION ... LANGUAGE lua makes a function any query calls (an IMMUTABLE
+one in an index expression too); only a superuser makes one, as in an untrusted
+language. The body is a Lua function's: the arguments by their names (and all of
+them in ...), its return value the result, nil NULL. Booleans, smallint, integer,
+real, double precision and a bigint up to 2^53 are Lua numbers; numeric and a
+larger bigint their text, which Lua's arithmetic reads as numbers; an array a
+sequence (nested for more dimensions, a NULL element nil); any other type its text
+form. A sequence is returned as an array, a table as json or jsonb (an empty one
+{}), a string or number through the result type's input. It runs in a sandbox of
+the runtime's own: base, string, table and math, no io, os, require, load, ffi or
+socketley.*, no global written, 256 MiB per call, stopped at statement_timeout
+(else the Lua callback deadline) with 57014; an error in it is 38000 with Lua's
+message. Not there (0A000): SETOF and record results, VARIADIC and polymorphic
+arguments, trigger functions, procedures and DO in Lua, and SQL run from Lua.
 .IP \(bu 2
 Triggers: BEFORE and AFTER, FOR EACH ROW and FOR EACH STATEMENT, on INSERT,
 UPDATE [OF columns], DELETE and TRUNCATE, with WHEN and arguments, as Postgres

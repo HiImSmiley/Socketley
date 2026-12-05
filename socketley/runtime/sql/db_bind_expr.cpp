@@ -2052,6 +2052,66 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         {
             if (uf->result.oid == trigger_type_oid)
                 return fail("0A000", "trigger functions can only be called as triggers", f.loc);
+            // The name's LANGUAGE lua functions in the schema that has it first: the one these arguments reach,
+            // implicit casts allowed, the most exact matches first, as func_select_candidate.
+            const function_desc* pick = nullptr;
+            int best = -1, ties = 0, lua = 0;
+            for (const function_desc& c : m_cx.catalog->functions())
+            {
+                if (c.schema != uf->schema || c.name != uf->name || c.language != "lua")
+                    continue;
+                ++lua;
+                const std::vector<type_oid> sig = c.signature();
+                if (sig.size() != args.size())
+                    continue;
+                int exact = 0;
+                bool fits = true;
+                for (size_t i = 0; fits && i < sig.size(); ++i)
+                {
+                    // An unknown literal is text's first, as the string category's preferred type.
+                    exact += args[i]->type.oid == sig[i] || (is_unknown(*args[i]) && sig[i] == types::text);
+                    fits = args[i]->type.oid == sig[i] || is_unknown(*args[i]) ||
+                           can_coerce(args[i]->type.oid, sig[i], cast_context::implicit);
+                }
+                if (!fits)
+                    continue;
+                if (exact > best)
+                    pick = &c, best = exact, ties = 0;
+                else if (exact == best)
+                    ++ties;
+            }
+            if (lua && (!pick || ties))
+            {
+                std::string sig;
+                for (const auto& a : args)
+                    sig += (sig.empty() ? "" : ", ") + std::string(is_unknown(*a) ? "unknown" : message_type_name(a->type.oid));
+                if (ties)
+                    return fail("42725", "function " + uf->name + "(" + sig + ") is not unique\nHINT:  Could not choose a "
+                                "best candidate function. You might need to add explicit type casts.", f.loc);
+                return fail("42883", "function " + uf->name + "(" + sig + ") does not exist\nHINT:  No function matches "
+                            "the given name and argument types. You might need to add explicit type casts.", f.loc);
+            }
+            if (pick)
+            {
+                size_t k = 0;
+                for (const function_desc::arg& a : pick->args)
+                    if ((a.mode == 'i' || a.mode == 'b' || a.mode == 'v') &&
+                        !coerce(args[k++], a.type, cast_context::implicit, f.loc))
+                        return false;
+                const func_info* fi = routine_info(*pick);
+                if (fi->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
+                    return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
+                if (fi->vol != volatility::immutable && p == place::generated)
+                    return fail("42P17", "generation expression is not immutable", 0);
+                m_volatile_calls += fi->vol == volatility::volatile_;
+                auto c = make<bound::call>();
+                c->func = fi;
+                c->args = std::move(args);
+                c->type = pick->result;
+                c->loc = f.loc;
+                out = std::move(c);
+                return true;
+            }
             return fail("0A000", "function " + uf->name + " was made by CREATE FUNCTION, which the sql runtime runs "
                                  "only as a trigger's; a query cannot call it", f.loc);
         }

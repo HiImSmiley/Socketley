@@ -682,6 +682,9 @@ bool sql_run::start(std::string& why)
     const auto phys = static_cast<uint64_t>(sysconf(_SC_PHYS_PAGES)) * static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
     m_eo.max_tx_bytes = m_owner.get_max_tx_bytes() ? m_owner.get_max_tx_bytes() : std::max(uint64_t{1} << 30, phys / 2);
     m_eo.max_bytes = m_owner.get_max_bytes();
+#ifndef SOCKETLEY_NO_LUA
+    m_eo.routines = &m_lua_fns;
+#endif
     m_eo.temp_dir = m_eo.dir + "/tmp";
     std::error_code ec;
     std::filesystem::create_directories(m_eo.temp_dir, ec);

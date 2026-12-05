@@ -1232,6 +1232,18 @@ session_host::answer db_session::next_row_id(uint32_t rowid_state, int64_t& out,
     return static_cast<answer>(m_engine.sequences().next_row_id(rowid_state, out, err, std::move(ready)));
 }
 
+bool db_session::call_routine(const function_desc& f, eval_context& cx, std::span<const datum> args,
+                              std::span<const bool> nulls, datum& out, bool& out_null, db_error& err)
+{
+    routine_runner* r = m_engine.options().routines;
+    if (!r || f.language != "lua")
+    {
+        err = db_error{"0A000", "function " + f.name + " in language " + f.language + " cannot be called here"};
+        return false;
+    }
+    return r->call(f, cx, args, nulls, out, out_null, err);
+}
+
 bool db_session::catalog_call(std::string_view name, std::span<const std::optional<std::string>> args,
                               std::optional<std::string>& out, db_error& err)
 {
@@ -1988,6 +2000,7 @@ bind_context db_session::binding(const catalog_view& cat, std::vector<type_oid> 
 {
     bind_context cx;
     cx.catalog = &cat;
+    cx.routines = m_engine.options().routines;
     cx.search_path = path_as_set();
     // The temporary schema is searched first for relations unless search_path places it, as Postgres does.
     if (!m_temp_name.empty() &&
