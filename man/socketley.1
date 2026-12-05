@@ -37023,9 +37023,9 @@ reads back to the same view, where Postgres prints it over several.
 Of SQL/JSON, JSON_OBJECT and JSON_ARRAY are there with their ON NULL, UNIQUE
 KEYS and RETURNING clauses, JSON_ARRAY of a query too; the queries (JSON_QUERY,
 JSON_VALUE, JSON_EXISTS, JSON_TABLE) and the aggregates (JSON_OBJECTAGG,
-JSON_ARRAYAGG) are a syntax error, and the jsonpath type with its functions
-(jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators is not
-there (42704, 42883); the jsonb operators and json_agg do the same work.
+JSON_ARRAYAGG) are a syntax error; the jsonpath type with its functions
+(jsonb_path_query, jsonb_path_exists ...) and the @? and @@ operators does the
+same work.
 .IP \(bu 2
 GROUP BY ROLLUP, CUBE and GROUPING SETS are always hashed: EXPLAIN shows
 HashAggregate or MixedAggregate where Postgres may sort (GroupAggregate), and
@@ -37034,16 +37034,19 @@ A subquery as an argument of GROUPING is refused with 42803, since no two
 subqueries count as the same grouping expression here.
 .IP \(bu 2
 GIN indexes (USING gin) serve jsonb's @>, ?, ?| and ?& (jsonb_ops), @>
-(jsonb_path_ops) and an array's @>, <@, && and = (array_ops), as a Bitmap Heap
-Scan over a Bitmap Index Scan, each row checked again.
-One GIN index is read per table: BitmapAnd and BitmapOr over two indexes are not
-there, the other index's condition is a Filter; a GIN index on an expression is
-kept but not read, and the jsonpath operators @? and @@ do not use one.
+(jsonb_path_ops), jsonpath's @? and @@ (both, with the items Postgres draws from
+the path; a path that draws none is a Seq Scan) and an array's @>, <@, && and =
+(array_ops), on a column or an expression, as a Bitmap Heap Scan over a Bitmap
+Index Scan, each row checked again; BitmapAnd and BitmapOr join them, an OR's
+arms also over B-tree indexes.
 .IP \(bu 2
 A row longer than 2048 bytes is stored LZ4-compressed when that makes it at
 least an eighth shorter, and read back whole; the compression is per row, not per
-value as Postgres' TOAST: pg_column_compression, default_toast_compression and
-ALTER TABLE ... SET COMPRESSION are not there.
+value as Postgres' TOAST. A column's COMPRESSION (pglz or lz4, CREATE TABLE and
+ALTER TABLE ... SET COMPRESSION) and default_toast_compression are kept as
+Postgres keeps them, and every compressed row is LZ4 whatever they say:
+pg_column_compression answers lz4 for a value longer than 2048 bytes that LZ4
+shortens, else NULL.
 .IP \(bu 2
 CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql
 (pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO,
