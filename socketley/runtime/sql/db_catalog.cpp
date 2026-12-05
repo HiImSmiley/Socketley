@@ -8,6 +8,7 @@
 #include <mutex>
 #include <set>
 
+#include "../../shared/util/unicode.h"
 #include "db_keys.h"
 #include "db_txn.h"
 #include "../../shared/util/byte_codec.h"
@@ -606,6 +607,25 @@ const column_desc* relation_desc::column(std::string_view n) const
         if (!c.dropped && c.name == n)
             return &c;
     return nullptr;
+}
+
+const column_desc* relation_desc::column(std::string_view n, bool fold) const
+{
+    if (const column_desc* c = column(n); c || !fold)
+        return c;
+    for (const column_desc& c : columns)
+        if (!c.dropped && fold_equal(c.name, n))
+            return &c;
+    return nullptr;
+}
+
+bool fold_equal(std::string_view a, std::string_view b)
+{
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size())
+        if (unicode::fold(unicode::decode(a, i)) != unicode::fold(unicode::decode(b, j)))
+            return false;
+    return i == a.size() && j == b.size();
 }
 
 const index_desc* relation_desc::primary() const

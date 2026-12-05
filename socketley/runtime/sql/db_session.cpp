@@ -1599,7 +1599,8 @@ session_host::answer db_session::sleep(double seconds, std::function<void()> rea
 }
 
 session_host::answer db_session::advisory_lock(uint32_t form, std::string_view key, bool shared, bool session,
-                                                bool wait, bool& got, db_error& err, std::function<void()> ready)
+                                                bool wait, bool& got, db_error& err, std::function<void()> ready,
+                                                uint64_t wait_ms)
 {
     // Asked again once the wait ended: its answer.
     if (m_advisory)
@@ -1631,7 +1632,8 @@ session_host::answer db_session::advisory_lock(uint32_t form, std::string_view k
                              w->err = std::move(e);
                              if (!*inside && !alive.expired() && ready)
                                  ready();
-                         });
+                         },
+                         wait_ms);
     *inside = false;
     if (!w->done)
     {

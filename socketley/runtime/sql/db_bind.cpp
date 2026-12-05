@@ -484,7 +484,7 @@ struct from_binder
             const auto find = [&](const range_entry& x) -> int {
                 int at = -1;
                 for (size_t i = 0; i < x.names.size(); ++i)
-                    if (x.names[i] == n)
+                    if (x.names[i] == n || (b.cx().mysql && fold_equal(x.names[i], n)))
                     {
                         if (at >= 0)
                             return -2;
@@ -1899,9 +1899,9 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                     if (all)
                         grouped_by_pk.insert(i);
                 }
-        const auto check = [&](bound::expr& e, ast::loc_t loc) {
+        const auto check = [&](bound::expr& e, ast::loc_t loc, int expr_no = 0) {
             bool ok = true;
-            std::string bad;
+            std::string bad, my_bad;
             ast::loc_t grouping_arg = 0;
             // A grouped expression stands for itself; below it nothing more is looked at.
             std::function<void(const bound::expr&)> visit = [&](const bound::expr& x) {
@@ -1934,6 +1934,11 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
                         ok = false;
                         bad = q->rtable[c.rte].alias + "." +
                               (c.attno ? q->rtable[c.rte].names[c.attno - 1] : std::string("ctid"));
+                        // MySQL names it database.table.column.
+                        const range_entry& re = q->rtable[c.rte];
+                        const schema_desc* sd = re.rel && m_cx.catalog ? m_cx.catalog->schema(re.rel->schema) : nullptr;
+                        my_bad = (sd ? sd->name + "." : std::string()) + (re.rel ? re.rel->name : re.alias) + "." +
+                                 (c.attno ? re.names[c.attno - 1] : std::string("ctid"));
                     }
                     else if (c.levels_up == 0 && !grouped_cols.count({c.rte, c.attno}))
                         dependent.insert({c.rte, c.attno});
@@ -1946,13 +1951,24 @@ bool binder::select(const ast::select_stmt& s, scope* outer, std::unique_ptr<que
             if (!ok && bad.empty())
                 fail("42803", "arguments to GROUPING must be grouping expressions of the associated query level",
                      grouping_arg);
+            else if (!ok && m_cx.mysql && expr_no > 0)
+                fail("42803", q->group_by.empty()
+                                  ? "In aggregated query without GROUP BY, expression #" + std::to_string(expr_no) +
+                                        " of SELECT list contains nonaggregated column '" + my_bad +
+                                        "'; this is incompatible with sql_mode=only_full_group_by"
+                                  : "Expression #" + std::to_string(expr_no) +
+                                        " of SELECT list is not in GROUP BY clause and contains nonaggregated column '" +
+                                        my_bad + "' which is not functionally dependent on columns in GROUP BY clause; "
+                                        "this is incompatible with sql_mode=only_full_group_by",
+                     loc);
             else if (!ok)
                 fail("42803", "column \"" + bad + "\" must appear in the GROUP BY clause or be used in an aggregate function",
                      loc);
             return ok;
         };
+        int expr_no = 0;
         for (target_entry& t : q->targets)
-            if (!check(*t.e, t.e->loc))
+            if (!check(*t.e, t.e->loc, t.junk ? 0 : ++expr_no))
                 return false;
         if (q->having && !check(*q->having, q->having->loc))
             return false;
@@ -2011,7 +2027,7 @@ bool binder::group_or_order_item(const ast::expr& e, query& q, scope& sc, place 
         {
             int match = -1;
             for (size_t i = 0; i < q.targets.size(); ++i)
-                if (!q.targets[i].junk && q.targets[i].name == c.fields[0])
+                if (!q.targets[i].junk && (q.targets[i].name == c.fields[0] || (m_cx.mysql && fold_equal(q.targets[i].name, c.fields[0]))))
                 {
                     if (match >= 0 && !same(*q.targets[static_cast<size_t>(match)].e, *q.targets[i].e))
                     {
@@ -2439,6 +2455,7 @@ const column_desc* binder::view_column(const range_entry& e, const std::string& 
 
 bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out, const scope* cte_up)
 {
+    m_my_writes = m_cx.mysql;
     auto q = std::make_unique<query>();
     q->cmd = query::command::insert;
     scope sc;
@@ -2511,7 +2528,7 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
                 at = col->attnum - 1;
             }
             for (size_t i = 0; !view && i < r->columns.size(); ++i)
-                if (!r->columns[i].dropped && r->columns[i].name == c)
+                if (!r->columns[i].dropped && (r->columns[i].name == c || (m_cx.mysql && fold_equal(r->columns[i].name, c))))
                     at = static_cast<int>(i);
             if (at < 0)
                 return fail("42703", "column \"" + c + "\" of relation \"" + r->name + "\" does not exist", s.loc);
@@ -2926,7 +2943,7 @@ bool binder::set_list(const std::vector<ast::set_clause>& set, const relation_de
             const range_entry& target = sc.q->rtable[0];
             if (target.through_view && !(col_through = view_column(target, name, 'u', c.loc)))
                 return false;
-            const column_desc* col = target.through_view ? col_through : r.column(name);
+            const column_desc* col = target.through_view ? col_through : r.column(name, m_cx.mysql);
             if (!col)
                 return fail("42703", "column \"" + name + "\" of relation \"" + r.name + "\" does not exist", c.loc,
                             !ind.empty() && name == refname ? "SET target columns cannot be qualified with the relation name."
@@ -3138,6 +3155,7 @@ bool binder::multi_set_value(const ast::sublink_expr& s, size_t k, size_t n, sco
 
 bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out, const scope* cte_up)
 {
+    m_my_writes = m_cx.mysql;
     if (!s.current_of.empty())
         return fail("0A000", "WHERE CURRENT OF is not supported", s.loc);
     auto q = std::make_unique<query>();
@@ -3206,6 +3224,7 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out,
 
 bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out, const scope* cte_up)
 {
+    m_my_writes = m_cx.mysql;
     if (!s.current_of.empty())
         return fail("0A000", "WHERE CURRENT OF is not supported", s.loc);
     auto q = std::make_unique<query>();

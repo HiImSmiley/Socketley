@@ -179,6 +179,10 @@ private:
     // `args` put in the order pg_proc's names give them, defaults for the parameters skipped; 42883 for none that fits.
     bool named_args(const ast::func_call& f, std::vector<bound::expr_ptr>& args);
     bool op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc, bound::expr_ptr& out);
+    // MySQL's /, DIV and %: exact operands as DECIMAL with div_precision_increment, a float as DOUBLE, NULL for a zero
+    // divisor (1365 in a statement that writes).
+    bool my_divide(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
+                   bound::expr_ptr& out);
     // Two row constructors of one length compared, as Postgres' make_row_comparison_op: = and <> pair by pair, the
     // ordering operators left to right up to the first pair that differs.
     bool row_compare(std::string_view name, const ast::list_expr& a, const ast::list_expr& b, scope& sc, place p,
@@ -222,6 +226,7 @@ public:
         return false;
     }   // the CYCLE mark's type, as the rewritten query casts its values
     bool m_in_aggregate{false};
+    bool m_my_writes{false};   // binding a MySQL INSERT, UPDATE or DELETE, whose division by zero is 1365, not NULL
     uint16_t m_outer_ids{0};   // the outer_id the next outer level's aggregate gets
     bool m_set_leaf{false};   // the next select() is a UNION's side: its unknown literals stay unknown for the UNION
     bool m_insert_leaf{false};   // the next select() is an INSERT's source: its unknown literals take the column's type

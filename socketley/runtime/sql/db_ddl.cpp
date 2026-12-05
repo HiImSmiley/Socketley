@@ -507,7 +507,7 @@ std::vector<int16_t> ddl::attnums(const relation_desc& r, const std::vector<std:
     ok = true;
     for (const std::string& n : names)
     {
-        const column_desc* c = r.column(n);
+        const column_desc* c = r.column(n, m_cx.mysql);
         if (!c)
         {
             ok = fail("42703", "column \"" + n + "\" " + missing + " does not exist", loc);
@@ -846,7 +846,7 @@ bool ddl::compression_of(const std::string& method, type_ref t, char& out, ast::
 bool ddl::add_column(relation_desc& r, const ast::column_def& cd, std::vector<ast::constraint>& table_constraints,
                      bool existing)
 {
-    if (r.column(cd.name))
+    if (r.column(cd.name, m_cx.mysql))
         return fail("42701", "column \"" + cd.name + "\" of relation \"" + r.name + "\" already exists", cd.loc);
     if (r.columns.size() >= 1600)
         return fail("54011", "tables can have at most 1600 columns");
@@ -1197,7 +1197,7 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         // ON DELETE SET NULL (a): each column one of the key's, as transformFkeyCheckAttrs requires.
         for (const std::string& n : c.on_delete_columns)
         {
-            const column_desc* col = r.column(n);
+            const column_desc* col = r.column(n, m_cx.mysql);
             if (!col)
                 return fail("42703", "column \"" + n + "\" referenced in foreign key constraint does not exist", c.loc);
             if (std::find(d.columns.begin(), d.columns.end(), col->attnum) == d.columns.end())
@@ -1447,7 +1447,7 @@ bool ddl::like_table(relation_desc& r, const ast::qname& src, const std::string&
     {
         if (sc.dropped)
             continue;
-        if (r.column(sc.name))
+        if (r.column(sc.name, m_cx.mysql))
             return fail("42701", "column \"" + sc.name + "\" specified more than once");
         if (r.columns.size() >= 1600)
             return fail("54011", "tables can have at most 1600 columns");
@@ -1785,7 +1785,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
         type_oid part_type = 0;
         if (!e.column.empty())
         {
-            const column_desc* c = r.column(e.column);
+            const column_desc* c = r.column(e.column, m_cx.mysql);
             if (!c)
                 return fail("42703", "column \"" + e.column + "\" does not exist", s.loc);
             x.columns.push_back(c->attnum);
@@ -1989,7 +1989,7 @@ bool ddl::create_view(const ast::create_view_statement& s)
         c.name = i < s.columns.size() ? s.columns[i] : t.name;
         c.attnum = static_cast<int16_t>(r.columns.size() + 1);
         c.type = t.e->type.oid == types::unknown ? type_ref{types::text, -1} : t.e->type;
-        if (r.column(c.name))
+        if (r.column(c.name, m_cx.mysql))
             return fail("42701", "column \"" + c.name + "\" specified more than once", s.loc);
         r.columns.push_back(std::move(c));
         ++i;
@@ -2053,7 +2053,7 @@ bool ddl::create_matview(const ast::create_view_statement& s)
         c.name = i < s.columns.size() ? s.columns[i] : t.name;
         c.attnum = static_cast<int16_t>(r.columns.size() + 1);
         c.type = t.e->type.oid == types::unknown ? type_ref{types::text, -1} : t.e->type;
-        if (r.column(c.name))
+        if (r.column(c.name, m_cx.mysql))
             return fail("42701", "column \"" + c.name + "\" specified more than once", s.loc);
         r.columns.push_back(std::move(c));
         ++i;
@@ -2342,7 +2342,7 @@ bool ddl::create_composite(const ast::create_type_statement& s)
     r.id = m_env.new_oid();
     for (const ast::column_def& a : s.attributes)
     {
-        if (r.column(a.name))
+        if (r.column(a.name, m_cx.mysql))
             return fail("42701", "column \"" + a.name + "\" specified more than once", a.loc);
         column_desc c;
         c.name = a.name.substr(0, std::min(a.name.size(), name_max));
@@ -4427,6 +4427,9 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         for (column_desc& c : r.columns)
             if (!c.dropped && c.name == name)
                 out = &c;
+        for (column_desc& c : r.columns)
+            if (!out && m_cx.mysql && !c.dropped && fold_equal(c.name, name))
+                out = &c;
         if (!out && !if_exists)
             return fail("42703", "column \"" + name + "\" of relation \"" + r.name + "\" does not exist");
         return true;
@@ -4439,7 +4442,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         {
         case T::add_column:
         {
-            if (c.if_not_exists && r.column(c.column.name))
+            if (c.if_not_exists && r.column(c.column.name, m_cx.mysql))
             {
                 notice("column \"" + c.column.name + "\" of relation \"" + r.name + "\" already exists, skipping");
                 break;
@@ -4760,7 +4763,7 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         case T::rename_column:
             if (!column(c.name, false, col))
                 return false;
-            if (r.column(c.new_name))
+            if (r.column(c.new_name, m_cx.mysql))
                 return fail("42701", "column \"" + c.new_name + "\" of relation \"" + r.name + "\" already exists");
             rename_in_views(r.id, col->attnum, c.new_name);
             if (std::string unused; !policies_on_column(r, col->attnum, &c.new_name, unused))

@@ -1086,12 +1086,15 @@ void txn::lock_table(tree_id t, table_mode mode, lock_wait wait, std::function<v
 }
 
 void txn::lock_advisory(uint32_t form, std::string_view key, advisory_mode mode, bool session, lock_wait wait,
-                        std::function<void(db_error, bool)> done)
+                        std::function<void(db_error, bool)> done, uint64_t wait_ms)
 {
     if (db_error e = usable())
         return done(std::move(e), false);
     lock_request r = request(lock_kind::advisory, form, key, static_cast<uint8_t>(mode), wait);
     r.session = session;
+    // GET_LOCK's own timeout, inside lock_timeout's where that is set.
+    if (wait_ms && (!r.deadline_ms || m_mgr.now() + wait_ms < r.deadline_ms))
+        r.deadline_ms = m_mgr.now() + wait_ms;
     std::weak_ptr<txn> self = weak_from_this();
     auto shared = std::make_shared<std::function<void(db_error, bool)>>(std::move(done));
     const lock_status st = m_mgr.m_locks.acquire(r, [self, shared](lock_status s) {

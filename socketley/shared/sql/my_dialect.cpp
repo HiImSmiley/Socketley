@@ -1,6 +1,7 @@
 #include "my_dialect.h"
 
 #include <algorithm>
+#include <map>
 #include <unordered_set>
 #include <cstring>
 
@@ -82,59 +83,6 @@ bool compound_unit(std::string_view u)
         if (u == c)
             return true;
     return false;
-}
-
-// DATE_FORMAT's specifiers as to_char's.
-bool date_format(std::string_view f, std::string& out)
-{
-    out.clear();
-    for (size_t i = 0; i < f.size(); ++i)
-    {
-        if (f[i] != '%' || i + 1 == f.size())
-        {
-            // A letter to_char would read as a pattern is quoted.
-            if (std::isalpha(static_cast<unsigned char>(f[i])))
-            {
-                out += '"';
-                out += f[i];
-                out += '"';
-            }
-            else if (f[i] == '"')
-                out += "\\\"";
-            else
-                out += f[i];
-            continue;
-        }
-        switch (f[++i])
-        {
-        case 'Y': out += "YYYY"; break;
-        case 'y': out += "YY"; break;
-        case 'm': out += "MM"; break;
-        case 'c': out += "FMMM"; break;
-        case 'd': out += "DD"; break;
-        case 'e': out += "FMDD"; break;
-        case 'H': out += "HH24"; break;
-        case 'k': out += "FMHH24"; break;
-        case 'h':
-        case 'I': out += "HH12"; break;
-        case 'l': out += "FMHH12"; break;
-        case 'i': out += "MI"; break;
-        case 's':
-        case 'S': out += "SS"; break;
-        case 'f': out += "US"; break;
-        case 'p': out += "AM"; break;
-        case 'M': out += "FMMonth"; break;
-        case 'b': out += "Mon"; break;
-        case 'W': out += "FMDay"; break;
-        case 'a': out += "Dy"; break;
-        case 'j': out += "DDD"; break;
-        case 'T': out += "HH24:MI:SS"; break;
-        case 'r': out += "HH12:MI:SS AM"; break;
-        case '%': out += '%'; break;
-        default: return false;
-        }
-    }
-    return true;
 }
 
 class translator
@@ -490,9 +438,14 @@ private:
                     return false;
                 continue;
             case tk::number:
-                put(text(i), i);
+            {
+                // A number with an exponent is a DOUBLE in MySQL, not a DECIMAL.
+                const std::string_view t = text(i);
+                const bool dbl = t.find_first_of("eE") != std::string_view::npos && !(t.size() > 1 && (t[1] == 'x' || t[1] == 'X' || t[1] == 'b' || t[1] == 'B'));
+                put(dbl ? "float8 '" + std::string(t) + "'" : std::string(t), i);
                 ++i;
                 continue;
+            }
             case tk::param:
                 put("$" + std::to_string(++cur().params), i);
                 ++i;
@@ -552,6 +505,69 @@ private:
         return true;
     }
 
+    // A MySQL JSON path of members and cells ($.a."b c"[0]) as the text[] Postgres' #> takes; false for wildcards.
+    static bool json_path(std::string_view p, std::string& out)
+    {
+        size_t i = 0;
+        while (i < p.size() && p[i] == ' ')
+            ++i;
+        if (i >= p.size() || p[i++] != '$')
+            return false;
+        out = "{";
+        bool first = true;
+        const auto add = [&](std::string_view k) {
+            out += first ? "\"" : ",\"";
+            first = false;
+            for (const char c : k)
+            {
+                if (c == '"' || c == '\\')
+                    out += '\\';
+                out += c;
+            }
+            out += '"';
+        };
+        while (i < p.size())
+        {
+            if (p[i] == ' ')
+                ++i;
+            else if (p[i] == '.')
+            {
+                ++i;
+                if (i < p.size() && p[i] == '"')
+                {
+                    const size_t end = p.find('"', i + 1);
+                    if (end == std::string_view::npos)
+                        return false;
+                    add(p.substr(i + 1, end - i - 1));
+                    i = end + 1;
+                    continue;
+                }
+                const size_t from = i;
+                while (i < p.size() && p[i] != '.' && p[i] != '[' && p[i] != ' ')
+                    ++i;
+                const std::string_view k = p.substr(from, i - from);
+                if (k.empty() || k.find('*') != std::string_view::npos)
+                    return false;
+                add(k);
+            }
+            else if (p[i] == '[')
+            {
+                const size_t end = p.find(']', i);
+                if (end == std::string_view::npos)
+                    return false;
+                const std::string_view k = p.substr(i + 1, end - i - 1);
+                if (k.empty() || k.find_first_not_of("0123456789") != std::string_view::npos)
+                    return false;
+                add(k);
+                i = end + 1;
+            }
+            else
+                return false;
+        }
+        out += '}';
+        return true;
+    }
+
     bool op_(size_t& i, size_t)
     {
         const std::string_view o = text(i);
@@ -568,7 +584,16 @@ private:
         else if (o == ":=")
             return refuse(i, "assignment with := inside a statement");
         else if (o == "->" || o == "->>")
-            return refuse(i, "the JSON operators -> and ->>");
+        {
+            // col->'$.a' as col #> '{a}', ->> its text; the path must be a constant, as MySQL's must.
+            std::string path, pg;
+            if (!kind(i + 1, tk::string) || !string_value(i + 1, path) || !json_path(path, pg))
+                return refuse(i, "the JSON operators -> and ->> with this path");
+            put(o == "->" ? "#> " : "#>> ", i);
+            put(quote_text(pg));
+            i += 2;
+            return true;
+        }
         else
             put(o, i);
         ++i;
@@ -602,6 +627,13 @@ private:
             i = close;
             return true;
         }
+        if ((w == "date" || w == "time" || w == "timestamp") && kind(i + 1, tk::string))
+        {
+            // DATE 'x', TIME 'x' and TIMESTAMP 'x': typed literals, the type named as Postgres folds it.
+            put(w, i);
+            ++i;
+            return true;
+        }
         if (w == "true" || w == "false")
         {
             // TRUE is 1 in MySQL, but IS TRUE stays a test.
@@ -614,8 +646,16 @@ private:
         }
         if (w == "div")
         {
-            put("/", i);
-            ++i;
+            // a DIV b as a / socketley_my_div_int(b): the precedence of /, and a mark the binder reads as DIV.
+            size_t end = i + 1;
+            while (end < to && (op(end, "-") || op(end, "+") || op(end, "~")))
+                ++end;
+            end = operand_end(end, to);
+            put("/ socketley_my_div_int(", i);
+            if (!emit(i + 1, end))
+                return false;
+            put(")");
+            i = end;
             return true;
         }
         if (w == "mod")
@@ -626,16 +666,20 @@ private:
         }
         if (w == "xor")
             return xor_(i, to);
-        if (w == "regexp" || w == "rlike")
+        if (w == "regexp" || w == "rlike" || (w == "not" && (word(i + 1, "regexp") || word(i + 1, "rlike"))))
         {
-            put("~*", i);
-            ++i;
-            return true;
-        }
-        if (w == "not" && (word(i + 1, "regexp") || word(i + 1, "rlike")))
-        {
-            put("!~*", i);
-            i += 2;
+            // a REGEXP b as a ~ socketley_my_regexp(b, flags): the pattern with MySQL's case and newline rules.
+            const bool neg = w == "not";
+            size_t from = i + (neg ? 2 : 1);
+            if (word(from, "binary"))
+                ++from;
+            const bool bin = from != i + (neg ? 2 : 1);
+            const size_t end = operand_end(from, to);
+            put(neg ? "!~ socketley_my_regexp(" : "~ socketley_my_regexp(", i);
+            if (!emit(from, end))
+                return false;
+            put(std::string(", '") + (m_cx.ci && !bin ? "i" : "c") + "')");
+            i = end;
             return true;
         }
         if (w == "binary" && i + 1 < to && !kind(i + 1, tk::rparen) && !kind(i + 1, tk::comma))
@@ -969,11 +1013,11 @@ private:
             }
             const std::string x = "socketley_my_datetime(" + a[1] + ")", y = "socketley_my_datetime(" + a[2] + ")";
             if (u == "month" || u == "quarter" || u == "year")
-                return done("socketley_my_months(" + x + ", " + y + ") / " +
-                            (u == "month" ? "1" : u == "quarter" ? "3" : "12"));
+                return done("div(socketley_my_months(" + x + ", " + y + "), " +
+                            (u == "month" ? "1" : u == "quarter" ? "3" : "12") + ")::bigint");
             const char* per = u == "microsecond" ? "1" : u == "second" ? "1000000" : u == "minute" ? "60000000"
                             : u == "hour" ? "3600000000" : u == "day" ? "86400000000" : "604800000000";
-            return done("trunc(extract(epoch from (" + y + " - " + x + ")) * 1000000 / " + per + ")::bigint");
+            return done("div(extract(epoch from (" + y + " - " + x + ")) * 1000000, " + per + ")::bigint");
         }
         if (w == "sleep")
             return with_args(1, 1) && done("socketley_my_sleep(" + a[0] + ")");
@@ -990,16 +1034,55 @@ private:
                    done(a.empty() ? "extract(epoch from CURRENT_TIMESTAMP(0))::bigint"
                                   : "extract(epoch from (" + a[0] + ")::timestamp AT TIME ZONE current_setting('TimeZone'))::bigint");
         if (w == "from_unixtime")
-            return with_args(1, 1) && done("to_timestamp(" + a[0] + ")::timestamp(0)");
-        if (w == "date_format")
         {
+            if (!with_args(1, 2))
+                return false;
+            const std::string t = "to_timestamp(" + a[0] + ")::timestamp(0)";
+            return done(a.size() == 1 ? t : "socketley_my_date_format(" + t + ", " + a[1] + ")");
+        }
+        if (w == "date_format")
+            return with_args(2, 2) && done("socketley_my_date_format(" + a[0] + ", " + a[1] + ")");
+        if (w == "str_to_date")
+        {
+            // A DATE, a TIME or a DATETIME by what the format reads, as MySQL types its answer.
             if (!with_args(2, 2))
                 return false;
-            std::string f, pgf;
-            if (!kind(parts[1].first, tk::string) || parts[1].second != parts[1].first + 1 ||
-                !string_value(parts[1].first, f) || !date_format(f, pgf))
-                return refuse(parts[1].first, "DATE_FORMAT with this format");
-            return done("to_char((" + a[0] + ")::timestamp, " + quote_text(pgf) + ")");
+            std::string f;
+            if (!kind(parts[1].first, tk::string) || parts[1].second != parts[1].first + 1 || !string_value(parts[1].first, f))
+                return done("socketley_my_str_to_date(" + a[0] + ", " + a[1] + ")");
+            bool day = false, clock = false, frac = false;
+            for (size_t k = 0; k + 1 < f.size(); ++k)
+                if (f[k] == '%')
+                {
+                    const char c = f[++k];
+                    day = day || std::string_view("YymcdeMbjDaWUuVvXxw").find(c) != std::string_view::npos;
+                    clock = clock || std::string_view("HkhIliSsfpTr").find(c) != std::string_view::npos;
+                    frac = frac || c == 'f';
+                }
+            const std::string x = "socketley_my_str_to_date(" + a[0] + ", " + a[1] + ")";
+            return done(day && !clock ? "(" + x + ")::date"
+                        : clock && !day ? "(" + x + ")::time(" + (frac ? "6" : "0") + ")"
+                                        : "(" + x + ")::timestamp(" + (frac ? "6" : "0") + ")");
+        }
+        if (w == "get_format")
+        {
+            // GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, 'EUR'|'USA'|'JIS'|'ISO'|'INTERNAL'): the format's text.
+            if (!with_args(2, 2))
+                return false;
+            std::string t = lower(std::string(text(parts[0].first))), f;
+            if (!kind(parts[1].first, tk::string) || !string_value(parts[1].first, f))
+                return done("NULL");
+            f = lower(f);
+            static const std::map<std::string, const char*> formats = {
+                {"date usa", "%m.%d.%Y"}, {"date jis", "%Y-%m-%d"}, {"date iso", "%Y-%m-%d"}, {"date eur", "%d.%m.%Y"},
+                {"date internal", "%Y%m%d"}, {"datetime usa", "%Y-%m-%d %H.%i.%s"}, {"datetime jis", "%Y-%m-%d %H:%i:%s"},
+                {"datetime iso", "%Y-%m-%d %H:%i:%s"}, {"datetime eur", "%Y-%m-%d %H.%i.%s"},
+                {"datetime internal", "%Y%m%d%H%i%s"}, {"time usa", "%h:%i:%s %p"}, {"time jis", "%H:%i:%s"},
+                {"time iso", "%H:%i:%s"}, {"time eur", "%H.%i.%s"}, {"time internal", "%H%i%s"}};
+            if (t == "timestamp")
+                t = "datetime";
+            const auto it = formats.find(t + " " + f);
+            return done(it == formats.end() ? std::string("NULL") : quote_text(it->second));
         }
         if (w == "date_add" || w == "adddate" || w == "date_sub" || w == "subdate")
         {
@@ -1024,16 +1107,35 @@ private:
         }
         if (w == "datediff")
             return with_args(2, 2) && done("((" + a[0] + ")::date - (" + a[1] + ")::date)");
+        // A part of a date by MySQL's rules: a text literal read leniently, anything else as a DATETIME.
+        const auto date_part = [&](std::string unit, size_t arg, const std::string& x) {
+            const bool lit = kind(arg, tk::string) && parts.size() && parts.back().second == arg + 1;
+            return done("socketley_my_extract(" + quote_text(unit) + ", " +
+                        (lit ? x : "socketley_my_datetime(" + x + ")") + ")");
+        };
         if (w == "year" || w == "month" || w == "day" || w == "dayofmonth" || w == "hour" || w == "minute" ||
-            w == "second" || w == "quarter" || w == "dayofyear" || w == "microsecond")
+            w == "second" || w == "quarter" || w == "dayofyear" || w == "microsecond" || w == "dayofweek" ||
+            w == "weekday" || w == "weekofyear")
         {
-            const std::string f = w == "dayofmonth" ? "day" : w == "dayofyear" ? "doy" : w;
-            return with_args(1, 1) && done("extract(" + f + " from (" + a[0] + "))::int");
+            if (!with_args(1, 1))
+                return false;
+            return date_part(w == "dayofmonth" ? "day" : w, parts[0].first, a[0]);
         }
-        if (w == "dayofweek")
-            return with_args(1, 1) && done("(extract(dow from (" + a[0] + "))::int + 1)");
-        if (w == "weekday")
-            return with_args(1, 1) && done("((extract(dow from (" + a[0] + "))::int + 6) % 7)");
+        if (w == "extract")
+        {
+            // EXTRACT(unit FROM x), the units of several fields too (YEAR_MONTH .. SECOND_MICROSECOND).
+            if (close < i + 6 || !kind(i + 2, tk::word) || !word(i + 3, "from"))
+                return syntax(i + 2);
+            const std::string saved = cur().sql;
+            const size_t mark = cur().map.size();
+            if (!emit(i + 4, close - 1))
+                return false;
+            std::string x = cur().sql.substr(saved.size());
+            cur().sql.resize(saved.size());
+            cur().map.resize(mark);
+            parts.assign(1, {i + 4, close - 1});
+            return date_part(m_k[i + 2].low, i + 4, x);
+        }
         if (w == "date")
             return with_args(1, 1) && done("(" + a[0] + ")::date");
         if (w == "timestamp")
@@ -1079,7 +1181,7 @@ private:
         {
             if (!with_args(1, 2))
                 return false;
-            return done(a.size() == 1 ? "ln(" + a[0] + ")" : "log(" + a[0] + ", " + a[1] + ")");
+            return done(a.size() == 1 ? "socketley_my_ln(" + a[0] + ")" : "socketley_my_log(" + a[0] + ", " + a[1] + ")");
         }
         if (w == "sha1" || w == "sha")
             return with_args(1, 1) && done("encode(digest((" + a[0] + ")::text, 'sha1'), 'hex')");
@@ -1106,8 +1208,6 @@ private:
                 s += " WHEN " + a[k] + " THEN " + std::to_string(k);
             return done(s + " ELSE 0 END)");
         }
-        if (w == "hex")
-            return with_args(1, 1) && done("upper(encode(convert_to((" + a[0] + ")::text, 'UTF8'), 'hex'))");
         if (w == "space")
             return with_args(1, 1) && done("repeat(' ', " + a[0] + ")");
         if (w == "any_value")
@@ -1116,6 +1216,13 @@ private:
             return plain("stddev_pop");
         if (w == "variance")
             return plain("var_pop");
+        if (w == "regexp_like")
+        {
+            if (!with_args(2, 3))
+                return false;
+            const std::string mt = (m_cx.ci ? "'i' || " : "'c' || ") + (a.size() == 3 ? "coalesce(" + a[2] + ", '')" : std::string("''"));
+            return done("((" + a[0] + ") ~ socketley_my_regexp(" + a[1] + ", " + mt + "))");
+        }
         if (w == "json_extract")
             return with_args(2, 2) && done("jsonb_path_query_first((" + a[0] + ")::jsonb, (" + a[1] + ")::jsonpath)");
         if (w == "json_unquote")
@@ -1136,6 +1243,135 @@ private:
                         "))[1:(" + a[2] + ")], " + a[1] + ") ELSE array_to_string((string_to_array(" + a[0] + ", " + a[1] +
                         "))[cardinality(string_to_array(" + a[0] + ", " + a[1] + ")) + (" + a[2] + ") + 1:], " + a[1] + ") END)");
         }
+        if (w == "substring" || w == "substr" || w == "mid")
+        {
+            // SUBSTRING(s, pos [, len]) as MySQL's: a negative pos counts from the end, 0 gives nothing.
+            if (const size_t from = find_word(i + 2, close - 1, "from"); from < close - 1)
+            {
+                // SUBSTRING(s FROM pos [FOR len]).
+                const size_t for_at = find_word(from + 1, close - 1, "for");
+                put("socketley_my_substr(", i);
+                if (!emit(i + 2, from))
+                    return false;
+                put(",");
+                if (!emit(from + 1, for_at))
+                    return false;
+                if (for_at < close - 1)
+                {
+                    put(",");
+                    if (!emit(for_at + 1, close - 1))
+                        return false;
+                }
+                put(")");
+                i = close;
+                return true;
+            }
+            return with_args(2, 3) && done("socketley_my_substr(" + a[0] + ", " + a[1] + (a.size() == 3 ? ", " + a[2] : "") + ")");
+        }
+        if (w == "char")
+        {
+            // CHAR(n, ... [USING charset]): every string is UTF-8 here.
+            const size_t using_at = find_word(i + 2, close - 1, "using");
+            put("socketley_my_char(", i);
+            if (!emit(i + 2, std::min(using_at, close - 1)))
+                return false;
+            put(")");
+            i = close;
+            return true;
+        }
+        if (w == "collation" && close == i + 4 && kind(i + 2, tk::string))
+            return done(m_cx.ci ? "'utf8mb4_0900_ai_ci'" : "'utf8mb4_bin'");
+        if (w == "collation")
+            return with_args(1, 1) &&
+                   done("socketley_my_collation(" + a[0] + ", " + (m_cx.ci ? "'utf8mb4_0900_ai_ci'" : "'utf8mb4_bin'") + ")");
+        if (w == "coercibility")
+        {
+            // MySQL's derivations: a column 2, a session's name 3, a constant string 4, a number 5, NULL 6, COLLATE 0.
+            if (!with_args(1, 1))
+                return false;
+            const auto [f, t] = parts[0];
+            int c = 4;
+            if (find_word(f, t, "collate") < t)
+                c = 0;
+            else if (t == f + 1 && word(f, "null"))
+                c = 6;
+            else if (t == f + 1 && kind(f, tk::number))
+                c = 5;
+            else if (t == f + 1 && kind(f, tk::string))
+                c = 4;
+            else if (kind(f, tk::word) && t == f + 3 && kind(f + 1, tk::lparen) &&
+                     (word(f, "user") || word(f, "database") || word(f, "version") || word(f, "current_user")))
+                c = 3;
+            else
+                for (size_t k = f; k < t; ++k)
+                    if ((kind(k, tk::word) && !kind(k + 1, tk::lparen)) || kind(k, tk::ident))
+                        c = 2;
+            return done(std::to_string(c));
+        }
+        if (w == "bit_and" || w == "bit_or" || w == "bit_xor")
+        {
+            // A BIGINT UNSIGNED of the 64 bits, all ones (AND) or none over no rows, as MySQL's.
+            const size_t close_at = close;
+            put("socketley_my_unsigned(coalesce(" + w + "(socketley_my_signed(", i);
+            if (!emit(i + 2, close_at - 1))
+                return false;
+            put(std::string(")), ") + (w == "bit_and" ? "-1" : "0") + "))");
+            i = close_at;
+            return true;
+        }
+        if (w == "json_contains")
+        {
+            if (!with_args(2, 3))
+                return false;
+            const std::string doc = a.size() == 3 ? "jsonb_path_query_first((" + a[0] + ")::jsonb, (" + a[2] + ")::jsonpath)"
+                                                  : "(" + a[0] + ")::jsonb";
+            return done("(" + doc + " @> (" + a[1] + ")::jsonb)::int");
+        }
+        if (w == "json_length" || w == "json_keys")
+        {
+            if (!with_args(1, 2))
+                return false;
+            const std::string doc = a.size() == 2 ? "jsonb_path_query_first((" + a[0] + ")::jsonb, (" + a[1] + ")::jsonpath)"
+                                                  : "(" + a[0] + ")::jsonb";
+            return done("socketley_my_" + w + "(" + doc + ")");
+        }
+        if (w == "json_set" || w == "json_insert" || w == "json_replace" || w == "json_remove")
+        {
+            // Paths must be constants here; each pair (or path) one jsonb_set (or #-) around the last.
+            const bool remove = w == "json_remove";
+            if (!with_args(remove ? 2 : 3, 1000))
+                return false;
+            if (!remove && a.size() % 2 == 0)
+                return syntax(i);
+            std::string r = "(" + a[0] + ")::jsonb";
+            for (size_t k = 1; k < a.size(); k += remove ? 1 : 2)
+            {
+                std::string path, pg;
+                if (!kind(parts[k].first, tk::string) || parts[k].second != parts[k].first + 1 ||
+                    !string_value(parts[k].first, path) || !json_path(path, pg))
+                    return refuse(parts[k].first, std::string(w) + " with this path");
+                if (remove)
+                {
+                    r = "(" + r + " #- " + quote_text(pg) + ")";
+                    continue;
+                }
+                const bool lit = kind(parts[k + 1].first, tk::string) && parts[k + 1].second == parts[k + 1].first + 1;
+                const std::string v = "coalesce(to_jsonb(" + (lit ? "(" + a[k + 1] + ")::text" : a[k + 1]) + "), 'null'::jsonb)";
+                const std::string set = "jsonb_set(" + r + ", " + quote_text(pg) + ", " + v + ", " +
+                                        (w == "json_replace" ? "false" : "true") + ")";
+                r = w == "json_insert" ? "(CASE WHEN " + r + " #> " + quote_text(pg) + " IS NULL THEN " + set + " ELSE " + r + " END)"
+                                       : set;
+            }
+            return done(r);
+        }
+        static constexpr std::string_view natives[] = {
+            "elt", "make_set", "export_set", "insert", "quote", "soundex", "ord", "hex", "unhex", "conv", "bin", "oct",
+            "format", "log2", "log10", "ln", "to_base64", "from_base64", "inet_aton", "inet_ntoa", "is_ipv4", "is_ipv6",
+            "uuid_to_bin", "bin_to_uuid", "is_uuid", "bit_count", "charset", "last_day", "dayname", "monthname", "week",
+            "yearweek", "to_days", "from_days", "makedate", "time_to_sec", "sec_to_time", "timediff", "time", "addtime",
+            "subtime", "convert_tz", "time_format", "period_add", "period_diff", "get_lock", "release_lock", "is_free_lock", "release_all_locks"};
+        if (std::find(std::begin(natives), std::end(natives), w) != std::end(natives))
+            return plain("socketley_my_" + w);
         // Any other function by its name, folded as Postgres folds it.
         put(w + "(", i);
         if (!emit(i + 2, close - 1))
@@ -1200,8 +1436,9 @@ private:
         std::string args;
         if (kind(from + 1, tk::lparen))
             args = std::string(m_t.substr(m_k[from + 1].off, m_k[close_of(from + 1) - 1].off + 1 - m_k[from + 1].off));
+        // SIGNED and UNSIGNED read any value as MySQL does: a text's leading digits, a number rounded, clamped.
         if (w == "signed" || w == "unsigned")
-            out = "bigint";
+            out = "socketley_my_" + w;
         else if (w == "char" || w == "nchar" || w == "varchar")
             out = args.empty() ? "text" : "varchar" + args;
         else if (w == "binary")
@@ -1261,6 +1498,15 @@ private:
     // A string cast takes the connection's collation, which COLLATE "default" names to the binder.
     bool cast_to(size_t& i, size_t from, size_t to, const std::string& ty, size_t close)
     {
+        if (ty.starts_with("socketley_my_"))
+        {
+            put(ty + "(", i);
+            if (!emit(from, to))
+                return false;
+            put(")");
+            i = close;
+            return true;
+        }
         const bool str = ty == "text" || ty.starts_with("varchar");
         put(str ? "(CAST(" : "CAST(", i);
         if (!emit(from, to))

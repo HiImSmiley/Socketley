@@ -1432,7 +1432,7 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                 continue;
             const std::vector<std::string>& names = visible_names(r);
             for (size_t i = 0; i < names.size(); ++i)
-                if (names[i] == col)
+                if (names[i] == col || (m_cx.mysql && fold_equal(names[i], col)))
                 {
                     if (found_rte >= 0 && !(found_rte == v.rte && found_att == static_cast<int>(i)))
                         return fail("42702", "column reference \"" + col + "\" is ambiguous", c.loc);
@@ -1717,6 +1717,37 @@ derivation derivation_of(const bound::expr& e)
     default: return derivation::none;
     }
 }
+// The digits MySQL shows after the point of an exact number: an integer's none, a DECIMAL column's scale, a constant's
+// own; -1 where nothing says (a float, a function), which shows the value's own digits.
+int my_scale(const bound::expr& e)
+{
+    switch (e.type.oid)
+    {
+    case types::int2:
+    case types::int4:
+    case types::int8: return 0;
+    case types::numeric:
+        if (e.type.typmod >= 4)
+            return (e.type.typmod - 4) & 0xffff;
+        if (e.k == bound::kind::constant)
+        {
+            const auto& c = static_cast<const bound::constant&>(e);
+            if (c.null || c.text.find_first_of("eE") != std::string::npos)
+                return -1;
+            const size_t dot = c.text.find('.');
+            return dot == std::string::npos ? 0 : static_cast<int>(c.text.size() - dot - 1);
+        }
+        if (e.k == bound::kind::cast)
+            return my_scale(*static_cast<const bound::cast&>(e).arg);
+        return -1;
+    default: return -1;
+    }
+}
+
+// numeric(65, s) as a typmod: MySQL's decimals, which the MySQL front rounds the value to when it sends it.
+int32_t my_decimals(int s) { return s < 0 ? -1 : ((65 << 16) | std::min(s, 30)) + 4; }
+
+bool my_float(const bound::expr& e) { return e.type.oid == types::float4 || e.type.oid == types::float8; }
 }   // namespace
 
 bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
@@ -1771,6 +1802,28 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
                 return false;
         }
     }
+    if (m_cx.mysql && left && (name == "/" || name == "%"))
+        return my_divide(name, std::move(left), std::move(right), loc, out);
+    // MySQL's bit operators work on the 64 bits of any value and answer a BIGINT UNSIGNED.
+    if (m_cx.mysql && right &&
+        (left ? name == "&" || name == "|" || name == "#" || name == "<<" || name == ">>" : name == "~"))
+    {
+        const std::string fn = !left ? "socketley_my_bitnot" : name == "&" ? "socketley_my_bitand" : name == "|" ? "socketley_my_bitor"
+                             : name == "#" ? "socketley_my_bitxor" : name == "<<" ? "socketley_my_shl" : "socketley_my_shr";
+        std::vector<bound::expr_ptr> args;
+        if (left)
+            args.push_back(std::move(left));
+        args.push_back(std::move(right));
+        if (!call_of(fn, std::move(args), loc, out))
+            return false;
+        out->type.typmod = my_decimals(0);
+        return true;
+    }
+    // MySQL shows a DECIMAL sum or difference with the larger scale of its operands, a product with both added.
+    const int my_s = m_cx.mysql && left && (name == "+" || name == "-" || name == "*")
+                         ? (name == "*" ? (my_scale(*left) < 0 || my_scale(*right) < 0 ? -1 : my_scale(*left) + my_scale(*right))
+                                        : (my_scale(*left) < 0 || my_scale(*right) < 0 ? -1 : std::max(my_scale(*left), my_scale(*right))))
+                         : -1;
     resolved r;
     db_error e;
     const type_oid lt = left ? left->type.oid : 0;
@@ -1812,7 +1865,64 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
         c->args.push_back(std::move(*a));
         ++i;
     }
+    if (my_s >= 0 && c->type.oid == types::numeric)
+        c->type.typmod = my_decimals(my_s);
     out = std::move(c);
+    return true;
+}
+
+bool binder::my_divide(std::string_view name, bound::expr_ptr left, bound::expr_ptr right, ast::loc_t loc,
+                       bound::expr_ptr& out)
+{
+    // a DIV b arrives as a / socketley_my_div_int(b): the quotient truncated to a BIGINT.
+    bool whole = false;
+    if (right->k == bound::kind::call)
+    {
+        auto& m = static_cast<bound::call&>(*right);
+        if (m.func && m.func->name == "socketley_my_div_int" && m.args.size() == 1)
+        {
+            whole = true;
+            bound::expr_ptr inner = std::move(m.args[0]);
+            right = std::move(inner);
+        }
+    }
+    const auto category_of = [](const bound::expr& x) {
+        const type_info* t = type_of(x.type.oid);
+        return t ? t->cat : category::unknown;
+    };
+    // A string or an untyped literal is the double it begins with, as MySQL reads one in arithmetic.
+    for (bound::expr_ptr* x : {&left, &right})
+        if (is_unknown(**x) || category_of(**x) == category::string)
+        {
+            if (!coerce(*x, {types::text, -1}, cast_context::assignment, (*x)->loc ? (*x)->loc : loc))
+                return false;
+            std::vector<bound::expr_ptr> arg;
+            arg.push_back(std::move(*x));
+            if (!call_of("socketley_my_double", std::move(arg), loc, *x))
+                return false;
+        }
+    for (bound::expr_ptr* x : {&left, &right})
+        if (category_of(**x) != category::numeric)
+            return fail("42883", "operator does not exist: " + format_type(left->type.oid, -1) + " " +
+                                     std::string(name) + " " + format_type(right->type.oid, -1), loc);
+    const bool dbl = !whole && (my_float(*left) || my_float(*right));
+    const bool ints = name == "%" && !dbl && my_scale(*left) == 0 && my_scale(*right) == 0 &&
+                      left->type.oid != types::numeric && right->type.oid != types::numeric;
+    const type_oid t = dbl ? types::float8 : ints ? types::int8 : types::numeric;
+    const int s = name == "%" ? (my_scale(*left) < 0 || my_scale(*right) < 0 ? -1 : std::max(my_scale(*left), my_scale(*right)))
+                              : my_scale(*left) < 0 ? -1 : my_scale(*left) + 4;
+    for (bound::expr_ptr* x : {&left, &right})
+        if ((*x)->type.oid != t && !coerce(*x, {t, -1}, cast_context::explicit_, (*x)->loc ? (*x)->loc : loc))
+            return false;
+    std::vector<bound::expr_ptr> args;
+    args.push_back(std::move(left));
+    args.push_back(std::move(right));
+    const std::string fn = std::string(whole ? "socketley_my_div_whole" : name == "/" ? "socketley_my_div" : "socketley_my_mod") +
+                           (m_my_writes ? "_strict" : "");
+    if (!call_of(fn, std::move(args), loc, out))
+        return false;
+    if (!dbl && !whole && t == types::numeric)
+        out->type.typmod = my_decimals(s);
     return true;
 }
 
@@ -2777,6 +2887,11 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         a->distinct = f.agg_distinct;
         a->type = r.result;
         a->loc = f.loc;
+        // MySQL shows AVG of an exact number with four digits past its scale, SUM with its scale.
+        if (m_cx.mysql && a->type.oid == types::numeric && a->args.size() == 1 &&
+            (r.func->name == "avg" || r.func->name == "sum"))
+            if (const int s = my_scale(*a->args[0]); s >= 0)
+                a->type.typmod = my_decimals(r.func->name == "avg" ? s + 4 : s);
         m_in_aggregate = true;
         if (f.filter && (!expr(*f.filter, sc, place::having, a->filter) || !boolean(a->filter, "FILTER", f.loc)))
             return m_in_aggregate = false, false;

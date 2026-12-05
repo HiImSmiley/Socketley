@@ -147,6 +147,12 @@ ok "$(qs "SET ROLE fnr; SELECT lookup(1)")" "42501" "PL/pgSQL's queries read wit
 q "CREATE FUNCTION cntp() RETURNS bigint LANGUAGE plpgsql AS \$\$ BEGIN RETURN (SELECT count(*) FROM t); END \$\$" >/dev/null
 ok "$(qs "SET ROLE fnr; SELECT cntp()")" "42501" "a sub-select in a PL/pgSQL expression reads with the caller's rights"
 
+ok "$(q "SELECT convert_to('aé', 'UTF8'), convert_to('aé', 'LATIN1'), convert_from('\\x61e9'::bytea, 'LATIN1'), convert_from(convert_to('xé','utf-8'), 'UTF8'), convert('\\x61e9'::bytea, 'LATIN1', 'UTF8')")" \
+   '\x61c3a9|\x61e9|aé|xé|\x61c3a9' "convert_to, convert_from and convert between UTF8 and LATIN1, as Postgres 18"
+ok "$(qs "SELECT convert_to('€', 'LATIN1')") $(qs "SELECT convert_from('\\xff'::bytea, 'UTF8')") $(qs "SELECT convert_to('a', 'nope')")" \
+   "22P05 22021 22023" "a character LATIN1 lacks, bytes that are no UTF-8 and an unknown encoding refused"
+ok "$(q "SELECT bit_and(x), bit_or(x), bit_xor(x), pg_typeof(bit_and(x::int2)) FROM (VALUES (12),(10),(NULL::int)) v(x)") $(q "SELECT bit_and(x) IS NULL FROM (SELECT 1 x WHERE false) s")" \
+   "8|14|6|smallint t" "bit_and, bit_or and bit_xor of the integers, NULL over no rows"
 echo ""
 echo "=== Results: $PASS/$TOTAL passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -gt 0 ]

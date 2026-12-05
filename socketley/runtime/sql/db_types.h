@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <functional>
+#include <map>
 #include <memory>
 #include <span>
 #include <optional>
@@ -622,9 +623,13 @@ public:
         return answer::ok;
     }
     // pg_advisory_lock and its kin under key `form`/`key`, for the session or the transaction: with `wait` it waits
-    // (`wait`, then `ready`), else answers at once in `got`.
+    // (`wait`, then `ready`), else answers at once in `got`; `wait_ms` bounds the wait (55P03 past it), 0 for
+    // lock_timeout's bound.
     virtual answer advisory_lock(uint32_t form, std::string_view key, bool shared, bool session, bool wait, bool& got,
-                                 db_error& err, std::function<void()> ready);
+                                 db_error& err, std::function<void()> ready, uint64_t wait_ms = 0);
+    // MySQL's GET_LOCK names this session holds and how often, which RELEASE_LOCK and IS_FREE_LOCK read; null where
+    // the host keeps none.
+    virtual std::map<std::string, int, std::less<>>* user_locks() { return nullptr; }
     // pg_advisory_unlock[_shared]: one count of a session lock, `got` false when none was held; `all` drops every one.
     virtual bool advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err);
     // A system catalog's rows (pg_class, information_schema.columns ...) as the statement's catalog makes them, each

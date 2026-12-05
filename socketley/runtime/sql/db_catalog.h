@@ -219,8 +219,13 @@ struct relation_desc
     std::vector<trigger_desc> triggers;     // in the order of their names, as Postgres fires them
 
     const column_desc* column(std::string_view name) const;
+    // With `fold` (a MySQL session) the name compares without case, as MySQL's column names do.
+    const column_desc* column(std::string_view name, bool fold) const;
     const index_desc* primary() const;
 };
+
+// Two names equal letter by letter after Unicode's simple case folding, as MySQL compares column names.
+bool fold_equal(std::string_view a, std::string_view b);
 
 struct enum_desc
 {

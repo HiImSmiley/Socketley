@@ -2279,6 +2279,24 @@ ROW_FN(bool_agg_step)
     return true;
 }
 
+// bit_and, bit_or and bit_xor over int2, int4 and int8: NULL over no rows.
+template <char OP, int W>
+ROW_FN(bit_agg_step)
+{
+    UNUSED_ROW;
+    const auto get = [](const datum& d) { return W == 2 ? int64_t{d.i16} : W == 4 ? int64_t{d.i32} : d.i64; };
+    const int64_t x = get(a[1]);
+    const int64_t r = n[0] ? x : OP == '&' ? get(a[0]) & x : OP == '|' ? get(a[0]) | x : get(a[0]) ^ x;
+    o = datum{};
+    if (W == 2)
+        o.i16 = static_cast<int16_t>(r);
+    else if (W == 4)
+        o.i32 = static_cast<int32_t>(r);
+    else
+        o.i64 = r;
+    return true;
+}
+
 ROW_FN(string_agg_step)
 {
     UNUSED_ROW;
@@ -2816,6 +2834,15 @@ registry& reg()
         add_agg(g, "avg", {float8}, float8, type_ref{bytea, -1}, avg_step<float8>, avg_final<float8>, true);
         add_agg(g, "avg", {interval}, interval, type_ref{bytea, -1}, avg_step<interval>, avg_final<interval>, true);
         add_agg(g, "bool_and", {bool_}, bool_, type_ref{bool_, -1}, bool_agg_step<true>, nullptr, true);
+        add_agg(g, "bit_and", {int2}, int2, type_ref{int2, -1}, bit_agg_step<'&', 2>, nullptr, true);
+        add_agg(g, "bit_and", {int4}, int4, type_ref{int4, -1}, bit_agg_step<'&', 4>, nullptr, true);
+        add_agg(g, "bit_and", {int8}, int8, type_ref{int8, -1}, bit_agg_step<'&', 8>, nullptr, true);
+        add_agg(g, "bit_or", {int2}, int2, type_ref{int2, -1}, bit_agg_step<'|', 2>, nullptr, true);
+        add_agg(g, "bit_or", {int4}, int4, type_ref{int4, -1}, bit_agg_step<'|', 4>, nullptr, true);
+        add_agg(g, "bit_or", {int8}, int8, type_ref{int8, -1}, bit_agg_step<'|', 8>, nullptr, true);
+        add_agg(g, "bit_xor", {int2}, int2, type_ref{int2, -1}, bit_agg_step<'^', 2>, nullptr, true);
+        add_agg(g, "bit_xor", {int4}, int4, type_ref{int4, -1}, bit_agg_step<'^', 4>, nullptr, true);
+        add_agg(g, "bit_xor", {int8}, int8, type_ref{int8, -1}, bit_agg_step<'^', 8>, nullptr, true);
         add_agg(g, "every", {bool_}, bool_, type_ref{bool_, -1}, bool_agg_step<true>, nullptr, true);
         add_agg(g, "bool_or", {bool_}, bool_, type_ref{bool_, -1}, bool_agg_step<false>, nullptr, true);
         add_agg(g, "string_agg", {text, text}, text, type_ref{text, -1}, string_agg_step, nullptr, true, false);
@@ -2945,6 +2972,7 @@ registry& reg()
         register_numfmt(g);
         register_math(g);
         register_types(g);
+        register_mysql(g);
         return x;
     }();
     return *r;

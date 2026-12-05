@@ -38,6 +38,7 @@ struct dialect_context
     bool pipes_as_concat{false};    // sql_mode PIPES_AS_CONCAT
     bool backslash_escapes{true};   // no NO_BACKSLASH_ESCAPES
     bool fk_checks{true};           // foreign_key_checks: off, a foreign key may name a table not made yet
+    bool ci{true};                  // collation_connection is a _ci one: REGEXP on constants ignores case
     // @@name (scope "global", "session" or empty) and @name.
     std::function<var_value(std::string_view scope, std::string_view name)> sys_var;
     std::function<var_value(std::string_view name)> user_var;

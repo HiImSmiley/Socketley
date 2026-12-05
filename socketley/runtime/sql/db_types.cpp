@@ -650,7 +650,7 @@ bool session_host::set_setting(std::string_view, std::optional<std::string_view>
 }
 
 session_host::answer session_host::advisory_lock(uint32_t, std::string_view, bool, bool, bool, bool&, db_error& err,
-                                                  std::function<void()>)
+                                                  std::function<void()>, uint64_t)
 {
     err = db_error{"0A000", "advisory locks need a session"};
     return answer::error;

@@ -184,7 +184,8 @@ public:
     bool notify(std::string_view channel, std::string_view payload, db_error& err) override;
     answer sleep(double seconds, std::function<void()> ready) override;
     answer advisory_lock(uint32_t form, std::string_view key, bool shared, bool session, bool wait, bool& got,
-                         db_error& err, std::function<void()> ready) override;
+                         db_error& err, std::function<void()> ready, uint64_t wait_ms = 0) override;
+    std::map<std::string, int, std::less<>>* user_locks() override { return &m_user_locks; }
     bool advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err) override;
     std::vector<std::string> listening_channels() override;
     void notice(const db_error& n) override;
@@ -416,6 +417,7 @@ private:
         db_error err;
     };
     std::shared_ptr<advisory_wait> m_advisory;
+    std::map<std::string, int, std::less<>> m_user_locks;   // MySQL's GET_LOCK names held, with their counts
     bool m_sleeping{false};
     std::shared_ptr<bool> m_slept;
     struct savepoint_mark

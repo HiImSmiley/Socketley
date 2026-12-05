@@ -11,6 +11,7 @@
 #include "db_catalog.h"
 #include "db_exec.h"
 #include "db_plan.h"
+#include "db_stats.h"
 #include "db_pgcatalog.h"
 #include "sql_run.h"
 #include "../../shared/sql/my_wire.h"
@@ -996,6 +997,7 @@ my::dialect_context sql_session::my_context()
     cx.pipes_as_concat = mode.find("PIPES_AS_CONCAT") != std::string::npos;
     cx.backslash_escapes = mode.find("NO_BACKSLASH_ESCAPES") == std::string::npos;
     cx.fk_checks = m_my.fk_checks;
+    cx.ci = m_my.ci_literals;
     cx.sys_var = [this](std::string_view scope, std::string_view name) { return my_sys_var(scope, name); };
     cx.user_var = [this](std::string_view name) {
         const auto it = m_my.user_vars.find(std::string(name));
@@ -1824,22 +1826,31 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
             return false;
         names = {"Table", "Non_unique", "Key_name", "Seq_in_index", "Column_name", "Collation", "Cardinality",
                  "Sub_part", "Packed", "Null", "Index_type", "Comment", "Index_comment", "Visible", "Expression"};
+        // Cardinality: the distinct values of each leading part, from ANALYZE's figures; 0 before any.
+        const db::table_stats* st = cat->statistics(r->id);
+        const double table_rows = st && st->rows >= 0 ? st->rows : 0;
         for (const auto& ix : r->indexes)
+        {
+            double prefix = 1;
             for (size_t i = 0; i < ix.columns.size(); ++i)
             {
                 const db::column_desc* col = nullptr;
                 for (const auto& cd : r->columns)
                     if (cd.attnum == ix.columns[i])
                         col = &cd;
+                prefix = std::min(table_rows, prefix * (st && col ? db::distinct_values(*st, static_cast<uint16_t>(col->attnum - 1)) : table_rows));
+                const double card = (ix.unique || ix.primary) && i + 1 == ix.columns.size() ? table_rows : prefix;
                 rows.push_back({r->name, std::string(ix.unique || ix.primary ? "0" : "1"), mysql_index_name(*r, ix),
                                 std::to_string(i + 1),
                                 col ? std::optional<std::string>(col->name) : std::nullopt,
-                                std::string(i < ix.desc.size() && ix.desc[i] ? "D" : "A"), std::string("0"),
+                                std::string(i < ix.desc.size() && ix.desc[i] ? "D" : "A"),
+                                std::to_string(static_cast<int64_t>(std::llround(card))),
                                 std::nullopt, std::nullopt,
                                 std::string(col && !col->not_null ? "YES" : ""), std::string("BTREE"), std::string(),
                                 std::string(), std::string("YES"),
                                 col || i >= ix.exprs.size() ? std::nullopt : std::optional<std::string>(ix.exprs[i])});
             }
+        }
         break;
     }
     case K::create_table:

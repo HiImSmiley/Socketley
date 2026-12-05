@@ -272,6 +272,10 @@ error_info error_of(const pg::sql_error& e, std::string_view schema)
                 : "Query execution was interrupted");
     else if (s == "42P10" && m.find("DISTINCT") != std::string::npos)
         set(3065, "HY000", "Expression #1 of ORDER BY clause is not in SELECT list; this is incompatible with DISTINCT");
+    else if (s == "42803" && m.starts_with("In aggregated query"))
+        set(1140, "42000");
+    else if (s == "42803" && m.starts_with("Expression #"))
+        set(1055, "42000");
     else if (s == "0A000")
         set(1235, "42000");
     else if (s == "42883")
@@ -284,6 +288,57 @@ error_info error_of(const pg::sql_error& e, std::string_view schema)
         set(1041, "HY000");
     return r;
 }
+
+namespace
+{
+
+// Whether a DECIMAL's text has other than `scale` digits after its point.
+bool decimals_differ(std::string_view t, int scale)
+{
+    if (t.empty() || !(t.back() >= '0' && t.back() <= '9'))
+        return false;
+    const size_t dot = t.find('.');
+    return dot == std::string_view::npos ? scale != 0 : static_cast<int>(t.size() - dot - 1) != scale;
+}
+
+// The text rounded half away from zero (or padded) to `scale` digits after the point.
+void round_decimal(std::string_view t, int scale, std::string& out)
+{
+    const bool neg = !t.empty() && t[0] == '-';
+    const std::string_view body = neg ? t.substr(1) : t;
+    const size_t dot = body.find('.');
+    std::string digits(body.substr(0, dot));
+    std::string_view frac = dot == std::string_view::npos ? std::string_view() : body.substr(dot + 1);
+    const size_t keep = static_cast<size_t>(scale);
+    const bool up = frac.size() > keep && frac[keep] >= '5';
+    digits.append(frac.substr(0, std::min(keep, frac.size())));
+    digits.append(keep > frac.size() ? keep - frac.size() : 0, '0');
+    if (up)
+    {
+        size_t k = digits.size();
+        while (k > 0 && digits[k - 1] == '9')
+            digits[--k] = '0';
+        if (k == 0)
+            digits.insert(digits.begin(), '1');
+        else
+            ++digits[k - 1];
+    }
+    const size_t int_len = digits.size() - keep;
+    out.clear();
+    bool zero = true;
+    for (const char c : digits)
+        zero = zero && c == '0';
+    if (neg && !zero)
+        out += '-';
+    out.append(digits, 0, int_len);
+    if (keep)
+    {
+        out += '.';
+        out.append(digits, int_len, keep);
+    }
+}
+
+}   // namespace
 
 server_session::server_session(server_io& io) : m_io(io) {}
 
@@ -1249,7 +1304,8 @@ std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::tex
         any = !values[i].null && (t == 16 || t == 17 || t == 1184 ||
                                   ((t == 1114 || t == 1083) &&
                                    (m_col_mods[i] > 0 || (m_col_mods[i] < 0 && values[i].text.find('.') != std::string_view::npos))) ||
-                                  ((t == 1082 || t == 1114) && values[i].text.ends_with("infinity")));
+                                  ((t == 1082 || t == 1114) && values[i].text.ends_with("infinity")) ||
+                                  (t == 1700 && m_col_mods[i] >= 4 && decimals_differ(values[i].text, (m_col_mods[i] - 4) & 0xffff)));
     }
     if (!any)
         return values;
@@ -1282,6 +1338,14 @@ std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::tex
         case 1082:
             if (v.text.ends_with("infinity"))
                 v.text = "0000-00-00";
+            break;
+        case 1700:
+            // A DECIMAL shows the scale its type says: MySQL's division keeps more digits than it shows.
+            if (m_col_mods[i] >= 4 && decimals_differ(v.text, (m_col_mods[i] - 4) & 0xffff))
+            {
+                round_decimal(v.text, (m_col_mods[i] - 4) & 0xffff, m_value_text[i]);
+                v.text = m_value_text[i];
+            }
             break;
         case 1083:
         case 1114:

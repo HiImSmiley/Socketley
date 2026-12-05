@@ -313,7 +313,7 @@ public:
     // An advisory lock under key `form`/`key`, for the session or to the transaction's end; `got` false when a
     // lock_wait::nowait request found it taken.
     void lock_advisory(uint32_t form, std::string_view key, advisory_mode mode, bool session, lock_wait wait,
-                       std::function<void(db_error, bool got)> done);
+                       std::function<void(db_error, bool got)> done, uint64_t wait_ms = 0);
     // What an insert says of its statement for a load: whether it is a COPY, and the table's index trees a load may
     // take with it (not the unique ones, whose check reads them row by row).
     struct load_hint

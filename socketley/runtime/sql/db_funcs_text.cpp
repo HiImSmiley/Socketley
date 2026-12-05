@@ -581,6 +581,99 @@ ROW_FN(to_hex_fn)
     return true;
 }
 
+// An encoding's name as pg_char_to_encoding reads it (case and punctuation ignored): 0 UTF8, 1 SQL_ASCII, 2 LATIN1,
+// -1 for one this runtime does not convert.
+int encoding_of(std::string_view n)
+{
+    std::string k;
+    for (const char c : n)
+        if (std::isalnum(static_cast<unsigned char>(c)))
+            k += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (k == "utf8" || k == "unicode")
+        return 0;
+    if (k == "sqlascii")
+        return 1;
+    if (k == "latin1" || k == "iso88591")
+        return 2;
+    return -1;
+}
+
+// Bytes of encoding `from` as encoding `to`, through UTF-8: 22021 for bytes `from` does not hold, 22P05 for a
+// character `to` has none for.
+bool reencode(std::string_view in, int from, int to, std::string& out, db_error& e)
+{
+    std::string u;
+    if (from == 2)
+        for (const char c : in)
+            unicode::append(u, static_cast<unsigned char>(c));
+    else
+    {
+        if (from == 0)
+            for (size_t i = 0; i < in.size();)
+            {
+                const size_t at = i;
+                if (unicode::decode(in, i) == unicode::invalid || in[i - 1] == 0)
+                {
+                    // The bytes of the character it began, as Postgres' report_invalid_encoding names them.
+                    std::string bytes;
+                    const size_t len = std::min(char_len(static_cast<unsigned char>(in[at])), in.size() - at);
+                    char b[8];
+                    for (size_t k = at; k < at + len; ++k)
+                    {
+                        std::snprintf(b, sizeof b, "%s0x%02x", k > at ? " " : "", static_cast<unsigned char>(in[k]));
+                        bytes += b;
+                    }
+                    return e = err("22021", "invalid byte sequence for encoding \"UTF8\": " + bytes), false;
+                }
+            }
+        u.assign(in);
+    }
+    if (to != 2)
+    {
+        out = std::move(u);
+        return true;
+    }
+    out.clear();
+    for (size_t i = 0; i < u.size();)
+    {
+        const size_t at = i;
+        const uint32_t cp = unicode::decode(u, i);
+        if (cp > 0xff)
+        {
+            std::string hex;
+            char b[4];
+            for (size_t k = at; k < i; ++k)
+            {
+                std::snprintf(b, sizeof b, "%02x", static_cast<unsigned char>(u[k]));
+                hex += (k > at ? " 0x" : "0x") + std::string(b);
+            }
+            return e = err("22P05", "character with byte sequence " + hex + " in encoding \"UTF8\" has no equivalent in encoding \"LATIN1\""), false;
+        }
+        out += static_cast<char>(cp);
+    }
+    return true;
+}
+
+// convert_to(text, dest), convert_from(bytea, src), convert(bytea, src, dest).
+template <int K>   // 0 to, 1 from, 2 convert
+ROW_FN(convert_fn)
+{
+    UNUSED_ROW;
+    const int src = K == 0 ? 0 : encoding_of(sv(a[1]));
+    const int dst = K == 1 ? 0 : encoding_of(sv(a[K == 0 ? 1 : 2]));
+    if (src < 0 || dst < 0)
+    {
+        const std::string_view bad = src < 0 ? sv(a[1]) : sv(a[K == 0 ? 1 : 2]);
+        return e = err("22023", std::string("invalid ") + (src < 0 ? "source" : "destination") + " encoding name \"" +
+                                    std::string(bad) + "\""), false;
+    }
+    std::string r;
+    if (!reencode(sv(a[0]), src, dst, r, e))
+        return false;
+    o = bytes_out(cx, std::move(r));
+    return true;
+}
+
 ROW_FN(bit_length_fn)
 {
     UNUSED_ROW;
@@ -1422,6 +1515,9 @@ void register_text(registry& g)
     add_fn(g, "quote_literal", {anyelement}, text, quote_literal_fn<false>, true, volatility::stable);
     add_fn(g, "quote_nullable", {text}, text, quote_literal_fn<true>, false);
     add_fn(g, "quote_nullable", {anyelement}, text, quote_literal_fn<true>, false, volatility::stable);
+    add_fn(g, "convert_to", {text, types::name}, bytea, convert_fn<0>, true, volatility::stable);
+    add_fn(g, "convert_from", {bytea, types::name}, text, convert_fn<1>, true, volatility::stable);
+    add_fn(g, "convert", {bytea, types::name, types::name}, bytea, convert_fn<2>, true, volatility::stable);
     add_fn(g, "md5", {text}, text, md5_fn);
     add_fn(g, "md5", {bytea}, text, md5_fn);
     add_fn(g, "sha224", {bytea}, bytea, sha_fn<224>);
