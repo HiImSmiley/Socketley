@@ -93,6 +93,7 @@ public:
     void pending(tree_id t, std::string_view prefix, bool exact,
                  const std::function<bool(const pending_row&)>& each) override;
     std::shared_ptr<bulk_load> load(bool ascending) override;
+    bool takes_loads() const override { return !m_reader && m_pool && !m_opts.archived; }
     step get_at(uint32_t root, std::string_view key, row_view& out, std::function<void()> ready) override;
     std::unique_ptr<cursor> scan_at(uint32_t root, std::string_view from, bool reverse) override;
     void sync_loads(std::function<void(bool)> then) override;

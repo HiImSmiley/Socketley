@@ -1090,7 +1090,7 @@ void disk_store::pending(tree_id t, std::string_view prefix, bool exact,
 std::shared_ptr<bulk_load> disk_store::load(bool ascending)
 {
     // An archived database logs every row, as Postgres' wal_level replica does for COPY: a load's pages are no record.
-    if (m_reader || !m_pool || m_opts.archived)
+    if (!takes_loads())
         return nullptr;
     // Its rows carry the newest commit_ts now, older than the commit's own: no snapshot without that commit sees them.
     const uint64_t id = ++m_next_load;

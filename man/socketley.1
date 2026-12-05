@@ -28101,6 +28101,11 @@ with a
 .B TEMPLATE
 other than template0 or template1 is refused with 0A000, since its files would
 be copied on one node alone.
+.B VACUUM FULL
+is refused with 0A000 on a node, as with
+.BR \-\-archive :
+its new trees are page loads, which a database that logs every row does not
+take; VACUUM without FULL frees the room for reuse.
 .B \-\-nodes
 takes
 .B \-\-fsync always

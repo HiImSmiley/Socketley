@@ -3382,6 +3382,14 @@ void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(
 {
     if (m_engine.mirror())
         return done(owner_needed("VACUUM FULL"), {});
+    // Its new trees are page loads, which a database that logs every row (--archive, a node of --nodes) does not take.
+    if (!m_engine.store().takes_loads())
+    {
+        db_error e{"0A000", "VACUUM FULL is not supported on a database that logs every row (--archive, or a node of "
+                            "a cluster with --nodes)"};
+        e.hint = "VACUUM without FULL frees the dead rows' room for reuse.";
+        return done(std::move(e), {});
+    }
     auto cat = catalog_for_statement();
     const bind_context cx = binding(*cat);
     // The tables by name, each looked up again when its turn comes, as get_all_vacuum_rels lists them.

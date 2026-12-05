@@ -16,6 +16,7 @@
 #   * a restarted node that does not catch up from the log, or one behind the leader's checkpoint that never does
 #   * databases led from several nodes, so a client's one primary holds only some of them
 #   * a large COPY on a node that looks over its own rows again at each row (quadratic), or that does not replicate
+#   * VACUUM FULL on a node, whose page loads it cannot take, failing as an internal error
 #   * a node started alone that applies nothing past its checkpoint, the catalog and the last commits missing
 #   * a link from a node that does not hold the key taken
 set -uo pipefail
@@ -54,7 +55,8 @@ EOF
 port_of() { case $1 in a) echo $PA;; b) echo $PB;; c) echo $PC;; d) echo $PD;; esac; }
 for n in a b c; do
     nodes $n > "$T/$n.nodes"
-    "$BIN" create sql $n -p "$(port_of $n)" --users "$T/users" --dir "$T/$n" --nodes "$T/$n.nodes" -s >/dev/null 2>&1 \
+    "$BIN" create sql $n -p "$(port_of $n)" --users "$T/users" --dir "$T/$n" --nodes "$T/$n.nodes" --max-tx-bytes 256M \
+        -s >/dev/null 2>&1 \
         || bad "node $n is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 done
 UP="a b c"
@@ -222,7 +224,8 @@ case "$out" in *"could not learn its database's leader's commit index"*) ok "fol
 w "SELECT 1" > /dev/null
 want=$(q "$L" "SELECT count(*) FROM acct")
 
-# A COPY of 200000 rows at the leader: every row in the log (a node takes no page loads), done in seconds, on every node.
+# A COPY of 200000 rows at the leader: every row in the log (a node takes no page loads), done in seconds, on every node;
+# its write set passes --max-tx-bytes / 8, where a write set elsewhere moves to pages, which a node does not either.
 L=$(leader_of shop)
 w "CREATE TABLE big (id int, v text)" > /dev/null
 t0=$SECONDS
@@ -235,6 +238,9 @@ for n in a b c; do
     got=""; for _ in $(seq 1 100); do got=$(q $n "SELECT count(*) FROM big"); [ "$got" = 200000 ] && break; sleep 0.2; done
     same "node $n holds the 200000 copied rows" "$got" "200000"
 done
+out=$(w "VACUUM FULL big")
+case "$out" in *"VACUUM FULL is not supported on a database that logs every row"*) ok "VACUUM FULL on a node is refused";;
+    *) bad "VACUUM FULL on a node is refused" "$out";; esac
 w "DROP TABLE big" > /dev/null
 
 # The whole cluster stopped and started: the rows are where they were.

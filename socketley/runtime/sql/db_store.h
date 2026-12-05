@@ -165,6 +165,8 @@ public:
     // A new load whose pages no root reaches until a commit carries it; null where the store builds no trees so.
     // `ascending`: its keys come in order, else any order.
     virtual std::shared_ptr<bulk_load> load(bool /*ascending*/) { return nullptr; }
+    // Whether load() can give a load at all, asked before any work that only a load would use.
+    virtual bool takes_loads() const { return false; }
     // A load's tree read before its commit, by its root: as get() and scan() read a snapshot's tree.
     virtual step get_at(uint32_t /*root*/, std::string_view /*key*/, row_view& /*out*/, std::function<void()> /*ready*/)
     {

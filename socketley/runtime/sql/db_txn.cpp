@@ -1276,7 +1276,8 @@ db_error txn::write(tree_id t, std::string_view key, std::optional<std::string> 
 
 bool txn::spill()
 {
-    if (m_mgr.mirror() || m_stmt_view || m_state != state::active)
+    // Called at every write past spill_at(): a store without loads is answered before any tree's rows are walked.
+    if (m_mgr.mirror() || m_stmt_view || m_state != state::active || !m_mgr.m_store.takes_loads())
         return false;
     // A tree of few own rows stays (a sequence's, the catalog's): its run would cost more than it saves.
     constexpr size_t min_rows = 256;
@@ -2006,7 +2007,9 @@ void txn::drop_loads(uint32_t from_level)
 
 bool txn::wants_load(tree_id t, const load_hint& hint) const
 {
-    if (m_stmt_view || m_mgr.mirror() || dropped(t))
+    // A store that logs every row (--archive, a node of a cluster) takes none: asked at each row, the look over the
+    // own rows before it made a large COPY quadratic.
+    if (m_stmt_view || m_mgr.mirror() || dropped(t) || !m_mgr.m_store.takes_loads())
         return false;
     const auto& top = m_layers.back().rows;
     const auto rows = top.find(t);
@@ -2134,13 +2137,8 @@ void txn::start_loads(const std::vector<tree_id>& trees)
     {
         // The table's keys come in order; its index entries in any.
         auto l = m_mgr.m_store.load(k == 0);
-        // A store that logs every row takes no loads now or later: asked again at each row, the look over the own
-        // rows before it made a large COPY quadratic.
         if (!l)
-        {
-            m_load_refused[trees[0]] = SIZE_MAX / 2;
             return;
-        }
         loads.push_back(std::move(l));
     }
     constexpr uint64_t entry_cost = 448;
