@@ -224,7 +224,7 @@ struct repl_lexer
 bool read_repl_command(std::string_view text, repl_command& out, std::string& why)
 {
     out = repl_command{};
-    repl_lexer x{text};
+    repl_lexer x{text, 0, repl_lexer::tk::end, {}};
     x.next();
     using tk = repl_lexer::tk;
     using kind = repl_command::kind;

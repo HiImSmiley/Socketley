@@ -1382,6 +1382,55 @@ public:
                 q += " " + stmt(*x);
             return q;
         }
+        case stmt_kind::publication:
+        {
+            const auto& s = static_cast<const publication_statement&>(st);
+            using act = publication_statement::act;
+            std::string q = (s.a == act::create ? "CREATE PUBLICATION " : "ALTER PUBLICATION ") + ident(s.name);
+            if (s.a == act::rename)
+                return q + " RENAME TO " + ident(s.new_name);
+            if (s.a == act::owner)
+                return q + " OWNER TO " + role(s.owner);
+            if (s.a == act::add || s.a == act::set || s.a == act::drop)
+                q += s.a == act::add ? " ADD" : s.a == act::set ? " SET" : " DROP";
+            else if (s.all_tables)
+                q += " FOR ALL TABLES";
+            else if (!s.objects.empty())
+                q += " FOR";
+            for (size_t i = 0; i < s.objects.size(); ++i)
+            {
+                const publication_object& o = s.objects[i];
+                q += i ? ", " : " ";
+                q += o.schema ? "TABLES IN SCHEMA " : "TABLE ";
+                if (o.only)
+                    q += "ONLY ";
+                q += o.name.parts.empty() ? std::string("CURRENT_SCHEMA") : name(o.name);
+                if (!o.columns.empty())
+                {
+                    q += " (";
+                    for (size_t c = 0; c < o.columns.size(); ++c)
+                        q += (c ? ", " : "") + ident(o.columns[c]);
+                    q += ")";
+                }
+                if (o.where)
+                    q += " WHERE (" + e(*o.where) + ")";
+            }
+            if (!s.options.empty())
+            {
+                q += s.a == act::options ? " SET (" : " WITH (";
+                for (size_t i = 0; i < s.options.size(); ++i)
+                {
+                    const option& o = s.options[i];
+                    q += (i ? ", " : "") + o.name;
+                    if (o.k == option::kind::string)
+                        q += " = " + literal(o.value);
+                    else if (o.k != option::kind::none)
+                        q += " = " + o.value;
+                }
+                q += ")";
+            }
+            return q;
+        }
         case stmt_kind::create_extension:
         {
             const auto& s = static_cast<const create_extension_statement&>(st);
