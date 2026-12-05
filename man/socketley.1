@@ -37050,14 +37050,21 @@ shortens, else NULL.
 .IP \(bu 2
 CREATE FUNCTION and CREATE PROCEDURE keep a function in LANGUAGE plpgsql or sql
 (pg_proc, pg_get_functiondef, pg_dump, DROP and ALTER ... OWNER TO, RENAME TO,
-SET SCHEMA); triggers run them and CALL runs a procedure in any of plpgsql, sql
-and lua, but a query cannot call a plpgsql or sql function (0A000), and
-LANGUAGE c, plpython and the other languages but lua are refused (0A000).
-CALL resolves the procedure as Postgres does (overloads, named arguments,
-defaults, VARIADIC, OUT arguments given in the list) and answers its INOUT and
-OUT values as one row; it runs in the caller's transaction, so COMMIT and
-ROLLBACK inside a procedure are refused with 2D000, as Postgres refuses them in a
-transaction block.
+SET SCHEMA); triggers run them, CALL runs a procedure in any of plpgsql, sql
+and lua, and LANGUAGE c, plpython and the other languages but lua are refused
+(0A000). A query calls a plpgsql or sql function as Postgres does (overloads,
+named arguments, defaults, STRICT, a VOLATILE one per row, the body under the
+caller's rights): a sql function's body is one SELECT or RETURN whose first row
+is the result, a row of several columns for OUT arguments or a composite type.
+Not there (0A000): SETOF and RETURNS TABLE from them, a function calling itself,
+a sql body of several statements, and OUT arguments of a plpgsql function a
+query calls. CALL resolves the procedure as Postgres does (overloads, named
+arguments, defaults, VARIADIC, OUT arguments given in the list) and answers its
+INOUT and OUT values as one row. COMMIT and ROLLBACK [AND CHAIN] in a plpgsql
+or lua procedure end its transaction and begin the next, as in Postgres 18,
+when CALL runs outside a transaction block; in a block, in a string of several
+statements, under a function or in a sql procedure they are refused (2D000,
+0A000 for sql) as Postgres refuses them.
 .IP \(bu 2
 CREATE FUNCTION ... LANGUAGE lua makes a function any query calls (an IMMUTABLE
 one in an index expression too); only a superuser makes one, as in an untrusted
@@ -37099,11 +37106,11 @@ INSTEAD OF triggers and triggers on views, transition tables (REFERENCING),
 deferred constraint triggers, and SQL statements other than SELECT ... INTO and
 PERFORM in a BEFORE ROW trigger's function (an AFTER trigger runs them).
 .IP \(bu 2
-DO and trigger functions run this part of PL/pgSQL: DECLARE (with %TYPE, NOT
+Functions, procedures, DO and trigger functions run this part of PL/pgSQL: DECLARE (with %TYPE, NOT
 NULL, CONSTANT and a default), :=, IF ... ELSIF ... ELSE, nested BEGIN ... END,
 RETURN, RAISE with its levels, format and USING options, ASSERT, PERFORM,
-SELECT ... INTO [STRICT] and FOUND, NEW, OLD and the TG_ variables, and SQL
-statements; loops, EXECUTE, EXCEPTION, GET DIAGNOSTICS and record variables are
+SELECT ... INTO [STRICT] and FOUND, NEW, OLD and the TG_ variables, SQL
+statements, CALL, COMMIT and ROLLBACK; loops, EXECUTE, EXCEPTION, GET DIAGNOSTICS and record variables are
 refused with 0A000, and an error carries no CONTEXT line naming the function's
 line. The system catalogs are
 read only, so Rails' verify_foreign_keys_for_fixtures, which writes pg_constraint

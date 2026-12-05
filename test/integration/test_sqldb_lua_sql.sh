@@ -9,7 +9,8 @@
 #
 #   * sql.query's rows, columns, count or command shaped otherwise than socketley.sql's, a value of the wrong Lua type
 #   * a parameter dropped, a nil parameter not a NULL, a statement run outside the block's transaction
-#   * an error of a statement Lua asked for lost or turned into another SQLSTATE; a COMMIT from Lua accepted
+#   * an error of a statement Lua asked for lost or turned into another SQLSTATE; a COMMIT from Lua inside a block
+#     accepted (test_sqldb_procedure_commit.sh has the one outside)
 #   * sql.* reachable where nothing can wait (a function in a query, a BEFORE ROW trigger)
 #   * an AFTER trigger in Lua that cannot write, a nested run (DO -> INSERT -> Lua trigger -> sql.exec) losing its place
 #   * CALL refused, a procedure's INOUT/OUT values not answered as a row, a default or named argument misplaced,
@@ -76,7 +77,7 @@ q "DELETE FROM audit" >/dev/null
 ok "$(qs "DO LANGUAGE lua \$\$ sql.exec('INSERT INTO t VALUES (1, \$1)', {'dup'}) \$\$")" "23505" "a unique violation ends DO as 23505"
 ok "$(q "BEGIN; DO LANGUAGE lua \$\$ sql.exec('INSERT INTO t VALUES (3, NULL)') \$\$; ROLLBACK; SELECT count(*) FROM t")" "2" \
    "the block's statements roll back with its transaction"
-ok "$(qs "DO LANGUAGE lua \$\$ sql.exec('COMMIT') \$\$")" "2D000" "COMMIT from Lua: invalid transaction termination"
+ok "$(qs "BEGIN; DO LANGUAGE lua \$\$ sql.exec('COMMIT') \$\$")" "2D000" "COMMIT from Lua in a block: invalid transaction termination"
 ok "$(qs "DO LANGUAGE lua \$\$ sql.query('SELEC 1') \$\$")" "42601" "a syntax error asked for is 42601"
 ok "$(qs "DO LANGUAGE lua \$\$ sql.query('SELECT \$1::int', {1, 2}) \$\$")" "08P01" "more parameters than the statement takes"
 ok "$(q "DO LANGUAGE lua \$\$ local ok = pcall(sql.query, 'SELECT 1', function() end) if ok then error('took a function') end \$\$")" "" \

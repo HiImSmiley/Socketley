@@ -226,6 +226,17 @@ private:
     // CALL: the procedure the binder picks, its arguments evaluated in one query, its body run by its language and
     // its OUT and INOUT values answered as a row.
     void run_call(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    // COMMIT or ROLLBACK [AND CHAIN] that a procedure or DO block runs: its transaction ends and the next statement of
+    // the body begins another, where Postgres 18 allows it (a CALL or DO at the top level, outside a block); 2D000
+    // where it does not.
+    void routine_tx(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    // Whether the CALL or DO starting now may end its transactions: one at the top level outside a block and not one
+    // of several statements of a query string, or one called from such a one; `sql` for a LANGUAGE sql procedure.
+    bool tx_control_allowed(bool sql) const
+    {
+        return !sql && (m_atomic.empty() ? !m_explicit && !in_string() : !m_atomic.back());
+    }
+    std::vector<bool> m_atomic;          // per CALL or DO running, inside each other: COMMIT and ROLLBACK refused
     // CALL's procedure and its arguments' SQL, its $n typed as `types` (Parse's), the error pointing into `text`.
     bool call_resolve(const ast::statement& s, const std::string& text, std::span<const type_oid> types,
                       routine_pick& pick, db_error& err);

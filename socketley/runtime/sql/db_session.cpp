@@ -2878,13 +2878,17 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         value = m_reset.count(name) ? m_reset.at(name) : std::string();
     if (s.s == ast::set_statement::scope::local)
     {
-        // Outside any transaction SET LOCAL has nothing to last for, as Postgres warns; in the implicit one of a
-        // query string it lasts to that string's end.
-        if (!m_explicit && !m_txn && !in_string())
+        // Outside any transaction SET LOCAL has nothing to last for, as Postgres warns at the top level; in the
+        // implicit one of a query string it lasts to that string's end, in a procedure to its transaction's.
+        if (!m_explicit && !m_txn && !in_string() && m_atomic.empty())
         {
             m_out->notice(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0, {}, true});
             return done({}, "SET");
         }
+        // In a procedure it belongs to the transaction running, begun now if none is.
+        if (!m_atomic.empty())
+            if (db_error e = ensure_txn(); !e.sqlstate.empty())
+                return done(e, {});
         if (!m_local_saved.count(name))
             m_local_saved[name] = m_gucs.count(name) ? m_gucs[name] : std::string();
     }
@@ -3346,7 +3350,7 @@ void db_session::run_lock(const ast::statement& st, std::function<void(db_error,
     const auto& s = static_cast<const ast::lock_statement&>(st);
     // LockTableCommand: its locks last to the block's end, so a transaction block (or a query string) is required.
     const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
-    if (!m_explicit && !in_string)
+    if (!m_explicit && !in_string && m_atomic.empty())
         return done(db_error{"25P01", "LOCK TABLE can only be used in transaction blocks"}, {});
     static const char* const names[] = {"access share", "row share", "row exclusive", "share update exclusive",
                                         "share", "share row exclusive", "exclusive", "access exclusive"};
@@ -3711,7 +3715,7 @@ void db_session::run_set_constraints(const ast::statement& st, std::function<voi
     const auto& s = static_cast<const ast::set_constraints_statement&>(st);
     // Postgres warns and does nothing outside a transaction block, the implicit one of a query string included.
     const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
-    if (!m_explicit && !in_string)
+    if (!m_explicit && !in_string && m_atomic.empty())
     {
         m_out->notice(pg::sql_error{"25P01", "SET CONSTRAINTS can only be used in transaction blocks", "", "", 0, {}, true});
         return done({}, "SET CONSTRAINTS");
@@ -5814,6 +5818,11 @@ struct db_session::lua_run
 void db_session::run_do(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::do_statement&>(st);
+    m_atomic.push_back(!tx_control_allowed(false));
+    done = [this, d = std::move(done)](db_error e, std::string tag) {
+        m_atomic.pop_back();
+        d(std::move(e), std::move(tag));
+    };
     if (s.language == "lua")
     {
         // An untrusted language: only a superuser runs a block in it, as Postgres' DO checks lanpltrusted.
@@ -5958,6 +5967,14 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
     const ast::stmt_kind k = stmts[0]->kind;
     const bool plans = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
                        k == ast::stmt_kind::delete_;
+    if (k == ast::stmt_kind::transaction)
+    {
+        auto p = std::make_shared<prepared>();
+        p->ast = std::move(stmts);
+        return routine_tx(*p->ast[0], [p, done](db_error e, std::string tag) {
+            done(std::move(e), std::move(tag), 0, {});
+        });
+    }
     if (!plans)
     {
         // A command (DDL, SET ...) runs as the statement it is, without the frame.
@@ -6602,9 +6619,17 @@ void db_session::routine_query(const routine_ask& ask, std::function<void(db_err
         return done(db_error{perr.sqlstate.empty() ? "42601" : perr.sqlstate,
                              perr.message.empty() ? "sql.query and sql.exec take one statement" : perr.message}, {});
     const ast::stmt_kind k = stmts[0]->kind;
-    // A transaction is the statement's that runs the block, as in a procedure Postgres calls inside one.
+    // COMMIT and ROLLBACK end the transaction where a procedure's PL/pgSQL may, as PL/Python's plpy.commit() does.
     if (k == ast::stmt_kind::transaction)
-        return done(db_error{"2D000", "invalid transaction termination"}, {});
+    {
+        auto p = std::make_shared<prepared>();
+        p->ast = std::move(stmts);
+        return routine_tx(*p->ast[0], [p, done](db_error e, std::string tag) {
+            routine_answer a;
+            a.tag = std::move(tag);
+            done(std::move(e), std::move(a));
+        });
+    }
     const bool plans = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
                        k == ast::stmt_kind::delete_;
     if (!plans)
@@ -6738,6 +6763,31 @@ bool db_session::call_shape(prepared& p, pg::sql_error& err)
     return true;
 }
 
+void db_session::routine_tx(const ast::statement& st, std::function<void(db_error, std::string)> done)
+{
+    const auto& s = static_cast<const ast::transaction_statement&>(st);
+    using T = ast::transaction_statement::type;
+    if (s.t != T::commit && s.t != T::rollback)
+        return done(db_error{"0A000", "unsupported transaction command in PL/pgSQL"}, {});
+    if (m_atomic.empty() || m_atomic.back())
+        return done(db_error{"2D000", "invalid transaction termination"}, {});
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return done(e, {});
+    // AND CHAIN: the next one of the same isolation and access.
+    txn_options next = m_default_txn;
+    next.level = m_txn->level();
+    next.read_only = m_txn->read_only();
+    const bool chain = s.chain;
+    // It ends as a block's COMMIT or ROLLBACK would, SET LOCAL with it.
+    m_explicit = true;
+    run_transaction(st, [this, chain, next, done](db_error e, std::string tag) {
+        m_explicit = false;
+        if (chain)
+            m_next_txn = next;
+        done(std::move(e), std::move(tag));
+    });
+}
+
 void db_session::run_call(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     // Through the extended protocol: the portal's parameters, which its arguments' query reads as $n.
@@ -6763,6 +6813,16 @@ void db_session::run_call(const ast::statement& st, std::function<void(db_error,
         return done(e, {});
     // The procedure as the process keeps it, so a Lua body is compiled once per version of it.
     const function_desc& f = *routine_info(*pick.func)->routine;
+    // A CALL from a body has nowhere to put OUT values: Postgres assigns them to the caller's variables.
+    const auto out_param = [](const function_desc::arg& a) { return a.mode == 'o' || a.mode == 'b'; };
+    if (!m_atomic.empty() && std::any_of(f.args.begin(), f.args.end(), out_param))
+        return done(db_error{"0A000", "a CALL inside a procedure or DO block takes no procedure with OUT or INOUT "
+                                      "parameters here"}, {});
+    m_atomic.push_back(!tx_control_allowed(f.language == "sql"));
+    done = [this, d = std::move(done)](db_error e, std::string tag) {
+        m_atomic.pop_back();
+        d(std::move(e), std::move(tag));
+    };
     std::string sql = "SELECT ";
     for (size_t i = 0; i < pick.args_sql.size(); ++i)
         sql += (i ? ", " : "") + pick.args_sql[i];
@@ -6936,7 +6996,12 @@ void db_session::call_body(const function_desc& f, std::vector<std::optional<std
         for (const auto& x : stmts)
         {
             if (x->kind == ast::stmt_kind::transaction)
-                return done(db_error{"2D000", "invalid transaction termination"}, {});
+            {
+                using T = ast::transaction_statement::type;
+                const T t = static_cast<const ast::transaction_statement&>(*x).t;
+                const char* what = t == T::rollback ? "ROLLBACK" : t == T::commit ? "COMMIT" : "a transaction command";
+                return done(db_error{"0A000", std::string(what) + " is not allowed in an SQL function"}, {});
+            }
             texts->push_back(f.body.substr(x->loc, x->len));
         }
     }

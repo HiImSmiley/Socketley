@@ -44,7 +44,7 @@ private:
     {
         m_err = db_error{"0A000", "PL/pgSQL's " + what + " is not supported"};
         m_err.hint = "Functions and DO blocks run DECLARE, assignments, IF, RETURN, RAISE, ASSERT, PERFORM, SELECT ... "
-                     "INTO and SQL statements here.";
+                     "INTO, CALL, COMMIT, ROLLBACK and SQL statements here.";
         return false;
     }
 
@@ -799,7 +799,7 @@ private:
             if (w == "exception")
                 return unsupported("EXCEPTION");
             for (const char* u : {"loop", "for", "foreach", "while", "exit", "continue", "execute", "get", "case",
-                                  "open", "fetch", "close", "call", "commit", "rollback", "move"})
+                                  "open", "fetch", "close", "move"})
                 if (w == u)
                     return unsupported(upper(w));
             pl_stmt st;

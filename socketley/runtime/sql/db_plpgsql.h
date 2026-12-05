@@ -1,8 +1,9 @@
 #pragma once
 // PL/pgSQL's part that DO blocks and trigger functions are written in, read once into a tree: DECLARE, BEGIN ... END,
-// assignments, IF / ELSIF / ELSE, RETURN, RAISE, ASSERT, PERFORM, SELECT ... INTO and SQL statements.  Loops and
-// EXCEPTION are refused with 0A000 by name.  The session runs the tree (db_session), the executor a trigger's BEFORE
-// ROW body compiled to programs (db_plan, db_exec_modify).
+// assignments, IF / ELSIF / ELSE, RETURN, RAISE, ASSERT, PERFORM, SELECT ... INTO and SQL statements (CALL, COMMIT
+// and ROLLBACK among them).  Loops and EXCEPTION are refused with 0A000 by name.  The session runs the tree
+// (db_session), the executor a trigger's BEFORE ROW body and a function a query calls compiled to programs (db_plan,
+// db_exec_modify).
 
 #include <optional>
 #include <string>
