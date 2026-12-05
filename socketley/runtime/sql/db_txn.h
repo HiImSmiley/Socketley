@@ -130,6 +130,13 @@ public:
     // An open transaction that has written nothing yet keeps its changes from now on as well, its feed whole.
     void set_capture(bool on);
     bool capture() const { return m_capture; }
+    // With a directory a transaction's changes past txn::capture_bound go to a file there instead of being lost (a
+    // replication slot's); without, they are lost (the change feed's alone).
+    void set_spill_dir(std::string dir) { m_spill_dir = std::move(dir); }
+    // Whether an update's old row is kept when its key stays (the change feed's); a slot needs it only for its filters
+    // and REPLICA IDENTITY FULL.
+    void set_keep_before(bool on) { m_keep_before = on; }
+    bool keep_before() const { return m_keep_before; }
     // Whether every open transaction begun before `before` keeps its changes, or none is open.
     bool captures_since(uint64_t before) const;
 
@@ -178,6 +185,9 @@ private:
     bool spilled_lock(tree_id t, std::string_view key, uint64_t& owner, uint8_t& mode, uint32_t& level);
     uint64_t m_open_bytes{0};             // the memory of every open transaction's write set together
     bool m_capture{false};
+    bool m_keep_before{false};
+    std::string m_spill_dir;
+    uint64_t m_spill_seq{0};
 };
 
 // A merged scan: the transaction's own changes over its snapshot, in key order.
@@ -382,22 +392,47 @@ public:
     {
         tree_id tree{0};
         char op{'c'};
+        std::string key;   // the row's key in its tree (the new row's; the old one's for a delete)
         std::string before, after;
         // Per publication with a row filter on the table: 1 the old row passes it, 2 the new one.
         std::vector<std::pair<uint32_t, uint8_t>> passes;
     };
+    // A captured change as a spill file holds it, and read back from `at` (false: torn or not one).
+    static void put_captured(const captured& c, std::string& out);
+    static bool get_captured(std::string_view in, size_t& at, captured& c);
+    // The changes moved to a file past capture_bound: its path and how many it holds.
+    struct capture_spill
+    {
+        std::string path;
+        int fd{-1};
+        uint64_t count{0}, bytes{0};
+        std::vector<std::pair<uint64_t, uint64_t>> marks;   // (change number, file offset) where each write began
+        std::vector<tree_id> trees;                         // the tables its changes name
+        bool kept{false};   // a commit's: the file stays when this goes
+        ~capture_spill();
+    };
     // Whether this transaction keeps its row changes: the feed was on when it began, and no DDL step runs now.
     bool captures() const { return m_capture && !m_capture_held && !m_capture_lost; }
+    bool keeps_before() const { return m_mgr.keep_before(); }
     // A row change the feed would keep was made: capture turned on later cannot make its feed whole.
     void changed() { m_wrote = true; }
-    void capture(tree_id t, char op, std::string_view before, std::string_view after,
+    void capture(tree_id t, char op, std::string_view key, std::string_view before, std::string_view after,
                  std::vector<std::pair<uint32_t, uint8_t>> passes = {});
     // A DDL step's own statements (a rewrite, a fill) change rows no client asked to change: none is kept meanwhile.
     void hold_capture(bool on) { m_capture_held = on; }
     // Every change it committed is in captured(): it began with the feed on and kept less than capture_bound.
-    bool captured_whole() const { return m_capture && !m_capture_lost; }
+    bool captured_whole() const { return m_capture && !m_capture_lost && !m_spill; }
+    // Every change it committed is in the spill file, then in captured(): a slot's whole transaction.
+    bool captured_kept() const { return m_capture && !m_capture_lost; }
     std::vector<captured> take_captured() { return std::exchange(m_captured, {}); }
     const std::vector<captured>& captured_changes() const { return m_captured; }
+    // The spill file of its oldest changes, written out and handed over (its commit keeps it), or null.
+    const capture_spill* capture_file() const { return m_spill.get(); }
+    std::unique_ptr<capture_spill> take_capture_file() { return std::move(m_spill); }
+    // Whether its rows reach the store as pages (a spilled run, a load) rather than in its commit's bundle.
+    bool writes_pages() const { return m_spilled || !m_loads.empty(); }
+    // Inside its commit's answer: the log position its bundle ends at (0 under a Raft group).
+    uint64_t commit_lsn() const { return m_commit_lsn; }
     // What its commit writes into the log for the replication slots (db::commit::feed, logical_log::encode).
     void set_feed(std::string f) { m_feed = std::move(f); }
     // Past this many bytes a transaction keeps none, and the feed's readers copy the tables again after its commit.
@@ -582,6 +617,11 @@ private:
     bool m_wrote{false};
     std::vector<captured> m_captured;
     uint64_t m_captured_bytes{0};
+    std::unique_ptr<capture_spill> m_spill;
+    uint64_t m_commit_lsn{0};
+    // The captured changes cut back to the first `n` (a savepoint's or a failed statement's undo).
+    void cut_captured(size_t n);
+    size_t captured_count() const { return m_captured.size() + (m_spill ? m_spill->count : 0); }
     std::string m_feed;
 };
 

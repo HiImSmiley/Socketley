@@ -2,6 +2,11 @@
 
 #include <algorithm>
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include "../../shared/util/byte_codec.h"
+
 namespace socketley::sql::db
 {
 
@@ -488,17 +493,140 @@ txn::txn(txn_manager& m, uint64_t id, uint64_t session, const txn_options& o)
     m_layers.emplace_back();
 }
 
-void txn::capture(tree_id t, char op, std::string_view before, std::string_view after,
+void txn::capture(tree_id t, char op, std::string_view key, std::string_view before, std::string_view after,
                   std::vector<std::pair<uint32_t, uint8_t>> passes)
 {
-    m_captured_bytes += before.size() + after.size() + sizeof(captured);
-    if (m_captured_bytes > capture_bound)
+    m_captured_bytes += key.size() + before.size() + after.size() + sizeof(captured);
+    m_captured.push_back(captured{t, op, std::string(key), std::string(before), std::string(after), std::move(passes)});
+    if (m_captured_bytes <= capture_bound)
+        return;
+    // Past the bound the changes so far go to a file of their own, as Postgres' reorder buffer spills to disk.
+    if (!m_mgr.m_spill_dir.empty())
     {
-        m_capture_lost = true;
-        m_captured = {};
+        if (!m_spill)
+        {
+            m_spill = std::make_unique<capture_spill>();
+            m_spill->path = m_mgr.m_spill_dir + "/xact-" + std::to_string(m_id) + "-" + std::to_string(++m_mgr.m_spill_seq) +
+                            ".spill";
+            m_spill->fd = ::open(m_spill->path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        }
+        std::string out;
+        out.reserve(m_captured_bytes);
+        for (const captured& c : m_captured)
+        {
+            put_captured(c, out);
+            if (std::find(m_spill->trees.begin(), m_spill->trees.end(), c.tree) == m_spill->trees.end())
+                m_spill->trees.push_back(c.tree);
+        }
+        bool ok = m_spill->fd >= 0;
+        for (size_t at = 0; ok && at < out.size();)
+        {
+            const ssize_t n = ::pwrite(m_spill->fd, out.data() + at, out.size() - at, static_cast<off_t>(m_spill->bytes + at));
+            ok = n > 0;
+            at += ok ? static_cast<size_t>(n) : 0;
+        }
+        if (ok)
+        {
+            m_spill->marks.emplace_back(m_spill->count, m_spill->bytes);
+            m_spill->count += m_captured.size();
+            m_spill->bytes += out.size();
+            m_captured = {};
+            m_captured_bytes = 0;
+            return;
+        }
+    }
+    m_capture_lost = true;
+    m_captured = {};
+    m_spill.reset();
+}
+
+txn::capture_spill::~capture_spill()
+{
+    if (fd >= 0)
+        ::close(fd);
+    if (!kept && !path.empty())
+        ::unlink(path.c_str());
+}
+
+void txn::put_captured(const captured& c, std::string& out)
+{
+    socketley::bytes::append_uvarint(out, c.tree);
+    out += c.op;
+    for (const std::string* v : {&c.key, &c.before, &c.after})
+    {
+        socketley::bytes::append_uvarint(out, v->size());
+        out += *v;
+    }
+    socketley::bytes::append_uvarint(out, c.passes.size());
+    for (const auto& [pub, bits] : c.passes)
+    {
+        socketley::bytes::append_uvarint(out, pub);
+        out += static_cast<char>(bits);
+    }
+}
+
+bool txn::get_captured(std::string_view in, size_t& at, captured& c)
+{
+    const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(in.data(), in.size(), at, v); };
+    uint64_t t = 0;
+    if (!num(t) || t > UINT32_MAX || at >= in.size())
+        return false;
+    c.tree = static_cast<tree_id>(t);
+    c.op = in[at++];
+    for (std::string* v : {&c.key, &c.before, &c.after})
+    {
+        uint64_t n = 0;
+        if (!num(n) || n > in.size() - at)
+            return false;
+        v->assign(in.substr(at, n));
+        at += n;
+    }
+    uint64_t np = 0;
+    if (!num(np) || np > in.size() - at)
+        return false;
+    c.passes.clear();
+    for (uint64_t i = 0; i < np; ++i)
+    {
+        uint64_t pub = 0;
+        if (!num(pub) || pub > UINT32_MAX || at >= in.size())
+            return false;
+        c.passes.emplace_back(static_cast<uint32_t>(pub), static_cast<uint8_t>(in[at++]));
+    }
+    return true;
+}
+
+void txn::cut_captured(size_t n)
+{
+    const size_t spilled = m_spill ? m_spill->count : 0;
+    if (n >= spilled)
+    {
+        m_captured.resize(std::min(m_captured.size(), n - spilled));
         return;
     }
-    m_captured.push_back(captured{t, op, std::string(before), std::string(after), std::move(passes)});
+    // Back into the file: cut it where change `n` begins, found from the write that holds it.
+    m_captured = {};
+    m_captured_bytes = 0;
+    if (n == 0)
+    {
+        m_spill.reset();
+        return;
+    }
+    auto mark = std::prev(std::upper_bound(m_spill->marks.begin(), m_spill->marks.end(), std::pair<uint64_t, uint64_t>{n, UINT64_MAX}));
+    std::string data(static_cast<size_t>(m_spill->bytes - mark->second), '\0');
+    bool ok = ::pread(m_spill->fd, data.data(), data.size(), static_cast<off_t>(mark->second)) == static_cast<ssize_t>(data.size());
+    size_t at = 0;
+    captured c;
+    for (uint64_t i = mark->first; ok && i < n; ++i)
+        ok = get_captured(data, at, c);
+    if (!ok || ::ftruncate(m_spill->fd, static_cast<off_t>(mark->second + at)) != 0)
+    {
+        m_capture_lost = true;
+        m_spill.reset();
+        return;
+    }
+    m_spill->marks.erase(std::next(mark), m_spill->marks.end());
+    m_spill->count = n;
+    m_spill->bytes = mark->second + at;
 }
 
 txn::~txn()
@@ -527,7 +655,7 @@ void txn::abort_level()
     drop_loads(depth());
     layer& top = m_layers.back();
     set_bytes(m_bytes - top.bytes);
-    m_captured.resize(std::min(m_captured.size(), top.captured_from));
+    cut_captured(top.captured_from);
     top.rows.clear();
     top.spilled.clear();
     top.created.clear();
@@ -1484,7 +1612,7 @@ db_error txn::savepoint(std::string name)
 {
     if (db_error e = usable())
         return e;
-    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0, {}, m_captured.size(), {}});
+    m_layers.push_back(layer{std::move(name), {}, {}, {}, 0, {}, captured_count(), {}});
     return {};
 }
 
@@ -1559,7 +1687,7 @@ db_error txn::rollback_to(std::string_view name)
     statement_view(false);
     drop_loads(static_cast<uint32_t>(i));
     m_layers.resize(i + 1);
-    m_captured.resize(std::min(m_captured.size(), m_layers[i].captured_from));
+    cut_captured(m_layers[i].captured_from);
     m_layers[i].rows.clear();
     m_layers[i].spilled.clear();
     m_layers[i].created.clear();
@@ -1931,7 +2059,10 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             for (const auto& l : kept)
                 l->keep();
         if (auto p = self.lock())
+        {
             p->m_state = ok ? state::committed : state::rolled_back;
+            p->m_commit_lsn = ok ? mgr.m_store.answer_lsn() : 0;
+        }
         mgr.m_spill_held.erase(session);
         if (!*early)
             locks.release_transaction(session);
@@ -1989,6 +2120,8 @@ void txn::rollback()
     m_spilled = false;
     m_mgr.m_spilling.erase(this);
     m_captured = {};
+    m_captured_bytes = 0;
+    m_spill.reset();
     set_bytes(0);
     drop_snapshot();
     m_state = state::rolled_back;
@@ -2012,6 +2145,8 @@ void txn::end_snapshot()
     m_spilled = false;
     m_mgr.m_spilling.erase(this);
     m_captured = {};
+    m_captured_bytes = 0;
+    m_spill.reset();
     set_bytes(0);
     m_mgr.m_locks.release_transaction(m_session);
 }

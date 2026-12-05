@@ -4451,6 +4451,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
         ck.name = c->name;
         t.checks.push_back(std::move(ck));
     }
+    t.full_identity = r.replica_identity == 'f';
     // A filter that no longer binds (its table changed since) filters nothing, as one Postgres could not have kept.
     if (cat && !r.temporary)
         for (const publication_desc& p : cat->publications())

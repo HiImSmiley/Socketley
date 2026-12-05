@@ -294,6 +294,35 @@ void logical_writer::tuple(std::span<const tuple_value> row)
     }
 }
 
+void logical_writer::head(char letter)
+{
+    out += letter;
+    if (stream_xid)
+        socketley::bytes::append_be32(out, stream_xid);
+}
+
+void logical_writer::stream_start(uint32_t xid, bool first)
+{
+    out += 'S';
+    socketley::bytes::append_be32(out, xid);
+    out += static_cast<char>(first ? 1 : 0);
+}
+
+void logical_writer::stream_stop()
+{
+    out += 'E';
+}
+
+void logical_writer::stream_commit(uint32_t xid, uint64_t lsn, uint64_t end_lsn, int64_t ts)
+{
+    out += 'c';
+    socketley::bytes::append_be32(out, xid);
+    out += '\0';
+    socketley::bytes::append_be64(out, lsn);
+    socketley::bytes::append_be64(out, end_lsn);
+    socketley::bytes::append_be64(out, static_cast<uint64_t>(ts));
+}
+
 void logical_writer::begin(uint64_t final_lsn, int64_t ts, uint32_t xid)
 {
     out += 'B';
@@ -313,7 +342,7 @@ void logical_writer::commit(uint64_t lsn, uint64_t end_lsn, int64_t ts)
 
 void logical_writer::relation(const relation_info& r)
 {
-    out += 'R';
+    head('R');
     socketley::bytes::append_be32(out, r.id);
     out += r.schema;
     out += '\0';
@@ -333,7 +362,7 @@ void logical_writer::relation(const relation_info& r)
 
 void logical_writer::type(uint32_t oid, std::string_view schema, std::string_view name)
 {
-    out += 'Y';
+    head('Y');
     socketley::bytes::append_be32(out, oid);
     out += schema;
     out += '\0';
@@ -343,7 +372,7 @@ void logical_writer::type(uint32_t oid, std::string_view schema, std::string_vie
 
 void logical_writer::insert(uint32_t rel, std::span<const tuple_value> row)
 {
-    out += 'I';
+    head('I');
     socketley::bytes::append_be32(out, rel);
     out += 'N';
     tuple(row);
@@ -352,7 +381,7 @@ void logical_writer::insert(uint32_t rel, std::span<const tuple_value> row)
 void logical_writer::update(uint32_t rel, char old_kind, std::span<const tuple_value> old_row,
                             std::span<const tuple_value> row)
 {
-    out += 'U';
+    head('U');
     socketley::bytes::append_be32(out, rel);
     if (old_kind)
     {
@@ -365,7 +394,7 @@ void logical_writer::update(uint32_t rel, char old_kind, std::span<const tuple_v
 
 void logical_writer::remove(uint32_t rel, char old_kind, std::span<const tuple_value> old_row)
 {
-    out += 'D';
+    head('D');
     socketley::bytes::append_be32(out, rel);
     out += old_kind ? old_kind : 'K';
     tuple(old_row);
@@ -373,7 +402,7 @@ void logical_writer::remove(uint32_t rel, char old_kind, std::span<const tuple_v
 
 void logical_writer::truncate(std::span<const uint32_t> rels, bool cascade, bool restart_identity)
 {
-    out += 'T';
+    head('T');
     socketley::bytes::append_be32(out, static_cast<uint32_t>(rels.size()));
     out += static_cast<char>((cascade ? 1 : 0) | (restart_identity ? 2 : 0));
     for (const uint32_t r : rels)
@@ -382,7 +411,7 @@ void logical_writer::truncate(std::span<const uint32_t> rels, bool cascade, bool
 
 void logical_writer::message(bool transactional, uint64_t lsn, std::string_view prefix, std::string_view content)
 {
-    out += 'M';
+    head('M');
     out += static_cast<char>(transactional ? 1 : 0);
     socketley::bytes::append_be64(out, lsn);
     out += prefix;

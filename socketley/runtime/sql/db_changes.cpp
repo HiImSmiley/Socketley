@@ -210,6 +210,7 @@ void change_feed::enable(std::string_view db)
     m_db = std::string(db);
     m_utc.name = "UTC";
     m_e.txns().set_capture(true);
+    m_e.txns().set_keep_before(true);
     // A transaction begun before now keeps no changes; its commit is a gap (committed() with whole false).
     m_head = m_from = m_e.store().latest().at().commit_ts;
 }

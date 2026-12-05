@@ -35,6 +35,11 @@ public:
     static bool replay(const std::string& dir, uint64_t from,
                        const std::function<void(uint64_t lsn, std::string_view bundle)>& apply, uint64_t& end,
                        std::string& why);
+    // One segment's records after `from`, as replay reads them; `end` the LSN after its last whole one.  False with
+    // `why` when the file does not read or is not that segment.
+    static bool read_segment(const std::string& dir, uint64_t start, uint64_t from,
+                             const std::function<void(uint64_t lsn, std::string_view bundle)>& apply, uint64_t& end,
+                             std::string& why);
     // The log in `dir` cut before its first record whose bundle `keep` refuses: that segment truncated there, every
     // later one unlinked (a restore to a point in time).  False with `why` for a segment that does not read.
     static bool cut_at(const std::string& dir, const std::function<bool(std::string_view bundle)>& keep, std::string& why);

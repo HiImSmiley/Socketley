@@ -86,11 +86,16 @@ private:
     std::unordered_map<uint32_t, relation_info> m_rels;
 };
 
-// The walsender's side: pgoutput messages appended to `out` as Postgres' pgoutput writes them.  No transaction is
-// streamed (each is sent at its commit), so no message but Begin carries an xid; the decoder above reads them back.
+// The walsender's side: pgoutput messages appended to `out` as Postgres' pgoutput writes them; with `stream_xid` the
+// row and catalog messages of a streamed transaction's block carry that xid.  The decoder above reads them back.
 struct logical_writer
 {
+    explicit logical_writer(std::string& o, uint32_t xid = 0) : out(o), stream_xid(xid) {}
     std::string& out;
+    uint32_t stream_xid{0};
+    void stream_start(uint32_t xid, bool first);
+    void stream_stop();
+    void stream_commit(uint32_t xid, uint64_t lsn, uint64_t end_lsn, int64_t ts);
     void begin(uint64_t final_lsn, int64_t ts, uint32_t xid);
     void commit(uint64_t lsn, uint64_t end_lsn, int64_t ts);
     void relation(const relation_info& r);
@@ -103,6 +108,7 @@ struct logical_writer
     void message(bool transactional, uint64_t lsn, std::string_view prefix, std::string_view content);
 
 private:
+    void head(char letter);
     void tuple(std::span<const tuple_value> row);
 };
 

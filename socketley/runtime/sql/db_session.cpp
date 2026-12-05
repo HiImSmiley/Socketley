@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <malloc.h>
 #include <set>
+#include <unistd.h>
 
 #include "db_bind_internal.h"
 #include "db_plpgsql.h"
@@ -16,6 +17,7 @@
 #include "db_ruleutils.h"
 #include "db_stats.h"
 #include "db_trigger.h"
+#include "../../shared/loop/file_io.h"
 #include "../../shared/sql/pg_format.h"
 #include "../../shared/sql/pg_repl.h"
 #include "../../shared/util/byte_codec.h"
@@ -1864,22 +1866,23 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
     std::shared_ptr<const catalog_view> feed_view;
     if (m_engine.changes().on() || m_engine.logical().wants() || t->captured_whole())
         feed_view = catalog_for_statement();
-    // The slots' text of its changes made now, against that catalog: its commit writes it into the log.
+    // What the slots read of its changes, named against that catalog: its commit writes it into the log beside the rows.
     std::shared_ptr<logical_log::encoded> enc;
     if (m_engine.logical().wants())
     {
         enc = std::make_shared<logical_log::encoded>();
-        m_engine.logical().encode(t->captured_whole(), t->captured_changes(), feed_view, *enc);
-        t->set_feed(enc->feed);
+        m_engine.logical().encode(*t, feed_view, catalog || t->writes_pages(), *enc);
+        t->set_feed(std::move(enc->feed));
     }
     // The store that answers the commit is the engine's, so the engine outlives the answer; the session may not.
     db_engine* eng = &m_engine;
-    t->commit([this, t, catalog, seqs, alive, written, feed_view, enc, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
+    auto answer = [this, t, catalog, seqs, alive, written, feed_view, enc, eng, done = std::move(done)](db_error e, uint64_t ts) mutable {
         // The feed hears every commit in commit order, its session gone or not.
         if (e.sqlstate.empty() && !t->rolled_back() && ts)
         {
             auto cs = t->take_captured();
-            eng->logical().committed(ts, t->id(), enc.get());
+            const bool feed = eng->changes().on();
+            eng->logical().committed(t->commit_lsn(), t->id(), enc.get(), cs, !feed);
             eng->changes().committed(ts, t->id(), t->captured_whole(), std::move(cs), feed_view);
         }
         if (alive.expired())
@@ -1916,7 +1919,22 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
             m_engine.catalog_changed([e, rolled, done = std::move(done)]() mutable { done(e, rolled); });
         else
             done(e, rolled);
-    });
+    };
+    // A spilled transaction's file is on the disk before the commit that names it.
+    if (enc && enc->file && enc->file->fd >= 0)
+    {
+        auto go = [t, answer = std::move(answer)](bool ok) mutable {
+            if (ok)
+                return t->commit(std::move(answer));
+            t->rollback();
+            answer(db_error{"53100", "could not write the changes the replication slots keep of this transaction"}, 0);
+        };
+        const int fd = enc->file->fd;
+        if (socketley::file_io* io = m_engine.io(); io && io->fsync(fd, true, [go](int64_t res) mutable { go(res >= 0); }))
+            return;
+        return go(::fdatasync(fd) == 0);
+    }
+    t->commit(std::move(answer));
 }
 
 namespace
@@ -2089,8 +2107,8 @@ system_context db_session::system() const
         const logical_log& log = m_engine.logical();
         for (const auto& [n, s] : log.slots())
         {
-            // Lost past the ring's bound: Postgres' wal_status "lost" with its reason.
-            const bool lost = s.confirmed < log.from();
+            // The log no longer reaching back to it: Postgres' wal_status "lost" with its reason.
+            const bool lost = log.lost(s);
             out.push_back({t(n), t(s.plugin), t("logical"), d ? t(std::to_string(d->id)) : std::nullopt, t(m_database),
                            b(s.temporary), b(s.active_pid != 0),
                            s.active_pid ? t(std::to_string(s.active_pid)) : std::nullopt, std::nullopt, std::nullopt,
@@ -4281,7 +4299,7 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
             m_txn->changed();
         if (m_txn->captures())
             for (const tree_id t : eff->truncated)
-                m_txn->capture(t, 't', {}, {});
+                m_txn->capture(t, 't', {}, {}, {});
         // The rows a DDL step writes itself (a rewrite, a fill, a view's query) are none a reader of the feed asked for.
         m_txn->hold_capture(true);
         // The indexes to fill and the constraints to check, one after the other, over the rows the table has.

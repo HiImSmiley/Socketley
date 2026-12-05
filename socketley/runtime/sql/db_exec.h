@@ -589,6 +589,7 @@ struct target_table
     // The row filters of the publications that name the table (CREATE PUBLICATION ... WHERE): each publication's
     // OID and its condition over a row, run on a change's rows for the replication slots.
     std::vector<std::pair<oid, program>> row_filters;
+    bool full_identity{false};                        // REPLICA IDENTITY FULL: a slot sends every update's old row
     std::vector<bool> not_null;
     std::vector<bool> dropped;                        // a dropped column, left out of a failing row's text
     std::vector<std::string> names;                   // the columns', for the messages

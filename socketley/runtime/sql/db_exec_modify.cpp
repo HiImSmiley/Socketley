@@ -1286,8 +1286,11 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 bits |= 2;
             passes.emplace_back(pub, bits);
         }
-        e.t->capture(t.tree, !old ? 'c' : !nw ? 'd' : 'u', old ? encode_table_row(t, *old) : std::string(), nrow,
-                     std::move(passes));
+        // The old row only where a reader needs it: a delete, a key that changed, FULL identity, a filter, the feed's.
+        const bool keep_old = old && (!nw || old->key != nw->key || t.full_identity || !t.row_filters.empty() ||
+                                      e.t->keeps_before());
+        e.t->capture(t.tree, !old ? 'c' : !nw ? 'd' : 'u', nw ? nw->key : old->key,
+                     keep_old ? encode_table_row(t, *old) : std::string(), nrow, std::move(passes));
     }
     // The index entries that come and go with it.
     for (size_t x = 0; x < t.indexes.size(); ++x)

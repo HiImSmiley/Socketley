@@ -212,6 +212,29 @@ bool wal::replay(const std::string& dir, uint64_t from,
     return true;
 }
 
+bool wal::read_segment(const std::string& dir, uint64_t start, uint64_t from,
+                       const std::function<void(uint64_t, std::string_view)>& apply, uint64_t& end, std::string& why)
+{
+    const std::string path = dir + "/" + segment_name(start);
+    std::string data;
+    end = start;
+    if (!read_file(path, data))
+        return why = path + " could not be read: " + std::strerror(errno), false;
+    if (data.size() < header || std::memcmp(data.data(), magic, sizeof magic) != 0 ||
+        socketley::bytes::load64(data.data() + 8) != start)
+        return why = path + " is not a segment of this log", false;
+    persist::walk_frames(std::string_view(data), header, persist::frame_crc::crc32c, persist::frame_limits{8, UINT32_MAX},
+                         [&](std::string_view payload, size_t) {
+                             if (socketley::bytes::load64(payload.data()) != end)
+                                 return false;
+                             end += record_over + payload.size() - 8;
+                             if (end > from)
+                                 apply(end, payload.substr(8));
+                             return true;
+                         });
+    return true;
+}
+
 bool wal::cut_at(const std::string& dir, const std::function<bool(std::string_view)>& keep, std::string& why)
 {
     const std::vector<uint64_t> segs = segments(dir);

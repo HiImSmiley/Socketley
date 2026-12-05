@@ -5,11 +5,15 @@
 #include <chrono>
 #include <fstream>
 #include <sstream>
+#include <unordered_set>
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "db_engine.h"
+#include "db_wal.h"
 #include "../../shared/persist/replaced_file.h"
 #include "../../shared/sql/pg_logical.h"
 #include "../../shared/sql/pg_repl.h"
@@ -34,6 +38,45 @@ bool slot_name_ok(std::string_view n)
            std::all_of(n.begin(), n.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
 
+// A feed's format: 0 a transaction whose changes were lost, 2 this one (1 rendered text, no longer read).
+constexpr char feed_lost = '\0', feed_v2 = '\2';
+// How a feed names a change's new row: none, the bundle's row of its key, or the row itself after it.
+constexpr uint64_t row_none = 0, row_ref = 1;
+
+void put_str(std::string& out, std::string_view v)
+{
+    socketley::bytes::append_uvarint(out, v.size());
+    out += v;
+}
+
+// Whether two shapes' rows read the same values for the columns they lack.
+bool same_missing(const logical_rel& a, const logical_rel& b)
+{
+    if (!a.missing || !b.missing)
+        return !a.missing && !b.missing;
+    if (a.missing->has != b.missing->has)
+        return false;
+    std::string x, y;
+    for (size_t i = 0; i < a.missing->has.size() && i < a.types.size(); ++i)
+        if (a.missing->has[i])
+        {
+            x.clear();
+            y.clear();
+            to_text(a.types[i], a.missing->v[i], x, nullptr);
+            to_text(b.types[i], b.missing->v[i], y, nullptr);
+            if (x != y)
+                return false;
+        }
+    return true;
+}
+
+// A pgoutput xid: the transaction's number, never 0 (a stream's messages carry it only when set).
+uint32_t xid32(uint64_t xid)
+{
+    const auto x = static_cast<uint32_t>(xid);
+    return x ? x : 1;
+}
+
 }   // namespace
 
 // ── slots ───────────────────────────────────────────────────────────────────
@@ -44,70 +87,58 @@ logical_log::~logical_log()
         ::close(m_shapes_fd);
 }
 
-uint64_t logical_log::floor_of(const std::string& dir)
+uint64_t logical_log::restart_of(const std::string& dir)
 {
     std::ifstream f(dir + "/slots");
-    std::string word;
-    uint64_t lsn = 0;
-    while (f >> word)
-        if (word == "#floor" && (f >> lsn))
-            return lsn;
-    return 0;
+    std::string name, plugin;
+    uint64_t confirmed = 0, restart = 0, keep = UINT64_MAX;
+    int tp = 0, fo = 0;
+    while (f >> name >> plugin >> confirmed >> restart >> tp >> fo)
+        keep = std::min(keep, restart);
+    return keep;
 }
 
-void logical_log::open(std::string dir, std::vector<disk_store::fed_commit> feeds, bool whole)
+void logical_log::open(std::string dir)
 {
     m_dir = std::move(dir);
+    m_head = m_from = m_e.store().latest().at().lsn;
     std::ifstream f(m_dir + "/slots");
     std::string line;
-    // One line a slot: name plugin confirmed restart two_phase failover; and "#floor <lsn>".
+    // One line a slot: name plugin confirmed restart two_phase failover.
     while (std::getline(f, line))
     {
         std::istringstream in(line);
-        if (line.starts_with("#floor "))
-        {
-            std::string w;
-            in >> w >> m_floor;
-            continue;
-        }
         replication_slot s;
         int tp = 0, fo = 0;
-        if (!(in >> s.name >> s.plugin >> s.confirmed >> s.restart >> tp >> fo) || !slot_name_ok(s.name))
+        if (line.starts_with("#") || !(in >> s.name >> s.plugin >> s.confirmed >> s.restart >> tp >> fo) ||
+            !slot_name_ok(s.name))
             continue;
         s.two_phase = tp != 0;
         s.failover = fo != 0;
         m_slots[s.name] = s;
     }
+    // A spill file of a transaction that may have committed: kept until every slot is past the log's end now.
+    if (DIR* d = ::opendir((m_dir + "/logical").c_str()))
+    {
+        while (const dirent* e = ::readdir(d))
+            if (std::string_view(e->d_name).ends_with(".spill"))
+            {
+                const std::string path = m_dir + "/logical/" + e->d_name;
+                if (m_slots.empty())
+                    ::unlink(path.c_str());
+                else
+                    m_spills.emplace(m_e.store().wal_end(), path);
+            }
+        ::closedir(d);
+    }
     if (m_slots.empty())
     {
         ::unlink((m_dir + "/slot_shapes").c_str());
-        m_floor = 0;
         return;
     }
     capture(true);
     load_shapes();
-    uint64_t keep = UINT64_MAX;
-    for (const auto& [n, s] : m_slots)
-        keep = std::min(keep, s.confirmed);
-    m_head = std::max(keep, m_e.store().latest().at().commit_ts);
-    m_from = keep;
-    // A log cut short of the floor: what it lost cannot be told apart from what it kept, so no slot behind is served.
-    if (!whole)
-        m_from = m_head;
-    else
-        for (const disk_store::fed_commit& c : feeds)
-        {
-            if (c.ts <= keep)
-                continue;
-            if (!replay(c.ts, c.txid, static_cast<int64_t>(c.wall_us), c.feed))
-            {
-                m_ring.clear();
-                m_bytes = 0;
-                m_from = c.ts;
-            }
-            m_head = std::max(m_head, c.ts);
-        }
-    trim();
+    tick();
 }
 
 replication_slot* logical_log::slot(std::string_view name)
@@ -116,17 +147,36 @@ replication_slot* logical_log::slot(std::string_view name)
     return it == m_slots.end() ? nullptr : &it->second;
 }
 
+bool logical_log::lost(const replication_slot& s) const
+{
+    const std::vector<uint64_t> segs = wal::segments(m_e.store().wal_dir());
+    return !segs.empty() && segs.front() > s.restart;
+}
+
+uint64_t logical_log::wal_end() const
+{
+    return std::max(m_head, m_e.store().wal_end());
+}
+
 void logical_log::capture(bool on)
 {
-    // The change feed of /_changes keeps capture on for itself.
+    if (on && !m_dir.empty())
+    {
+        ::mkdir((m_dir + "/logical").c_str(), 0700);
+        m_e.txns().set_spill_dir(m_dir + "/logical");
+    }
+    else if (!on)
+        m_e.txns().set_spill_dir({});
+    // The change feed of /_changes keeps capture on for itself, and every update's old row.
     m_e.txns().set_capture(on || m_e.changes().on());
+    m_e.txns().set_keep_before(m_e.changes().on());
 }
 
 void logical_log::save()
 {
     if (m_dir.empty())
         return;
-    std::string out = m_floor ? "#floor " + std::to_string(m_floor) + "\n" : std::string();
+    std::string out;
     for (const auto& [n, s] : m_slots)
         if (!s.temporary)
             out += n + " " + s.plugin + " " + std::to_string(s.confirmed) + " " + std::to_string(s.restart) + " " +
@@ -140,6 +190,8 @@ void logical_log::save()
 
 void logical_log::create(replication_slot s, std::function<void(db_error, uint64_t)> done)
 {
+    if (m_dir.empty())
+        return done(db_error{"0A000", "logical replication slots are served by a database of one node only"}, 0);
     if (!slot_name_ok(s.name))
         return done(db_error{"42602", "replication slot name \"" + s.name +
                                           "\" contains invalid character"}, 0);
@@ -173,11 +225,11 @@ db_error logical_log::drop(std::string_view name)
         capture(false);
         m_ring.clear();
         m_bytes = 0;
+        m_from = m_head;
         // Nothing names a shape or needs the log any more.
-        m_floor = 0;
-        m_ckpts.clear();
         save();
         m_e.store().keep_for_slots(UINT64_MAX);
+        drop_spills(UINT64_MAX);
         if (m_shapes_fd >= 0)
         {
             ::close(m_shapes_fd);
@@ -187,6 +239,7 @@ db_error logical_log::drop(std::string_view name)
         m_saved.clear();
         m_saved_of.clear();
         m_shapes.clear();
+        m_shapes_broken = false;
     }
     trim();
     return {};
@@ -219,11 +272,12 @@ void logical_log::confirm(std::string_view name, uint64_t lsn)
 
 // ── the changes ─────────────────────────────────────────────────────────────
 
-logical_log::shape* logical_log::shape_of(const relation_desc& r, const std::shared_ptr<const catalog_view>& view)
+std::shared_ptr<const logical_rel> logical_log::shape_of(const relation_desc& r,
+                                                         const std::shared_ptr<const catalog_view>& view)
 {
-    shape& s = m_shapes[r.id];
+    shape_cache& s = m_shapes[r.id];
     if (s.seen == &r && s.held == view)
-        return &s;
+        return s.rel;
     auto rel = std::make_shared<logical_rel>();
     rel->id = r.id;
     const schema_desc* sc = view->schema(r.schema);
@@ -235,232 +289,321 @@ logical_log::shape* logical_log::shape_of(const relation_desc& r, const std::sha
         for (const int16_t a : pk->columns)
             if (a > 0 && static_cast<size_t>(a) <= r.columns.size())
                 key[static_cast<size_t>(a - 1)] = true;
-    s.types.clear();
-    s.all.clear();
-    s.column_of.clear();
     for (size_t i = 0; i < r.columns.size(); ++i)
     {
         const column_desc& c = r.columns[i];
-        s.types.push_back(c.type);
-        s.all.push_back(static_cast<uint16_t>(i));
+        rel->types.push_back(c.type);
+        rel->all.push_back(static_cast<uint16_t>(i));
         if (c.dropped)
         {
-            s.column_of.push_back(-1);
+            rel->column_of.push_back(-1);
             continue;
         }
-        s.column_of.push_back(static_cast<int>(rel->columns.size()));
+        rel->column_of.push_back(static_cast<int>(rel->columns.size()));
         // The identity index's columns are the key; FULL makes every column one, as Postgres' Relation message does.
         rel->columns.push_back({c.name, c.type.oid, c.type.typmod, key[i] || r.replica_identity == 'f'});
     }
-    const bool same = s.rel && s.rel->schema == rel->schema && s.rel->table == rel->table &&
-                      s.rel->replica_identity == rel->replica_identity && s.rel->columns.size() == rel->columns.size() &&
-                      std::equal(rel->columns.begin(), rel->columns.end(), s.rel->columns.begin(), [](const auto& a, const auto& b) {
-                          return a.name == b.name && a.type_oid == b.type_oid && a.typmod == b.typmod && a.key == b.key;
-                      });
-    if (!same)
+    rel->missing = missing_values_of(r);
+    // The same shape as the file's newest of the relation keeps its number; a changed one is written first.
+    const auto equal = [&](const logical_rel& a) {
+        return a.schema == rel->schema && a.table == rel->table && a.replica_identity == rel->replica_identity &&
+               a.types == rel->types && a.column_of == rel->column_of && a.columns.size() == rel->columns.size() &&
+               std::equal(a.columns.begin(), a.columns.end(), rel->columns.begin(), [](const auto& x, const auto& y) {
+                   return x.name == y.name && x.type_oid == y.type_oid && x.typmod == y.typmod && x.key == y.key;
+               }) &&
+               same_missing(a, *rel);
+    };
+    const auto saved = m_saved_of.find(r.id);
+    if (saved != m_saved_of.end() && equal(*saved->second))
+        s.rel = saved->second;
+    else
     {
-        const auto saved = m_saved_of.find(r.id);
-        const auto equal = [](const logical_rel& a, const logical_rel& b) {
-            return a.schema == b.schema && a.table == b.table && a.replica_identity == b.replica_identity &&
-                   a.columns.size() == b.columns.size() &&
-                   std::equal(a.columns.begin(), a.columns.end(), b.columns.begin(), [](const auto& x, const auto& y) {
-                       return x.name == y.name && x.type_oid == y.type_oid && x.typmod == y.typmod && x.key == y.key;
-                   });
-        };
-        if (saved != m_saved_of.end() && equal(*saved->second, *rel))
-            s.rel = saved->second;
-        else
-        {
-            rel->version = ++m_versions;
-            save_shape(*rel);
-            s.rel = std::move(rel);
-        }
+        rel->version = ++m_versions;
+        save_shape(*rel);
+        s.rel = std::move(rel);
     }
-    s.missing = missing_values_of(r);
     s.seen = &r;
     s.held = view;
-    return &s;
+    return s.rel;
 }
 
-bool logical_log::values_of(const shape& s, std::string_view row, std::vector<std::pair<uint32_t, uint32_t>>& side,
-                            std::string& blob)
-{
-    m_arena.clear();
-    std::vector<datum> vals(s.types.size());
-    const auto nb = std::make_unique<bool[]>(s.types.size() + 1);
-    std::span<bool> nulls(nb.get(), s.types.size());
-    if (!decode_row(s.types, row, s.all, m_arena, vals, nulls, s.missing.get()))
-        return false;
-    side.assign(s.rel->columns.size(), {0, logical_change::null_len});
-    for (size_t i = 0; i < s.types.size(); ++i)
-    {
-        const int at = s.column_of[i];
-        if (at < 0 || nulls[i])
-            continue;
-        const size_t from = blob.size();
-        to_text(s.types[i], vals[i], blob, &m_utc);
-        side[static_cast<size_t>(at)] = {static_cast<uint32_t>(from), static_cast<uint32_t>(blob.size() - from)};
-    }
-    return true;
-}
-
-void logical_log::encode(bool whole, const std::vector<txn::captured>& cs,
-                         const std::shared_ptr<const catalog_view>& view, encoded& out)
+void logical_log::encode(txn& t, const std::shared_ptr<const catalog_view>& view, bool inline_rows, encoded& out)
 {
     out = {};
-    // A transaction that kept no changes whole (past txn::capture_bound) is a place no stream can cross; its feed of
-    // one zero byte says so to a restart.
-    if (!whole || !view)
+    // A transaction whose changes were not all kept is a place no stream can cross; its feed of one zero byte says so.
+    if (!t.captured_kept() || !view || m_shapes_broken)
     {
         out.whole = false;
-        out.feed.assign(1, '\0');
+        out.feed.assign(1, feed_lost);
         return;
     }
-    out.feed.assign(1, '\1');
-    std::string body;
-    uint64_t n = 0;
-    const auto side = [&](const logical_change& f, const std::vector<std::pair<uint32_t, uint32_t>>& v) {
-        socketley::bytes::append_uvarint(body, v.empty() ? 0 : v.size() + 1);
-        for (const auto& [at, len] : v)
-        {
-            socketley::bytes::append_uvarint(body, len == logical_change::null_len ? 0 : uint64_t{len} + 1);
-            if (len != logical_change::null_len)
-                body.append(f.blob, at, len);
-        }
-    };
-    for (const txn::captured& c : cs)
-    {
-        const relation_desc* r = view->by_tree(c.tree);
+    out.at_us = now_us();
+    out.feed.assign(1, feed_v2);
+    socketley::bytes::append_uvarint(out.feed, static_cast<uint64_t>(out.at_us));
+    const auto table = [&](tree_id tree) -> std::shared_ptr<const logical_rel> {
+        const relation_desc* r = view->by_tree(tree);
         // Temporary tables are a session's own, as Postgres' logical decoding leaves them out.
         if (!r || r->k != relation_desc::kind::table || r->temporary)
+            return nullptr;
+        return shape_of(*r, view);
+    };
+    if (t.capture_file())
+    {
+        out.file = t.take_capture_file();
+        auto sp = std::make_shared<logical_spill>();
+        sp->path = out.file->path;
+        sp->count = out.file->count;
+        sp->bytes = out.file->bytes;
+        for (const tree_id tree : out.file->trees)
+            if (auto rel = table(tree))
+                sp->rels.emplace(tree, std::move(rel));
+        socketley::bytes::append_uvarint(out.feed, 1);
+        put_str(out.feed, sp->path.substr(sp->path.rfind('/') + 1));
+        socketley::bytes::append_uvarint(out.feed, sp->count);
+        socketley::bytes::append_uvarint(out.feed, sp->bytes);
+        socketley::bytes::append_uvarint(out.feed, sp->rels.size());
+        for (const auto& [tree, rel] : sp->rels)
+        {
+            socketley::bytes::append_uvarint(out.feed, tree);
+            socketley::bytes::append_uvarint(out.feed, rel->version);
+        }
+        out.spill = std::move(sp);
+    }
+    else
+        socketley::bytes::append_uvarint(out.feed, 0);
+    const auto& cs = t.captured_changes();
+    out.rels.resize(cs.size());
+    // A change whose key the transaction changes again carries its own new row; the last one's is the bundle's.
+    std::vector<bool> own(cs.size(), inline_rows);
+    if (!inline_rows && cs.size() > 1 && cs.size() <= 16)
+    {
+        for (size_t i = 0; i + 1 < cs.size(); ++i)
+            for (size_t j = i + 1; j < cs.size() && !own[i]; ++j)
+                own[i] = cs[j].tree == cs[i].tree && cs[j].key == cs[i].key;
+    }
+    else if (!inline_rows && cs.size() > 1)
+    {
+        std::unordered_set<std::string> seen;
+        for (size_t i = cs.size(); i-- > 0;)
+        {
+            std::string k(reinterpret_cast<const char*>(&cs[i].tree), sizeof(tree_id));
+            k += cs[i].key;
+            own[i] = !seen.insert(std::move(k)).second;
+        }
+    }
+    size_t n = 0;
+    std::string body;
+    for (size_t i = 0; i < cs.size(); ++i)
+    {
+        const txn::captured& c = cs[i];
+        out.rels[i] = table(c.tree);
+        if (!out.rels[i])
             continue;
-        shape* s = shape_of(*r, view);
-        logical_change f;
-        f.op = c.op;
-        f.rel = s->rel;
-        if (!c.before.empty() && !values_of(*s, c.before, f.before, f.blob))
-            continue;
-        if (!c.after.empty() && !values_of(*s, c.after, f.after, f.blob))
-            continue;
+        ++n;
+        socketley::bytes::append_uvarint(body, out.rels[i]->version);
+        body += c.op;
+        socketley::bytes::append_uvarint(body, c.tree);
+        put_str(body, c.key);
+        if (c.after.empty())
+            socketley::bytes::append_uvarint(body, row_none);
+        else if (!own[i])
+            socketley::bytes::append_uvarint(body, row_ref);
+        else
+        {
+            socketley::bytes::append_uvarint(body, c.after.size() + 2);
+            body += c.after;
+        }
+        socketley::bytes::append_uvarint(body, c.before.empty() ? 0 : c.before.size() + 1);
+        body += c.before;
+        socketley::bytes::append_uvarint(body, c.passes.size());
         for (const auto& [pub, bits] : c.passes)
-            f.passes.emplace_back(pub, bits);
-        socketley::bytes::append_uvarint(body, f.rel->version);
-        body += f.op;
-        side(f, f.before);
-        side(f, f.after);
-        socketley::bytes::append_uvarint(body, f.passes.size());
-        for (const auto& [pub, bits] : f.passes)
         {
             socketley::bytes::append_uvarint(body, pub);
             body += static_cast<char>(bits);
         }
-        ++n;
-        out.changes.push_back(std::move(f));
     }
     socketley::bytes::append_uvarint(out.feed, n);
     out.feed += body;
 }
 
-void logical_log::committed(uint64_t ts, uint64_t xid, encoded* e)
+void logical_log::committed(uint64_t lsn, uint64_t xid, encoded* e, std::vector<txn::captured>& cs, bool take)
 {
-    if (!ts || ts <= m_head)
+    if (!lsn || lsn <= m_head)
         return;
-    m_head = ts;
+    m_head = lsn;
     if (m_slots.empty())
     {
-        m_from = ts;
+        m_from = lsn;
         if (!m_pending.empty())
             tick();
         return;
     }
     if (!e || !e->whole)
     {
+        // A stream reaching it reads the log and stops there.
         m_ring.clear();
         m_bytes = 0;
-        m_from = ts;
+        m_from = lsn;
         tell();
         return;
     }
-    const int64_t at_us = now_us();
-    for (logical_change& f : e->changes)
+    const size_t first = m_ring.size();
+    if (e->spill)
     {
-        f.ts = ts;
+        e->file->kept = true;
+        m_spills.emplace(lsn, e->spill->path);
+        logical_change f;
+        f.lsn = lsn;
         f.xid = xid;
-        f.ts_us = at_us;
+        f.ts_us = e->at_us;
+        f.op = 'x';
+        f.spill = e->spill;
         m_bytes += f.bytes();
         m_ring.push_back(std::move(f));
     }
-    if (!e->changes.empty())
-        m_ring.back().last = true;
-    if (!m_pending.empty())
-        tick();
-    tell();
-}
-
-bool logical_log::replay(uint64_t ts, uint64_t xid, int64_t at_us, std::string_view feed)
-{
-    if (feed.empty() || feed[0] != '\1')
-        return false;
-    size_t at = 1;
-    const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(feed.data(), feed.size(), at, v); };
-    uint64_t n = 0;
-    if (!num(n))
-        return false;
-    const size_t first = m_ring.size();
-    const auto side = [&](logical_change& f, std::vector<std::pair<uint32_t, uint32_t>>& v) {
-        uint64_t count = 0;
-        if (!num(count) || count > feed.size())
-            return false;
-        v.clear();
-        for (uint64_t i = 0; i + 1 < count; ++i)
-        {
-            uint64_t len = 0;
-            if (!num(len) || (len && len - 1 > feed.size() - at))
-                return false;
-            if (!len)
-            {
-                v.emplace_back(0, logical_change::null_len);
-                continue;
-            }
-            v.emplace_back(static_cast<uint32_t>(f.blob.size()), static_cast<uint32_t>(len - 1));
-            f.blob.append(feed.substr(at, len - 1));
-            at += len - 1;
-        }
-        return true;
-    };
-    for (uint64_t i = 0; i < n; ++i)
+    for (size_t i = 0; i < cs.size() && i < e->rels.size(); ++i)
     {
-        uint64_t version = 0;
-        if (!num(version) || at >= feed.size())
-            return false;
-        const auto rel = m_saved.find(version);
-        if (rel == m_saved.end())
-            return false;
+        if (!e->rels[i])
+            continue;
+        txn::captured& c = cs[i];
         logical_change f;
-        f.ts = ts;
+        f.lsn = lsn;
         f.xid = xid;
-        f.ts_us = at_us;
-        f.op = feed[at++];
-        f.rel = rel->second;
-        if (!side(f, f.before) || !side(f, f.after) || f.before.size() > f.rel->columns.size() ||
-            f.after.size() > f.rel->columns.size())
-            return false;
-        uint64_t np = 0;
-        if (!num(np) || np > feed.size())
-            return false;
-        for (uint64_t k = 0; k < np; ++k)
-        {
-            uint64_t pub = 0;
-            if (!num(pub) || at >= feed.size())
-                return false;
-            f.passes.emplace_back(static_cast<uint32_t>(pub), static_cast<uint8_t>(feed[at++]));
-        }
+        f.ts_us = e->at_us;
+        f.op = c.op;
+        f.rel = e->rels[i];
+        f.before = take ? std::move(c.before) : c.before;
+        f.after = take ? std::move(c.after) : c.after;
+        f.passes = c.passes;
         m_bytes += f.bytes();
         m_ring.push_back(std::move(f));
     }
     if (m_ring.size() > first)
         m_ring.back().last = true;
-    return at == feed.size();
+    if (!m_pending.empty())
+        tick();
+    trim();
+    tell();
+}
+
+bool logical_log::read_feed(uint64_t lsn, const db::commit& c, std::deque<logical_change>& out, std::string& why)
+{
+    const std::string_view feed = c.feed;
+    if (feed.empty())
+        return true;
+    if (feed[0] != feed_v2)
+    {
+        why = "the changes of the transaction at " + pg::format_lsn(lsn) + " were not kept";
+        return false;
+    }
+    size_t at = 1;
+    const auto num = [&](uint64_t& v) { return socketley::bytes::load_uvarint(feed.data(), feed.size(), at, v); };
+    const auto str = [&](std::string& v) {
+        uint64_t n = 0;
+        if (!num(n) || n > feed.size() - at)
+            return false;
+        v.assign(feed.substr(at, n));
+        at += n;
+        return true;
+    };
+    const auto bad = [&] {
+        why = "the feed of the transaction at " + pg::format_lsn(lsn) + " does not read";
+        return false;
+    };
+    uint64_t at_us = 0, spilled = 0;
+    if (!num(at_us) || !num(spilled))
+        return bad();
+    const size_t first = out.size();
+    if (spilled)
+    {
+        auto sp = std::make_shared<logical_spill>();
+        uint64_t rels = 0;
+        if (!str(sp->path) || sp->path.find('/') != std::string::npos || !num(sp->count) || !num(sp->bytes) || !num(rels) ||
+            rels > feed.size())
+            return bad();
+        sp->path = m_dir + "/logical/" + sp->path;
+        for (uint64_t i = 0; i < rels; ++i)
+        {
+            uint64_t tree = 0, version = 0;
+            if (!num(tree) || !num(version))
+                return bad();
+            auto rel = shape(version);
+            if (!rel)
+                return why = "the shape " + std::to_string(version) + " a feed names is not kept", false;
+            sp->rels.emplace(static_cast<tree_id>(tree), std::move(rel));
+        }
+        logical_change f;
+        f.lsn = lsn;
+        f.xid = c.txid;
+        f.ts_us = static_cast<int64_t>(at_us);
+        f.op = 'x';
+        f.spill = std::move(sp);
+        out.push_back(std::move(f));
+    }
+    uint64_t n = 0;
+    if (!num(n) || n > feed.size())
+        return bad();
+    for (uint64_t i = 0; i < n; ++i)
+    {
+        uint64_t version = 0, tree = 0, after = 0, before = 0, np = 0;
+        logical_change f;
+        std::string key;
+        if (!num(version) || at >= feed.size())
+            return bad();
+        f.op = feed[at++];
+        if (!num(tree) || !str(key) || !num(after))
+            return bad();
+        if (after == row_ref)
+        {
+            // The bundle's changes come in order of tree and key.
+            const auto it = std::lower_bound(c.changes.begin(), c.changes.end(), std::pair<tree_id, std::string_view>{static_cast<tree_id>(tree), key},
+                                             [](const change& x, const std::pair<tree_id, std::string_view>& k) {
+                                                 return x.tree != k.first ? x.tree < k.first : std::string_view(x.key) < k.second;
+                                             });
+            if (it == c.changes.end() || it->tree != tree || it->key != key || !it->row)
+                return why = "the row a feed names is not in the bundle at " + pg::format_lsn(lsn), false;
+            f.after = *it->row;
+        }
+        else if (after != row_none)
+        {
+            if (after - 2 > feed.size() - at)
+                return bad();
+            f.after.assign(feed.substr(at, after - 2));
+            at += after - 2;
+        }
+        if (!num(before) || (before && before - 1 > feed.size() - at))
+            return bad();
+        if (before)
+        {
+            f.before.assign(feed.substr(at, before - 1));
+            at += before - 1;
+        }
+        if (!num(np) || np > feed.size())
+            return bad();
+        for (uint64_t k = 0; k < np; ++k)
+        {
+            uint64_t pub = 0;
+            if (!num(pub) || at >= feed.size())
+                return bad();
+            f.passes.emplace_back(static_cast<uint32_t>(pub), static_cast<uint8_t>(feed[at++]));
+        }
+        f.rel = shape(version);
+        if (!f.rel)
+            return why = "the shape " + std::to_string(version) + " a feed names is not kept", false;
+        f.lsn = lsn;
+        f.xid = c.txid;
+        f.ts_us = static_cast<int64_t>(at_us);
+        out.push_back(std::move(f));
+    }
+    if (out.size() > first)
+        out.back().last = true;
+    return at == feed.size() || bad();
+}
+
+std::shared_ptr<const logical_rel> logical_log::shape(uint64_t version) const
+{
+    const auto it = m_saved.find(version);
+    return it == m_saved.end() ? nullptr : it->second;
 }
 
 // ── the shapes a feed names ─────────────────────────────────────────────────
@@ -470,8 +613,9 @@ void logical_log::load_shapes()
     std::ifstream f(m_dir + "/slot_shapes", std::ios::binary);
     const std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     size_t at = 0;
-    // Each record: its length, then number, oid, replica identity, schema, table, and per column name, type, typmod
-    // (+1) and key; a torn last one ends the file.
+    // Each record: its length, then number, oid, replica identity, schema, table, per column name, type, typmod (+1)
+    // and key, then per stored column its type, typmod (+1), column (+1) and missing value (0, or its text's length +1);
+    // a torn last one ends the file.
     while (at < data.size())
     {
         uint64_t len = 0;
@@ -490,7 +634,7 @@ void logical_log::load_shapes()
             return true;
         };
         auto r = std::make_shared<logical_rel>();
-        uint64_t id = 0, ri = 0, cols = 0;
+        uint64_t id = 0, ri = 0, cols = 0, stored = 0;
         if (!num(r->version) || !num(id) || !num(ri) || !str(r->schema) || !str(r->table) || !num(cols) || cols > rec.size())
             break;
         r->id = static_cast<oid>(id);
@@ -506,8 +650,33 @@ void logical_log::load_shapes()
             c.key = key != 0;
             r->columns.push_back(std::move(c));
         }
+        ok = ok && num(stored) && stored <= rec.size();
+        std::shared_ptr<missing_values> missing;
+        for (uint64_t i = 0; i < stored && ok; ++i)
+        {
+            uint64_t type = 0, typmod = 0, col = 0, miss = 0;
+            ok = num(type) && num(typmod) && num(col) && num(miss) && col <= cols && (!miss || miss - 1 <= rec.size() - p);
+            if (!ok)
+                break;
+            const type_ref t{static_cast<type_oid>(type), static_cast<int32_t>(static_cast<int64_t>(typmod) - 1)};
+            r->types.push_back(t);
+            r->all.push_back(static_cast<uint16_t>(i));
+            r->column_of.push_back(static_cast<int>(col) - 1);
+            if (!miss)
+                continue;
+            if (!missing)
+            {
+                missing = std::make_shared<missing_values>();
+                missing->has.assign(stored, false);
+                missing->v.assign(stored, datum{});
+            }
+            db_error e;
+            missing->has[i] = from_text(t, rec.substr(p, miss - 1), missing->a, missing->v[i], e, nullptr);
+            p += miss - 1;
+        }
         if (!ok)
             break;
+        r->missing = std::move(missing);
         m_versions = std::max(m_versions, r->version);
         m_saved_of[r->id] = r;
         m_saved[r->version] = std::move(r);
@@ -519,22 +688,35 @@ void logical_log::save_shape(const logical_rel& r)
     if (m_dir.empty())
         return;
     std::string rec;
-    const auto str = [&](std::string_view v) {
-        socketley::bytes::append_uvarint(rec, v.size());
-        rec += v;
-    };
     socketley::bytes::append_uvarint(rec, r.version);
     socketley::bytes::append_uvarint(rec, r.id);
     socketley::bytes::append_uvarint(rec, static_cast<uint8_t>(r.replica_identity));
-    str(r.schema);
-    str(r.table);
+    put_str(rec, r.schema);
+    put_str(rec, r.table);
     socketley::bytes::append_uvarint(rec, r.columns.size());
     for (const auto& c : r.columns)
     {
-        str(c.name);
+        put_str(rec, c.name);
         socketley::bytes::append_uvarint(rec, c.type_oid);
         socketley::bytes::append_uvarint(rec, static_cast<uint64_t>(static_cast<int64_t>(c.typmod) + 1));
         socketley::bytes::append_uvarint(rec, c.key ? 1 : 0);
+    }
+    socketley::bytes::append_uvarint(rec, r.types.size());
+    std::string text;
+    for (size_t i = 0; i < r.types.size(); ++i)
+    {
+        socketley::bytes::append_uvarint(rec, r.types[i].oid);
+        socketley::bytes::append_uvarint(rec, static_cast<uint64_t>(static_cast<int64_t>(r.types[i].typmod) + 1));
+        socketley::bytes::append_uvarint(rec, static_cast<uint64_t>(r.column_of[i] + 1));
+        if (!r.missing || i >= r.missing->has.size() || !r.missing->has[i])
+        {
+            socketley::bytes::append_uvarint(rec, 0);
+            continue;
+        }
+        text.clear();
+        to_text(r.types[i], r.missing->v[i], text, nullptr);
+        socketley::bytes::append_uvarint(rec, text.size() + 1);
+        rec += text;
     }
     std::string out;
     socketley::bytes::append_uvarint(out, rec.size());
@@ -586,11 +768,25 @@ void logical_log::trim()
     uint64_t keep = UINT64_MAX;
     for (const auto& [n, s] : m_slots)
         keep = std::min(keep, s.confirmed);
-    while (!m_ring.empty() && (m_ring.front().ts <= keep || m_bytes > max_ring_bytes))
+    // Whole transactions go, so the ring never begins inside one.
+    while (!m_ring.empty() && (m_ring.front().lsn <= keep || m_bytes > max_ring_bytes))
     {
-        m_from = std::max(m_from, m_ring.front().ts);
-        m_bytes -= m_ring.front().bytes();
-        m_ring.pop_front();
+        const uint64_t lsn = m_ring.front().lsn;
+        while (!m_ring.empty() && m_ring.front().lsn == lsn)
+        {
+            m_bytes -= m_ring.front().bytes();
+            m_ring.pop_front();
+        }
+        m_from = std::max(m_from, lsn);
+    }
+}
+
+void logical_log::drop_spills(uint64_t confirmed)
+{
+    while (!m_spills.empty() && m_spills.begin()->first <= confirmed)
+    {
+        ::unlink(m_spills.begin()->second.c_str());
+        m_spills.erase(m_spills.begin());
     }
 }
 
@@ -601,7 +797,7 @@ void logical_log::tick()
     {
         auto ready = std::move(m_pending);
         m_pending.clear();
-        const uint64_t at = std::max(m_head, m_e.store().latest().at().commit_ts);
+        const uint64_t at = std::max(m_head, m_e.store().latest().at().lsn);
         m_head = at;
         if (m_slots.empty())
         {
@@ -614,9 +810,6 @@ void logical_log::tick()
             p.s.confirmed = p.s.restart = at;
             m_slots[p.s.name] = p.s;
         }
-        // The log is kept from the last checkpoint on: every commit after `at` is past it.
-        if (!m_floor)
-            m_floor = std::max<uint64_t>(m_e.store().checkpoint_index(), 1);
         if (std::any_of(ready.begin(), ready.end(), [](const pending& p) { return !p.s.temporary; }))
             save();
         for (pending& p : ready)
@@ -627,43 +820,26 @@ void logical_log::tick()
         if (!m_e.after(50, [this] { tick(); }))
             m_e.later([this] { tick(); });
     }
-    advance_floor();
     if (m_dirty)
         save();
     trim();
+    if (!m_slots.empty())
+    {
+        // The log stays from the oldest slot's place on, and a spill file until every slot is past its commit.
+        uint64_t restart = UINT64_MAX, confirmed = UINT64_MAX;
+        for (const auto& [n, s] : m_slots)
+        {
+            restart = std::min(restart, s.restart);
+            confirmed = std::min(confirmed, s.confirmed);
+        }
+        m_e.store().keep_for_slots(restart);
+        if (!m_dirty)
+            drop_spills(confirmed);
+    }
     const int64_t now = now_us();
     for (walsender* w : std::vector<walsender*>(m_senders.begin(), m_senders.end()))
         if (m_senders.count(w))
             w->tick(now);
-}
-
-void logical_log::advance_floor()
-{
-    if (!m_floor || m_dir.empty())
-        return;
-    const disk_store& st = m_e.store();
-    if (m_ckpts.empty() || m_ckpts.back().first != st.checkpoint_index())
-        m_ckpts.emplace_back(st.checkpoint_index(), st.checkpoint_ts());
-    uint64_t keep = UINT64_MAX;
-    for (const auto& [n, s] : m_slots)
-        if (!s.temporary)
-            keep = std::min(keep, s.confirmed);
-    uint64_t floor = m_floor;
-    while (!m_ckpts.empty() && m_ckpts.front().second <= keep)
-    {
-        floor = std::max(floor, m_ckpts.front().first);
-        m_ckpts.pop_front();
-    }
-    // Written with the slots' positions before the store may drop the log under it; kept where it was if not.
-    if (floor != m_floor)
-    {
-        const uint64_t was = m_floor;
-        m_floor = floor;
-        save();
-        if (m_dirty)
-            m_floor = was;
-    }
-    m_e.store().keep_for_slots(m_floor);
 }
 
 // ── the walsender ───────────────────────────────────────────────────────────
@@ -690,9 +866,9 @@ db_error walsender::check() const
         return db_error{"55006", "replication slot \"" + m_o.slot + "\" is active for PID " + std::to_string(s->active_pid)};
     if (s->plugin != "pgoutput")
         return db_error{"0A000", "only the output plugin pgoutput is served"};
-    if (std::max(m_o.from, s->confirmed) < log.from())
+    if (log.lost(*s))
         return db_error{"55000", "can no longer get changes from replication slot \"" + m_o.slot + "\"",
-                        "This slot has been invalidated because it exceeded the maximum reserved size."};
+                        "This slot has been invalidated because the required WAL has been removed."};
     const auto v = m_e.catalog_now();
     for (const std::string& p : m_o.publications)
     {
@@ -732,7 +908,15 @@ void walsender::stop()
         s->active_pid = 0;
 }
 
-walsender::published walsender::publication_of(const logical_rel& rel)
+void walsender::fail(db_error e)
+{
+    // The answer may end this sender: nothing of it is touched after.
+    stop();
+    auto ended = m_ended;
+    ended(std::move(e));
+}
+
+const walsender::published& walsender::publication_of(const logical_rel& rel)
 {
     const auto v = m_e.catalog_now();
     if (v != m_pub_view)
@@ -805,8 +989,7 @@ walsender::published walsender::publication_of(const logical_rel& rel)
     }
     if (!out.columns.empty() && std::all_of(out.columns.begin(), out.columns.end(), [](bool b) { return b; }))
         out.columns.clear();
-    m_pub.emplace(rel.id, out);
-    return out;
+    return m_pub.emplace(rel.id, std::move(out)).first->second;
 }
 
 bool walsender::passes(const published& p, int op, const logical_change& c, uint8_t side)
@@ -827,11 +1010,267 @@ bool walsender::passes(const published& p, int op, const logical_change& c, uint
 void walsender::keepalive(bool reply)
 {
     std::string b(1, 'k');
-    socketley::bytes::append_be64(b, m_e.logical().head());
+    socketley::bytes::append_be64(b, m_e.logical().wal_end());
     socketley::bytes::append_be64(b, static_cast<uint64_t>(now_us() - pg::pg_epoch_offset_us));
     b += reply ? '\1' : '\0';
     m_send(b);
     m_last_us = now_us();
+}
+
+void walsender::xlog(uint64_t lsn)
+{
+    // Each pgoutput message in an XLogData of its own, as Postgres' walsender sends them.
+    m_msg.assign(1, 'w');
+    socketley::bytes::append_be64(m_msg, lsn);
+    socketley::bytes::append_be64(m_msg, m_e.logical().wal_end());
+    socketley::bytes::append_be64(m_msg, static_cast<uint64_t>(now_us() - pg::pg_epoch_offset_us));
+    m_msg += m_buf;
+    m_send(m_msg);
+    m_buf.clear();
+}
+
+bool walsender::read_cold()
+{
+    logical_log& log = m_e.logical();
+    if (m_cold_at < m_sent)
+        m_cold_at = m_sent;
+    const std::string& dir = m_e.store().wal_dir();
+    const std::vector<uint64_t> segs = wal::segments(dir);
+    if (segs.empty() || segs.front() > m_cold_at)
+    {
+        fail(db_error{"58P01", "requested WAL segment " + pg::format_lsn(m_cold_at) + " has already been removed"});
+        return false;
+    }
+    const size_t i = wal::first_needed(segs, m_cold_at);
+    uint64_t end = 0;
+    std::string why;
+    bool ok = true;
+    std::vector<db::commit> commits;
+    const bool read = wal::read_segment(
+        dir, segs[i], m_cold_at,
+        [&](uint64_t lsn, std::string_view bundle) {
+            if (!ok)
+                return;
+            commits.clear();
+            if (!read_bundle(bundle, commits))
+            {
+                ok = false;
+                why = "the log's bundle at " + pg::format_lsn(lsn) + " does not read";
+                return;
+            }
+            // The commits of a bundle end at its end, one byte apart.
+            for (size_t k = 0; k < commits.size() && ok; ++k)
+                ok = log.read_feed(lsn - (commits.size() - 1 - k), commits[k], m_cold, why);
+        },
+        end, why);
+    if (!read || !ok)
+    {
+        fail(db_error{"XX000", why});
+        return false;
+    }
+    // The newest segment read to its end: what comes after is in the ring.
+    if (end <= m_cold_at && i + 1 < segs.size())
+        end = segs[i + 1];
+    m_cold_at = std::max(m_cold_at, end);
+    return true;
+}
+
+bool walsender::read_spill(const logical_change& c)
+{
+    const logical_spill& sp = *c.spill;
+    const int fd = ::open(sp.path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+    {
+        fail(db_error{"58P01", "could not open the changes of the transaction at " + pg::format_lsn(c.lsn) + ": " + sp.path});
+        return false;
+    }
+    std::string data;
+    size_t want = spill_read_bytes;
+    txn::captured cap;
+    for (;;)
+    {
+        data.resize(static_cast<size_t>(std::min<uint64_t>(want, sp.bytes - m_spill_at)));
+        const ssize_t n = ::pread(fd, data.data(), data.size(), static_cast<off_t>(m_spill_at));
+        if (n != static_cast<ssize_t>(data.size()))
+            break;
+        size_t at = 0, last = 0;
+        uint64_t got = 0;
+        while (m_spill_done + got < sp.count && txn::get_captured(data, at, cap))
+        {
+            ++got;
+            last = at;
+            const auto rel = sp.rels.find(cap.tree);
+            logical_change f;
+            f.lsn = c.lsn;
+            f.xid = c.xid;
+            f.ts_us = c.ts_us;
+            f.op = cap.op;
+            if (rel != sp.rels.end())
+                f.rel = rel->second;
+            f.before = std::move(cap.before);
+            f.after = std::move(cap.after);
+            f.passes = std::move(cap.passes);
+            m_spill_part.push_back(std::move(f));
+        }
+        if (got)
+        {
+            m_spill_at += last;
+            ::close(fd);
+            return true;
+        }
+        // One change longer than a piece: read it whole.
+        if (data.size() >= sp.bytes - m_spill_at)
+            break;
+        want *= 2;
+    }
+    ::close(fd);
+    fail(db_error{"XX000", "the changes of the transaction at " + pg::format_lsn(c.lsn) + " do not read: " + sp.path});
+    return false;
+}
+
+void walsender::send_change(const logical_change& c, uint64_t lsn)
+{
+    if (!c.rel)
+        return;
+    const logical_rel& rel = *c.rel;
+    const published& p = publication_of(rel);
+    const bool wanted = p.any && ((c.op == 'c' && p.insert) || (c.op == 'u' && p.update) || (c.op == 'd' && p.remove) ||
+                                  (c.op == 't' && p.truncate));
+    if (!wanted)
+        return;
+    // The row filters: an update whose old row passes and new one does not goes out as a delete, the other way round
+    // as an insert, as Postgres' pgoutput_row_filter turns it.
+    char op = c.op;
+    if (op == 'c' && !passes(p, 0, c, 2))
+        return;
+    if (op == 'd' && !passes(p, 2, c, 1))
+        return;
+    if (op == 'u')
+    {
+        const bool was = c.before.empty() || passes(p, 1, c, 1), is = passes(p, 1, c, 2);
+        if (!was && !is)
+            return;
+        op = was && is ? 'u' : was ? 'd' : 'c';
+    }
+    // The rows as text: the new row's columns, then the old row's, each an offset and length in m_text.
+    const size_t ncol = rel.columns.size();
+    m_text.clear();
+    m_cols.assign(2 * ncol, {0, UINT32_MAX});
+    const auto render = [&](std::string_view row, size_t base) {
+        m_arena.clear();
+        m_vals.assign(rel.types.size(), datum{});
+        if (m_nulls_n < rel.types.size() + 1)
+        {
+            m_nulls_n = rel.types.size() + 1;
+            m_nulls = std::make_unique<bool[]>(m_nulls_n);
+        }
+        std::span<bool> nulls(m_nulls.get(), rel.types.size());
+        if (!decode_row(rel.types, row, rel.all, m_arena, m_vals, nulls, rel.missing.get()))
+            return false;
+        for (size_t i = 0; i < rel.types.size(); ++i)
+        {
+            const int at = rel.column_of[i];
+            if (at < 0 || nulls[i])
+                continue;
+            const size_t from = m_text.size();
+            to_text(rel.types[i], m_vals[i], m_text, &m_utc);
+            m_cols[base + static_cast<size_t>(at)] = {static_cast<uint32_t>(from), static_cast<uint32_t>(m_text.size() - from)};
+        }
+        return true;
+    };
+    const bool full = rel.replica_identity == 'f';
+    if ((op != 'd' && op != 't' && !render(c.after, 0)) || (op != 'c' && !c.before.empty() && !render(c.before, ncol)))
+        return;
+    std::vector<pg::tuple_value> row, old;
+    const auto tuple = [&](size_t base, bool keys_only, std::vector<pg::tuple_value>& out) {
+        out.clear();
+        for (size_t i = 0; i < ncol; ++i)
+        {
+            if (!p.columns.empty() && !p.columns[i])
+                continue;
+            const auto [at, len] = m_cols[base + i];
+            if (len == UINT32_MAX || (keys_only && !rel.columns[i].key))
+                out.push_back({pg::tuple_value::kind::null, {}});
+            else
+                out.push_back({pg::tuple_value::kind::text, std::string_view(m_text).substr(at, len)});
+        }
+    };
+    const uint32_t sx = m_streamed ? xid32(c.xid) : 0;
+    // The transaction opens with its first change sent: Begin, or a block of a streamed one.
+    if (m_streamed && !m_in_block)
+    {
+        pg::logical_writer{m_buf}.stream_start(xid32(c.xid), m_blocks == 0);
+        xlog(lsn);
+        m_in_block = true;
+        ++m_blocks;
+    }
+    else if (!m_streamed && !m_begun)
+    {
+        pg::logical_writer{m_buf}.begin(lsn, c.ts_us - pg::pg_epoch_offset_us, xid32(c.xid));
+        xlog(lsn);
+        m_begun = true;
+    }
+    pg::logical_writer w{m_buf, sx};
+    const auto told = m_told.find(rel.id);
+    const bool tell = m_streamed ? !m_stream_told.count(rel.id) : told == m_told.end() || told->second != rel.version;
+    if (tell)
+    {
+        pg::relation_info ri;
+        ri.id = rel.id;
+        ri.schema = rel.schema;
+        ri.table = rel.table;
+        ri.replica_identity = rel.replica_identity;
+        for (size_t i = 0; i < ncol; ++i)
+            if (p.columns.empty() || p.columns[i])
+            {
+                const auto& col = rel.columns[i];
+                ri.columns.push_back({col.key, col.name, col.type_oid, col.typmod});
+            }
+        w.relation(ri);
+        xlog(lsn);
+        if (m_streamed)
+            m_stream_told[rel.id] = rel.version;
+        else
+            m_told[rel.id] = rel.version;
+    }
+    switch (op)
+    {
+    case 'c':
+        tuple(0, false, row);
+        w.insert(rel.id, row);
+        break;
+    case 'u':
+    {
+        tuple(0, false, row);
+        bool key_changed = false;
+        if (!full && !c.before.empty())
+            for (size_t i = 0; i < ncol && !key_changed; ++i)
+                if (rel.columns[i].key)
+                {
+                    const auto [ba, bl] = m_cols[ncol + i];
+                    const auto [aa, al] = m_cols[i];
+                    key_changed = bl != al || (bl != UINT32_MAX && std::string_view(m_text).substr(ba, bl) !=
+                                                                       std::string_view(m_text).substr(aa, al));
+                }
+        const char kind = c.before.empty() ? 0 : full ? 'O' : key_changed ? 'K' : 0;
+        if (kind)
+            tuple(ncol, kind == 'K', old);
+        else
+            old.clear();
+        w.update(rel.id, kind, old, row);
+        break;
+    }
+    case 'd':
+        tuple(ncol, !full, old);
+        w.remove(rel.id, full ? 'O' : 'K', old);
+        break;
+    case 't':
+        w.truncate(std::span<const uint32_t>(&rel.id, 1), false, false);
+        break;
+    default:
+        return;
+    }
+    xlog(lsn);
 }
 
 void walsender::pump()
@@ -840,153 +1279,129 @@ void walsender::pump()
         return;
     m_pumping = true;
     logical_log& log = m_e.logical();
-    const auto& ring = log.ring();
-    if (m_sent < log.from())
+    const std::weak_ptr<bool> alive = m_alive;
+    while (!m_stopped && m_room())
     {
-        m_pumping = false;
-        stop();
-        return m_ended(db_error{"55000", "can no longer get changes from replication slot \"" + m_o.slot + "\"",
-                                "This slot has been invalidated because it exceeded the maximum reserved size."});
-    }
-    auto it = std::upper_bound(ring.begin(), ring.end(), m_sent, [](uint64_t ts, const logical_change& c) {
-        return ts < c.ts;
-    });
-    const int64_t clock = now_us() - pg::pg_epoch_offset_us;
-    // Each pgoutput message in an XLogData of its own, as Postgres' walsender sends them.
-    const auto xlog = [&](uint64_t lsn) {
-        std::string w(1, 'w');
-        socketley::bytes::append_be64(w, lsn);
-        socketley::bytes::append_be64(w, log.head());
-        socketley::bytes::append_be64(w, static_cast<uint64_t>(clock));
-        w += m_buf;
-        m_send(w);
-        m_buf.clear();
-    };
-    std::vector<pg::tuple_value> row, old;
-    const auto tuple = [&](const logical_change& c, const std::vector<std::pair<uint32_t, uint32_t>>& side,
-                           const published& p, bool keys_only, std::vector<pg::tuple_value>& out) {
-        out.clear();
-        for (size_t i = 0; i < side.size(); ++i)
+        // The ring holds every commit after log.from(); a stream behind it reads the log a segment at a time.
+        const std::deque<logical_change>* src = nullptr;
+        size_t at = 0;
+        if (m_sent >= log.from())
         {
-            if (!p.columns.empty() && !p.columns[i])
-                continue;
-            const auto [at, len] = side[i];
-            if (len == logical_change::null_len || (keys_only && !c.rel->columns[i].key))
-                out.push_back({pg::tuple_value::kind::null, {}});
-            else
-                out.push_back({pg::tuple_value::kind::text, std::string_view(c.blob).substr(at, len)});
+            m_cold.clear();
+            m_cold_at = 0;
+            src = &log.ring();
+            at = static_cast<size_t>(std::upper_bound(src->begin(), src->end(), m_sent, [](uint64_t lsn, const logical_change& c) {
+                                         return lsn < c.lsn;
+                                     }) - src->begin());
+            if (at == src->size())
+                break;
         }
-    };
-    while (it != ring.end() && !m_stopped && m_room())
-    {
-        // One transaction: its changes up to the one marked last.
-        auto end = it;
-        while (end != ring.end() && !end->last)
+        else
+        {
+            while (!m_cold.empty() && m_cold.front().lsn <= m_sent)
+                m_cold.pop_front();
+            if (m_cold.empty())
+            {
+                const uint64_t was = m_cold_at;
+                if (!read_cold())
+                    return;   // ended: this sender may be gone
+                if (m_cold.empty())
+                {
+                    // Nothing published up to where the log was read: the stream is there.
+                    if (m_cold_at > was)
+                        m_sent = std::max(m_sent, std::min(m_cold_at, log.from()));
+                    if (m_cold_at >= log.from() || m_cold_at <= was)
+                        m_sent = std::max(m_sent, log.from());
+                    // A long stretch of the log with nothing to send goes on in the next turn of the loop.
+                    m_e.later([this, alive] {
+                        if (!alive.expired())
+                            pump();
+                    });
+                    break;
+                }
+            }
+            src = &m_cold;
+        }
+        const std::deque<logical_change>& q = *src;
+        const uint64_t lsn = q[at].lsn;
+        size_t end = at;
+        while (end < q.size() && q[end].lsn == lsn)
             ++end;
-        if (end == ring.end())
-            break;
-        ++end;
-        const uint64_t ts = it->ts;
-        bool begun = false;
-        for (auto c = it; c != end; ++c)
+        if (m_txn != lsn)
         {
-            const published p = publication_of(*c->rel);
-            const bool wanted = p.any && ((c->op == 'c' && p.insert) || (c->op == 'u' && p.update) ||
-                                          (c->op == 'd' && p.remove) || (c->op == 't' && p.truncate));
-            if (!wanted)
-                continue;
-            // The row filters: an update whose old row passes and new one does not goes out as a delete, the other
-            // way round as an insert, as Postgres' pgoutput_row_filter turns it.
-            char op = c->op;
-            if (op == 'c' && !passes(p, 0, *c, 2))
-                continue;
-            if (op == 'd' && !passes(p, 2, *c, 1))
-                continue;
-            if (op == 'u')
-            {
-                const bool was = c->before.empty() || passes(p, 1, *c, 1), is = passes(p, 1, *c, 2);
-                if (!was && !is)
-                    continue;
-                op = was && is ? 'u' : was ? 'd' : 'c';
-            }
-            pg::logical_writer w{m_buf};
-            if (!begun)
-            {
-                w.begin(ts, c->ts_us - pg::pg_epoch_offset_us, static_cast<uint32_t>(c->xid));
-                xlog(ts);
-                begun = true;
-            }
-            const auto told = m_told.find(c->rel->id);
-            if (told == m_told.end() || told->second != c->rel->version)
-            {
-                pg::relation_info ri;
-                ri.id = c->rel->id;
-                ri.schema = c->rel->schema;
-                ri.table = c->rel->table;
-                ri.replica_identity = c->rel->replica_identity;
-                for (size_t i = 0; i < c->rel->columns.size(); ++i)
-                    if (p.columns.empty() || p.columns[i])
-                    {
-                        const auto& col = c->rel->columns[i];
-                        ri.columns.push_back({col.key, col.name, col.type_oid, col.typmod});
-                    }
-                w.relation(ri);
-                xlog(ts);
-                m_told[c->rel->id] = c->rel->version;
-            }
-            const bool full = c->rel->replica_identity == 'f';
-            switch (op)
-            {
-            case 'c':
-                tuple(*c, c->after, p, false, row);
-                w.insert(c->rel->id, row);
-                break;
-            case 'u':
-            {
-                tuple(*c, c->after, p, false, row);
-                bool key_changed = false;
-                if (!full && !c->before.empty())
-                    for (size_t i = 0; i < c->rel->columns.size() && !key_changed; ++i)
-                        if (c->rel->columns[i].key)
-                        {
-                            const auto [ba, bl] = c->before[i];
-                            const auto [aa, al] = c->after[i];
-                            key_changed = bl != al ||
-                                          (bl != logical_change::null_len &&
-                                           std::string_view(c->blob).substr(ba, bl) != std::string_view(c->blob).substr(aa, al));
-                        }
-                const char kind = c->before.empty() ? 0 : full ? 'O' : key_changed ? 'K' : 0;
-                if (kind)
-                    tuple(*c, c->before, p, kind == 'K', old);
-                else
-                    old.clear();
-                w.update(c->rel->id, kind, old, row);
-                break;
-            }
-            case 'd':
-                tuple(*c, c->before, p, !full, old);
-                w.remove(c->rel->id, full ? 'O' : 'K', old);
-                break;
-            case 't':
-            {
-                const uint32_t id = c->rel->id;
-                w.truncate(std::span<const uint32_t>(&id, 1), false, false);
-                break;
-            }
-            default:
-                continue;
-            }
-            xlog(ts);
+            m_txn = lsn;
+            m_entry = 0;
+            m_begun = m_in_block = false;
+            m_blocks = 0;
+            m_spill_done = m_spill_at = 0;
+            m_spill_part.clear();
+            m_stream_told.clear();
+            // A spilled transaction goes to a streaming subscriber in blocks before its commit, as Postgres streams one
+            // past logical_decoding_work_mem.
+            m_streamed = m_o.streaming && m_o.proto >= 2 && q[at].op == 'x';
         }
-        if (begun)
+        bool paused = false;
+        for (size_t k = at + m_entry; k < end && !paused && !m_stopped; ++k)
         {
-            pg::logical_writer w{m_buf};
-            w.commit(ts, ts, std::prev(end)->ts_us - pg::pg_epoch_offset_us);
-            xlog(ts);
+            const logical_change& c = q[k];
+            if (c.op == 'x')
+            {
+                while (m_spill_done < c.spill->count && !m_stopped)
+                {
+                    if (!m_room())
+                    {
+                        paused = true;
+                        break;
+                    }
+                    if (m_spill_part.empty() && !read_spill(c))
+                        return;   // ended: this sender may be gone
+                    while (!m_spill_part.empty())
+                    {
+                        send_change(m_spill_part.front(), lsn);
+                        m_spill_part.pop_front();
+                        ++m_spill_done;
+                    }
+                    if (m_in_block)
+                    {
+                        pg::logical_writer{m_buf}.stream_stop();
+                        xlog(lsn);
+                        m_in_block = false;
+                    }
+                }
+                if (paused || m_stopped)
+                    break;
+            }
+            else
+                send_change(c, lsn);
+            ++m_entry;
+            // A long transaction yields to the connection's room every so many changes.
+            if ((m_entry & 255) == 0 && !m_room())
+                paused = true;
+        }
+        if (paused || m_stopped || m_entry < end - at)
+            break;
+        // `lsn` stands for both the commit record's start and its end: one position per commit.
+        if (m_streamed && m_blocks)
+        {
+            if (m_in_block)
+            {
+                pg::logical_writer{m_buf}.stream_stop();
+                xlog(lsn);
+            }
+            pg::logical_writer{m_buf}.stream_commit(xid32(q[at].xid), lsn, lsn, q[at].ts_us - pg::pg_epoch_offset_us);
+            xlog(lsn);
+            for (const auto& [rel, v] : m_stream_told)
+                m_told[rel] = v;
             m_last_us = now_us();
         }
-        m_sent = ts;
-        it = end;
+        else if (m_begun)
+        {
+            pg::logical_writer{m_buf}.commit(lsn, lsn, q[at].ts_us - pg::pg_epoch_offset_us);
+            xlog(lsn);
+            m_last_us = now_us();
+        }
+        m_sent = lsn;
+        m_txn = 0;
     }
     m_pumping = false;
 }

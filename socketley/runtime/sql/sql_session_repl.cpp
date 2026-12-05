@@ -67,7 +67,7 @@ bool sql_session::repl_run(std::string_view sql, pg::result_sink& sink)
         uint64_t id = 1469598103934665603ull;
         for (const char ch : m_engine->options().dir)
             id = (id ^ static_cast<unsigned char>(ch)) * 1099511628211ull;
-        const std::string sys = std::to_string(id >> 1), pos = pg::format_lsn(log.head());
+        const std::string sys = std::to_string(id >> 1), pos = pg::format_lsn(log.wal_end());
         const pg::column cols[] = {text_column("systemid"), text_column("timeline", 23), text_column("xlogpos"),
                                    text_column("dbname")};
         const pg::text_value row[] = {{false, sys}, {false, "1"}, {false, pos}, {false, m_who.database}};
@@ -218,9 +218,13 @@ void sql_session::repl_start(const pg::repl_command& c, pg::result_sink& sink)
             o.messages = v.empty() || v == "true" || v == "on" || v == "1";
         else if (k == "binary" && (v == "true" || v == "on" || v == "1"))
             return refuse(sink, "0A000", "binary transfer of logical replication is not served: subscribe with binary = false");
-        // streaming: every transaction is sent at its commit, which each streaming mode accepts; origin, two_phase:
-        // none is kept apart here.
+        else if (k == "streaming" && v != "off" && v != "false" && v != "0")
+            o.streaming = true;
+        // origin, two_phase: none is kept apart here.
     }
+    if (o.streaming && o.proto < 2)
+        return refuse(sink, "0A000", "requested proto_version=" + std::to_string(o.proto) +
+                                         " does not support streaming, need 2 or higher");
     if (o.publications.empty())
         return refuse(sink, "22023", "publication_names parameter missing");
     std::weak_ptr<bool> alive = m_alive;

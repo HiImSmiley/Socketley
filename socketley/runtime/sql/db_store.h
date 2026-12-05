@@ -184,6 +184,8 @@ public:
     // loop share a bundle (group commit).  ok false: the disk refused (53100), nothing of them is committed.
     virtual void commit(std::vector<commit> commits,
                         std::function<void(bool ok, std::vector<uint64_t> commit_ts)> done) = 0;
+    // Inside a commit's done(true): the log position its bundle ends at, 0 where the log has none (a Raft group's).
+    virtual uint64_t answer_lsn() const { return 0; }
     // Inside a commit's done(false): its sqlstate and message where the refusal was not the disk's; false for 53100.
     virtual bool commit_refusal(std::string& /*sqlstate*/, std::string& /*message*/) const { return false; }
 
