@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # suite: isolated -- its own daemon, socket, state directory, device and port window, so it runs beside the others
 # A write set moved to pages on a disk slower than the statement: the runtime's directory on a device that takes one
-# write at a time, each held 2 ms (lib_power_cut.sh: dm-delay on writes, mounted sync), an INSERT of 400k rows of 300
-# bytes past --max-tx-bytes 32M at --cache 16M. The worker's peak stays near the write set's bound, not the rows'.
+# write at a time, each held 2 ms (lib_power_cut.sh: dm-delay on writes, mounted sync), an INSERT of rows of 300 bytes
+# twice --max-tx-bytes at a --cache half of it. The worker's peak stays near the write set's bound, not the rows'.
+# The statement's deadline comes from the device's measured write time: a VM's disk takes 4.4 times the desktop's.
 #
 # ─── WHAT EACH ASSERTION WOULD CATCH ────────────────────────────────────────
 #
 #   * the statement running ahead of the writes of the runs it moved to pages: each run's pages wait dirty in the pool
 #     for the disk, so a slow disk holds every one of them at once (test_sqldb_memory_bound's 2M-row INSERT peaked at
 #     622-669 MB instead of ~275 MB beside eleven other test files on the desktop, 2026-12-05)
-#   * a statement that waits for them and never goes on (the count, and the time bound)
+#   * a statement that waits for them and never goes on (the count, and the deadline: a client the deadline stops
+#     is a failure that says so, not an empty answer)
 #
 # RED on team/sql d4f0bc85c (desktop, 2 ms and 1 ms a write): peak 444 / 302 MB, the pool 12.5k dirty pages over its
 # 2,048 for the first ~30 s; a wait per run of the write set (bulk_load::busy) changed nothing, each run being under
-# its 1,024 writes.
+# its 1,024 writes. With these sizes (63 MB of rows, desktop, 2 ms): the brake off 180 MB, on 70 MB, both 115 s; at
+# --max-tx-bytes 16M they part too little (88 against 52 MB).
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -48,24 +51,34 @@ trap cleanup EXIT
 pc_make s "$T/ms" || { bad "the slow device" "dm-delay"; exit 1; }
 sql_users "$T/users" app app-pw --admin; chmod 600 "$T/users"
 daemon_start "$BIN"
-"$BIN" create sql slow -p "$P" --users "$T/users" --dir "${PC_MNT[s]}/db" --fsync never --cache 16M \
-    --max-tx-bytes 32M -s >/dev/null 2>&1 || { bad "the runtime starts" "$(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
+# The sizes: the rows twice the write set's bound, the pool half of it; SPILL_TX_MB scales all three.
+TX=${SPILL_TX_MB:-32}; CACHE=$((TX / 2)); ROWS=$((TX * 2 * 1024 * 1024 / 300)); BOUND=${SPILL_BOUND_MB:-$((TX * 2 + CACHE + 48))}
+# The device's time for one write of the sync mount, which each page the statement moves out waits for.
+t0=$(date +%s%N); sudo -n dd if=/dev/zero of="${PC_MNT[s]}/probe" bs=8k count=200 2>/dev/null; sudo -n rm -f "${PC_MNT[s]}/probe"
+per_write_us=$(( ($(date +%s%N) - t0) / 1000 / 200 ))
+# About one write per 11 rows (37k for 400k on the desktop), three times over, and a minute.
+DEADLINE=${SPILL_DEADLINE_S:-$(( ROWS / 11 * per_write_us * 3 / 1000000 + 60 ))}
+echo "    the device: ${per_write_us} us a write; $ROWS rows past --max-tx-bytes ${TX}M at --cache ${CACHE}M, deadline ${DEADLINE} s"
+"$BIN" create sql slow -p "$P" --users "$T/users" --dir "${PC_MNT[s]}/db" --fsync never --cache ${CACHE}M \
+    --max-tx-bytes ${TX}M -s >/dev/null 2>&1 || { bad "the runtime starts" "$(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
 sql_ready "$P" >/dev/null || { bad "the runtime answers" "no answer"; exit 1; }
 WPID=$("$BIN" stats slow 2>/dev/null | sed -n 's/^pid://p')
 sql_psql "$P" app app-pw postgres "CREATE TABLE r (a int PRIMARY KEY, c text)" >/dev/null
 ( while kill -0 "$WPID" 2>/dev/null; do echo "$(date +%s) $(awk '/^VmRSS/{print $2}' "/proc/$WPID/status") $("$BIN" stats slow 2>/dev/null | grep -E 'dirty|pool|cache' | tr '\n' ' ')"; sleep 2; done ) > "$T/rss.log" 2>&1 &
 s0=$(date +%s)
-out=$(PGPASSWORD=app-pw timeout 600 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" \
-      -c "INSERT INTO r SELECT g, repeat('x', 300) FROM generate_series(1, 400000) g" 2>&1)
+out=$(PGPASSWORD=app-pw timeout "$DEADLINE" "$(psql_bin)" -XAtq "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" \
+      -c "INSERT INTO r SELECT g, repeat('x', 300) FROM generate_series(1, $ROWS) g" 2>&1)
+rc=$?
 secs=$(( $(date +%s) - s0 ))
-same "an INSERT of 400k rows past --max-tx-bytes 32M answers" "$out" ""
+[ "$rc" = 124 ] && out="no answer: the deadline of $DEADLINE s stopped the client (${per_write_us} us a write; $(tail -1 "$T/rss.log"))"
+same "an INSERT of $ROWS rows past --max-tx-bytes ${TX}M answers" "$out" ""
 hwm=$(( $(awk '/^VmHWM/{print $2}' "/proc/$WPID/status") / 1024 ))
 cp "$T/rss.log" "${SPILL_RSS_LOG:-/dev/null}" 2>/dev/null
-echo "    INSERT of 120 MB of rows on a disk of one 2 ms write at a time: ${secs} s, the worker's peak ${hwm} MB"
-# The write set's 32 MB, the pool's 16 MB, one run's pages in flight and the process itself.
-same "the peak stays under 128 MB, where the rows are 120 MB and the write set's bound 32 MB" \
-   "$([ "$hwm" -lt 128 ] && echo bounded || echo "${hwm} MB")" bounded
-same "every row is there once" "$(sql_psql "$P" app app-pw postgres "SELECT count(*), sum(length(c)) FROM r")" "400000|120000000"
+echo "    INSERT of $((ROWS * 300 / 1048576)) MB of rows on a disk of one ${PC_WRITE_DELAY_MS} ms write at a time: ${secs} s, the worker's peak ${hwm} MB"
+# The write set's bound, the pool, one run's pages in flight and the process itself.
+same "the peak stays under $BOUND MB, where the rows are $((ROWS * 300 / 1048576)) MB and the write set's bound ${TX} MB" \
+   "$([ "$hwm" -lt "$BOUND" ] && echo bounded || echo "${hwm} MB")" bounded
+same "every row is there once" "$(sql_psql "$P" app app-pw postgres "SELECT count(*), sum(length(c)) FROM r")" "$ROWS|$((ROWS * 300))"
 
 echo
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
