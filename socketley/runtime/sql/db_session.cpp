@@ -3171,6 +3171,24 @@ void db_session::run_show(const ast::statement& st, std::function<void(db_error,
 void db_session::send_explain(const plan& pl, const explain_options& eo, const std::vector<pg::column>& cols,
                               const std::function<void(db_error, std::string)>& done)
 {
+    if (eo.format == explain_format::mysql)
+    {
+        std::vector<std::string> names;
+        std::vector<std::vector<std::optional<std::string>>> rows;
+        m_my_explain(pl, *catalog_for_statement(), names, rows);
+        std::vector<pg::column> mc(names.size());
+        for (size_t i = 0; i < names.size(); ++i)
+            mc[i].name = names[i];
+        m_out->columns(mc);
+        std::vector<pg::text_value> row(names.size());
+        for (const auto& r : rows)
+        {
+            for (size_t i = 0; i < row.size(); ++i)
+                row[i] = i < r.size() && r[i] ? pg::text_value{false, *r[i]} : pg::text_value{true, {}};
+            m_out->row(row);
+        }
+        return done({}, "EXPLAIN");
+    }
     m_out->columns(cols);
     const std::string text = explain(pl, eo);
     if (eo.format != explain_format::text)
@@ -3232,6 +3250,8 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
                 eo.format = explain_format::xml;
             else if (v == "yaml")
                 eo.format = explain_format::yaml;
+            else if (v == "mysql" && m_mysql && m_my_explain)
+                eo.format = explain_format::mysql;
             else if (v != "text")
                 return done(db_error{"22023", "unrecognized value for EXPLAIN option \"format\": \"" + o.value + "\""}, {});
         }

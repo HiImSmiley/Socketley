@@ -975,7 +975,7 @@ private:
     int m_rowid_rte{-1};                                       // the change's target without a primary key
     column_reads m_reads;
     // A scan of a SELECT without FOR UPDATE: its query level and range entry, the key of its columns' reads.
-    std::map<const scan_node*, std::pair<const void*, uint16_t>> m_scan_levels;
+    std::map<const node*, std::pair<const void*, uint16_t>> m_scan_levels;
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
     std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
     uint32_t m_next_worktable{0};
@@ -2398,6 +2398,8 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->filter = std::move(filter);
         s->label = " using " + best->idx->name + on;
         filter_detail(*s, "Index Cond", key_conds, q);
+        if (q.cmd == query::command::select && q.locks.empty() && !m_reads.levels.empty() && m_reads.levels.back() == &q)
+            m_scan_levels[s.get()] = {&q, rte};
         out.reverse = &s->reverse;
         out.n = std::move(s);
     }
@@ -3507,22 +3509,30 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
 
 void planner::mark_unread(plan& p) const
 {
+    const auto mark = [&](const node& n, const std::vector<uint16_t>& columns, std::vector<bool>& unread) {
+        if (const auto it = m_scan_levels.find(&n); it != m_scan_levels.end())
+        {
+            const auto [level, rte] = it->second;
+            unread.assign(columns.size(), false);
+            for (size_t i = 0; i < columns.size(); ++i)
+            {
+                if (columns[i] == hidden_row_id)
+                    continue;
+                const auto attno = static_cast<uint16_t>(columns[i] + 1);
+                unread[i] = !m_reads.read.count({level, rte, attno}) && !m_reads.read_outer.count({rte, attno});
+            }
+        }
+    };
     const std::function<void(node&)> walk = [&](node& n) {
         if (n.kind == node_kind::scan)
         {
             auto& s = static_cast<scan_node&>(n);
-            if (const auto it = m_scan_levels.find(&s); it != m_scan_levels.end())
-            {
-                const auto [level, rte] = it->second;
-                s.unread.assign(s.columns.size(), false);
-                for (size_t i = 0; i < s.columns.size(); ++i)
-                {
-                    if (s.columns[i] == hidden_row_id)
-                        continue;
-                    const auto attno = static_cast<uint16_t>(s.columns[i] + 1);
-                    s.unread[i] = !m_reads.read.count({level, rte, attno}) && !m_reads.read_outer.count({rte, attno});
-                }
-            }
+            mark(s, s.columns, s.unread);
+        }
+        else if (n.kind == node_kind::index_scan)
+        {
+            auto& s = static_cast<index_scan_node&>(n);
+            mark(s, s.columns, s.unread);
         }
         for (const node_ptr& c : n.children)
             if (c)

@@ -320,6 +320,7 @@ struct env
 
     // The rows a change wrote, deleted or changed, for the command tag.
     uint64_t affected{0};
+    uint64_t row_no{0};    // MySQL's row of an error in an UPDATE, the rows read so far; 0 counts the rows changed
     uint64_t changed{0};   // statement_run::changed
     // AFTER ROW triggers' calls, run by the session after the statement.
     std::vector<trigger_event> events;

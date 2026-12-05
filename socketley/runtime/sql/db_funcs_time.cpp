@@ -1017,6 +1017,104 @@ ROW_FN(my_datetime_fn)
     }
 }
 
+// MySQL's DATE_ADD by whole days or more: a DATE stays a DATE, anything else is a DATETIME.
+template <int K>   // 0 date, 1 timestamp, 2 timestamptz (as local), 3 text
+ROW_FN(my_date_add_fn)
+{
+    UNUSED_ROW;
+    int64_t ts = 0;
+    datum t{};
+    switch (K)
+    {
+    case 0: ts = static_cast<int64_t>(a[0].i32) * dt::usecs_per_day; break;
+    case 2:
+        if (!my_datetime_fn<1>(cx, a, n, t, on, e))
+            return false;
+        ts = t.i64;
+        break;
+    case 3:
+        if (!from_text({types::timestamp, -1}, sv(a[0]), *cx.out, t, e, cx.tz))
+            return false;
+        ts = t.i64;
+        break;
+    default: ts = a[0].i64; break;
+    }
+    int64_t r = 0;
+    if (!dt::add_interval(ts, a[1].iv, nullptr, r))
+    {
+        e = err("22008", "timestamp out of range");
+        return false;
+    }
+    if (K == 0)
+        o.i32 = static_cast<int32_t>(fdiv(r, dt::usecs_per_day));
+    else
+        o.i64 = r;
+    return true;
+}
+
+// MySQL's INTERVAL 'text' of a unit of several fields: its numbers, the leftmost ones left out where fewer are given,
+// a leading minus for them all, the microseconds a fraction.
+ROW_FN(my_interval_fn)
+{
+    UNUSED_ROW;
+    const std::string_view v = sv(a[0]), u = sv(a[1]);
+    static constexpr std::pair<std::string_view, std::string_view> units[] = {
+        {"year_month", "YM"}, {"day_hour", "dh"}, {"day_minute", "dhm"}, {"day_second", "dhms"},
+        {"day_microsecond", "dhmsf"}, {"hour_minute", "hm"}, {"hour_second", "hms"}, {"hour_microsecond", "hmsf"},
+        {"minute_second", "ms"}, {"minute_microsecond", "msf"}, {"second_microsecond", "sf"}};
+    std::string_view fields;
+    for (const auto& [n, f] : units)
+        if (n == u)
+            fields = f;
+    std::vector<std::pair<int64_t, size_t>> nums;   // each number and its digits
+    bool neg = false, seen = false;
+    for (size_t i = 0; i < v.size();)
+    {
+        if (v[i] >= '0' && v[i] <= '9')
+        {
+            int64_t x = 0;
+            const size_t from = i;
+            for (; i < v.size() && v[i] >= '0' && v[i] <= '9'; ++i)
+                x = x < 1000000000000LL ? x * 10 + (v[i] - '0') : x;
+            nums.emplace_back(x, i - from);
+            seen = true;
+            continue;
+        }
+        if (!seen && v[i] == '-')
+            neg = true;
+        ++i;
+    }
+    if (fields.empty() || nums.size() > fields.size())
+    {
+        e = err("22007", "incorrect INTERVAL value: '" + std::string(v) + "'");
+        return false;
+    }
+    int64_t months = 0, days = 0, us = 0;
+    const size_t skip = fields.size() - nums.size();
+    for (size_t k = 0; k < nums.size(); ++k)
+    {
+        auto [x, digits] = nums[k];
+        switch (fields[skip + k])
+        {
+        case 'Y': months += x * 12; break;
+        case 'M': months += x; break;
+        case 'd': days += x; break;
+        case 'h': us += x * 3600000000LL; break;
+        case 'm': us += x * 60000000LL; break;
+        case 's': us += x * 1000000LL; break;
+        default:
+            for (; digits < 6; ++digits)
+                x *= 10;
+            for (; digits > 6; --digits)
+                x /= 10;
+            us += x;
+            break;
+        }
+    }
+    o.iv = interval_v{neg ? -us : us, static_cast<int32_t>(neg ? -days : days), static_cast<int32_t>(neg ? -months : months)};
+    return true;
+}
+
 // make_interval(years, months, weeks, days, hours, mins, secs), each argument defaulting to 0.
 ROW_FN(make_interval_fn)
 {
@@ -1131,6 +1229,11 @@ void register_time(registry& g)
     add_fn(g, "socketley_my_datetime", {date}, timestamp, my_datetime_fn<2>);
     add_fn(g, "socketley_my_datetime", {time}, timestamp, my_datetime_fn<3>, true, volatility::stable);
     add_fn(g, "socketley_my_datetime", {text}, timestamp, my_datetime_fn<4>, true, volatility::stable);
+    add_fn(g, "socketley_my_date_add", {date, interval}, date, my_date_add_fn<0>);
+    add_fn(g, "socketley_my_interval", {text, text}, interval, my_interval_fn);
+    add_fn(g, "socketley_my_date_add", {timestamp, interval}, timestamp, my_date_add_fn<1>);
+    add_fn(g, "socketley_my_date_add", {timestamptz, interval}, timestamp, my_date_add_fn<2>, true, volatility::stable);
+    add_fn(g, "socketley_my_date_add", {text, interval}, timestamp, my_date_add_fn<3>, true, volatility::stable);
     add_fn(g, "current_timestamp", {int4}, timestamptz, sql_value_fn<3>, true, volatility::stable);
     add_fn(g, "make_timestamptz", {int4, int4, int4, int4, int4, float8}, timestamptz, make_timestamp_fn<true>, true,
            volatility::stable);

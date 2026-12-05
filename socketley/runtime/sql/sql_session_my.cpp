@@ -9,6 +9,8 @@
 #include <deque>
 
 #include "db_catalog.h"
+#include "db_exec.h"
+#include "db_plan.h"
 #include "db_pgcatalog.h"
 #include "sql_run.h"
 #include "../../shared/sql/my_wire.h"
@@ -426,6 +428,234 @@ std::string mysql_index_name(const db::relation_desc& r, const db::index_desc& i
     return ix.name.starts_with(prefix) ? ix.name.substr(prefix.size()) : ix.name;
 }
 
+// The bytes a key part of MySQL type `type` takes in key_len, one more where it may be NULL.
+uint32_t mysql_key_bytes(std::string_view type, bool nullable)
+{
+    const size_t open = type.find('(');
+    const std::string_view base = type.substr(0, std::min(open, type.find(' ')));
+    uint32_t arg = 0;
+    if (open != std::string_view::npos)
+        std::from_chars(type.data() + open + 1, type.data() + type.size(), arg);
+    uint32_t n = 4;
+    if (base == "tinyint" || base == "year")
+        n = 1;
+    else if (base == "smallint")
+        n = 2;
+    else if (base == "mediumint" || base == "date")
+        n = 3;
+    else if (base == "bigint" || base == "double")
+        n = 8;
+    else if (base == "datetime" || base == "time" || base == "timestamp")
+        n = (base == "datetime" ? 5 : base == "time" ? 3 : 4) + (arg + 1) / 2;
+    else if (base == "varchar" || base == "varbinary")
+        n = arg * (base == "varchar" ? 4 : 1) + 2;
+    else if (base == "char" || base == "binary")
+        n = arg * (base == "char" ? 4 : 1);
+    else if (base == "decimal")
+    {
+        // Nine digits in four bytes, the rest of each side by its digits.
+        uint32_t scale = 0;
+        if (const size_t comma = type.find(','); comma != std::string_view::npos)
+            std::from_chars(type.data() + comma + 1, type.data() + type.size(), scale);
+        static constexpr uint32_t rest[] = {0, 1, 1, 2, 2, 3, 3, 4, 4};
+        const uint32_t whole = (arg ? arg : 10) - scale;
+        n = whole / 9 * 4 + rest[whole % 9] + scale / 9 * 4 + rest[scale % 9];
+    }
+    else if (base == "enum")
+        n = 1;
+    return n + (nullable ? 1 : 0);
+}
+
+// MySQL's EXPLAIN table of a plan: a row per table read, its access and key as MySQL's optimizer names them.
+void mysql_explain(const db::plan& pl, const db::catalog_view& cat, std::vector<std::string>& names,
+                   std::vector<std::vector<std::optional<std::string>>>& rows)
+{
+    names = {"id", "select_type", "table", "partitions", "type", "possible_keys", "key", "key_len", "ref", "rows",
+             "filtered", "Extra"};
+    const db::node* root = pl.root.get();
+    const char* select_type = "SIMPLE";
+    if (root && root->kind == db::node_kind::update)
+        select_type = "UPDATE";
+    else if (root && root->kind == db::node_kind::delete_)
+        select_type = "DELETE";
+    else if (root && root->kind == db::node_kind::insert)
+        select_type = "INSERT";
+    const bool dml = root && (root->kind == db::node_kind::update || root->kind == db::node_kind::delete_);
+    bool filesort = false, temporary = false;
+    std::vector<std::pair<const db::node*, bool>> reads;   // a table read and whether a Filter node is over it
+    std::function<void(const db::node&, bool)> walk = [&](const db::node& n, bool filtered) {
+        if (n.kind == db::node_kind::sort || n.kind == db::node_kind::top_n)
+            filesort = true;
+        if (n.kind == db::node_kind::hash_agg && !n.details.empty() &&
+            std::any_of(n.details.begin(), n.details.end(), [](const std::string& d) { return d.starts_with("Group Key"); }))
+            temporary = true;
+        if (n.kind == db::node_kind::scan || n.kind == db::node_kind::index_scan || n.kind == db::node_kind::gin_scan)
+        {
+            reads.emplace_back(&n, filtered);
+            return;
+        }
+        for (const auto& c : n.children)
+            if (c)
+                walk(*c, n.kind == db::node_kind::filter && n.children.size() == 1);
+    };
+    if (root)
+        walk(*root, false);
+    const auto fixed = [](double v) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%.2f", v);
+        return std::string(b);
+    };
+    if (reads.empty())
+    {
+        rows.push_back({std::string("1"), std::string(select_type), std::nullopt, std::nullopt, std::nullopt,
+                        std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
+                        std::string("No tables used")});
+        return;
+    }
+    bool first = true;
+    for (const auto& [n, over] : reads)
+    {
+        db::tree_id tree = 0, index_tree = 0;
+        const db::key_range* range = nullptr;
+        const std::vector<uint16_t>* given = nullptr;
+        const std::vector<bool>* unread = nullptr;
+        bool point = false, index_only = false, filter = over;
+        if (n->kind == db::node_kind::scan)
+        {
+            const auto& s = static_cast<const db::scan_node&>(*n);
+            tree = s.tree, range = &s.range, point = s.point, filter = filter || s.filter.has_value();
+        }
+        else if (n->kind == db::node_kind::index_scan)
+        {
+            const auto& s = static_cast<const db::index_scan_node&>(*n);
+            tree = s.table, index_tree = s.index, range = &s.range, index_only = s.index_only;
+            filter = filter || s.filter.has_value();
+            given = &s.columns;
+            unread = &s.unread;
+        }
+        else
+            tree = static_cast<const db::gin_scan_node&>(*n).table;
+        const db::relation_desc* rel = nullptr;
+        for (const auto& r : cat.relations())
+            if (r->tree == tree && tree)
+                rel = r.get();
+        const db::index_desc* ix = nullptr;
+        for (size_t k = 0; rel && k < rel->indexes.size(); ++k)
+            if ((index_tree && rel->indexes[k].tree == index_tree) || (!index_tree && rel->indexes[k].primary))
+                ix = &rel->indexes[k];
+        // InnoDB's secondary index holds the primary key too: it covers a read of those columns alone.
+        if (ix && given && !index_only && rel)
+        {
+            const db::index_desc* pk = nullptr;
+            for (const auto& i : rel->indexes)
+                if (i.primary)
+                    pk = &i;
+            size_t k = 0;
+            index_only = std::all_of(given->begin(), given->end(), [&](uint16_t c) {
+                if (unread && k < unread->size() && (*unread)[k++])
+                    return true;
+                if (c >= rel->columns.size())
+                    return false;
+                const int16_t a = rel->columns[c].attnum;
+                return std::find(ix->columns.begin(), ix->columns.end(), a) != ix->columns.end() ||
+                       (pk && std::find(pk->columns.begin(), pk->columns.end(), a) != pk->columns.end());
+            });
+        }
+        // The table as the query names it: the label's last word.
+        std::string table = n->label;
+        while (!table.empty() && table.back() == ' ')
+            table.pop_back();
+        table = table.substr(table.rfind(' ') + 1);
+        const bool ranged = range && (range->lower || range->upper || !range->lists.empty());
+        // Whether the index condition is equalities alone, as a ref is.
+        bool equal = ranged && range->lists.empty() && range->lower && range->upper &&
+                     range->lower->columns.size() == range->upper->columns.size();
+        for (const std::string& d : n->details)
+            if (d.starts_with("Index Cond") &&
+                (d.find(" > ") != std::string::npos || d.find(" < ") != std::string::npos ||
+                 d.find(" >= ") != std::string::npos || d.find(" <= ") != std::string::npos ||
+                 d.find(" ~~ ") != std::string::npos || d.find(" ANY ") != std::string::npos))
+                equal = false;
+        uint16_t parts = 0;
+        if (ranged)
+            parts = static_cast<uint16_t>(std::max(range->lower ? range->lower->columns.size() : 0,
+                                                   range->upper ? range->upper->columns.size() : 0));
+        if (range && !range->lists.empty())
+            parts = std::max<uint16_t>(parts, range->prefix ? range->prefix : 1);
+        if (point && ix)
+            parts = static_cast<uint16_t>(ix->columns.size());
+        std::string type;
+        const bool unique_hit = ix && (ix->unique || ix->primary) && equal && parts == ix->columns.size();
+        if (!ranged && index_tree)
+            type = "index", parts = ix ? static_cast<uint16_t>(ix->columns.size()) : 0;
+        else if (!ranged)
+            type = "ALL";
+        else if (dml || !equal)
+            type = "range";
+        else if (point || unique_hit)
+            type = reads.size() > 1 && !first ? "eq_ref" : "const";
+        else
+            type = "ref";
+        std::optional<std::string> key, possible, key_len, ref;
+        if (type != "ALL" && ix && rel)
+        {
+            key = mysql_index_name(*rel, *ix);
+            if (type != "index")
+                possible = key;
+            uint32_t bytes = 0;
+            for (size_t i = 0; i < parts && i < ix->columns.size(); ++i)
+                for (const auto& c : rel->columns)
+                    if (c.attnum == ix->columns[i])
+                        bytes += mysql_key_bytes(column_type_text(cat, c), !c.not_null);
+            key_len = std::to_string(bytes);
+            if (type == "const" || type == "ref" || (dml && equal))
+            {
+                ref = "const";
+                for (size_t i = 1; i < parts; ++i)
+                    *ref += ",const";
+            }
+        }
+        // Rows: those the access reads; filtered: the share of them the rest of WHERE keeps.
+        const double table_rows = rel && rel->rows >= 0 ? rel->rows : n->rows;
+        double read = type == "ALL" || type == "index" ? table_rows : n->rows;
+        if (type == "const" || type == "eq_ref")
+            read = 1;
+        read = std::max(1.0, std::round(read));
+        // The rest of WHERE kept by MySQL's own guesses without a histogram: 10 % an equality, a third an inequality,
+        // 90 % a <>, never below one row.
+        double share = 100.0;
+        if (filter)
+        {
+            double sel = 1;
+            for (const std::string& d : n->details)
+                if (d.starts_with("Filter: "))
+                    for (size_t at = 0; (at = d.find(' ', at)) != std::string::npos; ++at)
+                    {
+                        const std::string_view op = std::string_view(d).substr(at + 1, d.find(' ', at + 1) - at - 1);
+                        sel *= op == "=" ? 0.1 : op == "<>" ? 0.9 : op == "<" || op == ">" || op == "<=" || op == ">=" ? 1.0 / 3 : 1;
+                    }
+            share = std::max(sel, 1.0 / read) * 100.0;
+        }
+        std::string extra;
+        const auto add = [&extra](const char* x) { extra += (extra.empty() ? "" : "; ") + std::string(x); };
+        // A range over a secondary index that reads the table checks its condition in the index (ICP).
+        if (index_tree && !index_only && type == "range")
+            add("Using index condition");
+        if (filter || (type == "range" && (!index_tree || index_only)))
+            add("Using where");
+        if (index_only)
+            add("Using index");
+        if (first && temporary)
+            add("Using temporary");
+        if (first && filesort)
+            add("Using filesort");
+        rows.push_back({std::string("1"), std::string(first ? select_type : "SIMPLE"), table, std::nullopt, type,
+                        possible, key, key_len, ref, std::to_string(static_cast<uint64_t>(read)), fixed(share),
+                        extra.empty() ? std::nullopt : std::optional<std::string>(extra)});
+        first = false;
+    }
+}
+
 }   // namespace
 
 // The statements one MySQL statement became, run one after another on the session's database.
@@ -657,6 +887,7 @@ void sql_session::mysql(bool on)
 {
     m_my.on = on;
     m_db->set_mysql(on, m_my.sql_mode.find("ONLY_FULL_GROUP_BY") != std::string::npos);
+    m_db->set_mysql_explain(on ? db::db_session::my_explain_fn(mysql_explain) : nullptr);
     if (!on)
         return;
     // No database selected: nothing is found or made without a name of a database, as in MySQL.
@@ -970,6 +1201,68 @@ void sql_session::my_retry_fks()
 }
 
 // The foreign keys of other tables that reference `tables`, kept as their ALTER TABLE to be made again.
+void sql_session::my_foreign_key(const my::translated& t, std::string& sql, std::string& index_sql)
+{
+    const auto cat = m_db->my_catalog();
+    const std::string& schema = t.table_schema.empty() ? m_my.schema : t.table_schema;
+    const db::schema_desc* sc = cat ? cat->schema(schema) : nullptr;
+    const db::relation_desc* r = sc ? cat->relation(sc->id, t.table) : nullptr;
+    const auto fold = [](std::string_view a, std::string_view b) {
+        return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+                   return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+               });
+    };
+    if (t.fk_unnamed)
+    {
+        // The next of InnoDB's <table>_ibfk_<n>, past the highest the table has.
+        uint64_t n = 0;
+        const std::string prefix = t.table + "_ibfk_";
+        for (const db::constraint_desc& k : r ? r->constraints : std::vector<db::constraint_desc>{})
+            if (k.name.size() > prefix.size() && fold(std::string_view(k.name).substr(0, prefix.size()), prefix) &&
+                k.name.find_first_not_of("0123456789", prefix.size()) == std::string::npos)
+                n = std::max<uint64_t>(n, std::strtoull(k.name.c_str() + prefix.size(), nullptr, 10));
+        if (const size_t at = sql.find('\x03'); at != std::string::npos)
+            sql.replace(at, 1, ident(prefix + std::to_string(n + 1)));
+    }
+    if (!r || t.fk_index.empty())
+        return;
+    // InnoDB indexes a foreign key's columns where no key starts with them.
+    std::vector<const db::column_desc*> cols;
+    for (const std::string& c : t.fk_columns)
+    {
+        const db::column_desc* d = nullptr;
+        for (const auto& col : r->columns)
+            if (!col.dropped && fold(col.name, c))
+                d = &col;
+        if (!d)
+            return;
+        cols.push_back(d);
+    }
+    for (const db::index_desc& ix : r->indexes)
+    {
+        bool starts = ix.columns.size() >= cols.size();
+        for (size_t i = 0; starts && i < cols.size(); ++i)
+            starts = ix.columns[i] == cols[i]->attnum;
+        if (!starts)
+            continue;
+        // The index an unnamed foreign key made for these columns takes the name of a named one over them.
+        const bool made = !t.fk_unnamed && ix.columns.size() == cols.size() && !ix.unique && !ix.primary &&
+                          mysql_index_name(*r, ix) == cols[0]->name &&
+                          std::any_of(r->constraints.begin(), r->constraints.end(), [&ix](const db::constraint_desc& k) {
+                              return k.k == db::constraint_desc::kind::foreign && k.columns == ix.columns;
+                          });
+        if (made)
+            index_sql = "ALTER INDEX " + ident(schema) + "." + ident(ix.name) + " RENAME TO " +
+                        ident(t.table + "." + t.fk_index);
+        return;
+    }
+    std::string list;
+    for (const db::column_desc* c : cols)
+        list += (list.empty() ? "" : ", ") + ident(c->name);
+    index_sql = "CREATE INDEX " + ident(t.table + "." + t.fk_index) + " ON " + ident(schema) + "." + ident(t.table) +
+                " (" + list + ")";
+}
+
 void sql_session::my_keep_fks(const std::vector<std::pair<std::string, std::string>>& tables)
 {
     const auto cat = m_db->my_catalog();
@@ -1241,6 +1534,9 @@ void sql_session::my_plan(const my::translated& t)
     }
     my_chain::step m;
     m.sql = t.sql;
+    std::string fk_index;
+    if (!t.fk_columns.empty())
+        my_foreign_key(t, m.sql, fk_index);
     m.report = t.report;
     m.piece = &t;
     m.pending_ok = t.fk_pending;
@@ -1273,6 +1569,13 @@ void sql_session::my_plan(const my::translated& t)
         };
     }
     c.steps.push_back(std::move(m));
+    if (!fk_index.empty())
+    {
+        my_chain::step ix;
+        ix.r = role::helper;
+        ix.sql = std::move(fk_index);
+        c.steps.push_back(std::move(ix));
+    }
     if (guard)
     {
         my_chain::step rl;
@@ -1407,6 +1710,7 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
     std::vector<std::vector<std::optional<std::string>>> rows;
     const auto cat = m_db->my_catalog();
     const std::string schema = w.schema.empty() ? m_my.schema : w.schema;
+    std::string auto_seq;   // SHOW CREATE TABLE's AUTO_INCREMENT: the sequence its value comes from
     const auto need_schema = [&]() -> const db::schema_desc* {
         if (schema.empty())
         {
@@ -1607,7 +1911,17 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
         std::sort(fks.begin(), fks.end());
         for (const std::string& k : fks)
             d += ",\n  " + k;
-        d += "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
+        d += "\n) ENGINE=InnoDB";
+        // AUTO_INCREMENT=<next> where the counter is past 1: read from its sequence by the query, marked 0x04 here.
+        for (const auto& col : r->columns)
+            if (col.ident != db::column_desc::identity::none && !col.dropped && col.default_sql)
+                if (const size_t a = col.default_sql->find('\''), b = col.default_sql->rfind('\'');
+                    a != std::string::npos && b > a)
+                {
+                    auto_seq = col.default_sql->substr(a + 1, b - a - 1);
+                    d += '\x04';
+                }
+        d += " DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
         names = {"Table", "Create Table"};
         rows.push_back({r->name, d});
         break;
@@ -1742,7 +2056,12 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
             if (i)
                 sql += ", ";
             const auto& v = i < rows[r].size() ? rows[r][i] : std::nullopt;
-            sql += v ? literal(*v) : std::string("NULL");
+            if (v && !auto_seq.empty() && v->find('\x04') != std::string::npos)
+                sql += "replace(" + literal(*v) + ", chr(4), (SELECT CASE WHEN n > 1 THEN ' AUTO_INCREMENT=' || n "
+                       "ELSE '' END FROM (SELECT CASE WHEN is_called THEN last_value + 1 ELSE last_value END AS n FROM " +
+                       auto_seq + ") s))";
+            else
+                sql += v ? literal(*v) : std::string("NULL");
             if (r == 0)
                 sql += "::text";
         }

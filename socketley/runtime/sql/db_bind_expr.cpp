@@ -979,8 +979,9 @@ bool binder::reg_array(std::string& text, type_oid element, ast::loc_t loc)
     return true;
 }
 
-// MySQL's AUTO_INCREMENT column given a value: socketley_my_auto over its identity's sequence.
-bool binder::my_auto_increment(bound::expr_ptr& e, const column_desc& col, ast::loc_t loc)
+// MySQL's AUTO_INCREMENT column given a value: socketley_my_auto over its identity's sequence (an UPDATE's raise_only
+// keeps 0 and NULL as they are).
+bool binder::my_auto_increment(bound::expr_ptr& e, const column_desc& col, ast::loc_t loc, bool raise_only)
 {
     // The sequence as the identity's default names it: nextval('name'::regclass).
     const std::string_view d = col.default_sql ? std::string_view(*col.default_sql) : std::string_view();
@@ -1005,7 +1006,7 @@ bool binder::my_auto_increment(bound::expr_ptr& e, const column_desc& col, ast::
     std::vector<bound::expr_ptr> args;
     args.push_back(std::move(e));
     args.push_back(std::move(c));
-    if (!call_of("socketley_my_auto", std::move(args), loc, e))
+    if (!call_of(raise_only ? "socketley_my_auto_raise" : "socketley_my_auto", std::move(args), loc, e))
         return false;
     return coerce(e, col.type, cast_context::assignment, loc);
 }
@@ -3498,6 +3499,11 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         const type_info* t = type_of(out->type.oid);
         if (!m_cx.mysql || (!is_unknown(*out) && (!t || t->cat != category::string)))
             return true;
+        // The translator's COLLATE "default" names the connection's collation, as MySQL's CAST(x AS CHAR) takes it.
+        const bool connection = n == "default";
+        if (connection && m_cx.ci_literals)
+            return ci_text(out->type.oid) ||
+                   coerce(out, {types::text_ai_ci, -1}, cast_context::assignment, e.loc);
         if (!coerce(out, {types::text, -1}, cast_context::assignment, e.loc))
             return false;
         auto b = std::make_unique<bound::cast>();

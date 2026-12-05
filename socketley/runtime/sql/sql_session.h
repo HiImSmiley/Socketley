@@ -172,6 +172,8 @@ private:
     std::string my_completed(std::string_view tag, uint64_t rows);
     void my_retry_fks();
     void my_keep_fks(const std::vector<std::pair<std::string, std::string>>& tables);
+    // ALTER TABLE ADD FOREIGN KEY: an unnamed one's name in `sql`, and the CREATE INDEX InnoDB's own index is, if any.
+    void my_foreign_key(const my::translated& t, std::string& sql, std::string& index_sql);
     void my_error_text(pg::sql_error& e);
     bool my_set_sys(const std::string& name, const my::var_value& v, pg::sql_error& err);
     my::var_value my_sys_var(std::string_view scope, std::string_view name) const;

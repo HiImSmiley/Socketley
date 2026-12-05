@@ -1246,7 +1246,9 @@ std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::tex
     for (size_t i = 0; i < values.size() && i < m_col_types.size() && !any; ++i)
     {
         const uint32_t t = m_col_types[i];
-        any = !values[i].null && (t == 16 || t == 17 || t == 1184 || ((t == 1114 || t == 1083) && m_col_mods[i] > 0) ||
+        any = !values[i].null && (t == 16 || t == 17 || t == 1184 ||
+                                  ((t == 1114 || t == 1083) &&
+                                   (m_col_mods[i] > 0 || (m_col_mods[i] < 0 && values[i].text.find('.') != std::string_view::npos))) ||
                                   ((t == 1082 || t == 1114) && values[i].text.ends_with("infinity")));
     }
     if (!any)
@@ -1306,6 +1308,9 @@ std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::tex
                 }
                 out.resize(std::max(out.size(), dot + 1 + static_cast<size_t>(n)), '0');
             }
+            // A value of no stated digits (date arithmetic) shows a fraction with all six, as MySQL's DATETIME(6) does.
+            else if (const size_t dot = out.find('.'); n < 0 && dot != std::string::npos)
+                out.resize(dot + 7, '0');
             v.text = out;
             break;
         }

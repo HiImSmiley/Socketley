@@ -1085,9 +1085,16 @@ ROW_FN(sequence_fn)
 }
 
 // MySQL's AUTO_INCREMENT over sequence a[1]: a NULL or 0 takes its next value, any other moves it past that value.
+template <bool Raise>   // an UPDATE's value: 0 and NULL stay, a greater one moves the counter
 ROW_FN(my_auto_fn)
 {
     UNUSED_ROW;
+    if (Raise && (n[0] || a[0].i64 <= 0))
+    {
+        on = n[0];
+        o.i64 = a[0].i64;
+        return true;
+    }
     if (!cx.host)
     {
         e = err("0A000", "sequences need a session");
@@ -2694,7 +2701,8 @@ registry& reg()
         add_fn(g, "like_escape", {text, text}, text, like_escape_fn);
         add_fn(g, "like_escape", {bytea, bytea}, bytea, like_escape_fn);
         add_fn(g, "nextval", {regclass}, int8, sequence_fn<0>, true, volatility::volatile_);
-        add_fn(g, "socketley_my_auto", {int8, regclass}, int8, my_auto_fn, false, volatility::volatile_);
+        add_fn(g, "socketley_my_auto", {int8, regclass}, int8, my_auto_fn<false>, false, volatility::volatile_);
+        add_fn(g, "socketley_my_auto_raise", {int8, regclass}, int8, my_auto_fn<true>, false, volatility::volatile_);
         add_fn(g, "setval", {regclass, int8}, int8, sequence_fn<1>, true, volatility::volatile_);
         add_fn(g, "setval", {regclass, int8, bool_}, int8, sequence_fn<2>, true, volatility::volatile_);
         add_fn(g, "currval", {regclass}, int8, sequence_fn<3>, true, volatility::volatile_);

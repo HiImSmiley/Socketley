@@ -578,7 +578,7 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
                 db_error de{"23514", "value for domain " + t.checks[k].domain + " violates check constraint \"" +
                                          t.checks[k].name + "\""};
                 de.column = t.checks[k].column;
-                de.row = e.affected + 1;
+                de.row = e.row_no ? e.row_no : e.affected + 1;
                 e.fail(std::move(de));
             }
             else if (!t.checks[k].view.empty())
@@ -2023,6 +2023,11 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
         row_batch(t, r, b);
         return eval_status::ok;
     };
+    const node& child_node = *n.children[0];
+    child_node.track_reads = e.p->mysql && !is_insert;
+    child_node.read = 0;
+    child_node.read_at.clear();
+    uint64_t consumed = 0, consumed_next = 0;   // the input rows before this batch
     for (;;)
     {
         const batch* in = co_await child.next();
@@ -2030,6 +2035,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
             SQL_FAIL();
         if (!in)
             break;
+        consumed = consumed_next;
+        consumed_next += in->rows;
         // The defaults of the columns INSERT does not give, and UPDATE's new values, over the child's rows.
         std::vector<bool> given(t.columns.size(), false);
         if (is_insert)
@@ -2476,7 +2483,12 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         SQL_TRY_EVAL(on_update_row(t, n.set, nw, e, ouev));
                         ++e.changed;
                     }
+                    // MySQL names the row of an error by the rows its UPDATE read, the ones WHERE passed over too.
+                    if (e.p->mysql)
+                        e.row_no = child_node.read_at.size() == in->rows ? child_node.read_base + child_node.read_at[r] + 1
+                                                                          : consumed + r + 1;
                     SQL_TRY_EVAL(check_row(t, nw, e, cs.cev));
+                    e.row_no = 0;
                     nw.key = hidden ? old.key : table_key_of(t, nw);
                     if (nw.key != old.key)
                         cs.touched.insert(nw.key);

@@ -73,6 +73,17 @@ const char* interval_unit(std::string_view u)
     return nullptr;
 }
 
+// INTERVAL's units of several fields ('1-2' YEAR_MONTH, '1 2:30' DAY_MINUTE), which socketley_my_interval reads.
+bool compound_unit(std::string_view u)
+{
+    for (const std::string_view c : {"year_month", "day_hour", "day_minute", "day_second", "day_microsecond",
+                                     "hour_minute", "hour_second", "hour_microsecond", "minute_second",
+                                     "minute_microsecond", "second_microsecond"})
+        if (u == c)
+            return true;
+    return false;
+}
+
 // DATE_FORMAT's specifiers as to_char's.
 bool date_format(std::string_view f, std::string& out)
 {
@@ -807,11 +818,21 @@ private:
         for (; u < to; ++u)
         {
             depth += m_k[u].k == tk::lparen ? 1 : m_k[u].k == tk::rparen ? -1 : 0;
-            if (depth == 0 && m_k[u].k == tk::word && interval_unit(m_k[u].low) && u > i + 1)
+            if (depth == 0 && m_k[u].k == tk::word && (interval_unit(m_k[u].low) || compound_unit(m_k[u].low)) &&
+                u > i + 1)
                 break;
         }
         if (u >= to)
             return refuse(i, "this INTERVAL");
+        if (compound_unit(m_k[u].low))
+        {
+            put("socketley_my_interval(CAST((", i);
+            if (!emit(i + 1, u))
+                return false;
+            put(") AS text), '" + m_k[u].low + "')");
+            i = u + 1;
+            return true;
+        }
         put("(CAST((", i);
         if (!emit(i + 1, u))
             return false;
@@ -942,6 +963,8 @@ private:
                     string_value(parts[2].first, lit) && lit.size() == 10 &&
                     (u == "day" || u == "week" || u == "month" || u == "quarter" || u == "year"))
                     return done("((" + a[2] + ")::date + (" + a[1] + ") * interval '" + unit + "')::date");
+                if (u == "day" || u == "week" || u == "month" || u == "quarter" || u == "year")
+                    return done("socketley_my_date_add(" + a[2] + ", (" + a[1] + ") * interval '" + unit + "')");
                 return done("(socketley_my_datetime(" + a[2] + ") + (" + a[1] + ") * interval '" + unit + "')");
             }
             const std::string x = "socketley_my_datetime(" + a[1] + ")", y = "socketley_my_datetime(" + a[2] + ")";
@@ -995,6 +1018,8 @@ private:
                                   string_value(parts[0].first, lit) && lit.size() == 10;
             if (date_lit && days)
                 return done("((" + a[0] + ")::date " + (sub ? "- " : "+ ") + by + ")::date");
+            if (days)
+                return done("socketley_my_date_add(" + a[0] + ", " + (sub ? "-(" + by + ")" : by) + ")");
             return done("((" + a[0] + ")::timestamp " + (sub ? "- " : "+ ") + by + ")");
         }
         if (w == "datediff")
@@ -1223,22 +1248,24 @@ private:
             std::string ty;
             if (!cast_type(parts[1].first, parts[1].second, ty))
                 return false;
-            put("CAST(", i);
-            if (!emit(parts[0].first, parts[0].second))
-                return false;
-            put("AS " + ty + ")");
-            i = close;
-            return true;
+            return cast_to(i, parts[0].first, parts[0].second, ty, close);
         }
         if (as >= end)
             return syntax(end);
         std::string ty;
         if (!cast_type(as + 1, end, ty))
             return false;
-        put("CAST(", i);
-        if (!emit(i + 2, as))
+        return cast_to(i, i + 2, as, ty, close);
+    }
+
+    // A string cast takes the connection's collation, which COLLATE "default" names to the binder.
+    bool cast_to(size_t& i, size_t from, size_t to, const std::string& ty, size_t close)
+    {
+        const bool str = ty == "text" || ty.starts_with("varchar");
+        put(str ? "(CAST(" : "CAST(", i);
+        if (!emit(from, to))
             return false;
-        put("AS " + ty + ")");
+        put("AS " + ty + (str ? ") COLLATE \"default\")" : ")"));
         i = close;
         return true;
     }
@@ -1327,6 +1354,24 @@ private:
             return drop_();
         if (w == "rename")
             return rename_();
+        if (w == "explain" && !word(s + 1, "analyze") &&
+            (!word(s + 1, "format") || (kind(s + 2, tk::op) && word(s + 3, "traditional"))))
+        {
+            // EXPLAIN of a statement answers with MySQL's table, which the database makes for the MySQL front.
+            m_p = word(s + 1, "format") ? s + 4 : s + 1;
+            const size_t n = m_out.size();
+            if (!statement())
+                return false;
+            if (m_out.size() != n + 1)
+                return refuse(s, "EXPLAIN of this statement");
+            translated& t = m_out[n];
+            static constexpr std::string_view head = "EXPLAIN (FORMAT MYSQL) ";
+            t.sql.insert(0, head);
+            for (auto& m : t.map)
+                m.first += static_cast<uint32_t>(head.size());
+            t.map.insert(t.map.begin(), {0, m_k[s].off});
+            return true;
+        }
         if (w == "truncate" || w == "begin" || w == "commit" || w == "rollback" || w == "savepoint" ||
             w == "release" || w == "explain" || w == "analyze" || w == "prepare" || w == "execute" ||
             w == "deallocate")
@@ -1338,8 +1383,24 @@ private:
             translated& t = begin_statement();
             if (w == "analyze" && word(s + 1, "table"))
             {
+                // ANALYZE TABLE answers a row per table, as MySQL's: db.table, analyze, status, OK.
+                t.report = false;
                 put("ANALYZE", s);
-                return emit(s + 2, m_end);
+                if (!emit(s + 2, m_end))
+                    return false;
+                std::string rows;
+                for (const auto& [a, b] : split(s + 2, m_end))
+                {
+                    std::string x, y;
+                    if (!name_of(a, x))
+                        return syntax(a);
+                    const bool dotted = b == a + 3 && kind(a + 1, tk::dot) && name_of(a + 2, y);
+                    rows += std::string(rows.empty() ? "" : " UNION ALL ") + "SELECT " +
+                            (dotted ? quote_text(x + "." + y) : "current_schema() || " + quote_text("." + x)) +
+                            " AS \"Table\", 'analyze' AS \"Op\", 'status' AS \"Msg_type\", 'OK' AS \"Msg_text\"";
+                }
+                begin_statement().sql = rows;
+                return true;
             }
             t.ddl = w == "truncate";
             if (w == "begin" || w == "commit" || w == "rollback" || w == "savepoint" || w == "release")
@@ -2840,6 +2901,32 @@ private:
                 }
                 else if (word(j, "fulltext") || word(j, "spatial"))
                     return refuse(j, "FULLTEXT and SPATIAL indexes");
+                else if (word(j, "foreign") && word(j + 1, "key"))
+                {
+                    // ADD [CONSTRAINT [name]] FOREIGN KEY [index] (cols): the session names an unnamed one
+                    // <table>_ibfk_<n> and indexes its columns where no key starts with them, as InnoDB does.
+                    const bool named = word(a + 1, "constraint") && !word(a + 2, "foreign");
+                    std::string name;
+                    if (named && !name_of(a + 2, name))
+                        return syntax(a + 2);
+                    const size_t cols = kind(j + 2, tk::lparen) ? j + 2 : j + 3;
+                    if (!kind(cols, tk::lparen))
+                        return syntax(cols);
+                    std::string index = name;
+                    if (index.empty() && cols == j + 3 && !name_of(j + 2, index))
+                        return syntax(j + 2);
+                    t.fk_columns = key_names(cols);
+                    if (index.empty() && !t.fk_columns.empty())
+                        index = t.fk_columns[0];
+                    t.fk_index = index;
+                    t.fk_unnamed = !named;
+                    put("ALTER TABLE " + pg + " ADD CONSTRAINT " + (named ? quote_name(name) : std::string("\x03")) +
+                            " FOREIGN KEY",
+                        a);
+                    if (!emit(cols, b))
+                        return false;
+                    continue;
+                }
                 else if (word(j, "foreign") || word(j, "check") || word(j - 1, "constraint"))
                 {
                     put("ALTER TABLE " + pg + " ADD", a);

@@ -93,7 +93,7 @@ public:
     bool jsonb_key(const ast::expr& x, scope& sc, place p, bound::expr_ptr& out, bool& is_int);
     // A call of the built-in function `name` over `args` as they are typed.
     bool call_of(std::string_view name, std::vector<bound::expr_ptr> args, ast::loc_t loc, bound::expr_ptr& out);
-    bool my_auto_increment(bound::expr_ptr& e, const column_desc& col, ast::loc_t loc);
+    bool my_auto_increment(bound::expr_ptr& e, const column_desc& col, ast::loc_t loc, bool raise_only = false);
     // What a string constant becomes without a type to take: text, or a MySQL session's _ci connection collation.
     type_ref literal_text() const { return {m_cx.ci_literals ? types::text_ai_ci : types::text, -1}; }
     // A regclass literal's relation name made its OID's digits; false with 42P01.

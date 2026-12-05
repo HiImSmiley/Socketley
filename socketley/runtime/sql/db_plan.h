@@ -59,7 +59,7 @@ bool make_copy_plan(const relation_desc& r, const std::vector<uint16_t>& columns
 
 // The plan as EXPLAIN prints it, Postgres' text format (costs and rows; with `analyze` the actual figures the run
 // left in the nodes).
-enum class explain_format : uint8_t { text, json, xml, yaml };
+enum class explain_format : uint8_t { text, json, xml, yaml, mysql };   // mysql: MySQL's table, by the MySQL front
 // One line per node for text; the structured formats are one document, as EXPLAIN (FORMAT ...) gives them.
 std::string explain(const plan& p, bool costs, bool analyze, explain_format f = explain_format::text);
 // EXPLAIN's options; `summary` adds the planning and execution times, `timing` the actual times of each node.

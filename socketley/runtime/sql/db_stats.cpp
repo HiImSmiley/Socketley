@@ -370,7 +370,11 @@ double range_share(const table_stats& s, uint16_t column, type_ref t, const std:
         }
         return (static_cast<double>(i) + within) / static_cast<double>(b.size() - 1);
     };
-    const double from = lo ? below(dlo, *lo) : 0.0, to = hi ? below(dhi, *hi) : 1.0;
+    // A bound stands in the middle of its own value's share: an inclusive one takes that half in, as Postgres'
+    // scalarineqsel with iseq does, an exclusive one leaves it out.
+    const double half = 0.5 / std::max(1.0, distinct_values(s, column) - static_cast<double>(c.common.size()));
+    const double from = lo ? std::clamp(below(dlo, *lo) + (lo_inclusive ? -half : half), 0.0, 1.0) : 0.0;
+    const double to = hi ? std::clamp(below(dhi, *hi) + (hi_inclusive ? half : -half), 0.0, 1.0) : 1.0;
     const double hist = std::max(0.0, to - from) * std::max(0.0, 1 - c.null_frac - common_sum);
     return std::clamp(hist + common_in, 0.0, 1.0);
 }

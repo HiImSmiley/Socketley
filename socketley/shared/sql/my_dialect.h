@@ -126,6 +126,11 @@ struct translated
     std::vector<column_extra> columns;
     std::vector<type_domain> domains;   // the domains its columns are declared with, made first where missing
     uint64_t auto_increment{0};   // AUTO_INCREMENT=n
+    // ALTER TABLE ADD FOREIGN KEY: its columns, the name of the index InnoDB makes for them where no key starts with
+    // them, and whether the session names it <table>_ibfk_<n> (its name in `sql` then the byte 0x03).
+    std::vector<std::string> fk_columns;
+    std::string fk_index;
+    bool fk_unnamed{false};
     // Where each piece of `sql` came from: (offset in sql, offset in the MySQL text), ascending in both.
     std::vector<std::pair<uint32_t, uint32_t>> map;
     uint32_t params{0};

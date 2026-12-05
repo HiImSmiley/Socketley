@@ -181,6 +181,10 @@ struct node
     mutable uint64_t actual_rows{0}, loops{0};
     mutable double actual_ms{0}, actual_first_ms{0};
     mutable uint64_t removed{0};          // rows its Filter took out
+    // A MySQL UPDATE's input: the rows read before the last filtered batch, and where its kept rows were read.
+    mutable bool track_reads{false};
+    mutable uint64_t read_base{0}, read{0};
+    mutable std::vector<uint16_t> read_at;
     std::vector<std::unique_ptr<node>> children;
     explicit node(node_kind k) : kind(k) {}
     virtual ~node() = default;
@@ -240,6 +244,7 @@ struct index_scan_node final : node
     key_range range;
     bool reverse{false};
     std::optional<program> filter;
+    std::vector<bool> unread;             // per given column: nothing reads it (MySQL's EXPLAIN asks what an index covers)
     index_scan_node() : node(node_kind::index_scan) {}
 };
 

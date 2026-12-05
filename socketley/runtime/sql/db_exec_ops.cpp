@@ -61,6 +61,16 @@ eval_status filter_batch(const node& n, const program& p, batch& b, const row_re
     if (s == eval_status::ok)
     {
         const uint16_t before = b.rows;
+        if (n.track_reads)
+        {
+            const column& keep = ev.regs[p.result];
+            n.read_at.clear();
+            for (uint16_t i = 0; i < before; ++i)
+                if (!keep.null(i) && keep.values[i].b)
+                    n.read_at.push_back(i);
+            n.read_base = n.read;
+            n.read += before;
+        }
         compact(b, ev.regs[p.result]);
         n.removed += before - b.rows;
     }

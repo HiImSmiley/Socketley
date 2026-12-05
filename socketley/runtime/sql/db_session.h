@@ -100,6 +100,10 @@ public:
         m_fk_checks = fk_checks;
         m_ci_literals = ci_literals;
     }
+    // MySQL's EXPLAIN table of a plan, made by the MySQL front: its columns' names and its rows.
+    using my_explain_fn = std::function<void(const plan&, const catalog_view&, std::vector<std::string>&,
+                                             std::vector<std::vector<std::optional<std::string>>>&)>;
+    void set_mysql_explain(my_explain_fn f) { m_my_explain = std::move(f); }
     void set_mysql(bool on, bool full_group_by = false)
     {
         m_mysql = on;
@@ -448,6 +452,7 @@ private:
     uint64_t m_my_changed{0};
     bool m_mysql{false}, m_mysql_full_group_by{false};
     bool m_fk_checks{true}, m_ci_literals{true};
+    my_explain_fn m_my_explain;
 
     std::map<std::string, std::shared_ptr<prepared>, std::less<>> m_prepared;
     std::map<std::string, std::shared_ptr<portal_state>, std::less<>> m_portals;

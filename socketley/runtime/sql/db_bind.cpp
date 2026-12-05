@@ -3169,6 +3169,11 @@ bool binder::update(const ast::update_statement& s, std::unique_ptr<query>& out,
     }
     if (!set_list(s.set, *r, q->rtable[0].alias, sc, q->set))
         return false;
+    // MySQL 8 moves an AUTO_INCREMENT counter past a value an UPDATE sets.
+    if (m_cx.mysql)
+        for (auto& [k, v] : q->set)
+            if (r->columns[k].ident != column_desc::identity::none && v && !my_auto_increment(v, r->columns[k], s.loc, true))
+                return false;
     if (s.where)
     {
         if (!expr(*s.where, sc, place::where, q->from.where) || !boolean(q->from.where, "WHERE", s.where->loc))
