@@ -542,13 +542,14 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
     param("standard_conforming_strings", "on");
     param("application_name", "");
     build_param_status(m_out, "session_authorization", m_user);
-    build_param_status(m_out, "in_hot_standby", "off");
     // The rest of what the executor reports (is_superuser, search_path ...); the startup's own settings stand.
     std::vector<std::pair<std::string, std::string>> own;
     if (m_exec)
         m_exec->reported(own);
     if (std::none_of(own.begin(), own.end(), [](const auto& x) { return x.first == "is_superuser"; }))
         own.emplace_back("is_superuser", "off");
+    if (std::none_of(own.begin(), own.end(), [](const auto& x) { return x.first == "in_hot_standby"; }))
+        own.emplace_back("in_hot_standby", "off");
     for (const auto& [name, value] : own)
         if (!m_reported.count(name))
         {

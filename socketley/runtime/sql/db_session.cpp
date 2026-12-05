@@ -174,6 +174,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"max_index_keys", "32"},
         {"max_prepared_transactions", "0"},
         {"scram_iterations", "4096"},
+        {"socketley.read", "follower"},
         {"search_path", "\"$user\", public"},
         {"server_encoding", "UTF8"},
         {"server_version", "18.0"},
@@ -1016,6 +1017,7 @@ void db_session::reported(std::vector<std::pair<std::string, std::string>>& out)
                           "standard_conforming_strings", "default_transaction_read_only", "is_superuser",
                           "scram_iterations", "search_path"})
         out.emplace_back(n, setting(n));
+    out.emplace_back("in_hot_standby", standby() ? "on" : "off");
 }
 
 // ── what functions ask of the session ───────────────────────────────────────
@@ -1611,7 +1613,7 @@ std::vector<std::string> db_session::listening_channels()
 void db_session::sync_access()
 {
     const isolation level = m_txn ? m_txn->level() : m_next_txn.level;
-    const bool read_only = m_txn ? m_txn->read_only() : m_next_txn.read_only;
+    const bool read_only = (m_txn ? m_txn->read_only() : m_next_txn.read_only) || standby();
     // READ UNCOMMITTED runs as READ COMMITTED and is shown as it was asked for, as in Postgres.
     std::string& shown = m_gucs["transaction_isolation"];
     if (level == isolation::repeatable_read || shown != "read uncommitted")
@@ -1654,6 +1656,12 @@ db_error db_session::ensure_txn()
     uint64_t lt = 0;
     if (duration_ms(setting("lock_timeout"), lt))
         o.lock_timeout_ms = lt;
+    // A node that follows serves reads alone, as a hot standby does; the hint names where writes go.
+    if (const replicated_log* r = m_engine.options().replicated; r && !r->leads())
+    {
+        o.read_only = o.standby = true;
+        o.leader = r->leader();
+    }
     m_txn = m_engine.txns().begin(m_id, o);
     m_xact_start = pg_now_us();
     m_zone.xact_ts = m_xact_start;
@@ -2157,12 +2165,48 @@ void db_session::run(std::string_view sql, pg::result_sink& out)
     next();
 }
 
+bool db_session::read_through_leader(ast::stmt_kind kind, std::function<void(db_error)> go)
+{
+    using K = ast::stmt_kind;
+    if (std::exchange(m_leader_read, false))
+        return false;
+    replicated_log* r = m_engine.options().replicated;
+    if (!r || (kind != K::select && kind != K::copy && kind != K::explain && kind != K::execute && kind != K::do_ &&
+               kind != K::fetch && kind != K::declare_cursor))
+        return false;
+    const auto it = m_gucs.find("socketley.read");
+    if (it == m_gucs.end() || it->second != "leader")
+        return false;
+    // A transaction that holds its snapshot already reads at it, whatever commits after.
+    if (m_txn && m_txn->level() == isolation::repeatable_read && m_txn->snapshot_ts())
+        return false;
+    std::weak_ptr<bool> alive = m_alive;
+    r->read_index([this, alive, go = std::move(go)](bool ok) {
+        if (alive.expired())
+            return;
+        if (!ok)
+            return go(db_error{"40001", "could not serialize access: this node could not learn its database's leader's "
+                                        "commit index for socketley.read = 'leader'; try again"});
+        m_leader_read = true;
+        go({});
+    });
+    return true;
+}
+
 void db_session::next()
 {
     if (m_at >= m_stmts.size())
         return finish_query();
     const ast::statement& s = *m_stmts[m_at];
     std::weak_ptr<bool> alive = m_alive;
+    if (read_through_leader(s.kind, [this, alive](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return statement_done(e, {});
+            next();
+        }))
+        return;
     run_statement(s, [this, alive](db_error e, std::string tag) {
         if (alive.expired())
             return;
@@ -2964,6 +3008,17 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         m_default_txn.read_only = on;
         if (!m_txn && !in_string())
             m_next_txn.read_only = on;
+    }
+    else if (name == "socketley.read")
+    {
+        // Where a node of a cluster reads: its own published state, or what its database's leader has answered.
+        value = lower(value);
+        if (value != "follower" && value != "leader")
+        {
+            db_error e{"22023", "invalid value for parameter \"socketley.read\": \"" + value + "\""};
+            e.hint = "Available values: follower, leader.";
+            return e;
+        }
     }
     m_gucs[name] = value;
     return {};
@@ -4936,12 +4991,22 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
         p->runs_plan = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
                        k == ast::stmt_kind::delete_;
     }
-    if (p->runs_plan && m_engine.ready())
+    // A statement's shape comes from its plan, which needs the catalog: Parse before it is read would describe no
+    // rows and Execute would then send them, so it is refused as Postgres refuses a connection while it starts.
+    const bool planned = p->runs_plan || (!p->ast.empty() && p->ast[0]->kind == ast::stmt_kind::declare_cursor);
+    if (planned && !m_engine.ready())
+    {
+        err = m_engine.failure().empty()
+                  ? pg::sql_error{"57P03", "the database system is starting up", "", "", 0}
+                  : pg::sql_error{"58030", m_engine.failure(), "", "", 0};
+        return false;
+    }
+    if (p->runs_plan)
     {
         if (!plan_prepared(*p, err))
             return false;
     }
-    else if (!p->ast.empty() && p->ast[0]->kind == ast::stmt_kind::declare_cursor && m_engine.ready())
+    else if (!p->ast.empty() && p->ast[0]->kind == ast::stmt_kind::declare_cursor)
     {
         // DECLARE's parameters are its query's, typed as Parse types that query's.
         prepared inner;
@@ -5360,6 +5425,17 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
         return;
     }
     auto ps = it->second;
+    // A portal's first Execute reads through the leader; one a row limit stopped goes on at its snapshot.
+    const auto resume = [this, alive = std::weak_ptr<bool>(m_alive), n = std::string(name), max_rows, &out](db_error e) {
+        if (alive.expired())
+            return;
+        if (e.sqlstate.empty())
+            return execute(n, max_rows, out);
+        out.error(to_pg(e));
+        out.finished();
+    };
+    if (!ps->running && !ps->st->ast.empty() && read_through_leader(ps->st->ast.front()->kind, resume))
+        return;
     m_out = &out;
     m_cancel = m_cancel_deadline = false;
     // The text is the prepared statement's, as Postgres shows it; the point read pays one compare for it.

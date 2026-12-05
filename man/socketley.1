@@ -28050,6 +28050,63 @@ when the bucket wants one, as
 of the metrics runtime reads it; a runtime that only restores needs this
 flag alone.
 .TP
+.BI \-\-nodes " file"
+Makes the runtime a node of a cluster, in the form of a stream's nodes file:
+.B self
+.IR name ,
+one
+.B node
+.I name client-host:port node-host:port
+.RB [ ca= \fIfile\fR]
+line for every node, this one too,
+.B voters
+.I name ...
+and
+.B key
+.I name secret.
+Each database (and the runtime's catalog of databases and roles) is a Raft
+group over the nodes: a commit is answered once most voters hold it in their
+logs, and every node applies it. Shard
+.I s
+of a node speaks to shard
+.I s
+of the others on the node port plus
+.IR s ,
+so every node runs the same
+.BR \-\-shards .
+The links are TLS when the file gives a
+.BR ca= ,
+presenting
+.B \-\-cert
+and
+.BR \-\-key ;
+cleartext links go only to addresses that are not public.
+A node that does not lead a database answers reads from what it has applied,
+as a hot standby, and refuses writes with 25006 and the leader's address;
+.B SHOW transaction_read_only
+and the
+.B in_hot_standby
+parameter tell
+.BR target_session_attrs=read\-write .
+.B SET socketley.read = 'leader'
+makes a session's reads wait for a read round of the leader (Raft's
+ReadIndex), so they see every commit answered before them; a node that cannot
+reach the leader within two seconds refuses such a read with 40001.
+A node that fell behind the leader's last checkpoint copies its page file and
+control from the leader, ending the sessions on that database for the moment
+the files are swapped; the catalog's log is kept whole, so a node behind it
+catches up by its entries.
+.B CREATE DATABASE
+with a
+.B TEMPLATE
+other than template0 or template1 is refused with 0A000, since its files would
+be copied on one node alone.
+.B \-\-nodes
+takes
+.B \-\-fsync always
+and does not go with
+.BR \-\-archive .
+.TP
 .BI \-\-web " port"
 .B /_changes
 on HTTP at 127.0.0.1, which the entrance reaches by

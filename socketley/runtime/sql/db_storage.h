@@ -34,6 +34,26 @@ namespace socketley::sql::db
 // The wall clock a logged bundle was written at, in microseconds since the epoch; 0 for one logged before it was kept.
 bool bundle_wall_us(std::string_view bundle, uint64_t& wall_us);
 
+// The log a database's bundles go to on a node of a cluster (--nodes), in place of db::wal: its Raft group's
+// (sql_nodes.h), whose index orders a bundle as an LSN does.
+class replicated_log
+{
+public:
+    virtual ~replicated_log() = default;
+    // `bundle` proposed, this node leading its group; false with the sqlstate and message of the refusal.
+    virtual bool propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
+                         std::string& message) = 0;
+    // A checkpoint through `index` is durable: the log up to it may go.
+    virtual void checkpointed(uint64_t index) = 0;
+    // Whether this node leads the group and takes writes.
+    virtual bool leads() const = 0;
+    // Where the leader is, for a refusal's hint: "node <name> at <host:port>", empty while none is known.
+    virtual std::string leader() const = 0;
+    // `done(true)` once this node has published every commit the leader answered before the call (ReadIndex); false
+    // when no leader is known or it did not answer in time.
+    virtual void read_index(std::function<void(bool)> done) = 0;
+};
+
 class disk_store final : public store, private load_pages
 {
 public:
@@ -46,6 +66,7 @@ public:
         size_t checkpoint_dirty_share{2};       // or dirty or newly made pages over 1/share of the frames; 0: the log alone
         uint32_t shared_frames{0};              // frames in shared memory other shards read the pages in, 0 for none
         bool archived{false};                   // --archive: every row in the log, no load's pages instead
+        replicated_log* replicated{nullptr};    // --nodes: bundles to the database's Raft group, not db::wal
     };
 
     disk_store();
@@ -87,6 +108,23 @@ public:
     uint64_t retained_bound() const override { return m_opts.cache_bytes / 4; }
     uint64_t oldest_snapshot_ts() const override { return m_versions ? m_versions->oldest_pinned_ts() : 0; }
     bool failure(std::string& sqlstate, std::string& message) override;
+    bool commit_refusal(std::string& sqlstate, std::string& message) const override;
+
+    // ── a node of a cluster (--nodes) ────────────────────────────────────────
+    // A committed entry of the database's log, in order: a bundle this node proposed in that term is durable, another
+    // node's is applied as recovery applies one, an entry at or before the checkpoint opened from is passed over.
+    // `bundle` empty for an entry that holds none (a leader's no-op, a membership change).
+    void committed(uint64_t index, uint64_t term, std::string_view bundle);
+    // This node's proposals not yet committed, answered 40003 now (its leadership lost, their fate unknown); they
+    // stay in line, applied if the log commits them after all.
+    void abandon_pending(const std::string& why);
+    // `then` once every bundle through `index` is published (a read round's index, ReadIndex).
+    void when_published(uint64_t index, std::function<void()> then);
+    // The newest index committed() was given, and the checkpoint's this store opened from or restored.
+    uint64_t seen_index() const { return m_seen_index; }
+    // Told after another node's bundle that changed the catalog is published, so the catalog is read again.
+    std::function<void()> on_foreign_catalog;
+    uint64_t checkpoint_index() const { return m_ckpt_lsn; }
 
     // ── upkeep, on the owner's loop turns ────────────────────────────────────
     // Frames trimmed, freed pages taken back, a checkpoint begun when the log or the dirty pages ask for one.
@@ -124,7 +162,7 @@ public:
     {
         return {m_bundles, m_log_to_durable_us, m_log_to_answer_us, m_apply_waits, m_apply_tries, m_wal.syncs(), m_wal.sync_us()};
     }
-    uint64_t wal_end() const { return m_wal.end(); }
+    uint64_t wal_end() const { return m_opts.replicated ? m_seen_index : m_wal.end(); }
     // The commits logged and not yet answered, those of them not yet on the disk, whether an apply waits for pages
     // and whether the log's sync runs or is owed: where a commit that is not answered stands.
     struct queue
@@ -140,7 +178,7 @@ public:
         return {m_jobs.size(), nd, m_apply_reading, m_wal.syncing()};
     }
     // What the database takes on the disk: the page file and the log a recovery would read.
-    uint64_t bytes() const { return (m_pool ? uint64_t(m_pool->file_pages()) * page_size : 0) + (m_wal.end() - m_ckpt_lsn); }
+    uint64_t bytes() const { return (m_pool ? uint64_t(m_pool->file_pages()) * page_size : 0) + log_since_checkpoint(); }
     const buffer_pool& pool() const { return *m_pool; }
     const root& published() const { return m_versions->current(); }
     // The region other shards read this database's published pages in, null without one.
@@ -165,6 +203,7 @@ private:
         std::vector<db::commit> commits;
         std::vector<uint64_t> ts;
         uint64_t lsn{0};
+        uint64_t term{0};   // --nodes: the term this node proposed it in, 0 for another node's
         bool applied{false}, durable{false}, failed{false}, waited{false}, merged{false};
         uint64_t logged_us{0};
         root after{};
@@ -183,6 +222,11 @@ private:
     bool apply_bundle(const root& base, const std::vector<const db::commit*>& commits, const std::vector<uint64_t>& ts,
                       uint64_t lsn, root& out, std::vector<page_no>& missing, std::string& why);
     void pump();
+    // --nodes: this node's proposals from `from` on, which the log no longer holds, answered with `sqlstate`.
+    void fail_own_from(size_t from, const char* sqlstate, const std::string& why);
+    void settle_reads();
+    // The log written since the last checkpoint, which begins the next one when over --checkpoint's bytes.
+    uint64_t log_since_checkpoint() const { return m_opts.replicated ? m_repl_bytes : m_wal.end() - m_ckpt_lsn; }
     // Pages free to reuse given to the pool.
     void release_pages(const std::vector<page_no>& freed);
     void fail_all(const std::string& why);
@@ -279,6 +323,14 @@ private:
     uint64_t m_next_load{0};
     std::unordered_map<uint64_t, std::unordered_set<page_no>> m_load_pages;
     std::vector<std::pair<uint64_t, std::vector<page_no>>> m_loads_published;
+    // --nodes: the newest index committed() was given, the bundles' bytes since the last checkpoint, the waiters
+    // for durable indexes and for published ones, and the refusal a commit's done(false) reads.
+    uint64_t m_seen_index{0};
+    uint64_t m_repl_bytes{0};
+    std::multimap<uint64_t, std::function<void(bool)>> m_durable_waits;
+    std::multimap<uint64_t, std::function<void()>> m_read_waits;
+    std::string m_refusal_state, m_refusal_message;
+    std::set<uint64_t> m_failed_own;   // indexes of this node's proposals the log did not keep, until a checkpoint passes
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

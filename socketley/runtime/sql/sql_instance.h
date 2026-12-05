@@ -68,6 +68,9 @@ public:
     std::string_view get_archive() const { return m_archive; }
     void set_archive_credentials(std::string_view p) { m_archive_credentials = std::string(p); }
     std::string_view get_archive_credentials() const { return m_archive_credentials; }
+    // --nodes: the cluster this runtime is a node of, a file of its nodes, voters and key (shared/cluster/nodes_file.h).
+    void set_nodes(std::string_view path) { m_nodes = std::string(path); }
+    std::string_view get_nodes() const { return m_nodes; }
 
     // --web: the port of /_changes, HTTP on 127.0.0.1 behind the entrance; 0 for none.
     void set_web_port(uint16_t p) { m_web = p; }
@@ -107,6 +110,7 @@ private:
     uint64_t m_cache_bytes{0}, m_max_tx_bytes{0}, m_max_bytes{0};
     bool m_anonymous{false};
     std::string m_archive, m_archive_credentials;
+    std::string m_nodes;
     uint16_t m_web{0};
     std::string m_keys;
 

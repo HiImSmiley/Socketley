@@ -63,6 +63,8 @@ private:
     };
     void reserve(tree_id state, sequence_desc d, std::string name);
     void finish(tree_id state, db_error err, int64_t first, int64_t count);
+    // The store's refusal of a block's commit, read inside its answer.
+    db_error refusal() const;
 
     store& m_store;
     std::map<tree_id, slot> m_slots;

@@ -303,6 +303,16 @@ bool node_links::send(uint32_t number, char tag, std::string_view body)
     return true;
 }
 
+size_t node_links::queued(uint32_t number) const
+{
+    const auto it = m_out.find(number);
+    if (it == m_out.end() || !it->second)
+        return 0;
+    const auto h = m_held.find(it->second.get());
+    const peer_link& l = *it->second;
+    return l.queue.size() + (l.wire_out.size() - l.wire_off) + (h == m_held.end() ? 0 : h->second.size());
+}
+
 bool node_links::up(uint32_t number) const
 {
     const auto it = m_out.find(number);

@@ -40,6 +40,7 @@ namespace socketley::sql
 {
 
 class sql_run;
+class sql_nodes;
 struct core_call;
 class changes_front;
 
@@ -159,6 +160,10 @@ public:
     sql_lua& lua() { return m_lua; }
     stmt_stats& statements() { return m_stmts; }
     sql_instance& owner() { return m_owner; }
+    sql_nodes* nodes() const { return m_nodes.get(); }
+    // --nodes: database `key`'s files replaced by its leader's checkpoint, copied to `dir`/copy.data with `control`:
+    // its sessions ended, its engine let go, the files swapped once nothing holds it, and opened again.
+    void install_copy(uint64_t key, const std::string& dir, std::string control, uint64_t cookie);
     const user_table& users() const { return m_users; }
     // The engine of database `name` for a session, which keeps it open; null with `refusal` (3D000 for one that does
     // not exist, 55000 for one that takes no connections, 53300 past its limit, which a superuser may pass).
@@ -260,6 +265,10 @@ private:
     // given the new rows before `done`.
     void commit_global(std::vector<db::catalog_change> changes, std::function<void(db::db_error)> done);
     void send_rows(std::function<void()> done);
+    // --nodes, shard 0: socketley_global's leader told to the other shards, whose databases' leaderships follow it.
+    void send_node_leader(uint32_t number);
+    uint32_t m_told_leader{UINT32_MAX};
+    uint32_t m_told_ticks{0};
     // Another shard: socketley_global's rows as shard 0 sent them, taken when newer than the copy held.
     bool take_rows(std::string_view encoded);
     void ask_rows();
@@ -357,6 +366,12 @@ private:
     };
     // --archive: the databases this shard writes, their logs and bases uploaded; a restore asked for, its errors.
     std::unique_ptr<db::archive> m_archive;
+    // --nodes: this shard's links and the Raft groups of the databases it owns.
+    std::unique_ptr<sql_nodes> m_nodes;
+    // On a node of a cluster: the engines whose rows the catalog no longer holds closed, their groups with them.
+    void close_gone(const db::catalog_view& v);
+    // The key of an engine's Raft group: 0 for socketley_global, the database's oid.
+    static uint64_t group_key(const db::database_desc& d) { return d.id; }
     std::unique_ptr<db::restore> m_restore;
     std::string m_restore_error;
     bool m_restored{false};
@@ -417,6 +432,16 @@ private:
     };
     std::shared_ptr<std::vector<retired_db>> m_retired{std::make_shared<std::vector<retired_db>>()};
     void free_retired();
+    // --nodes: copies of a leader's checkpoint waiting for their database's engine to go, by its directory.
+    struct copy_install
+    {
+        std::string name;
+        uint64_t key{0}, cookie{0};
+        std::string control;
+    };
+    std::map<std::string, copy_install> m_installs;
+    void finish_install(const std::string& dir);
+    bool installing(std::string_view name) const;
     std::set<std::string, std::less<>> m_making;  // names CREATE DATABASE is making
     bool m_accepting{false};
     std::vector<std::pair<uint64_t, std::string>> m_early_calls;  // calls come before the databases were open

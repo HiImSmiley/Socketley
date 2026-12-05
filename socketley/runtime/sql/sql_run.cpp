@@ -1,4 +1,5 @@
 #include "sql_run.h"
+#include "sql_nodes.h"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -7,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstring>
 #include <filesystem>
@@ -19,6 +21,7 @@
 #include "../../shared/crypto/password_hash.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/sql/pg_auth.h"
+#include "db_checkpoint.h"
 #include "db_datetime.h"
 #include "../../shared/net/address_key.h"
 #include "../../shared/ipc/shard_call.h"
@@ -696,7 +699,40 @@ bool sql_run::start(std::string& why)
         return false;
     }
     m_eo.archived = !m_owner.get_archive().empty();
-    if (m_eo.archived)
+    if (!m_owner.get_nodes().empty())
+    {
+        if (m_eo.archived)
+            return why = "--nodes and --archive do not go together yet: a node's log is its Raft group's", false;
+        if (!m_eo.sync_each_commit)
+            return why = "--nodes answers a commit once most nodes have it on their disks; --fsync " +
+                         std::string(m_owner.get_fsync()) + " does not go with it", false;
+        cluster::nodes_config nodes;
+        if (!cluster::load_nodes(std::string(m_owner.get_nodes()), nodes, why))
+            return why = "--nodes " + why, false;
+        m_nodes = std::make_unique<sql_nodes>(*this, m_loop, nodes, m_shard);
+        if (!m_nodes->start(why))
+            return why = "--nodes: " + why, false;
+        // A bulk load's pages are no entry of the log: its rows go into it, as --archive has them.
+        m_eo.archived = true;
+        m_nodes->on_leadership = [this](uint64_t key, bool leader) {
+            if (!leader || m_stopped)
+                return;
+            // The new leader writes what a database's leader owes it: its own row types, no sessions' leftovers.
+            db::db_engine* e = key == 0 ? m_global.get() : nullptr;
+            if (!e)
+                for (auto& [name, d] : m_dbs)
+                    if (const auto v = global_view(); v && v->database(name) && v->database(name)->id == key)
+                        e = d.get();
+            if (!e || e->mirror())
+                return;
+            e->when_ready([this, e, key] {
+                db::drop_leftover_temp_schemas(*e);
+                if (key)
+                    db::own_row_types(*e, key);
+            });
+        };
+    }
+    if (m_eo.archived && !m_nodes)
     {
         m_archive = std::make_unique<db::archive>(m_loop, m_fio, m_hash, std::string(m_owner.get_name()));
         if (!m_archive->configure(m_owner.get_archive(), std::string(m_owner.get_archive_credentials()), why))
@@ -718,9 +754,17 @@ bool sql_run::start(std::string& why)
     go.dir = m_eo.dir + "/global";
     go.cache_bytes = 4u << 20;
     go.max_bytes = 0;
+    if (m_nodes && !(go.replicated = m_nodes->open_group(0, "socketley_global", go.dir, why)))
+        return why = "socketley_global's log: " + why, false;
     m_global = std::make_unique<db::db_engine>();
     if (!open_engine(*m_global, go, why))
         return false;
+    if (m_nodes)
+    {
+        m_nodes->attach(0, &m_global->store());
+        // The leader's changes to the databases are followed here: new ones opened, dropped ones closed.
+        m_global->on_followed = [this] { databases_ready(); };
+    }
     m_global->when_ready([this] { databases_ready(); });
     return true;
 }
@@ -813,8 +857,9 @@ bool sql_run::open_engine(db::db_engine& e, const db::engine_options& o, std::st
     });
     if (!e.open(o, &m_fio, why))
         return false;
-    // Temporary schemas a killed run left go first, before any client's session asks for its own.
-    if (!e.mirror())
+    // Temporary schemas a killed run left go first, before any client's session asks for its own; on a node of a
+    // cluster its leader does that when it begins to lead.
+    if (!e.mirror() && !o.replicated)
         e.when_ready([&e] { db::drop_leftover_temp_schemas(e); });
     return true;
 }
@@ -842,6 +887,11 @@ std::shared_ptr<db::db_engine> sql_run::open_database(const db::database_desc& d
     if (sharded())
         o.shared_frames = static_cast<uint32_t>(std::min<uint64_t>(2 * (o.cache_bytes / db::page_size) + 65536,
                                                                    UINT32_MAX - 1));
+    if (m_nodes)
+    {
+        if (!(o.replicated = m_nodes->open_group(group_key(d), d.name, o.dir, why)))
+            return nullptr;
+    }
     auto dropped = std::make_shared<bool>(false);
     std::shared_ptr<db::db_engine> e(new db::db_engine, [g = m_retired, dir = o.dir, dropped](db::db_engine* p) {
         g->push_back(retired_db{std::unique_ptr<db::db_engine>(p), dir, dropped});
@@ -849,9 +899,13 @@ std::shared_ptr<db::db_engine> sql_run::open_database(const db::database_desc& d
     if (!open_engine(*e, o, why))
     {
         e->close();
+        if (m_nodes)
+            m_nodes->close_group(group_key(d));
         return nullptr;
     }
-    if (!e->mirror())
+    if (m_nodes)
+        m_nodes->attach(group_key(d), &e->store());
+    if (!e->mirror() && !m_nodes)
         e->when_ready([p = e.get(), id = d.id] { db::own_row_types(*p, id); });
     m_dbs[d.name] = e;
     m_dropped[d.name] = dropped;
@@ -868,7 +922,73 @@ void sql_run::free_retired()
         std::error_code ec;
         if (*r.dropped)
             std::filesystem::remove_all(r.dir, ec);
+        else if (m_installs.count(r.dir))
+            finish_install(r.dir);
     }
+}
+
+bool sql_run::installing(std::string_view name) const
+{
+    for (const auto& [dir, c] : m_installs)
+        if (c.name == name)
+            return true;
+    return false;
+}
+
+void sql_run::install_copy(uint64_t key, const std::string& dir, std::string control, uint64_t cookie)
+{
+    const auto v = global_view();
+    const db::database_desc* d = nullptr;
+    if (v)
+        for (const db::database_desc& x : v->databases())
+            if (x.id == key)
+                d = &x;
+    // Dropped meanwhile: nothing to install.
+    if (!d || m_stopped)
+        return;
+    const std::string name = d->name;
+    m_installs[dir] = copy_install{name, key, cookie, std::move(control)};
+    // Readers on the other shards' mirrors go too: the pages they map are the engine's that goes.
+    unmirror_peers(name, true, [this, name, key, dir](size_t) {
+        if (m_stopped || !m_installs.count(dir))
+            return;
+        bool asker = false;
+        for (client_link* c : sessions_on(name, 0, asker))
+            if (c->s)
+                c->s->terminate(refusal("57P01", "terminating connection: this node takes its leader's copy of "
+                                                 "database \"" + name + "\", being too far behind its log"));
+        m_nodes->attach(key, nullptr);
+        m_dropped.erase(name);
+        // The last session that lets go of the engine retires it; with none, that is now.
+        if (m_dbs.erase(name) == 0)
+            after(0, [this, dir] {
+                if (m_installs.count(dir))
+                    finish_install(dir);
+            });
+    });
+}
+
+void sql_run::finish_install(const std::string& dir)
+{
+    const auto it = m_installs.find(dir);
+    copy_install c = std::move(it->second);
+    m_installs.erase(it);
+    if (m_stopped)
+        return;
+    std::string why;
+    db::control ctl;
+    bool ok = db::decode_control(c.control, ctl, why);
+    if (ok && ::rename((dir + "/copy.data").c_str(), (dir + "/data").c_str()) != 0)
+        ok = false, why = std::string("data: ") + std::strerror(errno);
+    if (ok)
+        ok = db::write_control(dir + "/control", ctl, why);
+    if (!ok)
+        LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + c.name +
+                   "'s copy of its leader's checkpoint could not be put in place: " + why).c_str());
+    else
+        m_nodes->copy_installed(c.key, c.cookie);
+    // Opened again either way: on its old files a failed copy is asked for again.
+    open_owned();
 }
 
 void sql_run::databases_ready()
@@ -896,6 +1016,9 @@ void sql_run::databases_ready()
         for (const auto* d : {&t1, &t0, &pg})
             db::catalog::put_database(*d, ch);
         m_global->write_catalog(std::move(ch), [this](db::db_error e) {
+            // On a node of a cluster the leader writes them, the others get them by its log: asked again until here.
+            if (!e.sqlstate.empty() && m_nodes)
+                return after(300, [this] { databases_ready(); });
             if (!e.sqlstate.empty())
             {
                 LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": the databases could not be written: " +
@@ -935,17 +1058,45 @@ void sql_run::databases_ready()
     send_rows([] {});
 }
 
+void sql_run::close_gone(const db::catalog_view& v)
+{
+    std::vector<std::string> gone;
+    for (const auto& [name, e] : m_dbs)
+        if (!v.database(name))
+            gone.push_back(name);
+    for (const std::string& name : gone)
+    {
+        bool asker = false;
+        for (client_link* c : sessions_on(name, 0, asker))
+            if (c->s)
+                c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
+        const auto e = m_dbs.find(name);
+        // Its group first, so no committed entry reaches the store it is letting go of.
+        const std::string id = std::filesystem::path(e->second->options().dir).filename().string();
+        m_nodes->close_group(std::strtoull(id.c_str(), nullptr, 10));
+        // Its files go once the last session lets go of its engine.
+        if (const auto it = m_dropped.find(name); it != m_dropped.end())
+        {
+            *it->second = true;
+            m_dropped.erase(it);
+        }
+        m_dbs.erase(e);
+    }
+}
+
 void sql_run::open_owned()
 {
     const auto v = global_view();
     if (!v || m_stopped)
         return;
+    if (m_nodes)
+        close_gone(*v);
     for (const db::database_desc& d : v->databases())
     {
         if (db::row_only(d) || owner_of(d) != m_shard)
             continue;
         std::string why;
-        if (!m_dbs.count(d.name) && !open_database(d, why))
+        if (!m_dbs.count(d.name) && !installing(d.name) && !open_database(d, why))
             LOG_ERROR(("sql " + std::string(m_owner.get_name()) + ": database " + d.name + " did not open: " + why)
                           .c_str());
     }
@@ -1000,7 +1151,10 @@ std::shared_ptr<db::db_engine> sql_run::engine_of(std::string_view name, bool su
         return it->second;
     }
     const db::database_desc* d = g ? g->database(name) : nullptr;
-    if (d && !db::row_only(*d) && owner_of(*d) != m_shard)
+    if (d && installing(name))
+        out = refusal("57P03", "database \"" + std::string(name) + "\" is being brought up to its leader's checkpoint "
+                                   "on this node; try again in a moment");
+    else if (d && !db::row_only(*d) && owner_of(*d) != m_shard)
         out = refusal("57P03", "database \"" + std::string(name) + "\" is served by shard " +
                                    std::to_string(owner_of(*d)) + ", which could not take this connection");
     else if (d && !m_making.count(name))
@@ -1054,6 +1208,10 @@ void sql_run::create_database(db::database_desc d, const std::string& from, uint
     const db::database_desc* src = from.empty() ? nullptr : v->database(from);
     if (!from.empty() && !src)
         return done({"3D000", "template database \"" + from + "\" does not exist"});
+    // A copy of the template's files would be made on this node alone, outside the log the other nodes follow.
+    if (src && m_nodes && !db::row_only(*src))
+        return done({"0A000", "CREATE DATABASE with TEMPLATE " + from + " is not supported on a node of a cluster "
+                              "(--nodes): a database starts there from template0 or template1"});
     std::vector<uint32_t> owned(m_nshards, 0);
     for (const db::database_desc& o : v->databases())
         if (!db::row_only(o))
@@ -1320,6 +1478,8 @@ void sql_run::stop()
         if (c->s && !c->dead)
             c->s->terminate(refusal("57P01", "terminating connection due to administrator command"));
     m_front.stop();
+    if (m_nodes)
+        m_nodes->stop();
     if (m_pumps)
         m_pumps->stop();
     if (m_web)
@@ -1346,7 +1506,7 @@ void sql_run::stop()
 
 bool sql_run::drained() const
 {
-    return m_loop.owner_drained(this);
+    return m_loop.owner_drained(this) && (!m_nodes || m_nodes->drained());
 }
 
 void sql_run::on_loop_turn()
@@ -1593,7 +1753,7 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
 bool sql_run::is_verb(std::string_view v)
 {
     return v == "sessions" || v == "kill-session" || v == "top" || v == "slow" || v == "databases" || v == "checkpoint" ||
-           v == "locks" || v == "backup" || v == "backups";
+           v == "locks" || v == "backup" || v == "backups" || v == "nodes";
 }
 
 std::string sql_run::verb_header(std::string_view v)
@@ -1610,6 +1770,8 @@ std::string sql_run::verb_header(std::string_view v)
         return "database\tsession\tkind\trelation\tmode\tstate\n";
     if (v == "backups")
         return "database\tkey\tbase\tstate\tarchived_to\tdurable\terror\n";
+    if (v == "nodes")
+        return "database\tterm\trole\tleader\tcommit\tapplied\n";
     return {};
 }
 
@@ -1754,6 +1916,8 @@ std::string sql_run::verb(const std::vector<std::string>& words)
                 e->store().checkpoint_after([](bool) {});
         return {};
     }
+    if (v == "nodes")
+        return m_nodes ? m_nodes->describe() : std::string("error: sql: this runtime is no node of a cluster (--nodes)\n");
     if (v == "backup" || v == "backups")
     {
         // backup [database]: a base of each database this shard writes (global on shard 0) begun on its next tick.
@@ -1874,6 +2038,17 @@ void sql_run::tick()
 {
     for (auto& [name, e] : m_dbs)
         e->set_max_bytes(m_owner.get_max_bytes());
+    if (m_nodes)
+    {
+        m_nodes->tick();
+        // Told again now and then, so a shard that missed it while it started has it.
+        if (const uint32_t l = m_nodes->global_leader(); m_shard == 0 && (l != m_told_leader || ++m_told_ticks >= 20))
+        {
+            m_told_leader = l;
+            m_told_ticks = 0;
+            send_node_leader(l);
+        }
+    }
     each_engine([](db::db_engine& e) { e.tick(); });
     archive_tick();
     // --web: every database this shard owns keeps its changes from its open on, for /_changes.

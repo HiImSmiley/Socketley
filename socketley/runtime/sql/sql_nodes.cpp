@@ -1,0 +1,747 @@
+#include "sql_nodes.h"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+
+#include "db_checkpoint.h"
+#include "sql_instance.h"
+#include "sql_run.h"
+#include "../../shared/cluster/raft_codec.h"
+#include "../../shared/loop/event_loop.h"
+#include "../../shared/persist/read_file.h"
+#include "../../shared/util/byte_codec.h"
+#include "../../shared/util/logging.h"
+#include "../../shared/util/random_id.h"
+#include "../../shared/util/wall_clock.h"
+
+namespace socketley::sql
+{
+
+namespace
+{
+constexpr int64_t tick_ms = 100;
+// A bundle's part: under the links' 16 MiB frame with an append's 12 entries of them.
+constexpr size_t part_bytes = 1u << 20;
+// A leadership lost this long ago leaves its proposals' answers to be: 40003.
+constexpr int64_t abandon_after_ms = 5000;
+// A copy of the leader's checkpoint asked again after a refusal or with no leader known, and when no piece came.
+constexpr int64_t copy_retry_ms = 1000;
+constexpr int64_t copy_stall_ms = 10000;
+// A read round the leader did not answer in two election timeouts: lost with a link, or no leader any more.
+constexpr int64_t read_wait_ms = 2000;
+}   // namespace
+
+// ── a group ─────────────────────────────────────────────────────────────────
+
+bool sql_group::leads() const
+{
+    // A new leader takes writes once it applied every entry of earlier terms, so its commit stamps follow theirs.
+    return m_group.is_open() && m_group.core().current_role() == raft::role::leader &&
+           m_group.applied() >= m_group.core().term_start() && !m_copying;
+}
+
+std::string sql_group::leader() const
+{
+    return m_nodes.leader_of(m_key);
+}
+
+void sql_group::read_index(std::function<void(bool)> done)
+{
+    m_nodes.read_index(m_key, std::move(done));
+}
+
+bool sql_group::propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
+                        std::string& message)
+{
+    if (!leads())
+    {
+        sqlstate = "25006";
+        const std::string at = m_nodes.leader_of(m_key);
+        message = "cannot execute a write here: this node (" + m_nodes.m_nodes.self + ") does not lead database " +
+                  m_name + (at.empty() ? "; no leader is known now" : "; its leader is " + at);
+        return false;
+    }
+    std::vector<std::string> pieces;
+    if (bundle.size() + 1 <= part_bytes)
+        pieces.push_back("B" + bundle);
+    else
+        for (size_t at = 0; at < bundle.size(); at += part_bytes)
+        {
+            const size_t n = std::min(part_bytes, bundle.size() - at);
+            pieces.push_back((at + n == bundle.size() ? "L" : "P") + bundle.substr(at, n));
+        }
+    raft::proposal p;
+    for (auto& piece : pieces)
+    {
+        p = m_group.propose(std::move(piece));
+        if (p.status != raft::propose_status::ok)
+        {
+            // Parts already in the log without their last are passed over by every node.
+            sqlstate = p.status == raft::propose_status::not_leader ? "25006" : "40001";
+            message = p.status == raft::propose_status::not_leader
+                          ? "cannot execute a write here: this node no longer leads database " + m_name
+                      : p.status == raft::propose_status::transferring
+                          ? "could not serialize access: database " + m_name +
+                                "'s leadership is moving to another node; try again there"
+                          : "could not serialize access: database " + m_name +
+                                "'s log has too many entries waiting for most nodes; try again";
+            return false;
+        }
+    }
+    index = p.index;
+    term = p.term;
+    return true;
+}
+
+void sql_group::checkpointed(uint64_t index)
+{
+    // socketley_global's log is kept whole, so a node behind it catches up by its entries and never swaps the engine
+    // every session's catalog reads; its entries are the rare changes of databases and roles.
+    if (m_key == 0)
+        return;
+    // The snapshot names the checkpoint alone: a node that needs it copies the leader's page file then.
+    socketley::bytes::writer w;
+    w.u64(index);
+    m_group.compact(index, w.take());
+}
+
+void sql_group::deliver(uint64_t index, uint64_t term, std::string_view bundle)
+{
+    if (m_store && !m_copying && m_held.empty())
+        return m_store->committed(index, term, bundle);
+    raft::entry e;
+    e.index = index;
+    e.term = term;
+    e.data = std::string(bundle);
+    m_held.emplace_back(std::move(e), true);
+}
+
+void sql_group::applied(const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed)
+{
+    // A snapshot past what this node's store holds: the leader's checkpoint is copied, and what commits after waits.
+    if (restore)
+    {
+        socketley::bytes::reader r(restore->data);
+        uint64_t ckpt = 0;
+        if (!r.u64(ckpt))
+            ckpt = restore->index;
+        const uint64_t have = m_store ? std::max(m_store->seen_index(), m_store->checkpoint_index()) : 0;
+        m_parts.clear();
+        if (ckpt > have)
+        {
+            m_copying = true;
+            m_held.clear();
+            m_nodes.ask_copy(*this);
+        }
+    }
+    for (const raft::entry& e : committed)
+    {
+        if (e.type != raft::entry_type::normal || e.data.empty())
+        {
+            m_parts.clear();
+            deliver(e.index, e.term, {});
+            continue;
+        }
+        const char kind = e.data.front();
+        const std::string_view body = std::string_view(e.data).substr(1);
+        if (kind == 'B')
+        {
+            m_parts.clear();
+            deliver(e.index, e.term, body);
+        }
+        else if (kind == 'P' || kind == 'L')
+        {
+            // Parts of one bundle are consecutive entries of one term; a part of another term begins anew.
+            if (!m_parts.empty() && m_parts_term != e.term)
+                m_parts.clear();
+            m_parts_term = e.term;
+            m_parts.append(body);
+            if (kind == 'L')
+            {
+                const std::string whole = std::move(m_parts);
+                m_parts.clear();
+                deliver(e.index, e.term, whole);
+            }
+        }
+    }
+}
+
+// ── the node ────────────────────────────────────────────────────────────────
+
+sql_nodes::sql_nodes(sql_run& run, event_loop& loop, const cluster::nodes_config& nodes, uint32_t shard)
+    : m_run(run), m_loop(loop), m_nodes(nodes), m_shard(shard),
+      m_links(loop, "socketley-sql-node", "sql " + std::string(run.owner().get_name()))
+{
+}
+
+sql_nodes::~sql_nodes()
+{
+    *m_alive = false;
+    for (auto& [k, c] : m_copies)
+        if (c.fd >= 0)
+            ::close(c.fd);
+    for (auto& c : m_sending)
+        ::close(c.fd);
+}
+
+bool sql_nodes::start(std::string& why)
+{
+    // Shard s speaks on the node port plus s, to the same shard of the others.
+    cluster::nodes_config mine = m_nodes;
+    for (auto& n : mine.nodes)
+    {
+        if (uint32_t(n.node_port) + m_shard > 65535)
+            return why = "node " + n.name + "'s node port plus shard " + std::to_string(m_shard) + " is past 65535", false;
+        n.node_port = static_cast<uint16_t>(n.node_port + m_shard);
+    }
+    cluster::node_links::hooks h;
+    h.on_frame = [this](uint32_t from, char tag, std::string_view body) { return on_frame(from, tag, body); };
+    const auto& o = m_run.owner();
+    if (!m_links.start(mine, std::string(o.get_cert_path()), std::string(o.get_key_path()), std::string(o.get_bind_address()),
+                       std::move(h), why))
+        return false;
+    m_links.dial_all();
+    return true;
+}
+
+void sql_nodes::stop()
+{
+    m_stopped = true;
+    for (auto& [k, g] : m_groups)
+    {
+        g->m_group.stop();
+        if (g->m_store)
+            g->m_store->abandon_pending("the runtime stopped while this commit was being replicated; whether it "
+                                        "committed is not known");
+    }
+    m_links.stop();
+}
+
+bool sql_nodes::drained() const
+{
+    return m_links.drained();
+}
+
+sql_group* sql_nodes::group(uint64_t key)
+{
+    const auto it = m_groups.find(key);
+    return it == m_groups.end() ? nullptr : it->second.get();
+}
+
+sql_group* sql_nodes::open_group(uint64_t key, const std::string& name, const std::string& dir, std::string& why)
+{
+    if (auto* g = group(key))
+        return g;
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    if (ec)
+        return why = dir + " could not be made: " + ec.message(), nullptr;
+    auto g = std::make_unique<sql_group>(*this, key, name);
+    g->m_dir = dir + "/raft";
+    // Founded alike on every node from the file: the voters it names, the other nodes learners.
+    raft::persisted fresh;
+    for (const auto& n : m_nodes.nodes)
+        (m_nodes.is_voter(n.name) ? fresh.snap.voters : fresh.snap.learners).push_back(raft_id(n.number));
+    raft::options o;
+    o.id = raft_id(m_nodes.self_node()->number);
+    o.election_ticks = 10;
+    o.heartbeat_ticks = 1;
+    o.max_append_entries = 12;
+    o.seed = socketley::random_u64();
+    o.persist_commit = true;
+    raft::raft_group::hooks h;
+    sql_group* raw = g.get();
+    h.send = [this, key](const raft::message& m) { send_raft(key, m); };
+    h.apply = [raw](const std::shared_ptr<const raft::snapshot>& restore, const std::vector<raft::entry>& committed) {
+        raw->applied(restore, committed);
+    };
+    h.on_soft = [this, raw, key](const raft::soft_state& s) {
+        const bool leader = s.role == raft::role::leader;
+        if (leader == raw->m_led)
+            return;
+        raw->m_led = leader;
+        raw->m_lost_ms = leader ? 0 : socketley::wall::now_ms();
+        LOG_INFO(("sql " + std::string(m_run.owner().get_name()) + ": database " + raw->m_name + " term " +
+                  std::to_string(s.term) + ": " + (leader ? "this node leads it" : "this node follows")).c_str());
+        if (on_leadership)
+            on_leadership(key, leader);
+    };
+    h.on_fatal = [this, raw](const std::string& w) {
+        LOG_ERROR(("sql " + std::string(m_run.owner().get_name()) + ": database " + raw->m_name +
+                   "'s log could not be written (" + w + "); this node takes no more of its commits").c_str());
+    };
+    h.reads = [raw](const std::vector<raft::read_state>& reads) {
+        for (const raft::read_state& rs : reads)
+        {
+            auto it = raw->m_reads.find(rs.request);
+            if (it == raw->m_reads.end())
+                continue;
+            auto fn = std::move(it->second.done);
+            raw->m_reads.erase(it);
+            if (!raw->m_store)
+            {
+                fn(false);
+                continue;
+            }
+            raw->m_store->when_published(rs.index, [fn = std::move(fn)] { fn(true); });
+        }
+    };
+    std::string data;
+    // The group's snapshots are checkpoints the store names itself: none made from an applied index.
+    g->m_group.compact_every = UINT64_MAX / 2;
+    if (!g->m_group.open(m_loop, g->m_dir, o, &fresh, std::move(h), data, why))
+        return nullptr;
+    raw = g.get();
+    m_groups[key] = std::move(g);
+    return raw;
+}
+
+void sql_nodes::attach(uint64_t key, db::disk_store* store)
+{
+    sql_group* g = group(key);
+    if (!g)
+        return;
+    // A copy read from the store it lets go of ends: the node that asked asks again.
+    if (store != g->m_store)
+        std::erase_if(m_sending, [&](const copy_out& c) { return c.key == key && (::close(c.fd), true); });
+    g->m_store = store;
+    if (!store || g->m_copying)
+        return;
+    for (auto& [e, ok] : std::exchange(g->m_held, {}))
+        store->committed(e.index, e.term, e.data);
+}
+
+void sql_nodes::close_group(uint64_t key)
+{
+    auto it = m_groups.find(key);
+    if (it == m_groups.end())
+        return;
+    it->second->m_group.stop();
+    for (auto& [r, rw] : std::exchange(it->second->m_reads, {}))
+        rw.done(false);
+    m_groups.erase(it);
+    end_copy_in(key);
+    std::erase_if(m_sending, [&](const copy_out& c) { return c.key == key && (::close(c.fd), true); });
+}
+
+bool sql_nodes::leads(uint64_t key) const
+{
+    const auto it = m_groups.find(key);
+    return it != m_groups.end() && it->second->leads();
+}
+
+std::string sql_nodes::leader_of(uint64_t key) const
+{
+    const auto it = m_groups.find(key);
+    if (it == m_groups.end() || !it->second->m_group.is_open())
+        return {};
+    const raft::node_id l = it->second->m_group.core().leader();
+    if (l == raft::no_node || l - 1 >= m_nodes.nodes.size())
+        return {};
+    const auto& n = m_nodes.nodes[l - 1];
+    return "node " + n.name + " at " + n.client_host + ":" + std::to_string(n.client_port);
+}
+
+void sql_nodes::read_index(uint64_t key, std::function<void(bool)> done)
+{
+    sql_group* g = group(key);
+    if (!g || !g->m_group.is_open())
+        return done(false);
+    const uint64_t request = m_next_request++;
+    g->m_reads[request] = sql_group::read_wait{std::move(done), socketley::wall::now_ms() + read_wait_ms};
+    if (!g->m_group.read_index(request))
+    {
+        auto fn = std::move(g->m_reads[request].done);
+        g->m_reads.erase(request);
+        fn(false);
+    }
+}
+
+void sql_nodes::send_raft(uint64_t key, const raft::message& m)
+{
+    socketley::bytes::writer w;
+    w.u64(key);
+    std::string body = w.take();
+    body += raft::wire::encode(m);
+    m_links.send(static_cast<uint32_t>(m.to - 1), 'R', body);
+}
+
+bool sql_nodes::on_frame(uint32_t from, char tag, std::string_view body)
+{
+    socketley::bytes::reader r(body);
+    uint64_t key = 0;
+    if (!r.u64(key))
+        return false;
+    const std::string_view rest = body.substr(8);
+    switch (tag)
+    {
+        case 'R':
+        {
+            raft::wire::frame f;
+            if (!raft::wire::decode(rest, f) || f.kind != raft::wire::kind::message || f.msg.from != raft_id(from))
+                return false;
+            // A database this node has not opened yet (its CREATE not applied here) hears nothing: the leader sends
+            // again once it has.
+            if (sql_group* g = group(key))
+                g->m_group.step(f.msg);
+            return true;
+        }
+        case 'G':
+        {
+            uint64_t cookie = 0;
+            if (!r.u64(cookie))
+                return false;
+            serve_copy(from, key, cookie);
+            return true;
+        }
+        case 'g':
+        {
+            uint64_t cookie = 0, offset = 0;
+            uint8_t part = 0;
+            if (!r.u64(cookie) || !r.u8(part) || !r.u64(offset))
+                return false;
+            take_copy(key, cookie, part, offset, body.substr(8 + 8 + 1 + 8));
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+void sql_nodes::tick()
+{
+    if (m_stopped)
+        return;
+    m_links.tick();
+    const int64_t now_ms = socketley::wall::now_ms();
+    // One tick however long the loop was away (stream_cluster::tick says why).
+    if (now_ms - m_last_tick_ms >= tick_ms)
+    {
+        m_last_tick_ms = now_ms - m_last_tick_ms >= 2 * tick_ms ? now_ms : m_last_tick_ms + tick_ms;
+        for (auto& [k, g] : m_groups)
+            g->m_group.tick();
+    }
+    follow_preferred();
+    if (!m_sending.empty())
+        send_copies();
+    for (auto& [k, g] : m_groups)
+    {
+        std::vector<std::function<void(bool)>> late;
+        for (auto it = g->m_reads.begin(); it != g->m_reads.end();)
+            if (it->second.until_ms <= now_ms)
+            {
+                late.push_back(std::move(it->second.done));
+                it = g->m_reads.erase(it);
+            }
+            else
+                ++it;
+        for (auto& fn : late)
+            fn(false);
+    }
+    for (auto& [k, g] : m_groups)
+    {
+        if (!g->m_copying)
+            continue;
+        // A node elected while its store is behind hands the lead to a voter that has the database.
+        if (g->m_group.core().current_role() == raft::role::leader && g->m_group.core().transferee() == raft::no_node)
+            for (const raft::node_id v : g->m_group.core().voters())
+                if (v != g->m_group.core().id() && g->m_group.transfer_leadership(v))
+                    break;
+        // Asked again when no leader was known, the leader refused, or the copy stalled.
+        const auto c = m_copies.find(k);
+        if (c == m_copies.end() ? now_ms - g->m_copy_asked_ms > copy_retry_ms : now_ms - c->second.moved_ms > copy_stall_ms)
+            ask_copy(*g);
+    }
+    for (auto& [k, g] : m_groups)
+        if (!g->m_led && g->m_lost_ms && now_ms - g->m_lost_ms > abandon_after_ms && g->m_store)
+        {
+            g->m_lost_ms = 0;
+            g->m_store->abandon_pending("the database's leader changed while this commit was being replicated; "
+                                        "whether it committed is not known");
+        }
+}
+
+uint32_t sql_nodes::global_leader() const
+{
+    const auto it = m_groups.find(0);
+    if (it == m_groups.end() || !it->second->m_group.is_open())
+        return no_node;
+    const raft::node_id l = it->second->m_group.core().leader();
+    return l == raft::no_node ? no_node : static_cast<uint32_t>(l - 1);
+}
+
+void sql_nodes::follow_preferred()
+{
+    const uint32_t pref = m_groups.count(0) ? global_leader() : m_preferred;
+    if (pref == no_node || pref == m_nodes.self_node()->number || !m_links.up(pref))
+        return;
+    const raft::node_id to = raft_id(pref);
+    for (auto& [k, g] : m_groups)
+    {
+        if (k == 0 || g->m_copying || !g->m_group.is_open())
+            continue;
+        const raft::node& c = g->m_group.core();
+        // Only to a node that holds every committed entry, so the hand-over takes a round trip or two and holds the
+        // commits back no longer (a busy log is never matched to its last entry).
+        if (c.current_role() == raft::role::leader && c.transferee() == raft::no_node && c.is_voter(to) &&
+            c.match_index(to) >= c.commit_index())
+            g->m_group.transfer_leadership(to);
+    }
+}
+
+std::string sql_nodes::describe() const
+{
+    std::string out;
+    for (const auto& [k, g] : m_groups)
+    {
+        if (!g->m_group.is_open())
+            continue;
+        const auto& c = g->m_group.core();
+        const raft::node_id l = c.leader();
+        out += g->m_name + "\t" + std::to_string(c.term()) + "\t" +
+               (c.current_role() == raft::role::leader ? "leader" : "follower") + "\t" +
+               (l == raft::no_node || l - 1 >= m_nodes.nodes.size() ? std::string("-") : m_nodes.nodes[l - 1].name) +
+               "\t" + std::to_string(c.commit_index()) + "\t" + std::to_string(g->m_group.applied()) + "\n";
+    }
+    return out;
+}
+
+// ── a checkpoint copied ─────────────────────────────────────────────────────
+
+void sql_nodes::ask_copy(sql_group& g)
+{
+    end_copy_in(g.m_key);
+    g.m_copy_cookie = m_next_cookie++;
+    g.m_copy_asked_ms = socketley::wall::now_ms();
+    const raft::node_id l = g.m_group.is_open() ? g.m_group.core().leader() : raft::no_node;
+    if (l == raft::no_node || l - 1 == m_nodes.self_node()->number)
+        return;
+    const std::string dir = std::filesystem::path(g.m_dir).parent_path().string();
+    const int fd = ::open((dir + "/copy.data").c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0)
+    {
+        LOG_ERROR(("sql " + std::string(m_run.owner().get_name()) + ": " + dir + "/copy.data could not be made: " +
+                   std::strerror(errno)).c_str());
+        return;
+    }
+    copy_in& c = m_copies[g.m_key];
+    c.cookie = g.m_copy_cookie;
+    c.fd = fd;
+    c.moved_ms = g.m_copy_asked_ms;
+    socketley::bytes::writer w;
+    w.u64(g.m_key);
+    w.u64(g.m_copy_cookie);
+    m_links.send(static_cast<uint32_t>(l - 1), 'G', w.take());
+}
+
+void sql_nodes::end_copy_in(uint64_t key)
+{
+    const auto c = m_copies.find(key);
+    if (c == m_copies.end())
+        return;
+    if (c->second.fd >= 0)
+        ::close(c->second.fd);
+    m_copies.erase(c);
+}
+
+void sql_nodes::refuse_copy(uint32_t to, uint64_t key, uint64_t cookie, const std::string& why)
+{
+    socketley::bytes::writer w;
+    w.u64(key);
+    w.u64(cookie);
+    w.u8(3);
+    w.u64(0);
+    std::string body = w.take();
+    body += why;
+    m_links.send(to, 'g', body);
+}
+
+void sql_nodes::serve_copy(uint32_t to, uint64_t key, uint64_t cookie)
+{
+    sql_group* g = group(key);
+    if (!g || !g->leads() || !g->m_store)
+        return refuse_copy(to, key, cookie, "node " + m_nodes.self + " does not lead it now");
+    // A node asks again when its copy stalled: the one it asked for before ends here.
+    for (auto it = m_sending.begin(); it != m_sending.end();)
+        if (it->to == to && it->key == key)
+        {
+            ::close(it->fd);
+            it->store->release_checkpoints();
+            it = m_sending.erase(it);
+        }
+        else
+            ++it;
+    db::disk_store* st = g->m_store;
+    // A checkpoint first, so the copy is fresh and none runs while its pages are read.
+    st->checkpoint_after([this, alive = m_alive, to, key, cookie, st](bool ok) {
+        if (!*alive)
+            return;
+        sql_group* g = group(key);
+        if (!g || g->m_store != st)
+            return refuse_copy(to, key, cookie, "the database closed on node " + m_nodes.self);
+        if (!ok)
+            return refuse_copy(to, key, cookie, "the checkpoint before it failed on node " + m_nodes.self);
+        st->hold_checkpoints();
+        copy_out c;
+        c.to = to;
+        c.key = key;
+        c.cookie = cookie;
+        c.store = st;
+        std::string why;
+        db::control ctl;
+        const std::string dir = st->dir();
+        if (!socketley::read_file(dir + "/control", c.control, {}, &why) || !db::decode_control(c.control, ctl, why))
+        {
+            st->release_checkpoints();
+            return refuse_copy(to, key, cookie, dir + "/control on node " + m_nodes.self + ": " + why);
+        }
+        c.fd = ::open((dir + "/data").c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat stt{};
+        if (c.fd < 0 || ::fstat(c.fd, &stt) != 0)
+        {
+            why = std::strerror(errno);
+            if (c.fd >= 0)
+                ::close(c.fd);
+            st->release_checkpoints();
+            return refuse_copy(to, key, cookie, dir + "/data on node " + m_nodes.self + ": " + why);
+        }
+        // The pages the checkpoint's file holds; free ones at its end may never have been written.
+        c.size = std::min<uint64_t>(static_cast<uint64_t>(stt.st_size), uint64_t(ctl.file_pages) * db::page_size);
+        LOG_INFO(("sql " + std::string(m_run.owner().get_name()) + ": database " + g->m_name +
+                  ": copying its checkpoint at index " + std::to_string(ctl.at.lsn) + " (" + std::to_string(c.size) +
+                  " bytes) to node " + m_nodes.nodes[to].name).c_str());
+        m_sending.push_back(std::move(c));
+        send_copies();
+    });
+}
+
+void sql_nodes::send_copies()
+{
+    // Pieces while the link holds under this, so Raft's own frames to that node do not wait behind a whole file.
+    constexpr size_t link_room = 8u << 20;
+    std::string piece;
+    for (auto it = m_sending.begin(); it != m_sending.end();)
+    {
+        copy_out& c = *it;
+        sql_group* g = group(c.key);
+        bool done = false, gone = !g || g->m_store != c.store || !m_links.up(c.to);
+        while (!gone && !done && m_links.queued(c.to) < link_room)
+        {
+            socketley::bytes::writer w;
+            w.u64(c.key);
+            w.u64(c.cookie);
+            if (c.offset < c.size)
+            {
+                const size_t n = static_cast<size_t>(std::min<uint64_t>(part_bytes, c.size - c.offset));
+                w.u8(0);
+                w.u64(c.offset);
+                piece = w.take();
+                const size_t head = piece.size();
+                piece.resize(head + n);
+                const ssize_t got = ::pread(c.fd, piece.data() + head, n, static_cast<off_t>(c.offset));
+                if (got != static_cast<ssize_t>(n))
+                {
+                    refuse_copy(c.to, c.key, c.cookie, "its page file could not be read on node " + m_nodes.self);
+                    gone = true;
+                    break;
+                }
+                m_links.send(c.to, 'g', piece);
+                c.offset += n;
+                continue;
+            }
+            w.u8(1);
+            w.u64(0);
+            piece = w.take();
+            piece += c.control;
+            m_links.send(c.to, 'g', piece);
+            socketley::bytes::writer e;
+            e.u64(c.key);
+            e.u64(c.cookie);
+            e.u8(2);
+            e.u64(c.size);
+            m_links.send(c.to, 'g', e.take());
+            done = true;
+        }
+        if (!gone && !done)
+        {
+            ++it;
+            continue;
+        }
+        ::close(c.fd);
+        // A store that closed meanwhile holds nothing any more.
+        if (g && g->m_store == c.store)
+            c.store->release_checkpoints();
+        it = m_sending.erase(it);
+    }
+}
+
+void sql_nodes::take_copy(uint64_t key, uint64_t cookie, uint8_t part, uint64_t offset, std::string_view bytes)
+{
+    sql_group* g = group(key);
+    const auto it = m_copies.find(key);
+    if (!g || !g->m_copying || cookie != g->m_copy_cookie || it == m_copies.end() || it->second.cookie != cookie)
+        return;
+    copy_in& c = it->second;
+    const std::string who = "sql " + std::string(m_run.owner().get_name()) + ": database " + g->m_name;
+    c.moved_ms = socketley::wall::now_ms();
+    if (part == 3)
+    {
+        LOG_ERROR((who + " is behind its leader's checkpoint, which it could not copy now: " + std::string(bytes)).c_str());
+        end_copy_in(key);
+        return;
+    }
+    if (part == 0)
+    {
+        // A piece lost on a link that went down: the copy begins again.
+        if (offset != c.offset)
+            return ask_copy(*g);
+        for (size_t at = 0; at < bytes.size();)
+        {
+            const ssize_t n = ::pwrite(c.fd, bytes.data() + at, bytes.size() - at, static_cast<off_t>(offset + at));
+            if (n <= 0)
+            {
+                LOG_ERROR((who + ": its copy could not be written: " + std::strerror(errno)).c_str());
+                end_copy_in(key);
+                return;
+            }
+            at += static_cast<size_t>(n);
+        }
+        c.offset += bytes.size();
+        return;
+    }
+    if (part == 1)
+    {
+        c.control = std::string(bytes);
+        return;
+    }
+    db::control ctl;
+    std::string why;
+    if (offset != c.offset || !db::decode_control(c.control, ctl, why))
+        return ask_copy(*g);
+    if (::fdatasync(c.fd) != 0)
+    {
+        LOG_ERROR((who + ": its copy could not be synced: " + std::strerror(errno)).c_str());
+        end_copy_in(key);
+        return;
+    }
+    std::string control = std::move(c.control);
+    end_copy_in(key);
+    LOG_INFO((who + ": copied its leader's checkpoint at index " + std::to_string(ctl.at.lsn) + " (" +
+              std::to_string(offset) + " bytes)").c_str());
+    m_run.install_copy(key, std::filesystem::path(g->m_dir).parent_path().string(), std::move(control), cookie);
+}
+
+void sql_nodes::copy_installed(uint64_t key, uint64_t cookie)
+{
+    sql_group* g = group(key);
+    if (g && g->m_copying && g->m_copy_cookie == cookie)
+        g->m_copying = false;
+}
+
+}   // namespace socketley::sql

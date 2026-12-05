@@ -244,8 +244,13 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     }
     // Before any row, as Postgres' ExecCheckXactReadOnly: a change that would change nothing is refused too.
     if (m->e.p->writes && m->e.t->read_only())
-        return m->finish(db_error{"25006", "cannot execute " + (m->e.p->tag == "COPY" ? std::string("COPY FROM") : m->e.p->tag) +
-                                            " in a read-only transaction"});
+    {
+        db_error e{"25006", "cannot execute " + (m->e.p->tag == "COPY" ? std::string("COPY FROM") : m->e.p->tag) +
+                                " in a read-only transaction"};
+        if (m->e.t->options().standby)
+            e.hint = standby_hint(m->e.t->options().leader);
+        return m->finish(std::move(e));
+    }
     if (m->e.p->writes_temp)
         m->e.t->writes_checked();
     m->root = m->e.p->first.empty() && m->e.p->after.empty() ? exec::build(*m->e.p->root, m->e, nullptr) : exec::changes_then_root(m->e);

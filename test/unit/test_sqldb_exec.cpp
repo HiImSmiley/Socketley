@@ -754,3 +754,50 @@ TEST_CASE("statement_timeout ends numeric math inside its call, not after the ba
     f.timeout_us = 0;
     CHECK(f.run("SELECT power(round(2, 20), 0.5)") == "1.41421356237309504880");
 }
+
+#include "runtime/sql/db_storage.h"
+#include <filesystem>
+#include <unistd.h>
+
+namespace
+{
+
+// A Raft group stand-in this node does not lead: every proposal is refused as a follower refuses it.
+struct refusing_log final : db::replicated_log
+{
+    bool propose(std::string, uint64_t&, uint64_t&, std::string& state, std::string& message) override
+    {
+        state = "25006";
+        message = "cannot execute nextval() in a read-only transaction";
+        return false;
+    }
+    void checkpointed(uint64_t) override {}
+    bool leads() const override { return false; }
+    std::string leader() const override { return {}; }
+    void read_index(std::function<void(bool)> done) override { done(false); }
+};
+
+}   // namespace
+
+TEST_CASE("a block whose commit the node's Raft group refuses is answered with the group's refusal, not a full disk")
+{
+    char t[] = "/tmp/sqldb-seq-XXXXXX";
+    const std::string root = ::mkdtemp(t);
+    refusing_log log;
+    {
+        db::disk_store s;
+        db::disk_store::options o;
+        o.dir = root + "/db";
+        o.cache_bytes = 4u << 20;
+        o.replicated = &log;
+        std::string why;
+        REQUIRE_MESSAGE(s.open(o, nullptr, why), why);
+        db::block_allocator a(s);
+        int64_t v = 0;
+        db::db_error e;
+        CHECK(a.next_row_id(4242, v, e, [] {}) == db::block_allocator::answer::error);
+        CHECK(e.sqlstate == "25006");
+        CHECK(e.message.find("disk is full") == std::string::npos);
+    }
+    std::filesystem::remove_all(root);
+}

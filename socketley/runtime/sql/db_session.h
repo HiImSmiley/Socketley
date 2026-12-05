@@ -123,6 +123,12 @@ public:
     // the catalog's stored text.
     // transaction_isolation and transaction_read_only as the transaction (or the next one) has them, for SHOW.
     void sync_access();
+    // Whether this session's database follows on a node of a cluster (--nodes): its reads alone are served.
+    bool standby() const
+    {
+        const replicated_log* r = m_engine.options().replicated;
+        return r && !r->leads();
+    }
     // An enum's OID (element 0) or its array's (element the enum): their binary form is their text, as Postgres'.
     bool text_binary(uint32_t type_oid, uint32_t& element);
     // pg_get_viewdef: the view's query with its tables named against the session's search path.
@@ -165,6 +171,11 @@ public:
     struct pl_run;
 
 private:
+    // SET socketley.read = 'leader' on a node of a cluster: a reading statement runs once this node has published
+    // every commit the leader answered before it (ReadIndex), so it reads what the leader would. True when `go` waits
+    // for that (called with the refusal if the leader cannot be asked), false when the statement runs now.
+    bool read_through_leader(ast::stmt_kind kind, std::function<void(db_error)> go);
+    bool m_leader_read{false};   // the read round for the statement at hand is done
     // The statements of a simple query, one after the other; each ends with next().
     void next();
     void finish_query();

@@ -355,6 +355,7 @@ constexpr row rows[] = {
     {"--max-tx-bytes", "Q", "size", "Transaction memory", "The memory the open transactions' changes may hold together; past an eighth a transaction moves its changes to pages and keeps their keys; half the machine's unless given.", "Database", {}, "4G"},
     {"--max-bytes", "Q", "size", "Quota", "The disk the databases may take before a write is refused; no bound unless given.", "Database", {}, "100G"},
     {"--archive", "Q", "text", "Archive", "An S3 bucket each database's log and base backups are copied to, for `backup` and `restore`.", "Archive", {}, "https://s3.example.com/sql/app"},
+    {"--nodes", "Q", "path", "Cluster nodes", "A file of the cluster's nodes, voters and key: each database is a Raft group over them, a commit answered once most of them hold it.", "Cluster", {}, "/etc/socketley/sql.nodes"},
     {"--archive-credentials", "Q", "path", "Archive keys", "A file with the bucket's access_key and secret_key, in the form sync reads.", "Archive", {}, "/etc/socketley/sql.s3"},
     {"--web", "Q", "int", "Changes port", "/_changes on 127.0.0.1 behind the entrance: each committed row change as a server-sent event.", "Changes", {}, "5480"},
     {"--keys", "Q", "path", "Keys", "Keys a reader of /_changes sends as Authorization: Bearer, one name and secret per line.", "Changes", {}, "/etc/socketley/sql.keys"},

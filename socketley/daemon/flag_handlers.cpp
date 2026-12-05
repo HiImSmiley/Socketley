@@ -4448,6 +4448,10 @@ int parse_sql_flags(sql_instance* sq, const parsed_args& pa, size_t& i, std::str
         case fnv1a("--archive-credentials"):
             return path("--archive-credentials requires the absolute path of a file of the bucket's access_key and secret_key\n",
                         [&](std::string_view v) { sq->set_archive_credentials(v); });
+        // The cluster this runtime is a node of, a stream's file form: each database a Raft group over the nodes.
+        case fnv1a("--nodes"):
+            return path("--nodes requires the absolute path of a file of the cluster's nodes\n",
+                        [&](std::string_view v) { sq->set_nodes(v); });
         // /_changes on HTTP behind the entrance, as stream's and mail's --web.
         case fnv1a("--web"):
         {

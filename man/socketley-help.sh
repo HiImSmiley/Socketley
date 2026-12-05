@@ -1260,6 +1260,8 @@ runtime_types() {
     echo -e "${CYAN}│${NC}        databases, locks, checkpoint [database]                 ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Backup: --archive https://s3/bucket --archive-credentials f;   ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC}   backup, backups; restore <url> [--at time] into an empty one ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC} Cluster: --nodes file; each database a Raft group, followers   ${CYAN}│${NC}"
+    echo -e "${CYAN}│${NC}   read as hot standbys, SET socketley.read = 'leader'          ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Changes: --web <port> [--keys f]: GET /_changes?db=&tables=    ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Long form: ${BOLD}sql-query${NC} <sql> '<statement>' [--db ..]             ${CYAN}│${NC}"
     echo -e "${CYAN}│${NC} Without --tls it listens on 127.0.0.1 unless --bind says so.   ${CYAN}│${NC}"

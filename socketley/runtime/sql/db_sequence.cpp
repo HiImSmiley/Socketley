@@ -149,9 +149,17 @@ void block_allocator::reserve(tree_id state, sequence_desc d, std::string name)
     std::vector<commit> cs;
     cs.push_back(std::move(c));
     m_store.commit(std::move(cs), [this, state, first, count](bool ok, std::vector<uint64_t>) {
-        finish(state, ok ? db_error{} : db_error{"53100", "could not write to the sequence's state: the disk is full"},
-               first, count);
+        finish(state, ok ? db_error{} : refusal(), first, count);
     });
+}
+
+db_error block_allocator::refusal() const
+{
+    // A node of a cluster refuses for its group (not leading, leadership moving); a lone store only for the disk.
+    std::string state, message;
+    if (m_store.commit_refusal(state, message))
+        return db_error{std::move(state), "could not write to the sequence's state: " + message};
+    return db_error{"53100", "could not write to the sequence's state: the disk is full"};
 }
 
 void block_allocator::finish(tree_id state, db_error err, int64_t first, int64_t count)
@@ -196,7 +204,7 @@ block_allocator::answer block_allocator::set(tree_id state, const sequence_desc&
     std::vector<commit> cs;
     cs.push_back(std::move(c));
     m_store.commit(std::move(cs), [this, state](bool ok, std::vector<uint64_t>) {
-        finish(state, ok ? db_error{} : db_error{"53100", "could not write to the sequence's state: the disk is full"}, 0, 0);
+        finish(state, ok ? db_error{} : refusal(), 0, 0);
     });
     return answer::ok;
 }

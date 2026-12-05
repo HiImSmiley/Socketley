@@ -761,3 +761,80 @@ TEST_CASE("commits made durable while an apply reads its pages are applied and a
     CHECK(all.at(key(20001)) == std::string(200, 'b'));
     CHECK(all.at(key(39999)) == std::string(200, 'c'));
 }
+
+namespace
+{
+
+// A Raft group stand-in: each proposal takes the next index in term 1 and is kept, nothing is committed by itself.
+struct fake_log final : db::replicated_log
+{
+    uint64_t next = 1;
+    std::vector<std::string> bundles;
+    bool propose(std::string bundle, uint64_t& index, uint64_t& term, std::string&, std::string&) override
+    {
+        index = next++;
+        term = 1;
+        bundles.push_back(std::move(bundle));
+        return true;
+    }
+    void checkpointed(uint64_t) override {}
+    bool leads() const override { return true; }
+    std::string leader() const override { return {}; }
+    void read_index(std::function<void(bool)> done) override { done(true); }
+};
+
+std::unique_ptr<db::disk_store> open_replicated(const std::string& dir, fake_log& log)
+{
+    auto s = std::make_unique<db::disk_store>();
+    db::disk_store::options o;
+    o.dir = dir;
+    o.cache_bytes = 4u << 20;
+    o.replicated = &log;
+    std::string why;
+    REQUIRE_MESSAGE(s->open(o, nullptr, why), why);
+    return s;
+}
+
+}   // namespace
+
+TEST_CASE("a proposal whose index the log holds with another leader's entry is refused 40001 and that entry applied")
+{
+    tmpdir da, db_;
+    fake_log la, lb;
+    auto a = open_replicated(da.path, la);
+    auto b = open_replicated(db_.path, lb);
+    const db::tree_id ta = a->new_tree();
+    const db::tree_id tb = b->new_tree();
+    REQUIRE(ta == tb);
+    std::string state, message;
+    auto one = [&](db::disk_store& s, const char* v, int& answered) {
+        db::commit c;
+        c.created = {ta};
+        c.changes.push_back({ta, key(1), std::string(v)});
+        std::vector<db::commit> cs;
+        cs.push_back(std::move(c));
+        s.commit(std::move(cs), [&answered, &s, &state, &message](bool ok, std::vector<uint64_t>) {
+            answered = ok ? 1 : -1;
+            if (!ok)
+                s.commit_refusal(state, message);
+        });
+    };
+    int got_a = 0, got_b = 0;
+    one(*a, "mine", got_a);
+    one(*b, "theirs", got_b);
+    REQUIRE(la.bundles.size() == 1);
+    REQUIRE(lb.bundles.size() == 1);
+    CHECK(got_a == 0);   // not answered before the log commits it
+
+    // The log commits another leader's entry, of a later term, at the index a's proposal had.
+    a->committed(1, 2, lb.bundles[0]);
+    CHECK(got_a == -1);
+    CHECK(state == "40001");
+    db::row_view r;
+    REQUIRE(a->get(a->latest(), ta, key(1), r, nullptr) == db::step::row);
+    CHECK(r.bytes == "theirs");
+
+    // The same index and term as proposed: the proposal itself, answered.
+    b->committed(1, 1, lb.bundles[0]);
+    CHECK(got_b == 1);
+}

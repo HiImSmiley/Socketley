@@ -598,7 +598,7 @@ void change_feed::copy_page(std::shared_ptr<copy_run> run)
         }
         if (!run->t)
         {
-            run->t = m_e.txns().begin(m_e.new_session(), txn_options{isolation::read_committed, true, 0, {}});
+            run->t = m_e.txns().begin(m_e.new_session(), txn_options{isolation::read_committed, true, 0, {}, false, {}});
             if (db_error e = run->t->statement_begin())
             {
                 run->out.error = e.message;

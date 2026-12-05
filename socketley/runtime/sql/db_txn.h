@@ -27,6 +27,9 @@ namespace socketley::sql::db
 enum class isolation : uint8_t { read_committed, repeatable_read };
 
 // An error as the client sees it: a SQLSTATE and its message; empty for none.
+// The hint of a write refused on a node that follows: where the leader is, for target_session_attrs=read-write.
+std::string standby_hint(const std::string& leader);
+
 struct db_error
 {
     db_error() = default;
@@ -54,6 +57,9 @@ struct txn_options
     bool read_only{false};
     uint64_t lock_timeout_ms{0};   // 0 waits as long as it takes
     std::string level_name;        // as the client named it (read uncommitted runs as read committed); empty: `level`'s
+    // A node of a cluster that follows: read-only as a hot standby, its refusals hinting at the leader.
+    bool standby{false};
+    std::string leader;
 };
 
 class txn;
@@ -232,6 +238,8 @@ public:
     uint64_t session() const { return m_session; }
     isolation level() const { return m_opt.level; }
     bool read_only() const { return m_opt.read_only; }
+    // A hot standby's: the hint of its refusals.
+    const txn_options& options() const { return m_opt; }
     // An error ended what the transaction may do until ROLLBACK (or ROLLBACK TO a savepoint before it).
     bool aborted() const { return m_state == state::aborted; }
     // A statement's error ends the transaction as one of its own would (the executor's 22012, 23502 ...).

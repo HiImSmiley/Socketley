@@ -367,6 +367,8 @@ void apply_sql_config(sql_instance& sq, const runtime_config& cfg, bool by_prese
         sq.set_archive(cfg.sql_archive);
     if (asked("archive_credentials", !cfg.sql_archive_credentials.empty()))
         sq.set_archive_credentials(cfg.sql_archive_credentials);
+    if (asked("nodes", !cfg.sql_nodes.empty()))
+        sq.set_nodes(cfg.sql_nodes);
     if (asked("web", cfg.sql_web != 0))
         sq.set_web_port(cfg.sql_web);
     if (asked("keys", !cfg.sql_keys.empty()))

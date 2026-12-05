@@ -1064,6 +1064,7 @@ runtime_config state_persistence::read_from_instance(const runtime_instance* ins
             cfg.sql_anonymous = sq->get_anonymous();
             cfg.sql_archive = std::string(sq->get_archive());
             cfg.sql_archive_credentials = std::string(sq->get_archive_credentials());
+            cfg.sql_nodes = std::string(sq->get_nodes());
             cfg.sql_web = sq->get_web_port();
             cfg.sql_keys = std::string(sq->get_keys_path());
             cfg.idp = std::string(sq->get_idp());
@@ -1852,6 +1853,8 @@ std::string state_persistence::format_json_pretty(const runtime_config& cfg) con
                 append_str_field("archive", cfg.sql_archive);
             if (!cfg.sql_archive_credentials.empty())
                 append_str_field("archive_credentials", cfg.sql_archive_credentials);
+            if (!cfg.sql_nodes.empty())
+                append_str_field("nodes", cfg.sql_nodes);
             if (cfg.sql_web != 0)
                 append_int_field("web", cfg.sql_web);
             if (!cfg.sql_keys.empty())
@@ -2522,6 +2525,7 @@ bool parse_document(const sp_detail::json_doc& d, runtime_config& cfg, std::opti
             cfg.sql_anonymous = json_get_bool(d, "anonymous");
             cfg.sql_archive = json_get_string(d, "archive");
             cfg.sql_archive_credentials = json_get_string(d, "archive_credentials");
+            cfg.sql_nodes = json_get_string(d, "nodes");
             cfg.sql_web = json_get_uint16(d, "web");
             cfg.sql_keys = json_get_string(d, "keys");
             cfg.idp = json_get_string(d, "idp");

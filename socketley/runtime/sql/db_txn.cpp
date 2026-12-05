@@ -5,6 +5,12 @@
 namespace socketley::sql::db
 {
 
+std::string standby_hint(const std::string& leader)
+{
+    return "This node follows its database's leader" + (leader.empty() ? std::string(", and none is known now") : ", " + leader) +
+           "; connect there for writes, or with target_session_attrs=read-write.";
+}
+
 namespace
 {
 
@@ -503,7 +509,12 @@ db_error txn::writable()
     if (db_error e = usable())
         return e;
     if (m_opt.read_only && !m_writes_checked)
-        return fail("25006", "cannot execute a write in a read-only transaction");
+    {
+        db_error e = fail("25006", "cannot execute a write in a read-only transaction");
+        if (m_opt.standby)
+            e.hint = standby_hint(m_opt.leader);
+        return e;
+    }
     if (m_mgr.mirror())
         return fail(std::string(needs_owner_state), "a write");
     return {};
@@ -1843,8 +1854,11 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
         mgr.m_spill_held.erase(session);
         if (!*early)
             locks.release_transaction(session);
+        std::string state, message;
         if (ok)
             done({}, ts.empty() ? 0 : ts[0]);
+        else if (mgr.m_store.commit_refusal(state, message))
+            done(err_of(state, message), 0);
         else
             done(err_of("53100", "could not write the commit: the disk is full; the database is read-only until there is space"), 0);
         mgr.enforce_bound();

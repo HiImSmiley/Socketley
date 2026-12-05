@@ -2,6 +2,7 @@
 // and gives the others its rows, and a connection that names another shard's database goes there after its startup
 // packet -- its descriptor when it is plaintext, a socket pair this shard pumps through its TLS when it is not.
 #include "sql_run.h"
+#include "sql_nodes.h"
 
 #include <sys/socket.h>
 #include <unistd.h>
@@ -52,6 +53,7 @@ enum op : uint8_t
     op_pages = 'M',    // a shard asks a database's owner for its shared pages
     op_warm = 'V',     // pages a mirror read from the file, to the owner to bring into the shared frames
     op_unmirror = 'U', // DROP DATABASE: mirrors closed, their sessions counted (and ended when forced)
+    op_node_leader = 'N',   // --nodes: the node that leads socketley_global, shard 0 to the others
 };
 
 std::string frame(op o)
@@ -251,6 +253,19 @@ void sql_run::send_rows(std::function<void()> done)
         [](uint32_t, bool, std::string_view) {}, std::move(done), m_alive);
 }
 
+void sql_run::send_node_leader(uint32_t number)
+{
+    if (!sharded() || !m_peers)
+        return;
+    writer w(frame(op_node_leader));
+    w.u32(number);
+    const std::string payload = w.take();
+    const uint64_t all = m_nshards >= 64 ? ~uint64_t{0} : (uint64_t{1} << m_nshards) - 1;
+    socketley::ipc::each_peer(
+        *m_peers, m_shard, m_nshards, all, [&payload](uint32_t) { return payload; },
+        [](uint32_t, bool, std::string_view) {}, [] {}, m_alive);
+}
+
 bool sql_run::take_rows(std::string_view in)
 {
     reader r(in);
@@ -305,6 +320,13 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
     };
     switch (o)
     {
+    case op_node_leader:
+    {
+        uint32_t n = 0;
+        if (r.u32(n) && m_nodes)
+            m_nodes->set_preferred(n);
+        return answer_ticket(ticket, {});
+    }
     case op_rows:
         if (!take_rows(r.rest()))
             LOG_WARN(("sql " + std::string(m_owner.get_name()) + ": shard 0's rows did not decode").c_str());

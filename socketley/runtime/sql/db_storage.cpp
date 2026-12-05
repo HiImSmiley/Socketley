@@ -346,8 +346,12 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
             m_pool->trim();
         }
     };
+    // On a node of a cluster the log is the Raft group's: it gives the entries after the checkpoint as they commit.
+    if (o.replicated)
+        m_seen_index = c.at.lsn;
     // The pages of the loads the log's commits carry, on the disk before their commits were: none is handed out by
     // the bundles replayed before them.
+    if (!o.replicated)
     {
         std::vector<page_no> held;
         uint64_t scanned = 0;
@@ -372,7 +376,7 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
         if (ok)
             m_pool->reserve(held);
     }
-    const bool replayed = wal::replay(
+    const bool replayed = o.replicated || wal::replay(
         o.dir + "/wal", c.at.lsn,
         [&](uint64_t lsn, std::string_view bundle) {
             if (!fail.empty())
@@ -444,7 +448,7 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     if (!fail.empty())
         return why = "recovery of " + o.dir + ": " + fail, false;
     m_next_version = m_versions->current_version() + 1;
-    if (!m_wal.open(o.dir + "/wal", end, nullptr, why))
+    if (!o.replicated && !m_wal.open(o.dir + "/wal", end, nullptr, why))
         return false;
     // The state recovered goes into `control` before anything new comes, so a second crash starts from it.
     if (!exists || m_versions->current_version() > 1)
@@ -457,7 +461,7 @@ bool disk_store::open(const options& o, socketley::file_io* io, std::string& why
     }
     m_io = io;
     m_pool->set_io(io);
-    if (io && !m_wal.open(o.dir + "/wal", m_wal.end(), io, why))
+    if (io && !o.replicated && !m_wal.open(o.dir + "/wal", m_wal.end(), io, why))
         return false;
     m_wal.set_lazy(!o.sync_each_commit);
     show_published();
@@ -1022,7 +1026,22 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
     const uint64_t wall = m_opts.archived ? static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
                                                 std::chrono::system_clock::now().time_since_epoch()).count())
                                           : 0;
-    j->lsn = m_wal.append(encode_bundle(commits, j->ts.front(), m_next_tree, wall), why);
+    if (m_opts.replicated)
+    {
+        // Durable once most nodes hold it: committed() says so, when the group commits it in this term.
+        std::string state;
+        if (!m_opts.replicated->propose(encode_bundle(commits, j->ts.front(), m_next_tree, wall), j->lsn, j->term, state,
+                                        why))
+        {
+            m_refusal_state = std::move(state);
+            m_refusal_message = std::move(why);
+            done(false, {});
+            m_refusal_state.clear();
+            return;
+        }
+    }
+    else
+        j->lsn = m_wal.append(encode_bundle(commits, j->ts.front(), m_next_tree, wall), why);
     j->logged_us = now_us();
     if (!j->lsn)
     {
@@ -1036,7 +1055,8 @@ void disk_store::commit(std::vector<db::commit> commits, std::function<void(bool
             m_inflight[inflight_key(x.tree, x.key)] = inflight{j->ts[i], j->lsn, &x.row};
     j->done = std::move(done);
     m_jobs.push_back(j);
-    if (!m_opts.sync_each_commit)
+    if (m_opts.replicated) {}
+    else if (!m_opts.sync_each_commit)
         j->durable = true;
     else
         m_wal.when_durable([this, j, alive = std::weak_ptr<bool>(m_alive)](bool ok) {
@@ -1147,9 +1167,175 @@ void disk_store::sync_loads(std::function<void(bool)> then)
 
 void disk_store::when_durable(uint64_t lsn, std::function<void(bool)> then)
 {
+    if (m_opts.replicated)
+    {
+        if (!m_broken.empty() || m_failed_own.count(lsn))
+            return then(false);
+        if (m_seen_index >= lsn)
+            return then(true);
+        m_durable_waits.emplace(lsn, std::move(then));
+        return;
+    }
     if (!m_opts.sync_each_commit || !m_broken.empty() || m_wal.durable() >= lsn)
         return then(m_broken.empty());
     m_wal.when_durable(std::move(then));
+}
+
+bool disk_store::commit_refusal(std::string& sqlstate, std::string& message) const
+{
+    if (m_refusal_state.empty())
+        return false;
+    sqlstate = m_refusal_state;
+    message = m_refusal_message;
+    return true;
+}
+
+void disk_store::committed(uint64_t index, uint64_t term, std::string_view bundle)
+{
+    if (!m_opts.replicated || m_reader || index <= m_seen_index)
+        return;
+    m_seen_index = index;
+    // This node's first proposal still waiting: durable when the log holds it at its index as it was proposed.
+    size_t own = m_jobs.size();
+    for (size_t i = 0; i < m_jobs.size(); ++i)
+        if (m_jobs[i]->term && !m_jobs[i]->durable)
+        {
+            own = i;
+            break;
+        }
+    if (own < m_jobs.size())
+    {
+        const auto& j = m_jobs[own];
+        if (j->lsn == index && j->term == term && !bundle.empty())
+        {
+            j->durable = true;
+            m_repl_bytes += bundle.size();
+            m_log_to_durable_us += now_us() - j->logged_us;
+            for (auto it = m_durable_waits.begin(); it != m_durable_waits.end() && it->first <= index;)
+            {
+                auto fn = std::move(it->second);
+                it = m_durable_waits.erase(it);
+                fn(true);
+            }
+            pump();
+            return;
+        }
+        // Another entry at its index: a later leader's log, which holds none of this node's proposals from here on.
+        if (j->lsn <= index)
+            fail_own_from(own, "40001",
+                          "could not serialize access: the database's leader changed before this commit reached most "
+                          "nodes, and nothing of it is committed");
+    }
+    for (auto it = m_durable_waits.begin(); it != m_durable_waits.end() && it->first <= index;)
+    {
+        auto fn = std::move(it->second);
+        it = m_durable_waits.erase(it);
+        fn(true);
+    }
+    if (bundle.empty() || !m_broken.empty())
+    {
+        settle_reads();
+        return;
+    }
+    auto j = std::make_shared<job>();
+    uint64_t first = 0;
+    tree_id next = 0;
+    if (!decode_bundle(bundle, j->commits, first, next))
+    {
+        fail_all("the log's entry " + std::to_string(index) + " does not decode");
+        return;
+    }
+    j->ts.resize(j->commits.size());
+    for (size_t i = 0; i < j->ts.size(); ++i)
+        j->ts[i] = first + i;
+    m_next_ts = std::max(m_next_ts, j->ts.empty() ? m_next_ts : j->ts.back() + 1);
+    m_next_tree = std::max(m_next_tree, next);
+    for (const db::commit& cm : j->commits)
+        for (const tree_id t : cm.created)
+            m_next_tree = std::max<tree_id>(m_next_tree, t + 1);
+    j->lsn = index;
+    j->durable = true;
+    j->logged_us = now_us();
+    m_repl_bytes += bundle.size();
+    // Before any proposal of this node's still waiting: those come after it in the log, if they are in it at all.
+    size_t at = m_jobs.size();
+    for (size_t i = 0; i < m_jobs.size(); ++i)
+        if (m_jobs[i]->term && !m_jobs[i]->durable)
+        {
+            at = i;
+            break;
+        }
+    m_jobs.insert(m_jobs.begin() + static_cast<std::ptrdiff_t>(at), std::move(j));
+    pump();
+}
+
+void disk_store::fail_own_from(size_t from, const char* sqlstate, const std::string& why)
+{
+    std::vector<std::shared_ptr<job>> gone(m_jobs.begin() + static_cast<std::ptrdiff_t>(from), m_jobs.end());
+    m_jobs.erase(m_jobs.begin() + static_cast<std::ptrdiff_t>(from), m_jobs.end());
+    if (gone.empty())
+        return;
+    const uint64_t first = gone.front()->lsn;
+    for (const auto& j : gone)
+    {
+        m_failed_own.insert(j->lsn);
+        for (size_t i = 0; i < j->commits.size(); ++i)
+            for (const change& x : j->commits[i].changes)
+                if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
+                    it != m_inflight.end() && it->second.commit_ts == j->ts[i])
+                    m_inflight.erase(it);
+    }
+    std::vector<std::function<void(bool)>> waits;
+    for (auto it = m_durable_waits.lower_bound(first); it != m_durable_waits.end();)
+    {
+        waits.push_back(std::move(it->second));
+        it = m_durable_waits.erase(it);
+    }
+    m_refusal_state = sqlstate;
+    m_refusal_message = why;
+    for (auto& j : gone)
+        if (auto fn = std::exchange(j->done, nullptr))
+            fn(false, {});
+    m_refusal_state.clear();
+    for (auto& w : waits)
+        w(false);
+}
+
+void disk_store::abandon_pending(const std::string& why)
+{
+    std::vector<std::function<void(bool, std::vector<uint64_t>)>> told;
+    for (auto& j : m_jobs)
+        if (j->term && !j->durable && j->done)
+            told.push_back(std::exchange(j->done, nullptr));
+    if (told.empty())
+        return;
+    m_refusal_state = "40003";
+    m_refusal_message = why;
+    for (auto& fn : told)
+        fn(false, {});
+    m_refusal_state.clear();
+}
+
+void disk_store::when_published(uint64_t index, std::function<void()> then)
+{
+    m_read_waits.emplace(index, std::move(then));
+    settle_reads();
+}
+
+void disk_store::settle_reads()
+{
+    // Published through the bundle before the first in line, and through the newest index while none waits.
+    uint64_t through = m_seen_index;
+    if (!m_jobs.empty())
+        through = std::min(through, m_jobs.front()->lsn - 1);
+    std::vector<std::function<void()>> ready;
+    for (auto it = m_read_waits.begin(); it != m_read_waits.end() && it->first <= through;)
+    {
+        ready.push_back(std::move(it->second));
+        it = m_read_waits.erase(it);
+    }
+    for (auto& fn : ready)
+        fn();
 }
 
 void disk_store::refused(const std::string& why)
@@ -1180,6 +1366,7 @@ void disk_store::pump()
 {
     // The bundles on the disk and not yet applied, applied together in log order on the state before them, as one
     // version: a page the batch changes many times is made once (a hot row's leaf and every root above it).
+    bool foreign_catalog = false;
     for (bool again = true; again;)
     {
         again = false;
@@ -1188,7 +1375,7 @@ void disk_store::pump()
             ++first;
         for (last = first; last < m_jobs.size() && m_jobs[last]->durable; ++last) {}
         // A bundle alone is applied at once, while its sync runs (one client waits for nothing else).
-        if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied)
+        if (last == first && m_jobs.size() == 1 && !m_jobs[0]->applied && !m_opts.replicated)
             last = 1;
         // A commit with delta trees is applied alone, after the ones before it: its trees are read a span at a time.
         for (size_t i = first; i < last; ++i)
@@ -1327,6 +1514,7 @@ void disk_store::pump()
                 }
             m_catalog_gen += cat;
             m_schema_gen += schema;
+            foreign_catalog = foreign_catalog || (cat && m_opts.replicated && !j->term);
             for (size_t i = 0; i < j->commits.size(); ++i)
                 for (const change& x : j->commits[i].changes)
                     if (const auto it = m_inflight.find(inflight_key(x.tree, x.key));
@@ -1344,6 +1532,10 @@ void disk_store::pump()
             if (j->done)
                 j->done(true, j->ts);
     }
+    if (!m_read_waits.empty())
+        settle_reads();
+    if (foreign_catalog && on_foreign_catalog)
+        on_foreign_catalog();
 }
 
 void disk_store::tick()
@@ -1375,10 +1567,10 @@ void disk_store::tick()
         malloc_trim(0);
         m_heap_owed = 0;
     }
-    if (!m_opts.sync_each_commit)
+    if (!m_opts.sync_each_commit && !m_opts.replicated)
         m_wal.sync_soon();
     // Commits again once the disk has room for a segment and the checkpoint's pages, and nothing is in flight.
-    if (!m_full.empty() && m_jobs.empty() && !m_ckpt_running && !m_wal.syncing() &&
+    if (!m_full.empty() && m_jobs.empty() && !m_ckpt_running && !m_wal.syncing() && !m_opts.replicated &&
         disk_room(m_opts.dir) >= wal::segment_bytes + m_pool->dirty_count() * page_size)
     {
         std::string why;
@@ -1386,7 +1578,7 @@ void disk_store::tick()
             m_full.clear();
     }
     if (!m_ckpt_running && !m_ckpt_holds && m_broken.empty() && m_full.empty() &&
-        (m_wal.end() - m_ckpt_lsn > m_opts.checkpoint_bytes ||
+        (log_since_checkpoint() > m_opts.checkpoint_bytes ||
          (m_opts.checkpoint_dirty_share &&
           m_pool->dirty_count() > m_pool->frames_bound() / m_opts.checkpoint_dirty_share) ||
          // Copy-on-write makes pages for small commits too, and only a checkpoint frees the ones they replaced.
@@ -1609,7 +1801,7 @@ void disk_store::checkpoint(std::function<void(bool)> done)
     }
     m_ckpt_running = true;
     std::string why;
-    if (!m_wal.rotate(why))
+    if (!m_opts.replicated && !m_wal.rotate(why))
     {
         m_ckpt_running = false;
         refused(why);
@@ -1620,13 +1812,14 @@ void disk_store::checkpoint(std::function<void(bool)> done)
     const uint64_t version = m_versions->current_version();
     m_ckpt_version = version;
     const root at = m_versions->current();
+    const uint64_t log_at = m_repl_bytes;
     auto pages = std::make_shared<std::vector<page_no>>(m_pool->dirty());
     auto left = std::make_shared<size_t>(pages->size() + 1);
     auto ok = std::make_shared<bool>(true);
-    auto finish = [this, version, at, done, ok, alive = std::weak_ptr<bool>(m_alive)]() {
+    auto finish = [this, version, at, log_at, done, ok, alive = std::weak_ptr<bool>(m_alive)]() {
         if (!alive.lock())
             return;
-        m_pool->sync([this, version, at, done, ok, alive](bool synced) {
+        m_pool->sync([this, version, at, log_at, done, ok, alive](bool synced) {
             if (!alive.lock())
                 return;
             std::string w;
@@ -1660,7 +1853,14 @@ void disk_store::checkpoint(std::function<void(bool)> done)
             {
                 m_versions->checkpointed(version);
                 std::erase_if(m_loads_published, [version](const auto& l) { return l.first <= version; });
-                m_wal.drop_before(at.lsn);
+                if (m_opts.replicated)
+                {
+                    m_repl_bytes -= std::min(m_repl_bytes, log_at);
+                    m_opts.replicated->checkpointed(at.lsn);
+                    std::erase_if(m_failed_own, [&](uint64_t l) { return l <= at.lsn; });
+                }
+                else
+                    m_wal.drop_before(at.lsn);
                 m_ckpt_lsn = at.lsn;
                 for (auto it = m_born.begin(); it != m_born.end();)
                     it = it->second <= version ? m_born.erase(it) : std::next(it);

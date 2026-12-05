@@ -35,6 +35,7 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     so.sync_each_commit = o.sync_each_commit;
     so.shared_frames = o.shared_frames;
     so.archived = o.archived;
+    so.replicated = o.replicated;
     const bool opened = o.mirror_pages >= 0 ? m_store->open_mirror(o.dir, o.mirror_pages, o.shard, why)
                                             : m_store->open(so, io, why);
     m_opt.mirror_pages = -1;
@@ -51,6 +52,15 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
     m_txns = std::make_unique<txn_manager>(*m_store, *m_locks, to);
     m_catalog = std::make_unique<catalog>(*m_store);
     m_sequences = std::make_unique<block_allocator>(*m_store);
+    // A follower's catalog changes with the leader's commits, read again once each is published.
+    m_store->on_foreign_catalog = [this] {
+        later([this] {
+            catalog_changed([this] {
+                if (on_followed)
+                    on_followed();
+            });
+        });
+    };
     m_read_queued = true;
     read_catalog();
     return true;
@@ -148,6 +158,14 @@ void db_engine::read_catalog()
         v1.push_back(std::move(c));
         m_store->commit(std::move(v1), [this](bool ok, std::vector<uint64_t>) {
             later([this, ok] {
+                // On a node of a cluster only the leader writes it: the others read again until its commit is here.
+                if (!ok && m_opt.replicated)
+                {
+                    m_initializing = false;
+                    if (!after(200, [this] { read_catalog(); }))
+                        later([this] { read_catalog(); });
+                    return;
+                }
                 if (!ok)
                 {
                     m_failure = "the new database's catalog could not be written";

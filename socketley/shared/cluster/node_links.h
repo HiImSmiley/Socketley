@@ -66,6 +66,8 @@ public:
     bool send(uint32_t number, char tag, std::string_view body);
     // Whether the outbound link to `number` is up.
     bool up(uint32_t number) const;
+    // The bytes waiting on the outbound link to `number`, so a bulk sender paces itself under what a link holds.
+    size_t queued(uint32_t number) const;
     uint64_t links_up() const;
     bool tls() const { return m_tls; }
     const nodes_config& nodes() const { return m_nodes; }
