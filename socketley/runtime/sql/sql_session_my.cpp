@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <cstdlib>
 #include <deque>
 
 #include "db_catalog.h"
@@ -310,7 +311,7 @@ std::string domain_type_text(const db::domain_desc& d)
 {
     const size_t hash = d.name.find('#');
     if (hash == std::string::npos)
-        return d.name;
+        return d.name.substr(0, d.name.find(" collate "));
     for (const auto& c : d.checks)
     {
         const size_t in = c.sql.find("IN (");
@@ -1245,10 +1246,12 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
             std::string extra = col.ident != db::column_desc::identity::none ? "auto_increment"
                                 : generated                                 ? "DEFAULT_GENERATED"
                                                                             : "";
-            const bool text_type = col.type.oid == 25 || col.type.oid == 1043 || col.type.oid == 1042;
+            const bool bin_text = col.type.oid == 25 || col.type.oid == 1043 || col.type.oid == 1042;
             std::vector<std::optional<std::string>> row{col.name, column_type_text(*cat, col)};
             if (w.full)
-                row.push_back(text_type ? std::optional<std::string>("utf8mb4_0900_ai_ci") : std::nullopt);
+                row.push_back(col.type.oid == db::types::text_ai_ci ? std::optional<std::string>("utf8mb4_0900_ai_ci")
+                              : bin_text                            ? std::optional<std::string>("utf8mb4_bin")
+                                                                    : std::nullopt);
             row.push_back(std::string(col.not_null ? "NO" : "YES"));
             row.push_back(key);
             row.push_back(def);
@@ -1624,9 +1627,17 @@ void sql_session::describe(const pg::column& c, my::column_def& out, std::string
             if (const db::domain_desc* d = cat->domain(col->domain))
                 if (const db::schema_desc* sc = cat->schema(d->schema); sc && sc->name == "mysql")
                 {
-                    const std::string_view n = d->name;
+                    std::string_view n = d->name;
+                    if (const size_t c = n.find(" collate "); c != std::string_view::npos)
+                        n = n.substr(0, c);
                     if (n.find("unsigned") != std::string_view::npos)
                         out.flags |= flag::unsigned_;
+                    // A _ci CHAR(n) or VARCHAR(n) is a domain over text_ai_ci: its length is in the name alone.
+                    if (n.starts_with("char(") || n.starts_with("varchar("))
+                    {
+                        out.type = n[0] == 'c' ? field_type::string : field_type::var_string;
+                        out.length = static_cast<uint32_t>(std::strtoul(n.data() + n.find('(') + 1, nullptr, 10)) * 4;
+                    }
                     if (n.starts_with("tinyint"))
                     {
                         out.type = field_type::tiny;
@@ -1667,6 +1678,8 @@ void sql_session::describe(const pg::column& c, my::column_def& out, std::string
                         out.length = n.starts_with("tiny") ? 255 : n.starts_with("medium") ? 16777215 : 65535;
                         if (n.ends_with("text"))
                             out.length *= 4;
+                        if (n.starts_with("long"))
+                            out.length = 4294967295u;
                         out.flags |= 16;
                     }
                     else if (n.starts_with("enum"))

@@ -2140,7 +2140,7 @@ struct builtin_extension
 {
     std::string_view name, version;
 };
-constexpr builtin_extension builtin_extensions[] = {{"pgcrypto", "1.3"}, {"uuid-ossp", "1.1"}};
+constexpr builtin_extension builtin_extensions[] = {{"pgcrypto", "1.3"}, {"uuid-ossp", "1.1"}, {"citext", "1.8"}};
 
 }   // namespace
 
@@ -2163,7 +2163,7 @@ bool ddl::create_extension(const ast::create_extension_statement& s)
             b = &x;
     if (!b)
         return fail("0A000", "extension \"" + s.name + "\" is not available\nHINT:  The sql runtime has pgcrypto "
-                             "(gen_random_uuid), uuid-ossp and plpgsql built in and loads no other extension.", s.loc);
+                             "(gen_random_uuid), uuid-ossp, citext and plpgsql built in and loads no other extension.", s.loc);
     if (!s.version.empty() && s.version != b->version)
         return fail("22023", "extension \"" + s.name + "\" has no installation script nor update path for version \"" +
                                  s.version + "\"", s.loc);
@@ -3308,6 +3308,10 @@ bool ddl::drop(const ast::drop_statement& s)
                 return fail("42704", "extension \"" + n.last() + "\" does not exist", n.loc);
             }
             if (!must_own(x->owner, "extension", x->name))
+                return false;
+            // citext's columns, domains and arrays go with it, or hold it.
+            if (x->name == "citext" &&
+                !drop_type_users(types::citext, types::citext_array, "extension citext", "citext", s.cascade, 0))
                 return false;
             std::vector<catalog_change> ch;
             catalog::drop_extension(x->id, ch);

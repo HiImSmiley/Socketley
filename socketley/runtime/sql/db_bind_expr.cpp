@@ -230,7 +230,8 @@ bool binder::type_of_name(const ast::type_name& t, type_ref& out, oid* domain, o
     if (!oid)
     {
         ti = type_by_name(name);
-        if (!ti)
+        // citext is the extension's: a database that has not made it knows no such type.
+        if (!ti || (ti->oid == types::citext && !m_cx.catalog->extension("citext")))
             return fail("42704", "type \"" + name + "\" does not exist", t.loc);
         oid = ti->oid;
     }

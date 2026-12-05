@@ -1474,9 +1474,9 @@ TEST_CASE("CREATE EXTENSION records the built-in ones in pg_extension, transacti
         CHECK(f.run(s, "CREATE EXTENSION IF NOT EXISTS \"uuid-ossp\"").notices ==
               std::vector<std::string>{"extension \"uuid-ossp\" already exists, skipping"});
         CHECK(f.run(s, "CREATE EXTENSION plpgsql").state == "42710");
-        auto na = f.run(s, "CREATE EXTENSION citext");
+        auto na = f.run(s, "CREATE EXTENSION hstore");
         CHECK(na.state == "0A000");
-        CHECK(na.detail == "extension \"citext\" is not available");
+        CHECK(na.detail == "extension \"hstore\" is not available");
         CHECK(f.run(s, "CREATE EXTENSION pgcrypto VERSION '9.9'").state == "22023");
         CHECK(f.run(s, "DROP EXTENSION nope_ext").state == "42704");
         CHECK(f.run(s, "DROP EXTENSION IF EXISTS nope_ext").notices ==

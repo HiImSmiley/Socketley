@@ -1255,6 +1255,7 @@ project "test_sqldb_numeric"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/shared/util/unicode.cpp",
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_keys.cpp"
@@ -1361,6 +1362,7 @@ project "test_sqldb_types"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/shared/util/unicode.cpp",
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_keys.cpp"
@@ -4840,6 +4842,7 @@ project "fuzz_sqldb_copy_ops"
         "socketley/runtime/sql/db_numeric.cpp",
         "socketley/runtime/sql/db_numeric_math.cpp",
         "socketley/runtime/sql/db_types.cpp",
+        "socketley/shared/util/unicode.cpp",
         "socketley/runtime/sql/db_json.cpp",
         "socketley/runtime/sql/db_datetime.cpp",
         "socketley/runtime/sql/db_keys.cpp"

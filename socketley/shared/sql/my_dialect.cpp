@@ -2159,9 +2159,8 @@ private:
         std::string pgt;
         if (!declared_type(mtype, pgt, x))
             return refuse(ts, "the column type " + mtype);
-        if (!x.domain.name.empty())
-            cur().domains.push_back(x.domain);
-        out = quote_name(x.name) + " " + pgt;
+        // The type goes in once the collation is known, after the attributes.
+        out.clear();
         bool text_type = x.ci;
         x.ci = text_type && table_ci;
         bool primary = false;
@@ -2304,6 +2303,13 @@ private:
             else
                 return syntax(j);
         }
+        const bool ci = x.ci;
+        if (!declared_type(mtype, pgt, x, ci))
+            return refuse(ts, "the column type " + mtype);
+        x.ci = ci;
+        if (!x.domain.name.empty())
+            cur().domains.push_back(x.domain);
+        out = quote_name(x.name) + " " + pgt + out;
         if (primary)
             after.insert(after.begin(), "\x01" + quote_name(x.name));
         if (x.type.starts_with("enum("))
@@ -2707,7 +2713,7 @@ private:
                         ++te;
                     mtype = std::string(m_t.substr(m_k[ts].off, m_k[te - 1].off + m_k[te - 1].len - m_k[ts].off));
                 }
-                declared_type(mtype, ty, y);
+                declared_type(mtype, ty, y, x.ci);
                 sql = "ALTER TABLE " + pg;
                 const type_domain dom = y.domain;
                 if (old != x.name)
@@ -2959,12 +2965,14 @@ std::string type_check(std::string_view base, std::string_view args, bool uns)
 
 }   // namespace
 
-bool declared_type(std::string_view mysql_type, std::string& pg, column_extra& x)
+bool declared_type(std::string_view mysql_type, std::string& pg, column_extra& x, bool ci)
 {
     x.domain = type_domain{};
     if (!declared_base(mysql_type, pg, x))
         return false;
-    if (natural_type(pg) == x.type)
+    const bool text = x.ci;
+    x.ci = text && ci;
+    if (!x.ci && natural_type(pg) == x.type)
         return true;
     // The type and its UNSIGNED as declared, for the domain's CHECK.
     const std::string t = lower(mysql_type);
@@ -2974,7 +2982,7 @@ bool declared_type(std::string_view mysql_type, std::string& pg, column_extra& x
     if (paren != std::string::npos)
         args = t.substr(paren, t.find(')', paren) - paren + 1);
     type_domain& d = x.domain;
-    d.base = pg;
+    d.base = x.ci ? "text_ai_ci" : pg;
     d.name = x.type;
     if (base == "enum")
     {
@@ -2983,6 +2991,12 @@ bool declared_type(std::string_view mysql_type, std::string& pg, column_extra& x
     }
     else
         d.check = type_check(base, args, t.find("unsigned") != std::string::npos);
+    // A _ci CHAR(n) or VARCHAR(n) holds its length in the CHECK, as varchar(n) did.
+    if (x.ci && d.check.empty() && pg.starts_with("varchar("))
+        d.check = "char_length(VALUE) <= " + pg.substr(8, pg.size() - 9);
+    // A text of a binary collation names its domain apart from the _ci one of the same declaration.
+    if (text && !x.ci)
+        d.name += " collate bin";
     if (d.name.size() > 63)
     {
         uint64_t h = 1469598103934665603ull;

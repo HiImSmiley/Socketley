@@ -20,6 +20,7 @@
 #include "../../shared/json/json_doc.h"
 #include "../../shared/json/json_escape.h"
 #include "../../shared/sql/pg_format.h"
+#include "../../shared/util/unicode.h"
 #include "../../shared/util/utf8.h"
 #include "db_datetime.h"
 #include "db_json.h"
@@ -57,6 +58,8 @@ const type_info builtin[] = {
     {types::unknown, "unknown", C::unknown, false, phys::bytes, 0, 0, -2},
     {types::bpchar, "bpchar", C::string, false, phys::bytes, 0, types::bpchar_array, -1},
     {types::varchar, "varchar", C::string, false, phys::bytes, 0, types::varchar_array, -1},
+    {types::citext, "citext", C::string, false, phys::bytes, 0, types::citext_array, -1},
+    {types::text_ai_ci, "text_ai_ci", C::string, false, phys::bytes, 0, types::text_ai_ci_array, -1},
     {types::date, "date", C::datetime, false, phys::int32, 0, types::date_array, 4},
     {types::time, "time", C::datetime, false, phys::int64, 0, types::time_array, 8},
     {types::timestamp, "timestamp", C::datetime, false, phys::int64, 0, types::timestamp_array, 8},
@@ -105,6 +108,8 @@ const type_info builtin[] = {
     {types::text_array, "_text", C::array, false, phys::bytes, types::text, 0, -1},
     {types::bpchar_array, "_bpchar", C::array, false, phys::bytes, types::bpchar, 0, -1},
     {types::varchar_array, "_varchar", C::array, false, phys::bytes, types::varchar, 0, -1},
+    {types::citext_array, "_citext", C::array, false, phys::bytes, types::citext, 0, -1},
+    {types::text_ai_ci_array, "_text_ai_ci", C::array, false, phys::bytes, types::text_ai_ci, 0, -1},
     {types::int8_array, "_int8", C::array, false, phys::bytes, types::int8, 0, -1},
     {types::float4_array, "_float4", C::array, false, phys::bytes, types::float4, 0, -1},
     {types::float8_array, "_float8", C::array, false, phys::bytes, types::float8, 0, -1},
@@ -494,6 +499,18 @@ const type_info* type_of(type_oid t)
     }();
     if (t < by_oid.size())
         return by_oid[t];
+    // The case-insensitive texts sit above the table, where Postgres hands out no OID of its own.
+    if (t - types::citext < 4u)
+    {
+        static const std::array<const type_info*, 4> ci = [] {
+            std::array<const type_info*, 4> m{};
+            for (const type_info& i : builtin)
+                if (i.oid - types::citext < 4u)
+                    m[i.oid - types::citext] = &i;
+            return m;
+        }();
+        return ci[t - types::citext];
+    }
     user_types& u = users();
     std::lock_guard<std::mutex> g(u.m);
     const auto it = u.infos.find(t);
@@ -2700,6 +2717,11 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
                     s.remove_suffix(1);
                 keys::put_bytes(out, s, d);
             }
+            else if (ci_text(types[i].oid))
+            {
+                std::string k;
+                keys::put_bytes(out, ci_key(types[i].oid, v.s.view(), k), d);
+            }
             else if (types[i].oid == types::jsonb)
             {
                 // jsonb's order and equality, not its text's: 25 and 25.0 are one key.
@@ -2852,6 +2874,12 @@ int compare(type_oid t, const datum& a, const datum& b)
         const int c = unpad(a.s).compare(unpad(b.s));
         return c < 0 ? -1 : c > 0 ? 1 : 0;
     }
+    if (ci_text(t))
+    {
+        std::string x, y;
+        const int c = ci_key(t, a.s.view(), x).compare(ci_key(t, b.s.view(), y));
+        return c < 0 ? -1 : c > 0 ? 1 : 0;
+    }
     if (t == types::oid)
         return cmp3(static_cast<uint32_t>(a.i32), static_cast<uint32_t>(b.i32));
     if (t == types::pg_lsn)
@@ -2902,6 +2930,44 @@ int compare(type_oid t, const datum& a, const datum& b)
     return 0;
 }
 
+std::string_view ci_key(type_oid t, std::string_view s, std::string& buf)
+{
+    bool upper = false;
+    size_t i = 0;
+    for (; i < s.size(); ++i)
+    {
+        const auto c = static_cast<unsigned char>(s[i]);
+        if (c >= 0x80)
+            break;
+        upper |= static_cast<unsigned char>(c - 'A') < 26;
+    }
+    if (i == s.size())
+    {
+        if (!upper)
+            return s;
+        buf.assign(s);
+        for (char& c : buf)
+            if (static_cast<unsigned char>(c - 'A') < 26)
+                c = static_cast<char>(c + 32);
+        return buf;
+    }
+    if (t == types::citext)
+        return unicode::fold(s, buf) ? std::string_view(buf) : s;
+    // Compatibility-decomposed with the combining marks taken out, then folded: e, é and É alike, ß as ss.
+    std::string d, bare;
+    if (!unicode::nfkd(s, d))
+        return s;
+    bare.reserve(d.size());
+    for (size_t p = 0; p < d.size();)
+    {
+        const size_t at = p;
+        const uint32_t cp = unicode::decode(d, p);
+        if (cp == unicode::invalid || unicode::combining_class(cp) == 0)
+            bare.append(d, at, p - at);
+    }
+    return unicode::fold_full(bare, buf) ? std::string_view(buf) : s;
+}
+
 uint64_t hash(type_oid t, const datum& d)
 {
     if (is_row_type(t))
@@ -2926,6 +2992,11 @@ uint64_t hash(type_oid t, const datum& d)
     }
     if (t == types::bpchar)
         return hash_bytes(unpad(d.s));
+    if (ci_text(t))
+    {
+        std::string k;
+        return hash_bytes(ci_key(t, d.s.view(), k));
+    }
     switch (phys_of(t))
     {
     case phys::boolean: return mix(d.b ? 1 : 0);

@@ -649,6 +649,17 @@ ROW_FN(like_fn)
     return true;
 }
 
+// LIKE of a case-insensitive text: both sides as it compares them, so LIKE agrees with = and with the index.
+template <type_oid T, bool NOT>
+ROW_FN(ci_like_fn)
+{
+    UNUSED_ROW;
+    const char esc = a.size() > 2 ? (a[2].s.n ? a[2].s.p[0] : 0) : '\\';
+    std::string x, y;
+    o.b = like_match(ci_key(T, sv(a[0]), x), ci_key(T, sv(a[1]), y), esc, false) != NOT;
+    return true;
+}
+
 ROW_FN(bytea_cat) { return text_cat(cx, a, n, o, on, e); }
 
 // bytea LIKE: by bytes.
@@ -2684,6 +2695,37 @@ registry& reg()
         add_op(g, "!~", text, text, bool_, regex_match_fn<false, true>, {}, "~");
         add_op(g, "~*", text, text, bool_, regex_match_fn<true, false>, {}, "!~*");
         add_op(g, "!~*", text, text, bool_, regex_match_fn<true, true>, {}, "~*");
+        // citext's own: its = and order, LIKE and a regular expression without regard to case, as the extension
+        // makes them; text_ai_ci's also against text, since a MySQL column meets text and keeps its collation.
+        comparisons<types::citext>(g);
+        comparisons<types::text_ai_ci>(g);
+        for (const type_oid c : {types::citext, types::text_ai_ci})
+        {
+            const bool cit = c == types::citext;
+            for (const type_oid r : {c, text})
+            {
+                add_op(g, "~~", c, r, bool_, cit ? ci_like_fn<types::citext, false> : ci_like_fn<types::text_ai_ci, false>, {}, "!~~");
+                add_op(g, "!~~", c, r, bool_, cit ? ci_like_fn<types::citext, true> : ci_like_fn<types::text_ai_ci, true>, {}, "~~");
+                add_op(g, "~~*", c, r, bool_, cit ? ci_like_fn<types::citext, false> : ci_like_fn<types::text_ai_ci, false>, {}, "!~~*");
+                add_op(g, "!~~*", c, r, bool_, cit ? ci_like_fn<types::citext, true> : ci_like_fn<types::text_ai_ci, true>, {}, "~~*");
+                add_op(g, "~", c, r, bool_, regex_match_fn<true, false>, {}, "!~");
+                add_op(g, "!~", c, r, bool_, regex_match_fn<true, true>, {}, "~");
+                add_op(g, "~*", c, r, bool_, regex_match_fn<true, false>, {}, "!~*");
+                add_op(g, "!~*", c, r, bool_, regex_match_fn<true, true>, {}, "~*");
+            }
+        }
+        add_op(g, "=", types::text_ai_ci, text, bool_, compare_fn<types::text_ai_ci, 0>, "=", "<>");
+        add_op(g, "<>", types::text_ai_ci, text, bool_, compare_fn<types::text_ai_ci, 1>, "<>", "=");
+        add_op(g, "<", types::text_ai_ci, text, bool_, compare_fn<types::text_ai_ci, 2>, ">", ">=");
+        add_op(g, "<=", types::text_ai_ci, text, bool_, compare_fn<types::text_ai_ci, 3>, ">=", ">");
+        add_op(g, ">", types::text_ai_ci, text, bool_, compare_fn<types::text_ai_ci, 4>, "<", "<=");
+        add_op(g, ">=", types::text_ai_ci, text, bool_, compare_fn<types::text_ai_ci, 5>, "<=", "<");
+        add_op(g, "=", text, types::text_ai_ci, bool_, compare_fn<types::text_ai_ci, 0>, "=", "<>");
+        add_op(g, "<>", text, types::text_ai_ci, bool_, compare_fn<types::text_ai_ci, 1>, "<>", "=");
+        add_op(g, "<", text, types::text_ai_ci, bool_, compare_fn<types::text_ai_ci, 2>, ">", ">=");
+        add_op(g, "<=", text, types::text_ai_ci, bool_, compare_fn<types::text_ai_ci, 3>, ">=", ">");
+        add_op(g, ">", text, types::text_ai_ci, bool_, compare_fn<types::text_ai_ci, 4>, "<", "<=");
+        add_op(g, ">=", text, types::text_ai_ci, bool_, compare_fn<types::text_ai_ci, 5>, "<=", "<");
         add_op(g, "~", bpchar, text, bool_, regex_match_fn<false, false>, {}, "!~");
         add_op(g, "~", name, text, bool_, regex_match_fn<false, false>, {}, "!~");
         add_op(g, "~~*", bpchar, text, bool_, like_fn<true, false>, {}, "!~~*");
@@ -2826,6 +2868,17 @@ registry& reg()
         add_cast(g, varchar, name, I, nullptr);
         add_cast(g, name, varchar, S, nullptr);
         add_cast(g, bpchar, name, I, bpchar_to_text);
+        // citext and text_ai_ci read as text where text is wanted and are made from it on assignment, as the
+        // extension's casts are.
+        for (const type_oid c : {types::citext, types::text_ai_ci})
+        {
+            add_cast(g, c, text, I, nullptr);
+            add_cast(g, c, varchar, I, nullptr);
+            add_cast(g, c, bpchar, S, nullptr);
+            add_cast(g, text, c, S, nullptr);
+            add_cast(g, varchar, c, S, nullptr);
+            add_cast(g, bpchar, c, S, bpchar_to_text);
+        }
         add_cast(g, char_, text, I, nullptr);
         add_cast(g, text, char_, S, nullptr);
         add_cast(g, bool_, text, S, bool_to_text);
@@ -2859,7 +2912,8 @@ registry& reg()
 
 bool is_string(type_oid t)
 {
-    return t == types::text || t == types::varchar || t == types::bpchar || t == types::name || t == types::char_;
+    return t == types::text || t == types::varchar || t == types::bpchar || t == types::name || t == types::char_ ||
+           ci_text(t);
 }
 
 bool polymorphic(type_oid t)

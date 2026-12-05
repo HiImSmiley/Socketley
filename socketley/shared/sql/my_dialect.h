@@ -61,7 +61,7 @@ struct column_extra
     std::string type;          // "bigint unsigned", "varchar(191)", "longtext", "tinyint(1)", "enum('a','b')"
     bool auto_increment{false};
     bool on_update_now{false}; // ON UPDATE CURRENT_TIMESTAMP
-    bool ci{false};            // compared without regard to case (a _ci collation)
+    bool ci{false};            // a text type, then one compared without regard to case or accents (a _ci collation)
     type_domain domain;        // name empty for a type Postgres names itself
 };
 
@@ -132,7 +132,8 @@ bool translate(std::string_view text, const dialect_context& cx, std::vector<tra
 // The 1-based character of the MySQL text that `pg_position` (1-based, in t.sql) came from.
 uint32_t source_position(const translated& t, std::string_view mysql_text, uint32_t pg_position);
 
-// A MySQL column type as Postgres' type, and what of it Postgres keeps aside; false for a type not translated.
-bool declared_type(std::string_view mysql_type, std::string& pg_type, column_extra& extra);
+// A MySQL column type as Postgres' type, and what of it Postgres keeps aside; false for a type not translated.  A
+// text of a _ci collation (`ci`) is a domain over text_ai_ci, which compares as MySQL's utf8mb4_0900_ai_ci does.
+bool declared_type(std::string_view mysql_type, std::string& pg_type, column_extra& extra, bool ci = true);
 
 }   // namespace socketley::sql::my

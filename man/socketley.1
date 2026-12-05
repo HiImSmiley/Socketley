@@ -27925,7 +27925,11 @@ its keys, SHOW and DESCRIBE, ON DUPLICATE KEY UPDATE, REPLACE, UPDATE and DELETE
 with ORDER BY and LIMIT, autocommit, a failed statement rolled back alone inside
 a transaction, user and system variables, several statements in one packet and
 prepared statements. A type Postgres has no name for (UNSIGNED, TINYINT, YEAR,
-CHAR, the TEXT and BLOB sizes, ENUM) is a domain of schema mysql. Refused with
+CHAR, the TEXT and BLOB sizes, ENUM) is a domain of schema mysql. A text column
+of a _ci collation, the default, compares, sorts, keys its indexes and matches
+LIKE without regard to case or accents as utf8mb4_0900_ai_ci does (\(ss as ss),
+by Unicode's decomposition and case folding rather than MySQL's weight tables;
+a _bin collation compares bytes. Refused with
 MySQL's 1235: FULLTEXT, LOCK TABLES, GRANT, PARTITION, SET GLOBAL. Runs on one
 shard: with
 .B \-\-shards
@@ -37018,9 +37022,12 @@ The
 runtime answers as Postgres 18 answers; where it does not, it refuses with
 the SQLSTATE named here rather than answering differently.
 .IP \(bu 2
-Extensions: plpgsql, pgcrypto and uuid\-ossp are built in and recorded by
-CREATE EXTENSION; any other name is refused with 0A000.
-citext comes later; hstore, bloom, pg_trgm, btree_gist and unaccent are not
+Extensions: plpgsql, pgcrypto, uuid\-ossp and citext are built in and recorded
+by CREATE EXTENSION; any other name is refused with 0A000. citext's type is
+known only in a database that made the extension, and DROP EXTENSION citext is
+refused with 2BP01 while a column uses it; its case\-insensitive variants of
+strpos, replace, split_part, translate and the regexp functions are not there,
+those take citext as text. hstore, bloom, pg_trgm, btree_gist and unaccent are not
 planned.
 The uuid\-ossp functions answer without CREATE EXTENSION, and DROP EXTENSION
 plpgsql is refused with 2BP01, since the built\-in functions cannot be taken away.

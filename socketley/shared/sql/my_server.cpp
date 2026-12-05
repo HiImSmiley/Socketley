@@ -53,9 +53,19 @@ std::string key_value(std::string_view detail)
     const size_t end = detail.rfind(") ");
     if (end == std::string_view::npos || end < eq + 3)
         return {};
-    std::string v(detail.substr(eq + 3, end - eq - 3));
-    std::replace(v.begin(), v.end(), ',', '-');
-    v.erase(std::remove(v.begin(), v.end(), ' '), v.end());
+    // The key's columns apart by "-", as MySQL writes them; a blank inside a value stays.
+    const std::string_view in = detail.substr(eq + 3, end - eq - 3);
+    std::string v;
+    for (size_t i = 0; i < in.size(); ++i)
+    {
+        if (in[i] == ',' && i + 1 < in.size() && in[i + 1] == ' ')
+        {
+            v += '-';
+            ++i;
+        }
+        else
+            v += in[i];
+    }
     return v;
 }
 
@@ -228,6 +238,7 @@ error_info error_of(const pg::sql_error& e, std::string_view schema)
         if (d.starts_with("enum") || d.starts_with("set"))
             set(1265, "01000", "Data truncated for column " + col);
         else if (d.find("text") != std::string::npos || d.find("blob") != std::string::npos ||
+                 d.find("char") != std::string::npos ||
                  d.find("binary") != std::string::npos)
             set(1406, "22001", "Data too long for column " + col);
         else

@@ -115,8 +115,28 @@ ok "$(q "SELECT @@autocommit, @@sql_mode IS NOT NULL")" \
    "1|1" "system variables"
 ok "$(q "USE shop; SELECT name, active, made FROM items WHERE name = 'melon'")" \
    "melon|1|2000-01-01 00:00:00" "tinyint(1) reads 1, a DEFAULT of a datetime"
-ok "$(q "USE shop; SELECT name FROM items WHERE name LIKE 'P%' OR name REGEXP '^m'")" \
+ok "$(q "USE shop; SELECT name FROM items WHERE name LIKE 'P%' OR name REGEXP '^m' ORDER BY name")" \
    "melon plum" "LIKE without case, REGEXP"
+
+# _ci and _bin: MySQL's default collation utf8mb4_0900_ai_ci ignores case and accents in =, LIKE, keys and order.
+ok "$(q "CREATE DATABASE ci; USE ci; CREATE TABLE p (id int PRIMARY KEY, title varchar(20), body text, code varchar(10) COLLATE utf8mb4_bin, UNIQUE KEY (title)); INSERT INTO p VALUES (1,'Café au lait','Quokkas','AbC'),(2,'résumé','Ärger','abc'),(3,'Straße','x','ABC')")" \
+   "" "a table of _ci texts and a _bin one"
+ok "$(q "USE ci; SELECT id FROM p WHERE title = 'CAFE AU LAIT'; SELECT id FROM p WHERE title LIKE '%RESUME%'; SELECT id FROM p WHERE body LIKE '%quokka%'; SELECT id FROM p WHERE body = 'arger'; SELECT id FROM p WHERE title = 'strasse'")" \
+   "1 2 1 2 3" "a _ci column compares and matches LIKE without case or accents, ß as ss"
+ok "$(q "USE ci; SELECT id FROM p WHERE code = 'abc'; SELECT id FROM p WHERE code LIKE 'a%'; SELECT DISTINCT code FROM p ORDER BY code")" \
+   "2 2 ABC AbC abc" "a _bin column compares, matches and sorts by its bytes"
+ok "$(q "USE ci; INSERT INTO p VALUES (4,'CAFÉ AU LAIT','y','z'); INSERT INTO p VALUES (5,'abcdefghijklmnopqrstuvwxyz','y','z'); SELECT COUNT(*) FROM p")" \
+   "ERROR 1062 (23000): Duplicate entry 'CAFÉ AU LAIT' for key 'p.title' ERROR 1406 (22001): Data too long for column 'title' at row 1 3" \
+   "a UNIQUE key of a _ci column refuses another case and accent, a VARCHAR(n) its length"
+ok "$(q "USE ci; SHOW FULL COLUMNS FROM p" | tr ' ' '\n' | cut -d'|' -f1-3 | tr '\n' ' ' | sed 's/ $//')" \
+   "id|int|NULL title|varchar(20)|utf8mb4_0900_ai_ci body|text|utf8mb4_0900_ai_ci code|varchar(10)|utf8mb4_bin" \
+   "SHOW FULL COLUMNS names each column's collation"
+ok "$(q "USE ci; CREATE TABLE g (w varchar(10)); INSERT INTO g VALUES ('apple'),('APPLE'),('Äpple'),('pear'); SELECT COUNT(*) FROM g GROUP BY w ORDER BY 1; SELECT MAX(w) FROM g; SELECT COUNT(DISTINCT w) FROM g")" \
+   "1 3 pear 2" "GROUP BY, MAX and COUNT(DISTINCT) of a _ci column"
+ok "$(q "USE ci; ALTER TABLE g MODIFY w varchar(10) COLLATE utf8mb4_bin; SELECT COUNT(DISTINCT w) FROM g; SELECT w FROM g WHERE w = 'APPLE'")" \
+   "4 APPLE" "MODIFY to a _bin collation compares by bytes from then on"
+ok "$(q "USE ci; SELECT title FROM p ORDER BY title DESC; DROP DATABASE ci")" \
+   "Straße résumé Café au lait" "ORDER BY a _ci column, accents ignored"
 ok "$(q "SELECT DATE_FORMAT('2024-03-05 14:07:09', '%Y/%m/%d %H:%i:%s %W'), DATE_ADD('2024-01-31', INTERVAL 1 MONTH)")" \
    "2024/03/05 14:07:09 Tuesday|2024-02-29" "DATE_FORMAT, DATE_ADD with INTERVAL"
 ok "$(q "USE shop; ALTER TABLE items ADD COLUMN note text; SHOW COLUMNS FROM items LIKE 'note'")" \

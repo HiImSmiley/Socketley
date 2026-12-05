@@ -168,6 +168,7 @@ const std::map<std::string, std::string>& default_gucs()
         {"intervalstyle", "postgres"},
         {"is_superuser", "off"},
         {"jit", "off"},
+        {"client_min_messages", "notice"},
         {"lock_timeout", "0"},
         {"row_security", "on"},
         {"max_function_args", "100"},
@@ -925,8 +926,16 @@ pg::sql_error db_session::to_pg(const db_error& e)
 
 void db_session::notice(const db_error& n)
 {
-    if (m_out)
-        m_out->notice(to_pg(n));
+    say(to_pg(n));
+}
+
+void db_session::say(const pg::sql_error& n)
+{
+    // client_min_messages: warning keeps a notice back, error a warning too, as Postgres does for the client.
+    const std::string level = lower(setting("client_min_messages"));
+    if (!m_out || level == "error" || (level == "warning" && !n.warning))
+        return;
+    m_out->notice(n);
 }
 
 pg::sql_error db_session::to_pg(const bind_error& e)
@@ -2152,7 +2161,7 @@ bool db_session::parse_one(std::string_view sql, std::vector<ast::statement_ptr>
     const bool ok = ast::parse(sql, out, pe, m_parse);
     for (const auto& w : pe.warnings)
         if (m_out)
-            m_out->notice(pg::sql_error{"22P06", w.message, "", w.hint, w.position, {}, true});
+            say(pg::sql_error{"22P06", w.message, "", w.hint, w.position, {}, true});
     for (const auto& [name, cut] : pe.truncated)
         notice(db_error{"42622", "identifier \"" + name + "\" will be truncated to \"" + cut + "\""});
     if (!ok)
@@ -2701,7 +2710,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
     {
         if (m_explicit)
         {
-            m_out->notice(pg::sql_error{"25001", "there is already a transaction in progress", "", "", 0, {}, true});
+            say(pg::sql_error{"25001", "there is already a transaction in progress", "", "", 0, {}, true});
             return done({}, "BEGIN");
         }
         // In a query string its implicit transaction began with the string, under the default of then.
@@ -2719,7 +2728,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
     {
         if (!m_explicit)
         {
-            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
+            say(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
             return done({}, "COMMIT");
         }
         if (m_failed)
@@ -2743,7 +2752,7 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
     }
     case T::rollback:
         if (!m_explicit)
-            m_out->notice(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
+            say(pg::sql_error{"25P01", "there is no transaction in progress", "", "", 0, {}, true});
         else
             restore_gucs_at_begin();
         drop_txn();
@@ -2891,7 +2900,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         // implicit one of a query string it lasts to that string's end, in a procedure to its transaction's.
         if (!m_explicit && !m_txn && !in_string() && m_atomic.empty())
         {
-            m_out->notice(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0, {}, true});
+            say(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0, {}, true});
             return done({}, "SET");
         }
         // In a procedure it belongs to the transaction running, begun now if none is.
@@ -3260,7 +3269,7 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
         {
             if (!as_ine)
                 return done(db_error{"42P07", "relation \"" + as_name->last() + "\" already exists"}, {});
-            m_out->notice(pg::sql_error{"42P07", "relation \"" + as_name->last() + "\" already exists, skipping", "", "", 0});
+            say(pg::sql_error{"42P07", "relation \"" + as_name->last() + "\" already exists, skipping", "", "", 0});
             m_out->columns(utility_columns(st));
             return done({}, "EXPLAIN");
         }
@@ -3473,13 +3482,13 @@ void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(
         if (r.k != relation_desc::kind::table && r.k != relation_desc::kind::materialized_view)
         {
             if (named)
-                m_out->notice(pg::sql_error{"01000", "skipping \"" + r.name + "\" --- cannot vacuum non-tables or "
+                say(pg::sql_error{"01000", "skipping \"" + r.name + "\" --- cannot vacuum non-tables or "
                                             "special system tables", "", "", 0, {}, true});
             return true;
         }
         if (bind_error re; !check_relation_rights(cx, r, acl::maintain, re))
         {
-            m_out->notice(pg::sql_error{"01000", "permission denied to vacuum \"" + r.name + "\", skipping it", "",
+            say(pg::sql_error{"01000", "permission denied to vacuum \"" + r.name + "\", skipping it", "",
                                             "", 0, {}, true});
             return true;
         }
@@ -3726,7 +3735,7 @@ void db_session::run_set_constraints(const ast::statement& st, std::function<voi
     const bool in_string = m_at < m_stmts.size() && m_stmts.size() > 1;
     if (!m_explicit && !in_string && m_atomic.empty())
     {
-        m_out->notice(pg::sql_error{"25P01", "SET CONSTRAINTS can only be used in transaction blocks", "", "", 0, {}, true});
+        say(pg::sql_error{"25P01", "SET CONSTRAINTS can only be used in transaction blocks", "", "", 0, {}, true});
         return done({}, "SET CONSTRAINTS");
     }
     // Each name is every deferrable constraint of that name in the schemas the search path (or its qualifier) gives.
@@ -4084,11 +4093,11 @@ void db_session::run_ddl(const ast::statement& s, std::function<void(db_error, s
         // DDL writes a warning with its level in front, as psql shows it.
         constexpr std::string_view w = "WARNING:  ";
         if (n.starts_with(w))
-            m_out->notice(pg::sql_error{"01007", n.substr(w.size()), "", "", 0, {}, true});
+            say(pg::sql_error{"01007", n.substr(w.size()), "", "", 0, {}, true});
         else if (const size_t d = n.find("\nDETAIL:  "); d != std::string::npos)
-            m_out->notice(pg::sql_error{"00000", n.substr(0, d), n.substr(d + 10), "", 0});
+            say(pg::sql_error{"00000", n.substr(0, d), n.substr(d + 10), "", 0});
         else
-            m_out->notice(pg::sql_error{"00000", n, "", "", 0});
+            say(pg::sql_error{"00000", n, "", "", 0});
     }
     m_on_commit.insert(m_on_commit.end(), eff->on_commits.begin(), eff->on_commits.end());
     // Roles and databases' ACLs go to socketley_global first and stay, whatever the transaction comes to.
@@ -5320,7 +5329,7 @@ void db_session::run_drop_database(const ast::statement& st, std::function<void(
     {
         if (!s.if_exists)
             return done(db_error{"3D000", "database \"" + name + "\" does not exist"}, {});
-        m_out->notice(pg::sql_error{"00000", "database \"" + name + "\" does not exist, skipping", "", "", 0, {}});
+        say(pg::sql_error{"00000", "database \"" + name + "\" does not exist, skipping", "", "", 0, {}});
         return done({}, "DROP DATABASE");
     }
     if (!m_superuser && d->owner != m_user)
@@ -6206,9 +6215,13 @@ void db_session::pl_raise(std::shared_ptr<pl_run> r, const pl_stmt* st, std::fun
             out.hint = hint;
             return out;
         }
-        if (m_out)
-            m_out->notice(pg::sql_error{state.empty() ? (st->level == "warning" ? "01000" : "00000") : state, *message,
-                                        detail, hint, 0, {}, st->level == "warning"});
+        // RAISE INFO reaches the client whatever client_min_messages says, LOG and DEBUG never at its levels here.
+        const pg::sql_error n{state.empty() ? (st->level == "warning" ? "01000" : "00000") : state, *message, detail,
+                              hint, 0, {}, st->level == "warning"};
+        if (st->level == "info" && m_out)
+            m_out->notice(n);
+        else if (st->level != "log" && !st->level.starts_with("debug"))
+            say(n);
         return {};
     };
     if (sql.empty())
