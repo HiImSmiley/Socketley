@@ -1381,7 +1381,6 @@ bool txn::spill()
             }
             it = l.rows.erase(it);
             moved = true;
-            m_ran = true;
         }
     }
     if (!moved)

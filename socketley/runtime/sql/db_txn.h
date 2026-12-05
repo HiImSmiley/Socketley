@@ -339,7 +339,7 @@ public:
     bool load_behind(std::function<void()> then);
     // Once it moved rows to runs, a writer waits while the disk has not caught up with the runs' pages: their sum,
     // not one run's, is what piles up in the pool on a slow disk.
-    bool held_back() const { return m_ran && store_held_back(); }
+    bool held_back() const { return m_spilled && store_held_back(); }
     void when_caught_up(std::function<void()> then);
     // A unique index's check before its entry goes in: no entry with `prefix` (its key columns) is committed or own.
     void check_unique(tree_id index, std::string prefix, std::function<void(db_error)> done, bool probe = false);
@@ -520,7 +520,6 @@ private:
     void end_snapshot();
 
     txn_manager& m_mgr;
-    bool m_ran{false};   // a run of this transaction's rows went to pages
     uint64_t m_id;
     uint64_t m_session;
     txn_options m_opt;
