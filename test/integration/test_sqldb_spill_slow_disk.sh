@@ -56,8 +56,9 @@ TX=${SPILL_TX_MB:-32}; CACHE=$((TX / 2)); ROWS=$((TX * 2 * 1024 * 1024 / 300)); 
 # The device's time for one write of the sync mount, which each page the statement moves out waits for.
 t0=$(date +%s%N); sudo -n dd if=/dev/zero of="${PC_MNT[s]}/probe" bs=8k count=200 2>/dev/null; sudo -n rm -f "${PC_MNT[s]}/probe"
 per_write_us=$(( ($(date +%s%N) - t0) / 1000 / 200 ))
-# About one write per 11 rows (37k for 400k on the desktop), three times over, and a minute.
-DEADLINE=${SPILL_DEADLINE_S:-$(( ROWS / 11 * per_write_us * 3 / 1000000 + 60 ))}
+# About one write per 11 rows (37k for 400k on the desktop), five times over, and a minute: a VM's write time moves
+# with its load, and ran at twice the probe's (laptop VM: 13.8 ms probed, 618 s for the 223k rows).
+DEADLINE=${SPILL_DEADLINE_S:-$(( ROWS / 11 * per_write_us * 5 / 1000000 + 60 ))}
 echo "    the device: ${per_write_us} us a write; $ROWS rows past --max-tx-bytes ${TX}M at --cache ${CACHE}M, deadline ${DEADLINE} s"
 "$BIN" create sql slow -p "$P" --users "$T/users" --dir "${PC_MNT[s]}/db" --fsync never --cache ${CACHE}M \
     --max-tx-bytes ${TX}M -s >/dev/null 2>&1 || { bad "the runtime starts" "$(tail -3 "$SOCKETLEY_DLOG")"; exit 1; }
