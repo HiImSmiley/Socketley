@@ -91,6 +91,34 @@ std::string backtick(std::string_view s)
     return r;
 }
 
+// A foreign key as SHOW CREATE TABLE and MySQL's 1451 and 1452 write it: CONSTRAINT `k` FOREIGN KEY (...) ....
+std::string foreign_key_text(const db::catalog_view& cat, const db::relation_desc& child, const db::constraint_desc& k)
+{
+    const db::relation_desc* ref = cat.relation(k.ref_relation);
+    const auto cols = [](const db::relation_desc& r, const std::vector<int16_t>& at) {
+        std::string s;
+        for (const int16_t a : at)
+            for (const auto& c : r.columns)
+                if (c.attnum == a)
+                    s += (s.empty() ? "" : ", ") + backtick(c.name);
+        return s;
+    };
+    const auto act = [](db::fk_action a) {
+        return a == db::fk_action::cascade       ? "CASCADE"
+               : a == db::fk_action::set_null    ? "SET NULL"
+               : a == db::fk_action::restrict    ? "RESTRICT"
+               : a == db::fk_action::set_default ? "SET DEFAULT"
+                                                 : "";
+    };
+    std::string d = "CONSTRAINT " + backtick(k.name) + " FOREIGN KEY (" + cols(child, k.columns) + ") REFERENCES " +
+                    (ref ? backtick(ref->name) + " (" + cols(*ref, k.ref_columns) + ")" : std::string("?"));
+    if (k.on_delete != db::fk_action::no_action)
+        d += std::string(" ON DELETE ") + act(k.on_delete);
+    if (k.on_update != db::fk_action::no_action)
+        d += std::string(" ON UPDATE ") + act(k.on_update);
+    return d;
+}
+
 // MySQL's LIKE over a name: % and _ with \ escaping them, by bytes; `fold` compares without case.
 bool like(std::string_view p, std::string_view s, bool fold)
 {
@@ -566,7 +594,7 @@ struct sql_session::my_chain final : pg::result_sink
                 if (next_piece < pieces.size())
                 {
                     const my::translated& p = pieces[next_piece++];
-                    if (p.a == my::action::set || p.a == my::action::use)
+                    if (p.a == my::action::set || p.a == my::action::use || !p.into.empty())
                         again_from = next_piece < pieces.size() ? pieces[next_piece].from
                                      : pending                  ? p.to
                                                                 : SIZE_MAX;
@@ -984,9 +1012,9 @@ void sql_session::my_error_text(pg::sql_error& e)
         // violates foreign key constraint "k" on table "c"`.
         const bool parent = e.message.starts_with("update or delete");
         const std::string first = quoted(e.message, 0);
-        const size_t kat = e.message.find("constraint "");
+        const size_t kat = e.message.find("constraint \"");
         const std::string key = kat == std::string::npos ? std::string() : quoted(e.message, kat);
-        const size_t on = e.message.find("" on table "", kat == std::string::npos ? 0 : kat);
+        const size_t on = e.message.find("\" on table \"", kat == std::string::npos ? 0 : kat);
         const std::string child_name = parent ? (on == std::string::npos ? std::string() : quoted(e.message, on + 1))
                                               : first;
         const db::relation_desc* child = cat->relation(sc->id, child_name);
@@ -996,29 +1024,8 @@ void sql_session::my_error_text(pg::sql_error& e)
         {
             if (k.k != db::constraint_desc::kind::foreign || k.name != key)
                 continue;
-            const db::relation_desc* ref = cat->relation(k.ref_relation);
-            const auto cols = [](const db::relation_desc& r, const std::vector<int16_t>& at) {
-                std::string s;
-                for (const int16_t a : at)
-                    for (const auto& c : r.columns)
-                        if (c.attnum == a)
-                            s += (s.empty() ? "" : ", ") + backtick(c.name);
-                return s;
-            };
-            const auto act = [](db::fk_action a) {
-                return a == db::fk_action::cascade    ? "CASCADE"
-                       : a == db::fk_action::set_null ? "SET NULL"
-                       : a == db::fk_action::restrict ? "RESTRICT"
-                       : a == db::fk_action::set_default ? "SET DEFAULT"
-                                                         : "";
-            };
-            std::string d = "(" + backtick(m_my.schema) + "." + backtick(child->name) + ", CONSTRAINT " +
-                            backtick(k.name) + " FOREIGN KEY (" + cols(*child, k.columns) + ") REFERENCES " +
-                            (ref ? backtick(ref->name) + " (" + cols(*ref, k.ref_columns) + ")" : std::string("?"));
-            if (k.on_delete != db::fk_action::no_action)
-                d += std::string(" ON DELETE ") + act(k.on_delete);
-            if (k.on_update != db::fk_action::no_action)
-                d += std::string(" ON UPDATE ") + act(k.on_update);
+            const std::string d = "(" + backtick(m_my.schema) + "." + backtick(child->name) + ", " +
+                                  foreign_key_text(*cat, *child, k);
             e = my_code(parent ? 1451 : 1452, "23000",
                         std::string(parent ? "Cannot delete or update a parent row" : "Cannot add or update a child row") +
                             ": a foreign key constraint fails " + d + ")");
@@ -1239,21 +1246,16 @@ void sql_session::my_plan(const my::translated& t)
     m.pending_ok = t.fk_pending;
     const bool kept = t.discard || !t.into.empty();
     if (kept)
-        m.r = role::capture;
-    c.steps.push_back(std::move(m));
-    if (kept)
     {
         // DO's values are dropped; SELECT ... INTO's one row goes to its variables, none leaving them as they were.
-        my_chain::step d;
-        d.r = role::call;
-        d.then = [this, &c, &t] {
+        m.r = role::capture;
+        m.then = [this, &c, &t] {
             if (!t.into.empty())
             {
-                if (c.captured_rows > 1)
-                    return c.error(my_code(1172, "42000", "Result consisted of more than one row"));
-                if (c.captured_rows == 1 && c.captured.size() != t.into.size())
+                if (c.captured_rows && c.captured.size() != t.into.size())
                     return c.error(my_code(1222, "21000", "The used SELECT statements have a different number of columns"));
-                for (size_t i = 0; c.captured_rows == 1 && i < t.into.size(); ++i)
+                // The first row is assigned even when more follow, as MySQL's is before its refusal.
+                for (size_t i = 0; c.captured_rows && i < t.into.size(); ++i)
                 {
                     my::var_value v;
                     v.known = true;
@@ -1264,11 +1266,13 @@ void sql_session::my_plan(const my::translated& t)
                     }
                     m_my.user_vars[t.into[i]] = std::move(v);
                 }
+                if (c.captured_rows > 1)
+                    return c.error(my_code(1172, "42000", "Result consisted of more than one row"));
             }
             my_done(c, t.discard ? "DO" : "SELECT 1");
         };
-        c.steps.push_back(std::move(d));
     }
+    c.steps.push_back(std::move(m));
     if (guard)
     {
         my_chain::step rl;
@@ -1572,8 +1576,16 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
             if (col.ident != db::column_desc::identity::none)
                 d += " AUTO_INCREMENT";
         }
+        // The primary key first, then the unique ones, as MySQL lists them.
+        std::vector<const db::index_desc*> keys;
         for (const auto& ix : r->indexes)
+            keys.push_back(&ix);
+        std::stable_sort(keys.begin(), keys.end(), [](const auto* x, const auto* y) {
+            return (x->primary ? 0 : x->unique ? 1 : 2) < (y->primary ? 0 : y->unique ? 1 : 2);
+        });
+        for (const db::index_desc* k : keys)
         {
+            const db::index_desc& ix = *k;
             d += ",\n  ";
             d += ix.primary ? "PRIMARY KEY" : ix.unique ? "UNIQUE KEY " + backtick(mysql_index_name(*r, ix))
                                                         : "KEY " + backtick(mysql_index_name(*r, ix));
@@ -1588,6 +1600,13 @@ bool sql_session::my_show_sql(const my::show_what& w, std::string& sql, pg::sql_
             }
             d += ")";
         }
+        std::vector<std::string> fks;
+        for (const db::constraint_desc& k : r->constraints)
+            if (k.k == db::constraint_desc::kind::foreign)
+                fks.push_back(foreign_key_text(*cat, *r, k));
+        std::sort(fks.begin(), fks.end());
+        for (const std::string& k : fks)
+            d += ",\n  " + k;
         d += "\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci";
         names = {"Table", "Create Table"};
         rows.push_back({r->name, d});

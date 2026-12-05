@@ -991,6 +991,32 @@ ROW_FN(my_months_fn)
     return true;
 }
 
+// MySQL's reading of a value as a DATETIME where a function wants one: a date at midnight, a time on the statement's
+// day, a timestamp with a zone in the session's.
+template <int K>   // 0 timestamp, 1 timestamptz, 2 date, 3 time, 4 text
+ROW_FN(my_datetime_fn)
+{
+    UNUSED_ROW;
+    const auto local = [&cx](int64_t utc) {
+        return utc + static_cast<int64_t>(dt::utc_offset(session_zone(cx), fdiv(utc, dt::usecs_per_sec) +
+                                                                                10957LL * 86400)) *
+                         dt::usecs_per_sec;
+    };
+    switch (K)
+    {
+    case 0: o.i64 = a[0].i64; return true;
+    case 1: o.i64 = local(a[0].i64); return true;
+    case 2: o.i64 = static_cast<int64_t>(a[0].i32) * dt::usecs_per_day; return true;
+    case 3:
+    {
+        const int64_t now = local(cx.mysql ? cx.statement_ts : cx.xact_ts);
+        o.i64 = fdiv(now, dt::usecs_per_day) * dt::usecs_per_day + a[0].i64;
+        return true;
+    }
+    default: return from_text({types::timestamp, -1}, sv(a[0]), *cx.out, o, e, cx.tz);
+    }
+}
+
 // make_interval(years, months, weeks, days, hours, mins, secs), each argument defaulting to 0.
 ROW_FN(make_interval_fn)
 {
@@ -1100,6 +1126,11 @@ void register_time(registry& g)
     add_fn(g, "localtimestamp", {}, timestamp, sql_value_fn<2>, true, volatility::stable);
     add_fn(g, "localtimestamp", {int4}, timestamp, sql_value_fn<2>, true, volatility::stable);
     add_fn(g, "socketley_my_months", {timestamp, timestamp}, int8, my_months_fn);
+    add_fn(g, "socketley_my_datetime", {timestamp}, timestamp, my_datetime_fn<0>);
+    add_fn(g, "socketley_my_datetime", {timestamptz}, timestamp, my_datetime_fn<1>, true, volatility::stable);
+    add_fn(g, "socketley_my_datetime", {date}, timestamp, my_datetime_fn<2>);
+    add_fn(g, "socketley_my_datetime", {time}, timestamp, my_datetime_fn<3>, true, volatility::stable);
+    add_fn(g, "socketley_my_datetime", {text}, timestamp, my_datetime_fn<4>, true, volatility::stable);
     add_fn(g, "current_timestamp", {int4}, timestamptz, sql_value_fn<3>, true, volatility::stable);
     add_fn(g, "make_timestamptz", {int4, int4, int4, int4, int4, float8}, timestamptz, make_timestamp_fn<true>, true,
            volatility::stable);

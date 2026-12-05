@@ -1260,7 +1260,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up, bool aggregates
     {
         const auto& f = static_cast<const bound::cast&>(e);
         auto n = std::make_unique<bound::cast>();
-        n->how = f.how, n->explicit_ = f.explicit_, n->arg = c(f.arg);
+        n->how = f.how, n->explicit_ = f.explicit_, n->bytewise = f.bytewise, n->arg = c(f.arg);
         n->domain = f.domain, n->domain_elements = f.domain_elements, n->domain_position = f.domain_position;
         ok = n->arg != nullptr;
         out = std::move(n);
@@ -1693,6 +1693,12 @@ derivation derivation_of(const bound::expr& e)
     case bound::kind::column: return derivation::bin;
     case bound::kind::constant:
     case bound::kind::param: return derivation::coercible;
+    case bound::kind::cast:
+    {
+        // A cast keeps its value's collation, but COLLATE x_bin's.
+        const auto& c = static_cast<const bound::cast&>(e);
+        return c.bytewise ? derivation::bin : c.arg ? derivation_of(*c.arg) : derivation::coercible;
+    }
     case bound::kind::call:
     {
         // A function's result takes its arguments': a column's over a constant's, a binary one's over a _ci one's.
@@ -1734,6 +1740,14 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
                 if (!ci_text((*x)->type.oid) &&
                     !coerce(*x, {types::text_ai_ci, -1}, cast_context::assignment, (*x)->loc ? (*x)->loc : loc))
                     return false;
+        // An explicit COLLATE x_bin wins over a _ci side, which then compares as its text.
+        const auto bytewise = [](const bound::expr& x) {
+            return x.k == bound::kind::cast && static_cast<const bound::cast&>(x).bytewise;
+        };
+        for (auto [x, other] : {std::pair{&left, &right}, std::pair{&right, &left}})
+            if (bytewise(**other) && ci_text((*x)->type.oid) &&
+                !coerce(*x, {types::text, -1}, cast_context::explicit_, (*x)->loc ? (*x)->loc : loc))
+                return false;
     }
     // MySQL compares and computes a string with a number as two doubles, the string read as the number it begins with.
     if (m_cx.mysql && left && (name == "=" || name == "<>" || name == "<" || name == ">" || name == "<=" ||
@@ -3479,7 +3493,20 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
         const std::string n = c.collation.last();
         if (n != "C" && n != "default" && n != "POSIX" && n != "c" && n != "posix")
             return fail("42704", "collation \"" + n + "\" for encoding \"UTF8\" does not exist", e.loc);
-        return expr(*c.arg, sc, p, out);
+        if (!expr(*c.arg, sc, p, out))
+            return false;
+        const type_info* t = type_of(out->type.oid);
+        if (!m_cx.mysql || (!is_unknown(*out) && (!t || t->cat != category::string)))
+            return true;
+        if (!coerce(out, {types::text, -1}, cast_context::assignment, e.loc))
+            return false;
+        auto b = std::make_unique<bound::cast>();
+        b->type = {types::text, -1};
+        b->loc = out->loc;
+        b->explicit_ = b->bytewise = true;
+        b->arg = std::move(out);
+        out = std::move(b);
+        return true;
     }
     case K::at_time_zone:
     {

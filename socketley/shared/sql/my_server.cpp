@@ -1206,6 +1206,7 @@ void server_session::columns(std::span<const pg::column> cols)
     flush_pending(true);
     m_cols.resize(cols.size());
     m_col_types.resize(cols.size());
+    m_col_mods.resize(cols.size());
     // Each definition is written as soon as it is described, while the names its views point into are good.
     m_payload.clear();
     build_column_count(m_payload, m_caps, cols.size());
@@ -1216,6 +1217,7 @@ void server_session::columns(std::span<const pg::column> cols)
         names.clear();
         m_exec->describe(cols[i], m_cols[i], names);
         m_col_types[i] = cols[i].type_oid;
+        m_col_mods[i] = cols[i].type_mod;
         m_payload.clear();
         build_column_def(m_payload, m_caps, m_cols[i]);
         send_payload(m_payload);
@@ -1239,13 +1241,13 @@ void server_session::row(std::span<const pg::text_value> values)
 
 std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::text_value> values)
 {
-    // Only a row with a boolean, a bytea or an infinite date is rewritten; the rest go out as they came.
+    // Only a row with a boolean, a bytea, a date or a time is rewritten; the rest go out as they came.
     bool any = false;
     for (size_t i = 0; i < values.size() && i < m_col_types.size() && !any; ++i)
     {
         const uint32_t t = m_col_types[i];
-        any = !values[i].null && (t == 16 || t == 17 ||
-                                  ((t == 1082 || t == 1114 || t == 1184) && values[i].text.ends_with("infinity")));
+        any = !values[i].null && (t == 16 || t == 17 || t == 1184 || ((t == 1114 || t == 1083) && m_col_mods[i] > 0) ||
+                                  ((t == 1082 || t == 1114) && values[i].text.ends_with("infinity")));
     }
     if (!any)
         return values;
@@ -1279,11 +1281,34 @@ std::span<const pg::text_value> server_session::as_mysql(std::span<const pg::tex
             if (v.text.ends_with("infinity"))
                 v.text = "0000-00-00";
             break;
+        case 1083:
         case 1114:
         case 1184:
+        {
             if (v.text.ends_with("infinity"))
+            {
                 v.text = "0000-00-00 00:00:00";
+                break;
+            }
+            // A TIMESTAMP in the session's zone without its offset, and the fraction to the column's digits.
+            std::string& out = m_value_text[i];
+            out.assign(v.text);
+            if (m_col_types[i] == 1184)
+                if (const size_t z = out.find_last_of("+-"); z != std::string::npos && z > 10)
+                    out.resize(z);
+            if (const int32_t n = m_col_mods[i]; n > 0 && n <= 6)
+            {
+                size_t dot = out.find('.');
+                if (dot == std::string::npos)
+                {
+                    dot = out.size();
+                    out += '.';
+                }
+                out.resize(std::max(out.size(), dot + 1 + static_cast<size_t>(n)), '0');
+            }
+            v.text = out;
             break;
+        }
         default:
             break;
         }

@@ -185,6 +185,7 @@ private:
     // binary, the packet that ends it held until it is known whether another result follows, and an error seen.
     std::vector<column_def> m_cols;
     std::vector<uint32_t> m_col_types;
+    std::vector<int32_t> m_col_mods;   // their typmods: a datetime(n)'s fraction is written to n digits
     bool m_binary{false};
     bool m_in_rows{false};
     bool m_failed{false};

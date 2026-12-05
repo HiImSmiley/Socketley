@@ -1,6 +1,7 @@
 #include "my_dialect.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <cstring>
 
 #include "sql_keywords.h"
@@ -574,7 +575,8 @@ private:
                 "in", "exists", "as", "on", "using", "and", "or", "not", "from", "join", "where", "select", "over",
                 "filter", "within", "any", "all", "some", "into", "when", "then", "else", "by", "with", "set", "is",
                 "table", "lateral", "union", "except", "intersect", "having", "like", "between", "returning",
-                "default", "check", "key", "primary", "unique", "references", "index", "row", "array", "values"};
+                "default", "check", "key", "primary", "unique", "references", "index", "row", "array", "values",
+                "xor", "div", "regexp", "rlike"};
             if (std::find(std::begin(not_calls), std::end(not_calls), w) == std::end(not_calls))
                 return call(i, to);
         }
@@ -632,7 +634,7 @@ private:
             put("(", i);
             if (!emit(i + 1, end))
                 return false;
-            put(")::text");
+            put(") COLLATE \"C\"");
             i = end;
             return true;
         }
@@ -702,7 +704,7 @@ private:
             n = lower(n);
             // A binary collation compares bytes: the value's text does; the others are the column's own.
             if (n.ends_with("_bin") || n == "binary")
-                put("::text", i);
+                put(" COLLATE \"C\"", i);
             i += 2;
             return true;
         }
@@ -716,7 +718,8 @@ private:
         if (w == "select")
             m_select_depth = m_depth;
         // A keyword stays as written; any other word is a name, kept as MySQL spells it.
-        if (ast::keyword_class(w) != ast::kw_class::none)
+        if (ast::keyword_class(w) != ast::kw_class::none ||
+            ((w == "delete" || w == "update") && i > 0 && word(i - 1, "on")))
             put(text(i), i);
         else
             put(quote_name(text(i)), i);
@@ -932,8 +935,16 @@ private:
             if (!unit)
                 return syntax(parts[0].first);
             if (w == "timestampadd")
-                return done("((" + a[2] + ")::timestamp + (" + a[1] + ") * interval '" + unit + "')");
-            const std::string x = "(" + a[1] + ")::timestamp", y = "(" + a[2] + ")::timestamp";
+            {
+                // A date stays a date where the unit is a day or more, as DATE_ADD's does.
+                std::string lit;
+                if (kind(parts[2].first, tk::string) && parts[2].second == parts[2].first + 1 &&
+                    string_value(parts[2].first, lit) && lit.size() == 10 &&
+                    (u == "day" || u == "week" || u == "month" || u == "quarter" || u == "year"))
+                    return done("((" + a[2] + ")::date + (" + a[1] + ") * interval '" + unit + "')::date");
+                return done("(socketley_my_datetime(" + a[2] + ") + (" + a[1] + ") * interval '" + unit + "')");
+            }
+            const std::string x = "socketley_my_datetime(" + a[1] + ")", y = "socketley_my_datetime(" + a[2] + ")";
             if (u == "month" || u == "quarter" || u == "year")
                 return done("socketley_my_months(" + x + ", " + y + ") / " +
                             (u == "month" ? "1" : u == "quarter" ? "3" : "12"));
@@ -941,6 +952,8 @@ private:
                             : u == "hour" ? "3600000000" : u == "day" ? "86400000000" : "604800000000";
             return done("trunc(extract(epoch from (" + y + " - " + x + ")) * 1000000 / " + per + ")::bigint");
         }
+        if (w == "sleep")
+            return with_args(1, 1) && done("socketley_my_sleep(" + a[0] + ")");
         if (w == "strcmp")
             return with_args(2, 2) &&
                    done("(CASE WHEN (" + a[0] + ") < (" + a[1] + ") THEN -1 WHEN (" + a[0] + ") > (" + a[1] +
@@ -1331,7 +1344,14 @@ private:
             t.ddl = w == "truncate";
             if (w == "begin" || w == "commit" || w == "rollback" || w == "savepoint" || w == "release")
                 return words(s, m_end);
-            return emit(s, m_end);
+            // The statement's own word is no name, whatever the keyword list says of it.
+            put(text(s), s);
+            if (!emit(s + 1, m_end))
+                return false;
+            // TRUNCATE starts AUTO_INCREMENT again.
+            if (w == "truncate")
+                put(" RESTART IDENTITY");
+            return true;
         }
         if (w == "start")
         {
@@ -2240,6 +2260,18 @@ private:
     }
 
     // ( col[(len)] [ASC|DESC], ... ) of an index, the lengths dropped: the whole value is the key.
+    // The lower-case column names of the key list opening at `open`, an expression as an empty name.
+    std::vector<std::string> key_names(size_t open)
+    {
+        std::vector<std::string> names;
+        for (const auto& [a, b] : split(open + 1, close_of(open) - 1))
+        {
+            std::string n;
+            names.push_back(kind(a, tk::lparen) || !name_of(a, n) ? std::string() : lower(n));
+        }
+        return names;
+    }
+
     bool index_columns(size_t open, size_t close)
     {
         put("(");
@@ -2570,6 +2602,10 @@ private:
         std::string body;
         std::vector<std::string> after;
         std::string primary;
+        // The column lists of the table's keys, and of its foreign keys with the name MySQL gives their index.
+        std::vector<std::vector<std::string>> keys;
+        std::vector<std::pair<std::string, std::vector<std::string>>> fk_keys;
+        std::unordered_set<std::string> named_fks;
         for (const auto& [a, b] : split(m_p + 1, close - 1))
         {
             if ((word(a, "primary") && word(a + 1, "key")) ||
@@ -2583,6 +2619,7 @@ private:
                     j += 2;
                 if (!kind(j, tk::lparen))
                     return syntax(j);
+                keys.push_back(key_names(j));
                 std::string saved;
                 saved.swap(cur().sql);
                 const size_t mark = cur().map.size();
@@ -2623,6 +2660,7 @@ private:
                     if (!name_of(j + 1, key))
                         return syntax(j + 1);
                 }
+                keys.push_back(key_names(j));
                 std::string saved;
                 saved.swap(cur().sql);
                 const size_t mark = cur().map.size();
@@ -2657,6 +2695,18 @@ private:
                         name = t.table + "_ibfk_" + std::to_string(++fks);
                     put("CONSTRAINT " + quote_name(name) + " FOREIGN KEY", fk);
                     const size_t cols = kind(fk + 2, tk::lparen) ? fk + 2 : fk + 3;
+                    // Its index is named by the constraint, else by the index name given, else by its first column.
+                    std::string index;
+                    if (named)
+                    {
+                        index = name;
+                        named_fks.insert(name);
+                    }
+                    else if (cols == fk + 3)
+                        name_of(fk + 2, index);
+                    fk_keys.emplace_back(std::move(index), key_names(cols));
+                    if (fk_keys.back().first.empty() && !fk_keys.back().second.empty())
+                        fk_keys.back().first = fk_keys.back().second[0];
                     ok = emit(cols, b);
                 }
                 else
@@ -2668,7 +2718,7 @@ private:
                 cur().sql.swap(saved);
                 cur().map.resize(mark);
                 if (foreign && !m_cx.fk_checks)
-                    after.push_back("\x02ALTER TABLE %T ADD " + c + " NOT VALID");
+                    after.push_back("\x02" "ALTER TABLE %T ADD " + c + " NOT VALID");
                 else
                     body += (body.empty() ? "" : ", ") + c;
                 continue;
@@ -2680,6 +2730,8 @@ private:
                 return false;
             for (std::string& c : col_after)
             {
+                if (c[0] == '\x01' || c.starts_with("CREATE UNIQUE INDEX"))
+                    keys.push_back({lower(x.name)});
                 if (c[0] == '\x01')
                     primary = "(" + c.substr(1) + ")";
                 else
@@ -2687,6 +2739,27 @@ private:
             }
             body += (body.empty() ? "" : ", ") + def;
             t.columns.push_back(std::move(x));
+        }
+        // InnoDB indexes a foreign key's columns where no key starts with them.
+        for (auto& [index, cols] : fk_keys)
+        {
+            const bool covered = std::any_of(keys.begin(), keys.end(), [&cols](const auto& k) {
+                return k.size() >= cols.size() && std::equal(cols.begin(), cols.end(), k.begin());
+            });
+            if (covered || index.empty())
+                continue;
+            // Of foreign keys over the same columns, MySQL names the index by the one with a constraint name.
+            for (const auto& [n, c] : fk_keys)
+                if (c == cols && named_fks.contains(n))
+                {
+                    index = n;
+                    break;
+                }
+            std::string list;
+            for (const std::string& c : cols)
+                list += (list.empty() ? "" : ", ") + quote_name(c);
+            after.push_back("CREATE INDEX " + quote_name(t.table + "." + index) + " ON %T (" + list + ")");
+            keys.push_back(std::move(cols));
         }
         if (!primary.empty())
             body += ", CONSTRAINT " + quote_name(t.table + ".PRIMARY") + " PRIMARY KEY " + primary;

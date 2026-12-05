@@ -560,6 +560,11 @@ bool ddl::check_default(const relation_desc& r, const column_desc& c, const std:
     return true;
 }
 
+namespace
+{
+std::string default_text(const ast::expr& e, type_ref t, const catalog_view& cat);
+}
+
 // MySQL's ON UPDATE CURRENT_TIMESTAMP, which only its dialect writes, on a datetime or a timestamp.
 bool ddl::on_update(const relation_desc& r, column_desc& c, const ast::expr& e, ast::loc_t loc)
 {
@@ -1219,6 +1224,9 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
             return x.unique && !x.where_sql && x.columns.size() == d.ref_columns.size() &&
                    std::is_permutation(x.columns.begin(), x.columns.end(), d.ref_columns.begin());
         });
+        if (!keyed && m_cx.mysql && !c.name.empty())
+            return fail("MY6125", "Failed to add the foreign key constraint. Missing unique key for constraint '" +
+                                      c.name + "' in the referenced table '" + ref->name + "'\nDETAIL:  HY000", c.loc);
         if (!keyed)
             return fail("42830", "there is no unique constraint matching given keys for referenced table \"" +
                                      ref->name + "\"", c.loc);

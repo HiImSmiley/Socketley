@@ -118,6 +118,7 @@ struct cast final : expr
     const cast_info* how{nullptr};   // null for a typmod alone or a binary-coercible relabel
     expr_ptr arg;
     bool explicit_{false};
+    bool bytewise{false};   // MySQL's COLLATE x_bin: the text compares by its bytes, before any _ci side
     // A cast to a domain with constraints (CoerceToDomain): its value, or with `domain_elements` each element of the
     // array, checked against them; `type` stays the base type.
     std::shared_ptr<const domain_rule> domain;

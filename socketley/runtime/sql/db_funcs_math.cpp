@@ -708,6 +708,15 @@ ROW_FN(pg_sleep_fn)
     return true;
 }
 
+// MySQL's SLEEP(n): pg_sleep's wait, answering 0.
+ROW_FN(my_sleep_fn)
+{
+    if (!pg_sleep_fn(cx, a, n, o, on, e))
+        return false;
+    o.i32 = 0;
+    return true;
+}
+
 // num_nulls and num_nonnulls over their arguments (VARIADIC arrays expanded by the caller).
 template <bool NULLS>
 ROW_FN(num_nulls_fn)
@@ -1383,6 +1392,7 @@ void register_math(registry& g)
     const_cast<func_info&>(*g.by_name["pg_input_error_info"].back()).out_columns = {
         {"message", text}, {"detail", text}, {"hint", text}, {"sql_error_code", text}};
     add_fn(g, "pg_sleep", {float8}, void_, pg_sleep_fn, true, volatility::volatile_);
+    add_fn(g, "socketley_my_sleep", {float8}, int4, my_sleep_fn, true, volatility::volatile_);
     add_fn(g, "num_nulls", {any}, int4, num_nulls_fn<true>, false, volatility::immutable, true);
     add_fn(g, "pg_typeof", {any}, regtype, pg_typeof_fn, false, volatility::stable);
     add_fn(g, "num_nonnulls", {any}, int4, num_nulls_fn<false>, false, volatility::immutable, true);
