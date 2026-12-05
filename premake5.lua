@@ -1417,6 +1417,8 @@ project "test_sqldb_funcs"
         "socketley/runtime/sql/db_funcs_numfmt.cpp",
         "socketley/runtime/sql/db_funcs_math.cpp",
         "socketley/runtime/sql/db_funcs_types.cpp",
+        "socketley/runtime/sql/db_pages.cpp",
+        "socketley/shared/util/lz4.cpp",
         "socketley/shared/sql/sql_parse.cpp",
         "socketley/shared/sql/sql_deparse.cpp"
     }
