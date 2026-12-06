@@ -220,7 +220,12 @@ mo=$(stat_sum moved_out); mi=$(stat_sum moved_in)
 out=$(run move)
 check "$out" "moved sessions" "[(True, 'moved app', 'public, pg_catalog', True, 1, True)]"
 check "$out" "fresh table" "[1]"
-mo2=$(stat_sum moved_out); mi2=$(stat_sum moved_in)
+# Each shard counts its own side, the owner after the mirror's handover: the counts are read once they agree.
+for _ in $(seq 50); do
+    mo2=$(stat_sum moved_out); mi2=$(stat_sum moved_in)
+    [ $((mo2 - mo)) -ge 1 ] && [ $((mi2 - mi)) -eq $((mo2 - mo)) ] && break
+    sleep 0.1
+done
 ok "$([ $((mo2 - mo)) -ge 1 ] && [ $((mi2 - mi)) -eq $((mo2 - mo)) ] && echo yes || echo "out $((mo2-mo)) in $((mi2-mi))")" yes \
    "writing sessions moved from reading shards to the owner, each taken there"
 ok "$(stat_sum move_refused)" 0 "no move refused"
