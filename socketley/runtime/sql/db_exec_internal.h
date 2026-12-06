@@ -281,6 +281,17 @@ struct env
     bool cancelled{false};
     bool timed_out{false};   // the cancel was the runtime's deadline, not a client's request
 
+    // A top-n's last kept row, for the scan right below it to drop rows past it on their stored bytes.
+    struct scan_bound
+    {
+        const node* scan{nullptr};
+        const std::vector<sort_key>* keys{nullptr};
+        uint16_t column{0};                         // the scan's output column the first key reads
+        const std::vector<datum>* worst{nullptr};   // empty until the top-n keeps rows
+        const std::vector<uint8_t>* worst_n{nullptr};
+    };
+    std::vector<scan_bound> bounds;
+
     // The sublinks run so far, by their instruction and their encoded arguments (none for an uncorrelated one).
     std::map<std::pair<const void*, std::string>, std::unique_ptr<sublink_run>> sublinks;
     // A sublink that suspended, which the operator waits on before it evaluates again.

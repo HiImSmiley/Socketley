@@ -2630,6 +2630,115 @@ bool decode_row(std::span<const type_ref> types, std::string_view row, std::span
     return true;
 }
 
+namespace
+{
+uint32_t fixed_width(phys r)
+{
+    switch (r)
+    {
+    case phys::boolean: return 1;
+    case phys::int16: return 2;
+    case phys::int32:
+    case phys::float32: return 4;
+    case phys::int64:
+    case phys::float64: return 8;
+    case phys::interval:
+    case phys::uuid: return 16;
+    case phys::numeric:
+    case phys::bytes: return 0;
+    }
+    return 0;
+}
+}   // namespace
+
+std::optional<fixed_field> fixed_field_of(std::span<const type_ref> types, size_t col)
+{
+    if (col >= types.size() || col >= 64)
+        return std::nullopt;
+    uint32_t offset = 0;
+    for (size_t i = 0; i < col; ++i)
+    {
+        const uint32_t w = fixed_width(phys_of(types[i].oid));
+        if (!w)
+            return std::nullopt;
+        offset += w;
+    }
+    const phys r = phys_of(types[col].oid);
+    if (!fixed_width(r))
+        return std::nullopt;
+    return fixed_field{offset, r};
+}
+
+std::optional<uint32_t> fixed_start(std::span<const type_ref> types, size_t col)
+{
+    if (col >= types.size() || col >= 64)
+        return std::nullopt;
+    uint32_t offset = 0;
+    for (size_t i = 0; i < col; ++i)
+    {
+        const uint32_t w = fixed_width(phys_of(types[i].oid));
+        if (!w)
+            return std::nullopt;
+        offset += w;
+    }
+    return offset;
+}
+
+namespace
+{
+// The bitmap after the row's count: whether the row has field `col` and no NULL up to it; `at` then past the bitmap.
+bool none_null_to(std::string_view row, size_t col, size_t& at)
+{
+    uint64_t n = 0;
+    if (!get_varint(row, at, n) || n <= col || (n + 7) / 8 > row.size() - at)
+        return false;
+    const char* bits = row.data() + at;
+    for (size_t k = 0; k <= col / 8; ++k)
+    {
+        const uint8_t mask = k < col / 8 ? 0xff : static_cast<uint8_t>((2u << (col % 8)) - 1);
+        if (static_cast<uint8_t>(bits[k]) & mask)
+            return false;
+    }
+    at += (n + 7) / 8;
+    return true;
+}
+}   // namespace
+
+bool read_bytes_at(std::string_view row, size_t col, uint32_t start, std::string_view& out)
+{
+    size_t at = 0;
+    if (!none_null_to(row, col, at) || start > row.size() - at)
+        return false;
+    at += start;
+    uint64_t len = 0;
+    if (!get_varint(row, at, len) || len > row.size() - at)
+        return false;
+    out = row.substr(at, len);
+    return true;
+}
+
+bool read_fixed(std::string_view row, size_t col, const fixed_field& f, datum& out)
+{
+    size_t at = 0;
+    if (!none_null_to(row, col, at))
+        return false;
+    const uint32_t w = fixed_width(f.rep);
+    if (f.offset + w > row.size() - at)
+        return false;
+    const char* p = row.data() + at + f.offset;
+    switch (f.rep)
+    {
+    case phys::boolean: out.b = *p != 0; break;
+    case phys::int16: std::memcpy(&out.i16, p, 2); break;
+    case phys::int32: std::memcpy(&out.i32, p, 4); break;
+    case phys::float32: std::memcpy(&out.f32, p, 4); break;
+    case phys::int64: std::memcpy(&out.i64, p, 8); break;
+    case phys::float64: std::memcpy(&out.f64, p, 8); break;
+    default: return false;
+    }
+    return true;
+}
+
 row_decoder::row_decoder(std::span<const type_ref> types, std::span<const uint16_t> want, const missing_values* missing)
     : m_missing(missing)
 {

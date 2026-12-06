@@ -476,6 +476,62 @@ struct row_reader
     std::vector<decode_target> targets;
 };
 
+// A conjunct `column ~~ '%lit%'` of a scan's filter over a stored text column at a fixed start: a row whose stored
+// field lacks `lit` fails the filter, so the scan drops it on its bytes; the filter still decides the rows kept.
+struct stored_contains
+{
+    uint16_t col{0};      // the stored column
+    uint32_t start{0};
+    std::string lit;
+};
+
+std::vector<stored_contains> contains_checks(const scan_node& n)
+{
+    std::vector<stored_contains> out;
+    if (!n.filter)
+        return out;
+    const program& p = *n.filter;
+    std::unordered_map<reg, const instruction*> def;
+    for (const instruction& in : p.code)
+        def[in.a] = &in;
+    std::vector<reg> todo{p.result};
+    while (!todo.empty())
+    {
+        const reg r = todo.back();
+        todo.pop_back();
+        const auto it = def.find(r);
+        if (it == def.end())
+            continue;
+        const instruction& in = *it->second;
+        if (in.op == opcode::and_)
+        {
+            todo.push_back(static_cast<reg>(in.b));
+            todo.push_back(static_cast<reg>(in.c));
+            continue;
+        }
+        if (in.op != opcode::call || !in.func || !in.func->func || in.func->func->name != "~~" || in.args.size() != 2 ||
+            in.func->func->args.size() != 2 || in.func->func->args[0] != types::text ||
+            in.func->func->args[1] != types::text)
+            continue;
+        const auto a = def.find(in.args[0]), b = def.find(in.args[1]);
+        if (a == def.end() || b == def.end() || a->second->op != opcode::column || b->second->op != opcode::constant ||
+            a->second->b >= n.columns.size() || b->second->b >= p.constants.size() || p.constants[b->second->b].second)
+            continue;
+        const std::string_view pat = p.constants[b->second->b].first.s.view();
+        if (pat.size() < 3 || pat.front() != '%' || pat.back() != '%')
+            continue;
+        const std::string_view lit = pat.substr(1, pat.size() - 2);
+        if (lit.find_first_of("%_\\") != std::string_view::npos)
+            continue;
+        const uint16_t col = n.columns[a->second->b];
+        if (col == hidden_row_id || col >= n.table_columns.size() || n.table_columns[col].oid != types::text)
+            continue;
+        if (const auto at = fixed_start(n.table_columns, col))
+            out.push_back({col, *at, std::string(lit)});
+    }
+    return out;
+}
+
 stream scan_op(const scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
@@ -504,10 +560,51 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
         for (const uint16_t c : unread)
             std::fill(std::begin(out.cols[c].nulls), std::end(out.cols[c].nulls), ~uint64_t{0});
     };
+    // A top-n above whose first key is a stored column at a fixed place: a row past its last kept one is not decoded.
+    const std::vector<stored_contains> contains = e.opt.analyze ? std::vector<stored_contains>{} : contains_checks(n);
+    const auto lacks = [&](std::string_view row) {
+        for (const stored_contains& c : contains)
+            if (std::string_view f; read_bytes_at(row, c.col, c.start, f) &&
+                                    !memmem(f.data(), f.size(), c.lit.data(), c.lit.size()))
+                return true;
+        return false;
+    };
+    std::optional<env::scan_bound> bound;   // a copy: e.bounds may grow while this scan runs
+    size_t bound_col = 0;
+    fixed_field bound_at;
+    datum bv{};
     for (;;)
     {
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
         reshape();
+        bound.reset();
+        if (!n.point && !e.opt.analyze)
+            for (const env::scan_bound& b : e.bounds)
+                if (b.scan == &n && b.column < n.columns.size() && n.columns[b.column] != hidden_row_id)
+                    if (const auto f = fixed_field_of(n.table_columns, n.columns[b.column]);
+                        f && f->rep != phys::boolean)
+                    {
+                        bound = b;
+                        bound_col = n.columns[b.column];
+                        bound_at = *f;
+                    }
+        const auto past_bound = [&](std::string_view row) {
+            if (bound->worst->empty() || (*bound->worst_n)[0] || !read_fixed(row, bound_col, bound_at, bv))
+                return false;
+            const sort_key& k = (*bound->keys)[0];
+            const datum& w = (*bound->worst)[0];
+            int cmp = 0;
+            switch (bound_at.rep)
+            {
+            case phys::int16: cmp = (bv.i16 > w.i16) - (bv.i16 < w.i16); break;
+            case phys::int32: cmp = (bv.i32 > w.i32) - (bv.i32 < w.i32); break;
+            case phys::int64: cmp = (bv.i64 > w.i64) - (bv.i64 < w.i64); break;
+            default: cmp = compare(k.expr.type.oid, bv, w); break;
+            }
+            if (k.desc)
+                cmp = -cmp;
+            return bound->keys->size() == 1 ? cmp >= 0 : cmp > 0;
+        };
         uint32_t want = n.yield_at;   // a LIMIT's rows go up at once, then batches twice as big
         for (size_t pi = 0; pi < probes.size(); ++pi)
         {
@@ -573,6 +670,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     // The rows of a run come in key order, so its last row inside the range clears every bound check.
                     const bool inside = !(n.reverse ? rc.below(run.keys[run.n - 1]) : rc.above(run.keys[run.n - 1]));
                     bool decode_failed = false;
+                    const bool on_bytes = bound || !contains.empty();   // a check on the stored row before its decoding
                     for (size_t i = 0; i < run.n; ++i)
                     {
                         const std::string_view k = run.keys[i];
@@ -582,6 +680,8 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                             break;
                         }
                         if (n.reverse ? rc.above(k) : rc.below(k))
+                            continue;
+                        if (on_bytes && ((bound && past_bound(run.rows[i])) || (!contains.empty() && lacks(run.rows[i]))))
                             continue;
                         if (!dec.decode(run.rows[i], out.values, targets.data(), out.rows))
                         {
@@ -1616,6 +1716,34 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
     for (const sort_key& k : n.keys)
         spill_types.push_back(k.expr.type);
     spill_types.insert(spill_types.end(), n.out.begin(), n.out.end());
+    std::vector<datum> worst;
+    std::vector<uint8_t> worst_n;
+    // A top-n whose first key is a column of the scan below, through projections of columns, hands that scan its last
+    // kept row.
+    const node* below = n.children[0].get();
+    uint32_t key_col = UINT32_MAX;
+    if (n.count && !n.keys.empty() && n.keys[0].expr.code.size() == 1 && n.keys[0].expr.code[0].op == opcode::column &&
+        n.keys[0].expr.code[0].a == n.keys[0].expr.result)
+        key_col = n.keys[0].expr.code[0].b;
+    while (key_col != UINT32_MAX && below->kind == node_kind::project)
+    {
+        const auto& pr = static_cast<const project_node&>(*below);
+        // A volatile column (nextval) is computed for each row the scan hands up, so no row may stay below.
+        const bool volatile_ = std::any_of(pr.exprs.begin(), pr.exprs.end(), [](const program& p) { return p.volatile_; });
+        const program* x = key_col < pr.exprs.size() && !volatile_ ? &pr.exprs[key_col] : nullptr;
+        key_col = x && x->code.size() == 1 && x->code[0].op == opcode::column && x->result == x->code[0].a ? x->code[0].b
+                                                                                                          : UINT32_MAX;
+        below = below->children[0].get();
+    }
+    if (key_col != UINT32_MAX && key_col < UINT16_MAX && below->kind == node_kind::scan)
+    {
+        const env::scan_bound b{below, &n.keys, static_cast<uint16_t>(key_col), &worst, &worst_n};
+        auto it = std::find_if(e.bounds.begin(), e.bounds.end(), [&](const env::scan_bound& x) { return x.scan == b.scan; });
+        if (it == e.bounds.end())
+            e.bounds.push_back(b);
+        else
+            *it = b;
+    }
     for (;;)
     {
         row_buffer buf;
@@ -1623,8 +1751,8 @@ stream sort_op(const sort_node& n, env& e, const row_ref* outer)
         std::unique_ptr<spill_file> file;
         std::vector<sort_run> runs;
         keyed kb;
-        std::vector<datum> worst;
-        std::vector<uint8_t> worst_n;
+        worst.clear();
+        worst_n.clear();
         arena worst_a;
         size_t peak = 0;
         int64_t limit = -1;
@@ -2179,6 +2307,58 @@ bool final_agg(const agg_call& c, agg_state& s, eval_context& cx, std::span<cons
     return ai->final(cx, std::span<const datum>(&s.v, 1), std::span<const bool>(nb, 1), out, null, err);
 }
 
+// A state of an exact inline step taken into another of the same call, as stepping both states' rows into it would.
+bool combine_fast(agg_fast f, agg_state& into, const agg_state& from)
+{
+    if (from.null)
+        return true;
+    if (into.null)
+    {
+        into.v = from.v;
+        into.null = false;
+        return true;
+    }
+    switch (f)
+    {
+    case agg_fast::count_star:
+    case agg_fast::count_any:
+    case agg_fast::sum_i16:
+    case agg_fast::sum_i32:
+        return !__builtin_add_overflow(into.v.i64, from.v.i64, &into.v.i64);
+    case agg_fast::min_i16: if (from.v.i16 < into.v.i16) into.v = from.v; return true;
+    case agg_fast::min_i32: if (from.v.i32 < into.v.i32) into.v = from.v; return true;
+    case agg_fast::min_i64: if (from.v.i64 < into.v.i64) into.v = from.v; return true;
+    case agg_fast::max_i16: if (from.v.i16 > into.v.i16) into.v = from.v; return true;
+    case agg_fast::max_i32: if (from.v.i32 > into.v.i32) into.v = from.v; return true;
+    case agg_fast::max_i64: if (from.v.i64 > into.v.i64) into.v = from.v; return true;
+    default: return false;
+    }
+}
+
+// The grouping set whose groups the others are made from, or SIZE_MAX: it holds every set's keys and each call's
+// state combines exactly (a float sum would round in another order than Postgres' row by row).
+size_t derive_set(const aggregate_node& n)
+{
+    if (n.kind != node_kind::hash_agg || n.grouping_sets.size() < 2)
+        return SIZE_MAX;
+    for (const agg_call& c : n.aggs)
+    {
+        const agg_fast f = c.func && c.func->agg ? c.func->agg->fast : agg_fast::none;
+        if (c.distinct || !c.order.empty() || f == agg_fast::none || f == agg_fast::sum_f32 || f == agg_fast::sum_f64)
+            return SIZE_MAX;
+    }
+    for (size_t s = 0; s < n.grouping_sets.size(); ++s)
+    {
+        const auto& big = n.grouping_sets[s];
+        const bool holds = !big.empty() && std::all_of(n.grouping_sets.begin(), n.grouping_sets.end(), [&](const auto& o) {
+            return std::all_of(o.begin(), o.end(), [&](uint16_t k) { return std::find(big.begin(), big.end(), k) != big.end(); });
+        });
+        if (holds)
+            return s;
+    }
+    return SIZE_MAX;
+}
+
 // One row's input to the aggregates: its group key and each call's arguments, evaluated, and whether the call's
 // FILTER left the row out.
 struct agg_input
@@ -2354,6 +2534,684 @@ struct agg_partition
 
 constexpr size_t agg_partitions = 32;
 
+// A GROUP BY of up to four integer keys whose calls all step inline: a group is a row of words in one open-addressed
+// table, its states beside its key, and a row spilled past hash_mem is a row of words too.
+bool flat_agg_fits(const aggregate_node& n)
+{
+    if (n.kind != node_kind::hash_agg || n.keys.empty() || n.keys.size() > 4 || n.aggs.size() > 16)
+        return false;
+    // Grouping sets only where one set holds every key and the others are made from its groups.
+    if (!n.grouping_sets.empty())
+    {
+        const size_t f = derive_set(n);
+        if (f == SIZE_MAX)
+            return false;
+        uint64_t held = 0;
+        for (const uint16_t k : n.grouping_sets[f])
+            held |= uint64_t{1} << k;
+        if (held != (uint64_t{1} << n.keys.size()) - 1)
+            return false;
+    }
+    for (const program& k : n.keys)
+    {
+        const type_info* ti = type_of(k.type.oid);
+        const phys r = ti ? ti->rep : phys::bytes;
+        if (r != phys::boolean && r != phys::int16 && r != phys::int32 && r != phys::int64)
+            return false;
+    }
+    return std::all_of(n.aggs.begin(), n.aggs.end(), [](const agg_call& c) {
+        return c.func && c.func->agg && c.func->agg->fast != agg_fast::none && !c.distinct && c.order.empty() &&
+               c.args.size() <= 1;
+    });
+}
+
+namespace
+{
+// A value of an integer or float kind as the word a flat group keeps it in.
+uint64_t flat_word(phys r, const datum& v)
+{
+    switch (r)
+    {
+    case phys::boolean: return v.b ? 1 : 0;
+    case phys::int16: return static_cast<uint64_t>(static_cast<int64_t>(v.i16));
+    case phys::int32: return static_cast<uint64_t>(static_cast<int64_t>(v.i32));
+    case phys::float32: { uint32_t b = 0; std::memcpy(&b, &v.f32, 4); return b; }
+    case phys::float64: { uint64_t b = 0; std::memcpy(&b, &v.f64, 8); return b; }
+    default: return static_cast<uint64_t>(v.i64);
+    }
+}
+
+datum flat_datum(phys r, uint64_t w)
+{
+    datum d{};
+    switch (r)
+    {
+    case phys::boolean: d.b = w != 0; break;
+    case phys::int16: d.i16 = static_cast<int16_t>(w); break;
+    case phys::int32: d.i32 = static_cast<int32_t>(w); break;
+    case phys::float32: { const auto b = static_cast<uint32_t>(w); std::memcpy(&d.f32, &b, 4); break; }
+    case phys::float64: std::memcpy(&d.f64, &w, 8); break;
+    default: d.i64 = static_cast<int64_t>(w); break;
+    }
+    return d;
+}
+
+// How a call's argument and state are held as words.
+phys flat_arg(agg_fast f)
+{
+    switch (f)
+    {
+    case agg_fast::sum_i16: case agg_fast::min_i16: case agg_fast::max_i16: return phys::int16;
+    case agg_fast::sum_i32: case agg_fast::min_i32: case agg_fast::max_i32: return phys::int32;
+    case agg_fast::sum_f32: return phys::float32;
+    case agg_fast::sum_f64: return phys::float64;
+    default: return phys::int64;
+    }
+}
+
+phys flat_state(agg_fast f)
+{
+    switch (f)
+    {
+    case agg_fast::min_i16: case agg_fast::max_i16: return phys::int16;
+    case agg_fast::min_i32: case agg_fast::max_i32: return phys::int32;
+    case agg_fast::sum_f32: return phys::float32;
+    case agg_fast::sum_f64: return phys::float64;
+    default: return phys::int64;
+    }
+}
+
+// The bits of a flat group's word after its keys: key k NULL, call a's state set, the slot in use.
+constexpr uint64_t flat_used = uint64_t{1} << 63;
+constexpr uint64_t flat_set(size_t a) { return uint64_t{1} << (16 + a); }
+// A spilled row's: argument a NULL, the row left out of call a by its FILTER.
+constexpr uint64_t flat_arg_null(size_t a) { return uint64_t{1} << (16 + a); }
+constexpr uint64_t flat_skip(size_t a) { return uint64_t{1} << (40 + a); }
+
+// Call a's step of one argument word into group g's state; false on a sum past bigint.
+bool flat_step(agg_fast f, uint64_t* g, size_t nk, size_t a, uint64_t w, bool null)
+{
+    uint64_t& m = g[nk];
+    uint64_t& v = g[nk + 1 + a];
+    if (f == agg_fast::count_star)
+        return ++v, true;
+    if (null)
+        return true;
+    if (f == agg_fast::count_any)
+        return ++v, true;
+    if (!(m & flat_set(a)))
+    {
+        m |= flat_set(a);
+        v = w;
+        return true;
+    }
+    switch (f)
+    {
+    case agg_fast::sum_i16:
+    case agg_fast::sum_i32:
+    {
+        int64_t s = static_cast<int64_t>(v);
+        if (__builtin_add_overflow(s, static_cast<int64_t>(w), &s))
+            return false;
+        v = static_cast<uint64_t>(s);
+        return true;
+    }
+    case agg_fast::sum_f32:
+    {
+        const float s = flat_datum(phys::float32, v).f32 + flat_datum(phys::float32, w).f32;
+        datum d{};
+        d.f32 = s;
+        v = flat_word(phys::float32, d);
+        return true;
+    }
+    case agg_fast::sum_f64:
+    {
+        datum d{};
+        d.f64 = flat_datum(phys::float64, v).f64 + flat_datum(phys::float64, w).f64;
+        v = flat_word(phys::float64, d);
+        return true;
+    }
+    case agg_fast::min_i16: case agg_fast::min_i32: case agg_fast::min_i64:
+        if (static_cast<int64_t>(w) < static_cast<int64_t>(v))
+            v = w;
+        return true;
+    default:
+        if (static_cast<int64_t>(w) > static_cast<int64_t>(v))
+            v = w;
+        return true;
+    }
+}
+
+// Group g's state of call a taken into group `to`'s, as stepping g's rows into it would; false on a sum past bigint.
+bool flat_combine(agg_fast f, uint64_t* to, const uint64_t* g, size_t nk, size_t a)
+{
+    const uint64_t v = g[nk + 1 + a];
+    if (f == agg_fast::count_star || f == agg_fast::count_any)
+        return to[nk + 1 + a] += v, true;
+    if (!(g[nk] & flat_set(a)))
+        return true;
+    if (!(to[nk] & flat_set(a)))
+    {
+        to[nk] |= flat_set(a);
+        to[nk + 1 + a] = v;
+        return true;
+    }
+    return flat_step(f, to, nk, a, v, false);
+}
+
+// One pass's groups: rows of `w` words, open-addressed by their keys' hash, at most `limit` bytes.
+struct flat_table
+{
+    size_t nk{0}, w{0};
+    std::vector<uint64_t> init;   // a new group's words after its keys
+    std::vector<uint64_t> words;
+    size_t cap{0}, groups{0};
+    uint64_t limit{UINT64_MAX};
+    uint64_t s0{0};
+    // One integer key's groups within direct_n keys of the first one sit at the key's place, its states beside it:
+    // no hash, and keys in order touch the table in order.
+    static constexpr uint64_t direct_n = 16384;
+    std::vector<uint64_t> direct;
+    uint64_t lo{0};
+    bool direct_tried{false};
+
+    void direct_setup(uint64_t first)
+    {
+        direct_tried = true;
+        if (nk != 1 || direct_n * w * 8 > limit / 2)
+            return;
+        lo = first & ~(direct_n - 1);
+        direct.assign(direct_n * w, 0);
+    }
+    uint64_t* direct_find(uint64_t k)
+    {
+        if (direct.empty() || k - lo >= direct_n)
+            return nullptr;
+        uint64_t* g = &direct[(k - lo) * w];
+        if (!(g[1] & flat_used))
+        {
+            g[0] = k;
+            std::copy(init.begin(), init.end(), g + 1);
+        }
+        return g;
+    }
+    // Every slot, the direct ones first: a group is a slot whose word after its keys is in use.
+    size_t slots() const { return direct.size() / std::max<size_t>(w, 1) + cap; }
+    const uint64_t* slot(size_t i) const
+    {
+        const size_t d = direct.size() / std::max<size_t>(w, 1);
+        return i < d ? &direct[i * w] : &words[(i - d) * w];
+    }
+
+    uint64_t hash(const uint64_t* k, uint64_t nulls) const
+    {
+        uint64_t h = s0 ^ (nulls << 59);
+        for (size_t i = 0; i < nk; ++i)
+            h = nh_detail::fmix(h ^ k[i]);
+        return h;
+    }
+    // Room for `more` groups, the table doubled while within limit: a batch's groups never move while it runs.
+    void make_room(size_t more)
+    {
+        while ((groups + more) * 4 > cap * 3)
+        {
+            const size_t ncap = cap ? cap * 2 : 256;
+            if (cap && ncap * w * 8 > limit)
+                return;
+            std::vector<uint64_t> old(ncap * w, 0);
+            old.swap(words);
+            const size_t ocap = cap;
+            cap = ncap;
+            for (size_t i = 0; i < ocap; ++i)
+            {
+                const uint64_t* s = &old[i * w];
+                if (!(s[nk] & flat_used))
+                    continue;
+                size_t j = hash(s, s[nk] & 0xF) & (cap - 1);
+                while (words[j * w + nk] & flat_used)
+                    j = (j + 1) & (cap - 1);
+                std::memcpy(&words[j * w], s, w * 8);
+            }
+        }
+    }
+    // The group of key `k`, made while the table is under three quarters full; null for a key not held past that.
+    uint64_t* find(const uint64_t* k, uint64_t nulls, uint64_t h)
+    {
+        for (size_t i = h & (cap - 1);; i = (i + 1) & (cap - 1))
+        {
+            uint64_t* s = &words[i * w];
+            if (!(s[nk] & flat_used))
+            {
+                if ((groups + 1) * 4 > cap * 3)
+                    return nullptr;
+                for (size_t j = 0; j < nk; ++j)
+                    s[j] = k[j];
+                std::copy(init.begin(), init.end(), s + nk);
+                s[nk] |= nulls;
+                ++groups;
+                return s;
+            }
+            bool same = (s[nk] & 0xF) == nulls;
+            for (size_t j = 0; j < nk && same; ++j)
+                same = s[j] == k[j];
+            if (same)
+                return s;
+        }
+    }
+};
+
+// Call a's step over a batch's rows into their groups (none: the row went to a partition); false on a sum past bigint.
+template <agg_fast F>
+bool flat_steps(uint64_t* const* at, uint16_t rows, size_t nk, size_t a, const column* x, const column* f)
+{
+    for (uint16_t i = 0; i < rows; ++i)
+    {
+        uint64_t* g = at[i];
+        if (!g || (f && (f->null(i) || !f->values[i].b)))
+            continue;
+        uint64_t& v = g[nk + 1 + a];
+        if constexpr (F == agg_fast::count_star)
+            ++v;
+        else
+        {
+            if (x->null(i))
+                continue;
+            if constexpr (F == agg_fast::count_any)
+                ++v;
+            else
+            {
+                const datum& d = x->values[i];
+                uint64_t wd = 0;
+                if constexpr (F == agg_fast::sum_i16 || F == agg_fast::min_i16 || F == agg_fast::max_i16)
+                    wd = static_cast<uint64_t>(static_cast<int64_t>(d.i16));
+                else if constexpr (F == agg_fast::sum_i32 || F == agg_fast::min_i32 || F == agg_fast::max_i32)
+                    wd = static_cast<uint64_t>(static_cast<int64_t>(d.i32));
+                else if constexpr (F == agg_fast::min_i64 || F == agg_fast::max_i64)
+                    wd = static_cast<uint64_t>(d.i64);
+                else
+                    wd = flat_word(F == agg_fast::sum_f32 ? phys::float32 : phys::float64, d);
+                uint64_t& m = g[nk];
+                if (!(m & flat_set(a)))
+                {
+                    m |= flat_set(a);
+                    v = wd;
+                }
+                else if (!flat_step(F, g, nk, a, wd, false))
+                    return false;
+            }
+        }
+    }
+    return true;
+}
+}   // namespace
+
+stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
+{
+    stream child = build(*n.children[0], e, outer);
+    const size_t nk = n.keys.size(), na = n.aggs.size(), w = nk + 1 + na;
+    std::vector<evaluator> kev(nk), aev(na), fev(na);
+    std::vector<phys> krep(nk), arep(na), srep(na);
+    std::vector<agg_fast> fast(na);
+    std::vector<std::vector<type_oid>> arg_types(na);
+    std::vector<uint64_t> init(1 + na, 0);
+    init[0] = flat_used;
+    for (size_t k = 0; k < nk; ++k)
+    {
+        const type_info* ti = type_of(n.keys[k].type.oid);
+        krep[k] = ti ? ti->rep : phys::int64;
+    }
+    for (size_t a = 0; a < na; ++a)
+    {
+        fast[a] = n.aggs[a].func->agg->fast;
+        arep[a] = flat_arg(fast[a]);
+        srep[a] = flat_state(fast[a]);
+        for (const program& p : n.aggs[a].args)
+            arg_types[a].push_back(p.type.oid);
+        if (!n.aggs[a].func->agg->init_null)
+            init[0] |= flat_set(a);
+    }
+    const size_t finest = n.grouping_sets.empty() ? SIZE_MAX : derive_set(n);
+    const size_t set_cols = n.set_keys.empty() ? 0 : n.set_keys[0].size();
+    const nh_key& hk = process_nh_key();
+    batch out;
+    std::string buf;
+    uint64_t rec[4 + 1 + 16];
+    uint64_t keys[batch_rows * 4];
+    uint8_t kn[batch_rows];
+    uint64_t* at[batch_rows];
+    for (;;)
+    {
+        struct partition
+        {
+            std::unique_ptr<spill_file> file;
+            std::string chunk;
+            int depth{0};
+        };
+        std::deque<partition> todo;
+        size_t next_part = 0;
+        bool from_child = true;
+        int depth = 0;
+        // ROLLUP, CUBE: the finest set's groups in the passes, every other set's in a table of its own made from them.
+        std::vector<flat_table> dt(finest == SIZE_MAX ? 0 : n.grouping_sets.size());
+        for (flat_table& d : dt)
+        {
+            d.nk = nk;
+            d.w = w;
+            d.init = init;
+            d.s0 = hk.k[0];
+        }
+        const auto fold = [&](const uint64_t* g) {
+            for (size_t set = 0; set < dt.size(); ++set)
+            {
+                if (set == finest)
+                    continue;
+                uint64_t k[4]{};
+                uint64_t keep = 0;
+                for (const uint16_t i : n.grouping_sets[set])
+                    keep |= uint64_t{1} << i;
+                for (size_t i = 0; i < nk; ++i)
+                    k[i] = (keep >> i) & 1 ? g[i] : 0;
+                const uint64_t nulls = (g[nk] & keep & 0xF) | (~keep & ((uint64_t{1} << nk) - 1));
+                flat_table& d = dt[set];
+                d.make_room(1);
+                uint64_t* to = d.find(k, nulls, d.hash(k, nulls));
+                for (size_t a = 0; a < na; ++a)
+                    if (!flat_combine(fast[a], to, g, nk, a))
+                        return false;
+            }
+            return true;
+        };
+        // A group's row: its keys (those its set leaves out NULL), its set's numbers, then the calls' results.
+        const auto put_row = [&](const uint64_t* g, size_t set) {
+            const uint16_t r = out.rows;
+            for (size_t k = 0; k < nk; ++k)
+            {
+                const bool null = (g[nk] >> k) & 1;
+                out.cols[k].set_null(r, null);
+                if (!null)
+                    out.cols[k].values[r] = flat_datum(krep[k], g[k]);
+            }
+            for (size_t j = 0; j < set_cols; ++j)
+            {
+                out.cols[nk + j].set_null(r, false);
+                out.cols[nk + j].values[r].i32 = n.set_keys[set][j];
+            }
+            db_error err;
+            for (size_t a = 0; a < na; ++a)
+            {
+                agg_state st;
+                st.null = !(g[nk] & flat_set(a));
+                st.v = flat_datum(srep[a], g[nk + 1 + a]);
+                datum v{};
+                bool null = false;
+                eval_context fx = e.cx;
+                fx.out = &out.values;
+                if (!final_agg(n.aggs[a], st, fx, arg_types[a], v, null, err))
+                {
+                    e.fail(err);
+                    return false;
+                }
+                column& c = out.cols[nk + set_cols + a];
+                c.set_null(r, null);
+                if (!null)
+                    copy_value(c.type, v, out.values, c.values[r]);
+            }
+            ++out.rows;
+            return true;
+        };
+        for (;;)
+        {
+            if (!from_child)
+                depth = todo[next_part - 1].depth;
+            flat_table t;
+            t.nk = nk;
+            t.w = w;
+            t.init = init;
+            t.s0 = hk.k[0];
+            if (e.opt.work_mem && depth < 4)
+                t.limit = hash_mem(e.opt);
+            t.direct_tried = !from_child;   // a partition's keys are none the direct window took
+            std::vector<partition> parts(agg_partitions);
+            // A row of a group not held to its partition, by its hash mixed anew at each depth.
+            const auto spill = [&](const uint64_t* r, uint64_t h) {
+                partition& pt = parts[nh_detail::fmix(h ^ (0x9E3779B97F4A7C15ull * static_cast<uint64_t>(depth + 1))) %
+                                      agg_partitions];
+                pt.chunk.append(reinterpret_cast<const char*>(r), w * 8);
+            };
+            const auto fail_sum = [&] { e.fail("22003", "bigint out of range"); };
+            if (from_child)
+            {
+                for (;;)
+                {
+                    const batch* in = co_await child.next();
+                    if (e.failed())
+                        SQL_FAIL();
+                    if (!in)
+                        break;
+                    for (size_t k = 0; k < nk; ++k)
+                        SQL_TRY_EVAL(run_program(n.keys[k], in, in->rows, outer, e, kev[k]));
+                    for (size_t a = 0; a < na; ++a)
+                    {
+                        if (!n.aggs[a].args.empty())
+                            SQL_TRY_EVAL(run_program(n.aggs[a].args[0], in, in->rows, outer, e, aev[a]));
+                        if (n.aggs[a].filter)
+                            SQL_TRY_EVAL(run_program(*n.aggs[a].filter, in, in->rows, outer, e, fev[a]));
+                    }
+                    // The batch's key words column by column, then each row's group, then each call over the rows.
+                    const uint16_t rows = in->rows;
+                    std::fill(kn, kn + rows, uint8_t{0});
+                    for (size_t k = 0; k < nk; ++k)
+                    {
+                        const column& c = kev[k].regs[n.keys[k].result];
+                        uint64_t* kw = keys + k;
+                        for (uint16_t i = 0; i < rows; ++i)
+                        {
+                            const bool null = c.null(i);
+                            kn[i] |= static_cast<uint8_t>(null) << k;
+                            kw[i * nk] = null ? 0 : flat_word(krep[k], c.values[i]);
+                        }
+                    }
+                    if (!t.direct_tried)
+                        for (uint16_t i = 0; i < rows; ++i)
+                            if (!kn[i])
+                            {
+                                t.direct_setup(keys[i * nk]);
+                                break;
+                            }
+                    t.make_room(rows);
+                    for (uint16_t i = 0; i < rows; ++i)
+                    {
+                        const uint64_t* k = keys + i * nk;
+                        if (!kn[i] && (at[i] = t.direct_find(k[0])))
+                            continue;
+                        const uint64_t h = t.hash(k, kn[i]);
+                        at[i] = t.find(k, kn[i], h);
+                        if (at[i])
+                            continue;
+                        // Not held and no room: the row as words to its partition.
+                        std::copy(k, k + nk, rec);
+                        rec[nk] = kn[i];
+                        for (size_t a = 0; a < na; ++a)
+                        {
+                            rec[nk + 1 + a] = 0;
+                            if (n.aggs[a].filter)
+                            {
+                                const column& f = fev[a].regs[n.aggs[a].filter->result];
+                                if (f.null(i) || !f.values[i].b)
+                                    rec[nk] |= flat_skip(a);
+                            }
+                            if (n.aggs[a].args.empty())
+                                continue;
+                            const column& x = aev[a].regs[n.aggs[a].args[0].result];
+                            if (x.null(i))
+                                rec[nk] |= flat_arg_null(a);
+                            else
+                                rec[nk + 1 + a] = flat_word(arep[a], x.values[i]);
+                        }
+                        spill(rec, h);
+                    }
+                    for (size_t a = 0; a < na; ++a)
+                    {
+                        const agg_call& c = n.aggs[a];
+                        const column* f = c.filter ? &fev[a].regs[c.filter->result] : nullptr;
+                        const column* x = c.args.empty() ? nullptr : &aev[a].regs[c.args[0].result];
+                        bool ok = true;
+                        switch (fast[a])
+                        {
+                        case agg_fast::count_star: ok = flat_steps<agg_fast::count_star>(at, rows, nk, a, x, f); break;
+                        case agg_fast::count_any: ok = flat_steps<agg_fast::count_any>(at, rows, nk, a, x, f); break;
+                        case agg_fast::sum_i16: ok = flat_steps<agg_fast::sum_i16>(at, rows, nk, a, x, f); break;
+                        case agg_fast::sum_i32: ok = flat_steps<agg_fast::sum_i32>(at, rows, nk, a, x, f); break;
+                        case agg_fast::sum_f32: ok = flat_steps<agg_fast::sum_f32>(at, rows, nk, a, x, f); break;
+                        case agg_fast::sum_f64: ok = flat_steps<agg_fast::sum_f64>(at, rows, nk, a, x, f); break;
+                        case agg_fast::min_i16: ok = flat_steps<agg_fast::min_i16>(at, rows, nk, a, x, f); break;
+                        case agg_fast::min_i32: ok = flat_steps<agg_fast::min_i32>(at, rows, nk, a, x, f); break;
+                        case agg_fast::min_i64: ok = flat_steps<agg_fast::min_i64>(at, rows, nk, a, x, f); break;
+                        case agg_fast::max_i16: ok = flat_steps<agg_fast::max_i16>(at, rows, nk, a, x, f); break;
+                        case agg_fast::max_i32: ok = flat_steps<agg_fast::max_i32>(at, rows, nk, a, x, f); break;
+                        case agg_fast::max_i64: ok = flat_steps<agg_fast::max_i64>(at, rows, nk, a, x, f); break;
+                        case agg_fast::none: break;
+                        }
+                        if (!ok)
+                        {
+                            fail_sum();
+                            SQL_FAIL();
+                        }
+                    }
+                    for (partition& pt : parts)
+                        if (pt.chunk.size() >= (1u << 20))
+                        {
+                            if (!pt.file)
+                                pt.file = std::make_unique<spill_file>(e);
+                            uint64_t off = 0;
+                            if (!co_await pt.file->append(std::move(pt.chunk), off))
+                                SQL_FAIL();
+                            pt.chunk.clear();
+                        }
+                }
+            }
+            else
+            {
+                partition& src = todo[next_part - 1];
+                const uint64_t size = src.file->size(), step = ((1u << 20) / (w * 8)) * (w * 8);
+                for (uint64_t off = 0; off < size; off += step)
+                {
+                    const auto len = static_cast<uint32_t>(std::min<uint64_t>(step, size - off));
+                    if (!co_await src.file->read(off, len, buf))
+                        SQL_FAIL();
+                    for (size_t r = 0; r + w * 8 <= buf.size(); r += w * 8)
+                    {
+                        std::memcpy(rec, buf.data() + r, w * 8);
+                        const uint64_t nulls = rec[nk] & 0xF;
+                        t.make_room(1);
+                        const uint64_t h = t.hash(rec, nulls);
+                        uint64_t* g = t.find(rec, nulls, h);
+                        if (!g)
+                        {
+                            spill(rec, h);
+                            continue;
+                        }
+                        for (size_t a = 0; a < na; ++a)
+                            if (!(rec[nk] & flat_skip(a)) &&
+                                !flat_step(fast[a], g, nk, a, rec[nk + 1 + a], (rec[nk] & flat_arg_null(a)) != 0))
+                            {
+                                fail_sum();
+                                SQL_FAIL();
+                            }
+                    }
+                    for (partition& pt : parts)
+                        if (pt.chunk.size() >= (1u << 20))
+                        {
+                            if (!pt.file)
+                                pt.file = std::make_unique<spill_file>(e);
+                            uint64_t o = 0;
+                            if (!co_await pt.file->append(std::move(pt.chunk), o))
+                                SQL_FAIL();
+                            pt.chunk.clear();
+                        }
+                }
+                src.file.reset();
+            }
+            // The partitions' rest written, each a pass of its own after this one.
+            for (partition& pt : parts)
+            {
+                if (pt.chunk.empty() && !pt.file)
+                    continue;
+                if (!pt.file)
+                    pt.file = std::make_unique<spill_file>(e);
+                if (!pt.chunk.empty())
+                {
+                    uint64_t off = 0;
+                    if (!co_await pt.file->append(std::move(pt.chunk), off))
+                        SQL_FAIL();
+                    pt.chunk.clear();
+                }
+                pt.depth = depth + 1;
+                todo.push_back(std::move(pt));
+            }
+            shape(out, n.out);
+            for (size_t i = 0; i < t.slots(); ++i)
+            {
+                const uint64_t* g = t.slot(i);
+                if (!(g[nk] & flat_used))
+                    continue;
+                if (!put_row(g, finest == SIZE_MAX ? 0 : finest))
+                    SQL_FAIL();
+                if (finest != SIZE_MAX && !fold(g))
+                {
+                    fail_sum();
+                    SQL_FAIL();
+                }
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+            if (out.rows)
+                co_yield &out;
+            if (next_part >= todo.size())
+                break;
+            ++next_part;
+            from_child = false;
+        }
+        // The other sets' groups, made from every pass's finest groups; a set without keys has its group even over no rows.
+        if (finest != SIZE_MAX)
+        {
+            shape(out, n.out);
+            for (size_t set = 0; set < dt.size(); ++set)
+            {
+                if (set == finest)
+                    continue;
+                flat_table& d = dt[set];
+                if (n.grouping_sets[set].empty())
+                {
+                    const uint64_t zero[4]{};
+                    const uint64_t nulls = (uint64_t{1} << nk) - 1;
+                    d.make_room(1);
+                    d.find(zero, nulls, d.hash(zero, nulls));
+                }
+                for (size_t i = 0; i < d.cap; ++i)
+                {
+                    const uint64_t* g = &d.words[i * w];
+                    if (!(g[nk] & flat_used))
+                        continue;
+                    if (!put_row(g, set))
+                        SQL_FAIL();
+                    if (out.rows == batch_rows)
+                    {
+                        co_yield &out;
+                        shape(out, n.out);
+                    }
+                }
+            }
+            if (out.rows)
+                co_yield &out;
+        }
+        co_yield nullptr;
+    }
+}
+
 stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
 {
     stream child = build(*n.children[0], e, outer);
@@ -2403,6 +3261,8 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
         spill_types.push_back(type_ref{types::bool_, -1});
     const size_t per_group = 96 + n.keys.size() * 24 + n.aggs.size() * sizeof(agg_state);
     const bool sorted = n.kind == node_kind::sort_agg;
+    // ROLLUP, CUBE: the set holding every other set's keys is grouped from the rows, the others from its groups.
+    const size_t finest = derive_set(n);
     for (;;)
     {
         // The passes: the child's rows first, then each partition spilled on the way.
@@ -2418,6 +3278,9 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
             cx.out = &step_arena;
             db_error err;
             bool spilling = false;
+            // While deriving, only the finest set's groups are made from rows; past work_mem the rest are made from
+            // them and the rows go on to every set.
+            bool derive = from_child && finest != SIZE_MAX, derive_full = false;
             std::vector<agg_partition> parts(agg_partitions);
             const auto new_group = [&](std::vector<datum> k, std::vector<bool> kn) {
                 group g;
@@ -2466,6 +3329,35 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                     p.index.add(kh, ik);
                 else
                     p.index.add(kh, p.key_arena.copy(key_buf).view());
+            };
+            // The other sets' groups made from the finest set's, whose keys stay in the pass's arena.
+            const auto derive_groups = [&] {
+                const size_t made = p.groups.size();
+                std::vector<datum> fk;
+                std::vector<bool> fn;
+                for (size_t g = 0; g < made; ++g)
+                {
+                    if (p.groups[g].keys[n.keys.size()].i32 != n.set_keys[finest][0])
+                        continue;
+                    fk = p.groups[g].keys;
+                    fn = p.groups[g].key_nulls;
+                    for (size_t s = 0; s < n.grouping_sets.size(); ++s)
+                    {
+                        if (s == finest)
+                            continue;
+                        set_row(s, fk, fn, in_row.keys, in_row.key_nulls);
+                        uint32_t to = find_group();
+                        if (to == group_index::none)
+                        {
+                            to = static_cast<uint32_t>(new_group(in_row.keys, in_row.key_nulls));
+                            index_group();
+                        }
+                        for (size_t a = 0; a < n.aggs.size(); ++a)
+                            if (!combine_fast(n.aggs[a].func->agg->fast, p.groups[to].aggs[a], p.groups[g].aggs[a]))
+                                return e.fail("22003", "bigint out of range"), false;
+                    }
+                }
+                return true;
             };
             agg_state* states[batch_rows];   // each row's calls' states, by the batch path
             std::vector<datum> spill_vals(spill_types.size());   // a spilled row's values, kept from row to row
@@ -2527,8 +3419,9 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                         // The batch's rest at once, per grouping set: each row's group, then every call stepped over the rows.
                         uint16_t stop = r;
                         const bool one_int_key = n.grouping_sets.empty() && nkeys == 1 && p.index.ints();
-                        for (size_t set = 0; set < std::max<size_t>(1, n.grouping_sets.size()); ++set)
+                        for (size_t si = 0; si < (derive ? 1 : std::max<size_t>(1, n.grouping_sets.size())); ++si)
                         {
+                            const size_t set = derive ? finest : si;
                             stop = r;
                             while (stop < in->rows)
                             {
@@ -2573,7 +3466,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                         g = static_cast<uint32_t>(new_group(std::move(kv), in_row.key_nulls));
                                         index_group();
                                         if (depth < 4 && e.opt.work_mem && p.bytes(per_group) > hash_mem(e.opt))
-                                            spilling = true;
+                                            (derive ? derive_full : spilling) = true;
                                     }
                                     if (dense_key)
                                     {
@@ -2712,6 +3605,13 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                             }
                         }
                         r = stop;
+                        if (derive_full)
+                        {
+                            if (!derive_groups())
+                                SQL_FAIL();
+                            derive = false;
+                            spilling = true;
+                        }
                         continue;
                     }
                     if (in)
@@ -2775,7 +3675,11 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                     }
                 }
                 if (!have_row)
+                {
+                    if (derive && !derive_groups())
+                        SQL_FAIL();
                     break;
+                }
                 // A child's row joins a group of each grouping set; a spilled one was made for its set already.
                 const size_t sets = from_child ? std::max<size_t>(1, n.grouping_sets.size()) : 1;
                 if (from_child && !n.grouping_sets.empty())
@@ -5538,7 +6442,10 @@ stream build_op(const node& n, env& e, const row_ref* outer)
     case node_kind::hash_join: return hash_join_op(static_cast<const hash_join_node&>(n), e, outer);
     case node_kind::merge_join: return merge_join_op(static_cast<const merge_join_node&>(n), e, outer);
     case node_kind::hash_agg:
-    case node_kind::sort_agg: return aggregate_op(static_cast<const aggregate_node&>(n), e, outer);
+    case node_kind::sort_agg:
+        if (flat_agg_fits(static_cast<const aggregate_node&>(n)))
+            return flat_agg_op(static_cast<const aggregate_node&>(n), e, outer);
+        return aggregate_op(static_cast<const aggregate_node&>(n), e, outer);
     case node_kind::sort:
     case node_kind::top_n: return sort_op(static_cast<const sort_node&>(n), e, outer);
     case node_kind::limit: return limit_op(static_cast<const limit_node&>(n), e, outer);

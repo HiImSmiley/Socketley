@@ -334,6 +334,22 @@ struct decode_target
     datum* values{nullptr};
     uint64_t* nulls{nullptr};
 };
+// A stored field every field before which has a fixed width: it sits at `offset` after the null bitmap.
+struct fixed_field
+{
+    uint32_t offset{0};
+    phys rep{phys::bytes};
+};
+// The fixed place of stored column `col` of `types`, when it has one and a fixed width itself.
+std::optional<fixed_field> fixed_field_of(std::span<const type_ref> types, size_t col);
+// Field `col` of a stored row at its fixed place, when the row has it and no NULL up to it; false: decode the row.
+bool read_fixed(std::string_view row, size_t col, const fixed_field& f, datum& out);
+
+// Where stored column `col` starts after the null bitmap, when every field before it has a fixed width.
+std::optional<uint32_t> fixed_start(std::span<const type_ref> types, size_t col);
+// A length-prefixed field `col` of a stored row starting at `start`, when the row has it and no NULL up to it.
+bool read_bytes_at(std::string_view row, size_t col, uint32_t start, std::string_view& out);
+
 // decode_row's work for one set of columns, found once for every row of a scan: each stored column's width, where it
 // goes and whether it is read at all.
 class row_decoder

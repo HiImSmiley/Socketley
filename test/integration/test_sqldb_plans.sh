@@ -497,6 +497,58 @@ for q in "SELECT * FROM ga WHERE id > 100 ORDER BY id LIMIT 5 OFFSET 3" "SELECT 
          "SELECT id FROM ga WHERE b BETWEEN -5000 AND 5000 AND t LIKE 'k2%' ORDER BY b LIMIT 6"; do
     same_order "limit hands up: ${q:0:60}" "$q"
 done
+
+# A top-n's last kept row and a conjunct `col LIKE '%lit%'` are checked on a stored row before it is decoded: a NULL
+# before the column, a row older than the column, a multibyte text and ties all keep the rows and order Postgres gives.
+TB="CREATE TABLE tb (id int PRIMARY KEY, a smallint, v int, w bigint, f float8, s text);
+INSERT INTO tb SELECT g, (g * 7) % 300, CASE WHEN g % 97 = 0 THEN NULL ELSE (g * 7919) % 5003 END, (g * 31) % 1000000007,
+  (g % 1000) / 7.0, CASE WHEN g % 89 = 0 THEN NULL WHEN g % 3 = 0 THEN 'é' || g || 'ab' ELSE 'x' || g END
+  FROM generate_series(1, 20000) g;
+CREATE TABLE tc (id int PRIMARY KEY, a int); INSERT INTO tc SELECT g, g % 7 FROM generate_series(1, 3000) g;
+ALTER TABLE tc ADD COLUMN s text DEFAULT 'zabz';
+INSERT INTO tc SELECT g, CASE WHEN g % 5 > 0 THEN g END, CASE WHEN g % 4 = 0 THEN NULL WHEN g % 4 = 1 THEN 'ü' || g || 'ab' ELSE 'k' || g END
+  FROM generate_series(3001, 6000) g;
+CREATE SEQUENCE sq;
+ANALYZE tb; ANALYZE tc;"
+run "$P" -c "$TB" >/dev/null
+run "$PGP" -c "$TB" >/dev/null
+for q in "SELECT v FROM tb ORDER BY v LIMIT 20" "SELECT id, v FROM tb ORDER BY v DESC NULLS LAST, id LIMIT 15" \
+         "SELECT id, v FROM tb ORDER BY v DESC, id LIMIT 230" "SELECT v FROM tb ORDER BY v NULLS FIRST LIMIT 230" \
+         "SELECT a, id FROM tb ORDER BY a DESC, id DESC LIMIT 12" "SELECT w FROM tb ORDER BY w LIMIT 9 OFFSET 5" \
+         "SELECT f, id FROM tb ORDER BY f DESC, id LIMIT 11" "SELECT id, v FROM tb WHERE s LIKE '%ab%' ORDER BY v NULLS FIRST, id LIMIT 8" \
+         "SELECT x.id, (SELECT y.v FROM tb y WHERE y.a = x.a ORDER BY y.v DESC NULLS LAST, y.id LIMIT 1) FROM tb x WHERE x.id < 40 ORDER BY 1" \
+         "SELECT v FROM (SELECT nextval('sq') n, v FROM tb ORDER BY v LIMIT 3) x; SELECT last_value FROM sq"; do
+    same_order "stored top-n bound: ${q:0:60}" "$q"
+done
+for q in "SELECT count(*) FROM tb WHERE s LIKE '%ab%'" "SELECT id FROM tb WHERE s LIKE '%é1%'" \
+         "SELECT id, s FROM tb WHERE s LIKE '%9%' AND v > 100" "SELECT id FROM tb WHERE s LIKE '%ab%' OR v < 3" \
+         "SELECT id FROM tb WHERE NOT (s LIKE '%ab%')" "SELECT count(*) FROM tb WHERE s NOT LIKE '%ab%'" \
+         "SELECT id FROM tb WHERE s LIKE '%x1%' AND s LIKE '%2%'" "SELECT id, s FROM tc WHERE s LIKE '%ab%'" \
+         "SELECT count(*) FROM tc WHERE s LIKE '%ü3%'" "SELECT id FROM tc WHERE a > 2 AND s LIKE '%k%'"; do
+    same_rows "stored LIKE: ${q:0:60}" "$q"
+done
+# ROLLUP and CUBE make the finest set's groups from the rows and the other sets' from those groups, also past work_mem.
+for q in "SELECT a % 10, a, count(*), sum(v), min(w), max(a), count(v) FROM tb GROUP BY ROLLUP (a % 10, a)" \
+         "SELECT a % 3, v % 4, count(*) FILTER (WHERE v > 100), sum(a), max(v), grouping(a % 3, v % 4) FROM tb GROUP BY CUBE (a % 3, v % 4)" \
+         "SELECT a % 5, v % 3, count(*), min(v) FROM tb GROUP BY GROUPING SETS ((a % 5, v % 3), (a % 5), (v % 3), (), (a % 5))" \
+         "SELECT a % 5, v % 3, count(*) FROM tb GROUP BY GROUPING SETS ((a % 5), (v % 3))" \
+         "SELECT a % 10, count(*), sum(w), sum(a) FROM tb GROUP BY ROLLUP (a % 10)" \
+         "SELECT a, count(*), sum(v) FROM tb WHERE false GROUP BY ROLLUP (a)" \
+         "SET work_mem = '64kB'; SELECT id % 5000, id % 7, count(*), sum(a), min(v) FROM tb GROUP BY ROLLUP (id % 7, id % 5000)" \
+         "SET work_mem = '64kB'; SELECT id % 3, v, count(*), max(id) FROM tb GROUP BY CUBE (id % 3, v)"; do
+    same_rows "derived sets: ${q:0:60}" "$q"
+done
+# GROUP BY integer keys with calls that step inline keeps each group as words, in memory and past work_mem alike.
+for q in "SELECT v, count(*), sum(a), min(w), max(v), count(s) FROM tb GROUP BY v" \
+         "SELECT a % 7 = 0, a, count(*) FILTER (WHERE s LIKE 'x%'), sum(v), max(w) FROM tb GROUP BY 1, 2" \
+         "SELECT v % 13, a % 5, (w % 3)::int8, id % 2 = 0, count(*), sum(v) FROM tb GROUP BY 1, 2, 3, 4" \
+         "SELECT date '2020-01-01' + a, min(date '2020-01-01' + v), count(*) FROM tb GROUP BY 1" \
+         "SELECT a, sum((f * 0)::real * -1), sum(-0.0::float8) FROM tb WHERE id < 3 GROUP BY a" \
+         "SET work_mem = '64kB'; SELECT v, count(*), sum(a), min(w), max(a) FROM tb GROUP BY v" \
+         "SET work_mem = '64kB'; SELECT id, v % 3, count(*) FILTER (WHERE a > 100), max(a) FROM tb GROUP BY 1, 2" \
+         "SELECT x, count(*) FROM (SELECT v % 10 x FROM tb WHERE false) s GROUP BY x"; do
+    same_rows "flat groups: ${q:0:60}" "$q"
+done
 # A hash join writes its rows column by column and only the columns something above it reads.
 for q in "SELECT count(*), sum(y.b) FROM ga x JOIN ga y ON x.t = y.t WHERE x.id < 300" \
          "SELECT x.id, y.c FROM ga x LEFT JOIN ga y ON x.b = y.c WHERE x.id < 500" \
