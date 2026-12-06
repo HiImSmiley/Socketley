@@ -128,6 +128,41 @@ bool compiler::constant(const bound::constant& c, reg& out)
     return true;
 }
 
+bool compiler::merge_collation(std::span<const reg> args, bool compares, ast::loc_t loc, uint32_t& coll, bool& expl)
+{
+    bool conflict = false;
+    coll = 0;
+    expl = false;
+    for (const reg r : args)
+    {
+        const type_ref& t = m_p.regs[r];
+        if (!collatable(t.oid) || !t.coll)
+            continue;
+        if (m_explicit_coll.count(r))
+        {
+            if (expl && coll != t.coll)
+            {
+                const collator* x = collator_of(coll);
+                const collator* y = collator_of(t.coll);
+                return fail("42P21", "collation mismatch between explicit collations \"" + (x ? x->name : "?") +
+                                         "\" and \"" + (y ? y->name : "?") + "\"", loc);
+            }
+            coll = t.coll, expl = true, conflict = false;
+        }
+        else if (!expl && coll && coll != t.coll)
+            conflict = true;
+        else if (!expl)
+            coll = t.coll;
+    }
+    if (!conflict)
+        return true;
+    // A comparison cannot choose; anything else carries the conflict up to whatever must.
+    if (compares)
+        return fail("42P22", "could not determine which collation to use for string comparison", loc);
+    coll = collations::conflict;
+    return true;
+}
+
 bool compiler::expr(const bound::expr& e, reg& out)
 {
     if (!expr_of(e, out))
@@ -218,37 +253,9 @@ bool compiler::expr_of(const bound::expr& e, reg& out)
                 return false;
             i.args.push_back(r);
         }
-        // Its input collation from its collatable arguments: an explicit one wins, two different implicit ones
-        // conflict (Postgres' merge_collation_state).
-        bool explicit_coll = false, conflict = false;
-        for (const reg r : i.args)
-        {
-            const type_ref& t = m_p.regs[r];
-            if (!collatable(t.oid) || !t.coll)
-                continue;
-            if (m_explicit_coll.count(r))
-            {
-                if (explicit_coll && i.coll != t.coll)
-                {
-                    const collator* x = collator_of(i.coll);
-                    const collator* y = collator_of(t.coll);
-                    return fail("42P21", "collation mismatch between explicit collations \"" + (x ? x->name : "?") +
-                                             "\" and \"" + (y ? y->name : "?") + "\"", e.loc);
-                }
-                i.coll = t.coll, explicit_coll = true, conflict = false;
-            }
-            else if (!explicit_coll && i.coll && i.coll != t.coll)
-                conflict = true;
-            else if (!explicit_coll)
-                i.coll = t.coll;
-        }
-        if (conflict)
-        {
-            // A comparison cannot choose; anything else carries the conflict up to whatever must.
-            if (!c.op.empty() && e.type.oid == types::bool_)
-                return fail("42P22", "could not determine which collation to use for string comparison", e.loc);
-            i.coll = collations::conflict;
-        }
+        bool explicit_coll = false;
+        if (!merge_collation(i.args, !c.op.empty() && e.type.oid == types::bool_, e.loc, i.coll, explicit_coll))
+            return false;
         i.func = intern(c.func, e.type);
         i.a = new_reg(collatable(e.type.oid) ? type_ref{e.type.oid, e.type.typmod, i.coll} : e.type);
         if (explicit_coll && collatable(e.type.oid))
@@ -517,6 +524,10 @@ bool compiler::expr_of(const bound::expr& e, reg& out)
                     return false;
                 i.args.push_back(v);
             }
+            std::vector<reg> all{l};
+            all.insert(all.end(), i.args.begin(), i.args.end());
+            if (bool expl = false; !merge_collation(all, true, e.loc, i.coll, expl))
+                return false;
             i.func = intern(q.cmp, {types::bool_, -1});
             i.a = new_reg(e.type);
             i.type = e.type;
@@ -565,6 +576,8 @@ bool compiler::expr_of(const bound::expr& e, reg& out)
         i.op = q.all ? opcode::all_op : opcode::any_op;
         i.b = l;
         i.c = a;
+        if (bool expl = false; !merge_collation(std::span<const reg>(&l, 1), true, e.loc, i.coll, expl))
+            return false;
         i.func = intern(q.cmp, {types::bool_, -1});
         i.a = new_reg(e.type);
         i.type = e.type;
@@ -713,6 +726,11 @@ reg compiler::binary(opcode op, reg a, reg b, type_ref t, type_ref operand)
     i.a = new_reg(t);
     // The typed comparisons name their operands' type, which they compare by.
     i.type = (op == opcode::eq || op == opcode::lt || op == opcode::gt) && operand.oid ? operand : t;
+    // GREATEST and LEAST compare by their arguments' collation, an explicit one first.
+    if (collatable(i.type.oid))
+        for (const reg r : {a, b})
+            if (const uint32_t c = m_p.regs[r].coll; c && (!i.coll || m_explicit_coll.count(r)))
+                i.coll = c;
     if (i.type.oid != t.oid)
         m_p.regs.back() = t;
     return emit(std::move(i));

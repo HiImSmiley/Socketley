@@ -40,6 +40,9 @@ public:
     bool expr_of(const bound::expr& e, reg& out);
     // The registers whose collation came from an explicit COLLATE, which wins over an implicit one (Postgres' strength).
     std::set<reg> m_explicit_coll;
+    // The collation `args` are compared or combined by (Postgres' merge_collation_state): an explicit one wins, two
+    // explicit ones refuse (42P21), two implicit ones conflict, which a comparison (`compares`) refuses (42P22).
+    bool merge_collation(std::span<const reg> args, bool compares, ast::loc_t loc, uint32_t& coll, bool& expl);
     // `e` as a condition that keeps a row only where true: an AND, and a NOT IN, go on only over the rows still true,
     // as Postgres' qual list ends at a NULL or false conjunct.
     bool qual(const bound::expr& e, reg& out)
