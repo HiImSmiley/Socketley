@@ -2427,7 +2427,7 @@ bool feed(const agg_call& c, agg_state& s, const std::vector<datum>& av, const s
         if (!x.seen_ready)
         {
             for (const program& p : c.args)
-                x.seen_types.push_back(p.type);
+                x.seen_types.push_back(equality_type(p.type));
             x.seen.setup(x.seen_types);
             x.seen_ready = true;
         }
@@ -3279,7 +3279,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
     batch out;
     std::vector<type_ref> ktypes;
     for (const program& p : n.keys)
-        ktypes.push_back(p.type);
+        ktypes.push_back(equality_type(p.type));
     // The set's number and its GROUPING() values follow the keys.
     const size_t set_cols = n.set_keys.empty() ? 0 : n.set_keys[0].size();
     ktypes.insert(ktypes.end(), set_cols, type_ref{types::int4, -1});
@@ -4157,7 +4157,7 @@ stream hash_join_op(const hash_join_node& n, env& e, const row_ref* outer)
     const bool keep_left = n.type == join_type::left || n.type == join_type::full;
     std::vector<type_ref> ktypes;
     for (const program& p : n.right_keys)
-        ktypes.push_back(p.type);
+        ktypes.push_back(equality_type(p.type));
     // The joined rows waiting to be written, each by its left row and its right one (none: NULLs), and the columns
     // of each side some program reads; the others stay NULL.
     uint16_t lsel[batch_rows];
@@ -4421,7 +4421,7 @@ stream merge_join_op(const merge_join_node& n, env& e, const row_ref* outer)
     const bool keep_left = n.type == join_type::left || n.type == join_type::full;
     std::vector<type_ref> ktypes;
     for (const program& p : n.right_keys)
-        ktypes.push_back(p.type);
+        ktypes.push_back(equality_type(p.type));
     for (;;)
     {
         row_buffer build_rows;

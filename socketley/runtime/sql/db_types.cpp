@@ -3076,6 +3076,13 @@ bool record_compare(bytes_view a, bytes_view b, int& out, db_error& err) { retur
 bool record_image_compare(bytes_view a, bytes_view b, int& out, db_error& err) { return record_cmp(a, b, true, out, err); }
 
 
+type_ref equality_type(type_ref t)
+{
+    if (const collator* c = collator_for(t); c && c->deterministic)
+        t.coll = 0;
+    return t;
+}
+
 int compare(type_ref t, const datum& a, const datum& b)
 {
     if (const collator* c = collator_for(t))

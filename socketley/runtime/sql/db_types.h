@@ -278,6 +278,8 @@ bool hold_bits(type_ref t, std::string& datum_bytes, bool explicit_cast, db_erro
 int compare(type_oid t, const datum& a, const datum& b);
 // As compare(t.oid), a collatable value by its collation where it has one other than the bytes.
 int compare(type_ref t, const datum& a, const datum& b);
+// `t` as hashing and equality need it: a deterministic collation calls equal only equal bytes, so it is dropped there.
+type_ref equality_type(type_ref t);
 // text, varchar, bpchar and name: the types a collation orders.
 inline bool collatable(type_oid t)
 {
