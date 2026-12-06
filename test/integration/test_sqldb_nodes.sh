@@ -173,18 +173,18 @@ UP="a b c"
 want=$(q "$NL" "SELECT count(*) FROM acct")
 same "the restarted node $L catches up" "$(wait_rows "$L" "$want")" "$want"
 
-# A node stopped while the leader checkpoints twice, which drops the log before: it catches up by a copy of the
-# leader's checkpoint, pieces of its page file, and then by the log after it.
+# A node stopped while the others checkpoint twice, which drops the log before: it catches up by a copy of the
+# leader's checkpoint, pieces of its page file, and then by the log after it. Both checkpoint, so a lead that moves
+# meanwhile is no node holding the whole log, and over SQL, which waits for the checkpoint where `checkpoint` starts it.
 L=$(leader_of shop)
 F=""; for n in a b c; do [ "$n" != "$L" ] && F=$n && break; done
 "$BIN" stop "$F" >/dev/null 2>&1
 UP=$(echo " a b c " | sed "s/ $F / /" | xargs)
 w "CREATE TABLE blob (id int PRIMARY KEY, body text)" > /dev/null
 w "INSERT INTO blob SELECT g, repeat(md5(g::text), 32) FROM generate_series(1, 30000) g" > /dev/null
-"$BIN" "$L" checkpoint >/dev/null 2>&1
+for n in $UP; do q "$n" CHECKPOINT >/dev/null; done
 w "UPDATE acct SET bal = bal + 1 WHERE id <= 10" > /dev/null
-sleep 0.5
-"$BIN" "$L" checkpoint >/dev/null 2>&1
+for n in $UP; do q "$n" CHECKPOINT >/dev/null; done
 w "INSERT INTO acct VALUES (650, 3)" > /dev/null
 sleep 0.5
 before=$(grep -c "sql $F: database shop: copied its leader's checkpoint" "$SOCKETLEY_DLOG")

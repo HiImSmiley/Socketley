@@ -72,11 +72,11 @@ for _ in $(seq 1 100); do [ "$(one_lead)" = 1 ] && break; sleep 0.1; done
 G=$(leader_of socketley_global)
 [ -n "$G" ] && ok "node $G leads the catalog" || bad "a node leads the catalog" "$("$BIN" a nodes 2>&1)"
 
-# Every node checkpoints twice, which drops the log before: a node without shop's files must copy a checkpoint.
-for n in a b c; do "$BIN" "$n" checkpoint >/dev/null 2>&1; done
+# Every node checkpoints twice, which drops the log before: a node without shop's files must copy a checkpoint. Over
+# SQL, which waits for the checkpoint where `checkpoint` starts it.
+for n in a b c; do q "$n" CHECKPOINT >/dev/null; done
 w "UPDATE blob SET body = 'x' || body WHERE id <= 10" > /dev/null
-sleep 0.5
-for n in a b c; do "$BIN" "$n" checkpoint >/dev/null 2>&1; done
+for n in a b c; do q "$n" CHECKPOINT >/dev/null; done
 oid=$(q "$G" "SELECT oid FROM pg_database WHERE datname = 'shop'" postgres)
 [ -d "$T/$G/db/$oid/raft" ] && ok "shop's files on node $G are in db/$oid" || bad "shop's files on node $G are in db/$oid" "$(ls "$T/$G/db" 2>&1)"
 # All three stopped, G's shop files gone; G started first and then Y: G, campaigning since its start, takes the
