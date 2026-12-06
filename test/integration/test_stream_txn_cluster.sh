@@ -119,6 +119,7 @@ for n in range(5):
 committed.add(b"warm")
 took.sort()
 check("an acks=all produce is answered within 200 ms (median of five)", took[2] < 0.2, ["%.0f ms" % (x * 1000) for x in took])
+print("  (acks=all produce: %s)" % " ".join("%.0f" % (x * 1000) for x in took), flush=True)
 
 p, e = producer("tx-abort", 15)
 aborted = set()
@@ -163,6 +164,7 @@ for n in range(5):
 took.sort()
 check("an offset commit is answered within 200 ms (median of five)", took[2] < 0.2,
       ["%.0f ms" % (x * 1000) for x in took])
+print("  (offset commit: %s)" % " ".join("%.0f" % (x * 1000) for x in took), flush=True)
 deadline = time.time() + 30
 while time.time() < deadline and not committed <= got:
     m = c.poll(0.5)

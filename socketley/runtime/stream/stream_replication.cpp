@@ -148,6 +148,10 @@ std::string stream_run::build_replica_fetch(int32_t leader, int32_t self_broker,
     }
     if (q.topics.empty())
         return {};
+    // A fetch sent while a partition still syncs (its sync took past the fetcher's 200 ms) comes back at once, so the
+    // one after the sync, which takes that partition, is not held behind it for the whole wait.
+    if (syncing)
+        q.max_wait_ms = 20;
     k::writer w;
     q.encode(w, v);
     return w.out();

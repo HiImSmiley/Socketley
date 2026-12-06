@@ -830,7 +830,8 @@ void stream_run::add_to_txn(const std::string& id, int64_t pid, int16_t epoch, s
     for (auto& g : groups)
         new_group |= m.groups.insert(std::move(g)).second;
     m.updated_ms = now;
-    persist_txn(m, [this, alive = m_alive, fresh, outcome, done, pid, epoch](bool ok) mutable {
+    const int64_t started = m.started_ms;
+    persist_txn(m, [this, alive = m_alive, id, started, fresh, outcome, done, pid, epoch](bool ok) mutable {
         if (!*alive)
             return;
         if (!ok)
@@ -854,11 +855,16 @@ void stream_run::add_to_txn(const std::string& id, int64_t pid, int16_t epoch, s
             w.u32(static_cast<uint32_t>(tp.second));
             w.u64(static_cast<uint64_t>(pid));
             w.u32(static_cast<uint16_t>(epoch));
-            const auto settle = [left, out, worst, tp, done](bool done_ok) {
+            const auto settle = [this, id, started, pid, epoch, left, out, worst, tp, done](bool done_ok) {
                 if (!done_ok)
                 {
                     (*out)[tp] = err::concurrent_transactions;   // retriable: the client adds it again
                     *worst = err::concurrent_transactions;
+                    // Not in the transaction until its leader has it, so the client's next add asks the leader again.
+                    if (const auto at = m_txns.find(id); at != m_txns.end() && at->second.producer_id == pid &&
+                                                         at->second.epoch == epoch && at->second.started_ms == started &&
+                                                         at->second.state == txn::status::ongoing)
+                        at->second.partitions.erase(tp);
                 }
                 if (--*left == 0)
                     done(*worst, *out);
