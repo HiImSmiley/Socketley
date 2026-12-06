@@ -3745,6 +3745,8 @@ bool planner::limit(const query& q, const layout& outer, node_ptr& n)
             static_cast<scan_node*>(below)->yield_at = at;
         else if (below->kind == node_kind::index_scan)
             static_cast<index_scan_node*>(below)->yield_at = at;
+        else if (below->kind == node_kind::vector_scan)
+            static_cast<vector_scan_node*>(below)->yield_at = at;
     }
     lim->children.push_back(std::move(n));
     n = std::move(lim);

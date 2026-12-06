@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <queue>
+#include <shared_mutex>
 
 #include <sys/eventfd.h>
 #include <thread>
@@ -13,6 +14,7 @@
 
 #include "../../shared/loop/eventfd_wake.h"
 #include "../../shared/loop/file_io.h"
+#include "../../shared/loop/hash_pool.h"
 #include "../../shared/util/byte_codec.h"
 #include "db_txn.h"
 
@@ -148,6 +150,32 @@ bool opclass_for(std::string_view method, std::string_view name, type_oid t, con
     return false;
 }
 
+std::vector<class_entry> catalog_classes()
+{
+    std::vector<class_entry> out;
+    for (size_t i = 0; i < std::size(classes); ++i)
+    {
+        const class_row& c = classes[i];
+        if (c.hnsw)
+            out.push_back({static_cast<uint32_t>(9830 + i), hnsw_am, c.name, c.type, false});
+        if (c.ivfflat)
+            out.push_back({static_cast<uint32_t>(9850 + i), ivfflat_am, c.name, c.type, c.ivfflat_default});
+    }
+    out.push_back({9870, 403, "vector_ops", types::vector, true});
+    out.push_back({9871, 403, "halfvec_ops", types::halfvec, true});
+    out.push_back({9872, 403, "sparsevec_ops", types::sparsevec, true});
+    return out;
+}
+
+uint32_t class_oid(std::string_view method, std::string_view name, type_oid t)
+{
+    const uint32_t am = method == "hnsw" ? hnsw_am : method == "ivfflat" ? ivfflat_am : 403;
+    for (const class_entry& c : catalog_classes())
+        if (c.am == am && c.type == t && (name.empty() ? c.def : name == c.name))
+            return c.id;
+    return 0;
+}
+
 const char* opclass_name(opclass c)
 {
     for (const class_row& r : classes)
@@ -172,13 +200,12 @@ const char* operator_of(metric m)
 
 bool index_dims_ok(std::string_view method, type_oid t, int32_t typmod, db_error& e)
 {
-    // elog(ERROR) in pgvector's build: XX000.
     if (typmod < 0)
-        return e = db_error{"XX000", "column does not have dimensions"}, false;
+        return e = db_error{"22023", "column does not have dimensions"}, false;
     const bool ivf = method == "ivfflat";
     const int32_t most = t == types::vector ? 2000 : t == types::halfvec ? 4000 : t == types::bit ? 64000 : sparse_max_dim;
     if (typmod > most)
-        return e = db_error{"XX000", "column cannot have more than " + std::to_string(most) + " dimensions for " +
+        return e = db_error{"54000", "column cannot have more than " + std::to_string(most) + " dimensions for " +
                                          std::string(ivf ? "ivfflat" : "hnsw") + " index"},
                false;
     return true;
@@ -365,6 +392,7 @@ void hnsw_graph::append(std::string_view key, std::string_view prepared)
     m_l0.resize(m_l0.size() + m_m0 + 1, 0);
     m_upper.emplace_back(static_cast<size_t>(level) * (m_m + 1), 0);
     m_dead.push_back(0);
+    m_born.push_back(0);
     m_by_key.emplace(key_hash(key), n);
     ++m_live;
 }
@@ -376,7 +404,9 @@ void hnsw_graph::layer(const char* q, const std::vector<uint32_t>& entry, size_t
     using item = walk::item;
     const auto nearer = [](const item& a, const item& b) { return a.first > b.first; };   // min-heap
     const auto farther = [](const item& a, const item& b) { return a.first < b.first; };  // max-heap
-    const auto allowed = [&](uint32_t n) { return !filtered || m_dead[n] == 0 || m_dead[n] > oldest; };
+    const auto allowed = [&](uint32_t n) {
+        return !filtered || ((m_dead[n] == 0 || m_dead[n] > oldest) && m_born[n] <= oldest);
+    };
     s.begin(m_keys_off.size());
     for (const uint32_t e : entry)
     {
@@ -629,12 +659,13 @@ void hnsw_graph::apply(std::string_view key, const std::optional<std::string>* e
             }
     }
     if (has)
-        add_one(key, p);
+        m_born[add_one(key, p)] = ts;
 }
 
 void hnsw_graph::search(std::string_view q, size_t ef, uint64_t oldest,
                         std::vector<std::pair<float, uint32_t>>& out) const
 {
+    std::shared_lock hold(rw);
     out.clear();
     if (m_entry < 0)
         return;
@@ -657,7 +688,7 @@ size_t hnsw_graph::memory() const
         up += u.capacity() * 4 + sizeof(u);
     return m_data.capacity() + m_data_off.capacity() * 8 + m_keys.capacity() + m_keys_off.capacity() * 8 +
            m_keys_len.capacity() * 4 + m_level.capacity() + m_l0.capacity() * 4 + up + m_dead.capacity() * 8 +
-           m_by_key.size() * 32;
+           m_born.capacity() * 8 + m_by_key.size() * 32;
 }
 
 // ── the registry ────────────────────────────────────────────────────────────
@@ -675,6 +706,7 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
                 it->second->st = hnsw_graph::state::stale;
     tree_id last = 0;
     hnsw_graph* g = nullptr;
+    std::unique_lock<socketley::writer_first_lock> hold;
     for (const change& x : c.changes)
     {
         if (x.tree != last || !last)
@@ -682,6 +714,8 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
             last = x.tree;
             const auto it = m_graphs.find(x.tree);
             g = it == m_graphs.end() ? nullptr : it->second.get();
+            hold = g && g->st == hnsw_graph::state::ready ? std::unique_lock(g->rw)
+                                                           : std::unique_lock<socketley::writer_first_lock>();
         }
         if (!g)
             continue;
@@ -696,6 +730,18 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
 }
 
 unsigned build_threads() { return std::max(1u, std::min(8u, std::thread::hardware_concurrency() / 2)); }
+
+void hnsw_registry::search(std::shared_ptr<hnsw_graph> g, std::string q, size_t ef, uint64_t oldest,
+                           std::shared_ptr<neighbours> out, std::function<void()> done)
+{
+    if (!m_searches || !m_searches->enabled())
+    {
+        g->search(q, ef, oldest, *out);
+        return done();
+    }
+    m_searches->submit(m_lane++, [g = std::move(g), q = std::move(q), ef, oldest, out] { g->search(q, ef, oldest, *out); },
+                       std::move(done));
+}
 
 std::shared_ptr<hnsw_graph> hnsw_registry::ensure(tree_id tree, opclass c, const std::vector<std::string>& options)
 {

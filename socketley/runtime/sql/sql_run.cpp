@@ -701,6 +701,7 @@ sql_run::~sql_run()
 {
     *m_alive = false;
     m_hash.stop();
+    m_search.stop();
     stop();
     m_loop.deregister_owner(this);
 }
@@ -770,6 +771,9 @@ bool sql_run::start(std::string& why)
     }
     if (!m_hash.attach(m_fio))
         m_hash.stop();
+    m_search.name("sql-search");
+    if (!m_search.attach(m_fio))
+        m_search.stop();
     // Without TLS the port answers this machine alone unless --bind says otherwise, as data and passwords go in the
     // clear; --bind 0.0.0.0 is kept as given for this, and means every address of both families.
     const std::string bind(m_owner.get_bind_address());
@@ -801,6 +805,7 @@ bool sql_run::start(std::string& why)
 #ifndef SOCKETLEY_NO_LUA
     m_eo.routines = &m_lua_fns;
 #endif
+    m_eo.searches = &m_search;
     m_eo.temp_dir = m_eo.dir + "/tmp";
     std::error_code ec;
     std::filesystem::create_directories(m_eo.temp_dir, ec);

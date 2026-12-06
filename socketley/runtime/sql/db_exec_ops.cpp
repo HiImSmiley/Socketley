@@ -900,7 +900,9 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                 if (!deleted)
                     own.emplace_back(k);
             });
+        const bool lazy = !exact && own.empty() && n.cls.m != vec::metric::cosine;
         std::unordered_set<std::string> taken;
+        std::string hit_key, hit_row;
         size_t ef = std::max<uint32_t>(e.opt.ef_search, 1);
         std::vector<std::pair<float, uint32_t>> near;
         std::vector<std::string> keys;
@@ -933,29 +935,38 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
             }
             else
             {
-                g->search(qp, ef, e.t->snapshot_ts(), near);
-                for (const auto& [d, node] : near)
-                    if (std::string k(g->key(node)); taken.insert(k).second)
-                        keys.push_back(std::move(k));
+                // On a helper thread: the loop serves the other sessions meanwhile.
+                auto got = std::make_shared<vec::hnsw_registry::neighbours>();
+                co_await wait_awaiter{e, [&](std::function<void()> cb) {
+                    e.opt.vectors->search(g, qp, ef, e.t->snapshot_ts(), got, std::move(cb));
+                }};
+                near = std::move(*got);
+                if (!lazy)
+                    for (const auto& [d, node] : near)
+                        if (std::string k(g->key(node)); taken.insert(k).second)
+                            keys.push_back(std::move(k));
                 if (round == 0)
                     for (std::string& k : own)
                         if (taken.insert(k).second)
                             keys.push_back(std::move(k));
             }
-            // Each row as the transaction sees it, and its distance by the ORDER BY's own expression.
-            rows.clear();
-            for (size_t i = 0; i < keys.size(); i += batch_rows)
+            // The graph's order is the distance's own where it measured the values as stored (not a cosine class's
+            // normalized ones) and the transaction added none: rows read as the consumer asks, about as many as LIMIT.
+            if (lazy)
             {
-                shape(probe, n.out);
-                const size_t first = rows.size();
-                for (size_t j = i; j < keys.size() && j < i + batch_rows; ++j)
+                shape(out, n.out);
+                uint32_t want = n.yield_at ? n.yield_at : 8;
+                auto ready = std::make_shared<std::function<void()>>();
+                for (const auto& [d, node] : near)
                 {
-                    std::string trow;
+                    hit_key.assign(g->key(node));
+                    if (!taken.insert(hit_key).second)
+                        continue;
                     step got;
                     for (;;)
                     {
-                        auto ready = std::make_shared<std::function<void()>>();
-                        got = e.t->get(n.table, keys[j], trow, [ready] {
+                        *ready = nullptr;
+                        got = e.t->get(n.table, hit_key, hit_row, [ready] {
                             if (*ready)
                                 (*ready)();
                         }, true);
@@ -971,59 +982,111 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     if (got == step::end)
                         continue;
                     db_error err;
-                    if (!decode_into(n.table_columns, n.columns, trow, keys[j], probe, err, n.missing.get()))
+                    if (!decode_into(n.table_columns, n.columns, hit_row, hit_key, out, err, n.missing.get()))
                     {
                         e.fail(err);
                         SQL_FAIL();
                     }
-                    rows.push_back({0, false, std::move(keys[j]), std::move(trow)});
+                    if (out.rows >= want)
+                    {
+                        if (n.filter)
+                            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                        if (out.rows)
+                            co_yield &out;
+                        shape(out, n.out);
+                        want = std::min<uint32_t>(batch_rows, want * 2);
+                    }
                 }
-                if (probe.rows == 0)
-                    continue;
-                SQL_TRY_EVAL(run_program(n.order, &probe, probe.rows, outer, e, oev));
-                const column& dc = oev.regs[n.order.result];
-                for (uint16_t r = 0; r < probe.rows; ++r)
-                {
-                    rows[first + r].null = dc.null(r);
-                    rows[first + r].d = dc.null(r) ? 0 : dc.values[r].f64;
-                }
-                co_await checkpoint_awaiter{e};
+                if (out.rows && n.filter)
+                    SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                if (out.rows)
+                    co_yield &out;
             }
-            order.resize(rows.size());
-            std::iota(order.begin(), order.end(), size_t{0});
-            // Nearest first, a NaN after every number and NULL last, as the ORDER BY sorts them.
-            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
-                const found& x = rows[a];
-                const found& y = rows[b];
-                if (x.null != y.null)
-                    return y.null;
-                const bool xn = std::isnan(x.d), yn = std::isnan(y.d);
-                if (xn != yn)
-                    return yn;
-                return !xn && x.d < y.d;
-            });
-            shape(out, n.out);
-            for (const size_t i : order)
+            else
             {
-                db_error err;
-                if (!decode_into(n.table_columns, n.columns, rows[i].row, rows[i].key, out, err, n.missing.get()))
+                // Each row as the transaction sees it, and its distance by the ORDER BY's own expression.
+                rows.clear();
+                for (size_t i = 0; i < keys.size(); i += batch_rows)
                 {
-                    e.fail(err);
-                    SQL_FAIL();
+                    shape(probe, n.out);
+                    const size_t first = rows.size();
+                    for (size_t j = i; j < keys.size() && j < i + batch_rows; ++j)
+                    {
+                        std::string trow;
+                        step got;
+                        for (;;)
+                        {
+                            auto ready = std::make_shared<std::function<void()>>();
+                            got = e.t->get(n.table, keys[j], trow, [ready] {
+                                if (*ready)
+                                    (*ready)();
+                            }, true);
+                            if (got != step::wait)
+                                break;
+                            co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                        }
+                        if (got == step::error)
+                        {
+                            e.fail(e.t->read_error());
+                            SQL_FAIL();
+                        }
+                        if (got == step::end)
+                            continue;
+                        db_error err;
+                        if (!decode_into(n.table_columns, n.columns, trow, keys[j], probe, err, n.missing.get()))
+                        {
+                            e.fail(err);
+                            SQL_FAIL();
+                        }
+                        rows.push_back({0, false, std::move(keys[j]), std::move(trow)});
+                    }
+                    if (probe.rows == 0)
+                        continue;
+                    SQL_TRY_EVAL(run_program(n.order, &probe, probe.rows, outer, e, oev));
+                    const column& dc = oev.regs[n.order.result];
+                    for (uint16_t r = 0; r < probe.rows; ++r)
+                    {
+                        rows[first + r].null = dc.null(r);
+                        rows[first + r].d = dc.null(r) ? 0 : dc.values[r].f64;
+                    }
+                    co_await checkpoint_awaiter{e};
                 }
-                if (out.rows == batch_rows)
+                order.resize(rows.size());
+                std::iota(order.begin(), order.end(), size_t{0});
+                // Nearest first, a NaN after every number and NULL last, as the ORDER BY sorts them.
+                std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                    const found& x = rows[a];
+                    const found& y = rows[b];
+                    if (x.null != y.null)
+                        return y.null;
+                    const bool xn = std::isnan(x.d), yn = std::isnan(y.d);
+                    if (xn != yn)
+                        return yn;
+                    return !xn && x.d < y.d;
+                });
+                shape(out, n.out);
+                for (const size_t i : order)
                 {
-                    if (n.filter)
-                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
-                    if (out.rows)
-                        co_yield &out;
-                    shape(out, n.out);
+                    db_error err;
+                    if (!decode_into(n.table_columns, n.columns, rows[i].row, rows[i].key, out, err, n.missing.get()))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
+                    if (out.rows == batch_rows)
+                    {
+                        if (n.filter)
+                            SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                        if (out.rows)
+                            co_yield &out;
+                        shape(out, n.out);
+                    }
                 }
+                if (out.rows && n.filter)
+                    SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                if (out.rows)
+                    co_yield &out;
             }
-            if (out.rows && n.filter)
-                SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
-            if (out.rows)
-                co_yield &out;
             // hnsw.iterative_scan: the graph searched again wider, its new rows after, until max_scan_tuples.
             if (exact || !e.opt.iterative_scan || near.size() < ef || ef >= e.opt.max_scan_tuples)
                 break;

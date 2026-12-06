@@ -2,6 +2,7 @@
 // What a sql runtime runs on its worker: the shell around the database (plan sqldb_P61 8.13).  Its clients are a
 // conn_server's (accept, TLS, reads into one input, writes, idle, drain); shared/sql/pg_server speaks the protocol;
 // the accounts, the rules, the Lua hooks, the statistics, the verbs and socketley.sql's calls are here.
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -9,6 +10,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -386,6 +388,8 @@ private:
     event_loop& m_loop;
     file_io m_fio;
     hash_pool m_hash{1};
+    // hnsw searches, so many sessions' nearest-neighbour reads use the machine's cores and not the loop's one.
+    hash_pool m_search{std::max(2u, std::thread::hardware_concurrency()) - 1};
     front_hooks m_front_hooks{*this};
     socketley::http::conn_server m_front;
     pump_hooks m_pump_hooks{*this};

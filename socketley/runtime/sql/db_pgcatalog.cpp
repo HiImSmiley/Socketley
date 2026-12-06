@@ -1,6 +1,7 @@
 #include "db_pgcatalog.h"
 #include "db_collation.h"
 #include "db_gin.h"
+#include "db_hnsw.h"
 
 #include <algorithm>
 #include <cctype>
@@ -954,6 +955,9 @@ oid opclass_of(const catalog_view& cat, const std::string& named, type_oid t, co
         std::string state, msg;
         return gin::class_for(named, t, std::string(), c, state, msg) ? gin::class_oid(c) : 0;
     }
+    if (method == "hnsw" || method == "ivfflat" || vec::is_vector_type(t))
+        if (const oid v = vec::class_oid(method, named, t))
+            return v;
     if (!named.empty())
     {
         for (const opclass_row& o : btree_opclasses)
@@ -1632,7 +1636,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            null, null});
             // An index counts its table's rows, none before an ANALYZE, as CREATE INDEX leaves it; its metapage is one.
             for (const index_desc& x : r->indexes)
-                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : x.method == "gin" ? 2742 : 403), n(x.id),
+                out.push_back({n(x.id), t(x.name), n(r->schema), n(0), n(0), n(role_oid(role_catalog(cat, cx.global.get()), r->owner)), n(x.method == "hash" ? 405 : x.method == "gin" ? 2742 : x.method == "hnsw" ? vec::hnsw_am : x.method == "ivfflat" ? vec::ivfflat_am : 403), n(x.id),
                                n(0), n(1), t(r->rows < 0 ? "0" : std::to_string(r->rows)), n(0), n(0), n(0),
                                b(false), b(false), t("p"), t("i"),
                                n(static_cast<int64_t>(x.columns.size() + x.include.size())), n(0), b(false), b(false),
@@ -1928,6 +1932,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                            n(c == gin::opclass::array_ops ? 2745 : c == gin::opclass::jsonb_ops ? 4036 : 4037),
                            n(c == gin::opclass::array_ops ? 2277 : 3802), b(gin::class_default(c)),
                            n(c == gin::opclass::array_ops ? 2283 : c == gin::opclass::jsonb_ops ? 25 : 23)});
+        // pgvector's, each in a family of its own name.
+        if (cat.extension("vector"))
+            for (const vec::class_entry& c : vec::catalog_classes())
+                out.push_back({n(c.id), n(c.am), t(c.name), n(pg_catalog_namespace), n(10), n(c.id), n(c.type), b(c.def),
+                               n(0)});
     }
     else if (name == "pg_language")
     {
@@ -1947,6 +1956,9 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         for (const gin::opclass c : {gin::opclass::array_ops, gin::opclass::jsonb_ops, gin::opclass::jsonb_path_ops})
             out.push_back({n(c == gin::opclass::array_ops ? 2745 : c == gin::opclass::jsonb_ops ? 4036 : 4037), n(2742),
                            t(gin::class_name(c)), n(pg_catalog_namespace), n(10)});
+        if (cat.extension("vector"))
+            for (const vec::class_entry& c : vec::catalog_classes())
+                out.push_back({n(c.id), n(c.am), t(c.name), n(pg_catalog_namespace), n(10)});
     }
     else if (name == "pg_am")
     {
@@ -1954,6 +1966,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         out.push_back({n(403), t("btree"), n(330), t("i")});
         out.push_back({n(405), t("hash"), n(331), t("i")});
         out.push_back({n(2742), t("gin"), n(333), t("i")});
+        if (cat.extension("vector"))
+        {
+            out.push_back({n(vec::ivfflat_am), t("ivfflat"), n(0), t("i")});
+            out.push_back({n(vec::hnsw_am), t("hnsw"), n(0), t("i")});
+        }
     }
     else if (name == "pg_tablespace")
     {

@@ -280,6 +280,7 @@ struct vector_scan_node final : node
     program query;                        // the value the rows are nearest to, over no row
     program order;                        // the distance, over a row as `columns` give it
     std::optional<program> filter;
+    uint32_t yield_at{0};                 // as scan_node's
     vector_scan_node() : node(node_kind::vector_scan) {}
 };
 

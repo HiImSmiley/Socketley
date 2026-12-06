@@ -19,10 +19,12 @@
 #include "db_store.h"
 #include "db_types.h"
 #include "db_vector.h"
+#include "../../shared/util/writer_first_lock.h"
 
 namespace socketley
 {
 class file_io;
+class hash_pool;
 }
 
 namespace socketley::sql::db::vec
@@ -39,6 +41,20 @@ struct opclass
 bool opclass_for(std::string_view method, std::string_view name, type_oid t, const std::string& type_name, opclass& out,
                  db_error& e);
 const char* opclass_name(opclass c);
+// The access methods and operator classes CREATE EXTENSION vector adds to pg_am and pg_opclass, under oids of ours.
+inline constexpr uint32_t ivfflat_am = 9820, hnsw_am = 9821;
+struct class_entry
+{
+    uint32_t id;
+    uint32_t am;
+    const char* name;
+    type_oid type;
+    bool def;
+};
+// Each of them: hnsw's, ivfflat's and the btree classes vector_ops, halfvec_ops and sparsevec_ops.
+std::vector<class_entry> catalog_classes();
+// The oid of the class `name` (empty: the method's default) of `method` for `t`; 0 for none.
+uint32_t class_oid(std::string_view method, std::string_view name, type_oid t);
 // The distance operator of a class: <->, <#>, <=>, <+>, <~>, <%>.
 const char* operator_of(metric m);
 // pgvector's limits on what an index keeps: dimensions of a dense or bit value, non-zero elements of a sparse one.
@@ -74,7 +90,8 @@ public:
     void apply(std::string_view key, const std::optional<std::string>* entry, uint64_t ts);
 
     // ── reading ──────────────────────────────────────────────────────────────
-    // The `ef` nearest nodes to the prepared `q` that a snapshot after `oldest` may still see, nearest first.
+    // The `ef` nearest nodes to the prepared `q` that a snapshot after `oldest` may still see, nearest first; from any
+    // thread, beside the loop's apply() (which holds `rw` for each commit).
     void search(std::string_view q, size_t ef, uint64_t oldest, std::vector<std::pair<float, uint32_t>>& out) const;
     std::string_view key(uint32_t n) const
     {
@@ -100,6 +117,8 @@ public:
 
     // A walk's scratch, one per thread.
     struct scratch;
+    // Searches on helper threads share it; the loop takes it alone to apply a commit.
+    mutable socketley::writer_first_lock rw;
 
 private:
     float dist(const char* a, const char* b) const;
@@ -132,6 +151,8 @@ private:
     std::vector<uint32_t> m_l0;
     std::vector<std::vector<uint32_t>> m_upper;
     std::vector<uint64_t> m_dead;   // the commit that ended the node's row, 0 while it is live
+    std::vector<uint64_t> m_born;   // the commit that made it, 0 for one the graph was built with; a snapshot before
+                                    // it reads the row's older value at that value's node
     std::unordered_multimap<uint64_t, uint32_t> m_by_key;   // live nodes by their key's hash
     size_t m_live{0};
     size_t m_linked{0};
@@ -154,12 +175,19 @@ public:
     void put(tree_id t, std::shared_ptr<hnsw_graph> g) { m_graphs[t] = std::move(g); }
     // Where a graph is built from: the store's committed trees, the ring its helper threads report through, and the
     // loop's later(), on which a scan that waited for a page goes on.
-    void attach(store& s, socketley::file_io* io, std::function<void(std::function<void()>)> later)
+    void attach(store& s, socketley::file_io* io, std::function<void(std::function<void()>)> later,
+                socketley::hash_pool* searches)
     {
         m_store = &s;
         m_io = io;
         m_later = std::move(later);
+        m_searches = searches;
     }
+    using neighbours = std::vector<std::pair<float, uint32_t>>;
+    // g->search on one of the runtime's helper threads, `done` on the loop once `out` holds its answer (in line
+    // where the runtime has none).
+    void search(std::shared_ptr<hnsw_graph> g, std::string q, size_t ef, uint64_t oldest,
+                std::shared_ptr<neighbours> out, std::function<void()> done);
     // The graph of `tree`; one being built from the committed tree where it had none or a stale one (state building,
     // its waiters called once it is ready).
     std::shared_ptr<hnsw_graph> ensure(tree_id tree, opclass c, const std::vector<std::string>& options);
@@ -175,6 +203,8 @@ private:
     store* m_store{nullptr};
     socketley::file_io* m_io{nullptr};
     std::function<void(std::function<void()>)> m_later;
+    socketley::hash_pool* m_searches{nullptr};
+    uint32_t m_lane{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

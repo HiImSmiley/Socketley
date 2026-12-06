@@ -2898,7 +2898,10 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             return coerce(out, {ti->oid, -1}, cast_context::explicit_, f.loc);
         }
         return fail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, f.loc,
-                    "No function matches the given name and argument types. You might need to add explicit type casts.");
+                    e.sqlstate == "42725"
+                        ? "Could not choose a best candidate function. You might need to add explicit type casts."
+                        : "No function matches the given name and argument types. You might need to add explicit type "
+                          "casts.");
     }
     for (size_t i = 0; i < args.size(); ++i)
     {

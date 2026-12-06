@@ -45,6 +45,7 @@ struct engine_options
     bool archived{false};                   // --archive: the log carries every row for the archive's replay
     routine_runner* routines{nullptr};      // the runtime's LANGUAGE lua, null where it has none
     replicated_log* replicated{nullptr};    // --nodes: the database's Raft group, its log
+    socketley::hash_pool* searches{nullptr};   // the runtime's threads an hnsw search runs on, null for the loop
 };
 
 class db_engine

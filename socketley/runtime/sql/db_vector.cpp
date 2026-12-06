@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <bit>
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -70,11 +71,18 @@ void put_float(std::string& out, float v) { out += float4_text(v, 1); }
 
 
 
-// strtof as float4in calls it, with errno for its range.
-float read_float(const char* p, char** end, bool& range)
+// from_chars for a decimal, and strtof as float4in calls it for the rest (hex, a leading '+', a value out of range).
+float read_float(const char* p, const char* stop, char** end, bool& range)
 {
+    float v = 0;
+    if (const auto r = std::from_chars(p, stop, v); r.ec == std::errc() && (r.ptr == stop || (*r.ptr != 'x' && *r.ptr != 'X')))
+    {
+        *end = const_cast<char*>(r.ptr);
+        range = false;
+        return v;
+    }
     errno = 0;
-    const float v = std::strtof(p, end);
+    v = std::strtof(p, end);
     range = errno == ERANGE;
     return v;
 }
@@ -111,7 +119,7 @@ bool dense_in(type_oid t, std::string_view text, int32_t typmod, std::string& ou
             return syntax();
         char* end = nullptr;
         bool range = false;
-        const float v = read_float(pt, &end, range);
+        const float v = read_float(pt, lit.data() + lit.size(), &end, range);
         if (end == pt)
             return syntax();
         const bool half_inf = t == types::halfvec && std::isinf(half_to_float(float_to_half(v))) && !std::isinf(v);
@@ -198,7 +206,7 @@ bool sparse_in(std::string_view text, int32_t typmod, std::string& out, db_error
             while (space(*pt))
                 ++pt;
             bool range = false;
-            const float v = read_float(pt, &end, range);
+            const float v = read_float(pt, lit.data() + lit.size(), &end, range);
             if (end == pt)
                 return syntax();
             if (range && (v == 0 || std::isinf(v)))
