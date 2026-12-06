@@ -24,6 +24,8 @@
 #     ten), instead of waiting for room
 #   * a connection in the first moment after a start refused with 57P03 by its database's shard, which another shard
 #     handed it to before that shard had opened its databases
+#   * connections left where the kernel's reuseport hash put them, so one shard holds far more than another; or a
+#     shard's count of its sessions not given back when one closes or is handed on
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -357,13 +359,11 @@ import os, signal, sys, threading, time, psycopg
 port, own, own_pid = int(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3])
 if own_pid <= 1:
     sys.exit("no owner pid")
-conns = []
+# Those on the owner stay open: the shards' balance would give every new one to a shard that closes them.
+conns, spare = [], []
 for i in range(600):
     c = psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname=d1 sslmode=disable", autocommit=True)
-    if c.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != own:
-        conns.append(c)
-    else:
-        c.close()
+    (conns if c.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != own else spare).append(c)
     if len(conns) == 120:
         break
 pad = "p" * 200
@@ -409,13 +409,10 @@ c.execute("CREATE TABLE pm (id int PRIMARY KEY, v text)")
 c.execute("INSERT INTO pm SELECT g, 'x' FROM generate_series(1, 8000) g")
 answered = 0
 for rnd in range(3):
-    conns = []
+    conns, spare = [], []
     for _ in range(400):
         s = psycopg.connect(dsn, autocommit=True)
-        if s.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != own:
-            conns.append(s)
-        else:
-            s.close()
+        (conns if s.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != own else spare).append(s)
         if len(conns) == 8:
             break
     ok = []
@@ -427,11 +424,47 @@ for rnd in range(3):
     for t in ts: t.start()
     for t in ts: t.join(30)
     answered += len(ok)
+    for s in spare: s.close()
 print(answered, c.execute("SELECT count(*) FROM pm WHERE v LIKE 'r2-%'").fetchone()[0])
 PY
 ok "$("$PY" "$T/pipe.py" "$P" "${OWN1:-0}" 2>&1 | tail -1)" "24 8000" \
     "24 sessions each moved by the first write of a 1000-statement pipeline get every answer"
 
+# 64 connections opened one after another, then 64 more at once, while all are held: each accept the reuseport hash
+# gave a shard holding two more than another goes on to the one holding the fewest; once they close, none is counted.
+cat > "$T/spread.py" <<'PY'
+import sys, threading, collections, psycopg
+port = int(sys.argv[1])
+dsn = f"host=127.0.0.1 port={port} user=app password=app-pw dbname=d1 sslmode=disable"
+def spread(conns):
+    n = collections.Counter(c.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 for c in conns)
+    return max(n[s] for s in range(4)) - min(n[s] for s in range(4))
+one = [psycopg.connect(dsn, autocommit=True) for _ in range(64)]
+a = spread(one)
+many, lock = [], threading.Lock()
+def opener():
+    c = psycopg.connect(dsn, autocommit=True)
+    with lock:
+        many.append(c)
+ts = [threading.Thread(target=opener) for _ in range(64)]
+for t in ts: t.start()
+for t in ts: t.join()
+b = spread(one + many)
+for c in one + many: c.close()
+print("one", "even" if a <= 1 else a, "many", "even" if b <= 2 else b)
+PY
+balanced0=$("$BIN" stats sh 2>/dev/null | awk -F: '$1=="balanced_in"{s+=$2} END{print s+0}')
+ok "$("$PY" "$T/spread.py" "$P" 2>&1 | tail -1)" "one even many even" \
+    "128 held connections spread over the four shards evenly, whichever shard the kernel gave each"
+moved_on=$(( $("$BIN" stats sh 2>/dev/null | awk -F: '$1=="balanced_in"{s+=$2} END{print s+0}') - balanced0 ))
+ok "$([ "$moved_on" -gt 0 ] && echo some || echo none)" "some" "some accepts were handed on for the balance"
+placed=x
+for _ in $(seq 50); do
+    placed=$("$BIN" stats sh 2>/dev/null | awk -F: '$1=="placed"{s+=$2} END{print s+0}')
+    [ "$placed" = 0 ] && break
+    sleep 0.1
+done
+ok "$placed" "0" "every shard counts no session once all are closed"
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

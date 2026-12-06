@@ -89,6 +89,8 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     bool mirror_waited{false};   // waited once for this shard's mirror before going to the owner
     uint8_t hand_tries{0};       // handovers the owner's mailbox did not take yet
     std::string hand_db;         // the database hand_over() named
+    bool balanced{false};        // handed at its accept to the shard holding the fewest sessions, never again
+    bool placed{false};          // counted among its shard's sessions that were not moved in
     std::optional<pg::sql_error> shed;   // what a connection the runtime's limits turned away is told
     std::string held;
     bool held_lost{false};   // answers of this pipeline went out: it cannot run again elsewhere
@@ -242,7 +244,7 @@ public:
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
         uint64_t cancels{0}, kills{0}, slow{0}, violations{0}, rule_refusals{0}, calls{0};
-        uint64_t handed_out{0}, handed_in{0}, handed_tls{0}, relayed{0};
+        uint64_t handed_out{0}, handed_in{0}, handed_tls{0}, relayed{0}, balanced_out{0}, balanced_in{0};
         uint64_t mirror_sessions{0}, moved_out{0}, moved_in{0}, move_refused{0};
         uint64_t cdc_calls{0};
         uint64_t graph_views{0}, graph_asks{0};   // a mirror's hnsw searches on its view, and those the owner ran
@@ -367,6 +369,11 @@ private:
     // The connection whose startup packet named another shard's database given to it: false when it could not be.
     bool hand(const std::shared_ptr<client_link>& c);
     void take_handed(int fd, std::string backlog);
+    // Each shard's sessions not moved in, in the words every shard writes: the reuseport hash spreads accepts unevenly.
+    void placed_add(uint32_t shard, int64_t n);
+    int64_t placed_at(uint32_t shard) const;
+    // A connection just accepted handed before a byte is read to the shard holding the fewest, when that is two fewer.
+    bool balance(const std::shared_ptr<client_link>& c);
     // ── reading on every shard (plan 13.x) ──
     // A mirror of another shard's database `name` asked for once; its shared pages come through the mailbox.
     void ask_mirror(const db::database_desc& d);
@@ -476,6 +483,8 @@ private:
         uint64_t silent{0};
         db::root at{};             // the snapshot its transaction block read on the mirror (version 0: none)
         uint64_t version{0}, gen{0};
+        // Handed at its accept for the shards' balance, counted on this shard by the one that gave it; seen by accepted().
+        bool balanced{false}, taken{false};
     };
     // --archive: the databases this shard writes, their logs and bases uploaded; a restore asked for, its errors.
     std::unique_ptr<db::archive> m_archive;

@@ -36,6 +36,8 @@ namespace
 constexpr std::string_view handed_marker = "SQLH1\n";
 // A session moved from a mirror: the same, then who it is and how many of the bytes replay its state unanswered.
 constexpr std::string_view moved_marker = "SQLH2\n";
+// A connection handed at its accept, before a byte was read, to the shard holding the fewest sessions.
+constexpr std::string_view balanced_marker = "SQLH3\n";
 // A database's shared pages, from its owner to a shard that reads it.
 constexpr std::string_view pages_marker = "SQLP1\n";
 // An hnsw graph's memfd, from the database's owner to a shard that reads it.
@@ -330,6 +332,9 @@ bool sql_run::start_shards(std::string& why)
     m_nshards = std::max<uint32_t>(1, m_owner.get_shards());
     if (m_nshards <= 1)
         return true;
+    // A shard started again holds no session yet, whatever its predecessor left counted.
+    if (auto* w = m_owner.shard_stats_table().common_word(m_shard))
+        w->store(0, std::memory_order_relaxed);
     auto* mgr = m_owner.get_runtime_manager();
     if (!mgr)
     {
@@ -734,7 +739,7 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     if (c->moving && m_front.stop_reading(c))
         return true;
     const bool tls = (c->ssl && c->handshaken) || (c->moving && c->relayed_tls);
-    writer w(c->moving ? moved_marker : handed_marker);
+    writer w(c->moving ? moved_marker : c->balanced ? balanced_marker : handed_marker);
     w.flag(tls);
     w.bytes(std::string_view(reinterpret_cast<const char*>(&c->peer), sizeof c->peer));
     w.bytes(tls ? c->certificate_user() : std::string());
@@ -820,7 +825,7 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
         if (int room = -1; !m_box->give(box_path(to), c->fd, backlog, c->moving ? &room : nullptr))
             return room >= 0 && wait_for_room(c, room);
         m_c.moved_out += c->moving;
-        ++m_c.handed_out;
+        ++(c->balanced ? m_c.balanced_out : m_c.handed_out);
         m_c.handed_tls += kernel;
         m_front.give_away(c);
         return true;
@@ -876,15 +881,19 @@ void sql_run::take_handed(int fd, std::string backlog)
     handed_meta m;
     std::string peer;
     m.resumed = std::string_view(backlog).starts_with(moved_marker);
+    m.balanced = std::string_view(backlog).starts_with(balanced_marker);
     std::string database;
     bool parked = false;
-    if (!r.marker(m.resumed ? moved_marker : handed_marker) || !r.flag(m.tls) || !r.bytes(peer, sizeof m.peer) ||
-        peer.size() != sizeof m.peer || !r.bytes(m.user, 4096) || !r.bytes(m.binding, 256) || !r.bytes(m.alpn, 256) ||
+    if (!r.marker(m.resumed ? moved_marker : m.balanced ? balanced_marker : handed_marker) || !r.flag(m.tls) ||
+        !r.bytes(peer, sizeof m.peer) || peer.size() != sizeof m.peer || !r.bytes(m.user, 4096) ||
+        !r.bytes(m.binding, 256) || !r.bytes(m.alpn, 256) ||
         (m.resumed && (!r.bytes(m.as_user, 4096) || !r.bytes(database, 4096) || !r.bytes(m.startup, 1u << 20) ||
                        !r.u32(m.number) || !r.bytes(m.key, 256) || !r.bytes(m.method, 64) || !r.flag(parked))) ||
         m_stopped)
     {
         ::close(fd);
+        if (m.balanced)
+            placed_add(m_shard, -1);
         return;
     }
     // A state sent ahead is joined to what came with the descriptor, once its key says it is this session's.
@@ -920,6 +929,54 @@ void sql_run::take_handed(int fd, std::string backlog)
     m_incoming = &m;
     m_front.adopt(fd, rest);
     m_incoming = nullptr;
+    // Refused before it was a session here: the giver's count of it is given back.
+    if (m.balanced && !m.taken)
+        placed_add(m_shard, -1);
+}
+
+void sql_run::placed_add(uint32_t shard, int64_t n)
+{
+    if (auto* w = m_owner.shard_stats_table().common_word(shard))
+        w->fetch_add(static_cast<uint64_t>(n), std::memory_order_relaxed);
+}
+
+int64_t sql_run::placed_at(uint32_t shard) const
+{
+    // A shard restarted under a giver's count may go below zero for a moment.
+    return std::max<int64_t>(0, static_cast<int64_t>(m_owner.shard_stats_table().common_at(shard)));
+}
+
+bool sql_run::balance(const std::shared_ptr<client_link>& c)
+{
+    if (!sharded() || !m_box || !m_owner.shard_stats_table().writable())
+        return false;
+    const auto& t = m_owner.shard_stats_table();
+    const int64_t own = placed_at(m_shard);   // this one counted already
+    uint32_t to = m_shard;
+    int64_t least = own;
+    for (uint32_t s = 0; s < m_nshards; ++s)
+        if (s != m_shard && t.live_at(s))
+            if (const int64_t n = placed_at(s); n < least)
+            {
+                least = n;
+                to = s;
+            }
+    // Moved only where both end closer than they were: one apart is as even as they get.
+    if (own <= least + 1)
+        return false;
+    placed_add(m_shard, -1);
+    placed_add(to, 1);
+    c->placed = false;
+    c->balanced = true;
+    c->hand_to = static_cast<int>(to);
+    if (hand(c))
+        return true;
+    placed_add(to, -1);
+    placed_add(m_shard, 1);
+    c->placed = true;
+    c->balanced = false;
+    c->hand_to = -1;
+    return false;
 }
 
 // ── reading on every shard (plan 13.x) ──────────────────────────────────────

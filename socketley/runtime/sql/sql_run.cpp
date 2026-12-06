@@ -1857,8 +1857,10 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
         l->relayed_user = m->user;
         l->binding = m->binding;
         l->relayed_alpn = m->alpn;
-        l->hand_to = -2;
-        ++(m->resumed ? run.m_c.moved_in : run.m_c.handed_in);
+        // One handed for the balance still goes where its database is; one handed so has arrived.
+        l->hand_to = m->balanced ? -1 : -2;
+        m->taken = true;
+        ++(m->resumed ? run.m_c.moved_in : m->balanced ? run.m_c.balanced_in : run.m_c.handed_in);
     }
     else
         ++run.m_c.accepted;
@@ -1888,6 +1890,13 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
             std::memcpy(l->key_secret.data() + i, &r, std::min<size_t>(8, l->key_secret.size() - i));
         }
     run.m_clients[l->number] = l;
+    // A moved session is where its database is, not where the hash put it; a balanced one its giver counted here.
+    if (run.sharded() && !(m && m->resumed))
+    {
+        l->placed = true;
+        if (!(m && m->balanced))
+            run.placed_add(run.m_shard, 1);
+    }
     // Turned away by the runtime's limits: told so as Postgres tells a client it cannot take, not by a silent close.
     if (c->refused >= 0)
     {
@@ -1920,6 +1929,8 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
         l->adopt_version = m->version;
         l->adopt_gen = m->gen;
     }
+    if (!m && run.balance(l))
+        return;
     if (run.m_owner.get_protocol() == sql_instance::protocol::mysql)
         return run.start_mysql(l, m && m->resumed ? &m->startup : nullptr);
     l->s = std::make_unique<pg::server_session>(*l);
@@ -2069,6 +2080,8 @@ void sql_run::front_hooks::closing(const std::shared_ptr<http::server_conn>& c)
     l->s.reset();
     l->my.reset();
     run.m_clients.erase(l->number);
+    if (std::exchange(l->placed, false))
+        run.placed_add(run.m_shard, -1);
     if (auto p = l->pump.lock(); p && run.m_pumps)
         run.m_pumps->close_conn(p);
 }
@@ -2555,6 +2568,9 @@ std::string sql_run::stats() const
     {
         line(o, "handed_out", m_c.handed_out);
         line(o, "handed_in", m_c.handed_in);
+        line(o, "balanced_out", m_c.balanced_out);
+        line(o, "balanced_in", m_c.balanced_in);
+        line(o, "placed", static_cast<uint64_t>(placed_at(m_shard)));
         line(o, "handed_tls", m_c.handed_tls);
         line(o, "relayed", m_c.relayed);
         line(o, "mirrors", m_mirrors.size());
