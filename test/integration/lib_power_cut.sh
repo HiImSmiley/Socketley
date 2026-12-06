@@ -19,7 +19,9 @@
 #   pc_cut <name>...        -- the devices drop every write from now on, all suspended before any is changed
 #   pc_unmount <name>       -- unmounted, waiting while the last process lets go; false if it stays busy
 #   pc_restore <name>       -- writes pass again and the filesystem is mounted at its <mnt> as the disk holds it
-#   pc_cleanup              -- every device unmounted, removed and its loop let go (from the test's EXIT trap)
+#   pc_cleanup              -- every device unmounted, removed and its loop let go (from the test's EXIT trap); one
+#                              still held is removed when it is let go, since a leaked device keeps its deleted
+#                              image's space on /tmp (174 of them held 6.9 GB of the desktop's tmpfs, 2026-12-06)
 
 declare -A PC_LOOP PC_DM PC_MNT PC_SECTORS PC_TOP
 
@@ -101,9 +103,10 @@ pc_restore() {
 pc_cleanup() {
     local n
     for n in "${!PC_DM[@]}"; do
-        mountpoint -q "${PC_MNT[$n]}" 2>/dev/null && sudo -n umount -l "${PC_MNT[$n]}"
-        [ "${PC_TOP[$n]:-}" != "${PC_DM[$n]}" ] && sudo -n dmsetup remove "${PC_TOP[$n]}" 2>/dev/null
-        sudo -n dmsetup remove "${PC_DM[$n]}" 2>/dev/null
+        mountpoint -q "${PC_MNT[$n]}" 2>/dev/null && { pc_unmount "$n" || sudo -n umount -l "${PC_MNT[$n]}"; }
+        # A device a killed process still holds goes when it lets go, and the loop with it, as the image's space does.
+        [ "${PC_TOP[$n]:-}" != "${PC_DM[$n]}" ] && sudo -n dmsetup remove --deferred "${PC_TOP[$n]}" 2>/dev/null
+        sudo -n dmsetup remove --deferred "${PC_DM[$n]}" 2>/dev/null
         [ -n "${PC_LOOP[$n]:-}" ] && sudo -n losetup -d "${PC_LOOP[$n]}" 2>/dev/null
     done
     return 0
