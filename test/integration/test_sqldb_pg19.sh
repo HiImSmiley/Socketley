@@ -7,8 +7,8 @@
 # type oid8, GRANTED BY, CHECKPOINT's options, ALTER CONSTRAINT [NOT] ENFORCED of a CHECK, CREATE SCHEMA's forward
 # foreign keys, the settings 19 changed, REPACK beside CLUSTER, WAIT FOR LSN, the catalog views 19 added, the warning
 # for a password near its VALID UNTIL, the plans of IS DISTINCT FROM NULL and NOT IN, table_privileges, aclexplode and
-# aclitem, pg_settings, PL/pgSQL's CONTEXT lines, pg_operator and pg_cast, and the publication's sequences a 19
-# subscriber asks for. The expected text is Postgres 19.0's for the
+# aclitem, pg_settings, PL/pgSQL's CONTEXT lines, pg_operator and pg_cast, and FOR ALL SEQUENCES with what a 19
+# subscriber asks of it. The expected text is Postgres 19.0's for the
 # same statements.
 set -uo pipefail
 
@@ -2613,69 +2613,69 @@ check iso "DROP ROLE pg19_exp" ""
 # Postgres 19 plans x IS [NOT] DISTINCT FROM NULL as x IS [NOT] NULL, and NOT IN as an anti join where both sides are
 # NOT NULL. A NOT IN over a side that may hold NULL stays a null-aware hash anti join here, the same work as 19's
 # hashed SubPlan, so its EXPLAIN is left out.
-check iso 'CREATE TABLE pg19_pa (k int PRIMARY KEY, v int NOT NULL, w int)' "$(cat <<'WANT'
+check iso 'CREATE TABLE pg19_qa (k int PRIMARY KEY, v int NOT NULL, w int)' "$(cat <<'WANT'
 
 WANT
 )"
-check iso 'CREATE TABLE pg19_pb (k int PRIMARY KEY, v int NOT NULL, w int)' "$(cat <<'WANT'
+check iso 'CREATE TABLE pg19_qb (k int PRIMARY KEY, v int NOT NULL, w int)' "$(cat <<'WANT'
 
 WANT
 )"
-check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_pa WHERE w IS NOT DISTINCT FROM NULL' "$(cat <<'WANT'
+check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_qa WHERE w IS NOT DISTINCT FROM NULL' "$(cat <<'WANT'
       QUERY PLAN       
 -----------------------
- Seq Scan on pg19_pa
+ Seq Scan on pg19_qa
    Filter: (w IS NULL)
 (2 rows)
 WANT
 )"
-check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_pa WHERE w IS DISTINCT FROM NULL' "$(cat <<'WANT'
+check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_qa WHERE w IS DISTINCT FROM NULL' "$(cat <<'WANT'
         QUERY PLAN         
 ---------------------------
- Seq Scan on pg19_pa
+ Seq Scan on pg19_qa
    Filter: (w IS NOT NULL)
 (2 rows)
 WANT
 )"
-check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_pa WHERE NULL IS DISTINCT FROM w' "$(cat <<'WANT'
+check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_qa WHERE NULL IS DISTINCT FROM w' "$(cat <<'WANT'
         QUERY PLAN         
 ---------------------------
- Seq Scan on pg19_pa
+ Seq Scan on pg19_qa
    Filter: (w IS NOT NULL)
 (2 rows)
 WANT
 )"
-check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_pa WHERE v NOT IN (SELECT v FROM pg19_pb)' "$(cat <<'WANT'
+check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_qa WHERE v NOT IN (SELECT v FROM pg19_qb)' "$(cat <<'WANT'
               QUERY PLAN              
 --------------------------------------
  Hash Anti Join
-   Hash Cond: (pg19_pa.v = pg19_pb.v)
-   ->  Seq Scan on pg19_pa
+   Hash Cond: (pg19_qa.v = pg19_qb.v)
+   ->  Seq Scan on pg19_qa
    ->  Hash
-         ->  Seq Scan on pg19_pb
+         ->  Seq Scan on pg19_qb
 (5 rows)
 WANT
 )"
-check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_pa WHERE v NOT IN (SELECT w FROM pg19_pb WHERE w IS NOT NULL)' "$(cat <<'WANT'
+check iso 'EXPLAIN (COSTS OFF) SELECT * FROM pg19_qa WHERE v NOT IN (SELECT w FROM pg19_qb WHERE w IS NOT NULL)' "$(cat <<'WANT'
               QUERY PLAN               
 ---------------------------------------
  Hash Anti Join
-   Hash Cond: (pg19_pa.v = pg19_pb.w)
-   ->  Seq Scan on pg19_pa
+   Hash Cond: (pg19_qa.v = pg19_qb.w)
+   ->  Seq Scan on pg19_qa
    ->  Hash
-         ->  Seq Scan on pg19_pb
+         ->  Seq Scan on pg19_qb
                Filter: (w IS NOT NULL)
 (6 rows)
 WANT
 )"
-check iso 'SELECT count(*) FROM pg19_pa WHERE v NOT IN (SELECT v FROM pg19_pb)' "$(cat <<'WANT'
+check iso 'SELECT count(*) FROM pg19_qa WHERE v NOT IN (SELECT v FROM pg19_qb)' "$(cat <<'WANT'
  count 
 -------
      0
 (1 row)
 WANT
 )"
-check iso 'DROP TABLE pg19_pa, pg19_pb' "$(cat <<'WANT'
+check iso 'DROP TABLE pg19_qa, pg19_qb' "$(cat <<'WANT'
 
 WANT
 )"
@@ -3552,6 +3552,123 @@ check iso 'SELECT pg_partition_root('\''pg19_cp_hi_a'\'')::text, pg_partition_ro
 WANT
 )"
 check iso 'DROP TABLE pg19_cp, pg19_cpe; DROP ROLE pg19_cpr' ""
+# FOR ALL SEQUENCES, Postgres 19's publication of every sequence, which its subscribers synchronize.
+check iso 'CREATE SEQUENCE pg19_sq1 START 5; CREATE TABLE pg19_sqt (id serial PRIMARY KEY, v text); SELECT nextval('\''pg19_sq1'\'')' "$(cat <<'WANT'
+ nextval 
+---------
+       5
+(1 row)
+WANT
+)"
+check iso 'CREATE PUBLICATION pg19_qa FOR ALL SEQUENCES; CREATE PUBLICATION pg19_qb FOR ALL TABLES, ALL SEQUENCES; CREATE PUBLICATION pg19_qc FOR ALL SEQUENCES, ALL TABLES WITH (publish = '\''insert'\'')' "$(cat <<'WANT'
+NOTICE:  publication parameters are not applicable to sequence synchronization and will be ignored for sequences
+WANT
+)"
+check iso 'CREATE PUBLICATION pg19_qd FOR ALL SEQUENCES, ALL SEQUENCES' "$(cat <<'WANT'
+ERROR:  invalid publication object list
+LINE 1: CREATE PUBLICATION pg19_qd FOR ALL SEQUENCES, ALL SEQUENCES
+                                                      ^
+DETAIL:  ALL SEQUENCES can be specified only once.
+WANT
+)"
+check iso 'CREATE PUBLICATION pg19_qd FOR ALL TABLES, ALL TABLES' "$(cat <<'WANT'
+ERROR:  invalid publication object list
+LINE 1: CREATE PUBLICATION pg19_qd FOR ALL TABLES, ALL TABLES
+                                                   ^
+DETAIL:  ALL TABLES can be specified only once.
+WANT
+)"
+check iso 'CREATE PUBLICATION pg19_qd FOR ALL SEQUENCES, TABLE pg19_sqt' "$(cat <<'WANT'
+ERROR:  syntax error at or near "TABLE"
+LINE 1: CREATE PUBLICATION pg19_qd FOR ALL SEQUENCES, TABLE pg19_sqt
+                                                      ^
+WANT
+)"
+check iso 'CREATE PUBLICATION pg19_qd FOR TABLE pg19_sqt, ALL SEQUENCES' "$(cat <<'WANT'
+ERROR:  syntax error at or near "ALL"
+LINE 1: CREATE PUBLICATION pg19_qd FOR TABLE pg19_sqt, ALL SEQUENCES
+                                                       ^
+WANT
+)"
+check iso 'SELECT pubname, puballtables, puballsequences, pubinsert, pubupdate FROM pg_publication WHERE pubname LIKE '\''pg19_q_'\'' ORDER BY 1' "$(cat <<'WANT'
+ pubname | puballtables | puballsequences | pubinsert | pubupdate 
+---------+--------------+-----------------+-----------+-----------
+ pg19_qa | f            | t               | t         | t
+ pg19_qb | t            | t               | t         | t
+ pg19_qc | t            | t               | t         | f
+(3 rows)
+WANT
+)"
+check iso 'SELECT * FROM pg_publication_sequences WHERE pubname LIKE '\''pg19_q_'\'' ORDER BY 1, 2, 3' "$(cat <<'WANT'
+ pubname | schemaname |  sequencename   
+---------+------------+-----------------
+ pg19_qa | public     | pg19_sq1
+ pg19_qa | public     | pg19_sqt_id_seq
+ pg19_qb | public     | pg19_sq1
+ pg19_qb | public     | pg19_sqt_id_seq
+ pg19_qc | public     | pg19_sq1
+ pg19_qc | public     | pg19_sqt_id_seq
+(6 rows)
+WANT
+)"
+check iso 'SELECT relid::regclass FROM pg_get_publication_sequences('\''pg19_qa'\'') ORDER BY 1::text' "$(cat <<'WANT'
+      relid      
+-----------------
+ pg19_sq1
+ pg19_sqt_id_seq
+(2 rows)
+WANT
+)"
+check iso 'SELECT last_value, is_called, page_lsn IS NOT NULL AS has_lsn FROM pg_get_sequence_data('\''pg19_sq1'\'')' "$(cat <<'WANT'
+ last_value | is_called | has_lsn 
+------------+-----------+---------
+          5 | t         | t
+(1 row)
+WANT
+)"
+check iso 'SELECT * FROM pg_get_sequence_data('\''pg19_sqt'\''::regclass)' "$(cat <<'WANT'
+ last_value | is_called | page_lsn 
+------------+-----------+----------
+            |           | 
+(1 row)
+WANT
+)"
+check iso 'ALTER PUBLICATION pg19_qa ADD TABLE pg19_sqt' "$(cat <<'WANT'
+ERROR:  publication "pg19_qa" is defined as FOR ALL SEQUENCES
+DETAIL:  Tables or sequences cannot be added to or dropped from FOR ALL SEQUENCES publications.
+WANT
+)"
+check iso 'ALTER PUBLICATION pg19_qb ADD TABLES IN SCHEMA public' "$(cat <<'WANT'
+ERROR:  publication "pg19_qb" is defined as FOR ALL TABLES, ALL SEQUENCES
+DETAIL:  Schemas cannot be added to or dropped from FOR ALL TABLES, ALL SEQUENCES publications.
+WANT
+)"
+check iso 'ALTER PUBLICATION pg19_qa SET (publish = '\''insert'\'')' "$(cat <<'WANT'
+NOTICE:  publication parameters are not applicable to sequence synchronization and will be ignored for sequences
+WANT
+)"
+check iso '\dRp pg19_q*' "$(cat <<'WANT'
+                                                 List of publications
+  Name   | Owner | All tables | All sequences | Inserts | Updates | Deletes | Truncates | Generated columns | Via root 
+---------+-------+------------+---------------+---------+---------+---------+-----------+-------------------+----------
+ pg19_qa | app   | f          | t             | t       | f       | f       | f         | none              | f
+ pg19_qb | app   | t          | t             | t       | t       | t       | t         | none              | f
+ pg19_qc | app   | t          | t             | t       | f       | f       | f         | none              | f
+(3 rows)
+WANT
+)"
+check iso 'CREATE ROLE pg19_np; GRANT CREATE ON DATABASE postgres TO pg19_np; SET ROLE pg19_np; CREATE PUBLICATION pg19_qx FOR ALL SEQUENCES' "$(cat <<'WANT'
+ERROR:  must be superuser to create a FOR ALL TABLES or ALL SEQUENCES publication
+WANT
+)"
+check iso 'SELECT s.seqidx, has_sequence_privilege(c.oid, '\''SELECT'\''), ps.last_value, ps.is_called, seq.seqtypid, seq.seqstart, seq.seqincrement, seq.seqmin, seq.seqmax, seq.seqcycle FROM ( VALUES ('\''public'\'', '\''pg19_sq1'\'', 0), ('\''public'\'', '\''pg19_sqt_id_seq'\'', 1) ) AS s (schname, seqname, seqidx) JOIN pg_namespace n ON n.nspname = s.schname JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = s.seqname JOIN pg_sequence seq ON seq.seqrelid = c.oid JOIN LATERAL pg_get_sequence_data(seq.seqrelid) AS ps ON true ORDER BY 1' "$(cat <<'WANT'
+ seqidx | has_sequence_privilege | last_value | is_called | seqtypid | seqstart | seqincrement | seqmin |       seqmax        | seqcycle 
+--------+------------------------+------------+-----------+----------+----------+--------------+--------+---------------------+----------
+      0 | t                      |          5 | t         |       20 |        5 |            1 |      1 | 9223372036854775807 | f
+      1 | t                      |          1 | f         |       23 |        1 |            1 |      1 |          2147483647 | f
+(2 rows)
+WANT
+)"
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

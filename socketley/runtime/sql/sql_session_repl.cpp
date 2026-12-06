@@ -2,6 +2,9 @@
 // or pg_recvlogical sends on replication=database besides SQL.
 #include "sql_session.h"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+
 #include "sql_run.h"
 #include "../../shared/sql/pg_repl.h"
 
@@ -178,6 +181,14 @@ void sql_session::repl_start(const pg::repl_command& c, pg::result_sink& sink)
     o.slot = c.slot;
     o.from = c.lsn;
     o.pid = m_who.id;
+    o.user = m_who.user;
+    o.application = m_who.application;
+    if (!m_who.local)
+    {
+        o.client = m_who.client;
+        o.port = ntohs(m_who.peer.ss_family == AF_INET ? reinterpret_cast<const sockaddr_in&>(m_who.peer).sin_port
+                                                       : reinterpret_cast<const sockaddr_in6&>(m_who.peer).sin6_port);
+    }
     for (const auto& [k, v] : c.options)
     {
         if (k == "proto_version")

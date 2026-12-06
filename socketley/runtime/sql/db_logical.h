@@ -34,6 +34,15 @@ struct replication_slot
     uint64_t restart{0};     // restart_lsn: the log from here on stays for it
     uint32_t active_pid{0};  // the connection streaming it, 0 for none
     uint32_t owner_pid{0};   // a temporary slot's connection, which drops it at its end
+    // pg_stat_replication_slots' counts since the start or a reset: transactions decoded for the slot's streams, and
+    // those past the memory bound, sent from their file (spill) or in blocks before their commit (stream).
+    struct counts
+    {
+        uint64_t spill_txns{0}, spill_count{0}, spill_bytes{0};
+        uint64_t stream_txns{0}, stream_count{0}, stream_bytes{0};
+        uint64_t total_txns{0}, total_bytes{0};
+        int64_t reset_us{0};   // pg_stat_reset_replication_slot's time, 0 for never
+    } stats;
 };
 
 // A table's shape as a Relation message names it and as its stored rows decode, kept while a change of it is unsent.
@@ -97,6 +106,11 @@ public:
     // The oldest place a durable slot of the directory's needs the log from, UINT64_MAX for none.
     static uint64_t restart_of(const std::string& dir);
     const std::map<std::string, replication_slot>& slots() const { return m_slots; }
+    // pg_stat_reset_replication_slot: the slot's counts, or every slot's for none, set to 0 at `now` (Postgres' epoch,
+    // µs); false where no slot has that name.
+    bool reset_stats(const std::optional<std::string>& name, int64_t now);
+    // The streams running, for pg_stat_replication.
+    const std::set<walsender*>& senders() const { return m_senders; }
     replication_slot* slot(std::string_view name);
     // Whether the log no longer holds what the slot needs (Postgres' wal_status "lost").
     bool lost(const replication_slot& s) const;
@@ -227,6 +241,9 @@ public:
         bool messages{false};
         bool streaming{false};   // streaming on or parallel: a spilled transaction goes in blocks before its commit
         uint32_t pid{0};
+        // Who streams, for pg_stat_replication.
+        std::string user, application, client;
+        int32_t port{-1};
     };
     walsender(db_engine& e, options o, std::function<void(std::string_view)> send, std::function<bool()> room,
               std::function<void(db_error)> ended);
@@ -241,6 +258,17 @@ public:
     // The runtime's tick: a keepalive asking for an answer once the stream was quiet ten seconds.
     void tick(int64_t now_us);
     void stop();
+
+    // pg_stat_replication's row of this stream: what was sent, what the subscriber says it wrote, flushed and applied,
+    // and when its last status was sent (Postgres' epoch, µs).
+    struct state
+    {
+        uint64_t sent{0}, write{0}, flush{0}, apply{0};
+        int64_t reply_us{0}, start_us{0};
+    };
+    const options& opts() const { return m_o; }
+    const state& progress() const { return m_state; }
+    bool caught_up() const;
 
     // A spilled transaction goes in pieces this large, and in blocks of this many bytes when streamed.
     static constexpr size_t spill_read_bytes = 4u << 20;
@@ -270,6 +298,9 @@ private:
 
     db_engine& m_e;
     options m_o;
+    state m_state;
+    replication_slot* m_slot{nullptr};   // the slot streamed, which cannot be dropped while it is active
+    uint64_t m_txn_bytes{0};             // what the transaction being sent has sent so far
     std::function<void(std::string_view)> m_send;
     std::function<bool()> m_room;
     std::function<void(db_error)> m_ended;

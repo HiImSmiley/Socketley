@@ -1397,7 +1397,7 @@ void catalog::put_publication(const publication_desc& d, std::vector<catalog_cha
     w.s(d.name);
     w.s(d.owner);
     w.u((d.all_tables ? 1u : 0u) | (d.insert ? 2u : 0u) | (d.update ? 4u : 0u) | (d.remove ? 8u : 0u) |
-        (d.truncate ? 16u : 0u) | (d.via_root ? 32u : 0u));
+        (d.truncate ? 16u : 0u) | (d.via_root ? 32u : 0u) | (d.all_sequences ? 64u : 0u));
     w.u(static_cast<uint8_t>(d.generated));
     w.u(d.tables.size());
     for (const auto& t : d.tables)
@@ -1691,6 +1691,7 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
         d.remove = f & 8;
         d.truncate = f & 16;
         d.via_root = f & 32;
+        d.all_sequences = f & 64;
         d.generated = static_cast<char>(r.u());
         d.tables.resize(r.count());
         for (auto& t : d.tables)
@@ -2218,8 +2219,19 @@ const std::vector<system_table>& system_tables()
           {"creation_time", types::timestamptz}}},
         {12015, pc, "pg_publication_tables",
          {{"pubname", N}, {"schemaname", N}, {"tablename", N}, {"attnames", types::name_array}, {"rowfilter", T}}},
-        // Postgres 19's, which its subscriber reads: empty, as no publication here publishes sequences.
-        {12016, pc, "pg_publication_sequences", {{"pubname", N}, {"schemaname", N}, {"sequencename", N}}},
+        // backend_xmin is xid in Postgres; text here, always NULL.
+        {12252, pc, "pg_stat_replication",
+         {{"pid", I4}, {"usesysid", O}, {"usename", N}, {"application_name", T}, {"client_addr", types::inet},
+          {"client_hostname", T}, {"client_port", I4}, {"backend_start", types::timestamptz}, {"backend_xmin", T},
+          {"state", T}, {"sent_lsn", types::pg_lsn}, {"write_lsn", types::pg_lsn}, {"flush_lsn", types::pg_lsn},
+          {"replay_lsn", types::pg_lsn}, {"write_lag", types::interval}, {"flush_lag", types::interval},
+          {"replay_lag", types::interval}, {"sync_priority", I4}, {"sync_state", T}, {"reply_time", types::timestamptz}}},
+        {12295, pc, "pg_stat_replication_slots",
+         {{"slot_name", T}, {"spill_txns", I8}, {"spill_count", I8}, {"spill_bytes", I8}, {"stream_txns", I8},
+          {"stream_count", I8}, {"stream_bytes", I8}, {"mem_exceeded_count", I8}, {"total_txns", I8}, {"total_bytes", I8},
+          {"slotsync_skip_count", I8}, {"slotsync_last_skip", types::timestamptz}, {"stats_reset", types::timestamptz}}},
+        // Postgres 19's, which its subscriber reads: the sequences of the FOR ALL SEQUENCES publications.
+        {12073, pc, "pg_publication_sequences", {{"pubname", N}, {"schemaname", N}, {"sequencename", N}}},
         {12014, pc, "pg_replication_slots",
          {{"slot_name", N}, {"plugin", N}, {"slot_type", T}, {"datoid", O}, {"database", N}, {"temporary", B},
           {"active", B}, {"active_pid", I4}, {"xmin", T}, {"catalog_xmin", T},

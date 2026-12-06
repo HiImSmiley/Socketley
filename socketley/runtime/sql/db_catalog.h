@@ -491,7 +491,7 @@ struct publication_desc
 {
     oid id{0};
     std::string name, owner;
-    bool all_tables{false};
+    bool all_tables{false}, all_sequences{false};
     bool insert{true}, update{true}, remove{true}, truncate{true};
     bool via_root{false};
     char generated{'n'};                    // publish_generated_columns: 'n' none, 's' stored

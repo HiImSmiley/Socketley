@@ -1416,8 +1416,10 @@ public:
                 return q + " OWNER TO " + role(s.owner);
             if (s.a == act::add || s.a == act::set || s.a == act::drop)
                 q += s.a == act::add ? " ADD" : s.a == act::set ? " SET" : " DROP";
-            else if (s.all_tables)
-                q += " FOR ALL TABLES";
+            else if (s.all_tables || s.all_sequences)
+                q += s.all_tables && s.all_sequences ? " FOR ALL TABLES, ALL SEQUENCES"
+                     : s.all_tables                  ? " FOR ALL TABLES"
+                                                     : " FOR ALL SEQUENCES";
             else if (!s.objects.empty())
                 q += " FOR";
             for (size_t i = 0; i < s.objects.size(); ++i)

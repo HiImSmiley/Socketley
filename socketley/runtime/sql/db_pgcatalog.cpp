@@ -1132,9 +1132,39 @@ std::optional<oid> reg_lookup(const catalog_view& cat, const system_context& cx,
 
 }   // namespace
 
-bool catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
-                  std::vector<system_row>& out, db_error&)
+namespace
 {
+
+// The sequences a publication publishes: every one for FOR ALL SEQUENCES, none otherwise.
+std::vector<const relation_desc*> sequences_of(const catalog_view& cat, const publication_desc& p)
+{
+    std::vector<const relation_desc*> out;
+    if (p.all_sequences)
+        for (const auto& r : cat.relations())
+            if (r->k == relation_desc::kind::sequence && !r->temporary && r->schema != pg_catalog_namespace &&
+                r->schema != information_schema_namespace)
+                out.push_back(r.get());
+    return out;
+}
+
+}   // namespace
+
+bool catalog_rows(std::string_view name, std::span<const std::optional<std::string>> args, const catalog_view& cat,
+                  std::vector<system_row>& out, db_error& err)
+{
+    if (name == "pg_get_publication_sequences")
+    {
+        const publication_desc* p = args.empty() || !args[0] ? nullptr : cat.publication(*args[0]);
+        if (!p)
+        {
+            if (!args.empty() && args[0])
+                err = db_error{"42704", "publication \"" + *args[0] + "\" does not exist"};
+            return p || args.empty() || !args[0];
+        }
+        for (const relation_desc* r : sequences_of(cat, *p))
+            out.push_back({std::to_string(r->id)});
+        return true;
+    }
     const relation_desc* r = args.empty() || !args[0] ? nullptr
                                                       : cat.relation(static_cast<oid>(std::strtoull(args[0]->c_str(), nullptr, 10)));
     // Postgres answers nothing for a relation that takes no part in partitioning.
@@ -1906,6 +1936,46 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 out.push_back({t(p.name), t(sc ? sc->name : std::string()), t(pt.rel->name), t(names + "}"), filter});
             }
     }
+    else if (name == "pg_publication_sequences")
+    {
+        for (const publication_desc& p : cat.publications())
+            for (const relation_desc* r : sequences_of(cat, p))
+            {
+                const schema_desc* sc = cat.schema(r->schema);
+                out.push_back({t(p.name), t(sc ? sc->name : std::string()), t(r->name)});
+            }
+    }
+    else if (name == "pg_stat_replication_slots")
+    {
+        if (cx.slot_stats)
+            for (system_row& r : cx.slot_stats())
+                out.push_back(std::move(r));
+    }
+    else if (name == "pg_stat_replication")
+    {
+        const auto when = [](int64_t us) {
+            if (!us)
+                return null;
+            datum d{};
+            d.i64 = us;
+            std::string s;
+            to_text({types::timestamptz, -1}, d, s, nullptr);
+            return t(std::move(s));
+        };
+        const auto lsn = [](uint64_t at) { return t(pg::pg_lsn_text(at)); };
+        const catalog_view& rc = role_catalog(cat, cx.global.get());
+        for (const sender_activity& w : cx.senders ? cx.senders() : std::vector<sender_activity>{})
+        {
+            // Another role's stream shows who, not where or how far, as Postgres shows it without pg_read_all_stats.
+            const bool see = cx.superuser || w.user == cx.user;
+            out.push_back({n(w.pid), n(role_oid(rc, w.user)), t(w.user), t(w.application_name),
+                           see && !w.client_addr.empty() ? t(w.client_addr) : null, null,
+                           see ? n(w.client_port) : null, see ? when(w.backend_start) : null, null,
+                           see ? t(w.catchup ? "catchup" : "streaming") : null, see ? lsn(w.sent) : null,
+                           see ? lsn(w.write) : null, see ? lsn(w.flush) : null, see ? lsn(w.apply) : null, null, null,
+                           null, see ? n(0) : null, see ? t("async") : null, see ? when(w.reply_time) : null});
+        }
+    }
     else if (name == "pg_replication_slots")
     {
         if (cx.slots)
@@ -2052,7 +2122,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     {
         for (const publication_desc& x : cat.publications())
             out.push_back({n(x.id), t(x.name), n(role_oid(role_catalog(cat, cx.global.get()), x.owner)), b(x.all_tables),
-                           b(false), b(x.insert), b(x.update), b(x.remove), b(x.truncate), b(x.via_root), ch(x.generated)});
+                           b(x.all_sequences), b(x.insert), b(x.update), b(x.remove), b(x.truncate), b(x.via_root), ch(x.generated)});
     }
     else if (name == "pg_publication_rel")
     {

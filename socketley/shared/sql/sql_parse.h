@@ -991,7 +991,7 @@ struct publication_statement final : statement
 {
     enum class act : uint8_t { create, add, set, drop, options, owner, rename } a{act::create};
     std::string name, new_name;
-    bool all_tables{false};
+    bool all_tables{false}, all_sequences{false};
     std::vector<publication_object> objects;
     std::vector<option> options;
     role_spec owner;

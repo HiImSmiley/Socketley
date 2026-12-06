@@ -36,6 +36,17 @@ struct backend_activity
     int64_t backend_start{0}, xact_start{0}, query_start{0}, state_change{0};
 };
 
+// A walsender streaming a slot, as pg_stat_replication shows it.
+struct sender_activity
+{
+    uint32_t pid{0};
+    std::string user, application_name, client_addr;
+    int32_t client_port{-1};
+    int64_t backend_start{0}, reply_time{0};   // Postgres' epoch, µs; 0 for none
+    bool catchup{false};
+    uint64_t sent{0}, write{0}, flush{0}, apply{0};
+};
+
 struct system_context
 {
     std::string user, database;
@@ -63,6 +74,9 @@ struct system_context
     std::optional<uint64_t> replayed;
     // pg_replication_slots: the database's slots, each a row of the view's columns as text (db_logical.h).
     std::function<std::vector<std::vector<std::optional<std::string>>>()> slots;
+    // pg_stat_replication_slots' rows, and the database's walsenders for pg_stat_replication.
+    std::function<std::vector<std::vector<std::optional<std::string>>>()> slot_stats;
+    std::function<std::vector<sender_activity>()> senders;
     // A stored expression of `rel` as ruleutils prints it (index expressions, predicates, a domain's CHECK over its
     // VALUE), none where it cannot.
     std::function<std::optional<std::string>(const std::shared_ptr<const relation_desc>& rel, const std::string& sql,

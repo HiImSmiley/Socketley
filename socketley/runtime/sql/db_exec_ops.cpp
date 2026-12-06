@@ -6626,10 +6626,19 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 }
                 break;
             }
-            datum l{}, c{};
+            datum l{}, c{}, at{};
             l.i64 = last.value_or(0);
             c.b = called;
-            emit({{l, !last}, {c, !last}});
+            // The log's end for the page's LSN: no change to the sequence is newer, which is what a subscriber keeps.
+            std::optional<std::string> lsn;
+            if (last && !((e.cx.host->catalog_call("pg_current_wal_lsn", {}, lsn, err) ||
+                           e.cx.host->catalog_call("pg_last_wal_replay_lsn", {}, lsn, err)) &&
+                          lsn && from_text({types::pg_lsn, -1}, *lsn, out.values, at, err)))
+            {
+                e.fail(err);
+                SQL_FAIL();
+            }
+            emit({{l, !last}, {c, !last}, {at, !last}});
         }
         else if (f == "unnest" || f == "generate_subscripts" || f == "_pg_expandarray")
         {
@@ -6955,13 +6964,30 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         }
         else if (f == "pg_get_publication_sequences")
         {
-            // No publication publishes sequences: a name that is none is refused, as Postgres refuses it.
+            std::vector<std::optional<std::string>> in(1);
+            if (!nulls[0])
+                in[0] = std::string(args[0].s.view());
             std::vector<std::vector<std::optional<std::string>>> rows;
             db_error err;
-            if (!e.cx.host || !e.cx.host->publication_tables({std::string(args[0].s.view())}, rows, err))
+            if (!e.cx.host || !e.cx.host->catalog_rows(f, in, rows, err))
             {
-                e.fail(err.sqlstate.empty() ? db_error{"0A000", "pg_get_publication_sequences needs a session"} : err);
+                e.fail(err.sqlstate.empty() ? db_error{"0A000", "pg_get_publication_sequences() needs a session"} : err);
                 SQL_FAIL();
+            }
+            for (const auto& r : rows)
+            {
+                datum d{};
+                if (!from_text({types::oid, -1}, *r[0], out.values, d, err))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+                emit({{d, false}});
+                if (out.rows == batch_rows)
+                {
+                    co_yield &out;
+                    shape(out, n.out);
+                }
             }
         }
         else if (f == "pg_listening_channels")

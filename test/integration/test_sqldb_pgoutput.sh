@@ -15,6 +15,8 @@
 #   * a reconnect that starts anywhere but after what the subscriber confirmed
 #   * a crash of the runtime losing the changes the subscriber had not confirmed yet (the slot's ring), or sending
 #     ones it had confirmed again (a duplicate key on the subscriber stops its apply worker)
+#   * a FOR ALL SEQUENCES publication whose sequences a Postgres 19 subscriber cannot copy, at its start or on refresh
+#   * pg_stat_replication without the stream or its positions, pg_stat_replication_slots' counts wrong or not reset
 #   * pg_replication_slots not showing the slot, or keeping it after DROP SUBSCRIPTION
 #   * LSNs in another unit than the log's bytes: pg_wal_lsn_diff(pg_current_wal_lsn(), confirmed_flush_lsn) not the
 #     bytes written since the subscriber confirmed, or not 0 once it caught up
@@ -189,6 +191,18 @@ for _ in $(seq 1 60); do
     [ "$lag" = 0 ] && break; sleep 0.5
 done
 [ "$lag" = 0 ] && ok "once the subscriber confirmed the last commit, the lag is 0" || bad "the lag after catching up is 0" "$lag"
+# The stream as monitoring sees it: pg_stat_replication's walsender row, pg_stat_replication_slots' counts, and
+# pg_stat_reset_replication_slot.
+out=$(on_skl "SELECT application_name, usename, state, sent_lsn = flush_lsn, flush_lsn = (SELECT confirmed_flush_lsn FROM pg_replication_slots WHERE slot_name = 's'), sync_state, reply_time IS NOT NULL FROM pg_stat_replication")
+[ "$out" = "s|postgres|streaming|t|t|async|t" ] && ok "pg_stat_replication shows the subscriber's stream caught up" ||
+    bad "pg_stat_replication shows the stream" "$out"
+out=$(on_skl "SELECT total_txns > 5000, total_bytes > 100000000, stats_reset IS NULL FROM pg_stat_replication_slots WHERE slot_name = 's'")
+[ "$out" = "t|t|t" ] && ok "pg_stat_replication_slots counts the transactions and bytes sent" ||
+    bad "pg_stat_replication_slots counts what was sent" "$out: $(on_skl "SELECT * FROM pg_stat_replication_slots")"
+out=$(on_skl "SELECT pg_stat_reset_replication_slot('s'); SELECT total_txns, total_bytes, stats_reset IS NOT NULL FROM pg_stat_replication_slots WHERE slot_name = 's'")
+[ "$(tail -1 <<<"$out")" = "0|0|t" ] && ok "pg_stat_reset_replication_slot sets them to 0" || bad "the reset sets the counts to 0" "$out"
+out=$(on_skl "SELECT pg_stat_reset_replication_slot('nosuch')")
+grep -q 'replication slot "nosuch" does not exist' <<<"$out" && ok "a reset of a slot that is none is refused" || bad "a reset of no slot" "$out"
 
 # The confirmed position reaches the slots file within a few seconds, written off the loop, and a worker killed after
 # it starts from there: the subscriber, disabled meanwhile, would otherwise get from the slot what it already holds.
@@ -233,11 +247,28 @@ until=$(( SECONDS + 240 ))
 while [ "$SECONDS" -lt "$until" ] && [ "$(on_skl "$BQ")" != "$(on_pgd sub2 "$BQ")" ]; do sleep 1; done
 [ "$(on_skl "$BQ")" = "$(on_pgd sub2 "$BQ")" ] && ok "and one without streaming whole after its commit" ||
     bad "a transaction of 110 MB reaches a subscriber without streaming" "runtime $(on_skl "$BQ"), Postgres $(on_pgd sub2 "$BQ"); $(grep -E 'ERROR|FATAL' "$T/pg.log" | tail -2 | tr '\n' ' ')"
+out=$(on_skl "SELECT slot_name, spill_txns, spill_count > 1, spill_bytes > 100000000, stream_txns, stream_count > 1, stream_bytes > 100000000, mem_exceeded_count FROM pg_stat_replication_slots WHERE slot_name IN ('sb_on', 'sb_off') ORDER BY 1")
+[ "$out" = "$(printf 'sb_off|1|t|t|0|f|f|1\nsb_on|0|f|f|1|t|t|1')" ] &&
+    ok "the slots count the transaction past the bound: spilled to one subscriber, streamed to the other" ||
+    bad "the slots count the transaction past the bound" "$out"
 for _ in $(seq 1 60); do [ "$(find "$T/db" -name '*.spill' | wc -l)" = 0 ] && break; sleep 0.5; done
 [ "$(find "$T/db" -name '*.spill' | wc -l)" = 0 ] && ok "the file goes once every slot confirmed the commit" ||
     bad "the file goes once every slot confirmed the commit" "$(find "$T/db" -name '*.spill'); $(on_skl "SELECT slot_name, confirmed_flush_lsn FROM pg_replication_slots")"
 on_pgd sub2 "DROP SUBSCRIPTION sb_off" >/dev/null
 on_pg "DROP SUBSCRIPTION sb_on" >/dev/null
+
+# FOR ALL SEQUENCES: a Postgres 19 subscriber copies the sequences' values at CREATE SUBSCRIPTION, and again at
+# ALTER SUBSCRIPTION ... REFRESH SEQUENCES, through its sequencesync worker's query on the runtime.
+on_skl "CREATE SEQUENCE sq1 START 100; CREATE SEQUENCE sq2 AS int INCREMENT 5; SELECT nextval('sq1'), nextval('sq1'), nextval('sq2'); CREATE PUBLICATION pseq FOR ALL SEQUENCES" >/dev/null
+on_pg "CREATE SEQUENCE sq1 START 100; CREATE SEQUENCE sq2 AS int INCREMENT 5" >/dev/null
+out=$(on_pg "CREATE SUBSCRIPTION ssq CONNECTION '$CONN' PUBLICATION pseq")
+grep -q ERROR <<<"$out" && bad "a subscription to FOR ALL SEQUENCES" "$out" || ok "a subscription to FOR ALL SEQUENCES"
+SQ="SELECT last_value, is_called FROM sq1 UNION ALL SELECT last_value, is_called FROM sq2"
+agree "the subscriber's sequences take the runtime's values" "$SQ" "" 60
+on_skl "SELECT nextval('sq1') FROM generate_series(1, 40); SELECT nextval('sq2')" >/dev/null
+on_pg "ALTER SUBSCRIPTION ssq REFRESH SEQUENCES" >/dev/null
+agree "and again after REFRESH SEQUENCES" "$SQ" "" 60
+on_pg "DROP SUBSCRIPTION ssq" >/dev/null
 
 on_pg "DROP SUBSCRIPTION s" >/dev/null
 out=$(on_skl "SELECT count(*) FROM pg_replication_slots")

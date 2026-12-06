@@ -246,6 +246,17 @@ void logical_log::save_async()
     }
 }
 
+bool logical_log::reset_stats(const std::optional<std::string>& name, int64_t now)
+{
+    for (auto& [n, s] : m_slots)
+        if (!name || n == *name)
+        {
+            s.stats = {};
+            s.stats.reset_us = now;
+        }
+    return !name || m_slots.contains(*name);
+}
+
 void logical_log::create(replication_slot s, std::function<void(db_error, uint64_t)> done)
 {
     if (m_dir.empty())
@@ -963,7 +974,10 @@ void walsender::start()
     logical_log& log = m_e.logical();
     replication_slot* s = log.slot(m_o.slot);
     s->active_pid = m_o.pid;
+    m_slot = s;
     m_sent = std::max(m_o.from, s->confirmed);
+    m_state.start_us = now_us() - pg::pg_epoch_offset_us;
+    m_state.sent = m_state.write = m_state.flush = m_state.apply = s->confirmed;
     log.m_senders.insert(this);
     m_last_us = now_us();
     std::weak_ptr<bool> alive = m_alive;
@@ -1105,7 +1119,14 @@ void walsender::xlog(uint64_t lsn)
     socketley::bytes::append_be64(m_msg, static_cast<uint64_t>(now_us() - pg::pg_epoch_offset_us));
     m_msg += m_buf;
     m_send(m_msg);
+    m_txn_bytes += m_buf.size();
+    m_state.sent = std::max(m_state.sent, lsn);
     m_buf.clear();
+}
+
+bool walsender::caught_up() const
+{
+    return m_sent >= m_e.logical().head();
 }
 
 bool walsender::read_cold()
@@ -1173,6 +1194,11 @@ bool walsender::read_spill(const logical_change& c)
         const ssize_t n = ::pread(fd, data.data(), data.size(), static_cast<off_t>(m_spill_at));
         if (n != static_cast<ssize_t>(data.size()))
             break;
+        if (m_slot && !m_streamed)
+        {
+            ++m_slot->stats.spill_count;
+            m_slot->stats.spill_bytes += data.size();
+        }
         size_t at = 0, last = 0;
         uint64_t got = 0;
         while (m_spill_done + got < sp.count && txn::get_captured(data, at, cap))
@@ -1411,6 +1437,7 @@ void walsender::pump()
         if (m_txn != lsn)
         {
             m_txn = lsn;
+            m_txn_bytes = 0;
             m_entry = 0;
             m_begun = m_in_block = false;
             m_blocks = 0;
@@ -1462,6 +1489,18 @@ void walsender::pump()
         if (paused || m_stopped || m_entry < end - at)
             break;
         // `lsn` stands for both the commit record's start and its end: one position per commit.
+        if (m_slot)
+        {
+            replication_slot::counts& st = m_slot->stats;
+            const bool big = q[at].op == 'x';
+            ++st.total_txns;
+            st.total_bytes += m_txn_bytes;
+            st.spill_txns += big && !(m_streamed && m_blocks);
+            st.stream_txns += m_streamed && m_blocks;
+            st.stream_count += m_streamed ? m_blocks : 0;
+            st.stream_bytes += m_streamed && m_blocks ? m_txn_bytes : 0;
+        }
+        m_txn_bytes = 0;
         if (m_streamed && m_blocks)
         {
             if (m_in_block)
@@ -1496,6 +1535,14 @@ void walsender::feedback(std::string_view body)
         uint64_t written = 0, flushed = 0;
         if (!socketley::bytes::load_be64(body, 1, written) || !socketley::bytes::load_be64(body, 9, flushed))
             return;
+        uint64_t applied = 0, sent_at = 0;
+        if (socketley::bytes::load_be64(body, 17, applied) && socketley::bytes::load_be64(body, 25, sent_at))
+        {
+            m_state.apply = applied;
+            m_state.reply_us = static_cast<int64_t>(sent_at);
+        }
+        m_state.write = written;
+        m_state.flush = flushed;
         m_e.logical().confirm(m_o.slot, flushed);
         if (body.size() >= 34 && body[33])
             keepalive(false);

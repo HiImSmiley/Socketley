@@ -5097,8 +5097,24 @@ private:
             s->name = col_id();
             if (accept("for"))
             {
-                if (accept2("all", "tables"))
-                    s->all_tables = true;
+                if (kw("all"))
+                {
+                    // ALL TABLES and ALL SEQUENCES, each at most once, in either order: Postgres 19's list.
+                    do
+                    {
+                        const loc_t at = here();
+                        expect("all");
+                        const bool tables = accept("tables");
+                        if (!tables)
+                            expect("sequences");
+                        bool& seen = tables ? s->all_tables : s->all_sequences;
+                        if (seen)
+                            throw failure{at, "invalid publication object list", "42601", {},
+                                          std::string(tables ? "ALL TABLES" : "ALL SEQUENCES") +
+                                              " can be specified only once."};
+                        seen = true;
+                    } while (accept(tk::comma));
+                }
                 else
                     publication_objects(*s, true);
             }

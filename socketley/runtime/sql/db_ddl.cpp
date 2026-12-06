@@ -3029,12 +3029,13 @@ bool ddl::publication(const ast::publication_statement& s)
     {
         if (m_cur->publication(s.name))
             return fail("42710", "publication \"" + s.name + "\" already exists");
-        if (s.all_tables && !who().superuser)
-            return fail("42501", "must be superuser to create FOR ALL TABLES publication");
+        if ((s.all_tables || s.all_sequences) && !who().superuser)
+            return fail("42501", "must be superuser to create a FOR ALL TABLES or ALL SEQUENCES publication");
         d.id = m_env.new_oid();
         d.name = s.name;
         d.owner = m_cx.user;
         d.all_tables = s.all_tables;
+        d.all_sequences = s.all_sequences;
     }
     else
     {
@@ -3060,9 +3061,17 @@ bool ddl::publication(const ast::publication_statement& s)
             return fail("42501", "must be able to SET ROLE \"" + to + "\"");
         d.owner = to;
     }
-    else if ((s.a == A::add || s.a == A::set || s.a == A::drop) && d.all_tables)
-        return fail("55000", "publication \"" + d.name + "\" is defined as FOR ALL TABLES\nDETAIL:  Tables or "
-                             "sequences cannot be added to or dropped from FOR ALL TABLES publications.");
+    else if ((s.a == A::add || s.a == A::set || s.a == A::drop) && (d.all_tables || d.all_sequences))
+    {
+        const std::string kind = d.all_tables && d.all_sequences ? "FOR ALL TABLES, ALL SEQUENCES"
+                                 : d.all_tables                  ? "FOR ALL TABLES"
+                                                                 : "FOR ALL SEQUENCES";
+        // Postgres 19 names schemas where the first object is one, else tables or sequences.
+        const bool schemas = !s.objects.empty() && s.objects.front().schema;
+        return fail("55000", "publication \"" + d.name + "\" is defined as " + kind + "\nDETAIL:  " +
+                                 (schemas ? "Schemas" : "Tables or sequences") + " cannot be added to or dropped from " +
+                                 kind + " publications.");
+    }
     if (s.a == A::set)
     {
         // SET replaces the publication's objects of each kind it names.
@@ -3143,6 +3152,9 @@ bool ddl::publication(const ast::publication_statement& s)
             else
                 return fail("42601", "unrecognized publication parameter: \"" + o.name + "\"");
         }
+        if (d.all_sequences && !s.options.empty())
+            notice("publication parameters are not applicable to sequence synchronization and will be ignored for "
+                   "sequences");
     }
     std::vector<catalog_change> ch;
     catalog::put_publication(d, ch);

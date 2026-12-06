@@ -1374,13 +1374,11 @@ session_host::answer db_session::sequence_data(uint32_t seq, std::optional<int64
 {
     auto cat = catalog_for_statement();
     const relation_desc* r = cat->relation(seq);
-    if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
-    {
-        err = db_error{"42809", r ? "\"" + r->name + "\" is not a sequence" : "the sequence does not exist"};
-        return answer::error;
-    }
     last.reset();
     called = false;
+    // A relation that is no sequence, or none, is a row of NULLs, as Postgres 19 answers it.
+    if (!r || r->k != relation_desc::kind::sequence || !r->sequence)
+        return answer::ok;
     // Without SELECT or USAGE the row is NULLs, as Postgres answers it.
     if (db_error denied; !sequence_right(*cat, *r, acl::usage | acl::select, denied))
         return answer::ok;
@@ -1621,6 +1619,22 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
         (name == "pg_get_constraintdef" && !args.empty() && args[0]))
         if (rule_call(name, args, cat, out, err))
             return !err;
+    if (name == "pg_stat_reset_replication_slot")
+    {
+        // Postgres grants it to superusers alone.
+        if (!who(*cat).superuser)
+        {
+            err = db_error{"42501", "permission denied for function pg_stat_reset_replication_slot"};
+            return false;
+        }
+        const std::optional<std::string> slot = args.empty() ? std::nullopt : args[0];
+        if (!m_engine.logical().reset_stats(slot, pg_now_us()))
+        {
+            err = db_error{"42704", "replication slot \"" + *slot + "\" does not exist"};
+            return false;
+        }
+        return true;
+    }
     // A mirror replays the owner's log, as a standby does.
     if (name == "pg_is_in_recovery")
     {
@@ -2393,6 +2407,37 @@ system_context db_session::system() const
                            t(pg::format_lsn(s.restart)), t(pg::format_lsn(s.confirmed)), t(lost ? "lost" : "reserved"),
                            std::nullopt, b(s.two_phase), std::nullopt, std::nullopt, b(false),
                            lost ? t("wal_removed") : std::nullopt, b(s.failover), b(false), std::nullopt});
+        }
+        return out;
+    };
+    cx.slot_stats = [this] {
+        std::vector<system_row> out;
+        const auto u = [](uint64_t v) { return std::optional<std::string>(std::to_string(v)); };
+        for (const auto& [n, s] : m_engine.logical().slots())
+        {
+            const replication_slot::counts& c = s.stats;
+            std::optional<std::string> reset;
+            if (c.reset_us)
+            {
+                datum d{};
+                d.i64 = c.reset_us;
+                to_text({types::timestamptz, -1}, d, reset.emplace(), nullptr);
+            }
+            // A transaction past the memory bound is the bound exceeded once: spilled or streamed.
+            out.push_back({n, u(c.spill_txns), u(c.spill_count), u(c.spill_bytes), u(c.stream_txns), u(c.stream_count),
+                           u(c.stream_bytes), u(c.spill_txns + c.stream_txns), u(c.total_txns), u(c.total_bytes), u(0),
+                           std::nullopt, std::move(reset)});
+        }
+        return out;
+    };
+    cx.senders = [this] {
+        std::vector<sender_activity> out;
+        for (const walsender* w : m_engine.logical().senders())
+        {
+            const walsender::options& o = w->opts();
+            const walsender::state& st = w->progress();
+            out.push_back({o.pid, o.user, o.application, o.client, o.port, st.start_us, st.reply_us, !w->caught_up(),
+                           st.sent, st.write, st.flush, st.apply});
         }
         return out;
     };

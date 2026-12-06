@@ -90,6 +90,7 @@ CATALOG_FN(f_terminate_backend, "pg_terminate_backend", bool_)
 CATALOG_FN(f_table_visible, "pg_table_is_visible", bool_)
 CATALOG_FN(f_is_in_recovery, "pg_is_in_recovery", bool_)
 CATALOG_FN(f_current_wal_lsn, "pg_current_wal_lsn", pg_lsn)
+CATALOG_FN(f_stat_reset_replication_slot, "pg_stat_reset_replication_slot", void_)
 CATALOG_FN(f_current_wal_insert_lsn, "pg_current_wal_insert_lsn", pg_lsn)
 CATALOG_FN(f_current_wal_flush_lsn, "pg_current_wal_flush_lsn", pg_lsn)
 CATALOG_FN(f_last_wal_receive_lsn, "pg_last_wal_receive_lsn", pg_lsn)
@@ -276,6 +277,8 @@ void register_catalog(registry& g)
     add_fn(g, "pg_backend_pid", {}, int4, f_backend_pid, true, S);
     add_fn(g, "pg_is_in_recovery", {}, bool_, f_is_in_recovery, true, volatility::volatile_);
     add_fn(g, "pg_current_wal_lsn", {}, pg_lsn, f_current_wal_lsn, true, volatility::volatile_);
+    // NULL resets every slot's counts.
+    add_fn(g, "pg_stat_reset_replication_slot", {text}, void_, f_stat_reset_replication_slot, false, volatility::volatile_);
     add_fn(g, "pg_current_wal_insert_lsn", {}, pg_lsn, f_current_wal_insert_lsn, true, volatility::volatile_);
     add_fn(g, "pg_current_wal_flush_lsn", {}, pg_lsn, f_current_wal_flush_lsn, true, volatility::volatile_);
     add_fn(g, "pg_last_wal_receive_lsn", {}, pg_lsn, f_last_wal_receive_lsn, true, volatility::volatile_);
@@ -312,7 +315,7 @@ void register_catalog(registry& g)
     }
     add_srf(g, "pg_get_sequence_data", {regclass}, record);
     const_cast<func_info&>(*g.by_name["pg_get_sequence_data"].back()).out_columns = {
-        {"last_value", int8}, {"is_called", bool_}};
+        {"last_value", int8}, {"is_called", bool_}, {"page_lsn", types::pg_lsn}};
     add_fn(g, "pg_stat_force_next_flush", {}, void_, f_stat_nothing, false, volatility::volatile_);
     add_fn(g, "pg_stat_clear_snapshot", {}, void_, f_stat_nothing, false, volatility::volatile_);
     add_fn(g, "pg_stat_reset", {}, void_, f_stat_reset, false, volatility::volatile_);
