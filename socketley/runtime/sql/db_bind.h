@@ -470,7 +470,9 @@ struct bind_context
 // ones too, as Postgres 14 on takes them), each cast to its parameter's type.
 struct routine_pick
 {
+    bool function{false};   // a function a top-level SELECT runs as CALL runs a procedure
     const function_desc* func{nullptr};
+    type_ref result{};
     std::vector<std::string> args_sql;
 };
 

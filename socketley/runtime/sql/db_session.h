@@ -262,7 +262,7 @@ private:
     // One statement a Lua run asked for, its parameters' types inferred from their text, answered with all its rows.
     void routine_query(const routine_ask& ask, std::function<void(db_error, routine_answer)> done);
     // CALL: the procedure the binder picks, its arguments evaluated in one query, its body run by its language and
-    // its OUT and INOUT values answered as a row.
+    // its OUT and INOUT values answered as a row; a SELECT runs_as_call takes the same way, its value the one row.
     void run_call(const ast::statement& s, std::function<void(db_error, std::string)> done);
     // COMMIT or ROLLBACK [AND CHAIN] that a procedure or DO block runs: its transaction ends and the next statement of
     // the body begins another, where Postgres 18 allows it (a CALL or DO at the top level, outside a block); 2D000
@@ -275,6 +275,9 @@ private:
         return !sql && (m_atomic.empty() ? !m_explicit && !in_string() : !m_atomic.back());
     }
     std::vector<bool> m_atomic;          // per CALL or DO running, inside each other: COMMIT and ROLLBACK refused
+    // A top-level SELECT f(args) of a LANGUAGE sql function whose body a query cannot inline (a change, several
+    // statements), which runs as CALL runs a procedure: in the session's transaction, its last statement's value.
+    bool runs_as_call(const ast::statement& s);
     // CALL's procedure and its arguments' SQL, its $n typed as `types` (Parse's), the error pointing into `text`.
     bool call_resolve(const ast::statement& s, const std::string& text, std::span<const type_oid> types,
                       routine_pick& pick, db_error& err);

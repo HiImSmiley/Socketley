@@ -147,6 +147,19 @@ ok "$(qs "SET ROLE fnr; SELECT lookup(1)")" "42501" "PL/pgSQL's queries read wit
 q "CREATE FUNCTION cntp() RETURNS bigint LANGUAGE plpgsql AS \$\$ BEGIN RETURN (SELECT count(*) FROM t); END \$\$" >/dev/null
 ok "$(qs "SET ROLE fnr; SELECT cntp()")" "42501" "a sub-select in a PL/pgSQL expression reads with the caller's rights"
 
+# ── a SQL function whose body changes rows, called by a top-level SELECT: run as CALL runs a procedure ──────────
+q "CREATE FUNCTION ins(k int, v text) RETURNS void LANGUAGE sql AS \$\$ INSERT INTO t SELECT k, v, NULL WHERE NOT EXISTS (SELECT 1 FROM t WHERE id = k) \$\$" >/dev/null
+q "CREATE FUNCTION ins2(k int) RETURNS int LANGUAGE sql AS \$\$ INSERT INTO t VALUES (k, 'y', NULL); SELECT count(*)::int FROM t WHERE id >= 10 \$\$" >/dev/null
+q "CREATE FUNCTION ins3(k int) RETURNS text LANGUAGE sql AS \$\$ INSERT INTO t VALUES (k, 'z', NULL) RETURNING v || k \$\$" >/dev/null
+q "CREATE FUNCTION ins4(k int) RETURNS int LANGUAGE sql STRICT AS \$\$ INSERT INTO t VALUES (k, 'w', NULL); SELECT 1 \$\$" >/dev/null
+ok "$(q "SELECT ins(10, 'x'); SELECT ins(10, 'again'); SELECT v FROM t WHERE id = 10")" "  x" \
+   "a void function's INSERT ... SELECT runs once, its value empty, not NULL"
+ok "$(q "SELECT ins2(11) AS c")|$(q "SELECT ins3(12)")" "2|z12" "the last statement's value, an INSERT's RETURNING one"
+ok "$(q "SELECT ins4(NULL); SELECT count(*) FROM t WHERE v = 'w'")" " 0" "a STRICT function's NULL argument runs nothing"
+ok "$(q "BEGIN; SELECT ins(20, 'r'); ROLLBACK; SELECT count(*) FROM t WHERE id = 20")" " 0" \
+   "the body's change belongs to the caller's transaction"
+ok "$(printf 'SELECT ins3($1) \\bind 13 \\g\nSELECT ins2($1::int) AS n \\gdesc\n' | timeout 60 "$PSQL" -XAtq "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1 | tr '\n' ' ' | sed 's/ $//')" \
+   "z13 n|integer" "through Parse, Bind and Describe: the parameter, the column's name and type"
 ok "$(q "SELECT convert_to('aé', 'UTF8'), convert_to('aé', 'LATIN1'), convert_from('\\x61e9'::bytea, 'LATIN1'), convert_from(convert_to('xé','utf-8'), 'UTF8'), convert('\\x61e9'::bytea, 'LATIN1', 'UTF8')")" \
    '\x61c3a9|\x61e9|aé|xé|\x61c3a9' "convert_to, convert_from and convert between UTF8 and LATIN1, as Postgres 18"
 ok "$(qs "SELECT convert_to('€', 'LATIN1')") $(qs "SELECT convert_from('\\xff'::bytea, 'UTF8')") $(qs "SELECT convert_to('a', 'nope')")" \

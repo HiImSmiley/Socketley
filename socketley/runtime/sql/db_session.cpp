@@ -2454,7 +2454,7 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
                     {});
     if (m_engine.mirror() && !runs_on_mirror(s))
         return done(owner_needed("a statement that writes"), {});
-    // READ ONLY DEFERRABLE: the first statement that reads waits for its safe snapshot, as Postgres' GetSafeSnapshot.
+    // READ ONLY DEFERRABLE: the first statement that reads waits for its safe snapshot.
     const bool reads = s.kind != K::transaction && s.kind != K::set && s.kind != K::reset && s.kind != K::show;
     if (reads && !m_txn && deferred(m_next_txn))
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
@@ -2467,6 +2467,8 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
                 return done(e, {});
             run_statement(s, std::move(done));
         });
+    if (s.kind == K::select && runs_as_call(s))
+        return run_call(s, std::move(done));
     switch (s.kind)
     {
     case K::select:
@@ -5354,6 +5356,8 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
         const ast::stmt_kind k = p->ast[0]->kind;
         p->runs_plan = k == ast::stmt_kind::select || k == ast::stmt_kind::insert || k == ast::stmt_kind::update ||
                        k == ast::stmt_kind::delete_;
+        if (k == ast::stmt_kind::select && runs_as_call(*p->ast[0]))
+            p->runs_plan = false;
     }
     // A statement's shape comes from its plan, which needs the catalog: Parse before it is read would describe no
     // rows and Execute would then send them, so it is refused as Postgres refuses a connection while it starts.
@@ -5391,7 +5395,8 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
     {
         for (const uint32_t t : param_types)
             p->shape.param_types.push_back(t);
-        if (!p->ast.empty() && p->ast[0]->kind == ast::stmt_kind::call && m_engine.ready())
+        if (!p->ast.empty() && (p->ast[0]->kind == ast::stmt_kind::call || p->ast[0]->kind == ast::stmt_kind::select) &&
+            m_engine.ready())
         {
             if (!call_shape(*p, err))
                 return false;
@@ -7004,20 +7009,62 @@ void db_session::routine_query(const routine_ask& ask, std::function<void(db_err
     });
 }
 
+bool db_session::runs_as_call(const ast::statement& st)
+{
+    const ast::select_stmt& q = *static_cast<const ast::select_statement&>(st).select;
+    if (q.t != ast::select_stmt::type::simple || q.with || q.into || !q.from.empty() || q.where || !q.group_by.empty() ||
+        q.having || !q.windows.empty() || !q.order_by.empty() || q.limit || q.offset || !q.locks.empty() ||
+        q.dist != ast::select_stmt::distinct::none || q.targets.size() != 1 || !q.targets[0].value ||
+        q.targets[0].value->kind != ast::expr_kind::func || !m_engine.ready())
+        return false;
+    const auto& f = static_cast<const ast::func_call&>(*q.targets[0].value);
+    if (f.agg_star || f.agg_distinct || f.filter || f.over || !f.agg_order.empty() || f.name.parts.empty() ||
+        f.name.parts.size() > 2)
+        return false;
+    auto cat = catalog_for_statement();
+    const std::string& name = f.name.parts.back();
+    std::vector<std::string> path;
+    for (const function_desc& c : cat->functions())
+    {
+        if (c.name != name || c.procedure || c.language != "sql" || c.returns_set || sql_standard_body(c) ||
+            std::any_of(c.args.begin(), c.args.end(), [](const function_desc::arg& a) { return a.mode == 'o' || a.mode == 'b'; }))
+            continue;
+        const schema_desc* sc = cat->schema(c.schema);
+        if (!sc)
+            continue;
+        if (f.name.parts.size() == 2 && sc->name != f.name.parts[0])
+            continue;
+        if (f.name.parts.size() == 1)
+        {
+            if (path.empty())
+                path = binding(*cat).search_path;
+            if (std::find(path.begin(), path.end(), sc->name) == path.end())
+                continue;
+        }
+        std::vector<ast::statement_ptr> body;
+        pg::sql_error perr;
+        if (parse_one(c.body, body, perr) && (body.size() != 1 || body[0]->kind != ast::stmt_kind::select))
+            return true;
+    }
+    return false;
+}
+
 bool db_session::call_resolve(const ast::statement& st, const std::string& query_text, std::span<const type_oid> types,
                               routine_pick& pick, db_error& err)
 {
-    const auto& s = static_cast<const ast::call_statement&>(st);
     auto cat = catalog_for_statement();
     // The call bound as a select of it, which resolves the procedure and its arguments as a function call is; the
     // statement's own text where it has it, so an error points into what the client wrote.
     std::string text;
     size_t shift = 0;
     const std::string own = st.loc + st.len <= query_text.size() ? query_text.substr(st.loc, st.len) : std::string();
-    if (own.size() > 4 && lower(own.substr(0, 4)) == "call")
+    pick.function = st.kind == ast::stmt_kind::select;
+    if (pick.function)
+        text = own.empty() ? ast::to_sql(st) : own, shift = own.empty() ? 0 : st.loc + 2;
+    else if (own.size() > 4 && lower(own.substr(0, 4)) == "call")
         text = "SELECT" + own.substr(4), shift = st.loc;
     else
-        text = "SELECT " + ast::to_sql(*s.call);
+        text = "SELECT " + ast::to_sql(*static_cast<const ast::call_statement&>(st).call);
     std::vector<ast::statement_ptr> stmts;
     pg::sql_error perr;
     if (!parse_one(text, stmts, perr) || stmts.size() != 1)
@@ -7066,8 +7113,17 @@ bool db_session::call_shape(prepared& p, pg::sql_error& err)
             return false;
         p.shape.param_types = inner.shape.param_types;
     }
+    if (pick.function)
+    {
+        const ast::target& t = static_cast<const ast::select_statement&>(*p.ast[0]).select->targets[0];
+        pg::column c;
+        c.name = t.alias.empty() ? pick.func->name : t.alias;
+        c.type_oid = pick.result.oid;
+        c.type_mod = pick.result.typmod;
+        p.shape.columns.push_back(std::move(c));
+    }
     for (const function_desc::arg& a : pick.func->args)
-        if (a.mode == 'o' || a.mode == 'b')
+        if (!pick.function && (a.mode == 'o' || a.mode == 'b'))
         {
             pg::column c;
             c.name = a.name.empty() ? "column" + std::to_string(p.shape.columns.size() + 1) : a.name;
@@ -7131,10 +7187,19 @@ void db_session::run_call(const ast::statement& st, std::function<void(db_error,
     const function_desc& f = *routine_info(*pick.func)->routine;
     // A CALL from a body has nowhere to put OUT values: Postgres assigns them to the caller's variables.
     const auto out_param = [](const function_desc::arg& a) { return a.mode == 'o' || a.mode == 'b'; };
-    if (!m_atomic.empty() && std::any_of(f.args.begin(), f.args.end(), out_param))
+    if (!m_atomic.empty() && !pick.function && std::any_of(f.args.begin(), f.args.end(), out_param))
         return done(db_error{"0A000", "a CALL inside a procedure or DO block takes no procedure with OUT or INOUT "
                                       "parameters here"}, {});
-    m_atomic.push_back(!tx_control_allowed(f.language == "sql"));
+    // A function's one column: its alias or its name, its result's type.
+    pg::column value;
+    if (pick.function)
+    {
+        const ast::target& t = static_cast<const ast::select_statement&>(st).select->targets[0];
+        value.name = t.alias.empty() ? f.name : t.alias;
+        value.type_oid = pick.result.oid;
+        value.type_mod = pick.result.typmod;
+    }
+    m_atomic.push_back(pick.function || !tx_control_allowed(f.language == "sql"));
     done = [this, d = std::move(done)](db_error e, std::string tag) {
         m_atomic.pop_back();
         d(std::move(e), std::move(tag));
@@ -7143,12 +7208,31 @@ void db_session::run_call(const ast::statement& st, std::function<void(db_error,
     for (size_t i = 0; i < pick.args_sql.size(); ++i)
         sql += (i ? ", " : "") + pick.args_sql[i];
     std::weak_ptr<bool> alive = m_alive;
-    auto body = [this, alive, &f, done](std::vector<std::optional<std::string>> args) {
-        call_body(f, std::move(args), [this, alive, &f, done](db_error e, std::vector<std::optional<std::string>> outs) {
+    auto body = [this, alive, &f, value, done](std::vector<std::optional<std::string>> args) {
+        // A STRICT function's NULL argument is its NULL result, the body not run.
+        if (value.type_oid && f.strict &&
+            std::any_of(args.begin(), args.end(), [](const std::optional<std::string>& a) { return !a; }))
+        {
+            const pg::text_value v{true, {}};
+            m_out->columns(std::span<const pg::column>(&value, 1));
+            m_out->row(std::span<const pg::text_value>(&v, 1));
+            return done({}, "SELECT 1");
+        }
+        call_body(f, std::move(args), [this, alive, &f, value, done](db_error e, std::vector<std::optional<std::string>> outs) {
             if (alive.expired())
                 return;
             if (!e.sqlstate.empty())
                 return done(e, {});
+            if (value.type_oid)
+            {
+                // void prints as nothing, not as NULL.
+                const bool is_void = value.type_oid == types::void_;
+                const bool null = !is_void && (outs.empty() || !outs[0]);
+                const pg::text_value v{null, null || is_void ? std::string_view() : std::string_view(*outs[0])};
+                m_out->columns(std::span<const pg::column>(&value, 1));
+                m_out->row(std::span<const pg::text_value>(&v, 1));
+                return done({}, "SELECT 1");
+            }
             // OUT and INOUT values are one row, columns named as the parameters.
             std::vector<pg::column> cols;
             for (const function_desc::arg& a : f.args)
@@ -7322,13 +7406,16 @@ void db_session::call_body(const function_desc& f, std::vector<std::optional<std
         }
     }
     auto step = std::make_shared<std::function<void(size_t, std::vector<std::optional<std::string>>)>>();
-    *step = [this, alive, r, texts, step, outs_of, done](size_t i, std::vector<std::optional<std::string>> last) mutable {
+    *step = [this, alive, r, texts, step, outs_of, procedure = f.procedure, done](size_t i,
+                                                                                std::vector<std::optional<std::string>> last) mutable {
         if (i == texts->size())
         {
-            // The final statement's row in the OUT parameters' order.
+            // The final statement's row in the OUT parameters' order; a function's value is its first column.
             std::vector<std::optional<std::string>> outs = outs_of(r->values);
             for (size_t k = 0; k < outs.size(); ++k)
                 outs[k] = k < last.size() ? last[k] : std::nullopt;
+            if (!procedure && outs.empty())
+                outs.push_back(last.empty() ? std::nullopt : std::move(last[0]));
             // The closure ends itself here, so what it still needs is taken out of it first.
             auto finish = std::move(done);
             *step = nullptr;

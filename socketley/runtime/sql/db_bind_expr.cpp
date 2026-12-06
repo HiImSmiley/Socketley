@@ -2441,6 +2441,8 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     const std::string name = f.name.last();
     // CALL's procedure is the outermost call; the calls among its arguments are functions.
     routine_pick* const calling = std::exchange(m_calling, nullptr);
+    // CALL's procedure, not a function a top-level SELECT runs as CALL runs one.
+    const bool proc = calling && !calling->function;
     // GROUPING(a, b): the grouping set of the row, read off the aggregate above (db_plan.cpp).
     if (f.name.parts.size() == 1 && name == "grouping")
     {
@@ -2617,7 +2619,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
                                        : std::string(message_type_name(args[i]->type.oid)));
             return sig;
         };
-        if (calling && !user_fn)
+        if (proc && !user_fn)
             return fail("42883", "procedure " + name + "(" + written() + ") does not exist", f.loc,
                         "No procedure matches the given name and argument types. You might need to add explicit type "
                         "casts.");
@@ -2637,7 +2639,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         // func_select_candidate; positional arguments first, then named ones, the parameters left taking defaults.
         if (const function_desc* uf = user_fn)
         {
-            if (!calling && uf->result.oid == trigger_type_oid)
+            if (!proc && uf->result.oid == trigger_type_oid)
                 return fail("0A000", "trigger functions can only be called as triggers", f.loc);
             bool after_named = false;
             for (size_t i = 0; i < args.size(); ++i)
@@ -2673,7 +2675,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             {
                 if (c.schema != uf->schema || c.name != uf->name)
                     continue;
-                if (calling ? !c.procedure : c.procedure)
+                if (proc ? !c.procedure : c.procedure)
                 {
                     other = other ? other : &c;
                     continue;
@@ -2683,7 +2685,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
                 std::vector<size_t> params;
                 for (size_t j = 0; j < c.args.size(); ++j)
                     if (c.args[j].mode == 'i' || c.args[j].mode == 'b' || c.args[j].mode == 'v' ||
-                        (calling && c.args[j].mode == 'o'))
+                        (proc && c.args[j].mode == 'o'))
                         params.push_back(j);
                 const bool ends_variadic = !params.empty() && c.args[params.back()].mode == 'v';
                 if (variadic_array && !ends_variadic)
@@ -2760,9 +2762,9 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
                 else if (exact == best)
                     ++ties;
             }
-            const std::string what = calling ? "procedure" : "function";
-            if (!callable && other && other->procedure != (calling != nullptr))
-                return calling ? fail("42809", uf->name + "(" + written() + ") is not a procedure", f.loc,
+            const std::string what = proc ? "procedure" : "function";
+            if (!callable && other && other->procedure != proc)
+                return proc ? fail("42809", uf->name + "(" + written() + ") is not a procedure", f.loc,
                                       "To call a function, use SELECT.")
                                : fail("42809", uf->name + "(" + written() + ") is a procedure", f.loc,
                                       "To call a procedure, use CALL.");
@@ -2820,6 +2822,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             if (calling)
             {
                 calling->func = pick;
+                calling->result = concrete(pick->result);
                 calling->args_sql.clear();
                 std::vector<type_ref> types;
                 args_sql(calling->args_sql, types);

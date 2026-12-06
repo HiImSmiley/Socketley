@@ -1,6 +1,6 @@
 #!/bin/bash
 # suite: isolated -- its own daemon, socket and port window
-# Postgres' own isolation tests of SERIALIZABLE (src/test/isolation, the specs of predicate.c's anomalies): every
+# Postgres' own isolation tests of SERIALIZABLE (src/test/isolation, the specs of the anomalies SERIALIZABLE stops): every
 # permutation of each spec runs on the sql runtime through sql_isolation.py, and its output must be Postgres'
 # expected/<spec>.out line for line.  ISO_DIR names Postgres 18's src/test/isolation (default
 # ~/.local/share/socketley-test/postgres-isolation, beside the other corpora); ISO_SPECS the specs to run.
@@ -23,11 +23,11 @@ PY=${SQL_PYTHON:-python3}
 "$PY" -c 'import psycopg' 2>/dev/null || { echo "  SKIP: psycopg is required (SQL_PYTHON names a python that has it)"; exit 0; }
 ISO_DIR=${ISO_DIR:-$HOME/.local/share/socketley-test/postgres-isolation}
 [ -d "$ISO_DIR/specs" ] || { echo "  SKIP: ISO_DIR names no Postgres src/test/isolation"; exit 0; }
-# read-write-unique-3 calls a LANGUAGE sql function whose body is an INSERT from a SELECT, which runs here only
-# through CALL or DO; prepared-transactions needs PREPARE TRANSACTION, predicate-gist a GiST index.
+# prepared-transactions waits for PREPARE TRANSACTION, predicate-gist for GiST and the point type.
 SPECS=${ISO_SPECS:-simple-write-skew classroom-scheduling total-cash referential-integrity ri-trigger receipt-report
 temporal-range-integrity project-manager two-ids read-only-anomaly read-only-anomaly-2 read-only-anomaly-3
-read-write-unique read-write-unique-2 read-write-unique-4 predicate-lock-hot-tuple predicate-gin predicate-hash
+read-write-unique read-write-unique-2 read-write-unique-3 read-write-unique-4 predicate-lock-hot-tuple predicate-gin
+predicate-hash
 matview-write-skew serializable-parallel serializable-parallel-2 serializable-parallel-3}
 
 daemon_isolate sqldb_isolation_specs
