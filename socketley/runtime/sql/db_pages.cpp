@@ -90,6 +90,17 @@ leaf_row page_view::row(uint16_t i) const
     return r;
 }
 
+bool page_view::plain_cell(uint16_t i, std::string_view& key, std::string_view& row) const
+{
+    const char* c = m_p + slot(i);
+    if (static_cast<uint8_t>(c[4]) & (flag_overflow | flag_packed))
+        return false;
+    const uint16_t klen = load<uint16_t>(c);
+    key = std::string_view(c + leaf_head, klen);
+    row = std::string_view(c + leaf_head + klen, load<uint16_t>(c + 2));
+    return true;
+}
+
 page_no page_view::child(uint16_t i) const
 {
     return load<uint32_t>(m_p + slot(i) + 2);

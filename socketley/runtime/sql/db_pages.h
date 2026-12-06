@@ -57,6 +57,8 @@ public:
 
     std::string_view key(uint16_t i) const;
     leaf_row row(uint16_t i) const;            // leaves
+    // A leaf's cell whose row is all inline and not packed, its key and row; false for any other.
+    bool plain_cell(uint16_t i, std::string_view& key, std::string_view& row) const;
     page_no child(uint16_t i) const;           // inner pages
     // The first cell whose key is >= `k` (cells() when none); `exact` says whether it is equal.
     uint16_t lower_bound(std::string_view k, bool& exact) const;

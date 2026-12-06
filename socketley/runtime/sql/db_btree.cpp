@@ -716,12 +716,8 @@ step cursor::next_run(row_run& out, size_t max, std::string& key, std::string& r
     }
     for (; out.n < max && top.index >= 0 && top.index < n; top.index += dir)
     {
-        const auto i = static_cast<uint16_t>(top.index);
-        const leaf_row r = v.row(i);
-        if (r.overflow || r.packed || r.inline_bytes.size() != r.total)
+        if (!v.plain_cell(static_cast<uint16_t>(top.index), out.keys[out.n], out.rows[out.n]))
             break;
-        out.keys[out.n] = v.key(i);
-        out.rows[out.n] = r.inline_bytes;
         ++out.n;
     }
     return step::row;
