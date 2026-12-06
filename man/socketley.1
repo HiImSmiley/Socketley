@@ -37030,8 +37030,8 @@ The
 runtime answers as Postgres 18 answers; where it does not, it refuses with
 the SQLSTATE named here rather than answering differently.
 .IP \(bu 2
-Extensions: plpgsql, pgcrypto, uuid\-ossp and citext are built in and recorded
-by CREATE EXTENSION; any other name is refused with 0A000. citext's type is
+Extensions: plpgsql, pgcrypto, uuid\-ossp, citext and vector are built in and
+recorded by CREATE EXTENSION; any other name is refused with 0A000. citext's type is
 known only in a database that made the extension, and DROP EXTENSION citext is
 refused with 2BP01 while a column uses it; its case\-insensitive variants of
 strpos, replace, split_part, translate and the regexp functions are not there,
@@ -37068,6 +37068,20 @@ the path; a path that draws none is a Seq Scan) and an array's @>, <@, && and =
 (array_ops), on a column or an expression, as a Bitmap Heap Scan over a Bitmap
 Index Scan, each row checked again; BitmapAnd and BitmapOr join them, an OR's
 arms also over B-tree indexes.
+.IP \(bu 2
+vector is pgvector 0.8: the types vector, halfvec, sparsevec and bit with
+their operators (<\->, <#>, <=>, <+>, <~>, <%>), functions, casts and
+aggregates, and hnsw indexes over them with pgvector's operator classes, WITH
+(m, ef_construction) and the hnsw.ef_search, hnsw.iterative_scan and
+hnsw.max_scan_tuples settings; ORDER BY a distance LIMIT n reads the index as an
+Index Scan. The graph is held in memory, built from the table at the first read
+after a start and kept in step with each commit; its searches run on the
+runtime's helper threads. Rows come in the graph's order; for the cosine classes
+they are ordered again by the exact distance, where pgvector keeps the graph's
+order. An ivfflat index is created and listed (pg_am, pg_opclass, its lists
+option and the ivfflat.* settings) but not read: the query is a Seq Scan with an
+exact Sort, so it answers the true nearest rows where pgvector answers those of
+its probed lists.
 .IP \(bu 2
 A row longer than 2048 bytes is stored LZ4-compressed when that makes it at
 least an eighth shorter, and read back whole; the compression is per row, not per
