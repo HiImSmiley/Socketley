@@ -12,6 +12,9 @@
 #     a string not taking its column's type (a date, a numeric), '' not undone, a NULL where a value was
 #   * a plan kept for a key whose values choose another plan (a partition pruned by the first value, a LIKE prefix)
 #     answering other rows for the next values
+#   * a string assigned to a column with a typmod (varchar(3), char(3), timestamp(2), numeric(6,1)) through a
+#     parameter, lifted or bound by the client: stored without its length coercion (not rounded, not padded, a value
+#     too long not refused)
 #   * a value that does not read as its type (a date 'garbage') answered by the cached plan without Postgres' error
 #     and its position, or a division by zero, a duplicate key, a NOT NULL not raised
 #   * the lifted plan never used: a statement's third run with new values parsed and planned again (no plan cache hit,
@@ -64,6 +67,7 @@ CREATE TABLE pt (p int, v text) PARTITION BY RANGE (p);
 CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100);
 CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (100) TO (200);
 INSERT INTO pt SELECT g, 'p' || g FROM generate_series(0, 199) g;
+CREATE TABLE tv (v varchar(3), c char(3), ts timestamp(2), n numeric(6,1));
 ANALYZE;
 SQL
 )
@@ -99,6 +103,12 @@ SELECT abs(-$r), round(1.25$r, 2), substr('hello', $r, 2), ARRAY[1, $r], '{1,$r}
 SELECT id FROM t WHERE b = $((r * 7))000000000 AND true;
 SELECT s FROM t WHERE id = $i FOR UPDATE;
 DELETE FROM t WHERE id = 100$r RETURNING k;
+INSERT INTO tv VALUES ('a$r', 'b$r', '2020-01-01 00:00:0$r.456789', '$r.25') RETURNING v, octet_length(c), ts, n;
+UPDATE tv SET n = '$r.77', v = 'up$r' WHERE v = 'a$r' RETURNING v, n;
+INSERT INTO tv VALUES ('abc$r', 'x', NULL, NULL);
+INSERT INTO tv VALUES ('x', 'abc$r', NULL, NULL);
+INSERT INTO tv (n) VALUES ('12345$r.5');
+INSERT INTO tv VALUES (\$1, \$2, \$3, \$4) RETURNING v, octet_length(c), ts, n \\bind 'q$r' 'z' '2021-06-0$r 10:00:00.005' '0.0$r' \\g
 SQL
 done
 # Values a key's plan cannot read: the error is the literal's own, with its position, as Postgres gives it.

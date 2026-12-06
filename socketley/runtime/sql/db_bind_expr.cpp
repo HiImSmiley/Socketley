@@ -326,9 +326,18 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
     {
         if (e->k == bound::kind::param)
         {
+            // A parameter is read as its type alone, as Postgres types it; a typmod is a length coercion on top.
+            const type_ref plain{to.oid, -1};
             auto& p = static_cast<bound::param&>(*e);
             if (p.number > 0 && static_cast<size_t>(p.number) <= m_params.size())
-                m_params[static_cast<size_t>(p.number) - 1] = to;
+                m_params[static_cast<size_t>(p.number) - 1] = plain;
+            if (to.typmod >= 0)
+            {
+                e->type = plain;
+                if (!check_field_domains(e, loc, 0))
+                    return false;
+                return coerce(e, to, ctx, loc);
+            }
         }
         if (e->k == bound::kind::constant)
         {
