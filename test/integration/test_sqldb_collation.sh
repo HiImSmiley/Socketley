@@ -184,6 +184,24 @@ SQL
 )" 'NOTICE:  drop cascades to column x of table nd NOTICE:  collation "cz" does not exist, skipping 0' \
    "DROP COLLATION CASCADE takes the column; IF EXISTS skips"
 
+ok "$(s <<'SQL'
+CREATE COLLATION ca (provider = icu, locale = 'de');
+ALTER COLLATION ca OWNER TO postgres;
+ALTER COLLATION ca REFRESH VERSION;
+ALTER COLLATION ca RENAME TO cb;
+CREATE SCHEMA s2;
+ALTER COLLATION cb SET SCHEMA s2;
+SELECT collname, collnamespace::regnamespace FROM pg_collation WHERE collname = 'cb';
+SELECT 'b' < 'B' COLLATE s2.cb;
+DROP COLLATION s2.cb;
+SQL
+)" 'NOTICE:  version has not changed cb|s2 t' "ALTER COLLATION OWNER TO (as pg_dump writes it), REFRESH VERSION, RENAME TO, SET SCHEMA"
+
+ok "$(V=sqlstate s <<'SQL'
+ALTER COLLATION nosuch RENAME TO x;
+SQL
+)" 'ERROR:  42704' "ALTER COLLATION of one that does not exist"
+
 echo ""
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -gt 0 ]

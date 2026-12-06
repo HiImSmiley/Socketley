@@ -1459,9 +1459,14 @@ public:
             const auto& s = static_cast<const alter_rename_statement&>(st);
             if (s.object == "trigger")
                 return "ALTER TRIGGER " + name(s.name) + " ON " + name(s.on) + " RENAME TO " + ident(s.new_name);
+            const std::string what = s.object == "collation" ? "ALTER COLLATION " : "ALTER SCHEMA ";
             if (s.owner)
-                return "ALTER SCHEMA " + name(s.name) + " OWNER TO " + role(*s.owner);
-            return "ALTER SCHEMA " + name(s.name) + " RENAME TO " + ident(s.new_name);
+                return what + name(s.name) + " OWNER TO " + role(*s.owner);
+            if (s.refresh_version)
+                return what + name(s.name) + " REFRESH VERSION";
+            if (!s.new_schema.empty())
+                return what + name(s.name) + " SET SCHEMA " + ident(s.new_schema);
+            return what + name(s.name) + " RENAME TO " + ident(s.new_name);
         }
         case stmt_kind::drop:
         {

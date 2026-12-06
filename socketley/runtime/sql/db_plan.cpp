@@ -2958,7 +2958,9 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
             if (p->k == bound::kind::call)
             {
                 const auto& c = static_cast<const bound::call&>(*p);
-                if (c.op == "=" && c.args.size() == 2 && c.args[0]->type.oid == c.args[1]->type.oid)
+                // Sides of two collations stay a condition, which compares by the one that wins or refuses (42P22).
+                if (c.op == "=" && c.args.size() == 2 && c.args[0]->type.oid == c.args[1]->type.oid &&
+                    same_collation(implicit_collation(*c.args[0]), implicit_collation(*c.args[1])))
                 {
                     if (reads_only(*c.args[0], left.rtes) && reads_only(*c.args[1], right.rtes))
                     {

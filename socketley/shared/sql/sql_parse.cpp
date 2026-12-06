@@ -5721,6 +5721,25 @@ private:
             s->new_name = col_id();
             return s;
         }
+        else if (accept("collation"))
+        {
+            auto s = mk<alter_rename_statement>(at0);
+            s->object = "collation";
+            s->name = qualified_name();
+            if (accept2("owner", "to"))
+                s->owner = role_spec_();
+            else if (accept2("refresh", "version"))
+                s->refresh_version = true;
+            else if (accept2("set", "schema"))
+                s->new_schema = col_id();
+            else
+            {
+                expect("rename");
+                expect("to");
+                s->new_name = col_id();
+            }
+            return s;
+        }
         else if (accept("schema"))
         {
             auto s = mk<alter_rename_statement>(at0);

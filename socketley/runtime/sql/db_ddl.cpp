@@ -180,6 +180,7 @@ private:
     const domain_desc* domain_named(const ast::qname& n) const;
     bool create_collation(const ast::create_collation_statement& s);
     bool drop_collation(const ast::qname& n, bool if_exists, bool cascade);
+    bool alter_collation(const ast::alter_rename_statement& s);
     // A CHECK of a domain bound over VALUE; false with the binder's error.
     bool domain_check(const domain_desc& d, const ast::expr& e);
     // The live columns declared with domain `id`, each with its table.
@@ -4715,6 +4716,77 @@ bool ddl::create_collation(const ast::create_collation_statement& s)
     return true;
 }
 
+// ALTER COLLATION: OWNER TO, RENAME TO, SET SCHEMA, REFRESH VERSION (AlterCollation and the generic ALTERs).
+bool ddl::alter_collation(const ast::alter_rename_statement& s)
+{
+    m_out.tag = "ALTER COLLATION";
+    oid id = 0;
+    const collation_desc* found = collation_named(m_cx, s.name, id) ? m_cur->collation(id) : nullptr;
+    if (!found)
+    {
+        if (id)
+            return fail("42501", "must be owner of collation " + s.name.last());
+        return fail("42704", "collation \"" + s.name.last() + "\" for encoding \"UTF8\" does not exist", s.name.loc);
+    }
+    collation_desc d = *found;
+    if (s.owner)
+    {
+        std::string to;
+        if (!role_name(*s.owner, to, false))
+            return false;
+        const principal p = who();
+        if (to != d.owner && !p.superuser &&
+            (!must_own(d.owner, "collation", d.name) || !member_of(rcat(), p.user, to, false)))
+            return m_err.sqlstate.empty() ? fail("42501", "must be able to SET ROLE \"" + to + "\"") : false;
+        d.owner = to;
+    }
+    else if (!must_own(d.owner, "collation", d.name))
+        return false;
+    else if (s.refresh_version)
+    {
+        const collator* c = collator_of(d.id);
+        const std::string now = c ? c->version() : d.version;
+        if (now != d.version)
+            notice("changing version from " + d.version + " to " + now);
+        else
+            notice("version has not changed");
+        d.version = now;
+    }
+    else if (!s.new_schema.empty())
+    {
+        const schema_desc* sc = find_schema(m_cx, s.new_schema);
+        if (!sc)
+            return fail("3F000", "schema \"" + s.new_schema + "\" does not exist");
+        if (m_cur->collation(sc->id, d.name))
+            return fail("42710", "collation \"" + d.name + "\" for encoding \"UTF8\" already exists in schema \"" +
+                                     s.new_schema + "\"");
+        d.schema = sc->id;
+    }
+    else
+    {
+        if (m_cur->collation(d.schema, s.new_name))
+            return fail("42710", "collation \"" + s.new_name + "\" for encoding \"UTF8\" already exists in schema \"" +
+                                     schema_of(d.schema) + "\"");
+        // An index part names its collation, so it follows the new name.
+        for (const auto& r : m_cur->relations())
+            if (std::any_of(r->indexes.begin(), r->indexes.end(), [&](const index_desc& x) {
+                    return std::find(x.collation.begin(), x.collation.end(), d.name) != x.collation.end();
+                }))
+            {
+                relation_desc t = *r;
+                for (index_desc& x : t.indexes)
+                    std::replace(x.collation.begin(), x.collation.end(), d.name, s.new_name);
+                put(t);
+            }
+        d.name = s.new_name;
+    }
+    std::vector<catalog_change> ch;
+    catalog::put_collation(d, ch);
+    apply(std::move(ch));
+    m_out.view = m_cur;
+    return true;
+}
+
 bool ddl::drop_collation(const ast::qname& n, bool if_exists, bool cascade)
 {
     oid id = 0;
@@ -5563,6 +5635,8 @@ bool ddl::alter_rename(const ast::alter_rename_statement& s)
         m_out.view = m_cur;
         return true;
     }
+    if (s.object == "collation")
+        return alter_collation(s);
     if (s.object == "schema")
     {
         const schema_desc* sc = m_cur->schema(s.name.last());

@@ -745,11 +745,13 @@ struct alter_table_statement final : statement
 // ALTER SCHEMA / INDEX / SEQUENCE / VIEW ... RENAME TO, which take no other command here.
 struct alter_rename_statement final : statement
 {
-    std::string object;   // "schema", "trigger"
+    std::string object;   // "schema", "trigger", "collation"
     qname name;
     qname on;                  // a trigger's table
     std::string new_name;      // RENAME TO, empty for OWNER TO
     std::optional<role_spec> owner;
+    std::string new_schema;    // a collation's SET SCHEMA
+    bool refresh_version{false};   // a collation's REFRESH VERSION
     bool if_exists{false};
     alter_rename_statement() : statement(stmt_kind::alter_rename) {}
 };
