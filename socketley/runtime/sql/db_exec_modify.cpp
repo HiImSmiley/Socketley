@@ -663,8 +663,8 @@ void probe(std::shared_ptr<txn> t, tree_id tree, std::string prefix,
 void find_referenced(std::shared_ptr<txn> t, bool primary, tree_id tree, const std::string& key, const std::string& msg,
                      const std::string& det, std::function<void(db_error)> done)
 {
-    // No key: the value has no equal of the referenced key's type (key_as).
-    if (key.empty())
+    // No key: the value has no equal of the referenced key's type (key_as), or no partition takes it (tree 0).
+    if (key.empty() || !tree)
         return done(db_error{"23503", msg, det});
     if (primary)
     {
@@ -699,11 +699,10 @@ struct checked_row
 };
 
 // A row's foreign key to check: the referenced key must be found (23503 otherwise).
-txn::deferred_check child_check(std::weak_ptr<txn> wt, const target_table::foreign_key& fk, std::string key,
-                                std::string relation, std::string detail, std::shared_ptr<const checked_row> row = {})
+txn::deferred_check child_check(std::weak_ptr<txn> wt, const target_table::foreign_key& fk, tree_id tree, bool primary,
+                                std::string key, std::string relation, std::string detail,
+                                std::shared_ptr<const checked_row> row = {})
 {
-    const bool primary = fk.ref_primary;
-    const tree_id tree = fk.ref_tree;
     std::string msg = "insert or update on table \"" + relation + "\" violates foreign key constraint \"" + fk.name + "\"";
     std::string det = detail + " is not present in table \"" + fk.ref_relation + "\".";
     return [wt, primary, tree, key, msg, det, row](std::function<void(db_error)> done) {
@@ -797,14 +796,14 @@ referencing_rows referencing_of(const target_table::referencing& rf, const targe
 }
 
 txn::deferred_check parent_check(std::weak_ptr<txn> wt, const target_table::referencing& rf, referencing_rows rr,
-                                 std::string relation, std::string detail, bool restrict)
+                                 std::string relation, std::string detail, bool restrict, const std::string& name)
 {
     // ri_ReportViolation: RESTRICT names its setting.
     std::string msg = "update or delete on table \"" + relation + "\" violates " +
-                      (restrict ? "RESTRICT setting of " : "") + "foreign key constraint \"" + rf.name +
-                      "\" on table \"" + rf.child->relation + "\"";
+                      (restrict ? "RESTRICT setting of " : "") + "foreign key constraint \"" + name +
+                      "\" on table \"" + rf.child_relation + "\"";
     std::string det = detail + (restrict ? " is referenced from table \"" : " is still referenced from table \"") +
-                      rf.child->relation + "\".";
+                      rf.child_relation + "\".";
     return [wt, rr, msg, det](std::function<void(db_error)> done) {
         auto t = wt.lock();
         if (!t)
@@ -822,6 +821,8 @@ struct change_state
 {
     std::vector<txn::deferred_check> at_end;
     std::unordered_set<std::string> touched;
+    // An UPDATE whose rows may leave their partition: the table it names.
+    const relation_desc* move_root{nullptr};
     // An insert's rows of `load_table` may be loaded from the bottom (txn::insert).
     std::optional<txn::load_hint> load;
     tree_id load_table{0};
@@ -910,7 +911,7 @@ task<bool> lock_row(env& e, tree_id tree, const std::string& key, row_mode m, lo
 }
 
 task<bool> write_change(env& e, const target_table& t, const table_row* old, table_row* nw, change_state& cs,
-                        bool row_written);
+                        bool row_written, const table_row* moved_to = nullptr);
 
 // The keys of the child rows referencing a key, as the transaction sees them.
 task<bool> child_keys(env& e, const target_table::referencing& rf, const referencing_rows& rr, std::vector<std::string>& out)
@@ -1037,8 +1038,8 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
             {
                 const std::string kd = key_detail(t, rf.key, old, e.cx.tz, "");
                 e.fail(db_error{"23503", "update or delete on table \"" + t.relation + "\" violates foreign key constraint \"" +
-                                             rf.name + "\" on table \"" + ct.relation + "\"",
-                                kd.substr(0, kd.size() - 1) + " is still referenced from table \"" + ct.relation + "\"."});
+                                             rf.name + "\" on table \"" + rf.child_relation + "\"",
+                                kd.substr(0, kd.size() - 1) + " is still referenced from table \"" + rf.child_relation + "\"."});
                 co_return false;
             }
         }
@@ -1051,9 +1052,11 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
 }
 
 // A change of one row: the foreign keys both ways, the unique indexes, the row, its index entries.  `old` null for
-// an insert, `nw` null for a delete; `row_written` when an ON CONFLICT probe already inserted the row.
+// an insert, `nw` null for a delete; `row_written` when an ON CONFLICT probe already inserted the row.  A row leaving
+// its partition is deleted here with `moved_to` its new values, which the keys referencing it through its table see as
+// an update of the key, as Postgres 15 has it.
 task<bool> write_change(env& e, const target_table& t, const table_row* old, table_row* nw, change_state& cs,
-                        bool row_written)
+                        bool row_written, const table_row* moved_to)
 {
     // Counted as it is tried, as Postgres counts a heap tuple a later check of the statement makes dead.
     {
@@ -1066,14 +1069,15 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             ++n.upd;
     }
     std::unique_ptr<bool[]> on_, nn_;
+    const table_row* after = nw ? nw : moved_to;
     const auto changed = [&](std::span<const uint16_t> cols) {
-        if (!old || !nw)
+        if (!old || !after)
             return true;
         for (const uint16_t c : cols)
         {
-            if (old->null[c] != nw->null[c])
+            if (old->null[c] != after->null[c])
                 return true;
-            if (!old->null[c] && compare(t.columns[c].oid, old->v[c], nw->v[c]) != 0)
+            if (!old->null[c] && compare(t.columns[c].oid, old->v[c], after->v[c]) != 0)
                 return true;
         }
         return false;
@@ -1084,8 +1088,8 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             return true;
         for (const uint16_t c : cols)
             if (!old->null[c] &&
-                ((t.columns[c].oid == types::float8 && std::signbit(old->v[c].f64) != std::signbit(nw->v[c].f64)) ||
-                 (t.columns[c].oid == types::float4 && std::signbit(old->v[c].f32) != std::signbit(nw->v[c].f32))))
+                ((t.columns[c].oid == types::float8 && std::signbit(old->v[c].f64) != std::signbit(after->v[c].f64)) ||
+                 (t.columns[c].oid == types::float4 && std::signbit(old->v[c].f32) != std::signbit(after->v[c].f32))))
                 return true;
         return false;
     };
@@ -1120,6 +1124,27 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             }
             const std::unique_ptr<bool[]> rd = flags(fk.ref_desc);
             std::string key = key_as(from, fk.ref_types, kv, std::span<const bool>(rd.get(), fk.ref_desc.size()), e.cx.tz);
+            tree_id tree = fk.ref_tree;
+            bool primary = fk.ref_primary;
+            if (fk.ref_router)
+            {
+                // The leaf of the referenced table its key belongs in, by the key's values as that table's columns.
+                const size_t n = fk.ref_router->parent().columns.size();
+                std::vector<datum> pv(n);
+                const std::unique_ptr<bool[]> pn(new bool[n + 1]);
+                std::fill(pn.get(), pn.get() + n, true);
+                arena a;
+                bool fits = true;
+                for (size_t k = 0; fits && k < fk.columns.size(); ++k)
+                {
+                    fits = key_value_as(t.columns[fk.columns[k]], fk.ref_types[k], nw->v[fk.columns[k]], a, pv[fk.ref_at[k]],
+                                        e.cx.tz);
+                    pn[fk.ref_at[k]] = false;
+                }
+                const int leaf = fits ? fk.ref_router->route(pv, std::span<const bool>(pn.get(), n)) : -1;
+                tree = leaf < 0 ? 0 : fk.ref_leaves[static_cast<size_t>(leaf)].first;
+                primary = leaf < 0 || fk.ref_leaves[static_cast<size_t>(leaf)].second;
+            }
             std::string kd = key_detail(t, fk.columns, *nw, e.cx.tz, "");
             kd.pop_back();
             if (e.t->deferred(fk.name, fk.deferrable, fk.initially_deferred))
@@ -1134,25 +1159,36 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 row->types = fk.ref_types;
                 row->desc = fk.ref_desc;
                 row->tz = e.cx.tz;
-                e.t->defer(child_check(wt, fk, std::move(key), t.relation, std::move(kd), std::move(row)), fk.name,
-                           t.tree);
+                e.t->defer(child_check(wt, fk, tree, primary, std::move(key), t.relation, std::move(kd), std::move(row)),
+                           fk.name, t.tree);
             }
             else
-                cs.at_end.push_back(child_check(wt, fk, std::move(key), t.relation, std::move(kd)));
+                cs.at_end.push_back(child_check(wt, fk, tree, primary, std::move(key), t.relation, std::move(kd)));
         }
     // The rows that reference this one: RESTRICT now, NO ACTION at the end, the actions on them.
     std::vector<const target_table::referencing*> own_actions;
     if (old)
         for (const auto& rf : t.referenced_by)
         {
-            if (nw && !image_changed(rf.key))
+            // A move answers a key referencing its leaf itself as a delete.
+            const table_row* upd = nw ? nw : rf.cloned ? moved_to : nullptr;
+            if (upd && !image_changed(rf.key))
                 continue;
-            const fk_action act = nw ? rf.on_update : rf.on_delete;
+            const fk_action act = upd ? rf.on_update : rf.on_delete;
             if (act == fk_action::restrict || act == fk_action::no_action)
             {
                 const std::string kd = key_detail(t, rf.key, *old, e.cx.tz, "");
-                auto check = parent_check(wt, rf, referencing_of(rf, t, *old, e.cx.tz), t.relation, kd.substr(0, kd.size() - 1),
-                                          act == fk_action::restrict);
+                const std::string* name = &rf.name;
+                const std::string* relation = &t.relation;
+                if (!nw && upd && cs.move_root)
+                    for (const auto& [ref, n] : rf.levels)
+                        if (ref == cs.move_root->id)
+                        {
+                            name = &n;
+                            relation = &cs.move_root->name;
+                        }
+                auto check = parent_check(wt, rf, referencing_of(rf, t, *old, e.cx.tz), *relation, kd.substr(0, kd.size() - 1),
+                                          act == fk_action::restrict, *name);
                 if (act == fk_action::restrict)
                 {
                     if (!co_await run_check(e, std::move(check)))
@@ -1171,7 +1207,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
                 own_actions.push_back(&rf);
                 continue;
             }
-            if (!co_await act_on_children(e, rf, t, *old, nw, cs))
+            if (!co_await act_on_children(e, rf, t, *old, upd, cs))
                 co_return false;
         }
     // The unique indexes whose value is new, before anything of this row is written.
@@ -1388,7 +1424,7 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             }
     }
     for (const auto* rf : own_actions)
-        if (!co_await act_on_children(e, *rf, t, *old, nw, cs))
+        if (!co_await act_on_children(e, *rf, t, *old, nw ? nw : rf->cloned ? moved_to : nullptr, cs))
             co_return false;
     if (e.t->held_back())
         co_await wait_awaiter{e, [&](std::function<void()> cb) { e.t->when_caught_up(std::move(cb)); }};
@@ -2194,6 +2230,8 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
     evaluator rcev, cwhere;
     std::vector<evaluator> cexist, ouev;
     change_state cs;
+    if (n.move)
+        cs.move_root = &n.move->router->parent();
     batch out;
     // Rows that leave this leaf for another, in the table's columns, inserted by n.move.
     batch moved;
@@ -2828,7 +2866,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                     if (to != n.move_leaf)
                     {
                         // The row leaves this leaf; the table's routed insert puts it where its key belongs.
-                        if (!co_await write_change(e, t, &old, nullptr, cs, false))
+                        if (!co_await write_change(e, t, &old, nullptr, cs, false, &nw))
                             SQL_FAIL();
                         if (moved.rows == batch_rows)
                         {

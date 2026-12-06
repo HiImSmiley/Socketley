@@ -552,6 +552,18 @@ struct worktable_scan_node final : node
 // UNION ALL of its children; set_op the rest of the set operations.
 struct append_node final : node
 {
+    // A partitioned table's leaves pruned once the parameters are known (Postgres' initial run-time pruning): the key's
+    // conditions on them, and each child's leaf among the router's.
+    struct by_param
+    {
+        uint16_t column{0};                 // of the partitioned table
+        char op{'='};                       // '=', '<', 'l' (<=), '>', 'g' (>=)
+        uint32_t param{0};                  // its index among the parameters
+    };
+    std::shared_ptr<const partition_router> router;
+    std::vector<by_param> by_params;
+    std::vector<type_ref> key_types;        // the partitioned table's columns
+    std::vector<uint32_t> leaf_of;          // per child
     append_node() : node(node_kind::append) {}
 };
 struct set_op_node final : node
@@ -660,6 +672,10 @@ struct target_table
         bool match_full{false};                       // MATCH FULL: all columns NULL or none
         bool deferrable{false}, initially_deferred{false};
         std::string ref_relation;
+        // A partitioned referenced table: the key is looked up in the leaf the router names for it.
+        std::shared_ptr<const partition_router> ref_router;
+        std::vector<uint16_t> ref_at;                 // each key column's column in the referenced table
+        std::vector<std::pair<tree_id, bool>> ref_leaves;   // per leaf: ref_tree and ref_primary there
     };
     std::vector<foreign_key> foreign_keys;
     // The foreign keys of other tables that reference this one: what a delete, or an update of the referenced key,
@@ -676,6 +692,9 @@ struct target_table
         std::vector<uint16_t> set_columns;            // ON DELETE SET NULL (a): the columns it sets, empty for all
         std::vector<std::pair<uint16_t, program>> defaults;   // SET DEFAULT: the key columns' defaults
         bool deferrable{false}, initially_deferred{false};
+        std::string child_relation;                   // the referencing table as messages name it (a partitioned one)
+        bool cloned{false};                           // through a key referencing a table this one is a partition of
+        std::vector<std::pair<oid, std::string>> levels;   // cloned: the key's name at each table it references above
     };
     std::vector<referencing> referenced_by;
 };

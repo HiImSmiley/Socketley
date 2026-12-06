@@ -3711,6 +3711,8 @@ void db_session::send_explain(const plan& pl, const explain_options& eo, const s
 void db_session::run_explain(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::explain_statement&>(st);
+    // From a portal: its query's parameters, typed as Describe gave them and valued by the Bind.
+    const std::shared_ptr<portal_state> from = std::move(m_stmt_portal);
     explain_options eo;
     bool timing_set = false, summary_set = false;
     for (const ast::option& o : s.options)
@@ -3842,8 +3844,10 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
         inner->kind != ast::stmt_kind::update && inner->kind != ast::stmt_kind::delete_)
         return done(db_error{"0A000", "EXPLAIN of this statement is not supported"}, {});
     auto cat = catalog_for_statement();
-    bind_context cx = binding(*cat);
     auto p = std::make_shared<prepared>();
+    if (from)
+        p->client_types.assign(from->st->shape.param_types.begin(), from->st->shape.param_types.end());
+    bind_context cx = binding(*cat, p->client_types);
     p->runs_plan = true;
     bind_error be;
     if (!db::bind(*inner, cx, p->q, be))
@@ -3882,7 +3886,8 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
         void finished() override {}
     };
     auto sink_keep = std::make_shared<discard>();
-    run_query(p, {}, *sink_keep, false, 0, [send, sink_keep](db_error e, std::string) mutable { send(e); });
+    run_query(p, from ? from->params : std::vector<std::pair<datum, bool>>{}, *sink_keep, false, 0,
+              [send, sink_keep](db_error e, std::string) mutable { send(e); });
 }
 
 // WAIT FOR LSN (ExecWaitStmt): a mirror waits until it has replayed the owner's log to that position, the owner with
@@ -5351,6 +5356,28 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
         std::vector<datum> vals(st->types.size()), kv(st->key_cols.size());
         auto nulls = std::make_unique<bool[]>(st->types.size());
         auto knulls = std::make_unique<bool[]>(st->key_cols.size());
+        // The DETAIL of a repeated key, its values as Postgres' _bt_check_unique prints them.
+        const auto duplicated = [this, st](std::string_view row) {
+            arena da;
+            std::vector<datum> v(st->types.size());
+            const auto n = std::make_unique<bool[]>(st->types.size() + 1);
+            if (!decode_row(st->types, row, st->all, da, v, std::span<bool>(n.get(), st->types.size()), st->missing.get()))
+                return std::string("Key is duplicated.");
+            std::string names, values;
+            for (size_t k = 0; k < st->key_cols.size(); ++k)
+            {
+                const uint16_t c = st->key_cols[k];
+                std::string text = "null";
+                if (!n[c])
+                {
+                    text.clear();
+                    to_text(type_ref{st->types[c].oid, -1}, v[c], text, &m_zone);
+                }
+                names += (k ? ", " : "") + st->names[c];
+                values += (k ? ", " : "") + text;
+            }
+            return "Key (" + names + ")=(" + values + ") is duplicated.";
+        };
         for (;;)
         {
             // Before the next row is taken, which a wait would drop.
@@ -5374,9 +5401,9 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
             {
                 if (!load)
                     return done({});
-                return m_txn->finish_load(st->to, [st, done](db_error e, std::optional<bulk_load::duplicate> dup) {
+                return m_txn->finish_load(st->to, [st, done, duplicated](db_error e, std::optional<bulk_load::duplicate> dup) {
                     if (dup)
-                        return done(db_error{"23505", "could not create unique index \"" + st->pk_name + "\"", "Key is duplicated."});
+                        return done(db_error{"23505", "could not create unique index \"" + st->pk_name + "\"", duplicated(dup->row)});
                     done(std::move(e));
                 });
             }
@@ -5425,7 +5452,7 @@ void db_session::rewrite_table(std::shared_ptr<const relation_desc> table, tree_
             std::string seen;
             const step dup = m_txn->get(st->to, k, seen, [] {});
             if (dup == step::row)
-                return done(db_error{"23505", "could not create unique index \"" + st->pk_name + "\"", "Key is duplicated."});
+                return done(db_error{"23505", "could not create unique index \"" + st->pk_name + "\"", duplicated(row)});
             if (db_error e = m_txn->put(st->to, k, std::string(row)); !e.sqlstate.empty())
                 return done(e);
         }
@@ -5779,6 +5806,20 @@ void db_session::validate(const ddl_effect::validation& v, std::function<void(db
         message = "check constraint \"" + v.constraint + "\" of relation \"" + r->name + "\" is violated by some row";
         break;
     }
+    case ddl_effect::validation::kind::referenced:
+    {
+        auto first = std::make_shared<std::vector<std::optional<std::string>>>();
+        return run_internal_tag(v.condition, true, [first, message = v.constraint, names = v.names, child = r->name,
+                                                    done](db_error e, uint64_t rows, std::string) {
+            if (!e.sqlstate.empty() || !rows)
+                return done(e);
+            std::string values;
+            for (size_t i = 0; i < first->size(); ++i)
+                values += (i ? ", " : "") + ((*first)[i] ? *(*first)[i] : std::string("null"));
+            done(db_error{"23503", message,
+                          "Key (" + names + ")=(" + values + ") is still referenced from table \"" + child + "\"."});
+        }, first);
+    }
     case ddl_effect::validation::kind::foreign:
     {
         const constraint_desc* c = nullptr;
@@ -5786,7 +5827,8 @@ void db_session::validate(const ddl_effect::validation& v, std::function<void(db
             if (x.name == v.constraint)
                 c = &x;
         const relation_desc* ref = c ? cat->relation(c->ref_relation) : nullptr;
-        if (!c || !ref)
+        // A partitioned table's rows are its partitions', each checked by its clone of the key.
+        if (!c || !ref || r->k == relation_desc::kind::partitioned)
             return done({});
         const schema_desc* rs = cat->schema(ref->schema);
         std::string cond, notnull;
@@ -6124,6 +6166,29 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
         {
             p->shape.columns = utility_columns(*p->ast[0]);
             p->shape.rows = true;
+            // EXPLAIN's parameters are its query's, as Postgres' ExplainQuery binds them.
+            if (const ast::statement* q = p->ast[0]->kind == ast::stmt_kind::explain
+                                              ? static_cast<const ast::explain_statement&>(*p->ast[0]).stmt.get()
+                                              : nullptr;
+                q && (q->kind == ast::stmt_kind::select || q->kind == ast::stmt_kind::insert ||
+                      q->kind == ast::stmt_kind::update || q->kind == ast::stmt_kind::delete_))
+            {
+                prepared inner;
+                const size_t end = std::min<size_t>(p->sql.size(), p->ast[0]->loc + p->ast[0]->len);
+                const size_t from = std::min<size_t>(q->loc, end);
+                inner.sql = p->sql.substr(from, end - from);
+                if (!parse_one(inner.sql, inner.ast, err) || inner.ast.size() != 1)
+                {
+                    if (err.sqlstate.empty())
+                        err = pg::sql_error{"42601", "EXPLAIN needs one query", "", "", 0};
+                    return false;
+                }
+                inner.client_types = p->client_types;
+                inner.runs_plan = true;
+                if (!plan_prepared(inner, err))
+                    return false;
+                p->shape.param_types = inner.shape.param_types;
+            }
         }
     }
     out = p->shape;

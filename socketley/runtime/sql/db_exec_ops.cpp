@@ -20,6 +20,7 @@
 #include "db_json.h"
 #include "db_jsonpath.h"
 #include "db_keys.h"
+#include "db_partition.h"
 #include "db_pg_keywords.h"
 
 namespace socketley::sql::db::exec
@@ -4904,9 +4905,42 @@ stream merge_join_op(const merge_join_node& n, env& e, const row_ref* outer)
 
 stream append_op(const append_node& n, env& e, const row_ref* outer)
 {
+    // The leaves the parameters' values leave no row in are not read (a NULL one leaves none in any).
+    std::vector<bool> keep;
+    if (n.router && n.leaf_of.size() == n.children.size())
+    {
+        partition_router::limits lim(n.key_types.size());
+        bool none = false;
+        for (const append_node::by_param& b : n.by_params)
+        {
+            if (b.param >= e.params.values.size() || e.params.nulls[b.param])
+            {
+                none = true;
+                break;
+            }
+            const datum& d = e.params.values[b.param];
+            if (b.op == '=')
+            {
+                lim.eq_known[b.column] = true;
+                lim.eq[b.column] = d;
+                continue;
+            }
+            std::string key;
+            row_part_key(n.key_types[b.column], d, key);
+            const bool lower = b.op == '>' || b.op == 'g';
+            std::string& at = lower ? lim.lo[b.column] : lim.hi[b.column];
+            if (at.empty() || (lower ? key > at : key < at))
+            {
+                at = key;
+                (lower ? lim.lo_incl : lim.hi_incl)[b.column] = b.op == 'g' || b.op == 'l';
+            }
+        }
+        keep = none ? std::vector<bool>(n.router->leaves().size(), false) : n.router->prune(lim);
+    }
     std::vector<stream> kids;
-    for (const auto& c : n.children)
-        kids.push_back(build(*c, e, outer));
+    for (size_t i = 0; i < n.children.size(); ++i)
+        if (keep.empty() || (n.leaf_of[i] < keep.size() && keep[n.leaf_of[i]]))
+            kids.push_back(build(*n.children[i], e, outer));
     for (;;)
     {
         for (stream& k : kids)

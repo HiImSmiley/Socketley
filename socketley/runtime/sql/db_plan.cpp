@@ -3369,6 +3369,7 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
     // What the conditions say of the key: `column op constant`, either way round.
     partition_router::limits lim(e.types.size());
     arena values;
+    std::vector<append_node::by_param> by_params;
     for (const bound::expr* p : all)
     {
         if (p->k != bound::kind::call)
@@ -3379,10 +3380,22 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
         std::string op = c.op;
         const bound::expr* col = c.args[0].get();
         const bound::expr* k = c.args[1].get();
-        if (col->k == bound::kind::constant)
+        if (col->k == bound::kind::constant || col->k == bound::kind::param)
         {
             std::swap(col, k);
             op = op == "<" ? ">" : op == ">" ? "<" : op == "<=" ? ">=" : op == ">=" ? "<=" : op;
+        }
+        // A parameter of the key's own type: pruned when the statement runs.
+        if (col->k == bound::kind::column && k->k == bound::kind::param && e.router &&
+            (op == "=" || op == "<" || op == "<=" || op == ">" || op == ">="))
+        {
+            const auto& cc = static_cast<const bound::column&>(*col);
+            const int number = static_cast<const bound::param&>(*k).number;
+            if (!cc.levels_up && cc.rte == rte && cc.attno && cc.attno <= e.types.size() && number > 0 &&
+                e.types[cc.attno - 1u].oid == k->type.oid)
+                by_params.push_back({static_cast<uint16_t>(cc.attno - 1u),
+                                     op == "<=" ? 'l' : op == ">=" ? 'g' : op[0], static_cast<uint32_t>(number - 1)});
+            continue;
         }
         if (col->k != bound::kind::column || k->k != bound::kind::constant)
             continue;
@@ -3418,6 +3431,12 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
     const std::vector<bool> keep = e.router ? e.router->prune(lim) : std::vector<bool>(e.inh_children.size(), true);
     auto ap = make<append_node>();
     ap->out = e.types;
+    if (!by_params.empty())
+    {
+        ap->router = e.router;
+        ap->by_params = std::move(by_params);
+        ap->key_types = e.types;
+    }
     std::vector<const bound::expr*> above;
     bool first = true;
     double rows = 0;
@@ -3570,6 +3589,7 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
             const auto it = cp.l.cols.find({c, static_cast<uint16_t>(k + 1)});
             in_order = it != cp.l.cols.end() && it->second == k;
         }
+        ap->leaf_of.push_back(static_cast<uint32_t>(i));
         if (in_order)
         {
             ap->children.push_back(std::move(cp.n));
@@ -5370,9 +5390,15 @@ bool planner::make_target(const relation_desc& r, target_table& t)
                     else
                         m_err = {};
                 }
+    // A key's clone for a partition of the table it references is checked by the key itself.
+    const auto clone_here = [](const relation_desc& holder, const constraint_desc& c) {
+        return c.parent && std::any_of(holder.constraints.begin(), holder.constraints.end(),
+                                       [&](const constraint_desc& x) { return x.id == c.parent; });
+    };
     for (const constraint_desc& c : r.constraints)
     {
-        if (c.k != constraint_desc::kind::foreign || !c.enforced || !cat || r.triggers_disabled || fk_off())
+        if (c.k != constraint_desc::kind::foreign || !c.enforced || !cat || r.triggers_disabled || fk_off() ||
+            clone_here(r, c))
             continue;
         const relation_desc* ref = cat->relation(c.ref_relation);
         if (!ref)
@@ -5401,19 +5427,64 @@ bool planner::make_target(const relation_desc& r, target_table& t)
             fk.columns.push_back(static_cast<uint16_t>(c.columns[at] - 1));
             fk.ref_types.push_back(ref->columns[static_cast<size_t>(by->columns[k] - 1)].type);
             fk.ref_desc.push_back(k < by->desc.size() && by->desc[k]);
+            fk.ref_at.push_back(static_cast<uint16_t>(by->columns[k] - 1));
+        }
+        if (ref->k == relation_desc::kind::partitioned)
+        {
+            fk.ref_router = partition_router::build(*cat, *ref, m_o.time_zone);
+            if (!fk.ref_router)
+                return fail("XX000", "the partitions of \"" + ref->name + "\" do not resolve");
+            // Each leaf's own key over the same columns: its primary key, else its unique index.
+            for (const partition_router::leaf& lf : fk.ref_router->leaves())
+            {
+                const index_desc* in = nullptr;
+                for (const index_desc& x : lf.rel->indexes)
+                {
+                    bool same = (x.primary || x.unique) && !x.where_sql && x.exprs.empty() && x.columns.size() == by->columns.size();
+                    for (size_t k = 0; same && k < by->columns.size(); ++k)
+                        same = x.columns[k] - 1 == lf.from_parent[static_cast<size_t>(by->columns[k] - 1)];
+                    if (same && (!in || x.primary))
+                        in = &x;
+                }
+                if (!in)
+                    return fail("42830", "there is no unique constraint matching given keys for referenced table \"" +
+                                             lf.rel->name + "\"");
+                fk.ref_leaves.emplace_back(in->primary ? lf.rel->tree : in->tree, in->primary);
+            }
         }
         t.foreign_keys.push_back(std::move(fk));
     }
     if (!cat)
         return true;
     // The foreign keys that reference this table, each with its table's shape for the follow-on changes.
-    for (const relation_desc* child : cat->referencing(r.id))
-        for (const constraint_desc& c : child->constraints)
+    // A partitioned referencing table's rows are its leaves', each with the key's columns as its own.
+    const auto add_referencing = [&](const relation_desc& holder, const constraint_desc& key, const relation_desc& leaf,
+                                     const std::vector<int16_t>* from_parent) -> bool {
+        const auto here = [&](int16_t a) {
+            return from_parent ? static_cast<int16_t>((*from_parent)[static_cast<size_t>(a - 1)] + 1) : a;
+        };
+        constraint_desc lc = key;
+        for (int16_t& a : lc.columns)
+            a = here(a);
+        for (int16_t& a : lc.set_columns)
+            a = here(a);
+        const relation_desc* child = &leaf;
         {
-            if (c.k != constraint_desc::kind::foreign || !c.enforced || c.ref_relation != r.id || r.triggers_disabled ||
-                fk_off())
-                continue;
             target_table::referencing rf;
+            rf.child_relation = holder.name;
+            rf.cloned = key.parent != 0;
+            // A row moved by an UPDATE of a table above answers by that table's key, as its trigger does.
+            for (const constraint_desc* up = &key; up && up->parent;)
+            {
+                const constraint_desc* next = nullptr;
+                for (const constraint_desc& x : holder.constraints)
+                    if (x.id == up->parent)
+                        next = &x;
+                if (next)
+                    rf.levels.emplace_back(next->ref_relation, next->name);
+                up = next;
+            }
+            const constraint_desc& c = lc;
             rf.name = c.name;
             rf.on_delete = c.on_delete;
             rf.on_update = c.on_update;
@@ -5471,6 +5542,28 @@ bool planner::make_target(const relation_desc& r, target_table& t)
             if (!rf.child)
                 return false;
             t.referenced_by.push_back(std::move(rf));
+        }
+        return true;
+    };
+    for (const relation_desc* holder : cat->referencing(r.id))
+        for (const constraint_desc& c : holder->constraints)
+        {
+            // A partition's clone of its table's key answers through that key.
+            if (c.k != constraint_desc::kind::foreign || !c.enforced || c.ref_relation != r.id || r.triggers_disabled ||
+                fk_off() || (c.parent && !clone_here(*holder, c)))
+                continue;
+            if (holder->k != relation_desc::kind::partitioned)
+            {
+                if (!add_referencing(*holder, c, *holder, nullptr))
+                    return false;
+                continue;
+            }
+            const auto router = partition_router::build(*cat, *holder, m_o.time_zone);
+            if (!router)
+                return fail("XX000", "the partitions of \"" + holder->name + "\" do not resolve");
+            for (const partition_router::leaf& lf : router->leaves())
+                if (!add_referencing(*holder, c, *lf.rel, &lf.from_parent))
+                    return false;
         }
     return true;
 }

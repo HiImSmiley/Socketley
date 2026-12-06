@@ -65,9 +65,12 @@ struct ddl_effect
     {
         std::shared_ptr<const relation_desc> table;
         // rows: any row meeting `condition` is the error 23514 `constraint` names (a partition's bound).
-        enum class kind : uint8_t { check, not_null, foreign, domain_not_null, domain_check, rows } k{kind::check};
+        // referenced: `condition` reads the key (`names`) of a row of `table` still referencing a partition detached,
+        // the error 23503 `constraint` names.
+        enum class kind : uint8_t { check, not_null, foreign, domain_not_null, domain_check, rows, referenced } k{kind::check};
         std::string constraint;                        // its name (check, foreign), or the column (not_null, domain_*)
         std::string condition{};                       // domain_check: the CHECK over the column; rows: the WHERE
+        std::string names{};                           // referenced: the key's columns, for the DETAIL
     };
     std::vector<validation> validations;
     // A sequence set to a value (RESTART, TRUNCATE ... RESTART IDENTITY): its state tree and the next value.

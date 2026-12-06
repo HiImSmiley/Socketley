@@ -242,7 +242,7 @@ std::string encode(const relation_desc& d)
     // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated,
     // 10 the triggers, 11 the replica identity, 12 row security and the policies, 13 the columns' compression, 14
     // their ON UPDATE, 15 the replica identity's index, 16 the clustered index, 17 the partitioning and a partition's
-    // bound, 18 the indexes' parent index.
+    // bound, 18 the indexes' parent index and the constraints' parent constraint.
     w.u(18);
     w.u(d.id);
     w.u(d.schema);
@@ -380,6 +380,7 @@ std::string encode(const relation_desc& d)
     w.u(d.bound.modulus);
     w.u(d.bound.remainder);
     w.list(d.indexes, [&](const index_desc& x) { w.u(x.parent); });
+    w.list(d.constraints, [&](const constraint_desc& c) { w.u(c.parent); });
     return w.out;
 }
 
@@ -639,6 +640,10 @@ bool decode(std::string_view row, relation_desc& d)
             return false;
         for (index_desc& x : d.indexes)
             x.parent = static_cast<oid>(r.u());
+        if (r.count() != d.constraints.size())
+            return false;
+        for (constraint_desc& c : d.constraints)
+            c.parent = static_cast<oid>(r.u());
     }
     return r.ok && r.at == row.size();
 }

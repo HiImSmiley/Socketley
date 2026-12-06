@@ -10,6 +10,7 @@
 #include <cerrno>
 #include <algorithm>
 #include <charconv>
+#include <functional>
 #include <cstdlib>
 #include <map>
 #include <optional>
@@ -46,6 +47,10 @@ public:
     bool run(const ast::statement& s);
     // Whether a change of the statement did not apply to the catalog (apply()).
     bool unapplied() const { return m_unapplied; }
+    // Postgres' clones of a foreign key (CloneFkReferencing, addFkRecurseReferenced) made, kept in step and dropped as
+    // the constraints and partitions now are: a partition holds its table's keys, and a key referencing a partitioned
+    // table holds one per partition of it, which that partition's changes answer to.
+    void sync_fk_clones();
 
 private:
     // A message may carry its DETAIL and HINT after it, as psql prints them; they go to their own fields.
@@ -134,6 +139,9 @@ private:
         return !m_env.pending_events(r.tree) ||
                fail("55006", "cannot " + std::string(what) + " \"" + r.name + "\" because it has pending trigger events");
     }
+    // ALTER TABLE ... DROP CONSTRAINT: the names and kinds dropped on the table, which its partitions drop with it.
+    std::set<std::pair<std::string, constraint_desc::kind>> m_dropped_kinds;
+    std::set<oid> m_dropped_indexes;                     // and the indexes of the keys among them
     struct nn_wish
     {
         std::string name;
@@ -1257,10 +1265,7 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
         }
         if (!ref)
             return false;
-        if (ref->k == relation_desc::kind::partitioned)
-            return fail("0A000", "a foreign key referencing partitioned table \"" + ref->name + "\" is not supported yet",
-                        c.loc);
-        if (ref->k != relation_desc::kind::table)
+        if (ref->k != relation_desc::kind::table && ref->k != relation_desc::kind::partitioned)
             return fail("42809", "referenced relation \"" + ref->name + "\" is not a table", c.loc);
         // Neither side may outlive the other, as in Postgres: a read-only transaction then writes only temporary rows.
         if (r.temporary != ref->temporary)
@@ -1810,11 +1815,6 @@ bool ddl::create_table(const ast::create_table_statement& s)
     }
     if (r.k == relation_desc::kind::partitioned && !unique_covers_key(r))
         return false;
-    // Its partitions would not check it: a row goes to them, not to the table.
-    if (r.k == relation_desc::kind::partitioned)
-        for (const constraint_desc& k : r.constraints)
-            if (k.k == constraint_desc::kind::foreign)
-                return fail("0A000", "a foreign key on a partitioned table is not supported yet");
     if (parent)
     {
         if (!partition_bound_of(*parent, s.bound, r.bound))
@@ -3978,26 +3978,47 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
         for (const relation_desc* p : m_cur->partitions(r.id))
             if (!drop_relation(*p, cascade, gone))
                 return false;
-    // The foreign keys of other tables that reference this one.
+    // The foreign keys of other tables that reference this one, every one named when they keep it.
+    std::string depends;
     for (const relation_desc* child : m_cur->referencing(r.id))
     {
         if (gone.count(child->id) || m_dropping.count(child->id))
             continue;
+        // A clone of a key answers by its key: the one of its table without a parent there.
+        const auto own = [&](oid id) -> const constraint_desc* {
+            for (const constraint_desc& x : child->constraints)
+                if (x.id == id)
+                    return &x;
+            return nullptr;
+        };
+        std::set<oid> keys;
         for (const constraint_desc& c : child->constraints)
             if (c.k == constraint_desc::kind::foreign && c.ref_relation == r.id)
             {
+                const constraint_desc* key = &c;
+                while (key->parent && own(key->parent))
+                    key = own(key->parent);
+                // A partition's clone of its table's key, or a key of a table dropped with this one, is named there.
+                if ((key->parent && !own(key->parent)) || (key != &c && gone.count(key->ref_relation)) ||
+                    !keys.insert(key->id).second)
+                    continue;
                 if (!cascade)
-                    return fail("2BP01", "cannot drop table " + r.name + " because other objects depend on it\nDETAIL:  "
-                                         "constraint " + c.name + " on table " + child->name + " depends on table " +
-                                         r.name + "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
-                notice("drop cascades to constraint " + c.name + " on table " + child->name);
+                    depends += (depends.empty() ? "" : "\n") + std::string("constraint ") + key->name + " on table " +
+                               child->name + " depends on table " + r.name;
+                else
+                    notice("drop cascades to constraint " + key->name + " on table " + child->name);
             }
+        if (!depends.empty())
+            continue;
         relation_desc changed = *child;
         std::erase_if(changed.constraints, [&](const constraint_desc& c) {
-            return c.k == constraint_desc::kind::foreign && c.ref_relation == r.id;
+            return c.k == constraint_desc::kind::foreign && (c.ref_relation == r.id || keys.count(c.id));
         });
         put(changed);
     }
+    if (!depends.empty())
+        return fail("2BP01", "cannot drop table " + r.name + " because other objects depend on it\nDETAIL:  " + depends +
+                                 "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
     // Views over it.
     for (const relation_desc* v : dependent_views(gone))
     {
@@ -5696,7 +5717,8 @@ static bool recurses(const ast::alter_table_cmd& c)
     case T::set_storage:
     case T::set_compression: return true;
     case T::add_constraint:
-        return c.con.t == ast::constraint::type::check || c.con.t == ast::constraint::type::not_null;
+        return c.con.t == ast::constraint::type::check || c.con.t == ast::constraint::type::not_null ||
+               c.con.t == ast::constraint::type::primary_key || c.con.t == ast::constraint::type::unique;
     default: return false;
     }
 }
@@ -5725,13 +5747,22 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
     // A key added with ONLY is the partitioned table's alone, its partitions' indexes attached to it after (pg_dump).
     if (t->k == relation_desc::kind::partitioned)
         for (const ast::alter_table_cmd& c : s.cmds)
-            if (c.t == ast::alter_table_cmd::type::add_constraint && !recurses(c) &&
-                (c.con.t == ast::constraint::type::foreign_key || (!s.only && !m_cur->partitions(t->id).empty())))
-                return fail("0A000", c.con.t == ast::constraint::type::foreign_key
-                                         ? "a foreign key on a partitioned table is not supported yet"
-                                         : "a unique constraint added to a partitioned table with partitions is not "
-                                           "supported yet without ONLY: add it with ONLY and attach each partition's "
-                                           "index with ALTER INDEX ... ATTACH PARTITION");
+        {
+            // A foreign key's partitions take it as clones (sync_fk_clones), which ONLY would leave them without.
+            if (c.t == ast::alter_table_cmd::type::add_constraint && c.con.t == ast::constraint::type::foreign_key)
+            {
+                if (s.only)
+                    return fail("42809", "cannot use ONLY for foreign key on partitioned table \"" + t->name +
+                                             "\" referencing relation \"" + c.con.ref_table.last() + "\"");
+            }
+            else if (c.t == ast::alter_table_cmd::type::add_constraint && !c.con.using_index.empty() &&
+                     (c.con.t == ast::constraint::type::primary_key || c.con.t == ast::constraint::type::unique))
+                return fail("0A000", "ALTER TABLE / ADD CONSTRAINT USING INDEX is not supported on partitioned tables");
+            else if (c.t == ast::alter_table_cmd::type::add_constraint && !recurses(c) && !s.only &&
+                     !m_cur->partitions(t->id).empty())
+                return fail("0A000", "an exclusion constraint added to a partitioned table with partitions is not "
+                                     "supported yet");
+        }
     relation_desc r = *t;
     const auto column = [&](const std::string& name, bool if_exists, column_desc*& out) {
         out = nullptr;
@@ -5963,24 +5994,76 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
                 }
             break;
         case T::add_constraint:
-            if (!add_constraint(r, c.con, true))
+        {
+            const bool key = c.con.t == ast::constraint::type::primary_key || c.con.t == ast::constraint::type::unique;
+            const relation_desc* up = child && key ? m_cur->relation(r.partition_of) : nullptr;
+            const constraint_desc* made = up && !up->constraints.empty() ? &up->constraints.back() : nullptr;
+            if (made)
+            {
+                // DefineIndex on a partition: a key of its own like its table's new one is attached, else one is made
+                // under the partition's own name.
+                relation_desc probe = r;
+                link_indexes(probe, *up);
+                const bool own = std::any_of(probe.indexes.begin(), probe.indexes.end(), [&](const index_desc& y) {
+                    return y.parent == made->index &&
+                           std::any_of(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& k) { return k.index == y.id; });
+                });
+                if (own)
+                {
+                    r = std::move(probe);
+                    break;
+                }
+                else
+                {
+                    ast::constraint y;
+                    y.t = c.con.t;
+                    y.loc = c.con.loc;
+                    y.columns = c.con.columns;
+                    y.include = c.con.include;
+                    y.nulls_not_distinct = c.con.nulls_not_distinct;
+                    y.deferrable = c.con.deferrable;
+                    y.initially_deferred = c.con.initially_deferred;
+                    if (!add_constraint(r, y, true))
+                        return false;
+                    link_indexes(r, *up);
+                }
+            }
+            else if (!add_constraint(r, c.con, true))
                 return false;
-            if (r.k == relation_desc::kind::partitioned && (c.con.t == ast::constraint::type::primary_key ||
-                                                            c.con.t == ast::constraint::type::unique))
+            if (r.k == relation_desc::kind::partitioned && key)
             {
                 if (!unique_covers_key(r))
                     return false;
-                // Invalid until each partition's index is attached to it, as an index made ON ONLY.
-                const oid made = r.constraints.back().index;
+                // With ONLY, invalid until each partition's index is attached to it, as an index made ON ONLY.
+                const oid idx = r.constraints.back().index;
                 for (index_desc& x : r.indexes)
-                    if (x.id == made)
-                        x.valid = m_cur->partitions(r.id).empty();
+                    if (x.id == idx)
+                        x.valid = !s.only || m_cur->partitions(r.id).empty();
             }
             break;
+        }
         case T::drop_constraint:
         {
-            const auto it = std::find_if(r.constraints.begin(), r.constraints.end(),
-                                         [&](const constraint_desc& k) { return k.name == c.name; });
+            auto it = std::find_if(r.constraints.begin(), r.constraints.end(),
+                                   [&](const constraint_desc& k) { return k.name == c.name; });
+            if (child)
+            {
+                // A partition's key attached to the one its table drops goes with it, whatever its name.
+                const auto attached = std::find_if(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& k) {
+                    return (k.k == constraint_desc::kind::primary || k.k == constraint_desc::kind::unique) &&
+                           std::any_of(r.indexes.begin(), r.indexes.end(), [&](const index_desc& x) {
+                               return x.id == k.index && x.parent && m_dropped_indexes.count(x.parent);
+                           });
+                });
+                // Its clones of a foreign key go with the key (sync_fk_clones), and are named on their own; a
+                // constraint of its own that shares the name of one of another kind stays.
+                if (attached != r.constraints.end())
+                    it = attached;
+                else if (it == r.constraints.end() || it->k == constraint_desc::kind::foreign ||
+                         it->k == constraint_desc::kind::primary || it->k == constraint_desc::kind::unique ||
+                         !m_dropped_kinds.count({c.name, it->k}))
+                    break;
+            }
             if (it == r.constraints.end())
             {
                 if (c.if_exists)
@@ -5990,6 +6073,13 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
                 }
                 return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
             }
+            if (!child)
+                m_dropped_kinds.insert({c.name, it->k});
+            if (it->k == constraint_desc::kind::primary || it->k == constraint_desc::kind::unique)
+                m_dropped_indexes.insert(it->index);
+            const std::string dropped = it->name;
+            if (it->k == constraint_desc::kind::foreign && it->parent)
+                return fail("42P16", "cannot drop inherited constraint \"" + c.name + "\" of relation \"" + r.name + "\"");
             if (it->k == constraint_desc::kind::primary)
             {
                 if (!drop_primary_key(r))
@@ -6035,8 +6125,7 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
                         m_out.dropped.push_back(x.tree);
                 std::erase_if(r.indexes, [&](const index_desc& x) { return x.id == idx; });
             }
-            r.constraints.erase(std::find_if(r.constraints.begin(), r.constraints.end(),
-                                             [&](const constraint_desc& k) { return k.name == c.name; }));
+            std::erase_if(r.constraints, [&](const constraint_desc& k) { return k.name == dropped; });
             break;
         }
         case T::alter_constraint:
@@ -6420,8 +6509,286 @@ bool ddl::detach_partition(relation_desc& parent, const ast::alter_table_cmd& c)
     d.bound = {};
     for (index_desc& x : d.indexes)
         x.parent = 0;
+    // Its table's foreign keys stay as its own (sync_fk_clones drops what referenced it through its table).
+    for (constraint_desc& k : d.constraints)
+        if (k.k == constraint_desc::kind::foreign && k.parent &&
+            std::any_of(parent.constraints.begin(), parent.constraints.end(), [&](const constraint_desc& x) { return x.id == k.parent; }))
+            k.parent = 0;
+    // RI_PartitionRemove_Check: no row references a key it takes away.
+    const auto qualified = [&](const relation_desc& x) { return quote_identifier(schema_of(x.schema)) + "." + quote_identifier(x.name); };
+    for (const relation_desc* holder : m_cur->referencing(t->id))
+        for (const constraint_desc& k : holder->constraints)
+        {
+            if (k.k != constraint_desc::kind::foreign || k.ref_relation != t->id || !k.parent ||
+                std::none_of(holder->constraints.begin(), holder->constraints.end(), [&](const constraint_desc& x) {
+                    return x.id == k.parent && x.ref_relation == parent.id;
+                }))
+                continue;
+            std::string keys, names, cond, notnull;
+            for (size_t i = 0; i < k.columns.size(); ++i)
+            {
+                const std::string& a = holder->columns[static_cast<size_t>(k.columns[i] - 1)].name;
+                const std::string& b = t->columns[static_cast<size_t>(k.ref_columns[i] - 1)].name;
+                keys += (i ? ", c." : "c.") + quote_identifier(a) + "::text";
+                names += (i ? ", " : "") + a;
+                cond += (i ? " AND p." : "p.") + quote_identifier(b) + " = c." + quote_identifier(a);
+                notnull += (i ? " AND c." : "c.") + quote_identifier(a) + " IS NOT NULL";
+            }
+            ddl_effect::validation v;
+            v.table = shared(*holder);
+            v.k = ddl_effect::validation::kind::referenced;
+            v.condition = "SELECT " + keys + " FROM " + qualified(*holder) + " c WHERE " + notnull +
+                          " AND EXISTS (SELECT 1 FROM " + qualified(*t) + " p WHERE " + cond + ") LIMIT 1";
+            v.constraint = "removing partition \"" + t->name + "\" violates foreign key constraint \"" + k.name + "\"";
+            v.names = names;
+            m_out.validations.push_back(std::move(v));
+        }
     put(d);
     return true;
+}
+
+void ddl::sync_fk_clones()
+{
+    using K = constraint_desc::kind;
+    const auto partitioned = [&](oid id) {
+        const relation_desc* r = m_cur->relation(id);
+        return r && r->k == relation_desc::kind::partitioned;
+    };
+    bool any = false;
+    for (const auto& r : m_cur->relations())
+        for (const constraint_desc& c : r->constraints)
+            any |= c.k == K::foreign && (c.parent || r->k == relation_desc::kind::partitioned || partitioned(c.ref_relation));
+    if (!any)
+        return;
+    std::vector<oid> ids;
+    for (const auto& r : m_cur->relations())
+        ids.push_back(r->id);
+    std::map<oid, relation_desc> work;
+    const auto get = [&](oid id) -> const relation_desc* {
+        const auto it = work.find(id);
+        return it != work.end() ? &it->second : m_cur->relation(id);
+    };
+    const auto edit = [&](oid id) -> relation_desc& {
+        auto it = work.find(id);
+        if (it == work.end())
+            it = work.emplace(id, *m_cur->relation(id)).first;
+        return it->second;
+    };
+    // Columns by name from one table to another (a partition's attnums may differ from its table's).
+    const auto map_cols = [](const relation_desc& from, const relation_desc& to, const std::vector<int16_t>& cols,
+                             std::vector<int16_t>& out) {
+        out.clear();
+        for (const int16_t a : cols)
+        {
+            const column_desc* c = a > 0 && static_cast<size_t>(a) <= from.columns.size()
+                                       ? to.column(from.columns[static_cast<size_t>(a - 1)].name)
+                                       : nullptr;
+            if (!c)
+                return false;
+            out.push_back(c->attnum);
+        }
+        return true;
+    };
+    // ChooseConstraintName(name, NULL, ""): name_1, name_2 ... free in the schema.
+    const auto fresh_name = [&](oid schema, const std::string& base, const std::vector<std::string>& more) {
+        for (int n = 1;; ++n)
+        {
+            const std::string name = object_name(base, "", std::to_string(n));
+            bool used = std::find(more.begin(), more.end(), name) != more.end();
+            for (const oid id : ids)
+                if (const relation_desc* r = get(id); !used && r && r->schema == schema)
+                    used = std::any_of(r->constraints.begin(), r->constraints.end(),
+                                       [&](const constraint_desc& k) { return k.name == name; });
+            if (!used)
+                return name;
+        }
+    };
+    std::vector<std::pair<oid, std::string>> validate;
+    for (int round = 0; round < 64; ++round)
+    {
+        // Where each foreign key is.
+        std::unordered_map<oid, std::pair<oid, const constraint_desc*>> where;
+        for (const oid id : ids)
+            if (const relation_desc* r = get(id))
+                for (const constraint_desc& c : r->constraints)
+                    if (c.k == K::foreign)
+                        where.emplace(c.id, std::pair{id, &c});
+        // A clone of a key of its own table: one for a partition of what that references.
+        const auto referenced_clone = [&](oid rel, const constraint_desc& c) {
+            const auto it = c.parent ? where.find(c.parent) : where.end();
+            return it != where.end() && it->second.first == rel;
+        };
+        // What a clone of `p` (on `holder`) for `rel` is: p's key over rel's columns, or p's for partition `ref`.
+        const auto clone_of = [&](const relation_desc& holder, const constraint_desc& p, const relation_desc& rel,
+                                  oid ref, constraint_desc& out) {
+            out.k = K::foreign;
+            out.parent = p.id;
+            out.on_delete = p.on_delete;
+            out.on_update = p.on_update;
+            out.match_full = p.match_full;
+            out.deferrable = p.deferrable;
+            out.initially_deferred = p.initially_deferred;
+            out.enforced = p.enforced;
+            out.validated = p.validated;
+            out.ref_relation = ref;
+            if (ref != p.ref_relation)
+            {
+                const relation_desc* from = get(p.ref_relation);
+                const relation_desc* to = get(ref);
+                out.columns = p.columns;
+                out.set_columns = p.set_columns;
+                return from && to && map_cols(*from, *to, p.ref_columns, out.ref_columns);
+            }
+            out.ref_columns = p.ref_columns;
+            return map_cols(holder, rel, p.columns, out.columns) && map_cols(holder, rel, p.set_columns, out.set_columns);
+        };
+        // Clones whose key is gone or no longer reaches them go; the rest take their key's settings.
+        std::vector<std::pair<oid, oid>> drop;
+        std::vector<std::pair<oid, constraint_desc>> update;
+        for (const oid id : ids)
+        {
+            const relation_desc* r = get(id);
+            if (!r)
+                continue;
+            std::set<std::pair<oid, oid>> seen;
+            for (const constraint_desc& c : r->constraints)
+            {
+                if (c.k != K::foreign || !c.parent)
+                    continue;
+                const auto it = where.find(c.parent);
+                bool keep = it != where.end() && seen.emplace(c.parent, c.ref_relation).second;
+                const relation_desc* holder = keep ? get(it->second.first) : nullptr;
+                const constraint_desc* p = keep ? it->second.second : nullptr;
+                if (keep && it->second.first == id)
+                {
+                    const relation_desc* ref = get(c.ref_relation);
+                    keep = !(p->parent && !referenced_clone(id, *p)) && ref && ref->partition_of == p->ref_relation;
+                }
+                else if (keep)
+                    keep = r->partition_of == holder->id && !referenced_clone(holder->id, *p) &&
+                           c.ref_relation == p->ref_relation;
+                constraint_desc want;
+                if (keep && !clone_of(*holder, *p, *r, c.ref_relation, want))
+                    keep = false;
+                if (!keep)
+                {
+                    drop.emplace_back(id, c.id);
+                    continue;
+                }
+                want.id = c.id;
+                want.name = c.name;
+                if (want.columns != c.columns || want.ref_columns != c.ref_columns || want.set_columns != c.set_columns ||
+                    want.on_delete != c.on_delete || want.on_update != c.on_update || want.match_full != c.match_full ||
+                    want.deferrable != c.deferrable || want.initially_deferred != c.initially_deferred ||
+                    want.enforced != c.enforced || want.validated != c.validated)
+                {
+                    // A partition's rows meet a key once it is checked again.
+                    if (r->k == relation_desc::kind::table && want.enforced && want.validated &&
+                        !(c.enforced && c.validated) && it->second.first != id)
+                        validate.emplace_back(id, c.name);
+                    update.emplace_back(id, std::move(want));
+                }
+            }
+        }
+        if (!drop.empty() || !update.empty())
+        {
+            for (const auto& [rel, cid] : drop)
+                std::erase_if(edit(rel).constraints, [&](const constraint_desc& k) { return k.id == cid; });
+            for (auto& [rel, want] : update)
+                for (constraint_desc& k : edit(rel).constraints)
+                    if (k.id == want.id)
+                        k = std::move(want);
+            continue;
+        }
+        // The clones missing: a partition's of its table's keys (or a key of its own like it, which it takes for one),
+        // and a key's for each partition of the partitioned table it references.
+        std::vector<std::pair<oid, constraint_desc>> add;
+        std::vector<std::pair<oid, std::pair<oid, oid>>> adopt;
+        std::vector<std::string> named;
+        // A key's clones for the partitions of what it references, each one's for its own partitions right after it,
+        // as addFkRecurseReferenced numbers them.
+        const std::function<void(const relation_desc&, const constraint_desc&, const std::string&)> below =
+            [&](const relation_desc& r, const constraint_desc& p, const std::string& base) {
+            for (const relation_desc* part : m_cur->partitions(p.ref_relation))
+            {
+                if (std::any_of(r.constraints.begin(), r.constraints.end(), [&](const constraint_desc& k) {
+                        return k.k == K::foreign && k.parent == p.id && k.ref_relation == part->id;
+                    }))
+                    continue;
+                constraint_desc want;
+                if (!clone_of(r, p, r, part->id, want))
+                    continue;
+                want.id = m_env.new_oid();
+                want.name = fresh_name(r.schema, base, named);
+                named.push_back(want.name);
+                add.emplace_back(r.id, want);
+                if (part->k == relation_desc::kind::partitioned)
+                    below(r, want, base);
+            }
+        };
+        for (const oid id : ids)
+        {
+            const relation_desc* r = get(id);
+            if (!r)
+                continue;
+            for (const constraint_desc& p : r->constraints)
+            {
+                if (p.k != K::foreign)
+                    continue;
+                const bool rc = referenced_clone(id, p);
+                if (r->k == relation_desc::kind::partitioned && !rc)
+                    for (const relation_desc* part : m_cur->partitions(id))
+                    {
+                        const relation_desc* q = get(part->id);
+                        if (std::any_of(q->constraints.begin(), q->constraints.end(),
+                                        [&](const constraint_desc& k) { return k.k == K::foreign && k.parent == p.id; }))
+                            continue;
+                        constraint_desc want;
+                        if (!clone_of(*r, p, *q, p.ref_relation, want))
+                            continue;
+                        // tryAttachPartitionForeignKey: a key of the partition's own that is the same is taken.
+                        const auto same = std::find_if(q->constraints.begin(), q->constraints.end(), [&](const constraint_desc& k) {
+                            return k.k == K::foreign && !k.parent && k.ref_relation == want.ref_relation &&
+                                   k.columns == want.columns && k.ref_columns == want.ref_columns &&
+                                   k.on_delete == want.on_delete && k.on_update == want.on_update &&
+                                   k.match_full == want.match_full && k.enforced == want.enforced;
+                        });
+                        if (same != q->constraints.end())
+                        {
+                            adopt.emplace_back(q->id, std::pair{same->id, p.id});
+                            continue;
+                        }
+                        want.id = m_env.new_oid();
+                        want.name = p.name;
+                        if (std::any_of(q->constraints.begin(), q->constraints.end(),
+                                        [&](const constraint_desc& k) { return k.name == p.name; }))
+                            want.name = fresh_name(q->schema, p.name, named);
+                        named.push_back(want.name);
+                        if (q->k == relation_desc::kind::table && want.enforced && want.validated)
+                            validate.emplace_back(q->id, want.name);
+                        add.emplace_back(q->id, std::move(want));
+                    }
+                if ((!p.parent || rc) && partitioned(p.ref_relation))
+                    below(*r, p, p.name);
+            }
+        }
+        if (add.empty() && adopt.empty())
+            break;
+        for (auto& [rel, c] : add)
+            edit(rel).constraints.push_back(std::move(c));
+        for (const auto& [rel, pc] : adopt)
+            for (constraint_desc& k : edit(rel).constraints)
+                if (k.id == pc.first)
+                    k.parent = pc.second;
+    }
+    for (auto& [id, r] : work)
+        put(r);
+    for (const auto& [id, name] : validate)
+        if (const relation_desc* r = m_cur->relation(id))
+            if (std::any_of(r->constraints.begin(), r->constraints.end(), [&](const constraint_desc& k) { return k.name == name; }))
+                m_out.validations.push_back({shared(*r), ddl_effect::validation::kind::foreign, name});
+    if (!work.empty())
+        m_out.view = m_cur;
 }
 
 bool ddl::same_index(const relation_desc& a, const index_desc& x, const relation_desc& b, const index_desc& y)
@@ -8055,6 +8422,9 @@ bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, 
     ddl d(*use, env, out, err);
     if (!d.run(s))
         return false;
+    if (s.kind == ast::stmt_kind::create_table || s.kind == ast::stmt_kind::alter_table ||
+        s.kind == ast::stmt_kind::drop)
+        d.sync_fk_clones();
     const auto unapplied = [&] {
         err = bind_error{"XX000", "a catalog change of the statement does not apply to the catalog", "", "", 0};
         return false;

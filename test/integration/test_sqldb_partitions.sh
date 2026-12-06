@@ -12,6 +12,10 @@
 #     an ATTACH of a table with rows outside its bound: each refused with Postgres' error and DETAIL
 #   * ALTER TABLE that does not reach the partitions, or reaches a partition directly where Postgres refuses
 #   * pg_partition_tree, pg_partition_ancestors, pg_partition_root, satisfies_hash_partition, relpartbound's text
+#   * a foreign key to or from a partitioned table: its clones (names, conparentid), a key looked up in the wrong leaf, a
+#     row moved to another partition taken as a delete instead of an update of its key, a partition detached or dropped
+#     while rows reference it, a partition's rows not checked when it is attached
+#   * a key added to a partitioned table that does not reach its partitions, or makes a second where one is attached
 #   * psql's \d+ of them, a pg_dump that differs from Postgres' or does not restore with the rows where they were
 
 set -uo pipefail
@@ -204,10 +208,95 @@ TRUNCATE m;
 SELECT count(*) FROM m;
 DROP TABLE t2;
 SELECT count(*) FROM pg_class WHERE relname LIKE 't2%';
+-- foreign keys referencing a partitioned table: a key's clone per partition, the lookup in the leaf, a move as an update
+CREATE TABLE pk (a int PRIMARY KEY, b text) PARTITION BY RANGE (a);
+CREATE TABLE pk1 PARTITION OF pk FOR VALUES FROM (0) TO (10);
+CREATE TABLE pk2 PARTITION OF pk FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (a);
+CREATE TABLE pk21 PARTITION OF pk2 FOR VALUES FROM (10) TO (15);
+CREATE TABLE pk22 PARTITION OF pk2 FOR VALUES FROM (15) TO (20);
+CREATE TABLE rf (x int REFERENCES pk ON UPDATE CASCADE, y int);
+CREATE TABLE rn (x int REFERENCES pk);
+INSERT INTO pk VALUES (1, 'one'), (11, 'eleven'), (16, 'sixteen'), (3, 'three');
+INSERT INTO rf VALUES (1, 1), (11, 2), (NULL, 4), (16, 3);
+INSERT INTO rf VALUES (25, 5);
+INSERT INTO rf VALUES (5, 5);
+INSERT INTO rn VALUES (3);
+DELETE FROM pk WHERE a = 1;
+UPDATE pk SET a = 12 WHERE a = 1;
+UPDATE pk SET a = 2 WHERE a = 16;
+UPDATE pk SET a = 13 WHERE a = 3;
+UPDATE pk SET b = 'three!' WHERE a = 3;
+DELETE FROM pk WHERE a = 3;
+SELECT * FROM rf ORDER BY y;
+SELECT tableoid::regclass, * FROM pk ORDER BY a;
+SELECT conname, conrelid::regclass, confrelid::regclass, conparentid <> 0 AS clone, conislocal, coninhcount
+  FROM pg_constraint WHERE contype = 'f' AND conrelid IN ('rf'::regclass, 'rn'::regclass) ORDER BY 1;
+TRUNCATE pk1;
+DROP TABLE pk1;
+DELETE FROM rf WHERE x = 11;
+ALTER TABLE pk DETACH PARTITION pk2;
+ALTER TABLE rf DROP CONSTRAINT rf_x_fkey_1;
+CREATE TABLE pk3 PARTITION OF pk FOR VALUES FROM (20) TO (30);
+SELECT conname, confrelid::regclass FROM pg_constraint WHERE contype = 'f' AND conrelid = 'rf'::regclass ORDER BY 1;
+-- a partitioned table's keys: a clone in each partition, an attached table's own key taken for one
+CREATE TABLE fp (x int, y int, CONSTRAINT fp_x FOREIGN KEY (x) REFERENCES pk ON DELETE CASCADE) PARTITION BY LIST (y);
+CREATE TABLE fp1 PARTITION OF fp FOR VALUES IN (1);
+CREATE TABLE fp2 (x int REFERENCES pk ON DELETE CASCADE, y int);
+INSERT INTO fp2 VALUES (2, 2);
+ALTER TABLE fp ATTACH PARTITION fp2 FOR VALUES IN (2);
+CREATE TABLE fp3 (x int, y int, CONSTRAINT fp_x CHECK (x > 0));
+INSERT INTO fp3 VALUES (99, 3);
+ALTER TABLE fp ATTACH PARTITION fp3 FOR VALUES IN (3);
+DELETE FROM fp3;
+ALTER TABLE fp ATTACH PARTITION fp3 FOR VALUES IN (3);
+INSERT INTO fp VALUES (2, 1), (12, 1), (12, 3);
+INSERT INTO fp VALUES (7, 1);
+DELETE FROM pk WHERE a = 12;
+DELETE FROM rf WHERE x = 12;
+DELETE FROM pk WHERE a = 12;
+SELECT * FROM fp ORDER BY y, x;
+SELECT conname, conrelid::regclass, confrelid::regclass, (SELECT p.conname FROM pg_constraint p WHERE p.oid = c.conparentid) AS parent,
+       conislocal, coninhcount, conkey, confkey
+  FROM pg_constraint c WHERE contype = 'f' AND conrelid::regclass::text LIKE 'fp%' ORDER BY conrelid::regclass::text, conname;
+ALTER TABLE fp1 DROP CONSTRAINT fp_x;
+ALTER TABLE fp DROP CONSTRAINT fp_x_1;
+ALTER TABLE ONLY fp ADD FOREIGN KEY (y) REFERENCES pk;
+INSERT INTO fp VALUES (2, 1);
+ALTER TABLE fp ADD FOREIGN KEY (y) REFERENCES pk;
+ALTER TABLE fp ADD CONSTRAINT fp_y FOREIGN KEY (y) REFERENCES pk NOT VALID;
+ALTER TABLE fp VALIDATE CONSTRAINT fp_y;
+ALTER TABLE fp DETACH PARTITION fp2;
+SELECT conname, confrelid::regclass, conparentid <> 0 AS clone, conislocal FROM pg_constraint
+  WHERE contype = 'f' AND conrelid = 'fp2'::regclass ORDER BY 1;
+ALTER TABLE fp DROP CONSTRAINT fp_x;
+SELECT conname, conrelid::regclass FROM pg_constraint WHERE contype = 'f' AND conname LIKE 'fp_%' ORDER BY conrelid::regclass::text, conname;
+-- a key added to a table with partitions reaches each: a key of its own like it attached, else one made
+CREATE TABLE kk (a int NOT NULL, b int NOT NULL) PARTITION BY LIST (b);
+CREATE TABLE kk1 PARTITION OF kk FOR VALUES IN (1);
+CREATE TABLE kk2 (a int NOT NULL, b int NOT NULL, CONSTRAINT kk2_own PRIMARY KEY (a, b));
+ALTER TABLE kk ATTACH PARTITION kk2 FOR VALUES IN (2);
+CREATE TABLE kk3 PARTITION OF kk FOR VALUES IN (3) PARTITION BY RANGE (a);
+CREATE TABLE kk31 PARTITION OF kk3 FOR VALUES FROM (0) TO (10);
+INSERT INTO kk VALUES (1, 1), (1, 2), (1, 3), (1, 1);
+ALTER TABLE kk ADD PRIMARY KEY (a, b);
+DELETE FROM kk1;
+INSERT INTO kk VALUES (1, 1);
+ALTER TABLE kk ADD CONSTRAINT kk_pk PRIMARY KEY (a, b);
+INSERT INTO kk VALUES (1, 1);
+ALTER TABLE kk ADD CONSTRAINT kk_u UNIQUE (b);
+ALTER TABLE kk ADD UNIQUE (a, b);
+ALTER TABLE kk DROP CONSTRAINT kk_a_b_key;
+SELECT c.relname, i.indisvalid, i.indisprimary, (SELECT p.relname FROM pg_inherits h JOIN pg_class p ON p.oid = h.inhparent
+         WHERE h.inhrelid = i.indexrelid) AS parent
+  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'kk%' ORDER BY 1;
+SELECT conname, conrelid::regclass, conparentid <> 0 AS has_parent, conislocal, coninhcount FROM pg_constraint
+ WHERE conrelid::regclass::text LIKE 'kk%' AND contype IN ('p', 'u') ORDER BY conrelid::regclass::text, conname;
 -- psql's description of a partitioned table, a partition and a hash partition
 \d+ m
 \d+ m_feb
 \d h3
+\d fp1
+\d pk3
 SQL
 
 run() { PGPASSWORD=postgres timeout 120 "$(psql_bin)" -X -e -v ON_ERROR_STOP=0 -v VERBOSITY=default \
@@ -223,6 +312,19 @@ else
     sed 's/^/  /' "$T/diff.txt" | head -150
     echo "  FAIL: the answers differ from Postgres' ($(grep -c '^@@' "$T/diff.txt") places)"; red=1
 fi
+
+# A key compared with a parameter prunes when the statement runs (Postgres' run-time pruning): a prepared plan reads
+# only the leaves its value can be in, the others never run. Postgres plans these with the value known, so this is
+# socketley's own EXPLAIN, not compared.
+pruned() { printf '%s\n' "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $1 \\bind $2 \\g" |
+               PGPASSWORD=postgres timeout 30 "$(psql_bin)" -X -At "host=127.0.0.1 port=$P user=postgres dbname=postgres" 2>&1; }
+for q in "SELECT * FROM pk WHERE a = \$1|11|3" "SELECT * FROM pk WHERE a < \$1|5|3" "SELECT * FROM pk WHERE \$1 <= a|21|3"; do
+    IFS='|' read -r sql arg want <<<"$q"
+    out=$(pruned "$sql" "$arg")
+    got=$(grep -c 'never executed' <<<"$out")
+    if [ "$got" = "$want" ]; then echo "  PASS: $sql with $arg reads only its leaves ($got of 4 never run)"
+    else echo "$out" | sed 's/^/    /'; echo "  FAIL: $sql with $arg: $got leaves never run, want $want"; red=1; fi
+done
 
 # pg_dump writes what Postgres' pg_dump writes of the same tables (its version lines and \restrict key aside), and
 # what it writes restores into a new database with every row in the partition Postgres has it in.

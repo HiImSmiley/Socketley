@@ -147,6 +147,9 @@ struct constraint_desc
     bool deferrable{false}, initially_deferred{false};
     bool validated{true};
     bool enforced{true};                    // check, foreign: NOT ENFORCED is never checked, and never validated
+    // foreign: the key this one clones (conparentid): its table's, held by a partition, or one of its own table's
+    // referencing a partitioned table, held for a partition of that.
+    oid parent{0};
 };
 
 struct sequence_desc

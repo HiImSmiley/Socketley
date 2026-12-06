@@ -2282,11 +2282,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                   : c.k == constraint_desc::kind::foreign ? 'f'
                                                                           : 'n';
                 const bool fk = c.k == constraint_desc::kind::foreign;
-                // A partition's constraint its table's gives it: a key's through its attached index (conparentid), a
-                // CHECK or NOT NULL by its name; inherited, not its own.
-                oid parent_con = 0;
-                bool inherited = false;
-                if (const relation_desc* up = r->partition_of ? cat.relation(r->partition_of) : nullptr)
+                // A partition's constraint its table's gives it: a foreign key's clone by its parent, a key's through its
+                // attached index (conparentid), a CHECK or NOT NULL by its name; inherited, not its own.
+                oid parent_con = c.parent;
+                bool inherited = c.parent != 0;
+                if (const relation_desc* up = r->partition_of && !c.parent ? cat.relation(r->partition_of) : nullptr)
                 {
                     const index_desc* ix = nullptr;
                     for (const index_desc& x : r->indexes)
