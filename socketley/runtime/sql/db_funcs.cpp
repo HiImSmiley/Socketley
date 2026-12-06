@@ -1,6 +1,7 @@
 // The built-in casts, operators, functions and aggregates of db_types.h, and Postgres' rules for which one a name and
 // argument types resolve to (plan sqldb_P61 6.3, 8.8).
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdio>
 #include <cerrno>
@@ -25,6 +26,80 @@
 
 namespace socketley::sql::db
 {
+
+namespace fn
+{
+
+std::string text_lower(std::string_view s)
+{
+    std::string r;
+    if (!unicode::fold(s, r))
+        r.assign(s);
+    return r;
+}
+
+std::string text_upper(std::string_view s)
+{
+    std::string r;
+    if (!unicode::upcase(s, r))
+        r.assign(s);
+    return r;
+}
+
+std::string text_replace(std::string_view s, std::string_view from, std::string_view to)
+{
+    if (from.empty())
+        return std::string(s);
+    std::string r;
+    size_t i = 0;
+    for (size_t at; (at = s.find(from, i)) != std::string_view::npos; i = at + from.size())
+        r.append(s.substr(i, at - i)).append(to);
+    r.append(s.substr(i));
+    return r;
+}
+
+std::string_view text_trim(std::string_view s, std::string_view set, int side)
+{
+    // By characters of the set, not bytes, since a set may hold multi-byte ones.
+    const auto in_set = [&](std::string_view ch) { return set.find(ch) != std::string_view::npos; };
+    if (side != 2)
+        while (!s.empty())
+        {
+            const size_t l = std::min<size_t>(char_len(static_cast<unsigned char>(s[0])), s.size());
+            if (!in_set(s.substr(0, l)))
+                break;
+            s.remove_prefix(l);
+        }
+    if (side != 1)
+        while (!s.empty())
+        {
+            size_t l = 1;
+            while (l < s.size() && (static_cast<unsigned char>(s[s.size() - l]) & 0xc0) == 0x80)
+                ++l;
+            if (!in_set(s.substr(s.size() - l)))
+                break;
+            s.remove_suffix(l);
+        }
+    return s;
+}
+
+std::string_view text_split_part(std::string_view s, std::string_view d, int32_t k)
+{
+    std::vector<std::string_view> parts;
+    if (d.empty())
+        parts.push_back(s);
+    else
+    {
+        size_t i = 0;
+        for (size_t at; (at = s.find(d, i)) != std::string_view::npos; i = at + d.size())
+            parts.push_back(s.substr(i, at - i));
+        parts.push_back(s.substr(i));
+    }
+    const int64_t idx = k > 0 ? int64_t{k} - 1 : static_cast<int64_t>(parts.size()) + k;
+    return idx >= 0 && idx < static_cast<int64_t>(parts.size()) ? parts[static_cast<size_t>(idx)] : std::string_view();
+}
+
+} // namespace fn
 
 namespace
 {
@@ -371,9 +446,7 @@ ROW_FN(lower_fn)
     std::string s;
     if (case_by_collation(cx, sv(a[0]), 0, s))
         return o = bytes_out(cx, std::move(s)), true;
-    if (!unicode::fold(sv(a[0]), s))
-        s.assign(sv(a[0]));
-    o = bytes_out(cx, std::move(s));
+    o = bytes_out(cx, fn::text_lower(sv(a[0])));
     return true;
 }
 
@@ -383,9 +456,7 @@ ROW_FN(upper_fn)
     std::string s;
     if (case_by_collation(cx, sv(a[0]), 1, s))
         return o = bytes_out(cx, std::move(s)), true;
-    if (!unicode::upcase(sv(a[0]), s))
-        s.assign(sv(a[0]));
-    o = bytes_out(cx, std::move(s));
+    o = bytes_out(cx, fn::text_upper(sv(a[0])));
     return true;
 }
 
@@ -428,18 +499,7 @@ ROW_FN(position_fn)
 ROW_FN(replace_fn)
 {
     UNUSED_ROW;
-    const std::string_view s = sv(a[0]), from = sv(a[1]), to = sv(a[2]);
-    if (from.empty())
-    {
-        o = bytes_out(cx, std::string(s));
-        return true;
-    }
-    std::string r;
-    size_t i = 0;
-    for (size_t at; (at = s.find(from, i)) != std::string_view::npos; i = at + from.size())
-        r.append(s.substr(i, at - i)).append(to);
-    r.append(s.substr(i));
-    o = bytes_out(cx, std::move(r));
+    o = bytes_out(cx, fn::text_replace(sv(a[0]), sv(a[1]), sv(a[2])));
     return true;
 }
 
@@ -447,55 +507,19 @@ template <int SIDE>
 ROW_FN(trim_fn)
 {
     UNUSED_ROW;
-    std::string_view s = sv(a[0]);
-    const std::string_view set = a.size() > 1 ? sv(a[1]) : std::string_view(" ");
-    // By characters of the set, not bytes, since a set may hold multi-byte ones.
-    const auto in_set = [&](std::string_view ch) { return set.find(ch) != std::string_view::npos; };
-    const auto char_len = [](unsigned char c) { return c < 0x80 ? 1 : (c >> 5) == 6 ? 2 : (c >> 4) == 14 ? 3 : 4; };
-    if (SIDE != 2)
-        while (!s.empty())
-        {
-            const size_t l = std::min<size_t>(char_len(static_cast<unsigned char>(s[0])), s.size());
-            if (!in_set(s.substr(0, l)))
-                break;
-            s.remove_prefix(l);
-        }
-    if (SIDE != 1)
-        while (!s.empty())
-        {
-            size_t l = 1;
-            while (l < s.size() && (static_cast<unsigned char>(s[s.size() - l]) & 0xc0) == 0x80)
-                ++l;
-            if (!in_set(s.substr(s.size() - l)))
-                break;
-            s.remove_suffix(l);
-        }
-    o = bytes_out(cx, std::string(s));
+    o = bytes_out(cx, std::string(fn::text_trim(sv(a[0]), a.size() > 1 ? sv(a[1]) : std::string_view(" "), SIDE)));
     return true;
 }
 
 ROW_FN(split_part_fn)
 {
     UNUSED_ROW;
-    const std::string_view s = sv(a[0]), d = sv(a[1]);
-    const int32_t k = a[2].i32;
-    if (k == 0)
+    if (a[2].i32 == 0)
     {
         e = err("22023", "field position must not be zero");
         return false;
     }
-    std::vector<std::string_view> parts;
-    if (d.empty())
-        parts.push_back(s);
-    else
-    {
-        size_t i = 0;
-        for (size_t at; (at = s.find(d, i)) != std::string_view::npos; i = at + d.size())
-            parts.push_back(s.substr(i, at - i));
-        parts.push_back(s.substr(i));
-    }
-    const int64_t idx = k > 0 ? k - 1 : static_cast<int64_t>(parts.size()) + k;
-    o = bytes_out(cx, idx >= 0 && idx < static_cast<int64_t>(parts.size()) ? std::string(parts[static_cast<size_t>(idx)]) : std::string());
+    o = bytes_out(cx, std::string(fn::text_split_part(sv(a[0]), sv(a[1]), a[2].i32)));
     return true;
 }
 
@@ -1443,8 +1467,8 @@ void prng_seed(uint64_t* s, uint64_t seed)
     s[1] = splitmix64(seed);
 }
 
-// A double in [0, 1) of 52 random bits, from the session's state (seeded from the kernel on its first use).
-double prng_double(eval_context& cx)
+// The next 64 bits of the session's state (seeded from the kernel on its first use).
+uint64_t prng_next(eval_context& cx)
 {
     thread_local uint64_t own[2]{0, 0};
     uint64_t* s = cx.host && cx.host->prng() ? cx.host->prng() : own;
@@ -1462,7 +1486,153 @@ double prng_double(eval_context& cx)
     s1 ^= s0;
     s[0] = rotl(s0, 24) ^ s1 ^ (s1 << 16);
     s[1] = rotl(s1, 37);
-    return std::ldexp(static_cast<double>(r >> 12), -52);
+    return r;
+}
+
+// A double in [0, 1) of 52 random bits.
+double prng_double(eval_context& cx) { return std::ldexp(static_cast<double>(prng_next(cx) >> 12), -52); }
+
+// lo + an offset in [0, hi - lo] by masked draws, each redrawn while past the range, as Postgres' generator does.
+uint64_t prng_u64_range(eval_context& cx, uint64_t lo, uint64_t hi)
+{
+    if (hi <= lo)
+        return lo;
+    const uint64_t range = hi - lo;
+    const int shift = std::countl_zero(range);
+    uint64_t v = 0;
+    do
+        v = prng_next(cx) >> shift;
+    while (v > range);
+    return lo + v;
+}
+
+int64_t prng_i64_range(eval_context& cx, int64_t lo, int64_t hi)
+{
+    if (hi <= lo)
+        return lo;
+    const uint64_t u = static_cast<uint64_t>(lo) + prng_u64_range(cx, 0, static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo));
+    return static_cast<int64_t>(u);
+}
+
+bool range_bounds_ok(bool ordered, db_error& e)
+{
+    if (!ordered)
+        e = err("22023", "lower bound must be less than or equal to upper bound");
+    return ordered;
+}
+
+// random(min, max) over int4, int8, date, timestamp and timestamptz: an integer of the type's own steps.
+template <type_oid T>
+ROW_FN(random_range_fn)
+{
+    UNUSED_ROW;
+    if constexpr (T == types::int4)
+    {
+        if (!range_bounds_ok(a[0].i32 <= a[1].i32, e))
+            return false;
+        o.i32 = static_cast<int32_t>(prng_i64_range(cx, a[0].i32, a[1].i32));
+    }
+    else if constexpr (T == types::date)
+    {
+        if (!range_bounds_ok(a[0].i32 <= a[1].i32, e))
+            return false;
+        if (a[0].i32 == dt::date_neg_inf || a[1].i32 == dt::date_pos_inf)
+            return e = err("22023", "lower and upper bounds must be finite"), false;
+        o.i32 = static_cast<int32_t>(prng_i64_range(cx, a[0].i32, a[1].i32));
+    }
+    else
+    {
+        if (!range_bounds_ok(a[0].i64 <= a[1].i64, e))
+            return false;
+        if (T != types::int8 && (a[0].i64 == dt::ts_neg_inf || a[1].i64 == dt::ts_pos_inf))
+            return e = err("22023", "lower and upper bounds must be finite"), false;
+        o.i64 = prng_i64_range(cx, a[0].i64, a[1].i64);
+    }
+    return true;
+}
+
+// random(min, max) over numeric as Postgres draws it: max - min in base-10000 groups, the leading four groups from one
+// draw and the rest four at a time, the last a multiple of the scale's step, drawn again while past max - min.
+ROW_FN(random_numeric_fn)
+{
+    UNUSED_ROW;
+    const numeric& lo = *a[0].num;
+    const numeric& hi = *a[1].num;
+    for (const auto& [v, side] : {std::pair<const numeric*, const char*>{&lo, "lower"}, {&hi, "upper"}})
+        if (!v->finite())
+            return e = err("22023", std::string(side) + " bound cannot be " +
+                                        (v->what() == numeric::kind::nan ? "NaN" : "infinity")),
+                   false;
+    const int32_t rscale = std::max(lo.scale(), hi.scale());
+    const numeric len = numeric::sub(hi, lo);
+    if (!range_bounds_ok(!len.negative(), e))
+        return false;
+    if (len.zero())
+    {
+        o.num = cx.out->own(lo.round(rscale));
+        return true;
+    }
+    // len's groups of four digits around the point, without leading or trailing zero groups.
+    std::string t = len.text();
+    const size_t dot = t.find('.');
+    std::string whole = t.substr(0, dot), frac = dot == std::string::npos ? std::string() : t.substr(dot + 1);
+    whole.insert(0, (4 - whole.size() % 4) % 4, '0');
+    frac.append((4 - frac.size() % 4) % 4, '0');
+    std::vector<uint32_t> g;
+    for (size_t i = 0; i < whole.size(); i += 4)
+        g.push_back(static_cast<uint32_t>(std::stoul(whole.substr(i, 4))));
+    for (size_t i = 0; i < frac.size(); i += 4)
+        g.push_back(static_cast<uint32_t>(std::stoul(frac.substr(i, 4))));
+    int weight = static_cast<int>(whole.size() / 4) - 1;
+    size_t first = 0;
+    while (first < g.size() && g[first] == 0)
+        ++first, --weight;
+    while (!g.empty() && g.back() == 0)
+        g.pop_back();
+    g.erase(g.begin(), g.begin() + static_cast<std::ptrdiff_t>(first));
+    const int frac_groups = (rscale + 3) / 4;
+    const int res_n = weight + 1 + frac_groups;
+    uint64_t pow10 = 1;
+    for (int i = 0; i < frac_groups * 4 - rscale; ++i)
+        pow10 *= 10;
+    uint64_t lead = g[0];
+    int lead_n = 1;
+    for (; lead_n < res_n && lead_n < 4; ++lead_n)
+        lead = lead * 10000 + (static_cast<size_t>(lead_n) < g.size() ? g[static_cast<size_t>(lead_n)] : 0);
+    std::vector<uint32_t> r(static_cast<size_t>(res_n));
+    numeric got;
+    do
+    {
+        uint64_t v = lead_n == res_n && pow10 != 1 ? prng_u64_range(cx, 0, lead / pow10) * pow10
+                                                   : prng_u64_range(cx, 0, lead);
+        for (int i = lead_n - 1; i >= 0; --i, v /= 10000)
+            r[static_cast<size_t>(i)] = static_cast<uint32_t>(v % 10000);
+        const int full = res_n - (pow10 != 1 ? 1 : 0);
+        int i = lead_n;
+        for (; i < full - 3; i += 4)
+        {
+            v = prng_u64_range(cx, 0, uint64_t{10000} * 10000 * 10000 * 10000 - 1);
+            for (int k = 0; k < 4; ++k, v /= 10000)
+                r[static_cast<size_t>(i + k)] = static_cast<uint32_t>(v % 10000);
+        }
+        for (; i < full; ++i)
+            r[static_cast<size_t>(i)] = static_cast<uint32_t>(prng_u64_range(cx, 0, 9999));
+        if (i < res_n)
+            r[static_cast<size_t>(i)] = static_cast<uint32_t>(prng_u64_range(cx, 0, 10000 / pow10 - 1) * pow10);
+        // The groups back to decimal text: group k stands at weight - k.
+        std::string w, f;
+        for (int k = 0; k < res_n; ++k)
+        {
+            char d4[8];
+            std::snprintf(d4, sizeof d4, "%04u", r[static_cast<size_t>(k)]);
+            (weight - k >= 0 ? w : f) += d4;
+        }
+        for (int k = weight; k < -1; ++k)
+            f.insert(0, "0000");
+        numeric::parse((w.empty() ? std::string("0") : w) + (f.empty() ? std::string() : "." + f), got);
+    } while (got.compare(len) > 0);
+    o.num = cx.out->own(numeric::add(got, lo).round(rscale));
+    return true;
 }
 
 ROW_FN(random_fn)
@@ -2511,6 +2681,21 @@ void add_op(registry& r, std::string_view op, type_oid l, type_oid rt, type_oid 
 {
     const func_info* f = add_fn(r, op, l ? std::vector<type_oid>{l, rt} : std::vector<type_oid>{rt}, result, fn);
     r.ops.push_back(operator_info{op, l, rt, result, f->oid, commutator, negator});
+    // Its function also under the name and OID Postgres gives it (int4eq, 65), callable so and in pg_proc.
+    if (const pg_operator_row* pg = pg_operator_of(op, l, rt); pg && pg->code && !r.by_oid.contains(pg->code))
+    {
+        const auto& same = r.by_name[std::string(pg->code_name)];
+        if (std::ranges::none_of(same, [&](const func_info* g) { return g->args == f->args; }))
+        {
+            func_info alias = *f;
+            alias.oid = pg->code;
+            alias.name = pg->code_name;
+            r.funcs.push_back(std::move(alias));
+            const func_info* p = &r.funcs.back();
+            r.by_name[std::string(p->name)].push_back(p);
+            r.by_oid[p->oid] = p;
+        }
+    }
 }
 
 void add_cast(registry& r, type_oid from, type_oid to, cast_context ctx, row_fn fn)
@@ -2613,6 +2798,53 @@ void cross_floats(registry& r)
     cross_comparisons<L, R, types::float8>(r);
 }
 
+namespace
+{
+
+struct estimator
+{
+    uint32_t oid;
+    std::string_view name;
+    bool join;
+};
+
+constexpr estimator estimators[] = {
+#include "db_pg_estimators.inc"
+};
+
+bool estimator_fn(eval_context&, std::span<const datum>, std::span<const bool>, datum&, bool&, db_error& err)
+{
+    err = db_error{"0A000", "a selectivity estimator runs only inside Postgres' planner"};
+    return false;
+}
+
+// Postgres' selectivity estimators under their names and OIDs, which pg_operator's oprrest and oprjoin show; the
+// planner here estimates by its own rules, so a call of one is refused.
+void register_estimators(registry& r)
+{
+    using namespace types;
+    for (const estimator& e : estimators)
+    {
+        if (r.by_oid.contains(e.oid))
+            continue;
+        func_info f{};
+        f.oid = e.oid;
+        f.name = e.name;
+        f.args = e.join ? std::vector<type_oid>{internal, oid, internal, int2, internal}
+                        : std::vector<type_oid>{internal, oid, internal, int4};
+        f.result = float8;
+        f.strict = true;
+        f.vol = volatility::stable;
+        f.fn = estimator_fn;
+        r.funcs.push_back(std::move(f));
+        const func_info* p = &r.funcs.back();
+        r.by_name[std::string(p->name)].push_back(p);
+        r.by_oid[p->oid] = p;
+    }
+}
+
+}   // namespace
+
 registry& reg()
 {
     static registry* r = [] {
@@ -2665,7 +2897,7 @@ registry& reg()
         add_op(g, "|/", 0, float8, float8, float_sqrt);
         add_op(g, "@", 0, float8, float8, float_abs);
         for (const type_oid t : {bool_, text, bpchar, name, bytea, date, time, timestamp, timestamptz, interval, uuid, oid, char_, tid,
-                                  inet, money, macaddr, macaddr8, bit, varbit, timetz, pg_lsn})
+                                  inet, money, macaddr, macaddr8, bit, varbit, timetz, pg_lsn, oid8})
         {
             switch (t)
             {
@@ -2691,6 +2923,7 @@ registry& reg()
             case varbit: comparisons<varbit>(g); break;
             case timetz: comparisons<timetz>(g); break;
             case pg_lsn: comparisons<pg_lsn>(g); break;
+            case oid8: comparisons<oid8>(g); break;
             default: break;
             }
         }
@@ -2808,6 +3041,14 @@ registry& reg()
         add_fn(g, "log", {float8}, float8, float_log10);
         add_fn(g, "log10", {float8}, float8, float_log10);
         add_fn(g, "random", {}, float8, random_fn, true, volatility::volatile_);
+        add_fn(g, "random", {int4, int4}, int4, random_range_fn<int4>, true, volatility::volatile_);
+        add_fn(g, "random", {int8, int8}, int8, random_range_fn<int8>, true, volatility::volatile_);
+        add_fn(g, "random", {types::numeric, types::numeric}, types::numeric, random_numeric_fn, true,
+               volatility::volatile_);
+        add_fn(g, "random", {date, date}, date, random_range_fn<date>, true, volatility::volatile_);
+        add_fn(g, "random", {timestamp, timestamp}, timestamp, random_range_fn<timestamp>, true, volatility::volatile_);
+        add_fn(g, "random", {timestamptz, timestamptz}, timestamptz, random_range_fn<timestamptz>, true,
+               volatility::volatile_);
         add_fn(g, "setseed", {float8}, void_, setseed_fn, true, volatility::volatile_);
         add_fn(g, "random_normal", {}, float8, random_normal_fn, true, volatility::volatile_);
         add_fn(g, "random_normal", {float8}, float8, random_normal_fn, true, volatility::volatile_);
@@ -3061,7 +3302,7 @@ registry& reg()
         add_cast(g, oid, int8, S, nullptr);
         add_cast(g, regproc, regprocedure, I, nullptr);
         add_cast(g, regprocedure, regproc, I, nullptr);
-        for (const type_oid r : {regclass, regtype, regproc, regprocedure, regnamespace})
+        for (const type_oid r : {regclass, regtype, regproc, regprocedure, regnamespace, regrole, regdatabase})
         {
             add_cast(g, oid, r, I, nullptr);
             add_cast(g, r, oid, I, nullptr);
@@ -3121,6 +3362,7 @@ registry& reg()
         register_types(g);
         vec::register_functions(g);
         register_mysql(g);
+        register_estimators(g);
         return x;
     }();
     return *r;
@@ -3618,11 +3860,23 @@ bool resolve_operator(std::string_view name, type_oid left, type_oid right, reso
     if (choose(ok, args, pick))
         return finish(pick, args, out);
     e = err("42883", signature(name, args, true, left));
+    // Postgres 19's DETAIL and HINT (oper_lookup_failure_details).
     if (!ok.empty())
     {
         e.sqlstate = "42725";
         e.message = "operator is not unique: " + (left ? std::string(type_name_of(left)) + " " : std::string()) +
                     std::string(name) + " " + type_name_of(right);
+        e.detail = "Could not choose a best candidate operator.";
+        e.hint = "You might need to add explicit type casts.";
+    }
+    else if (std::none_of(r.ops.begin(), r.ops.end(),
+                          [&](const operator_info& op) { return op.name == name && (op.left == 0) == (left == 0); }))
+        e.detail = "There is no operator of that name.";
+    else
+    {
+        e.detail = left ? "No operator of that name accepts the given argument types."
+                        : "No operator of that name accepts the given argument type.";
+        e.hint = left ? "You might need to add explicit type casts." : "You might need to add an explicit type cast.";
     }
     return false;
 }
@@ -3645,5 +3899,34 @@ std::span<const func_info> functions()
 }
 
 std::span<const operator_info> operators() { return reg().ops; }
+
+std::span<const cast_info> casts() { return reg().casts; }
+
+namespace
+{
+constexpr pg_operator_row pg_operator_rows[] = {
+#include "db_pg_operators.inc"
+};
+constexpr pg_cast_row pg_cast_rows[] = {
+#include "db_pg_casts.inc"
+};
+}   // namespace
+
+const pg_operator_row* pg_operator_of(std::string_view name, type_oid left, type_oid right)
+{
+    const auto key = [](const pg_operator_row& r) { return std::tuple(r.name, r.left, r.right); };
+    const auto want = std::tuple(name, left, right);
+    const auto it = std::lower_bound(std::begin(pg_operator_rows), std::end(pg_operator_rows), want,
+                                     [&](const pg_operator_row& r, const auto& w) { return key(r) < w; });
+    return it != std::end(pg_operator_rows) && key(*it) == want ? it : nullptr;
+}
+
+const pg_cast_row* pg_cast_of(type_oid source, type_oid target)
+{
+    const auto want = std::pair(source, target);
+    const auto it = std::lower_bound(std::begin(pg_cast_rows), std::end(pg_cast_rows), want,
+                                     [](const pg_cast_row& r, const auto& w) { return std::pair(r.source, r.target) < w; });
+    return it != std::end(pg_cast_rows) && std::pair(it->source, it->target) == want ? it : nullptr;
+}
 
 }   // namespace socketley::sql::db

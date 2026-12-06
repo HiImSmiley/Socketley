@@ -97,7 +97,7 @@ check iso 'SELECT nosuchfunc(1)' "$(cat <<'WANT'
 ERROR:  function nosuchfunc(integer) does not exist
 LINE 1: SELECT nosuchfunc(1)
                ^
-HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+DETAIL:  There is no function of that name.
 WANT
 )"
 check iso 'SELECT '\''1.0'\''::numeric(4,4)' "$(cat <<'WANT'

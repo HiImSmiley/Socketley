@@ -46,6 +46,9 @@ class binder
 {
 public:
     binder(const bind_context& cx, bind_error& err) : m_cx(cx), m_err(err), m_calling(cx.calling) {}
+    // A definition the catalog keeps (a view's query, a DEFAULT, a CHECK): Postgres records what its constants name,
+    // and refuses the regrole and regdatabase ones, whose objects are the cluster's.
+    bool stored{false};
 
     // ── statements (db_bind.cpp) ─────────────────────────────────────────────
     bool select(const ast::select_stmt& s, scope* outer, std::unique_ptr<query>& out, const scope* cte_up = nullptr);
@@ -121,6 +124,10 @@ public:
                       bound::expr_ptr v, const std::string& column, ast::loc_t loc, bound::expr_ptr& out);
     // regnamespacein: a schema's name made its OID; 3F000 for one there is not.
     bool regnamespace_oid(std::string& text, ast::loc_t loc);
+    // regrolein and regdatabasein: a role's or a database's name made its OID; 42704 or 3D000 for one there is not.
+    bool reg_global_oid(type_oid t, std::string& text, ast::loc_t loc);
+    // 42883 or 42725 for a call no routine of its name takes, with Postgres 19's DETAIL and HINT for why.
+    bool routine_miss(const ast::func_call& f, std::string message, size_t nargs, bool proc, bool not_unique);
     void note_param(const bound::expr& e);
     // A domain's name is its base type here; `domain`, when given, is set to the domain's OID (0 for none).
     // `array_domain`, when given, is set to the domain of an array of one (d[]), which `domain` leaves at 0.

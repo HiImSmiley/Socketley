@@ -962,6 +962,9 @@ private:
     bool constant_errors(const bound::expr& e, const layout& l);
     // A foldable expression's value: -1 an error (m_err), 1 true, 3 NULL, 0 any other value, 2 not computed here.
     int const_value(const bound::expr& x, const layout& l);
+    // Whether a part of `e` that reads only constants fails to compute, which Postgres meets planning a PL/pgSQL
+    // expression on its first run.
+    bool folds_to_error(const bound::expr& e, const layout& l);
     // Postgres' eval_const_expressions over `x`, in place (see its definition).
     bool simplify(bound::expr_ptr& x, const layout& l);
     // Whether condition `e` can never be `truth` by its constants alone (see compile_all); `failed` on a constant's
@@ -984,8 +987,9 @@ private:
     // rule) of `cur` with its subquery, when the subquery is a plain SELECT whose only reads of this level are
     // equalities with its columns (they become the keys) and a hash of it costs less than the probe per row the
     // subplan would make; `done` says whether it became one.
-    bool semi_join(const bound::expr& p, rel_plan& cur, const layout& outer, bool& done);
+    bool semi_join(const query& q, const bound::expr& p, rel_plan& cur, const layout& outer, bool& done);
     std::set<const bound::expr*> m_skip;   // conjuncts a semi join took as its keys, for the subquery's plan_from
+    mutable bool m_qualify{false};          // deparse names every column by its relation, as a join's condition
     // The distinct values of a column in a join's condition: ANALYZE's figure, else a key's rows or a tenth of them.
     double distinct_of(const query& q, const bound::column& c) const;
     bool join_order(const query& q, std::vector<rel_plan>& items, const std::vector<const bound::expr*>& pending,
@@ -1027,6 +1031,35 @@ private:
     bool plan_routine(const query& q, const layout& outer, node_ptr& out, double& rows);
     const query* m_routine_frame{nullptr};                     // the call's query, planned plainly as its frame
     std::vector<oid> m_routines;                               // the functions whose bodies are being planned
+    // The PL/pgSQL body being planned: CONTEXT's name of it, whether a failing step has named itself, and where an
+    // expression that folds to an error is noted.
+    struct pl_planning
+    {
+        std::string label;
+        bool placed{false};
+        std::string* folds{nullptr};
+    } m_pl;
+    // A step that does not plan: its line in the error's CONTEXT, its expression as the QUERY the position counts in.
+    // A body's expression: one whose constant part fails is left to the run, where Postgres meets it once the
+    // statement runs, and noted for the step's CONTEXT.
+    bool pl_compile(const bound::expr& e, const layout& l, const std::string& text, program& out)
+    {
+        if (!m_pl.folds || !folds_to_error(e, l))
+            return compile(e, l, out);
+        if (m_pl.folds->empty())
+            *m_pl.folds = text;
+        return detail::compile(e, l, m_o, m_err, out, sublinks());
+    }
+    // `st` null: a declared variable's initial value, at the block's `line`.
+    void pl_place(const pl_stmt* st, uint32_t line);
+    // m_pl for one body's planning, the outer one's again after it.
+    struct pl_scope
+    {
+        planner& p;
+        pl_planning saved;
+        pl_scope(planner& to, std::string label) : p(to), saved(std::exchange(to.m_pl, pl_planning{std::move(label)})) {}
+        ~pl_scope() { p.m_pl = saved; }
+    };
     std::shared_ptr<target_table> fk_target(const relation_desc& r);
     // The table's secondary indexes into `t`: their shapes, partial predicates and expressions.
     bool index_targets(const relation_desc& r, target_table& t);
@@ -1070,6 +1103,7 @@ private:
     bool fk_off() const { return m_o.bind && !m_o.bind->fk_checks; }
     std::vector<bound::expr_ptr> m_kept;                       // an earlier INSERT's defaults, alive with its plan
     int m_rowid_rte{-1};                                       // the change's target without a primary key
+    int m_values_named{0};                                     // the multi-row VALUES named "*VALUES*" so far
     column_reads m_reads;
     // A scan of a SELECT: its query level and range entry, the key of its columns' reads.
     std::map<const node*, std::pair<const void*, uint16_t>> m_scan_levels;
@@ -1102,6 +1136,9 @@ private:
         m_join_cols[n] = {&q, std::move(cols)};
     }
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
+    // Each x IS [NOT] DISTINCT FROM NULL of `v` as x IS [NOT] NULL, as Postgres 19 plans it; not a row's, whose IS
+    // NULL means more.
+    void null_tests(std::vector<const bound::expr*>& v);
     std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
     uint32_t m_next_worktable{0};
 };
@@ -1190,6 +1227,24 @@ int planner::const_value(const bound::expr& x, const layout& l)
         return 2;
     const auto& c = p.constants.front();
     return c.second ? 3 : x.type.oid == types::bool_ && c.first.b ? 1 : 0;
+}
+
+bool planner::folds_to_error(const bound::expr& e, const layout& l)
+{
+    if (e.k == bound::kind::constant || e.k == bound::kind::column || e.k == bound::kind::param)
+        return false;
+    if (foldable(e))
+    {
+        // Computed here for its error alone, past fold_failed, which would make it the calling statement's.
+        program p;
+        plan_error pe;
+        db_error err;
+        return detail::compile(e, l, m_o, pe, p, sublinks()) && p.code.size() >= 2 &&
+               !fold_constant(p, m_o.time_zone, &err) && !err.sqlstate.empty();
+    }
+    bool bad = false;
+    detail::each_child(e, [&](const bound::expr& x) { bad = bad || folds_to_error(x, l); });
+    return bad;
 }
 
 // Postgres folds what reads only constants while it plans (eval_const_expressions), so an error there is the
@@ -1462,7 +1517,9 @@ bool planner::simplify(bound::expr_ptr& x, const layout& l)
     case K::null_test: case K::bool_test: case K::distinct:
     {
         auto& t = static_cast<bound::test&>(*x);
-        return simplify(t.arg, l) && simplify(t.other, l);
+        if (!simplify(t.arg, l) || !simplify(t.other, l))
+            return false;
+        return true;
     }
     case K::in_list: case K::any_all:
     {
@@ -2700,6 +2757,10 @@ bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::
             }
             v->rows.push_back(std::move(ps));
         }
+        // Postgres names a VALUES of more than one row "*VALUES*", the next ones "*VALUES*_1" and on.
+        if (e.values.size() > 1)
+            v->label = " on \"*VALUES*" + (m_values_named ? "_" + std::to_string(m_values_named) : std::string()) + "\"";
+        m_values_named += e.values.size() > 1;
         v->out = e.types;
         v->node::rows = static_cast<double>(e.values.size());
         out.rows = static_cast<double>(e.values.size());
@@ -3171,6 +3232,7 @@ bool planner::from_item(const query& q, uint16_t rte, std::vector<const bound::e
     // Which predicates may go below an outer join: WHERE's only to the preserved side, ON's only to the other one.
     std::vector<const bound::expr*> on;
     conjuncts(e.quals.get(), on);
+    null_tests(on);
     uint16_t lr = e.left, rr = e.right;
     range_entry::join_type t = e.jt;
     if (t == range_entry::join_type::right)
@@ -3240,7 +3302,7 @@ std::vector<const bound::expr*> planner::push_into(const query& sub, uint16_t rt
     return pushed;
 }
 
-bool planner::semi_join(const bound::expr& p, rel_plan& cur, const layout& outer, bool& done)
+bool planner::semi_join(const query& q, const bound::expr& p, rel_plan& cur, const layout& outer, bool& done)
 {
     done = false;
     const bound::expr* e = &p;
@@ -3338,10 +3400,10 @@ bool planner::semi_join(const bound::expr& p, rel_plan& cur, const layout& outer
     h->null_aware = negated && in;
     const layout left_l = with_outer(cur.l, outer);
     const layout right_l = with_outer(inner.l, layout{});
+    const target_entry* t = nullptr;
     if (in)
     {
         program pl, pr;
-        const target_entry* t = nullptr;
         for (const target_entry& x : sq.targets)
             if (!x.junk)
                 t = &x;
@@ -3360,6 +3422,20 @@ bool planner::semi_join(const bound::expr& p, rel_plan& cur, const layout& outer
         h->left_keys.push_back(std::move(pl));
         h->right_keys.push_back(std::move(pr));
     }
+    // Postgres' Hash Cond: each key pair with this level's side first, every column named by its relation.
+    std::string cond;
+    size_t keys = 0;
+    m_qualify = true;
+    const auto key = [&](const bound::expr& l, const bound::expr& r) {
+        cond += (keys++ ? " AND " : "") + ("(" + deparse(l, q) + " = " + deparse(r, sq) + ")");
+    };
+    if (t)
+        key(*s.test, *t->e);
+    for (const auto& [i, o] : corr)
+        key(o, *i);
+    m_qualify = false;
+    if (keys)
+        h->details.push_back("Hash Cond: " + (keys > 1 ? "(" + cond + ")" : cond));
     h->out = cur.n->out;
     h->rows = std::max(1.0, cur.rows * other_selectivity);
     h->width = cur.n->width;
@@ -3507,6 +3583,7 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
     // A semi join's correlations are its keys, not conditions of the subquery's own FROM.
     std::erase_if(pending, [&](const bound::expr* p) { return m_skip.count(p) > 0; });
     pending.insert(pending.end(), extra.begin(), extra.end());
+    null_tests(pending);
     // A condition that can never be true gates the whole FROM, as Postgres' One-Time Filter: no item reads one of
     // them, and the filter over the joined rows takes them all (compile_all makes it false).
     std::vector<const bound::expr*> gate;
@@ -3610,7 +3687,7 @@ bool planner::plan_from(const query& q, const layout& outer, rel_plan& cur, cons
     for (auto it = pending.begin(); it != pending.end();)
     {
         bool joined = false;
-        if (!semi_join(**it, cur, outer, joined))
+        if (!semi_join(q, **it, cur, outer, joined))
             return false;
         it = joined ? pending.erase(it) : std::next(it);
     }
@@ -4327,6 +4404,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
                 window_call call;
                 call.func = c->func;
                 call.result = c->type;
+                call.nulls = c->nulls;
                 for (const auto& x : c->args)
                 {
                     program p;
@@ -5130,13 +5208,19 @@ bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, 
             bind_error be;
             if (!bind_expression(text, nullptr, cx, want, e, be, expression_kind::plpgsql))
             {
-                fail(be.sqlstate, be.message + where);
+                // The body's expressions name their step in CONTEXT; WHEN's names the trigger.
+                fail(be.sqlstate, m_pl.label.empty() ? be.message + where : be.message);
                 m_err.detail = be.detail;
                 m_err.hint = be.hint;
+                if (!m_pl.label.empty() && be.position > 7)
+                {
+                    m_err.position = be.position - 7;
+                    m_err.internal_query = text;
+                }
                 return false;
             }
             const layout none;
-            const bool ok = compile(*e, none, out);
+            const bool ok = pl_compile(*e, none, text, out);
             m_kept.push_back(std::move(e));
             return ok;
         };
@@ -5161,9 +5245,14 @@ bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, 
             if (const std::string why = before_row_refusal(blk); !why.empty())
                 return fail("0A000", why + where);
             rt.vars_first = static_cast<uint32_t>(frame->slots.size());
+            rt.label = f->name + "()";
+            rt.line = blk.line;
             bind_error be;
             if (!declare_vars(blk, cx, *frame, be))
                 return fail(be.sqlstate, be.message + where);
+            const pl_scope body_scope(*this, rt.label);
+            std::string init_folds;
+            m_pl.folds = &init_folds;
             for (const pl_var& v : blk.vars)
             {
                 const size_t slot = rt.vars_first + rt.var_init.size();
@@ -5171,8 +5260,14 @@ bool planner::row_triggers(const relation_desc& r, const query* q, node_kind k, 
                 rt.var_not_null.push_back(v.not_null);
                 auto& init = rt.var_init.emplace_back();
                 if (v.init && !bind(*v.init, frame->slots[slot].type, init.emplace()))
+                {
+                    pl_place(nullptr, blk.line);
                     return false;
+                }
             }
+            m_pl.folds = nullptr;
+            if (!init_folds.empty())
+                rt.init_folds = pl_expr_line("PL/pgSQL expression", init_folds);
             if (!pl_steps(blk.body, *frame, cx, bind, rt.body, where))
                 return false;
         }
@@ -5202,6 +5297,21 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
     for (const pl_stmt& st : in)
     {
         pl_step x;
+        std::string folds;
+        // A step that does not plan names itself in the error, the innermost one only.
+        struct placing
+        {
+            planner& p;
+            const pl_stmt& st;
+            std::string* outer;
+            bool ok{false};
+            ~placing()
+            {
+                p.m_pl.folds = outer;
+                if (!ok)
+                    p.pl_place(&st, st.line);
+            }
+        } guard{*this, st, std::exchange(m_pl.folds, &folds)};
         switch (st.k)
         {
         case K::assign:
@@ -5319,9 +5429,48 @@ bool planner::pl_steps(const std::vector<pl_stmt>& in, const pl_frame& frame, co
             x.format = "invalid transaction termination";
             break;
         }
+        x.line = st.line;
+        x.what = pl_stmt_name(st.k);
+        if (st.k == K::perform || st.k == K::select_into)
+            x.query = st.text;
+        else if (!folds.empty())
+            x.folds = st.k == K::assign ? pl_expr_line("PL/pgSQL assignment", st.lead + folds)
+                                        : pl_expr_line("PL/pgSQL expression", folds);
+        guard.ok = true;
         out.push_back(std::move(x));
     }
     return true;
+}
+
+void planner::pl_place(const pl_stmt* st, uint32_t line)
+{
+    if (m_pl.label.empty() || std::exchange(m_pl.placed, true))
+        return;
+    using K = pl_stmt::kind;
+    const bool sql = st && (st->k == K::perform || st->k == K::select_into);
+    db_error e;
+    e.position = m_err.internal_query.empty() ? 0 : m_err.position;
+    e.internal_query = e.position ? m_err.internal_query : std::string();
+    e.context = m_err.context;
+    if (e.position && st && st->k == K::assign && e.internal_query == st->text)
+    {
+        // Postgres plans an assignment whole, so its QUERY is "x := value".
+        e.internal_query = st->lead + st->text;
+        e.position += static_cast<uint32_t>(st->lead.size());
+    }
+    else if (e.position && sql && e.internal_query != st->text)
+    {
+        // A statement's query is planned inside a wrapper; its position counts in the statement.
+        const size_t off = e.internal_query.find(st->text);
+        const bool inside = off != std::string::npos && e.position > off && e.position <= off + st->text.size();
+        e.position = inside ? e.position - static_cast<uint32_t>(off) : 0;
+        e.internal_query = inside ? st->text : std::string();
+    }
+    pl_add_context(e, m_pl.label, line, st ? pl_stmt_name(st->k) : "during statement block local variable initialization",
+                   sql ? std::string_view(st->text) : std::string_view());
+    m_err.position = e.position;
+    m_err.internal_query = std::move(e.internal_query);
+    m_err.context = std::move(e.context);
 }
 
 bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, double& rows)
@@ -5343,6 +5492,12 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
     // The frame: the query's columns (the arguments, FOUND, the variables) in order, each read as the outer row's.
     auto n = make<routine_node>();
     n->name = f.name;
+    n->pl.line = blk.line;
+    n->pl.label = f.name + "(";
+    for (const function_desc::arg& a : f.args)
+        if (a.mode != 'o' && a.mode != 't')
+            n->pl.label += (n->pl.label.back() == '(' ? "" : ",") + format_type(a.type.oid, -1);
+    n->pl.label += ")";
     pl_frame frame;
     layout l;
     const range_entry& re = q.rtable[0];
@@ -5356,6 +5511,7 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
     bind_context cx = *m_o.bind;
     cx.frame = &frame;
     m_routines.push_back(f.id);
+    const pl_scope body_scope(*this, n->pl.label);
     const auto bind = [&](const std::string& text, std::optional<type_ref> want, program& p) -> bool {
         bound::expr_ptr e;
         bind_error be;
@@ -5365,13 +5521,21 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
             fail(be.sqlstate, be.message);
             m_err.detail = be.detail;
             m_err.hint = be.hint;
+            // The position counts in "SELECT <text>"; Postgres shows the expression as the error's QUERY.
+            if (be.position > 7)
+            {
+                m_err.position = be.position - 7;
+                m_err.internal_query = text;
+            }
             return false;
         }
-        const bool ok = compile(*e, l, p);
+        const bool ok = pl_compile(*e, l, text, p);
         m_kept.push_back(std::move(e));
         return ok;
     };
     bool ok = true;
+    std::string init_folds;
+    m_pl.folds = &init_folds;
     for (size_t i = 0; ok && i < vars; ++i)
     {
         const pl_var& v = blk.vars[i];
@@ -5381,6 +5545,11 @@ bool planner::plan_routine(const query& q, const layout& outer, node_ptr& out, d
         if (v.init)
             ok = bind(*v.init, frame.slots[n->pl.vars_first + i].type, init.emplace());
     }
+    m_pl.folds = nullptr;
+    if (!ok)
+        pl_place(nullptr, blk.line);
+    else if (!init_folds.empty())
+        n->pl.init_folds = pl_expr_line("PL/pgSQL expression", init_folds);
     ok = ok && pl_steps(blk.body, frame, cx, bind, n->pl.body, {}, &q.routine_result);
     m_routines.pop_back();
     if (!ok)
@@ -5530,6 +5699,33 @@ bool planner::plan_dml(const query& q, node_ptr& out)
                     }
             }
             c.do_update = cc.do_update;
+            c.do_select = cc.do_select;
+            if (cc.lock)
+                c.lock = *cc.lock == ast::locking::strength::update          ? row_mode::update
+                         : *cc.lock == ast::locking::strength::no_key_update ? row_mode::no_key_update
+                         : *cc.lock == ast::locking::strength::share         ? row_mode::share
+                                                                             : row_mode::key_share;
+            m->details.push_back(std::string("Conflict Resolution: ") +
+                                 (cc.do_update ? "UPDATE" : cc.do_select ? "SELECT" : "NOTHING") +
+                                 (!cc.lock ? ""
+                                  : *cc.lock == ast::locking::strength::update        ? " FOR UPDATE"
+                                  : *cc.lock == ast::locking::strength::no_key_update ? " FOR NO KEY UPDATE"
+                                  : *cc.lock == ast::locking::strength::share         ? " FOR SHARE"
+                                                                                      : " FOR KEY SHARE"));
+            if (!cc.untargeted)
+            {
+                std::string names;
+                for (const int a : cc.arbiters)
+                    for (size_t i = 0; i < r.indexes.size(); ++i)
+                        if (a < 0 ? r.indexes[i].primary : i == static_cast<size_t>(a))
+                        {
+                            names += (names.empty() ? "" : ", ") + r.indexes[i].name;
+                            break;
+                        }
+                m->details.push_back("Conflict Arbiter Indexes: " + names);
+            }
+            if (cc.where)
+                m->details.push_back("Conflict Filter: " + deparse(*cc.where, q));
             // The existing row, then EXCLUDED's: the row the insert proposed.
             layout both = row;
             for (size_t i = 0; i < r.columns.size(); ++i)
@@ -5688,6 +5884,21 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
         row.cols[{0, static_cast<uint16_t>(cols[i] + 1)}] = static_cast<uint16_t>(i);
         const domain_desc* d = c.domain && m_o.bind && m_o.bind->catalog ? m_o.bind->catalog->domain(c.domain) : nullptr;
         src->domain_not_null.push_back(d && d->not_null && d->base.oid == c.type.oid ? d->name : std::string());
+        if (!d || d->base.oid != c.type.oid || d->base_domain)
+            continue;
+        layout value;
+        value.cols[{0, 1}] = 0;
+        for (const domain_desc::check& k : d->checks)
+        {
+            bound::expr_ptr e;
+            bind_error be;
+            if (!bind_expression(k.sql, domain_value_relation(*d), *m_o.bind, type_ref{types::bool_, -1}, e, be))
+                return fail(be.sqlstate, "in domain \"" + d->name + "\": " + be.message);
+            copy_source_node::domain_check ck{static_cast<uint16_t>(i), d->name, k.name, {}};
+            if (!compile(*e, value, ck.expr))
+                return false;
+            src->domain_checks.push_back(std::move(ck));
+        }
     }
     // FORCE_NOT_NULL and FORCE_NULL name columns of the data, as Postgres checks them.
     const auto per_column = [&](const std::vector<std::string>& names, std::vector<bool>& into, const char* what,
@@ -5761,7 +5972,7 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
             name = r.rel->columns[c.attno - 1].name;
         else if (c.attno <= r.names.size())
             name = r.names[c.attno - 1];
-        return q.rtable.size() > 1 ? r.alias + "." + name : name;
+        return q.rtable.size() > 1 || m_qualify ? r.alias + "." + name : name;
     }
     case bound::kind::constant:
     {
@@ -5809,6 +6020,19 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
         const auto& t = static_cast<const bound::test&>(e);
         return "(" + deparse(*t.arg, q) + (t.negated ? " IS NOT NULL)" : " IS NULL)");
     }
+    case bound::kind::bool_test:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        using W = bound::test::what;
+        const char* w = t.w == W::true_ ? "TRUE)" : t.w == W::false_ ? "FALSE)" : "UNKNOWN)";
+        return "(" + deparse(*t.arg, q) + (t.negated ? " IS NOT " : " IS ") + w;
+    }
+    case bound::kind::distinct:
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        return "(" + deparse(*t.arg, q) + (t.negated ? " IS NOT DISTINCT FROM " : " IS DISTINCT FROM ") +
+               deparse(*t.other, q) + ")";
+    }
     case bound::kind::in_list:
     {
         const auto& x = static_cast<const bound::quantified&>(e);
@@ -5837,6 +6061,35 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
                ") OVER (...)";
     }
     default: return "...";
+    }
+}
+
+void planner::null_tests(std::vector<const bound::expr*>& v)
+{
+    for (const bound::expr*& p : v)
+    {
+        if (p->k != bound::kind::distinct)
+            continue;
+        const auto& t = static_cast<const bound::test&>(*p);
+        for (const bool left : {true, false})
+        {
+            const bound::expr* side = left ? t.arg.get() : t.other.get();
+            const bound::expr* rest = left ? t.other.get() : t.arg.get();
+            if (!side || !rest || side->k != bound::kind::constant || !static_cast<const bound::constant&>(*side).null ||
+                is_row_type(rest->type.oid) || rest->type.oid == types::record)
+                continue;
+            auto n = std::make_unique<bound::test>(bound::kind::null_test);
+            n->type = p->type;
+            n->loc = p->loc;
+            n->negated = !t.negated;
+            n->arg = clone_shifted(*rest, 0, true);
+            if (n->arg)
+            {
+                p = n.get();
+                m_owned.push_back(std::move(n));
+            }
+            break;
+        }
     }
 }
 
@@ -5908,7 +6161,7 @@ std::string name_of(const node& n)
         return "Bitmap Index Scan";
     case node_kind::function_scan: return "Function Scan";
     case node_kind::zip: return static_cast<const zip_node&>(n).project_set ? "ProjectSet" : "Function Scan";
-    case node_kind::values: return "Values Scan";
+    case node_kind::values: return static_cast<const values_node&>(n).rows.size() == 1 ? "Result" : "Values Scan";
     case node_kind::project:
     case node_kind::filter:
     case node_kind::result:
@@ -6038,6 +6291,18 @@ void explain_node(const node& n, int depth, const explain_options& eo, std::stri
             std::snprintf(buf, sizeof buf, "Rows Removed by Filter: %.0f", static_cast<double>(n.removed) / static_cast<double>(n.loops));
             out += pad + buf + "\n";
         }
+        if (eo.analyze && n.loops && n.removed && d.starts_with("Conflict Filter: "))
+        {
+            std::snprintf(buf, sizeof buf, "Rows Removed by Conflict Filter: %llu", static_cast<unsigned long long>(n.removed));
+            out += pad + buf + "\n";
+        }
+    }
+    if (const auto* m = dynamic_cast<const modify_node*>(&n); eo.analyze && n.loops && m && m->on_conflict)
+    {
+        std::snprintf(buf, sizeof buf, "Tuples Inserted: %llu", static_cast<unsigned long long>(m->inserted));
+        out += pad + buf + "\n";
+        std::snprintf(buf, sizeof buf, "Conflicting Tuples: %llu", static_cast<unsigned long long>(m->conflicting));
+        out += pad + buf + "\n";
     }
     // The visibility map's answer Postgres counts: none here, as every entry is read in the scan's own snapshot.
     if (eo.analyze && n.loops && n.kind == node_kind::index_scan && static_cast<const index_scan_node&>(n).key_only)
@@ -6266,11 +6531,17 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         const size_t sp = l.find(' ');
         const std::string name(l.substr(0, sp)), alias(sp == std::string_view::npos ? name : std::string(l.substr(sp + 1)));
         const bool function = n.kind == node_kind::function_scan || n.kind == node_kind::zip;
-        o.add(function ? "Function Name"
-              : n.kind == node_kind::cte_scan || n.kind == node_kind::worktable_scan ? "CTE Name"
-                                                                                    : "Relation Name",
-              name);
-        o.add("Alias", alias);
+        // A VALUES has an alias alone, unquoted.
+        if (n.kind == node_kind::values)
+            o.add("Alias", name.size() > 1 && name.front() == '"' ? name.substr(1, name.size() - 2) : name);
+        else
+        {
+            o.add(function ? "Function Name"
+                  : n.kind == node_kind::cte_scan || n.kind == node_kind::worktable_scan ? "CTE Name"
+                                                                                        : "Relation Name",
+                  name);
+            o.add("Alias", alias);
+        }
     }
     else if (!l.empty() && (n.kind == node_kind::cte_scan || n.kind == node_kind::worktable_scan))
         o.add("CTE Name", std::string(l));
@@ -6300,7 +6571,7 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         if (c == std::string::npos)
             continue;
         std::string key = d.substr(0, c), value = d.substr(c + 2);
-        if (key.ends_with(" Key"))
+        if (key.ends_with(" Key") || key == "Conflict Arbiter Indexes")
         {
             ex_field f;
             f.key = std::move(key);
@@ -6311,12 +6582,19 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         else
         {
             const bool number = !value.empty() && std::all_of(value.begin(), value.end(), [](char ch) { return ch >= '0' && ch <= '9'; });
-            const bool filter = key == "Filter";
+            const bool filter = key == "Filter", conflict_filter = key == "Conflict Filter";
             o.add(std::move(key), std::move(value), number ? ex_field::kind::number : ex_field::kind::text);
             if (filter && eo.analyze)
                 o.add("Rows Removed by Filter",
                       fixed(n.loops ? static_cast<double>(n.removed) / static_cast<double>(n.loops) : 0, 0), ex_field::kind::number);
+            if (conflict_filter && eo.analyze)
+                o.add("Rows Removed by Conflict Filter", fixed(static_cast<double>(n.removed), 0), ex_field::kind::number);
         }
+    }
+    if (const auto* m = dynamic_cast<const modify_node*>(&n); eo.analyze && m && m->on_conflict)
+    {
+        o.add("Tuples Inserted", std::to_string(m->inserted), ex_field::kind::number);
+        o.add("Conflicting Tuples", std::to_string(m->conflicting), ex_field::kind::number);
     }
     if (eo.analyze && n.loops && n.kind == node_kind::index_scan && static_cast<const index_scan_node&>(n).key_only)
         o.add("Heap Fetches", "0", ex_field::kind::number);

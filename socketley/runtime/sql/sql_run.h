@@ -95,6 +95,8 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     std::string move_state;  // what goes ahead of the client's bytes to the owner
     bool muted{false}, resumed{false};
     std::string sign_in_method;
+    std::vector<pg::sql_error> warnings;   // what sign_in_warnings hands the session once
+    std::vector<pg::sql_error> sign_in_warnings() override { return std::exchange(warnings, {}); }
     // Signed in by an idp's token: the account, when it was given, its session, and its groups as last read.
     bool idp{false}, idp_admin{false};
     std::string idp_sub, idp_sid;

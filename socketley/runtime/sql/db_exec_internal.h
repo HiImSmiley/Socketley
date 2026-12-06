@@ -271,9 +271,13 @@ struct env
     bool failed() const { return !err.sqlstate.empty(); }
     void fail(db_error e)
     {
-        if (err.sqlstate.empty())
-            err = std::move(e);
+        if (!err.sqlstate.empty())
+            return;
+        err = std::move(e);
+        if (err.context.empty() && copy.row < copy.lines.size())
+            err.context = copy_context();
     }
+    std::string copy_context() const;
     void fail(std::string state, std::string msg) { fail(db_error{std::move(state), std::move(msg)}); }
 
     // Where a resume continues, and the driver's way back into the loop after a wait.
@@ -344,6 +348,11 @@ struct env
         bool done{false}, failed{false};
         std::string message;
         std::shared_ptr<host_slot> slot = std::make_shared<host_slot>();
+        // The rows of the batch the source yielded last, each its line and its text in `text`, and the row the step
+        // after it works on: an error there is told where in the input it is (none while the source reads).
+        std::string relation, text;
+        std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> lines;
+        uint16_t row{UINT16_MAX};
     } copy;
     // WITH RECURSIVE: each recursive union's worktable, the rows its last round gave, by its id.
     std::map<uint32_t, std::shared_ptr<void>> ctes_work;

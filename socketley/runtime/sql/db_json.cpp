@@ -826,8 +826,7 @@ void from_datum(type_oid t, const datum& d, const zone* tz, json::jvalue& out, b
         return;
     }
     std::string s;
-    if (names && (t == types::regclass || t == types::regtype || t == types::regproc || t == types::regprocedure ||
-                  t == types::regnamespace) && (*names)(t, d, s))
+    if (names && reg_out_function(t) && (*names)(t, d, s))
     {
         out = string_value(std::move(s));
         return;

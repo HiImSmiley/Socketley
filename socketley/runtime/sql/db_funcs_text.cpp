@@ -18,6 +18,53 @@
 namespace socketley::sql::db::fn
 {
 
+std::string text_initcap(std::string_view s)
+{
+    std::string r;
+    bool word = false;
+    for (size_t i = 0; i < s.size();)
+    {
+        const size_t at = i;
+        const uint32_t cp = unicode::decode(s, i);
+        const std::string_view ch = s.substr(at, i - at);
+        std::string mapped;
+        const bool alnum = cp < 0x80 ? std::isalnum(static_cast<int>(cp)) != 0 : cp != unicode::invalid;
+        if (alnum)
+        {
+            if (!(word ? unicode::fold(ch, mapped) : unicode::upcase(ch, mapped)))
+                mapped.assign(ch);
+        }
+        else
+            mapped.assign(ch);
+        r += mapped;
+        word = alnum;
+    }
+    return r;
+}
+
+bool utf8_valid(std::string_view in, db_error& e)
+{
+    for (size_t i = 0; i < in.size();)
+    {
+        const size_t at = i;
+        if (unicode::decode(in, i) == unicode::invalid || in[i - 1] == 0)
+        {
+            // The bytes of the character it began, as Postgres' report_invalid_encoding names them.
+            std::string bytes;
+            const size_t len = std::min(char_len(static_cast<unsigned char>(in[at])), in.size() - at);
+            char b[8];
+            for (size_t k = at; k < at + len; ++k)
+            {
+                std::snprintf(b, sizeof b, "%s0x%02x", k > at ? " " : "", static_cast<unsigned char>(in[k]));
+                bytes += b;
+            }
+            e = err("22021", "invalid byte sequence for encoding \"UTF8\": " + bytes);
+            return false;
+        }
+    }
+    return true;
+}
+
 namespace
 {
 
@@ -338,6 +385,134 @@ ROW_FN(hmac_fn)
     return true;
 }
 
+// The length of the UTF-8 character at p, so an error names the whole symbol as Postgres does.
+size_t symbol_len(std::string_view t, size_t i)
+{
+    const unsigned char c = static_cast<unsigned char>(t[i]);
+    const size_t n = c < 0x80 ? 1 : c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+    return std::min(n, t.size() - i);
+}
+
+bool b64_space(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+// Base64 as Postgres decodes it: whitespace skipped, data after '=' still read, and base64url ending without padding.
+bool pg_base64_decode(std::string_view t, bool url, std::string& s, db_error& e)
+{
+    const char* name = url ? "base64url" : "base64";
+    uint32_t buf = 0;
+    int pos = 0, end = 0;
+    for (size_t i = 0; i < t.size(); ++i)
+    {
+        char c = t[i];
+        if (b64_space(c))
+            continue;
+        if (url)
+            c = c == '-' ? '+' : c == '_' ? '/' : c;
+        int b = 0;
+        if (c == '=')
+        {
+            if (!end)
+            {
+                if (pos != 2 && pos != 3)
+                {
+                    e = err("22023", std::string("unexpected \"=\" while decoding ") + name + " sequence");
+                    return false;
+                }
+                end = pos - 1;
+            }
+        }
+        else
+        {
+            b = c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52
+                : c == '+' ? 62 : c == '/' ? 63 : -1;
+            if (b < 0)
+            {
+                e = err("22023", "invalid symbol \"" + std::string(t.substr(i, symbol_len(t, i))) + "\" found while decoding " +
+                                     name + " sequence");
+                return false;
+            }
+        }
+        buf = (buf << 6) + static_cast<uint32_t>(b);
+        if (++pos == 4)
+        {
+            s += static_cast<char>(buf >> 16);
+            if (end != 1)
+                s += static_cast<char>(buf >> 8);
+            if (end == 0)
+                s += static_cast<char>(buf);
+            buf = 0;
+            pos = 0;
+        }
+    }
+    if (url && pos == 2)
+        s += static_cast<char>(buf >> 4);
+    else if (url && pos == 3)
+    {
+        s += static_cast<char>(buf >> 10);
+        s += static_cast<char>(buf >> 2);
+    }
+    else if (pos != 0)
+    {
+        e = err("22023", std::string("invalid ") + name + " end sequence");
+        e.hint = "Input data is missing padding, is truncated, or is otherwise corrupted.";
+        return false;
+    }
+    return true;
+}
+
+// Base32 in RFC 4648's extended hex alphabet, read without case and with its padding optional.
+bool pg_base32hex_decode(std::string_view t, std::string& s, db_error& e)
+{
+    uint32_t buf = 0;
+    int bits = 0, pos = 0;
+    bool end = false;
+    for (size_t i = 0; i < t.size(); ++i)
+    {
+        const char c = t[i];
+        if (b64_space(c))
+            continue;
+        if (c == '=')
+        {
+            if (!end)
+            {
+                if (pos != 2 && pos != 4 && pos != 5 && pos != 7)
+                {
+                    e = err("22023", "unexpected \"=\" while decoding base32hex sequence");
+                    return false;
+                }
+                end = true;
+            }
+            ++pos;
+            continue;
+        }
+        const int v = c >= '0' && c <= '9' ? c - '0' : c >= 'A' && c <= 'V' ? c - 'A' + 10 : c >= 'a' && c <= 'v' ? c - 'a' + 10 : -1;
+        if (end || v < 0)
+        {
+            e = err("22023", "invalid symbol \"" + std::string(t.substr(i, symbol_len(t, i))) +
+                                 "\" found while decoding base32hex sequence");
+            return false;
+        }
+        buf = (buf << 5) | static_cast<uint32_t>(v);
+        bits += 5;
+        if (bits >= 8)
+        {
+            bits -= 8;
+            s += static_cast<char>(buf >> bits);
+            buf &= (1u << bits) - 1;
+        }
+        if (++pos == 8)
+            pos = 0;
+    }
+    return true;
+}
+
+db_error unknown_encoding(std::string_view name)
+{
+    db_error e = err("22023", "unrecognized encoding: \"" + std::string(name) + "\"");
+    e.hint = "Valid encodings are \"base32hex\", \"base64\", \"base64url\", \"escape\", and \"hex\".";
+    return e;
+}
+
 ROW_FN(encode_fn)
 {
     UNUSED_ROW;
@@ -366,6 +541,30 @@ ROW_FN(encode_fn)
             s += all.substr(i, 76);
         }
     }
+    else if (fmt == "base64url")
+        s = base64url::encode(b);
+    else if (fmt == "base32hex")
+    {
+        static const char* b32 = "0123456789ABCDEFGHIJKLMNOPQRSTUV";
+        uint32_t buf = 0;
+        int bits = 0;
+        s.reserve((b.size() + 4) / 5 * 8);
+        for (const unsigned char c : b)
+        {
+            buf = (buf << 8) | c;
+            bits += 8;
+            while (bits >= 5)
+            {
+                bits -= 5;
+                s += b32[(buf >> bits) & 31];
+            }
+            buf &= (1u << bits) - 1;
+        }
+        if (bits)
+            s += b32[(buf << (5 - bits)) & 31];
+        while (s.size() % 8)
+            s += '=';
+    }
     else if (fmt == "escape")
     {
         for (const unsigned char c : b)
@@ -384,7 +583,7 @@ ROW_FN(encode_fn)
     }
     else
     {
-        e = err("22023", "unrecognized encoding: \"" + std::string(sv(a[1])) + "\"");
+        e = unknown_encoding(sv(a[1]));
         return false;
     }
     o = bytes_out(cx, std::move(s));
@@ -427,17 +626,15 @@ ROW_FN(decode_fn)
             i += 2;
         }
     }
-    else if (fmt == "base64")
+    else if (fmt == "base64" || fmt == "base64url")
     {
-        std::string compact;
-        for (const char c : t)
-            if (c != ' ' && c != '\t' && c != '\n' && c != '\r')
-                compact += c;
-        if (!base64::decode(compact, s))
-        {
-            e = err("22023", "invalid base64 end sequence");
+        if (!pg_base64_decode(t, fmt == "base64url", s, e))
             return false;
-        }
+    }
+    else if (fmt == "base32hex")
+    {
+        if (!pg_base32hex_decode(t, s, e))
+            return false;
     }
     else if (fmt == "escape")
     {
@@ -467,7 +664,7 @@ ROW_FN(decode_fn)
     }
     else
     {
-        e = err("22023", "unrecognized encoding: \"" + std::string(sv(a[1])) + "\"");
+        e = unknown_encoding(sv(a[1]));
         return false;
     }
     o = bytes_out(cx, std::move(s));
@@ -477,27 +674,7 @@ ROW_FN(decode_fn)
 ROW_FN(initcap_fn)
 {
     UNUSED_ROW;
-    const std::string_view s = sv(a[0]);
-    std::string r;
-    bool word = false;
-    for (size_t i = 0; i < s.size();)
-    {
-        const size_t at = i;
-        const uint32_t cp = unicode::decode(s, i);
-        const std::string_view ch = s.substr(at, i - at);
-        std::string mapped;
-        const bool alnum = cp < 0x80 ? std::isalnum(static_cast<int>(cp)) != 0 : cp != unicode::invalid;
-        if (alnum)
-        {
-            if (!(word ? unicode::fold(ch, mapped) : unicode::upcase(ch, mapped)))
-                mapped.assign(ch);
-        }
-        else
-            mapped.assign(ch);
-        r += mapped;
-        word = alnum;
-    }
-    o = bytes_out(cx, std::move(r));
+    o = bytes_out(cx, text_initcap(sv(a[0])));
     return true;
 }
 
@@ -608,24 +785,8 @@ bool reencode(std::string_view in, int from, int to, std::string& out, db_error&
             unicode::append(u, static_cast<unsigned char>(c));
     else
     {
-        if (from == 0)
-            for (size_t i = 0; i < in.size();)
-            {
-                const size_t at = i;
-                if (unicode::decode(in, i) == unicode::invalid || in[i - 1] == 0)
-                {
-                    // The bytes of the character it began, as Postgres' report_invalid_encoding names them.
-                    std::string bytes;
-                    const size_t len = std::min(char_len(static_cast<unsigned char>(in[at])), in.size() - at);
-                    char b[8];
-                    for (size_t k = at; k < at + len; ++k)
-                    {
-                        std::snprintf(b, sizeof b, "%s0x%02x", k > at ? " " : "", static_cast<unsigned char>(in[k]));
-                        bytes += b;
-                    }
-                    return e = err("22021", "invalid byte sequence for encoding \"UTF8\": " + bytes), false;
-                }
-            }
+        if (from == 0 && !utf8_valid(in, e))
+            return false;
         u.assign(in);
     }
     if (to != 2)

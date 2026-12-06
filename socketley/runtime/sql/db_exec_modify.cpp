@@ -1637,7 +1637,9 @@ task<bool> raise_of(env& e, const pl_step& st, const row_ref* outer)
 
 // A PL/pgSQL body's steps over its frame; `ret` 1 NEW, 2 OLD, 3 NULL, 4 a value (in the frame's last slot) once a
 // RETURN ran.
-task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_step>& steps, arena& a, int& ret)
+// `at` is the step running, left at the innermost one that failed for its CONTEXT.
+task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_step>& steps, arena& a, int& ret,
+                     const pl_step*& at)
 {
     using K = pl_step::kind;
     const uint32_t found = static_cast<uint32_t>(t.vars_first - 1);
@@ -1645,6 +1647,7 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
     {
         if (ret)
             co_return true;
+        at = &st;
         switch (st.k)
         {
         case K::assign:
@@ -1731,7 +1734,7 @@ task<bool> run_steps(env& e, const pl_body& t, pl_place f, const std::vector<pl_
                     break;
                 }
             }
-            if (!co_await run_steps(e, t, f, *take, a, ret))
+            if (!co_await run_steps(e, t, f, *take, a, ret, at))
                 co_return false;
             break;
         }
@@ -1862,7 +1865,20 @@ task<bool> before_rows(env& e, const modify_node& n, uint16_t op, table_row* nw,
                     evaluator ev;
                     datum d{};
                     bool null = false;
-                    TASK_TRY_EVAL(run_scalar(*t.var_init[i], nullptr, e, ev, d, null));
+                    for (;;)
+                    {
+                        const eval_status s_ = run_scalar(*t.var_init[i], nullptr, e, ev, d, null);
+                        if (s_ == eval_status::ok)
+                            break;
+                        if (s_ == eval_status::error)
+                        {
+                            if (!t.init_folds.empty())
+                                pl_add_line(e.err, t.init_folds);
+                            pl_add_context(e.err, t.label, t.line, "during statement block local variable initialization");
+                            co_return false;
+                        }
+                        SQL_AWAIT_SUBLINK()
+                    }
                     if (!set_slot(e, t, {e.params, nullptr}, static_cast<uint32_t>(t.vars_first + i), d, null, a))
                         co_return false;
                 }
@@ -1872,8 +1888,17 @@ task<bool> before_rows(env& e, const modify_node& n, uint16_t op, table_row* nw,
                                     "declared NOT NULL");
                     co_return false;
                 }
-            if (!co_await run_steps(e, t, {e.params, nullptr}, t.body, a, ret))
+            const pl_step* at = nullptr;
+            if (!co_await run_steps(e, t, {e.params, nullptr}, t.body, a, ret, at))
+            {
+                if (at && e.failed())
+                {
+                    if (!at->folds.empty())
+                        pl_add_line(e.err, at->folds);
+                    pl_add_context(e.err, t.label, at->line, at->what, at->query);
+                }
                 co_return false;
+            }
         }
         if (!ret)
         {
@@ -1951,7 +1976,7 @@ task<bool> queue_after(env& e, const modify_node& n, uint16_t op, const table_ro
 }
 
 // A PL/pgSQL function's body over its frame: the variables' initial values, then the steps.
-task<bool> run_routine(env& e, const routine_node& n, row_ref& frame, arena& a, int& ret)
+task<bool> run_routine(env& e, const routine_node& n, row_ref& frame, arena& a, int& ret, const pl_step*& at)
 {
     const pl_body& t = n.pl;
     const pl_place f{frame, &frame};
@@ -1971,7 +1996,7 @@ task<bool> run_routine(env& e, const routine_node& n, row_ref& frame, arena& a, 
                             "NOT NULL");
             co_return false;
         }
-    co_return co_await run_steps(e, t, f, t.body, a, ret);
+    co_return co_await run_steps(e, t, f, t.body, a, ret, at);
 }
 
 stream build_routine(const routine_node& n, env& e, const row_ref* outer)
@@ -2008,8 +2033,18 @@ stream build_routine(const routine_node& n, env& e, const row_ref* outer)
         if (have)
         {
             int ret = 0;
-            if (!co_await run_routine(e, n, frame, a, ret))
+            const pl_step* at = nullptr;
+            if (!co_await run_routine(e, n, frame, a, ret, at))
+            {
+                // The step it failed at, or none while its variables took their initial values.
+                if (e.failed() && !(at ? at->folds : n.pl.init_folds).empty())
+                    pl_add_line(e.err, at ? at->folds : n.pl.init_folds);
+                if (e.failed())
+                    pl_add_context(e.err, n.pl.label, at ? at->line : n.pl.line,
+                                   at ? at->what : "during statement block local variable initialization",
+                                   at ? std::string_view(at->query) : std::string_view());
                 SQL_FAIL();
+            }
             if (!ret && n.out[0].oid != void_type_oid)
             {
                 e.fail("2F005", "control reached end of function without RETURN");
@@ -2148,6 +2183,8 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
         for (uint16_t r = 0; r < in->rows; ++r)
         {
             bool gave = false;
+            if (!e.copy.lines.empty())
+                e.copy.row = r;
             if (is_insert)
             {
                 nr.reset(t.columns.size());
@@ -2345,15 +2382,109 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         SQL_FAIL();
                     // Only ON CONFLICT DO UPDATE asks whether a row was touched before: a COPY of 10M rows held them all.
                     if (n.on_conflict)
+                    {
                         cs.touched.insert(nr.key);
+                        ++n.inserted;
+                    }
                     ++e.affected;
                     ++e.changed;
                     if (!n.returning.empty())
                         result.copy_from(t, nr);
                     gave = true;
                 }
-                else if (n.on_conflict->do_update)
+                else if (n.on_conflict->do_select)
                 {
+                    ++n.conflicting;
+                    // The row in the way: locked when FOR names a strength, else read as the transaction sees it.
+                    std::string row;
+                    bool have = false;
+                    if (!n.on_conflict->lock)
+                    {
+                        step g;
+                        for (;;)
+                        {
+                            auto ready = std::make_shared<std::function<void()>>();
+                            g = e.t->get(t.tree, existing, row, [ready] {
+                                if (*ready)
+                                    (*ready)();
+                            });
+                            if (g != step::wait)
+                                break;
+                            co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                        }
+                        if (g == step::error)
+                        {
+                            e.fail(e.t->read_error());
+                            SQL_FAIL();
+                        }
+                        have = g == step::row;
+                    }
+                    // A row committed after the snapshot: READ COMMITTED takes the newest, the others refuse in lock_row.
+                    if (!have)
+                    {
+                        txn::lock_outcome lo;
+                        if (!co_await lock_row(e, t.tree, existing, n.on_conflict->lock.value_or(row_mode::key_share),
+                                               lock_wait::block, lo))
+                            SQL_FAIL();
+                        if (lo.k != txn::lock_outcome::kind::ok && lo.k != txn::lock_outcome::kind::changed)
+                        {
+                            e.fail("40001", "could not serialize access due to concurrent update");
+                            SQL_FAIL();
+                        }
+                        row = std::move(lo.row);
+                    }
+                    if (!decode_all(t, row, old))
+                    {
+                        e.fail("XX001", "a stored row that does not decode");
+                        SQL_FAIL();
+                    }
+                    old.key = existing;
+                    batch both;
+                    both.reset(t.columns.size() * 2);
+                    for (size_t c = 0; c < t.columns.size(); ++c)
+                    {
+                        both.cols[c].type = t.columns[c];
+                        both.cols[c].values[0] = old.v[c];
+                        both.cols[c].set_null(0, old.null[c]);
+                        both.cols[t.columns.size() + c].type = t.columns[c];
+                        both.cols[t.columns.size() + c].values[0] = nr.v[c];
+                        both.cols[t.columns.size() + c].set_null(0, nr.null[c]);
+                    }
+                    both.rows = 1;
+                    // Row security before WHERE: a row the policies hide is an error, not a row left out.
+                    for (size_t k = 0; k < n.on_conflict->existing.size(); ++k)
+                    {
+                        const target_table::check& ck = n.on_conflict->existing[k];
+                        cexist.resize(n.on_conflict->existing.size());
+                        SQL_TRY_EVAL(run_program(ck.expr, &both, 1, outer, e, cexist[k]));
+                        const column& v = cexist[k].regs[ck.expr.result];
+                        if (v.null(0) || !v.values[0].b)
+                        {
+                            e.fail(db_error{"42501", "new row violates row-level security policy " +
+                                                         (ck.policy.empty() ? std::string() : "\"" + ck.policy + "\" ") +
+                                                         "(USING expression) for table \"" + ck.name + "\""});
+                            SQL_FAIL();
+                        }
+                    }
+                    if (n.on_conflict->where)
+                    {
+                        SQL_TRY_EVAL(run_program(*n.on_conflict->where, &both, 1, outer, e, cwhere));
+                        const column& w = cwhere.regs[n.on_conflict->where->result];
+                        if (w.null(0) || !w.values[0].b)
+                        {
+                            ++n.removed;
+                            continue;
+                        }
+                    }
+                    ++e.affected;
+                    result.copy_from(t, old);
+                    gave = true;
+                }
+                else if (!n.on_conflict->do_update)
+                    ++n.conflicting;
+                else
+                {
+                    ++n.conflicting;
                     if (!cs.touched.insert(existing).second || e.t->changed_in_statement(t.tree, existing))
                     {
                         db_error twice{"21000", "ON CONFLICT DO UPDATE command cannot affect row a second time"};
@@ -2385,29 +2516,29 @@ stream build_modify(const modify_node& n, env& e, const row_ref* outer)
                         both.cols[t.columns.size() + c].set_null(0, nr.null[c]);
                     }
                     both.rows = 1;
+                    // Row security before WHERE: the existing row must be one the UPDATE policies let it change.
+                    for (size_t k = 0; k < n.on_conflict->existing.size(); ++k)
+                    {
+                        const target_table::check& ck = n.on_conflict->existing[k];
+                        cexist.resize(n.on_conflict->existing.size());
+                        SQL_TRY_EVAL(run_program(ck.expr, &both, 1, outer, e, cexist[k]));
+                        const column& v = cexist[k].regs[ck.expr.result];
+                        if (v.null(0) || !v.values[0].b)
+                        {
+                            e.fail(db_error{"42501", "new row violates row-level security policy " +
+                                                         (ck.policy.empty() ? std::string() : "\"" + ck.policy + "\" ") +
+                                                         "(USING expression) for table \"" + ck.name + "\""});
+                            SQL_FAIL();
+                        }
+                    }
                     bool skip = false;
                     if (n.on_conflict->where)
                     {
                         SQL_TRY_EVAL(run_program(*n.on_conflict->where, &both, 1, outer, e, cwhere));
                         const column& w = cwhere.regs[n.on_conflict->where->result];
                         skip = w.null(0) || !w.values[0].b;
+                        n.removed += skip;
                     }
-                    // Row security: the existing row must be one the UPDATE policies let it change.
-                    if (!skip)
-                        for (size_t k = 0; k < n.on_conflict->existing.size(); ++k)
-                        {
-                            const target_table::check& ck = n.on_conflict->existing[k];
-                            cexist.resize(n.on_conflict->existing.size());
-                            SQL_TRY_EVAL(run_program(ck.expr, &both, 1, outer, e, cexist[k]));
-                            const column& v = cexist[k].regs[ck.expr.result];
-                            if (v.null(0) || !v.values[0].b)
-                            {
-                                e.fail(db_error{"42501", "new row violates row-level security policy " +
-                                                             (ck.policy.empty() ? std::string() : "\"" + ck.policy + "\" ") +
-                                                             "(USING expression) for table \"" + ck.name + "\""});
-                                SQL_FAIL();
-                            }
-                        }
                     if (!skip)
                     {
                         nw.copy_from(t, old);

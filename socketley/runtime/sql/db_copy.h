@@ -1,6 +1,7 @@
 #pragma once
 // COPY's formats (plan sqldb_P61 8.10, W9): the options as Postgres checks them, the reader of COPY FROM STDIN's
 // text and CSV (fed the CopyData bytes as they come, giving whole rows of fields), and the writer of COPY TO's rows.
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -16,10 +17,11 @@ namespace socketley::sql::db
 
 struct copy_options
 {
-    enum class format : uint8_t { text, csv, binary } fmt{format::text};
+    enum class format : uint8_t { text, csv, binary, json } fmt{format::text};
     char delimiter{'\t'};
     std::string null_string{"\\N"};
     bool header{false};
+    uint32_t header_lines{0};             // HEADER n: the lines COPY FROM skips; 1 for HEADER
     bool header_match{false};             // HEADER MATCH: the first line must name the columns
     char quote{'"'}, escape{'"'};
     bool force_quote_all{false};          // FORCE_QUOTE *
@@ -28,6 +30,8 @@ struct copy_options
     bool freeze{false};
     bool force_not_null_all{false}, force_null_all{false};   // FORCE_NOT_NULL *, FORCE_NULL *
     bool on_error_ignore{false};          // ON_ERROR IGNORE: a row a value of does not read is skipped
+    bool on_error_set_null{false};        // ON_ERROR SET_NULL: a value that does not read is NULL
+    bool force_array{false};              // FORCE_ARRAY: JSON's rows as the elements of one array
     enum class log_verbosity : uint8_t { silent, normal, verbose } verbosity{log_verbosity::normal};
     int64_t reject_limit{0};              // REJECT_LIMIT: past this many skipped rows the COPY fails; 0 for none
 };
@@ -70,7 +74,7 @@ private:
     std::vector<bool> m_defaulted;
     // Text: the newline style the first line ends in, which every later line and the end marker must keep.
     enum class eol : uint8_t { unknown, nl, cr, crnl } m_eol{eol::unknown};
-    bool m_header_done{false};
+    uint32_t m_header_read{0};
     bool m_ended{false};
 };
 
@@ -80,7 +84,12 @@ std::string copy_printout(std::string_view s);
 // COPY TO's line of one row (its newline included): each value by its type's output, NULL as the NULL string,
 // escaped (text) or quoted (CSV) as Postgres writes them.  `force_quote` per column (CSV).
 void copy_row_text(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
-                   const copy_options& o, std::span<const bool> force_quote, const zone* tz, std::string& out);
+                   const copy_options& o, std::span<const bool> force_quote, const zone* tz, std::string& out,
+                   const std::function<bool(type_oid, const datum&, std::string&)>* reg_names = nullptr);
+// COPY TO ... FORMAT json's line of one row: an object of the columns by name, as row_to_json writes it.
+void copy_row_json(std::span<const std::string> names, std::span<const type_ref> types, std::span<const datum> values,
+                   std::span<const bool> nulls, const zone* tz,
+                   const std::function<bool(type_oid, const datum&, std::string&)>* reg_names, std::string& out);
 // The header line of COPY TO ... HEADER.
 void copy_header(std::span<const std::string> names, const copy_options& o, std::string& out);
 

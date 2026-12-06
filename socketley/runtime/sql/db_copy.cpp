@@ -1,5 +1,7 @@
 #include "db_copy.h"
 
+#include "db_json.h"
+
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
@@ -34,7 +36,7 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
     out = copy_options{};
     bool seen_format = false, seen_freeze = false, seen_header = false, seen_encoding = false, seen_fq = false,
          seen_fnn = false, seen_fn = false, seen_convert = false, seen_on_error = false, seen_verbosity = false,
-         seen_reject = false;
+         seen_reject = false, seen_force_array = false;
     std::optional<std::string> delimiter, null_string, quote, escape, default_string;
     const auto fail = [&](const char* state, std::string m, const ast::option* at = nullptr) {
         err = db_error{state, std::move(m)};
@@ -72,6 +74,8 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
                 out.fmt = copy_options::format::csv;
             else if (v == "binary")
                 out.fmt = copy_options::format::binary;
+            else if (v == "json")
+                out.fmt = copy_options::format::json;
             else
                 return fail("22023", "COPY format \"" + v + "\" not recognized", &o);
         }
@@ -98,14 +102,35 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
             if (seen_header)
                 return twice();
             seen_header = true;
-            if (o.k != ast::option::kind::none && lower(o.value) == "match")
+            // A Boolean, "match", or the number of lines COPY FROM skips.
+            int32_t lines = 1;
+            const std::string w = o.k == ast::option::kind::number ? std::string() : lower(o.value);
+            if (o.k == ast::option::kind::none || w == "true" || w == "on")
+                lines = 1;
+            else if (w == "false" || w == "off")
+                lines = 0;
+            else if (w == "match")
             {
                 if (!from)
                     return fail("0A000", "cannot use \"" + o.value + "\" with HEADER in COPY TO");
-                out.header = out.header_match = true;
+                out.header_match = true;
             }
-            else if (!boolean_of(o, out.header))
-                return fail("42601", "header requires a Boolean value or \"match\"");
+            else
+            {
+                arena a;
+                datum d{};
+                db_error ie;
+                if (!from_text(type_ref{types::int4, -1}, o.value, a, d, ie))
+                    return fail("42601", "header requires a Boolean value, an integer value greater than or equal to "
+                                         "zero, or the string \"match\"");
+                lines = d.i32;
+            }
+            if (lines < 0)
+                return fail("22023", "a negative integer value cannot be specified for header");
+            if (!from && lines > 1)
+                return fail("0A000", "cannot use multi-line header in COPY TO");
+            out.header = lines > 0;
+            out.header_lines = static_cast<uint32_t>(lines);
         }
         else if (n == "force_quote" || n == "force_not_null" || n == "force_null")
         {
@@ -157,6 +182,14 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
                 return fail("22023", "argument to option \"encoding\" must be a valid encoding name", &o);
             return fail("0A000", "COPY ENCODING other than UTF8 is not supported");
         }
+        else if (n == "force_array")
+        {
+            if (seen_force_array)
+                return twice();
+            seen_force_array = true;
+            if (!boolean_of(o, out.force_array))
+                return fail("42601", "force_array requires a Boolean value");
+        }
         else if (n == "on_error")
         {
             if (seen_on_error)
@@ -170,6 +203,8 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
                 out.on_error_ignore = false;
             else if (lower(v) == "ignore")
                 out.on_error_ignore = true;
+            else if (lower(v) == "set_null")
+                out.on_error_set_null = true;
             else
                 return fail("22023", "COPY ON_ERROR \"" + v + "\" not recognized", &o);
         }
@@ -210,13 +245,15 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
         else
             return fail("42601", "option \"" + n + "\" not recognized", &o);
     }
-    const bool csv = out.fmt == copy_options::format::csv, binary = out.fmt == copy_options::format::binary;
-    if (binary && delimiter)
-        return fail("42601", "cannot specify DELIMITER in BINARY mode");
-    if (binary && null_string)
-        return fail("42601", "cannot specify NULL in BINARY mode");
-    if (binary && default_string)
-        return fail("42601", "cannot specify DEFAULT in BINARY mode");
+    const bool csv = out.fmt == copy_options::format::csv, binary = out.fmt == copy_options::format::binary,
+               json = out.fmt == copy_options::format::json;
+    const std::string mode = binary ? " in BINARY mode" : " in JSON mode";
+    if ((binary || json) && delimiter)
+        return fail("42601", "cannot specify DELIMITER" + mode);
+    if ((binary || json) && null_string)
+        return fail("42601", "cannot specify NULL" + mode);
+    if ((binary || json) && default_string)
+        return fail("42601", "cannot specify DEFAULT" + mode);
     const std::string delim = delimiter ? *delimiter : csv ? "," : "\t";
     out.null_string = null_string ? *null_string : csv ? std::string() : std::string("\\N");
     if (csv)
@@ -237,8 +274,8 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
         return fail("22023", "COPY default representation cannot use newline or carriage return");
     if (!csv && std::string_view("\\.abcdefghijklmnopqrstuvwxyz0123456789").find(out.delimiter) != std::string_view::npos)
         return fail("22023", "COPY delimiter cannot be \"" + delim + "\"");
-    if (binary && out.header)
-        return fail("0A000", "cannot specify HEADER in BINARY mode");
+    if ((binary || json) && out.header)
+        return fail("0A000", "cannot specify HEADER" + mode);
     if (!csv && quote)
         return fail("0A000", "COPY QUOTE requires CSV mode");
     if (csv && quote->size() != 1)
@@ -272,6 +309,10 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
         return fail("22023", "CSV quote character must not appear in the NULL specification");
     if (out.freeze && !from)
         return fail("22023", "COPY FREEZE cannot be used with COPY TO");
+    if (json && from)
+        return fail("22023", "COPY FORMAT JSON is not supported for COPY FROM");
+    if (!json && out.force_array)
+        return fail("22023", "COPY FORCE_ARRAY can only be used with JSON mode");
     if (default_string)
     {
         if (!from)
@@ -284,7 +325,7 @@ bool copy_options_of(std::span<const ast::option> opts, bool from, copy_options&
             return fail("0A000", "NULL specification and DEFAULT specification cannot be the same");
         out.default_string = default_string;
     }
-    if (binary && out.on_error_ignore)
+    if (binary && (out.on_error_ignore || out.on_error_set_null))
         return fail("42601", "only ON_ERROR STOP is allowed in BINARY mode");
     if (out.reject_limit && !out.on_error_ignore)
         return fail("22023", "COPY REJECT_LIMIT requires ON_ERROR to be set to IGNORE");
@@ -316,9 +357,9 @@ copy_reader::result copy_reader::next(std::vector<std::optional<std::string>>& f
         const result r = m_o.fmt == copy_options::format::csv ? csv_row(fields, quoted, final, err) : text_row(fields, final, err);
         if (r != result::row)
             return r;
-        if (m_o.header && !m_header_done)
+        if (m_o.header && m_header_read < m_o.header_lines)
         {
-            m_header_done = true;
+            ++m_header_read;
             if (m_o.header_match && !header_matches(fields, err))
                 return result::error;
             continue;
@@ -704,8 +745,18 @@ void csv_value(std::string_view v, const copy_options& o, bool force, std::strin
 
 }   // namespace
 
+// A type whose out function names a catalog object (regclass, regtype ...), or an array of one.
+static bool named_by_catalog(type_oid t)
+{
+    if (const type_info* ti = type_of(t); ti && ti->cat == category::array)
+        t = ti->element;
+    return t == 24 || (t >= 2202 && t <= 2206) || t == 3734 || t == 3769 || t == 4089 || t == 4096 || t == 4191 ||
+           t == types::regdatabase;
+}
+
 void copy_row_text(std::span<const type_ref> types, std::span<const datum> values, std::span<const bool> nulls,
-                   const copy_options& o, std::span<const bool> force_quote, const zone* tz, std::string& out)
+                   const copy_options& o, std::span<const bool> force_quote, const zone* tz, std::string& out,
+                   const std::function<bool(type_oid, const datum&, std::string&)>* reg_names)
 {
     const bool csv = o.fmt == copy_options::format::csv;
     for (size_t c = 0; c < types.size(); ++c)
@@ -718,12 +769,40 @@ void copy_row_text(std::span<const type_ref> types, std::span<const datum> value
             continue;
         }
         std::string s;
-        to_text(type_ref{types[c].oid, -1}, values[c], s, tz);
+        if (reg_names && named_by_catalog(types[c].oid))
+            (*reg_names)(types[c].oid, values[c], s);
+        else
+            to_text(type_ref{types[c].oid, -1}, values[c], s, tz);
         if (csv)
             csv_value(s, o, o.force_quote_all || (c < force_quote.size() && force_quote[c]), out);
         else
             text_value(s, o.delimiter, out);
     }
+    out += '\n';
+}
+
+void copy_row_json(std::span<const std::string> names, std::span<const type_ref> types, std::span<const datum> values,
+                   std::span<const bool> nulls, const zone* tz,
+                   const std::function<bool(type_oid, const datum&, std::string&)>* reg_names, std::string& out)
+{
+    json::jvalue row;
+    row.k = json::jvalue::kind::object;
+    row.members.reserve(names.size());
+    for (size_t c = 0; c < names.size(); ++c)
+    {
+        json::jvalue f;
+        const type_oid t = types[c].oid;
+        if (!nulls[c] && (t == types::json || t == types::jsonb))
+        {
+            // json and jsonb keep their own text, which a number's text is written as.
+            f.k = json::jvalue::kind::number;
+            to_text(types[c], values[c], f.s, tz);
+        }
+        else if (!nulls[c])
+            jsonb::from_datum(t, values[c], tz, f, true, reg_names);
+        row.members.emplace_back(names[c], std::move(f));
+    }
+    jsonb::write_json(row, out);
     out += '\n';
 }
 

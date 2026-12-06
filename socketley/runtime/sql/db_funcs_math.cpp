@@ -786,6 +786,56 @@ ROW_FN(int_to_bytea_fn)
     return true;
 }
 
+// uuid and bytea, both ways as Postgres 19 casts them: the sixteen bytes in their order.
+ROW_FN(bytea_to_uuid_fn)
+{
+    UNUSED_ROW;
+    const std::string_view b = sv(a[0]);
+    if (b.size() != 16)
+    {
+        e = err("22P03", "invalid input length for type uuid");
+        e.detail = "Expected 16 bytes, got " + std::to_string(b.size()) + ".";
+        return false;
+    }
+    std::memcpy(o.uuid, b.data(), 16);
+    return true;
+}
+
+ROW_FN(uuid_to_bytea_fn)
+{
+    UNUSED_ROW;
+    o = bytes_out(cx, std::string(reinterpret_cast<const char*>(a[0].uuid), 16));
+    return true;
+}
+
+// error_on_null: the argument itself, or 22004 where it is NULL.
+ROW_FN(error_on_null_fn)
+{
+    UNUSED_ROW;
+    if (n[0])
+    {
+        e = err("22004", "null value not allowed");
+        return false;
+    }
+    o = a[0];
+    return true;
+}
+
+// A tid's block as bigint and its item as integer.
+ROW_FN(tid_block_fn)
+{
+    UNUSED_ROW;
+    o.i64 = static_cast<int64_t>(static_cast<uint64_t>(a[0].i64) >> 16);
+    return true;
+}
+
+ROW_FN(tid_offset_fn)
+{
+    UNUSED_ROW;
+    o.i32 = static_cast<int32_t>(a[0].i64 & 0xffff);
+    return true;
+}
+
 // ── uuid ────────────────────────────────────────────────────────────────────
 
 bool random_bytes(uint8_t* p, size_t n, db_error& e)
@@ -1404,6 +1454,11 @@ void register_math(registry& g)
     add_cast(g, bytea, int4, cast_context::explicit_, bytea_to_int_fn<4>);
     add_cast(g, bytea, int8, cast_context::explicit_, bytea_to_int_fn<8>);
     add_cast(g, int2, bytea, cast_context::explicit_, int_to_bytea_fn<2>);
+    add_cast(g, bytea, uuid, cast_context::explicit_, bytea_to_uuid_fn);
+    add_cast(g, uuid, bytea, cast_context::explicit_, uuid_to_bytea_fn);
+    add_fn(g, "error_on_null", {anyelement}, anyelement, error_on_null_fn, false);
+    add_fn(g, "tid_block", {tid}, int8, tid_block_fn);
+    add_fn(g, "tid_offset", {tid}, int4, tid_offset_fn);
     add_cast(g, int4, bytea, cast_context::explicit_, int_to_bytea_fn<4>);
     add_cast(g, int8, bytea, cast_context::explicit_, int_to_bytea_fn<8>);
     add_fn(g, "uuidv4", {}, uuid, uuidv4_fn, true, volatility::volatile_);

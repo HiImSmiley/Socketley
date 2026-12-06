@@ -54,11 +54,11 @@ inline constexpr std::array<std::string_view, 63> col_name{
     "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable"};
 
 // The keywords that may follow an expression as its label only after AS.
-inline constexpr std::array<std::string_view, 38> as_label{
+inline constexpr std::array<std::string_view, 40> as_label{
     "array", "as", "char", "character", "create", "day", "except", "fetch", "filter", "for", "from", "grant", "group",
-    "having", "hour", "intersect", "into", "isnull", "limit", "minute", "month", "notnull", "offset", "on", "order",
-    "over", "overlaps", "precision", "returning", "second", "to", "union", "varying", "where", "window", "with", "within",
-    "without"};
+    "having", "hour", "ignore", "intersect", "into", "isnull", "limit", "minute", "month", "notnull", "offset", "on",
+    "order", "over", "overlaps", "precision", "respect", "returning", "second", "to", "union", "varying", "where",
+    "window", "with", "within", "without"};
 
 // Unreserved words the parser reads as keywords where a name could also stand, which the deparser quotes.
 inline constexpr std::array<std::string_view, 64> contextual{

@@ -36,7 +36,8 @@ enum class op : uint8_t
     and_, or_, not_, is_unknown, exists, eq, ne, lt, gt, le, ge, starts_with, like_regex,
     add, sub, mul, div, mod, plus, minus,
     m_type, m_size, m_abs, m_floor, m_ceiling, m_double, m_keyvalue, m_bigint, m_boolean, m_date, m_integer,
-    m_number, m_string, m_decimal, m_datetime, m_time, m_time_tz, m_timestamp, m_timestamp_tz
+    m_number, m_string, m_decimal, m_datetime, m_time, m_time_tz, m_timestamp, m_timestamp_tz,
+    m_replace, m_lower, m_upper, m_ltrim, m_rtrim, m_btrim, m_initcap, m_split_part
 };
 
 // The like_regex flags as jsonpath.h numbers them.
@@ -104,6 +105,14 @@ const char* op_name(op k)
     case op::m_time_tz: return "time_tz";
     case op::m_timestamp: return "timestamp";
     case op::m_timestamp_tz: return "timestamp_tz";
+    case op::m_replace: return "replace";
+    case op::m_lower: return "lower";
+    case op::m_upper: return "upper";
+    case op::m_ltrim: return "ltrim";
+    case op::m_rtrim: return "rtrim";
+    case op::m_btrim: return "btrim";
+    case op::m_initcap: return "initcap";
+    case op::m_split_part: return "split_part";
     default: return "?";
     }
 }
@@ -120,7 +129,7 @@ enum class kw : uint8_t
 {
     none, is, to, abs, lax, date, flag, last, null_, size, time, true_, type, with, false_, floor, bigint, double_,
     exists, number, starts, strict, string, boolean, ceiling, decimal, integer, time_tz, unknown, datetime, keyvalue,
-    timestamp, like_regex, timestamp_tz
+    timestamp, like_regex, timestamp_tz, lower, upper, ltrim, rtrim, btrim, initcap, replace, split_part
 };
 
 struct token
@@ -155,7 +164,9 @@ kw keyword_of(std::string_view s)
         {"strict", kw::strict}, {"string", kw::string}, {"boolean", kw::boolean}, {"ceiling", kw::ceiling},
         {"decimal", kw::decimal}, {"integer", kw::integer}, {"time_tz", kw::time_tz}, {"unknown", kw::unknown},
         {"datetime", kw::datetime}, {"keyvalue", kw::keyvalue}, {"timestamp", kw::timestamp},
-        {"like_regex", kw::like_regex}, {"timestamp_tz", kw::timestamp_tz}};
+        {"like_regex", kw::like_regex}, {"timestamp_tz", kw::timestamp_tz}, {"lower", kw::lower},
+        {"upper", kw::upper}, {"ltrim", kw::ltrim}, {"rtrim", kw::rtrim}, {"btrim", kw::btrim},
+        {"initcap", kw::initcap}, {"replace", kw::replace}, {"split_part", kw::split_part}};
     for (const auto& [w, k] : words)
     {
         const std::string_view word(w);
@@ -1195,6 +1206,14 @@ private:
         case kw::time_tz: m = op::m_time_tz; break;
         case kw::timestamp: m = op::m_timestamp; break;
         case kw::timestamp_tz: m = op::m_timestamp_tz; break;
+        case kw::lower: m = op::m_lower; break;
+        case kw::upper: m = op::m_upper; break;
+        case kw::ltrim: m = op::m_ltrim; break;
+        case kw::rtrim: m = op::m_rtrim; break;
+        case kw::btrim: m = op::m_btrim; break;
+        case kw::initcap: m = op::m_initcap; break;
+        case kw::replace: m = op::m_replace; break;
+        case kw::split_part: m = op::m_split_part; break;
         default: break;
         }
         if (m == op::null_)
@@ -1222,7 +1241,23 @@ private:
                 n.c = args[1];
             return add(std::move(n));
         }
-        if (m == op::m_datetime)
+        const auto str_elem = [&] {
+            if (peek().t != tk::string)
+                fail_here();
+            node s;
+            s.k = op::string;
+            s.s = take().text;
+            return add(std::move(s));
+        };
+        if (m == op::m_replace || m == op::m_split_part)
+        {
+            n.a = str_elem();
+            expect(',');
+            n.c = m == op::m_replace ? str_elem() : csv_elem();
+            expect(')');
+            return add(std::move(n));
+        }
+        if (m == op::m_datetime || m == op::m_ltrim || m == op::m_rtrim || m == op::m_btrim)
         {
             if (peek().t == tk::string)
             {
@@ -1494,11 +1529,21 @@ void print(const tree& t, int at, std::string& out, bool in_key, bool brackets)
     case op::m_time_tz:
     case op::m_timestamp:
     case op::m_timestamp_tz:
+    case op::m_ltrim:
+    case op::m_rtrim:
+    case op::m_btrim:
+    case op::m_replace:
+    case op::m_split_part:
         out += '.';
         out += op_name(v.k);
         out += '(';
         if (v.a >= 0)
             child(v.a, false);
+        if (v.c >= 0)
+        {
+            out += ',';
+            child(v.c, false);
+        }
         out += ')';
         break;
     default:
@@ -2083,6 +2128,17 @@ private:
             if (unwrap && jb.k == item::kind::array)
                 return unwrap_target_array(ni, jb, found, false);
             return keyvalue(ni, jb, found);
+        case op::m_replace:
+        case op::m_lower:
+        case op::m_upper:
+        case op::m_ltrim:
+        case op::m_rtrim:
+        case op::m_btrim:
+        case op::m_initcap:
+        case op::m_split_part:
+            if (unwrap && jb.k == item::kind::array)
+                return unwrap_target_array(ni, jb, found, false);
+            return string_method(ni, jb, found);
         case op::m_datetime:
         case op::m_date:
         case op::m_time:
@@ -2573,6 +2629,45 @@ private:
         default: break;
         }
         return next_item(n.next, out, found);
+    }
+
+    // .lower(), .replace() and the rest: the text function of that name over a string item.
+    res string_method(int ni, const item& jb, std::vector<item>* found)
+    {
+        const node& n = m_t.nodes[static_cast<size_t>(ni)];
+        if (jb.k != item::kind::string)
+            return error("22023", std::string("jsonpath item method .") + op_name(n.k) +
+                                      "() can only be applied to a string");
+        const std::string_view str = jb.s;
+        const auto arg = [&](int at) -> const node& { return m_t.nodes[static_cast<size_t>(at)]; };
+        std::string out;
+        switch (n.k)
+        {
+        case op::m_replace: out = fn::text_replace(str, arg(n.a).s, arg(n.c).s); break;
+        case op::m_lower: out = fn::text_lower(str); break;
+        case op::m_upper: out = fn::text_upper(str); break;
+        case op::m_initcap: out = fn::text_initcap(str); break;
+        case op::m_ltrim:
+        case op::m_rtrim:
+        case op::m_btrim:
+            out = fn::text_trim(str, n.a >= 0 ? std::string_view(arg(n.a).s) : std::string_view(" "),
+                                n.k == op::m_btrim ? 0 : n.k == op::m_ltrim ? 1 : 2);
+            break;
+        default:
+        {
+            int64_t k = 0;
+            const numeric& at = arg(n.c).n;
+            if (!at.to_int64(k) || k < INT32_MIN || k > INT32_MAX)
+                return error("22023", "field position of jsonpath item method .split_part() is out of range for type integer");
+            if (k == 0)
+                return error("22023", "field position of jsonpath item method .split_part() must not be zero");
+            out = fn::text_split_part(str, arg(n.a).s, static_cast<int32_t>(k));
+            break;
+        }
+        }
+        if (n.next < 0 && !found)
+            return res::ok;
+        return next_item(n.next, string_item(std::move(out)), found);
     }
 
     int64_t container_id(const item& jb)

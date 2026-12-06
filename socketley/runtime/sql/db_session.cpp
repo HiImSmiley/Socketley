@@ -76,10 +76,12 @@ std::string relation_name(const catalog_view& cat, oid id, std::string number, c
 }
 
 // regclassout and regtypeout: a value of either as the client reads it, given its number as text.
-std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const std::vector<std::string>& path)
+std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const std::vector<std::string>& path,
+                     const reg_globals* g = nullptr)
 {
     // An array of a reg type: each element by its out function, quoted as array_out quotes it.
-    if ((t == 1008 || t == 2207 || t == 2210 || t == 2211 || t == 4090) && s.size() >= 2 && s.front() == '{')
+    if ((t == 1008 || t == 2207 || t == 2210 || t == 2211 || t == 4090 || t == 4097 || t == 6491) && s.size() >= 2 &&
+        s.front() == '{')
     {
         const type_info* ti = type_of(t);
         std::string out = "{";
@@ -92,7 +94,7 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
             std::string item = s.substr(at, end - at);
             if (item != "NULL")
             {
-                item = reg_name(ti->element, std::move(item), cat, path);
+                item = reg_name(ti->element, std::move(item), cat, path, g);
                 std::string lower = item;
                 for (char& c : lower)
                     c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -139,6 +141,13 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
         const schema_desc* sc = cat->schema(id);
         return sc ? quote_identifier(sc->name) : s;
     }
+    if (t == types::regrole || t == types::regdatabase)
+    {
+        if (id == 0 && s == "0")
+            return "-";
+        const std::optional<std::string> n = cat && g ? reg_out(t, *cat, *g, id) : std::nullopt;
+        return n ? *n : s;
+    }
     if (t != types::regtype)
         return s;
     // regtypeout: format_type's name of a type there is, else the number.
@@ -157,7 +166,7 @@ std::string level_name(const txn_options& o)
                                                    : "read committed";
 }
 
-// The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
+// The settings a session starts with, as Postgres 19 reports them; SHOW gives these, SET changes the writable ones.
 const std::map<std::string, std::string, std::less<>>& default_gucs()
 {
     static const std::map<std::string, std::string, std::less<>> d{
@@ -189,7 +198,7 @@ const std::map<std::string, std::string, std::less<>>& default_gucs()
         {"wal_segment_size", "16MB"},
         {"client_encoding", "UTF8"},
         {"datestyle", "ISO, MDY"},
-        {"default_toast_compression", "lz4"},   // what rows past 2 KiB are packed with; Postgres' default is pglz
+        {"default_toast_compression", "lz4"},   // what rows past 2 KiB are packed with
         {"default_transaction_isolation", "read committed"},
         {"default_transaction_deferrable", "off"},
         {"default_transaction_read_only", "off"},
@@ -210,11 +219,16 @@ const std::map<std::string, std::string, std::less<>>& default_gucs()
         {"socketley.read", "follower"},
         {"search_path", "\"$user\", public"},
         {"server_encoding", "UTF8"},
-        {"server_version", "18.0"},
-        {"server_version_num", "180000"},
+        {"server_version", "19.0"},
+        {"server_version_num", "190000"},
         {"standard_conforming_strings", "on"},
-        {"escape_string_warning", "on"},
+        {"effective_wal_level", "logical"},
+        {"log_lock_waits", "on"},
+        {"max_locks_per_transaction", "128"},
+        {"md5_password_warnings", "on"},
+        {"password_expiration_warning_threshold", "7d"},
         {"statement_timeout", "0"},
+        {"temp_tablespaces", ""},
         {"timezone", "UTC"},
         {"transaction_deferrable", "off"},
         {"transaction_isolation", "read committed"},
@@ -233,7 +247,20 @@ bool read_only_guc(std::string_view n)
     return n == "server_version" || n == "server_version_num" || n == "server_encoding" || n == "integer_datetimes" ||
            n == "max_identifier_length" || n == "max_prepared_transactions" || n == "is_superuser" ||
            n == "max_index_keys" || n == "max_function_args" || n == "block_size" || n == "data_directory_mode" ||
-           n == "wal_level" || n == "max_replication_slots" || n == "max_wal_senders" || n == "wal_segment_size";
+           n == "wal_level" || n == "max_replication_slots" || n == "max_wal_senders" || n == "wal_segment_size" ||
+           n == "effective_wal_level" || n == "max_locks_per_transaction" ||
+           n == "password_expiration_warning_threshold";
+}
+
+constexpr std::string_view pg_setting_names[] = {
+#include "db_settings_names.inc"
+};
+
+// Whether SET may name `n`: a setting of Postgres 19, one the session holds, or an extension's placeholder (a.b).
+bool known_setting(std::string_view n, const std::map<std::string, std::string, std::less<>>& held)
+{
+    return n.find('.') != std::string_view::npos || held.contains(n) ||
+           std::binary_search(std::begin(pg_setting_names), std::end(pg_setting_names), n);
 }
 
 std::string lower(std::string_view s)
@@ -472,6 +499,9 @@ struct row_out final : sink
     const zone* tz{nullptr};
     const catalog_view* cat{nullptr};    // regclass values are sent as their relation's name
     std::vector<std::string> path;       // the search path that name is visible by
+    reg_globals globals;                 // regrole's and regdatabase's names, held by the two below
+    std::shared_ptr<const catalog_view> global;
+    std::shared_ptr<const std::vector<account_role>> accounts;
     uint32_t limit{0};                 // an Execute's row limit, 0 for all
     uint64_t sent{0};
     // A value's text and, for a record, its binary form.
@@ -483,6 +513,8 @@ struct row_out final : sink
     // COPY TO: the rows as its lines, in CopyData.
     const copy_options* copy{nullptr};
     std::vector<bool> force_quote;
+    std::vector<std::string> names;   // FORMAT json's keys
+    bool json_after_first{false};     // FORCE_ARRAY: a row after the first starts with its comma
 
     std::vector<bool> records;   // the columns whose values are records or arrays of them
     void columns(const std::vector<std::string>&, const std::vector<type_ref>& t) override
@@ -518,6 +550,14 @@ struct row_out final : sink
             for (size_t c = 0; c < b.cols.size(); ++c)
                 fq[c] = copy->force_quote_all || (c < force_quote.size() && force_quote[c]);
             std::string line;
+            const bool json = copy->fmt == copy_options::format::json;
+            const std::function<bool(type_oid, const datum&, std::string&)> reg_names =
+                [this](type_oid t, const datum& d, std::string& o) {
+                    std::string id;
+                    to_text(type_ref{t, -1}, d, id);
+                    o = reg_name(t, std::move(id), cat, path, &globals);
+                    return true;
+                };
             for (uint16_t r = 0; r < b.rows; ++r)
             {
                 for (size_t c = 0; c < b.cols.size(); ++c)
@@ -526,8 +566,16 @@ struct row_out final : sink
                     ns[c] = b.cols[c].null(r);
                 }
                 line.clear();
-                copy_row_text(ts, vals, std::span<const bool>(ns.get(), b.cols.size()), *copy,
-                              std::span<const bool>(fq.get(), b.cols.size()), tz, line);
+                if (json)
+                {
+                    if (copy->force_array)
+                        line += std::exchange(json_after_first, true) ? ',' : ' ';
+                    copy_row_json(std::span<const std::string>(names).first(std::min(names.size(), b.cols.size())),
+                                  ts, vals, std::span<const bool>(ns.get(), b.cols.size()), tz, &reg_names, line);
+                }
+                else
+                    copy_row_text(ts, vals, std::span<const bool>(ns.get(), b.cols.size()), *copy,
+                                  std::span<const bool>(fq.get(), b.cols.size()), tz, line, &reg_names);
                 to->copy_data(line);
                 ++sent;
             }
@@ -541,7 +589,7 @@ struct row_out final : sink
                 {
                     std::string s;
                     to_text(b.cols[c].type, b.cols[c].values[r], s, tz);
-                    s = reg_name(b.cols[c].type.oid, std::move(s), cat, path);
+                    s = reg_name(b.cols[c].type.oid, std::move(s), cat, path, &globals);
                     row[c].first = std::move(s);
                     if (c < records.size() && records[c])
                         record_binary(b.cols[c].type, b.cols[c].values[r], tz, row[c].second);
@@ -918,6 +966,7 @@ bool runs_on_mirror(const ast::statement& s)
     case K::deallocate:
     case K::execute:
     case K::set_constraints:
+    case K::wait:
         return true;
     case K::copy: return !static_cast<const ast::copy_statement&>(s).from;
     case K::transaction:
@@ -944,6 +993,7 @@ db_error failed(const plan_error& pe)
     e.hint = pe.hint;
     e.context = pe.context;
     e.position = pe.position;
+    e.internal_query = pe.internal_query;
     return e;
 }
 
@@ -958,6 +1008,7 @@ pg::sql_error db_session::to_pg(const db_error& e)
     out.hint = e.hint;
     out.position = e.position;
     out.context = e.context;
+    out.internal_query = e.internal_query;
     out.warning = e.warning;
     out.column = e.column;
     out.row = e.row;
@@ -1564,7 +1615,13 @@ std::optional<std::string> db_session::rule_of(const std::shared_ptr<const relat
     if (!m_temp_name.empty() && std::find(path.begin(), path.end(), m_temp_name) == path.end())
         path.insert(path.begin(), m_temp_name);
     rc.search_path = &path;
-    rc.reg_out = [&](type_oid t, const std::string& s) { return reg_name(t, s, cat.get(), path); };
+    const auto global = m_cluster ? m_cluster->global_view() : nullptr;
+    const auto accounts = m_engine.accounts_held();
+    reg_globals g;
+    g.global = global.get();
+    g.accounts = accounts.get();
+    g.database = m_database;
+    rc.reg_out = [&](type_oid t, const std::string& s) { return reg_name(t, s, cat.get(), path, &g); };
     return rule_text(*b, *rel, rc);
 }
 
@@ -1790,6 +1847,11 @@ bool db_session::set_setting(std::string_view name, std::optional<std::string_vi
                              db_error& err)
 {
     const std::string n = lower(name);
+    if (!known_setting(n, m_gucs))
+    {
+        err = db_error{"42704", "unrecognized configuration parameter \"" + std::string(name) + "\""};
+        return false;
+    }
     // Outside a transaction block a local change lasts to the end of the statement's own transaction.
     if (local && !m_local_saved.count(n))
         m_local_saved[n] = m_gucs.count(n) ? m_gucs[n] : std::string();
@@ -2137,6 +2199,7 @@ system_context db_session::system() const
     cx.database = m_database;
     cx.superuser = p.superuser;
     cx.settings = &m_gucs;
+    cx.boot_settings = &default_gucs();
     cx.search_path = path_as_set();
     cx.pid = m_pid;
     cx.temp_schema = m_temp_name;
@@ -2179,6 +2242,9 @@ system_context db_session::system() const
     };
     if (m_cluster)
         cx.global = m_cluster->global_view();
+    cx.locks = m_engine.locks_if();
+    if (m_engine.mirror())
+        cx.replayed = m_engine.store().latest().at().lsn;
     cx.slots = [this, g = cx.global] {
         std::vector<system_row> out;
         const database_desc* d = g ? g->database(m_database) : nullptr;
@@ -2490,7 +2556,8 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     if (m_engine.mirror() && !runs_on_mirror(s))
         return done(owner_needed("a statement that writes"), {});
     // READ ONLY DEFERRABLE: the first statement that reads waits for its safe snapshot.
-    const bool reads = s.kind != K::transaction && s.kind != K::set && s.kind != K::reset && s.kind != K::show;
+    const bool reads = s.kind != K::transaction && s.kind != K::set && s.kind != K::reset && s.kind != K::show &&
+                       s.kind != K::wait;
     if (reads && !m_txn && deferred(m_next_txn))
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return done(e, {});
@@ -2550,9 +2617,43 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
     case K::explain: return run_explain(s, std::move(done));
     case K::vacuum: return run_vacuum(s, std::move(done));
     case K::lock: return run_lock(s, std::move(done));
+    case K::wait: return run_wait(static_cast<const ast::wait_statement&>(s), std::move(done));
     case K::checkpoint:
     {
-        // ExecCheckpoint: a superuser's, as pg_checkpoint is no role here; the database's pages, as its shard owns them.
+        // ExecCheckpoint: its options first, every checkpoint is one that waits for its pages.
+        for (const ast::option& o : static_cast<const ast::checkpoint_statement&>(s).options)
+        {
+            db_error oe;
+            if (o.name == "mode")
+            {
+                const std::string v = o.k == ast::option::kind::none ? std::string() : o.value;
+                if (o.k == ast::option::kind::none)
+                    oe = db_error{"42601", "mode requires a parameter"};
+                else if (v != "fast" && v != "spread")
+                    oe = db_error{"42601", "unrecognized value for CHECKPOINT option \"mode\": \"" + v + "\""};
+            }
+            else if (o.name == "flush_unlogged")
+            {
+                std::string v = o.value;
+                for (char& c : v)
+                    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                if (o.k != ast::option::kind::none && v != "true" && v != "on" && v != "1" && v != "false" &&
+                    v != "off" && v != "0")
+                    oe = db_error{"42601", "flush_unlogged requires a Boolean value"};
+            }
+            else
+            {
+                oe = db_error{"42601", "unrecognized CHECKPOINT option \"" + o.name + "\""};
+                oe.position = o.loc + 1;
+            }
+            if (!oe.sqlstate.empty())
+            {
+                if (o.name == "mode" && o.k != ast::option::kind::none)
+                    oe.position = o.loc + 1;
+                return done(oe, {});
+            }
+        }
+        // A superuser's, as pg_checkpoint is no role here; the database's pages, as its shard owns them.
         if (!who(*catalog_for_statement()).superuser)
             return done(db_error{"42501", "permission denied to execute CHECKPOINT command",
                                  "Only roles with privileges of the \"pg_checkpoint\" role may execute this command."},
@@ -2749,6 +2850,12 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
     w.out.tz = &m_zone;
     w.out.cat = cat.get();
     w.out.path = binding(*cat).search_path;
+    if (m_cluster)
+        w.out.global = m_cluster->global_view();
+    w.out.accounts = m_engine.accounts_held();
+    w.out.globals.global = w.out.global.get();
+    w.out.globals.accounts = w.out.accounts.get();
+    w.out.globals.database = m_database;
     w.out.limit = max_rows;
     w.out.parked = std::move(parked);
     w.done = std::move(done);
@@ -3085,8 +3192,21 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         return done({}, "SET");
     }
     const std::string name = lower(s.name);
+    if (!known_setting(name, m_gucs))
+        return done(db_error{"42704", "unrecognized configuration parameter \"" + s.name + "\""}, {});
     std::string value;
-    for (size_t i = 0; i < s.values.size(); ++i)
+    const bool null = s.values.size() == 1 && s.values[0]->kind == ast::expr_kind::constant &&
+                      static_cast<const ast::constant&>(*s.values[0]).t == ast::constant::type::null;
+    // NULL is an empty list for a setting that takes one, as Postgres 19 reads it.
+    const bool list = name == "search_path" || name == "temp_tablespaces" || name == "local_preload_libraries" ||
+                      name == "session_preload_libraries" || name == "createrole_self_grant" ||
+                      name == "restrict_nonsystem_relation_kind" || name == "datestyle";
+    if (null && !list)
+        return done(db_error{"22023", "NULL is an invalid value for " + s.name}, {});
+    // NULL is an empty list, and an empty DateStyle changes neither of its parts.
+    if (null && name == "datestyle")
+        return done({}, "SET");
+    for (size_t i = 0; i < s.values.size() && !null; ++i)
     {
         const ast::expr& e = *s.values[i];
         std::string one;
@@ -3105,6 +3225,14 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         if (!m_explicit && !m_txn && !in_string() && m_atomic.empty())
         {
             say(pg::sql_error{"25P01", "SET LOCAL can only be used in transaction blocks", "", "", 0, {}, true});
+            // Its value is still checked, as Postgres checks it, and then the setting is left as it was.
+            const auto it = m_gucs.find(name);
+            const std::optional<std::string> was = it != m_gucs.end() ? std::optional(it->second) : std::nullopt;
+            if (db_error e = set_guc(name, value); !e.sqlstate.empty())
+                return done(e, {});
+            if (!was)
+                m_gucs.erase(name);
+            else if (!set_guc(name, *was).sqlstate.empty()) {}
             return done({}, "SET");
         }
         // In a procedure it belongs to the transaction running, begun now if none is.
@@ -3135,7 +3263,15 @@ db_error db_session::set_guc(const std::string& name, std::string value)
 {
     keep_gucs_at_begin();
     if (read_only_guc(name))
-        return db_error{"55P02", "parameter \"" + name + "\" cannot be changed"};
+    {
+        // Postgres' words by the setting's context: postmaster, sighup, or internal.
+        const bool restart = name == "max_locks_per_transaction" || name == "max_prepared_transactions" ||
+                             name == "wal_level" || name == "max_replication_slots" || name == "max_wal_senders";
+        return db_error{"55P02", "parameter \"" + name + "\" cannot be changed" +
+                                     (restart                                            ? " without restarting the server"
+                                      : name == "password_expiration_warning_threshold" ? " now"
+                                                                                         : "")};
+    }
     if (name == "role" || name == "session_authorization")
         return set_role(name == "session_authorization", std::move(value));
     if (name == "timezone")
@@ -3291,12 +3427,13 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         if (db_error e = bool_setting(name, value, on); e)
             return e;
     }
-    else if (name == "standard_conforming_strings" || name == "escape_string_warning")
+    else if (name == "standard_conforming_strings")
     {
         bool on = false;
         if (db_error e = bool_setting(name, value, on); e)
             return e;
-        (name == "standard_conforming_strings" ? m_parse.standard_strings : m_parse.escape_warning) = on;
+        if (!on)
+            return db_error{"0A000", "non-standard string literals are not supported"};
     }
     else if (name == "default_transaction_isolation")
     {
@@ -3389,6 +3526,12 @@ db_error db_session::set_guc(const std::string& name, std::string value)
 static std::vector<pg::column> utility_columns(const ast::statement& st)
 {
     std::vector<pg::column> cols;
+    if (st.kind == ast::stmt_kind::wait)
+    {
+        cols.resize(1);
+        cols[0].name = "status";
+        return cols;
+    }
     if (st.kind == ast::stmt_kind::explain)
     {
         cols.resize(1);
@@ -3662,6 +3805,133 @@ void db_session::run_explain(const ast::statement& st, std::function<void(db_err
     run_query(p, {}, *sink_keep, false, 0, [send, sink_keep](db_error e, std::string) mutable { send(e); });
 }
 
+// WAIT FOR LSN (ExecWaitStmt): a mirror waits until it has replayed the owner's log to that position, the owner with
+// MODE 'primary_flush' until its own commits are there; one row, its status.
+void db_session::run_wait(const ast::wait_statement& s, std::function<void(db_error, std::string)> done)
+{
+    if (m_pl_command)
+    {
+        db_error e{"0A000", "WAIT can only be executed as a top-level statement"};
+        e.detail = "WAIT cannot be used within a function, procedure, or DO block.";
+        return done(std::move(e), {});
+    }
+    uint64_t lsn = 0;
+    if (!pg::parse_pg_lsn(s.lsn, lsn))
+        return done(db_error{"22P02", "invalid input syntax for type pg_lsn: \"" + s.lsn + "\""}, {});
+    std::string mode = "standby_replay";
+    uint64_t timeout_ms = 0;
+    bool raise = true, seen_mode = false, seen_timeout = false, seen_throw = false;
+    for (const ast::option& o : s.options)
+    {
+        const auto at = [&](db_error e) {
+            e.position = o.loc + 1;
+            return e;
+        };
+        bool& seen = o.name == "mode" ? seen_mode : o.name == "timeout" ? seen_timeout : seen_throw;
+        if (o.name != "mode" && o.name != "timeout" && o.name != "no_throw")
+            return done(at(db_error{"42601", "option \"" + o.name + "\" not recognized"}), {});
+        if (seen)
+            return done(at(db_error{"42601", "conflicting or redundant options"}), {});
+        seen = true;
+        if (o.name == "no_throw")
+        {
+            const std::string v = lower(o.value);
+            if (o.k == ast::option::kind::none || v == "true" || v == "on" || v == "1")
+                raise = false;
+            else if (v != "false" && v != "off" && v != "0")
+                return done(db_error{"42601", "no_throw requires a Boolean value"}, {});
+            continue;
+        }
+        if (o.k == ast::option::kind::none)
+            return done(db_error{"42601", o.name + " requires a parameter"}, {});
+        if (o.name == "mode")
+        {
+            mode = lower(o.value);
+            if (mode != "standby_replay" && mode != "standby_write" && mode != "standby_flush" && mode != "primary_flush")
+                return done(at(db_error{"22023", "unrecognized value for WAIT option \"mode\": \"" + o.value + "\""}), {});
+            continue;
+        }
+        double ms = 0;
+        if (!duration_value(o.value, ms) || !(ms <= INT_MAX && ms >= INT_MIN))
+        {
+            db_error e = at(db_error{"22023", "invalid timeout value: \"" + o.value + "\""});
+            // parse_int's hints: a number past int, or a number with a unit it does not know; none for no number.
+            char* end = nullptr;
+            const std::string t = lower(o.value);
+            std::strtod(t.c_str(), &end);
+            if (end != t.c_str())
+                e.hint = !(ms <= INT_MAX && ms >= INT_MIN)
+                             ? "Value exceeds integer range."
+                             : "Valid units for this parameter are \"us\", \"ms\", \"s\", \"min\", \"h\", and \"d\".";
+            return done(std::move(e), {});
+        }
+        if (std::llrint(ms) < 0)
+            return done(at(db_error{"22023", "timeout cannot be negative"}), {});
+        timeout_ms = static_cast<uint64_t>(std::llrint(ms));
+    }
+    // A snapshot held to the end would keep a mirror from replaying what it waits for.
+    if (m_explicit && m_txn && m_txn->began() && m_txn->level() != isolation::read_committed)
+    {
+        db_error e{"55000", "WAIT cannot be executed while the current transaction holds a snapshot"};
+        e.detail = "This transaction runs at an isolation level higher than READ COMMITTED, so it holds a snapshot from "
+                   "its first query until it ends.";
+        return done(std::move(e), {});
+    }
+    const bool primary = mode == "primary_flush";
+    if (primary && m_engine.mirror())
+    {
+        db_error e{"55000", "recovery is in progress"};
+        e.hint = "Waiting for primary_flush can only be done on a primary server. Use standby_flush mode on a standby server.";
+        return done(std::move(e), {});
+    }
+    if (!primary && !m_engine.mirror())
+    {
+        if (!raise)
+            return wait_status("not in recovery", std::move(done));
+        db_error e{"55000", "recovery is not in progress"};
+        e.hint = "Waiting for the " + mode + " LSN can only be executed during recovery.";
+        return done(std::move(e), {});
+    }
+    wait_lsn(lsn, mode, timeout_ms ? mono_us() + timeout_ms * 1000 : 0, raise, std::move(done));
+}
+
+void db_session::wait_status(const char* status, std::function<void(db_error, std::string)> done)
+{
+    pg::column c;
+    c.name = "status";
+    m_out->columns(std::vector<pg::column>{c});
+    const pg::text_value row[1] = {{false, status}};
+    m_out->row(row);
+    done({}, "WAIT");
+}
+
+// The log's position checked again each millisecond until it reaches `lsn`, the deadline passes or the client cancels.
+void db_session::wait_lsn(uint64_t lsn, std::string mode, uint64_t deadline_us, bool raise,
+                          std::function<void(db_error, std::string)> done)
+{
+    if (m_cancel)
+        return done(cancelled(), {});
+    const uint64_t now = m_engine.store().latest().at().lsn;
+    if (now >= lsn)
+        return wait_status("success", std::move(done));
+    if (deadline_us && mono_us() >= deadline_us)
+    {
+        if (!raise)
+            return wait_status("timeout", std::move(done));
+        const char* what = mode == "standby_replay" ? "replayed" : mode == "standby_write" ? "written" : "flushed";
+        return done(db_error{"57014", "timed out while waiting for target LSN " + pg::pg_lsn_text(lsn) + " to be " + what +
+                                          "; current " + mode + " LSN " + pg::pg_lsn_text(now)},
+                    {});
+    }
+    std::weak_ptr<bool> alive = m_alive;
+    auto again = [this, alive, lsn, mode, deadline_us, raise, done]() {
+        if (!alive.expired())
+            wait_lsn(lsn, mode, deadline_us, raise, done);
+    };
+    if (!m_engine.after(1, again))
+        m_engine.later(std::move(again));
+}
+
 void db_session::run_lock(const ast::statement& st, std::function<void(db_error, std::string)> done)
 {
     const auto& s = static_cast<const ast::lock_statement&>(st);
@@ -3760,13 +4030,16 @@ void db_session::run_lock(const ast::statement& st, std::function<void(db_error,
 
 void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done)
 {
+    using cmd = ast::vacuum_statement::command;
+    const std::string tag = s.cmd == cmd::repack ? "REPACK" : s.cmd == cmd::cluster ? "CLUSTER" : "VACUUM";
+    const std::string what = s.cmd == cmd::vacuum ? "VACUUM FULL" : tag;
     if (m_engine.mirror())
-        return done(owner_needed("VACUUM FULL"), {});
+        return done(owner_needed(what), {});
     // Its new trees are page loads, which a database that logs every row (--archive, a node of --nodes) does not take.
     if (!m_engine.store().takes_loads())
     {
-        db_error e{"0A000", "VACUUM FULL is not supported on a database that logs every row (--archive, or a node of "
-                            "a cluster with --nodes)"};
+        db_error e{"0A000", what + " is not supported on a database that logs every row (--archive, or a node of "
+                                  "a cluster with --nodes)"};
         e.hint = "VACUUM without FULL frees the dead rows' room for reuse.";
         return done(std::move(e), {});
     }
@@ -3787,8 +4060,9 @@ void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(
         }
         if (bind_error re; !check_relation_rights(cx, r, acl::maintain, re))
         {
-            say(pg::sql_error{"01000", "permission denied to vacuum \"" + r.name + "\", skipping it", "",
-                                            "", 0, {}, true});
+            say(pg::sql_error{"01000", s.cmd == cmd::vacuum ? "permission denied to vacuum \"" + r.name + "\", skipping it"
+                                       : "permission denied to execute " + tag + " on \"" + r.name + "\", skipping it",
+                              "", "", 0, {}, true});
             return true;
         }
         ast::qname q;
@@ -3805,7 +4079,9 @@ void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(
             if (!sc || r->schema == pg_catalog_namespace || r->schema == information_schema_namespace ||
                 (sc->name.starts_with("pg_temp_") && sc->name != m_temp_name))
                 continue;
-            if (r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view)
+            // CLUSTER alone takes the tables with a clustered index, as get_tables_to_repack does.
+            if ((r->k == relation_desc::kind::table || r->k == relation_desc::kind::materialized_view) &&
+                (!s.index || r->cluster_index))
                 take(*r, false);
         }
     }
@@ -3836,7 +4112,7 @@ void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(
     std::weak_ptr<bool> alive = m_alive;
     auto step = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_step = step;
-    *step = [this, alive, r, weak_step, done]() {
+    *step = [this, alive, r, weak_step, done, tag, what, c = s.cmd, index = s.index]() {
         if (alive.expired())
             return;
         auto step = weak_step.lock();
@@ -3856,33 +4132,35 @@ void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(
                     (*step)();
                 });
             }
-            return st.shrink([alive, done](bool ok) {
+            return st.shrink([alive, done, tag](bool ok) {
                 if (alive.expired())
                     return;
                 if (!ok)
                     return done(db_error{"58030", "could not shorten the database's file: the disk refused it"}, {});
-                done({}, "VACUUM");
+                done({}, tag);
             });
         }
         if (db_error e = ensure_txn(); !e.sqlstate.empty())
             return done(e, {});
         auto v = std::make_shared<ast::vacuum_statement>();
         v->vacuum = v->full = true;
+        v->cmd = c;
+        v->index = index;
         v->tables.emplace_back(r->list[r->at], std::vector<std::string>{});
         const uint32_t before = st.pool().file_pages();
         const size_t free_before = st.pool().free_count();
-        run_ddl(*v, [this, alive, v, r, step, before, free_before, done](db_error e, std::string) {
+        run_ddl(*v, [this, alive, v, r, step, before, free_before, done, what](db_error e, std::string) {
             if (alive.expired())
                 return;
             if (!e.sqlstate.empty())
                 return done(e, {});
-            commit_txn([this, alive, r, step, before, free_before, done](db_error e, bool rolled_back) {
+            commit_txn([this, alive, r, step, before, free_before, done, what](db_error e, bool rolled_back) {
                 if (alive.expired())
                     return;
                 if (!e.sqlstate.empty())
                     return done(e, {});
                 if (rolled_back)
-                    return done(db_error{"40001", "VACUUM FULL's transaction was rolled back"}, {});
+                    return done(db_error{"40001", what + "'s transaction was rolled back"}, {});
                 const buffer_pool& pool = m_engine.store().pool();
                 if (pool.file_pages() > before)
                     r->grew.push_back(r->list[r->at]);
@@ -3904,10 +4182,112 @@ void db_session::vacuum_full(const ast::vacuum_statement& s, std::function<void(
     (*step)();
 }
 
+// REPACK and CLUSTER (ExecRepack): their options and the cases they refuse, then VACUUM FULL's rewrite under their
+// name, marking the index they follow as clustered.
+void db_session::run_repack(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done)
+{
+    using cmd = ast::vacuum_statement::command;
+    const std::string tag = s.cmd == cmd::repack ? "REPACK" : "CLUSTER";
+    bool verbose = false, analyze = false, concurrently = false;
+    for (const ast::option& o : s.options)
+    {
+        bool* slot = &verbose;
+        if (o.name == "analyze" || o.name == "analyse" || o.name == "concurrently")
+        {
+            const bool conc = o.name == "concurrently";
+            if (s.cmd != cmd::repack)
+                return done(db_error{"0A000", std::string(conc ? "CONCURRENTLY" : "ANALYZE") + " option not supported for " + tag},
+                            {});
+            slot = conc ? &concurrently : &analyze;
+        }
+        else if (o.name != "verbose")
+        {
+            db_error e{"42601", "unrecognized " + tag + " option \"" + o.name + "\""};
+            e.position = o.loc + 1;
+            return done(std::move(e), {});
+        }
+        const std::string v = lower(o.value);
+        if (o.k == ast::option::kind::none || v == "true" || v == "on" || v == "1")
+            *slot = true;
+        else if (v == "false" || v == "off" || v == "0")
+            *slot = false;
+        else
+            return done(db_error{"42601", o.name + " requires a Boolean value"}, {});
+    }
+    // VERBOSE's INFO lines report CPU times and page counts of a heap this store does not have.
+    (void)verbose;
+    // PreventInTransactionBlock's two refusals: inside a PL/pgSQL body first, then inside BEGIN.
+    const auto top_only = [this](const std::string& what) {
+        return db_error{"25001", what + (m_pl_command ? " cannot be executed from a function or procedure"
+                                                      : " cannot run inside a transaction block")};
+    };
+    const bool block = m_explicit || m_pl_command;
+    if (block && (concurrently || analyze))
+        return done(top_only(concurrently ? "REPACK (CONCURRENTLY)" : "REPACK (ANALYZE)"), {});
+    if (s.tables.empty())
+    {
+        if (analyze)
+            return done(db_error{"0A000", "cannot execute REPACK (ANALYZE) on multiple tables"}, {});
+        if (concurrently)
+            return done(db_error{"0A000", "REPACK (CONCURRENTLY) requires an explicit table name"}, {});
+        if (block)
+            return done(top_only(tag), {});
+        return vacuum_full(s, std::move(done));
+    }
+    const auto& [name, cols] = s.tables[0];
+    if (!analyze && !cols.empty())
+        return done(db_error{"0A000", "ANALYZE option must be specified when a column list is provided"}, {});
+    auto cat = catalog_for_statement();
+    const bind_context cx = binding(*cat);
+    const relation_desc* r = nullptr;
+    if (name.parts.size() == 1)
+        r = cat->resolve(name.parts[0], cx.search_path);
+    else if (const schema_desc* sc = name.parts.size() == 2 ? find_schema(cx, name.parts[0]) : nullptr)
+        r = cat->relation(sc->id, name.parts[1]);
+    if (!r)
+        return done(db_error{"42P01", "relation \"" + name.last() + "\" does not exist"}, {});
+    if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::materialized_view)
+        return done(db_error{"42809", "\"" + r->name + "\" is not a table or materialized view"}, {});
+    if (bind_error re; !check_relation_rights(cx, *r, acl::maintain, re))
+        return done(db_error{"42501", "permission denied for " +
+                                          std::string(r->k == relation_desc::kind::table ? "table " : "materialized view ") +
+                                          r->name},
+                    {});
+    // The rewrite without the column list, which only ANALYZE reads.
+    auto v = std::make_shared<ast::vacuum_statement>();
+    v->vacuum = v->full = true;
+    v->cmd = s.cmd;
+    v->index = s.index;
+    v->tables.emplace_back(name, std::vector<std::string>{});
+    // Inside a transaction block or a PL/pgSQL body the rewrite is part of its transaction, as cluster_rel runs there.
+    if (block)
+    {
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return done(e, {});
+        return run_ddl(*v, [v, tag, done](db_error e, std::string) { done(e, e.sqlstate.empty() ? tag : std::string()); });
+    }
+    if (!analyze)
+        return vacuum_full(*v, [v, done](db_error e, std::string t) { done(e, t); });
+    vacuum_full(*v, [this, alive = std::weak_ptr<bool>(m_alive), name, cols, tag, done](db_error e, std::string) {
+        if (alive.expired())
+            return;
+        if (!e.sqlstate.empty())
+            return done(e, {});
+        auto a = std::make_shared<ast::vacuum_statement>();
+        a->analyze = true;
+        a->tables.emplace_back(name, cols);
+        run_vacuum(*a, [a, tag, done](db_error e, std::string) { done(e, e.sqlstate.empty() ? tag : std::string()); }, true);
+    });
+}
+
 void db_session::run_vacuum(const ast::statement& st, std::function<void(db_error, std::string)> done, bool rebuilt)
 {
     const auto& s = static_cast<const ast::vacuum_statement&>(st);
+    if (s.cmd != ast::vacuum_statement::command::vacuum && !rebuilt)
+        return run_repack(s, std::move(done));
     const std::string tag = s.vacuum ? "VACUUM" : "ANALYZE";
+    if (s.vacuum && m_pl_command)
+        return done(db_error{"25001", "VACUUM cannot be executed from a function or procedure"}, {});
     if (s.vacuum && m_explicit)
         return done(db_error{"25001", "VACUUM cannot run inside a transaction block"}, {});
     if (s.vacuum && s.full && !rebuilt)
@@ -4132,6 +4512,26 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
         }
         if (!copy_options_of(s.options, s.from, opts, oe))
             return done(oe, {});
+        if (!s.from)
+        {
+            // COPY t TO reads a table, a partitioned one through its partitions, or a populated materialized view.
+            if (r->k == relation_desc::kind::view)
+            {
+                db_error ke{"42809", "cannot copy from view \"" + r->name + "\""};
+                ke.hint = "Try the COPY (SELECT ...) TO variant.";
+                return done(ke, {});
+            }
+            if (r->k == relation_desc::kind::materialized_view && !r->populated)
+            {
+                db_error ke{"0A000", "cannot copy from unpopulated materialized view \"" + r->name + "\""};
+                ke.hint = "Use the REFRESH MATERIALIZED VIEW command.";
+                return done(ke, {});
+            }
+            if (r->k == relation_desc::kind::sequence)
+                return done(db_error{"42809", "cannot copy from sequence \"" + r->name + "\""}, {});
+            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::materialized_view)
+                return done(db_error{"42809", "cannot copy from non-table relation \"" + r->name + "\""}, {});
+        }
         // Postgres' CopyGetAttnums: no generated column, none twice.
         std::vector<uint16_t> cols;
         if (s.columns.empty())
@@ -4233,8 +4633,12 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
     if (!make_plan(*p->q, planning(cx), *p->p, pe))
         return done(db_error{pe.sqlstate, pe.message}, {});
     p->made_at = cat;
-    m_out->copy_out(static_cast<uint16_t>(p->p->types.size()), false);
+    // FORMAT json sends each row as one text column.
+    const bool json = opts.fmt == copy_options::format::json;
+    m_out->copy_out(json ? 1 : static_cast<uint16_t>(p->p->types.size()), false);
     auto held = std::make_shared<copy_options>(opts);
+    if (json && opts.force_array)
+        m_out->copy_data("[\n");
     if (opts.header)
     {
         std::string line;
@@ -4249,19 +4653,24 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
             return done(db_error{"42P10", "FORCE_QUOTE column \"" + n + "\" not referenced by COPY"}, {});
         fq[static_cast<size_t>(it - names.begin())] = true;
     }
+    const bool closing = json && opts.force_array;
     run_query(
         p, {}, *m_out, false, 0,
-        [done](db_error e, std::string tag) {
+        [this, done, closing](db_error e, std::string tag) {
             if (!e.sqlstate.empty())
                 return done(e, {});
+            if (closing)
+                m_out->copy_data("]\n");
             // SELECT's count is COPY's.
             done({}, "COPY" + tag.substr(tag.find(' ')));
         },
         {},
-        [held, fq](work& w) {
+        [held, fq, json, names](work& w) {
             w.copy_opts = *held;
             w.out.copy = &w.copy_opts;
             w.out.force_quote = fq;
+            if (json)
+                w.out.names = names;
         });
 }
 
@@ -5541,7 +5950,8 @@ bool db_session::prepare_statement(std::string_view name, std::string_view sql, 
             if (!call_shape(*p, err))
                 return false;
         }
-        else if (!p->ast.empty() && (p->ast[0]->kind == ast::stmt_kind::show || p->ast[0]->kind == ast::stmt_kind::explain))
+        else if (!p->ast.empty() && (p->ast[0]->kind == ast::stmt_kind::show || p->ast[0]->kind == ast::stmt_kind::explain ||
+                                     p->ast[0]->kind == ast::stmt_kind::wait))
         {
             p->shape.columns = utility_columns(*p->ast[0]);
             p->shape.rows = true;
@@ -6326,6 +6736,8 @@ struct db_session::pl_run
     std::shared_ptr<pl_frame> frame;
     std::vector<std::optional<std::string>> values;
     size_t vars_first{0};
+    std::string label{"inline_code_block"};   // how CONTEXT names it: a DO block's, or f(integer)
+    bool placed{false};                       // an error's CONTEXT names the statement it failed at already
 };
 
 // A LANGUAGE lua run that may ask: its task, and the context and arena every resume of it reads.
@@ -6411,11 +6823,14 @@ void db_session::pl_init(std::shared_ptr<pl_run> r, size_t i, std::function<void
     if (i == vars.size())
         return done({});
     std::weak_ptr<bool> alive = m_alive;
-    pl_assign(r, r->vars_first + i, *vars[i].init, [this, alive, r, i, done](db_error e) {
+    pl_assign(r, r->vars_first + i, *vars[i].init, {}, [this, alive, r, i, done](db_error e) {
         if (alive.expired())
             return;
         if (!e.sqlstate.empty())
+        {
+            pl_add_context(e, r->label, r->block->line, "during statement block local variable initialization");
             return done(e);
+        }
         pl_init(r, i + 1, done);
     });
 }
@@ -6428,6 +6843,20 @@ void db_session::pl_steps(std::shared_ptr<pl_run> r, const std::vector<pl_stmt>*
     std::weak_ptr<bool> alive = m_alive;
     // The next step on a later turn, so a run never starts inside the callback of the one before.
     pl_step(r, (*steps)[i], [this, alive, r, steps, i, done](db_error e, bool returned) {
+        // The innermost statement names where it failed; an IF around it adds nothing.
+        if (!e.sqlstate.empty() && !std::exchange(r->placed, true))
+        {
+            const pl_stmt& st = (*steps)[i];
+            const bool sql = st.k == pl_stmt::kind::sql || st.k == pl_stmt::kind::perform ||
+                             st.k == pl_stmt::kind::select_into;
+            std::string_view what = pl_stmt_name(st.k);
+            if (st.k == pl_stmt::kind::sql)
+            {
+                const std::string first = lower(st.text.substr(0, st.text.find_first_of(" \t\n(;")));
+                what = first == "call" ? "CALL" : first == "commit" ? "COMMIT" : first == "rollback" ? "ROLLBACK" : what;
+            }
+            pl_add_context(e, r->label, st.line, what, sql ? std::string_view(st.text) : std::string_view());
+        }
         m_engine.later([this, alive, r, steps, i, done, e, returned] {
             if (alive.expired())
                 return;
@@ -6468,21 +6897,26 @@ void db_session::pl_set(std::shared_ptr<pl_run> r, size_t at, std::optional<std:
     r->values[at] = std::move(v);
 }
 
-void db_session::pl_assign(std::shared_ptr<pl_run> r, size_t at, const std::string& expr, std::function<void(db_error)> done)
+void db_session::pl_assign(std::shared_ptr<pl_run> r, size_t at, const std::string& expr, std::string_view lead,
+                           std::function<void(db_error)> done)
 {
     auto cat = catalog_for_statement();
     const type_ref t = r->frame->slots[at].type;
-    const std::string sql = "SELECT CAST((" + expr + ") AS " + format_type(*cat, t.oid, t.typmod, binding(*cat).search_path) + ")";
+    static constexpr std::string_view head = "SELECT CAST((";
+    const std::string sql = std::string(head) + expr + ") AS " + format_type(*cat, t.oid, t.typmod, binding(*cat).search_path) + ")";
+    const pl_shown shown{lead.empty() ? "PL/pgSQL expression" : "PL/pgSQL assignment", std::string(lead) + expr,
+                         static_cast<uint32_t>(lead.size()), static_cast<uint32_t>(head.size())};
     pl_query(r, sql, false, [this, r, at, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> first) {
         if (!e.sqlstate.empty())
             return done(e);
         pl_set(r, at, first.empty() ? std::nullopt : first[0], e);
         done(e);
-    });
+    }, &shown);
 }
 
 void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
-                          std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done)
+                          std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done,
+                          const pl_shown* shown)
 {
     std::vector<ast::statement_ptr> stmts;
     pg::sql_error perr;
@@ -6506,8 +6940,10 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
         p->sql = sql;
         p->ast = std::move(stmts);
         const std::string text = std::exchange(m_query_text, sql);
-        return run_statement(*p->ast[0], [this, p, text, done](db_error e, std::string tag) {
+        const bool was = std::exchange(m_pl_command, true);
+        return run_statement(*p->ast[0], [this, p, text, was, done](db_error e, std::string tag) {
             m_query_text = text;
+            m_pl_command = was;
             done(std::move(e), std::move(tag), 0, {});
         });
     }
@@ -6527,12 +6963,19 @@ void db_session::pl_query(std::shared_ptr<pl_run> r, const std::string& sql, boo
     bind_context cx = binding(*cat, p->client_types);
     cx.frame = r->frame.get();
     bind_error be;
+    db_error planned;
     if (!db::bind(*stmts[0], cx, p->q, be))
-        return done(failed(be), {}, 0, {});
+        planned = failed(be);
     p->p = std::make_shared<plan>();
     plan_error pe;
-    if (!make_plan(*p->q, planning(cx), *p->p, pe))
-        return done(failed(pe), {}, 0, {});
+    if (planned.sqlstate.empty() && !make_plan(*p->q, planning(cx), *p->p, pe))
+        planned = failed(pe);
+    if (!planned.sqlstate.empty())
+    {
+        if (shown)
+            pl_expr_error(planned, *shown);
+        return done(std::move(planned), {}, 0, {});
+    }
     p->made_at = cat;
     p->runs_plan = true;
     // The frame's values made the slots' types, each statement's parameters.
@@ -6579,7 +7022,7 @@ void db_session::pl_step(std::shared_ptr<pl_run> r, const pl_stmt& st, std::func
                                               "\" is not a known variable"}, false);
         if (static_cast<size_t>(at) >= r->vars_first && r->block->vars[static_cast<size_t>(at) - r->vars_first].constant)
             return done(db_error{"22005", "variable \"" + st.targets[0] + "\" is declared CONSTANT"}, false);
-        return pl_assign(r, static_cast<size_t>(at), st.text, [done](db_error e) { done(std::move(e), false); });
+        return pl_assign(r, static_cast<size_t>(at), st.text, st.lead, [done](db_error e) { done(std::move(e), false); });
     }
     case K::if_:
         return pl_if(r, &st, 0, std::move(done));
@@ -6640,6 +7083,7 @@ void db_session::pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t bran
     if (branch == st->branches.size())
         return pl_steps(r, &st->otherwise, 0, std::move(done));
     std::weak_ptr<bool> alive = m_alive;
+    const pl_shown shown{"PL/pgSQL expression", st->branches[branch].first, 0, 8};
     pl_query(r, "SELECT (" + st->branches[branch].first + ")::boolean", false,
              [this, alive, r, st, branch, done](db_error e, std::string, uint64_t, std::vector<std::optional<std::string>> v) {
                  m_engine.later([this, alive, r, st, branch, done, e, truth = !v.empty() && v[0] && *v[0] == "t"] {
@@ -6651,7 +7095,7 @@ void db_session::pl_if(std::shared_ptr<pl_run> r, const pl_stmt* st, size_t bran
                          return pl_steps(r, &st->branches[branch].second, 0, done);
                      pl_if(r, st, branch + 1, done);
                  });
-             });
+             }, &shown);
 }
 
 void db_session::pl_raise(std::shared_ptr<pl_run> r, const pl_stmt* st, std::function<void(db_error, bool)> done)
@@ -6848,6 +7292,7 @@ void db_session::fire_trigger(const trigger_event& ev, std::function<void(db_err
     }
     auto r = std::make_shared<pl_run>();
     r->block = cached.second;
+    r->label = f->name + "()";
     r->frame = std::make_shared<pl_frame>(trigger_frame(*rel, row_type_of(*rel), true, true, true));
     r->vars_first = r->frame->slots.size();
     bind_error be;
@@ -7547,6 +7992,12 @@ void db_session::call_body(const function_desc& f, std::vector<std::optional<std
     }
     // PL/pgSQL and SQL read the parameters as variables of the body's frame, by name or as $n.
     auto r = std::make_shared<pl_run>();
+    r->label = f.name + "(";
+    for (const function_desc::arg& a : f.args)
+        if (a.mode != 'o' && a.mode != 't')
+            r->label += (r->label.back() == '(' ? "" : ",") +
+                        format_type(*cat, a.type.oid, -1, binding(*cat).search_path);
+    r->label += ")";
     r->frame = std::make_shared<pl_frame>();
     for (size_t j = 0; j < f.args.size(); ++j)
         r->frame->slots.push_back({"", f.args[j].name.empty() ? "$" + std::to_string(j + 1) : f.args[j].name,

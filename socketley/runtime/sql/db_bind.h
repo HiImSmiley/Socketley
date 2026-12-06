@@ -222,6 +222,7 @@ struct window final : expr
     bool star{false};
     expr_ptr filter;
     uint16_t clause{0};            // its window in the query's windows
+    uint8_t nulls{0};              // 0 no null treatment, 1 IGNORE NULLS, 2 RESPECT NULLS
     window() : expr(kind::window) {}
 };
 
@@ -336,6 +337,9 @@ struct conflict_clause
     std::vector<int> arbiters;
     std::vector<std::vector<bound::expr_ptr>> guards;   // per arbiter, the equalities its predicate needs of the run
     bool do_update{false};
+    bool do_select{false};
+    std::optional<ast::locking::strength> lock;   // DO SELECT FOR ...
+    bool untargeted{false};   // no target and no constraint: every unique index arbitrates, EXPLAIN names none
     std::vector<std::pair<uint16_t, bound::expr_ptr>> set;   // column (0-based) and value; EXCLUDED is range entry `excluded`
     bound::expr_ptr where;
     uint16_t excluded{0};

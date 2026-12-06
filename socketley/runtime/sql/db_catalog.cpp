@@ -241,8 +241,8 @@ std::string encode(const relation_desc& d)
     // indexes' NULLS order and options, the foreign keys' SET columns, 5 a view's CHECK OPTION, 6 the constraints'
     // enforcement, 7 the indexes' access method, 8 the row type's OID, 9 whether a materialized view is populated,
     // 10 the triggers, 11 the replica identity, 12 row security and the policies, 13 the columns' compression, 14
-    // their ON UPDATE, 15 the replica identity's index.
-    w.u(15);
+    // their ON UPDATE, 15 the replica identity's index, 16 the clustered index.
+    w.u(16);
     w.u(d.id);
     w.u(d.schema);
     w.s(d.name);
@@ -358,6 +358,7 @@ std::string encode(const relation_desc& d)
     w.list(d.columns, [&](const column_desc& c) { w.u(static_cast<uint8_t>(c.compression)); });
     w.list(d.columns, [&](const column_desc& c) { w.os(c.on_update_sql); });
     w.u(d.replica_index);
+    w.u(d.cluster_index);
     return w.out;
 }
 
@@ -365,7 +366,7 @@ bool decode(std::string_view row, relation_desc& d)
 {
     reader r{row};
     const uint64_t version = r.u();
-    if (version < 1 || version > 15)
+    if (version < 1 || version > 16)
         return false;
     d.id = static_cast<oid>(r.u());
     d.schema = static_cast<oid>(r.u());
@@ -582,6 +583,8 @@ bool decode(std::string_view row, relation_desc& d)
     }
     if (version >= 15)
         d.replica_index = static_cast<oid>(r.u());
+    if (version >= 16)
+        d.cluster_index = static_cast<oid>(r.u());
     return r.ok && r.at == row.size();
 }
 
@@ -1318,9 +1321,15 @@ void catalog::put_comment(const comment_desc& d, std::vector<catalog_change>& ou
     }
 }
 
-void catalog::drop_privilege(oid object, const std::string& grantee, std::vector<catalog_change>& out)
+// A privilege row's key names its grantee and, past a NUL no role name holds, its grantor: one row per grantor.
+static std::string privilege_name(const privilege_desc& d)
 {
-    out.push_back({key_of(row_kind::privilege, object, 0, grantee), std::nullopt});
+    return d.by_grantee_key ? d.grantee : d.grantee + '\0' + d.grantor;
+}
+
+void catalog::drop_privilege(const privilege_desc& d, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::privilege, d.object, 0, privilege_name(d)), std::nullopt});
 }
 
 void catalog::put_privilege(const privilege_desc& d, std::vector<catalog_change>& out)
@@ -1331,7 +1340,9 @@ void catalog::put_privilege(const privilege_desc& d, std::vector<catalog_change>
     w.u(d.grant_options);
     w.s(d.grantor);
     w.u(d.order);
-    out.push_back({key_of(row_kind::privilege, d.object, 0, d.grantee), w.out});
+    privilege_desc keyed = d;
+    keyed.by_grantee_key = false;
+    out.push_back({key_of(row_kind::privilege, d.object, 0, privilege_name(keyed)), w.out});
 }
 
 void catalog::put_role(const role_desc& d, std::vector<catalog_change>& out)
@@ -1684,7 +1695,12 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
     }
     case row_kind::privilege:
     {
-        std::erase_if(v.m_privileges, [&](const privilege_desc& p) { return p.object == id && p.grantee == name; });
+        const size_t nul = name.find('\0');
+        const bool old = nul == std::string::npos;
+        const std::string grantee = name.substr(0, nul), grantor = old ? std::string() : name.substr(nul + 1);
+        std::erase_if(v.m_privileges, [&](const privilege_desc& p) {
+            return p.object == id && p.grantee == grantee && p.by_grantee_key == old && (old || p.grantor == grantor);
+        });
         if (!row)
             return true;
         reader r{*row};
@@ -1692,7 +1708,8 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
             return false;
         privilege_desc d;
         d.object = id;
-        d.grantee = name;
+        d.grantee = grantee;
+        d.by_grantee_key = old;
         d.rights = static_cast<uint32_t>(r.u());
         d.grant_options = static_cast<uint32_t>(r.u());
         d.grantor = r.s();
@@ -1874,10 +1891,11 @@ const std::vector<system_table>& system_tables()
 {
     constexpr type_oid O = types::oid, N = types::name, C = types::char_, B = types::bool_, I2 = types::int2,
                        I4 = types::int4, I8 = types::int8, F4 = types::float4, T = types::text, I2A = types::int2_array,
-                       OA = types::oid_array, TA = types::text_array;
+                       OA = types::oid_array, TA = types::text_array,
+                       ACL = types::aclitem_array;
     constexpr oid pc = pg_catalog_namespace, is = information_schema_namespace;
     static const std::vector<system_table> t{
-        {2615, pc, "pg_namespace", {{"oid", O}, {"nspname", N}, {"nspowner", O}, {"nspacl", TA}}},
+        {2615, pc, "pg_namespace", {{"oid", O}, {"nspname", N}, {"nspowner", O}, {"nspacl", ACL}}},
         {1259, pc, "pg_class",
          {{"oid", O}, {"relname", N}, {"relnamespace", O}, {"reltype", O}, {"reloftype", O}, {"relowner", O},
           {"relam", O}, {"relfilenode", O}, {"reltablespace", O}, {"relpages", I4}, {"reltuples", F4},
@@ -1885,13 +1903,13 @@ const std::vector<system_table>& system_tables()
           {"relkind", C}, {"relnatts", I2}, {"relchecks", I2}, {"relhasrules", B}, {"relhastriggers", B},
           {"relhassubclass", B}, {"relrowsecurity", B}, {"relforcerowsecurity", B}, {"relispopulated", B},
           {"relreplident", C}, {"relispartition", B}, {"relrewrite", O}, {"relfrozenxid", O}, {"relminmxid", O},
-          {"relacl", TA}, {"reloptions", TA}, {"relpartbound", T}}},
+          {"relacl", ACL}, {"reloptions", TA}, {"relpartbound", T}}},
         {1249, pc, "pg_attribute",
          {{"attrelid", O}, {"attname", N}, {"atttypid", O}, {"attlen", I2}, {"attnum", I2}, {"atttypmod", I4},
           {"attndims", I2}, {"attbyval", B}, {"attalign", C}, {"attstorage", C}, {"attcompression", C},
           {"attnotnull", B}, {"atthasdef", B}, {"atthasmissing", B}, {"attidentity", C}, {"attgenerated", C},
           {"attisdropped", B}, {"attislocal", B}, {"attinhcount", I2}, {"attcollation", O}, {"attstattarget", I2},
-          {"attacl", TA}, {"attoptions", TA}, {"attfdwoptions", TA}, {"attmissingval", T}}},
+          {"attacl", ACL}, {"attoptions", TA}, {"attfdwoptions", TA}, {"attmissingval", T}}},
         {1247, pc, "pg_type",
          {{"oid", O}, {"typname", N}, {"typnamespace", O}, {"typowner", O}, {"typlen", I2}, {"typbyval", B},
           {"typtype", C}, {"typcategory", C}, {"typispreferred", B}, {"typisdefined", B}, {"typdelim", C},
@@ -1899,7 +1917,7 @@ const std::vector<system_table>& system_tables()
           {"typoutput", types::regproc}, {"typreceive", types::regproc}, {"typsend", types::regproc}, {"typmodin", O},
           {"typmodout", O}, {"typanalyze", O}, {"typalign", C},
           {"typstorage", C}, {"typnotnull", B}, {"typbasetype", O}, {"typtypmod", I4}, {"typndims", I4},
-          {"typcollation", O}, {"typdefaultbin", T}, {"typdefault", T}, {"typacl", TA}}},
+          {"typcollation", O}, {"typdefaultbin", T}, {"typdefault", T}, {"typacl", ACL}}},
         {2610, pc, "pg_index",
          {{"indexrelid", O}, {"indrelid", O}, {"indnatts", I2}, {"indnkeyatts", I2}, {"indisunique", B},
           {"indnullsnotdistinct", B}, {"indisprimary", B}, {"indisexclusion", B}, {"indimmediate", B},
@@ -1944,7 +1962,7 @@ const std::vector<system_table>& system_tables()
         {3394, pc, "pg_init_privs", {{"objoid", O}, {"classoid", O}, {"objsubid", I4}, {"privtype", C}, {"initprivs", TA}}},
         {2612, pc, "pg_language",
          {{"oid", O}, {"lanname", N}, {"lanowner", O}, {"lanispl", B}, {"lanpltrusted", B}, {"lanplcallfoid", O},
-          {"laninline", O}, {"lanvalidator", O}, {"lanacl", TA}}},
+          {"laninline", O}, {"lanvalidator", O}, {"lanacl", ACL}}},
         {2617, pc, "pg_operator",
          {{"oid", O}, {"oprname", N}, {"oprnamespace", O}, {"oprowner", O}, {"oprkind", C}, {"oprcanmerge", B},
           {"oprcanhash", B}, {"oprleft", O}, {"oprright", O}, {"oprresult", O}, {"oprcom", O}, {"oprnegate", O},
@@ -1965,15 +1983,15 @@ const std::vector<system_table>& system_tables()
          {{"oid", O}, {"dictname", N}, {"dictnamespace", O}, {"dictowner", O}, {"dicttemplate", O}, {"dictinitoption", T}}},
         {3602, pc, "pg_ts_config", {{"oid", O}, {"cfgname", N}, {"cfgnamespace", O}, {"cfgowner", O}, {"cfgparser", O}}},
         {2328, pc, "pg_foreign_data_wrapper",
-         {{"oid", O}, {"fdwname", N}, {"fdwowner", O}, {"fdwhandler", O}, {"fdwvalidator", O}, {"fdwacl", TA},
+         {{"oid", O}, {"fdwname", N}, {"fdwowner", O}, {"fdwhandler", O}, {"fdwvalidator", O}, {"fdwacl", ACL},
           {"fdwoptions", TA}}},
         {1417, pc, "pg_foreign_server",
-         {{"oid", O}, {"srvname", N}, {"srvowner", O}, {"srvfdw", O}, {"srvtype", T}, {"srvversion", T}, {"srvacl", TA},
+         {{"oid", O}, {"srvname", N}, {"srvowner", O}, {"srvfdw", O}, {"srvtype", T}, {"srvversion", T}, {"srvacl", ACL},
           {"srvoptions", TA}}},
         {3118, pc, "pg_foreign_table", {{"ftrelid", O}, {"ftserver", O}, {"ftoptions", TA}}},
         {1418, pc, "pg_user_mapping", {{"oid", O}, {"umuser", O}, {"umserver", O}, {"umoptions", TA}}},
         {826, pc, "pg_default_acl",
-         {{"oid", O}, {"defaclrole", O}, {"defaclnamespace", O}, {"defaclobjtype", C}, {"defaclacl", TA}}},
+         {{"oid", O}, {"defaclrole", O}, {"defaclnamespace", O}, {"defaclobjtype", C}, {"defaclacl", ACL}}},
         {2607, pc, "pg_conversion",
          {{"oid", O}, {"conname", N}, {"connamespace", O}, {"conowner", O}, {"conforencoding", I4},
           {"contoencoding", I4}, {"conproc", types::regproc}, {"condefault", B}}},
@@ -1995,7 +2013,7 @@ const std::vector<system_table>& system_tables()
         {3592, pc, "pg_shseclabel", {{"objoid", O}, {"classoid", O}, {"provider", T}, {"label", T}}},
         {2396, pc, "pg_shdescription", {{"objoid", O}, {"classoid", O}, {"description", T}}},
         {2964, pc, "pg_db_role_setting", {{"setdatabase", O}, {"setrole", O}, {"setconfig", TA}}},
-        {2995, pc, "pg_largeobject_metadata", {{"oid", O}, {"lomowner", O}, {"lomacl", TA}}},
+        {2995, pc, "pg_largeobject_metadata", {{"oid", O}, {"lomowner", O}, {"lomacl", ACL}}},
         {3596, pc, "pg_seclabel",
          {{"objoid", O}, {"classoid", O}, {"objsubid", I4}, {"provider", T}, {"label", T}}},
         {12010, pc, "pg_seclabels",
@@ -2008,7 +2026,7 @@ const std::vector<system_table>& system_tables()
         {2616, pc, "pg_opclass",
          {{"oid", O}, {"opcmethod", O}, {"opcname", N}, {"opcnamespace", O}, {"opcowner", O}, {"opcfamily", O},
           {"opcintype", O}, {"opcdefault", B}, {"opckeytype", O}}},
-        {1213, pc, "pg_tablespace", {{"oid", O}, {"spcname", N}, {"spcowner", O}, {"spcacl", TA}, {"spcoptions", TA}}},
+        {1213, pc, "pg_tablespace", {{"oid", O}, {"spcname", N}, {"spcowner", O}, {"spcacl", ACL}, {"spcoptions", TA}}},
         {3541, pc, "pg_range",
          {{"rngtypid", O}, {"rngsubtype", O}, {"rngmultitypid", O}, {"rngcollation", O}, {"rngsubopc", O},
           {"rngcanonical", O}, {"rngsubdiff", O}}},
@@ -2023,14 +2041,14 @@ const std::vector<system_table>& system_tables()
          {{"oid", O}, {"datname", N}, {"datdba", O}, {"encoding", I4}, {"datlocprovider", C}, {"datistemplate", B},
           {"datallowconn", B}, {"dathasloginevt", B}, {"datconnlimit", I4}, {"datfrozenxid", O}, {"datminmxid", O}, {"dattablespace", O},
           {"datcollate", T}, {"datctype", T}, {"datlocale", T}, {"daticurules", T}, {"datcollversion", T},
-          {"datacl", TA}}},
+          {"datacl", ACL}}},
         {1255, pc, "pg_proc",
          {{"oid", O}, {"proname", N}, {"pronamespace", O}, {"proowner", O}, {"prolang", O}, {"procost", F4},
           {"prorows", F4}, {"provariadic", O}, {"prosupport", types::regproc}, {"prokind", C}, {"prosecdef", B},
           {"proleakproof", B}, {"proisstrict", B}, {"proretset", B}, {"provolatile", C}, {"proparallel", C},
           {"pronargs", I2}, {"pronargdefaults", I2}, {"prorettype", O}, {"proargtypes", types::oidvector}, {"proallargtypes", OA},
           {"proargmodes", T}, {"proargnames", TA}, {"proargdefaults", T}, {"protrftypes", OA}, {"prosrc", T},
-          {"probin", T}, {"prosqlbody", T}, {"proconfig", TA}, {"proacl", TA}}},
+          {"probin", T}, {"prosqlbody", T}, {"proconfig", TA}, {"proacl", ACL}}},
         {12001, pc, "pg_roles",
          {{"rolname", N}, {"rolsuper", B}, {"rolinherit", B}, {"rolcreaterole", B}, {"rolcreatedb", B},
           {"rolcanlogin", B}, {"rolreplication", B}, {"rolconnlimit", I4}, {"rolpassword", T}, {"rolvaliduntil", T},
@@ -2081,8 +2099,26 @@ const std::vector<system_table>& system_tables()
          {{"schemaname", N}, {"tablename", N}, {"indexname", N}, {"tablespace", N}, {"indexdef", T}}},
         {12005, pc, "pg_views", {{"schemaname", N}, {"viewname", N}, {"viewowner", N}, {"definition", T}}},
         {12081, pc, "pg_available_extensions",
-         {{"name", N}, {"default_version", T}, {"installed_version", T}, {"comment", T}}},
+         {{"name", N}, {"default_version", T}, {"installed_version", T}, {"location", T}, {"comment", T}}},
         // No foreign servers, so no user mappings.
+        {12261, pc, "pg_stat_lock",
+         {{"locktype", T}, {"waits", I8}, {"wait_time", types::float8}, {"fastpath_exceeded", I8},
+          {"stats_reset", types::timestamptz}}},
+        {12269, pc, "pg_stat_recovery",
+         {{"promote_triggered", B}, {"last_replayed_read_lsn", types::pg_lsn}, {"last_replayed_end_lsn", types::pg_lsn},
+          {"last_replayed_tli", I4}, {"replay_end_lsn", types::pg_lsn}, {"replay_end_tli", I4},
+          {"recovery_last_xact_time", types::timestamptz}, {"current_chunk_start_time", types::timestamptz},
+          {"pause_state", T}}},
+        // A rewrite here holds its table's lock to the end and reports no phases, so both are always empty.
+        {12349, pc, "pg_stat_progress_repack",
+         {{"pid", I4}, {"datid", O}, {"datname", N}, {"relid", O}, {"command", T}, {"phase", T},
+          {"repack_index_relid", O}, {"heap_tuples_scanned", I8}, {"heap_tuples_inserted", I8},
+          {"heap_tuples_updated", I8}, {"heap_tuples_deleted", I8}, {"heap_blks_total", I8},
+          {"heap_blks_scanned", I8}, {"index_rebuild_count", I8}}},
+        {12354, pc, "pg_stat_progress_cluster",
+         {{"pid", I4}, {"datid", O}, {"datname", N}, {"relid", O}, {"command", T}, {"phase", T},
+          {"cluster_index_relid", O}, {"heap_tuples_scanned", I8}, {"heap_tuples_written", I8},
+          {"heap_blks_total", I8}, {"heap_blks_scanned", I8}, {"index_rebuild_count", I8}}},
         {12338, pc, "pg_user_mappings",
          {{"umid", O}, {"srvid", O}, {"srvname", N}, {"umuser", O}, {"usename", N}, {"umoptions", TA}}},
         {12013, pc, "pg_policies",
@@ -2132,6 +2168,9 @@ const std::vector<system_table>& system_tables()
          {{"sequence_catalog", N}, {"sequence_schema", N}, {"sequence_name", N}, {"data_type", T},
           {"numeric_precision", I4}, {"numeric_precision_radix", I4}, {"numeric_scale", I4}, {"start_value", T},
           {"minimum_value", T}, {"maximum_value", T}, {"increment", T}, {"cycle_option", T}}},
+        {13108, is, "table_privileges",
+         {{"grantor", N}, {"grantee", N}, {"table_catalog", N}, {"table_schema", N}, {"table_name", N},
+          {"privilege_type", T}, {"is_grantable", T}, {"with_hierarchy", T}}},
     };
     return t;
 }

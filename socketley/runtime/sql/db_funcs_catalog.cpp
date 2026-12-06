@@ -36,7 +36,7 @@ bool host_call(eval_context& cx, std::string_view name, type_oid result, A a, N 
 #define CATALOG_FN(id, nm, res)                                                                                        \
     ROW_FN(id) { return host_call(cx, nm, res, a, n, o, on, e); }
 
-// regclass, regtype, regproc, regprocedure and regnamespace to text: the name their out functions give, as the session knows it.
+// A reg type to text: the name its out function gives, as the session knows it.
 template <type_oid FROM>
 ROW_FN(reg_to_text)
 {
@@ -51,12 +51,7 @@ ROW_FN(reg_to_text)
     args[0] = std::move(s);
     (void)n;
     std::optional<std::string> out;
-    const char* fn = FROM == types::regclass       ? "regclassout"
-                     : FROM == types::regtype      ? "regtypeout"
-                     : FROM == types::regproc      ? "regprocout"
-                     : FROM == types::regprocedure ? "regprocedureout"
-                                                   : "regnamespaceout";
-    if (!cx.host->catalog_call(fn, args, out, e))
+    if (!cx.host->catalog_call(reg_out_function(FROM), args, out, e))
         return false;
     on = false;
     return from_text({types::text, -1}, out ? *out : *args[0], *cx.out, o, e, cx.tz);
@@ -79,7 +74,7 @@ CATALOG_FN(f_current_wal_insert_lsn, "pg_current_wal_insert_lsn", pg_lsn)
 CATALOG_FN(f_current_wal_flush_lsn, "pg_current_wal_flush_lsn", pg_lsn)
 CATALOG_FN(f_last_wal_receive_lsn, "pg_last_wal_receive_lsn", pg_lsn)
 CATALOG_FN(f_last_wal_replay_lsn, "pg_last_wal_replay_lsn", pg_lsn)
-CATALOG_FN(f_acldefault, "acldefault", text_array)
+CATALOG_FN(f_acldefault, "acldefault", aclitem_array)
 CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
 CATALOG_FN(f_function_visible, "pg_function_is_visible", bool_)
 CATALOG_FN(f_collation_visible, "pg_collation_is_visible", bool_)
@@ -110,7 +105,8 @@ ROW_FN(f_partkeydef)
     return true;
 }
 CATALOG_FN(f_to_regnamespace, "to_regnamespace", oid)
-CATALOG_FN(f_to_regrole, "to_regrole", oid)
+CATALOG_FN(f_to_regrole, "to_regrole", regrole)
+CATALOG_FN(f_to_regdatabase, "to_regdatabase", regdatabase)
 CATALOG_FN(f_get_expr, "pg_get_expr", text)
 CATALOG_FN(f_replica_identity_index, "pg_get_replica_identity_index", regclass)
 CATALOG_FN(f_get_indexdef, "pg_get_indexdef", text)
@@ -268,7 +264,10 @@ void register_catalog(registry& g)
     add_fn(g, "pg_current_wal_flush_lsn", {}, pg_lsn, f_current_wal_flush_lsn, true, volatility::volatile_);
     add_fn(g, "pg_last_wal_receive_lsn", {}, pg_lsn, f_last_wal_receive_lsn, true, volatility::volatile_);
     add_fn(g, "pg_last_wal_replay_lsn", {}, pg_lsn, f_last_wal_replay_lsn, true, volatility::volatile_);
-    add_fn(g, "acldefault", {char_, oid}, text_array, f_acldefault, true, volatility::immutable);
+    add_fn(g, "acldefault", {char_, oid}, aclitem_array, f_acldefault, true, volatility::immutable);
+    add_srf(g, "aclexplode", {aclitem_array}, record);
+    const_cast<func_info&>(*g.by_name["aclexplode"].back()).out_columns = {
+        {"grantor", oid}, {"grantee", oid}, {"privilege_type", text}, {"is_grantable", bool_}};
     add_srf(g, "pg_options_to_table", {text_array}, record);
     const_cast<func_info&>(*g.by_name["pg_options_to_table"].back()).out_columns = {{"option_name", text},
                                                                                     {"option_value", text}};
@@ -311,7 +310,7 @@ void register_catalog(registry& g)
     add_fn(g, "pg_describe_object", {oid, oid, int4}, text, f_describe_object, true, S);
     add_srf(g, "pg_available_extensions", {}, record);
     const_cast<func_info&>(*g.by_name["pg_available_extensions"].back()).out_columns = {
-        {"name", name}, {"default_version", text}, {"comment", text}};
+        {"name", name}, {"default_version", text}, {"location", text}, {"comment", text}};
     add_fn(g, "format_type", {oid, int4}, text, f_format_type, false, S);
     add_fn(g, "to_regtype", {text}, regtype, f_to_regtype, true, S);
     add_fn(g, "to_regclass", {text}, regclass, f_to_regclass, true, S);
@@ -327,9 +326,12 @@ void register_catalog(registry& g)
         add_cast(g, regproc, to, cast_context::assignment, reg_to_text<regproc>);
         add_cast(g, regprocedure, to, cast_context::assignment, reg_to_text<regprocedure>);
         add_cast(g, regnamespace, to, cast_context::assignment, reg_to_text<regnamespace>);
+        add_cast(g, regrole, to, cast_context::assignment, reg_to_text<regrole>);
+        add_cast(g, regdatabase, to, cast_context::assignment, reg_to_text<regdatabase>);
     }
     add_fn(g, "to_regnamespace", {text}, oid, f_to_regnamespace, true, S);
-    add_fn(g, "to_regrole", {text}, oid, f_to_regrole, true, S);
+    add_fn(g, "to_regrole", {text}, regrole, f_to_regrole, true, S);
+    add_fn(g, "to_regdatabase", {text}, regdatabase, f_to_regdatabase, true, S);
     add_fn(g, "pg_get_expr", {text, oid}, text, f_get_expr, true, S);
     add_fn(g, "pg_get_expr", {text, oid, bool_}, text, f_get_expr, true, S);
     add_fn(g, "pg_get_indexdef", {oid}, text, f_get_indexdef, true, S);

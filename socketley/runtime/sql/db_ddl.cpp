@@ -231,6 +231,7 @@ private:
     bool function_type(const ast::type_name& t, type_ref& out);
     bool truncate(const ast::truncate_statement& s);
     bool vacuum_full(const ast::vacuum_statement& s);
+    bool cluster_index_of(const relation_desc& r, const std::string& name, oid& out);
     bool comment(const ast::comment_statement& s);
     bool grant(const ast::grant_statement& s);
     bool grant_role(const ast::grant_role_statement& s);
@@ -322,6 +323,14 @@ private:
     std::vector<std::shared_ptr<const catalog_view>> m_keep;
     bool m_unapplied{false};
     oid m_schema_override{0};   // CREATE SCHEMA's elements go into it
+    // CREATE SCHEMA's foreign keys, added once all its tables are there: a table's own, or one the statement holds.
+    struct deferred_fk
+    {
+        oid table;
+        std::optional<ast::constraint> owned;
+        const ast::constraint* given;
+    };
+    std::vector<deferred_fk>* m_deferred_fks{nullptr};
 };
 
 // Whether `q` reads a temporary relation, in its FROM, its subqueries, its CTEs or its set operation's sides.
@@ -1676,13 +1685,26 @@ bool ddl::create_table(const ast::create_table_statement& s)
         }
         return false;
     };
+    const auto deferred = [&](const ast::constraint& c) {
+        return m_deferred_fks && c.t == ast::constraint::type::foreign_key && !c.e;
+    };
     const auto each = [&](bool primary) {
-        for (const ast::constraint& c : table_constraints)
+        for (ast::constraint& c : table_constraints)
             if ((c.t == ast::constraint::type::primary_key) == primary && ok && !redundant(c))
-                ok = add_constraint(r, c, false);
+            {
+                if (deferred(c))
+                    m_deferred_fks->push_back({r.id, std::move(c), nullptr});
+                else
+                    ok = add_constraint(r, c, false);
+            }
         for (const ast::constraint& c : s.constraints)
             if ((c.t == ast::constraint::type::primary_key) == primary && ok && !redundant(c))
-                ok = add_constraint(r, c, false);
+            {
+                if (deferred(c))
+                    m_deferred_fks->push_back({r.id, std::nullopt, &c});
+                else
+                    ok = add_constraint(r, c, false);
+            }
     };
     each(true);
     if (ok && !r.primary())
@@ -2071,7 +2093,11 @@ bool ddl::create_view(const ast::create_view_statement& s)
         return fail("0A000", "CREATE RECURSIVE VIEW is not supported yet", s.loc);
     // The query bound first: a view over a temporary relation is temporary itself, as Postgres makes it.
     std::unique_ptr<query> q;
-    if (!m_binder.select(*s.query, nullptr, q))
+    // A view's query is kept: a regrole or regdatabase constant in it is refused.
+    m_binder.stored = true;
+    const bool bound_ok = m_binder.select(*s.query, nullptr, q);
+    m_binder.stored = false;
+    if (!bound_ok)
         return false;
     relation_desc r;
     bool temp = s.temp;
@@ -2163,7 +2189,11 @@ bool ddl::create_matview(const ast::create_view_statement& s)
         return true;
     }
     std::unique_ptr<query> q;
-    if (!m_binder.select(*s.query, nullptr, q))
+    // A view's query is kept: a regrole or regdatabase constant in it is refused.
+    m_binder.stored = true;
+    const bool bound_ok = m_binder.select(*s.query, nullptr, q);
+    m_binder.stored = false;
+    if (!bound_ok)
         return false;
     if (reads_temporary(*q))
         return fail("0A000", "materialized views must not use temporary tables or views", s.loc);
@@ -2279,14 +2309,27 @@ bool ddl::create_schema(const ast::create_schema_statement& s)
     std::vector<catalog_change> ch;
     catalog::put_schema(d, ch);
     apply(std::move(ch));
-    // Its elements are created in it.
+    // Its elements are created in it, their foreign keys after them all, so one may name a table made later.
     m_schema_override = d.id;
+    std::vector<deferred_fk> fks;
+    m_deferred_fks = &fks;
     for (const auto& e : s.elements)
     {
         const std::string tag = m_out.tag;
         if (!run(*e))
-            return false;
+            return m_deferred_fks = nullptr, false;
         m_out.tag = tag;
+    }
+    m_deferred_fks = nullptr;
+    for (const deferred_fk& f : fks)
+    {
+        const relation_desc* t = m_cur->relation(f.table);
+        if (!t)
+            continue;
+        relation_desc r = *t;
+        if (!add_constraint(r, f.owned ? *f.owned : *f.given, false))
+            return false;
+        put(r);
     }
     m_schema_override = 0;
     m_out.view = m_cur;
@@ -3590,7 +3633,7 @@ bool ddl::drop_relation(const relation_desc& r, bool cascade, std::set<oid>& gon
     for (const comment_desc* c : m_cur->comments(r.id))
         catalog::put_comment({c->object, c->sub, ""}, ch);
     for (const privilege_desc* p : m_cur->privileges(r.id))
-        catalog::drop_privilege(r.id, p->grantee, ch);
+        catalog::drop_privilege(*p, ch);
     apply(std::move(ch));
     unpublish(r.id);
     return true;
@@ -4598,21 +4641,62 @@ bool ddl::truncate(const ast::truncate_statement& s)
     return true;
 }
 
+// The index a REPACK, CLUSTER or CLUSTER ON follows: the named one, or the one marked before when no name is given;
+// it must hold every row in an order (check_index_is_clusterable).
+bool ddl::cluster_index_of(const relation_desc& r, const std::string& name, oid& out)
+{
+    const index_desc* x = nullptr;
+    if (name.empty())
+    {
+        for (const index_desc& i : r.indexes)
+            if (i.id == r.cluster_index)
+                x = &i;
+        if (!x)
+            return fail("42704", "there is no previously clustered index for table \"" + r.name + "\"");
+    }
+    else
+    {
+        for (const index_desc& i : r.indexes)
+            if (i.name == name)
+                x = &i;
+        if (!x)
+        {
+            for (const auto& o : m_cur->relations())
+                if (o->schema == r.schema)
+                    for (const index_desc& i : o->indexes)
+                        if (i.name == name)
+                            return fail("42809", "\"" + name + "\" is not an index for table \"" + r.name + "\"");
+            return fail("42704", "index \"" + name + "\" for table \"" + r.name + "\" does not exist");
+        }
+    }
+    if (!x->method.empty())
+        return fail("0A000", "cannot cluster on index \"" + x->name + "\" because access method does not support clustering");
+    if (x->where_sql)
+        return fail("0A000", "cannot cluster on partial index \"" + x->name + "\"");
+    if (!x->valid)
+        return fail("0A000", "cannot cluster on invalid index \"" + x->name + "\"");
+    out = x->id;
+    return true;
+}
+
 bool ddl::vacuum_full(const ast::vacuum_statement& s)
 {
-    m_out.tag = "VACUUM";
+    using cmd = ast::vacuum_statement::command;
+    m_out.tag = s.cmd == cmd::repack ? "REPACK" : s.cmd == cmd::cluster ? "CLUSTER" : "VACUUM";
     if (!s.full || s.tables.size() != 1)
         return fail("XX000", "VACUUM FULL rebuilds one table at a time");
     const relation_desc* t = lookup(s.tables[0].first, false, "relation");
     if (!t)
         return false;
     if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::materialized_view)
-        return fail("42809", "\"" + t->name + "\" is not a table");
-    if (!not_in_use(*t, "VACUUM"))
+        return fail("42809", "\"" + t->name + (s.cmd == cmd::vacuum ? "\" is not a table" : "\" is not a table or materialized view"));
+    if (!not_in_use(*t, m_out.tag))
         return false;
     // The table and each index in trees of their own, as cluster_rel gives them a new relfilenode; the rows move
     // under the keys they had, the indexes are filled again, and the old trees go with the commit.
     relation_desc r = *t;
+    if (s.index && !cluster_index_of(r, *s.index, r.cluster_index))
+        return false;
     m_out.rewrites.push_back({nullptr, r.tree, true});
     m_out.dropped.push_back(r.tree);
     r.tree = m_env.create_tree();
@@ -5391,15 +5475,20 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
         }
         case T::alter_constraint:
         {
-            // ATExecAlterConstraint: deferrability and enforcement for a foreign key, inheritance for a not-null.
+            // ATExecAlterConstraint: deferrability for a foreign key, enforcement for one and a CHECK, inheritance for
+            // a not-null.
             const auto it = std::find_if(r.constraints.begin(), r.constraints.end(),
                                          [&](const constraint_desc& k) { return k.name == c.name; });
             if (it == r.constraints.end())
                 return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
             const bool fk = it->k == constraint_desc::kind::foreign;
-            if ((c.attrs & ast::alter_table_cmd::enforceability) && !fk)
-                return fail("42809", "cannot alter enforceability of constraint \"" + c.name + "\" of relation \"" +
-                                         r.name + "\"");
+            if ((c.attrs & ast::alter_table_cmd::enforceability) && !fk && it->k != constraint_desc::kind::check)
+            {
+                fail("42809", "cannot alter enforceability of constraint \"" + c.name + "\" of relation \"" + r.name +
+                                  "\"");
+                m_err.hint = "Only foreign key and check constraints can change enforceability.";
+                return false;
+            }
             if ((c.attrs & ast::alter_table_cmd::deferrability) && !fk)
                 return fail("42809", "constraint \"" + c.name + "\" of relation \"" + r.name +
                                          "\" is not a foreign key constraint");
@@ -5421,7 +5510,10 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                 it->enforced = !c.con.not_enforced;
                 it->validated = it->enforced;
                 if (it->enforced)
-                    m_out.validations.push_back({nullptr, ddl_effect::validation::kind::foreign, it->name});
+                    m_out.validations.push_back({nullptr,
+                                                 fk ? ddl_effect::validation::kind::foreign
+                                                    : ddl_effect::validation::kind::check,
+                                                 it->name});
             }
             break;
         }
@@ -5431,6 +5523,8 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
                                          [&](const constraint_desc& k) { return k.name == c.name; });
             if (it == r.constraints.end())
                 return fail("42704", "constraint \"" + c.name + "\" of relation \"" + r.name + "\" does not exist");
+            if (!it->enforced)
+                return fail("55000", "cannot validate NOT ENFORCED constraint");
             if (!it->validated && it->k == constraint_desc::kind::not_null && !it->columns.empty())
                 m_out.validations.push_back({nullptr, ddl_effect::validation::kind::not_null,
                                              r.columns[static_cast<size_t>(it->columns[0] - 1)].name});
@@ -5586,10 +5680,15 @@ bool ddl::alter_table(const ast::alter_table_statement& s)
             break;
         case T::set_statistics:
         case T::set_storage:
+        case T::cluster_on:
+            if (!cluster_index_of(r, c.name, r.cluster_index))
+                return false;
+            break;
+        case T::set_without_cluster:
+            r.cluster_index = 0;
+            break;
         case T::set_options:
         case T::reset_options:
-        case T::cluster_on:
-        case T::set_without_cluster:
         case T::set_without_oids:
         case T::set_logged:
         case T::set_unlogged:
@@ -5999,9 +6098,12 @@ void ddl::write_acl(oid object, const std::string& owner, std::vector<privilege_
         items.push_back(d);
     }
     std::vector<catalog_change> ch;
+    // Every row goes that is no item now, and each written under its grantee alone, which comes back keyed by both.
     for (const privilege_desc* old : (global ? rcat() : *m_cur).privileges(object))
-        if (std::none_of(items.begin(), items.end(), [&](const privilege_desc& d) { return d.grantee == old->grantee; }))
-            catalog::drop_privilege(object, old->grantee, ch);
+        if (old->by_grantee_key || std::none_of(items.begin(), items.end(), [&](const privilege_desc& d) {
+                return d.grantee == old->grantee && d.grantor == old->grantor;
+            }))
+            catalog::drop_privilege(*old, ch);
     uint32_t order = 0;
     for (privilege_desc& d : items)
     {
@@ -6019,7 +6121,7 @@ void ddl::drop_acl(oid object)
 {
     std::vector<catalog_change> ch;
     for (const privilege_desc* p : m_cur->privileges(object))
-        catalog::drop_privilege(object, p->grantee, ch);
+        catalog::drop_privilege(*p, ch);
     if (!ch.empty())
         apply(std::move(ch));
 }
@@ -6044,7 +6146,8 @@ void ddl::move_acl(oid object, const std::string& from, const std::string& to, b
     std::vector<privilege_desc> merged;
     for (const privilege_desc& d : items)
     {
-        auto it = std::find_if(merged.begin(), merged.end(), [&](const auto& m) { return m.grantee == d.grantee; });
+        auto it = std::find_if(merged.begin(), merged.end(),
+                               [&](const auto& m) { return m.grantee == d.grantee && m.grantor == d.grantor; });
         if (it == merged.end())
             merged.push_back(d);
         else
@@ -6170,13 +6273,17 @@ bool ddl::grant(const ast::grant_statement& s)
         grantees.push_back(name);
     }
     const principal p = who();
+    // GRANTED BY: that role grants, when the current one has its privileges.
+    std::optional<std::string> by;
+    principal by_p;
     if (s.granted_by)
     {
-        std::string by;
-        if (!role_name(*s.granted_by, by, false))
+        by.emplace();
+        if (!role_name(*s.granted_by, *by, false))
             return false;
-        if (by != p.user && !p.superuser)
-            return fail("0A000", "grantor must be current user");
+        if (!p.superuser && !p.has(*by))
+            return fail("42501", "must inherit privileges of role \"" + *by + "\"");
+        by_p = principal_of(rcat(), *by, false, m_cx.accounts.get());
     }
     for (const target& t : targets)
     {
@@ -6201,14 +6308,25 @@ bool ddl::grant(const ast::grant_statement& s)
             }
             want |= b;
         }
-        // Who grants: the owner when the current role is it (or a superuser), else the role with the grant options.
+        // Who grants: GRANTED BY's role with the options it holds itself, the owner when the current role is it (or a
+        // superuser), else the current role with the grant options it has.
         std::string grantor = t.owner;
         uint32_t avail = acl::all(t.k);
-        if (!p.superuser && !p.has(t.owner))
+        const catalog_view& on = t.global ? *m_g : *m_cur;
+        if (by || (!p.superuser && !p.has(t.owner)))
         {
-            grantor = p.user;
-            avail = grant_options_of(t.global ? *m_g : *m_cur, t.id, t.k, t.owner, p);
-            if (avail == 0 && !(rights_of(t.global ? *m_g : *m_cur, t.id, t.k, t.owner, p)))
+            const principal& g = by ? by_p : p;
+            grantor = g.user;
+            if (by && *by != t.owner)
+            {
+                avail = 0;
+                for (const privilege_desc* d : on.privileges(t.id))
+                    if (d->grantee == *by)
+                        avail |= d->grant_options;
+            }
+            else if (!by)
+                avail = grant_options_of(on, t.id, t.k, t.owner, p);
+            if (avail == 0 && !(rights_of(on, t.id, t.k, t.owner, g)))
                 return fail("42501", "permission denied for " + acl::kind_name(t.k) + " " + t.name);
             if ((want & avail) == 0)
             {
@@ -6224,7 +6342,9 @@ bool ddl::grant(const ast::grant_statement& s)
         std::vector<privilege_desc> items = acl_of(t.global ? *m_g : *m_cur, t.id, t.k, t.owner);
         for (const std::string& g : grantees)
         {
-            auto it = std::find_if(items.begin(), items.end(), [&](const privilege_desc& d) { return d.grantee == g; });
+            // An item is a grantee's rights from one grantor: another grantor's stay apart, and a revoke takes its own.
+            auto it = std::find_if(items.begin(), items.end(),
+                                   [&](const privilege_desc& d) { return d.grantee == g && d.grantor == grantor; });
             if (s.grant)
             {
                 if (it == items.end())
@@ -7077,7 +7197,12 @@ std::string ddl_command(const ast::statement& s)
     switch (s.kind)
     {
     case ast::stmt_kind::create_table: return "CREATE TABLE";
-    case ast::stmt_kind::vacuum: return "VACUUM";
+    case ast::stmt_kind::vacuum:
+    {
+        using cmd = ast::vacuum_statement::command;
+        const auto c = static_cast<const ast::vacuum_statement&>(s).cmd;
+        return c == cmd::repack ? "REPACK" : c == cmd::cluster ? "CLUSTER" : "VACUUM";
+    }
     case ast::stmt_kind::create_index: return "CREATE INDEX";
     case ast::stmt_kind::create_sequence: return "CREATE SEQUENCE";
     case ast::stmt_kind::create_view:
@@ -7136,7 +7261,17 @@ std::string ddl_command(const ast::statement& s)
 bool execute_ddl(const ast::statement& s, const bind_context& cx, ddl_env& env, ddl_effect& out, bind_error& err)
 {
     out = ddl_effect{};
-    ddl d(cx, env, out, err);
+    // CREATE SCHEMA's elements find names in the new schema first, as Postgres puts it at the front of their path.
+    bind_context schema_first;
+    const bind_context* use = &cx;
+    if (s.kind == ast::stmt_kind::create_schema)
+        if (const auto& cs = static_cast<const ast::create_schema_statement&>(s); !cs.elements.empty())
+        {
+            schema_first = cx;
+            schema_first.search_path.insert(schema_first.search_path.begin(), cs.name.empty() ? cs.authorization : cs.name);
+            use = &schema_first;
+        }
+    ddl d(*use, env, out, err);
     if (!d.run(s))
         return false;
     const auto unapplied = [&] {

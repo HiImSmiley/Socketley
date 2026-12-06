@@ -39,12 +39,13 @@ inline constexpr type_oid bool_ = 16, bytea = 17, char_ = 18, name = 19, int8 = 
                           regproc = 24, text = 25, oid = 26, json = 114, xml = 142, float4 = 700, float8 = 701,
                           unknown = 705, bpchar = 1042, varchar = 1043, date = 1082, time = 1083, timestamp = 1114,
                           timestamptz = 1184, interval = 1186, timetz = 1266, numeric = 1700, regclass = 2205,
-                          regtype = 2206, regprocedure = 2202, regnamespace = 4089, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
+                          regtype = 2206, regprocedure = 2202, regnamespace = 4089, regrole = 4096, regdatabase = 6490, record = 2249, cstring = 2275, any = 2276, anyarray = 2277, void_ = 2278,
                           anyelement = 2283, uuid = 2950, jsonb = 3802, anyenum = 3500, anynonarray = 2776,
                           anycompatible = 5077, anycompatiblearray = 5078, anycompatiblenonarray = 5079,
                           tid = 27, inet = 869, cidr = 650, int2vector = 22,
                           oidvector = 30, money = 790, macaddr = 829, macaddr8 = 774, bit = 1560, varbit = 1562,
-                          pg_lsn = 3220, jsonpath = 4072;
+                          pg_lsn = 3220, jsonpath = 4072, oid8 = 6437, internal = 2281,
+                          aclitem = 1033;
 // Text compared without regard to case: citext as the extension makes it, and text_ai_ci for MySQL's _ci columns, which
 // also ignores accents; fixed OIDs in the range Postgres leaves unused, where an extension's would be handed out.
 inline constexpr type_oid citext = 9810, text_ai_ci = 9812;
@@ -59,8 +60,8 @@ inline constexpr type_oid bool_array = 1000, bytea_array = 1001, int2_array = 10
                           jsonb_array = 3807, name_array = 1003, tid_array = 1010, inet_array = 1041,
                           cidr_array = 651, money_array = 791, macaddr_array = 1040, macaddr8_array = 775,
                           bit_array = 1561, varbit_array = 1563, timetz_array = 1270, pg_lsn_array = 3221,
-                          jsonpath_array = 4073, citext_array = 9811, text_ai_ci_array = 9813,
-                          vector_array = 9815, halfvec_array = 9817, sparsevec_array = 9819;
+                          jsonpath_array = 4073, oid8_array = 6442, citext_array = 9811, text_ai_ci_array = 9813,
+                          vector_array = 9815, halfvec_array = 9817, sparsevec_array = 9819, aclitem_array = 1034;
 }   // namespace types
 
 // A column's or an expression's type: its OID and typmod (-1 for none), as pg_attribute and the protocol carry them.
@@ -110,6 +111,8 @@ struct type_info
 
 // The type of an OID: a built-in one, or (for enums and their arrays) one db_catalog registered; null for none.
 const type_info* type_of(type_oid t);
+// Why `s` is no aclitem (aclitemin's refusal, `hint` its hint where it gives one); empty for one.
+std::string aclitem_refusal(std::string_view s, std::string& hint);
 // A built-in type by pg_type.typname (int4, varchar, timestamptz, _int4 for int4[]); null for any other name.
 const type_info* type_by_name(std::string_view typname);
 // The typmod of a type name's modifiers, as Postgres' typmodin functions make it: varchar(n) and bpchar(n), numeric(p
@@ -564,6 +567,21 @@ struct resolved
 // (not unique), `err.message` as Postgres words it.
 // An identifier as quote_ident writes it: bare when Postgres reads it back so, else in double quotes.
 std::string quote_identifier(std::string_view s);
+// The out function of a reg type, which writes an OID as the name it stands for; none for any other type.
+inline const char* reg_out_function(type_oid t)
+{
+    switch (t)
+    {
+    case types::regclass: return "regclassout";
+    case types::regtype: return "regtypeout";
+    case types::regproc: return "regprocout";
+    case types::regprocedure: return "regprocedureout";
+    case types::regnamespace: return "regnamespaceout";
+    case types::regrole: return "regroleout";
+    case types::regdatabase: return "regdatabaseout";
+    default: return nullptr;
+    }
+}
 // A type as Postgres' messages name it: integer, double precision, text[] ...
 const char* message_type_name(type_oid t);
 bool resolve_function(std::string_view name, std::span<const type_oid> args, resolved& out, db_error& err);
@@ -577,9 +595,33 @@ std::array<uint32_t, 4> type_io_procs(type_oid t, bool is_enum);
 std::string_view io_proc_signature(uint32_t proc);
 // The type I/O function a regproc name or a regprocedure signature names, 0 for none.
 uint32_t io_proc_named(std::string_view text);
-// Every built-in function and operator, for pg_proc and pg_operator.
+// Every built-in function, operator and cast, for pg_proc, pg_operator and pg_cast.
 std::span<const func_info> functions();
 std::span<const operator_info> operators();
+std::span<const cast_info> casts();
+
+// Postgres 19's pg_operator row of a built-in operator, its function named as pg_proc names it.
+struct pg_operator_row
+{
+    std::string_view name;
+    type_oid left, right, result;
+    uint32_t oid, commutator, negator;
+    char kind;
+    bool merges, hashes;
+    uint32_t code;
+    std::string_view code_name;
+    uint32_t restrict_, join;
+};
+// The row of the operator `name` over `left` (0 for a prefix one) and `right`; null where Postgres 19 has none.
+const pg_operator_row* pg_operator_of(std::string_view name, type_oid left, type_oid right);
+// Postgres 19's pg_cast row of a built-in cast.
+struct pg_cast_row
+{
+    type_oid source, target;
+    uint32_t oid, func;
+    char context, method;
+};
+const pg_cast_row* pg_cast_of(type_oid source, type_oid target);
 
 class session_host;
 

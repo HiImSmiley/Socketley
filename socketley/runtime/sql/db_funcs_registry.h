@@ -82,6 +82,15 @@ bool json_populate_fields(const json::jvalue& obj, std::optional<std::string_vie
                           const std::vector<std::string>& names, const std::vector<type_ref>& types,
                           std::span<const type_oid> domains, const record_value* base, const populate_context& pc,
                           record_value& out, db_error& e);
+// The text functions' cores, shared with jsonpath's string methods.
+std::string text_lower(std::string_view s);
+std::string text_upper(std::string_view s);
+std::string text_initcap(std::string_view s);
+std::string text_replace(std::string_view s, std::string_view from, std::string_view to);
+std::string_view text_trim(std::string_view s, std::string_view set, int side);   // 0 both, 1 leading, 2 trailing
+std::string_view text_split_part(std::string_view s, std::string_view d, int32_t k);   // k not 0
+// Bytes that are UTF-8 without a NUL, else 22021 naming the bad sequence as Postgres does.
+bool utf8_valid(std::string_view in, db_error& e);
 // jsonpath's like_regex (jspConvertRegexFlags): ARE syntax with its flags -- i, s for a dot that takes a newline,
 // m for ^ and $ at lines, q for a literal pattern.
 bool compile_like_regex(std::string_view pattern, bool fold, bool dot_nl, bool line_anchors, bool quote,

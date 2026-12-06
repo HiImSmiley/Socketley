@@ -77,12 +77,17 @@ const type_info builtin[] = {
     {types::regtype, "regtype", C::numeric, false, phys::int32, 0, 2211, 4},
     {types::regprocedure, "regprocedure", C::numeric, false, phys::int32, 0, 2207, 4},
     {types::regnamespace, "regnamespace", C::numeric, false, phys::int32, 0, 4090, 4},
+    {types::regrole, "regrole", C::numeric, false, phys::int32, 0, 4097, 4},
+    {types::regdatabase, "regdatabase", C::numeric, false, phys::int32, 0, 6491, 4},
     {types::uuid, "uuid", C::user, false, phys::uuid, 0, types::uuid_array, 16},
     {types::jsonb, "jsonb", C::user, false, phys::bytes, 0, types::jsonb_array, -1},
     {types::inet, "inet", C::network, true, phys::bytes, 0, types::inet_array, -1},
     {types::cidr, "cidr", C::network, false, phys::bytes, 0, types::cidr_array, -1},
     {types::money, "money", C::numeric, false, phys::int64, 0, types::money_array, 8},
     {types::pg_lsn, "pg_lsn", C::user, false, phys::int64, 0, types::pg_lsn_array, 8},
+    {types::aclitem, "aclitem", C::user, false, phys::bytes, 0, types::aclitem_array, 16},
+    // An unsigned 64-bit object identifier, its bits in an int64.
+    {types::oid8, "oid8", C::numeric, false, phys::int64, 0, types::oid8_array, 8},
     {types::jsonpath, "jsonpath", C::user, false, phys::bytes, 0, types::jsonpath_array, -1},
     {types::macaddr, "macaddr", C::user, false, phys::bytes, 0, types::macaddr_array, 6},
     {types::macaddr8, "macaddr8", C::user, false, phys::bytes, 0, types::macaddr8_array, 8},
@@ -95,6 +100,7 @@ const type_info builtin[] = {
     {types::anyarray, "anyarray", C::pseudo, false, phys::bytes, 0, 0, -1},
     {types::void_, "void", C::pseudo, false, phys::bytes, 0, 0, 4},
     {2279, "trigger", C::pseudo, false, phys::bytes, 0, 0, 4},
+    {types::internal, "internal", C::pseudo, false, phys::bytes, 0, 0, 8},
     {types::anyelement, "anyelement", C::pseudo, false, phys::bytes, 0, 0, 4},
     {types::anyenum, "anyenum", C::pseudo, false, phys::int32, 0, 0, 4},
     {types::anynonarray, "anynonarray", C::pseudo, false, phys::bytes, 0, 0, 4},
@@ -135,6 +141,8 @@ const type_info builtin[] = {
     {2211, "_regtype", C::array, false, phys::bytes, types::regtype, 0, -1},
     {2207, "_regprocedure", C::array, false, phys::bytes, types::regprocedure, 0, -1},
     {4090, "_regnamespace", C::array, false, phys::bytes, types::regnamespace, 0, -1},
+    {4097, "_regrole", C::array, false, phys::bytes, types::regrole, 0, -1},
+    {6491, "_regdatabase", C::array, false, phys::bytes, types::regdatabase, 0, -1},
     {types::uuid_array, "_uuid", C::array, false, phys::bytes, types::uuid, 0, -1},
     {types::json_array, "_json", C::array, false, phys::bytes, types::json, 0, -1},
     {types::jsonb_array, "_jsonb", C::array, false, phys::bytes, types::jsonb, 0, -1},
@@ -142,6 +150,8 @@ const type_info builtin[] = {
     {types::cidr_array, "_cidr", C::array, false, phys::bytes, types::cidr, 0, -1},
     {types::money_array, "_money", C::array, false, phys::bytes, types::money, 0, -1},
     {types::pg_lsn_array, "_pg_lsn", C::array, false, phys::bytes, types::pg_lsn, 0, -1},
+    {types::aclitem_array, "_aclitem", C::array, false, phys::bytes, types::aclitem, 0, -1},
+    {types::oid8_array, "_oid8", C::array, false, phys::bytes, types::oid8, 0, -1},
     {types::jsonpath_array, "_jsonpath", C::array, false, phys::bytes, types::jsonpath, 0, -1},
     {types::macaddr_array, "_macaddr", C::array, false, phys::bytes, types::macaddr, 0, -1},
     {types::macaddr8_array, "_macaddr8", C::array, false, phys::bytes, types::macaddr8, 0, -1},
@@ -499,9 +509,9 @@ void put_le(std::string& out, const void* p, size_t n) { out.append(static_cast<
 
 const type_info* type_of(type_oid t)
 {
-    // The built-in OIDs are all below 4096: one table, built once, answers them without a search.
-    static const std::array<const type_info*, 4096> by_oid = [] {
-        std::array<const type_info*, 4096> m{};
+    // The built-in OIDs are all below 8192: one table, built once, answers them without a search.
+    static const std::array<const type_info*, 8192> by_oid = [] {
+        std::array<const type_info*, 8192> m{};
         for (const type_info& i : builtin)
             if (i.oid < m.size())
                 m[i.oid] = &i;
@@ -701,7 +711,9 @@ constexpr type_io type_ios[] = {
     {1266, 1350, 1351, 2472, 2473}, {1270, 750, 751, 2400, 2401},
     {22, 40, 41, 2410, 2411}, {30, 54, 55, 2420, 2421},
     {2202, 2212, 2213, 2446, 2447}, {2207, 750, 751, 2400, 2401}, {4089, 4084, 4085, 4087, 4088},
-    {4090, 750, 751, 2400, 2401},
+    {4090, 750, 751, 2400, 2401}, {4096, 4098, 4092, 4094, 4095}, {4097, 750, 751, 2400, 2401},
+    {6490, 6485, 6486, 6488, 6489}, {6491, 750, 751, 2400, 2401},
+    {6437, 6438, 6439, 6440, 6441}, {6442, 750, 751, 2400, 2401},
     {16, 1242, 1243, 2436, 2437}, {17, 1244, 31, 2412, 2413}, {18, 1245, 33, 2434, 2435}, {19, 34, 35, 2422, 2423},
     {20, 460, 461, 2408, 2409}, {21, 38, 39, 2404, 2405}, {23, 42, 43, 2406, 2407}, {24, 44, 45, 2444, 2445},
     {25, 46, 47, 2414, 2415}, {26, 1798, 1799, 2418, 2419}, {27, 48, 49, 2438, 2439}, {114, 321, 322, 323, 324},
@@ -787,8 +799,11 @@ constexpr std::pair<uint32_t, std::string_view> io_procs[] = {
     {3533, "enum_send(anyenum)"}, {3803, "jsonb_send(jsonb)"}, {3804, "jsonb_out(jsonb)"},
     {3805, "jsonb_recv(internal)"}, {3806, "jsonb_in(cstring)"},
     {4084, "regnamespacein(cstring)"}, {4085, "regnamespaceout(regnamespace)"},
-    {4087, "regnamespacerecv(internal)"}, {4088, "regnamespacesend(regnamespace)"}, {4110, "macaddr8_in(cstring)"},
-    {4111, "macaddr8_out(macaddr8)"},
+    {4087, "regnamespacerecv(internal)"}, {4088, "regnamespacesend(regnamespace)"}, {4092, "regroleout(regrole)"},
+    {4094, "regrolerecv(internal)"}, {4095, "regrolesend(regrole)"}, {4098, "regrolein(cstring)"},
+    {4110, "macaddr8_in(cstring)"}, {4111, "macaddr8_out(macaddr8)"}, {6438, "oid8in(cstring)"},
+    {6439, "oid8out(oid8)"}, {6440, "oid8recv(internal)"}, {6441, "oid8send(oid8)"}, {6485, "regdatabasein(cstring)"},
+    {6486, "regdatabaseout(regdatabase)"}, {6488, "regdatabaserecv(internal)"}, {6489, "regdatabasesend(regdatabase)"},
 };
 
 }   // namespace
@@ -1381,6 +1396,8 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::regtype:
     case types::regprocedure:
     case types::regnamespace:
+    case types::regrole:
+    case types::regdatabase:
     case types::regproc: out += std::to_string(d.i32); return;
     case types::oid: out += std::to_string(static_cast<uint32_t>(d.i32)); return;
     case types::tid:
@@ -1389,6 +1406,7 @@ void to_text(type_ref t, const datum& d, std::string& out, const zone* tz)
     case types::int8: out += std::to_string(d.i64); return;
     case types::money: out += money_text(d.i64); return;
     case types::pg_lsn: out += pg::pg_lsn_text(static_cast<uint64_t>(d.i64)); return;
+    case types::oid8: out += std::to_string(static_cast<uint64_t>(d.i64)); return;
     case types::vector:
     case types::halfvec:
     case types::sparsevec: vec::to_text(t.oid, d.s.view(), out); return;
@@ -1615,6 +1633,76 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     return from_text(t, text, a, out, e, tz, false);
 }
 
+namespace
+{
+
+// A name of an aclitem: plain, or quoted with "" for a quote; `at` past it.
+bool acl_name_at(std::string_view s, size_t& at)
+{
+    if (at < s.size() && s[at] == '"')
+    {
+        for (++at; at < s.size(); ++at)
+            if (s[at] == '"')
+            {
+                if (at + 1 < s.size() && s[at + 1] == '"')
+                    ++at;
+                else
+                    return ++at, true;
+            }
+        return false;
+    }
+    const size_t from = at;
+    while (at < s.size() && (std::isalnum(static_cast<unsigned char>(s[at])) || s[at] == '_' || s[at] == '-' ||
+                             static_cast<unsigned char>(s[at]) >= 0x80))
+        ++at;
+    return at > from;
+}
+
+}   // namespace
+
+std::string aclitem_refusal(std::string_view s, std::string& hint)
+{
+    size_t at = 0;
+    const auto blanks = [&] {
+        while (at < s.size() && std::isspace(static_cast<unsigned char>(s[at])))
+            ++at;
+    };
+    blanks();
+    const size_t from = at;
+    if (at < s.size() && s[at] != '=' && !acl_name_at(s, at))
+        return "unterminated name";
+    const std::string_view word = s.substr(from, at - from);
+    blanks();
+    if (at < s.size() && s[at] != '=' && !word.empty())
+    {
+        // A name before anything but '=' is a key word, "group" or "user", and the grantee follows it.
+        if (word != "group" && word != "user")
+        {
+            hint = "ACL key word must be \"group\" or \"user\".";
+            return "unrecognized key word: \"" + std::string(word) + "\"";
+        }
+        if (!acl_name_at(s, at))
+        {
+            hint = "A name must follow the \"group\" or \"user\" key word.";
+            return "missing name";
+        }
+        blanks();
+    }
+    if (at >= s.size() || s[at] != '=')
+        return "missing \"=\" sign";
+    for (++at; at < s.size() && s[at] != '/' && !std::isspace(static_cast<unsigned char>(s[at])); ++at)
+        if (s[at] != '*' && std::string_view("arwdDxtXUCTcsAm").find(s[at]) == std::string_view::npos)
+            return "invalid mode character: must be one of \"arwdDxtXUCTcsAm\"";
+    if (at < s.size() && s[at] == '/')
+    {
+        ++at;
+        if (at >= s.size() || !acl_name_at(s, at))
+            return "a name must follow the \"/\" sign";
+    }
+    blanks();
+    return at < s.size() ? "extra garbage at the end of the ACL specification" : std::string();
+}
+
 bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error& e, const zone* tz, bool explicit_cast)
 {
     const type_info* info = type_of(t.oid);
@@ -1731,10 +1819,13 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     case types::regclass:
     case types::regtype:
     case types::regnamespace:
+    case types::regrole:
+    case types::regdatabase:
     {
         int64_t v = 0;
         const type_oid as = t.oid == types::oid || t.oid == types::regclass || t.oid == types::regtype || t.oid == types::regproc ||
-                                    t.oid == types::regprocedure || t.oid == types::regnamespace
+                                    t.oid == types::regprocedure || t.oid == types::regnamespace || t.oid == types::regrole ||
+                                    t.oid == types::regdatabase
                                 ? types::int8 : t.oid;
         if (!parse_int(text, as, v, e))
             return false;
@@ -1818,6 +1909,29 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
     }
     case types::uuid: return parse_uuid(text, out.uuid, e);   // string_to_uuid takes no blanks around it
     case types::money: return money_from_text(text, out.i64, e);
+    case types::oid8:
+    {
+        // strtoull's reading, as Postgres' uint64in_subr: a base by its prefix, a sign that wraps, blanks around.
+        const std::string s(text);
+        errno = 0;
+        char* end = nullptr;
+        const unsigned long long v = std::strtoull(s.c_str(), &end, 0);
+        const bool none = end == s.c_str() || (errno && errno != ERANGE);
+        while (!none && *end && std::isspace(static_cast<unsigned char>(*end)))
+            ++end;
+        if (none || *end)
+        {
+            e = err("22P02", "invalid input syntax for type oid8: \"" + s + "\"");
+            return false;
+        }
+        if (errno == ERANGE)
+        {
+            e = err("22003", "value \"" + s + "\" is out of range for type oid8");
+            return false;
+        }
+        out.i64 = static_cast<int64_t>(v);
+        return true;
+    }
     case types::pg_lsn:
     {
         uint64_t v = 0;
@@ -1915,6 +2029,19 @@ bool from_text(type_ref t, std::string_view text, arena& a, datum& out, db_error
         if (!parse_json(text, t.oid == types::jsonb, j, e))
             return false;
         out.s = a.own(std::move(j));
+        return true;
+    }
+    case types::aclitem:
+    {
+        // aclitemin: grantee (empty for PUBLIC), '=', rights with '*' for the grant option, '/', grantor.
+        std::string hint;
+        if (std::string why = aclitem_refusal(text, hint); !why.empty())
+        {
+            e = err("22P02", std::move(why));
+            e.hint = std::move(hint);
+            return false;
+        }
+        out.s = a.own(std::string(text));
         return true;
     }
     case types::name:
@@ -2942,8 +3069,8 @@ void encode_key(std::span<const type_ref> types, std::span<const datum> values, 
             keys::put_int(out, types[i].oid == types::oid ? static_cast<int64_t>(static_cast<uint32_t>(v.i32)) : v.i32, d);
             break;
         case phys::int64:
-            // pg_lsn is unsigned: its top bit flipped, it orders as a signed key.
-            keys::put_int(out, types[i].oid == types::pg_lsn ? static_cast<int64_t>(static_cast<uint64_t>(v.i64) ^ (uint64_t{1} << 63)) : v.i64, d);
+            // pg_lsn and oid8 are unsigned: the top bit flipped, they order as a signed key.
+            keys::put_int(out, types[i].oid == types::pg_lsn || types[i].oid == types::oid8 ? static_cast<int64_t>(static_cast<uint64_t>(v.i64) ^ (uint64_t{1} << 63)) : v.i64, d);
             break;
         case phys::float32: keys::put_float(out, v.f32, d); break;
         case phys::float64: keys::put_float(out, v.f64, d); break;
@@ -3155,7 +3282,7 @@ int compare(type_oid t, const datum& a, const datum& b)
         return ci_compare(t, a.s.view(), b.s.view());
     if (t == types::oid)
         return cmp3(static_cast<uint32_t>(a.i32), static_cast<uint32_t>(b.i32));
-    if (t == types::pg_lsn)
+    if (t == types::pg_lsn || t == types::oid8)
         return cmp3(static_cast<uint64_t>(a.i64), static_cast<uint64_t>(b.i64));
     const type_info* info = type_of(t);
     if (info && info->cat == category::array)

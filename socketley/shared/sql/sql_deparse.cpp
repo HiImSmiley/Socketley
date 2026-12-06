@@ -1,6 +1,7 @@
 // The tree of sql_parse written back as SQL: every compound expression in parentheses, every name a keyword could
 // take quoted, so that what it writes parses back to the same tree.
 #include <algorithm>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -385,6 +386,14 @@ public:
 
     std::string func(const func_call& f)
     {
+        // The parser's form of IS JSON, written back as the predicate.
+        if (f.name.parts.size() == 2 && f.name.parts[1] == "socketley_is_json" && f.args.size() == 2 &&
+            f.args[1]->kind == expr_kind::constant)
+        {
+            const int what = std::atoi(static_cast<const constant&>(*f.args[1]).value.c_str());
+            static constexpr const char* item[] = {"", " SCALAR", " ARRAY", " OBJECT"};
+            return "(" + e(*f.args[0]) + " IS JSON" + item[what & 3] + (what & 4 ? " WITH UNIQUE KEYS" : "") + ")";
+        }
         bool precision = false;
         if (value_function(f, precision))
         {
@@ -425,6 +434,9 @@ public:
             s += " WITHIN GROUP (ORDER BY " + sort(f.agg_order) + ")";
         if (f.filter)
             s += " FILTER (WHERE " + e(*f.filter) + ")";
+        // RESPECT NULLS is the default and Postgres' deparse leaves it out.
+        if (f.null_treatment == func_call::nulls::ignore)
+            s += " IGNORE NULLS";
         if (f.over)
             s += " OVER " + (f.over->ref.empty() || !window_empty(*f.over) ? window(*f.over) : ident(f.over->ref));
         return s;
@@ -1164,6 +1176,17 @@ public:
                     if (c.where)
                         q += " WHERE " + e(*c.where);
                 }
+                else if (c.do_select)
+                {
+                    q += " DO SELECT";
+                    if (c.lock)
+                        q += *c.lock == locking::strength::update          ? " FOR UPDATE"
+                             : *c.lock == locking::strength::no_key_update ? " FOR NO KEY UPDATE"
+                             : *c.lock == locking::strength::share         ? " FOR SHARE"
+                                                                           : " FOR KEY SHARE";
+                    if (c.where)
+                        q += " WHERE " + e(*c.where);
+                }
                 else
                     q += " DO NOTHING";
             }
@@ -1506,6 +1529,23 @@ public:
         case stmt_kind::vacuum:
         {
             const auto& s = static_cast<const vacuum_statement&>(st);
+            if (s.cmd != vacuum_statement::command::vacuum)
+            {
+                const bool cluster = s.cmd == vacuum_statement::command::cluster;
+                std::string q = cluster ? "CLUSTER" : "REPACK";
+                if (!s.options.empty())
+                    q += " " + generic(s.options);
+                for (const auto& [t, cols] : s.tables)
+                {
+                    q += " " + name(t);
+                    for (size_t k = 0; k < cols.size(); ++k)
+                        q += (k ? ", " : " (") + ident(cols[k]) + (k + 1 == cols.size() ? ")" : "");
+                }
+                if (s.index && (!cluster || !s.index->empty()))
+                    q += cluster ? " USING " + ident(*s.index)
+                                 : " USING INDEX" + (s.index->empty() ? std::string() : " " + ident(*s.index));
+                return q;
+            }
             std::string q = s.vacuum ? "VACUUM" : "ANALYZE";
             if (s.vacuum)
             {
@@ -1860,7 +1900,15 @@ public:
             return q + name(s.name) + " IS " + (s.null_text ? std::string("NULL") : literal(s.text));
         }
         case stmt_kind::checkpoint:
-            return "CHECKPOINT";
+        {
+            const auto& s = static_cast<const checkpoint_statement&>(st);
+            return s.options.empty() ? std::string("CHECKPOINT") : "CHECKPOINT " + generic(s.options);
+        }
+        case stmt_kind::wait:
+        {
+            const auto& s = static_cast<const wait_statement&>(st);
+            return "WAIT FOR LSN " + literal(s.lsn) + (s.options.empty() ? std::string() : " WITH " + generic(s.options));
+        }
         case stmt_kind::lock:
         {
             const auto& s = static_cast<const lock_statement&>(st);

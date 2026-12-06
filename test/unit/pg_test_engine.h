@@ -477,7 +477,7 @@ private:
         }
         else if (q.starts_with("select version()"))
         {
-            const pg::text_value v{false, "PostgreSQL 18.0 (socketley sql test engine)"};
+            const pg::text_value v{false, "PostgreSQL 19.0 (socketley sql test engine)"};
             sink.row(std::span<const pg::text_value>(&v, 1));
             sink.complete("SELECT 1");
         }

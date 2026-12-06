@@ -399,8 +399,7 @@ bool point_of_scan(const scan_node& s, const project_node* proj, point_read& r)
         r.stored.push_back(c);
     }
     const auto give = [&](size_t at, type_ref t) {
-        if (at >= r.stored.size() || t.oid != s.table_columns[r.stored[at]].oid || t.oid == types::regclass ||
-            t.oid == types::regtype || t.oid == types::regproc || t.oid == types::regprocedure)
+        if (at >= r.stored.size() || t.oid != s.table_columns[r.stored[at]].oid || reg_out_function(t.oid))
             return false;
         r.pick.push_back(static_cast<uint16_t>(at));
         r.types.push_back(t);

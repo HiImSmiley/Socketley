@@ -46,6 +46,7 @@ struct db_error
     std::string hint;     // the H field
     uint32_t position{0}; // the P field, 1-based in the statement's text, 0 for none
     std::string context;  // the W field
+    std::string internal_query;   // the q field: the statement of a function the position counts in
     bool warning{false};  // a notice sent as WARNING
     std::string column;   // the column a domain's check failed in, for MySQL's message; never on Postgres' wire
     uint64_t row{0};      // and the statement's row it failed at, 1-based

@@ -17,6 +17,8 @@ namespace socketley::sql::db
 {
 
 // A cursor as pg_cursors shows it; its creation in µs since 2000-01-01 UTC.
+class lock_manager;
+
 struct cursor_activity
 {
     std::string name, statement;
@@ -38,6 +40,7 @@ struct system_context
     std::string user, database;
     bool superuser{false};
     const std::map<std::string, std::string, std::less<>>* settings{nullptr};
+    const std::map<std::string, std::string, std::less<>>* boot_settings{nullptr};   // each setting's value at start
     std::vector<std::string> search_path;   // as set, the session's temporary schema left out unless named in it
     uint32_t pid{0};
     std::string temp_schema;                // pg_temp_N, empty while the session has made none
@@ -52,6 +55,9 @@ struct system_context
     std::function<int(uint32_t pid, bool terminate)> signal;
     // pg_cursors: the session's open cursors.
     std::function<std::vector<cursor_activity>()> cursors;
+    // pg_stat_lock's counts, none outside a database's engine; pg_stat_recovery's row on a mirror, its replayed position.
+    const lock_manager* locks{nullptr};
+    std::optional<uint64_t> replayed;
     // pg_replication_slots: the database's slots, each a row of the view's columns as text (db_logical.h).
     std::function<std::vector<std::vector<std::optional<std::string>>>()> slots;
     // A stored expression of `rel` as ruleutils prints it (index expressions, predicates, a domain's CHECK over its
@@ -93,6 +99,18 @@ std::string format_type(const catalog_view& cat, type_oid t, int32_t typmod, con
 oid role_oid(std::string_view name);
 // The OID of a role the catalog keeps, else role_oid(name).
 oid role_oid(const catalog_view& cat, std::string_view name);
+
+// What regrole and regdatabase name beside a database's catalog: the cluster's roles and databases, the accounts.
+struct reg_globals
+{
+    const catalog_view* global{nullptr};
+    const std::vector<account_role>* accounts{nullptr};
+    std::string database;   // the session's, the one database there is without `global`
+};
+// regrolein and regdatabasein: the OID of the role or database `name` is, none for one there is not.
+std::optional<oid> reg_in(type_oid t, const catalog_view& cat, const reg_globals& g, std::string_view name);
+// regroleout and regdatabaseout: the name of `id`, none for an OID that is no role or database.
+std::optional<std::string> reg_out(type_oid t, const catalog_view& cat, const reg_globals& g, oid id);
 
 // pg_get_constraintdef's text of `r`'s constraint `c`, every table it names qualified by its schema.
 std::string constraint_definition(const catalog_view& cat, const relation_desc& r, const constraint_desc& c);

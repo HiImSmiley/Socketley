@@ -5,6 +5,7 @@
 #include <cstring>
 #include <limits>
 
+#include "../../shared/sql/pg_hash.h"
 #include "db_funcs_registry.h"
 
 namespace socketley::sql::db::fn
@@ -214,6 +215,40 @@ ROW_FN(lsn_pick)
     const bool first = LARGER ? static_cast<uint64_t>(a[0].i64) >= static_cast<uint64_t>(a[1].i64)
                               : static_cast<uint64_t>(a[0].i64) <= static_cast<uint64_t>(a[1].i64);
     o.i64 = first ? a[0].i64 : a[1].i64;
+    return true;
+}
+
+// ── oid8 ────────────────────────────────────────────────────────────────────
+
+// int2, int4 and oid to oid8: an integer widened to int8, whose bits oid8 reads unsigned; an oid as it is.
+template <type_oid FROM>
+ROW_FN(to_oid8)
+{
+    UNUSED_ROW;
+    o.i64 = FROM == types::int2   ? a[0].i16
+            : FROM == types::int4 ? a[0].i32
+                                  : static_cast<int64_t>(static_cast<uint32_t>(a[0].i32));
+    return true;
+}
+
+ROW_FN(oid8_cmp)
+{
+    UNUSED_ROW;
+    const uint64_t x = static_cast<uint64_t>(a[0].i64), y = static_cast<uint64_t>(a[1].i64);
+    o.i32 = x < y ? -1 : x > y ? 1 : 0;
+    return true;
+}
+
+// hashoid8 is hashint8, whose low word is the extended hash's with seed 0.
+template <bool EXTENDED>
+ROW_FN(oid8_hash)
+{
+    UNUSED_ROW;
+    const uint64_t h = pg::hashint8extended(a[0].i64, EXTENDED ? static_cast<uint64_t>(a[1].i64) : 0);
+    if (EXTENDED)
+        o.i64 = static_cast<int64_t>(h);
+    else
+        o.i32 = static_cast<int32_t>(static_cast<uint32_t>(h));
     return true;
 }
 
@@ -749,6 +784,18 @@ void register_types(registry& g)
     add_op(g, "-", pg_lsn, types::numeric, pg_lsn, lsn_shift<'-', true>);
     add_fn(g, "pg_lsn_larger", {pg_lsn, pg_lsn}, pg_lsn, lsn_pick<true>);
     add_fn(g, "pg_lsn_smaller", {pg_lsn, pg_lsn}, pg_lsn, lsn_pick<false>);
+    // oid8: from any integer implicitly, from oid by assignment, to int8 by assignment, all bit for bit past widening.
+    add_cast(g, int8, oid8, cast_context::implicit, nullptr);
+    add_cast(g, int2, oid8, cast_context::implicit, to_oid8<int2>);
+    add_cast(g, int4, oid8, cast_context::implicit, to_oid8<int4>);
+    add_cast(g, oid, oid8, cast_context::assignment, to_oid8<oid>);
+    add_cast(g, oid8, int8, cast_context::assignment, nullptr);
+    add_fn(g, "oid8", {oid}, oid8, to_oid8<oid>);
+    add_fn(g, "oid8larger", {oid8, oid8}, oid8, lsn_pick<true>);
+    add_fn(g, "oid8smaller", {oid8, oid8}, oid8, lsn_pick<false>);
+    add_fn(g, "btoid8cmp", {oid8, oid8}, int4, oid8_cmp);
+    add_fn(g, "hashoid8", {oid8}, int4, oid8_hash<false>);
+    add_fn(g, "hashoid8extended", {oid8, int8}, int8, oid8_hash<true>);
 }
 
 }   // namespace socketley::sql::db::fn

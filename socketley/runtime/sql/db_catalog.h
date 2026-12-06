@@ -211,6 +211,7 @@ struct relation_desc
     // REPLICA IDENTITY: d its key, f the whole row, n nothing, i an index (relreplident); what a change's before holds.
     char replica_identity{'d'};
     oid replica_index{0};                   // REPLICA IDENTITY USING INDEX: that index (pg_index.indisreplident)
+    oid cluster_index{0};                   // CLUSTER ON, or the index REPACK last ordered by (pg_index.indisclustered)
     // ENABLE and FORCE ROW LEVEL SECURITY, and its policies by name.
     bool row_security{false}, force_row_security{false};
     std::vector<policy_desc> policies;
@@ -486,6 +487,7 @@ struct privilege_desc
     uint32_t rights{0};                     // Postgres' ACL bits: SELECT, INSERT, UPDATE, DELETE, TRUNCATE, ...
     uint32_t grant_options{0};              // the rights of them the grantee may grant on
     uint32_t order{0};                      // its place in the ACL as Postgres shows it, the owner's first
+    bool by_grantee_key{false};             // read from a row keyed by its grantee alone, as before grantors kept apart
 };
 
 // A role CREATE ROLE made (pg_authid), with the roles that are members of it (pg_auth_members).
@@ -648,7 +650,7 @@ public:
     static void put_comment(const comment_desc& d, std::vector<catalog_change>& out);
     // A privilege row; one with no rights stays, as what makes an object's empty ACL differ from its default one.
     static void put_privilege(const privilege_desc& d, std::vector<catalog_change>& out);
-    static void drop_privilege(oid object, const std::string& grantee, std::vector<catalog_change>& out);
+    static void drop_privilege(const privilege_desc& d, std::vector<catalog_change>& out);
     static void put_role(const role_desc& d, std::vector<catalog_change>& out);
     static void drop_role(const role_desc& d, std::vector<catalog_change>& out);
     static void put_database(const database_desc& d, std::vector<catalog_change>& out);

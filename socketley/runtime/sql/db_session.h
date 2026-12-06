@@ -56,6 +56,7 @@ public:
 
 struct pl_stmt;
 struct pl_block;
+struct pl_shown;
 struct trigger_event;
 
 // Whether an encoding's name is UTF8, as pg_char_to_encoding reads it (case and anything not alphanumeric ignored).
@@ -251,12 +252,16 @@ private:
     // The declared variables' initial values, in order.
     void pl_init(std::shared_ptr<pl_run> r, size_t i, std::function<void(db_error)> done);
     // Slot `at` set to the value of `expr` cast to its type, as an assignment casts.
-    void pl_assign(std::shared_ptr<pl_run> r, size_t at, const std::string& expr, std::function<void(db_error)> done);
+    // `lead` is an assignment's text before its value ("x := "), empty for a declaration's initial value.
+    void pl_assign(std::shared_ptr<pl_run> r, size_t at, const std::string& expr, std::string_view lead,
+                   std::function<void(db_error)> done);
     void pl_set(std::shared_ptr<pl_run> r, size_t at, std::optional<std::string> v, db_error& err);
     // One statement with the frame's values as its parameters: its tag, its rows and the first of them; `command`
     // refuses rows, as a statement without INTO does.
+    // `shown` names an expression whose error while planned Postgres reports as the expression's.
     void pl_query(std::shared_ptr<pl_run> r, const std::string& sql, bool command,
-                  std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done);
+                  std::function<void(db_error, std::string, uint64_t, std::vector<std::optional<std::string>>)> done,
+                  const pl_shown* shown = nullptr);
     // LANGUAGE lua's runs that may ask (DO, procedures, AFTER and statement triggers): the context its resumes read,
     // then the run on, each statement it asks for run in the session's transaction, until it ends with `done`.
     struct lua_run;
@@ -329,6 +334,10 @@ private:
                       const std::function<void(db_error, std::string)>& done);
     void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done, bool rebuilt = false);
     void run_lock(const ast::statement& s, std::function<void(db_error, std::string)> done);
+    void run_wait(const ast::wait_statement& s, std::function<void(db_error, std::string)> done);
+    void wait_status(const char* status, std::function<void(db_error, std::string)> done);
+    void wait_lsn(uint64_t lsn, std::string mode, uint64_t deadline_us, bool raise,
+                  std::function<void(db_error, std::string)> done);
     void run_copy(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_set_constraints(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void fill_index(std::shared_ptr<const relation_desc> table, oid index, std::function<void(db_error)> done);
@@ -339,6 +348,7 @@ private:
     void copy_tree(tree_id from, tree_id to, std::function<void(db_error)> done);
     // VACUUM FULL: each table rebuilt in a transaction of its own, then the page file cut to what is in use.
     void vacuum_full(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done);
+    void run_repack(const ast::vacuum_statement& s, std::function<void(db_error, std::string)> done);
     void validate(const ddl_effect::validation& v, std::function<void(db_error)> done);
     // A statement of ours over the transaction (a constraint's check): `found` when it gives a row.
     void run_internal(const std::string& sql, std::function<void(db_error, bool found)> done);
@@ -412,6 +422,7 @@ private:
 
     std::shared_ptr<txn> m_txn;
     bool m_explicit{false};              // inside BEGIN ... COMMIT
+    bool m_pl_command{false};            // a command a PL/pgSQL body runs, which is no top-level statement
     // EXPLAIN ANALYZE of CREATE TABLE AS or MATERIALIZED VIEW: the INSERT that fills it runs instrumented, kept here.
     bool m_explain_fill{false};
     std::shared_ptr<prepared> m_explain_fill_plan;

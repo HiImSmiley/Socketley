@@ -4253,7 +4253,8 @@ ERROR:  cannot compare dissimilar column types integer and text at record column
 ERROR:  function text(record) does not exist
 LINE 1: select row_to_json(row(1,2)::testtype1), text(row('Jim', 'Be...
                                                  ^
-HINT:  No function matches the given name and argument types. You might need to add explicit type casts.
+DETAIL:  No function of that name accepts the given argument types.
+HINT:  You might need to add explicit type casts.
  f1 
 ----
   3

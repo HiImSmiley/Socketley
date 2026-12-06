@@ -2746,6 +2746,8 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
     bool no_arbiter = false;
     if (s.conflict)
     {
+        if (s.conflict->do_select && s.returning.targets.empty())
+            return fail("42601", "ON CONFLICT DO SELECT requires a RETURNING clause", s.conflict->loc);
         conflict_clause cc;
         // Postgres' infer_arbiter_indexes: every valid unique index whose key is the target's columns and expressions
         // (in any order, a collation or opclass named matching that part), and whose predicate WHERE implies.
@@ -2861,15 +2863,21 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             // The planner's error in Postgres, so it comes after every error of the statement's analysis.
             no_arbiter = cc.arbiters.empty();
         }
-        else if (s.conflict->do_update && !m_cx.mysql)
-            return fail("42601", "ON CONFLICT DO UPDATE requires inference specification or constraint name",
+        else if ((s.conflict->do_update || s.conflict->do_select) && !m_cx.mysql)
+            return fail("42601", std::string("ON CONFLICT DO ") + (s.conflict->do_update ? "UPDATE" : "SELECT") +
+                                     " requires inference specification or constraint name",
                         s.conflict->loc, "For example, ON CONFLICT (column_name).");
         else
+        {
+            cc.untargeted = true;
             for (size_t i = 0; i < r->indexes.size(); ++i)
                 if (r->indexes[i].unique && r->indexes[i].valid)
                     cc.arbiters.push_back(r->indexes[i].primary ? -1 : static_cast<int>(i));
+        }
         cc.do_update = s.conflict->do_update;
-        if (cc.do_update)
+        cc.do_select = s.conflict->do_select;
+        cc.lock = s.conflict->lock;
+        if (cc.do_update || cc.do_select)
         {
             // EXCLUDED is the row that was proposed, a range entry of the target's columns.
             range_entry ex;
@@ -2881,13 +2889,15 @@ bool binder::insert(const ast::insert_statement& s, std::unique_ptr<query>& out,
             relation_columns(*r, ex);
             cc.excluded = static_cast<uint16_t>(q->rtable.size());
             q->rtable.push_back(std::move(ex));
-            q->rtable[0].required_rights |= acl_update;
+            // DO SELECT locks the row it returns only with FOR UPDATE/SHARE, which takes the right to update.
+            if (cc.do_update || cc.lock)
+                q->rtable[0].required_rights |= acl_update;
             scope us;
             us.q = q.get();
             us.ctes = sc.ctes;
             us.cte_up = sc.cte_up;
             us.names = {{0, true, true}, {cc.excluded, true, false}};
-            if (!set_list(s.conflict->set, *r, q->rtable[0].alias, us, cc.set))
+            if (cc.do_update && !set_list(s.conflict->set, *r, q->rtable[0].alias, us, cc.set))
                 return false;
             if (s.conflict->where && (!expr(*s.conflict->where, us, place::conflict, cc.where) ||
                                       !boolean(cc.where, "WHERE", s.conflict->where->loc)))
@@ -3478,6 +3488,11 @@ bool binder::target_security(query& q)
         if (!checks('w', false, W::conflict_existing) || (reads && !checks('r', false, W::conflict_existing)) ||
             !checks('w', true, W::conflict_new) || (reads && !checks('r', false, W::conflict_new)))
             return false;
+    // DO SELECT: the existing row must pass the SELECT policies, and with a lock the UPDATE ones too.
+    if (q.cmd == C::insert && q.on_conflict && q.on_conflict->do_select)
+        if ((q.on_conflict->lock && !checks('w', false, W::conflict_existing)) ||
+            !checks('r', false, W::conflict_existing))
+            return false;
     return true;
 }
 
@@ -3784,8 +3799,9 @@ bool bind_expression(std::string_view sql, std::shared_ptr<const relation_desc> 
     }
     if (bind_expression(*sel.targets[0].value, std::move(rel), cx, want, out, err, kind))
         return true;
-    // A place in the catalog's text, not in what the client wrote.
-    err.position = 0;
+    // A place in the catalog's text, not in what the client wrote; a PL/pgSQL body's counts in "SELECT <sql>".
+    if (kind != expression_kind::plpgsql)
+        err.position = 0;
     return false;
 }
 
@@ -3793,6 +3809,7 @@ bool bind_expression(const ast::expr& e, std::shared_ptr<const relation_desc> re
                      std::optional<type_ref> want, bound::expr_ptr& out, bind_error& err, expression_kind kind)
 {
     detail::binder b(cx, err);
+    b.stored = kind != expression_kind::copy_where && kind != expression_kind::plpgsql;
     query q;
     detail::scope sc;
     sc.q = &q;

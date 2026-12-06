@@ -116,7 +116,7 @@ ok "$(err "WITH x(n, b) AS (SELECT 1) SELECT * FROM x")" \
 ok "$(q "WITH aa AS (SELECT 1 a, 'b' b) INSERT INTO z VALUES (1, 'x') ON CONFLICT (k) DO UPDATE SET v = (SELECT b FROM aa) RETURNING v")" \
    "b" "ON CONFLICT DO UPDATE's subquery reads the statement's WITH"
 ok "$(err "SELECT n+1 FROM (SELECT '7'::text) t(n) WHERE n < 10")" \
-   "ERROR:  operator does not exist: text + integer HINT:  No operator matches the given name and argument types. You might need to add explicit type casts." \
+   "ERROR:  operator does not exist: text + integer DETAIL:  No operator of that name accepts the given argument types. HINT:  You might need to add explicit type casts." \
    "the target list is bound before WHERE"
 ok "$(sql_psql "$P" postgres postgres postgres "EXPLAIN (COSTS OFF) WITH RECURSIVE t(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM t) SELECT * FROM t LIMIT 10" | sed -n '1,3p;$p' | tr '\n' '/')" \
    "Limit/  CTE t/    ->  Recursive Union/  ->  CTE Scan on t/" "EXPLAIN shows the CTE as an initplan under the root"

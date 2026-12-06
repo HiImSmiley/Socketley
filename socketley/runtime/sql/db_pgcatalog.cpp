@@ -6,12 +6,16 @@
 #include <algorithm>
 #include <cctype>
 #include <charconv>
+#include <cmath>
 #include <cstdlib>
 #include <set>
+#include <span>
 
 #include "db_datetime.h"
+#include "db_locks.h"
 #include "db_trigger.h"
 #include "db_types.h"
+#include "../../shared/sql/pg_format.h"
 #include "../../shared/sql/sql_parse.h"
 
 namespace socketley::sql::db
@@ -47,6 +51,9 @@ int16_t type_len(type_oid o)
 
 char type_align(type_oid o)
 {
+    // An array is aligned as its elements, at least to an int (_int8 'd', _int2 'i').
+    if (const type_info* i = info(o); i && i->cat == category::array && i->element)
+        return type_align(i->element) == 'd' ? 'd' : 'i';
     const int16_t l = type_len(o);
     return l == 1 ? 'c' : l == 2 ? 's' : l == 8 ? 'd' : 'i';
 }
@@ -82,6 +89,7 @@ std::string sql_type_name(type_ref ty)
     case types::float8: return "double precision";
     case types::numeric: return "numeric";
     case types::bool_: return "boolean";
+    case types::char_: return "\"char\"";
     case types::text: return "text";
     case types::varchar: return "character varying";
     case types::bpchar: return "character";
@@ -206,6 +214,53 @@ std::string text_array(const std::vector<std::string>& v)
         s += '"';
     }
     return s + "}";
+}
+
+struct setting_meta
+{
+    std::string_view key, name, unit, category, short_desc, context, vartype, min_val, max_val, enumvals, boot_val;
+    bool boot_null() const { return boot_val == "\x01"; }
+};
+
+constexpr setting_meta settings_meta[] = {
+#include "db_settings_meta.inc"
+};
+
+const setting_meta* setting_meta_of(std::string_view key)
+{
+    const auto it = std::lower_bound(std::begin(settings_meta), std::end(settings_meta), key,
+                                     [](const setting_meta& m, std::string_view k) { return m.key < k; });
+    return it != std::end(settings_meta) && it->key == key ? it : nullptr;
+}
+
+// A setting's value in its pg_settings unit ("7d" in s is 604800, "4MB" in kB is 4096); the text itself without one.
+std::string in_setting_unit(std::string_view v, std::string_view unit)
+{
+    if (unit.empty())
+        return std::string(v);
+    std::string s(v);
+    char* end = nullptr;
+    const double n = std::strtod(s.c_str(), &end);
+    if (end == s.c_str())
+        return s;
+    std::string suffix(end);
+    std::erase(suffix, ' ');
+    const bool time = unit == "ms" || unit == "s";
+    static constexpr std::pair<std::string_view, double> times[] = {{"us", 0.001}, {"ms", 1}, {"s", 1000}, {"min", 60000},
+                                                                      {"h", 3600000}, {"d", 86400000}};
+    static constexpr std::pair<std::string_view, double> sizes[] = {{"B", 1}, {"kB", 1024}, {"MB", 1048576},
+                                                                      {"GB", 1073741824.0}, {"TB", 1099511627776.0}};
+    const auto factor = [&](std::string_view u) {
+        using units = std::span<const std::pair<std::string_view, double>>;
+        for (const auto& [name, f] : time ? units(times) : units(sizes))
+            if (name == u)
+                return f;
+        return 0.0;
+    };
+    const double from = suffix.empty() ? factor(unit) : factor(suffix), to = factor(unit);
+    if (from == 0 || to == 0)
+        return s;
+    return std::to_string(std::llround(n * from / to));
 }
 
 // A role as pg_roles shows it: the bootstrap superuser, --users' accounts, the catalog's roles, and any other name
@@ -400,6 +455,7 @@ std::string format_type(type_oid ty, int32_t tm)
     case types::float4: return "real";
     case types::float8: return "double precision";
     case types::bool_: return "boolean";
+    case types::char_: return tm < 0 ? "\"char\"" : "\"char\"(" + std::to_string(tm) + ")";
     case types::varchar: return with("character varying", true);
     case types::bpchar: return tm < 0 ? "bpchar" : with("character", true);
     case types::numeric:
@@ -955,6 +1011,7 @@ constexpr opclass_row btree_opclasses[] = {
     {10038, "time_ops", 1996, 1083, true},        {10041, "timetz_ops", 2000, 1266, true},
     {10044, "varchar_ops", 1994, 25, false},      {10065, "uuid_ops", 2968, 2950, true},
     {10069, "enum_ops", 3522, 3500, true},        {10088, "jsonb_ops", 4033, 3802, true},
+    {10055, "oid8_ops", 6460, 6437, true},
 };
 
 // An index part's operator class: the one it names, else its type's default as Postgres picks it.
@@ -1129,7 +1186,7 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     else if (name == "session_user")
         out = cx.session_user.empty() ? cx.user : cx.session_user;
     else if (name == "version")
-        out = "PostgreSQL 18.0 (socketley sql) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit";
+        out = "PostgreSQL 19.0 (socketley sql) on x86_64-pc-linux-gnu, compiled by gcc, 64-bit";
     else if (name == "pg_backend_pid")
         out = std::to_string(cx.pid);
     else if (name == "pg_cancel_backend" || name == "pg_terminate_backend")
@@ -1303,6 +1360,26 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     {
         if (const std::optional<oid> id = reg_lookup(cat, cx, name, arg(0)))
             out = std::to_string(*id);
+    }
+    else if (name == "to_regdatabase" || name == "regroleout" || name == "regdatabaseout")
+    {
+        reg_globals g;
+        g.global = cx.global.get();
+        g.accounts = cx.accounts.get();
+        g.database = cx.database;
+        const type_oid t = name == "regroleout" ? types::regrole : types::regdatabase;
+        if (name == "to_regdatabase")
+        {
+            const std::vector<std::string> parts = name_parts(arg(0));
+            if (const std::optional<oid> id = parts.size() == 1 ? reg_in(t, cat, g, parts[0]) : std::nullopt)
+                out = std::to_string(*id);
+        }
+        else
+        {
+            const oid id = static_cast<oid>(std::strtoull(arg(0).c_str(), nullptr, 10));
+            const std::optional<std::string> n = id ? reg_out(t, cat, g, id) : std::optional<std::string>("-");
+            out = n ? *n : arg(0);
+        }
     }
     else if (name == "acldefault")
     {
@@ -1504,6 +1581,61 @@ static oid referenced_index(const catalog_view& cat, const constraint_desc& c)
     return best;
 }
 
+namespace
+{
+
+// The roles and databases regrole and regdatabase reach, each with its OID, until `each` says stop.
+template <class F>
+void each_global(type_oid t, const catalog_view& cat, const reg_globals& g, F each)
+{
+    if (t == types::regdatabase)
+    {
+        if (!g.global)
+        {
+            each(oid{16384}, std::string_view(g.database));
+            return;
+        }
+        for (const database_desc& d : g.global->databases())
+            if (!each(d.id, std::string_view(d.name)))
+                return;
+        return;
+    }
+    if (!each(oid{10}, bootstrap_role) || !each(pg_database_owner_oid, std::string_view("pg_database_owner")))
+        return;
+    const catalog_view& rc = role_catalog(cat, g.global);
+    for (const role_desc& r : rc.roles())
+        if (!each(r.id, std::string_view(r.name)))
+            return;
+    if (g.accounts)
+        for (const account_role& a : *g.accounts)
+            if (!each(role_oid(rc, a.name), std::string_view(a.name)))
+                return;
+}
+
+}   // namespace
+
+std::optional<oid> reg_in(type_oid t, const catalog_view& cat, const reg_globals& g, std::string_view name)
+{
+    std::optional<oid> out;
+    each_global(t, cat, g, [&](oid id, std::string_view n) {
+        if (n == name)
+            out = id;
+        return !out;
+    });
+    return out;
+}
+
+std::optional<std::string> reg_out(type_oid t, const catalog_view& cat, const reg_globals& g, oid id)
+{
+    std::optional<std::string> out;
+    each_global(t, cat, g, [&](oid i, std::string_view n) {
+        if (i == id)
+            out = quote_identifier(n);
+        return !out;
+    });
+    return out;
+}
+
 oid role_oid(const catalog_view& cat, std::string_view name)
 {
     if (const role_desc* r = cat.role(name))
@@ -1693,14 +1825,48 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             for (system_row& r : cx.slots())
                 out.push_back(std::move(r));
     }
+    else if (name == "pg_stat_lock")
+    {
+        // Postgres' lock types in its order: a table's lock is a relation's, a row's wait one for its transaction.
+        static constexpr std::pair<const char*, int> kinds[] = {
+            {"relation", int(lock_kind::table)}, {"extend", -1}, {"frozenid", -1}, {"page", -1}, {"tuple", -1},
+            {"transactionid", int(lock_kind::row)}, {"virtualxid", -1}, {"spectoken", -1}, {"object", -1},
+            {"userlock", -1}, {"advisory", int(lock_kind::advisory)}, {"applytransaction", -1}};
+        datum since{};
+        since.i64 = cx.locks ? cx.locks->since() : 0;
+        std::string reset;
+        to_text({types::timestamptz, -1}, since, reset, nullptr);
+        for (const auto& [kind, k] : kinds)
+        {
+            lock_manager::long_waits w;
+            if (cx.locks && k >= 0)
+                w = cx.locks->long_waits_of(static_cast<lock_kind>(k));
+            datum ms{};
+            ms.f64 = double(w.wait_us) / 1000;
+            std::string time;
+            to_text({types::float8, -1}, ms, time, nullptr);
+            out.push_back({t(kind), n(static_cast<int64_t>(w.waits)), t(std::move(time)), t("0"), cx.locks ? t(reset) : null});
+        }
+    }
+    else if (name == "pg_stat_recovery")
+    {
+        // A mirror replays the owner's log as a standby replays WAL, never paused and never promoted.
+        if (cx.replayed)
+        {
+            const std::string at = pg::pg_lsn_text(*cx.replayed);
+            out.push_back({b(false), t(at), t(at), t("1"), t(at), t("1"), null, null, t("not paused")});
+        }
+    }
     else if (name == "pg_available_extensions")
     {
         for (const builtin_extension& x : builtin_extensions)
         {
             const extension_desc* in = cat.extension(x.name);
             const bool installed = x.name == "plpgsql" || in;
+            // Built into the binary, as Postgres names the extensions of its own directory.
             out.push_back({t(std::string(x.name)), t(std::string(x.version)),
-                           installed ? t(in ? in->version : std::string(x.version)) : null, t(std::string(x.comment))});
+                           installed ? t(in ? in->version : std::string(x.version)) : null, t("$system"),
+                           t(std::string(x.comment))});
         }
     }
     else if (name == "pg_extension")
@@ -1828,7 +1994,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const auto io = type_io_procs(o, false);
             out.push_back({n(o), t(std::string(i->name)), n(ns), n(10), n(i->length),
                            b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"),
-                           ch(pseudo ? 'P' : static_cast<char>(i->cat)),
+                           ch(pseudo ? 'P' : o == types::char_ ? 'Z' : static_cast<char>(i->cat)),
                            b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(io[0]), n(io[1]),
                            n(io[2]), n(io[3]), n(0), n(0), n(0), ch(type_align(o)), t(type_storage(o)), b(false), n(0),
                            n(-1), n(0), n(texty(o) ? 100 : 0), null, null, null});
@@ -1924,7 +2090,8 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                         exprs += (exprs.empty() ? "" : ", ") + e;
                 out.push_back({n(x.id), n(r->id), n(static_cast<int64_t>(key.size())),
                                n(static_cast<int64_t>(x.columns.size())), b(x.unique), b(x.nulls_not_distinct),
-                               b(x.primary), b(false), b(!deferrable), b(false), b(x.valid), b(false), b(true), b(true),
+                               b(x.primary), b(false), b(!deferrable), b(r->cluster_index == x.id), b(x.valid), b(false),
+                               b(true), b(true),
                                b(r->replica_identity == 'i' && r->replica_index == x.id), array(key), array(coll), array(cls), array(opt),
                                exprs.empty() ? null : t(exprs), x.where_sql ? t(*x.where_sql) : null});
             }
@@ -2227,10 +2394,54 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     }
     else if (name == "pg_settings")
     {
+        // Every setting in name order: the session's value where it holds one, Postgres' boot value elsewhere. A
+        // name with a dot is a placeholder, and is_superuser one SHOW ALL leaves out, so Postgres lists neither.
+        std::vector<std::string_view> keys;
+        for (const setting_meta& m : settings_meta)
+            keys.push_back(m.key);
         if (cx.settings)
             for (const auto& [k, v] : *cx.settings)
-                out.push_back({t(k), t(v), null, t("Client Connection Defaults"), t(""), null, t("user"), t("string"),
-                               t("default"), null, null, null, t(v), t(v), null, null, b(false)});
+                if (!setting_meta_of(k) && k.find('.') == std::string::npos && k != "is_superuser")
+                    keys.push_back(k);
+        std::sort(keys.begin(), keys.end());
+        for (const std::string_view k : keys)
+        {
+            const setting_meta* m = setting_meta_of(k);
+            const std::string* held = nullptr;
+            if (cx.settings)
+                if (const auto it = cx.settings->find(k); it != cx.settings->end())
+                    held = &it->second;
+            const std::string v = held ? *held : m && !m->boot_null() ? std::string(m->boot_val) : std::string();
+            std::optional<std::string> boot_v;
+            if (cx.boot_settings)
+                if (const auto it = cx.boot_settings->find(k); it != cx.boot_settings->end())
+                    boot_v = it->second;
+            if (!boot_v && m && !m->boot_null())
+                boot_v = std::string(m->boot_val);
+            if (!boot_v && held)
+                boot_v = v;
+            if (!m)
+            {
+                out.push_back({t(std::string(k)), t(v), null, t("Customized Options"), t(""), null, t("user"),
+                               t("string"), t("default"), null, null, null, boot_v ? t(*boot_v) : null, t(v), null,
+                               null, b(false)});
+                continue;
+            }
+            const auto opt = [&](std::string_view x) { return x.empty() ? null : t(std::string(x)); };
+            std::vector<std::string> enums;
+            for (size_t at = 0; !m->enumvals.empty() && at <= m->enumvals.size();)
+            {
+                const size_t comma = std::min(m->enumvals.find(',', at), m->enumvals.size());
+                enums.emplace_back(m->enumvals.substr(at, comma - at));
+                at = comma + 1;
+            }
+            out.push_back({t(std::string(m->name)), t(in_setting_unit(v, m->unit)), opt(m->unit),
+                           t(std::string(m->category)), t(std::string(m->short_desc)), null,
+                           t(std::string(m->context)), t(std::string(m->vartype)), t("default"), opt(m->min_val),
+                           opt(m->max_val), enums.empty() ? null : t(text_array(enums)),
+                           boot_v ? t(in_setting_unit(*boot_v, m->unit)) : null, t(in_setting_unit(v, m->unit)),
+                           null, null, b(false)});
+        }
     }
     else if (name == "pg_tables")
     {
@@ -2412,6 +2623,38 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                t(writable ? "YES" : "NO"), t(writable ? "YES" : "NO"), t("NO"), t("NO"), t("NO")});
             }
     }
+    else if (name == "table_privileges")
+    {
+        // Each right of a table's or a view's ACL (its default while it has none) shown to whom granted it or holds
+        // it, through membership, and PUBLIC's to all, as Postgres' view filters them.
+        static constexpr std::pair<uint32_t, std::string_view> kinds[] = {
+            {acl::insert, "INSERT"},   {acl::select, "SELECT"},         {acl::update, "UPDATE"},
+            {acl::delete_, "DELETE"},  {acl::truncate, "TRUNCATE"},     {acl::references, "REFERENCES"},
+            {acl::trigger, "TRIGGER"}};
+        const catalog_view& rc = role_catalog(cat, cx.global.get());
+        const principal p = cx.who.roles.empty() ? principal_of(rc, cx.user, cx.superuser, cx.accounts.get()) : cx.who;
+        const auto uses = [&](std::string_view role) {
+            return p.superuser || member_of(rc, p.user, role, true, p.user == cx.user ? cx.groups.get() : nullptr);
+        };
+        for (const auto& r : cat.relations())
+        {
+            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::view)
+                continue;
+            for (const privilege_desc& item : acl_of(cat, r->id, acl::object::table, r->owner))
+            {
+                if (!item.grantee.empty() && !uses(item.grantee) && !uses(item.grantor))
+                    continue;
+                // The owner's members may grant what it holds, as pg_has_role(grantee, owner, 'USAGE') says.
+                const bool owns = !item.grantee.empty() && member_of(rc, item.grantee, r->owner, true);
+                for (const auto& [bit, kind] : kinds)
+                    if (item.rights & bit)
+                        out.push_back({t(item.grantor), t(item.grantee.empty() ? "PUBLIC" : item.grantee), t(db),
+                                       t(schema_name(cat, r->schema)), t(r->name), t(std::string(kind)),
+                                       t(owns || (item.grant_options & bit) ? "YES" : "NO"),
+                                       t(bit == acl::select ? "YES" : "NO")});
+            }
+        }
+    }
     else if (name == "sequences")
     {
         for (const auto& r : cat.relations())
@@ -2423,6 +2666,42 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                                t(std::to_string(s.start)), t(std::to_string(s.min)), t(std::to_string(s.max)),
                                t(std::to_string(s.increment)), t(s.cycle ? "YES" : "NO")});
             }
+    }
+    else if (name == "pg_operator")
+    {
+        // The built-in operators as Postgres 19 lists them, each of its OID and function where it has the operator.
+        std::set<uint32_t> seen;
+        for (const operator_info& op : operators())
+        {
+            const pg_operator_row* pg = pg_operator_of(op.name, op.left, op.right);
+            if (!seen.insert(pg ? pg->oid : op.func).second)
+                continue;
+            if (pg)
+                out.push_back({n(pg->oid), t(std::string(op.name)), n(pg_catalog_namespace), n(10), ch(pg->kind),
+                               b(pg->merges), b(pg->hashes), n(op.left), n(op.right), n(op.result), n(pg->commutator),
+                               n(pg->negator), n(pg->code), n(pg->restrict_), n(pg->join)});
+            else
+                out.push_back({n(op.func), t(std::string(op.name)), n(pg_catalog_namespace), n(10),
+                               ch(op.left ? 'b' : 'l'), b(false), b(false), n(op.left), n(op.right), n(op.result), n(0),
+                               n(0), n(op.func), n(0), n(0)});
+        }
+    }
+    else if (name == "pg_cast")
+    {
+        // The casts pg_cast holds (not the I/O conversions Postgres makes without a row), with Postgres 19's OIDs.
+        for (const cast_info& c : casts())
+        {
+            const pg_cast_row* pg = pg_cast_of(c.from, c.to);
+            const char context = c.context == cast_context::implicit     ? 'i'
+                                 : c.context == cast_context::assignment ? 'a'
+                                                                         : 'e';
+            const char method = c.how == cast_info::method::function ? 'f'
+                                : c.how == cast_info::method::binary ? 'b'
+                                                                      : 'i';
+            // Postgres' method where it has the cast: how this one runs it (a widening done in place) is not shown.
+            out.push_back({n(pg ? pg->oid : 0), n(c.from), n(c.to), n(pg ? pg->func : 0), ch(context),
+                           ch(pg ? pg->method : method)});
+        }
     }
     else if (name == "pg_proc")
     {

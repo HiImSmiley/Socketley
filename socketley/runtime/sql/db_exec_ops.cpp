@@ -1,6 +1,7 @@
 // db_exec's reading operators (plan sqldb_P61 8.7.3): scans by key range, the relational operators over batches, and
 // the set-returning functions, each a coroutine yielding batches of up to 256 rows.
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -5138,16 +5139,23 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
     std::vector<std::optional<std::string>> fields;
     std::vector<bool> quoted;
     uint64_t skipped = 0;   // rows ON_ERROR IGNORE left out
+    uint64_t nulled = 0;    // rows ON_ERROR SET_NULL put a NULL in
     // A field given as DEFAULT's marker takes its column's default, made per row.
-    evaluator dev;
+    evaluator dev, cev;
+    batch value;   // one value a domain's CHECK reads
+    value.reset(1);
     batch none;
     none.reset(0);
     none.rows = 1;
     if (n.options.header_match)
         rd.expect_header(n.names);
+    e.copy.relation = n.relation;
     for (;;)
     {
         shape(out, n.out);
+        e.copy.lines.clear();
+        e.copy.text.clear();
+        e.copy.row = UINT16_MAX;
         for (;;)
         {
             // What came in so far goes to the reader; it gives the rows that are whole.
@@ -5181,6 +5189,9 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 {
                     co_yield &out;
                     shape(out, n.out);
+                    e.copy.lines.clear();
+                    e.copy.text.clear();
+                    e.copy.row = UINT16_MAX;
                 }
                 // Until the session hands over more (or the end).
                 co_await wait_awaiter{e, [slot = e.copy.slot](std::function<void()> cb) {
@@ -5207,7 +5218,7 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
             }
             // Column by column, as Postgres reads them: a field missing, a value that does not read, in that order.
             const uint16_t o = out.rows;
-            bool skip = false;
+            bool skip = false, row_nulled = false;
             for (size_t c = 0; c < n.out.size() && !skip; ++c)
             {
                 if (c >= fields.size())
@@ -5248,8 +5259,57 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 datum d{};
                 if (null_refused)
                     err = db_error{"23502", "domain " + n.domain_not_null[c] + " does not allow null values"};
-                if (null_refused || !from_text(n.out[c], *f, out.values, d, err, e.cx.tz))
+                bool read = !null_refused && from_text(n.out[c], *f, out.values, d, err, e.cx.tz);
+                // The domain's CHECKs, which its input function runs, softly under ON_ERROR.
+                for (const copy_source_node::domain_check& k : n.domain_checks)
                 {
+                    if (!read || k.column != c)
+                        continue;
+                    value.cols[0].type = n.out[c];
+                    value.cols[0].values[0] = d;
+                    value.cols[0].set_null(0, false);
+                    value.rows = 1;
+                    SQL_TRY_EVAL(run_program(k.expr, &value, 1, outer, e, cev));
+                    const column& v = cev.regs[k.expr.result];
+                    if (!v.null(0) && !v.values[0].b)
+                    {
+                        err = db_error{"23514", "value for domain " + k.domain + " violates check constraint \"" +
+                                                    k.name + "\""};
+                        read = false;
+                    }
+                }
+                if (!read)
+                {
+                    if (n.options.on_error_set_null)
+                    {
+                        // ON_ERROR SET_NULL: the value is NULL, unless the column's domain refuses one.
+                        if (c < n.domain_not_null.size() && !n.domain_not_null[c].empty())
+                        {
+                            const std::string& dom = n.domain_not_null[c];
+                            db_error x = where("domain " + dom + " does not allow null values", &n.names[c],
+                                               f ? std::string_view(*f) : "");
+                            if (!f)
+                                x.context = "COPY " + n.relation + ", line " + std::to_string(rd.line()) +
+                                            ", column " + n.names[c] + ": null input";
+                            x.sqlstate = "23502";
+                            x.detail = "ON_ERROR SET_NULL cannot be applied because column \"" + n.names[c] +
+                                       "\" (domain " + dom + ") does not accept null values.";
+                            e.fail(std::move(x));
+                            SQL_FAIL();
+                        }
+                        if (!std::exchange(row_nulled, true))
+                            ++nulled;
+                        if (f && n.options.verbosity == copy_options::log_verbosity::verbose)
+                        {
+                            db_error note{"00000", "setting to null due to data type incompatibility at line " +
+                                                       std::to_string(rd.line()) + " for column \"" + n.names[c] +
+                                                       "\": \"" + copy_printout(*f) + "\""};
+                            note.context = "COPY " + n.relation;
+                            e.cx.host->notice(note);
+                        }
+                        out.cols[c].set_null(o, true);
+                        continue;
+                    }
                     if (n.options.on_error_ignore)
                     {
                         // ON_ERROR IGNORE: the row is skipped, and told of one by one with LOG_VERBOSITY VERBOSE.
@@ -5292,6 +5352,8 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
             if (skip)
                 continue;
             ++out.rows;
+            e.copy.lines.push_back({rd.line(), {static_cast<uint32_t>(e.copy.text.size()), static_cast<uint32_t>(rd.raw().size())}});
+            e.copy.text += rd.raw();
             if (n.where)
             {
                 // COPY FROM ... WHERE: a row it does not take leaves.
@@ -5307,20 +5369,33 @@ stream copy_source_op(const copy_source_node& n, env& e, const row_ref* outer)
                 SQL_TRY_EVAL(run_program(*n.where, &one, 1, outer, e, wev));
                 const column& w = wev.regs[n.where->result];
                 if (w.null(0) || !w.values[0].b)
+                {
                     --out.rows;
+                    e.copy.text.resize(e.copy.lines.back().second.first);
+                    e.copy.lines.pop_back();
+                }
             }
             if (out.rows == batch_rows)
             {
                 co_yield &out;
                 shape(out, n.out);
+                e.copy.lines.clear();
+                e.copy.text.clear();
+                e.copy.row = UINT16_MAX;
                 co_await checkpoint_awaiter{e};
             }
         }
+        if (out.rows)
+            co_yield &out;
+        e.copy.lines.clear();
+        e.copy.row = UINT16_MAX;
+        // Told once every row is in, as an error of a later row ends the COPY without them.
         if (skipped && n.options.verbosity != copy_options::log_verbosity::silent)
             e.cx.host->notice(db_error{"00000", std::to_string(skipped) + (skipped == 1 ? " row was" : " rows were") +
                                                     " skipped due to data type incompatibility"});
-        if (out.rows)
-            co_yield &out;
+        if (nulled && n.options.verbosity != copy_options::log_verbosity::silent)
+            e.cx.host->notice(db_error{"00000", "in " + std::to_string(nulled) + (nulled == 1 ? " row" : " rows") +
+                                                    ", columns were set to null due to data type incompatibility"});
         co_yield nullptr;
     }
 }
@@ -5561,6 +5636,14 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
                     std::vector<type_oid> at;
                     for (const program& p : call.args)
                         at.push_back(p.type.oid);
+                    const bool value_fn = fname == "lag" || fname == "lead" || fname == "first_value" ||
+                                          fname == "last_value" || fname == "nth_value";
+                    if (call.nulls && len && !call.func->agg && !value_fn)
+                    {
+                        e.fail("0A000", "function " + std::string(fname) + " does not allow RESPECT/IGNORE NULLS");
+                        SQL_FAIL();
+                    }
+                    const bool ignore_nulls = call.nulls == 1;
                     for (size_t i = 0; i < len; ++i)
                     {
                         const size_t row = idx[ps + i];
@@ -5570,6 +5653,13 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
                         const auto arg_at = [&](size_t r, size_t k, datum& d) {
                             d = args[c].k[idx[ps + r]][k];
                             return !args[c].kn[idx[ps + r]][k];
+                        };
+                        const auto null_at = [&](size_t r) { return args[c].kn[idx[ps + r]][0] != 0; };
+                        // EXCLUDE: the current row, its group, or its peers but itself.
+                        const auto excluded = [&](size_t r, size_t cur) {
+                            return (ws.excl == window_spec::exclude::current_row && r == cur) ||
+                                   (ws.excl == window_spec::exclude::group && peer_start[r] == peer_start[cur]) ||
+                                   (ws.excl == window_spec::exclude::ties && peer_start[r] == peer_start[cur] && r != cur);
                         };
                         if (call.func->agg)
                         {
@@ -5584,12 +5674,7 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
                             {
                                 if (!passes[c][idx[ps + r]])
                                     continue;
-                                // EXCLUDE: the current row, its group, or its peers but itself.
-                                if (ws.excl == window_spec::exclude::current_row && r == i)
-                                    continue;
-                                if (ws.excl == window_spec::exclude::group && peer_start[r] == peer_start[i])
-                                    continue;
-                                if (ws.excl == window_spec::exclude::ties && peer_start[r] == peer_start[i] && r != i)
+                                if (excluded(r, i))
                                     continue;
                                 std::vector<datum> av(call.args.size());
                                 const std::unique_ptr<bool[]> an(new bool[call.args.size() + 1]);
@@ -5663,7 +5748,23 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
                                 }
                                 off = d.i32;
                             }
-                            const int64_t at_row = static_cast<int64_t>(i) + (fname == "lag" ? -off : off);
+                            const int64_t rel = fname == "lag" ? -off : off;
+                            int64_t at_row = static_cast<int64_t>(i) + rel;
+                            // IGNORE NULLS: the |rel|-th row with a value, counted from the current row out.
+                            if (ignore_nulls && rel != 0)
+                            {
+                                const int64_t step = rel > 0 ? 1 : -1;
+                                int64_t want = rel > 0 ? rel : -rel;
+                                at_row = static_cast<int64_t>(i);
+                                while (want > 0)
+                                {
+                                    at_row += step;
+                                    if (at_row < 0 || at_row >= static_cast<int64_t>(len))
+                                        break;
+                                    if (!null_at(static_cast<size_t>(at_row)))
+                                        --want;
+                                }
+                            }
                             if (at_row >= 0 && at_row < static_cast<int64_t>(len))
                                 null = !arg_at(static_cast<size_t>(at_row), 0, v);
                             else if (call.args.size() > 2)
@@ -5684,6 +5785,25 @@ stream window_op(const window_node& n, env& e, const row_ref* outer)
                                     SQL_FAIL();
                                 }
                                 pick = static_cast<int64_t>(fb) + d.i32 - 1;
+                            }
+                            // The first, last or n-th row of the frame, past the rows EXCLUDE takes out and, with IGNORE
+                            // NULLS, those without a value.
+                            if ((ignore_nulls || ws.excl != window_spec::exclude::none) && fe > fb)
+                            {
+                                int64_t want = fname == "nth_value" ? pick - static_cast<int64_t>(fb) : 0;
+                                const bool back = fname == "last_value";
+                                pick = -1;
+                                for (size_t k = 0; k < fe - fb; ++k)
+                                {
+                                    const size_t r = back ? fe - 1 - k : fb + k;
+                                    if (excluded(r, i) || (ignore_nulls && null_at(r)))
+                                        continue;
+                                    if (want-- == 0)
+                                    {
+                                        pick = static_cast<int64_t>(r);
+                                        break;
+                                    }
+                                }
                             }
                             if (fe > fb && pick >= static_cast<int64_t>(fb) && pick < static_cast<int64_t>(fe))
                                 null = !arg_at(static_cast<size_t>(pick), 0, v);
@@ -6092,12 +6212,80 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         else if (f == "pg_available_extensions")
             for (const builtin_extension& x : builtin_extensions)
             {
-                datum nm{}, v{}, c{};
+                datum nm{}, v{}, l{}, c{};
                 nm.s = out.values.copy(x.name);
                 v.s = out.values.copy(x.version);
+                l.s = out.values.copy("$system");
                 c.s = out.values.copy(x.comment);
-                emit({{nm, false}, {v, false}, {c, false}});
+                emit({{nm, false}, {v, false}, {l, false}, {c, false}});
             }
+        else if (f == "aclexplode")
+        {
+            // Each aclitem's rights a row each in the order of their letters, PUBLIC's grantee 0, roles by to_regrole.
+            static constexpr std::string_view letters = "arwdDxtXUCTcsAm";
+            static constexpr std::string_view names[] = {"INSERT", "SELECT", "UPDATE", "DELETE", "TRUNCATE",
+                                                         "REFERENCES", "TRIGGER", "EXECUTE", "USAGE", "CREATE",
+                                                         "TEMPORARY", "CONNECT", "SET", "ALTER SYSTEM", "MAINTAIN"};
+            const auto role = [&](std::string_view name, datum& d) {
+                d.i64 = 0;
+                std::optional<std::string> id;
+                db_error err;
+                const std::optional<std::string> arg[1] = {std::string(name)};
+                if (!name.empty() && e.cx.host && e.cx.host->catalog_call("to_regrole", arg, id, err) && id &&
+                    std::from_chars(id->data(), id->data() + id->size(), d.i64).ec != std::errc{})
+                    d.i64 = 0;
+            };
+            array_value v;
+            arena a;
+            array_read(args[0].s, a, v);
+            for (size_t i = 0; i < v.items.size(); ++i)
+            {
+                if (v.nulls[i])
+                    continue;
+                // grantee=rights/grantor, a name in double quotes where it needs them, "" inside one a quote.
+                const std::string_view item = v.items[i].s.view();
+                size_t at = 0;
+                const auto read_name = [&](char stop) {
+                    std::string n;
+                    bool quoted = false;
+                    for (; at < item.size(); ++at)
+                    {
+                        const char c = item[at];
+                        if (c == '"' && quoted && at + 1 < item.size() && item[at + 1] == '"')
+                            n += item[++at];
+                        else if (c == '"')
+                            quoted = !quoted;
+                        else if (c == stop && !quoted)
+                            break;
+                        else
+                            n += c;
+                    }
+                    ++at;
+                    return n;
+                };
+                const std::string grantee = read_name('=');
+                const size_t slash = item.find('/', at);
+                const std::string_view rights = item.substr(at, slash - at);
+                at = slash == std::string_view::npos ? item.size() : slash + 1;
+                const std::string grantor = read_name('\0');
+                datum gr{}, ge{};
+                role(grantor, gr);
+                role(grantee, ge);
+                for (size_t k = 0; k < letters.size(); ++k)
+                    if (const size_t p = rights.find(letters[k]); p != std::string_view::npos)
+                    {
+                        datum kind{}, grantable{};
+                        kind.s = out.values.copy(names[k]);
+                        grantable.b = p + 1 < rights.size() && rights[p + 1] == '*';
+                        emit({{gr, false}, {ge, false}, {kind, false}, {grantable, false}});
+                        if (out.rows == batch_rows)
+                        {
+                            co_yield &out;
+                            shape(out, n.out);
+                        }
+                    }
+            }
+        }
         else if (f == "pg_options_to_table")
         {
             // reloptions' "name=value" items, each split at its first '='.
@@ -6662,6 +6850,13 @@ stream instrumented(const node& n, stream s)
 }
 
 }   // namespace
+
+std::string env::copy_context() const
+{
+    const auto& [line, at] = copy.lines[copy.row];
+    return "COPY " + copy.relation + ", line " + std::to_string(line) + ": \"" +
+           copy_printout(std::string_view(copy.text).substr(at.first, at.second)) + "\"";
+}
 
 namespace
 {

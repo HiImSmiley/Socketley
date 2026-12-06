@@ -33,6 +33,7 @@ struct sql_error
     bool warning{false};    // a notice sent as WARNING, not NOTICE
     std::string column{};   // the column a value failed in, for MySQL's message; never on Postgres' wire
     uint64_t row{0};        // and the statement's row, 1-based
+    std::string internal_query{};   // the q field: a function's statement, which `position` then counts in
 };
 
 // A result column.
@@ -184,6 +185,8 @@ public:
     // A session that keeps its pipeline (keep_pipeline): an error the runtime answers by moving the connection
     // elsewhere, which then never reaches the client; true when it is so taken, else the error as it is to be sent.
     virtual bool redirect(sql_error& /*e*/) { return false; }
+    // What a sign-in that succeeded is warned of (a password near its VALID UNTIL), sent before ReadyForQuery.
+    virtual std::vector<sql_error> sign_in_warnings() { return {}; }
     // Its pipeline ended with ReadyForQuery, or a Flush sent what it answered so far.
     virtual void pipeline_done() {}
     virtual void pipeline_flushed() {}

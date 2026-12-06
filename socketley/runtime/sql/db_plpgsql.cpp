@@ -17,6 +17,7 @@ public:
     bool function(pl_block& out)
     {
         skip();
+        out.line = line_at(m_i);
         if (!block(out))
             return false;
         skip();
@@ -30,6 +31,12 @@ private:
     std::string_view m_s;
     db_error& m_err;
     size_t m_i{0};
+
+    // The line of the body's text `at` is on, the first being 1, as PL/pgSQL numbers them in CONTEXT.
+    uint32_t line_at(size_t at) const
+    {
+        return 1 + static_cast<uint32_t>(std::count(m_s.begin(), m_s.begin() + static_cast<ptrdiff_t>(at), '\n'));
+    }
 
     bool syntax()
     {
@@ -689,6 +696,7 @@ private:
             skip();
             if (m_i >= m_s.size())
                 return syntax();
+            const uint32_t line = line_at(m_i);
             const std::string w = word();
             for (const std::string_view s : stops)
                 if (w == s)
@@ -727,6 +735,7 @@ private:
                 }
                 if (!take("end") || !take("if") || !semicolon())
                     return syntax();
+                st.line = line;
                 out.push_back(std::move(st));
                 continue;
             }
@@ -766,6 +775,7 @@ private:
                 st.k = pl_stmt::kind::return_;
                 if (!text(st.text))
                     return false;
+                st.line = line;
                 out.push_back(std::move(st));
                 continue;
             }
@@ -775,6 +785,7 @@ private:
                 pl_stmt st;
                 if (!raise(st))
                     return false;
+                st.line = line;
                 out.push_back(std::move(st));
                 continue;
             }
@@ -793,6 +804,7 @@ private:
                         return stop != ';' ? syntax() : false;
                     st.args.push_back(std::move(msg));
                 }
+                st.line = line;
                 out.push_back(std::move(st));
                 continue;
             }
@@ -810,12 +822,15 @@ private:
             {
                 st.k = pl_stmt::kind::assign;
                 st.targets.push_back(std::move(target));
+                const size_t from = m_i;
                 m_i = value_at;
                 skip();
+                st.lead = std::string(m_s.substr(from, m_i - from));
                 if (!text(st.text))
                     return false;
                 if (st.text.empty())
                     return syntax();
+                st.line = line;
                 out.push_back(std::move(st));
                 continue;
             }
@@ -825,10 +840,11 @@ private:
             if (w == "perform")
             {
                 st.k = pl_stmt::kind::perform;
-                st.text = "SELECT " + st.text.substr(7);
+                st.text = "SELECT" + st.text.substr(7);
             }
             else if (split_into(st.text, st.targets, st.strict))
                 st.k = pl_stmt::kind::select_into;
+            st.line = line;
             out.push_back(std::move(st));
         }
     }
@@ -840,6 +856,58 @@ bool parse_plpgsql(std::string_view code, pl_block& out, db_error& err)
 {
     pl_reader r(code, err);
     return r.function(out);
+}
+
+std::string_view pl_stmt_name(pl_stmt::kind k)
+{
+    using K = pl_stmt::kind;
+    switch (k)
+    {
+    case K::assign: return "assignment";
+    case K::if_: return "IF";
+    case K::return_: return "RETURN";
+    case K::raise: return "RAISE";
+    case K::assert_: return "ASSERT";
+    case K::perform: return "PERFORM";
+    case K::sql:
+    case K::select_into: break;
+    }
+    return "SQL statement";
+}
+
+void pl_add_context(db_error& e, std::string_view function, uint32_t line, std::string_view what, std::string_view query)
+{
+    std::string lines;
+    // The innermost statement with the error's position is its QUERY; one around it is named in a line.
+    if (!query.empty() && e.position && (e.internal_query.empty() || e.internal_query == query))
+        e.internal_query = query;
+    else if (!query.empty())
+        lines = "SQL statement \"" + std::string(query) + "\"\n";
+    lines += "PL/pgSQL function " + std::string(function) + " line " + std::to_string(line) + " " +
+             (what.starts_with("during") ? "" : "at ") + std::string(what);
+    e.context = e.context.empty() ? std::move(lines) : e.context + "\n" + lines;
+}
+
+void pl_expr_error(db_error& e, const pl_shown& s)
+{
+    if (e.position > s.run_at && e.internal_query.empty())
+    {
+        e.position = e.position - s.run_at + s.text_at;
+        e.internal_query = s.text;
+        return;
+    }
+    e.position = 0;
+    pl_add_line(e, pl_expr_line(s.kind, s.text));
+}
+
+void pl_add_line(db_error& e, std::string line)
+{
+    e.context = e.context.empty() ? std::move(line) : e.context + "\n" + line;
+}
+
+std::string pl_expr_line(std::string_view kind, std::string_view text)
+{
+    return std::string(kind) + " \"" + std::string(text) + "\"";
 }
 
 std::string pl_format(std::string_view format, const std::vector<std::optional<std::string>>& args)

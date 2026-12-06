@@ -41,6 +41,12 @@ bool covers(lock_kind kind, uint8_t held, uint8_t want)
 
 }   // namespace
 
+int64_t lock_manager::wall_us()
+{
+    using namespace std::chrono;
+    return duration_cast<microseconds>(system_clock::now().time_since_epoch()).count() - int64_t{946684800} * 1000000;
+}
+
 bool lock_conflicts(lock_kind kind, uint8_t a, uint8_t b) { return (conflict_mask(kind, a) >> b) & 1; }
 
 std::string lock_manager::name_of(lock_kind kind, uint32_t tree, std::string_view key)
@@ -234,7 +240,14 @@ void lock_manager::advance(const std::string& name, std::vector<std::pair<done_f
             continue;
         }
         grant(t, w.owner, w.mode, w.session, w.level);
-        m_wait_us += now_us() - w.since_us;
+        const uint64_t waited = now_us() - w.since_us;
+        m_wait_us += waited;
+        if (waited > 1000000)
+        {
+            long_waits& l = m_long[static_cast<size_t>(t.kind)];
+            ++l.waits;
+            l.wait_us += waited;
+        }
         m_waiting.erase(w.owner);
         wake.emplace_back(std::move(w.done), lock_status::granted);
         t.waiters.erase(t.waiters.begin() + static_cast<std::ptrdiff_t>(i));

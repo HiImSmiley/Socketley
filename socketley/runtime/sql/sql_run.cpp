@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstring>
 #include <filesystem>
+#include <optional>
 #include <utility>
 
 #include "sql_calls.h"
@@ -213,19 +214,47 @@ const db::role_desc* catalog_role(sql_run& run, std::string_view u, std::shared_
     return hold ? hold->role(u) : nullptr;
 }
 
-// Whether a role's VALID UNTIL has passed.
-bool expired(const db::role_desc& r)
+// The microseconds left until a role's VALID UNTIL, none without one; negative once it passed (or unreadable).
+std::optional<int64_t> valid_for(const db::role_desc& r)
 {
     if (!r.valid_until || *r.valid_until == "infinity")
-        return false;
+        return std::nullopt;
     db::zone utc;
     int64_t at = 0;
     db::db_error e;
     const int64_t now = socketley::wall::now_ms() * 1000 - 946684800000000LL;
     if (!db::dt::zone_by_name("UTC", nullptr, utc, e) ||
         !db::dt::parse(*r.valid_until, db::dt::what::timestamptz, &utc, now, -1, at, e))
-        return true;
-    return at < now;
+        return -1;
+    return at - now;
+}
+
+bool expired(const db::role_desc& r)
+{
+    const std::optional<int64_t> left = valid_for(r);
+    return left && *left < 0;
+}
+
+// Postgres 19's warning for a password that a sign-in checked and that ends within password_expiration_warning_threshold
+// (its default, a week): the time left in days, else hours, else minutes.
+std::optional<pg::sql_error> expiry_warning(const db::role_desc& r, std::string_view user)
+{
+    const std::optional<int64_t> left = valid_for(r);
+    if (!left || *left < 0 || *left / 1000000 >= 604800)
+        return std::nullopt;
+    const int64_t days = *left / 86400000000LL, hours = *left % 86400000000LL / 3600000000LL,
+                  minutes = *left % 3600000000LL / 60000000LL;
+    const auto in = [](int64_t n, const char* unit) {
+        return std::to_string(n) + " " + unit + (n == 1 ? "" : "s");
+    };
+    pg::sql_error w;
+    w.sqlstate = "01000";
+    w.warning = true;
+    w.message = "role password will expire soon";
+    w.detail = "The password for role \"" + std::string(user) + "\" will expire in " +
+               (days ? in(days, "day") : hours ? in(hours, "hour") : minutes ? in(minutes, "minute") : "less than 1 minute") +
+               ".";
+    return w;
 }
 
 }   // namespace
@@ -579,6 +608,9 @@ std::unique_ptr<pg::executor> client_link::executor_for(std::string_view u, std:
             why = refusal("28P01", "password authentication failed for user \"" + std::string(u) + "\"");
             return nullptr;
         }
+        if (sign_in_method == "scram-sha-256" || sign_in_method == "password")
+            if (auto w = expiry_warning(*r, u))
+                warnings.push_back(std::move(*w));
     }
     auto engine = run.engine_of(
         db, run.m_users.is_admin(u) || (run.m_owner.get_anonymous() && local && run.m_owner.get_users_path().empty()),

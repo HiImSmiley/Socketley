@@ -861,6 +861,48 @@ const char* typeof_name(const jv& v)
     return "null";
 }
 
+// IS JSON [VALUE | SCALAR | ARRAY | OBJECT] [WITH UNIQUE KEYS], `what` the kind 0 to 3 plus 4 for unique keys: text
+// and bytea checked whole, json only for its first token or its keys, jsonb by its root.
+template <type_oid T>
+ROW_FN(is_json_fn)
+{
+    UNUSED_ROW;
+    std::string_view s = sv(a[0]);
+    const int what = a[1].i32 & 3;
+    const bool unique = (a[1].i32 & 4) != 0;
+    if constexpr (T == types::bytea)
+        if (!utf8_valid(s, e))
+            return false;
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r'))
+        ++i;
+    const char c = i < s.size() ? s[i] : '\0';
+    const int kind = c == '{' ? 3 : c == '[' ? 2 : 1;
+    bool ok = what == 0 || what == kind;
+    if constexpr (T == types::jsonb)
+    {
+        o.b = ok;
+        return true;
+    }
+    if (ok && (unique || T != types::json))
+    {
+        std::string detail, context;
+        ok = jsonb::check(s, false, detail, context) == jsonb::json_check::valid;
+        if (ok && unique)
+        {
+            json::json_policy p;
+            p.object_root = false;
+            p.unique_names = true;
+            p.max_depth = jsonb::max_json_depth;
+            json::json_reader r(s, p);
+            json::jvalue v;
+            ok = r.document(v);
+        }
+    }
+    o.b = ok;
+    return true;
+}
+
 ROW_FN(typeof_fn)
 {
     UNUSED_ROW;
@@ -952,10 +994,7 @@ std::string json_text(eval_context& cx, size_t i, const datum& d, bool null, boo
         const std::optional<std::string> args[1] = {id};
         std::optional<std::string> name;
         db_error ignored;
-        const char* fn = rt == types::regclass ? "regclassout" : rt == types::regtype ? "regtypeout"
-                         : rt == types::regproc ? "regprocout" : rt == types::regprocedure ? "regprocedureout"
-                         : "regnamespaceout";
-        if (!cx.host->catalog_call(fn, args, name, ignored) || !name)
+        if (!cx.host->catalog_call(reg_out_function(rt), args, name, ignored) || !name)
             return false;
         out = *name;
         return true;
@@ -1886,6 +1925,10 @@ void register_json(registry& g)
     add_cast(g, jsonb, types::numeric, cast_context::explicit_, jsonb_to_scalar<types::numeric>);
     add_fn(g, "jsonb_pretty", {jsonb}, text, pretty_fn);
     add_fn(g, "jsonb_typeof", {jsonb}, text, typeof_fn);
+    add_fn(g, "socketley_is_json", {text, int4}, bool_, is_json_fn<text>);
+    add_fn(g, "socketley_is_json", {json, int4}, bool_, is_json_fn<json>);
+    add_fn(g, "socketley_is_json", {jsonb, int4}, bool_, is_json_fn<jsonb>);
+    add_fn(g, "socketley_is_json", {bytea, int4}, bool_, is_json_fn<bytea>);
     add_fn(g, "json_typeof", {json}, text, typeof_fn);
     add_fn(g, "jsonb_array_length", {jsonb}, int4, array_length_fn);
     add_fn(g, "json_array_length", {json}, int4, array_length_fn);

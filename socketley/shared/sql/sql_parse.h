@@ -143,6 +143,7 @@ struct func_call final : expr
     std::vector<sort_by> agg_order;       // inside the parentheses, or WITHIN GROUP's
     bool within_group{false};
     expr_ptr filter;
+    enum class nulls : uint8_t { unsaid, ignore, respect } null_treatment{nulls::unsaid};   // before OVER
     std::unique_ptr<window_def> over;
     func_call();
     ~func_call() override;
@@ -454,7 +455,7 @@ enum class stmt_kind : uint8_t
     transaction, set, reset, show, explain, prepare, execute, deallocate,
     comment, discard, listen, notify, set_constraints, create_extension, do_, vacuum,
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
-    checkpoint, lock,
+    checkpoint, lock, wait,
     create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy, call,
     publication, create_collation,
 };
@@ -517,6 +518,8 @@ struct on_conflict
     expr_ptr target_where;
     std::string constraint;
     bool do_update{false};
+    bool do_select{false};   // DO SELECT, which returns the existing row, locked with `lock` when given
+    std::optional<locking::strength> lock;
     std::vector<set_clause> set;
     expr_ptr where;
     loc_t loc{0};   // ON CONFLICT's own, where Postgres points at a DO UPDATE without a target
@@ -899,7 +902,19 @@ struct vacuum_statement final : statement
     bool vacuum{false};            // VACUUM; false for ANALYZE alone
     bool full{false}, freeze{false}, analyze{false}, verbose{false};
     std::vector<std::pair<qname, std::vector<std::string>>> tables;
+    // REPACK and CLUSTER: VACUUM FULL's rewrite under their own name, their (...) checked when they run.
+    enum class command : uint8_t { vacuum, repack, cluster } cmd{command::vacuum};
+    std::vector<option> options;
+    std::optional<std::string> index;   // USING INDEX name, "" for USING INDEX alone (CLUSTER without USING)
     vacuum_statement() : statement(stmt_kind::vacuum) {}
+};
+
+// WAIT FOR LSN 'lsn' [WITH (...)]: until the log reaches that position, its options checked when it runs.
+struct wait_statement final : statement
+{
+    std::string lsn;
+    std::vector<option> options;
+    wait_statement() : statement(stmt_kind::wait) {}
 };
 
 // LOCK [TABLE] [ONLY] name [*], ... [IN <mode> MODE] [NOWAIT]; mode as Postgres spells it, lower case
@@ -915,6 +930,7 @@ struct lock_statement final : statement
 // CHECKPOINT: the database's pages written now, as Postgres' forced checkpoint.
 struct checkpoint_statement final : statement
 {
+    std::vector<option> options;   // (MODE FAST | SPREAD, FLUSH_UNLOGGED [bool])
     checkpoint_statement() : statement(stmt_kind::checkpoint) {}
 };
 

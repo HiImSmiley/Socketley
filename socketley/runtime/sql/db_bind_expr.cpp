@@ -332,15 +332,24 @@ bool binder::coerce(bound::expr_ptr& e, type_ref to, cast_context ctx, ast::loc_
         {
             auto& k = static_cast<bound::constant&>(*e);
             k.explicit_cast = ctx == cast_context::explicit_;
-            // A relation's name as regclass is its OID, found now as Postgres' regclassin finds it.
-            if (to.oid == types::regclass && !k.null && !regclass_oid(k.text, loc))
+            // A relation's name as regclass is its OID, found now as Postgres' regclassin finds it; its error points at
+            // the literal.
+            const ast::loc_t at = e->loc ? e->loc : loc;
+            if (to.oid == types::regclass && !k.null && !regclass_oid(k.text, at))
                 return false;
-            if (to.oid == types::regtype && !k.null && !regtype_oid(k.text, loc))
+            if (to.oid == types::regtype && !k.null && !regtype_oid(k.text, at))
                 return false;
-            if (to.oid == types::regnamespace && !k.null && !regnamespace_oid(k.text, loc))
+            if (to.oid == types::regnamespace && !k.null && !regnamespace_oid(k.text, at))
                 return false;
+            if ((to.oid == types::regrole || to.oid == types::regdatabase) && !k.null &&
+                !reg_global_oid(to.oid, k.text, at))
+                return false;
+            if ((to.oid == types::regrole || to.oid == types::regdatabase) && !k.null && stored)
+                return fail("0A000", std::string("constant of the type ") +
+                                         (to.oid == types::regrole ? "regrole" : "regdatabase") + " cannot be used here",
+                            0);
             if ((to.oid == types::regproc || to.oid == types::regprocedure) && !k.null &&
-                !regproc_oid(k.text, to.oid == types::regprocedure, loc))
+                !regproc_oid(k.text, to.oid == types::regprocedure, at))
                 return false;
             if (const type_info* ti = type_of(to.oid); ti && ti->element && !k.null && !reg_array(k.text, ti->element, e->loc ? e->loc : loc))
                 return false;
@@ -909,8 +918,39 @@ bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
             return true;
         }
     }
-    // A built-in function by its name alone, when one function has it.
     const std::string name = flat.substr(0, flat.find('('));
+    // A built-in function by its signature (regprocedure's 'lower(text)'), each argument a type as regtype reads it.
+    if (const size_t open = text.find('('), close = text.rfind(')');
+        m_cx.catalog && open != std::string::npos && close != std::string::npos && close > open)
+    {
+        reg_globals g;
+        g.global = m_cx.global.get();
+        g.accounts = m_cx.accounts.get();
+        g.database = m_cx.database_name;
+        std::vector<type_oid> want;
+        bool known = true;
+        std::string_view rest = std::string_view(text).substr(open + 1, close - open - 1);
+        while (known && rest.find_first_not_of(" \t\n") != std::string_view::npos)
+        {
+            const size_t comma = rest.find(',');
+            std::string_view arg = rest.substr(0, comma);
+            arg.remove_prefix(std::min(arg.size(), arg.find_first_not_of(" \t\n")));
+            arg.remove_suffix(arg.size() - std::min(arg.size(), arg.find_last_not_of(" \t\n") + 1));
+            const std::optional<oid> id = reg_in(types::regtype, *m_cx.catalog, g, arg);
+            known = id.has_value();
+            if (known)
+                want.push_back(static_cast<type_oid>(*id));
+            rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        }
+        if (known)
+            for (const func_info& f : functions())
+                if (f.name == name && f.oid && f.args == want)
+                {
+                    text = std::to_string(f.oid);
+                    return true;
+                }
+    }
+    // A built-in function by its name alone, when one function has it.
     uint32_t found = 0;
     size_t count = 0;
     for (const func_info& f : functions())
@@ -924,6 +964,71 @@ bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
     if (count > 1 && !signature)
         return fail("42725", "more than one function named \"" + text + "\"", loc);
     return fail("42883", "function \"" + text + "\" does not exist", loc);
+}
+
+bool binder::routine_miss(const ast::func_call& f, std::string message, size_t nargs, bool proc, bool not_unique)
+{
+    const std::string what = proc ? "procedure" : "function";
+    if (not_unique)
+        return fail_detail("42725", std::move(message), f.loc, "Could not choose a best candidate " + what + ".",
+                           "You might need to add explicit type casts.");
+    // func_lookup_failure_details: is the name there, in the path, for this many arguments, with these names?
+    const std::string& name = f.name.parts.back();
+    const bool qualified = f.name.parts.size() > 1;
+    bool exists = false, visible = false, count = false, names = f.arg_names.empty();
+    if (!qualified || f.name.parts[0] == "pg_catalog")
+        for (const func_info& b : functions())
+            if (b.name == name)
+            {
+                exists = visible = true;
+                count = count || (b.variadic ? nargs >= b.args.size() : nargs == b.args.size());
+                names = true;
+            }
+    if (m_cx.catalog)
+        for (const function_desc& u : m_cx.catalog->functions())
+        {
+            if (u.name != name)
+                continue;
+            exists = true;
+            const schema_desc* s = m_cx.catalog->schema(u.schema);
+            const bool here = s && (qualified ? s->name == f.name.parts[0]
+                                              : std::find(m_cx.search_path.begin(), m_cx.search_path.end(), s->name) !=
+                                                    m_cx.search_path.end());
+            if (!here)
+                continue;
+            visible = true;
+            size_t inputs = 0, required = 0;
+            bool variadic = false;
+            for (const function_desc::arg& a : u.args)
+                if (a.mode == 'i' || a.mode == 'b' || a.mode == 'v')
+                {
+                    ++inputs;
+                    required += !a.default_sql;
+                    variadic = variadic || a.mode == 'v';
+                }
+            if (variadic ? nargs >= inputs : nargs >= required && nargs <= inputs)
+                count = true;
+            bool all = true;
+            for (const std::string& n : f.arg_names)
+                all = all && (n.empty() || std::any_of(u.args.begin(), u.args.end(),
+                                                       [&](const function_desc::arg& a) { return a.name == n; }));
+            names = names || all;
+        }
+    std::string detail, hint;
+    if (!visible)
+        detail = qualified ? ""
+                 : !exists ? "There is no " + what + " of that name."
+                           : "A " + what + " of that name exists, but it is not in the search_path.";
+    else if (!count)
+        detail = "No " + what + " of that name accepts the given number of arguments.";
+    else if (!names)
+        detail = "No " + what + " of that name accepts the given argument names.";
+    else
+    {
+        detail = "No " + what + " of that name accepts the given argument types.";
+        hint = "You might need to add explicit type casts.";
+    }
+    return fail_detail("42883", std::move(message), f.loc, std::move(detail), std::move(hint));
 }
 
 bool binder::regnamespace_oid(std::string& text, ast::loc_t loc)
@@ -945,12 +1050,37 @@ bool binder::regnamespace_oid(std::string& text, ast::loc_t loc)
     return true;
 }
 
+bool binder::reg_global_oid(type_oid t, std::string& text, ast::loc_t loc)
+{
+    if (!text.empty() && std::all_of(text.begin(), text.end(), [](char c) { return c >= '0' && c <= '9'; }))
+        return true;
+    if (text == "-")
+        return text = "0", true;
+    const size_t a = text.find_first_not_of(" \t\n"), b = text.find_last_not_of(" \t\n");
+    const std::string_view word = a == std::string::npos ? std::string_view() : std::string_view(text).substr(a, b - a + 1);
+    const std::vector<std::string> parts = name_parts(word);
+    const bool spaced = !word.starts_with('"') && word.find_first_of(" \t\n") != std::string_view::npos;
+    if (parts.size() != 1 || parts[0].empty() || spaced)
+        return fail("42602", "invalid name syntax", loc);
+    reg_globals g;
+    g.global = m_cx.global.get();
+    g.accounts = m_cx.accounts.get();
+    g.database = m_cx.database_name;
+    const std::optional<oid> id = m_cx.catalog ? reg_in(t, *m_cx.catalog, g, parts[0]) : std::nullopt;
+    if (!id)
+        return t == types::regrole ? fail("42704", "role \"" + parts[0] + "\" does not exist", loc)
+                                   : fail("3D000", "database \"" + parts[0] + "\" does not exist", loc);
+    text = std::to_string(*id);
+    return true;
+}
+
 // A one-dimensional array literal of a reg type: each element's name made its OID, as the element's in function
 // reads it when array_in calls it.
 bool binder::reg_array(std::string& text, type_oid element, ast::loc_t loc)
 {
     if (element != types::regclass && element != types::regtype && element != types::regnamespace &&
-        element != types::regproc && element != types::regprocedure)
+        element != types::regproc && element != types::regprocedure && element != types::regrole &&
+        element != types::regdatabase)
         return true;
     const size_t a = text.find_first_not_of(" \t\n"), b = text.find_last_not_of(" \t\n");
     if (a == std::string::npos || text[a] != '{' || text[b] != '}' || b == a + 1)
@@ -990,7 +1120,9 @@ bool binder::reg_array(std::string& text, type_oid element, ast::loc_t loc)
         const bool ok = element == types::regclass       ? regclass_oid(item, loc)
                         : element == types::regtype      ? regtype_oid(item, loc)
                         : element == types::regnamespace ? regnamespace_oid(item, loc)
-                                                         : regproc_oid(item, element == types::regprocedure, loc);
+                        : element == types::regrole || element == types::regdatabase
+                            ? reg_global_oid(element, item, loc)
+                            : regproc_oid(item, element == types::regprocedure, loc);
         if (!ok)
             return false;
         out += item;
@@ -1461,7 +1593,8 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                     found_rte = v.rte;
                     found_att = static_cast<int>(i);
                 }
-            if (!rel.empty() && found_rte < 0 && col != "ctid" && col != "tableoid")
+            if (!rel.empty() && found_rte < 0 && col != "ctid" && col != "tableoid" &&
+                !(p == place::copy_where && (col == "xmin" || col == "xmax" || col == "cmin" || col == "cmax")))
                 return fail("42703", "column " + rel + "." + col + " does not exist", c.loc);
         }
         if (found_rte >= 0)
@@ -1477,6 +1610,14 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
                 sc.q->has_sublinks = true;
             (void)p;
             return true;
+        }
+        if (p == place::copy_where && (col == "ctid" || col == "tableoid" || col == "xmin" || col == "xmax" ||
+                                       col == "cmin" || col == "cmax"))
+        {
+            // The row is not stored yet when COPY FROM's WHERE reads it.
+            fail("42P10", "system columns are not supported in COPY FROM WHERE conditions", 0);
+            m_err.detail = "Column \"" + col + "\" is a system column.";
+            return false;
         }
         if (col == "ctid" || col == "tableoid")
         {
@@ -1898,9 +2039,7 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
     db_error e;
     const type_oid lt = left ? left->type.oid : 0;
     if (!resolve_operator(name, lt, right->type.oid, r, e))
-        return fail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, loc,
-                    e.sqlstate == "42725" ? "Could not choose a best candidate operator. You might need to add explicit type casts."
-                                          : "No operator matches the given name and argument types. You might need to add explicit type casts.");
+        return fail_detail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, loc, e.detail, e.hint);
     auto c = make<bound::call>();
     c->func = r.func;
     c->op = std::string(name);
@@ -2393,8 +2532,7 @@ bool binder::named_args(const ast::func_call& f, std::vector<bound::expr_ptr>& a
     for (size_t i = 0; i < args.size(); ++i)
         sig += (i ? ", " : "") + (f.arg_names[i].empty() ? "" : f.arg_names[i] + " => ") +
                std::string(message_type_name(args[i]->type.oid));
-    return fail("42883", "function " + name + "(" + sig + ") does not exist", f.loc,
-                "No function matches the given name and argument types. You might need to add explicit type casts.");
+    return routine_miss(f, "function " + name + "(" + sig + ") does not exist", args.size(), false, false);
 }
 
 namespace
@@ -2523,6 +2661,31 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         args.push_back(std::move(b));
     }
     const bool srf_in_args = m_srfs != srfs_before;
+    // IS JSON reads text, json, jsonb or bytea, a domain over one, and a string type or a literal as text.
+    if (f.name.parts.size() == 2 && name == "socketley_is_json" && args.size() == 2)
+    {
+        bound::expr_ptr& v = args[0];
+        const type_oid t = v->type.oid;
+        const type_info* ti = type_of(t);
+        if (is_unknown(*v))
+        {
+            v->type = {types::text, -1};
+            note_param(*v);
+        }
+        // "char" is a string type here but not to Postgres, whose category for it is internal.
+        else if (ti && ti->cat == category::string && t != types::text && t != types::char_)
+        {
+            if (!coerce(v, {types::text, -1}, cast_context::implicit, f.args[0]->loc))
+                return false;
+        }
+        else if (t != types::text && t != types::json && t != types::jsonb && t != types::bytea)
+        {
+            const oid d = declared_domain(f.args[0].get(), *v, sc.q);
+            const std::string tn = d && m_cx.catalog ? format_type(*m_cx.catalog, d, -1, m_cx.search_path)
+                                                     : format_type(t, v->type.typmod);
+            return fail("42804", "cannot use type " + tn + " in IS JSON predicate", start_of(*f.args[0]));
+        }
+    }
     // A name CREATE FUNCTION made, which a CALL and a call with named arguments look for before the built-in ones.
     int user_matches = 0;
     const function_desc* const user_fn =
@@ -2623,9 +2786,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             return sig;
         };
         if (proc && !user_fn)
-            return fail("42883", "procedure " + name + "(" + written() + ") does not exist", f.loc,
-                        "No procedure matches the given name and argument types. You might need to add explicit type "
-                        "casts.");
+            return routine_miss(f, "procedure " + name + "(" + written() + ") does not exist", args.size(), true, false);
         const type_info* ti = args.size() == 1 && f.name.parts.size() == 1 && !f.agg_star && !calling && !named
                                   ? type_by_name(name) : nullptr;
         // f(x) of a composite x is its field f when no function fits, as Postgres' ParseFuncOrColumn projects it.
@@ -2771,17 +2932,13 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
                                       "To call a function, use SELECT.")
                                : fail("42809", uf->name + "(" + written() + ") is a procedure", f.loc,
                                       "To call a procedure, use CALL.");
-            if (!callable)
-                return fail("42883", what + " " + uf->name + "(" + written() + ") does not exist", f.loc,
-                            "No " + what + " matches the given name and argument types. You might need to add explicit "
-                            "type casts.");
-            if (ties)
-                return fail("42725", what + " " + uf->name + "(" + written() + ") is not unique", f.loc,
-                            "Could not choose a best candidate " + what + ". You might need to add explicit type casts.");
-            if (!pick)
-                return fail("42883", what + " " + uf->name + "(" + written() + ") does not exist", f.loc,
-                            "No " + what + " matches the given name and argument types. You might need to add explicit "
-                            "type casts.");
+            if (!callable || ties || !pick)
+            {
+                const bool not_unique = callable && ties;
+                return routine_miss(f, what + " " + uf->name + "(" + written() +
+                                           (not_unique ? ") is not unique" : ") does not exist"),
+                                    args.size(), proc, not_unique);
+            }
             // A spread VARIADIC parameter gathers the arguments from its place on.
             const size_t last = pick_params.empty() ? 0 : pick_params.size() - 1;
             // A polymorphic type made the one this call binds it to.
@@ -2897,11 +3054,9 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             out = std::move(args[0]);
             return coerce(out, {ti->oid, -1}, cast_context::explicit_, f.loc);
         }
-        return fail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, f.loc,
-                    e.sqlstate == "42725"
-                        ? "Could not choose a best candidate function. You might need to add explicit type casts."
-                        : "No function matches the given name and argument types. You might need to add explicit type "
-                          "casts.");
+        if (e.sqlstate.empty() || e.sqlstate == "42883" || e.sqlstate == "42725")
+            return routine_miss(f, e.message, args.size(), false, e.sqlstate == "42725");
+        return fail(e.sqlstate, e.message, f.loc);
     }
     for (size_t i = 0; i < args.size(); ++i)
     {
@@ -2935,11 +3090,15 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             args[i] = std::move(k);
         }
     }
+    if (f.over && !r.func->window && !r.func->agg)
+        return fail("42809", "OVER specified, but " + name + " is not a window function nor an aggregate function",
+                    f.loc);
+    if (f.null_treatment != ast::func_call::nulls::unsaid && !r.func->window)
+        return fail("42809", r.func->agg ? std::string("aggregate functions do not accept RESPECT/IGNORE NULLS")
+                                         : "RESPECT/IGNORE NULLS specified, but " + name + " is not a window function",
+                    f.loc);
     if (f.over)
     {
-        if (!r.func->window && !r.func->agg)
-            return fail("42809", "OVER specified, but " + name + " is not a window function nor an aggregate function",
-                        f.loc);
         if (p != place::target && p != place::order_by)
             return fail("42P20", std::string("window functions are not allowed in ") + place_name(p), f.loc);
         if (srf_in_args)
@@ -2950,6 +3109,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         w->star = f.agg_star;
         w->type = r.result;
         w->loc = f.loc;
+        w->nulls = static_cast<uint8_t>(f.null_treatment);
         if (f.filter && !expr(*f.filter, sc, p, w->filter))
             return false;
         // The window clause is added by the query's binding (db_bind.cpp), which owns the clause list.
@@ -2958,6 +3118,13 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         sc.q->has_windows = true;
         out = std::move(w);
         return true;
+    }
+    if (r.func->window && !r.func->agg)
+    {
+        std::string full;
+        for (const std::string& part : f.name.parts)
+            full += (full.empty() ? "" : ".") + part;
+        return fail("42809", "window function " + full + " requires an OVER clause", f.loc);
     }
     if (r.func->agg)
     {
@@ -3858,7 +4025,18 @@ int figure_name(const ast::expr& e, std::string& name)
         name = c.fields.back();
         return 2;
     }
-    case K::func: name = static_cast<const ast::func_call&>(e).name.last(); return 2;
+    case K::func:
+        // IS JSON is a predicate in Postgres' tree, which names no column.
+        if (static_cast<const ast::func_call&>(e).name.last() == "socketley_is_json")
+            return 0;
+        name = static_cast<const ast::func_call&>(e).name.last();
+        // JSON_ARRAY(query) is a COALESCE over the aggregate of a subquery the parser names json_array_query.
+        if (const auto& f = static_cast<const ast::func_call&>(e); name == "coalesce" && !f.args.empty() &&
+                                                                    f.args[0]->kind == K::sublink)
+            if (const auto& sl = static_cast<const ast::sublink_expr&>(*f.args[0]);
+                sl.sub && sl.sub->from.size() == 1 && sl.sub->from[0]->alias.name == "json_array_query")
+                name = "json_array";
+        return 2;
     case K::cast:
     {
         const auto& c = static_cast<const ast::cast_expr&>(e);

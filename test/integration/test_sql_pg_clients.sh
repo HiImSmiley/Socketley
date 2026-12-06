@@ -50,9 +50,9 @@ ok "$(q -c "select generate_series(1, 5)" | tr '\n' ' ')" "1 2 3 4 5 " "five row
 R=$(q -c "select * from nope")
 case "$R" in *'relation "nope" does not exist'*) ok error error "an error comes with its message";; *) ok "$R" "relation \"nope\" does not exist" "the error";; esac
 ok "$(PGPASSWORD=app-pw "$(pg_tool psql)" -XAtq "$DSN" -c "select version()" 2>&1)" \
-   "PostgreSQL 18.0 (socketley sql test engine)" "select version()"
+   "PostgreSQL 19.0 (socketley sql test engine)" "select version()"
 ok "$(q -c "show server_version")" "app" "a SHOW goes to the engine"
-ok "$(PGPASSWORD=app-pw "$(pg_tool psql)" -XAt "$DSN" -c "\\echo :SERVER_VERSION_NAME" 2>&1 | cut -d' ' -f1-2)" "18.0 (socketley" \
+ok "$(PGPASSWORD=app-pw "$(pg_tool psql)" -XAt "$DSN" -c "\\echo :SERVER_VERSION_NAME" 2>&1 | cut -d' ' -f1-2)" "19.0 (socketley" \
    "psql reads the server_version ParameterStatus"
 ok "$(q -c "copy t to stdout" | tr '\n\t' '|,')" "1,one|2,two|" "COPY TO STDOUT"
 ok "$(printf '1\tone\n2\ttwo\n3\tthree\n' | q -c "copy t from stdin")" "" "COPY FROM STDIN takes three lines"

@@ -1423,7 +1423,7 @@ private:
             if (m_b)
                 return kw("distinct", a) ? l_is : 0;
             static constexpr std::string_view after[] = {"null", "true", "false", "unknown", "distinct", "normalized",
-                                                         "nfc", "nfd", "nfkc", "nfkd"};
+                                                         "nfc", "nfd", "nfkc", "nfkd", "json"};
             for (const std::string_view x : after)
                 if (kw(x, a))
                     return l_is;
@@ -1597,6 +1597,29 @@ private:
                     advance();
                 }
                 advance();
+                if (!neg)
+                    return f;
+                auto n = mk<bool_expr>(at0, expr_kind::not_);
+                n->args.push_back(std::move(f));
+                return n;
+            }
+            // IS JSON [VALUE | SCALAR | ARRAY | OBJECT] [WITH | WITHOUT UNIQUE [KEYS]]: the item kind 0 to 3, plus 4
+            // for WITH UNIQUE, as the one argument after the value.
+            if (accept("json"))
+            {
+                int what = accept("scalar") ? 1 : accept("array") ? 2 : accept("object") ? 3 : 0;
+                if (!what)
+                    accept("value");
+                if ((kw("with") || kw("without")) && kw("unique", 1))
+                {
+                    what += kw("with") ? 4 : 0;
+                    m_p += 2;
+                    accept("keys");
+                }
+                auto f = mk<func_call>(at0);
+                f->name = sys_name("socketley_is_json", at0);
+                f->args.push_back(std::move(left));
+                f->args.push_back(int_const(at0, std::to_string(what)));
                 if (!neg)
                     return f;
                 auto n = mk<bool_expr>(at0, expr_kind::not_);
@@ -2139,8 +2162,9 @@ private:
         return c;
     }
 
-    // JSON_ARRAY(query [FORMAT JSON] [RETURNING t]) as Postgres transforms it: the aggregate of the query's one column
-    // with its NULLs left out, (SELECT json_agg_strict(v) FROM (query) AS json_array_query(v)).
+    // JSON_ARRAY(query [FORMAT JSON] [RETURNING t]) as Postgres 19 transforms it: the aggregate of the query's one
+    // column with its NULLs left out and '[]' for no rows, COALESCE((SELECT json_agg_strict(v) FROM (query) AS
+    // json_array_query(v)), '[]'), cast to a RETURNING type other than json or jsonb.
     template <class Formatted>
     expr_ptr json_array_query(loc_t at0, const Formatted& formatted)
     {
@@ -2159,6 +2183,9 @@ private:
         }
         expect(tk::rparen);
         const std::string t = returning.name.last();
+        auto empty = mk<cast_expr>(at0);
+        empty->type.name = sys_name(t == "jsonb" ? "jsonb" : "json", at0);
+        empty->arg = str_const(at0, "[]");
         auto agg = mk<func_call>(at0);
         agg->name = sys_name(t == "jsonb" ? "jsonb_agg_strict" : "json_agg_strict", at0);
         agg->args.push_back(std::move(arg));
@@ -2170,18 +2197,20 @@ private:
         s->loc = at0;
         target tg;
         tg.loc = at0;
-        if (t.empty() || t == "json" || t == "jsonb")
-            tg.value = std::move(agg);
-        else
-        {
-            auto c = mk<cast_expr>(at0);
-            c->type = std::move(returning);
-            c->arg = std::move(agg);
-            tg.value = std::move(c);
-        }
+        tg.value = std::move(agg);
         s->targets.push_back(std::move(tg));
         s->from.push_back(std::move(from));
-        return sublink(at0, sublink_expr::type::scalar, std::move(s));
+        auto f = mk<func_call>(at0);
+        f->name.parts.push_back("coalesce");
+        f->name.loc = at0;
+        f->args.push_back(sublink(at0, sublink_expr::type::scalar, std::move(s)));
+        f->args.push_back(std::move(empty));
+        if (t.empty() || t == "json" || t == "jsonb")
+            return f;
+        auto c = mk<cast_expr>(at0);
+        c->type = std::move(returning);
+        c->arg = std::move(f);
+        return c;
     }
 
     // The arguments of EXTRACT, POSITION, SUBSTRING, TRIM, OVERLAY and NORMALIZE, inside their parentheses.
@@ -2412,6 +2441,11 @@ private:
             f->filter = a_expr();
             expect(tk::rparen);
         }
+        if ((kw("ignore") || kw("respect")) && kw("nulls", 1))
+        {
+            f->null_treatment = kw("ignore") ? func_call::nulls::ignore : func_call::nulls::respect;
+            m_p += 2;
+        }
         if (kw("over"))
         {
             advance();
@@ -2422,7 +2456,8 @@ private:
                 f->over->ref = col_id();
         }
         if (at_sconst() && !f->agg_star && !f->agg_distinct && !f->variadic && f->agg_order.empty() &&
-            f->arg_names.empty() && !f->filter && !f->over && !f->args.empty())
+            f->arg_names.empty() && !f->filter && !f->over && f->null_treatment == func_call::nulls::unsaid &&
+            !f->args.empty())
         {
             type_name ty;
             ty.loc = at0;
@@ -3499,6 +3534,34 @@ private:
             expect("do");
             if (accept("nothing"))
                 c.do_update = false;
+            else if (accept("select"))
+            {
+                c.do_select = true;
+                if (accept("for"))
+                {
+                    if (accept("update"))
+                        c.lock = locking::strength::update;
+                    else if (accept("share"))
+                        c.lock = locking::strength::share;
+                    else if (accept("no"))
+                    {
+                        expect("key");
+                        expect("update");
+                        c.lock = locking::strength::no_key_update;
+                    }
+                    else
+                    {
+                        expect("key");
+                        expect("share");
+                        c.lock = locking::strength::key_share;
+                    }
+                }
+                if (accept("where"))
+                {
+                    full_expr g(*this);
+                    c.where = a_expr();
+                }
+            }
             else
             {
                 // DO UPDATE without a target is refused by the binder: MySQL's front binds it as ON DUPLICATE KEY.
@@ -3745,6 +3808,8 @@ private:
                 out.push_back(opt("format", option::kind::word, "binary"));
             else if (accept("csv"))
                 out.push_back(opt("format", option::kind::word, "csv"));
+            else if (accept("json"))
+                out.push_back(opt("format", option::kind::word, "json"));
             else if (accept("header"))
                 out.push_back(opt("header"));
             else if (accept("freeze"))
@@ -5893,6 +5958,70 @@ private:
         return s;
     }
 
+    // REPACK [(...)] [name [(columns)]] [USING INDEX [index]], and CLUSTER in each of its forms since 8.3.
+    statement_ptr repack_()
+    {
+        auto s = mk<vacuum_statement>(here());
+        s->vacuum = s->full = true;
+        const bool cluster = accept("cluster");
+        if (!cluster)
+            expect("repack");
+        s->cmd = cluster ? vacuum_statement::command::cluster : vacuum_statement::command::repack;
+        if (at(tk::lparen))
+            s->options = generic_options();
+        else if (cluster && kw("verbose"))
+        {
+            option o;
+            o.loc = peek()->off;
+            o.name = "verbose";
+            advance();
+            s->options.push_back(std::move(o));
+        }
+        const bool end = !peek() || at(tk::semicolon);
+        if (cluster)
+        {
+            s->index = std::string();
+            if (end)
+                return s;
+            // CLUSTER index ON table, kept from before 8.3.
+            if (s->options.empty() || s->options[0].name == "verbose")
+                if (peek(1) && kw("on", 1) && !at(tk::lparen))
+                {
+                    s->index = col_id();
+                    expect("on");
+                    s->tables.emplace_back(qualified_name(), std::vector<std::string>{});
+                    return s;
+                }
+            s->tables.emplace_back(qualified_name(), std::vector<std::string>{});
+            if (accept("using"))
+                s->index = col_id();
+            return s;
+        }
+        if (end)
+            return s;
+        if (!kw("using"))
+        {
+            std::pair<qname, std::vector<std::string>> t;
+            t.first = qualified_name();
+            if (accept(tk::lparen))
+            {
+                do
+                    t.second.push_back(col_id());
+                while (accept(tk::comma));
+                expect(tk::rparen);
+            }
+            s->tables.push_back(std::move(t));
+        }
+        if (accept("using"))
+        {
+            expect("index");
+            s->index = std::string();
+            if (peek() && !at(tk::semicolon))
+                s->index = col_id();
+        }
+        return s;
+    }
+
     statement_ptr vacuum_()
     {
         auto s = mk<vacuum_statement>(here());
@@ -6289,6 +6418,13 @@ private:
         if (accept("default"))
         {
             s->to_default = true;
+            return s;
+        }
+        // NULL alone: an empty list, refused for a setting that is no list.
+        if (kw("null"))
+        {
+            s->values.push_back(mk<constant>(here()));
+            advance();
             return s;
         }
         do
@@ -6983,6 +7119,8 @@ private:
             return lock_();
         if (w == "vacuum" || w == "analyze" || w == "analyse")
             return vacuum_();
+        if (w == "repack" || w == "cluster")
+            return repack_();
         if (w == "begin" || w == "start" || w == "commit" || w == "end" || w == "rollback" || w == "abort" ||
             w == "savepoint" || w == "release")
             return transaction_();
@@ -7071,10 +7209,24 @@ private:
                 fail();
             return s;
         }
+        if (w == "wait" && kw("for", 1))
+        {
+            advance();
+            advance();
+            expect("lsn");
+            auto s = mk<wait_statement>(at0);
+            s->lsn = sconst();
+            if (accept("with"))
+                s->options = generic_options();
+            return s;
+        }
         if (w == "checkpoint")
         {
             advance();
-            return mk<checkpoint_statement>(at0);
+            auto s = mk<checkpoint_statement>(at0);
+            if (at(tk::lparen))
+                s->options = generic_options();
+            return s;
         }
         if (w == "discard")
         {

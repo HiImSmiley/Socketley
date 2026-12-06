@@ -78,8 +78,13 @@ void error_message(std::string& out, char type, std::string_view severity, const
     }
     if (e.position)
     {
-        out += 'P';
+        out += e.internal_query.empty() ? 'P' : 'p';
         cstr(out, std::to_string(e.position));
+    }
+    if (!e.internal_query.empty())
+    {
+        out += 'q';
+        cstr(out, e.internal_query);
     }
     if (!e.context.empty())
     {
@@ -541,7 +546,7 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
         *last_reported(name) = v;
     };
     // Clients read the leading number as the Postgres version whose features they may use.
-    build_param_status(m_out, "server_version", "18.0 (socketley " SOCKETLEY_VERSION ")");
+    build_param_status(m_out, "server_version", "19.0 (socketley " SOCKETLEY_VERSION ")");
     build_param_status(m_out, "server_encoding", "UTF8");
     param("client_encoding", "UTF8");
     param("DateStyle", "ISO, MDY");
@@ -565,6 +570,8 @@ void server_session::opened(std::unique_ptr<executor> exec, const sql_error& ref
             build_param_status(m_out, name, value);
             *last_reported(name) = value;
         }
+    for (const sql_error& w : m_io.sign_in_warnings())
+        error_message(m_out, 'N', w.warning ? "WARNING" : "NOTICE", w);
     std::string_view secret = m_io.secret();
     // 3.0 keys carry four bytes of secret, 3.2's up to 256.
     if (m_version < version_3_2)

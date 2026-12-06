@@ -476,6 +476,7 @@ struct window_call
     std::vector<program> args;
     std::optional<program> filter;
     uint16_t window{0};                   // index into window_node::windows
+    uint8_t nulls{0};                     // as bound::window's
     type_ref result;
 };
 // The child's rows, sorted by the planner on each window's partition and order, then one column per call.
@@ -519,6 +520,14 @@ struct copy_source_node final : node
     std::optional<program> where;                 // COPY FROM ... WHERE, over the row
     std::vector<std::optional<program>> defaults; // DEFAULT 'x': per column of `out`, none for NULL
     std::vector<std::string> domain_not_null;     // per column of `out`: its NOT NULL domain, whose input refuses NULL
+    // A domain's CHECK over a column of `out` (its value at column 0), held as its input function holds it.
+    struct domain_check
+    {
+        uint16_t column;
+        std::string domain, name;
+        program expr;
+    };
+    std::vector<domain_check> domain_checks;
     copy_source_node() : node(node_kind::copy_source) {}
 };
 
@@ -686,6 +695,11 @@ struct pl_step
     // into: each target's slot with the value its query gives, then FOUND's, and with STRICT the rows' count (to 2)
     std::vector<std::pair<uint32_t, program>> into;
     std::optional<program> found, strict_count;
+    // What an error's CONTEXT names it by: its line, PL/pgSQL's word for it, and the query a SQL statement ran.
+    uint32_t line{0};
+    std::string_view what;
+    std::string query;
+    std::string folds;   // the line naming an expression whose constant part fails, as Postgres plans it
 };
 
 // A PL/pgSQL body compiled over a frame: its steps, the frame's types, the declared variables' first slot (FOUND is
@@ -698,6 +712,9 @@ struct pl_body
     std::vector<std::optional<program>> var_init;
     std::vector<bool> var_not_null;
     std::vector<std::string> var_names;
+    std::string label;                    // CONTEXT's name of the function, f(integer)
+    uint32_t line{0};                     // its outer block's line
+    std::string init_folds;               // pl_step::folds of the first initial value with one
 };
 
 // A trigger as a change runs it; a BEFORE ROW one's body reads its frame as the statement's parameters.
@@ -756,12 +773,16 @@ struct modify_node final : node
         std::vector<int> indexes;         // the arbiters: indexes of `table`, -1 for the primary key
         std::vector<std::vector<program>> guards;   // per arbiter, what must be true of the parameters for it to count
         bool do_update{false};
+        bool do_select{false};
+        std::optional<row_mode> lock;     // DO SELECT FOR ...: the lock on the existing row it returns
         std::vector<std::pair<uint16_t, program>> set;   // over the existing row, then EXCLUDED's columns
         std::optional<program> where;
         // Row security's UPDATE (and SELECT) USING over the existing row, before SET: a row it hides is an error.
         std::vector<target_table::check> existing;
     };
     std::optional<conflict> on_conflict;
+    // EXPLAIN ANALYZE of ON CONFLICT: the rows inserted and those that met an existing row ("Conflicting Tuples").
+    mutable uint64_t inserted{0}, conflicting{0};
     std::vector<program> returning;
     // UPDATE ... FROM or DELETE ... USING whose RETURNING reads another table: it runs over the row, then the child's.
     bool returning_joined{false};

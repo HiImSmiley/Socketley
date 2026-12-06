@@ -75,7 +75,9 @@ struct printer
         case types::regtype:
         case types::regproc:
         case types::regprocedure:
-        case types::regnamespace: return cx.reg_out ? cx.reg_out(c.type.oid, c.text) : c.text;
+        case types::regnamespace:
+        case types::regrole:
+        case types::regdatabase: return cx.reg_out ? cx.reg_out(c.type.oid, c.text) : c.text;
         case types::int2:
         case types::int4:
         case types::int8:

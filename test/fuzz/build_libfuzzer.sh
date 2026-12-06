@@ -770,7 +770,7 @@ else
                 "$ROOT/socketley/runtime/sql/db_collation.cpp" \
                 "$ROOT/socketley/runtime/sql/db_uca900.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_numfmt.cpp" \
-                "$ROOT/socketley/runtime/sql/db_funcs_math.cpp" "$ROOT/socketley/runtime/sql/db_funcs_types.cpp" "$ROOT/socketley/runtime/sql/db_funcs_vector.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_math.cpp" "$ROOT/socketley/runtime/sql/db_funcs_types.cpp" "$ROOT/socketley/shared/sql/pg_hash.cpp" "$ROOT/socketley/runtime/sql/db_funcs_vector.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_text.cpp" "$ROOT/socketley/runtime/sql/db_bind.cpp" \
                 "$ROOT/socketley/runtime/sql/db_jsonpath.cpp" "$ROOT/socketley/runtime/sql/db_regex.cpp" \
                 "$ROOT/socketley/runtime/sql/db_bulk.cpp" \
