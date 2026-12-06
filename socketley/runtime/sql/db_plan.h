@@ -68,6 +68,7 @@ struct explain_options
     bool costs{true}, analyze{false}, timing{true}, summary{false};
     double planning_ms{0}, execution_ms{0};
     explain_format format{explain_format::text};
+    uint8_t disabled{0};   // plan::disabled, filled in by explain()
 };
 std::string explain(const plan& p, const explain_options& eo);
 

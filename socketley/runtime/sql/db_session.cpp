@@ -158,13 +158,22 @@ std::string level_name(const txn_options& o)
 }
 
 // The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
-const std::map<std::string, std::string>& default_gucs()
+const std::map<std::string, std::string, std::less<>>& default_gucs()
 {
-    static const std::map<std::string, std::string> d{
+    static const std::map<std::string, std::string, std::less<>> d{
         {"application_name", ""},
         {"block_size", "8192"},
         // pgvector's, as its library defines them once loaded.
         {"hnsw.ef_search", "40"},
+        // The planner's switches, as Postgres 18 has them; those this planner has a choice for steer it.
+        {"enable_async_append", "on"}, {"enable_bitmapscan", "on"}, {"enable_distinct_reordering", "on"},
+        {"enable_gathermerge", "on"}, {"enable_group_by_reordering", "on"}, {"enable_hashagg", "on"},
+        {"enable_hashjoin", "on"}, {"enable_incremental_sort", "on"}, {"enable_indexonlyscan", "on"},
+        {"enable_indexscan", "on"}, {"enable_material", "on"}, {"enable_memoize", "on"}, {"enable_mergejoin", "on"},
+        {"enable_nestloop", "on"}, {"enable_parallel_append", "on"}, {"enable_parallel_hash", "on"},
+        {"enable_partition_pruning", "on"}, {"enable_partitionwise_aggregate", "off"},
+        {"enable_partitionwise_join", "off"}, {"enable_presorted_aggregate", "on"}, {"enable_self_join_elimination", "on"},
+        {"enable_seqscan", "on"}, {"enable_sort", "on"}, {"enable_tidscan", "on"},
         {"hnsw.iterative_scan", "off"},
         {"hnsw.max_scan_tuples", "20000"},
         {"hnsw.scan_mem_multiplier", "1"},
@@ -1051,6 +1060,13 @@ std::string db_session::setting(std::string_view name) const
 {
     const auto it = m_gucs.find(lower(name));
     return it == m_gucs.end() ? std::string() : it->second;
+}
+
+const std::string& db_session::guc(std::string_view key) const
+{
+    static const std::string none;
+    const auto it = m_gucs.find(key);
+    return it == m_gucs.end() ? none : it->second;
 }
 
 bool db_session::take_report_pending()
@@ -2278,6 +2294,14 @@ plan_options db_session::planning(const bind_context& cx) const
     plan_options o;
     o.bind = &cx;
     o.time_zone = &m_zone;
+    const auto on = [&](const char* g) { return setting(g) != "off"; };
+    o.enable_hashjoin = on("enable_hashjoin");
+    o.enable_mergejoin = on("enable_mergejoin");
+    o.enable_nestloop = on("enable_nestloop");
+    o.enable_seqscan = on("enable_seqscan");
+    o.enable_indexscan = on("enable_indexscan");
+    o.enable_sort = on("enable_sort");
+    o.enable_hashagg = on("enable_hashagg");
     return o;
 }
 
@@ -2763,9 +2787,9 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         exec_options o;
         o.temp_dir = m_engine.options().temp_dir;
         o.io = m_engine.io();
-        if (uint64_t wm = 0; size_setting(setting("work_mem"), wm) && wm)
+        if (uint64_t wm = 0; size_setting(guc("work_mem"), wm) && wm)
             o.work_mem = wm;
-        if (const double m = std::strtod(setting("hash_mem_multiplier").c_str(), nullptr); m >= 1)
+        if (const double m = std::strtod(guc("hash_mem_multiplier").c_str(), nullptr); m >= 1)
             o.hash_mem = static_cast<uint64_t>(static_cast<double>(o.work_mem) * m);
         o.now_us = mono_us;
         o.analyze = w.p->analyze;
@@ -2774,12 +2798,12 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             o.split = static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)) + 1;
         if (!m_engine.mirror())
             o.vectors = &m_engine.vectors();
-        o.ef_search = static_cast<uint32_t>(std::strtoul(setting("hnsw.ef_search").c_str(), nullptr, 10));
-        o.max_scan_tuples = std::strtoull(setting("hnsw.max_scan_tuples").c_str(), nullptr, 10);
-        if (const std::string& it = setting("hnsw.iterative_scan"); it != "off")
+        o.ef_search = static_cast<uint32_t>(std::strtoul(guc("hnsw.ef_search").c_str(), nullptr, 10));
+        o.max_scan_tuples = std::strtoull(guc("hnsw.max_scan_tuples").c_str(), nullptr, 10);
+        if (const std::string& it = guc("hnsw.iterative_scan"); it != "off")
             o.iterative_scan = it == "strict_order" ? 2 : 1;
         uint64_t timeout = 0;
-        if (duration_ms(setting("statement_timeout"), timeout) && timeout)
+        if (duration_ms(guc("statement_timeout"), timeout) && timeout)
             o.deadline_us = mono_us() + timeout * 1000;
         o.later = [this, alive](std::function<void()> f) {
             m_engine.later([alive, f = std::move(f)] {
@@ -3094,7 +3118,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
     return done({}, "SET");
 }
 
-void db_session::restore_gucs(const std::map<std::string, std::string>& to)
+void db_session::restore_gucs(const std::map<std::string, std::string, std::less<>>& to)
 {
     keep_gucs_at_begin();
     for (const auto& [k, v] : to)
@@ -3260,7 +3284,7 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             return db_error{"0A000", "only the UTF8 client encoding is supported"};
         value = "UTF8";   // the encoding's own name, as SHOW gives it
     }
-    else if (name == "row_security")
+    else if (name == "row_security" || name.starts_with("enable_"))
     {
         bool on = false;
         if (db_error e = bool_setting(name, value, on); e)
@@ -5310,8 +5334,13 @@ std::string db_session::plan_key(const bind_context& cx) const
     for (const char* g : {"timezone", "datestyle", "intervalstyle"})
     {
         k += '\0';
-        k += setting(g);
+        k += guc(g);
     }
+    // The planner's switches: a plan made with one off is not one for a session with it on.
+    k += '\0';
+    for (const char* g : {"enable_hashjoin", "enable_mergejoin", "enable_nestloop", "enable_seqscan", "enable_indexscan",
+                          "enable_sort", "enable_hashagg"})
+        k += guc(g) == "off" ? '0' : '1';
     k += '\0';
     k += m_query_text;
     return k;

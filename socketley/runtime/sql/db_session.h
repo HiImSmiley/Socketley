@@ -130,6 +130,8 @@ public:
 
     // A setting as SHOW gives it; empty for one that does not exist.
     std::string setting(std::string_view name) const;
+    // A setting by its lowercase key, without a copy: an empty string for one that does not exist.
+    const std::string& guc(std::string_view key) const;
     // The settings the protocol reports as they change, under the names ParameterStatus gives them.
     void reported(std::vector<std::pair<std::string_view, std::string_view>>& out) const;
     // Whether a reported setting may have changed since the last call (a SET, a RESET, a role, standby or not).
@@ -138,7 +140,7 @@ public:
     db_error set_guc(const std::string& name, std::string value);
     // The settings as they are now are what RESET goes back to (called once the startup's are applied).
     void keep_as_reset() { m_reset = m_gucs; }
-    const std::map<std::string, std::string>& reset_gucs() const { return m_reset; }
+    const std::map<std::string, std::string, std::less<>>& reset_gucs() const { return m_reset; }
     // Where CREATE and DROP DATABASE go and pg_database reads from; without one only the session's database is shown.
     void set_cluster(cluster_host* c) { m_cluster = c; }
     // The statements that make a fresh session on the owner this one as its pipeline began (plan 13.x): its settings
@@ -146,7 +148,7 @@ public:
     // changed in it.  Settings come first, outside the block, where a refused one ends nothing.
     std::vector<std::string> replay_state(char tx_at_start) const;
     // The settings back to `to`, what they drive (the zone, the styles) with them.
-    void restore_gucs(const std::map<std::string, std::string>& to);
+    void restore_gucs(const std::map<std::string, std::string, std::less<>>& to);
 
     // session_host: the sequences and settings the functions of a statement ask for.
     answer nextval(uint32_t seq, int64_t& out, db_error& err, std::function<void()> ready) override;
@@ -448,11 +450,11 @@ private:
     txn_options m_default_txn;           // default_transaction_isolation and read_only
 
     // Settings by lower-case name; the session's, and those the open transaction changed (rolled back with it).
-    std::map<std::string, std::string> m_gucs, m_reset;
+    std::map<std::string, std::string, std::less<>> m_gucs, m_reset;
     // Set by each change of m_gucs but the per-transaction isolation and read-only ones, which Postgres does not report.
     bool m_report_dirty{true}, m_reported_standby{false};
     // The settings as the transaction found them, taken at its first change of one (a rollback puts them back).
-    std::optional<std::map<std::string, std::string>> m_gucs_at_begin;
+    std::optional<std::map<std::string, std::string, std::less<>>> m_gucs_at_begin;
     void keep_gucs_at_begin()
     {
         if (m_txn && !m_gucs_at_begin)
@@ -463,7 +465,7 @@ private:
         if (m_gucs_at_begin)
             restore_gucs(*m_gucs_at_begin);
     }
-    std::map<std::string, std::string> m_local_saved;   // SET LOCAL: the values before, back at the end
+    std::map<std::string, std::string, std::less<>> m_local_saved;   // SET LOCAL: the values before, back at the end
     zone m_zone;
     ast::parse_options m_parse;   // standard_conforming_strings and escape_string_warning, as the scanner reads them
     std::vector<std::string> m_search_path{"public"};

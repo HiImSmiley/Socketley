@@ -802,6 +802,8 @@ struct plan
     bool writes{false};                   // changes a table that is not temporary (in WITH too)
     bool writes_temp{false};              // changes a temporary table
     std::string unpopulated;              // a materialized view it reads that has no rows yet: 55000 when run
+    // The enable_* switches that were off when it was made (bits as db_plan.cpp's disabled_bit), for EXPLAIN.
+    uint8_t disabled{0};
     // Statement-level triggers of its changes: the session runs the first before the statement, the second after it.
     std::vector<trigger_event> before_statement, after_statement;
 };

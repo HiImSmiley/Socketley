@@ -1044,6 +1044,11 @@ private:
     bool domain_targets(const relation_desc& r, target_table& t);
     bool bind_text(const std::string& sql, const relation_desc& r, std::optional<type_ref> want, bound::expr_ptr& out);
     std::string deparse(const bound::expr& e, const query& q) const;
+    // A sort key as EXPLAIN shows it: an expression the node below computed in parentheses, as a column of it.
+    std::string sort_key_text(const bound::expr& e, const query& q) const
+    {
+        return e.k == bound::kind::column ? deparse(e, q) : "(" + deparse(e, q) + ")";
+    }
     void filter_detail(node& n, const char* what, const std::vector<const bound::expr*>& v, const query& q) const;
 
     void add_columns(rel_plan& p, uint16_t rte, const std::vector<type_ref>& types)
@@ -2087,7 +2092,12 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     }
     // The cheapest: an index read costs its rows about twice (the entry, then the row), the own tree's once, and
     // each probe past the first a descent.
-    const auto cost = [](const path& p) { return (p.idx ? p.rows * 2.2 + 2 : p.rows) + (p.probes - 1) * (p.idx ? 2 : 1); };
+    // enable_seqscan off: a read of the whole table only where nothing else reaches it, as Postgres' disable_cost.
+    const auto cost = [&](const path& p) {
+        const bool whole = p.eqs.empty() && !p.lo && !p.hi;
+        return (p.idx ? p.rows * 2.2 + 2 : p.rows) + (p.probes - 1) * (p.idx ? 2 : 1) +
+               (whole && !m_o.enable_seqscan ? 1e10 : 0);
+    };
     const path* best = &paths[0];
     for (const path& p : paths)
         if ((!p.eqs.empty() || p.lo || p.hi) && cost(p) < cost(*best))
@@ -4429,7 +4439,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             sk.expr = column_program(k.target, cur.n->out[k.target]);
             sk.desc = k.desc;
             sk.nulls_first = k.nulls_first;
-            line += (s->keys.empty() ? "" : ", ") + deparse(*q.targets[k.target].e, q) + (k.desc ? " DESC" : "");
+            line += (s->keys.empty() ? "" : ", ") + sort_key_text(*q.targets[k.target].e, q) + (k.desc ? " DESC" : "");
             s->keys.push_back(std::move(sk));
         };
         for (const order_key& k : q.distinct_on)
@@ -4493,7 +4503,7 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             sk.desc = k.desc;
             sk.nulls_first = k.nulls_first;
             s->keys.push_back(std::move(sk));
-            line += (i ? ", " : "") + deparse(*q.targets[k.target].e, q) + (k.desc ? " DESC" : "");
+            line += (i ? ", " : "") + sort_key_text(*q.targets[k.target].e, q) + (k.desc ? " DESC" : "");
         }
         s->details.push_back(std::move(line));
         if (top)
@@ -5968,6 +5978,38 @@ bool cte_subplan(const node& s)
 }
 
 // `shift` indents a subplan's nodes below its label; `ctes`, given for the root, are shown under it as initplans.
+// A node kind an enable_* switch turns off.
+enum class disabled_bit : uint8_t
+{
+    seqscan = 1, indexscan = 2, sort = 4, nestloop = 8, hashjoin = 16, mergejoin = 32, hashagg = 64
+};
+
+// Whether the planner took `n` although its switch was off, which Postgres 18's EXPLAIN shows as Disabled.
+bool disabled(const node& n, uint8_t mask)
+{
+    disabled_bit b{};
+    switch (n.kind)
+    {
+    case node_kind::scan:
+    {
+        const auto& s = static_cast<const scan_node&>(n);
+        b = s.range.lower || s.range.upper ? disabled_bit::indexscan : disabled_bit::seqscan;
+        break;
+    }
+    case node_kind::system_scan: b = disabled_bit::seqscan; break;
+    case node_kind::index_scan:
+    case node_kind::vector_scan: b = disabled_bit::indexscan; break;
+    case node_kind::sort:
+    case node_kind::top_n: b = disabled_bit::sort; break;
+    case node_kind::nested_loop: b = disabled_bit::nestloop; break;
+    case node_kind::hash_join: b = disabled_bit::hashjoin; break;
+    case node_kind::merge_join: b = disabled_bit::mergejoin; break;
+    case node_kind::hash_agg: b = disabled_bit::hashagg; break;
+    default: return false;
+    }
+    return mask & static_cast<uint8_t>(b);
+}
+
 void explain_node(const node& n, int depth, const explain_options& eo, std::string& out, int shift = 0,
                   const plan* ctes = nullptr)
 {
@@ -5984,6 +6026,8 @@ void explain_node(const node& n, int depth, const explain_options& eo, std::stri
     out += line + "\n";
     char buf[160];
     const std::string pad(static_cast<size_t>((depth > 0 ? depth * 6 + 2 : 2) + shift), ' ');
+    if (disabled(n, eo.disabled))
+        out += pad + "Disabled: true\n";
     for (const std::string& d : n.details)
     {
         out += pad + d + "\n";
@@ -6247,7 +6291,7 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         o.add("Actual Rows", fixed(static_cast<double>(n.actual_rows) / loops, n.loops ? 2 : 0), ex_field::kind::number);
         o.add("Actual Loops", std::to_string(n.loops), ex_field::kind::number);
     }
-    o.add("Disabled", "false", ex_field::kind::number);
+    o.add("Disabled", disabled(n, eo.disabled) ? "true" : "false", ex_field::kind::number);
     for (const std::string& d : n.details)
     {
         const size_t c = d.find(": ");
@@ -6452,6 +6496,13 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
 {
     out = plan{};
     out.mysql = o.bind && o.bind->mysql;
+    using B = detail::disabled_bit;
+    for (const auto& [on, bit] : {std::pair{o.enable_seqscan, B::seqscan}, {o.enable_indexscan, B::indexscan},
+                                  {o.enable_sort, B::sort}, {o.enable_nestloop, B::nestloop},
+                                  {o.enable_hashjoin, B::hashjoin}, {o.enable_mergejoin, B::mergejoin},
+                                  {o.enable_hashagg, B::hashagg}})
+        if (!on)
+            out.disabled |= static_cast<uint8_t>(bit);
     detail::planner p(o, err, out);
     const detail::planner::noting noted(p);
     const detail::layout none;
@@ -6489,8 +6540,10 @@ bool make_plan(const query& q, const plan_options& o, plan& out, plan_error& err
     return true;
 }
 
-std::string explain(const plan& p, const explain_options& eo)
+std::string explain(const plan& p, const explain_options& given)
 {
+    explain_options eo = given;
+    eo.disabled = p.disabled;
     const explain_format f = eo.format;
     if (f != explain_format::text)
     {
