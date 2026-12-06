@@ -1006,8 +1006,15 @@ private:
     // With shards the answer to a change of the keys goes once keys.json holds it, which the other shards read for a key
     // they lack: one answered before the file is written is refused there (403) for a moment.
     bool m_keys_wait{false};
+    // In a cluster the answer to a request that proposed a task goes out once a majority holds its entry, and a
+    // proposal lost with its leader is answered 503: no uid a client was told is given out again by the next leader.
+    std::vector<uint64_t> m_commit_wait;
+    const socketley::http::server_conn* m_commit_conn{nullptr};
+    std::map<uint64_t, std::vector<std::function<void(bool lost)>>> m_commit_hooks;
+    void commit_ended(uint64_t uid, bool lost);
+    response leader_lost(std::string_view api) const;
     bool answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
-                           const std::string& origin);
+                           const std::string& origin, std::string_view api = "meilisearch");
     // A task's line of tasks.log as it stands, with what it sent while it is still to run or, by `with_work`, for a
     // finished one a journal names.
     std::string task_line(const task& t, bool with_work = false) const;

@@ -1915,8 +1915,35 @@ const socketley::http::cors::answer& search_run::cors_for(std::string_view origi
     return m_cors_answer;
 }
 
+search_run::response search_run::leader_lost(std::string_view api) const
+{
+    // Retry-After as when there is no leader: the write was never committed, and its uid may name another task now.
+    const std::string why = "The cluster's leader changed before the write was committed; send it again.";
+    response out;
+    out.status = 503;
+    out.extra = "Retry-After: 1\r\n";
+    if (api == "elasticsearch")
+        out.body = "{\"error\":{\"root_cause\":[{\"type\":\"cluster_block_exception\",\"reason\":" + jstr(why) +
+                   "}],\"type\":\"cluster_block_exception\",\"reason\":" + jstr(why) + "},\"status\":503}";
+    else if (api == "typesense")
+        out.body = "{\"message\":" + jstr(why) + "}";
+    else
+    {
+        api_error e = api_fail("internal", why);
+        e.status = 503;
+        out.body = e.json();
+    }
+    return out;
+}
+
 void search_run::answer(const std::shared_ptr<socketley::http::server_conn>& c, const response& r, std::string_view origin)
 {
+    // An answer sent by a path that did not wait for its proposals' commit leaves none for the next request.
+    if (m_commit_conn == c.get())
+    {
+        m_commit_wait.clear();
+        m_commit_conn = nullptr;
+    }
     if (r.status >= 400)
         ++m_owner.m_stat_refused;
     std::string& o = c->out;
@@ -2267,7 +2294,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                     m_wrong_keys.missed(from);
                     ++m_fig.keys_refused;
                 }
-                if (!answer_after_line(c, out, r.origin))
+                if (!answer_after_line(c, out, r.origin, "typesense"))
                     answer(c, out, r.origin);
                 continue;
             }
@@ -2302,7 +2329,7 @@ void search_run::serve(const std::shared_ptr<socketley::http::server_conn>& c)
                     m_wrong_keys.missed(from);
                     ++m_fig.keys_refused;
                 }
-                if (!answer_after_line(c, out, r.origin))
+                if (!answer_after_line(c, out, r.origin, "elasticsearch"))
                     answer(c, out, r.origin);
                 continue;
             }
@@ -2505,9 +2532,60 @@ void search_run::persist_task(const task& t)
         compact_tasks(256);
 }
 
-bool search_run::answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
-                                   const std::string& origin)
+void search_run::commit_ended(uint64_t uid, bool lost)
 {
+    const auto hooks = m_commit_hooks.find(uid);
+    if (hooks == m_commit_hooks.end())
+        return;
+    auto run = std::move(hooks->second);
+    m_commit_hooks.erase(hooks);
+    for (auto& h : run)
+        h(lost);
+}
+
+bool search_run::answer_after_line(const std::shared_ptr<socketley::http::server_conn>& c, const response& out,
+                                   const std::string& origin, std::string_view api)
+{
+    if (m_commit_conn == c.get())
+    {
+        std::vector<uint64_t> uids = std::move(m_commit_wait);
+        m_commit_wait.clear();
+        m_commit_conn = nullptr;
+        std::erase_if(uids, [&](uint64_t u) {
+            const auto it = m_task_by_uid.find(u);
+            return it == m_task_by_uid.end() || !it->second->held;
+        });
+        if (!uids.empty())
+        {
+            // The line and keys waits come after the commit, as the answer would have taken them now.
+            const bool line = m_line_wait, keys = m_keys_wait;
+            m_line_wait = m_keys_wait = false;
+            c->waiting = true;
+            auto left = std::make_shared<size_t>(uids.size());
+            auto lost = std::make_shared<bool>(false);
+            for (const uint64_t u : uids)
+                m_commit_hooks[u].push_back([this, c, out, origin, api = std::string(api), line, keys, left, lost](bool l) {
+                    *lost = *lost || l;
+                    if (--*left)
+                        return;
+                    c->waiting = false;
+                    if (c->dead)
+                        return;
+                    if (*lost)
+                        answer(c, leader_lost(api), origin);
+                    else
+                    {
+                        m_line_wait = line;
+                        m_keys_wait = keys;
+                        if (answer_after_line(c, out, origin, api))
+                            return;
+                        answer(c, out, origin);
+                    }
+                    m_http.resume(c);
+                });
+            return true;
+        }
+    }
     if (m_keys_wait)
     {
         m_keys_wait = false;

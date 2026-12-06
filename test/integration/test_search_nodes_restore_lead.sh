@@ -13,6 +13,8 @@
 #   * the leadership kept by a node that cannot run what it commits
 #   * the install never ending once its source is back
 #   * a cut-off leader's proposals holding up the copy's tasks behind them, or left waiting once the copy is in
+#   * their clients answered 202 before a majority held them, the uids then the new leader's writes: RED on team/sql
+#     370aeba12 "202 202" and "uid 53: 901 missing"; answered 503 once the leader knows them lost
 #
 # RED without the fix (team/sql 9aee46a9b): "it takes no write while it installs" got "task 27: enqueued" (the
 # snapshot's last task 51), and "and hands the leadership on" got the node installing.
@@ -103,12 +105,12 @@ same "then every node follows the log, holding every write" \
 L=none; for _ in $(seq 1 150); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
 O=$(for n in a b c; do [ $n != "$L" ] && echo $n; done | tr '\n' ' ')
 declare -A OP; for n in $O; do OP[$n]=$(pid_of $n); kill -STOP "${OP[$n]}"; done
-# Both sent at once: under load the leader can step down, having heard no majority for an election timeout, before a
-# second request reaches it.
-api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":901,"t":"cut off"}]' > "$T/w1" & w1=$!
-api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":902,"t":"cut off too"}]' > "$T/w2" & w2=$!
-wait "$w1" "$w2"
-t1=$(task_of < "$T/w1"); t2=$(task_of < "$T/w2")
+# Answered once the leader knows what became of them: left running, read after it is thawed.
+for i in 1 2; do
+    api "${PORT[$L]}" POST /indexes/books/documents --max-time 120 -w ' %{http_code}' \
+        --data "[{\"id\":90$i,\"t\":\"cut off $i\"}]" > "$T/w$i" &
+done
+sleep 1
 lpid=$(pid_of "$L"); kill -STOP "$lpid"
 for n in $O; do kill -9 "${OP[$n]}"; done
 for n in $O; do for _ in $(seq 1 50); do [ -z "$(pid_of $n)" ] && break; sleep 0.1; done; "$BIN" start s$n >/dev/null 2>&1; done
@@ -122,16 +124,22 @@ td=$(api "$(leader_port)" DELETE "/tasks?uids=$tl" | task_of)
 wait_task "$(leader_port)" "$td" >/dev/null
 compacted() { for n in $O; do [ "$(snap_of $n)" != "${S0[$n]}" ] || return 1; done; }
 for _ in $(seq 1 200); do compacted && break; sleep 0.1; done
-same "a cut-off leader holds a write, while the other two lead and compact their logs past it" \
-    "$([ -n "$t1$t2" ] && echo held) $(compacted && echo compacted)" "held compacted"
+same "a cut-off leader holds its writes, while the other two lead and compact their logs past them" \
+    "$(compacted && echo compacted)" "compacted"
 in0=$(ins "$L") c0=$(grep -c "search s$L: the snapshot is in, by a copy" "$SOCKETLEY_DLOG")
 kill -CONT "$lpid"; lpid=
 leader() { leader_of a b c; }
 for _ in $(seq 1 300); do [ "$(ins "$L")" -gt "$in0" ] && break; sleep 0.1; done
 same "thawed, it installs the snapshot by a copy and ends it" \
     "$([ "$(grep -c "search s$L: the snapshot is in, by a copy" "$SOCKETLEY_DLOG")" -gt "$c0" ] && echo copy)" "copy"
-same "and no write it held is left waiting" "$(for t in $t1 $t2; do wait_task "${PORT[$L]}" "$t"; done | grep -v -x -E 'failed|succeeded')" ""
+code_of() { sed -n 's/.* \([0-9][0-9]*\)$/\1/p' "$T/w$1"; }
+for i in 1 2; do for _ in $(seq 1 1200); do [ -n "$(code_of $i)" ] && break; sleep 0.1; done; done
+same "and its writes are answered once it knows them lost, none with a uid" \
+    "$(for i in 1 2; do echo "$(code_of $i)"; done | grep -v -x -E '503|307' | tr '\n' ' ')" ""
+told=$(for i in 1 2; do t=$(sed 's/ [0-9]*$//' "$T/w$i" | task_of); [ -n "$t" ] && \
+    [ "$(api "$(leader_port)" GET /indexes/books/documents/90$i -o /dev/null -w '%{http_code}')" != 200 ] && echo "uid $t: 90$i missing"; done)
+same "and no uid it told a client names another write" "$told" ""
 same "holding what the cluster holds" "$(wait_docs "${PORT[$L]}" books "$((id - 1))" 300)" "$((id - 1))"
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 11 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 12 ] || exit 1

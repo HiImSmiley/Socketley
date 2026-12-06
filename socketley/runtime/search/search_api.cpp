@@ -443,6 +443,16 @@ search_run::response search_run::enqueue(task t, int status)
         finish(ref, {}, api_fail("internal", "This node does not lead the cluster; write to " +
                                                  (cluster_leader_url().empty() ? std::string("its leader") : cluster_leader_url()) + ".")
                             .json());
+    else if (m_cluster && !m_cluster_local && m_serving)
+    {
+        // The client being answered waits for this proposal's commit (answer_after_line).
+        if (m_commit_conn != m_serving.get())
+        {
+            m_commit_wait.clear();
+            m_commit_conn = m_serving.get();
+        }
+        m_commit_wait.push_back(ref.uid);
+    }
     response r;
     r.status = status;
     r.body = summary_json(ref);

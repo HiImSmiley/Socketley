@@ -12,6 +12,8 @@
 #   * a node back from a stop not catching up
 #   * a task run before a majority held it: acknowledged, then lost with its leader
 #   * a write a cut-off leader could not commit left enqueued for good once another leader's log replaced it
+#   * a write answered 202 before a majority held it, whose uid the next leader gave another write: read back
+#     succeeded, the document on no node -- RED before the answer waited for the commit: "202 202", "uid 23: 901 missing"
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -105,25 +107,34 @@ for n in a b c; do [ $n != "$F" ] && "$BIN" start s$n >/dev/null 2>&1; done
 same "and is ready again with its cluster" "$(ready_of $F 1)" "1"
 
 # A leader left alone with two writes it cannot commit (the others frozen, then killed, so what it sent them is lost),
-# itself frozen while the other two elect a leader whose log has neither: once thawed it follows that log, and both
-# writes end failed rather than wait for a commit that cannot come.
+# itself frozen while the other two elect a leader whose log has neither and which takes two writes of its own -- under
+# the same uids, the next after its log's last. The cut-off leader answers its two only once it knows them lost: 503,
+# never a 202 whose uid the new leader's writes then read back as (succeeded, and the document nowhere).
 L=none; for _ in $(seq 1 300); do L=$(leader); [ "$L" != none ] && break; sleep 0.1; done
 O=$(for n in a b c; do [ $n != "$L" ] && echo $n; done | tr '\n' ' ')
 pid_of() { ss -ltnpH "sport = :${PORT[$1]}" | grep -o 'pid=[0-9]*' | cut -d= -f2 | grep -vx "$SOCKETLEY_DPID" | head -1; }
 declare -A OP; for n in $O; do OP[$n]=$(pid_of $n); kill -STOP "${OP[$n]}"; done
-# Both sent at once: under load the leader can step down, having heard no majority for an election timeout, before a
-# second request reaches it -- and a write it refuses outright is no write left waiting either.
-api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":901,"title":"cut off"}]' > "$T/w1" & w1=$!
-api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":902,"title":"cut off too"}]' > "$T/w2" & w2=$!
-wait "$w1" "$w2"
-t1=$(task_of < "$T/w1"); t2=$(task_of < "$T/w2")
+# Answered once the leader knows: left running, read after it is thawed.
+for i in 1 2; do
+    api "${PORT[$L]}" POST /indexes/books/documents --max-time 90 -w ' %{http_code}' \
+        --data "[{\"id\":90$i,\"title\":\"cut off $i\"}]" > "$T/w$i" &
+done
+sleep 1
 lp=$(pid_of "$L"); kill -STOP "$lp"
 for n in $O; do kill -9 "${OP[$n]}"; done
 for n in $O; do for _ in $(seq 1 50); do [ -z "$(pid_of $n)" ] && break; sleep 0.1; done; "$BIN" start s$n >/dev/null 2>&1; done
 NL=none; for _ in $(seq 1 300); do for n in $O; do [ "$(stat_of s$n cluster_role)" = leader ] && NL=$n; done; [ "$NL" != none ] && break; sleep 0.1; done
+for i in 3 4; do t=$(api "${PORT[$NL]}" POST /indexes/books/documents --data "[{\"id\":90$i,\"title\":\"new leader $i\"}]" | task_of); done
+wait_task "${PORT[$NL]}" "$t" >/dev/null
 kill -CONT "$lp"
-ended=$(for t in $t1 $t2; do wait_task "${PORT[$L]}" "$t"; done | sort -u | tr '\n' ' ')
-same "a cut-off leader's writes all end failed once another leads" "$([ "$NL" != none ] && echo led) $([ -n "$t1$t2" ] && echo took) $ended" "led took failed "
+for i in 1 2; do for _ in $(seq 1 900); do [ -n "$(sed -n 's/.* \([0-9][0-9]*\)$/\1/p' "$T/w$i")" ] && break; sleep 0.1; done; done
+codes=$(for i in 1 2; do echo "$(sed -n 's/.* \([0-9][0-9]*\)$/\1/p' "$T/w$i")"; done | tr '\n' ' ')
+same "a cut-off leader's writes are answered once it knows them lost, none with a uid" \
+    "$([ "$NL" != none ] && echo led) $(echo "$codes" | tr ' ' '\n' | grep -v -x -E '503|307|' | tr '\n' ' ')" "led "
+# Each uid a client was told names its own write on the leader of now.
+told=$(for i in 1 2; do t=$(sed 's/ [0-9]*$//' "$T/w$i" | task_of); [ -n "$t" ] && \
+    [ "$(api "${PORT[$NL]}" GET /indexes/books/documents/90$i -o /dev/null -w '%{http_code}')" != 200 ] && echo "uid $t: 90$i missing"; done)
+same "and no uid it told a client names another write" "$told" ""
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
-[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 18 ] || exit 1
+[ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 19 ] || exit 1

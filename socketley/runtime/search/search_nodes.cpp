@@ -445,6 +445,7 @@ void search_run::cluster_drop_lost()
             ++c.lost;
             finish(*t->second, {}, api_fail("internal", "The cluster's leader changed before the write was "
                                                         "committed; send it again.").json());
+            commit_ended(it->second.uid, true);
         }
         it = c.held.erase(it);
     }
@@ -603,13 +604,15 @@ void search_run::cluster_apply_entry(const raft::entry& e)
             ++c.lost;
             finish(*t->second, {}, api_fail("internal", "The cluster's leader changed before the write was "
                                                         "committed; send it again.").json());
+            commit_ended(it->second.uid, true);
         }
         it = c.held.erase(it);
     }
     if (have != m_task_by_uid.end() && have->second->raft_index == e.index)
     {
-        // This node's own proposal, now on a majority: it runs.
+        // This node's own proposal, now on a majority: it runs, and its client is answered.
         have->second->held = false;
+        commit_ended(uid, false);
         return;
     }
     // Another node's task, or one this node holds under another entry: the log's is the task under that uid.
@@ -633,6 +636,9 @@ void search_run::cluster_take(task&& t)
     t.enqueued_ns = now_ns();
     if (const auto have = m_task_by_uid.find(uid); have != m_task_by_uid.end())
     {
+        // A proposal of this node's still waiting under that uid lost its entry to another.
+        if (have->second->held)
+            commit_ended(uid, true);
         *have->second = std::move(t);
         persist_task(*have->second);
         tasks_moved();
