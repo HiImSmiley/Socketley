@@ -64,6 +64,19 @@ checkin() {
     fi
 }
 
+# One statement or psql meta-command (\bind) on psql's stdin, in a session of its own.
+checkf() {
+    local sql=$2 want=$3 got
+    got=$(printf '%s\n' "$sql" | PGPASSWORD=app-pw PGTZ=UTC timeout 30 "$PSQL" -X -q -f - \
+          "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" 2>&1)
+    TOTAL=$((TOTAL+1))
+    if [ "$got" = "$want" ]; then
+        PASS=$((PASS+1)); echo "  PASS: $sql"
+    else
+        FAIL=$((FAIL+1)); echo "  FAIL [$sql]"; diff <(echo "$want") <(echo "$got") | sed 's/^/    /'
+    fi
+}
+
 check iso 'SELECT encode('\''\xff'\''::bytea, '\''base64url'\''), encode('\''\xffee'\''::bytea, '\''base64url'\''), encode('\''\x00ff7e3f'\''::bytea, '\''base64url'\''), encode('\'''\''::bytea, '\''base64url'\'')' "$(cat <<'WANT'
  encode | encode | encode | encode 
 --------+--------+--------+--------
@@ -3216,6 +3229,178 @@ checkin 'CREATE TABLE pg19_cbig (id int, s text CHECK (s <> '\''bad'\'')); COPY 
 ERROR:  new row for relation "pg19_cbig" violates check constraint "pg19_cbig_s_check"
 DETAIL:  Failing row contains (18585, bad).
 CONTEXT:  COPY pg19_cbig, line 18585: "18585	bad"
+WANT
+)"
+
+# the cumulative statistics, each statement in a session of its own: Postgres' counters reach its views when the session that made them ends
+checkf iso 'CREATE TABLE pg19_sc (id int PRIMARY KEY, v int, w text); CREATE INDEX pg19_sc_v ON pg19_sc (v); INSERT INTO pg19_sc SELECT g, g, '\''x'\'' FROM generate_series(1, 5) g' "$(cat <<'WANT'
+
+WANT
+)"
+checkf iso 'UPDATE pg19_sc SET v = 0 WHERE id = 2' "$(cat <<'WANT'
+
+WANT
+)"
+checkf iso 'DELETE FROM pg19_sc WHERE id = 5' "$(cat <<'WANT'
+
+WANT
+)"
+checkf iso 'BEGIN; INSERT INTO pg19_sc VALUES (9, 9, '\''y'\''); ROLLBACK' "$(cat <<'WANT'
+
+WANT
+)"
+checkf iso 'SELECT count(*) FROM pg19_sc' "$(cat <<'WANT'
+ count 
+-------
+     4
+(1 row)
+WANT
+)"
+checkf iso 'SELECT v FROM pg19_sc WHERE id = 3' "$(cat <<'WANT'
+ v 
+---
+ 3
+(1 row)
+WANT
+)"
+checkf iso 'SELECT v FROM pg19_sc WHERE id = $1 \bind 4 \g' "$(cat <<'WANT'
+ v 
+---
+ 4
+(1 row)
+WANT
+)"
+checkf iso 'SELECT v FROM pg19_sc WHERE id = $1 \bind 42 \g' "$(cat <<'WANT'
+ v 
+---
+(0 rows)
+WANT
+)"
+checkf iso 'UPDATE pg19_sc SET w = '\''z'\'' WHERE id = $1 \bind 1 \g' "$(cat <<'WANT'
+
+WANT
+)"
+checkf iso 'SELECT * FROM pg19_sc WHERE id = $1 FOR UPDATE \bind 3 \g' "$(cat <<'WANT'
+ id | v | w 
+----+---+---
+  3 | 3 | x
+(1 row)
+WANT
+)"
+checkf iso 'SET enable_bitmapscan = off; SET enable_seqscan = off; SELECT id, w FROM pg19_sc WHERE v = 3' "$(cat <<'WANT'
+ id | w 
+----+---
+  3 | x
+(1 row)
+WANT
+)"
+checkf iso 'SELECT relname, seq_scan, seq_tup_read, idx_scan, idx_tup_fetch, n_tup_ins, n_tup_upd, n_tup_del, n_live_tup, n_dead_tup, n_mod_since_analyze, n_ins_since_vacuum, last_seq_scan IS NOT NULL AS seq_at, last_idx_scan IS NOT NULL AS idx_at, vacuum_count, analyze_count, last_analyze IS NULL AS never_analyzed, stats_reset FROM pg_stat_user_tables WHERE relname = '\''pg19_sc'\''' "$(cat <<'WANT'
+ relname | seq_scan | seq_tup_read | idx_scan | idx_tup_fetch | n_tup_ins | n_tup_upd | n_tup_del | n_live_tup | n_dead_tup | n_mod_since_analyze | n_ins_since_vacuum | seq_at | idx_at | vacuum_count | analyze_count | never_analyzed | stats_reset 
+---------+----------+--------------+----------+---------------+-----------+-----------+-----------+------------+------------+---------------------+--------------------+--------+--------+--------------+---------------+----------------+-------------
+ pg19_sc |        3 |            4 |        8 |             7 |         6 |         2 |         1 |          4 |          4 |                   8 |                  6 | t      | t      |            0 |             0 | t              | 
+(1 row)
+WANT
+)"
+checkf iso 'SELECT indexrelname, idx_scan, idx_tup_read, idx_tup_fetch, last_idx_scan IS NOT NULL AS at FROM pg_stat_user_indexes WHERE relname = '\''pg19_sc'\'' ORDER BY 1' "$(cat <<'WANT'
+ indexrelname | idx_scan | idx_tup_read | idx_tup_fetch | at 
+--------------+----------+--------------+---------------+----
+ pg19_sc_pkey |        7 |            6 |             6 | t
+ pg19_sc_v    |        1 |            1 |             1 | t
+(2 rows)
+WANT
+)"
+checkf iso 'ANALYZE pg19_sc' "$(cat <<'WANT'
+
+WANT
+)"
+checkf iso 'VACUUM pg19_sc' "$(cat <<'WANT'
+
+WANT
+)"
+checkf iso 'SELECT n_live_tup, n_dead_tup, n_mod_since_analyze, n_ins_since_vacuum, vacuum_count, analyze_count, last_vacuum IS NOT NULL AS vacuumed, last_analyze IS NOT NULL AS analyzed, total_analyze_time >= 0 AS timed FROM pg_stat_all_tables WHERE relname = '\''pg19_sc'\''' "$(cat <<'WANT'
+ n_live_tup | n_dead_tup | n_mod_since_analyze | n_ins_since_vacuum | vacuum_count | analyze_count | vacuumed | analyzed | timed 
+------------+------------+---------------------+--------------------+--------------+---------------+----------+----------+-------
+          4 |          0 |                   0 |                  0 |            1 |             1 | t        | t        | t
+(1 row)
+WANT
+)"
+checkf iso 'SELECT relname FROM pg_stat_sys_tables WHERE relname = '\''pg19_sc'\'' UNION ALL SELECT schemaname || '\''.'\'' || relname FROM pg_stat_sys_tables WHERE relname = '\''pg_class'\''' "$(cat <<'WANT'
+       relname       
+---------------------
+ pg_catalog.pg_class
+(1 row)
+WANT
+)"
+checkf iso 'SELECT pg_stat_reset_single_table_counters('\''pg19_sc'\''::regclass)' "$(cat <<'WANT'
+ pg_stat_reset_single_table_counters 
+-------------------------------------
+ 
+(1 row)
+WANT
+)"
+checkf iso 'SELECT n_tup_ins, n_live_tup, seq_scan, stats_reset IS NOT NULL AS reset FROM pg_stat_user_tables WHERE relname = '\''pg19_sc'\''' "$(cat <<'WANT'
+ n_tup_ins | n_live_tup | seq_scan | reset 
+-----------+------------+----------+-------
+         0 |          0 |        0 | t
+(1 row)
+WANT
+)"
+checkf iso 'SELECT indexrelname, idx_scan, stats_reset IS NOT NULL AS reset FROM pg_stat_user_indexes WHERE relname = '\''pg19_sc'\'' ORDER BY 1' "$(cat <<'WANT'
+ indexrelname | idx_scan | reset 
+--------------+----------+-------
+ pg19_sc_pkey |        7 | f
+ pg19_sc_v    |        1 | f
+(2 rows)
+WANT
+)"
+checkf iso 'SELECT datname, confl_tablespace, confl_lock, confl_snapshot, confl_bufferpin, confl_deadlock, confl_active_logicalslot FROM pg_stat_database_conflicts WHERE datname = current_database()' "$(cat <<'WANT'
+ datname  | confl_tablespace | confl_lock | confl_snapshot | confl_bufferpin | confl_deadlock | confl_active_logicalslot 
+----------+------------------+------------+----------------+-----------------+----------------+--------------------------
+ postgres |                0 |          0 |              0 |               0 |              0 |                        0
+(1 row)
+WANT
+)"
+checkf iso 'SELECT count(*) FROM pg_stat_user_functions' "$(cat <<'WANT'
+ count 
+-------
+     0
+(1 row)
+WANT
+)"
+checkf iso 'SELECT count(*) FROM pg_stat_subscription_stats' "$(cat <<'WANT'
+ count 
+-------
+     0
+(1 row)
+WANT
+)"
+checkf iso 'SELECT type, count(*) FROM pg_wait_events GROUP BY 1 ORDER BY type COLLATE "C"' "$(cat <<'WANT'
+   type    | count 
+-----------+-------
+ Activity  |    18
+ Buffer    |     4
+ Client    |     9
+ Extension |     1
+ IO        |    83
+ IPC       |    62
+ LWLock    |    87
+ Lock      |    12
+ Timeout   |    11
+(9 rows)
+WANT
+)"
+checkf iso 'SELECT * FROM pg_wait_events WHERE type = '\''Buffer'\'' ORDER BY name COLLATE "C"' "$(cat <<'WANT'
+  type  |         name         |                                                                                 description                                                                                 
+--------+----------------------+-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+ Buffer | BufferCleanup        | Waiting to acquire an exclusive pin on a buffer. Buffer pin waits can be protracted if another process holds an open cursor that last read data from the buffer in question
+ Buffer | BufferExclusive      | Waiting to acquire an exclusive lock on a buffer
+ Buffer | BufferShareExclusive | Waiting to acquire a share exclusive lock on a buffer
+ Buffer | BufferShared         | Waiting to acquire a shared lock on a buffer
+(4 rows)
+WANT
+)"
+checkf iso 'DROP TABLE pg19_sc' "$(cat <<'WANT'
+
 WANT
 )"
 

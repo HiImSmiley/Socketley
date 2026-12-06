@@ -74,6 +74,8 @@ public:
     {
         m_groups = g.empty() ? nullptr : std::make_shared<const std::vector<std::string>>(std::move(g));
     }
+    // The database's own ANALYZE runs, counted as autoanalyze's.
+    void act_as_autovacuum() { m_autovacuum = true; }
     db_session(const db_session&) = delete;
     db_session& operator=(const db_session&) = delete;
 
@@ -139,6 +141,7 @@ public:
     bool take_report_pending();
     // A setting as SET gives it (the startup's parameters too): checked, applied, and shown by SHOW; empty for done.
     db_error set_guc(const std::string& name, std::string value);
+    void sync_track_counts();
     // The settings as they are now are what RESET goes back to (called once the startup's are applied).
     void keep_as_reset() { m_reset = m_gucs; }
     const std::map<std::string, std::string, std::less<>>& reset_gucs() const { return m_reset; }
@@ -333,6 +336,10 @@ private:
     void send_explain(const plan& pl, const explain_options& eo, const std::vector<pg::column>& cols,
                       const std::function<void(db_error, std::string)>& done);
     void run_vacuum(const ast::statement& s, std::function<void(db_error, std::string)> done, bool rebuilt = false);
+    // The tables VACUUM or ANALYZE names, or every one of the database but the catalog's.
+    db_error vacuum_tables(const ast::vacuum_statement& s, std::vector<std::shared_ptr<const relation_desc>>& out);
+    db_error count_vacuum(const ast::vacuum_statement& s, uint64_t began_us);
+    void count_index_builds(const catalog_view& before);
     void run_lock(const ast::statement& s, std::function<void(db_error, std::string)> done);
     void run_wait(const ast::wait_statement& s, std::function<void(db_error, std::string)> done);
     void wait_status(const char* status, std::function<void(db_error, std::string)> done);
@@ -440,7 +447,6 @@ private:
     // The temporary schema, named at the session's first DDL and dropped with all in it when the session ends.
     std::string m_temp_name;
     std::vector<ddl_effect::on_commit> m_on_commit;
-    std::map<tree_id, uint64_t> m_txn_changes;   // rows the open transaction changed per table, for auto-analyze
     std::shared_ptr<std::vector<ddl_effect::on_commit>> m_on_commit_running;
     // pg_sleep's timer: armed by the first ask, fired when its time is up.
     // An advisory lock the statement waits for, its answer once the lock manager gave one.
@@ -519,6 +525,8 @@ private:
     uint64_t m_point_reads{0};
     std::string m_query;                  // the last statement's text, for pg_stat_activity
     int64_t m_query_start{0}, m_xact_start{0};
+    bool m_autovacuum{false};
+    bool m_track_counts{true};   // track_counts: the scans and writes add to pg_stat's counters
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
     // COPY FROM's data that came while its BEFORE STATEMENT triggers ran.
     struct copy_held

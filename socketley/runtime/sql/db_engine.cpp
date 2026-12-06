@@ -325,6 +325,28 @@ void db_engine::cache_plan(std::string key, std::shared_ptr<const catalog_view> 
     m_plans.emplace(std::move(key), cached{std::move(at), std::move(p), m_plan_lru.begin()});
 }
 
+void db_engine::count_tuples(const std::unordered_map<tree_id, txn::tup_counts>& tups, bool committed)
+{
+    for (const auto& [t, c] : tups)
+    {
+        auto& s = m_rel_stats.tables[t];
+        s.n_tup_ins += c.ins;
+        s.n_tup_upd += c.upd;
+        s.n_tup_del += c.del;
+        s.n_ins_since_vacuum += c.ins;   // an aborted insert's too, as Postgres counts it
+        if (!committed)
+        {
+            // What it wrote is dead: its inserted rows and the new versions of the rows it updated.
+            s.n_dead_tup += c.ins + c.upd;
+            continue;
+        }
+        s.n_live_tup = s.n_live_tup + c.ins > c.del ? s.n_live_tup + c.ins - c.del : 0;
+        s.n_dead_tup += c.upd + c.del;
+        s.n_mod_since_analyze += c.ins + c.upd + c.del;
+        m_changes[t] += c.ins + c.upd + c.del;
+    }
+}
+
 void db_engine::analysis_done(oid table)
 {
     const auto it = m_analyzing.find(table);

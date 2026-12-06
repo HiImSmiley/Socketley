@@ -1857,6 +1857,90 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             out.push_back({b(false), t(at), t(at), t("1"), t(at), t("1"), null, null, t("not paused")});
         }
     }
+    else if (name.starts_with("pg_stat_") && (name.ends_with("_tables") || name.ends_with("_indexes")))
+    {
+        const auto when = [](int64_t us) {
+            if (!us)
+                return null;
+            datum d{};
+            d.i64 = us;
+            std::string s;
+            to_text({types::timestamptz, -1}, d, s, nullptr);
+            return t(std::move(s));
+        };
+        const auto ms = [](double v) {
+            datum d{};
+            d.f64 = v;
+            std::string s;
+            to_text({types::float8, -1}, d, s, nullptr);
+            return t(std::move(s));
+        };
+        const auto count = [](uint64_t v) { return n(static_cast<int64_t>(v)); };
+        const bool all = name.starts_with("pg_stat_all_"), sys = name.starts_with("pg_stat_sys_");
+        const bool indexes = name.ends_with("_indexes");
+        static const rel_stats none{};
+        const auto of = [&](const rel_stats_map* m, tree_id tree) -> const rel_stats& {
+            if (!m || !tree)
+                return none;
+            const auto it = m->find(tree);
+            return it == m->end() ? none : it->second;
+        };
+        for (const auto& r : all_relations(cat))
+        {
+            // Postgres' relkinds r, t, m (and p for the tables): our tables, materialized views, the catalog's tables.
+            const bool catalog_table = r->k == relation_desc::kind::system && std::string_view(relkind(*r)) == "r";
+            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::materialized_view && !catalog_table)
+                continue;
+            const std::string schema = schema_name(cat, r->schema);
+            const bool is_sys = schema == "pg_catalog" || schema == "information_schema" || schema.starts_with("pg_toast");
+            if (!all && is_sys != sys)
+                continue;
+            if (indexes)
+            {
+                for (const index_desc& x : r->indexes)
+                {
+                    const rel_stats& st = of(cx.rel_stats ? &cx.rel_stats->indexes : nullptr, x.primary ? r->tree : x.tree);
+                    out.push_back({n(r->id), n(x.id), t(schema), t(r->name), t(x.name), count(st.idx_scan),
+                                   when(st.last_idx_scan), count(st.idx_tup_read), count(st.idx_tup_fetch),
+                                   when(st.stats_reset)});
+                }
+                continue;
+            }
+            const rel_stats& st = of(cx.rel_stats ? &cx.rel_stats->tables : nullptr, r->tree);
+            // A table without an index has no index scans: NULL, as Postgres shows.
+            const bool keyed = !r->indexes.empty();
+            out.push_back({n(r->id), t(schema), t(r->name), count(st.seq_scan), when(st.last_seq_scan),
+                           count(st.seq_tup_read), keyed ? count(st.idx_scan) : null,
+                           keyed ? when(st.last_idx_scan) : null, keyed ? count(st.idx_tup_fetch) : null,
+                           count(st.n_tup_ins), count(st.n_tup_upd), count(st.n_tup_del), t("0"), t("0"),
+                           count(st.n_live_tup), count(st.n_dead_tup), count(st.n_mod_since_analyze),
+                           count(st.n_ins_since_vacuum), when(st.last_vacuum), when(st.last_autovacuum),
+                           when(st.last_analyze), when(st.last_autoanalyze), count(st.vacuum_count),
+                           count(st.autovacuum_count), count(st.analyze_count), count(st.autoanalyze_count),
+                           ms(st.total_vacuum_ms), ms(st.total_autovacuum_ms), ms(st.total_analyze_ms),
+                           ms(st.total_autoanalyze_ms), when(st.stats_reset)});
+        }
+    }
+    else if (name == "pg_stat_database_conflicts")
+    {
+        // A mirror replays without the conflicts a standby's recovery meets: every count 0.
+        const auto row = [&](oid id, const std::string& d) {
+            out.push_back({n(id), t(d), t("0"), t("0"), t("0"), t("0"), t("0"), t("0"), null});
+        };
+        if (!cx.global)
+            row(16384, db);
+        else
+            for (const database_desc& d : cx.global->databases())
+                row(d.id, d.name);
+    }
+    else if (name == "pg_wait_events")
+    {
+        static constexpr const char* events[][3] = {
+#include "db_wait_events.inc"
+        };
+        for (const auto& [type, ev, description] : events)
+            out.push_back({t(type), t(ev), t(description)});
+    }
     else if (name == "pg_available_extensions")
     {
         for (const builtin_extension& x : builtin_extensions)

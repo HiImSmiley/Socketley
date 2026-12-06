@@ -1047,6 +1047,16 @@ task<bool> act_on_children(env& e, const target_table::referencing& rf, const ta
 task<bool> write_change(env& e, const target_table& t, const table_row* old, table_row* nw, change_state& cs,
                         bool row_written)
 {
+    // Counted as it is tried, as Postgres counts a heap tuple a later check of the statement makes dead.
+    {
+        txn::tup_counts& n = e.t->tups_of(t.tree);
+        if (!old)
+            ++n.ins;
+        else if (!nw)
+            ++n.del;
+        else
+            ++n.upd;
+    }
     std::unique_ptr<bool[]> on_, nn_;
     const auto changed = [&](std::span<const uint16_t> cols) {
         if (!old || !nw)

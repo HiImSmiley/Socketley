@@ -20,6 +20,7 @@
 #include "db_locks.h"
 #include "db_notify.h"
 #include "db_sequence.h"
+#include "db_relstats.h"
 #include "db_storage.h"
 #include "db_txn.h"
 
@@ -154,8 +155,11 @@ public:
     }
     // A number for a session's temporary schema, above every pg_temp_N the catalog held when it was first read.
     uint64_t next_temp() { return ++m_temps; }
-    // Rows a committed transaction inserted, updated or deleted in a table's tree, for autovacuum's analyze rule.
-    void note_changes(tree_id t, uint64_t n) { m_changes[t] += n; }
+    // The rows a transaction inserted, updated and deleted per table, at its end: pg_stat_*_tables' counters, and
+    // once committed its live and dead rows and autovacuum's analyze rule.
+    void count_tuples(const std::unordered_map<tree_id, txn::tup_counts>& tups, bool committed);
+    // pg_stat_*_tables' and _indexes' counters by tree, since the process began.
+    rel_stats_maps& rel_stats() { return m_rel_stats; }
     // The tables past 50 + 10 % of their rows changed since their last analyze (autovacuum_analyze_threshold and
     // _scale_factor), their counts taken back to zero; temporary ones are the sessions' own, as autovacuum skips them.
     // A table being analyzed is not due again before analysis_done(), and at most max_auto_analyses run at once
@@ -211,6 +215,7 @@ private:
     timer_fn m_timer;
     uint64_t m_sessions{0}, m_temps{0}, m_auto_analyses{0};
     std::map<tree_id, uint64_t> m_changes;
+    rel_stats_maps m_rel_stats;
     std::map<oid, std::chrono::steady_clock::time_point> m_analyzing, m_analyze_after;   // since, not before
     struct cached
     {

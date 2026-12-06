@@ -11,6 +11,7 @@
 
 #include "db_acl.h"
 #include "db_catalog.h"
+#include "db_relstats.h"
 #include "db_txn.h"
 
 namespace socketley::sql::db
@@ -57,6 +58,8 @@ struct system_context
     std::function<std::vector<cursor_activity>()> cursors;
     // pg_stat_lock's counts, none outside a database's engine; pg_stat_recovery's row on a mirror, its replayed position.
     const lock_manager* locks{nullptr};
+    // pg_stat_*_tables' and _indexes' counters, none outside a database's engine.
+    const rel_stats_maps* rel_stats{nullptr};
     std::optional<uint64_t> replayed;
     // pg_replication_slots: the database's slots, each a row of the view's columns as text (db_logical.h).
     std::function<std::vector<std::vector<std::optional<std::string>>>()> slots;

@@ -2520,8 +2520,8 @@ bool ddl::publication(const ast::publication_statement& s)
         d.owner = to;
     }
     else if ((s.a == A::add || s.a == A::set || s.a == A::drop) && d.all_tables)
-        return fail("55000", "publication \"" + d.name + "\" is defined as FOR ALL TABLES\nDETAIL:  Tables "
-                             "cannot be added to or dropped from FOR ALL TABLES publications.");
+        return fail("55000", "publication \"" + d.name + "\" is defined as FOR ALL TABLES\nDETAIL:  Tables or "
+                             "sequences cannot be added to or dropped from FOR ALL TABLES publications.");
     if (s.a == A::set)
     {
         // SET replaces the publication's objects of each kind it names.

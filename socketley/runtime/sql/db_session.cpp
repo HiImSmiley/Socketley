@@ -641,16 +641,6 @@ struct txn_env final : ddl_env
 
 // The trees a plan reads and changes, with the table lock each takes (AccessShare, RowExclusive).
 // The tree an INSERT, UPDATE, DELETE or COPY FROM changes, 0 for a plan that changes none.
-tree_id modified_tree(const node& n)
-{
-    if (n.kind == node_kind::insert || n.kind == node_kind::update || n.kind == node_kind::delete_)
-        return static_cast<const modify_node&>(n).table.tree;
-    for (const auto& c : n.children)
-        if (const tree_id t = modified_tree(*c))
-            return t;
-    return 0;
-}
-
 void tables_of(const node& n, std::map<tree_id, table_mode>& out)
 {
     const auto at_least = [&](tree_id t, table_mode m) {
@@ -915,6 +905,7 @@ void run_due_analyses(db_engine& e, std::chrono::steady_clock::time_point now)
         }
         auto st = std::make_shared<engine_statement>(e);
         st->on_done = [&e, id] { e.analysis_done(id); };
+        st->s.act_as_autovacuum();
         e.hold(st);
         st->s.run("ANALYZE " + quote_identifier(s->name) + "." + quote_identifier(r->name), *st);
     }
@@ -1427,6 +1418,37 @@ bool db_session::catalog_call(std::string_view name, std::span<const std::option
                                                     : types::regnamespace;
         if (!args.empty() && args[0])
             out = reg_name(t, *args[0], cat.get(), system().search_path);
+        return true;
+    }
+    if (name == "pg_stat_reset" || name == "pg_stat_reset_single_table_counters")
+    {
+        // Postgres grants them to no one but a superuser; each entry reset is marked with the time.
+        if (!who(*cat).superuser)
+        {
+            err = db_error{"42501", "permission denied for function " + std::string(name)};
+            return false;
+        }
+        rel_stats_maps& m = m_engine.rel_stats();
+        const int64_t now = pg_now_us();
+        const auto reset = [now](db::rel_stats& s) {
+            s = rel_stats{};
+            s.stats_reset = now;
+        };
+        if (name == "pg_stat_reset")
+        {
+            for (rel_stats_map* x : {&m.tables, &m.indexes})
+                for (auto& [tree, st] : *x)
+                    reset(st);
+            return true;
+        }
+        const relation_desc* r = nullptr;
+        if (!args.empty() && args[0])
+            for (const auto& sp : cat->relations())
+                if (std::to_string(sp->id) == *args[0])
+                    r = sp.get();
+        // The table's entry alone: its indexes keep theirs, as in Postgres 19.
+        if (r && r->tree)
+            reset(m.tables[r->tree]);
         return true;
     }
     // calculate_database_size: the bytes of the database's directory but its log, which Postgres keeps in pg_wal.
@@ -1949,8 +1971,12 @@ void db_session::enums_back(size_t keep)
 void db_session::drop_txn()
 {
     const uint64_t written = m_txn ? m_txn->peak_bytes() : 0;
+    // A commit whose answer came after the session went is counted here, as is any other end.
+    const bool committed = m_txn && m_txn->finished() && !m_txn->rolled_back();
     if (m_txn && !m_txn->finished())
         m_txn->rollback();
+    if (m_txn)
+        m_engine.count_tuples(m_txn->tups(), committed);
     m_txn.reset();
     give_back(m_engine, written);
     m_zone.xact_ts = 0;
@@ -1964,7 +1990,6 @@ void db_session::drop_txn()
     m_savepoints.clear();
     m_seq_written.clear();
     m_notes = notify_pending{};
-    m_txn_changes.clear();
     end_cursors(false);
 }
 
@@ -2041,16 +2066,16 @@ void db_session::commit_now(std::function<void(db_error, bool)> done)
         // A sequence the transaction set starts again from what it wrote; its notifications go out now.
         if (!rolled && e.sqlstate.empty())
         {
-            for (const auto& [tree, n] : m_txn_changes)
-                m_engine.note_changes(tree, n);
+            m_engine.count_tuples(t->tups(), true);
             for (const tree_id s : seqs)
                 m_engine.sequences().forget(s);
             // A session no client listens through (socketley.sql's) still notifies the others, as sender pid 0.
             if (!m_notes.empty())
                 m_engine.notifications().commit(m_hub, m_notes);
         }
+        else
+            m_engine.count_tuples(t->tups(), false);
         m_notes = notify_pending{};
-        m_txn_changes.clear();
         end_cursors(!rolled && e.sqlstate.empty());
         m_txn.reset();
         m_zone.xact_ts = 0;
@@ -2251,6 +2276,7 @@ system_context db_session::system() const
     if (m_cluster)
         cx.global = m_cluster->global_view();
     cx.locks = m_engine.locks_if();
+    cx.rel_stats = &m_engine.rel_stats();
     if (m_engine.mirror())
         cx.replayed = m_engine.store().latest().at().lsn;
     cx.slots = [this, g = cx.global] {
@@ -2914,6 +2940,8 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             o.split = static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)) + 1;
         if (!m_engine.mirror())
             o.vectors = &m_engine.vectors();
+        if (m_track_counts)
+            o.stats = &m_engine.rel_stats();
         o.ef_search = static_cast<uint32_t>(std::strtoul(guc("hnsw.ef_search").c_str(), nullptr, 10));
         o.max_scan_tuples = std::strtoull(guc("hnsw.max_scan_tuples").c_str(), nullptr, 10);
         if (const std::string& it = guc("hnsw.iterative_scan"); it != "off")
@@ -2944,9 +2972,6 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
                 return d(e, {});
             if (w.keep->mysql)
                 m_my_changed = w.run->changed();
-            // The rows it changed count toward its table's next analyze once the transaction commits.
-            if (const tree_id t = n ? modified_tree(*w.keep->root) : 0)
-                m_txn_changes[t] += n;
             std::string tag = tag_of(*w.keep, w.keep->tag == "SELECT" ? w.out.sent : n);
             // AFTER ROW triggers in the order their rows changed, then AFTER STATEMENT, all before the statement ends.
             std::vector<trigger_event> queued = w.run->take_events();
@@ -3125,6 +3150,7 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
                     continue;
             keep_gucs_at_begin();
             m_gucs = m_reset;
+            sync_track_counts();
             m_report_dirty = true;
         }
         else
@@ -3273,8 +3299,15 @@ void db_session::restore_gucs(const std::map<std::string, std::string, std::less
             if (!read_only_guc(k) && !set_guc(k, v).sqlstate.empty())
                 continue;
     m_gucs = to;
+    sync_track_counts();
     m_report_dirty = true;
     m_local_saved.clear();
+}
+
+void db_session::sync_track_counts()
+{
+    const auto it = m_gucs.find("track_counts");
+    m_track_counts = it == m_gucs.end() || it->second == "on";
 }
 
 db_error db_session::set_guc(const std::string& name, std::string value)
@@ -3475,6 +3508,13 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         m_default_txn.deferrable = on;
         if (!m_txn && !in_string())
             m_next_txn.deferrable = on;
+    }
+    else if (name == "track_counts")
+    {
+        bool on = true;
+        if (db_error e = bool_setting("track_counts", value, on); e)
+            return e;
+        m_track_counts = on;
     }
     else if (name == "default_transaction_read_only")
     {
@@ -4308,44 +4348,35 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
         return done(db_error{"25001", "VACUUM cannot be executed from a function or procedure"}, {});
     if (s.vacuum && m_explicit)
         return done(db_error{"25001", "VACUUM cannot run inside a transaction block"}, {});
+    const uint64_t began = mono_us();
     if (s.vacuum && s.full && !rebuilt)
-        return vacuum_full(s, [this, &st, done](db_error e, std::string t) {
-            if (!e.sqlstate.empty() || !static_cast<const ast::vacuum_statement&>(st).analyze)
-                return done(e, t);
+        return vacuum_full(s, [this, &st, done, began](db_error e, std::string t) {
+            const auto& v = static_cast<const ast::vacuum_statement&>(st);
+            if (!e.sqlstate.empty() || !v.analyze)
+            {
+                if (e.sqlstate.empty())
+                    e = count_vacuum(v, began);
+                return done(e, e.sqlstate.empty() ? t : std::string());
+            }
             run_vacuum(st, done, true);
         });
     // The trees are copy-on-write and old versions go with their last reader: VACUUM has nothing to reclaim.
+    if (s.vacuum)
+        if (db_error e = count_vacuum(s, began); !e.sqlstate.empty())
+            return done(e, {});
     if (!s.analyze)
         return done({}, tag);
     if (db_error e = ensure_txn(); !e.sqlstate.empty())
         return done(e, {});
-    auto cat = catalog_for_statement();
     auto tables = std::make_shared<std::vector<std::shared_ptr<const relation_desc>>>();
-    if (s.tables.empty())
-    {
-        for (const auto& r : cat->relations())
-            if (r->k == relation_desc::kind::table && r->schema != pg_catalog_namespace)
-                tables->push_back(r);
-    }
-    else
-        for (const auto& [n, cols] : s.tables)
-        {
-            const relation_desc* r = nullptr;
-            if (n.parts.size() == 1)
-                r = cat->resolve(n.parts[0], binding(*cat).search_path);
-            else if (const schema_desc* sc = n.parts.size() == 2 ? find_schema(binding(*cat), n.parts[0]) : nullptr)
-                r = cat->relation(sc->id, n.parts[1]);
-            if (!r)
-                return done(db_error{"42P01", "relation \"" + n.last() + "\" does not exist"}, {});
-            for (const auto& sp : cat->relations())
-                if (sp.get() == r)
-                    tables->push_back(sp);
-        }
+    if (db_error e = vacuum_tables(s, *tables); !e.sqlstate.empty())
+        return done(e, {});
     // Each table read at the latest committed states (or as its own transaction sees it), its figures written as DDL.
     struct reading
     {
         std::unique_ptr<analyze_run> run;
         tree_id locked{0};
+        uint64_t began{0};
     };
     auto cur = std::make_shared<reading>();
     auto at = std::make_shared<size_t>(0);
@@ -4393,6 +4424,7 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             }
             if (!cur->run)
             {
+                cur->began = mono_us();
                 // Postgres' ANALYZE counts the rows its own transaction inserted, as a query string's INSERT before it.
                 cur->run = std::make_unique<analyze_run>(m_engine.store(), r, m_txn->changed(r->tree) ? m_txn : nullptr);
             }
@@ -4418,11 +4450,68 @@ void db_session::run_vacuum(const ast::statement& st, std::function<void(db_erro
             m_cat_changes.insert(m_cat_changes.end(), ch.begin(), ch.end());
             m_cat_written = true;
             m_cat_view.reset();
+            if (r->tree)
+            {
+                // As Postgres' pgstat_report_analyze, whether or not the transaction commits.
+                rel_stats& rs = m_engine.rel_stats().tables[r->tree];
+                const double ms = static_cast<double>(mono_us() - cur->began) / 1000.0;
+                (m_autovacuum ? rs.autoanalyze_count : rs.analyze_count)++;
+                (m_autovacuum ? rs.total_autoanalyze_ms : rs.total_analyze_ms) += ms;
+                (m_autovacuum ? rs.last_autoanalyze : rs.last_analyze) = pg_now_us();
+                rs.n_live_tup = static_cast<uint64_t>(cur->run->result().rows);
+                rs.n_mod_since_analyze = 0;
+            }
             cur->run.reset();
             ++*at;
         }
     };
     (*go)();
+}
+
+db_error db_session::vacuum_tables(const ast::vacuum_statement& s, std::vector<std::shared_ptr<const relation_desc>>& out)
+{
+    auto cat = catalog_for_statement();
+    if (s.tables.empty())
+    {
+        for (const auto& r : cat->relations())
+            if (r->k == relation_desc::kind::table && r->schema != pg_catalog_namespace)
+                out.push_back(r);
+        return {};
+    }
+    for (const auto& [n, cols] : s.tables)
+    {
+        const relation_desc* r = nullptr;
+        if (n.parts.size() == 1)
+            r = cat->resolve(n.parts[0], binding(*cat).search_path);
+        else if (const schema_desc* sc = n.parts.size() == 2 ? find_schema(binding(*cat), n.parts[0]) : nullptr)
+            r = cat->relation(sc->id, n.parts[1]);
+        if (!r)
+            return db_error{"42P01", "relation \"" + n.last() + "\" does not exist"};
+        for (const auto& sp : cat->relations())
+            if (sp.get() == r)
+                out.push_back(sp);
+    }
+    return {};
+}
+
+db_error db_session::count_vacuum(const ast::vacuum_statement& s, uint64_t began_us)
+{
+    std::vector<std::shared_ptr<const relation_desc>> tables;
+    if (db_error e = vacuum_tables(s, tables); !e.sqlstate.empty() || !m_track_counts)
+        return e;
+    const double ms = static_cast<double>(mono_us() - began_us) / 1000.0;
+    const int64_t now = pg_now_us();
+    for (const auto& r : tables)
+        if (r->tree)
+        {
+            rel_stats& rs = m_engine.rel_stats().tables[r->tree];
+            ++rs.vacuum_count;
+            rs.total_vacuum_ms += ms;
+            rs.last_vacuum = now;
+            rs.n_dead_tup = 0;
+            rs.n_ins_since_vacuum = 0;
+        }
+    return {};
 }
 
 void db_session::run_set_constraints(const ast::statement& st, std::function<void(db_error, std::string)> done)
@@ -4906,9 +4995,12 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
                         m_new_labels.emplace_back(type, label, m_cat_changes.size());
                         enum_label_pending(type, label, this, true);
                     }
+        const auto before = m_track_counts && !eff->changes.empty() ? catalog_for_statement() : nullptr;
         m_cat_changes.insert(m_cat_changes.end(), eff->changes.begin(), eff->changes.end());
         m_cat_written = m_cat_written || !eff->changes.empty();
         m_cat_view.reset();
+        if (before)
+            count_index_builds(*before);
         if (!eff->truncated.empty())
             m_txn->changed();
         if (m_txn->captures())
@@ -5008,6 +5100,28 @@ void db_session::ddl_effects(std::shared_ptr<const catalog_view> before, std::sh
         (*finish)();
     };
     (*step)(0);
+}
+
+void db_session::count_index_builds(const catalog_view& before)
+{
+    // Postgres reads the table once per index it builds, an empty one too, and counts that read as a Seq Scan.
+    const auto after = catalog_for_statement();
+    const int64_t now = pg_now_us();
+    for (const auto& r : after->relations())
+    {
+        if (!r->tree || r->indexes.empty())
+            continue;
+        const relation_desc* was = before.relation(r->id);
+        uint64_t built = 0;
+        for (const index_desc& x : r->indexes)
+            built += !was || std::ranges::none_of(was->indexes, [&](const index_desc& y) { return y.id == x.id; });
+        if (!built)
+            continue;
+        auto& st = m_engine.rel_stats().tables[r->tree];
+        st.seq_scan += built;
+        st.seq_tup_read += built * st.n_live_tup;
+        st.last_seq_scan = now;
+    }
 }
 
 void db_session::fill_view(const ddl_effect::view_fill& f, std::function<void(db_error, uint64_t)> done)
@@ -6555,13 +6669,12 @@ void db_session::point_change(std::shared_ptr<portal_state> ps, db_error e, pg::
             return executor();
         point_write& w = *ps->st->point_change;
         const uint64_t n = st == point_step::row ? w.count : 0;
-        if (w.update || w.insert)
-        {
-            // The rows it changed count toward its table's next analyze once the transaction commits.
-            if (n)
-                m_txn_changes[w.table] += n;
-        }
-        else if (n)
+        // The point path writes without write_change, so its rows are counted here.
+        if (n && (w.insert || w.update))
+            (w.insert ? m_txn->tups_of(w.table).ins : m_txn->tups_of(w.table).upd) += n;
+        if (!w.insert && m_track_counts)
+            count_key_read(m_engine.rel_stats(), w.read.counted, w.read.tree, n, m_xact_start);
+        if (!w.update && !w.insert && n)
         {
             std::vector<pg::text_value> v(w.text.size());
             for (size_t i = 0; i < w.text.size(); ++i)
@@ -6601,6 +6714,9 @@ void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::
         return run_query(ps->st, std::move(params), out, false, 0, std::move(finish), std::move(parked));
     }
     ++m_point_reads;
+    if (m_track_counts)
+        count_key_read(m_engine.rel_stats(), ps->st->point->counted, ps->st->point->tree, st == point_step::row,
+                       m_xact_start);
     if (st == point_step::row)
     {
         std::vector<pg::text_value> v(text.size());

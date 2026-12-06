@@ -15,6 +15,7 @@
 #include "db_copy.h"
 #include "db_gin.h"
 #include "db_hnsw.h"
+#include "db_relstats.h"
 #include "db_locks.h"
 #include "db_store.h"
 #include "db_txn.h"
@@ -892,6 +893,7 @@ struct exec_options
     uint32_t ef_search{40};
     uint8_t iterative_scan{0};            // 0 off, 1 relaxed_order, 2 strict_order
     uint64_t max_scan_tuples{20000};
+    rel_stats_maps* stats{nullptr};       // pg_stat's counters the scans add to; none: not counted
 };
 
 // A statement being run: start() runs it as far as it goes in this turn; `done` runs once, with the row count or the
@@ -936,6 +938,7 @@ struct point_read
     std::vector<uint16_t> stored;         // the table columns decoded
     std::vector<uint16_t> pick;           // per output column, its place in `stored`
     std::vector<type_ref> types;          // the output columns'
+    mutable rel_stats* counted[2]{};      // its table's and key's pg_stat entries, once counted
 };
 // The point read plan `p` is, or null for any other plan.
 std::unique_ptr<point_read> point_read_of(const plan& p);

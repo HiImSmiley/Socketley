@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -467,6 +468,21 @@ public:
     // Every change it committed is in the spill file, then in captured(): a slot's whole transaction.
     bool captured_kept() const { return m_capture && !m_capture_lost; }
     std::vector<captured> take_captured() { return std::exchange(m_captured, {}); }
+    // The rows it inserted, updated and deleted per table, savepoints rolled back included, as Postgres counts them.
+    struct tup_counts
+    {
+        uint64_t ins{0}, upd{0}, del{0};
+    };
+    tup_counts& tups_of(tree_id t)
+    {
+        if (t != m_tups_last || !m_tups_at)
+        {
+            m_tups_last = t;
+            m_tups_at = &m_tups[t];
+        }
+        return *m_tups_at;
+    }
+    const std::unordered_map<tree_id, tup_counts>& tups() const { return m_tups; }
     const std::vector<captured>& captured_changes() const { return m_captured; }
     std::vector<captured>& captured_changes() { return m_captured; }
     // The spill file of its oldest changes, written out and handed over (its commit keeps it), or null.
@@ -675,6 +691,9 @@ private:
     bool m_capture{false}, m_capture_held{false}, m_capture_lost{false};
     bool m_wrote{false};
     std::vector<captured> m_captured;
+    std::unordered_map<tree_id, tup_counts> m_tups;
+    tree_id m_tups_last{0};
+    tup_counts* m_tups_at{nullptr};
     uint64_t m_captured_bytes{0};
     std::unique_ptr<capture_spill> m_spill;
     uint64_t m_commit_lsn{0};

@@ -550,6 +550,67 @@ std::vector<stored_contains> contains_checks(const scan_node& n)
     return out;
 }
 
+// pg_stat's counters of one scan node: a scan counted as each round opens, its rows as it reads them, added at the
+// round's end or when a LIMIT drops the scan.  `index`: a read by a key, of that index (a primary key's: the table).
+struct scan_tally
+{
+    rel_stats* table{nullptr};
+    rel_stats* index{nullptr};
+    uint64_t read{0}, fetched{0};
+    int64_t at{0};
+    bool clustered{false};   // the primary key's tree, whose entries are the rows
+    scan_tally(env& e, tree_id t, tree_id i, bool keyed) : at(e.cx.xact_ts)
+    {
+        if (!e.opt.stats)
+            return;
+        table = &e.opt.stats->tables[t];
+        if (keyed)
+            index = &e.opt.stats->indexes[i];
+        clustered = t == i;
+    }
+    scan_tally(const scan_tally&) = delete;
+    scan_tally& operator=(const scan_tally&) = delete;
+    void open()
+    {
+        if (!table)
+            return;
+        flush();
+        rel_stats& s = index ? *index : *table;
+        if (index)
+        {
+            ++table->idx_scan;
+            table->last_idx_scan = at;
+            ++s.idx_scan;
+            s.last_idx_scan = at;
+        }
+        else
+        {
+            ++s.seq_scan;
+            s.last_seq_scan = at;
+        }
+    }
+    void flush()
+    {
+        if (!table)
+            return;
+        if (index)
+        {
+            if (clustered)
+                fetched = read;
+            index->idx_tup_read += read;
+            index->idx_tup_fetch += fetched;
+            table->idx_tup_fetch += fetched;
+        }
+        else
+        {
+            table->seq_tup_read += read;
+            table->idx_tup_fetch += fetched;   // a bitmap heap scan's rows
+        }
+        read = fetched = 0;
+    }
+    ~scan_tally() { flush(); }
+};
+
 stream scan_op(const scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
@@ -598,8 +659,11 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     size_t bound_col = 0;
     fixed_field bound_at;
     datum bv{};
+    const bool keyed = n.range.lower || n.range.upper;
+    scan_tally tally(e, n.tree, n.tree, keyed);
     for (;;)
     {
+        tally.open();
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
         if (e.cut && e.cut->scan == &n)
             for (range_check& rc : probes)
@@ -659,6 +723,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 }
                 if (g == step::row)
                 {
+                    ++tally.read;
                     // A point read decodes only the columns read, as the range scan below.
                     if (!dec.decode(row, out.values, targets.data(), out.rows))
                     {
@@ -699,35 +764,41 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     const bool inside = !(n.reverse ? rc.below(run.keys[run.n - 1]) : rc.above(run.keys[run.n - 1]));
                     bool decode_failed = false;
                     const bool on_bytes = bound || !contains.empty();   // a check on the stored row before its decoding
-                    for (size_t i = 0; i < run.n; ++i)
+                    // The rows read, counted in a block without a suspension so it stays out of the coroutine's frame.
                     {
-                        const std::string_view k = run.keys[i];
-                        if (!inside && (n.reverse ? rc.below(k) : rc.above(k)))
+                        uint64_t seen = 0;
+                        for (size_t i = 0; i < run.n; ++i)
                         {
-                            past = true;
-                            break;
+                            const std::string_view k = run.keys[i];
+                            if (!inside && (n.reverse ? rc.below(k) : rc.above(k)))
+                            {
+                                past = true;
+                                break;
+                            }
+                            if (n.reverse ? rc.above(k) : rc.below(k))
+                                continue;
+                            ++seen;
+                            int passed = 0;
+                            if (on_bytes && ((bound && past_bound(run.rows[i])) ||
+                                             (!contains.empty() && (passed = check(run.rows[i])) == 0)))
+                                continue;
+                            if (!dec.decode(run.rows[i], out.values, targets.data(), out.rows))
+                            {
+                                decode_failed = true;
+                                break;
+                            }
+                            for (const uint16_t c : row_ids)
+                            {
+                                keys::reader rd(k);
+                                int64_t id = 0;
+                                rd.take_int(id);
+                                out.cols[c].values[out.rows].i64 = id;
+                                out.cols[c].set_null(out.rows, false);
+                            }
+                            ++out.rows;
+                            decided += passed == 1;
                         }
-                        if (n.reverse ? rc.above(k) : rc.below(k))
-                            continue;
-                        int passed = 0;
-                        if (on_bytes && ((bound && past_bound(run.rows[i])) ||
-                                         (!contains.empty() && (passed = check(run.rows[i])) == 0)))
-                            continue;
-                        if (!dec.decode(run.rows[i], out.values, targets.data(), out.rows))
-                        {
-                            decode_failed = true;
-                            break;
-                        }
-                        for (const uint16_t c : row_ids)
-                        {
-                            keys::reader rd(k);
-                            int64_t id = 0;
-                            rd.take_int(id);
-                            out.cols[c].values[out.rows].i64 = id;
-                            out.cols[c].set_null(out.rows, false);
-                        }
-                        ++out.rows;
-                        decided += passed == 1;
+                        tally.read += seen;
                     }
                     if (decode_failed)
                     {
@@ -772,8 +843,10 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
     std::iota(all.begin(), all.end(), uint16_t{0});
     std::vector<range_check> probes;
     row_reader rr(n.table_columns, n.index_only ? std::vector<uint16_t>{} : n.columns, n.unread, n.missing.get());
+    scan_tally tally(e, n.table, n.index, true);
     for (;;)
     {
+        tally.open();
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
         rr.reshape(out, n.out);
         uint32_t want = n.yield_at;   // as scan_op's
@@ -801,6 +874,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                     break;
                 if (n.reverse ? rc.above(k) : rc.below(k))
                     continue;
+                ++tally.read;
                 std::string_view table_key, values;
                 db_error err;
                 if (!read_entry(row, table_key, values))
@@ -840,6 +914,7 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
                     }
                     if (g == step::end)
                         continue;
+                    ++tally.fetched;
                     if (!rr.put(trow, tkey, out))
                     {
                         e.fail(db_error{"XX001", "a stored row that does not decode"});
@@ -879,8 +954,10 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
         bool null;
         std::string key, row;
     };
+    scan_tally tally(e, n.table, n.index, true);
     for (;;)
     {
+        tally.open();
         if (!e.opt.vectors)
         {
             e.fail(std::string(needs_owner_state), "an hnsw index read");
@@ -990,6 +1067,8 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     }
                     if (out.rows >= want)
                     {
+                        tally.read += out.rows;
+                        tally.fetched += out.rows;
                         if (n.filter)
                             SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                         if (out.rows)
@@ -998,6 +1077,8 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                         want = std::min<uint32_t>(batch_rows, want * 2);
                     }
                 }
+                tally.read += out.rows;
+                tally.fetched += out.rows;
                 if (out.rows && n.filter)
                     SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                 if (out.rows)
@@ -1076,6 +1157,8 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     }
                     if (out.rows == batch_rows)
                     {
+                        tally.read += out.rows;
+                        tally.fetched += out.rows;
                         if (n.filter)
                             SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                         if (out.rows)
@@ -1083,6 +1166,8 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                         shape(out, n.out);
                     }
                 }
+                tally.read += out.rows;
+                tally.fetched += out.rows;
                 if (out.rows && n.filter)
                     SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                 if (out.rows)
@@ -1127,8 +1212,27 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
     evaluator kev, fev;
     batch out;
     std::vector<range_check> probes;
+    // The table's scan is counted once a round, each index its conditions read once too (BitmapAnd, BitmapOr).
+    scan_tally tally(e, n.table, n.table, false);
+    std::vector<rel_stats*> read_indexes;
+    if (e.opt.stats)
+        for (const gin_scan_node::condition& c : n.conds)
+            if (rel_stats* x = &e.opt.stats->indexes[c.index];
+                std::find(read_indexes.begin(), read_indexes.end(), x) == read_indexes.end())
+                read_indexes.push_back(x);
     for (;;)
     {
+        tally.flush();
+        if (tally.table)
+        {
+            ++tally.table->idx_scan;
+            tally.table->last_idx_scan = tally.at;
+        }
+        for (rel_stats* x : read_indexes)
+        {
+            ++x->idx_scan;
+            x->last_idx_scan = tally.at;
+        }
         // The table keys found, `all` while no condition narrowed the rows, `none` once one left none.
         std::vector<std::string> keys, list, merged;
         std::vector<size_t> arm_found;
@@ -1421,6 +1525,7 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                 }
                 if (out.rows == batch_rows)
                 {
+                    tally.fetched += out.rows;
                     if (flush())
                         SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                     if (out.rows)
@@ -1462,6 +1567,7 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                 }
                 if (out.rows == batch_rows)
                 {
+                    tally.fetched += out.rows;
                     if (flush())
                         SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                     if (out.rows)
@@ -1470,6 +1576,7 @@ stream gin_scan_op(const gin_scan_node& n, env& e, const row_ref* outer)
                     co_await checkpoint_awaiter{e};
                 }
             }
+        tally.fetched += out.rows;
         if (flush())
             SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
         if (out.rows)

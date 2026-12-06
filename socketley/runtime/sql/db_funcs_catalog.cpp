@@ -36,6 +36,17 @@ bool host_call(eval_context& cx, std::string_view name, type_oid result, A a, N 
 #define CATALOG_FN(id, nm, res)                                                                                        \
     ROW_FN(id) { return host_call(cx, nm, res, a, n, o, on, e); }
 
+// A function that answers void: the session acts, the value is the empty one Postgres' void shows.
+#define CATALOG_VOID_FN(id, nm)                                                                                        \
+    ROW_FN(id)                                                                                                         \
+    {                                                                                                                  \
+        if (!host_call(cx, nm, types::text, a, n, o, on, e))                                                           \
+            return false;                                                                                              \
+        o = datum{};                                                                                                   \
+        on = false;                                                                                                    \
+        return true;                                                                                                   \
+    }
+
 // A reg type to text: the name its out function gives, as the session knows it.
 template <type_oid FROM>
 ROW_FN(reg_to_text)
@@ -58,6 +69,15 @@ ROW_FN(reg_to_text)
 }
 
 using namespace types;
+// The counters are written as they change and read as they are: nothing waits to be flushed or kept in a snapshot.
+ROW_FN(f_stat_nothing)
+{
+    UNUSED_ROW;
+    o = datum{};
+    return true;
+}
+CATALOG_VOID_FN(f_stat_reset, "pg_stat_reset")
+CATALOG_VOID_FN(f_stat_reset_table, "pg_stat_reset_single_table_counters")
 CATALOG_FN(f_current_schemas, "current_schemas", name_array)
 CATALOG_FN(f_current_schema, "current_schema", name)
 CATALOG_FN(f_current_database, "current_database", name)
@@ -284,6 +304,10 @@ void register_catalog(registry& g)
     add_srf(g, "pg_get_sequence_data", {regclass}, record);
     const_cast<func_info&>(*g.by_name["pg_get_sequence_data"].back()).out_columns = {
         {"last_value", int8}, {"is_called", bool_}};
+    add_fn(g, "pg_stat_force_next_flush", {}, void_, f_stat_nothing, false, volatility::volatile_);
+    add_fn(g, "pg_stat_clear_snapshot", {}, void_, f_stat_nothing, false, volatility::volatile_);
+    add_fn(g, "pg_stat_reset", {}, void_, f_stat_reset, false, volatility::volatile_);
+    add_fn(g, "pg_stat_reset_single_table_counters", {oid}, void_, f_stat_reset_table, true, volatility::volatile_);
     add_fn(g, "pg_cancel_backend", {int4}, bool_, f_cancel_backend, true, volatility::volatile_);
     add_fn(g, "pg_terminate_backend", {int4}, bool_, f_terminate_backend, true, volatility::volatile_);
     add_fn(g, "pg_terminate_backend", {int4, int8}, bool_, f_terminate_backend, true, volatility::volatile_);
