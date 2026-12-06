@@ -2274,7 +2274,7 @@ ROW_FN(minmax_step)
             o.num = cx.out->own(numeric(*a[1].num));
         return true;
     }
-    const int c = compare(T, a[1], a[0]);
+    const int c = cx.coll ? compare(type_ref{T, -1, cx.coll}, a[1], a[0]) : compare(T, a[1], a[0]);
     const bool take = MAX ? c > 0 : c < 0;
     const datum& src = take ? a[1] : a[0];
     o = src;

@@ -863,6 +863,8 @@ bool compile(const bound::expr& e, const layout& l, const plan_options& o, plan_
         return false;
     out.result = r;
     out.type = e.type.oid == types::unknown ? type_ref{types::text, -1} : e.type;
+    if (collatable(out.type.oid))
+        out.type.coll = out.regs[r].coll;
     return true;
 }
 

@@ -135,13 +135,13 @@ table_stats analyzer::finish(double pages) const
         std::vector<datum>& v = cols[i];
         if (v.empty())
             continue;
-        std::sort(v.begin(), v.end(), [&](const datum& x, const datum& y) { return compare(t.oid, x, y) < 0; });
+        std::sort(v.begin(), v.end(), [&](const datum& x, const datum& y) { return compare(t, x, y) < 0; });
         // The runs of equal values and their counts.
         std::vector<std::pair<size_t, size_t>> runs;   // first index, count
         for (size_t k = 0; k < v.size();)
         {
             size_t e = k + 1;
-            while (e < v.size() && compare(t.oid, v[k], v[e]) == 0)
+            while (e < v.size() && compare(t, v[k], v[e]) == 0)
                 ++e;
             runs.emplace_back(k, e - k);
             k = e;
@@ -325,13 +325,13 @@ double range_share(const table_stats& s, uint16_t column, type_ref t, const std:
     const auto inside = [&](const datum& v) {
         if (lo)
         {
-            const int x = compare(t.oid, v, dlo);
+            const int x = compare(t, v, dlo);
             if (x < 0 || (x == 0 && !lo_inclusive))
                 return false;
         }
         if (hi)
         {
-            const int x = compare(t.oid, v, dhi);
+            const int x = compare(t, v, dhi);
             if (x > 0 || (x == 0 && !hi_inclusive))
                 return false;
         }
@@ -353,12 +353,12 @@ double range_share(const table_stats& s, uint16_t column, type_ref t, const std:
             return fallback;
     // The share of the histogram's values below `v`, interpolated inside its bucket for numbers.
     const auto below = [&](const datum& v, const std::string& text) {
-        if (compare(t.oid, v, b.front()) <= 0)
+        if (compare(t, v, b.front()) <= 0)
             return 0.0;
-        if (compare(t.oid, v, b.back()) >= 0)
+        if (compare(t, v, b.back()) >= 0)
             return 1.0;
         const size_t i = static_cast<size_t>(
-            std::upper_bound(b.begin(), b.end(), v, [&](const datum& x, const datum& y) { return compare(t.oid, x, y) < 0; }) -
+            std::upper_bound(b.begin(), b.end(), v, [&](const datum& x, const datum& y) { return compare(t, x, y) < 0; }) -
             b.begin() - 1);
         double within = 0.5;
         if (numeric_like(t.oid))

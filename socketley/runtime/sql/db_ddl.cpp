@@ -1856,6 +1856,8 @@ bool ddl::create_index(const ast::create_index_statement& s)
         // A GIN part's default class is not named, as pg_get_indexdef leaves it out.
         if (gin && !x.opclass.back().empty() && x.opclass.back() != "jsonb_path_ops")
             x.opclass.back().clear();
+        if (oid known = 0; !e.collation.parts.empty() && !column_collation(e.collation, type_ref{part_type, -1}, known))
+            return false;
         x.collation.push_back(e.collation.parts.empty() ? std::string() : e.collation.last());
     }
     x.include = attnums(r, s.include, s.loc, ok);

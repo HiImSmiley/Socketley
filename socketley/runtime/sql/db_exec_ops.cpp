@@ -272,7 +272,7 @@ eval_status open_ranges(const key_range& r, const row_ref* outer, env& e, evalua
                 e.fail("XX000", "an array that does not decode");
                 return eval_status::error;
             }
-            const type_ref t{v.elem, -1};
+            const type_ref t{v.elem, -1, l->array->type.coll};
             const bool no_null[1] = {false};
             const bool dir[1] = {desc(i)};
             for (size_t k = 0; k < v.items.size(); ++k)
@@ -2298,6 +2298,7 @@ bool step_agg(const agg_call& c, agg_state& s, std::span<const datum> args, std:
     bool out_null = false;
     cx.types = types;
     cx.agg_state = s.held ? &s.held->bytes : nullptr;
+    cx.coll = c.args.empty() ? 0 : c.args[0].type.coll;
     const bool ok = ai->step(cx, std::span<const datum>(av.data(), av.size()), std::span<const bool>(nb.data(), nb.size()),
                              out, out_null, err);
     cx.agg_state = nullptr;

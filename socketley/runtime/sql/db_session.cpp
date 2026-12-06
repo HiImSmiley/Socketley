@@ -4744,9 +4744,6 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             desc = &x;
     if (!desc)
         return done({});
-    // An expression or partial index runs them over each row, as a change does.
-    const bool computed =
-        std::any_of(desc->columns.begin(), desc->columns.end(), [](int16_t c) { return c == 0; }) || desc->where_sql;
     struct fill_state
     {
         target_table tt;
@@ -4767,6 +4764,12 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
     fs->types = fs->tt.columns;
     for (size_t i = 0; i < fs->types.size(); ++i)
         fs->all.push_back(static_cast<uint16_t>(i));
+    // A partial index or one with a part past the columns (an expression, a column in another collation) runs them
+    // over each row, as a change does.
+    const std::vector<uint16_t>& parts = fs->tt.indexes[fs->ix].columns;
+    const bool computed = desc->where_sql || std::any_of(parts.begin(), parts.end(), [&](uint16_t c) {
+                              return c >= fs->tt.columns.size();
+                          });
     fs->cur = m_txn->scan(r->tree, {}, false);
     fs->name = desc->name;
     fs->relation = r->name;

@@ -2993,6 +2993,9 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
         a->distinct = f.agg_distinct;
         a->type = r.result;
         a->loc = f.loc;
+        // A text result keeps its input's collation, as Postgres' aggregates do.
+        if (collatable(a->type.oid) && !a->args.empty() && collatable(a->args[0]->type.oid))
+            a->type.coll = a->args[0]->type.coll;
         // MySQL shows AVG of an exact number with four digits past its scale, SUM with its scale.
         if (m_cx.mysql && a->type.oid == types::numeric && a->args.size() == 1 &&
             (r.func->name == "avg" || r.func->name == "sum"))

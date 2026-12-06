@@ -71,6 +71,29 @@ bool same_collation(uint32_t a, uint32_t b)
     return a == b || (bytewise_collation(a) && bytewise_collation(b));
 }
 
+// The collation a call's value takes as the compiler merges it from its arguments (explicit wins, two implicit ones
+// conflict), so a bound's key is encoded as the index expression's entries are.
+uint32_t implicit_collation(const bound::expr& e)
+{
+    if (!collatable(e.type.oid) || e.type.coll || e.k != bound::kind::call)
+        return collatable(e.type.oid) ? e.type.coll : 0;
+    uint32_t c = 0;
+    bool expl = false;
+    for (const auto& a : static_cast<const bound::call&>(e).args)
+    {
+        const uint32_t y = implicit_collation(*a);
+        if (!y || expl)
+            continue;
+        if (a->explicit_coll)
+            c = y, expl = true;
+        else if (!c)
+            c = y;
+        else if (c != y)
+            c = collations::conflict;
+    }
+    return c;
+}
+
 double times_other(double rows, size_t n)
 {
     return std::max(1.0, rows * std::pow(other_selectivity, static_cast<double>(n)));
@@ -354,6 +377,26 @@ struct gin_cond
 bool expression_index(const index_desc& x)
 {
     return std::any_of(x.columns.begin(), x.columns.end(), [](int16_t c) { return c == 0; });
+}
+
+// The collation an index part keys by: its COLLATE's, else `own`, its column's or expression's.
+uint32_t part_collation(const index_desc& x, size_t k, uint32_t own)
+{
+    if (k >= x.collation.size() || x.collation[k].empty())
+        return own;
+    const predefined_collation* p = predefined_collation_named(x.collation[k]);
+    return p ? p->id : own;
+}
+
+// Whether a part of `x` keys by a COLLATE of its own: its keys are in an order no read takes yet.
+bool keyed_otherwise(const relation_desc& r, const index_desc& x)
+{
+    for (size_t k = 0; k < x.columns.size() && k < x.collation.size(); ++k)
+        if (!x.collation[k].empty() &&
+            (x.columns[k] <= 0 ||
+             !same_collation(part_collation(x, k, 0), r.columns[static_cast<size_t>(x.columns[k] - 1)].type.coll)))
+            return true;
+    return false;
 }
 
 // An index expression bound alone, its columns moved to the query's range entry `rte`; the tree is its own.
@@ -1795,7 +1838,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     // The tree indexes a read may take, each expression part's bound once (shared by equal ones) and named by a
     // column number past the table's.
     const auto tree_index = [&](const index_desc& x) {
-        return !x.primary && x.valid && !x.where_sql && x.method != "gin";
+        return !x.primary && x.valid && !x.where_sql && x.method != "gin" && !keyed_otherwise(r, x);
     };
     const auto first_expr = static_cast<uint16_t>(r.columns.size() + 1);
     std::vector<bound::expr_ptr> key_exprs;
@@ -2235,6 +2278,17 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     const key_pred* key_lo = flip ? best->hi : best->lo;
     const key_pred* key_hi = flip ? best->lo : best->hi;
     // Each list once, its tuples' values in the key's column order; a bound's column a list gives holds no program.
+    // A bound's value is encoded in its key column's collation, whatever the value's own is.
+    const auto key_coll = [&](size_t k) -> uint32_t {
+        if (k >= best->key.size())
+            return 0;
+        const auto a = static_cast<uint16_t>(best->key[k]);
+        return a < first_expr ? r.columns[a - 1u].type.coll : implicit_collation(*key_exprs[a - first_expr]);
+    };
+    const auto in_key_coll = [&](program& pr, size_t k) {
+        if (collatable(pr.type.oid))
+            pr.type.coll = key_coll(k);
+    };
     std::set<const list_pred*> listed;
     for (size_t k = 0; k < best->eqs.size(); ++k)
         if (const part& x = best->eqs[k]; x.list && listed.insert(x.list).second)
@@ -2246,6 +2300,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                 program pr;
                 if (!compile(*x.list->array, outer, pr))
                     return false;
+                pr.type.coll = key_coll(k);
                 kl.array = std::move(pr);
             }
             for (const auto& row : x.list->rows)
@@ -2256,6 +2311,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                     program pr;
                     if (!compile(*row[best->eqs[k + j].of], outer, pr))
                         return false;
+                    in_key_coll(pr, k + j);
                     t.push_back(std::move(pr));
                 }
                 kl.rows.push_back(std::move(t));
@@ -2273,6 +2329,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             {
                 if (!compile(*x.eq->value, outer, pr))
                     return false;
+                in_key_coll(pr, kb.columns.size());
                 used.insert(x.eq->pred);
             }
             kb.columns.push_back(std::move(pr));
@@ -2282,6 +2339,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             program pr;
             if (!compile(*last->value, outer, pr))
                 return false;
+            in_key_coll(pr, kb.columns.size());
             kb.columns.push_back(std::move(pr));
             kb.inclusive = last->op == ">=" || last->op == "<=";
             // A range on a column that can be NULL is tested again (NULLs sort after every value); a pattern's bound is no
@@ -4474,9 +4532,27 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                 if (!bind_text(sql, r, std::nullopt, b) || !compile(*b, row, ex.p))
                     return false;
                 ex.type = ex.p.type;
+                if (collatable(ex.type.oid))
+                    ex.type.coll = part_collation(x, k, ex.type.coll);
                 ix.columns[k] = static_cast<uint16_t>(t.slot_types.size());
                 t.slot_types.push_back(ex.type);
                 t.slot_names.push_back(index_expression_text(sql));
+                t.exprs.push_back(std::move(ex));
+            }
+            // A column keyed by another collation than its own is a slot of its own, the column in that one.
+            else if (const type_ref& ct = r.columns[static_cast<size_t>(x.columns[k] - 1)].type;
+                     collatable(ct.oid) && !same_collation(part_collation(x, k, ct.coll), ct.coll))
+            {
+                const std::string& name = r.columns[static_cast<size_t>(x.columns[k] - 1)].name;
+                bound::expr_ptr b;
+                target_table::expression ex;
+                if (!bind_text(quote_identifier(name), r, std::nullopt, b) || !compile(*b, row, ex.p))
+                    return false;
+                ex.type = ex.p.type;
+                ex.type.coll = part_collation(x, k, ct.coll);
+                ix.columns[k] = static_cast<uint16_t>(t.slot_types.size());
+                t.slot_types.push_back(ex.type);
+                t.slot_names.push_back(name);
                 t.exprs.push_back(std::move(ex));
             }
         for (const constraint_desc& c : r.constraints)
@@ -4741,7 +4817,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
         // The referenced key: the primary key when its columns are the referenced ones, else that unique index.
         const index_desc* by = nullptr;
         for (const index_desc& x : ref->indexes)
-            if ((x.primary || x.unique) && x.columns.size() == c.ref_columns.size() &&
+            if ((x.primary || x.unique) && x.columns.size() == c.ref_columns.size() && !keyed_otherwise(*ref, x) &&
                 std::is_permutation(x.columns.begin(), x.columns.end(), c.ref_columns.begin()) && (!by || x.primary))
                 by = &x;
         if (!by)
@@ -4786,7 +4862,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
                 order[k] = k;
             for (const index_desc& x : child->indexes)
             {
-                if (expression_index(x) || x.method == "gin" || x.columns.size() < c.columns.size() ||
+                if (expression_index(x) || x.method == "gin" || keyed_otherwise(*child, x) || x.columns.size() < c.columns.size() ||
                     !std::is_permutation(x.columns.begin(), x.columns.begin() + static_cast<ptrdiff_t>(c.columns.size()),
                                          c.columns.begin()))
                     continue;

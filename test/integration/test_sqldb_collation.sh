@@ -109,6 +109,22 @@ SQL
 )" 'a,ä,Ä,b,B,z,Z B,Z,a,b,z,Ä,ä 0 1' \
    "an index on a German column: its order and range bounds are German's, an ORDER BY in C does not take it"
 
+ok "$(s <<'SQL'
+CREATE INDEX cd_yc ON cd (y COLLATE "de-x-icu");
+INSERT INTO cd VALUES ('c', 'c');
+SELECT string_agg(y, ',') FROM (SELECT y FROM cd WHERE y >= 'a' ORDER BY y COLLATE "de-x-icu") s;
+SELECT string_agg(y, ',') FROM (SELECT y FROM cd ORDER BY y COLLATE "de-x-icu") s;
+SELECT indexdef FROM pg_indexes WHERE indexname = 'cd_yc';
+SQL
+)" 'a,ä,Ä,b,c,z a,ä,Ä,b,B,c,z,Z CREATE INDEX cd_yc ON public.cd USING btree (y COLLATE "de-x-icu")' \
+   "an index part's own COLLATE: built over the rows there and kept by a later INSERT, named by pg_indexes"
+
+ok "$(V=sqlstate s <<'SQL'
+CREATE INDEX cd_bad ON cd ((1) COLLATE "C");
+CREATE INDEX cd_bad2 ON cd (x COLLATE "nope");
+SQL
+)" 'ERROR:  42804 ERROR:  42704' "an index part's COLLATE on an integer, or of a collation that does not exist: refused"
+
 echo ""
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -gt 0 ]
