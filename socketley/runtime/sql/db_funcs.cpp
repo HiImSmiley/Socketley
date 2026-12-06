@@ -19,6 +19,7 @@
 #include <tuple>
 #include "db_txn.h"
 #include "db_types.h"
+#include "db_uca900.h"
 
 namespace socketley::sql::db
 {
@@ -563,33 +564,10 @@ ROW_FN(starts_with_fn)
 
 ROW_FN(strpos_fn) { return position_fn(cx, a, n, o, on, e); }
 
-// LIKE with % and _ by characters, the escape `\` unless another is given.
-bool like_match(std::string_view s, std::string_view p, char esc, bool fold, bool bytes = false)
+// LIKE's walk: % and _ by characters, a literal character matched where `same` says the two are one.
+template <class Same>
+bool like_walk(std::string_view s, std::string_view p, char esc, bool bytes, Same same)
 {
-    // A pattern of one literal between optional %s is a search for it (a literal of whole characters can only
-    // match at a character's start).
-    if (!fold && p.find('_') == std::string_view::npos &&
-        (esc == 0 || p.find(esc) == std::string_view::npos))
-    {
-        const bool lead = !p.empty() && p.front() == '%', trail = p.size() > 1 && p.back() == '%';
-        const std::string_view lit = p.substr(lead ? 1 : 0, p.size() - (lead ? 1 : 0) - (trail ? 1 : 0));
-        if (lit.find('%') == std::string_view::npos)
-        {
-            if (lead && trail)
-                return s.find(lit) != std::string_view::npos;
-            if (lead)
-                return s.ends_with(lit);
-            if (trail)
-                return s.starts_with(lit);
-            return s == lit;
-        }
-    }
-    const auto same = [fold](std::string_view x, std::string_view y) {
-        if (!fold)
-            return x == y;
-        std::string fx, fy;
-        return (unicode::fold(x, fx) ? std::string_view(fx) : x) == (unicode::fold(y, fy) ? std::string_view(fy) : y);
-    };
     const auto clen = [bytes](std::string_view x, size_t i) -> size_t {
         if (bytes)
             return 1;
@@ -640,6 +618,36 @@ bool like_match(std::string_view s, std::string_view p, char esc, bool fold, boo
     return pi == p.size();
 }
 
+// LIKE with % and _ by characters, the escape `\` unless another is given.
+bool like_match(std::string_view s, std::string_view p, char esc, bool fold, bool bytes = false)
+{
+    // A pattern of one literal between optional %s is a search for it (a literal of whole characters can only
+    // match at a character's start).
+    if (!fold && p.find('_') == std::string_view::npos &&
+        (esc == 0 || p.find(esc) == std::string_view::npos))
+    {
+        const bool lead = !p.empty() && p.front() == '%', trail = p.size() > 1 && p.back() == '%';
+        const std::string_view lit = p.substr(lead ? 1 : 0, p.size() - (lead ? 1 : 0) - (trail ? 1 : 0));
+        if (lit.find('%') == std::string_view::npos)
+        {
+            if (lead && trail)
+                return s.find(lit) != std::string_view::npos;
+            if (lead)
+                return s.ends_with(lit);
+            if (trail)
+                return s.starts_with(lit);
+            return s == lit;
+        }
+    }
+    const auto same = [fold](std::string_view x, std::string_view y) {
+        if (!fold)
+            return x == y;
+        std::string fx, fy;
+        return (unicode::fold(x, fx) ? std::string_view(fx) : x) == (unicode::fold(y, fy) ? std::string_view(fy) : y);
+    };
+    return like_walk(s, p, esc, bytes, same);
+}
+
 template <bool FOLD, bool NOT>
 ROW_FN(like_fn)
 {
@@ -655,8 +663,15 @@ ROW_FN(ci_like_fn)
 {
     UNUSED_ROW;
     const char esc = a.size() > 2 ? (a[2].s.n ? a[2].s.p[0] : 0) : '\\';
+    // MySQL's _ai_ci matches character by character, each by its weights: 'ß' is not 'ss' there, 'Ä' is 'a'.
+    if constexpr (T == types::text_ai_ci)
+    {
+        o.b = like_walk(sv(a[0]), sv(a[1]), esc, false,
+                        [](std::string_view x, std::string_view y) { return x == y || uca900_compare(x, y) == 0; }) != NOT;
+        return true;
+    }
     std::string x, y;
-    o.b = like_match(ci_key(T, sv(a[0]), x), ci_key(T, sv(a[1]), y), esc, false) != NOT;
+    o.b = like_match(ci_fold(T, sv(a[0]), x), ci_fold(T, sv(a[1]), y), esc, false) != NOT;
     return true;
 }
 

@@ -6,6 +6,7 @@
 
 #include "runtime/sql/db_txn.h"
 #include "runtime/sql/db_types.h"
+#include "runtime/sql/db_uca900.h"
 
 using namespace socketley::sql::db;
 
@@ -144,6 +145,34 @@ TEST_CASE("a stored row reads back, columns picked and skipped, a short row's ne
     CHECK(n2[1]);
     CHECK_FALSE(n2[2]);
     CHECK(o2[2].i32 == 42);
+}
+
+TEST_CASE("utf8mb4_0900_ai_ci: weights as MySQL's, and a LIKE prefix's upper bound above every string it begins")
+{
+    std::string k;
+    uca900_key("aB_1\xc3\x86\xef\xac\x81", k);   // aB_1, Æ, the ligature fi
+    CHECK(k == std::string("\x1c\x47\x1c\x60\x02\x0b\x1c\x3e\x1c\x47\x1c\xaa\x1c\xe5\x1d\x32", 16));
+    CHECK(uca900_compare("_", "1") < 0);
+    CHECK(uca900_compare("a:", "a9") < 0);
+    CHECK(uca900_compare("a", "a ") < 0);
+    const std::vector<std::string> v{"a9", "A9x", "a9\xc3\xa4", "a:", "ab", "a\xc3\xa4", "\xc3\x86", "ae", "aez", "af",
+                                      "b", "Z", "\xce\xa9", "\xe4\xb8\x80", "\xea\xb0\x80"};
+    for (const std::string& p : {std::string("a9"), std::string("a"), std::string("ae"), std::string("\xce\xa9"),
+                                 std::string("A9x")})
+    {
+        std::string up, kp;
+        REQUIRE(uca900_upper(p, up));
+        uca900_key(p, kp);
+        CHECK(uca900_compare(p, up) < 0);
+        for (const std::string& s : v)
+        {
+            std::string ks;
+            uca900_key(s, ks);
+            INFO(p, " ", s);
+            if (ks.compare(0, kp.size(), kp) == 0)
+                CHECK(uca900_compare(s, up) < 0);
+        }
+    }
 }
 
 TEST_CASE("ci_compare orders as the ci_keys do, ASCII compared in place and the rest by its key")

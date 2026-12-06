@@ -277,9 +277,12 @@ bool hold_bits(type_ref t, std::string& datum_bytes, bool explicit_cast, db_erro
 int compare(type_oid t, const datum& a, const datum& b);
 uint64_t hash(type_oid t, const datum& d);
 inline bool ci_text(type_oid t) { return t == types::citext || t == types::text_ai_ci; }
-// What a value of ci_text type `t` compares, sorts, hashes and matches a pattern by: citext lower()ed, text_ai_ci
-// without its accents and fully case-folded; `s` itself where that changes nothing, else `buf`.
+// What a value of ci_text type `t` compares, sorts and hashes by: citext lower()ed (`s` itself where that changes
+// nothing, else `buf`), text_ai_ci its UCA 9.0.0 primary weights in `buf` (MySQL's utf8mb4_0900_ai_ci).
 std::string_view ci_key(type_oid t, std::string_view s, std::string& buf);
+// What LIKE matches a ci_text value by, its pattern alike: citext lower()ed, text_ai_ci without its accents and
+// fully case-folded.
+std::string_view ci_fold(type_oid t, std::string_view s, std::string& buf);
 // -1, 0, 1 as the ci_keys of `a` and `b` compare, neither key built while both stay ASCII.
 int ci_compare(type_oid t, std::string_view a, std::string_view b);
 
@@ -633,6 +636,12 @@ public:
     // MySQL's GET_LOCK names this session holds and how often, which RELEASE_LOCK and IS_FREE_LOCK read; null where
     // the host keeps none.
     virtual std::map<std::string, int, std::less<>>* user_locks() { return nullptr; }
+    // The connection whose session holds advisory lock `form`/`key`: false for none, 0 for a session of no client.
+    virtual bool lock_holder(uint32_t form, std::string_view key, uint32_t& connection)
+    {
+        (void)form, (void)key, (void)connection;
+        return false;
+    }
     // pg_advisory_unlock[_shared]: one count of a session lock, `got` false when none was held; `all` drops every one.
     virtual bool advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err);
     // A system catalog's rows (pg_class, information_schema.columns ...) as the statement's catalog makes them, each

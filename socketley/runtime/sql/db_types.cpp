@@ -1,4 +1,5 @@
 #include "db_types.h"
+#include "db_uca900.h"
 
 #include <array>
 #include <atomic>
@@ -2885,6 +2886,8 @@ int compare(type_oid t, const datum& a, const datum& b)
         const int c = unpad(a.s).compare(unpad(b.s));
         return c < 0 ? -1 : c > 0 ? 1 : 0;
     }
+    if (t == types::text_ai_ci)
+        return uca900_compare(a.s.view(), b.s.view());
     if (ci_text(t))
         return ci_compare(t, a.s.view(), b.s.view());
     if (t == types::oid)
@@ -2939,6 +2942,8 @@ int compare(type_oid t, const datum& a, const datum& b)
 
 int ci_compare(type_oid t, std::string_view a, std::string_view b)
 {
+    if (t == types::text_ai_ci)
+        return uca900_compare(a, b);
     // ci_key folds ASCII byte by byte and keeps it in place, so an ASCII prefix is compared as it is read.
     const size_t n = std::min(a.size(), b.size());
     size_t i = 0;
@@ -2965,6 +2970,17 @@ int ci_compare(type_oid t, std::string_view a, std::string_view b)
 }
 
 std::string_view ci_key(type_oid t, std::string_view s, std::string& buf)
+{
+    if (t == types::text_ai_ci)
+    {
+        buf.clear();
+        uca900_key(s, buf);
+        return buf;
+    }
+    return ci_fold(t, s, buf);
+}
+
+std::string_view ci_fold(type_oid t, std::string_view s, std::string& buf)
 {
     bool upper = false;
     size_t i = 0;

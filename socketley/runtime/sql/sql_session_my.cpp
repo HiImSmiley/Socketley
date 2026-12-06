@@ -679,6 +679,7 @@ struct sql_session::my_chain final : pg::result_sink
         bool pending_ok{false};        // a foreign key of pending_fks: any error is none, a missing table keeps it
         const my::translated* piece{nullptr};   // main: where its error positions map back to
         std::function<void()> then;    // after it succeeded
+        bool aside{false};             // call: no statement of its own, so the last one's insert id stays
     };
 
     explicit my_chain(sql_session& s) : s(s) {}
@@ -790,6 +791,11 @@ struct sql_session::my_chain final : pg::result_sink
             back.r = role::helper;
             back.sql = "ROLLBACK TO SAVEPOINT socketley_my";
             steps.push_back(std::move(back));
+            // ROLLBACK TO keeps the savepoint, which no later statement takes back.
+            step gone;
+            gone.r = role::helper;
+            gone.sql = "RELEASE SAVEPOINT socketley_my";
+            steps.push_back(std::move(gone));
         }
     }
     void copy_in(uint16_t columns, bool binary) override { to->copy_in(columns, binary); }
@@ -868,7 +874,8 @@ struct sql_session::my_chain final : pg::result_sink
             rows = 0;
             if (now.r == role::call)
             {
-                s.m_db->my_statement();
+                if (!now.aside)
+                    s.m_db->my_statement();
                 if (now.then)
                     now.then();
                 now = step{};
@@ -1522,10 +1529,11 @@ void sql_session::my_plan(const my::translated& t)
     const bool guard = in_tx && !t.ddl && !control;
     if (guard)
     {
+        // Taken and released as calls: as statements they cost two of them more per statement (W5).
         my_chain::step sp;
-        sp.r = role::helper;
-        sp.sql = "SAVEPOINT socketley_my";
-        sp.then = [&c] { c.savepoint = true; };
+        sp.r = role::call;
+        sp.aside = true;
+        sp.then = [this, &c] { c.savepoint = m_db->savepoint("socketley_my").sqlstate.empty(); };
         c.steps.push_back(std::move(sp));
     }
     if (t.late)
@@ -1596,9 +1604,14 @@ void sql_session::my_plan(const my::translated& t)
     if (guard)
     {
         my_chain::step rl;
-        rl.r = role::helper;
-        rl.sql = "RELEASE SAVEPOINT socketley_my";
-        rl.then = [&c] { c.savepoint = false; };
+        rl.r = role::call;
+        rl.aside = true;
+        rl.then = [this, &c] {
+            if (c.savepoint && !m_db->release("socketley_my").sqlstate.empty())
+            {
+            }
+            c.savepoint = false;
+        };
         c.steps.push_back(std::move(rl));
     }
     if (t.ddl && (t.sql.starts_with("CREATE TABLE") || t.sql.starts_with("CREATE TEMPORARY TABLE")))

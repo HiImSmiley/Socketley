@@ -307,6 +307,12 @@ void lock_manager::relevel(uint64_t owner, uint32_t level, uint32_t to)
     }
 }
 
+uint64_t lock_manager::advisory_holder(uint32_t form, std::string_view key) const
+{
+    const auto it = m_targets.find(name_of(lock_kind::advisory, form, key));
+    return it == m_targets.end() || it->second.holders.empty() ? 0 : it->second.holders.front().owner;
+}
+
 bool lock_manager::unlock_advisory(uint64_t owner, uint32_t form, std::string_view key, advisory_mode mode)
 {
     const std::string name = name_of(lock_kind::advisory, form, key);

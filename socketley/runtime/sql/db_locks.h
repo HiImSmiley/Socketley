@@ -77,6 +77,8 @@ public:
     void relevel(uint64_t owner, uint32_t level, uint32_t to);
     // pg_advisory_unlock and its shared form: one count of a session lock; false when none was held.
     bool unlock_advisory(uint64_t owner, uint32_t form, std::string_view key, advisory_mode mode);
+    // The session holding an advisory lock (its first holder), 0 for none: IS_USED_LOCK's answer.
+    uint64_t advisory_holder(uint32_t form, std::string_view key) const;
     // pg_advisory_unlock_all: the session's advisory locks; the transaction's stay.
     void release_session_locks(uint64_t owner);
     // The session's end: everything it holds or waits for.

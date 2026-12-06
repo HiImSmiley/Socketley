@@ -1173,6 +1173,41 @@ private:
             return with_args(2, 2) && done("strpos(" + a[0] + ", " + a[1] + ")");
         if (w == "rand")
             return with_args(0, 1) && done("random()");
+        if (w == "weight_string")
+        {
+            // WEIGHT_STRING(x AS CHAR(n)) and AS BINARY(n): the expression before AS, the length and kind after it.
+            size_t as = 0;
+            for (size_t j = i + 2; j + 1 < close && !as; ++j)
+                if (m_k[j].k == tk::lparen)
+                    j = close_of(j) - 1;
+                else if (m_k[j].low == "as")
+                    as = j;
+            // A hexadecimal literal alone is the binary string it is outside a number's context.
+            if (!as && close == i + 4 && m_k[i + 2].k == tk::number && text(i + 2).size() > 2 &&
+                lex::lower(text(i + 2)[1]) == 'x')
+                return done("socketley_my_weight_string('\\x" + std::string(text(i + 2).size() % 2 ? "0" : "") +
+                            std::string(text(i + 2).substr(2)) + "'::bytea)");
+            if (!as)
+                return with_args(1, 1) && done("socketley_my_weight_string(" + a[0] + ")");
+            const bool bin = m_k[as + 1].low == "binary";
+            if (!bin && m_k[as + 1].low != "char")
+                return syntax(as + 1);
+            std::string n = "65535";
+            if (as + 4 < close - 1 && m_k[as + 2].k == tk::lparen && m_k[as + 4].k == tk::rparen)
+                n = std::string(text(as + 3));
+            if (n.empty() || !std::all_of(n.begin(), n.end(), [](char c) { return c >= '0' && c <= '9'; }))
+                return syntax(as + 3);
+            std::string saved;
+            saved.swap(cur().sql);
+            const size_t mark = cur().map.size();
+            if (!emit(i + 2, as))
+                return false;
+            std::string x;
+            x.swap(cur().sql);
+            cur().sql.swap(saved);
+            cur().map.resize(mark);
+            return done("socketley_my_weight_string(" + x + ", " + n + ", " + (bin ? "1" : "0") + ")");
+        }
         if (w == "truncate")
             return with_args(2, 2) && done("socketley_my_truncate(" + a[0] + ", " + a[1] + ")");
         if (w == "round")
@@ -1372,7 +1407,7 @@ private:
             "format", "log2", "log10", "ln", "to_base64", "from_base64", "inet_aton", "inet_ntoa", "is_ipv4", "is_ipv6",
             "uuid_to_bin", "bin_to_uuid", "is_uuid", "bit_count", "charset", "last_day", "dayname", "monthname", "week",
             "yearweek", "to_days", "from_days", "makedate", "time_to_sec", "sec_to_time", "timediff", "time", "addtime",
-            "subtime", "convert_tz", "time_format", "period_add", "period_diff", "get_lock", "release_lock", "is_free_lock", "release_all_locks"};
+            "subtime", "convert_tz", "time_format", "period_add", "period_diff", "get_lock", "release_lock", "is_free_lock", "is_used_lock", "release_all_locks"};
         if (std::find(std::begin(natives), std::end(natives), w) != std::end(natives))
             return plain("socketley_my_" + w);
         // Any other function by its name, folded as Postgres folds it.

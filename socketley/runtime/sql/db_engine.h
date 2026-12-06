@@ -140,6 +140,14 @@ public:
     // The ring the store and the spill files use; null for plain calls (tests).
     socketley::file_io* io() const { return m_io; }
     uint64_t new_session() { return ++m_sessions; }
+    // The client connection a session serves (MySQL's CONNECTION_ID), for IS_USED_LOCK to name a lock's holder.
+    void set_connection(uint64_t session, uint32_t connection) { m_connections[session] = connection; }
+    void drop_connection(uint64_t session) { m_connections.erase(session); }
+    uint32_t connection_of(uint64_t session) const
+    {
+        const auto it = m_connections.find(session);
+        return it == m_connections.end() ? 0 : it->second;
+    }
     // A number for a session's temporary schema, above every pg_temp_N the catalog held when it was first read.
     uint64_t next_temp() { return ++m_temps; }
     // Rows a committed transaction inserted, updated or deleted in a table's tree, for autovacuum's analyze rule.
@@ -179,6 +187,7 @@ private:
     socketley::file_io* m_io{nullptr};
     std::unique_ptr<disk_store> m_store;
     std::unique_ptr<lock_manager> m_locks;
+    std::unordered_map<uint64_t, uint32_t> m_connections;
     std::unique_ptr<txn_manager> m_txns;
     std::unique_ptr<catalog> m_catalog;
     std::unique_ptr<block_allocator> m_sequences;

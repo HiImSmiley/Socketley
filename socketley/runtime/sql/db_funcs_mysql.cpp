@@ -13,6 +13,7 @@
 #include "db_funcs_registry.h"
 #include "db_json.h"
 #include "db_numeric.h"
+#include "db_uca900.h"
 
 namespace socketley::sql::db::fn
 {
@@ -694,6 +695,72 @@ ROW_FN(my_fixed_text_fn)
         o = bytes_out(cx, mysql_float_text(a[0].f64, false));
     else
         o = bytes_out(cx, std::string(buf, static_cast<size_t>(k)));
+    return true;
+}
+
+// WEIGHT_STRING: a string's utf8mb4_0900_ai_ci weights, a binary string's bytes, an integer's sort key; NULL for others.
+bool my_when(eval_context& cx, size_t i, const datum& d, int64_t& ts);
+
+// A temporal value as MySQL packs it (TIME_to_longlong_datetime_packed and _time_packed): its sort key.
+int64_t my_packed_time(eval_context& cx, type_oid t, const datum& d)
+{
+    int64_t days = 0, us = d.i64;
+    int64_t ymd_part = 0;
+    if (t != types::time)
+    {
+        int64_t ts = 0;
+        if (!my_when(cx, 0, d, ts))
+            return 0;
+        my_split(ts, days, us);
+        const dt::ymd c = dt::ymd_of(days);
+        ymd_part = ((c.y * 13 + c.m) << 5) | c.d;
+    }
+    const int64_t secs = us / dt::usecs_per_sec;
+    const int64_t hms = ((secs / 3600) << 12) | (((secs / 60) % 60) << 6) | (secs % 60);
+    return (((ymd_part << 17) | hms) << 24) + us % dt::usecs_per_sec;
+}
+
+ROW_FN(my_weight_string_fn)
+{
+    UNUSED_ROW;
+    const type_oid t = arg_type(cx, 0);
+    const bool when = t == date || t == timestamp || t == timestamptz || t == types::time;
+    if (my_is_int(t) || when)
+    {
+        const int64_t x = when ? my_packed_time(cx, t, a[0]) : my_int_of(cx, 0, a[0]);
+        const auto v = static_cast<uint64_t>(x) ^ (uint64_t{1} << 63);
+        std::string r(8, '\0');
+        for (int i = 0; i < 8; ++i)
+            r[static_cast<size_t>(i)] = static_cast<char>(v >> (56 - 8 * i));
+        o = bytes_out(cx, r);
+        return true;
+    }
+    if (t == bytea)
+    {
+        o = bytes_out(cx, std::string(sv(a[0])));
+        return true;
+    }
+    if (!(t == text || t == varchar || t == unknown || t == bpchar || t == text_ai_ci || t == citext))
+        return on = true, true;
+    std::string_view s = sv(a[0]);
+    // AS CHAR(n) weighs the first n characters, AS BINARY(n) gives the bytes cut or filled with zeros to n.
+    if (a.size() == 3 && a[2].i32 == 1)
+    {
+        std::string r(s.substr(0, std::min<size_t>(s.size(), static_cast<size_t>(std::max(a[1].i32, 0)))));
+        r.resize(static_cast<size_t>(std::max(a[1].i32, 0)), '\0');
+        o = bytes_out(cx, std::move(r));
+        return true;
+    }
+    if (a.size() == 3)
+    {
+        size_t at = 0;
+        for (int32_t k = 0; k < a[1].i32 && at < s.size(); ++k)
+            unicode::decode(s, at);
+        s = s.substr(0, at);
+    }
+    std::string r;
+    uca900_key(s, r);
+    o = bytes_out(cx, r);
     return true;
 }
 
@@ -1882,6 +1949,20 @@ ROW_FN(my_is_free_lock_fn)
     return true;
 }
 
+// IS_USED_LOCK(name): the connection id of the session holding it, NULL when none does.
+ROW_FN(my_is_used_lock_fn)
+{
+    UNUSED_ROW;
+    std::string name;
+    if (!my_lock_name(cx, sv(a[0]), name, e))
+        return false;
+    uint32_t c = 0;
+    if (!cx.host->lock_holder(my_lock_form, name, c))
+        return on = true, true;
+    o.i64 = c;
+    return true;
+}
+
 ROW_FN(my_release_all_locks_fn)
 {
     UNUSED_ROW;
@@ -2003,6 +2084,8 @@ void register_mysql(registry& g)
     add_fn(g, "socketley_my_log", {float8, float8}, float8, my_log_fn<-1>);
     add_fn(g, "socketley_my_to_base64", {any}, text, my_to_base64_fn, true, S);
     add_fn(g, "socketley_my_from_base64", {text}, bytea, my_from_base64_fn);
+    add_fn(g, "socketley_my_weight_string", {any}, bytea, my_weight_string_fn, true, S);
+    add_fn(g, "socketley_my_weight_string", {any, int4, int4}, bytea, my_weight_string_fn, true, S);
     add_fn(g, "socketley_my_inet_aton", {text}, int8, my_inet_aton_fn);
     add_fn(g, "socketley_my_inet_ntoa", {any}, text, my_inet_ntoa_fn, true, S);
     add_fn(g, "socketley_my_is_ipv4", {text}, int4, my_is_ip_fn<AF_INET>);
@@ -2053,6 +2136,7 @@ void register_mysql(registry& g)
     add_fn(g, "socketley_my_get_lock", {text, float8}, int4, my_get_lock_fn, true, V);
     add_fn(g, "socketley_my_release_lock", {text}, int4, my_release_lock_fn, true, V);
     add_fn(g, "socketley_my_is_free_lock", {text}, int4, my_is_free_lock_fn, true, V);
+    add_fn(g, "socketley_my_is_used_lock", {text}, int8, my_is_used_lock_fn, true, V);
     add_fn(g, "socketley_my_release_all_locks", {}, int8, my_release_all_locks_fn, true, V);
     add_fn(g, "socketley_my_json_length", {jsonb}, int4, my_json_length_fn);
     add_fn(g, "socketley_my_json_keys", {jsonb}, jsonb, my_json_keys_fn);

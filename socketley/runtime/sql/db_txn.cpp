@@ -1654,8 +1654,19 @@ db_error txn::release(std::string_view name)
             }
         }
         for (auto& [t, rows] : m_layers[k].rows)
+        {
+            // The nodes move, the larger map stays: a statement's rows cost no copy and no allocation here.
+            auto& to = below.rows[t];
+            if (to.size() < rows.size())
+            {
+                rows.merge(to);
+                to.swap(rows);
+                continue;
+            }
+            to.merge(rows);
             for (auto& [key, row] : rows)
-                below.rows[t][key] = std::move(row);
+                to.find(key)->second = std::move(row);
+        }
         below.created.insert(below.created.end(), m_layers[k].created.begin(), m_layers[k].created.end());
         below.dropped.insert(below.dropped.end(), m_layers[k].dropped.begin(), m_layers[k].dropped.end());
         below.bytes += m_layers[k].bytes;

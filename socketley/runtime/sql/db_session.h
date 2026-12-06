@@ -97,6 +97,9 @@ public:
     // its OK packet and LAST_INSERT_ID() report.
     std::shared_ptr<const catalog_view> my_catalog() { return catalog_for_statement(); }
     void my_statement() { m_my_insert_id = 0; }
+    // SAVEPOINT and RELEASE SAVEPOINT without a statement to run, as MySQL's front rolls a statement back alone.
+    db_error savepoint(std::string name);
+    db_error release(std::string_view name);
     // A MySQL session's foreign_key_checks and whether its collation_connection ignores case.
     void set_mysql_checks(bool fk_checks, bool ci_literals)
     {
@@ -190,6 +193,9 @@ public:
     answer advisory_lock(uint32_t form, std::string_view key, bool shared, bool session, bool wait, bool& got,
                          db_error& err, std::function<void()> ready, uint64_t wait_ms = 0) override;
     std::map<std::string, int, std::less<>>* user_locks() override { return &m_user_locks; }
+    bool lock_holder(uint32_t form, std::string_view key, uint32_t& connection) override;
+    // The client connection this session serves, as the engine names it to IS_USED_LOCK.
+    void set_connection(uint32_t c) { m_engine.set_connection(m_id, c); }
     bool advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err) override;
     std::vector<std::string> listening_channels() override;
     void notice(const db_error& n) override;

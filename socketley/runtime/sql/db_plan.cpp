@@ -17,6 +17,7 @@
 #include "db_regex.h"
 #include "db_stats.h"
 #include "db_trigger.h"
+#include "db_uca900.h"
 
 namespace socketley::sql::db
 {
@@ -488,6 +489,9 @@ struct prefix_pred
     type_ref type;
     const bound::expr* col{nullptr};
     std::string prefix;
+    // MySQL's _ai_ci column: its bounds are text whose weights bound the prefix's, the upper one empty for none.
+    bool weighed{false};
+    std::string upper;
 };
 
 bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
@@ -511,7 +515,17 @@ bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
     out.prefix.clear();
     if (c.op == "~~" ? !like_prefix(pat.text, out.prefix) : !regex_prefix(pat.text, out.prefix))
         return false;
-    if (ci)
+    out.weighed = col->type.oid == types::text_ai_ci;
+    out.upper.clear();
+    if (out.weighed)
+    {
+        // The index keys the bounds as it keys its rows; an l or L may join what follows it, so the prefix ends before.
+        while (!out.prefix.empty() && (out.prefix.back() | 0x20) == 'l')
+            out.prefix.pop_back();
+        if (!out.prefix.empty() && !uca900_upper(out.prefix, out.upper))
+            out.upper.clear();
+    }
+    else if (ci)
     {
         std::string folded;
         const std::string_view k = ci_key(col->type.oid, out.prefix, folded);
@@ -1787,10 +1801,10 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         {
             // [prefix, prefix with its last byte one up): the bytes past a last ASCII one dropped, so the bound
             // stays UTF-8 (a looser bound, as the pattern stays the filter); none past a prefix of no ASCII.
-            std::string up = pp.prefix;
-            while (!up.empty() && static_cast<uint8_t>(up.back()) >= 0x7f)
+            std::string up = pp.weighed ? std::move(pp.upper) : pp.prefix;
+            while (!pp.weighed && !up.empty() && static_cast<uint8_t>(up.back()) >= 0x7f)
                 up.pop_back();
-            if (!up.empty())
+            if (!pp.weighed && !up.empty())
                 ++up.back();
             const auto add_bound = [&](const char* op, std::string v) {
                 auto k = std::make_unique<bound::constant>();

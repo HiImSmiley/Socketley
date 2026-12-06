@@ -739,6 +739,7 @@ db_session::db_session(db_engine& e, std::string user, std::string database, boo
 db_session::~db_session()
 {
     *m_alive = false;
+    m_engine.drop_connection(m_id);
     if (m_hub)
         m_engine.notifications().detach(m_hub);
     m_work.reset();
@@ -1667,6 +1668,39 @@ session_host::answer db_session::advisory_lock(uint32_t form, std::string_view k
         return answer::error;
     }
     return answer::ok;
+}
+
+db_error db_session::savepoint(std::string name)
+{
+    if (!m_explicit || !m_txn)
+        return db_error{"25P01", "SAVEPOINT can only be used in transaction blocks"};
+    if (db_error e = m_txn->savepoint(name); !e.sqlstate.empty())
+        return e;
+    m_savepoints.push_back({std::move(name), m_cat_changes.size()});
+    return {};
+}
+
+db_error db_session::release(std::string_view name)
+{
+    if (!m_explicit || !m_txn)
+        return db_error{"25P01", "RELEASE SAVEPOINT can only be used in transaction blocks"};
+    if (db_error e = m_txn->release(name); !e.sqlstate.empty())
+        return e;
+    for (size_t i = m_savepoints.size(); i-- > 0;)
+        if (m_savepoints[i].name == name)
+        {
+            m_savepoints.resize(i);
+            break;
+        }
+    return {};
+}
+
+bool db_session::lock_holder(uint32_t form, std::string_view key, uint32_t& connection)
+{
+    const lock_manager* l = m_engine.locks_if();
+    const uint64_t owner = l ? l->advisory_holder(form, key) : 0;
+    connection = owner ? m_engine.connection_of(owner) : 0;
+    return owner != 0;
 }
 
 bool db_session::advisory_unlock(uint32_t form, std::string_view key, bool shared, bool all, bool& got, db_error& err)
@@ -2850,28 +2884,13 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
         drop_txn();
         return done({}, "ROLLBACK");
     case T::savepoint:
-    {
-        if (!m_explicit)
-            return done(db_error{"25P01", "SAVEPOINT can only be used in transaction blocks"}, {});
-        if (db_error e = m_txn->savepoint(s.savepoint); !e.sqlstate.empty())
+        if (db_error e = savepoint(s.savepoint); !e.sqlstate.empty())
             return done(e, {});
-        m_savepoints.push_back({s.savepoint, m_cat_changes.size()});
         return done({}, "SAVEPOINT");
-    }
     case T::release:
-    {
-        if (!m_explicit)
-            return done(db_error{"25P01", "RELEASE SAVEPOINT can only be used in transaction blocks"}, {});
-        if (db_error e = m_txn->release(s.savepoint); !e.sqlstate.empty())
+        if (db_error e = release(s.savepoint); !e.sqlstate.empty())
             return done(e, {});
-        for (size_t i = m_savepoints.size(); i-- > 0;)
-            if (m_savepoints[i].name == s.savepoint)
-            {
-                m_savepoints.resize(i);
-                break;
-            }
         return done({}, "RELEASE");
-    }
     case T::rollback_to:
     {
         if (!m_explicit)

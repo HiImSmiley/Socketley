@@ -333,6 +333,27 @@ ok "$(q "SELECT PI() = 3.141593, PI() > 3.141592653589793, PI() = 3.14159, PI() 
 ok "$(q "SELECT LENGTH(123), CHAR_LENGTH(1.5), UPPER(1), SUBSTRING(12345,2), REPLACE(123,2,9), LPAD(5,3,'0'), LEFT(12345,2), REVERSE(123), TRIM(5), LOCATE(2,123), RIGHT(PI(),2), INSTR(123,2), REPEAT(1,3), LENGTH(PI()), MD5(1), ASCII(5), LOWER(1e20), SUBSTRING_INDEX(1.25, '.', 1)")" \
    "3|3|1|2345|193|005|12|321|5|2|93|2|111|8|c4ca4238a0b923820dcc509a6f75849b|53|1e20|1" \
    "a string function takes a number as its text"
+ok "$(q "CREATE DATABASE uca; USE uca; CREATE TABLE o (x varchar(10), KEY (x)); INSERT INTO o VALUES ('_a'),('1a'),('a'),('B'),('-'),('Ä'),(' z'),('#'),('a-b'),('ab'),('~'),('ﬁ'),('fi'),('Æ'),('ae'),('a9'),('a:'),('A9x'); SELECT GROUP_CONCAT(x ORDER BY x, HEX(x) SEPARATOR ' ') FROM o")" \
+   " z _a - # ~ 1a a Ä a-b a: a9 A9x ab ae Æ B fi ﬁ" \
+   "a varchar sorts by utf8mb4_0900_ai_ci's weights: punctuation before digits before letters, ligatures as their letters"
+ok "$(q "USE uca; SELECT COUNT(*) FROM o WHERE x = 'ae'; SELECT COUNT(*) FROM o WHERE x = 'FI'; SELECT COUNT(*) FROM o WHERE x LIKE 'a9%'; SELECT GROUP_CONCAT(x ORDER BY HEX(x)) FROM o WHERE x > 'a' AND x < 'b'")" \
+   "2 2 2 A9x,a-b,a9,a:,ab,ae,Æ" \
+   "equality and ranges by weights through the index: Æ is ae, the ligature fi is FI, a LIKE prefix bounds by weights"
+ok "$(q "USE uca; SELECT HEX(WEIGHT_STRING(x)) FROM o WHERE x IN ('Æ', '~', '_a') ORDER BY HEX(x); SELECT HEX(WEIGHT_STRING('aB_1')), HEX(WEIGHT_STRING(-1)), HEX(WEIGHT_STRING(12)), HEX(WEIGHT_STRING(0x6162)), WEIGHT_STRING(1.5) IS NULL; DROP DATABASE uca")" \
+   "020B1C47 1C471CAA 0620 1C471CAA 1C471C60020B1C3E|7FFFFFFFFFFFFFFF|800000000000000C|6162|1" \
+   "WEIGHT_STRING: a string's primary weights, an integer's sort key, a binary string's bytes, NULL for a decimal"
+ok "$(q "SELECT HEX(WEIGHT_STRING('abc' AS CHAR(2))), HEX(WEIGHT_STRING('ab' AS BINARY(4))), HEX(WEIGHT_STRING('abcdef' AS BINARY(3))), HEX(WEIGHT_STRING('Äbc' AS CHAR(2))), HEX(WEIGHT_STRING(12 AS CHAR(1)))")" \
+   "1C471C60|61620000|616263|1C471C60|800000000000000C" \
+   "WEIGHT_STRING ... AS CHAR(n) weighs n characters, AS BINARY(n) cuts or fills the bytes to n"
+ok "$(q "CREATE DATABASE wt; USE wt; CREATE TABLE d (a date, b datetime, c time, e datetime(3)); INSERT INTO d VALUES ('2020-01-02','2020-01-02 03:04:05','03:04:05','2020-01-02 03:04:05.678'); SELECT HEX(WEIGHT_STRING(a)), HEX(WEIGHT_STRING(b)), HEX(WEIGHT_STRING(c)), HEX(WEIGHT_STRING(e)), HEX(WEIGHT_STRING(DATE '1999-12-31')) FROM d; DROP DATABASE wt")" \
+   "99A5440000000000|99A5443105000000|8000003105000000|99A54431050A5870|9963FE0000000000" \
+   "WEIGHT_STRING of a DATE, DATETIME and TIME: MySQL's packed form as its sort key"
+ok "$(q "SELECT GET_LOCK('k1', 0), IS_USED_LOCK('k1') = CONNECTION_ID(), IS_USED_LOCK('K1') = CONNECTION_ID(), IS_USED_LOCK('nope') IS NULL, RELEASE_LOCK('k1'), IS_USED_LOCK('k1') IS NULL")" \
+   "1|1|1|1|1|1" \
+   "IS_USED_LOCK names the holder's connection id, NULL for a lock nobody holds"
+ok "$(q "CREATE DATABASE lk; USE lk; CREATE TABLE w (x varchar(10)); INSERT INTO w VALUES ('ß'),('ss'),('Äb'),('ﬁx'),('Æ'),('a-b'),('x'); SELECT GROUP_CONCAT(x ORDER BY HEX(x)) FROM w WHERE x LIKE 'ss'; SELECT GROUP_CONCAT(x ORDER BY HEX(x)) FROM w WHERE x LIKE 'a%'; SELECT GROUP_CONCAT(x ORDER BY HEX(x)) FROM w WHERE x LIKE '_'; SELECT GROUP_CONCAT(x ORDER BY HEX(x)) FROM w WHERE x LIKE 'S_'; DROP DATABASE lk")" \
+   "ss a-b,Äb x,Æ,ß ss" \
+   "LIKE on utf8mb4_0900_ai_ci matches character by character by weights: ß is one character, not ss"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"
