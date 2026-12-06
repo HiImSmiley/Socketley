@@ -1296,6 +1296,15 @@ bool sql_session::my_set_sys(const std::string& name, const my::var_value& v, pg
             return false;
         }
     }
+    else if (name == "socketley_debug_move")
+    {
+        // Postgres' socketley.debug_move, under a name MySQL's SET can say.
+        if (const db::db_error e = m_db->set_guc("socketley.debug_move", v.text); !e.sqlstate.empty())
+        {
+            err = my_code(1231, "42000", "Variable '" + name + "' can't be set to the value of '" + v.text + "'");
+            return false;
+        }
+    }
     else if (!sys_default_of(name) && name != "pseudo_thread_id")
     {
         err = my_code(1193, "HY000", "Unknown system variable '" + name + "'");

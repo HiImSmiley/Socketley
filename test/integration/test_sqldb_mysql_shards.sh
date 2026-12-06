@@ -13,6 +13,7 @@
 #   * a moved session that lost a user variable, its sql_mode, its schema, LAST_INSERT_ID or a prepared statement
 #   * a transaction begun on a mirror committed by the move, so its ROLLBACK keeps the row; autocommit=0 the same
 #   * a savepoint made on the mirror missing on the owner, so ROLLBACK TO it fails there
+#   * a REPEATABLE READ block moved to the owner with a new snapshot: a commit made after its first read seen there
 #   * several statements in one packet whose SETs ran twice, once on the mirror and again on the owner
 #   * a session whose state is past 64 KiB (400 prepared statements) ended instead of moved
 #   * KILL that finds only the connections of its own shard
@@ -96,7 +97,37 @@ local function exec_int(st, p, n)
   return rs and tostring(rs.nrows) or "none"
 end
 
+-- The connections moved onto a shard, summed over all four.
+local function moved_in()
+  local h = io.popen(os.getenv("XBIN") .. " stats db 2>/dev/null")
+  local n = 0
+  for line in h:lines() do n = n + (tonumber(line:match("^moved_in:(%d+)")) or 0) end
+  h:close()
+  return n
+end
+
+-- A REPEATABLE READ block (READ ONLY, or its first statement moves it) whose read the mirror answered keeps that
+-- snapshot when a later read moves it: a commit made between the two stays unseen (this front starts in READ-COMMITTED).
+local function moved_block()
+  local c = reader()
+  c:query("SET SESSION transaction_isolation = 'REPEATABLE-READ'")
+  c:query("START TRANSACTION READ ONLY")
+  local m0 = moved_in()
+  local seen0 = tonumber(one(c, "SELECT COUNT(*) FROM t"))
+  say("the block read on the mirror", moved_in() == m0 and "yes" or "no")
+  local o = drv:connect()
+  o:query("INSERT INTO shop.t (v) VALUES ('other')")
+  o:disconnect()
+  c:query("SET socketley_debug_move = 'reads'")
+  say("a moved block's snapshot", tonumber(one(c, "SELECT COUNT(*) FROM t")) - seen0)
+  say("the block moved", moved_in() > m0 and "yes" or "no")
+  c:query("COMMIT")
+  say("after its commit", tonumber(one(c, "SELECT COUNT(*) FROM t")) - seen0)
+  c:disconnect()
+end
+
 function event()
+  if os.getenv("PART") == "moved_block" then return moved_block() end
   -- every shard signs a client without TLS or the key in, by the verifier the first full sign-in left
   local signed = 0
   for i = 1, 16 do
@@ -207,7 +238,7 @@ function event()
   if b then b:disconnect() end
 end
 LUA
-sb() { (cd "$T" && OWNER="$OWNER" timeout 120 sysbench "$@" --db-driver=mysql --mysql-host=127.0.0.1 --mysql-port="$P" \
+sb() { (cd "$T" && OWNER="$OWNER" XBIN="$BIN" timeout 120 sysbench "$@" --db-driver=mysql --mysql-host=127.0.0.1 --mysql-port="$P" \
         --mysql-user=u1 --mysql-password=pw1 --mysql-ssl=off 2>&1); }
 moved0=$(stat_sum moved_in)
 declare -A got
@@ -246,6 +277,22 @@ SET @n = IFNULL(@n, 0) + 1; INSERT INTO t (v) VALUES (CONCAT('m', @n)); SELECT @
 done
 ok "$twice" 0 "a packet of several statements runs its SETs once on the owner"
 ok "$(my -e "SELECT COUNT(*), MIN(v), MAX(v) FROM shop.t WHERE v LIKE 'm%'")" "12|m1|m1" "each packet's INSERT once"
+
+# Restarted, every page is on the disk, so a mirror answers the block's first read and only socketley_debug_move moves it.
+"$BIN" stop db >/dev/null 2>&1; "$BIN" start db >/dev/null 2>&1
+for i in $(seq 1 100); do
+    [ "$("$BIN" stats db 2>/dev/null | grep -c '^protocol:mysql')" = 4 ] && [ "$(my -e "SELECT COUNT(*) > 0 FROM shop.t")" = 1 ] && break
+    sleep 0.1
+done
+OWNER=$("$BIN" stats db 2>/dev/null | awk -F'[: ]' '$1=="owns" && $0 ~ /postgres/ {print $2}')
+got=()
+PART=moved_block sb ./ms.lua --mysql-db=shop --events=1 run > "$T/sb2.out"
+while IFS='|' read -r k v; do got[$k]=$v; done < <(grep '|' "$T/sb2.out")
+grep -E 'FATAL|error' "$T/sb2.out" | head -5 | sed 's/^/  sysbench: /'
+ok "$(v 'the block read on the mirror')" yes "a REPEATABLE READ block's read answered on the mirror after a restart"
+ok "$(v 'the block moved')" yes "its next read moves it to the owner"
+ok "$(v "a moved block's snapshot")" 0 "the moved block reads on at its snapshot: not another's commit"
+ok "$(v 'after its commit')" 1 "after its COMMIT the other's row"
 ok "$("$BIN" stats db 2>/dev/null | grep -c '^protocol:mysql')" 4 "stats name the protocol on every shard"
 
 echo ""
