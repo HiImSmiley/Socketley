@@ -76,11 +76,20 @@ K=$("$BIN" home key create --reusable 2>&1)
 "$BIN" create mesh a --mode node --to "http://10.9.0.1:$PC" --join "$K" --hostname a -p 41655 --no-dns -s >/dev/null 2>&1
 bcli create mesh b --mode node --to "http://10.9.0.1:$PC" --join "$K" --hostname b -p 41656 --no-dns -s >/dev/null 2>&1
 addr_of() { "$@" peers 2>/dev/null | head -1 | awk '{print $6}'; }
-for _ in $(seq 1 100); do
-    [ -n "$(addr_of "$BIN" a)" ] && [ "$(addr_of "$BIN" a)" != "-" ] && [ -n "$(addr_of bcli b)" ] && [ "$(addr_of bcli b)" != "-" ] && break
+# A node whose first dial finds the coordination not answering yet dials again after 1, 2, 4, 8 s (reconnect_policy):
+# on a loaded machine its address comes after ten seconds, so the wait is a minute and its end is a failure of its own.
+linked=""; t0=$SECONDS
+for _ in $(seq 1 600); do
+    AA=$(addr_of "$BIN" a); AB=$(addr_of bcli b)
+    [ -n "$AA" ] && [ "$AA" != "-" ] && [ -n "$AB" ] && [ "$AB" != "-" ] && { linked=1; break; }
     sleep 0.1
 done
-AA=$(addr_of "$BIN" a); AB=$(addr_of bcli b)
+[ $((SECONDS - t0)) -gt 3 ] && echo "  (linked after $((SECONDS - t0)) s: $("$BIN" a peers 2>&1 | head -1) / $(bcli b peers 2>&1 | head -1))"
+if [ -z "$linked" ]; then
+    echo "  FAIL [both nodes have their mesh address within a minute]: $("$BIN" a peers 2>&1 | head -1) / $(bcli b peers 2>&1 | head -1)"
+    echo "=== Results: 0 passed, 1 failed ==="
+    exit 1
+fi
 for _ in $(seq 1 100); do bcli b peers 2>/dev/null | grep -q "$AA" && inb ping -c 1 -W 1 "$AA" >/dev/null 2>&1 && break; sleep 0.1; done
 
 cat > "$T/creds" <<EOF

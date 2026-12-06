@@ -212,11 +212,11 @@ check "and the next run has its name and its address at once" '[ -n "$AE" ] && [
     "$AE / $("$BIN" e2 peers 2>&1 | head -1)"
 
 # ─── a node not linked yet: its line has every field, "-" for what it does not know ───
-"$BIN" create mesh lone --mode node --to "http://127.0.0.1:$((SL_PORT_BASE + 1988))" --join k.s.k --hostname lone \
+"$BIN" create mesh lone --mode node --to "http://127.0.0.1:$((SL_PORT_BASE + 1988))" --join "$K" --hostname lone \
     -p 41685 --no-dns -s >/dev/null 2>&1
-for _ in $(seq 1 50); do head1=$("$BIN" lone peers 2>/dev/null | head -1); [ -n "$head1" ] && break; sleep 0.1; done
+for _ in $(seq 1 100); do head1=$("$BIN" lone peers 2>/dev/null | head -1); [[ "$head1" == "# lone "* ]] && break; sleep 0.1; done
 check "a node that has no address yet says - where the address stands" \
-    '[ "$(awk "{print \$3, \$6, \$7}" <<< "$head1")" = "connecting - on" ]' "$head1"
+    '[ "$(awk "{print \$3, \$6, \$7}" <<< "$head1")" = "connecting - on" ]' "$head1 / $(grep -i "'lone'" "$SOCKETLEY_DLOG" 2>/dev/null | tail -2)"
 "$BIN" stop lone >/dev/null 2>&1; "$BIN" remove lone >/dev/null 2>&1
 
 echo "=== Results: $PASS passed, $FAIL failed ==="
