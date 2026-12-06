@@ -63,6 +63,8 @@ private:
     bool m_copying{false};
     uint64_t m_copy_cookie{0};
     int64_t m_copy_asked_ms{0};
+    // Until when this node, leading, hands its lead to no other: one it sends a copy to, or one that did not take it.
+    int64_t m_hold_lead_ms{0};
     // A bundle's parts committed so far, the term they were proposed in.
     std::string m_parts;
     uint64_t m_parts_term{0};

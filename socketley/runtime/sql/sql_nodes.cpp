@@ -33,6 +33,7 @@ constexpr int64_t abandon_after_ms = 5000;
 // A copy of the leader's checkpoint asked again after a refusal or with no leader known, and when no piece came.
 constexpr int64_t copy_retry_ms = 1000;
 constexpr int64_t copy_stall_ms = 10000;
+constexpr int64_t handover_retry_ms = 1000;
 // A read round the leader did not answer in two election timeouts: lost with a link, or no leader any more.
 constexpr int64_t read_wait_ms = 2000;
 }   // namespace
@@ -389,7 +390,12 @@ bool sql_nodes::on_frame(uint32_t from, char tag, std::string_view body)
             // A database this node has not opened yet (its CREATE not applied here) hears nothing: the leader sends
             // again once it has.
             if (sql_group* g = group(key))
+            {
+                // A node copying the database would hand on a lead it took at once, so it takes none handed to it.
+                if (g->m_copying && f.msg.type == raft::msg_type::timeout_now)
+                    return true;
                 g->m_group.step(f.msg);
+            }
             return true;
         }
         case 'G':
@@ -482,16 +488,17 @@ void sql_nodes::follow_preferred()
     if (pref == no_node || pref == m_nodes.self_node()->number || !m_links.up(pref))
         return;
     const raft::node_id to = raft_id(pref);
+    const int64_t now_ms = socketley::wall::now_ms();
     for (auto& [k, g] : m_groups)
     {
         if (k == 0 || g->m_copying || !g->m_group.is_open())
             continue;
         const raft::node& c = g->m_group.core();
         // Only to a node that holds every committed entry, so the hand-over takes a round trip or two and holds the
-        // commits back no longer (a busy log is never matched to its last entry).
+        // commits back no longer (a busy log is never matched to its last entry); none while the hold lasts.
         if (c.current_role() == raft::role::leader && c.transferee() == raft::no_node && c.is_voter(to) &&
-            c.match_index(to) >= c.commit_index())
-            g->m_group.transfer_leadership(to);
+            c.match_index(to) >= c.commit_index() && now_ms >= g->m_hold_lead_ms && g->m_group.transfer_leadership(to))
+            g->m_hold_lead_ms = now_ms + handover_retry_ms;
     }
 }
 
@@ -567,6 +574,8 @@ void sql_nodes::serve_copy(uint32_t to, uint64_t key, uint64_t cookie)
     sql_group* g = group(key);
     if (!g || !g->leads() || !g->m_store)
         return refuse_copy(to, key, cookie, "node " + m_nodes.self + " does not lead it now");
+    // A node copying refuses the lead, and a hand-over it refuses holds the writes back until it expires.
+    g->m_hold_lead_ms = socketley::wall::now_ms() + copy_stall_ms;
     // A node asks again when its copy stalled: the one it asked for before ends here.
     for (auto it = m_sending.begin(); it != m_sending.end();)
         if (it->to == to && it->key == key)
@@ -676,7 +685,11 @@ void sql_nodes::send_copies()
         ::close(c.fd);
         // A store that closed meanwhile holds nothing any more.
         if (g && g->m_store == c.store)
+        {
             c.store->release_checkpoints();
+            // The node installs the copy before it takes a lead.
+            g->m_hold_lead_ms = socketley::wall::now_ms() + handover_retry_ms;
+        }
         it = m_sending.erase(it);
     }
 }
