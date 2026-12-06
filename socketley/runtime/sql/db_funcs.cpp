@@ -13,6 +13,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <unordered_map>
 
 #include "../../shared/util/unicode.h"
 #include "db_collation.h"
@@ -3835,7 +3836,49 @@ bool resolve_function(std::string_view name, std::span<const type_oid> args, res
     return false;
 }
 
+namespace
+{
+// An operator of built-in operand types by its name packed into 8 bytes and the two OIDs.
+struct op_key
+{
+    uint64_t name;
+    type_oid left, right;
+    bool operator==(const op_key&) const = default;
+};
+struct op_key_hash
+{
+    size_t operator()(const op_key& k) const noexcept
+    {
+        return std::hash<uint64_t>{}(k.name * 0x9E3779B97F4A7C15ull ^ (uint64_t{k.left} << 32 | k.right));
+    }
+};
+}   // namespace
+
+static bool resolve_operator_uncached(std::string_view name, type_oid left, type_oid right, resolved& out,
+                                      db_error& e);
+
 bool resolve_operator(std::string_view name, type_oid left, type_oid right, resolved& out, db_error& e)
+{
+    // Built-in operand types resolve alike in every database from the registry built once, so the answer is kept,
+    // as Postgres keeps it in its operator cache; the scan of every operator ran once per operator of each statement.
+    if (name.size() > 8 || left >= 8192 || right >= 8192)
+        return resolve_operator_uncached(name, left, right, out, e);
+    op_key k{0, left, right};
+    std::memcpy(&k.name, name.data(), name.size());
+    thread_local std::unordered_map<op_key, resolved, op_key_hash> known;
+    if (const auto it = known.find(k); it != known.end())
+    {
+        out = it->second;
+        return true;
+    }
+    if (!resolve_operator_uncached(name, left, right, out, e))
+        return false;
+    known.emplace(k, out);
+    return true;
+}
+
+static bool resolve_operator_uncached(std::string_view name, type_oid left, type_oid right, resolved& out,
+                                      db_error& e)
 {
     registry& r = reg();
     std::vector<type_oid> args;
