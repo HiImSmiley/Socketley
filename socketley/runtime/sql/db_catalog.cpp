@@ -591,7 +591,7 @@ bool key_parts(std::string_view key, row_kind& k, oid& id, int64_t& sub, std::st
     keys::reader r(key);
     int64_t kind = 0, o = 0;
     // The newest kind bounds what a key may name.
-    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::publication) || o < 0 ||
+    if (!r.take_int(kind) || !r.take_int(o) || kind < 1 || kind > static_cast<int64_t>(row_kind::collation) || o < 0 ||
         o > UINT32_MAX)
         return false;
     k = static_cast<row_kind>(kind);
@@ -982,8 +982,10 @@ const collation_desc* catalog_view::collation(oid schema_id, std::string_view na
 bool register_collation(const collation_desc& d, std::string& why)
 {
     collator c;
-    if (!make_icu_collator(d.locale, d.rules, d.deterministic, c, why))
+    // A libc or builtin collation (C, POSIX, C.UTF-8, PG_UNICODE_FAST) orders by code point: the bytes.
+    if (d.provider == 'i' && !make_icu_collator(d.locale, d.rules, d.deterministic, c, why))
         return false;
+    c.locale = d.locale;
     c.id = d.id;
     c.name = d.name;
     c.provider = d.provider;

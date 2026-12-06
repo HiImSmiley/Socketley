@@ -178,8 +178,9 @@ TEST_CASE("BEGIN, COMMIT, ROLLBACK, savepoints and a failed block, with the sess
     REQUIRE(f.run(s, "INSERT INTO gone VALUES (1)").state.empty());
     REQUIRE(f.run(s, "ROLLBACK").state.empty());
     CHECK(f.run(s, "SELECT * FROM gone").state == "42P01");
-    CHECK(f.run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE").state == "0A000");
-    CHECK(f.run(s, "COMMIT").notices == std::vector<std::string>{"there is no transaction in progress"});
+    REQUIRE(f.run(s, "BEGIN ISOLATION LEVEL SERIALIZABLE").state.empty());
+    CHECK(f.run(s, "SHOW transaction_isolation").rows == std::vector<std::vector<std::string>>{{"serializable"}});
+    CHECK(f.run(s, "COMMIT").tags == std::vector<std::string>{"COMMIT"});
     // SET TRANSACTION right after BEGIN changes that transaction (pg_dump's opening), and only until its first query.
     REQUIRE(f.run(s, "BEGIN").state.empty());
     REQUIRE(f.run(s, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").state.empty());
@@ -1921,13 +1922,16 @@ TEST_CASE("an array type written with more than one pair of brackets is the one 
     CHECK(f.run(s, "SELECT pg_typeof('{1,2}'::int[][])::text").rows == rows{{"integer[]"}});
 }
 
-TEST_CASE("CREATE COLLATION is refused as not supported, not as a syntax error")
+TEST_CASE("CREATE COLLATION makes a collation COLLATE and pg_collation find, as Django's and SQLAlchemy's suites use it")
 {
-    // Django's and SQLAlchemy's suites create a collation and skip what needs it on 0A000.
     fixture f;
     db::db_session s(*f.e, "app", "app", true);
-    CHECK(f.run(s, "CREATE COLLATION german (provider = icu, locale = 'de-DE')").state == "0A000");
-    CHECK(f.run(s, "CREATE COLLATION IF NOT EXISTS c2 FROM \"C\"").state == "0A000");
+    REQUIRE(f.run(s, "CREATE COLLATION german (provider = icu, locale = 'de-DE')").state.empty());
+    REQUIRE(f.run(s, "CREATE COLLATION IF NOT EXISTS c2 FROM \"C\"").state.empty());
+    CHECK(f.run(s, "SELECT 'ä' < 'b' COLLATE german, 'ä' < 'b' COLLATE c2").rows ==
+          std::vector<std::vector<std::string>>{{"t", "f"}});
+    CHECK(f.run(s, "SELECT collprovider FROM pg_collation WHERE collname IN ('german', 'c2') ORDER BY collname").rows ==
+          std::vector<std::vector<std::string>>{{"c"}, {"i"}});
 }
 
 TEST_CASE("a deferred foreign key check passes over a row deleted or rekeyed since, as Postgres' RI_FKey_check does")
@@ -2209,7 +2213,7 @@ TEST_CASE("a column's COLLATE \"C\" or \"POSIX\" is kept and shown in pg_attribu
                           "LEFT JOIN pg_collation co ON a.attcollation = co.oid WHERE attrelid = 'cd'::regclass AND attnum > 0 "
                           "ORDER BY attnum";
     CHECK(f.run(s, "CREATE TABLE cc (a int COLLATE \"C\")").state == "42804");
-    CHECK(f.run(s, "CREATE TABLE cc (a text COLLATE \"sv-x-icu\")").state == "42704");
+    CHECK(f.run(s, "CREATE TABLE cc (a text COLLATE \"no-such-collation\")").state == "42704");
     REQUIRE(f.run(s, "CREATE TABLE cd (a text[] COLLATE \"C\", b text, n int)").state.empty());
     REQUIRE(f.run(s, "ALTER TABLE cd ALTER b TYPE varchar(5) COLLATE \"POSIX\"").state.empty());
     CHECK(f.run(s, q).rows == rows{{"a", "C"}, {"b", "POSIX"}, {"n", "<null>"}});

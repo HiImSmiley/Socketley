@@ -595,7 +595,8 @@ struct from_binder
 uint16_t target_of(query& q, bound::expr_ptr e, std::string name)
 {
     for (size_t i = 0; i < q.targets.size(); ++i)
-        if (same(*q.targets[i].e, *e))
+        // ORDER BY x COLLATE "C" is not the target x of its column's collation, as Postgres' equal() sees the COLLATE.
+        if (same(*q.targets[i].e, *e) && q.targets[i].e->type.coll == e->type.coll)
         {
             // The copy goes: the aggregates and sublinks it registered while it was bound go from the query's lists.
             const std::function<void(const bound::expr&)> forget = [&](const bound::expr& x) {
