@@ -2545,6 +2545,8 @@ struct agg_partition
 };
 
 constexpr size_t agg_partitions = 32;
+// A partition pass's table that one core's L2 holds, and what all partitions' unwritten chunks may hold together.
+constexpr uint64_t flat_l2_table = 256 << 10, flat_chunks_bytes = 16 << 20;
 
 // A GROUP BY of up to four integer keys whose calls all step inline: a group is a row of words in one open-addressed
 // table, its states beside its key, and a row spilled past hash_mem is a row of words too.
@@ -2891,6 +2893,15 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
     uint64_t keys[batch_rows * 4];
     uint8_t kn[batch_rows];
     uint64_t* at[batch_rows];
+    // Groups the planner expects past hash_mem: the first pass keeps an L2 table and sends the rest to as many
+    // partitions as make each partition's groups fit one, and a partition's table is made at its size at once.
+    const uint64_t slot_bytes = w * 8 * 4 / 3 + 1;
+    const double est = std::max(n.rows, 1.0);
+    const bool wide = e.opt.work_mem && est * static_cast<double>(slot_bytes) > static_cast<double>(hash_mem(e.opt));
+    size_t fanout = agg_partitions;
+    if (wide)
+        while (fanout < 1024 && est * static_cast<double>(slot_bytes) / static_cast<double>(fanout) > flat_l2_table)
+            fanout *= 2;
     for (;;)
     {
         struct partition
@@ -2951,6 +2962,16 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
             db_error err;
             for (size_t a = 0; a < na; ++a)
             {
+                // A call without a final function (count, sum of integers, min, max) gives its state as it is.
+                if (!n.aggs[a].func->agg->final)
+                {
+                    column& c = out.cols[nk + set_cols + a];
+                    const bool held = g[nk] & flat_set(a);
+                    c.set_null(r, !held);
+                    if (held)
+                        c.values[r] = flat_datum(srep[a], g[nk + 1 + a]);
+                    continue;
+                }
                 agg_state st;
                 st.null = !(g[nk] & flat_set(a));
                 st.v = flat_datum(srep[a], g[nk + 1 + a]);
@@ -2981,13 +3002,14 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
             t.init = init;
             t.s0 = hk.k[0];
             if (e.opt.work_mem && depth < 4)
-                t.limit = hash_mem(e.opt);
+                t.limit = wide && from_child ? std::min(hash_mem(e.opt), flat_l2_table) : hash_mem(e.opt);
             t.direct_tried = !from_child;   // a partition's keys are none the direct window took
-            std::vector<partition> parts(agg_partitions);
+            std::vector<partition> parts(depth == 0 ? fanout : agg_partitions);
+            const size_t chunk_max = std::clamp<size_t>(flat_chunks_bytes / parts.size(), 16 << 10, 1 << 20);
             // A row of a group not held to its partition, by its hash mixed anew at each depth.
             const auto spill = [&](const uint64_t* r, uint64_t h) {
                 partition& pt = parts[nh_detail::fmix(h ^ (0x9E3779B97F4A7C15ull * static_cast<uint64_t>(depth + 1))) %
-                                      agg_partitions];
+                                      parts.size()];
                 pt.chunk.append(reinterpret_cast<const char*>(r), w * 8);
             };
             const auto fail_sum = [&] { e.fail("22003", "bigint out of range"); };
@@ -3091,7 +3113,7 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                         }
                     }
                     for (partition& pt : parts)
-                        if (pt.chunk.size() >= (1u << 20))
+                        if (pt.chunk.size() >= chunk_max)
                         {
                             if (!pt.file)
                                 pt.file = std::make_unique<spill_file>(e);
@@ -3106,6 +3128,9 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
             {
                 partition& src = todo[next_part - 1];
                 const uint64_t size = src.file->size(), step = ((1u << 20) / (w * 8)) * (w * 8);
+                if (wide && depth == 1)
+                    t.make_room(static_cast<size_t>(
+                        std::min(static_cast<double>(size / (w * 8)), est / static_cast<double>(fanout) * 1.25)));
                 for (uint64_t off = 0; off < size; off += step)
                 {
                     const auto len = static_cast<uint32_t>(std::min<uint64_t>(step, size - off));
@@ -3132,7 +3157,7 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                             }
                     }
                     for (partition& pt : parts)
-                        if (pt.chunk.size() >= (1u << 20))
+                        if (pt.chunk.size() >= chunk_max)
                         {
                             if (!pt.file)
                                 pt.file = std::make_unique<spill_file>(e);
