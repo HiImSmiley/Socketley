@@ -14,6 +14,7 @@
 #include "db_catalog.h"
 #include "db_copy.h"
 #include "db_gin.h"
+#include "db_hnsw.h"
 #include "db_locks.h"
 #include "db_store.h"
 #include "db_txn.h"
@@ -177,7 +178,7 @@ enum class node_kind : uint8_t
     scan, index_scan, function_scan, values, project, filter, nested_loop, hash_join, merge_join, hash_agg,
     sort_agg, sort, top_n, limit, append, set_op, lock_rows, insert, update, delete_, window, materialize,
     cte_scan, result, recursive_union, worktable_scan, system_scan, copy_source, zip, unique, gin_scan, gin_index,
-    routine,
+    routine, vector_scan,
 };
 
 struct node
@@ -263,6 +264,23 @@ struct index_scan_node final : node
     std::vector<bool> unread;             // per given column of the table row: as scan_node's, MySQL's EXPLAIN reads it too
     uint32_t yield_at{0};                 // as scan_node's
     index_scan_node() : node(node_kind::index_scan) {}
+};
+
+// pgvector's Index Scan with Order By over an hnsw index: the graph's nearest table keys to `query` (with the
+// transaction's own entries of the index), each row read as the transaction sees it, given nearest first by `order`
+// (the ORDER BY's distance on the row), then `filter`.  hnsw.ef_search rows at most, more with hnsw.iterative_scan.
+struct vector_scan_node final : node
+{
+    tree_id index{0}, table{0};
+    std::vector<type_ref> table_columns;
+    std::shared_ptr<const missing_values> missing;
+    std::vector<uint16_t> columns;        // of the table row, hidden_row_id its key
+    vec::opclass cls;
+    std::vector<std::string> options;     // the index's WITH, for a graph built at the first read
+    program query;                        // the value the rows are nearest to, over no row
+    program order;                        // the distance, over a row as `columns` give it
+    std::optional<program> filter;
+    vector_scan_node() : node(node_kind::vector_scan) {}
 };
 
 // A GIN index read (Postgres' Bitmap Heap Scan): each condition's items looked up in its index, their table keys
@@ -574,6 +592,7 @@ struct target_table
         std::string name;
         bool deferrable{false}, initially_deferred{false};   // its UNIQUE constraint's
         std::vector<gin::opclass> gin;              // a GIN index: each part's class (empty for a B+-tree's)
+        bool vector{false};                         // hnsw or ivfflat: one entry per row under its table key
     };
     std::vector<index> indexes;
     // An index's expression (lower(email)): its value is the row's slot columns.size() + its place here.
@@ -844,6 +863,11 @@ struct exec_options
     socketley::file_io* io{nullptr};      // the spill files' reads and writes on the ring; none: plain calls
     bool analyze{false};                  // EXPLAIN ANALYZE: each node counts its rows, loops and time
     uint32_t split{0};                    // a read-only plan's largest scan cut into up to this many key ranges, 0: none
+    // The hnsw graphs (null on a mirror, whose reads of an index go to the owner) and pgvector's settings.
+    vec::hnsw_registry* vectors{nullptr};
+    uint32_t ef_search{40};
+    uint8_t iterative_scan{0};            // 0 off, 1 relaxed_order, 2 strict_order
+    uint64_t max_scan_tuples{20000};
 };
 
 // A statement being run: start() runs it as far as it goes in this turn; `done` runs once, with the row count or the

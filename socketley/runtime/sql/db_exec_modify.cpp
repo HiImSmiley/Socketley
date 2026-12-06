@@ -12,6 +12,7 @@
 #include "db_exec_internal.h"
 #include "db_plpgsql.h"
 #include "db_trigger.h"
+#include "db_hnsw.h"
 #include "db_keys.h"
 
 namespace socketley::sql::db
@@ -88,6 +89,26 @@ void index_entry(const target_table::index& ix, std::span<const type_ref> table_
                  std::span<const bool> nulls, std::span<const uint16_t> key_columns, std::string_view table_key,
                  std::string& key, std::string& entry)
 {
+    if (ix.vector)
+    {
+        // A vector index: the table key and the value after it; a NULL value has no entry, as pgvector indexes none.
+        key.clear();
+        entry.clear();
+        const uint16_t c = ix.columns[0];
+        if (nulls[c])
+            return;
+        key.assign(table_key);
+        uint64_t n = table_key.size();
+        while (n >= 0x80)
+        {
+            entry += static_cast<char>((n & 0x7f) | 0x80);
+            n >>= 7;
+        }
+        entry += static_cast<char>(n);
+        entry.append(table_key);
+        entry.append(row[c].s.p, row[c].s.n);
+        return;
+    }
     // The key: the index's columns in its directions, then the table's key, so equal values stay apart.
     key.clear();
     append_unique_prefix(ix, table_types, row, nulls, key);
@@ -1329,6 +1350,12 @@ task<bool> write_change(env& e, const target_table& t, const table_row* old, tab
             index_entry(ix, slot_types, os->v, nulls_of(*os, on_), t.key, old->key, ok, oe);
         if (nw && new_takes[x])
             index_entry(ix, slot_types, ns->v, nulls_of(*ns, nn_), t.key, nw->key, nk, ne);
+        if (db_error err; ix.vector && !ne.empty() &&
+                          !vec::index_value_ok(slot_types[ix.columns[0]].oid, vec::entry_value(ne), err))
+        {
+            e.fail(err);
+            co_return false;
+        }
         if (!ok.empty() && ok != nk)
             if (db_error err = e.t->erase(ix.tree, ok))
             {

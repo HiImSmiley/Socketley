@@ -499,6 +499,9 @@ public:
     bool created_here(tree_id t) const;
     // A tree this transaction made or wrote a row of, whose rows its own reads see otherwise than the store's.
     bool changed(tree_id t) const;
+    // This transaction's own keys of `t` in memory, each once with whether its newest write deletes it, in no order;
+    // false where some are on pages (a load, a spilled run) and only a read of the tree finds them.
+    bool own_keys(tree_id t, const std::function<void(std::string_view key, bool deleted)>& each) const;
     // One made since the last savepoint still open (Postgres' current subtransaction), for COPY FREEZE.
     bool created_in_subtransaction(tree_id t) const
     {

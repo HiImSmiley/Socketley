@@ -1002,6 +1002,8 @@ private:
     bool from_item(const query& q, uint16_t rte, std::vector<const bound::expr*>& pending, const layout& outer,
                    const rel_plan* left, rel_plan& out);
     bool finish(const query& q, rel_plan cur, const layout& outer, node_ptr& out, double& rows);
+    // pgvector's ordered index read: a table's scan made an hnsw index's, nearest first, where ORDER BY takes it.
+    bool vector_order(const query& q, rel_plan& cur, const layout& outer);
     // Postgres' ProjectSet: below, the input's columns as they are and every function's arguments; a nested loop runs
     // the functions in step for each of its rows; above, `l` finds each call as a column.
     bool project_set(const std::vector<const bound::call*>& srfs, rel_plan& cur, layout& l);
@@ -1846,7 +1848,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     // The tree indexes a read may take, each expression part's bound once (shared by equal ones) and named by a
     // column number past the table's.
     const auto tree_index = [&](const index_desc& x) {
-        return !x.primary && x.valid && !x.where_sql && x.method != "gin" && !keyed_otherwise(r, x, m_o.bind);
+        return !x.primary && x.valid && !x.where_sql && x.method != "gin" && !vector_method(x) && !keyed_otherwise(r, x, m_o.bind);
     };
     const auto first_expr = static_cast<uint16_t>(r.columns.size() + 1);
     std::vector<bound::expr_ptr> key_exprs;
@@ -3976,10 +3978,96 @@ bool planner::project_set(const std::vector<const bound::call*>& srfs, rel_plan&
     return true;
 }
 
+// ORDER BY <the indexed column or expression> <its class's distance operator> <a value fixed for the scan>, ascending,
+// over a table read alone: an hnsw index of that class gives its rows nearest first, as pgvector's amcanorderbyop
+// lets Postgres plan it (with LIMIT, or with enable_seqscan off).  The value may stand on either side.
+bool planner::vector_order(const query& q, rel_plan& cur, const layout& outer)
+{
+    if (q.order_by.size() != 1 || q.has_aggregates || !q.group_by.empty() || q.has_windows || q.distinct ||
+        !q.distinct_on.empty() || !m_o.enable_indexscan || (!q.limit && m_o.enable_seqscan))
+        return false;
+    if (!cur.n || cur.n->kind != node_kind::scan || cur.base_rte < 0)
+        return false;
+    auto& s = static_cast<scan_node&>(*cur.n);
+    if (s.range.lower || s.range.upper || s.point)
+        return false;
+    const order_key& k = q.order_by[0];
+    if (k.desc || k.nulls_first)
+        return false;
+    const bound::expr& e = *q.targets[k.target].e;
+    if (e.k != bound::kind::call)
+        return false;
+    const auto& c = static_cast<const bound::call&>(e);
+    if (c.args.size() != 2 || !c.args[0] || !c.args[1])
+        return false;
+    const auto rte = static_cast<uint16_t>(cur.base_rte);
+    const relation_desc& r = *q.rtable[rte].rel;
+    for (const index_desc& x : r.indexes)
+    {
+        if (x.method != "hnsw" || !x.valid || x.where_sql || x.columns.size() != 1)
+            continue;
+        type_oid t = 0;
+        bound::expr_ptr b;
+        if (x.columns[0] > 0)
+            t = r.columns[static_cast<size_t>(x.columns[0] - 1)].type.oid;
+        else if (!x.exprs.empty() && bind_text(x.exprs[0], r, std::nullopt, b))
+        {
+            move_to_rte(*b, rte);
+            t = b->type.oid;
+        }
+        else
+            continue;
+        vec::opclass cls{};
+        db_error ce;
+        if (!vec::opclass_for("hnsw", x.opclass.empty() ? std::string() : x.opclass[0], t, format_type(t, -1), cls, ce) ||
+            c.op != vec::operator_of(cls.m))
+            continue;
+        for (size_t side = 0; side < 2; ++side)
+        {
+            const bound::expr& col = *c.args[side];
+            const bound::expr& val = *c.args[1 - side];
+            const auto* cc = col.k == bound::kind::column ? static_cast<const bound::column*>(&col) : nullptr;
+            const bool part = cc ? cc->levels_up == 0 && cc->rte == rte && x.columns[0] == static_cast<int16_t>(cc->attno)
+                                 : b && same(col, *b);
+            if (!part || col.type.oid != cls.type || val.type.oid != cls.type)
+                continue;
+            std::set<uint16_t> used;
+            bool opaque = false;
+            rtes_of(val, used, opaque);
+            if (opaque || std::any_of(used.begin(), used.end(), [&](uint16_t u) { return !outer_has(outer, u); }))
+                continue;
+            auto v = make<vector_scan_node>();
+            if (!compile(val, outer, v->query) || !compile(e, with_outer(cur.l, outer), v->order))
+                return false;
+            v->index = x.tree;
+            v->table = s.tree;
+            v->table_columns = s.table_columns;
+            v->missing = s.missing;
+            v->columns = s.columns;
+            v->cls = cls;
+            v->options = x.options;
+            v->filter = std::move(s.filter);
+            v->out = s.out;
+            v->rows = s.rows;
+            v->width = s.width;
+            v->label = " using " + x.name + s.label;
+            // Postgres shows the index's side first, as the operator's commutator puts it.
+            v->details.push_back("Order By: (" + deparse(col, q) + " " + c.op + " " + deparse(val, q) + ")");
+            v->details.insert(v->details.end(), s.details.begin(), s.details.end());
+            forget(&s);
+            cur.n = std::move(v);
+            cur.reverse = nullptr;
+            cur.order.clear();
+            return true;
+        }
+    }
+    return false;
+}
+
 bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr& out, double& rows)
 {
     layout l = with_outer(cur.l, outer);
-    bool sorted_by_scan = false;
+    bool sorted_by_scan = vector_order(q, cur, outer);
     // ORDER BY a scan's own key order needs no sort: the rows come so, or reversed.
     if (!q.order_by.empty() && cur.reverse && !q.has_aggregates && q.group_by.empty() && !q.has_windows &&
         !q.distinct && cur.order.size() >= q.order_by.size())
@@ -4518,6 +4606,7 @@ target_table::index index_shape(const index_desc& x)
     ix.unique = x.unique;
     ix.nulls_not_distinct = x.nulls_not_distinct;
     ix.name = x.name;
+    ix.vector = vector_method(x);
     return ix;
 }
 
@@ -4876,7 +4965,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
                 order[k] = k;
             for (const index_desc& x : child->indexes)
             {
-                if (expression_index(x) || x.method == "gin" || keyed_otherwise(*child, x, m_o.bind) || x.columns.size() < c.columns.size() ||
+                if (expression_index(x) || x.method == "gin" || vector_method(x) || keyed_otherwise(*child, x, m_o.bind) || x.columns.size() < c.columns.size() ||
                     !std::is_permutation(x.columns.begin(), x.columns.begin() + static_cast<ptrdiff_t>(c.columns.size()),
                                          c.columns.begin()))
                     continue;
@@ -5796,6 +5885,7 @@ std::string name_of(const node& n)
         return std::string(s.key_only ? "Index Only Scan" : "Index Scan") + (s.reverse ? " Backward" : "");
     }
     case node_kind::gin_scan: return "Bitmap Heap Scan";
+    case node_kind::vector_scan: return "Index Scan";
     case node_kind::gin_index:
         switch (static_cast<const gin_index_node&>(n).how)
         {

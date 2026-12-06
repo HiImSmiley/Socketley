@@ -148,6 +148,8 @@ public:
     uint64_t seen_index() const { return m_seen_index; }
     // Told after another node's bundle that changed the catalog is published, so the catalog is read again.
     std::function<void()> on_foreign_catalog;
+    // Each commit as it is published, with its commit_ts: what an index kept in memory follows (db_hnsw.h).
+    std::function<void(const db::commit&, uint64_t commit_ts)> on_published;
     uint64_t checkpoint_index() const { return m_ckpt_lsn; }
 
     // ── upkeep, on the owner's loop turns ────────────────────────────────────

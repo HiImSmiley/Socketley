@@ -65,6 +65,8 @@ bool db_engine::open(const engine_options& o, socketley::file_io* io, std::strin
             });
         });
     };
+    m_store->on_published = [this](const commit& c, uint64_t ts) { m_vectors.published(c, ts); };
+    m_vectors.attach(*m_store, io, [this](std::function<void()> f) { later(std::move(f)); });
     m_read_queued = true;
     read_catalog();
     return true;
@@ -86,6 +88,7 @@ void db_engine::close()
     m_catalog.reset();
     m_view.reset();
     m_reading = snapshot{};
+    m_vectors = vec::hnsw_registry{};
     if (m_store)
         m_store->close();
     m_store.reset();

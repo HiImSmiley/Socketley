@@ -1,0 +1,784 @@
+#include "db_hnsw.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <queue>
+
+#include <sys/eventfd.h>
+#include <thread>
+#include <unistd.h>
+
+#include "../../shared/loop/eventfd_wake.h"
+#include "../../shared/loop/file_io.h"
+#include "../../shared/util/byte_codec.h"
+#include "db_txn.h"
+
+namespace socketley::sql::db::vec
+{
+
+namespace
+{
+
+constexpr int max_level = 15;
+
+struct class_row
+{
+    const char* name;
+    type_oid type;
+    metric m;
+    bool hnsw, ivfflat;
+    bool ivfflat_default;
+};
+
+constexpr class_row classes[] = {
+    {"vector_l2_ops", types::vector, metric::l2, true, true, true},
+    {"vector_ip_ops", types::vector, metric::ip, true, true, false},
+    {"vector_cosine_ops", types::vector, metric::cosine, true, true, false},
+    {"vector_l1_ops", types::vector, metric::l1, true, false, false},
+    {"halfvec_l2_ops", types::halfvec, metric::l2, true, true, false},
+    {"halfvec_ip_ops", types::halfvec, metric::ip, true, true, false},
+    {"halfvec_cosine_ops", types::halfvec, metric::cosine, true, true, false},
+    {"halfvec_l1_ops", types::halfvec, metric::l1, true, false, false},
+    {"sparsevec_l2_ops", types::sparsevec, metric::l2, true, false, false},
+    {"sparsevec_ip_ops", types::sparsevec, metric::ip, true, false, false},
+    {"sparsevec_cosine_ops", types::sparsevec, metric::cosine, true, false, false},
+    {"sparsevec_l1_ops", types::sparsevec, metric::l1, true, false, false},
+    {"bit_hamming_ops", types::bit, metric::hamming, true, true, false},
+    {"bit_jaccard_ops", types::bit, metric::jaccard, true, false, false},
+};
+
+// The scratch of one walk: the nodes seen, by a generation, and the two heaps.
+struct walk
+{
+    std::vector<uint32_t> seen;
+    uint32_t gen{0};
+    using item = std::pair<float, uint32_t>;
+    std::vector<item> near, far;   // candidates (a min-heap) and results (a max-heap)
+    std::vector<uint32_t> nb;
+    void begin(size_t n)
+    {
+        if (seen.size() < n)
+            seen.resize(n + n / 2 + 16, 0);
+        if (++gen == 0)
+        {
+            std::fill(seen.begin(), seen.end(), 0);
+            gen = 1;
+        }
+        near.clear();
+        far.clear();
+    }
+    bool mark(uint32_t n)
+    {
+        if (seen[n] == gen)
+            return false;
+        seen[n] = gen;
+        return true;
+    }
+};
+
+float sparse_l1(const sparse_view& a, const sparse_view& b)
+{
+    float d = 0;
+    size_t i = 0, j = 0;
+    while (i < a.nnz || j < b.nnz)
+    {
+        const uint32_t x = i < a.nnz ? a.index(i) : UINT32_MAX, y = j < b.nnz ? b.index(j) : UINT32_MAX;
+        if (x == y)
+            d += std::fabs(a.value(i++) - b.value(j++));
+        else if (x < y)
+            d += std::fabs(a.value(i++));
+        else
+            d += std::fabs(b.value(j++));
+    }
+    return d;
+}
+
+sparse_view sparse_at(const char* p)
+{
+    sparse_view v;
+    uint32_t nnz = 0;
+    std::memcpy(&nnz, p + 4, 4);
+    sparse_read(std::string_view(p, 8 + static_cast<size_t>(nnz) * 8), v);
+    return v;
+}
+
+uint64_t key_hash(std::string_view k) { return std::hash<std::string_view>{}(k); }
+
+}   // namespace
+
+struct hnsw_graph::scratch : walk
+{
+};
+
+namespace
+{
+thread_local hnsw_graph::scratch t_walk;
+}
+
+bool opclass_for(std::string_view method, std::string_view name, type_oid t, const std::string& type_name, opclass& out,
+                 db_error& e)
+{
+    const bool ivf = method == "ivfflat";
+    for (const class_row& c : classes)
+    {
+        if (!(ivf ? c.ivfflat : c.hnsw))
+            continue;
+        if (name.empty() ? !(ivf && c.ivfflat_default && c.type == t) : name != c.name)
+            continue;
+        if (c.type != t)
+        {
+            e = db_error{"42804", "operator class \"" + std::string(c.name) + "\" does not accept data type " + type_name};
+            return false;
+        }
+        out = {c.type, c.m};
+        return true;
+    }
+    if (name.empty())
+    {
+        e = db_error{"42704", "data type " + type_name + " has no default operator class for access method \"" +
+                                  std::string(method) + "\""};
+        e.hint = "You must specify an operator class for the index or define a default operator class for the data type.";
+    }
+    else
+        e = db_error{"42704", "operator class \"" + std::string(name) + "\" does not exist for access method \"" +
+                                  std::string(method) + "\""};
+    return false;
+}
+
+const char* opclass_name(opclass c)
+{
+    for (const class_row& r : classes)
+        if (r.type == c.type && r.m == c.m)
+            return r.name;
+    return "";
+}
+
+const char* operator_of(metric m)
+{
+    switch (m)
+    {
+    case metric::l2: return "<->";
+    case metric::ip: return "<#>";
+    case metric::cosine: return "<=>";
+    case metric::l1: return "<+>";
+    case metric::hamming: return "<~>";
+    case metric::jaccard: return "<%>";
+    }
+    return "";
+}
+
+bool index_dims_ok(std::string_view method, type_oid t, int32_t typmod, db_error& e)
+{
+    // elog(ERROR) in pgvector's build: XX000.
+    if (typmod < 0)
+        return e = db_error{"XX000", "column does not have dimensions"}, false;
+    const bool ivf = method == "ivfflat";
+    const int32_t most = t == types::vector ? 2000 : t == types::halfvec ? 4000 : t == types::bit ? 64000 : sparse_max_dim;
+    if (typmod > most)
+        return e = db_error{"XX000", "column cannot have more than " + std::to_string(most) + " dimensions for " +
+                                         std::string(ivf ? "ivfflat" : "hnsw") + " index"},
+               false;
+    return true;
+}
+
+bool index_value_ok(type_oid t, std::string_view v, db_error& e)
+{
+    sparse_view s;
+    if (t == types::sparsevec && sparse_read(v, s) && s.nnz > 1000)
+        return e = db_error{"54000", "sparsevec cannot have more than 1000 non-zero elements for hnsw index"}, false;
+    return true;
+}
+
+std::shared_ptr<hnsw_graph> new_graph(opclass c, const std::vector<std::string>& options)
+{
+    uint32_t m = 16, efc = 64;
+    for (const std::string& o : options)
+    {
+        const size_t eq = o.find('=');
+        const uint32_t v = static_cast<uint32_t>(std::strtoul(o.c_str() + eq + 1, nullptr, 10));
+        if (o.compare(0, eq, "m") == 0)
+            m = v;
+        else if (o.compare(0, eq, "ef_construction") == 0)
+            efc = v;
+    }
+    return std::make_shared<hnsw_graph>(c, m, efc);
+}
+
+std::string_view entry_value(std::string_view entry)
+{
+    size_t at = 0;
+    uint64_t len = 0;
+    if (!socketley::bytes::load_uvarint(entry.data(), entry.size(), at, len) || len > entry.size() - at)
+        return {};
+    return entry.substr(at + len);
+}
+
+// ── the graph ───────────────────────────────────────────────────────────────
+
+hnsw_graph::hnsw_graph(opclass c, uint32_t m, uint32_t ef_construction)
+    : m_cls(c), m_m(m), m_m0(2 * m), m_efc(ef_construction), m_ml(1.0 / std::log(static_cast<double>(m))),
+      m_rng(0x5eed5eed12345678ull), m_locks(new std::mutex[lock_count])
+{
+}
+
+hnsw_graph::~hnsw_graph() = default;
+
+bool hnsw_graph::prepare(std::string_view datum, std::string& out) const
+{
+    out.clear();
+    const type_oid t = m_cls.type;
+    if (t == types::bit)
+    {
+        uint32_t bits = 0;
+        return decode_bits(datum, out, bits);
+    }
+    if (t == types::sparsevec)
+    {
+        sparse_view v;
+        if (!sparse_read(datum, v))
+            return false;
+        out.assign(datum);
+        if (m_cls.m == metric::cosine)
+        {
+            double n = 0;
+            for (uint32_t i = 0; i < v.nnz; ++i)
+                n += static_cast<double>(v.value(i)) * v.value(i);
+            if (n <= 0)
+                return false;
+            const double inv = 1.0 / std::sqrt(n);
+            for (uint32_t i = 0; i < v.nnz; ++i)
+                detail::put_f32(out.data() + 8 + static_cast<size_t>(v.nnz) * 4, i, static_cast<float>(v.value(i) * inv));
+        }
+        return true;
+    }
+    const size_t n = datum.size() / detail::width(t);
+    out.resize(n * 4);
+    float* f = reinterpret_cast<float*>(out.data());
+    for (size_t i = 0; i < n; ++i)
+        f[i] = detail::elem(t, datum.data(), i);
+    if (m_cls.m == metric::cosine)
+    {
+        double s = 0;
+        for (size_t i = 0; i < n; ++i)
+            s += static_cast<double>(f[i]) * f[i];
+        if (s <= 0)
+            return false;
+        const double inv = 1.0 / std::sqrt(s);
+        for (size_t i = 0; i < n; ++i)
+            f[i] = static_cast<float>(f[i] * inv);
+    }
+    return true;
+}
+
+size_t hnsw_graph::dims_of(std::string_view prepared) const
+{
+    if (m_cls.type == types::bit)
+        return prepared.size();
+    if (m_cls.type == types::sparsevec)
+    {
+        uint32_t d = 0;
+        if (prepared.size() >= 4)
+            std::memcpy(&d, prepared.data(), 4);
+        return d;
+    }
+    return prepared.size() / 4;
+}
+
+float hnsw_graph::dist(const char* a, const char* b) const
+{
+    const type_oid t = m_cls.type;
+    if (t == types::bit)
+    {
+        const auto* x = reinterpret_cast<const unsigned char*>(a);
+        const auto* y = reinterpret_cast<const unsigned char*>(b);
+        const size_t n = m_dim;
+        uint32_t ab = 0, aa = 0, bb = 0, xr = 0;
+        for (size_t i = 0; i < n; ++i)
+        {
+            xr += static_cast<uint32_t>(std::popcount(static_cast<unsigned>(x[i] ^ y[i])));
+            if (m_cls.m == metric::jaccard)
+            {
+                ab += static_cast<uint32_t>(std::popcount(static_cast<unsigned>(x[i] & y[i])));
+                aa += static_cast<uint32_t>(std::popcount(static_cast<unsigned>(x[i])));
+                bb += static_cast<uint32_t>(std::popcount(static_cast<unsigned>(y[i])));
+            }
+        }
+        if (m_cls.m == metric::hamming)
+            return static_cast<float>(xr);
+        return ab == 0 ? 1.0f : 1.0f - static_cast<float>(ab) / static_cast<float>(aa + bb - ab);
+    }
+    if (t == types::sparsevec)
+    {
+        const sparse_view x = sparse_at(a), y = sparse_at(b);
+        switch (m_cls.m)
+        {
+        case metric::l2: return detail::sparse_l2sq(x, y);
+        case metric::l1: return sparse_l1(x, y);
+        default: return -detail::sparse_dot(x, y);
+        }
+    }
+    const auto* x = reinterpret_cast<const float*>(a);
+    const auto* y = reinterpret_cast<const float*>(b);
+    const size_t n = m_dim;
+    switch (m_cls.m)
+    {
+    case metric::l2: return l2_squared(x, y, n);
+    case metric::l1: return l1(x, y, n);
+    default: return -dot(x, y, n);   // ip, and cosine over normalized values
+    }
+}
+
+uint32_t* hnsw_graph::links(uint32_t n, int level)
+{
+    if (level == 0)
+        return m_l0.data() + static_cast<size_t>(n) * (m_m0 + 1);
+    return m_upper[n].data() + static_cast<size_t>(level - 1) * (m_m + 1);
+}
+
+int hnsw_graph::draw_level()
+{
+    // splitmix64, then a uniform in (0, 1]: pgvector's -log(RandomDouble()) * ml.
+    m_rng += 0x9e3779b97f4a7c15ull;
+    uint64_t z = m_rng;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+    z ^= z >> 31;
+    const double u = (static_cast<double>(z >> 11) + 1.0) * (1.0 / 9007199254740992.0);
+    return std::min(max_level, static_cast<int>(-std::log(u) * m_ml));
+}
+
+void hnsw_graph::append(std::string_view key, std::string_view prepared)
+{
+    const uint32_t n = static_cast<uint32_t>(m_keys_off.size());
+    if (n == 0)
+        m_dim = dims_of(prepared);
+    m_data_off.push_back(m_data.size());
+    m_data.append(prepared);
+    m_keys_off.push_back(m_keys.size());
+    m_keys_len.push_back(static_cast<uint32_t>(key.size()));
+    m_keys.append(key);
+    const int level = draw_level();
+    m_level.push_back(static_cast<uint8_t>(level));
+    m_l0.resize(m_l0.size() + m_m0 + 1, 0);
+    m_upper.emplace_back(static_cast<size_t>(level) * (m_m + 1), 0);
+    m_dead.push_back(0);
+    m_by_key.emplace(key_hash(key), n);
+    ++m_live;
+}
+
+template <bool Locked>
+void hnsw_graph::layer(const char* q, const std::vector<uint32_t>& entry, size_t ef, int level, scratch& s,
+                       std::vector<std::pair<float, uint32_t>>& out, uint64_t oldest, bool filtered) const
+{
+    using item = walk::item;
+    const auto nearer = [](const item& a, const item& b) { return a.first > b.first; };   // min-heap
+    const auto farther = [](const item& a, const item& b) { return a.first < b.first; };  // max-heap
+    const auto allowed = [&](uint32_t n) { return !filtered || m_dead[n] == 0 || m_dead[n] > oldest; };
+    s.begin(m_keys_off.size());
+    for (const uint32_t e : entry)
+    {
+        if (!s.mark(e))
+            continue;
+        const float d = dist(q, at(e));
+        s.near.push_back({d, e});
+        std::push_heap(s.near.begin(), s.near.end(), nearer);
+        if (allowed(e))
+        {
+            s.far.push_back({d, e});
+            std::push_heap(s.far.begin(), s.far.end(), farther);
+        }
+    }
+    const size_t w = width(level);
+    while (!s.near.empty())
+    {
+        const item c = s.near.front();
+        if (s.far.size() >= ef && c.first > s.far.front().first)
+            break;
+        std::pop_heap(s.near.begin(), s.near.end(), nearer);
+        s.near.pop_back();
+        s.nb.clear();
+        {
+            std::unique_lock<std::mutex> g;
+            if constexpr (Locked)
+                g = std::unique_lock<std::mutex>(lock_of(c.second));
+            if (level <= m_level[c.second])
+            {
+                const uint32_t* l = links(c.second, level);
+                s.nb.assign(l + 1, l + 1 + std::min<size_t>(l[0], w));
+            }
+        }
+        for (const uint32_t nb : s.nb)
+        {
+            if (!s.mark(nb))
+                continue;
+            const float d = dist(q, at(nb));
+            if (s.far.size() < ef || d < s.far.front().first)
+            {
+                s.near.push_back({d, nb});
+                std::push_heap(s.near.begin(), s.near.end(), nearer);
+                if (allowed(nb))
+                {
+                    s.far.push_back({d, nb});
+                    std::push_heap(s.far.begin(), s.far.end(), farther);
+                    if (s.far.size() > ef)
+                    {
+                        std::pop_heap(s.far.begin(), s.far.end(), farther);
+                        s.far.pop_back();
+                    }
+                }
+            }
+        }
+    }
+    out.assign(s.far.begin(), s.far.end());
+    std::sort(out.begin(), out.end());
+}
+
+// pgvector's SelectNeighbors (the paper's algorithm 4 keeping pruned connections): nearest first, each kept when it
+// is nearer the base than any kept one, then the pruned ones until `lm` are kept.  `cand` comes sorted.
+void hnsw_graph::select(std::vector<std::pair<float, uint32_t>>& cand, size_t lm) const
+{
+    if (cand.size() <= lm)
+        return;
+    std::vector<std::pair<float, uint32_t>> kept, pruned;
+    kept.reserve(lm);
+    for (const auto& c : cand)
+    {
+        if (kept.size() >= lm)
+            break;
+        bool closer = true;
+        for (const auto& k : kept)
+            if (dist(at(c.second), at(k.second)) < c.first)
+            {
+                closer = false;
+                break;
+            }
+        (closer ? kept : pruned).push_back(c);
+    }
+    for (size_t i = 0; i < pruned.size() && kept.size() < lm; ++i)
+        kept.push_back(pruned[i]);
+    cand.swap(kept);
+}
+
+void hnsw_graph::connect(uint32_t from, uint32_t to, float d, int level)
+{
+    std::lock_guard<std::mutex> g(lock_of(from));
+    uint32_t* l = links(from, level);
+    const size_t w = width(level);
+    for (uint32_t i = 1; i <= l[0]; ++i)
+        if (l[i] == to)
+            return;
+    if (l[0] < w)
+    {
+        l[1 + l[0]++] = to;
+        return;
+    }
+    std::vector<std::pair<float, uint32_t>> cand;
+    cand.reserve(w + 1);
+    for (uint32_t i = 1; i <= l[0]; ++i)
+        cand.push_back({dist(at(from), at(l[i])), l[i]});
+    cand.push_back({d, to});
+    std::sort(cand.begin(), cand.end());
+    select(cand, w);
+    l[0] = static_cast<uint32_t>(cand.size());
+    for (size_t i = 0; i < cand.size(); ++i)
+        l[1 + i] = cand[i].second;
+}
+
+void hnsw_graph::link(uint32_t n)
+{
+    const int level = m_level[n];
+    int64_t entry;
+    int top;
+    {
+        std::lock_guard<std::mutex> g(m_entry_lock);
+        if (m_entry < 0)
+        {
+            m_entry = n;
+            m_top = level;
+            return;
+        }
+        entry = m_entry;
+        top = m_top;
+    }
+    scratch& s = t_walk;
+    const char* q = at(n);
+    std::vector<uint32_t> eps{static_cast<uint32_t>(entry)};
+    std::vector<std::pair<float, uint32_t>> w;
+    for (int l = top; l > level; --l)
+    {
+        layer<true>(q, eps, 1, l, s, w);
+        if (!w.empty())
+            eps.assign(1, w.front().second);
+    }
+    for (int l = std::min(level, top); l >= 0; --l)
+    {
+        layer<true>(q, eps, m_efc, l, s, w);
+        eps.clear();
+        for (const auto& x : w)
+            eps.push_back(x.second);
+        std::erase_if(w, [n](const auto& x) { return x.second == n; });
+        select(w, width(l));
+        {
+            std::lock_guard<std::mutex> g(lock_of(n));
+            uint32_t* lk = links(n, l);
+            lk[0] = static_cast<uint32_t>(w.size());
+            for (size_t i = 0; i < w.size(); ++i)
+                lk[1 + i] = w[i].second;
+        }
+        for (const auto& x : w)
+            connect(x.second, n, x.first, l);
+    }
+    if (level > top)
+    {
+        std::lock_guard<std::mutex> g(m_entry_lock);
+        if (level > m_top)
+        {
+            m_entry = n;
+            m_top = level;
+        }
+    }
+}
+
+void hnsw_graph::link_all(socketley::file_io* io, unsigned threads, std::function<void()> done)
+{
+    const size_t from = m_linked, to = m_keys_off.size();
+    m_linked = to;
+    const int fd = io && threads > 1 && to - from >= 4096 ? ::eventfd(0, EFD_CLOEXEC) : -1;
+    if (fd < 0)
+    {
+        for (size_t i = from; i < to; ++i)
+            link(static_cast<uint32_t>(i));
+        return done();
+    }
+    // The first nodes alone, so the threads start from a graph and not each from its own entry.
+    const size_t seed = from + 256;
+    for (size_t i = from; i < seed; ++i)
+        link(static_cast<uint32_t>(i));
+    struct run
+    {
+        std::atomic<size_t> next;
+        std::atomic<unsigned> left;
+        std::vector<std::thread> threads;
+        uint64_t buf{0};
+        int fd{-1};
+    };
+    auto r = std::make_shared<run>();
+    // The graph outlives its threads, whoever lets go of it meanwhile.
+    auto self = shared_from_this();
+    r->next = seed;
+    r->left = threads;
+    r->fd = fd;
+    for (unsigned k = 0; k < threads; ++k)
+        r->threads.emplace_back([this, rp = r.get(), to] {
+            for (size_t i; (i = rp->next.fetch_add(1, std::memory_order_relaxed)) < to;)
+                link(static_cast<uint32_t>(i));
+            if (rp->left.fetch_sub(1, std::memory_order_acq_rel) == 1)
+                socketley::eventfd_bump(rp->fd);
+        });
+    const auto finish = [r, self, done = std::move(done)](int64_t) {
+        for (std::thread& t : r->threads)
+            t.join();
+        ::close(r->fd);
+        done();
+    };
+    if (!io->pread(fd, reinterpret_cast<char*>(&r->buf), sizeof r->buf, 0, finish))
+    {
+        // No room on the ring: the threads are waited for here.
+        finish(0);
+    }
+}
+
+uint32_t hnsw_graph::add_one(std::string_view key, std::string_view prepared)
+{
+    append(key, prepared);
+    const uint32_t n = static_cast<uint32_t>(m_keys_off.size() - 1);
+    m_linked = m_keys_off.size();
+    link(n);
+    return n;
+}
+
+void hnsw_graph::apply(std::string_view key, const std::optional<std::string>* entry, uint64_t ts)
+{
+    const uint64_t h = key_hash(key);
+    int64_t old = -1;
+    auto [b, e] = m_by_key.equal_range(h);
+    for (auto it = b; it != e; ++it)
+        if (this->key(it->second) == key)
+        {
+            old = it->second;
+            break;
+        }
+    std::string p;
+    const bool has = entry && *entry && prepare(entry_value(**entry), p);
+    if (old >= 0)
+    {
+        const uint32_t o = static_cast<uint32_t>(old);
+        const size_t len = (o + 1 < m_data_off.size() ? m_data_off[o + 1] : m_data.size()) - m_data_off[o];
+        if (has && len == p.size() && std::memcmp(at(o), p.data(), len) == 0)
+            return;
+        m_dead[o] = ts;
+        --m_live;
+        for (auto it = b; it != e; ++it)
+            if (it->second == o)
+            {
+                m_by_key.erase(it);
+                break;
+            }
+    }
+    if (has)
+        add_one(key, p);
+}
+
+void hnsw_graph::search(std::string_view q, size_t ef, uint64_t oldest,
+                        std::vector<std::pair<float, uint32_t>>& out) const
+{
+    out.clear();
+    if (m_entry < 0)
+        return;
+    scratch& s = t_walk;
+    std::vector<uint32_t> eps{static_cast<uint32_t>(m_entry)};
+    std::vector<std::pair<float, uint32_t>> w;
+    for (int l = m_top; l > 0; --l)
+    {
+        layer<false>(q.data(), eps, 1, l, s, w);
+        if (!w.empty())
+            eps.assign(1, w.front().second);
+    }
+    layer<false>(q.data(), eps, ef, 0, s, out, oldest, true);
+}
+
+size_t hnsw_graph::memory() const
+{
+    size_t up = 0;
+    for (const auto& u : m_upper)
+        up += u.capacity() * 4 + sizeof(u);
+    return m_data.capacity() + m_data_off.capacity() * 8 + m_keys.capacity() + m_keys_off.capacity() * 8 +
+           m_keys_len.capacity() * 4 + m_level.capacity() + m_l0.capacity() * 4 + up + m_dead.capacity() * 8 +
+           m_by_key.size() * 32;
+}
+
+// ── the registry ────────────────────────────────────────────────────────────
+
+void hnsw_registry::published(const commit& c, uint64_t ts)
+{
+    if (m_graphs.empty())
+        return;
+    for (const tree_id t : c.dropped)
+        m_graphs.erase(t);
+    // A tree loaded whole or spilled: its rows are not in `changes`, the graph is built again from it.
+    for (const auto* list : {&c.loaded, &c.deltas})
+        for (const loaded_tree& l : *list)
+            if (const auto it = m_graphs.find(l.tree); it != m_graphs.end() && it->second->built_by != c.txid)
+                it->second->st = hnsw_graph::state::stale;
+    tree_id last = 0;
+    hnsw_graph* g = nullptr;
+    for (const change& x : c.changes)
+    {
+        if (x.tree != last || !last)
+        {
+            last = x.tree;
+            const auto it = m_graphs.find(x.tree);
+            g = it == m_graphs.end() ? nullptr : it->second.get();
+        }
+        if (!g)
+            continue;
+        if (g->st == hnsw_graph::state::building)
+            g->backlog.push_back({x.key, x.row, ts});
+        else if (g->st == hnsw_graph::state::ready)
+            g->apply(x.key, &x.row, ts);
+    }
+    for (auto& [t, gr] : m_graphs)
+        if (gr->built_by == c.txid)
+            gr->built_by = 0;
+}
+
+unsigned build_threads() { return std::max(1u, std::min(8u, std::thread::hardware_concurrency() / 2)); }
+
+std::shared_ptr<hnsw_graph> hnsw_registry::ensure(tree_id tree, opclass c, const std::vector<std::string>& options)
+{
+    if (auto g = find(tree); g && g->st != hnsw_graph::state::stale)
+        return g;
+    auto g = new_graph(c, options);
+    m_graphs[tree] = g;
+    if (m_store)
+        build(tree, g);
+    else
+        g->st = hnsw_graph::state::ready;
+    return g;
+}
+
+void hnsw_registry::build(tree_id tree, std::shared_ptr<hnsw_graph> g)
+{
+    struct run
+    {
+        snapshot snap;
+        std::unique_ptr<cursor> cur;
+        std::string prepared;
+    };
+    auto r = std::make_shared<run>();
+    r->snap = m_store->latest();
+    r->cur = m_store->scan(r->snap, tree, {}, false);
+    const std::weak_ptr<bool> alive = m_alive;
+    auto go = std::make_shared<std::function<void()>>();
+    std::weak_ptr<std::function<void()>> weak = go;
+    *go = [this, alive, g, r, weak] {
+        auto self = weak.lock();
+        if (alive.expired() || !self)
+            return;
+        // Ready with what it has: a failed read leaves it stale, and the next read builds it again.
+        const auto ready = [g] {
+            g->st = g->st == hnsw_graph::state::building ? hnsw_graph::state::ready : g->st;
+            auto w = std::move(g->waiters);
+            g->waiters.clear();
+            for (auto& f : w)
+                f();
+        };
+        for (;;)
+        {
+            std::string_view k;
+            row_view row;
+            const step st = r->cur->next(k, row);
+            if (st == step::wait)
+            {
+                r->cur->when_ready([this, alive, self] {
+                    if (!alive.expired())
+                        m_later([self] { (*self)(); });
+                });
+                return;
+            }
+            if (st == step::error)
+            {
+                g->st = hnsw_graph::state::stale;
+                g->backlog.clear();
+                return ready();
+            }
+            if (st == step::end)
+                break;
+            if (g->prepare(entry_value(row.bytes), r->prepared))
+                g->append(k, r->prepared);
+        }
+        r->cur.reset();
+        r->snap = snapshot{};
+        g->link_all(m_io, build_threads(), [g, ready] {
+            for (const hnsw_graph::pending& p : g->backlog)
+                g->apply(p.key, &p.entry, p.ts);
+            g->backlog.clear();
+            g->backlog.shrink_to_fit();
+            ready();
+        });
+    };
+    (*go)();
+}
+
+size_t hnsw_registry::memory() const
+{
+    size_t n = 0;
+    for (const auto& [t, g] : m_graphs)
+        n += g->memory();
+    return n;
+}
+
+}   // namespace socketley::sql::db::vec

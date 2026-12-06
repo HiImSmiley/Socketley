@@ -18,6 +18,7 @@
 #include "db_bind_internal.h"
 #include "db_plan_internal.h"
 #include "db_txn.h"
+#include "db_hnsw.h"
 #include "db_vector.h"
 #include "db_datetime.h"
 #include "../../shared/sql/pg_auth.h"
@@ -161,6 +162,7 @@ private:
     bool create_index(const ast::create_index_statement& s);
     bool index_options(const std::vector<ast::option>& with, std::vector<std::string>& out);
     bool gin_options(const std::vector<ast::option>& with, std::vector<std::string>& out);
+    bool vector_options(const std::string& method, const std::vector<ast::option>& with, std::vector<std::string>& out);
     std::string nextval_text(oid schema, const std::string& name) const;
     void follow_sequence(const relation_desc& before, const relation_desc& after);
     bool create_sequence(const ast::create_sequence_statement& s);
@@ -1742,6 +1744,37 @@ bool ddl::gin_options(const std::vector<ast::option>& with, std::vector<std::str
     return true;
 }
 
+// An hnsw index's WITH options (m 2 to 100, ef_construction 4 to 1000) or an ivfflat one's (lists 1 to 32768), as
+// pgvector's reloptions take them.
+bool ddl::vector_options(const std::string& method, const std::vector<ast::option>& with, std::vector<std::string>& out)
+{
+    struct bound
+    {
+        const char* name;
+        int64_t lo, hi;
+    };
+    static constexpr bound hnsw[] = {{"m", 2, 100}, {"ef_construction", 4, 1000}};
+    static constexpr bound ivfflat[] = {{"lists", 1, 32768}};
+    const std::span<const bound> known = method == "hnsw" ? std::span<const bound>(hnsw) : std::span<const bound>(ivfflat);
+    for (const ast::option& o : with)
+    {
+        const auto b = std::find_if(known.begin(), known.end(), [&](const bound& x) { return o.name == x.name; });
+        if (b == known.end())
+            return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+        int64_t v = 0;
+        const auto [p, ec] = std::from_chars(o.value.data(), o.value.data() + o.value.size(), v);
+        if (o.k != ast::option::kind::number || ec != std::errc{} || p != o.value.data() + o.value.size())
+            return fail("22023", "invalid value for integer option \"" + o.name + "\": " + o.value, o.loc);
+        if (v < b->lo || v > b->hi)
+            return fail("22023", "value " + o.value + " out of bounds for option \"" + o.name + "\"\nDETAIL:  Valid " +
+                                     "values are between \"" + std::to_string(b->lo) + "\" and \"" +
+                                     std::to_string(b->hi) + "\".",
+                        o.loc);
+        out.push_back(o.name + "=" + o.value);
+    }
+    return true;
+}
+
 // A btree's WITH options, as reloptions keeps them: fillfactor (10 to 100) and deduplicate_items.
 bool ddl::index_options(const std::vector<ast::option>& with, std::vector<std::string>& out)
 {
@@ -1782,8 +1815,29 @@ bool ddl::create_index(const ast::create_index_statement& s)
     if (!owner(*t))
         return false;
     const bool hash = s.method == "hash", gin = s.method == "gin";
-    if (!s.method.empty() && s.method != "btree" && !hash && !gin)
+    const bool vector = (s.method == "hnsw" || s.method == "ivfflat") && m_cx.catalog->extension("vector");
+    if (!s.method.empty() && s.method != "btree" && !hash && !gin && !vector)
+    {
+        if (s.method == "hnsw" || s.method == "ivfflat")
+            return fail("42704", "access method \"" + s.method + "\" does not exist", s.loc);
         return fail("0A000", "access method \"" + s.method + "\" is not supported yet", s.loc);
+    }
+    // pgvector's: one part, no UNIQUE, no INCLUDE, no order; a class always named for hnsw, which has no default.
+    if (vector)
+    {
+        const auto refuse = [&](const char* what) {
+            return fail("0A000", "access method \"" + s.method + "\" does not support " + what, s.loc);
+        };
+        if (s.unique)
+            return refuse("unique indexes");
+        if (s.elems.size() > 1)
+            return refuse("multicolumn indexes");
+        if (!s.include.empty())
+            return refuse("included columns");
+        std::vector<std::string> given;
+        if (!vector_options(s.method, s.with, given))
+            return false;
+    }
     if (gin)
     {
         if (s.unique)
@@ -1819,8 +1873,9 @@ bool ddl::create_index(const ast::create_index_statement& s)
     }
     relation_desc r = *t;
     index_desc x;
-    if (hash || gin)
+    if (hash || gin || vector)
         x.method = s.method;
+    int32_t part_typmod = -1;
     bool ok = true;
     std::string cols;
     for (const ast::index_elem& e : s.elems)
@@ -1835,6 +1890,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
             x.exprs.emplace_back();
             cols += (cols.empty() ? "" : "_") + e.column;
             part_type = c->type.oid;
+            part_typmod = c->type.typmod;
         }
         else
         {
@@ -1850,6 +1906,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
             }
             cols += (cols.empty() ? "" : "_") + index_column_name(x.exprs.back());
             part_type = b->type.oid;
+            part_typmod = b->type.typmod;
         }
         if (gin)
         {
@@ -1868,6 +1925,22 @@ bool ddl::create_index(const ast::create_index_statement& s)
             if (e.n != ast::sort_by::nulls::none)
                 return fail("0A000", "access method \"gin\" does not support NULLS FIRST/LAST options", s.loc);
         }
+        if (vector)
+        {
+            vec::opclass c{};
+            db_error err;
+            const std::string named = e.opclass.parts.empty() ? std::string() : e.opclass.last();
+            if (!vec::opclass_for(s.method, named, part_type, format_type(part_type, -1), c, err))
+            {
+                return fail(err.sqlstate, err.message + (err.hint.empty() ? "" : "\nHINT:  " + err.hint), s.loc);
+            }
+            if (e.d != ast::sort_by::dir::none)
+                return fail("0A000", "access method \"" + s.method + "\" does not support ASC/DESC options", s.loc);
+            if (e.n != ast::sort_by::nulls::none)
+                return fail("0A000", "access method \"" + s.method + "\" does not support NULLS FIRST/LAST options", s.loc);
+            if (db_error de; !vec::index_dims_ok(s.method, part_type, part_typmod, de))
+                return fail(de.sqlstate, de.message, s.loc);
+        }
         x.desc.push_back(e.d == ast::sort_by::dir::desc);
         x.nulls_first.push_back(e.n == ast::sort_by::nulls::none ? x.desc.back() : e.n == ast::sort_by::nulls::first);
         x.opclass.push_back(e.opclass.parts.empty() ? std::string() : e.opclass.last());
@@ -1883,8 +1956,18 @@ bool ddl::create_index(const ast::create_index_statement& s)
         return false;
     for (const std::string& n : s.include)
         cols += (cols.empty() ? "" : "_") + n;
-    if (gin ? !gin_options(s.with, x.options) : !index_options(s.with, x.options))
+    if (vector ? !vector_options(s.method, s.with, x.options)
+               : gin ? !gin_options(s.with, x.options) : !index_options(s.with, x.options))
         return false;
+    if (vector && s.method == "hnsw")
+    {
+        // Checked as the build starts in pgvector, after the options and the class.
+        int64_t m = 16, efc = 64;
+        for (const std::string& o : x.options)
+            (o.rfind("m=", 0) == 0 ? m : efc) = std::stoll(o.substr(o.find('=') + 1));
+        if (efc < 2 * m)
+            return fail("22023", "ef_construction must be greater than or equal to 2 * m", s.loc);
+    }
     x.unique = s.unique;
     x.nulls_not_distinct = s.nulls_not_distinct;
     if (s.where)

@@ -865,6 +865,174 @@ stream index_scan_op(const index_scan_node& n, env& e, const row_ref* outer)
     }
 }
 
+// pgvector's ordered read of an hnsw index (vector_scan_node): the graph's nearest keys and the transaction's own,
+// their rows as it sees them, given by the ORDER BY's distance on each; where the graph cannot answer (no query
+// value, other dimensions, own entries on pages) every entry of the index is read instead, which is exact.
+stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
+{
+    evaluator qev, oev, fev;
+    batch out, probe;
+    struct found
+    {
+        double d;
+        bool null;
+        std::string key, row;
+    };
+    for (;;)
+    {
+        if (!e.opt.vectors)
+        {
+            e.fail(std::string(needs_owner_state), "an hnsw index read");
+            SQL_FAIL();
+        }
+        datum qd{};
+        bool qnull = false;
+        SQL_TRY_EVAL(run_scalar(n.query, outer, e, qev, qd, qnull));
+        const std::string q = qnull ? std::string() : std::string(qd.s.view());
+        std::shared_ptr<vec::hnsw_graph> g = e.opt.vectors->ensure(n.index, n.cls, n.options);
+        if (g->st == vec::hnsw_graph::state::building)
+            co_await wait_awaiter{e, [g](std::function<void()> cb) { g->waiters.push_back(std::move(cb)); }};
+        std::string qp;
+        bool exact = qnull || g->st != vec::hnsw_graph::state::ready || !g->prepare(q, qp) || !g->fits(qp);
+        std::vector<std::string> own;
+        if (!exact && e.t->changed(n.index) && g->built_by != e.t->id())
+            exact = !e.t->own_keys(n.index, [&](std::string_view k, bool deleted) {
+                if (!deleted)
+                    own.emplace_back(k);
+            });
+        std::unordered_set<std::string> taken;
+        size_t ef = std::max<uint32_t>(e.opt.ef_search, 1);
+        std::vector<std::pair<float, uint32_t>> near;
+        std::vector<std::string> keys;
+        std::vector<found> rows;
+        std::vector<size_t> order;
+        for (size_t round = 0;; ++round)
+        {
+            keys.clear();
+            if (exact)
+            {
+                auto cur = e.t->scan(n.index, {}, false, {}, true);
+                for (;;)
+                {
+                    std::string_view k, row;
+                    const step st = cur->next(k, row);
+                    if (st == step::wait)
+                    {
+                        co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
+                        continue;
+                    }
+                    if (st == step::error)
+                    {
+                        e.fail(e.t->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : e.t->read_error());
+                        SQL_FAIL();
+                    }
+                    if (st == step::end)
+                        break;
+                    keys.emplace_back(k);
+                }
+            }
+            else
+            {
+                g->search(qp, ef, e.t->snapshot_ts(), near);
+                for (const auto& [d, node] : near)
+                    if (std::string k(g->key(node)); taken.insert(k).second)
+                        keys.push_back(std::move(k));
+                if (round == 0)
+                    for (std::string& k : own)
+                        if (taken.insert(k).second)
+                            keys.push_back(std::move(k));
+            }
+            // Each row as the transaction sees it, and its distance by the ORDER BY's own expression.
+            rows.clear();
+            for (size_t i = 0; i < keys.size(); i += batch_rows)
+            {
+                shape(probe, n.out);
+                const size_t first = rows.size();
+                for (size_t j = i; j < keys.size() && j < i + batch_rows; ++j)
+                {
+                    std::string trow;
+                    step got;
+                    for (;;)
+                    {
+                        auto ready = std::make_shared<std::function<void()>>();
+                        got = e.t->get(n.table, keys[j], trow, [ready] {
+                            if (*ready)
+                                (*ready)();
+                        }, true);
+                        if (got != step::wait)
+                            break;
+                        co_await wait_awaiter{e, [ready](std::function<void()> cb) { *ready = std::move(cb); }};
+                    }
+                    if (got == step::error)
+                    {
+                        e.fail(e.t->read_error());
+                        SQL_FAIL();
+                    }
+                    if (got == step::end)
+                        continue;
+                    db_error err;
+                    if (!decode_into(n.table_columns, n.columns, trow, keys[j], probe, err, n.missing.get()))
+                    {
+                        e.fail(err);
+                        SQL_FAIL();
+                    }
+                    rows.push_back({0, false, std::move(keys[j]), std::move(trow)});
+                }
+                if (probe.rows == 0)
+                    continue;
+                SQL_TRY_EVAL(run_program(n.order, &probe, probe.rows, outer, e, oev));
+                const column& dc = oev.regs[n.order.result];
+                for (uint16_t r = 0; r < probe.rows; ++r)
+                {
+                    rows[first + r].null = dc.null(r);
+                    rows[first + r].d = dc.null(r) ? 0 : dc.values[r].f64;
+                }
+                co_await checkpoint_awaiter{e};
+            }
+            order.resize(rows.size());
+            std::iota(order.begin(), order.end(), size_t{0});
+            // Nearest first, a NaN after every number and NULL last, as the ORDER BY sorts them.
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                const found& x = rows[a];
+                const found& y = rows[b];
+                if (x.null != y.null)
+                    return y.null;
+                const bool xn = std::isnan(x.d), yn = std::isnan(y.d);
+                if (xn != yn)
+                    return yn;
+                return !xn && x.d < y.d;
+            });
+            shape(out, n.out);
+            for (const size_t i : order)
+            {
+                db_error err;
+                if (!decode_into(n.table_columns, n.columns, rows[i].row, rows[i].key, out, err, n.missing.get()))
+                {
+                    e.fail(err);
+                    SQL_FAIL();
+                }
+                if (out.rows == batch_rows)
+                {
+                    if (n.filter)
+                        SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+                    if (out.rows)
+                        co_yield &out;
+                    shape(out, n.out);
+                }
+            }
+            if (out.rows && n.filter)
+                SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
+            if (out.rows)
+                co_yield &out;
+            // hnsw.iterative_scan: the graph searched again wider, its new rows after, until max_scan_tuples.
+            if (exact || !e.opt.iterative_scan || near.size() < ef || ef >= e.opt.max_scan_tuples)
+                break;
+            ef = static_cast<size_t>(std::min<uint64_t>(ef * 2, e.opt.max_scan_tuples));
+        }
+        co_yield nullptr;
+    }
+}
+
 // A jsonpath search's tree over its items' table keys, each list sorted: ANDs intersect, ORs unite.
 std::vector<std::string> tree_keys(const gin::search& q, int at, const std::vector<std::vector<std::string>>& lists)
 {
@@ -6770,6 +6938,7 @@ stream build_op(const node& n, env& e, const row_ref* outer)
     case node_kind::scan: return scan_op(static_cast<const scan_node&>(n), e, outer);
     case node_kind::index_scan: return index_scan_op(static_cast<const index_scan_node&>(n), e, outer);
     case node_kind::gin_scan: return gin_scan_op(static_cast<const gin_scan_node&>(n), e, outer);
+    case node_kind::vector_scan: return vector_scan_op(static_cast<const vector_scan_node&>(n), e, outer);
     case node_kind::gin_index: break;
     case node_kind::function_scan: return function_scan_op(static_cast<const function_scan_node&>(n), e, outer);
     case node_kind::values: return values_op(static_cast<const values_node&>(n), e, outer);

@@ -1583,6 +1583,9 @@ void disk_store::pump()
             // A bundle applied with later ones is published with the last of them.
             if (!j->merged)
                 m_versions->publish(j->after, std::move(j->replaced), std::move(young));
+            if (on_published)
+                for (size_t i = 0; i < j->commits.size() && i < j->ts.size(); ++i)
+                    on_published(j->commits[i], j->ts[i]);
             // Another shard reads the catalog again when a bundle wrote its rows; its snapshots hold across ANALYZE's.
             bool cat = false, schema = false;
             for (const db::commit& cm : j->commits)

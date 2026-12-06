@@ -15,6 +15,7 @@
 #include "db_acl.h"
 #include "db_catalog.h"
 #include "db_changes.h"
+#include "db_hnsw.h"
 #include "db_logical.h"
 #include "db_locks.h"
 #include "db_notify.h"
@@ -139,6 +140,8 @@ public:
     std::shared_ptr<const std::vector<account_role>> accounts_held() const { return m_accounts; }
     // The ring the store and the spill files use; null for plain calls (tests).
     socketley::file_io* io() const { return m_io; }
+    // The graphs of the hnsw indexes, kept in step with the store's commits.
+    vec::hnsw_registry& vectors() { return m_vectors; }
     uint64_t new_session() { return ++m_sessions; }
     // The client connection a session serves (MySQL's CONNECTION_ID), for IS_USED_LOCK to name a lock's holder.
     void set_connection(uint64_t session, uint32_t connection) { m_connections[session] = connection; }
@@ -191,6 +194,7 @@ private:
     std::unique_ptr<txn_manager> m_txns;
     std::unique_ptr<catalog> m_catalog;
     std::unique_ptr<block_allocator> m_sequences;
+    vec::hnsw_registry m_vectors;
     notify_hub m_notify;
     change_feed m_feed{*this};
     logical_log m_logical{*this};

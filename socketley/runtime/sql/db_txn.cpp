@@ -997,6 +997,22 @@ bool txn::changed(tree_id t) const
     return created_here(t);
 }
 
+bool txn::own_keys(tree_id t, const std::function<void(std::string_view, bool)>& each) const
+{
+    if (m_loads.count(t))
+        return false;
+    for (const layer& l : m_layers)
+        if (l.spilled.count(t))
+            return false;
+    std::set<std::string_view> seen;
+    for (auto it = m_layers.rbegin(); it != m_layers.rend(); ++it)
+        if (const auto r = it->rows.find(t); r != it->rows.end())
+            for (const auto& [k, v] : r->second)
+                if (seen.insert(k).second)
+                    each(k, !v.has_value());
+    return true;
+}
+
 bool txn::dropped(tree_id t) const
 {
     for (const layer& l : m_layers)

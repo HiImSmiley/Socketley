@@ -93,6 +93,9 @@ struct index_desc
     std::string method;                     // "hash" for USING hash, which the same B+-tree serves; empty for btree
 };
 
+// pgvector's access methods: their tree holds an entry per row under its table key, never in the order of a value.
+inline bool vector_method(const index_desc& x) { return x.method == "hnsw" || x.method == "ivfflat"; }
+
 enum class fk_action : uint8_t { no_action, restrict, cascade, set_null, set_default };
 
 // A table's or view's row type and its array, as pg_class.reltype and pg_type list them: above the range the catalog

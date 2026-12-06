@@ -1,6 +1,7 @@
 #include "db_session.h"
 
 #include <algorithm>
+#include <thread>
 #include <filesystem>
 #include <cctype>
 #include <chrono>
@@ -162,6 +163,14 @@ const std::map<std::string, std::string>& default_gucs()
     static const std::map<std::string, std::string> d{
         {"application_name", ""},
         {"block_size", "8192"},
+        // pgvector's, as its library defines them once loaded.
+        {"hnsw.ef_search", "40"},
+        {"hnsw.iterative_scan", "off"},
+        {"hnsw.max_scan_tuples", "20000"},
+        {"hnsw.scan_mem_multiplier", "1"},
+        {"ivfflat.iterative_scan", "off"},
+        {"ivfflat.max_probes", "32768"},
+        {"ivfflat.probes", "1"},
         {"bytea_output", "hex"},
         // What replication clients ask before they stream (pg_recvlogical, a subscriber): a logical walsender's.
         {"data_directory_mode", "0700"},
@@ -589,6 +598,7 @@ void tables_of(const node& n, std::map<tree_id, table_mode>& out)
     case node_kind::scan: at_least(static_cast<const scan_node&>(n).tree, table_mode::access_share); break;
     case node_kind::index_scan: at_least(static_cast<const index_scan_node&>(n).table, table_mode::access_share); break;
     case node_kind::gin_scan: at_least(static_cast<const gin_scan_node&>(n).table, table_mode::access_share); break;
+    case node_kind::vector_scan: at_least(static_cast<const vector_scan_node&>(n).table, table_mode::access_share); break;
     case node_kind::insert:
     case node_kind::update:
     case node_kind::delete_: at_least(static_cast<const modify_node&>(n).table.tree, table_mode::row_exclusive); break;
@@ -2762,6 +2772,12 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         // Without shards to run the ranges the split runs them here, one after the other: only when forced, for tests.
         if (setting("debug_parallel_query") != "off")
             o.split = static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)) + 1;
+        if (!m_engine.mirror())
+            o.vectors = &m_engine.vectors();
+        o.ef_search = static_cast<uint32_t>(std::strtoul(setting("hnsw.ef_search").c_str(), nullptr, 10));
+        o.max_scan_tuples = std::strtoull(setting("hnsw.max_scan_tuples").c_str(), nullptr, 10);
+        if (const std::string& it = setting("hnsw.iterative_scan"); it != "off")
+            o.iterative_scan = it == "strict_order" ? 2 : 1;
         uint64_t timeout = 0;
         if (duration_ms(setting("statement_timeout"), timeout) && timeout)
             o.deadline_us = mono_us() + timeout * 1000;
@@ -3300,6 +3316,43 @@ db_error db_session::set_guc(const std::string& name, std::string value)
             e.hint = "Available values: follower, leader.";
             return e;
         }
+    }
+    else if (name.starts_with("hnsw.") || name.starts_with("ivfflat."))
+    {
+        // pgvector's DefineCustom*Variable: integers and a real in their ranges, the iterative scans by name.
+        const auto whole = [&](int64_t lo, int64_t hi) -> db_error {
+            char* end = nullptr;
+            errno = 0;
+            const double v = std::strtod(value.c_str(), &end);
+            if (value.empty() || *end || errno || (name != "hnsw.scan_mem_multiplier" && v != std::floor(v)))
+                return db_error{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""};
+            if (v < static_cast<double>(lo) || v > static_cast<double>(hi))
+                return db_error{"22023", value + " is outside the valid range for parameter \"" + name + "\" (" +
+                                             std::to_string(lo) + " .. " + std::to_string(hi) + ")"};
+            return {};
+        };
+        db_error e;
+        if (name == "hnsw.ef_search")
+            e = whole(1, 1000);
+        else if (name == "hnsw.max_scan_tuples")
+            e = whole(1, 2147483647);
+        else if (name == "hnsw.scan_mem_multiplier")
+            e = whole(1, 1000);
+        else if (name == "ivfflat.probes" || name == "ivfflat.max_probes")
+            e = whole(1, 32768);
+        else if (name == "hnsw.iterative_scan" || name == "ivfflat.iterative_scan")
+        {
+            const bool hnsw = name == "hnsw.iterative_scan";
+            const std::string v = lower(value);
+            if (v != "off" && v != "relaxed_order" && !(hnsw && v == "strict_order"))
+            {
+                e = db_error{"22023", "invalid value for parameter \"" + name + "\": \"" + value + "\""};
+                e.hint = hnsw ? "Available values: off, relaxed_order, strict_order." : "Available values: off, relaxed_order.";
+            }
+            value = v;
+        }
+        if (e)
+            return e;
     }
     m_gucs[name] = value;
     m_report_dirty = true;
@@ -4854,6 +4907,20 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
         std::string name, relation;
         bool load{false};
         tree_id table{0};
+        // An hnsw index: its graph, built from the entries as they are made and linked once all are.
+        std::shared_ptr<vec::hnsw_graph> graph;
+        std::string prepared;
+        bool graph_done{false};
+        // An entry of a vector index, checked and fed to the graph; false with the refusal.
+        bool vector_entry(std::string_view k, std::string_view entry, db_error& e)
+        {
+            const std::string_view v = vec::entry_value(entry);
+            if (!vec::index_value_ok(tt.slot_types[tt.indexes[ix].columns[0]].oid, v, e))
+                return false;
+            if (graph && graph->prepare(v, prepared))
+                graph->append(k, prepared);
+            return true;
+        }
     };
     auto fs = std::make_shared<fill_state>();
     fs->tt = std::move(tt);
@@ -4875,6 +4942,16 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
     // The entries in any order, sorted as the load is sealed, which finds a repeated unique value then.
     fs->load = m_txn->load_tree(desc->tree, false);
     fs->table = r->tree;
+    if (desc->method == "hnsw")
+    {
+        const type_oid t = fs->tt.slot_types[fs->tt.indexes[fs->ix].columns[0]].oid;
+        vec::opclass c{};
+        db_error e;
+        if (!vec::opclass_for(desc->method, desc->opclass.empty() ? std::string() : desc->opclass[0], t,
+                              format_type(t, -1), c, e))
+            return done(e);
+        fs->graph = vec::new_graph(c, desc->options);
+    }
     std::weak_ptr<bool> alive = m_alive;
     auto loop = std::make_shared<std::function<void()>>();
     std::weak_ptr<std::function<void()>> weak_loop = loop;
@@ -4897,7 +4974,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             if (fs->load && m_txn->load_behind(again))
                 return;
             std::string_view key, row;
-            const step st = fs->cur->next(key, row);
+            const step st = fs->graph_done ? step::end : fs->cur->next(key, row);
             if (st == step::wait)
             {
                 fs->cur->when_ready([this, alive, loop] {
@@ -4910,6 +4987,22 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
             }
             if (st == step::error)
                 return done(m_txn->read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : m_txn->read_error());
+            if (st == step::end && fs->graph && !fs->graph_done)
+            {
+                // The graph linked on helper threads, then the index's commit carries it (built_by).
+                fs->graph_done = true;
+                auto g = fs->graph;
+                const tree_id tree = fs->tt.indexes[fs->ix].tree;
+                const unsigned threads = std::max(1u, std::min(8u, std::thread::hardware_concurrency() / 2));
+                return g->link_all(m_engine.io(), threads, [this, alive, loop, g, tree] {
+                    if (alive.expired())
+                        return;
+                    g->st = vec::hnsw_graph::state::ready;
+                    g->built_by = m_txn ? m_txn->id() : 0;
+                    m_engine.vectors().put(tree, g);
+                    (*loop)();
+                });
+            }
             if (st == step::end)
             {
                 if (!fs->load)
@@ -4962,6 +5055,16 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                     return done(err);
                 if (!takes)
                     continue;
+                if (fs->tt.indexes[fs->ix].vector)
+                {
+                    if (k.empty())
+                        continue;
+                    if (!fs->vector_entry(k, entry, err))
+                        return done(err);
+                    if (db_error e = m_txn->load_put(fs->tt.indexes[fs->ix].tree, k, std::move(entry), 0); !e.sqlstate.empty())
+                        return done(e);
+                    continue;
+                }
                 if (!fs->tt.indexes[fs->ix].gin.empty())
                 {
                     for (std::string& g : gk)
@@ -5013,6 +5116,13 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                 continue;
             }
             index_entry(ix, fs->types, vals, ns, fs->tt.key, key, k, entry);
+            if (ix.vector)
+            {
+                if (k.empty())
+                    continue;
+                if (db_error e; !fs->vector_entry(k, entry, e))
+                    return done(e);
+            }
             if (db_error e = m_txn->load_put(ix.tree, k, std::move(entry), unique); !e.sqlstate.empty())
                 return done(e);
         }

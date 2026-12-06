@@ -759,7 +759,7 @@ else
             want fuzz_sqldb_expr_ops && build fuzz_sqldb_expr_ops \
                 -I"$ROOT/test/unit" "$ROOT/test/fuzz/fuzz_sqldb_expr_ops.cpp" \
                 "$ROOT/socketley/runtime/sql/db_exec.cpp" "$ROOT/socketley/runtime/sql/db_exec_eval.cpp" \
-                "$ROOT/socketley/runtime/sql/db_exec_ops.cpp" "$ROOT/socketley/runtime/sql/db_exec_modify.cpp" \
+                "$ROOT/socketley/runtime/sql/db_exec_ops.cpp" "$ROOT/socketley/runtime/sql/db_exec_modify.cpp" "$ROOT/socketley/runtime/sql/db_hnsw.cpp" \
                 "$ROOT/socketley/runtime/sql/db_copy.cpp" "$ROOT/socketley/runtime/sql/db_exec_spill.cpp" \
                 "$ROOT/socketley/runtime/sql/db_sequence.cpp" "$ROOT/socketley/runtime/sql/db_txn.cpp" "$ROOT/socketley/runtime/sql/db_ssi.cpp" \
                 "$ROOT/socketley/runtime/sql/db_locks.cpp" "$ROOT/socketley/runtime/sql/db_json.cpp" \
