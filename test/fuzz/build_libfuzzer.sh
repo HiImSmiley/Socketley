@@ -97,7 +97,7 @@ want fuzz_sqldb_copy_ops && build fuzz_sqldb_copy_ops "$ROOT/test/fuzz/fuzz_sqld
     "$ROOT/socketley/runtime/sql/db_copy.cpp" "$ROOT/socketley/runtime/sql/db_numeric.cpp" \
     "$ROOT/socketley/runtime/sql/db_numeric_math.cpp" "$ROOT/socketley/runtime/sql/db_types.cpp" \
     "$ROOT/socketley/runtime/sql/db_json.cpp" "$ROOT/socketley/runtime/sql/db_datetime.cpp" \
-    "$ROOT/socketley/runtime/sql/db_keys.cpp"
+    "$ROOT/socketley/runtime/sql/db_keys.cpp" "$ROOT/socketley/shared/util/unicode.cpp"
 want fuzz_link_mux && build fuzz_link_mux "$ROOT/test/fuzz/fuzz_link_mux.cpp" "$ROOT/socketley/shared/net/link_mux.cpp"
 want fuzz_noise && build fuzz_noise "$ROOT/test/fuzz/fuzz_noise.cpp" "$ROOT/socketley/shared/crypto/noise_primitives.cpp" \
     "$ROOT/socketley/shared/crypto/noise_handshake.cpp" "$ROOT/socketley/shared/crypto/noise_transport.cpp" -lcrypto
@@ -758,6 +758,7 @@ else
                 "$ROOT/socketley/runtime/sql/db_funcs_json.cpp" "$ROOT/socketley/runtime/sql/db_funcs_array.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_time.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_catalog.cpp" \
+                "$ROOT/socketley/runtime/sql/db_funcs_mysql.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_numfmt.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_math.cpp" "$ROOT/socketley/runtime/sql/db_funcs_types.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_text.cpp" "$ROOT/socketley/runtime/sql/db_bind.cpp" \
