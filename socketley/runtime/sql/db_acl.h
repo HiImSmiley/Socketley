@@ -68,6 +68,9 @@ struct principal
 principal principal_of(const catalog_view& cat, const std::string& user, bool superuser,
                        const std::vector<account_role>* accounts = nullptr,
                        const std::vector<std::string>* groups = nullptr);
+// pg_database_owner among `p`'s roles when its user is in the role owning `database` (the global catalog's), as Postgres
+// makes a database's owner a member; that role owns public while the bootstrap role holds it.
+void add_database_owner(principal& p, const catalog_view& global, std::string_view database);
 // Whether `member` is `role` or a member of it, through any chain of memberships (pg_has_role's MEMBER), and with
 // `inherit` only through those that pass rights on (USAGE).
 bool member_of(const catalog_view& cat, std::string_view member, std::string_view role, bool inherit,

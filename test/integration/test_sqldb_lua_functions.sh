@@ -48,6 +48,8 @@ chmod 600 "$T/users"
 daemon_start "$BIN"
 "$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
 sql_ready "$P" || { echo "  FAIL: the runtime does not answer"; exit 1; }
+# public gives app USAGE alone, as since Postgres 15: its functions are a GRANT's, so only the language stops one.
+"$BIN" db query "GRANT CREATE ON SCHEMA public TO app" >/dev/null 2>&1
 
 export PGPASSWORD=postgres PGCONNECT_TIMEOUT=5 PGSSLMODE=disable
 # One statement, its rows on one line, an error as its first line.

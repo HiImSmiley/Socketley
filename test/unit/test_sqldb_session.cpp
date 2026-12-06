@@ -264,9 +264,9 @@ TEST_CASE("what pg_dump 18 and psql's \\d ask: LOCK TABLE, a sequence's row, rul
     CHECK(f.run(s, "SELECT pg_is_in_recovery(), count(*), bool_and(p.initprivs = n.nspacl) FROM pg_init_privs p "
                    "JOIN pg_namespace n ON n.oid = p.objoid")
               .rows == rows{{"f", "3", "t"}});
-    // public is pg_database_owner's, so its ACL names that role as pg_dump's baseline for it does.
+    // public is pg_database_owner's and gives PUBLIC USAGE alone, as since Postgres 15 and as pg_dump's baseline has it.
     CHECK(f.run(s, "SELECT nspacl FROM pg_namespace WHERE nspname = 'public'").rows ==
-          rows{{"{pg_database_owner=UC/pg_database_owner,=UC/pg_database_owner}"}});
+          rows{{"{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}"}});
     CHECK(f.run(s, "SELECT pg_table_size('b') > 0, pg_relation_size('t')").rows == rows{{"t", "8192"}});
     CHECK(f.run(s, "SELECT obj_description(2200, 'pg_namespace'), description FROM pg_description WHERE objoid = 2200")
               .rows == rows{{"standard public schema", "standard public schema"}});
@@ -1217,6 +1217,9 @@ TEST_CASE("roles and privileges: GRANT, REVOKE, membership, views with their own
 
     db::db_session a(*f.e, "alice", "app", false), b(*f.e, "bob", "app", false);
     CHECK(f.run(b, "SELECT * FROM pg_authid").state == "42501");
+    // public takes a table only from whom it was given CREATE, as since Postgres 15.
+    CHECK(f.run(a, "CREATE TABLE t (id serial PRIMARY KEY, v text)").state == "42501");
+    REQUIRE(f.run(admin, "GRANT CREATE ON SCHEMA public TO alice").state.empty());
     REQUIRE(f.run(a, "CREATE TABLE t (id serial PRIMARY KEY, v text)").state.empty());
     REQUIRE(f.run(a, "INSERT INTO t (v) VALUES ('x')").state.empty());
     CHECK(f.run(b, "SELECT * FROM t").state == "42501");

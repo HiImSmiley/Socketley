@@ -2327,8 +2327,11 @@ principal db_session::who(const catalog_view& cat) const
 {
     // Only who signed in carries --users' admin; a role set since is judged by what it is.
     const auto g = m_cluster ? m_cluster->global_view() : nullptr;
-    return principal_of(role_catalog(cat, g.get()), current_user(), m_role.empty() && m_auth.empty() && m_superuser,
-                        &m_engine.accounts(), own_groups());
+    const catalog_view& rc = role_catalog(cat, g.get());
+    principal p = principal_of(rc, current_user(), m_role.empty() && m_auth.empty() && m_superuser, &m_engine.accounts(),
+                               own_groups());
+    add_database_owner(p, rc, m_database);
+    return p;
 }
 
 db_error db_session::set_role(bool authorization, std::string value)

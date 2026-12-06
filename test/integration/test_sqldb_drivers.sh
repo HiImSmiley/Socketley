@@ -40,6 +40,8 @@ chmod 600 "$T/users"
 daemon_start "$BIN"
 "$BIN" create sql db -p "$P" --users "$T/users" --dir "$T/db" -s >/dev/null 2>&1 || { echo "  FAIL: the runtime did not start"; exit 1; }
 sql_ready "$P" || { echo "  FAIL: the runtime does not answer"; exit 1; }
+# public gives app USAGE alone, as since Postgres 15: its tables are a GRANT's, given as the runtime itself.
+"$BIN" db query "GRANT CREATE ON SCHEMA public TO app" >/dev/null 2>&1
 
 timeout 120 "$PY" - "$P" > "$T/asyncpg.out" 2>&1 <<'PY'
 import asyncio, sys, datetime, decimal, uuid, asyncpg

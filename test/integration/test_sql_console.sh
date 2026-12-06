@@ -46,6 +46,8 @@ daemon_start "$BIN"
 "$BIN" create sql pc -p "$P" --shards 2 --users "$T/users" -s >/dev/null 2>&1
 ok "$?" 0 "a two-shard runtime starts"
 sql_ready "$P" || { echo "  FAIL: the runtime never answered"; exit 1; }
+# public gives app USAGE alone, as since Postgres 15: its tables are a GRANT's, given as the runtime itself.
+"$BIN" pc query "GRANT CREATE ON SCHEMA public TO app" >/dev/null 2>&1
 
 q() { PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq "host=127.0.0.1 port=$P user=app dbname=postgres sslmode=disable" -c "$1" 2>&1; }
 adm() { PGPASSWORD=app-pw timeout 10 "$(pg_tool psql)" -X -A -F '|' -P footer=off "host=127.0.0.1 port=$P user=app dbname=socketley sslmode=disable" -c "$1" 2>&1; }

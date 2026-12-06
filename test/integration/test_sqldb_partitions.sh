@@ -213,9 +213,6 @@ SQL
 run() { PGPASSWORD=postgres timeout 120 "$(psql_bin)" -X -e -v ON_ERROR_STOP=0 -v VERBOSITY=default \
             "host=127.0.0.1 port=$1 user=postgres dbname=postgres sslmode=disable" -f "$T/script.sql" 2>&1 |
             grep -vE '^LINE [0-9]+:|^ +\^$' | sed -E 's/^psql:[^:]+:[0-9]+: //'; }
-# Postgres 15 took CREATE on public from PUBLIC; socketley keeps the older grant, so both start alike (pg_dump writes it).
-PGPASSWORD=postgres "$(psql_bin)" -X -q "host=127.0.0.1 port=$PG_PORT user=postgres dbname=postgres sslmode=disable" \
-    -c "GRANT CREATE ON SCHEMA public TO PUBLIC" >/dev/null 2>&1 || { echo "  FAIL: Postgres setup"; exit 1; }
 run "$PG_PORT" > "$T/pg.out"
 run "$P" > "$T/skl.out"
 n=$(grep -cE '^(CREATE|INSERT|SELECT|UPDATE|DELETE|COPY|ALTER|TRUNCATE|DROP|\\d)' "$T/script.sql")

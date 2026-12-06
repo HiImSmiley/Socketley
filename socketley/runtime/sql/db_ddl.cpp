@@ -6909,8 +6909,9 @@ bool ddl::owner_to(const relation_desc& t, const ast::role_spec& spec, relation_
         if (!member_of(rcat(), p.user, to, false))
             return fail("42501", "must be able to SET ROLE \"" + to + "\"");
         const schema_desc* sc = m_cur->schema(t.schema);
-        if (sc && !(rights_of(*m_cur, sc->id, acl::object::schema, sc->owner, principal_of(rcat(), to, false, m_cx.accounts.get())) &
-                    acl::create))
+        principal np = principal_of(rcat(), to, false, m_cx.accounts.get());
+        add_database_owner(np, rcat(), m_cx.database_name);
+        if (sc && !(rights_of(*m_cur, sc->id, acl::object::schema, sc->owner, np) & acl::create))
             return fail("42501", "permission denied for schema " + sc->name);
     }
     move_acl(t.id, t.owner, to);

@@ -24,8 +24,6 @@ trap 'pg_stop; daemon_stop' EXIT
 
 echo "=== Integration: roles and privileges against Postgres ==="
 pg_start "$PGP" || { echo "  FAIL: Postgres did not start"; exit 1; }
-# Postgres 15 took CREATE on public from PUBLIC; socketley keeps the older grant, so both start alike.
-pg_sql "GRANT CREATE ON SCHEMA public TO PUBLIC" >/dev/null || { echo "  FAIL: Postgres setup"; exit 1; }
 
 # The runtime's admin carries Postgres' superuser name, so owners and grantors read the same on both sides.
 sql_users "$T/users" postgres postgres || { echo "  FAIL: no users line written"; exit 1; }
@@ -73,6 +71,18 @@ got=$(PGPASSWORD=nope "$PSQL" -X -q -c 'SELECT 1' "host=127.0.0.1 port=$P user=a
 TOTAL=$((TOTAL+1))
 if [ "$got" = "$want" ]; then PASS=$((PASS+1)); echo "  PASS: a wrong password of a catalog role"; else FAIL=$((FAIL+1)); echo "  FAIL: wrong password"; diff <(echo "$want") <(echo "$got") | sed 's/^/    /'; fi
 
+# public gives PUBLIC USAGE alone, as since Postgres 15: a table there is a GRANT's.
+step alice "CREATE TABLE early (id int)"
+step postgres '\dn+ public'
+# A database's owner owns its public through pg_database_owner, as examples/sql/tenants.sh needs.
+step postgres "CREATE DATABASE carols OWNER carol"
+DB=carols step carol "CREATE TABLE mine (id int)" "SELECT has_schema_privilege('public', 'CREATE')"
+DB=carols step bob "CREATE TABLE theirs (id int)" "SELECT has_schema_privilege('public', 'CREATE'), has_schema_privilege('public', 'USAGE')"
+# A table handed to the database's owner: it may make tables in public, so it may be given one there.
+DB=carols step postgres "GRANT CREATE ON SCHEMA public TO bob" "GRANT carol TO bob"
+DB=carols step bob "CREATE TABLE theirs (id int)" "ALTER TABLE theirs OWNER TO carol" "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'theirs'"
+DB=carols step postgres "REVOKE carol FROM bob" "REVOKE CREATE ON SCHEMA public FROM bob"
+step postgres "GRANT CREATE ON SCHEMA public TO PUBLIC"
 step alice "CREATE TABLE t (id serial PRIMARY KEY, v text)" "INSERT INTO t (v) VALUES ('x')"
 step bob "SELECT * FROM t"
 step bob "SELECT EXISTS (SELECT 1 FROM t)"

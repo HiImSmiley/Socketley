@@ -55,6 +55,9 @@ mk pr "$P" "$T/rules"; ok "$?" 0 "a runtime with --rules starts"
 mk ps "$PS" "$T/strict"; ok "$?" 0 "a runtime with profile strict starts"
 mk pn "$PN" ""; ok "$?" 0 "a runtime without rules starts"
 sql_ready "$P" && sql_ready "$PS" && sql_ready "$PN" || { echo "  FAIL: a runtime never answered"; exit 1; }
+# public gives app USAGE alone, as since Postgres 15: its tables are a GRANT's, given as the runtime itself (at pr once
+# kind ddl is gone, since its rules judge the runtime's own statements too).
+for r in ps pn; do "$BIN" $r query "GRANT CREATE ON SCHEMA public TO app" >/dev/null 2>&1; done
 
 # the error's SQLSTATE and message, one line
 e() { PGPASSWORD=app-pw timeout 20 "$(pg_tool psql)" -XAtq -v VERBOSITY=verbose \
@@ -86,7 +89,10 @@ PY
 
 # read again on change; a broken file keeps the old rules
 sed -i '/kind      ddl/d' "$T/rules"
-for _ in $(seq 1 50); do [ "$(sqlstate "$(e "$P" "CREATE TABLE made (a int)")")" != 42501 ] && break; sleep 0.2; done
+for _ in $(seq 1 50); do
+    "$BIN" pr query "GRANT CREATE ON SCHEMA public TO app" >/dev/null 2>&1
+    [ "$(sqlstate "$(e "$P" "CREATE TABLE made (a int)")")" != 42501 ] && break; sleep 0.2
+done
 ok "$(e "$P" "SELECT count(*) FROM made")" "0" "the changed file is read again: CREATE TABLE now reaches the engine"
 printf 'regex  (unclosed  refuse\nnonsense line here\n' >> "$T/rules"
 sleep 2

@@ -117,6 +117,13 @@ principal principal_of(const catalog_view& cat, const std::string& user, bool su
     return p;
 }
 
+void add_database_owner(principal& p, const catalog_view& global, std::string_view database)
+{
+    const database_desc* d = global.database(database);
+    if (d && !p.has("pg_database_owner") && (p.has(d->owner) || member_of(global, p.user, d->owner, true)))
+        p.roles.push_back("pg_database_owner");
+}
+
 bool member_of(const catalog_view& cat, std::string_view member, std::string_view role, bool inherit,
                const std::vector<std::string>* groups)
 {
@@ -150,10 +157,9 @@ std::vector<privilege_desc> default_acl(oid object, acl::object k, std::string_v
     uint32_t pub = 0;
     if (k == acl::object::database)
         pub = acl::temporary | acl::connect;
-    // public takes CREATE from everyone as Postgres' did before 15, so a non-admin account can make its tables.
-    else if (k == acl::object::schema && object == public_namespace)
-        pub = acl::usage | acl::create;
-    else if (k == acl::object::schema && (object == pg_catalog_namespace || object == information_schema_namespace))
+    // public gives PUBLIC USAGE alone, as since Postgres 15: CREATE there is a GRANT's.
+    else if (k == acl::object::schema &&
+             (object == public_namespace || object == pg_catalog_namespace || object == information_schema_namespace))
         pub = acl::usage;
     if (pub)
     {
@@ -188,6 +194,18 @@ std::vector<privilege_desc> acl_of(const catalog_view& cat, oid object, acl::obj
     return out;
 }
 
+namespace
+{
+
+// Whether `p` holds what is granted to `grantee`: public's owner, the bootstrap role, stands for pg_database_owner.
+bool holds(const principal& p, std::string_view grantee, oid object, acl::object k)
+{
+    return p.has(grantee) || (k == acl::object::schema && object == public_namespace && grantee == bootstrap_role &&
+                              p.has("pg_database_owner"));
+}
+
+}   // namespace
+
 uint32_t rights_of(const catalog_view& cat, oid object, acl::object k, std::string_view owner, const principal& p)
 {
     if (p.superuser)
@@ -195,7 +213,7 @@ uint32_t rights_of(const catalog_view& cat, oid object, acl::object k, std::stri
     const std::vector<const privilege_desc*> rows = cat.privileges(object);
     if (rows.empty())
     {
-        if (p.has(owner))
+        if (holds(p, owner, object, k))
             return acl::all(k);
         uint32_t pub = 0;
         for (const privilege_desc& d : default_acl(object, k, owner))
@@ -205,7 +223,7 @@ uint32_t rights_of(const catalog_view& cat, oid object, acl::object k, std::stri
     }
     uint32_t have = 0;
     for (const privilege_desc* d : rows)
-        if (d->grantee.empty() || p.has(d->grantee))
+        if (d->grantee.empty() || holds(p, d->grantee, object, k))
             have |= d->rights;
     return have;
 }
@@ -214,11 +232,11 @@ uint32_t grant_options_of(const catalog_view& cat, oid object, acl::object k, st
                           const principal& p)
 {
     // The owner and a superuser grant as the owner, holding every grant option.
-    if (p.superuser || p.has(owner))
+    if (p.superuser || holds(p, owner, object, k))
         return acl::all(k);
     uint32_t have = 0;
     for (const privilege_desc* d : cat.privileges(object))
-        if (d->grantee.empty() || p.has(d->grantee))
+        if (d->grantee.empty() || holds(p, d->grantee, object, k))
             have |= d->grant_options;
     return have;
 }

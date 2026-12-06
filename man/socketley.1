@@ -28347,6 +28347,12 @@ scrypt hash, which a cleartext password is checked against, and its
 SCRAM\-SHA\-256 credential, which psql and the drivers sign in with; the line
 .B socketley mqtt passwd
 writes.
+.B \-\-admin
+makes the account a superuser; one without it makes tables in the schema
+.B public
+of a database it owns, and elsewhere after
+.BR "GRANT CREATE ON SCHEMA public" ,
+as since Postgres 15.
 .TP
 .BI "socketley " name " query " "'statement'" " \fR[\fB\-\-db\fR \fIdatabase\fR] [\fB\-\-user\fR \fIuser\fR] [\fB\-\-json\fR]"
 One statement as socketley.sql runs it, printed as a table or as its JSON.

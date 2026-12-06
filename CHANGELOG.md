@@ -131,7 +131,9 @@ file holding one keeps the lines read before it, as any refused file does.
   and the pg_catalog and information_schema that psql's `\d` and the ORMs read. `--shards` answers reads on every
   core. Accounts come from `socketley sql passwd` (SCRAM-SHA-256, -PLUS over TLS; the file is read again when it
   changes) or an idp's tokens (`--idp`); `--rules` and a script's `on_query`, `on_connect` and `on_auth` decide what
-  runs. `--query-timeout` and `--slow` bound a statement, `--max-bytes` the data, and `--max-tx-bytes` the memory the
+  runs. The schema `public` is the database owner's and gives everyone else `USAGE` alone, as since Postgres 15: an
+  account that is neither admin nor the database's owner makes its tables there after `GRANT CREATE ON SCHEMA public`.
+  `--query-timeout` and `--slow` bound a statement, `--max-bytes` the data, and `--max-tx-bytes` the memory the
   open transactions' changes may hold together, half the machine's unless given (`54000`). Its verbs are `query`,
   `psql`, `sessions`, `kill-session`, `top`, `slow`, `databases`, `locks` and `checkpoint`, its console the database
   `socketley` on the same port, and any runtime's script reaches it through `socketley.sql.query`, `exec`, `batch`
