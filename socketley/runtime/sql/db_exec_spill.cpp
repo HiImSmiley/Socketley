@@ -92,6 +92,17 @@ task<bool> spill_file::open()
 
 task<bool> spill_file::append(std::string bytes, uint64_t& at)
 {
+    co_return co_await write(std::make_shared<std::string>(std::move(bytes)), at);
+}
+
+task<bool> spill_file::append(std::string_view bytes, uint64_t& at)
+{
+    co_return co_await write(std::make_shared<std::string>(bytes), at);
+}
+
+// The buffer is shared with the ring's callback: a statement ended while the write runs leaves it to the kernel.
+task<bool> spill_file::write(std::shared_ptr<std::string> buf, uint64_t& at)
+{
     if (m_fd < 0 && !co_await open())
         co_return false;
     at = m_size;
@@ -99,7 +110,6 @@ task<bool> spill_file::append(std::string bytes, uint64_t& at)
     if (m_e.opt.io)
     {
         io_reply rp;
-        auto buf = std::make_shared<std::string>(bytes);
         if (!m_e.opt.io->pwrite(m_fd, buf->data(), static_cast<uint32_t>(buf->size()), at, rp.cb(buf)))
             r = -EAGAIN;
         else
@@ -112,9 +122,9 @@ task<bool> spill_file::append(std::string bytes, uint64_t& at)
     else
     {
         size_t done = 0;
-        while (done < bytes.size())
+        while (done < buf->size())
         {
-            const ssize_t w = ::pwrite(m_fd, bytes.data() + done, bytes.size() - done, static_cast<off_t>(at + done));
+            const ssize_t w = ::pwrite(m_fd, buf->data() + done, buf->size() - done, static_cast<off_t>(at + done));
             if (w < 0)
             {
                 if (errno == EINTR)
@@ -132,19 +142,20 @@ task<bool> spill_file::append(std::string bytes, uint64_t& at)
         m_e.fail(io_error("write", r));
         co_return false;
     }
-    m_size += bytes.size();
-    g_spilled += bytes.size();
+    m_size += buf->size();
+    g_spilled += buf->size();
     co_return true;
 }
 
 task<bool> spill_file::read(uint64_t off, uint32_t len, std::string& out)
 {
-    out.resize(len);
     int64_t r = 0;
     if (m_e.opt.io)
     {
+        // The read lands in out's own room, shared with the ring's callback until the read is done.
         io_reply rp;
-        auto buf = std::make_shared<std::string>(len, '\0');
+        auto buf = std::make_shared<std::string>(std::move(out));
+        buf->resize(len);
         if (!m_e.opt.io->pread(m_fd, buf->data(), len, off, rp.cb(buf)))
             r = -EAGAIN;
         else
@@ -152,12 +163,12 @@ task<bool> spill_file::read(uint64_t off, uint32_t len, std::string& out)
             if (!*rp.v)
                 co_await wait_awaiter{m_e, rp.arm()};
             r = **rp.v;
-            if (r > 0)
-                std::memcpy(out.data(), buf->data(), static_cast<size_t>(r));
         }
+        out = std::move(*buf);
     }
     else
     {
+        out.resize(len);
         for (;;)
         {
             const ssize_t g = ::pread(m_fd, out.data(), len, static_cast<off_t>(off));
