@@ -146,6 +146,10 @@ private:
     // Each group this node leads handed to the preferred node once it holds the whole log.
     void follow_preferred();
     int64_t m_last_tick_ms{0};
+    // When each node's last frame came, by its place in the nodes file: a lead given up names how long the others were
+    // silent.
+    std::vector<int64_t> m_heard_ms;
+    std::string silence(int64_t now_ms) const;
     uint64_t m_next_request{1};
     uint64_t m_next_cookie{1};
     // A copy on its way here: its file being written, by group.

@@ -276,7 +276,9 @@ sql_group* sql_nodes::open_group(uint64_t key, const std::string& name, const st
         raw->m_led = leader;
         raw->m_lost_ms = leader ? 0 : socketley::wall::now_ms();
         LOG_INFO(("sql " + std::string(m_run.owner().get_name()) + ": database " + raw->m_name + " term " +
-                  std::to_string(s.term) + ": " + (leader ? "this node leads it" : "this node follows")).c_str());
+                  std::to_string(s.term) + ": " +
+                  (leader ? std::string("this node leads it")
+                          : "this node follows (last heard from " + silence(raw->m_lost_ms) + ")")).c_str());
         if (on_leadership)
             on_leadership(key, leader);
     };
@@ -389,8 +391,25 @@ void sql_nodes::send_raft(uint64_t key, const raft::message& m)
     m_links.send(static_cast<uint32_t>(m.to - 1), 'R', body);
 }
 
+std::string sql_nodes::silence(int64_t now_ms) const
+{
+    std::string out;
+    for (size_t i = 0; i < m_nodes.nodes.size(); ++i)
+        if (m_nodes.nodes[i].name != m_nodes.self)
+        {
+            const int64_t at = i < m_heard_ms.size() ? m_heard_ms[i] : 0;
+            out += (out.empty() ? "" : ", ") + m_nodes.nodes[i].name + " " +
+                   (at ? std::to_string(now_ms - at) + " ms ago" : std::string("never"));
+        }
+    return out;
+}
+
 bool sql_nodes::on_frame(uint32_t from, char tag, std::string_view body)
 {
+    if (m_heard_ms.size() < m_nodes.nodes.size())
+        m_heard_ms.resize(m_nodes.nodes.size(), 0);
+    if (from < m_heard_ms.size())
+        m_heard_ms[from] = socketley::wall::now_ms();
     socketley::bytes::reader r(body);
     uint64_t key = 0;
     if (!r.u64(key))
@@ -445,6 +464,11 @@ void sql_nodes::tick()
     // One tick however long the loop was away (stream_cluster::tick says why).
     if (now_ms - m_last_tick_ms >= tick_ms)
     {
+        // Away for half an election timeout: the followers may already be campaigning, and the log says why.
+        if (m_last_tick_ms && now_ms - m_last_tick_ms >= 5 * tick_ms)
+            LOG_WARN(("sql " + std::string(m_run.owner().get_name()) + ": raft's tick came " +
+                      std::to_string(now_ms - m_last_tick_ms) + " ms after the last, not " + std::to_string(tick_ms))
+                         .c_str());
         m_last_tick_ms = now_ms - m_last_tick_ms >= 2 * tick_ms ? now_ms : m_last_tick_ms + tick_ms;
         for (auto& [k, g] : m_groups)
             g->m_group.tick();
