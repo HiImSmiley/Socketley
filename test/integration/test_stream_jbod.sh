@@ -61,28 +61,34 @@ PY
 # ─── a move between directories while the partition is written ────────────
 X=$(basename "$(ls -d "$D1"/t-* | head -1)"); XP=${X#t-}
 python3 -c 'import sys
-for i in range(1, 2001): print("r%05d-%s" % (i, "x" * 400))' > "$T/want"
-head -1500 "$T/want" | "$BIN" s produce t --partition "$XP" >/dev/null 2>&1
+for i in range(1, 1501): print("r%06d-%s" % (i, "x" * 400))' > "$T/want"
+"$BIN" s produce t --partition "$XP" < "$T/want" >/dev/null 2>&1
 echo "{\"version\":1,\"partitions\":[{\"topic\":\"t\",\"partition\":$XP,\"replicas\":[0],\"log_dirs\":[\"$D2\"]}]}" > "$T/mv.json"
-# The last 500 written one every 10 ms from before the move is asked until after it is done, so the move meets them.
-( tail -500 "$T/want" | while IFS= read -r l; do printf '%s\n' "$l"; sleep 0.01; done |
-  "$BIN" s produce t --partition "$XP" > "$T/prod.out" 2>&1; echo $? > "$T/prod.rc" ) &
+# Records written back to back from before the move is asked until after it is done, so one comes while it is let go.
+rm -f "$T/stop"
+( python3 -u -c 'import os, sys, time
+end = time.time() + 60
+i = 1501
+while not os.path.exists(sys.argv[1]) and time.time() < end:
+    sys.stdout.write("r%06d-%s\n" % (i, "x" * 40)); i += 1' "$T/stop" |
+  tee "$T/sent" | "$BIN" s produce t --partition "$XP" > "$T/prod.out" 2>&1; echo $? > "$T/prod.rc" ) &
 prod=$!
 out=$(KT kafka-reassign-partitions.sh --execute --reassignment-json-file "$T/mv.json")
 grep -qi 'successfully started' <<<"$out" && ok || bad "kafka-reassign-partitions.sh starts the move to the other directory" "$(tail -3 <<<"$out")"
-wait "$prod"
-[ "$(cat "$T/prod.rc")" = 0 ] && ok || bad "a produce while its partition moves is held until it is placed, not refused" "$(head -c 300 "$T/prod.out")"
 for _ in $(seq 1 300); do [ -d "$D2/$X" ] && [ ! -d "$D1/$X" ] && break; sleep 0.1; done
+sleep 0.5; touch "$T/stop"; wait "$prod"
+[ "$(cat "$T/prod.rc")" = 0 ] && ok || bad "a produce while its partition moves is held until it is placed, not refused" "$(wc -l < "$T/sent") sent; $(head -c 300 "$T/prod.out")"
+cat "$T/sent" >> "$T/want"
 [ -d "$D2/$X" ] && [ ! -d "$D1/$X" ] && ok || bad "$X lies in the other directory after the move, and no longer in the first" "$(ls "$D1" | tr '\n' ' ') | $(ls "$D2" | tr '\n' ' ')"
 for _ in $(seq 1 20); do
     out=$(KT kafka-reassign-partitions.sh --verify --reassignment-json-file "$T/mv.json")
     grep -qi 'completed successfully' <<<"$out" && break; sleep 1
 done
 grep -qi 'completed successfully' <<<"$out" && ok || bad "--verify says the move is done" "$(tail -3 <<<"$out")"
-"$BIN" s consume t --partition "$XP" --from earliest --count 5000 > "$T/got" 2>&1
+"$BIN" s consume t --partition "$XP" --from earliest --count 1000000 > "$T/got" 2>&1
 cmp -s "$T/want" "$T/got" && ok || bad "every record written before and during the move is there once, in order" "$(wc -l < "$T/got") lines; $(diff "$T/want" "$T/got" | head -3 | cut -c1-80)"
 "$BIN" stop s >/dev/null 2>&1; "$BIN" start s >/dev/null 2>&1; up
-"$BIN" s consume t --partition "$XP" --from earliest --count 5000 > "$T/got" 2>&1
+"$BIN" s consume t --partition "$XP" --from earliest --count 1000000 > "$T/got" 2>&1
 cmp -s "$T/want" "$T/got" && [ -d "$D2/$X" ] && ok || bad "and after a restart, from the directory it moved to" "$(wc -l < "$T/got") lines"
 
 # ─── --scrub ───────────────────────────────────────────────────────────────

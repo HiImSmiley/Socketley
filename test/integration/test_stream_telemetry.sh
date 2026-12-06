@@ -37,7 +37,8 @@ printf 'ops-pencil-long\n' | "$BIN" stream passwd "$T/users" ops >/dev/null 2>&1
 printf 'allow User:ops all topic:*\nallow User:ops all group:*\nallow User:ops all cluster\n' > "$T/acl"
 printf 'security.protocol=SASL_PLAINTEXT\nsasl.mechanism=SCRAM-SHA-512\nsasl.jaas.config=org.apache.kafka.common.security.scram.ScramLoginModule required username="ops" password="ops-pencil-long";\n' > "$T/ops.props"
 "$BIN" create metrics m -p "$PM" --receive -s >/dev/null 2>&1 && ok || bad "a metrics runtime that receives is made" "$(tail -3 "$SOCKETLEY_DLOG")"
-"$BIN" create stream s -p "$P" --users "$T/users" --acl "$T/acl" --client-metrics m --dir "$T/d" -s >/dev/null 2>&1 \
+# --fsync never: a Java client pushes only while one of its five request slots is free, and produces waiting on a loaded disk's fsyncs hold all five.
+"$BIN" create stream s -p "$P" --users "$T/users" --acl "$T/acl" --client-metrics m --fsync never --dir "$T/d" -s >/dev/null 2>&1 \
     && ok || bad "a stream with --client-metrics is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for q in "$P" "$PM"; do for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$q " && break; sleep 0.1; done; done
 KT() { local tool=$1; shift; timeout 90 "$K/$tool" --bootstrap-server "127.0.0.1:$P" "$@" 2>&1; }

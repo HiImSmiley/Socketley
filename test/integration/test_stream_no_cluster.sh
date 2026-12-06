@@ -41,7 +41,7 @@ trap 'daemon_stop' EXIT
 daemon_start "$BIN"
 
 printf 'ops opsadminkey0123456789 admin\n' > "$T/keys"; chmod 600 "$T/keys"
-"$BIN" create stream nc -p "$P" --shards 4 --no-cluster --anonymous --keys "$T/keys" --dir "$T/data" -s >/dev/null 2>&1 \
+"$BIN" create stream nc -p "$P" --shards 4 --no-cluster --anonymous --keys "$T/keys" --fsync never --dir "$T/data" -s >/dev/null 2>&1 \
     && ok || bad "a stream of four shards under --no-cluster is made" "$(tail -3 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q ":$P " && break; sleep 0.1; done
 ss -ltn 2>/dev/null | grep -q ":$P " && ok || bad "port $P is bound" "$(ss -ltn | grep ":$P")"
@@ -88,8 +88,8 @@ for _ in range(50):
     if topics.get("lat", (3, []))[0] == 0 and len(topics["lat"][1]) == 8:
         break
     time.sleep(0.1)
-# The partitions taken in turn, so a disk the machine's other work slows weighs on each alike; a sync slowed so far
-# that 5 ms is noise is given a quarter of the fastest partition's median.
+# The partitions taken in turn, so the machine's other work weighs on each alike; --fsync never keeps the disk's syncs,
+# 30 to 45 ms beside a dozen other files, out of a cost of the hop between shards.
 ts = {p: [] for p in range(8)}
 for i in range(20):
     for p in range(8):
