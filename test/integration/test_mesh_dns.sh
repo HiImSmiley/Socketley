@@ -88,7 +88,8 @@ K=$("$BIN" home key create --reusable 2>&1)
 "$BIN" create mesh b --mode node --to "http://127.0.0.1:$PC" --join "$K" --hostname b -p 41672 -s >/dev/null 2>&1
 "$BIN" create mesh c --mode node --to "http://127.0.0.1:$PC" --join "$K" --hostname c -p 41673 --no-dns -s >/dev/null 2>&1
 addr_of() { "$BIN" "$1" peers 2>/dev/null | head -1 | awk '{print $6}'; }
-for _ in $(seq 1 100); do
+# A minute, not ten seconds: under load a node's first link can wait out a reconnect backoff (1 s, then up to 30 s).
+for _ in $(seq 1 600); do
     [ -n "$(addr_of a)" ] && [ "$(addr_of a)" != "-" ] && [ -n "$(addr_of b)" ] && [ "$(addr_of b)" != "-" ] &&
         "$BIN" stats a 2>/dev/null | grep -q "^dns:1" && break
     sleep 0.1
@@ -125,9 +126,15 @@ check "and a says so" '"$BIN" stats a | grep -q "^resolved:told: sl-a answers \*
 for _ in $(seq 1 100); do "$BIN" stats b 2>/dev/null | grep -q "^resolved:not told" && break; sleep 0.1; done
 check "b, whose resolvectl fails, says it was not told" '"$BIN" stats b | grep -q "^resolved:not told: resolvectl dns exited 1"' \
     "$("$BIN" stats b | grep -E 'resolved|^dns'); $(grep -E 'mesh b|names' "$SOCKETLEY_DLOG" | tail -3)"
+# c is checked once it has its address and has passed resolved by, as a and b were waited for above.
+for _ in $(seq 1 600); do
+    [ -n "$(addr_of c)" ] && [ "$(addr_of c)" != "-" ] && "$BIN" stats c 2>/dev/null | grep -q "^resolved:left as it is" && break
+    sleep 0.1
+done
 check "c with --no-dns leaves resolved as it is" '! grep -q sl-c "$T/resolvectl.log" && "$BIN" stats c | grep -q "^resolved:left as it is"' \
     "$(cat "$T/resolvectl.log"); $("$BIN" stats c | grep resolved)"
 AC=$(addr_of c)
+for _ in $(seq 1 50); do [ "$(dig +time=2 +tries=1 +short "@$AC" a.home.internal 2>&1)" = "$AA" ] && break; sleep 0.1; done
 check "and its stub answers all the same" '[ "$(dig +time=2 +tries=1 +short "@$AC" a.home.internal)" = "$AA" ]' "$AC"
 check "mesh status says where names are answered" '"$BIN" mesh status --node a | grep -q "^# dns \*.home.internal answered on $AA"' \
     "$("$BIN" mesh status --node a 2>&1 | head -4)"
