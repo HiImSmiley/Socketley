@@ -4036,7 +4036,17 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             a->aggs.push_back(std::move(c));
             above.computed.emplace_back(ag, col++);
         }
-        a->rows = q.group_by.empty() ? 1 : std::max(1.0, cur.rows / 10) * std::max<size_t>(1, a->grouping_sets.size());
+        // Groups as Postgres estimates them: the product of the key columns' distinct values up to the input's rows; a
+        // key that is no plain column counts a tenth of the rows.
+        double groups = 1;
+        for (const uint16_t g : q.group_by)
+        {
+            const bound::expr& x = *q.targets[g].e;
+            groups *= x.k == bound::kind::column ? distinct_of(q, static_cast<const bound::column&>(x))
+                                                 : std::max(1.0, cur.rows / 10);
+        }
+        groups = std::clamp(groups, 1.0, std::max(1.0, cur.rows));
+        a->rows = q.group_by.empty() ? 1 : groups * static_cast<double>(std::max<size_t>(1, a->grouping_sets.size()));
         a->width = width_of(a->out);
         a->children.push_back(std::move(cur.n));
         cur.rows = a->rows;
