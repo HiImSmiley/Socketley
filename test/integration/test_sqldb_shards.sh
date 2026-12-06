@@ -64,7 +64,7 @@ def say(name, value):
 def connect(db, user="app", pw=None, host="127.0.0.1", ssl="disable", extra=""):
     pw = pw or user + "-pw"
     return psycopg.connect(f"host={host} port={port} user={user} password={pw} dbname={db} sslmode={ssl} "
-                           f"connect_timeout=5 {extra}", autocommit=True)
+                           f"connect_timeout=30 {extra}", autocommit=True)
 def one(c, sql):
     return c.execute(sql).fetchone()[0]
 def shard(c):

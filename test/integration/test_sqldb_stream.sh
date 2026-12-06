@@ -108,8 +108,8 @@ done
 
 # ─── our topics: one per table with Connect's schemas, one of every table without ─
 for tb in t k2 nokey fu; do
-    "$BIN" ev topic create "sq.$tb" --config "source=sql://db/shop/public.$tb" --config source.schemas=true \
-        --config source.name=pgp >/dev/null 2>&1 && ok || bad "a topic of public.$tb is made" ""
+    out=$("$BIN" ev topic create "sq.$tb" --config "source=sql://db/shop/public.$tb" --config source.schemas=true \
+        --config source.name=pgp 2>&1) && ok || bad "a topic of public.$tb is made" "$out"
 done
 "$BIN" ev topic create sq.all --config "source=sql://db/shop" >/dev/null 2>&1 && ok || bad "a topic of every table is made" ""
 

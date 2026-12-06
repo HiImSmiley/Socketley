@@ -242,8 +242,12 @@ want=$(q "$L" "SELECT count(*) FROM acct")
 # A COPY of 200000 rows at the leader: every row in the log (a node takes no page loads), done in seconds, on every node;
 # its write set passes --max-tx-bytes / 8, where a write set elsewhere moves to pages, which a node does not either.
 w "CREATE TABLE big (id int, v text)" > /dev/null
-# At the node leading shop once it holds the table: the lead may move on to the catalog's leader after the CREATE.
-for _ in $(seq 1 100); do L=$(leader_of shop); [ -n "$L" ] && [ "$(q "$L" "SELECT count(*) FROM big")" = 0 ] && break; sleep 0.1; done
+# At shop's leader once its lead has come to rest with the catalog's (after the stop above) and it holds the table.
+for _ in $(seq 1 300); do
+    L=$(leader_of shop)
+    [ -n "$L" ] && [ "$L" = "$(leader_of socketley_global)" ] && [ "$(q "$L" "SELECT count(*) FROM big")" = 0 ] && break
+    sleep 0.1
+done
 t0=$SECONDS
 out=$(seq 1 200000 | sed 's/$/\tsome text of a row/' |
       PGPASSWORD=app-pw timeout 120 "$(psql_bin)" -XAtq -h 127.0.0.1 -p "$(port_of "$L")" -U app -d shop -c "COPY big FROM STDIN" 2>&1)

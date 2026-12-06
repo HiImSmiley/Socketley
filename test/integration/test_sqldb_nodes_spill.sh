@@ -76,7 +76,8 @@ for n in a b c; do
 done
 same "a table at shop's leader" "$(w "CREATE TABLE big (id int PRIMARY KEY, body text NOT NULL)")" ""
 same "rows before the transaction" "$(w "INSERT INTO big SELECT g, 'before' FROM generate_series(1, 1000) g")" ""
-L=$(leader_of shop)
+# Shop's lead moves to the catalog's leader after it is made: the transaction goes there once it has.
+for _ in $(seq 1 300); do L=$(leader_of shop); [ -n "$L" ] && [ "$L" = "$(leader_of socketley_global)" ] && break; sleep 0.1; done
 [ -n "$L" ] && ok "a node leads shop ($L)" || bad "a node leads shop" "$("$BIN" a nodes 2>&1)"
 
 # About 40 MB of rows in one transaction, 20 times the 2 MB at which they move to pages; then changes of moved keys
