@@ -3724,22 +3724,25 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
     {
         const auto& c = static_cast<const ast::collate_expr&>(e);
         const std::string n = c.collation.last();
-        const bool bytes = n == "C" || n == "default" || n == "POSIX" || n == "c" || n == "posix";
-        const predefined_collation* named = bytes || m_cx.mysql ? nullptr : predefined_collation_named(n);
-        if (!bytes && (!named || !collator_of(named->id)))
-            return fail("42704", "collation \"" + n + "\" for encoding \"UTF8\" does not exist", e.loc);
-        if (!expr(*c.arg, sc, p, out))
-            return false;
-        if (named)
+        if (!m_cx.mysql)
         {
+            oid id = 0;
+            if (!collation_named(m_cx, c.collation, id))
+                return fail("42704", "collation \"" + n + "\" for encoding \"UTF8\" does not exist", e.loc);
+            if (!expr(*c.arg, sc, p, out))
+                return false;
             if (is_unknown(*out) && !coerce(out, {types::text, -1}, cast_context::implicit, e.loc))
                 return false;
             if (!collatable(out->type.oid))
                 return fail("42804", "collations are not supported by type " + format_type(out->type.oid, -1), e.loc);
-            out->type.coll = named->id;
+            out->type.coll = id ? id : collations::default_;
             out->explicit_coll = true;
             return true;
         }
+        if (n != "C" && n != "default" && n != "POSIX" && n != "c" && n != "posix")
+            return fail("42704", "collation \"" + n + "\" for encoding \"UTF8\" does not exist", e.loc);
+        if (!expr(*c.arg, sc, p, out))
+            return false;
         const type_info* t = type_of(out->type.oid);
         if (!m_cx.mysql || (!is_unknown(*out) && (!t || t->cat != category::string)))
             return true;

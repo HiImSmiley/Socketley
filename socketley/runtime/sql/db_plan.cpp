@@ -313,6 +313,9 @@ struct key_pred
     uint16_t attno{0};
     std::string op;
     const bound::expr* value{nullptr};
+    // A COLLATE on either side and its collation, which relation_access holds to the key's.
+    bool explicit_coll{false};
+    uint32_t coll{0};
 };
 
 // `exprs` are the expressions index parts are over, already at `rte`: one on a side is the column `first + its place`.
@@ -349,9 +352,8 @@ bool as_key_pred(const bound::expr& e, uint16_t rte, key_pred& out, std::span<co
             continue;
         if (!key_compatible(other.type.oid, col.type.oid))
             continue;
-        // A COLLATE on either side compares in another order than the index's keys.
-        if (collatable(col.type.oid) && (col.explicit_coll || other.explicit_coll))
-            continue;
+        out.explicit_coll = collatable(col.type.oid) && (col.explicit_coll || other.explicit_coll);
+        out.coll = out.explicit_coll ? (other.explicit_coll ? other : col).type.coll : 0;
         out.attno = attno;
         out.value = &other;
         out.op = c.op;
@@ -380,21 +382,25 @@ bool expression_index(const index_desc& x)
 }
 
 // The collation an index part keys by: its COLLATE's, else `own`, its column's or expression's.
-uint32_t part_collation(const index_desc& x, size_t k, uint32_t own)
+uint32_t part_collation(const index_desc& x, size_t k, uint32_t own, const bind_context* cx)
 {
     if (k >= x.collation.size() || x.collation[k].empty())
         return own;
-    const predefined_collation* p = predefined_collation_named(x.collation[k]);
-    return p ? p->id : own;
+    if (const predefined_collation* p = predefined_collation_named(x.collation[k]))
+        return p->id;
+    ast::qname n;
+    n.parts.push_back(x.collation[k]);
+    oid id = 0;
+    return cx && collation_named(*cx, n, id) ? id : own;
 }
 
 // Whether a part of `x` keys by a COLLATE of its own: its keys are in an order no read takes yet.
-bool keyed_otherwise(const relation_desc& r, const index_desc& x)
+bool keyed_otherwise(const relation_desc& r, const index_desc& x, const bind_context* cx)
 {
     for (size_t k = 0; k < x.columns.size() && k < x.collation.size(); ++k)
         if (!x.collation[k].empty() &&
             (x.columns[k] <= 0 ||
-             !same_collation(part_collation(x, k, 0), r.columns[static_cast<size_t>(x.columns[k] - 1)].type.coll)))
+             !same_collation(part_collation(x, k, 0, cx), r.columns[static_cast<size_t>(x.columns[k] - 1)].type.coll)))
             return true;
     return false;
 }
@@ -565,7 +571,8 @@ bool as_prefix_pred(const bound::expr& e, uint16_t rte, prefix_pred& out)
     if (cc.levels_up != 0 || cc.rte != rte)
         return false;
     // A pattern's prefix bounds bytes; a column in another collation keeps its keys in that one's order.
-    if (!ci && (!bytewise_collation(col->type.coll) || col->explicit_coll || c.args[1]->explicit_coll))
+    if (!ci && (!bytewise_collation(col->type.coll) || col->explicit_coll ||
+                (c.args[1]->explicit_coll && !bytewise_collation(c.args[1]->type.coll))))
         return false;
     out.prefix.clear();
     if (c.op == "~~" ? !like_prefix(pat.text, out.prefix) : !regex_prefix(pat.text, out.prefix))
@@ -1802,7 +1809,7 @@ bool as_list_pred(const bound::expr& e, uint16_t rte, list_pred& out)
         for (const bound::expr* c : cs)
         {
             key_pred kp;
-            if (!as_key_pred(*c, rte, kp) || kp.op != "=")
+            if (!as_key_pred(*c, rte, kp) || kp.op != "=" || kp.explicit_coll)
                 return false;
             if (out.rows.empty() && std::find(out.attnos.begin(), out.attnos.end(), kp.attno) == out.attnos.end())
             {
@@ -1838,7 +1845,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     // The tree indexes a read may take, each expression part's bound once (shared by equal ones) and named by a
     // column number past the table's.
     const auto tree_index = [&](const index_desc& x) {
-        return !x.primary && x.valid && !x.where_sql && x.method != "gin" && !keyed_otherwise(r, x);
+        return !x.primary && x.valid && !x.where_sql && x.method != "gin" && !keyed_otherwise(r, x, m_o.bind);
     };
     const auto first_expr = static_cast<uint16_t>(r.columns.size() + 1);
     std::vector<bound::expr_ptr> key_exprs;
@@ -1885,6 +1892,10 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         if (as_key_pred(*preds[i], rte, p, key_exprs, first_expr))
         {
             if (!at_open(*p.value))
+                continue;
+            if (p.explicit_coll && !same_collation(p.coll, p.attno < first_expr
+                                                               ? r.columns[p.attno - 1u].type.coll
+                                                               : implicit_collation(*key_exprs[p.attno - first_expr])))
                 continue;
             p.pred = i;
             kp.push_back(p);
@@ -4533,7 +4544,7 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                     return false;
                 ex.type = ex.p.type;
                 if (collatable(ex.type.oid))
-                    ex.type.coll = part_collation(x, k, ex.type.coll);
+                    ex.type.coll = part_collation(x, k, ex.type.coll, m_o.bind);
                 ix.columns[k] = static_cast<uint16_t>(t.slot_types.size());
                 t.slot_types.push_back(ex.type);
                 t.slot_names.push_back(index_expression_text(sql));
@@ -4541,7 +4552,7 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
             }
             // A column keyed by another collation than its own is a slot of its own, the column in that one.
             else if (const type_ref& ct = r.columns[static_cast<size_t>(x.columns[k] - 1)].type;
-                     collatable(ct.oid) && !same_collation(part_collation(x, k, ct.coll), ct.coll))
+                     collatable(ct.oid) && !same_collation(part_collation(x, k, ct.coll, m_o.bind), ct.coll))
             {
                 const std::string& name = r.columns[static_cast<size_t>(x.columns[k] - 1)].name;
                 bound::expr_ptr b;
@@ -4549,7 +4560,7 @@ bool planner::index_targets(const relation_desc& r, target_table& t)
                 if (!bind_text(quote_identifier(name), r, std::nullopt, b) || !compile(*b, row, ex.p))
                     return false;
                 ex.type = ex.p.type;
-                ex.type.coll = part_collation(x, k, ct.coll);
+                ex.type.coll = part_collation(x, k, ct.coll, m_o.bind);
                 ix.columns[k] = static_cast<uint16_t>(t.slot_types.size());
                 t.slot_types.push_back(ex.type);
                 t.slot_names.push_back(name);
@@ -4817,7 +4828,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
         // The referenced key: the primary key when its columns are the referenced ones, else that unique index.
         const index_desc* by = nullptr;
         for (const index_desc& x : ref->indexes)
-            if ((x.primary || x.unique) && x.columns.size() == c.ref_columns.size() && !keyed_otherwise(*ref, x) &&
+            if ((x.primary || x.unique) && x.columns.size() == c.ref_columns.size() && !keyed_otherwise(*ref, x, m_o.bind) &&
                 std::is_permutation(x.columns.begin(), x.columns.end(), c.ref_columns.begin()) && (!by || x.primary))
                 by = &x;
         if (!by)
@@ -4862,7 +4873,7 @@ bool planner::make_target(const relation_desc& r, target_table& t)
                 order[k] = k;
             for (const index_desc& x : child->indexes)
             {
-                if (expression_index(x) || x.method == "gin" || keyed_otherwise(*child, x) || x.columns.size() < c.columns.size() ||
+                if (expression_index(x) || x.method == "gin" || keyed_otherwise(*child, x, m_o.bind) || x.columns.size() < c.columns.size() ||
                     !std::is_permutation(x.columns.begin(), x.columns.begin() + static_cast<ptrdiff_t>(c.columns.size()),
                                          c.columns.begin()))
                     continue;

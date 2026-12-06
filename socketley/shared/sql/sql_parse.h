@@ -456,7 +456,7 @@ enum class stmt_kind : uint8_t
     grant, grant_role, role, create_database, declare_cursor, fetch, close_cursor, create_type, alter_type,
     checkpoint, lock,
     create_domain, alter_domain, refresh_matview, create_function, create_trigger, alter_function, policy, call,
-    publication,
+    publication, create_collation,
 };
 
 struct statement
@@ -990,6 +990,16 @@ struct create_domain_statement final : statement
     type_name type;
     std::vector<constraint> constraints;
     create_domain_statement() : statement(stmt_kind::create_domain) {}
+};
+
+// CREATE COLLATION [IF NOT EXISTS] name (provider = icu, locale = '...', ...) or FROM another.
+struct create_collation_statement final : statement
+{
+    qname name;
+    bool if_not_exists{false};
+    std::optional<qname> from;
+    std::vector<option> options;
+    create_collation_statement() : statement(stmt_kind::create_collation) {}
 };
 
 // ALTER DOMAIN name SET/DROP DEFAULT, SET/DROP NOT NULL, ADD/DROP/RENAME/VALIDATE CONSTRAINT, RENAME TO, OWNER TO.

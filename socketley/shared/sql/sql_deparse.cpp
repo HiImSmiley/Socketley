@@ -1757,6 +1757,18 @@ public:
                 q += " WITH CHECK (" + to_sql(*s.check) + ")";
             return q;
         }
+        case stmt_kind::create_collation:
+        {
+            const auto& s = static_cast<const create_collation_statement&>(st);
+            std::string q = std::string("CREATE COLLATION ") + (s.if_not_exists ? "IF NOT EXISTS " : "") + name(s.name);
+            if (s.from)
+                return q + " FROM " + name(*s.from);
+            q += " (";
+            for (size_t i = 0; i < s.options.size(); ++i)
+                q += (i ? ", " : "") + label(s.options[i].name) +
+                     (s.options[i].k == option::kind::none ? "" : " = " + option_value(s.options[i]));
+            return q + ")";
+        }
         case stmt_kind::create_domain:
         {
             const auto& s = static_cast<const create_domain_statement&>(st);

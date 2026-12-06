@@ -1,4 +1,5 @@
 #include "db_pgcatalog.h"
+#include "db_collation.h"
 #include "db_gin.h"
 
 #include <algorithm>
@@ -1949,10 +1950,25 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     }
     else if (name == "pg_collation")
     {
-        out.push_back({n(100), t("default"), n(pg_catalog_namespace), n(10), t("d"), b(true), n(-1), null, null});
-        out.push_back({n(950), t("C"), n(pg_catalog_namespace), n(10), t("c"), b(true), n(-1), t("C"), t("C")});
-        out.push_back({n(951), t("POSIX"), n(pg_catalog_namespace), n(10), t("c"), b(true), n(-1), t("POSIX"),
-                       t("POSIX")});
+        // initdb's rows, then CREATE COLLATION's.
+        const auto opt = [&](std::string_view v) { return v.empty() ? null : t(std::string(v)); };
+        for (const predefined_collation& p : predefined_collations())
+        {
+            const bool libc = p.provider == 'c';
+            const bool utf8 = p.id == collations::pg_c_utf8 || p.id == collations::ucs_basic ||
+                              p.id == collations::pg_unicode_fast;
+            out.push_back({n(p.id), t(p.name), n(pg_catalog_namespace), n(10), t(std::string(1, p.provider)), b(true),
+                           n(utf8 ? 6 : -1), libc ? t(p.name) : null, libc ? t(p.name) : null,
+                           libc ? null : opt(p.locale), null, opt(p.version)});
+        }
+        for (const collation_desc& c : cat.collations())
+        {
+            const bool libc = c.provider == 'c';
+            out.push_back({n(c.id), t(c.name), n(c.schema), n(role_oid(role_catalog(cat, cx.global.get()), c.owner)),
+                           t(std::string(1, c.provider)), b(c.deterministic), n(-1),
+                           libc ? t(c.locale) : null, libc ? t(c.locale) : null, libc ? null : t(c.locale),
+                           opt(c.rules), opt(c.version)});
+        }
     }
     else if (name == "pg_sequence")
     {

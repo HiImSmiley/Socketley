@@ -59,8 +59,8 @@ const collator* collator_of(collation_oid id);
 bool make_icu_collator(std::string_view locale, std::string_view rules, bool deterministic, collator& out,
                        std::string& why);
 
-// Registers a collation CREATE COLLATION made or a catalog holds, under its oid; a second registration of the oid keeps
-// the first, since an oid never names another collation while its catalog row lives.
+// Registers a collation CREATE COLLATION made or a catalog holds, under its oid; one of another definition replaces it,
+// as a DROP and a CREATE may give the oid again (the old collator stays alive for whoever holds it).
 const collator* register_collator(collator c);
 
 // Whether this build has ICU's collations.
@@ -72,6 +72,7 @@ struct predefined_collation
     const char* name;
     char provider;
     const char* locale;   // colllocale; empty for a libc or the default
+    const char* version;  // collversion as PostgreSQL 18 with ICU 78 has it; empty for none
 };
 
 // pg_collation's rows at initdb, in oid order.

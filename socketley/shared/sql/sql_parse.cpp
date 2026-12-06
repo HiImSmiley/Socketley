@@ -5000,9 +5000,17 @@ private:
             s->constraints = std::move(c.constraints);
             return s;
         }
-        // ICU collations are P3 (the plan's 6.3): refused as a feature, not as a syntax error.
-        if (kw("collation"))
-            fail(here(), "CREATE COLLATION is not supported yet", "0A000");
+        if (accept("collation"))
+        {
+            auto s = mk<create_collation_statement>(at0);
+            s->if_not_exists = if_not_exists();
+            s->name = qualified_name();
+            if (accept("from"))
+                s->from = qualified_name();
+            else
+                s->options = reloptions();
+            return s;
+        }
         if (accept("publication"))
         {
             auto s = mk<publication_statement>(at0);

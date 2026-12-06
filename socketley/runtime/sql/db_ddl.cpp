@@ -178,6 +178,8 @@ private:
     bool alter_domain(const ast::alter_domain_statement& s);
     bool drop_domain(const ast::qname& n, bool if_exists, bool cascade);
     const domain_desc* domain_named(const ast::qname& n) const;
+    bool create_collation(const ast::create_collation_statement& s);
+    bool drop_collation(const ast::qname& n, bool if_exists, bool cascade);
     // A CHECK of a domain bound over VALUE; false with the binder's error.
     bool domain_check(const domain_desc& d, const ast::expr& e);
     // The live columns declared with domain `id`, each with its table.
@@ -3674,6 +3676,12 @@ bool ddl::drop(const ast::drop_statement& s)
                 return false;
             continue;
         }
+        if (what == "collation")
+        {
+            if (!drop_collation(n, s.if_exists, s.cascade))
+                return false;
+            continue;
+        }
         if (what != "table" && what != "view" && what != "sequence" && what != "materialized view")
             return fail("0A000", "DROP " + upper + " is not supported yet", s.loc);
         const relation_desc* r = lookup(n, true, what.c_str());
@@ -4571,18 +4579,232 @@ bool ddl::column_collation(const ast::qname& n, type_ref t, oid& out)
     const type_info* ti = type_of(t.oid);
     const type_oid base = ti && ti->cat == category::array ? ti->element : t.oid;
     if (base != types::text && base != types::varchar && base != types::bpchar && base != types::name)
-        return fail("42804", "collations are not supported by type " + (ti ? std::string(ti->name) : std::to_string(t.oid)));
-    const std::string c = n.last();
-    if (c == "default")
-        out = 0;
-    else if (c == "C")
-        out = 950;
-    else if (c == "POSIX")
-        out = 951;
-    else if (const predefined_collation* p = predefined_collation_named(c); p && collator_of(p->id))
-        out = p->id;
+        return fail("42804", "collations are not supported by type " + format_type(t.oid, -1));
+    if (!collation_named(m_cx, n, out))
+        return fail("42704", "collation \"" + n.last() + "\" for encoding \"UTF8\" does not exist", n.loc);
+    return true;
+}
+
+// CREATE COLLATION: an ICU locale with its rules and determinism, or a copy of another collation (DefineCollation).
+bool ddl::create_collation(const ast::create_collation_statement& s)
+{
+    m_out.tag = "CREATE COLLATION";
+    collation_desc d;
+    std::string name;
+    bool temp = false;
+    if (!creation_schema(s.name, d.schema, name, temp))
+        return false;
+    if (m_cur->collation(d.schema, name) || (d.schema == pg_catalog_namespace && predefined_collation_named(name)))
+    {
+        if (!s.if_not_exists)
+            return fail("42710", "collation \"" + name + "\" already exists", s.loc);
+        notice("collation \"" + name + "\" already exists, skipping");
+        return true;
+    }
+    d.name = name;
+    d.owner = m_cx.user;
+    std::string provider = "libc", locale;
+    std::optional<std::string> lc_collate;
+    if (s.from)
+    {
+        oid from = 0;
+        if (!collation_named(m_cx, *s.from, from))
+            return fail("42704", "collation \"" + s.from->last() + "\" for encoding \"UTF8\" does not exist", s.from->loc);
+        if (const collation_desc* c = m_cur->collation(from))
+            provider = c->provider == 'b' ? "builtin" : c->provider == 'c' ? "libc" : "icu", locale = c->locale,
+            d.rules = c->rules, d.deterministic = c->deterministic;
+        else if (const collator* c = collator_of(from ? from : collations::default_))
+        {
+            // The default collation cannot be copied, as Postgres refuses it.
+            if (c->provider == 'd' || !from)
+                return fail("42809", "collation \"default\" cannot be copied");
+            provider = c->provider == 'b' ? "builtin" : c->provider == 'c' ? "libc" : "icu";
+            locale = c->locale.empty() ? c->name : c->locale;
+            d.rules = c->rules;
+            d.deterministic = c->deterministic;
+        }
+    }
     else
-        return fail("42704", "collation \"" + c + "\" for encoding \"UTF8\" does not exist", n.loc);
+    {
+        for (const ast::option& o : s.options)
+        {
+            const auto text = [&] { return o.k == ast::option::kind::none ? std::string() : o.value; };
+            if (o.name == "provider")
+                provider = text();
+            else if (o.name == "locale")
+                locale = text();
+            else if (o.name == "lc_collate")
+                lc_collate = text();
+            else if (o.name == "rules")
+                d.rules = text();
+            // The version is ICU's own, whatever one is given (pg_dump's --binary-upgrade alone writes it).
+            else if (o.name == "lc_ctype" || o.name == "version")
+                continue;
+            else if (o.name == "deterministic")
+            {
+                const std::string v = text();
+                if (v != "true" && v != "false" && v != "on" && v != "off" && v != "1" && v != "0" && !v.empty())
+                    return fail("22023", "deterministic requires a Boolean value", o.loc);
+                d.deterministic = v.empty() || v == "true" || v == "on" || v == "1";
+            }
+            else
+                return fail("42601", "collation attribute \"" + o.name + "\" not recognized", o.loc);
+        }
+        if (locale.empty() && lc_collate)
+            locale = *lc_collate;
+    }
+    if (provider != "icu" && provider != "libc" && provider != "builtin")
+        return fail("22023", "unrecognized collation provider: " + provider);
+    if (!d.deterministic && provider != "icu")
+        return fail("0A000", "nondeterministic collations not supported with this provider");
+    if (!d.rules.empty() && provider != "icu")
+        return fail("0A000", "ICU rules cannot be specified unless locale provider is ICU");
+    if (locale.empty())
+        return fail("42P17", "parameter \"locale\" must be specified");
+    if (provider == "icu")
+    {
+        std::string why;
+        const std::string tag = icu_language_tag(locale, why);
+        if (tag.empty())
+            return fail("22023", "could not open collator for locale \"" + locale + "\": " + why);
+        if (tag != locale && !s.from)
+            notice("using standard form \"" + tag + "\" for ICU locale \"" + locale + "\"");
+        d.provider = 'i';
+        d.locale = tag;
+    }
+    else if (provider == "builtin")
+    {
+        if (locale != "C" && locale != "C.UTF-8" && locale != "PG_UNICODE_FAST")
+            return fail("22023", "invalid locale name \"" + locale + "\" for builtin provider");
+        d.provider = 'b';
+        d.locale = locale;
+    }
+    else
+    {
+        // A libc locale's order is the C library's, which this engine does not keep: C and POSIX alone.
+        if (locale != "C" && locale != "POSIX")
+            return fail("0A000", "a libc collation other than C or POSIX is not supported; use provider = icu");
+        d.provider = 'c';
+        d.locale = locale;
+    }
+    oid db = 0;
+    if (m_cx.global)
+        if (const database_desc* g = m_cx.global->database(m_cx.database_name))
+            db = g->id;
+    // A collator is known by its OID in every database of the process: the database's OID is part of it.
+    const oid base = 0x20000000u | ((db % 16383 + 1) << 16);
+    for (oid n = static_cast<oid>(m_env.new_oid() % 65535 + 1), tries = 0; tries < 65535 && !d.id;
+         ++tries, n = n % 65535 + 1)
+        if (!m_cur->collation(base | n))
+            d.id = base | n;
+    if (!d.id)
+        return fail("54000", "this database holds as many collations as it can", s.loc);
+    if (d.provider == 'i')
+    {
+        std::string why;
+        if (!register_collation(d, why))
+            return fail("22023", "could not open collator for locale \"" + d.locale + "\": " + why);
+        if (const collator* c = collator_of(d.id))
+            d.version = c->version();
+    }
+    else if (d.provider == 'b')
+        d.version = "1";
+    std::vector<catalog_change> ch;
+    catalog::put_collation(d, ch);
+    apply(std::move(ch));
+    return true;
+}
+
+bool ddl::drop_collation(const ast::qname& n, bool if_exists, bool cascade)
+{
+    oid id = 0;
+    const collation_desc* found = collation_named(m_cx, n, id) ? m_cur->collation(id) : nullptr;
+    if (!found)
+    {
+        if (id || n.last() == "default")
+            return fail("2BP01", "cannot drop collation " + n.last() + " because it is required by the database system");
+        if (if_exists)
+        {
+            notice("collation \"" + n.last() + "\" does not exist, skipping");
+            return true;
+        }
+        return fail("42704", "collation \"" + n.last() + "\" for encoding \"UTF8\" does not exist", n.loc);
+    }
+    if (!must_own(found->owner, "collation", found->name))
+        return false;
+    const collation_desc d = *found;
+    // The columns of tables, the domains and the indexes that order by it, as pg_depend lists them.
+    std::vector<std::string> users;
+    std::vector<std::pair<oid, std::string>> columns;
+    for (const auto& r : m_cur->relations())
+    {
+        for (const column_desc& c : r->columns)
+            if (!c.dropped && c.collation == d.id)
+            {
+                users.push_back("column " + c.name + " of " + relation_kind_name(*r) + " " + r->name);
+                columns.emplace_back(r->id, c.name);
+            }
+        for (const index_desc& x : r->indexes)
+            if (std::find(x.collation.begin(), x.collation.end(), d.name) != x.collation.end())
+                users.push_back("index " + x.name);
+    }
+    for (const domain_desc& x : m_cur->domains())
+        if (x.collation == d.id)
+            users.push_back("type " + x.name);
+    if (!users.empty() && !cascade)
+    {
+        std::string detail;
+        for (const std::string& u : users)
+            detail += (detail.empty() ? "" : "\n") + u + " depends on collation " + d.name;
+        return fail("2BP01", "cannot drop collation " + d.name + " because other objects depend on it\nDETAIL:  " +
+                                 detail + "\nHINT:  Use DROP ... CASCADE to drop the dependent objects too.");
+    }
+    if (users.size() == 1)
+        notice("drop cascades to " + users[0]);
+    else if (!users.empty())
+    {
+        std::string all;
+        for (const std::string& u : users)
+            all += (all.empty() ? "" : "\n") + ("drop cascades to " + u);
+        notice("drop cascades to " + std::to_string(users.size()) + " other objects\nDETAIL:  " + all);
+    }
+    // A column goes as ALTER TABLE ... DROP COLUMN ... CASCADE takes it; a domain or an index ordered by it too.
+    for (const auto& [rid, col] : columns)
+    {
+        const relation_desc* now = m_cur->relation(rid);
+        if (!now || !now->column(col, false))
+            continue;
+        ast::alter_table_statement a;
+        a.loc = n.loc;
+        a.name.parts = {schema_of(now->schema), now->name};
+        a.name.loc = n.loc;
+        ast::alter_table_cmd cmd;
+        cmd.t = ast::alter_table_cmd::type::drop_column;
+        cmd.name = col;
+        cmd.cascade = true;
+        a.cmds.push_back(std::move(cmd));
+        const std::string tag = m_out.tag;
+        if (!alter_table(a))
+            return false;
+        m_out.tag = tag;
+    }
+    for (const auto& r : m_cur->relations())
+        for (const index_desc& x : r->indexes)
+            if (std::find(x.collation.begin(), x.collation.end(), d.name) != x.collation.end())
+            {
+                relation_desc t = *r;
+                std::erase_if(t.indexes, [&](const index_desc& i) { return i.id == x.id; });
+                std::vector<catalog_change> ich;
+                catalog::put_relation(t, ich);
+                apply(std::move(ich));
+                break;
+            }
+    for (const domain_desc& x : std::vector<domain_desc>(m_cur->domains()))
+        if (x.collation == d.id && !drop_domain(ast::qname{{schema_of(x.schema), x.name}, n.loc}, true, true))
+            return false;
+    std::vector<catalog_change> ch;
+    catalog::drop_collation(d.id, ch);
+    apply(std::move(ch));
     return true;
 }
 
@@ -6613,6 +6835,8 @@ bool ddl::run(const ast::statement& s)
     case ast::stmt_kind::alter_sequence: return alter_sequence(static_cast<const ast::alter_sequence_statement&>(s));
     case ast::stmt_kind::alter_rename: return alter_rename(static_cast<const ast::alter_rename_statement&>(s));
     case ast::stmt_kind::drop: return drop(static_cast<const ast::drop_statement&>(s));
+    case ast::stmt_kind::create_collation:
+        return create_collation(static_cast<const ast::create_collation_statement&>(s));
     case ast::stmt_kind::create_function: return create_function(static_cast<const ast::create_function_statement&>(s));
     case ast::stmt_kind::create_trigger: return create_trigger(static_cast<const ast::create_trigger_statement&>(s));
     case ast::stmt_kind::policy: return policy(static_cast<const ast::policy_statement&>(s));
@@ -6644,6 +6868,7 @@ bool is_ddl(ast::stmt_kind k)
     case ast::stmt_kind::create_type:
     case ast::stmt_kind::alter_type:
     case ast::stmt_kind::create_domain:
+    case ast::stmt_kind::create_collation:
     case ast::stmt_kind::alter_domain:
     case ast::stmt_kind::alter_table:
     case ast::stmt_kind::alter_sequence:
@@ -6686,6 +6911,7 @@ std::string ddl_command(const ast::statement& s)
     case ast::stmt_kind::create_type: return "CREATE TYPE";
     case ast::stmt_kind::alter_type: return "ALTER TYPE";
     case ast::stmt_kind::create_domain: return "CREATE DOMAIN";
+    case ast::stmt_kind::create_collation: return "CREATE COLLATION";
     case ast::stmt_kind::create_function:
         return static_cast<const ast::create_function_statement&>(s).procedure ? "CREATE PROCEDURE" : "CREATE FUNCTION";
     case ast::stmt_kind::create_trigger: return "CREATE TRIGGER";

@@ -3876,6 +3876,38 @@ const schema_desc* find_schema(const bind_context& cx, std::string_view name)
     return cx.catalog->schema(name);
 }
 
+bool collation_named(const bind_context& cx, const ast::qname& n, oid& out)
+{
+    const std::string& name = n.last();
+    const auto predefined = [&] {
+        if (name == "default")
+            return out = 0, true;
+        const predefined_collation* p = predefined_collation_named(name);
+        if (!p || !collator_of(p->id))
+            return false;
+        out = p->id;
+        return true;
+    };
+    if (n.parts.size() == 2)
+    {
+        if (n.parts[0] == "pg_catalog")
+            return predefined();
+        const schema_desc* sd = cx.catalog ? find_schema(cx, n.parts[0]) : nullptr;
+        const collation_desc* c = sd ? cx.catalog->collation(sd->id, name) : nullptr;
+        return c && (out = c->id, true);
+    }
+    if (n.parts.size() != 1)
+        return false;
+    if (predefined())
+        return true;
+    if (cx.catalog)
+        for (const std::string& p : cx.search_path)
+            if (const schema_desc* sd = find_schema(cx, p))
+                if (const collation_desc* c = cx.catalog->collation(sd->id, name))
+                    return out = c->id, true;
+    return false;
+}
+
 std::vector<oid> view_references(const relation_desc& v, const bind_context& cx)
 {
     std::vector<ast::statement_ptr> stmts;

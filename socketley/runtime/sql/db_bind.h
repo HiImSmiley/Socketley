@@ -485,6 +485,9 @@ bool row_security_applies(const bind_context& cx, const relation_desc& r, bool& 
 
 // A schema by the name a statement wrote: pg_temp is the session's temporary schema; null for none.
 const schema_desc* find_schema(const bind_context& cx, std::string_view name);
+// A collation by the name COLLATE gives it: schema-qualified, else a predefined one (pg_catalog's) and then the search
+// path's; "default" is 0; false for none.
+bool collation_named(const bind_context& cx, const ast::qname& n, oid& out);
 // Whether `name` is the temporary schema of another session, whose relations this one may not touch (0A000).
 bool other_temp_schema(const bind_context& cx, std::string_view name);
 

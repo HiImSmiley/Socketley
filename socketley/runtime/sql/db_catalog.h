@@ -282,6 +282,20 @@ std::shared_ptr<const relation_desc> domain_value_relation(const domain_desc& d)
 // A domain CHECK's text as Postgres shows it, the bare word value spelled VALUE.
 std::string domain_check_text(std::string_view sql);
 
+// A collation CREATE COLLATION made (pg_collation): an ICU locale with its rules, deterministic or not.
+struct collation_desc
+{
+    oid id{0};
+    oid schema{public_namespace};
+    std::string name, owner;
+    char provider{'i'};
+    bool deterministic{true};
+    std::string locale, rules, version;     // colllocale, collicurules, collversion
+};
+// Registers the collation's collator under its oid, replacing one an earlier collation of that oid had; false where
+// ICU cannot open its locale or read its rules.
+bool register_collation(const collation_desc& d, std::string& why);
+
 // A function CREATE FUNCTION made (pg_proc): its arguments, its result, its language and its body as written.
 struct function_desc
 {
@@ -516,6 +530,9 @@ public:
     const enum_desc* enum_type(oid schema, std::string_view name) const;
     const domain_desc* domain(oid id) const;
     const domain_desc* domain(oid schema, std::string_view name) const;
+    const collation_desc* collation(oid id) const;
+    const collation_desc* collation(oid schema, std::string_view name) const;
+    const std::vector<collation_desc>& collations() const { return m_collations; }
     // The relations whose foreign keys reference `id`, for the actions of a delete or an update of it.
     std::vector<const relation_desc*> referencing(oid id) const;
     std::vector<const comment_desc*> comments(oid object) const;
@@ -549,6 +566,7 @@ private:
     std::vector<std::shared_ptr<const relation_desc>> m_relations;
     std::vector<enum_desc> m_enums;
     std::vector<domain_desc> m_domains;
+    std::vector<collation_desc> m_collations;
     std::vector<function_desc> m_functions;
     std::vector<extension_desc> m_extensions;
     std::vector<publication_desc> m_publications;
@@ -604,6 +622,8 @@ public:
     static void drop_enum(oid id, std::vector<catalog_change>& out);
     static void put_domain(const domain_desc& d, std::vector<catalog_change>& out);
     static void drop_domain(oid id, std::vector<catalog_change>& out);
+    static void put_collation(const collation_desc& d, std::vector<catalog_change>& out);
+    static void drop_collation(oid id, std::vector<catalog_change>& out);
     static void put_function(const function_desc& d, std::vector<catalog_change>& out);
     static void drop_function(oid id, std::vector<catalog_change>& out);
     static void put_extension(const extension_desc& d, std::vector<catalog_change>& out);

@@ -9,6 +9,7 @@
 #include <set>
 
 #include "../../shared/util/unicode.h"
+#include "db_collation.h"
 #include "db_keys.h"
 #include "db_txn.h"
 #include "../../shared/util/byte_codec.h"
@@ -127,7 +128,7 @@ namespace
 enum class row_kind : uint8_t
 {
     schema = 1, relation = 2, enum_type = 3, comment = 4, privilege = 5, statistic = 6, role = 7, database = 8,
-    extension = 9, domain = 10, function = 11, publication = 12
+    extension = 9, domain = 10, function = 11, publication = 12, collation = 13
 };
 
 std::string key_of(row_kind k, oid id, int64_t sub = 0, std::string_view name = {})
@@ -942,6 +943,54 @@ void catalog::put_domain(const domain_desc& d, std::vector<catalog_change>& out)
     out.push_back({key_of(row_kind::domain, d.id), w.out});
 }
 
+void catalog::put_collation(const collation_desc& d, std::vector<catalog_change>& out)
+{
+    writer w;
+    w.u(1);
+    w.u(d.schema);
+    w.s(d.name);
+    w.s(d.owner);
+    w.u(static_cast<uint8_t>(d.provider));
+    w.b(d.deterministic);
+    w.s(d.locale);
+    w.s(d.rules);
+    w.s(d.version);
+    out.push_back({key_of(row_kind::collation, d.id), w.out});
+}
+
+void catalog::drop_collation(oid id, std::vector<catalog_change>& out)
+{
+    out.push_back({key_of(row_kind::collation, id), std::nullopt});
+}
+
+const collation_desc* catalog_view::collation(oid id) const
+{
+    for (const collation_desc& c : m_collations)
+        if (c.id == id)
+            return &c;
+    return nullptr;
+}
+
+const collation_desc* catalog_view::collation(oid schema_id, std::string_view name) const
+{
+    for (const collation_desc& c : m_collations)
+        if (c.schema == schema_id && c.name == name)
+            return &c;
+    return nullptr;
+}
+
+bool register_collation(const collation_desc& d, std::string& why)
+{
+    collator c;
+    if (!make_icu_collator(d.locale, d.rules, d.deterministic, c, why))
+        return false;
+    c.id = d.id;
+    c.name = d.name;
+    c.provider = d.provider;
+    register_collator(std::move(c));
+    return true;
+}
+
 void catalog::put_function(const function_desc& d, std::vector<catalog_change>& out)
 {
     writer w;
@@ -1421,6 +1470,32 @@ bool catalog::apply_row(catalog_view& v, std::string_view key, const std::string
             return false;
         register_domain(d);
         v.m_domains.push_back(std::move(d));
+        return true;
+    }
+    case row_kind::collation:
+    {
+        std::erase_if(v.m_collations, [&](const collation_desc& x) { return x.id == id; });
+        if (!row)
+            return true;
+        reader r{*row};
+        collation_desc d;
+        d.id = id;
+        if (r.u() != 1)
+            return false;
+        d.schema = static_cast<oid>(r.u());
+        d.name = r.s();
+        d.owner = r.s();
+        d.provider = static_cast<char>(r.u());
+        d.deterministic = r.b();
+        d.locale = r.s();
+        d.rules = r.s();
+        d.version = r.s();
+        if (!r.ok)
+            return false;
+        // A build without ICU keeps the row and orders by the bytes, as a collation it cannot open.
+        std::string why;
+        register_collation(d, why);
+        v.m_collations.push_back(std::move(d));
         return true;
     }
     case row_kind::function:
@@ -1937,7 +2012,8 @@ const std::vector<system_table>& system_tables()
           {"rngcanonical", O}, {"rngsubdiff", O}}},
         {3456, pc, "pg_collation",
          {{"oid", O}, {"collname", N}, {"collnamespace", O}, {"collowner", O}, {"collprovider", C},
-          {"collisdeterministic", B}, {"collencoding", I4}, {"collcollate", T}, {"collctype", T}}},
+          {"collisdeterministic", B}, {"collencoding", I4}, {"collcollate", T}, {"collctype", T}, {"colllocale", T},
+          {"collicurules", T}, {"collversion", T}}},
         {2224, pc, "pg_sequence",
          {{"seqrelid", O}, {"seqtypid", O}, {"seqstart", I8}, {"seqincrement", I8}, {"seqmax", I8}, {"seqmin", I8},
           {"seqcache", I8}, {"seqcycle", B}}},

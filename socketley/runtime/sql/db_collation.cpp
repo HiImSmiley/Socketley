@@ -1,9 +1,11 @@
 #include "db_collation.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #if SOCKETLEY_ICU
@@ -18,13 +20,13 @@ namespace socketley::sql::db
 namespace
 {
 constexpr predefined_collation builtin_rows[] = {
-    {collations::default_, "default", 'd', ""},
-    {collations::pg_c_utf8, "pg_c_utf8", 'b', "C.UTF-8"},
-    {collations::c, "C", 'c', ""},
-    {collations::posix, "POSIX", 'c', ""},
-    {collations::ucs_basic, "ucs_basic", 'b', "C"},
-    {collations::unicode, "unicode", 'i', "und"},
-    {collations::pg_unicode_fast, "pg_unicode_fast", 'b', "PG_UNICODE_FAST"},
+    {collations::default_, "default", 'd', "", ""},
+    {collations::pg_c_utf8, "pg_c_utf8", 'b', "C.UTF-8", "1"},
+    {collations::c, "C", 'c', "", ""},
+    {collations::posix, "POSIX", 'c', "", ""},
+    {collations::ucs_basic, "ucs_basic", 'b', "C", "1"},
+    {collations::unicode, "unicode", 'i', "und", "153.136"},
+    {collations::pg_unicode_fast, "pg_unicode_fast", 'b', "PG_UNICODE_FAST", "1"},
 };
 
 #if SOCKETLEY_ICU
@@ -68,7 +70,12 @@ struct registry
 {
     std::mutex m;
     std::unordered_map<collation_oid, std::unique_ptr<collator>> by_oid;
+    // Collators a later collation of their oid replaced: a sort may still hold one.
+    std::vector<std::unique_ptr<collator>> retired;
 };
+
+// Bumped when a collator is replaced, so a thread's last lookup is not taken for the new one.
+std::atomic<uint64_t> generation{0};
 
 registry& reg()
 {
@@ -122,7 +129,9 @@ const collator* collator_of(collation_oid id)
     // The last collator this thread looked up: a sort asks for the same one on every comparison.
     thread_local collation_oid last_id = 0;
     thread_local const collator* last = nullptr;
-    if (last && id == last_id)
+    thread_local uint64_t last_gen = 0;
+    const uint64_t gen = generation.load(std::memory_order_acquire);
+    if (last && id == last_id && gen == last_gen)
         return last;
     registry& r = reg();
     std::lock_guard<std::mutex> g(r.m);
@@ -135,6 +144,7 @@ const collator* collator_of(collation_oid id)
         it = r.by_oid.emplace(id, std::move(c)).first;
     }
     last_id = id;
+    last_gen = gen;
     last = it->second.get();
     return last;
 }
@@ -146,7 +156,12 @@ const collator* register_collator(collator c)
     const collation_oid id = c.id;
     auto it = r.by_oid.find(id);
     if (it == r.by_oid.end())
-        it = r.by_oid.emplace(id, std::make_unique<collator>(std::move(c))).first;
+        return r.by_oid.emplace(id, std::make_unique<collator>(std::move(c))).first->second.get();
+    const collator& o = *it->second;
+    if (o.name == c.name && o.locale == c.locale && o.rules == c.rules && o.deterministic == c.deterministic)
+        return it->second.get();
+    r.retired.push_back(std::exchange(it->second, std::make_unique<collator>(std::move(c))));
+    generation.fetch_add(1, std::memory_order_release);
     return it->second.get();
 }
 
