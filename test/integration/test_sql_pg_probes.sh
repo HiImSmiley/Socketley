@@ -2543,7 +2543,7 @@ WANT
     'SELECT lastval()' \
     'CREATE SEQUENCE test_seq1' \
     'SELECT nextval('\''test_seq1'\'')' \
-    'SELECT * FROM pg_get_sequence_data('\''test_seq1'\'')'
+    'SELECT last_value, is_called FROM pg_get_sequence_data('\''test_seq1'\'')'
 probe pr_oc "$(cat <<'WANT'
  key | fruit 
 -----+-------

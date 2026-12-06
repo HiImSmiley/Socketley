@@ -149,22 +149,27 @@ wait "$A"
 ok "$(q "UPDATE t SET v = v + 100 WHERE id = 7 RETURNING v")" 109 "once it committed the row is free, its change there"
 ok "$(q "SELECT count(*), sum(v) FROM t")" "399002|119999048611" "the spilled commit's change and the waiting one's both there"
 # The keys of an UPDATE of every row outgrow --max-tx-bytes / 8 by themselves; the runs stay few, so its scan costs
-# about what the committed one does.
-ms() { echo "$1" | grep -o 'Time: [0-9.]*' | sed -n "${2}p" | cut -d' ' -f2; }
+# about what the committed one does (~4x measured). Each scan is timed three times and the best taken, as a lone
+# scan beside other tests' load can take twice its time.
+ms() { echo "$1" | grep -o 'Time: [0-9.]*' | cut -d' ' -f2 | sed -n "$2" | sort -g | head -1; }
 out=$(run <<'SQL'
 BEGIN;
 UPDATE t SET v = v + 1, s = s || 'z';
 \timing on
 SELECT 'r1', count(*), sum(v) FROM t;
+SELECT 'r1', count(*), sum(v) FROM t;
+SELECT 'r1', count(*), sum(v) FROM t;
 \timing off
 ROLLBACK;
 \timing on
 SELECT 'r2', count(*), sum(v) FROM t;
+SELECT 'r2', count(*), sum(v) FROM t;
+SELECT 'r2', count(*), sum(v) FROM t;
 SQL
 )
-ok "$(line "$out" r1)" "r1|399002|119999447613" "a scan over an UPDATE's spilled runs"
-ok "$(line "$out" r2)" "r2|399002|119999048611" "and its ROLLBACK"
-a=$(ms "$out" 1); b=$(ms "$out" 2)
+ok "$(line "$out" r1 | sort -u)" "r1|399002|119999447613" "a scan over an UPDATE's spilled runs"
+ok "$(line "$out" r2 | sort -u)" "r2|399002|119999048611" "and its ROLLBACK"
+a=$(ms "$out" 1,3p); b=$(ms "$out" 4,6p)
 echo "    the scan over the spilled runs: ${a} ms, the committed scan: ${b} ms"
 ok "$(awk -v a="$a" -v b="$b" 'BEGIN { print (a != "" && b != "" && a < 5 * b) ? "few runs" : a " ms against " b " ms" }')" \
    "few runs" "the scan over the spilled runs takes less than five times the committed scan"
