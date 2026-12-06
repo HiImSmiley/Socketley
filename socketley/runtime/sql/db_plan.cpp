@@ -4195,10 +4195,11 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
             for (instruction& in : p.code)
                 if (in.op == opcode::column)
                 {
-                    const auto at = std::find(late_reads.begin(), late_reads.end(), in.b);
-                    if (at == late_reads.end())
+                    const auto at = static_cast<size_t>(
+                        std::find(late_reads.begin(), late_reads.end(), in.b) - late_reads.begin());
+                    if (at == late_reads.size())
                         late_reads.push_back(in.b);
-                    in.b = static_cast<uint32_t>(q.targets.size() + (at - late_reads.begin()));
+                    in.b = static_cast<uint32_t>(q.targets.size() + at);
                 }
             program null;
             null.regs.push_back(p.type);
