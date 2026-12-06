@@ -1844,10 +1844,9 @@ stream project_op(const project_node& n, env& e, const row_ref* outer)
             for (size_t c = 0; c < n.exprs.size(); ++c)
             {
                 const program& p = n.exprs[c];
-                // A bare column passes through without a program run.
-                if (p.code.size() == 1 && p.code[0].op == opcode::column && p.result == p.code[0].a)
+                if (const column* bare = bare_column(p, in))
                 {
-                    const column& src = in->cols[p.code[0].b];
+                    const column& src = *bare;
                     std::copy(src.values, src.values + in->rows, out.cols[c].values);
                     std::copy(std::begin(src.nulls), std::end(src.nulls), out.cols[c].nulls);
                     continue;
@@ -3289,6 +3288,13 @@ bool flat_combine(agg_fast f, uint64_t* to, const uint64_t* g, size_t nk, size_t
 }
 
 // One pass's groups: rows of `w` words, open-addressed by their keys' hash, at most `limit` bytes.
+// A pass's table words with every slot free again, for the next pass's table of that size.
+struct flat_spare
+{
+    std::vector<uint64_t> words;
+    size_t cap{0};
+};
+
 struct flat_table
 {
     size_t nk{0}, w{0};
@@ -3339,16 +3345,32 @@ struct flat_table
             h = nh_detail::fmix(h ^ k[i]);
         return h;
     }
-    // Room for `more` groups, the table doubled while within limit: a batch's groups never move while it runs.
+    flat_spare* spare{nullptr};
+    size_t top{0};   // the largest table within limit, found at the first growth: a full table is asked per row
+    // Room for `more` groups, the table grown at once to the power of two they need while within limit (the first
+    // table is made whatever its size): a batch's groups never move while it runs.
     void make_room(size_t more)
     {
-        while ((groups + more) * 4 > cap * 3)
+        if ((groups + more) * 4 <= cap * 3)
+            return;
+        if (!top)
+            for (top = 256; top < (size_t{1} << 40) && top * 2 * w * 8 <= limit;)
+                top *= 2;
+        size_t ncap = cap ? cap * 2 : 256;
+        if (cap && ncap > top)
+            return;
+        while (ncap < top && (groups + more) * 4 > ncap * 3)
+            ncap *= 2;
         {
-            const size_t ncap = cap ? cap * 2 : 256;
-            if (cap && ncap * w * 8 > limit)
-                return;
-            std::vector<uint64_t> old(ncap * w, 0);
+            std::vector<uint64_t> old;
             old.swap(words);
+            if (!cap && spare && spare->cap == ncap)
+            {
+                words.swap(spare->words);
+                spare->cap = 0;
+            }
+            else
+                words.assign(ncap * w, 0);
             const size_t ocap = cap;
             cap = ncap;
             for (size_t i = 0; i < ocap; ++i)
@@ -3362,6 +3384,13 @@ struct flat_table
                 std::memcpy(&words[j * w], s, w * 8);
             }
         }
+    }
+    // Slot i made free again after its group went out, so the table can be the next pass's without zeroing it.
+    void free_slot(size_t i)
+    {
+        const size_t d = direct.size() / std::max<size_t>(w, 1);
+        if (i >= d)
+            words[(i - d) * w + nk] = 0;
     }
     // The group of key `k`, made while the table is under three quarters full; null for a key not held past that.
     [[gnu::always_inline]] uint64_t* find(const uint64_t* k, uint64_t nulls, uint64_t h)
@@ -3439,6 +3468,7 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
     stream child = build(*n.children[0], e, outer);
     const size_t nk = n.keys.size(), na = n.aggs.size(), w = nk + 1 + na;
     std::vector<evaluator> kev(nk), aev(na), fev(na);
+    std::vector<const column*> kc(nk), ac(na), fc(na);   // each program's column for the batch: its input's, or its run's
     std::vector<phys> krep(nk), arep(na), srep(na);
     std::vector<agg_fast> fast(na);
     std::vector<std::vector<type_oid>> arg_types(na);
@@ -3482,6 +3512,7 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
     // `k % 10`, a tenth of the rows) sent all of a 1,000-group rollup to disk.
     const bool straight = wide && n.groups_counted &&
                           est * static_cast<double>(slot_bytes) > 8.0 * static_cast<double>(flat_l2_table);
+    flat_spare spare;
     for (;;)
     {
         struct partition
@@ -3541,7 +3572,6 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                 out.cols[nk + j].set_null(r, false);
                 out.cols[nk + j].values[r].i32 = n.set_keys[set][j];
             }
-            db_error err;
             for (size_t a = 0; a < na; ++a)
             {
                 // A call without a final function (count, sum of integers, min, max) gives its state as it is.
@@ -3561,6 +3591,7 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                 bool null = false;
                 eval_context fx = e.cx;
                 fx.out = &out.values;
+                db_error err;
                 if (!final_agg(n.aggs[a], st, fx, arg_types[a], v, null, err))
                 {
                     e.fail(err);
@@ -3582,6 +3613,7 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
             t.nk = nk;
             t.w = w;
             t.init = init;
+            t.spare = &spare;
             t.s0 = hk.k[0];
             if (e.opt.work_mem && depth < 4)
                 t.limit = wide && from_child ? std::min(hash_mem(e.opt), flat_l2_table) : hash_mem(e.opt);
@@ -3658,20 +3690,31 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                     if (!in)
                         break;
                     for (size_t k = 0; k < nk; ++k)
-                        SQL_TRY_EVAL(run_program(n.keys[k], in, in->rows, outer, e, kev[k]));
+                        if (!(kc[k] = bare_column(n.keys[k], in)))
+                        {
+                            SQL_TRY_EVAL(run_program(n.keys[k], in, in->rows, outer, e, kev[k]));
+                            kc[k] = &kev[k].regs[n.keys[k].result];
+                        }
                     for (size_t a = 0; a < na; ++a)
                     {
-                        if (!n.aggs[a].args.empty())
+                        ac[a] = fc[a] = nullptr;
+                        if (!n.aggs[a].args.empty() && !(ac[a] = bare_column(n.aggs[a].args[0], in)))
+                        {
                             SQL_TRY_EVAL(run_program(n.aggs[a].args[0], in, in->rows, outer, e, aev[a]));
-                        if (n.aggs[a].filter)
+                            ac[a] = &aev[a].regs[n.aggs[a].args[0].result];
+                        }
+                        if (n.aggs[a].filter && !(fc[a] = bare_column(*n.aggs[a].filter, in)))
+                        {
                             SQL_TRY_EVAL(run_program(*n.aggs[a].filter, in, in->rows, outer, e, fev[a]));
+                            fc[a] = &fev[a].regs[n.aggs[a].filter->result];
+                        }
                     }
                     // The batch's key words column by column, then each row's group, then each call over the rows.
                     const uint16_t rows = in->rows;
                     std::fill(kn, kn + rows, uint8_t{0});
                     for (size_t k = 0; k < nk; ++k)
                     {
-                        const column& c = kev[k].regs[n.keys[k].result];
+                        const column& c = *kc[k];
                         uint64_t* kw = keys + k;
                         for (uint16_t i = 0; i < rows; ++i)
                         {
@@ -3706,13 +3749,13 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                             rec[nk + 1 + a] = 0;
                             if (n.aggs[a].filter)
                             {
-                                const column& f = fev[a].regs[n.aggs[a].filter->result];
+                                const column& f = *fc[a];
                                 if (f.null(i) || !f.values[i].b)
                                     rec[nk] |= flat_skip(a);
                             }
                             if (n.aggs[a].args.empty())
                                 continue;
-                            const column& x = aev[a].regs[n.aggs[a].args[0].result];
+                            const column& x = *ac[a];
                             if (x.null(i))
                                 rec[nk] |= flat_arg_null(a);
                             else
@@ -3723,8 +3766,8 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                     for (size_t a = 0; a < na; ++a)
                     {
                         const agg_call& c = n.aggs[a];
-                        const column* f = c.filter ? &fev[a].regs[c.filter->result] : nullptr;
-                        const column* x = c.args.empty() ? nullptr : &aev[a].regs[c.args[0].result];
+                        const column* f = fc[a];
+                        const column* x = ac[a];
                         bool ok = true;
                         switch (fast[a])
                         {
@@ -3838,6 +3881,7 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                     fail_sum();
                     SQL_FAIL();
                 }
+                t.free_slot(i);
                 if (out.rows == batch_rows)
                 {
                     co_yield &out;
@@ -3846,6 +3890,11 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
             }
             if (out.rows)
                 co_yield &out;
+            if (t.cap)
+            {
+                spare.words = std::move(t.words);
+                spare.cap = t.cap;
+            }
             if (next_part >= todo.size())
                 break;
             ++next_part;

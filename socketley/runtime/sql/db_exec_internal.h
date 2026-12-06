@@ -394,6 +394,12 @@ struct env
 // The program over `in`'s first `rows` rows, with `outer` (may be null) as its outer row; the result in
 // `ev.regs[p.result]`.  wait: a sublink suspended (env::pending_sublink), the batch is to be evaluated again.
 eval_status run_program(const program& p, const batch* in, uint16_t rows, const row_ref* outer, env& e, evaluator& ev);
+// A program that is one column of its input: that column, read in place instead of a run copying it row by row.
+inline const column* bare_column(const program& p, const batch* in)
+{
+    return p.code.size() == 1 && p.code[0].op == opcode::column && p.result == p.code[0].a ? &in->cols[p.code[0].b]
+                                                                                           : nullptr;
+}
 // A point scan's key as its parameters and its columns as `proj` (null: the scan) gives them, into `r`; false for a
 // scan or projection that is no point read.
 bool point_of_scan(const scan_node& s, const project_node* proj, point_read& r);
