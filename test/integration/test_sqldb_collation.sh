@@ -95,8 +95,8 @@ ok "$(s <<'SQL'
 SELECT 'a' COLLATE "C" < 'b' COLLATE "de-x-icu";
 SELECT 1 COLLATE "C";
 SQL
-)" 'ERROR:  collation mismatch between explicit collations "C" and "de-x-icu" ERROR:  collations are not supported by type integer' \
-   "the refusals in Postgres' words"
+)" 'ERROR:  collation mismatch between explicit collations "C" and "de-x-icu" at character 30 ERROR:  collations are not supported by type integer at character 10' \
+   "the refusals in Postgres' words, at the second COLLATE and at the COLLATE on an integer"
 
 ok "$(s <<'SQL'
 CREATE INDEX cd_x ON cd (x);
@@ -124,6 +124,57 @@ CREATE INDEX cd_bad ON cd ((1) COLLATE "C");
 CREATE INDEX cd_bad2 ON cd (x COLLATE "nope");
 SQL
 )" 'ERROR:  42804 ERROR:  42704' "an index part's COLLATE on an integer, or of a collation that does not exist: refused"
+
+ok "$(V=sqlstate s <<'SQL'
+CREATE COLLATION c1 (provider = icu, locale = 'de-u-ks-level2', deterministic = false);
+CREATE COLLATION c1 (provider = icu, locale = 'de');
+CREATE COLLATION c2 (provider = icu);
+CREATE COLLATION c5 (provider = icu, locale = 'en', foo = 1);
+CREATE COLLATION c7 (provider = libc, locale = 'C', deterministic = false);
+CREATE COLLATION cz FROM nosuch;
+SQL
+)" 'ERROR:  42710 ERROR:  42P17 ERROR:  42601 ERROR:  0A000 ERROR:  42704' \
+   "CREATE COLLATION: a second of one name, no locale, an attribute it does not know, a nondeterministic libc one, FROM one that does not exist"
+
+ok "$(s <<'SQL'
+CREATE COLLATION IF NOT EXISTS c1 (provider = icu, locale = 'de');
+CREATE COLLATION c3 (provider = icu, locale = 'de_DE');
+CREATE COLLATION c6 FROM c1;
+CREATE COLLATION c8 (provider = icu, locale = 'und', rules = '&a < g');
+CREATE COLLATION c9 (provider = builtin, locale = 'C');
+SELECT collname, collprovider, collisdeterministic, collencoding, collcollate, collctype, colllocale, collicurules, collversion
+  FROM pg_collation WHERE collnamespace = 'public'::regnamespace ORDER BY 1;
+SQL
+)" 'NOTICE:  collation "c1" already exists, skipping NOTICE:  using standard form "de-DE" for ICU locale "de_DE" c1|i|f|-1|||de-u-ks-level2||153.136 c3|i|t|-1|||de-DE||153.136 c6|i|f|-1|||de-u-ks-level2||153.136 c8|i|t|-1|||und|&a < g|153.136 c9|b|t|-1|||C||1' \
+   "CREATE COLLATION's rows in pg_collation: ICU's standard form, FROM a copy, rules, builtin"
+
+ok "$(s <<'SQL'
+SELECT 'Ab' = 'ab' COLLATE c1, 'Ä' = 'a' COLLATE c1, 'b' < 'g' COLLATE c8, 'g' < 'b' COLLATE c8;
+CREATE TABLE nd (x text COLLATE c1);
+INSERT INTO nd VALUES ('Ab'), ('ab'), ('AB'), ('x');
+SELECT count(DISTINCT x) FROM nd;
+SELECT count(*) FROM nd GROUP BY x ORDER BY 1;
+SELECT count(*) FROM nd WHERE x LIKE 'a%';
+SELECT count(*) FROM nd WHERE x = 'aB';
+SQL
+)" 't|f|f|t 2 1 3 3 3' \
+   "a nondeterministic collation: = by its strength, DISTINCT, GROUP BY and LIKE alike; ICU rules order g before b"
+
+ok "$(V=sqlstate s <<'SQL'
+CREATE UNIQUE INDEX nd_u ON nd (x);
+DROP COLLATION c1;
+SQL
+)" 'ERROR:  23505 ERROR:  2BP01' "a UNIQUE index refuses values the collation calls equal; DROP refuses while a column uses it"
+
+ok "$(s <<'SQL'
+DROP COLLATION c1 CASCADE;
+DROP COLLATION IF EXISTS cz;
+DROP COLLATION c3, c6, c8, c9;
+SELECT count(*) FROM pg_collation WHERE collnamespace = 'public'::regnamespace;
+SELECT attname FROM pg_attribute WHERE attrelid = 'nd'::regclass AND attnum > 0 AND NOT attisdropped;
+SQL
+)" 'NOTICE:  drop cascades to column x of table nd NOTICE:  collation "cz" does not exist, skipping 0' \
+   "DROP COLLATION CASCADE takes the column; IF EXISTS skips"
 
 echo ""
 echo "=== $PASS/$TOTAL passed ==="

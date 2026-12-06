@@ -56,6 +56,7 @@ struct expr
     type_ref type;
     ast::loc_t loc{0};
     bool explicit_coll{false};   // type.coll came from COLLATE, which wins over a column's (Postgres' strength)
+    ast::loc_t coll_loc{0};      // that COLLATE's place, where 42P21 points
     explicit expr(kind kk) : k(kk) {}
     virtual ~expr() = default;
 };

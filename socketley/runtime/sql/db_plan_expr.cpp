@@ -128,7 +128,8 @@ bool compiler::constant(const bound::constant& c, reg& out)
     return true;
 }
 
-bool compiler::merge_collation(std::span<const reg> args, bool compares, ast::loc_t loc, uint32_t& coll, bool& expl)
+bool compiler::merge_collation(std::span<const reg> args, bool compares, ast::loc_t loc, uint32_t& coll, bool& expl,
+                               ast::loc_t* coll_loc)
 {
     bool conflict = false;
     coll = 0;
@@ -138,15 +139,17 @@ bool compiler::merge_collation(std::span<const reg> args, bool compares, ast::lo
         const type_ref& t = m_p.regs[r];
         if (!collatable(t.oid) || !t.coll)
             continue;
-        if (m_explicit_coll.count(r))
+        if (const auto at = m_explicit_coll.find(r); at != m_explicit_coll.end())
         {
             if (expl && coll != t.coll)
             {
                 const collator* x = collator_of(coll);
                 const collator* y = collator_of(t.coll);
                 return fail("42P21", "collation mismatch between explicit collations \"" + (x ? x->name : "?") +
-                                         "\" and \"" + (y ? y->name : "?") + "\"", loc);
+                                         "\" and \"" + (y ? y->name : "?") + "\"", at->second);
             }
+            if (!expl && coll_loc)
+                *coll_loc = at->second;
             coll = t.coll, expl = true, conflict = false;
         }
         else if (!expl && coll && coll != t.coll)
@@ -170,7 +173,7 @@ bool compiler::expr(const bound::expr& e, reg& out)
     if (collatable(e.type.oid) && e.type.coll)
         m_p.regs[out].coll = e.type.coll;
     if (e.explicit_coll)
-        m_explicit_coll.insert(out);
+        m_explicit_coll[out] = e.coll_loc;
     return true;
 }
 
@@ -254,12 +257,13 @@ bool compiler::expr_of(const bound::expr& e, reg& out)
             i.args.push_back(r);
         }
         bool explicit_coll = false;
-        if (!merge_collation(i.args, !c.op.empty() && e.type.oid == types::bool_, e.loc, i.coll, explicit_coll))
+        ast::loc_t coll_loc = 0;
+        if (!merge_collation(i.args, !c.op.empty() && e.type.oid == types::bool_, e.loc, i.coll, explicit_coll, &coll_loc))
             return false;
         i.func = intern(c.func, e.type);
         i.a = new_reg(collatable(e.type.oid) ? type_ref{e.type.oid, e.type.typmod, i.coll} : e.type);
         if (explicit_coll && collatable(e.type.oid))
-            m_explicit_coll.insert(i.a);
+            m_explicit_coll[i.a] = coll_loc;
         i.type = e.type;
         i.c = c.variadic_array ? 1 : 0;   // the last argument's elements are the variadic arguments
         i.d = c.domains.empty() ? c.arg_domain : 0;   // pg_typeof's argument's domain, its register the base type

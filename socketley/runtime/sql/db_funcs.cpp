@@ -14,6 +14,7 @@
 #include <optional>
 
 #include "../../shared/util/unicode.h"
+#include "db_collation.h"
 #include "db_datetime.h"
 #include "db_funcs_registry.h"
 #include <tuple>
@@ -647,11 +648,62 @@ bool like_match(std::string_view s, std::string_view p, char esc, bool fold, boo
     return like_walk(s, p, esc, bytes, same);
 }
 
+// LIKE under a nondeterministic collation (PostgreSQL 18): a run of literal characters matches a piece of the text the
+// collation calls equal to it, _ one character, % any piece.
+bool like_nondeterministic(std::string_view s, std::string_view p, char esc, const collator& c)
+{
+    const auto clen = [](std::string_view x, size_t i) -> size_t {
+        const auto b = static_cast<unsigned char>(x[i]);
+        return std::min<size_t>(b < 0x80 ? 1 : (b >> 5) == 6 ? 2 : (b >> 4) == 14 ? 3 : 4, x.size() - i);
+    };
+    if (p.empty())
+        return s.empty();
+    if (p[0] == '%')
+    {
+        while (!p.empty() && p[0] == '%')
+            p.remove_prefix(1);
+        if (p.empty())
+            return true;
+        for (size_t i = 0;; i += clen(s, i))
+        {
+            if (like_nondeterministic(s.substr(i), p, esc, c))
+                return true;
+            if (i >= s.size())
+                return false;
+        }
+    }
+    if (p[0] == '_')
+        return !s.empty() && like_nondeterministic(s.substr(clen(s, 0)), p.substr(clen(p, 0)), esc, c);
+    std::string lit;
+    size_t pi = 0;
+    while (pi < p.size())
+    {
+        if (p[pi] == esc && esc != 0 && pi + 1 < p.size())
+            ++pi;
+        else if (p[pi] == '%' || p[pi] == '_')
+            break;
+        const size_t l = clen(p, pi);
+        lit.append(p.substr(pi, l));
+        pi += l;
+    }
+    const std::string_view rest = p.substr(pi);
+    for (size_t k = 0;; k += clen(s, k))
+    {
+        if (c.equal(s.substr(0, k), lit) && like_nondeterministic(s.substr(k), rest, esc, c))
+            return true;
+        if (k >= s.size())
+            return false;
+    }
+}
+
 template <bool FOLD, bool NOT>
 ROW_FN(like_fn)
 {
     UNUSED_ROW;
     const char esc = a.size() > 2 ? (a[2].s.n ? a[2].s.p[0] : 0) : '\\';
+    if (cx.coll && !bytewise_collation(cx.coll))
+        if (const collator* c = collator_of(cx.coll); c && !c->deterministic)
+            return o.b = like_nondeterministic(sv(a[0]), sv(a[1]), esc, *c) != NOT, true;
     o.b = like_match(sv(a[0]), sv(a[1]), esc, FOLD) != NOT;
     return true;
 }

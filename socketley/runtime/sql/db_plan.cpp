@@ -754,6 +754,7 @@ bound::expr_ptr substitute(const bound::expr& e, int rte, const std::vector<targ
     out->type = e.type;
     out->loc = e.loc;
     out->explicit_coll = e.explicit_coll;
+    out->coll_loc = e.coll_loc;
     return out;
 }
 

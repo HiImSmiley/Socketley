@@ -1377,6 +1377,7 @@ bound::expr_ptr clone_shifted(const bound::expr& e, uint16_t up, bool aggregates
         return nullptr;
     out->type = e.type;
     out->explicit_coll = e.explicit_coll;
+    out->coll_loc = e.coll_loc;
     return out;
 }
 
@@ -3737,6 +3738,7 @@ bool binder::expr(const ast::expr& e, scope& sc, place p, bound::expr_ptr& out)
                 return fail("42804", "collations are not supported by type " + format_type(out->type.oid, -1), e.loc);
             out->type.coll = id ? id : collations::default_;
             out->explicit_coll = true;
+            out->coll_loc = e.loc;
             return true;
         }
         if (n != "C" && n != "default" && n != "POSIX" && n != "c" && n != "posix")
