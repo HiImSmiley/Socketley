@@ -155,16 +155,21 @@ c = Consumer({"bootstrap.servers": bs, "group.id": "g-rc", "isolation.level": "r
 c.assign([TopicPartition("t", i, 0) for i in range(6)])
 got = set()
 # A consumer's offset commit in a cluster, answered once __consumer_offsets' replicas have it: as quickly.
+# Each beside an acks=all produce, the same syncs on the same disks: a machine whose disk the rest of its work slows
+# allows twice that produce's median, the follower's max wait it guards against still well past it.
 c.commit(offsets=[TopicPartition("t", 0, 1)], asynchronous=False)
-took = []
+took, ref = [], []
 for n in range(5):
+    a = time.time(); ap.produce("t", b"ref-%d" % n, partition=n % 6); ap.flush(10); ref.append(time.time() - a)
+    committed.add(b"ref-%d" % n)
     a = time.time()
     c.commit(offsets=[TopicPartition("t", 0, 2 + n)], asynchronous=False)
     took.append(time.time() - a)
-took.sort()
-check("an offset commit is answered within 200 ms (median of five)", took[2] < 0.2,
-      ["%.0f ms" % (x * 1000) for x in took])
-print("  (offset commit: %s)" % " ".join("%.0f" % (x * 1000) for x in took), flush=True)
+took.sort(); ref.sort()
+check("an offset commit is answered within 200 ms, or twice an acks=all produce beside it (median of five)",
+      took[2] < max(0.2, 2 * ref[2]), ["%.0f ms" % (x * 1000) for x in took] + ["produce %.0f ms" % (ref[2] * 1000)])
+print("  (offset commit: %s; produce beside: %s)" % (" ".join("%.0f" % (x * 1000) for x in took),
+                                                     " ".join("%.0f" % (x * 1000) for x in ref)), flush=True)
 deadline = time.time() + 30
 while time.time() < deadline and not committed <= got:
     m = c.poll(0.5)

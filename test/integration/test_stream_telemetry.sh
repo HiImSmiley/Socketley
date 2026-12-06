@@ -58,10 +58,11 @@ grep -q 'metrics=org.apache.kafka.producer.' <<<"$out" && grep -q 'interval.ms=1
 # Ten seconds of producing at the subscription's one push a second: the client's first push comes after a jittered
 # half to one and a half intervals and its last at close, so four seconds gave two pushes or three as it fell.
 KT kafka-producer-perf-test.sh --topic t --num-records 250000 --record-size 100 --throughput 25000 --producer.config "$T/ops.props" \
-    --producer-props "bootstrap.servers=127.0.0.1:$P" client.id=perf-1 >/dev/null
+    --producer-props "bootstrap.servers=127.0.0.1:$P" client.id=perf-1 > "$T/perf.out" 2>&1
 st=$("$BIN" stats s)
 subs=$(awk -F: '/^api_requests.GetTelemetrySubscriptions:/ {print $2}' <<<"$st"); push=$(awk -F: '/^api_requests.PushTelemetry:/ {print $2}' <<<"$st")
-[ "${subs:-0}" -ge 1 ] && [ "${push:-0}" -ge 3 ] && ok || bad "the producer asks for its subscription and pushes" "subscriptions=$subs pushes=$push"
+[ "${subs:-0}" -ge 1 ] && [ "${push:-0}" -ge 3 ] && ok || bad "the producer asks for its subscription and pushes" \
+    "subscriptions=$subs pushes=$push; $(grep -iE 'telemetry|records sent|error|warn' "$T/perf.out" | tail -8)"
 out=$(Q 'org_apache_kafka_producer_record_send_total{client_id="perf-1"}')
 python3 - "$out" <<'PY' && ok || bad "record_send_total is the producer's total, with its labels" "$(head -c 600 <<<"$out")"
 import json, sys

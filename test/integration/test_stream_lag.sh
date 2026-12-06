@@ -100,16 +100,22 @@ wait_for 20 twelve && ok || bad "caught up and behind again, on_lag is called ag
 "$BIN" create stream one -p $((P + 20)) --anonymous --dir "$T/one" -s >/dev/null 2>&1 && ok \
     || bad "a stream of one shard is made" "$(tail -2 "$SOCKETLEY_DLOG")"
 for _ in $(seq 1 50); do ss -ltn 2>/dev/null | grep -q ":$((P + 20)) " && break; sleep 0.1; done
-sleep 1.5
 parts_of_one() { "$BIN" ps --json 2>/dev/null | python3 -c 'import json, sys
 d = json.load(sys.stdin); rows = d if isinstance(d, list) else d.get("runtimes", [])
 print(([r for r in rows if r.get("name") == "one"][0].get("stream") or {}).get("partitions", 0))'; }
-before=$(parts_of_one); seen=""
+# Once what the stream opens of its own has come to rest: the same count three times half a second apart.
+before=-1; same=0
+for _ in $(seq 1 40); do
+    n=$(parts_of_one); [ "$n" = "$before" ] && same=$((same + 1)) || same=0; before=$n
+    [ "$same" -ge 2 ] && break; sleep 0.5
+done
+seen=""
 for n in 1 2 3; do
     "$BIN" one topic create "fresh$n" --partitions 5 >/dev/null 2>&1 || bad "topic fresh$n is made" ""
     seen+="$(( $(parts_of_one) - before )) "; before=$(parts_of_one)
 done
-[ "$seen" = "5 5 5 " ] && ok || bad "a topic of five partitions is in ps --json's partitions at its create's answer, three times" "$seen"
+[ "$seen" = "5 5 5 " ] && ok || bad "a topic of five partitions is in ps --json's partitions at its create's answer, three times" \
+    "$seen; $("$BIN" stats one 2>&1 | grep -iE "topic|partition" | tr "\n" " " | head -c 300)"
 
 # The alert rules the stream ships load into a metrics runtime.
 if [ -f "$RULES" ]; then
