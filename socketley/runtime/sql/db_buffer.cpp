@@ -488,9 +488,19 @@ void buffer_pool::release_held()
 
 void buffer_pool::write_out(page_no first, page_no last)
 {
-    if (m_io && last >= first)
-        m_io->sync_range(m_fd, uint64_t(first) * page_size, static_cast<uint32_t>((uint64_t(last) - first + 1) * page_size),
-                         SYNC_FILE_RANGE_WRITE, [](int64_t) {});
+    if (!m_io || last < first)
+        return;
+    // It takes the slot of the write that ended the slice, so the ring never holds more than max_writes of the pool's.
+    ++m_writes_out;
+    if (!m_io->sync_range(m_fd, uint64_t(first) * page_size, static_cast<uint32_t>((uint64_t(last) - first + 1) * page_size),
+                          SYNC_FILE_RANGE_WRITE, [this, alive = std::weak_ptr<bool>(m_alive)](int64_t) {
+                              if (!alive.lock())
+                                  return;
+                              --m_writes_out;
+                              pump_writes();
+                              release_held();
+                          }))
+        --m_writes_out;
 }
 
 void buffer_pool::sync(std::function<void(bool)> done)

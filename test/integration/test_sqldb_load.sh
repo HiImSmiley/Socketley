@@ -155,7 +155,7 @@ for when in during held checkpointed; do
     if [ "$when" = during ]; then sleep "0.$((RANDOM % 5 + 3))"
     else
         for i in $(seq 1 600); do [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE query LIKE 'SELECT pg_sleep(30)%'" 5)" = 1 ] && break; sleep 0.1; done
-        [ "$when" = checkpointed ] && "$BIN" checkpoint db >/dev/null 2>&1
+        [ "$when" = checkpointed ] && "$BIN" db checkpoint >/dev/null 2>&1
     fi
     restart || { gone=0; echo "    the runtime does not answer after the kill ($when)"; }
     wait "$H" 2>/dev/null
@@ -192,7 +192,9 @@ q "CREATE TABLE big (id int PRIMARY KEY, k int, name text, d date)" 30 src >/dev
 q "\\copy big FROM '$T/rows.tsv'" 300 src >/dev/null
 q "CREATE INDEX big_k ON big (k)" 300 src >/dev/null
 PGPASSWORD=app-pw timeout 600 "$(pg_tool pg_dump)" "host=127.0.0.1 port=$P user=app dbname=src sslmode=disable" -Fc -f "$T/big.dump" 2>"$T/dump.err"
-ok "$?" 0 "pg_dump -Fc of the loaded table"
+rc=$?
+ok "$rc" 0 "pg_dump -Fc of the loaded table"
+[ "$rc" = 0 ] || head -5 "$T/dump.err" | sed 's/^/    /'
 q "CREATE DATABASE dst" >/dev/null
 s=$(date +%s%N)
 err=$(PGPASSWORD=app-pw timeout 900 "$(pg_tool pg_restore)" -d "host=127.0.0.1 port=$P user=app dbname=dst sslmode=disable" "$T/big.dump" 2>&1 | head -3)

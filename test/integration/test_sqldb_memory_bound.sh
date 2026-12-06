@@ -113,7 +113,7 @@ waiting=$(sed -n 's/^db_page_writes_waiting://p' <<<"$st")
 cached=$(sed -n 's/^db_pages_cached://p' <<<"$st")
 ok "$([ "${waiting:-0}" -le "${cached:-0}" ] && echo within || echo "${waiting:-none} waiting for ${cached:-none} pages")" within \
    "no more writes wait than the pool holds pages: a page asked for again joins its waiting write"
-"$BIN" checkpoint big >/dev/null 2>&1
+"$BIN" big checkpoint >/dev/null 2>&1
 peak=$(( $(kb VmHWM) / 1024 ))
 echo "    RSS ${b0} MB at the start, a peak of ${peak} MB over a load of 3.2M rows of 300 bytes at --cache 256M"
 ok "$([ $((peak - b0)) -lt 1280 ] && echo within || echo "peak $((peak - b0)) MB over the start")" within \

@@ -49,7 +49,8 @@ sql_users "$T/users" app app-pw || { echo "  FAIL: no users line written"; exit 
 sed -i 's/^\(app:.*\)$/\1 admin/' "$T/users"
 chmod 600 "$T/users"
 daemon_start "$BIN"
-# A small cache, so checkpoints come often and the owner frees and reuses page numbers while the readers read.
+# A small cache; checkpoints come by the log, so the torn phase asks for them, and the owner frees and reuses page
+# numbers while the readers read.
 "$BIN" create sql sr -p "$P" --shards 4 --bind 127.0.0.1 --users "$T/users" --dir "$T/db" --cache 4M \
     --fsync never -s >/dev/null 2>&1
 ok "$?" 0 "a runtime of four shards starts"
@@ -248,7 +249,9 @@ check() {   # check <output> <name> <want>
 out=$(run setup); check "$out" setup 20000
 ck=$(stat_sum db_checkpoints)
 an=$(stat_sum db_auto_analyzes)
-out=$(run torn); echo "$out" | grep -E '^first torn' | sed 's/^/    /'
+( for _ in 1 2 3 4 5; do sleep 1; "$BIN" sr checkpoint >/dev/null 2>&1; done ) &
+ckp=$!
+out=$(run torn); wait "$ckp"; echo "$out" | grep -E '^first torn' | sed 's/^/    /'
 check "$out" "torn states" 0
 check "$out" "holder errors" "[]"
 check "$out" busy yes
