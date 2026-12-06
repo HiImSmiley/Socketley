@@ -4718,9 +4718,11 @@ bool planner::finish(const query& q, rel_plan cur, const layout& outer, node_ptr
         // Groups as Postgres estimates them: the product of the key columns' distinct values up to the input's rows; a
         // key that is no plain column counts a tenth of the rows.
         double groups = 1;
+        a->groups_counted = !q.group_by.empty() && a->grouping_sets.empty();
         for (const uint16_t g : q.group_by)
         {
             const bound::expr& x = *q.targets[g].e;
+            a->groups_counted = a->groups_counted && x.k == bound::kind::column;
             groups *= x.k == bound::kind::column ? distinct_of(q, static_cast<const bound::column&>(x))
                                                  : std::max(1.0, cur.rows / 10);
         }

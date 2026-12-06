@@ -3290,6 +3290,11 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
     if (wide)
         while (fanout < 1024 && est * static_cast<double>(slot_bytes) / static_cast<double>(fanout) > flat_l2_table)
             fanout *= 2;
+    // Far more groups than the first pass's table holds: a row would mostly probe it full in vain, so each goes to its
+    // partition at once.  Only on a count of the key columns: a guess for an expression or a grouping set (ROLLUP's
+    // `k % 10`, a tenth of the rows) sent all of a 1,000-group rollup to disk.
+    const bool straight = wide && n.groups_counted &&
+                          est * static_cast<double>(slot_bytes) > 8.0 * static_cast<double>(flat_l2_table);
     for (;;)
     {
         struct partition
@@ -3433,21 +3438,22 @@ stream flat_agg_op(const aggregate_node& n, env& e, const row_ref* outer)
                             kw[i * nk] = null ? 0 : flat_word(krep[k], c.values[i]);
                         }
                     }
-                    if (!t.direct_tried)
+                    if (!t.direct_tried && !straight)
                         for (uint16_t i = 0; i < rows; ++i)
                             if (!kn[i])
                             {
                                 t.direct_setup(keys[i * nk]);
                                 break;
                             }
-                    t.make_room(rows);
+                    if (!straight)
+                        t.make_room(rows);
                     for (uint16_t i = 0; i < rows; ++i)
                     {
                         const uint64_t* k = keys + i * nk;
-                        if (!kn[i] && (at[i] = t.direct_find(k[0])))
+                        if (!straight && !kn[i] && (at[i] = t.direct_find(k[0])))
                             continue;
                         const uint64_t h = t.hash(k, kn[i]);
-                        at[i] = t.find(k, kn[i], h);
+                        at[i] = straight ? nullptr : t.find(k, kn[i], h);
                         if (at[i])
                             continue;
                         // Not held and no room: the row as words to its partition.

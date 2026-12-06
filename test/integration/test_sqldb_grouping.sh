@@ -149,6 +149,25 @@ ok "$(printf "SET work_mem = '64kB';\nSELECT count(*), sum(c), count(*) FILTER (
 ok "$(printf "SET work_mem = '64kB';\nSELECT count(*), sum(c) FROM (SELECT a, b, count(*) c FROM (SELECT g %% 300 a, g %% 7 b FROM generate_series(1, 30000) g) t GROUP BY GROUPING SETS ((a, b), (a), (b), ())) x;\n" | s)" \
    "2408|120000" "four sets past work_mem"
 
+# ── a guessed count of groups does not send the rows to disk ───────────────────
+# The planner guesses a tenth of the rows for an expression key and multiplies by the sets: ROLLUP (k % 10, k) over
+# 200,000 rows of 1,000 k is "600,000 groups" and fits one table.  With the spill directory made a file, only a run that
+# spills fails; GROUP BY g (200,000 groups ANALYZE counted) shows it would.
+printf "CREATE TABLE gk AS SELECT g, g %% 1000 AS k FROM generate_series(1, 200000) g;\nANALYZE gk;\n" | s >/dev/null
+if [ -d "$T/db/tmp" ]; then
+    rm -rf "$T/db/tmp" && touch "$T/db/tmp"
+    ok "$(printf "SET work_mem = '64kB';\nSELECT count(*), sum(c) FROM (SELECT k %% 10, k, count(*) c FROM gk GROUP BY ROLLUP (k %% 10, k)) x;\n" | s)" \
+       "1011|600000" "ROLLUP of expression keys on a guessed count: one table, nothing spilled"
+    ok "$(printf "SET work_mem = '64kB';\nSELECT count(*), sum(c) FROM (SELECT k %% 10, k %% 7, count(*) c FROM gk GROUP BY CUBE (k %% 10, k %% 7)) x;\n" | s)" \
+       "88|800000" "CUBE of expression keys on a guessed count: nothing spilled"
+    out=$(printf "SET work_mem = '64kB';\nSELECT count(*) FROM (SELECT g, count(*) FROM gk GROUP BY g) x;\n" | s 2>&1)
+    case "$out" in *ERROR*) out=refused;; esac
+    ok "$out" "refused" "200,000 counted groups past work_mem do spill (the check above can see a spill)"
+    rm -f "$T/db/tmp" && mkdir "$T/db/tmp"
+else
+    ok "no $T/db/tmp" "$T/db/tmp" "the runtime's spill directory"
+fi
+
 echo
 echo "=== $PASS/$TOTAL passed ==="
 [ "$FAIL" -eq 0 ]

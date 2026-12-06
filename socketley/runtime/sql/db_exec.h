@@ -419,6 +419,7 @@ struct aggregate_node final : node
     // numbers appended as further keys.  Empty: the keys are one set.
     std::vector<std::vector<uint16_t>> grouping_sets;
     std::vector<std::vector<int32_t>> set_keys;
+    bool groups_counted{false};   // rows is the key columns' distinct values, no guess for an expression or a set
     explicit aggregate_node(node_kind k) : node(k) {}    // hash_agg or sort_agg (input sorted on the keys)
 };
 
