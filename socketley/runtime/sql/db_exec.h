@@ -34,6 +34,8 @@ inline constexpr uint16_t batch_rows = 256;
 // One column of a batch: its values, and which of them are NULL.
 struct column
 {
+    // The values stay as they are: a column is filled before it is read, so 4 KB are not zeroed per column made.
+    column() noexcept {}
     type_ref type;
     datum values[batch_rows];
     uint64_t nulls[batch_rows / 64]{};   // bit i set: row i is NULL

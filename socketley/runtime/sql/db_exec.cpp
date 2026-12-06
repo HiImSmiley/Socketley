@@ -42,8 +42,8 @@ constexpr size_t pool_columns = 1024;   // 4 MB a thread at most
 std::vector<column> take_columns(size_t n)
 {
     auto& f = t_columns.free;
-    // Among the last few kept, one of exactly n columns, else the last one wider.
-    size_t pick = f.size();
+    // Among the last few kept, one of exactly n columns, else the last one wider, else the widest one, grown.
+    size_t pick = f.size(), widest = f.size();
     for (size_t i = f.size(); i-- > 0 && f.size() - i <= 8;)
     {
         if (f[i].size() == n)
@@ -53,7 +53,11 @@ std::vector<column> take_columns(size_t n)
         }
         if (f[i].size() > n && pick == f.size())
             pick = i;
+        if (widest == f.size() || f[i].size() > f[widest].size())
+            widest = i;
     }
+    if (pick == f.size())
+        pick = widest;
     std::vector<column> v;
     if (pick < f.size())
     {
