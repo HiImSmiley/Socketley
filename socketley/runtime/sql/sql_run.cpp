@@ -2503,6 +2503,8 @@ std::string sql_run::stats() const
         line(o, "moved_out", m_c.moved_out);
         line(o, "moved_in", m_c.moved_in);
         line(o, "move_refused", m_c.move_refused);
+        line(o, "graph_views", m_c.graph_views);
+        line(o, "graph_asks", m_c.graph_asks);
         // Reads are served on every shard, so a session's shard no longer says which one owns its database.
         std::string owns = std::to_string(m_shard) + " ";
         for (const auto& [name, e] : m_dbs)

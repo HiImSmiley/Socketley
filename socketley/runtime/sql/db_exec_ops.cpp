@@ -959,7 +959,9 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
     for (;;)
     {
         tally.open();
-        if (!e.opt.vectors)
+        // A mirror asks the owner's graph, whose answer it reads as the owner would.
+        vec::remote_graphs* const far = e.opt.vectors ? nullptr : e.opt.owner_graphs;
+        if (!e.opt.vectors && !far)
         {
             e.fail(std::string(needs_owner_state), "an hnsw index read");
             SQL_FAIL();
@@ -968,28 +970,54 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
         bool qnull = false;
         SQL_TRY_EVAL(run_scalar(n.query, outer, e, qev, qd, qnull));
         const std::string q = qnull ? std::string() : std::string(qd.s.view());
-        std::shared_ptr<vec::hnsw_graph> g = e.opt.vectors->ensure(n.index, n.cls, n.options);
-        if (g->st == vec::hnsw_graph::state::building)
-            co_await wait_awaiter{e, [g](std::function<void()> cb) { g->waiters.push_back(std::move(cb)); }};
+        std::shared_ptr<vec::hnsw_graph> g;
         std::string qp;
-        bool exact = qnull || g->st != vec::hnsw_graph::state::ready || !g->prepare(q, qp) || !g->fits(qp);
+        bool exact = qnull;
+        if (!far)
+        {
+            g = e.opt.vectors->ensure(n.index, n.cls, n.options);
+            if (g->st == vec::hnsw_graph::state::building)
+                co_await wait_awaiter{e, [g](std::function<void()> cb) { g->waiters.push_back(std::move(cb)); }};
+            exact = exact || g->st != vec::hnsw_graph::state::ready || !g->usable() || !g->prepare(q, qp) || !g->fits(qp);
+        }
+        else
+            exact = exact || e.t->changed(n.index);
         std::vector<std::string> own;
-        if (!exact && e.t->changed(n.index) && g->built_by != e.t->id())
+        if (!exact && !far && e.t->changed(n.index) && g->built_by != e.t->id())
             exact = !e.t->own_keys(n.index, [&](std::string_view k, bool deleted) {
                 if (!deleted)
                     own.emplace_back(k);
             });
-        const bool lazy = !exact && own.empty() && n.cls.m != vec::metric::cosine;
+        bool lazy = !exact && own.empty() && n.cls.m != vec::metric::cosine;
         std::unordered_set<std::string> taken;
         std::string hit_key, hit_row;
         size_t ef = std::max<uint32_t>(e.opt.ef_search, 1);
         std::vector<std::pair<float, uint32_t>> near;
+        std::shared_ptr<vec::remote_graphs::found> told;
+        size_t found_n = 0;   // the neighbours the last search gave
         std::vector<std::string> keys;
         std::vector<found> rows;
         std::vector<size_t> order;
         for (size_t round = 0;; ++round)
         {
             keys.clear();
+            if (!exact && far)
+            {
+                told = std::make_shared<vec::remote_graphs::found>();
+                co_await wait_awaiter{e, [&](std::function<void()> cb) {
+                    far->search(n.table, n.index, n.cls, n.options, q, ef, e.t->snapshot_ts(), told, std::move(cb));
+                }};
+                // A wider search the owner cannot answer ends the iterative scan: an exact read would repeat rows.
+                if (told->exact && round > 0)
+                    break;
+                exact = told->exact;
+                lazy = lazy && !exact;
+                found_n = told->keys.size();
+                if (!exact && !lazy)
+                    for (const std::string_view k : told->keys)
+                        if (taken.emplace(k).second)
+                            keys.emplace_back(k);
+            }
             if (exact)
             {
                 auto cur = e.t->scan(n.index, {}, false, {}, true);
@@ -1012,7 +1040,7 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     keys.emplace_back(k);
                 }
             }
-            else
+            else if (!far)
             {
                 // On a helper thread: the loop serves the other sessions meanwhile.
                 auto got = std::make_shared<vec::hnsw_registry::neighbours>();
@@ -1020,6 +1048,7 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     e.opt.vectors->search(g, qp, ef, e.t->snapshot_ts(), got, std::move(cb));
                 }};
                 near = std::move(*got);
+                found_n = near.size();
                 if (!lazy)
                     for (const auto& [d, node] : near)
                         if (std::string k(g->key(node)); taken.insert(k).second)
@@ -1036,9 +1065,9 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                 shape(out, n.out);
                 uint32_t want = n.yield_at ? n.yield_at : 8;
                 auto ready = std::make_shared<std::function<void()>>();
-                for (const auto& [d, node] : near)
+                for (size_t i = 0; i < found_n; ++i)
                 {
-                    hit_key.assign(g->key(node));
+                    hit_key.assign(far ? told->keys[i] : g->key(near[i].second));
                     if (!taken.insert(hit_key).second)
                         continue;
                     step got;
@@ -1175,7 +1204,7 @@ stream vector_scan_op(const vector_scan_node& n, env& e, const row_ref* outer)
                     co_yield &out;
             }
             // hnsw.iterative_scan: the graph searched again wider, its new rows after, until max_scan_tuples.
-            if (exact || !e.opt.iterative_scan || near.size() < ef || ef >= e.opt.max_scan_tuples)
+            if (exact || !e.opt.iterative_scan || found_n < ef || ef >= e.opt.max_scan_tuples)
                 break;
             ef = static_cast<size_t>(std::min<uint64_t>(ef * 2, e.opt.max_scan_tuples));
         }

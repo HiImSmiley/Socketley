@@ -926,8 +926,9 @@ struct exec_options
     socketley::file_io* io{nullptr};      // the spill files' reads and writes on the ring; none: plain calls
     bool analyze{false};                  // EXPLAIN ANALYZE: each node counts its rows, loops and time
     uint32_t split{0};                    // a read-only plan's largest scan cut into up to this many key ranges, 0: none
-    // The hnsw graphs (null on a mirror, whose reads of an index go to the owner) and pgvector's settings.
+    // The hnsw graphs (null on a mirror, which asks its owner's through `owner_graphs`) and pgvector's settings.
     vec::hnsw_registry* vectors{nullptr};
+    vec::remote_graphs* owner_graphs{nullptr};
     uint32_t ef_search{40};
     uint8_t iterative_scan{0};            // 0 off, 1 relaxed_order, 2 strict_order
     uint64_t max_scan_tuples{20000};

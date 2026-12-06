@@ -230,6 +230,7 @@ public:
         uint64_t handed_out{0}, handed_in{0}, handed_tls{0}, relayed{0};
         uint64_t mirror_sessions{0}, moved_out{0}, moved_in{0}, move_refused{0};
         uint64_t cdc_calls{0};
+        uint64_t graph_views{0}, graph_asks{0};   // a mirror's hnsw searches on its view, and those the owner ran
     };
     counters& counts() { return m_c; }
     event_loop& loop() { return m_loop; }
@@ -253,6 +254,10 @@ public:
     // A page of `db`'s feed, from its engine here or by the cdc call of the shard that owns it.
     void fetch_page(const std::string& db, db::feed_query q, std::function<void(db::feed_page)> done);
 
+    // A mirror's hnsw read: the `ef` nearest table keys from the owner of `db`, `out->exact` where it has no graph.
+    void search_at_owner(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                         const std::vector<std::string>& options, std::string_view q, size_t ef, uint64_t oldest,
+                         std::shared_ptr<db::vec::remote_graphs::found> out, std::function<void()> done);
 private:
     friend struct client_link;
     friend class changes_front;
@@ -361,6 +366,20 @@ private:
     // Mirrors of `name` closed on the other shards, their sessions ended with `force`; `done(sessions left)`.
     void unmirror_peers(const std::string& name, bool force, std::function<void(size_t)> done);
     void send_warm();
+    // The same through the owner's helper threads, where this shard has no view of its graph or a search here tore.
+    void search_remote(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                       const std::vector<std::string>& options, std::string_view q, size_t ef, uint64_t oldest,
+                       std::shared_ptr<db::vec::remote_graphs::found> out, std::function<void()> done);
+    // A mirror: the owner asked for the graph's memfd (at most once a second an index), which open_graph() maps.
+    void ask_graph(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                   const std::vector<std::string>& options);
+    void open_graph(int fd, std::string_view rest);
+    // The owner: the graph's memfd given to shard `to` once it is ready.
+    void give_graph(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                    const std::vector<std::string>& options, uint32_t to);
+    // The owner: that search on its graph, answered to `ticket` (empty: no graph to search).
+    void search_graph(uint64_t ticket, const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                      const std::vector<std::string>& options, std::string q, size_t ef, uint64_t oldest);
     std::string box_path(uint32_t shard) const;
     // An engine on the runtime's ring and timers, opened and recovered.
     bool open_engine(db::db_engine& e, const db::engine_options& o, std::string& why);
@@ -450,6 +469,7 @@ private:
     void restore_failed(std::string why);
     // Mirrors of other shards' databases by name, and those asked for.
     std::map<std::string, std::shared_ptr<db::db_engine>, std::less<>> m_mirrors;
+    std::unordered_map<std::string, uint64_t> m_graph_asked;   // a mirror's last ask for a graph, by database and tree
     std::set<std::string, std::less<>> m_mirror_asked;
     // Moved sessions' states sent ahead of their descriptors, by number, each until its descriptor comes or 10 s pass.
     struct parked_state

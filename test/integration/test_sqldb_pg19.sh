@@ -3478,6 +3478,81 @@ checkf iso 'DROP TABLE pg19_sc' "$(cat <<'WANT'
 WANT
 )"
 
+# COPY TO of a partitioned table (Postgres 19): each leaf whole, breadth first and by oid, columns by the root's names,
+# under the root's rights alone; with the root's row security, as COPY (SELECT ...) reads it
+check iso 'CREATE TABLE pg19_cp (k int, v text, w int) PARTITION BY RANGE (k)' ""
+check iso 'CREATE TABLE pg19_cp_hi PARTITION OF pg19_cp FOR VALUES FROM (100) TO (200) PARTITION BY LIST (w)' ""
+check iso 'CREATE TABLE pg19_cp_lo (v text, w int, k int)' ""
+check iso 'ALTER TABLE pg19_cp ATTACH PARTITION pg19_cp_lo FOR VALUES FROM (0) TO (100)' ""
+check iso 'CREATE TABLE pg19_cp_hi_a PARTITION OF pg19_cp_hi FOR VALUES IN (1)' ""
+check iso 'CREATE TABLE pg19_cp_hi_b PARTITION OF pg19_cp_hi FOR VALUES IN (2)' ""
+check iso 'CREATE TABLE pg19_cp_mid PARTITION OF pg19_cp FOR VALUES FROM (200) TO (300)' ""
+check iso 'INSERT INTO pg19_cp VALUES (150, '\''b2'\'', 2), (5, '\''a'\'', 1), (250, '\''m'\'', 9), (120, '\''b1'\'', 1), (7, '\''c'\'', NULL)' ""
+check iso 'COPY pg19_cp TO STDOUT' "$(cat <<'WANT'
+5	a	1
+7	c	\N
+250	m	9
+120	b1	1
+150	b2	2
+WANT
+)"
+check iso 'COPY pg19_cp (w, k) TO STDOUT WITH (FORMAT csv, HEADER)' "$(cat <<'WANT'
+w,k
+1,5
+,7
+9,250
+1,120
+2,150
+WANT
+)"
+check iso 'COPY pg19_cp TO STDOUT WITH (FORMAT json)' "$(cat <<'WANT'
+{"k":5,"v":"a","w":1}
+{"k":7,"v":"c","w":null}
+{"k":250,"v":"m","w":9}
+{"k":120,"v":"b1","w":1}
+{"k":150,"v":"b2","w":2}
+WANT
+)"
+check iso 'COPY pg19_cp_hi TO STDOUT' "$(cat <<'WANT'
+120	b1	1
+150	b2	2
+WANT
+)"
+check iso 'CREATE ROLE pg19_cpr' ""
+check iso 'GRANT SELECT ON pg19_cp TO pg19_cpr' ""
+check iso 'SET ROLE pg19_cpr; COPY pg19_cp TO STDOUT' "$(cat <<'WANT'
+5	a	1
+7	c	\N
+250	m	9
+120	b1	1
+150	b2	2
+WANT
+)"
+check iso 'SET ROLE pg19_cpr; SELECT count(*) FROM pg19_cp_lo' "$(cat <<'WANT'
+ERROR:  permission denied for table pg19_cp_lo
+WANT
+)"
+check iso 'ALTER TABLE pg19_cp ENABLE ROW LEVEL SECURITY' ""
+check iso 'CREATE POLICY pg19_cpp ON pg19_cp USING (k < 200)' ""
+check iso 'SET ROLE pg19_cpr; COPY pg19_cp TO STDOUT' "$(cat <<'WANT'
+5	a	1
+7	c	\N
+120	b1	1
+150	b2	2
+WANT
+)"
+check iso 'CREATE TABLE pg19_cpe (a int) PARTITION BY LIST (a)' ""
+check iso 'COPY pg19_cpe TO STDOUT (FORMAT csv, HEADER)' "a"
+check iso 'COPY pg19_cp (nope) TO STDOUT' "ERROR:  column \"nope\" of relation \"pg19_cp\" does not exist"
+check iso 'SELECT pg_partition_root('\''pg19_cp_hi_a'\'')::text, pg_partition_root('\''pg19_cp'\'')::text, pg_partition_root('\''pg19_cp_lo'\'')::text, pg_partition_root('\''pg_class'\'') IS NULL' "$(cat <<'WANT'
+ pg_partition_root | pg_partition_root | pg_partition_root | ?column? 
+-------------------+-------------------+-------------------+----------
+ pg19_cp           | pg19_cp           | pg19_cp           | t
+(1 row)
+WANT
+)"
+check iso 'DROP TABLE pg19_cp, pg19_cpe; DROP ROLE pg19_cpr' ""
+
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

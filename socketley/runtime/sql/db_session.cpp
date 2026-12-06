@@ -3041,6 +3041,8 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             o.split = static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)) + 1;
         if (!m_engine.mirror())
             o.vectors = &m_engine.vectors();
+        else
+            o.owner_graphs = m_engine.options().owner_graphs.get();
         if (m_track_counts)
             o.stats = &m_engine.rel_stats();
         o.ef_search = static_cast<uint32_t>(std::strtoul(guc("hnsw.ef_search").c_str(), nullptr, 10));
@@ -4750,7 +4752,8 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
             }
             if (r->k == relation_desc::kind::sequence)
                 return done(db_error{"42809", "cannot copy from sequence \"" + r->name + "\""}, {});
-            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::materialized_view)
+            if (r->k != relation_desc::kind::table && r->k != relation_desc::kind::materialized_view &&
+                r->k != relation_desc::kind::partitioned)
                 return done(db_error{"42809", "cannot copy from non-table relation \"" + r->name + "\""}, {});
         }
         // Postgres' CopyGetAttnums: no generated column, none twice.
@@ -4831,14 +4834,41 @@ void db_session::run_copy(const ast::statement& st, std::function<void(db_error,
         };
         for (size_t i = 0; i < names.size(); ++i)
             sql += (i ? ", " : "") + quote(names[i]);
-        const schema_desc* sc = cat->schema(r->schema);
-        sql += " FROM " + (sc ? quote(sc->name) + "." : std::string()) + quote(r->name);
+        const auto from = [&](const relation_desc& t) {
+            const schema_desc* sc = cat->schema(t.schema);
+            return (sc ? quote(sc->name) + "." : std::string()) + quote(t.name);
+        };
+        bind_context leaves_cx = cx;
+        bool rls = false;
+        if (bind_error re; r->k == relation_desc::kind::partitioned && !row_security_applies(cx, *r, rls, re))
+            return done(failed(re), {});
+        if (r->k == relation_desc::kind::partitioned && !rls)
+        {
+            // Postgres 19's COPY TO of a partitioned table: each leaf whole, breadth first and by oid as
+            // find_all_inheritors lists them, under the root's rights alone.
+            std::vector<const relation_desc*> todo{r};
+            const std::string cols = sql.substr(6);
+            sql.clear();
+            for (size_t i = 0; i < todo.size(); ++i)
+            {
+                if (todo[i]->k != relation_desc::kind::partitioned)
+                    sql += (sql.empty() ? "SELECT " : " UNION ALL SELECT ") + cols + " FROM ONLY " + from(*todo[i]);
+                for (const relation_desc* c : cat->partitions(todo[i]->id))
+                    todo.push_back(c);
+            }
+            if (sql.empty())
+                sql = "SELECT " + cols + " FROM " + from(*r) + " WHERE false";
+            leaves_cx.superuser = true;
+            leaves_cx.who.superuser = true;
+        }
+        else
+            sql += " FROM " + from(*r);
         std::vector<ast::statement_ptr> stmts;
         pg::sql_error perr;
         if (!parse_one(sql, stmts, perr))
             return done(db_error{perr.sqlstate, perr.message}, {});
         bind_error be;
-        if (!db::bind(*stmts[0], cx, p->q, be))
+        if (!db::bind(*stmts[0], leaves_cx, p->q, be))
             return done(db_error{be.sqlstate, be.message}, {});
     }
     else
@@ -5703,6 +5733,7 @@ void db_session::fill_index(std::shared_ptr<const relation_desc> table, oid inde
                         return;
                     g->st = vec::hnsw_graph::state::ready;
                     g->built_by = m_txn ? m_txn->id() : 0;
+                    g->publish(true);
                     m_engine.vectors().put(tree, g);
                     (*loop)();
                 });

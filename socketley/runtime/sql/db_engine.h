@@ -47,6 +47,7 @@ struct engine_options
     routine_runner* routines{nullptr};      // the runtime's LANGUAGE lua, null where it has none
     replicated_log* replicated{nullptr};    // --nodes: the database's Raft group, its log
     socketley::hash_pool* searches{nullptr};   // the runtime's threads an hnsw search runs on, null for the loop
+    std::shared_ptr<vec::remote_graphs> owner_graphs;   // a mirror's: its owner's hnsw graphs
 };
 
 class db_engine

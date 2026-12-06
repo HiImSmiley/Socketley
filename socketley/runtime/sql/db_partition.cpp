@@ -1,6 +1,7 @@
 #include "db_partition.h"
 
 #include <algorithm>
+#include <functional>
 #include <cctype>
 #include <cstring>
 #include <limits>
@@ -777,6 +778,36 @@ std::unique_ptr<partition_router::level> make_level(const catalog_view& cat, con
             const bool ad = a.bound.k != partition_bound::kind::range, bd = b.bound.k != partition_bound::kind::range;
             return ad != bd ? bd : a.lower < b.lower;
         });
+    else if (lv->strategy == 'l')
+    {
+        // Postgres' PartitionDesc order: by the least value each takes, one that takes NULL alone after, the default last.
+        std::vector<std::pair<int, std::string>> least(lv->parts.size(), {2, std::string()});
+        for (size_t i = 0; i < lv->parts.size(); ++i)
+            if (lv->parts[i].bound.k == partition_bound::kind::list)
+            {
+                least[i].first = 1;
+                for (const partition_bound::value& v : lv->parts[i].bound.in)
+                    if (v.text)
+                    {
+                        std::string k = list_key(lv->key_types[0], v, tz);
+                        if (least[i].first == 1 || k < least[i].second)
+                            least[i] = {0, std::move(k)};
+                    }
+            }
+        std::vector<size_t> order(lv->parts.size());
+        for (size_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return least[a] < least[b]; });
+        std::vector<partition_router::level::part> sorted;
+        sorted.reserve(order.size());
+        for (const size_t i : order)
+            sorted.push_back(std::move(lv->parts[i]));
+        lv->parts = std::move(sorted);
+    }
+    else if (lv->strategy == 'h')
+        std::stable_sort(lv->parts.begin(), lv->parts.end(), [](const auto& a, const auto& b) {
+            return std::pair(a.bound.modulus, a.bound.remainder) < std::pair(b.bound.modulus, b.bound.remainder);
+        });
     for (size_t i = 0; i < lv->parts.size(); ++i)
     {
         const auto& pt = lv->parts[i];
@@ -988,6 +1019,21 @@ std::shared_ptr<const partition_router> partition_router::build(const catalog_vi
     if (!r->m_parent)
         r->m_parent = std::make_shared<relation_desc>(parent);
     r->m_top = std::shared_ptr<level>(make_level(cat, parent, parent, r->m_leaves, r->m_exprs, tz).release());
+    // The leaves in the order of their partitions' bounds, depth first, as Postgres' Append lists them.
+    std::vector<leaf> ordered;
+    ordered.reserve(r->m_leaves.size());
+    const std::function<void(level&)> walk = [&](level& lv) {
+        for (level::part& pt : lv.parts)
+            if (pt.sub)
+                walk(*pt.sub);
+            else if (pt.leaf >= 0)
+            {
+                ordered.push_back(std::move(r->m_leaves[static_cast<size_t>(pt.leaf)]));
+                pt.leaf = static_cast<int>(ordered.size() - 1);
+            }
+    };
+    walk(*r->m_top);
+    r->m_leaves = std::move(ordered);
     return r;
 }
 

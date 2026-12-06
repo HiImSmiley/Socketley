@@ -60,11 +60,19 @@ const char* operator_of(metric m);
 // pgvector's limits on what an index keeps: dimensions of a dense or bit value, non-zero elements of a sparse one.
 bool index_dims_ok(std::string_view method, type_oid t, int32_t typmod, db_error& e);
 
+// The graph's arrays live in one memfd reserved whole and sparse, so the database's other shards map it once and search
+// it themselves (a view); the owner changes it under a seqlock its views check after each search.
 class hnsw_graph : public std::enable_shared_from_this<hnsw_graph>
 {
 public:
     hnsw_graph(opclass c, uint32_t m, uint32_t ef_construction);
     ~hnsw_graph();
+    // Another shard's graph from its memfd, read-only; null when `fd` holds none (it is closed either way).
+    static std::shared_ptr<hnsw_graph> open_view(int fd);
+    int fd() const { return m_fd; }
+    bool view() const { return m_view; }
+    // False where the memfd could not be made or an array filled up: its reads are exact scans.
+    bool usable() const { return m_base && !m_full; }
     hnsw_graph(const hnsw_graph&) = delete;
     hnsw_graph& operator=(const hnsw_graph&) = delete;
 
@@ -73,11 +81,12 @@ public:
     // as pgvector's HnswFormIndexValue does a zero vector of a cosine class.
     bool prepare(std::string_view datum, std::string& out) const;
     // Whether a prepared value has the dimensions of the graph's, which an empty graph takes any of.
-    bool fits(std::string_view prepared) const { return m_keys_off.empty() || dims_of(prepared) == m_dim; }
+    bool fits(std::string_view prepared) const;
 
     // ── building: append every value first, then link each, from any thread ─
-    void append(std::string_view key, std::string_view prepared);
-    size_t size() const { return m_keys_off.size(); }
+    // False once an array is full: the graph takes no more and usable() says so.
+    bool append(std::string_view key, std::string_view prepared);
+    size_t size() const { return m_n; }
     // Links node `n` into the graph; safe beside other link() calls once no append() runs.
     void link(uint32_t n);
     // The nodes appended and not linked yet, linked on `threads` helper threads, whose end an eventfd read on `io`
@@ -93,10 +102,11 @@ public:
     // The `ef` nearest nodes to the prepared `q` that a snapshot after `oldest` may still see, nearest first; from any
     // thread, beside the loop's apply() (which holds `rw` for each commit).
     void search(std::string_view q, size_t ef, uint64_t oldest, std::vector<std::pair<float, uint32_t>>& out) const;
-    std::string_view key(uint32_t n) const
-    {
-        return std::string_view(m_keys).substr(m_keys_off[n], m_keys_len[n]);
-    }
+    // The same on a view, without a lock: false where the owner changed the graph under each try, or it went.
+    bool search_view(std::string_view q, size_t ef, uint64_t oldest, std::vector<std::pair<float, uint32_t>>& out) const;
+    // Whether a view's graph is still the owner's one for its index.
+    bool current() const;
+    std::string_view key(uint32_t n) const { return std::string_view(m_keys + m_keys_off[n], m_keys_len[n]); }
     size_t live() const { return m_live; }
     size_t memory() const;
 
@@ -119,40 +129,59 @@ public:
     struct scratch;
     // Searches on helper threads share it; the loop takes it alone to apply a commit.
     mutable socketley::writer_first_lock rw;
+    // The owner: its views told a change begins, and after it what they may read (count, entry, state).
+    void begin_change();
+    void publish(bool ready);
+    // The owner: its views told the graph is no longer the index's.
+    void retire();
 
 private:
+    struct head;
+    hnsw_graph() = default;
+    bool map(int fd, bool writable);
     float dist(const char* a, const char* b) const;
     size_t dims_of(std::string_view prepared) const;
-    const char* at(uint32_t n) const { return m_data.data() + m_data_off[n]; }
+    const char* at(uint32_t n) const { return m_data + m_data_off[n]; }
     uint32_t* links(uint32_t n, int level);
     const uint32_t* links(uint32_t n, int level) const { return const_cast<hnsw_graph*>(this)->links(n, level); }
     size_t width(int level) const { return level == 0 ? m_m0 : m_m; }
     int draw_level();
     template <bool Locked>
-    void layer(const char* q, const std::vector<uint32_t>& entry, size_t ef, int level, scratch& s,
+    void layer(const char* q, const std::vector<uint32_t>& entry, size_t ef, int level, uint32_t limit, scratch& s,
                std::vector<std::pair<float, uint32_t>>& out, uint64_t oldest = 0, bool filtered = false) const;
+    void walk_down(const char* q, size_t ef, uint64_t oldest, int64_t entry, int top, uint32_t limit,
+                   std::vector<std::pair<float, uint32_t>>& out) const;
     void select(std::vector<std::pair<float, uint32_t>>& cand, size_t lm) const;
     void connect(uint32_t from, uint32_t to, float d, int level);
     std::mutex& lock_of(uint32_t n) const { return m_locks[n % lock_count]; }
-    uint32_t add_one(std::string_view key, std::string_view prepared);
+    int64_t add_one(std::string_view key, std::string_view prepared);
 
     opclass m_cls;
-    uint32_t m_m, m_m0, m_efc;
-    double m_ml;
-    uint64_t m_rng;
+    uint32_t m_m{0}, m_m0{0}, m_efc{0};
+    double m_ml{0};
+    uint64_t m_rng{0};
     size_t m_dim{0};   // a dense value's elements, a bit value's bytes
-    // Each node's value, key, level and links: layer 0 in one array of (count, 2m ids); upper layers per node.
-    std::string m_data;
-    std::vector<uint64_t> m_data_off;
-    std::string m_keys;
-    std::vector<uint64_t> m_keys_off;
-    std::vector<uint32_t> m_keys_len;
-    std::vector<uint8_t> m_level;
-    std::vector<uint32_t> m_l0;
-    std::vector<std::vector<uint32_t>> m_upper;
-    std::vector<uint64_t> m_dead;   // the commit that ended the node's row, 0 while it is live
-    std::vector<uint64_t> m_born;   // the commit that made it, 0 for one the graph was built with; a snapshot before
-                                    // it reads the row's older value at that value's node
+    // The memfd and its mapping: the head, then each node's value, key, level and links (layer 0 in one array of
+    // (count, 2m ids), upper layers at an offset per node into one array).
+    int m_fd{-1};
+    char* m_base{nullptr};
+    size_t m_len{0};
+    bool m_view{false}, m_full{false};
+    head* m_head{nullptr};
+    uint64_t* m_data_off{nullptr};
+    uint64_t* m_keys_off{nullptr};
+    uint32_t* m_keys_len{nullptr};
+    uint8_t* m_level{nullptr};
+    uint64_t* m_dead{nullptr};   // the commit that ended the node's row, 0 while it is live
+    uint64_t* m_born{nullptr};   // the commit that made it, 0 for one the graph was built with; a snapshot before it
+                                 // reads the row's older value at that value's node
+    uint64_t* m_upper_off{nullptr};
+    uint32_t* m_l0{nullptr};
+    uint32_t* m_upper{nullptr};
+    char* m_keys{nullptr};
+    char* m_data{nullptr};
+    uint32_t m_n{0};
+    uint64_t m_data_used{0}, m_keys_used{0}, m_upper_used{0};
     std::unordered_multimap<uint64_t, uint32_t> m_by_key;   // live nodes by their key's hash
     size_t m_live{0};
     size_t m_linked{0};
@@ -172,7 +201,13 @@ public:
         const auto it = m_graphs.find(t);
         return it == m_graphs.end() ? nullptr : it->second;
     }
-    void put(tree_id t, std::shared_ptr<hnsw_graph> g) { m_graphs[t] = std::move(g); }
+    void put(tree_id t, std::shared_ptr<hnsw_graph> g)
+    {
+        std::shared_ptr<hnsw_graph>& at = m_graphs[t];
+        if (at && at != g)
+            at->retire();
+        at = std::move(g);
+    }
     // Where a graph is built from: the store's committed trees, the ring its helper threads report through, and the
     // loop's later(), on which a scan that waited for a page goes on.
     void attach(store& s, socketley::file_io* io, std::function<void(std::function<void()>)> later,
@@ -191,7 +226,11 @@ public:
     // The graph of `tree`; one being built from the committed tree where it had none or a stale one (state building,
     // its waiters called once it is ready).
     std::shared_ptr<hnsw_graph> ensure(tree_id tree, opclass c, const std::vector<std::string>& options);
-    void drop(tree_id t) { m_graphs.erase(t); }
+    void drop(tree_id t);
+    // A mirror's: the owner's graph of `tree` as mapped here, null where none is or it is no longer the index's.
+    std::shared_ptr<hnsw_graph> view(tree_id tree);
+    // The owner's graph of `tree` from its memfd; false (and `fd` closed) where it holds none.
+    bool attach_view(tree_id tree, int fd);
     bool empty() const { return m_graphs.empty(); }
     // The store's hook: a commit as it is published.
     void published(const commit& c, uint64_t ts);
@@ -206,6 +245,26 @@ private:
     socketley::hash_pool* m_searches{nullptr};
     uint32_t m_lane{0};
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
+};
+
+// The graphs of a database another shard owns, which it searches for a mirror's read.
+class remote_graphs
+{
+public:
+    virtual ~remote_graphs() = default;
+    // A search's answer: the table keys nearest first, as views into `bytes`; `exact` where the owner has no graph to
+    // answer from (an exact scan reads instead).
+    struct found
+    {
+        std::string bytes;
+        std::vector<std::string_view> keys;
+        bool exact{false};
+    };
+    // The `ef` nearest entries of index `tree` of table `table` to the value `q` a snapshot at `oldest` may see; `done`
+    // on the loop once `out` holds them.
+    virtual void search(tree_id table, tree_id tree, opclass c, const std::vector<std::string>& options,
+                        std::string_view q, size_t ef, uint64_t oldest, std::shared_ptr<found> out,
+                        std::function<void()> done) = 0;
 };
 
 // The helper threads a graph is linked on: half the cores, at most eight.

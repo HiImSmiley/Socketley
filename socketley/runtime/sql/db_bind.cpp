@@ -3348,7 +3348,8 @@ bool binder::remove(const ast::delete_statement& s, std::unique_ptr<query>& out,
 // without FORCE), -1 where it would and row_security is off, with 42501 in `err`.
 int row_security_state(const bind_context& cx, const relation_desc& r, const principal& p, bind_error& err)
 {
-    if (r.k != relation_desc::kind::table || !r.row_security || p.superuser)
+    // A partitioned table's policies filter what is read through it; a leaf read by name has its own.
+    if ((r.k != relation_desc::kind::table && r.k != relation_desc::kind::partitioned) || !r.row_security || p.superuser)
         return 0;
     if (const role_desc* d = role_catalog(*cx.catalog, cx.global.get()).role(p.user); d && d->bypassrls)
         return 0;

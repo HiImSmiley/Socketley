@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 #include "sql_instance.h"
@@ -36,6 +37,8 @@ constexpr std::string_view handed_marker = "SQLH1\n";
 constexpr std::string_view moved_marker = "SQLH2\n";
 // A database's shared pages, from its owner to a shard that reads it.
 constexpr std::string_view pages_marker = "SQLP1\n";
+// An hnsw graph's memfd, from the database's owner to a shard that reads it.
+constexpr std::string_view graph_marker = "SQLG1\n";
 // What a relayed connection may hold unsent either way before the other side waits for it.
 constexpr size_t relay_window = 256u << 10;
 constexpr size_t most_row = 16u << 20;
@@ -57,6 +60,72 @@ enum op : uint8_t
     op_kill = 'L',     // MySQL's KILL of a connection this shard does not have, to every other shard
     op_sha2 = 'H',     // a caching_sha2_password verifier a full sign-in left, to every other shard
     op_park = 'P',     // a moving session's state too large to go with its descriptor, to the owner ahead of it
+    op_graph = 'G',    // an hnsw read of a mirror, to the owner, whose graph answers with the nearest table keys
+    op_graph_view = 'A',   // a mirror asks the owner for an hnsw graph's memfd, given through the shards' mailbox
+};
+
+// The graph's hnsw index of `table` in the owner's catalog: the tree a mirror names may be one an older catalog had.
+bool hnsw_index_of(const db::db_engine& e, db::tree_id table, db::tree_id tree)
+{
+    const auto v = e.ready() ? e.catalog_now() : nullptr;
+    const db::relation_desc* rel = v ? v->by_tree(table) : nullptr;
+    return rel && std::any_of(rel->indexes.begin(), rel->indexes.end(),
+                              [tree](const db::index_desc& x) { return x.tree == tree && x.method == "hnsw"; });
+}
+
+void put_graph_ask(writer& w, const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                   const std::vector<std::string>& options)
+{
+    w.bytes(db);
+    w.u32(table);
+    w.u32(tree);
+    w.u32(c.type);
+    w.u8(static_cast<uint8_t>(c.m));
+    w.u32(static_cast<uint32_t>(options.size()));
+    for (const std::string& x : options)
+        w.bytes(x);
+}
+
+bool get_graph_ask(reader& r, std::string& db, uint32_t& table, uint32_t& tree, db::vec::opclass& c,
+                   std::vector<std::string>& options)
+{
+    uint32_t type = 0, n = 0;
+    uint8_t m = 0;
+    if (!r.bytes(db, most_row) || !r.u32(table) || !r.u32(tree) || !r.u32(type) || !r.u8(m) ||
+        m > static_cast<uint8_t>(db::vec::metric::jaccard) || !r.u32(n) || n > r.left() / 4)
+        return false;
+    c = {type, static_cast<db::vec::metric>(m)};
+    options.resize(n);
+    for (std::string& x : options)
+        if (!r.bytes(x, 4096))
+            return false;
+    return true;
+}
+
+// A mirror's hnsw reads, searched on the owner's graph.
+class graphs_at_owner final : public db::vec::remote_graphs
+{
+public:
+    graphs_at_owner(sql_run& run, std::string db, std::shared_ptr<bool> alive)
+        : m_run(run), m_db(std::move(db)), m_alive(std::move(alive))
+    {
+    }
+    void search(db::tree_id table, db::tree_id tree, db::vec::opclass c, const std::vector<std::string>& options,
+                std::string_view q, size_t ef, uint64_t oldest, std::shared_ptr<found> out,
+                std::function<void()> done) override
+    {
+        if (!*m_alive)
+        {
+            out->exact = true;
+            return done();
+        }
+        m_run.search_at_owner(m_db, table, tree, c, options, q, ef, oldest, std::move(out), std::move(done));
+    }
+
+private:
+    sql_run& m_run;
+    std::string m_db;
+    std::shared_ptr<bool> m_alive;
 };
 
 std::string frame(op o)
@@ -410,6 +479,29 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
         });
         return answer_ticket(ticket, "\1");
     }
+    case op_graph:
+    {
+        std::string name;
+        uint32_t table = 0, tree = 0, ef = 0;
+        db::vec::opclass c;
+        std::vector<std::string> options;
+        uint64_t oldest = 0;
+        std::string_view q;
+        if (!get_graph_ask(r, name, table, tree, c, options) || !r.view(q, most_row) || !r.u32(ef) || !r.u64(oldest) ||
+            ef == 0)
+            return answer_ticket(ticket, {});
+        return search_graph(ticket, name, table, tree, c, options, std::string(q), ef, oldest);
+    }
+    case op_graph_view:
+    {
+        std::string name;
+        uint32_t table = 0, tree = 0, to = 0;
+        db::vec::opclass c;
+        std::vector<std::string> options;
+        if (get_graph_ask(r, name, table, tree, c, options) && r.u32(to) && to < m_nshards && to != m_shard)
+            give_graph(name, table, tree, c, options, to);
+        return answer_ticket(ticket, {});
+    }
     case op_sha2:
     {
         std::string user, form, verifier;
@@ -674,6 +766,8 @@ void sql_run::take_handed(int fd, std::string backlog)
 {
     if (std::string_view(backlog).starts_with(pages_marker))
         return open_mirror(fd, std::string_view(backlog).substr(pages_marker.size()));
+    if (std::string_view(backlog).starts_with(graph_marker))
+        return open_graph(fd, std::string_view(backlog).substr(graph_marker.size()));
     // A connection another shard hands in before this one's databases are open waits for them, as its backlog does.
     if (!m_accepting && !m_stopped && m_early_handed.size() < 1024)
     {
@@ -868,6 +962,7 @@ void sql_run::open_mirror(int fd, std::string_view rest)
     o.dir = m_eo.dir + "/db/" + std::to_string(id);
     o.mirror_pages = fd;
     o.shard = m_shard;
+    o.owner_graphs = std::make_shared<graphs_at_owner>(*this, name, m_alive);
     auto e = std::make_shared<db::db_engine>();
     std::string why;
     if (!open_engine(*e, o, why))
@@ -883,6 +978,192 @@ void sql_run::open_mirror(int fd, std::string_view rest)
         if (*alive)
             mirror_settled(name);
     });
+}
+
+void sql_run::search_at_owner(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                              const std::vector<std::string>& options, std::string_view q, size_t ef, uint64_t oldest,
+                              std::shared_ptr<db::vec::remote_graphs::found> out, std::function<void()> done)
+{
+    const auto mit = m_mirrors.find(db);
+    std::shared_ptr<db::vec::hnsw_graph> v = mit != m_mirrors.end() ? mit->second->vectors().view(tree) : nullptr;
+    if (!v)
+    {
+        ask_graph(db, table, tree, c, options);
+        return search_remote(db, table, tree, c, options, q, ef, oldest, std::move(out), std::move(done));
+    }
+    // The owner's graph mapped here, searched on this shard's helper threads without asking the owner.
+    struct walk
+    {
+        std::string q;
+        db::vec::hnsw_registry::neighbours near;
+        bool ok{false};
+    };
+    auto w = std::make_shared<walk>();
+    if (!v->prepare(q, w->q) || !v->fits(w->q))
+    {
+        out->exact = true;
+        return done();
+    }
+    m_search.submit(
+        m_search.next_lane(), [v, w, ef, oldest] { w->ok = v->search_view(w->q, ef, oldest, w->near); },
+        [this, alive = m_alive, v, w, out, done = std::move(done), db, table, tree, c, options, q = std::string(q), ef,
+         oldest]() mutable {
+            if (!*alive)
+                return;
+            if (!w->ok)
+                return search_remote(db, table, tree, c, options, q, ef, oldest, std::move(out), std::move(done));
+            ++m_c.graph_views;
+            size_t bytes = 0;
+            for (const auto& [d, node] : w->near)
+                bytes += v->key(node).size();
+            out->bytes.reserve(bytes);
+            for (const auto& [d, node] : w->near)
+                out->bytes.append(v->key(node));
+            out->keys.resize(w->near.size());
+            size_t at = 0;
+            for (size_t i = 0; i < w->near.size(); ++i)
+            {
+                const size_t len = v->key(w->near[i].second).size();
+                out->keys[i] = std::string_view(out->bytes).substr(at, len);
+                at += len;
+            }
+            done();
+        });
+}
+
+void sql_run::ask_graph(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                        const std::vector<std::string>& options)
+{
+    const auto g = global_view();
+    const db::database_desc* d = g ? g->database(db) : nullptr;
+    // At most one ask a second per index: the owner gives the memfd once its graph is ready.
+    const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                   std::chrono::steady_clock::now().time_since_epoch())
+                                                   .count());
+    uint64_t& last = m_graph_asked[db + '\0' + std::to_string(tree)];
+    if (!m_peers || !d || now - last < 1000)
+        return;
+    last = now;
+    writer w(frame(op_graph_view));
+    put_graph_ask(w, db, table, tree, c, options);
+    w.u32(m_shard);
+    m_peers->call(owner_of(*d), w.take(), [](bool, std::string_view) {});
+}
+
+void sql_run::give_graph(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                         const std::vector<std::string>& options, uint32_t to)
+{
+    const auto it = m_dbs.find(db);
+    std::shared_ptr<db::db_engine> e = it == m_dbs.end() ? nullptr : it->second;
+    if (!e || !m_box || !hnsw_index_of(*e, table, tree))
+        return;
+    std::shared_ptr<db::vec::hnsw_graph> g = e->vectors().ensure(tree, c, options);
+    const auto give = [this, alive = m_alive, g, db, tree, to] {
+        // A graph of a transaction's CREATE INDEX is the committed one only once that commit published it.
+        if (!*alive || g->st != db::vec::hnsw_graph::state::ready || !g->usable() || g->built_by || !g->current())
+            return;
+        writer w(graph_marker);
+        w.bytes(db);
+        w.u32(tree);
+        if (!m_box->give(box_path(to), g->fd(), w.take())) {}
+    };
+    if (g->st == db::vec::hnsw_graph::state::building)
+        return g->waiters.push_back(give);
+    give();
+}
+
+void sql_run::open_graph(int fd, std::string_view rest)
+{
+    reader r(rest);
+    std::string db;
+    uint32_t tree = 0;
+    const auto it = r.bytes(db, most_row) && r.u32(tree) ? m_mirrors.find(db) : m_mirrors.end();
+    if (it == m_mirrors.end() || !it->second->ready())
+    {
+        ::close(fd);
+        return;
+    }
+    if (!it->second->vectors().attach_view(tree, fd))
+        LOG_WARN(("sql " + std::string(m_owner.get_name()) + ": an hnsw graph of " + db + " did not map on shard " +
+                  std::to_string(m_shard)).c_str());
+}
+
+void sql_run::search_remote(const std::string& db, db::tree_id table, db::tree_id tree, db::vec::opclass c,
+                            const std::vector<std::string>& options, std::string_view q, size_t ef, uint64_t oldest,
+                            std::shared_ptr<db::vec::remote_graphs::found> out, std::function<void()> done)
+{
+    const auto g = global_view();
+    const db::database_desc* d = g ? g->database(db) : nullptr;
+    if (!m_peers || !d)
+    {
+        out->exact = true;
+        return done();
+    }
+    ++m_c.graph_asks;
+    writer w(frame(op_graph));
+    w.reserve(64 + db.size() + q.size());
+    put_graph_ask(w, db, table, tree, c, options);
+    w.bytes(q);
+    w.u32(static_cast<uint32_t>(std::min<size_t>(ef, UINT32_MAX)));
+    w.u64(oldest);
+    m_peers->call(owner_of(*d), w.take(),
+                  [alive = m_alive, out = std::move(out), done = std::move(done)](bool ok, std::string_view reply) {
+                      if (!*alive)
+                          return;
+                      reader r(reply);
+                      uint32_t n = 0;
+                      out->exact = !ok || !r.u32(n) || n > r.left() / 4;
+                      if (!out->exact)
+                      {
+                          out->bytes.assign(r.rest());
+                          reader k(out->bytes);
+                          out->keys.resize(n);
+                          for (std::string_view& v : out->keys)
+                              if (!k.view(v, most_row))
+                              {
+                                  out->keys.clear();
+                                  out->exact = true;
+                                  break;
+                              }
+                      }
+                      done();
+                  });
+}
+
+void sql_run::search_graph(uint64_t ticket, const std::string& db, db::tree_id table, db::tree_id tree,
+                           db::vec::opclass c, const std::vector<std::string>& options, std::string q, size_t ef,
+                           uint64_t oldest)
+{
+    const auto it = m_dbs.find(db);
+    std::shared_ptr<db::db_engine> e = it == m_dbs.end() ? nullptr : it->second;
+    // Only a graph of an hnsw index of that table: a tree the mirror names from an older catalog is read exactly.
+    if (!e || !hnsw_index_of(*e, table, tree))
+        return answer_ticket(ticket, {});
+    std::shared_ptr<db::vec::hnsw_graph> g = e->vectors().ensure(tree, c, options);
+    const auto run = [this, alive = m_alive, ticket, e, g, q = std::move(q), ef, oldest] {
+        if (!*alive)
+            return;
+        std::string qp;
+        if (g->st != db::vec::hnsw_graph::state::ready || !g->usable() || !g->prepare(q, qp) || !g->fits(qp))
+            return answer_ticket(ticket, {});
+        auto got = std::make_shared<db::vec::hnsw_registry::neighbours>();
+        e->vectors().search(g, std::move(qp), ef, oldest, got, [this, alive, ticket, e, g, got] {
+            if (!*alive)
+                return;
+            size_t bytes = 4;
+            for (const auto& [d, node] : *got)
+                bytes += 4 + g->key(node).size();
+            writer w;
+            w.reserve(bytes);
+            w.u32(static_cast<uint32_t>(got->size()));
+            for (const auto& [d, node] : *got)
+                w.bytes(g->key(node));
+            answer_ticket(ticket, w.take());
+        });
+    };
+    if (g->st == db::vec::hnsw_graph::state::building)
+        return g->waiters.push_back(run);
+    run();
 }
 
 void sql_run::send_warm()

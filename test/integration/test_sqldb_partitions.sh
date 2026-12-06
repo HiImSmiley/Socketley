@@ -474,6 +474,57 @@ DROP COLLATION sv CASCADE;
 \d+ ce1
 \d+ cl2
 \d+ cld
+-- an Append lists the leaves as Postgres' PartitionDesc orders them: by bound, list by least value, NULL alone and
+-- the default after, hash by modulus and remainder, depth first
+CREATE TABLE ao_l (a int, b text) PARTITION BY LIST (a);
+CREATE TABLE ao_l_def PARTITION OF ao_l DEFAULT;
+CREATE TABLE ao_l_9 PARTITION OF ao_l FOR VALUES IN (9, 2);
+CREATE TABLE ao_l_null PARTITION OF ao_l FOR VALUES IN (NULL);
+CREATE TABLE ao_l_5 PARTITION OF ao_l FOR VALUES IN (5);
+INSERT INTO ao_l VALUES (5, 'five'), (NULL, 'null'), (9, 'nine'), (2, 'two'), (7, 'def');
+SELECT * FROM ao_l;
+EXPLAIN (COSTS OFF) SELECT * FROM ao_l;
+CREATE TABLE ao_h (a int) PARTITION BY HASH (a);
+CREATE TABLE ao_h_3 PARTITION OF ao_h FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+CREATE TABLE ao_h_0 PARTITION OF ao_h FOR VALUES WITH (MODULUS 2, REMAINDER 0);
+CREATE TABLE ao_h_1 PARTITION OF ao_h FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+EXPLAIN (COSTS OFF) SELECT * FROM ao_h;
+CREATE TABLE ao_r (a int) PARTITION BY RANGE (a);
+CREATE TABLE ao_r_hi PARTITION OF ao_r FOR VALUES FROM (10) TO (20) PARTITION BY LIST (a);
+CREATE TABLE ao_r_hi_b PARTITION OF ao_r_hi FOR VALUES IN (15);
+CREATE TABLE ao_r_hi_a PARTITION OF ao_r_hi FOR VALUES IN (11);
+CREATE TABLE ao_r_lo PARTITION OF ao_r FOR VALUES FROM (0) TO (10);
+INSERT INTO ao_r VALUES (15), (3), (11);
+SELECT * FROM ao_r;
+EXPLAIN (COSTS OFF) SELECT * FROM ao_r;
+DROP TABLE ao_l, ao_h, ao_r;
+-- row security on a partitioned table: its policies filter and check what goes through it, a leaf read by name not
+CREATE TABLE rp (k int, v text) PARTITION BY RANGE (k);
+CREATE TABLE rp1 PARTITION OF rp FOR VALUES FROM (0) TO (100);
+CREATE TABLE rp2 PARTITION OF rp FOR VALUES FROM (100) TO (200);
+INSERT INTO rp VALUES (1, 'a'), (150, 'b'), (50, 'c');
+CREATE ROLE rp_role;
+GRANT SELECT, INSERT, UPDATE, DELETE ON rp TO rp_role;
+GRANT SELECT ON rp1 TO rp_role;
+ALTER TABLE rp ENABLE ROW LEVEL SECURITY;
+CREATE POLICY lo ON rp USING (k < 100) WITH CHECK (k < 100);
+SELECT polname, polrelid::regclass FROM pg_policy WHERE polrelid = 'rp'::regclass;
+SELECT relname, relrowsecurity FROM pg_class WHERE relname IN ('rp', 'rp1') ORDER BY 1;
+SET ROLE rp_role;
+SELECT * FROM rp ORDER BY k;
+SELECT * FROM rp1 ORDER BY k;
+INSERT INTO rp VALUES (120, 'x');
+INSERT INTO rp VALUES (20, 'y');
+UPDATE rp SET v = 'z' WHERE true;
+DELETE FROM rp WHERE v = 'c';
+RESET ROLE;
+SELECT * FROM rp ORDER BY k;
+DROP POLICY lo ON rp;
+SET ROLE rp_role;
+SELECT count(*) FROM rp;
+RESET ROLE;
+DROP TABLE rp;
+DROP ROLE rp_role;
 SQL
 
 run() { PGPASSWORD=postgres timeout 120 "$(psql_bin)" -X -e -v ON_ERROR_STOP=0 -v VERBOSITY=default \

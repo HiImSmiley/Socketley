@@ -4871,7 +4871,7 @@ bool ddl::policy(const ast::policy_statement& s)
     const relation_desc* t = lookup(s.table, false, "relation");
     if (!t)
         return false;
-    if (t->k != relation_desc::kind::table)
+    if (t->k != relation_desc::kind::table && t->k != relation_desc::kind::partitioned)
         return fail("42809", "\"" + t->name + "\" is not a table", s.table.loc);
     if (!must_own(t->owner, "table", t->name))
         return false;
