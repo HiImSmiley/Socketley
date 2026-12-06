@@ -1993,6 +1993,17 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
             c.changes.push_back(change{t, std::move(node.key()), std::move(node.mapped())});
         }
     }
+    // The feed's rows named by reference get their places now that the changes are in order (logical_log::encode).
+    for (const captured& x : m_captured)
+        if (x.ref)
+        {
+            const auto it = std::lower_bound(c.changes.begin(), c.changes.end(), x, [](const change& a, const captured& k) {
+                return a.tree != k.tree ? a.tree < k.tree : std::string_view(a.key) < std::string_view(k.key);
+            });
+            // A key not among them is named past their end, which its reader refuses rather than read another's row.
+            const bool found = it != c.changes.end() && it->tree == x.tree && it->key == x.key;
+            socketley::bytes::append_uvarint(c.feed, static_cast<uint64_t>(found ? it - c.changes.begin() : c.changes.size()));
+        }
     // The loads, sealed and synced by now; one of a tree dropped again gives its pages back as it goes.
     std::vector<std::shared_ptr<bulk_load>> kept;
     for (const auto& st : runs)

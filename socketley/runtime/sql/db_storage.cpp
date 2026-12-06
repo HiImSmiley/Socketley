@@ -1980,11 +1980,11 @@ void disk_store::checkpoint(std::function<void(bool)> done)
     one_done(true);
 }
 
-bool read_bundle(std::string_view bundle, std::vector<db::commit>& out)
+bool read_bundle(std::string_view bundle, std::vector<db::commit>& out, uint64_t* wall_us)
 {
     uint64_t first = 0;
     tree_id next = 0;
-    return decode_bundle(bundle, out, first, next);
+    return decode_bundle(bundle, out, first, next, wall_us);
 }
 
 }   // namespace socketley::sql::db

@@ -406,6 +406,7 @@ public:
         std::string before, after;
         // Per publication with a row filter on the table: 1 the old row passes it, 2 the new one.
         std::vector<std::pair<uint32_t, uint8_t>> passes;
+        bool ref{false};   // the slots' feed names its new row by its place among the commit's changes
     };
     // A captured change as a spill file holds it, and read back from `at` (false: torn or not one).
     static void put_captured(const captured& c, std::string& out);
@@ -436,6 +437,7 @@ public:
     bool captured_kept() const { return m_capture && !m_capture_lost; }
     std::vector<captured> take_captured() { return std::exchange(m_captured, {}); }
     const std::vector<captured>& captured_changes() const { return m_captured; }
+    std::vector<captured>& captured_changes() { return m_captured; }
     // The spill file of its oldest changes, written out and handed over (its commit keeps it), or null.
     const capture_spill* capture_file() const { return m_spill.get(); }
     std::unique_ptr<capture_spill> take_capture_file() { return std::move(m_spill); }

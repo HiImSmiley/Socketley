@@ -144,9 +144,9 @@ public:
     // The ring's bound: past it the oldest changes go, and a stream behind them reads the log.
     static constexpr size_t max_ring_bytes = 64u << 20;
 
-    // A commit's feed read back from the log at `lsn`: its changes onto `out`, the rows it names by key from the
-    // bundle's.  False with `why` when it does not read or says the changes were lost.
-    bool read_feed(uint64_t lsn, const db::commit& c, std::deque<logical_change>& out, std::string& why);
+    // A commit's feed read back from the log at `lsn`, logged at `at_us`: its changes onto `out`, the rows it names by
+    // their place among the bundle's changes.  False with `why` when it does not read or says the changes were lost.
+    bool read_feed(uint64_t lsn, const db::commit& c, int64_t at_us, std::deque<logical_change>& out, std::string& why);
     // The shape a feed names by number, from the file of shapes.
     std::shared_ptr<const logical_rel> shape(uint64_t version) const;
     const std::string& dir() const { return m_dir; }

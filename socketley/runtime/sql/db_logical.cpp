@@ -38,10 +38,12 @@ bool slot_name_ok(std::string_view n)
            std::all_of(n.begin(), n.end(), [](char c) { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_'; });
 }
 
-// A feed's format: 0 a transaction whose changes were lost, 2 this one (1 rendered text, no longer read).
-constexpr char feed_lost = '\0', feed_v2 = '\2';
-// How a feed names a change's new row: none, the bundle's row of its key, or the row itself after it.
-constexpr uint64_t row_none = 0, row_ref = 1;
+// A feed's format: 0 a transaction whose changes were lost, 3 this one (1 and 2 earlier forms, no longer read).
+constexpr char feed_lost = '\0', feed_v3 = '\3';
+// A change's first byte: its op in the low two bits, then how its new row is named (none, by its place among the
+// bundle's changes, or itself after the byte), then whether an old row and the publications' filter results follow.
+constexpr uint8_t row_none = 0, row_ref = 1, row_own = 2, has_before = 16, has_passes = 32;
+constexpr std::string_view feed_ops = "cudt";
 
 void put_str(std::string& out, std::string_view v)
 {
@@ -351,8 +353,7 @@ void logical_log::encode(txn& t, const std::shared_ptr<const catalog_view>& view
         return;
     }
     out.at_us = now_us();
-    out.feed.assign(1, feed_v2);
-    socketley::bytes::append_uvarint(out.feed, static_cast<uint64_t>(out.at_us));
+    out.feed.assign(1, feed_v3);
     const auto table = [&](tree_id tree) -> std::shared_ptr<const logical_rel> {
         const relation_desc* r = view->by_tree(tree);
         // Temporary tables are a session's own, as Postgres' logical decoding leaves them out.
@@ -384,7 +385,7 @@ void logical_log::encode(txn& t, const std::shared_ptr<const catalog_view>& view
     }
     else
         socketley::bytes::append_uvarint(out.feed, 0);
-    const auto& cs = t.captured_changes();
+    auto& cs = t.captured_changes();
     out.rels.resize(cs.size());
     // A change whose key the transaction changes again carries its own new row; the last one's is the bundle's.
     std::vector<bool> own(cs.size(), inline_rows);
@@ -408,35 +409,39 @@ void logical_log::encode(txn& t, const std::shared_ptr<const catalog_view>& view
     std::string body;
     for (size_t i = 0; i < cs.size(); ++i)
     {
-        const txn::captured& c = cs[i];
+        txn::captured& c = cs[i];
+        c.ref = false;
         out.rels[i] = table(c.tree);
         if (!out.rels[i])
             continue;
         ++n;
+        const size_t op = feed_ops.find(c.op);
+        c.ref = !c.after.empty() && !own[i];
+        uint8_t first = static_cast<uint8_t>(op == std::string_view::npos ? 0 : op);
+        first |= static_cast<uint8_t>((c.after.empty() ? row_none : c.ref ? row_ref : row_own) << 2);
+        if (!c.before.empty())
+            first |= has_before;
+        if (!c.passes.empty())
+            first |= has_passes;
+        body += static_cast<char>(first);
         socketley::bytes::append_uvarint(body, out.rels[i]->version);
-        body += c.op;
-        socketley::bytes::append_uvarint(body, c.tree);
-        put_str(body, c.key);
-        if (c.after.empty())
-            socketley::bytes::append_uvarint(body, row_none);
-        else if (!own[i])
-            socketley::bytes::append_uvarint(body, row_ref);
-        else
+        if (!c.after.empty() && !c.ref)
+            put_str(body, c.after);
+        if (!c.before.empty())
+            put_str(body, c.before);
+        if (!c.passes.empty())
         {
-            socketley::bytes::append_uvarint(body, c.after.size() + 2);
-            body += c.after;
-        }
-        socketley::bytes::append_uvarint(body, c.before.empty() ? 0 : c.before.size() + 1);
-        body += c.before;
-        socketley::bytes::append_uvarint(body, c.passes.size());
-        for (const auto& [pub, bits] : c.passes)
-        {
-            socketley::bytes::append_uvarint(body, pub);
-            body += static_cast<char>(bits);
+            socketley::bytes::append_uvarint(body, c.passes.size());
+            for (const auto& [pub, bits] : c.passes)
+            {
+                socketley::bytes::append_uvarint(body, pub);
+                body += static_cast<char>(bits);
+            }
         }
     }
     socketley::bytes::append_uvarint(out.feed, n);
     out.feed += body;
+    // The places of the rows named by reference follow, one per such change, put there by the commit (txn::commit_now).
 }
 
 void logical_log::committed(uint64_t lsn, uint64_t xid, encoded* e, std::vector<txn::captured>& cs, bool take)
@@ -499,12 +504,13 @@ void logical_log::committed(uint64_t lsn, uint64_t xid, encoded* e, std::vector<
     tell();
 }
 
-bool logical_log::read_feed(uint64_t lsn, const db::commit& c, std::deque<logical_change>& out, std::string& why)
+bool logical_log::read_feed(uint64_t lsn, const db::commit& c, int64_t at_us, std::deque<logical_change>& out,
+                            std::string& why)
 {
     const std::string_view feed = c.feed;
     if (feed.empty())
         return true;
-    if (feed[0] != feed_v2)
+    if (feed[0] != feed_v3)
     {
         why = "the changes of the transaction at " + pg::format_lsn(lsn) + " were not kept";
         return false;
@@ -523,8 +529,8 @@ bool logical_log::read_feed(uint64_t lsn, const db::commit& c, std::deque<logica
         why = "the feed of the transaction at " + pg::format_lsn(lsn) + " does not read";
         return false;
     };
-    uint64_t at_us = 0, spilled = 0;
-    if (!num(at_us) || !num(spilled))
+    uint64_t spilled = 0;
+    if (!num(spilled))
         return bad();
     const size_t first = out.size();
     if (spilled)
@@ -548,7 +554,7 @@ bool logical_log::read_feed(uint64_t lsn, const db::commit& c, std::deque<logica
         logical_change f;
         f.lsn = lsn;
         f.xid = c.txid;
-        f.ts_us = static_cast<int64_t>(at_us);
+        f.ts_us = at_us;
         f.op = 'x';
         f.spill = std::move(sp);
         out.push_back(std::move(f));
@@ -556,57 +562,59 @@ bool logical_log::read_feed(uint64_t lsn, const db::commit& c, std::deque<logica
     uint64_t n = 0;
     if (!num(n) || n > feed.size())
         return bad();
+    const size_t changes_at = out.size();
+    size_t refs = 0;
     for (uint64_t i = 0; i < n; ++i)
     {
-        uint64_t version = 0, tree = 0, after = 0, before = 0, np = 0;
+        uint64_t version = 0, np = 0;
         logical_change f;
-        std::string key;
-        if (!num(version) || at >= feed.size())
+        if (at >= feed.size())
             return bad();
-        f.op = feed[at++];
-        if (!num(tree) || !str(key) || !num(after))
+        const uint8_t head = static_cast<uint8_t>(feed[at++]);
+        const uint8_t row = (head >> 2) & 3;
+        if (head & ~0x3f || row > row_own || !num(version))
             return bad();
-        if (after == row_ref)
+        f.op = feed_ops[head & 3];
+        if (row == row_own && !str(f.after))
+            return bad();
+        if ((head & has_before) && !str(f.before))
+            return bad();
+        if (head & has_passes)
         {
-            // The bundle's changes come in order of tree and key.
-            const auto it = std::lower_bound(c.changes.begin(), c.changes.end(), std::pair<tree_id, std::string_view>{static_cast<tree_id>(tree), key},
-                                             [](const change& x, const std::pair<tree_id, std::string_view>& k) {
-                                                 return x.tree != k.first ? x.tree < k.first : std::string_view(x.key) < k.second;
-                                             });
-            if (it == c.changes.end() || it->tree != tree || it->key != key || !it->row)
-                return why = "the row a feed names is not in the bundle at " + pg::format_lsn(lsn), false;
-            f.after = *it->row;
-        }
-        else if (after != row_none)
-        {
-            if (after - 2 > feed.size() - at)
+            if (!num(np) || np > feed.size())
                 return bad();
-            f.after.assign(feed.substr(at, after - 2));
-            at += after - 2;
-        }
-        if (!num(before) || (before && before - 1 > feed.size() - at))
-            return bad();
-        if (before)
-        {
-            f.before.assign(feed.substr(at, before - 1));
-            at += before - 1;
-        }
-        if (!num(np) || np > feed.size())
-            return bad();
-        for (uint64_t k = 0; k < np; ++k)
-        {
-            uint64_t pub = 0;
-            if (!num(pub) || at >= feed.size())
-                return bad();
-            f.passes.emplace_back(static_cast<uint32_t>(pub), static_cast<uint8_t>(feed[at++]));
+            for (uint64_t k = 0; k < np; ++k)
+            {
+                uint64_t pub = 0;
+                if (!num(pub) || at >= feed.size())
+                    return bad();
+                f.passes.emplace_back(static_cast<uint32_t>(pub), static_cast<uint8_t>(feed[at++]));
+            }
         }
         f.rel = shape(version);
         if (!f.rel)
             return why = "the shape " + std::to_string(version) + " a feed names is not kept", false;
         f.lsn = lsn;
         f.xid = c.txid;
-        f.ts_us = static_cast<int64_t>(at_us);
+        f.ts_us = at_us;
+        // A new row named by reference is filled from the places after the changes; `last` marks it until then.
+        f.last = row == row_ref;
+        refs += f.last;
         out.push_back(std::move(f));
+    }
+    for (size_t i = changes_at; refs; ++i)
+    {
+        logical_change& f = out[i];
+        if (!f.last)
+            continue;
+        uint64_t k = 0;
+        if (!num(k))
+            return bad();
+        if (k >= c.changes.size() || !c.changes[k].row)
+            return why = "the row a feed names is not in the bundle at " + pg::format_lsn(lsn), false;
+        f.after = *c.changes[k].row;
+        f.last = false;
+        --refs;
     }
     if (out.size() > first)
         out.back().last = true;
@@ -1080,7 +1088,8 @@ bool walsender::read_cold()
             if (!ok)
                 return;
             commits.clear();
-            if (!read_bundle(bundle, commits))
+            uint64_t wall = 0;
+            if (!read_bundle(bundle, commits, &wall))
             {
                 ok = false;
                 why = "the log's bundle at " + pg::format_lsn(lsn) + " does not read";
@@ -1088,7 +1097,7 @@ bool walsender::read_cold()
             }
             // The commits of a bundle end at its end, one byte apart.
             for (size_t k = 0; k < commits.size() && ok; ++k)
-                ok = log.read_feed(lsn - (commits.size() - 1 - k), commits[k], m_cold, why);
+                ok = log.read_feed(lsn - (commits.size() - 1 - k), commits[k], static_cast<int64_t>(wall), m_cold, why);
         },
         end, why);
     if (!read || !ok)
