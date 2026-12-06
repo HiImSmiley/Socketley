@@ -217,6 +217,8 @@ struct key_range
 // applied to each batch, and (FOR UPDATE ...) the lock each row takes.
 // A `columns` entry for a table without a primary key: its hidden 64-bit row id (int8), the key UPDATE and DELETE use.
 inline constexpr uint16_t hidden_row_id = UINT16_MAX;
+// A column nothing reads, given as NULL by an index-only scan whose entry does not hold it.
+inline constexpr uint16_t absent_column = UINT16_MAX - 1;
 
 struct scan_node final : node
 {
@@ -241,6 +243,7 @@ struct index_scan_node final : node
     std::shared_ptr<const missing_values> missing;
     std::vector<uint16_t> columns;        // of the table row (hidden_row_id too), or of the entry when index_only
     bool index_only{false};
+    bool key_only{false};                 // the index's own columns hold all it reads: Postgres' Index Only Scan
     key_range range;
     bool reverse{false};
     std::optional<program> filter;

@@ -740,6 +740,8 @@ struct rel_plan
     int base_rte{-1};                          // a relation alone, which a nested loop can read again by its key
     bool reads_left{false};                    // a lateral item: it reads the loop's outer row
     std::vector<const bound::expr*> own;       // the predicates it took
+    double read{-1};                           // the rows its scan reads before its filter, its cost; -1: its node's
+    double reads() const { return read >= 0 ? read : n->rows; }
     // The order its rows come in, (rte, attno, desc), and the scan that would give it reversed.
     std::vector<std::tuple<uint16_t, uint16_t, bool>> order;
     bool* reverse{nullptr};
@@ -936,6 +938,8 @@ private:
     bool project_set(const std::vector<const bound::call*>& srfs, rel_plan& cur, layout& l);
     bool limit(const query& q, const layout& outer, node_ptr& n);
     double estimate(const query& q, uint16_t rte) const;
+    // A condition a scan of `rte` filters by: its share of the rows, as Postgres' clause_selectivity takes it.
+    double filter_share(const bound::expr& e, uint16_t rte, const relation_desc& r, const table_stats* st) const;
     const table_stats* stats_of(const relation_desc& r) const;
     bool make_target(const relation_desc& r, target_table& out);
     // An UPDATE or DELETE of a table a publication publishes it for needs a replica identity covering the publication's
@@ -993,6 +997,9 @@ private:
     column_reads m_reads;
     // A scan of a SELECT without FOR UPDATE: its query level and range entry, the key of its columns' reads.
     std::map<const node*, std::pair<const void*, uint16_t>> m_scan_levels;
+    // An index scan's entry: the table's attno of each of its columns, 0 for an expression or the row id; the first
+    // `second` are the index's own, the rest the primary key's.
+    std::map<const node*, std::pair<std::vector<int16_t>, size_t>> m_entry_attnos;
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
     std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
     uint32_t m_next_worktable{0};
@@ -1785,6 +1792,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     // A pattern's range bounds (their constants and, for EXPLAIN, their conditions); the pattern stays the filter.
     std::vector<bound::expr_ptr> derived;
     std::vector<const bound::expr*> derived_conds;
+    std::vector<const bound::expr*> derived_from;   // per derived condition, the pattern it bounds
     for (size_t i = 0; i < preds.size(); ++i)
     {
         key_pred p;
@@ -1825,6 +1833,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                 d.value = k.get();
                 kp.push_back(d);
                 derived_conds.push_back(cond.get());
+                derived_from.push_back(preds[i]);
                 derived.push_back(std::move(k));
                 derived.push_back(std::move(cond));
             };
@@ -2139,11 +2148,11 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
                     const key_range& kr = static_cast<const scan_node&>(*sub.n).range;
                     by = kr.lower || kr.upper ? pk : nullptr;
                 }
-                if (by && (!best_arm.idx || sub.n->rows < best_arm.rows))
+                if (by && (!best_arm.idx || sub.reads() < best_arm.rows))
                 {
                     best_arm = gin_arm{};
                     best_arm.idx = by;
-                    best_arm.rows = sub.n->rows;
+                    best_arm.rows = sub.reads();
                     best_arm.tree = std::move(sub.n);
                 }
             }
@@ -2176,6 +2185,9 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     // The range's bounds; on a descending column the column's lower bound is the key's upper one.
     key_range range;
     std::set<size_t> used;
+    // Conditions the range's rows already count though the filter tests them again (a column that may be NULL, a
+    // pattern whose bounds the range is).
+    std::set<const bound::expr*> counted;
     const bool flip = best->eqs.size() < best->desc.size() && best->desc[best->eqs.size()];
     const key_pred* key_lo = flip ? best->hi : best->lo;
     const key_pred* key_hi = flip ? best->lo : best->hi;
@@ -2234,6 +2246,10 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             if ((last->attno < first_expr && r.columns[static_cast<size_t>(last->attno - 1)].not_null) ||
                 (!best->idx && pk) || last->pred >= preds.size())
                 used.insert(last->pred);
+            else
+                counted.insert(preds[last->pred]);
+            if (last->pred >= preds.size())
+                counted.insert(derived_from[last->pred - preds.size()]);
         }
         into = std::move(kb);
         return true;
@@ -2416,18 +2432,84 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
         s->label = " using " + best->idx->name + on;
         filter_detail(*s, "Index Cond", key_conds, q);
         if (q.cmd == query::command::select && q.locks.empty() && !m_reads.levels.empty() && m_reads.levels.back() == &q)
+        {
             m_scan_levels[s.get()] = {&q, rte};
+            auto& [at, own] = m_entry_attnos[s.get()];
+            own = best->key.size();
+            for (const int16_t a : best->key)
+                at.push_back(a > 0 && static_cast<uint16_t>(a) < first_expr ? a : int16_t{0});
+            if (pk)
+                at.insert(at.end(), pk->columns.begin(), pk->columns.end());
+            else
+                at.push_back(0);
+        }
         out.reverse = &s->reverse;
         out.n = std::move(s);
     }
     filter_detail(*out.n, "Filter", rest, q);
     const double found = by_gin ? gin_rows : best->rows;
     out.n->out = given;
-    out.n->rows = found;
+    double share = 1;
+    for (const bound::expr* x : rest)
+        if (!counted.count(x))
+            share *= std::clamp(filter_share(*x, rte, r, st), 0.0, 1.0);
+    out.rows = std::max(1.0, found * share);
+    // The node's rows are those its filter lets through, as Postgres' scan shows them.
+    out.n->rows = out.rows;
+    out.read = found;
     out.n->width = width_of(given);
-    out.rows = times_other(found, rest.size());
     out.own = preds;
     return true;
+}
+
+double planner::filter_share(const bound::expr& e, uint16_t rte, const relation_desc& r, const table_stats* st) const
+{
+    const auto column_of = [&](const bound::expr& x) -> uint16_t {
+        const bound::expr& c = under_relabel(x);
+        if (c.k != bound::kind::column)
+            return 0;
+        const auto& cc = static_cast<const bound::column&>(c);
+        return cc.levels_up == 0 && cc.rte == rte && cc.attno >= 1 && cc.attno <= r.columns.size() ? cc.attno : 0;
+    };
+    key_pred k;
+    if (as_key_pred(e, rte, k) && k.attno >= 1 && k.attno <= r.columns.size())
+    {
+        const auto a = static_cast<uint16_t>(k.attno - 1);
+        const type_ref t = r.columns[a].type;
+        const std::optional<std::string> v = constant_text(*k.value);
+        if (k.op == "=")
+            return st ? eq_share(*st, a, t, v, m_o.time_zone) : eq_selectivity;
+        if (!st || !v)
+            return range_selectivity;
+        const bool lo = k.op == ">" || k.op == ">=";
+        return range_share(*st, a, t, lo ? v : std::nullopt, k.op == ">=", lo ? std::nullopt : v, k.op == "<=",
+                           m_o.time_zone);
+    }
+    if (e.k == bound::kind::call)
+    {
+        const auto& c = static_cast<const bound::call&>(e);
+        if (c.args.size() == 2 && (c.op == "<>" || c.op == "!="))
+        {
+            const uint16_t a = column_of(*c.args[0]) ? column_of(*c.args[0]) : column_of(*c.args[1]);
+            const bound::expr& v = *c.args[column_of(*c.args[0]) ? 1 : 0];
+            if (a && st && a <= st->columns.size())
+                return 1.0 - eq_share(*st, static_cast<uint16_t>(a - 1), r.columns[a - 1u].type, constant_text(v),
+                                      m_o.time_zone) - st->columns[a - 1u].null_frac;
+            return 1.0 - eq_selectivity;
+        }
+        prefix_pred pp;
+        if (as_prefix_pred(e, rte, pp))
+            return eq_selectivity;   // Postgres' DEFAULT_MATCH_SEL
+        return other_selectivity;
+    }
+    if (e.k == bound::kind::null_test)
+    {
+        const auto& t = static_cast<const bound::test&>(e);
+        const uint16_t a = t.arg ? column_of(*t.arg) : 0;
+        const double nulls = a && st && a <= st->columns.size() ? st->columns[a - 1u].null_frac : eq_selectivity;
+        return t.negated ? 1.0 - nulls : nulls;
+    }
+    return other_selectivity;
 }
 
 bool planner::base(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds, const layout& outer,
@@ -2824,9 +2906,9 @@ bool planner::join(const query& q, rel_plan left, rel_plan right, range_entry::j
             return false;
         // What each side reads, not what passes its filter: a probe of a secondary index reads the entry, then the row.
         const bool by_index = dynamic_cast<const index_scan_node*>(probe.n.get()) != nullptr;
-        const double loop_cost = left.rows * (probe.n->rows * (by_index ? 2.2 : 1) + 3);
-        const double hash_cost = hashable ? left.rows + std::max(right.rows, right.n->rows) * 1.5 + 10 : INFINITY;
-        if (loop_cost < std::min(hash_cost, merge_cost) && probe.n->rows < right.n->rows)
+        const double loop_cost = left.rows * (probe.reads() * (by_index ? 2.2 : 1) + 3);
+        const double hash_cost = hashable ? left.rows + std::max(right.rows, right.reads()) * 1.5 + 10 : INFINITY;
+        if (loop_cost < std::min(hash_cost, merge_cost) && probe.reads() < right.reads())
         {
             // Every condition is the probe's: its key or its filter, over its row and the outer one.
             const double rows = left.rows * probe.rows;
@@ -3540,6 +3622,36 @@ void planner::mark_unread(plan& p) const
             }
         }
     };
+    // What reads only columns the entry holds reads the entry alone, as Postgres' Index Only Scan.
+    const auto covering = [&](index_scan_node& s) {
+        const auto at = m_entry_attnos.find(&s);
+        if (at == m_entry_attnos.end() || s.unread.size() != s.columns.size())
+            return;
+        const auto& [entry, own] = at->second;
+        std::vector<uint16_t> from(s.columns.size());
+        bool key_only = true;
+        for (size_t i = 0; i < s.columns.size(); ++i)
+        {
+            const uint16_t c = s.columns[i];
+            if (c == hidden_row_id || s.unread[i])
+            {
+                from[i] = c == hidden_row_id ? c : absent_column;
+                key_only = key_only && c != hidden_row_id;
+                continue;
+            }
+            const auto e = std::find(entry.begin(), entry.end(), static_cast<int16_t>(c + 1));
+            if (e == entry.end())
+                return;
+            const auto k = static_cast<size_t>(e - entry.begin());
+            if (c >= s.table_columns.size() || s.index_columns[k].oid != s.table_columns[c].oid)
+                return;
+            from[i] = static_cast<uint16_t>(k);
+            key_only = key_only && k < own;
+        }
+        s.columns = std::move(from);
+        s.index_only = true;
+        s.key_only = key_only;
+    };
     const std::function<void(node&)> walk = [&](node& n) {
         if (n.kind == node_kind::scan)
         {
@@ -3550,6 +3662,7 @@ void planner::mark_unread(plan& p) const
         {
             auto& s = static_cast<index_scan_node&>(n);
             mark(s, s.columns, s.unread);
+            covering(s);
         }
         for (const node_ptr& c : n.children)
             if (c)
@@ -5454,7 +5567,11 @@ std::string name_of(const node& n)
         const auto& s = static_cast<const scan_node&>(n);
         return std::string(s.range.lower || s.range.upper ? "Index Scan" : "Seq Scan") + (s.reverse ? " Backward" : "");
     }
-    case node_kind::index_scan: return static_cast<const index_scan_node&>(n).reverse ? "Index Scan Backward" : "Index Scan";
+    case node_kind::index_scan:
+    {
+        const auto& s = static_cast<const index_scan_node&>(n);
+        return std::string(s.key_only ? "Index Only Scan" : "Index Scan") + (s.reverse ? " Backward" : "");
+    }
     case node_kind::gin_scan: return "Bitmap Heap Scan";
     case node_kind::gin_index:
         switch (static_cast<const gin_index_node&>(n).how)
@@ -5563,6 +5680,9 @@ void explain_node(const node& n, int depth, const explain_options& eo, std::stri
             out += pad + buf + "\n";
         }
     }
+    // The visibility map's answer Postgres counts: none here, as every entry is read in the scan's own snapshot.
+    if (eo.analyze && n.loops && n.kind == node_kind::index_scan && static_cast<const index_scan_node&>(n).key_only)
+        out += pad + "Heap Fetches: 0\n";
     if (eo.analyze && n.loops)
         if (const auto* s = dynamic_cast<const sort_node*>(&n); s && s->used != sort_node::method::none)
         {
@@ -5724,7 +5844,7 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
         type.resize(type.size() - 9);
         direction = "Backward";
     }
-    else if (type == "Index Scan")
+    else if (type == "Index Scan" || type == "Index Only Scan")
         direction = "Forward";
     if (type.starts_with("Nested Loop"))
     {
@@ -5839,6 +5959,8 @@ ex_obj structured(const node& top, const char* parent, const explain_options& eo
                       fixed(n.loops ? static_cast<double>(n.removed) / static_cast<double>(n.loops) : 0, 0), ex_field::kind::number);
         }
     }
+    if (eo.analyze && n.loops && n.kind == node_kind::index_scan && static_cast<const index_scan_node&>(n).key_only)
+        o.add("Heap Fetches", "0", ex_field::kind::number);
     if (eo.analyze && n.loops)
         if (const auto* s = dynamic_cast<const sort_node*>(&n); s && s->used != sort_node::method::none)
         {

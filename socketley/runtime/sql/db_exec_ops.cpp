@@ -341,7 +341,7 @@ bool decode_into(const std::vector<type_ref>& table_columns, const std::vector<u
 {
     socketley::small_vector<uint16_t, 32> stored;
     for (const uint16_t c : want)
-        if (c != hidden_row_id)
+        if (c != hidden_row_id && c != absent_column)
             stored.push_back(c);
     socketley::small_vector<datum, 32> vals(stored.size());
     socketley::small_vector<bool, 32> nulls(stored.size());
@@ -363,6 +363,11 @@ bool decode_into(const std::vector<type_ref>& table_columns, const std::vector<u
             rd.take_int(id);
             c.values[r].i64 = id;
             c.set_null(r, false);
+            continue;
+        }
+        if (want[i] == absent_column)
+        {
+            c.set_null(r, true);
             continue;
         }
         c.values[r] = vals[k];

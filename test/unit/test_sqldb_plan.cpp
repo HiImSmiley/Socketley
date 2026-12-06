@@ -251,6 +251,39 @@ TEST_CASE("a secondary index serves its equality; a range on a column that may b
     CHECK(s->index_columns.size() == 2);
 }
 
+TEST_CASE("a read of only the columns an index entry holds reads the entry alone; a filter's rows are its share")
+{
+    fixture f;
+    db::plan p;
+    std::string state;
+    REQUIRE(f.plan("SELECT id, cust FROM orders WHERE cust = 5", p, state));
+    const auto* s = static_cast<const db::index_scan_node*>(find(*p.root, db::node_kind::index_scan));
+    REQUIRE(s);
+    CHECK(s->index_only);
+    CHECK(s->columns == std::vector<uint16_t>{1, 0, db::absent_column});
+    // The entry holds the primary key too, which a Postgres index does not: EXPLAIN names it as Postgres would.
+    CHECK_FALSE(s->key_only);
+    CHECK(has(db::explain(p, false, false), "Index Scan using orders_cust on orders"));
+    db::plan c;
+    REQUIRE(f.plan("SELECT cust FROM orders WHERE cust > 5", c, state));
+    const auto* k = static_cast<const db::index_scan_node*>(find(*c.root, db::node_kind::index_scan));
+    REQUIRE(k);
+    CHECK(k->key_only);
+    CHECK(has(db::explain(c, false, false), "Index Only Scan using orders_cust on orders"));
+    db::plan q;
+    REQUIRE(f.plan("SELECT total FROM orders WHERE cust = 5", q, state));
+    const auto* t = static_cast<const db::index_scan_node*>(find(*q.root, db::node_kind::index_scan));
+    REQUIRE(t);
+    CHECK_FALSE(t->index_only);
+    CHECK(has(db::explain(q, false, false), "Index Scan using orders_cust on orders"));
+    // An equality filters to Postgres' 0.005 of the rows without figures, a range to a third, not a flat half.
+    db::plan e, r;
+    REQUIRE(f.plan("SELECT * FROM customers WHERE name = 'x'", e, state));
+    REQUIRE(f.plan("SELECT * FROM customers WHERE name > 'x'", r, state));
+    CHECK(find(*e.root, db::node_kind::scan)->rows == doctest::Approx(50000 * 0.005));
+    CHECK(find(*r.root, db::node_kind::scan)->rows == doctest::Approx(50000.0 / 3));
+}
+
 TEST_CASE("a join on the inner side's key reads it per outer row; two large sides are hashed")
 {
     fixture f;
