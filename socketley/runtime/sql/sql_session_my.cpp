@@ -16,6 +16,7 @@
 #include "sql_run.h"
 #include "../../shared/sql/my_wire.h"
 #include "../../shared/sql/my_types.h"
+#include "../../shared/util/byte_codec.h"
 
 namespace socketley::sql
 {
@@ -668,6 +669,7 @@ struct sql_session::my_chain final : pg::result_sink
         main,      // the client's statement
         capture,   // its first row is read by `then`
         call,      // no statement: `then` alone
+        wait,      // no statement: `ask` answers on a later turn, and `answered` takes it
     };
     struct step
     {
@@ -680,6 +682,8 @@ struct sql_session::my_chain final : pg::result_sink
         const my::translated* piece{nullptr};   // main: where its error positions map back to
         std::function<void()> then;    // after it succeeded
         bool aside{false};             // call: no statement of its own, so the last one's insert id stays
+        std::function<void(std::function<void(bool)>)> ask;
+        std::function<void(bool)> answered;
     };
 
     explicit my_chain(sql_session& s) : s(s) {}
@@ -696,6 +700,7 @@ struct sql_session::my_chain final : pg::result_sink
     std::deque<step> steps;
     step now;
     bool savepoint{false};                   // the piece running set a savepoint to roll back to
+    std::shared_ptr<char> waiting;           // a wait step's answer finds the chain by it while the chain lives
     bool failed{false};
     bool inside{false};                      // drive() is running a step
     bool step_done{false};
@@ -881,6 +886,27 @@ struct sql_session::my_chain final : pg::result_sink
                 now = step{};
                 continue;
             }
+            if (now.r == role::wait)
+            {
+                s.m_db->my_statement();
+                waiting = std::make_shared<char>();
+                std::weak_ptr<char> tok = waiting;
+                my_chain* me = this;
+                auto ask = std::move(now.ask);
+                ask([tok, me](bool v) {
+                    if (tok.expired())
+                        return;
+                    me->s.m_run.loop().after_batch([tok, me, v] {
+                        if (tok.expired())
+                            return;
+                        if (me->now.answered)
+                            me->now.answered(v);
+                        me->now = step{};
+                        me->drive();
+                    });
+                });
+                return;
+            }
             if (now.r == role::main)
                 s.m_db->my_statement();
             inside = true;
@@ -932,6 +958,7 @@ std::string_view sql_session::info() const
 
 bool sql_session::use(std::string_view schema, pg::sql_error& err)
 {
+    m_engine->mirror_refresh();
     const auto cat = m_db->my_catalog();
     if (!cat || !cat->schema(schema) || schema == "public" || schema.starts_with("pg_"))
     {
@@ -945,6 +972,78 @@ bool sql_session::use(std::string_view schema, pg::sql_error& err)
     }
     m_my.schema.assign(schema);
     return true;
+}
+
+std::string sql_session::move_state() const
+{
+    socketley::bytes::writer w;
+    w.bytes(m_my.schema);
+    w.flag(m_my.autocommit);
+    w.flag(m_my.client_found_rows);
+    w.u64(m_my.last_insert_id);
+    w.u64(m_my.statement_insert_id);
+    w.u64(m_my.found_rows);
+    w.u64(static_cast<uint64_t>(m_my.row_count));
+    w.bytes(m_my.info);
+    w.bytes(m_my.sql_mode);
+    w.flag(m_my.fk_checks);
+    w.flag(m_my.ci_literals);
+    for (const auto* vars : {&m_my.user_vars, &m_my.sys_vars})
+    {
+        w.u32(static_cast<uint32_t>(vars->size()));
+        for (const auto& [k, v] : *vars)
+        {
+            w.bytes(k);
+            w.u8(static_cast<uint8_t>(v.known | v.null << 1 | v.number << 2));
+            w.bytes(v.text);
+        }
+    }
+    w.u32(static_cast<uint32_t>(m_my.pending_fks.size()));
+    for (const std::string& f : m_my.pending_fks)
+        w.bytes(f);
+    m_db->write_moved(w);
+    return w.take();
+}
+
+bool sql_session::resume(std::string_view state)
+{
+    socketley::bytes::reader r(state);
+    my_state m;
+    m.on = true;
+    uint32_t n = 0;
+    uint64_t row_count = 0;
+    if (!r.bytes(m.schema, 4096) || !r.flag(m.autocommit) || !r.flag(m.client_found_rows) || !r.u64(m.last_insert_id) ||
+        !r.u64(m.statement_insert_id) || !r.u64(m.found_rows) || !r.u64(row_count) || !r.bytes(m.info, 1u << 16) ||
+        !r.bytes(m.sql_mode, 4096) || !r.flag(m.fk_checks) || !r.flag(m.ci_literals))
+        return false;
+    m.row_count = static_cast<int64_t>(row_count);
+    for (auto* vars : {&m.user_vars, &m.sys_vars})
+    {
+        if (!r.u32(n) || n > 65536)
+            return false;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            std::string k;
+            my::var_value v;
+            uint8_t bits = 0;
+            if (!r.bytes(k, 4096) || !r.u8(bits) || !r.bytes(v.text, 1u << 20))
+                return false;
+            v.known = bits & 1;
+            v.null = bits & 2;
+            v.number = bits & 4;
+            (*vars)[std::move(k)] = std::move(v);
+        }
+    }
+    if (!r.u32(n) || n > 65536)
+        return false;
+    m.pending_fks.resize(n);
+    for (std::string& f : m.pending_fks)
+        if (!r.bytes(f, 1u << 20))
+            return false;
+    m_my = std::move(m);
+    m_db->set_mysql(true, m_my.sql_mode.find("ONLY_FULL_GROUP_BY") != std::string::npos);
+    m_db->set_mysql_checks(m_my.fk_checks, m_my.ci_literals);
+    return m_db->read_moved(r) && r.left() == 0;
 }
 
 void sql_session::reset()
@@ -1456,9 +1555,12 @@ void sql_session::my_plan(const my::translated& t)
     case my::action::kill:
     {
         my_chain::step k;
-        k.r = role::call;
-        k.then = [this, &c, id = t.id, q = t.query_only] {
-            if (!m_run.kill_client(static_cast<uint32_t>(id), m_who.user, q))
+        k.r = role::wait;
+        k.ask = [this, id = t.id, q = t.query_only](std::function<void(bool)> answer) {
+            m_run.kill_anywhere(static_cast<uint32_t>(id), m_who.user, q, std::move(answer));
+        };
+        k.answered = [this, &c, id = t.id](bool found) {
+            if (!found)
                 return c.error(my_code(1094, "HY000", "Unknown thread id: " + std::to_string(id)));
             my_done(c, "KILL");
         };
@@ -1658,6 +1760,8 @@ void sql_session::my_run(std::string_view sql, pg::result_sink& sink)
         sink.finished();
         return;
     }
+    // The translation reads the catalog: on a mirror it is the owner's as of now.
+    m_engine->mirror_refresh();
     std::vector<my::translated> pieces;
     const bool translated = my::translate(sql, my_context(), pieces, why);
     if (!translated && pieces.empty())
@@ -1674,7 +1778,6 @@ void sql_session::my_run(std::string_view sql, pg::result_sink& sink)
         out.finished();
         return;
     }
-    m_engine->mirror_refresh();
     my_start(begin(sql, sink), std::string(sql), std::move(pieces),
              translated ? std::nullopt : std::optional<pg::sql_error>(std::move(why)));
 }

@@ -9,6 +9,7 @@
 
 #include "sql_lex.h"
 #include "sql_token.h"
+#include "../util/byte_codec.h"
 
 namespace socketley::sql::my
 {
@@ -396,6 +397,9 @@ size_t server_session::feed(std::string_view bytes)
     {
         if (m_phase == phase::closed)
             return bytes.size();
+        // Moved: what is left is the other shard's to read.
+        if (m_phase == phase::moved)
+            return used;
         // While a statement runs, a password is checked or TLS begins, the client's next packets wait where they are.
         if (m_phase == phase::running || m_phase == phase::checking || m_phase == phase::opening || m_tls_asked)
             return used;
@@ -418,9 +422,14 @@ size_t server_session::feed(std::string_view bytes)
         if (whole == 0)
             return used;
         used += whole;
+        const bool command = m_phase == phase::ready;
+        if (command && m_keep)
+            m_command.assign(rest.substr(0, whole));
         const std::string_view payload = payload_of(rest, m_scratch);
         if (!packet(payload, seq))
             return m_phase == phase::closed ? bytes.size() : used;
+        if (command && m_phase == phase::ready)
+            m_io.command_done();
     }
     return used;
 }
@@ -765,12 +774,30 @@ bool server_session::command(std::string_view payload)
         send_payload(m_payload);
         return true;
     case command::process_kill:
-        if (rest.size() >= 4 && m_io.kill(static_cast<uint32_t>(get_le(rest, 0, 4)), false))
-            send_ok(0, {});
-        else
-            send_err(1094, "HY000",
-                     "Unknown thread id: " + std::to_string(rest.size() >= 4 ? get_le(rest, 0, 4) : 0));
-        return true;
+    {
+        if (rest.size() < 4)
+        {
+            send_err(1094, "HY000", "Unknown thread id: 0");
+            return true;
+        }
+        // The connection may be another shard's: answered when that shard has said so.
+        const auto id = static_cast<uint32_t>(get_le(rest, 0, 4));
+        m_phase = phase::running;
+        std::weak_ptr<bool> alive = m_alive;
+        m_io.kill(id, false, [this, alive, id](bool found) {
+            const auto a = alive.lock();
+            if (!a || !*a || m_phase != phase::running)
+                return;
+            if (found)
+                send_ok(0, {});
+            else
+                send_err(1094, "HY000", "Unknown thread id: " + std::to_string(id));
+            m_phase = phase::ready;
+            m_io.command_done();
+            m_io.wake();
+        });
+        return m_phase == phase::ready;
+    }
     case command::change_user:
         change_user(rest);
         return m_phase == phase::ready;
@@ -821,6 +848,13 @@ void server_session::query(std::string_view text)
     m_failed = false;
     m_pending.clear();
     m_scratch.assign(text);   // a parse error's position is read against it
+    // Statements ahead of the one that must write change the session: a move takes it as the command found it.
+    if (m_keep && (m_caps & cap::multi_statements) && text.find(';') != std::string_view::npos)
+        m_start_state = state_now();
+    else
+        m_start_state.clear();
+    m_long_id = 0;
+    m_long_kept.clear();
     m_phase = phase::running;
     m_exec->run(text, *this);
 }
@@ -907,6 +941,7 @@ void server_session::execute(std::string_view payload)
         send_err(1243, "HY000", "Unknown prepared statement handler (" + std::to_string(id) + ") given to mysqld_stmt_execute");
         return;
     }
+    m_start_state.clear();
     statement& st = it->second;
     execute_view ev;
     std::string why;
@@ -943,7 +978,7 @@ void server_session::execute(std::string_view payload)
         const auto ft = static_cast<field_type>(type & 0xff);
         const bool uns = type & 0x8000;
         if (long_data)
-            t = std::move(st.long_data[i]);
+            t = m_keep ? st.long_data[i] : std::move(st.long_data[i]);
         else
         {
             const int64_t n = binary_value_size(ft, values);
@@ -1060,6 +1095,12 @@ void server_session::execute(std::string_view payload)
         }
         params[i].null = false;
         params[i].text = t;
+    }
+    // A session that may move keeps what was sent ahead for the owner to run the command with again.
+    if (m_keep)
+    {
+        m_long_id = id;
+        m_long_kept = std::move(st.long_data);
     }
     st.long_data.clear();
     pg::sql_error e;
@@ -1235,8 +1276,21 @@ void server_session::terminate(const pg::sql_error& why)
         return;
     if (m_exec && m_phase == phase::running)
         m_exec->cancel();
+    // A move that failed: the command it carried is answered here, by this error.
+    if (m_phase == phase::moved)
+        m_phase = phase::ready;
     // An unsolicited error goes out with sequence number 0 or the next one, which clients read either way.
     send_error(why);
+    m_phase = phase::closed;
+    m_io.close();
+}
+
+void server_session::kill()
+{
+    if (m_phase == phase::running || m_phase == phase::moved)
+        return terminate(err("57014", "Query execution was interrupted"));
+    if (m_phase == phase::closed)
+        return;
     m_phase = phase::closed;
     m_io.close();
 }
@@ -1245,6 +1299,8 @@ void server_session::terminate(const pg::sql_error& why)
 
 void server_session::send_payload(std::string_view payload)
 {
+    if (m_phase == phase::moved)
+        return;
     m_out.clear();
     m_seq = append_packet(m_out, payload, m_seq);
     m_io.send(m_out);
@@ -1649,6 +1705,23 @@ void server_session::notice(const pg::sql_error&) {}
 
 void server_session::error(const pg::sql_error& e)
 {
+    // On a reading shard, a statement that must write moves the connection to the owner, which runs it again.
+    if (m_keep && m_phase == phase::running)
+    {
+        pg::sql_error sent = e;
+        if (m_io.redirect(sent))
+        {
+            m_phase = phase::moved;
+            return;
+        }
+        if (sent.sqlstate != e.sqlstate || sent.message != e.message)
+            return error_sent(sent);
+    }
+    error_sent(e);
+}
+
+void server_session::error_sent(const pg::sql_error& e)
+{
     if (m_in_rows)
     {
         // Rows already went out: the result ends with the error, as MySQL ends one it could not finish.
@@ -1670,14 +1743,124 @@ void server_session::copy_data(std::string_view) {}
 
 void server_session::finished()
 {
-    if (m_phase == phase::closed)
+    if (m_phase == phase::closed || m_phase == phase::moved)
         return;
     if (!m_failed)
         flush_pending(false);
     m_pending.clear();
     m_in_rows = false;
     m_phase = phase::ready;
+    m_io.command_done();
     m_io.wake();
+}
+
+// ── a session moved from another shard ──────────────────────────────────────
+
+std::string server_session::move_state() const
+{
+    if (!m_exec || m_phase != phase::running)
+        return {};
+    return m_start_state.empty() ? state_now() : m_start_state;
+}
+
+std::string server_session::state_now() const
+{
+    socketley::bytes::writer w;
+    w.u64(m_caps);
+    w.bytes(m_user);
+    w.bytes(m_database);
+    w.u32(m_next_stmt);
+    w.u32(static_cast<uint32_t>(m_stmts.size()));
+    const auto oids = [&w](const std::vector<uint32_t>& v) {
+        w.u32(static_cast<uint32_t>(v.size()));
+        for (const uint32_t o : v)
+            w.u32(o);
+    };
+    for (const auto& [id, st] : m_stmts)
+    {
+        w.u32(id);
+        w.bytes(st.name);
+        w.u32(st.params);
+        w.bytes(st.types);
+        w.bytes(st.text);
+        oids(st.inferred);
+        oids(st.param_oids);
+        w.flag(st.named);
+        const std::vector<std::string>& ld = id == m_long_id ? m_long_kept : st.long_data;
+        w.u32(static_cast<uint32_t>(ld.size()));
+        for (const std::string& d : ld)
+            w.bytes(d);
+    }
+    w.bytes(m_exec->move_state());
+    return w.take();
+}
+
+void server_session::resume(std::string_view state)
+{
+    socketley::bytes::reader r(state);
+    std::vector<std::pair<uint32_t, statement>> stmts;
+    std::string exec_state;
+    uint32_t n = 0;
+    const auto oids = [&r](std::vector<uint32_t>& v) {
+        uint32_t k = 0;
+        if (!r.u32(k) || k > UINT16_MAX)
+            return false;
+        v.resize(k);
+        for (uint32_t& o : v)
+            if (!r.u32(o))
+                return false;
+        return true;
+    };
+    bool ok = r.u64(m_caps) && r.bytes(m_user, 4096) && r.bytes(m_database, 4096) && r.u32(m_next_stmt) && r.u32(n) &&
+              n <= max_statements;
+    for (uint32_t i = 0; ok && i < n; ++i)
+    {
+        uint32_t id = 0, params = 0;
+        statement st;
+        ok = r.u32(id) && r.bytes(st.name, 64) && r.u32(params) && params <= UINT16_MAX && r.bytes(st.types, 1u << 20) &&
+             r.bytes(st.text, max_packet) && oids(st.inferred) && oids(st.param_oids) && r.flag(st.named);
+        uint32_t k = 0;
+        ok = ok && r.u32(k) && k <= params;
+        st.long_data.resize(ok ? k : 0);
+        for (std::string& d : st.long_data)
+            ok = ok && r.bytes(d, max_packet);
+        st.params = static_cast<uint16_t>(params);
+        if (ok)
+            stmts.emplace_back(id, std::move(st));
+    }
+    ok = ok && r.bytes(exec_state, 1u << 24);
+    // The client waits on the answer to the command that moved it, whose number is 1.
+    m_seq = 1;
+    if (!ok)
+        return terminate(err("08P01", "the session moved here could not be read"));
+    m_phase = phase::opening;
+    std::weak_ptr<bool> alive = m_alive;
+    m_io.open(m_user, m_database,
+              [this, alive, stmts = std::move(stmts), exec_state = std::move(exec_state)](
+                  std::unique_ptr<executor> exec, pg::sql_error refusal) mutable {
+                  const auto a = alive.lock();
+                  if (!a || !*a)
+                      return;
+                  if (!exec)
+                      return terminate(refusal.message.empty() ? err("3D000", "database \"" + m_database + "\" does not exist")
+                                                               : refusal);
+                  m_exec = std::move(exec);
+                  m_exec->found_rows(m_caps & cap::found_rows);
+                  if (!m_exec->resume(exec_state))
+                      return terminate(err("08P01", "the session moved here could not be read"));
+                  // Each statement prepared again under its name, its schema and sql_mode back, for the types its
+                  // last execution bound.
+                  for (auto& [id, st] : stmts)
+                  {
+                      pg::statement_shape shape;
+                      pg::sql_error e;
+                      if (!m_exec->prepare(st.name, st.text, st.param_oids, shape, e))
+                          return terminate(e);
+                      m_stmts.emplace(id, std::move(st));
+                  }
+                  m_phase = phase::ready;
+                  m_io.wake();
+              });
 }
 
 }   // namespace socketley::sql::my

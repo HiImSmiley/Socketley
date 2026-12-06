@@ -26,9 +26,6 @@ std::string sql_instance::data_dir() const
 
 std::string sql_instance::config_refusal() const
 {
-    // MySQL's databases are the schemas of database postgres, which one shard owns.
-    if (m_protocol == protocol::mysql && get_shards() > 1)
-        return "sql: --protocol mysql runs on one shard; --shards is for postgres\n";
     for (const std::string* p : {&m_users, &m_rules, &m_keys})
         if (!p->empty() && p->front() != '/')
             return "sql: --users, --rules and --keys require absolute paths\n";

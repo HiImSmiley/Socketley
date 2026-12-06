@@ -1256,6 +1256,27 @@ bool binder::boolean(bound::expr_ptr& e, const char* what, ast::loc_t loc)
 bool binder::unify(std::vector<bound::expr*> es, std::vector<bound::expr_ptr*> slots, type_ref& out, const char* what,
                    ast::loc_t loc)
 {
+    // MySQL's truth values are the numbers 0 and 1 beside a number: COALESCE(v = 'q', 0) is an INT.
+    if (m_cx.mysql)
+    {
+        bool truth = false, number = false;
+        for (const bound::expr* e : es)
+            if (e && !is_unknown(*e))
+            {
+                const type_info* t = type_of(e->type.oid);
+                truth = truth || e->type.oid == types::bool_;
+                number = number || (t && t->cat == category::numeric);
+            }
+        if (truth && number)
+            for (bound::expr_ptr* s : slots)
+                if (s && *s && (*s)->type.oid == types::bool_)
+                {
+                    bound::expr* was = s->get();
+                    if (!coerce(*s, {types::int4, -1}, cast_context::explicit_, (*s)->loc ? (*s)->loc : loc))
+                        return false;
+                    std::replace(es.begin(), es.end(), was, s->get());
+                }
+    }
     // Postgres' select_common_type: the first known type, then any later one the others go to implicitly; all unknown
     // is text.
     type_ref pick{types::unknown, -1};
@@ -2045,7 +2066,13 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
         right = typed_constant("0", {types::int4, -1}, loc);
     }
     if (m_cx.mysql && left && (name == "/" || name == "%"))
+    {
+        for (bound::expr_ptr* x : {&left, &right})
+            if ((*x)->type.oid == types::bool_ &&
+                !coerce(*x, {types::int4, -1}, cast_context::explicit_, (*x)->loc ? (*x)->loc : loc))
+                return false;
         return my_divide(name, std::move(left), std::move(right), loc, out);
+    }
     // MySQL's bit operators work on the 64 bits of any value and answer a BIGINT UNSIGNED.
     if (m_cx.mysql && right &&
         (left ? name == "&" || name == "|" || name == "#" || name == "<<" || name == ">>" : name == "~"))
@@ -2071,7 +2098,18 @@ bool binder::op(std::string_view name, bound::expr_ptr left, bound::expr_ptr rig
     db_error e;
     const type_oid lt = left ? left->type.oid : 0;
     if (!resolve_operator(name, lt, right->type.oid, r, e))
+    {
+        // MySQL's comparisons are the numbers 0 and 1: a truth value no operator takes is an INT ((v = 'q') + 1).
+        if (m_cx.mysql && (lt == types::bool_ || right->type.oid == types::bool_))
+        {
+            for (bound::expr_ptr* x : {&left, &right})
+                if (*x && (*x)->type.oid == types::bool_ &&
+                    !coerce(*x, {types::int4, -1}, cast_context::explicit_, (*x)->loc ? (*x)->loc : loc))
+                    return false;
+            return op(name, std::move(left), std::move(right), loc, out);
+        }
         return fail_detail(e.sqlstate.empty() ? "42883" : e.sqlstate, e.message, loc, e.detail, e.hint);
+    }
     auto c = make<bound::call>();
     c->func = r.func;
     c->op = std::string(name);
@@ -2764,6 +2802,22 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             return true;
         }
     };
+    // MySQL's comparisons are the numbers 0 and 1: where no function takes a truth value, it is an INT (SUM(v = 'q')).
+    if (m_cx.mysql && !calling && !(named && user_fn) && !variadic_array &&
+        std::find(types_in.begin(), types_in.end(), types::bool_) != types_in.end())
+    {
+        resolved probe;
+        db_error pe;
+        std::vector<type_oid> as_int = types_in;
+        std::replace(as_int.begin(), as_int.end(), types::bool_, types::int4);
+        if (!resolve_function(name, types_in, probe, pe) && resolve_function(name, as_int, probe, pe))
+        {
+            for (bound::expr_ptr& a : args)
+                if (a->type.oid == types::bool_ && !coerce(a, {types::int4, -1}, cast_context::explicit_, a->loc ? a->loc : f.loc))
+                    return false;
+            types_in = std::move(as_int);
+        }
+    }
     // MySQL reads a number given to a string function as its text: LENGTH(123) is 3, LPAD(5, 3, '0') is '005'.  Where
     // no function takes the numbers as they are, the smallest set of them read as text that one takes is.
     if (m_cx.mysql && !calling && !(named && user_fn) && !variadic_array && !args.empty() && args.size() <= 4)

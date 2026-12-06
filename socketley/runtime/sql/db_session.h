@@ -21,6 +21,12 @@
 #include "db_plan.h"
 #include "../../shared/sql/pg_server.h"
 
+namespace socketley::bytes
+{
+class writer;
+class reader;
+}
+
 namespace socketley::sql::db
 {
 
@@ -148,12 +154,17 @@ public:
     // The settings as they are now are what RESET goes back to (called once the startup's are applied).
     void keep_as_reset() { m_reset = m_gucs; }
     const std::map<std::string, std::string, std::less<>>& reset_gucs() const { return m_reset; }
+    const std::map<std::string, std::string, std::less<>>& gucs() const { return m_gucs; }
     // Where CREATE and DROP DATABASE go and pg_database reads from; without one only the session's database is shown.
     void set_cluster(cluster_host* c) { m_cluster = c; }
     // The statements that make a fresh session on the owner this one as its pipeline began (plan 13.x): its settings
     // and, when the pipeline began inside a transaction block (`tx_at_start` 'T'), that block's BEGIN and the settings
     // changed in it.  Settings come first, outside the block, where a refused one ends nothing.
     std::vector<std::string> replay_state(char tx_at_start) const;
+    // The same for a MySQL session, whose state moves as bytes rather than statements: its settings, and its open
+    // block's options with the settings before it and those SET LOCAL replaced; read_moved() opens that block again.
+    void write_moved(socketley::bytes::writer& w) const;
+    bool read_moved(socketley::bytes::reader& r);
     // The settings back to `to`, what they drive (the zone, the styles) with them.
     void restore_gucs(const std::map<std::string, std::string, std::less<>>& to);
 

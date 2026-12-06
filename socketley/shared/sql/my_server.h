@@ -41,6 +41,10 @@ public:
     virtual void describe(const pg::column& c, column_def& out, std::string& names) = 0;
     // UPDATE's affected rows count the rows it found rather than those it changed (CLIENT_FOUND_ROWS).
     virtual void found_rows(bool on) = 0;
+    // What a session moving to another shard takes beside its statements: its variables and settings; resume() is
+    // that state applied to a fresh executor there, false for one it cannot read.
+    virtual std::string move_state() const { return {}; }
+    virtual bool resume(std::string_view state) { return state.empty(); }
 };
 
 // The connection a session runs on and the runtime around it.
@@ -71,9 +75,14 @@ public:
                       std::function<void(std::unique_ptr<executor> exec, pg::sql_error refusal)> done) = 0;
     virtual uint32_t connection_id() const = 0;
     // KILL [QUERY] `id` from this session's user: false where no such connection is hers to kill.
-    virtual bool kill(uint32_t id, bool query_only) = 0;
+    virtual void kill(uint32_t id, bool query_only, std::function<void(bool found)> done) = 0;
     virtual void wake() = 0;
     virtual void close() = 0;
+    // A session that keeps its command (keep_commands): an error the runtime answers by moving the connection to
+    // another shard, which runs the command again; true when it took it, and the session then sends nothing more.
+    virtual bool redirect(pg::sql_error& /*e*/) { return false; }
+    // A command's last answer went out.
+    virtual void command_done() {}
 };
 
 // What the greeting says the server is: clients read the leading version for the features they may use.
@@ -112,6 +121,17 @@ public:
     void cancel();
     // The session ends with `why` (a shutdown, a KILL), its running statement cancelled.
     void terminate(const pg::sql_error& why);
+    // KILL: a running statement interrupted (1317), an idle connection closed unanswered, as MySQL ends them.
+    void kill();
+
+    // A session moved here from another shard: signed in as `state` (move_state()) says, without a greeting.
+    void resume(std::string_view state);
+    // The session as another shard rebuilds it: the capabilities, the account, the database, its prepared statements
+    // under their numbers and the executor's own state; empty where it cannot be told.
+    std::string move_state() const;
+    // Each command's bytes are kept until it is answered, for a move to another shard.
+    void keep_commands() { m_keep = true; }
+    const std::string& command_bytes() const { return m_command; }
 
     bool busy() const { return m_phase == phase::running || m_phase == phase::checking; }
     bool closed() const { return m_phase == phase::closed; }
@@ -120,7 +140,7 @@ public:
     const std::string& database() const { return m_database; }
 
 private:
-    enum class phase : uint8_t { greeting, auth, checking, opening, ready, running, closed };
+    enum class phase : uint8_t { greeting, auth, checking, opening, ready, running, closed, moved };
 
     struct statement
     {
@@ -168,6 +188,8 @@ private:
     void empty() override;
     void notice(const pg::sql_error& n) override;
     void error(const pg::sql_error& e) override;
+    void error_sent(const pg::sql_error& e);
+    std::string state_now() const;
     void copy_in(uint16_t columns, bool binary) override;
     void copy_out(uint16_t columns, bool binary) override;
     void copy_data(std::string_view bytes) override;
@@ -204,6 +226,11 @@ private:
     std::string m_pending_info;
     std::unordered_map<uint32_t, statement> m_stmts;
     uint32_t m_next_stmt{1};
+    bool m_keep{false};
+    std::string m_command;   // keep_commands: the running command's packet as the client sent it
+    uint32_t m_long_id{0};   // keep_commands: the statement whose long data the running command took
+    std::vector<std::string> m_long_kept;
+    std::string m_start_state;   // keep_commands: the session as a command of several statements found it
     std::shared_ptr<bool> m_alive{std::make_shared<bool>(true)};
 };
 

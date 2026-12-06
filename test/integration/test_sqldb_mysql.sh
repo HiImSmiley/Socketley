@@ -355,6 +355,9 @@ ok "$(q "CREATE DATABASE lk; USE lk; CREATE TABLE w (x varchar(10)); INSERT INTO
    "ss a-b,Äb x,Æ,ß ss" \
    "LIKE on utf8mb4_0900_ai_ci matches character by character by weights: ß is one character, not ss"
 
+ok "$(q "CREATE DATABASE tv; USE tv; CREATE TABLE t (id int PRIMARY KEY, v varchar(5)); INSERT INTO t VALUES (1,'q'),(2,'r'),(3,'r'); SELECT SUM(v = 'q'), SUM(v = 'r') FROM t; SELECT AVG(v = 'r'), MAX(v = 'q'), COUNT(v = 'q') FROM t; SELECT (v = 'q') + 1 FROM t ORDER BY id; SELECT SUM(id > 1), SUM(v IN ('q','r')), SUM(v LIKE 'r%'), SUM(NOT (v = 'q')) FROM t; SELECT (v = 'r') / 2, (v = 'r') DIV 1, -(v = 'r'), (v = 'r') * 2.5, ABS(v = 'r') FROM t ORDER BY id; SELECT ROUND(AVG(v = 'r'), 2), MIN(v = 'r'), SUM(v = 'r') * 2 FROM t; SELECT IF(v = 'q', 'y', 'n'), COALESCE(v = 'q', 0), v = 'q' FROM t ORDER BY id; DROP DATABASE tv")" \
+   "1|2 0.6667|1|3 2 1 1 2|3|2|2 0.0000|0|0|0.0|0 0.5000|1|-1|2.5|1 0.5000|1|-1|2.5|1 0.67|0|4 y|1|1 n|0|0 n|0|0" \
+   "a comparison is the number 0 or 1 beside numbers: SUM, AVG, arithmetic, ABS and COALESCE take it, as MySQL 8.4 answers"
 echo ""
 echo "Results: $PASS/$TOTAL passed"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -gt 0 ]

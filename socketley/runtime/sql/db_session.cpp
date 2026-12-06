@@ -1085,7 +1085,86 @@ std::vector<std::string> db_session::replay_state(char tx_at_start) const
         if (kept(k))
             if (const auto b = base.find(k); b == base.end() || b->second != v)
                 out.push_back(set(k, v, false));
+    // The block's savepoints, so a later ROLLBACK TO finds them on the owner.
+    for (const savepoint_mark& m : m_savepoints)
+        out.push_back("SAVEPOINT " + quote_identifier(m.name));
     return out;
+}
+
+void db_session::write_moved(socketley::bytes::writer& w) const
+{
+    const auto map = [&w](const std::map<std::string, std::string, std::less<>>& m) {
+        w.u32(static_cast<uint32_t>(m.size()));
+        for (const auto& [k, v] : m)
+        {
+            w.bytes(k);
+            w.bytes(v);
+        }
+    };
+    map(m_gucs);
+    const bool block = m_explicit && m_txn && !m_failed;
+    w.flag(block);
+    if (!block)
+        return;
+    w.u8(static_cast<uint8_t>(m_txn->level()));
+    w.flag(m_txn->read_only());
+    w.flag(m_txn->deferrable());
+    map(m_gucs_at_begin ? *m_gucs_at_begin : m_gucs);
+    map(m_local_saved);
+    w.u32(static_cast<uint32_t>(m_savepoints.size()));
+    for (const savepoint_mark& m : m_savepoints)
+        w.bytes(m.name);
+}
+
+bool db_session::read_moved(socketley::bytes::reader& r)
+{
+    const auto map = [&r](std::map<std::string, std::string, std::less<>>& m) {
+        uint32_t n = 0;
+        if (!r.u32(n) || n > 65536)
+            return false;
+        for (uint32_t i = 0; i < n; ++i)
+        {
+            std::string k, v;
+            if (!r.bytes(k, 4096) || !r.bytes(v, 1u << 20))
+                return false;
+            m.insert_or_assign(std::move(k), std::move(v));
+        }
+        return true;
+    };
+    std::map<std::string, std::string, std::less<>> now, base, local;
+    bool block = false;
+    if (!map(now) || !r.flag(block))
+        return false;
+    if (!block)
+    {
+        restore_gucs(now);
+        return true;
+    }
+    uint8_t level = 0;
+    txn_options o = m_default_txn;
+    if (!r.u8(level) || level > static_cast<uint8_t>(isolation::serializable) || !r.flag(o.read_only) ||
+        !r.flag(o.deferrable) || !map(base) || !map(local) || m_txn)
+        return false;
+    o.level = static_cast<isolation>(level);
+    o.level_name.clear();
+    // The block begins under the settings it found, so a ROLLBACK goes back to them, and then takes those set in it.
+    restore_gucs(base);
+    m_next_txn = o;
+    m_explicit = true;
+    if (!ensure_txn().sqlstate.empty())
+        return false;
+    restore_gucs(now);
+    m_local_saved = std::move(local);
+    uint32_t n = 0;
+    if (!r.u32(n) || n > 65536)
+        return false;
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        std::string name;
+        if (!r.bytes(name, 4096) || !savepoint(std::move(name)).sqlstate.empty())
+            return false;
+    }
+    return true;
 }
 
 char db_session::tx_status() const

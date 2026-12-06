@@ -54,6 +54,9 @@ enum op : uint8_t
     op_warm = 'V',     // pages a mirror read from the file, to the owner to bring into the shared frames
     op_unmirror = 'U', // DROP DATABASE: mirrors closed, their sessions counted (and ended when forced)
     op_node_leader = 'N',   // --nodes: the node that leads socketley_global, shard 0 to the others
+    op_kill = 'L',     // MySQL's KILL of a connection this shard does not have, to every other shard
+    op_sha2 = 'H',     // a caching_sha2_password verifier a full sign-in left, to every other shard
+    op_park = 'P',     // a moving session's state too large to go with its descriptor, to the owner ahead of it
 };
 
 std::string frame(op o)
@@ -382,6 +385,38 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
             cancel_here(pid, secret, o == op_cancel_moved);
         return answer_ticket(ticket, {});
     }
+    case op_kill:
+    {
+        uint32_t id = 0;
+        std::string user;
+        bool query_only = false;
+        writer w;
+        w.flag(r.u32(id) && r.bytes(user, 4096) && r.flag(query_only) && kill_client(id, user, query_only));
+        return answer_ticket(ticket, w.take());
+    }
+    case op_park:
+    {
+        uint32_t number = 0;
+        parked_state ps;
+        if (!r.u32(number) || !r.bytes(ps.key, 256) || !r.bytes(ps.startup, 1u << 24) || !r.bytes(ps.state, 1u << 24) ||
+            m_parked.size() >= 1024 || m_stopped)
+            return answer_ticket(ticket, {});
+        ps.serial = ++m_parked_serial;
+        const uint64_t serial = ps.serial;
+        m_parked[number] = std::move(ps);
+        after(10000, [this, number, serial] {
+            if (const auto it = m_parked.find(number); it != m_parked.end() && it->second.serial == serial)
+                m_parked.erase(it);
+        });
+        return answer_ticket(ticket, "\1");
+    }
+    case op_sha2:
+    {
+        std::string user, form, verifier;
+        if (r.bytes(user, 4096) && r.bytes(form, 4096) && r.bytes(verifier, 256) && m_rsa)
+            m_sha2[user] = {std::move(form), std::move(verifier)};
+        return answer_ticket(ticket, {});
+    }
     case op_pages:
     {
         std::string name;
@@ -466,6 +501,45 @@ void sql_run::cancel_here(uint32_t pid, std::string_view sec, bool here_only)
     it->second->s->cancel();
 }
 
+void sql_run::kill_anywhere(uint32_t id, std::string_view user, bool query_only, std::function<void(bool found)> done)
+{
+    // A MySQL connection is on the shard that took it, or moved to the owner of database postgres: asked of all.
+    if (kill_client(id, user, query_only))
+        return done(true);
+    if (!sharded() || !m_peers || m_clients.contains(id))
+        return done(false);
+    writer w(frame(op_kill));
+    w.u32(id);
+    w.bytes(user);
+    w.flag(query_only);
+    const std::string payload = w.take();
+    auto found = std::make_shared<bool>(false);
+    const uint64_t all = m_nshards >= 64 ? ~uint64_t{0} : (uint64_t{1} << m_nshards) - 1;
+    socketley::ipc::each_peer(
+        *m_peers, m_shard, m_nshards, all, [&payload](uint32_t) { return payload; },
+        [found](uint32_t, bool ok, std::string_view reply) {
+            reader r(reply);
+            bool f = false;
+            if (ok && r.flag(f) && f)
+                *found = true;
+        },
+        [found, done = std::move(done)] { done(*found); }, m_alive);
+}
+
+void sql_run::share_sha2(std::string_view user, std::string_view form, std::string_view verifier)
+{
+    if (!sharded() || !m_peers)
+        return;
+    writer w(frame(op_sha2));
+    w.bytes(user);
+    w.bytes(form);
+    w.bytes(verifier);
+    const std::string payload = w.take();
+    for (uint32_t s = 0; s < m_nshards; ++s)
+        if (s != m_shard)
+            m_peers->call(s, payload, [](bool, std::string_view) {});
+}
+
 // ── connections handed to the database's shard ──────────────────────────────
 
 bool sql_run::hand(const std::shared_ptr<client_link>& c)
@@ -480,20 +554,44 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
     w.bytes(tls ? c->certificate_user() : std::string());
     w.bytes(tls ? c->channel_binding() : std::string_view{});
     w.bytes(tls ? c->alpn() : std::string_view{});
+    std::string startup;
     if (c->moving)
     {
+        startup = c->s ? c->s->startup_raw() : c->my_moved;
         w.bytes(c->user);
         w.bytes(c->exec ? c->exec->who().database : c->database);
-        w.bytes(c->s ? c->s->startup_raw() : std::string());
+        w.bytes(c->parked ? std::string_view{} : std::string_view(startup));
         w.u32(c->number);
         w.bytes(c->key_secret);
         w.bytes(c->sign_in_method);
+        w.flag(c->parked);
     }
     std::string backlog = w.take();
-    backlog.append(c->moving ? std::string_view(c->move_state) : std::string_view{});
+    backlog.append(c->moving && !c->parked ? std::string_view(c->move_state) : std::string_view{});
     backlog.append(c->in.view());
     if (backlog.size() > socketley::net::handover_box::max_backlog)
-        return false;
+    {
+        // A session with many prepared statements: its state goes to the owner over the shards' link first.
+        if (!c->moving || c->parked || c->parking || !m_peers ||
+            backlog.size() - startup.size() - c->move_state.size() > socketley::net::handover_box::max_backlog)
+            return false;
+        c->parking = true;
+        writer p(frame(op_park));
+        p.u32(c->number);
+        p.bytes(c->key_secret);
+        p.bytes(startup);
+        p.bytes(c->move_state);
+        m_peers->call(to, p.take(), [this, alive = m_alive, wc = std::weak_ptr<client_link>(c)](bool ok, std::string_view reply) {
+            const auto l = wc.lock();
+            if (!*alive || !l || l->dead)
+                return;
+            l->parking = false;
+            l->parked = ok && reply == "\1";
+            if (!l->parked || !hand(l))
+                move_failed(*l);
+        });
+        return true;
+    }
     // With both keys in the kernel the socket carries plaintext, and the connection is one handed in to this shard.
     bool kernel = false;
     if (tls && !c->ssl)
@@ -556,6 +654,7 @@ bool sql_run::hand(const std::shared_ptr<client_link>& c)
                                                                                     : 100000);
     c->in.clear();
     c->s.reset();
+    c->my.reset();
     c->exec = nullptr;
     c->moving = false;
     c->on_mirror = false;
@@ -586,19 +685,47 @@ void sql_run::take_handed(int fd, std::string backlog)
     std::string peer;
     m.resumed = std::string_view(backlog).starts_with(moved_marker);
     std::string database;
+    bool parked = false;
     if (!r.marker(m.resumed ? moved_marker : handed_marker) || !r.flag(m.tls) || !r.bytes(peer, sizeof m.peer) ||
         peer.size() != sizeof m.peer || !r.bytes(m.user, 4096) || !r.bytes(m.binding, 256) || !r.bytes(m.alpn, 256) ||
         (m.resumed && (!r.bytes(m.as_user, 4096) || !r.bytes(database, 4096) || !r.bytes(m.startup, 1u << 20) ||
-                       !r.u32(m.number) || !r.bytes(m.key, 256) || !r.bytes(m.method, 64) || !r.u64(m.silent) ||
-                       m.silent > r.left())) ||
+                       !r.u32(m.number) || !r.bytes(m.key, 256) || !r.bytes(m.method, 64) || !r.flag(parked))) ||
         m_stopped)
     {
         ::close(fd);
         return;
     }
+    // A state sent ahead is joined to what came with the descriptor, once its key says it is this session's.
+    std::string joined;
+    std::string_view rest = r.rest();
+    if (parked)
+    {
+        const auto it = m_parked.find(m.number);
+        if (it == m_parked.end() || it->second.key.size() != m.key.size() ||
+            !socketley::crypto::secure_equal(it->second.key.data(), m.key.data(), m.key.size()))
+        {
+            ::close(fd);
+            return;
+        }
+        m.startup = std::move(it->second.startup);
+        joined = std::move(it->second.state);
+        m_parked.erase(it);
+        joined.append(rest);
+        rest = joined;
+    }
+    if (m.resumed)
+    {
+        reader s(rest);
+        if (!s.u64(m.silent) || m.silent > s.left())
+        {
+            ::close(fd);
+            return;
+        }
+        rest = s.rest();
+    }
     std::memcpy(&m.peer, peer.data(), sizeof m.peer);
     m_incoming = &m;
-    m_front.adopt(fd, r.rest());
+    m_front.adopt(fd, rest);
     m_incoming = nullptr;
 }
 
@@ -645,11 +772,7 @@ void sql_run::mirror_settled(const std::string& name)
     // The startup packet is still unread in each: a new session reads it, which stays on the mirror if it is ready.
     for (const auto& w : waiters)
         if (const auto c = w.lock(); c && !c->dead && c->waiting && c->hand_to >= 0)
-        {
-            c->hand_to = -1;
-            c->s = std::make_unique<pg::server_session>(*c);
-            m_front.resume(c);
-        }
+            start_again(c);
 }
 
 void sql_run::hand_later(const std::shared_ptr<client_link>& c)
@@ -658,12 +781,51 @@ void sql_run::hand_later(const std::shared_ptr<client_link>& c)
     after(20, [this, w = std::weak_ptr<client_link>(c)] {
         // The startup packet is still unread: a new session reads it and asks for the handover again.
         if (const auto l = w.lock(); l && !l->dead && l->waiting && l->hand_to >= 0)
-        {
-            l->hand_to = -1;
-            l->s = std::make_unique<pg::server_session>(*l);
-            m_front.resume(l);
-        }
+            start_again(l);
     });
+}
+
+void sql_run::start_again(const std::shared_ptr<client_link>& c)
+{
+    c->hand_to = -1;
+    if (m_owner.get_protocol() == sql_instance::protocol::mysql)
+    {
+        c->waiting = false;
+        return start_mysql(c);
+    }
+    c->s = std::make_unique<pg::server_session>(*c);
+    m_front.resume(c);
+}
+
+void sql_run::start_mysql(const std::shared_ptr<client_link>& l, const std::string* moved)
+{
+    l->my = std::make_unique<my::server_session>(*l);
+    if (moved)
+    {
+        // Signed in as on the shard it came from: the command that moved it is the first it reads here.
+        l->resumed = true;
+        return l->my->resume(*moved);
+    }
+    // MySQL's server speaks first: before its greeting the connection goes to the owner of database postgres, where
+    // every MySQL schema is, unless a mirror of it reads here.
+    if (l->hand_to == -1 && l->hand_over("postgres"))
+    {
+        if (!l->mirror_waited && mirror_coming(l->hand_db))
+        {
+            l->mirror_waited = true;
+            l->my.reset();
+            return wait_mirror(l->hand_db, l);
+        }
+        if (hand(l))
+            return;
+        if (++l->hand_tries < 50)
+        {
+            l->my.reset();
+            return hand_later(l);
+        }
+        l->hand_to = -2;
+    }
+    l->my->start();
 }
 
 void sql_run::give_pages(const std::string& name, uint32_t to, uint64_t ticket)
@@ -761,9 +923,9 @@ void sql_run::move_failed(client_link& c)
     c.muted = false;
     c.on_mirror = false;
     c.held.clear();
-    if (c.s && !c.dead)
-        c.s->terminate(refusal("57P03", "database \"" + c.database + "\" is written on another shard, which could not "
-                                        "take this connection"));
+    if ((c.s || c.my) && !c.dead)
+        c.terminate(refusal("57P03", "database \"" + c.database + "\" is written on another shard, which could not "
+                                     "take this connection"));
     else
         end_client(c);
 }
@@ -829,6 +991,11 @@ bool sql_run::front_hooks::written(const std::shared_ptr<http::server_conn>& c)
         {
             if (moving)
                 run.move_failed(*l);
+            else if (l->my)
+            {
+                l->hand_to = -2;
+                l->my->start();
+            }
             else
             {
                 l->hand_to = -2;

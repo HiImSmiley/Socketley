@@ -27929,10 +27929,12 @@ of a _ci collation, the default, compares, sorts, keys its indexes and matches
 LIKE without regard to case or accents as utf8mb4_0900_ai_ci does (\(ss as ss),
 by Unicode's decomposition and case folding rather than MySQL's weight tables;
 a _bin collation compares bytes. Refused with
-MySQL's 1235: FULLTEXT, LOCK TABLES, GRANT, PARTITION, SET GLOBAL. Runs on one
-shard: with
+MySQL's 1235: FULLTEXT, LOCK TABLES, GRANT, PARTITION, SET GLOBAL. With
 .B \-\-shards
-above 1 it is refused.
+every shard reads database postgres from a mirror of its owner's pages, and a
+connection moves to the owner at its first statement that must write there,
+with its variables, settings, prepared statements and open transaction; the
+statement runs again on the owner. KILL reaches a connection on any shard.
 .TP
 .BI \-p " port"
 The port clients connect to; 5432 unless given.

@@ -133,7 +133,7 @@ bool client_link::redirect(pg::sql_error& e)
         return false;
     const auto g = run.global_view();
     const db::database_desc* d = g ? g->database(database) : nullptr;
-    if (!on_mirror || held_lost || !exec || !s || relaying || !d || !run.m_box)
+    if (!on_mirror || held_lost || !exec || (!s && !my) || relaying || !d || !run.m_box)
     {
         ++run.m_c.move_refused;
         e = held_lost ? refusal("0A000", "this statement writes after its rows began to go out from a reading shard; "
@@ -141,6 +141,19 @@ bool client_link::redirect(pg::sql_error& e)
                       : refusal("57P03", "database \"" + database + "\" is written on shard " +
                                              std::to_string(d ? run.owner_of(*d) : 0) + ", which this connection could not reach");
         return false;
+    }
+    if (my)
+    {
+        // MySQL's session moves as its own state, its block begun again there, and the command runs again.
+        my_moved = my->move_state();
+        socketley::bytes::writer w;
+        w.u64(0);
+        move_state = w.take() + my->command_bytes();
+        held.clear();
+        moving = true;
+        hand_to = static_cast<int>(run.owner_of(*d));
+        wake();
+        return true;
     }
     // The owner gets the session as it stood when this pipeline began, unanswered: its prepared statements, a Sync,
     // its settings and transaction block, what a Flush answered of the pipeline, and then the rest of it.
@@ -390,6 +403,7 @@ void client_link::sha2_cache(std::string_view u, std::string verifier)
     // An idp token stood in for the password: nothing to remember it by.
     if (form.empty())
         return;
+    run.share_sha2(u, form, verifier);
     run.m_sha2[std::string(u)] = {std::move(form), std::move(verifier)};
 }
 
@@ -417,9 +431,9 @@ void client_link::open(std::string_view u, std::string_view schema,
          });
 }
 
-bool client_link::kill(uint32_t id, bool query_only)
+void client_link::kill(uint32_t id, bool query_only, std::function<void(bool found)> done)
 {
-    return run.kill_client(id, user, query_only);
+    run.kill_anywhere(id, user, query_only, std::move(done));
 }
 
 bool sql_run::kill_client(uint32_t id, std::string_view user, bool query_only)
@@ -433,6 +447,8 @@ bool sql_run::kill_client(uint32_t id, std::string_view user, bool query_only)
         return false;
     if (query_only)
         c.cancel_statement();
+    else if (c.my)
+        c.my->kill();
     else
         c.terminate(refusal("57P01", "terminating connection due to administrator command"));
     return true;
@@ -1856,11 +1872,7 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
         return;
     }
     if (run.m_owner.get_protocol() == sql_instance::protocol::mysql)
-    {
-        l->my = std::make_unique<my::server_session>(*l);
-        l->my->start();
-        return;
-    }
+        return run.start_mysql(l, m && m->resumed ? &m->startup : nullptr);
     l->s = std::make_unique<pg::server_session>(*l);
     if (m && m->resumed)
     {
@@ -1888,10 +1900,19 @@ void sql_run::front_hooks::serve(const std::shared_ptr<http::server_conn>& c)
     {
         if (l->dead || l->ending)
             return;
+        if (l->mirror_pending && l->my->signed_in())
+        {
+            l->mirror_pending = false;
+            l->on_mirror = true;
+            l->my->keep_commands();
+            ++run.m_c.mirror_sessions;
+        }
         const size_t n = l->my->feed(c->in.view());
         if (l->dead)
             return;
         c->in.consume(std::min(n, c->in.size()));
+        if (l->moving && !std::exchange(l->move_begun, true))
+            return run.move(std::static_pointer_cast<client_link>(c));
         if (l->tls_asked)
         {
             l->tls_asked = false;
@@ -2443,7 +2464,7 @@ std::string sql_run::stats() const
     const auto line = [](std::string& o, const char* k, uint64_t v) {
         o.append(k).append(":").append(std::to_string(v)).append("\n");
     };
-    std::string o = "protocol:postgres\n";
+    std::string o = m_owner.get_protocol() == sql_instance::protocol::mysql ? "protocol:mysql\n" : "protocol:postgres\n";
     uint64_t active = 0;
     for (const auto& [num, c] : m_clients)
         active += c->session_busy();

@@ -84,6 +84,8 @@ public:
     void reset() override;
     void describe(const pg::column& c, my::column_def& out, std::string& names) override;
     void found_rows(bool on) override { m_my.client_found_rows = on; }
+    std::string move_state() const override;
+    bool resume(std::string_view state) override;
 
     const session_who& who() const { return m_who; }
     // Reading on another shard's mirror of the database (plan 13.x), and what replays this session on its owner.

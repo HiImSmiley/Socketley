@@ -18,6 +18,8 @@
 #   * DROP DATABASE ... WITH (FORCE) by a session moved from the database's shard: refused there with 55006 at once,
 #     as if the asker were gone, since its number names that shard
 #   * a session ended on a mirror closed without its FATAL 57P01, which waited with its pipeline's answers
+#   * a session whose state is past 64 KiB (400 prepared statements) ended by its first write on a mirror
+#   * a savepoint made in a block on a mirror missing on the owner, so ROLLBACK TO it fails there
 #   * a connection in the first moment after a start refused with 57P03 by its database's shard, which another shard
 #     handed it to before that shard had opened its databases
 set -uo pipefail
@@ -96,7 +98,7 @@ for d in dbs + ["postgres"]:
         if how == 2 and c.info.pgconn.ssl_in_use:
             # A write first, so a reader on another shard's mirror moves to the owner with its keys in the kernel.
             if d != "postgres":
-                c.execute("UPDATE t SET v = v WHERE false")
+                c.execute("UPDATE t SET v = v")
             # A statement of many records each way, which the kernel decrypts and encrypts on the serving shard.
             big = "x" * 200000
             if c.execute("SELECT length(%s::text), repeat('y', 300000)", (big,)).fetchone() == (200000, "y" * 300000):
@@ -301,6 +303,51 @@ for i in 1 2 3 4 5; do
 done
 ok "$early" "$(printf 'ok:36 %.0s' 1 2 3 4 5)" "connections the moment five starts return each wait for their shard, none refused"
 ok "$seen" "$(( 17 + 6 ))" "every check ran"
+
+# A session of 400 prepared statements read on a mirror, past what a handover carries: its write moves it all the same,
+# its state sent to the owner ahead of its descriptor, and its statements answer there.
+cat > "$T/big.py" <<'PY'
+import sys, psycopg
+port = int(sys.argv[1])
+for i in range(40):
+    c = psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname=d1 sslmode=disable", autocommit=True)
+    c.prepare_threshold = 0
+    c.prepared_max = 1000
+    if c.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != int(sys.argv[2]):
+        break
+    c.close()
+pad = "p" * 200
+for i in range(400):
+    c.execute(f"SELECT count(*) FROM t WHERE v <> '{pad}{i}' AND length(%s) > 0", ("x",)).fetchone()
+try:
+    c.execute("UPDATE t SET v = v")
+    moved = "moved"
+except psycopg.Error as e:
+    moved = e.diag.sqlstate
+print(moved, c.execute(f"SELECT count(*) FROM t WHERE v <> '{pad}399' AND length(%s) > 0", ("x",)).fetchone()[0])
+# A savepoint made in a block on the mirror is on the owner for ROLLBACK TO after the block's write moved it.
+for i in range(40):
+    s = psycopg.connect(f"host=127.0.0.1 port={port} user=app password=app-pw dbname=d1 sslmode=disable", autocommit=True)
+    if s.execute("SELECT pg_backend_pid()").fetchone()[0] >> 24 != int(sys.argv[2]):
+        break
+    s.close()
+s.execute("BEGIN")
+s.execute("SELECT count(*) FROM t")
+s.execute("SAVEPOINT s1")
+s.execute("INSERT INTO t VALUES ('q')")
+try:
+    s.execute("ROLLBACK TO SAVEPOINT s1")
+    back = "ok"
+except psycopg.Error as e:
+    back = e.diag.sqlstate
+s.execute("COMMIT")
+print(back, s.execute("SELECT count(*) FROM t WHERE v = 'q'").fetchone()[0])
+PY
+OWN1=$(grep -o 'd1:[0-9]*' "$T/owners" | tail -1 | cut -d: -f2)
+"$PY" "$T/big.py" "$P" "${OWN1:-0}" > "$T/big.out" 2>&1
+ok "$(sed -n 1p "$T/big.out")" "moved 1" "a session of 400 prepared statements moves to the owner"
+ok "$(sed -n 2p "$T/big.out")" "ok 0" "ROLLBACK TO a savepoint made on the mirror, after the block's write moved it"
+
 
 echo ""
 echo "  $PASS/$TOTAL passed, $FAIL failed"

@@ -92,7 +92,10 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     std::string held;
     bool held_lost{false};   // answers of this pipeline went out: it cannot run again elsewhere
     bool moving{false}, move_begun{false};
+    // A move whose state is past what a handover carries: the state goes to the owner first, then the descriptor.
+    bool parking{false}, parked{false};
     std::string move_state;  // what goes ahead of the client's bytes to the owner
+    std::string my_moved;    // a MySQL session's own state, in place of a startup packet
     bool muted{false}, resumed{false};
     std::string sign_in_method;
     std::vector<pg::sql_error> warnings;   // what sign_in_warnings hands the session once
@@ -146,7 +149,8 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     void open(std::string_view user, std::string_view database,
               std::function<void(std::unique_ptr<my::executor>, pg::sql_error)> done) override;
     uint32_t connection_id() const override { return number; }
-    bool kill(uint32_t id, bool query_only) override;
+    void kill(uint32_t id, bool query_only, std::function<void(bool found)> done) override;
+    void command_done() override { pipeline_done(); }
 
     // Whichever protocol's session the connection has.
     bool session_busy() const { return s ? s->busy() : my && my->busy(); }
@@ -230,8 +234,12 @@ public:
     counters& counts() { return m_c; }
     event_loop& loop() { return m_loop; }
     size_t client_count() const { return m_clients.size(); }
-    // KILL [QUERY] `id` from `user`'s session: false where there is no such connection or it is not hers to end.
+    // KILL [QUERY] `id` from `user`'s session: false where there is no such connection or it is not theirs to end.
     bool kill_client(uint32_t id, std::string_view user, bool query_only);
+    // The same on whichever shard has the connection: `done(found)`, on a later turn when another shard is asked.
+    void kill_anywhere(uint32_t id, std::string_view user, bool query_only, std::function<void(bool found)> done);
+    // A full caching_sha2_password sign-in's verifier, given to every other shard, whose connections then sign in fast.
+    void share_sha2(std::string_view user, std::string_view form, std::string_view verifier);
     // Whether connection `id` has sent most of what it was given: a walsender sends more only then.
     bool client_room(uint32_t id) const;
 
@@ -338,6 +346,11 @@ private:
     void wait_mirror(const std::string& name, const std::shared_ptr<client_link>& c);
     void mirror_settled(const std::string& name);
     void hand_later(const std::shared_ptr<client_link>& c);
+    // A connection whose handover waited: its session begun again, which asks for the handover anew.
+    void start_again(const std::shared_ptr<client_link>& c);
+    // --protocol mysql: the session of `l`, greeted here or, before that, handed to its database's owner; `moved` is
+    // the state of one moved from another shard.
+    void start_mysql(const std::shared_ptr<client_link>& l, const std::string* moved = nullptr);
     static constexpr uint64_t mirror_wait_ms = 500;
     void open_mirror(int fd, std::string_view rest);
     // The owner: database `name`'s shared pages given to shard `to`, once its engine is ready.
@@ -438,6 +451,14 @@ private:
     // Mirrors of other shards' databases by name, and those asked for.
     std::map<std::string, std::shared_ptr<db::db_engine>, std::less<>> m_mirrors;
     std::set<std::string, std::less<>> m_mirror_asked;
+    // Moved sessions' states sent ahead of their descriptors, by number, each until its descriptor comes or 10 s pass.
+    struct parked_state
+    {
+        std::string key, startup, state;
+        uint64_t serial{0};
+    };
+    std::unordered_map<uint32_t, parked_state> m_parked;
+    uint64_t m_parked_serial{0};
     std::map<std::string, std::vector<std::weak_ptr<client_link>>, std::less<>> m_mirror_waiters;
     std::multiset<uint32_t> m_peer_askers;   // connection numbers of sessions whose request came from another shard
     handed_meta* m_incoming{nullptr};        // what came with a connection being adopted now
