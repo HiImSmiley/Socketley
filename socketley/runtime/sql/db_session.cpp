@@ -7329,8 +7329,9 @@ void db_session::run_call(const ast::statement& st, std::function<void(db_error,
     if (!m_atomic.empty() && !pick.function && std::any_of(f.args.begin(), f.args.end(), out_param))
         return done(db_error{"0A000", "a CALL inside a procedure or DO block takes no procedure with OUT or INOUT "
                                       "parameters here"}, {});
-    // A function's one column: its alias or its name, its result's type.
+    // A function's one column: its alias or its name, its result's type; type 0 for a procedure, whose OUT row it is.
     pg::column value;
+    value.type_oid = 0;
     if (pick.function)
     {
         const ast::target& t = static_cast<const ast::select_statement&>(st).select->targets[0];
