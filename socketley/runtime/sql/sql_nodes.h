@@ -70,6 +70,8 @@ private:
     uint64_t m_parts_term{0};
     bool m_led{false};
     int64_t m_lost_ms{0};
+    // Why this node's log of the database could not be written: it takes no more of its commits until a restart.
+    std::string m_fatal;
     // Read rounds asked of the leader, by request, each with the time it is given up at.
     struct read_wait
     {

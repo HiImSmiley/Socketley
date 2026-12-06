@@ -44,7 +44,7 @@ bool sql_group::leads() const
 {
     // A new leader takes writes once it applied every entry of earlier terms, so its commit stamps follow theirs.
     return m_group.is_open() && m_group.core().current_role() == raft::role::leader &&
-           m_group.applied() >= m_group.core().term_start() && !m_copying;
+           m_group.applied() >= m_group.core().term_start() && !m_copying && m_fatal.empty();
 }
 
 std::string sql_group::leader() const
@@ -60,6 +60,13 @@ void sql_group::read_index(std::function<void(bool)> done)
 bool sql_group::propose(std::string bundle, uint64_t& index, uint64_t& term, std::string& sqlstate,
                         std::string& message)
 {
+    if (!m_fatal.empty())
+    {
+        sqlstate = "58030";
+        message = "could not write database " + m_name + "'s log on this node (" + m_fatal +
+                  "); this node takes no more of its commits";
+        return false;
+    }
     if (!leads())
     {
         sqlstate = "25006";
@@ -276,6 +283,15 @@ sql_group* sql_nodes::open_group(uint64_t key, const std::string& name, const st
     h.on_fatal = [this, raw](const std::string& w) {
         LOG_ERROR(("sql " + std::string(m_run.owner().get_name()) + ": database " + raw->m_name +
                    "'s log could not be written (" + w + "); this node takes no more of its commits").c_str());
+        raw->m_fatal = w.empty() ? std::string("the write failed") : w;
+        // The group writes and sends nothing more, so whatever waits on it is answered now.
+        if (raw->m_store)
+            raw->m_store->abandon_pending("database " + raw->m_name + "'s log could not be written on this node (" +
+                                          raw->m_fatal + "); whether this commit committed is not known");
+        auto reads = std::move(raw->m_reads);
+        raw->m_reads.clear();
+        for (auto& [r, rw] : reads)
+            rw.done(false);
     };
     h.reads = [raw](const std::vector<raft::read_state>& reads) {
         for (const raft::read_state& rs : reads)
