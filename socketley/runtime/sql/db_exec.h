@@ -818,6 +818,7 @@ struct modify_node final : node
     // insert writes it.
     std::vector<std::unique_ptr<modify_node>> leaves;
     std::shared_ptr<const partition_router> router;
+    std::vector<program> key_exprs;   // the router's expressions over the table's row, their values after its columns
     std::vector<std::vector<int16_t>> leaf_maps;
     // UPDATE of a leaf whose SET reaches the partition key: a row the router sends to another leaf leaves this one and
     // is inserted by `move`, the table's routed insert; `move_map` is this leaf's column per table column.

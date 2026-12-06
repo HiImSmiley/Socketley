@@ -64,6 +64,14 @@ public:
         std::vector<int16_t> from_parent;   // per parent column index: the leaf's column index
     };
     const std::vector<leaf>& leaves() const { return m_leaves; }
+    // The key's expressions of every level, over the parent's columns: a row routed carries their values after its
+    // columns, the i-th at the parent's column count + i.
+    struct key_expression
+    {
+        std::string sql;
+        type_ref type;
+    };
+    const std::vector<key_expression>& expressions() const { return m_exprs; }
     struct level;
     // The leaf a row of the parent's columns goes to, or -1 (no partition takes it; `failed` the level that did not).
     int route(std::span<const datum> row, std::span<const bool> nulls, const level** failed = nullptr) const;
@@ -87,6 +95,7 @@ public:
 private:
     std::shared_ptr<const relation_desc> m_parent;
     std::vector<leaf> m_leaves;
+    std::vector<key_expression> m_exprs;
     std::shared_ptr<level> m_top;
 };
 
@@ -95,8 +104,9 @@ struct partition_router::level
 {
     const relation_desc* rel{nullptr};
     char strategy{'r'};
-    std::vector<uint16_t> key;          // the key's columns as indexes of the TOP parent's columns
+    std::vector<uint16_t> key;          // the key's columns as indexes of the TOP parent's columns (past them: expressions)
     std::vector<type_ref> key_types;
+    std::vector<uint16_t> reads;        // the TOP parent's columns its key's expressions read
     struct part
     {
         const relation_desc* rel{nullptr};

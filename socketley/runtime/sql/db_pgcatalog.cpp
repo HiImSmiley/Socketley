@@ -3054,13 +3054,15 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 for (const relation_desc* p : cat.partitions(r->id))
                     if (p->bound.k == partition_bound::kind::default_)
                         def = p->id;
+                size_t e = 0;
                 for (const int16_t a : attrs)
                 {
                     const column_desc* c = a > 0 ? &r->columns[static_cast<size_t>(a - 1)] : nullptr;
-                    cls.push_back(c ? opclass_of(cat, std::string(), c->type.oid,
-                                                 r->partitioning->strategy == 'h' ? "hash" : std::string())
+                    const type_oid t = c ? c->type.oid
+                                         : e < r->partitioning->expr_types.size() ? r->partitioning->expr_types[e++].oid : 0;
+                    cls.push_back(t ? opclass_of(cat, std::string(), t, r->partitioning->strategy == 'h' ? "hash" : std::string())
                                     : 0);
-                    coll.push_back(c && texty(c->type.oid) ? 100 : 0);
+                    coll.push_back(t && texty(t) ? 100 : 0);
                 }
                 out.push_back({n(r->id), ch(r->partitioning->strategy), n(static_cast<int64_t>(attrs.size())), n(def),
                                array(attrs), array(cls), array(coll), null});

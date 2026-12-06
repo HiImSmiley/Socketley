@@ -190,11 +190,15 @@ struct policy_desc
 inline constexpr uint16_t trigger_row = 1, trigger_before = 2, trigger_insert = 4, trigger_delete = 8,
                           trigger_update = 16, trigger_truncate = 32, trigger_instead = 64;
 
-// PARTITION BY (pg_partitioned_table): r range, l list or h hash, over a key whose parts are columns by attnum.
+// PARTITION BY (pg_partitioned_table): r range, l list or h hash, over a key whose parts are columns by attnum, or 0
+// for the next of `exprs` (an expression over the table's columns as written, its type, and the columns it reads).
 struct partition_key
 {
     char strategy{'r'};
     std::vector<int16_t> columns;
+    std::vector<std::string> exprs;
+    std::vector<type_ref> expr_types;
+    std::vector<int16_t> expr_columns;
 };
 // A partition's bound (relpartbound): per key part a value in its type's text form, NULL as none; a range's sides
 // take MINVALUE (inf -1) and MAXVALUE (inf 1).

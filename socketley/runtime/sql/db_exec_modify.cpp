@@ -2133,10 +2133,11 @@ stream one_batch(const batch* b)
 // written by that leaf's own insert, whose RETURNING rows pass up.
 stream route_over(const modify_node& n, env& e, const row_ref* outer, stream child)
 {
-    const size_t width = n.table.columns.size();
+    const size_t width = n.table.columns.size(), keyed = width + n.key_exprs.size();
     std::vector<batch> parts(n.leaves.size());
-    std::vector<datum> row(width);
-    std::unique_ptr<bool[]> nulls(new bool[width]);
+    std::vector<datum> row(keyed);
+    std::unique_ptr<bool[]> nulls(new bool[keyed]);
+    std::vector<evaluator> kev(n.key_exprs.size());
     for (;;)
     {
         const batch* in = co_await child.next();
@@ -2150,6 +2151,9 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
             for (size_t c = 0; c < parts[i].cols.size(); ++c)
                 parts[i].cols[c].type = n.leaves[i]->table.columns[c];
         }
+        // The key's expressions over the whole batch, once.
+        for (size_t k = 0; k < n.key_exprs.size(); ++k)
+            SQL_TRY_EVAL(run_program(n.key_exprs[k], in, in->rows, outer, e, kev[k]));
         for (uint16_t r = 0; r < in->rows; ++r)
         {
             for (size_t c = 0; c < width; ++c)
@@ -2157,19 +2161,27 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
                 nulls[c] = in->cols[c].null(r);
                 row[c] = in->cols[c].values[r];
             }
+            for (size_t k = 0; k < n.key_exprs.size(); ++k)
+            {
+                const column& v = kev[k].regs[n.key_exprs[k].result];
+                nulls[width + k] = v.null(r);
+                row[width + k] = v.values[r];
+            }
             const partition_router::level* failed = nullptr;
-            const int leaf = n.router->route(std::span<const datum>(row.data(), width),
-                                             std::span<const bool>(nulls.get(), width), &failed);
+            const int leaf = n.router->route(std::span<const datum>(row.data(), keyed),
+                                             std::span<const bool>(nulls.get(), keyed), &failed);
             if (leaf < 0)
             {
                 // Postgres names the partitioned table where no partition took the row, and that table's key.
                 const partition_router::level& top = failed ? *failed : n.router->top();
                 std::string cols, vals;
+                const auto& xs = n.router->expressions();
                 for (size_t k = 0; k < top.key.size(); ++k)
                 {
                     const uint16_t c = top.key[k];
-                    cols += (k ? ", " : "") + quote_identifier(n.router->parent().columns[c].name);
-                    vals += (k ? ", " : "") + (nulls[c] ? std::string("null") : value_text(n.table.columns[c], row[c], false, e.cx.tz));
+                    const type_ref t = c < width ? n.table.columns[c] : xs[c - width].type;
+                    cols += (k ? ", " : "") + (c < width ? quote_identifier(n.router->parent().columns[c].name) : xs[c - width].sql);
+                    vals += (k ? ", " : "") + (nulls[c] ? std::string("null") : value_text(t, row[c], false, e.cx.tz));
                 }
                 e.fail(db_error{"23514", "no partition of relation \"" + (top.rel ? top.rel->name : n.router->parent().name) + "\" found for row",
                                 "Partition key of the failing row contains (" + cols + ") = (" + vals + ")."});
@@ -2235,8 +2247,12 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
     batch out;
     // Rows that leave this leaf for another, in the table's columns, inserted by n.move.
     batch moved;
-    std::vector<datum> pv(n.move_map.size());
-    std::unique_ptr<bool[]> pn(new bool[n.move_map.size() + 1]);
+    // A moved row's columns, then its key's expressions computed over them (kb, kev).
+    const size_t move_width = n.move_map.size(), move_keys = n.move ? n.move->key_exprs.size() : 0;
+    std::vector<datum> pv(move_width + move_keys);
+    std::unique_ptr<bool[]> pn(new bool[move_width + move_keys + 1]);
+    batch kb;
+    std::vector<evaluator> kev(move_keys);
     const auto fresh_moved = [&] {
         moved.reset(n.move_map.size());
         for (size_t k = 0; k < n.move_map.size(); ++k)
@@ -2860,6 +2876,24 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                             pn[k] = m < 0 || nw.null[static_cast<size_t>(m)];
                             pv[k] = m < 0 ? datum{} : nw.v[static_cast<size_t>(m)];
                         }
+                        if (move_keys)
+                        {
+                            kb.reset(move_width);
+                            kb.rows = 1;
+                            for (size_t k = 0; k < move_width; ++k)
+                            {
+                                kb.cols[k].type = n.move->table.columns[k];
+                                kb.cols[k].set_null(0, pn[k]);
+                                kb.cols[k].values[0] = pv[k];
+                            }
+                            for (size_t k = 0; k < move_keys; ++k)
+                            {
+                                SQL_TRY_EVAL(run_program(n.move->key_exprs[k], &kb, 1, outer, e, kev[k]));
+                                const column& v = kev[k].regs[n.move->key_exprs[k].result];
+                                pn[move_width + k] = v.null(0);
+                                pv[move_width + k] = v.values[0];
+                            }
+                        }
                         to = n.move->router->route(std::span<const datum>(pv.data(), pv.size()),
                                                    std::span<const bool>(pn.get(), pv.size()));
                     }
@@ -2881,7 +2915,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                             std::tie(e.affected, e.changed) = counts;
                             fresh_moved();
                         }
-                        for (size_t k = 0; k < pv.size(); ++k)
+                        for (size_t k = 0; k < move_width; ++k)
                         {
                             moved.cols[k].set_null(moved.rows, pn[k]);
                             if (!pn[k])

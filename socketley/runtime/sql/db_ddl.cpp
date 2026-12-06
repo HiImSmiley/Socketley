@@ -323,6 +323,15 @@ private:
                                   std::vector<ast::constraint>& table_constraints);
     // A unique index of a partitioned table holds every column of its key (Postgres' DefineIndex).
     bool unique_covers_key(const relation_desc& r);
+    // Whether `r` is partitioned by a key that reads column `attnum`, as a column or in an expression.
+    static bool keys_on(const relation_desc& r, int16_t attnum)
+    {
+        const auto& k = r.partitioning;
+        return k && (std::find(k->columns.begin(), k->columns.end(), attnum) != k->columns.end() ||
+                     std::find(k->expr_columns.begin(), k->expr_columns.end(), attnum) != k->expr_columns.end());
+    }
+    // Column `attnum` of `r` renamed to `to` in its key's expressions.
+    void rename_in_partition_key(relation_desc& r, int16_t attnum, const std::string& to);
     // A DEFAULT binds as Postgres binds it at CREATE, over `e` as written when there is one.
     bool check_default(const relation_desc& r, const column_desc& c, const std::string& sql, const ast::expr* e);
     bool on_update(const relation_desc& r, column_desc& c, const ast::expr& e, ast::loc_t loc);
@@ -1892,35 +1901,113 @@ bool ddl::partition_key_of(relation_desc& r, const ast::create_table_statement& 
         return fail("54011", "cannot partition using more than 32 columns", s.partition_loc);
     for (const ast::index_elem& e : s.partition_key)
     {
-        if (e.column.empty())
-            return fail("0A000", "partition keys over expressions are not supported yet", s.partition_loc);
-        const column_desc* c = r.column(e.column);
-        if (!c || c->dropped)
-            return fail("42703", "column \"" + e.column + "\" named in partition key does not exist", s.partition_loc);
-        if (c->generated_sql)
-            return fail("42P16", "cannot use generated column in partition key", s.partition_loc);
+        // A column in parentheses is the column, as ComputePartitionAttrs takes a plain Var.
+        std::string name = e.column;
+        if (name.empty() && e.e && e.e->kind == ast::expr_kind::column &&
+            static_cast<const ast::column_ref&>(*e.e).fields.size() == 1 &&
+            r.column(static_cast<const ast::column_ref&>(*e.e).fields[0]))
+            name = static_cast<const ast::column_ref&>(*e.e).fields[0];
+        const column_desc* c = nullptr;
+        type_ref type;
+        if (name.empty())
+        {
+            // An expression over the table's columns: immutable, reading a column, none of them generated or system.
+            auto rel = std::make_shared<relation_desc>(r);
+            bind_context cx = m_cx;
+            std::vector<int16_t> reads;
+            cx.on_column = [&](const ast::column_ref&, const relation_desc&, int16_t a) { reads.push_back(a); };
+            bound::expr_ptr b;
+            bind_error be;
+            if (!bind_expression(*e.e, rel, cx, std::nullopt, b, be, expression_kind::partition_key))
+            {
+                m_err = be;
+                return false;
+            }
+            if (reads.empty())
+                return fail("42P17", "cannot use constant expression as partition key", s.partition_loc);
+            for (const int16_t a : reads)
+                if (const column_desc* g = a > 0 && static_cast<size_t>(a) <= r.columns.size()
+                                               ? &r.columns[static_cast<size_t>(a - 1)]
+                                               : nullptr;
+                    g && g->generated_sql)
+                {
+                    fail("42P17", "cannot use generated column in partition key", s.partition_loc);
+                    m_err.detail = "Column \"" + g->name + "\" is a generated column.";
+                    return false;
+                }
+            type = b->type;
+            k.exprs.push_back(ast::to_sql(*e.e));
+            k.expr_types.push_back(type);
+            for (const int16_t a : reads)
+                if (std::find(k.expr_columns.begin(), k.expr_columns.end(), a) == k.expr_columns.end())
+                    k.expr_columns.push_back(a);
+        }
+        else
+        {
+            c = r.column(name);
+            if (!c || c->dropped)
+                return fail("42703", "column \"" + name + "\" named in partition key does not exist", s.partition_loc);
+            if (c->generated_sql)
+                return fail("42P16", "cannot use generated column in partition key", s.partition_loc);
+            type = c->type;
+        }
         if (!e.opclass.parts.empty())
             return fail("0A000", "operator classes in a partition key are not supported", s.partition_loc);
         if ((!e.collation.parts.empty() && e.collation.parts.back() != "C" && e.collation.parts.back() != "default") ||
-            c->collation)
+            (c && c->collation))
             return fail("0A000", "a partition key compares in the C collation only", s.partition_loc);
-        if (k.strategy == 'h' && !hashable_for_partitions(c->type))
-            return fail("42704", "data type " + format_type(c->type.oid, c->type.typmod) +
+        if (k.strategy == 'h' && !hashable_for_partitions(type))
+            return fail("42704", "data type " + format_type(type.oid, type.typmod) +
                                      " has no default operator class for access method \"hash\"" +
                                      "\nHINT:  You must specify a hash operator class or define a default hash "
                                      "operator class for the data type.",
                         s.partition_loc);
-        if (k.strategy != 'h' && (!btree_family(c->type.oid) || c->type.oid == types::json))
-            return fail("42704", "data type " + format_type(c->type.oid, c->type.typmod) +
+        if (k.strategy != 'h' && (!btree_family(type.oid) || type.oid == types::json))
+            return fail("42704", "data type " + format_type(type.oid, type.typmod) +
                                      " has no default operator class for access method \"btree\"" +
                                      "\nHINT:  You must specify a btree operator class or define a default btree "
                                      "operator class for the data type.",
                         s.partition_loc);
         // Postgres takes a column twice in a key (RANGE (a, a)), as a key of two parts.
-        k.columns.push_back(c->attnum);
+        k.columns.push_back(c ? c->attnum : int16_t{0});
     }
     r.partitioning = std::move(k);
     return true;
+}
+
+void ddl::rename_in_partition_key(relation_desc& r, int16_t attnum, const std::string& to)
+{
+    if (!r.partitioning ||
+        std::find(r.partitioning->expr_columns.begin(), r.partitioning->expr_columns.end(), attnum) ==
+            r.partitioning->expr_columns.end())
+        return;
+    for (std::string& x : r.partitioning->exprs)
+    {
+        std::vector<ast::statement_ptr> stmts;
+        ast::parse_error pe;
+        if (!ast::parse("SELECT " + x + " FROM " + quote_identifier(schema_of(r.schema)) + "." + quote_identifier(r.name),
+                        stmts, pe) ||
+            stmts.size() != 1)
+            continue;
+        bind_context cx = m_cx;
+        cx.catalog = m_cur.get();
+        cx.superuser = true;
+        cx.who = {};
+        std::vector<ast::column_ref*> refs;
+        cx.on_column = [&](const ast::column_ref& c, const relation_desc& t, int16_t a) {
+            if (t.id == r.id && a == attnum && !c.fields.empty())
+                refs.push_back(const_cast<ast::column_ref*>(&c));
+        };
+        std::unique_ptr<query> q;
+        bind_error be;
+        if (!db::bind(*stmts[0], cx, q, be) || refs.empty())
+            continue;
+        for (ast::column_ref* c : refs)
+            c->fields.back() = to;
+        const auto& sel = static_cast<const ast::select_statement&>(*stmts[0]).select;
+        if (sel && !sel->targets.empty() && sel->targets[0].value)
+            x = ast::to_sql(*sel->targets[0].value);
+    }
 }
 
 bool ddl::unique_covers_key(const relation_desc& r)
@@ -1929,6 +2016,13 @@ bool ddl::unique_covers_key(const relation_desc& r)
     {
         if (!x.unique)
             continue;
+        if (!r.partitioning->exprs.empty())
+        {
+            const char* what = x.primary ? "PRIMARY KEY" : "UNIQUE";
+            fail("0A000", std::string("unsupported ") + what + " constraint with partition key definition");
+            m_err.detail = std::string(what) + " constraints cannot be used when partition keys include expressions.";
+            return false;
+        }
         for (const int16_t a : r.partitioning->columns)
             if (std::find(x.columns.begin(), x.columns.end(), a) == x.columns.end())
             {
@@ -2036,10 +2130,15 @@ bool ddl::partition_bound_of(const relation_desc& parent, const ast::partition_b
         return fail("42P16", std::string("invalid bound specification for a ") +
                                  (st == 'r' ? "range" : st == 'l' ? "list" : "hash") + " partition", b.loc);
     std::vector<type_ref> types;
+    size_t ex = 0;
     for (const int16_t a : key.columns)
+    {
+        if (!a && ex < key.expr_types.size())
+            types.push_back(key.expr_types[ex++]);
         for (const column_desc& c : parent.columns)
-            if (c.attnum == a)
+            if (a && c.attnum == a)
                 types.push_back(c.type);
+    }
     auto none = std::make_shared<relation_desc>();
     // One value made the key column's type, in its text form; MINVALUE and MAXVALUE in a range only.
     const auto value = [&](const ast::expr& e, type_ref t, bool range, partition_bound::value& v) {
@@ -5824,6 +5923,9 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
                 break;
             }
             const int16_t at = col->attnum;
+            if (keys_on(r, at))
+                return fail("42P16", "cannot drop column \"" + c.name + "\" because it is part of the partition key of "
+                                     "relation \"" + r.name + "\"");
             // A policy that reads the column goes with it under CASCADE, else the column stays.
             for (std::string uses; policies_on_column(r, at, nullptr, uses) && !uses.empty(); uses.clear())
             {
@@ -5864,6 +5966,9 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
         {
             if (!column(c.name, false, col))
                 return false;
+            if (keys_on(r, col->attnum))
+                return fail("42P16", "cannot alter column \"" + c.name + "\" because it is part of the partition key of "
+                                     "relation \"" + r.name + "\"");
             type_ref to;
             bool serial = false;
             type_oid st = 0;
@@ -6199,6 +6304,7 @@ bool ddl::alter_relation(const ast::alter_table_statement& s, const relation_des
             rename_in_views(r.id, col->attnum, c.new_name);
             if (std::string unused; !policies_on_column(r, col->attnum, &c.new_name, unused))
                 return false;
+            rename_in_partition_key(r, col->attnum, c.new_name);
             col->name = c.new_name;
             break;
         case T::rename_constraint:

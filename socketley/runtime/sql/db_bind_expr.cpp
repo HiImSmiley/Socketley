@@ -55,6 +55,7 @@ const char* place_name(place p)
     case place::index_predicate: return "index predicates";
     case place::generated: return "column generation expressions";
     case place::copy_where: return "COPY FROM WHERE conditions";
+    case place::partition_expression: return "partition key expressions";
     }
     return "this place";
 }
@@ -69,6 +70,7 @@ const char* catalog_place(place p)
     case place::index_predicate: return "index predicate";
     case place::generated: return "column generation expression";
     case place::copy_where: return "COPY FROM WHERE condition";
+    case place::partition_expression: return "partition key expression";
     default: return nullptr;
     }
 }
@@ -1615,6 +1617,8 @@ bool binder::column_ref(const ast::column_ref& c, scope& sc, place p, bound::exp
             m_err.detail = "Column \"" + col + "\" is a system column.";
             return false;
         }
+        if ((col == "ctid" || col == "tableoid") && p == place::partition_expression)
+            return fail("42P17", "partition key expressions cannot contain system column references", c.loc);
         if (col == "ctid" || col == "tableoid")
         {
             // A system column of the one table the name can mean, when no column of that name hides it.
@@ -3061,7 +3065,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
             const func_info* fi = routine_info(*pick);
             if (fi->set_returning && !srf_placed())
                 return false;
-            if (fi->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
+            if (fi->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate || p == place::partition_expression))
                 return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
             if (fi->vol != volatility::immutable && p == place::generated)
                 return fail("42P17", "generation expression is not immutable", 0);
@@ -3235,7 +3239,7 @@ bool binder::func(const ast::func_call& f, scope& sc, place p, bound::expr_ptr& 
     if (r.func->set_returning && !srf_placed())
         return false;
     // An index's and a generated column's expressions give the same value for the same row, ever.
-    if (r.func->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate))
+    if (r.func->vol != volatility::immutable && (p == place::index_expression || p == place::index_predicate || p == place::partition_expression))
         return fail("42P17", std::string("functions in ") + catalog_place(p) + " must be marked IMMUTABLE", 0);
     if (r.func->vol != volatility::immutable && p == place::generated)
         return fail("42P17", "generation expression is not immutable", 0);

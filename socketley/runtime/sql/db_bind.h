@@ -517,7 +517,7 @@ struct bind_error
 // Where a catalog expression stands, for what it may hold and the messages, as Postgres' ParseExprKind.
 // plpgsql: an expression of a function's body, which may hold subqueries as a query's target list may.
 enum class expression_kind : uint8_t { check, column_default, index_expression, index_predicate, generated, copy_where,
-                                       plpgsql };
+                                       plpgsql, partition_key };
 
 // An expression kept as text in the catalog (a column's DEFAULT, a CHECK, an index's WHERE) bound over `rel`'s columns
 // as range entry 0, made `want` by an assignment cast when `want` is given.

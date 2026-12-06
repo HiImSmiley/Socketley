@@ -6040,7 +6040,8 @@ bool planner::plan_dml(const query& q, node_ptr& out)
 // Whether a partitioned table's key, at this level or one below, reads table column `c`.
 static bool keys_column(const partition_router::level& l, uint16_t c)
 {
-    if (std::find(l.key.begin(), l.key.end(), c) != l.key.end())
+    if (std::find(l.key.begin(), l.key.end(), c) != l.key.end() ||
+        std::find(l.reads.begin(), l.reads.end(), c) != l.reads.end())
         return true;
     for (const auto& p : l.parts)
         if (p.sub && keys_column(*p.sub, c))
@@ -6187,6 +6188,20 @@ bool planner::plan_routed_insert(const query& q, node_ptr& out)
 bool planner::route_leaves(const relation_desc& r, modify_node& m, const query* qp)
 {
     m.router = partition_router::build(*m_o.bind->catalog, r, m_o.time_zone);
+    if (!m.router->expressions().empty())
+    {
+        layout row;
+        for (size_t i = 0; i < r.columns.size(); ++i)
+            row.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+        for (const partition_router::key_expression& x : m.router->expressions())
+        {
+            bound::expr_ptr e;
+            program p;
+            if (!bind_text(x.sql, r, std::nullopt, e) || !compile(*e, row, p))
+                return false;
+            m.key_exprs.push_back(std::move(p));
+        }
+    }
     for (const partition_router::leaf& l : m.router->leaves())
     {
         const relation_desc& lr = *l.rel;

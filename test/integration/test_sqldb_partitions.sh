@@ -16,6 +16,9 @@
 #     row moved to another partition taken as a delete instead of an update of its key, a partition detached or dropped
 #     while rows reference it, a partition's rows not checked when it is attached
 #   * a key added to a partitioned table that does not reach its partitions, or makes a second where one is attached
+#   * a key over expressions: a row routed or moved by its columns instead of the expression's value, an expression
+#     Postgres refuses (constant, volatile, system column, aggregate, subquery, generated column), a unique key, a key
+#     column dropped or retyped, a renamed column left in the key's text
 #   * psql's \d+ of them, a pg_dump that differs from Postgres' or does not restore with the rows where they were
 
 set -uo pipefail
@@ -291,12 +294,64 @@ SELECT c.relname, i.indisvalid, i.indisprimary, (SELECT p.relname FROM pg_inheri
   FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname LIKE 'kk%' ORDER BY 1;
 SELECT conname, conrelid::regclass, conparentid <> 0 AS has_parent, conislocal, coninhcount FROM pg_constraint
  WHERE conrelid::regclass::text LIKE 'kk%' AND contype IN ('p', 'u') ORDER BY conrelid::regclass::text, conname;
+-- a key over expressions: rows routed and moved by the expression's value, its refusals, its texts
+CREATE TABLE ex1 (a int, b text) PARTITION BY RANGE ((a + 1), lower(b));
+CREATE TABLE ex1_1 PARTITION OF ex1 FOR VALUES FROM (0, 'a') TO (10, 'm');
+CREATE TABLE ex1_2 PARTITION OF ex1 FOR VALUES FROM (10, 'm') TO (40, 'z');
+CREATE TABLE ex1_x PARTITION OF ex1 FOR VALUES FROM (10, 'a') TO (10, 'q');
+INSERT INTO ex1 VALUES (3, 'B'), (9, 'Zed'), (20, 'q');
+INSERT INTO ex1 VALUES (30, 'B');
+INSERT INTO ex1 VALUES (50, 'B');
+COPY ex1 FROM stdin;
+4	C
+12	x
+\.
+UPDATE ex1 SET a = a + 10 WHERE a = 3;
+UPDATE ex1 SET b = 'Abc' WHERE a = 9;
+UPDATE ex1 SET a = 60 WHERE a = 20;
+SELECT tableoid::regclass, a, b FROM ex1 ORDER BY a;
+SELECT pg_get_partkeydef('ex1'::regclass), pg_get_partition_constraintdef('ex1_1'::regclass);
+SELECT partattrs, partnatts FROM pg_partitioned_table WHERE partrelid = 'ex1'::regclass;
+CREATE TABLE ex2 (a int, b text) PARTITION BY LIST ((a));
+SELECT pg_get_partkeydef('ex2'::regclass), (SELECT partattrs FROM pg_partitioned_table WHERE partrelid = 'ex2'::regclass);
+ALTER TABLE ex2 DROP COLUMN a;
+ALTER TABLE ex2 ALTER COLUMN a TYPE bigint;
+CREATE TABLE ex3 (a int) PARTITION BY RANGE ((1));
+CREATE TABLE ex3 (a int) PARTITION BY RANGE ((random()));
+CREATE TABLE ex3 (a int) PARTITION BY RANGE ((ctid));
+CREATE TABLE ex3 (a int) PARTITION BY RANGE ((sum(a)));
+CREATE TABLE ex3 (a int) PARTITION BY RANGE (((SELECT 1)));
+CREATE TABLE ex3 (a int, g int GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE ((g + 1));
+CREATE TABLE ex3 (a int) PARTITION BY HASH ((a * 2));
+CREATE TABLE ex3_0 PARTITION OF ex3 FOR VALUES WITH (modulus 2, remainder 0);
+CREATE TABLE ex3_1 PARTITION OF ex3 FOR VALUES WITH (modulus 2, remainder 1);
+INSERT INTO ex3 SELECT g FROM generate_series(1, 6) g;
+SELECT tableoid::regclass, a FROM ex3 ORDER BY a;
+SELECT regexp_replace(pg_get_partition_constraintdef('ex3_0'::regclass), '''[0-9]+''', 'oid'),
+       satisfies_hash_partition('ex3'::regclass, 2, 0, 2);
+ALTER TABLE ex3 ADD PRIMARY KEY (a);
+CREATE UNIQUE INDEX ON ex3 (a);
+ALTER TABLE ex1 DROP COLUMN b;
+ALTER TABLE ex1 ALTER COLUMN b TYPE varchar;
+ALTER TABLE ex1 RENAME COLUMN b TO bb;
+SELECT pg_get_partkeydef('ex1'::regclass);
+INSERT INTO ex1 VALUES (5, 'K');
+CREATE TABLE ex1_3 (a int, bb text);
+INSERT INTO ex1_3 VALUES (49, 'zz');
+ALTER TABLE ex1 ATTACH PARTITION ex1_3 FOR VALUES FROM (40, 'z') TO (50, 'z');
+DELETE FROM ex1_3;
+INSERT INTO ex1_3 VALUES (40, 'b');
+ALTER TABLE ex1 ATTACH PARTITION ex1_3 FOR VALUES FROM (40, 'z') TO (50, 'z');
+INSERT INTO ex1 VALUES (45, 'q');
+SELECT tableoid::regclass, a, bb FROM ex1 ORDER BY a;
 -- psql's description of a partitioned table, a partition and a hash partition
 \d+ m
 \d+ m_feb
 \d h3
 \d fp1
 \d pk3
+\d+ ex1
+\d+ ex1_1
 SQL
 
 run() { PGPASSWORD=postgres timeout 120 "$(psql_bin)" -X -e -v ON_ERROR_STOP=0 -v VERBOSITY=default \
@@ -340,7 +395,8 @@ else
 fi
 rows() { PGPASSWORD=postgres timeout 60 "$(psql_bin)" -X -At "host=127.0.0.1 port=$1 user=postgres dbname=$2" -c \
              "SELECT tableoid::regclass::text, id, s FROM h UNION ALL SELECT tableoid::regclass::text, n, k FROM l
-              UNION ALL SELECT tableoid::regclass::text, a, b::text FROM u ORDER BY 1, 2, 3" 2>&1; }
+              UNION ALL SELECT tableoid::regclass::text, a, b::text FROM u UNION ALL SELECT tableoid::regclass::text, a, bb FROM ex1
+              UNION ALL SELECT tableoid::regclass::text, a, NULL FROM ex3 ORDER BY 1, 2, 3" 2>&1; }
 PGPASSWORD=postgres "$(psql_bin)" -X -q "host=127.0.0.1 port=$P user=postgres dbname=postgres" -c "CREATE DATABASE restored" >/dev/null 2>&1
 PGPASSWORD=postgres timeout 60 "$(psql_bin)" -X -q -v ON_ERROR_STOP=1 "host=127.0.0.1 port=$P user=postgres dbname=restored" \
     -f "$T/skl.dump" > "$T/restore.out" 2>&1

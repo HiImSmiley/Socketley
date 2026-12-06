@@ -11,7 +11,7 @@ namespace socketley::sql::db::detail
 // Where an expression stands, for what it may hold (aggregates, windows, DEFAULT, sublinks) and for the messages.
 enum class place : uint8_t { target, where, join_on, group_by, having, order_by, limit, values, set, returning,
                              conflict, function_args, check, column_default, index_expression, index_predicate,
-                             generated, copy_where };
+                             generated, copy_where, partition_expression };
 
 const char* place_name(place p);
 // A catalog expression's place (CHECK, DEFAULT, an index's, a generation's, COPY's WHERE), its name in the singular.

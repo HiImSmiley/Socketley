@@ -1,6 +1,7 @@
 #include "db_partition.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstring>
 #include <limits>
 
@@ -48,10 +49,26 @@ const column_desc* column_at(const relation_desc& r, int16_t attnum)
 std::vector<type_ref> key_types(const relation_desc& r)
 {
     std::vector<type_ref> out;
+    size_t e = 0;
     for (const int16_t a : r.partitioning->columns)
     {
-        const column_desc* c = column_at(r, a);
-        out.push_back(c ? c->type : type_ref{});
+        const column_desc* c = a ? column_at(r, a) : nullptr;
+        out.push_back(c ? c->type : !a && e < r.partitioning->expr_types.size() ? r.partitioning->expr_types[e++] : type_ref{});
+    }
+    return out;
+}
+
+// The key's parts as SQL over the table's columns: a column's quoted name, an expression as ruleutils prints it.
+std::vector<std::string> key_sql(const relation_desc& r)
+{
+    std::vector<std::string> out;
+    size_t e = 0;
+    for (const int16_t a : r.partitioning->columns)
+    {
+        const column_desc* c = a ? column_at(r, a) : nullptr;
+        out.push_back(c ? quote_identifier(c->name)
+                        : !a && e < r.partitioning->exprs.size() ? r.partitioning->exprs[e++]
+                                                                 : std::string("NULL"));
     }
     return out;
 }
@@ -196,10 +213,16 @@ std::string partition_key_text(const relation_desc& parent)
         return {};
     const char s = parent.partitioning->strategy;
     std::string out = s == 'l' ? "LIST (" : s == 'h' ? "HASH (" : "RANGE (";
-    for (size_t i = 0; i < parent.partitioning->columns.size(); ++i)
+    const std::vector<std::string> parts = key_sql(parent);
+    for (size_t i = 0; i < parts.size(); ++i)
     {
-        const column_desc* c = column_at(parent, parent.partitioning->columns[i]);
-        out += (i ? ", " : "") + (c ? quote_identifier(c->name) : std::string("?"));
+        // An expression as pg_get_partkeydef prints it: a call as it is, anything else in parentheses of its own.
+        std::string_view x = parts[i];
+        size_t n = 0;
+        while (n < x.size() && (std::isalnum(static_cast<unsigned char>(x[n])) || x[n] == '_' || x[n] == '.'))
+            ++n;
+        const bool call = n > 0 && n < x.size() && x[n] == '(' && x.back() == ')';
+        out += (i ? ", " : "") + (parent.partitioning->columns[i] || call ? parts[i] : "(" + parts[i] + ")");
     }
     return out + ")";
 }
@@ -234,12 +257,7 @@ std::vector<std::string> own_quals(const catalog_view& cat, const relation_desc&
     using K = partition_bound::kind;
     const partition_key& key = *parent.partitioning;
     const std::vector<type_ref> ts = key_types(parent);
-    std::vector<std::string> cols;
-    for (const int16_t a : key.columns)
-    {
-        const column_desc* c = column_at(parent, a);
-        cols.push_back(c ? quote_identifier(c->name) : std::string("NULL"));
-    }
+    const std::vector<std::string> cols = key_sql(parent);
     const auto ands = [](const std::vector<std::string>& v) {
         if (v.size() == 1)
             return v[0];
@@ -438,14 +456,8 @@ std::optional<std::string> partition_constraint_def(const catalog_view& cat, con
 std::string bound_condition(const catalog_view& cat, const relation_desc& parent, const partition_bound& b, oid self)
 {
     using K = partition_bound::kind;
-    const partition_key& key = *parent.partitioning;
     const std::vector<type_ref> ts = key_types(parent);
-    std::vector<std::string> cols;
-    for (const int16_t a : key.columns)
-    {
-        const column_desc* c = column_at(parent, a);
-        cols.push_back(c ? quote_identifier(c->name) : std::string("NULL"));
-    }
+    const std::vector<std::string> cols = key_sql(parent);
     const auto lit = [&](size_t i, const std::string& v) {
         std::string q = "CAST('";
         for (const char ch : v)
@@ -643,21 +655,37 @@ namespace
 // The level of `rel` (partitioned) with its key as `top`'s column indexes; leaves appended to `leaves`.
 std::unique_ptr<partition_router::level> make_level(const catalog_view& cat, const relation_desc& rel,
                                                     const relation_desc& top,
-                                                    std::vector<partition_router::leaf>& leaves, const zone* tz)
+                                                    std::vector<partition_router::leaf>& leaves,
+                                                    std::vector<partition_router::key_expression>& exprs, const zone* tz)
 {
     auto lv = std::make_unique<partition_router::level>();
     lv->rel = &rel;
     lv->strategy = rel.partitioning->strategy;
-    for (const int16_t a : rel.partitioning->columns)
+    const std::vector<type_ref> types = key_types(rel);
+    size_t e = 0;
+    for (size_t k = 0; k < rel.partitioning->columns.size(); ++k)
     {
+        const int16_t a = rel.partitioning->columns[k];
+        lv->key_types.push_back(types[k]);
+        if (!a)
+        {
+            // An expression's value goes after the row's columns, where the caller puts what it computed.
+            lv->key.push_back(static_cast<uint16_t>(top.columns.size() + exprs.size()));
+            exprs.push_back({rel.partitioning->exprs[e++], types[k]});
+            continue;
+        }
         const column_desc* c = column_at(rel, a);
         uint16_t at = 0;
         for (size_t i = 0; c && i < top.columns.size(); ++i)
             if (!top.columns[i].dropped && top.columns[i].name == c->name)
                 at = static_cast<uint16_t>(i);
         lv->key.push_back(at);
-        lv->key_types.push_back(c ? c->type : type_ref{});
     }
+    for (const int16_t a : rel.partitioning->expr_columns)
+        if (const column_desc* c = column_at(rel, a))
+            for (size_t i = 0; i < top.columns.size(); ++i)
+                if (!top.columns[i].dropped && top.columns[i].name == c->name)
+                    lv->reads.push_back(static_cast<uint16_t>(i));
     for (const relation_desc* p : cat.partitions(rel.id))
     {
         partition_router::level::part pt;
@@ -677,7 +705,7 @@ std::unique_ptr<partition_router::level> make_level(const catalog_view& cat, con
             }
         }
         if (p->k == relation_desc::kind::partitioned && p->partitioning)
-            pt.sub = make_level(cat, *p, top, leaves, tz);
+            pt.sub = make_level(cat, *p, top, leaves, exprs, tz);
         else
         {
             partition_router::leaf l;
@@ -803,7 +831,9 @@ void prune_level(const partition_router::level& lv, const partition_router::limi
 {
     std::vector<bool> parts(lv.parts.size(), true);
     const uint16_t k0 = lv.key.empty() ? 0 : lv.key[0];
-    if (lv.strategy == 'l' && l.eq_known[k0])
+    // A key over an expression prunes nothing here: the conditions speak of columns.
+    const bool columns = std::all_of(lv.key.begin(), lv.key.end(), [&](uint16_t c) { return c < l.eq_known.size(); });
+    if (columns && lv.strategy == 'l' && l.eq_known[k0])
     {
         std::string k;
         const bool no = false;
@@ -814,7 +844,7 @@ void prune_level(const partition_router::level& lv, const partition_router::limi
         for (size_t i = 0; i < parts.size(); ++i)
             parts[i] = static_cast<int>(i) == only;
     }
-    else if (lv.strategy == 'h')
+    else if (columns && lv.strategy == 'h')
     {
         bool all = true;
         for (const uint16_t c : lv.key)
@@ -840,7 +870,7 @@ void prune_level(const partition_router::level& lv, const partition_router::limi
             }
         }
     }
-    else if (lv.strategy == 'r')
+    else if (columns && lv.strategy == 'r')
     {
         std::string lo = l.lo[k0], hi = l.hi[k0];
         bool lo_incl = l.lo_incl[k0], hi_incl = l.hi_incl[k0];
@@ -892,7 +922,7 @@ std::shared_ptr<const partition_router> partition_router::build(const catalog_vi
             r->m_parent = sp;
     if (!r->m_parent)
         r->m_parent = std::make_shared<relation_desc>(parent);
-    r->m_top = std::shared_ptr<level>(make_level(cat, parent, parent, r->m_leaves, tz).release());
+    r->m_top = std::shared_ptr<level>(make_level(cat, parent, parent, r->m_leaves, r->m_exprs, tz).release());
     return r;
 }
 
