@@ -79,6 +79,16 @@ struct row_run
     std::string_view rows[cap];
 };
 
+// Cells of one leaf on its page, for a scan that reads them there: cell at, at + dir, ... (n of them), each checked
+// plain (page_view::plain_cell's flags) by the reader, who hands back how many it took.
+struct cell_run
+{
+    const char* page{nullptr};
+    uint16_t at{0}, n{0};
+    int8_t dir{1};
+    uint16_t last() const { return static_cast<uint16_t>(at + (n - 1) * dir); }
+};
+
 // A forward scan of one tree at one snapshot from a key, ascending; a descending scan is `reverse`.
 class cursor
 {
@@ -101,6 +111,15 @@ public:
         }
         return st;
     }
+    // The next cells of the current leaf, at most `max`, left in place until took(); false when this store reads row by
+    // row (the caller takes next_run).
+    virtual bool next_cells(cell_run& out, size_t /*max*/, step& /*st*/)
+    {
+        out.n = 0;
+        return false;
+    }
+    // The first `k` cells of the last next_cells taken.
+    virtual void took(size_t /*k*/) {}
 };
 
 // One change of a commit: the row now under `key` in `tree`, or none (deleted).

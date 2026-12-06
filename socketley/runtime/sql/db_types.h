@@ -359,12 +359,44 @@ struct fixed_field
 // The fixed place of stored column `col` of `types`, when it has one and a fixed width itself.
 std::optional<fixed_field> fixed_field_of(std::span<const type_ref> types, size_t col);
 // Field `col` of a stored row at its fixed place, when the row has it and no NULL up to it; false: decode the row.
-bool read_fixed(std::string_view row, size_t col, const fixed_field& f, datum& out);
+bool read_fixed_slow(std::string_view row, size_t col, const fixed_field& f, datum& out);
+// The head of a row of one to eight fields whose bitmap holds no NULL up to `col`: one count byte, one bitmap byte.
+[[gnu::always_inline]] inline bool short_head_clear(const uint8_t* p, size_t size, size_t col)
+{
+    return size >= 2 && p[0] - 1u < 8u && p[0] > col && !(p[1] & ((2u << col) - 1));
+}
+[[gnu::always_inline]] inline bool read_fixed(std::string_view row, size_t col, const fixed_field& f, datum& out)
+{
+    const auto* p = reinterpret_cast<const uint8_t*>(row.data());
+    if (!short_head_clear(p, row.size(), col))
+        return read_fixed_slow(row, col, f, out);
+    const size_t room = row.size() - 2;
+    const char* v = row.data() + 2;
+    switch (f.rep)
+    {
+    case phys::int32: if (f.offset + 4 > room) return false; std::memcpy(&out.i32, v + f.offset, 4); return true;
+    case phys::int64: if (f.offset + 8 > room) return false; std::memcpy(&out.i64, v + f.offset, 8); return true;
+    case phys::int16: if (f.offset + 2 > room) return false; std::memcpy(&out.i16, v + f.offset, 2); return true;
+    case phys::float64: if (f.offset + 8 > room) return false; std::memcpy(&out.f64, v + f.offset, 8); return true;
+    case phys::float32: if (f.offset + 4 > room) return false; std::memcpy(&out.f32, v + f.offset, 4); return true;
+    case phys::boolean: if (f.offset + 1 > room) return false; out.b = v[f.offset] != 0; return true;
+    default: return false;
+    }
+}
 
 // Where stored column `col` starts after the null bitmap, when every field before it has a fixed width.
 std::optional<uint32_t> fixed_start(std::span<const type_ref> types, size_t col);
 // A length-prefixed field `col` of a stored row starting at `start`, when the row has it and no NULL up to it.
-bool read_bytes_at(std::string_view row, size_t col, uint32_t start, std::string_view& out);
+bool read_bytes_at_slow(std::string_view row, size_t col, uint32_t start, std::string_view& out);
+[[gnu::always_inline]] inline bool read_bytes_at(std::string_view row, size_t col, uint32_t start, std::string_view& out)
+{
+    const auto* p = reinterpret_cast<const uint8_t*>(row.data());
+    const size_t at = size_t{2} + start;
+    if (!short_head_clear(p, row.size(), col) || row.size() <= at || p[at] >= 0x80 || p[at] >= row.size() - at)
+        return read_bytes_at_slow(row, col, start, out);
+    out = std::string_view(row.data() + at + 1, p[at]);
+    return true;
+}
 
 // decode_row's work for one set of columns, found once for every row of a scan: each stored column's width, where it
 // goes and whether it is read at all.
@@ -376,6 +408,8 @@ public:
     row_decoder(std::span<const type_ref> types, std::span<const uint16_t> want, const missing_values* missing);
     // The row's columns into targets[w] for want[w], row `r`; false for bytes that are no such row.
     bool decode(std::string_view row, arena& a, const decode_target* targets, uint16_t r) const;
+    // No stored column is read: a row's decoding writes nothing.
+    bool reads_nothing() const { return m_fields.empty(); }
 
 private:
     struct field

@@ -6,6 +6,7 @@
 // from an old one, so the builder works on a frame of its own and seal() fixes the CRC before the page is published.
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <string_view>
 
@@ -78,6 +79,27 @@ private:
     uint16_t slot(uint16_t i) const { return u16(page_head + 2 * size_t(i)); }
     const char* m_p;
 };
+
+// A leaf cell's head (key length, row length, flags, commit_ts) and the flags of a row not all inline and unpacked.
+inline constexpr size_t leaf_cell_head = 2 + 2 + 1 + 6;
+inline constexpr uint8_t leaf_not_plain = 1 | 2;
+
+// Leaf cell `i` of a checked page read in place, for a scan's inner loop: false when its row is not all inline and
+// unpacked (plain_cell's test).
+[[gnu::always_inline]] inline bool leaf_cell_plain(const char* page, uint16_t i, const char*& key, uint16_t& klen,
+                                                   const char*& row, uint16_t& rlen)
+{
+    uint16_t s;
+    std::memcpy(&s, page + page_head + 2 * size_t(i), 2);
+    const char* c = page + s;
+    if (static_cast<uint8_t>(c[4]) & leaf_not_plain)
+        return false;
+    std::memcpy(&klen, c, 2);
+    std::memcpy(&rlen, c + 2, 2);
+    key = c + leaf_cell_head;
+    row = key + klen;
+    return true;
+}
 
 // Builds a page in a frame the builder owns until seal().
 class page_builder

@@ -86,6 +86,9 @@ public:
     // The next rows of the current leaf, viewed in its page, at most `max`; a row with overflow pages or packed by LZ4
     // comes alone, assembled in `key` and `row`.
     step next_run(row_run& out, size_t max, std::string& key, std::string& row, page_no& missing);
+    // The next cells of the current leaf on its page, at most `max`, not moved past until took().
+    step next_cells(cell_run& out, size_t max, page_no& missing);
+    void took(size_t k) { m_path.back().index += static_cast<int>(k) * (m_reverse ? -1 : 1); }
 
 private:
     // Moved to the next cell of a leaf; `step::row` with that leaf's bytes.

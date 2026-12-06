@@ -2865,7 +2865,7 @@ bool none_null_to(std::string_view row, size_t col, size_t& at)
 }
 }   // namespace
 
-bool read_bytes_at(std::string_view row, size_t col, uint32_t start, std::string_view& out)
+bool read_bytes_at_slow(std::string_view row, size_t col, uint32_t start, std::string_view& out)
 {
     size_t at = 0;
     if (!none_null_to(row, col, at) || start > row.size() - at)
@@ -2878,7 +2878,7 @@ bool read_bytes_at(std::string_view row, size_t col, uint32_t start, std::string
     return true;
 }
 
-bool read_fixed(std::string_view row, size_t col, const fixed_field& f, datum& out)
+bool read_fixed_slow(std::string_view row, size_t col, const fixed_field& f, datum& out)
 {
     size_t at = 0;
     if (!none_null_to(row, col, at))

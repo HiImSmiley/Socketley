@@ -274,6 +274,16 @@ public:
         return m_s.settled(m_inner->next_run(out, max, m_key, m_row, m_missing));
     }
 
+    bool next_cells(cell_run& out, size_t max, step& st) override
+    {
+        out.n = 0;
+        if ((st = open()) == step::row)
+            st = m_s.settled(m_inner->next_cells(out, max, m_missing));
+        return true;
+    }
+
+    void took(size_t k) override { m_inner->took(k); }
+
     void when_ready(std::function<void()> ready) override { m_s.bring(m_missing, std::move(ready)); }
 
 private:

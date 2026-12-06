@@ -17,6 +17,7 @@ constexpr size_t leaf_head = 2 + 2 + 1 + 6;
 constexpr size_t inner_head = 2 + 4;
 constexpr uint8_t flag_overflow = 1;
 constexpr uint8_t flag_packed = 2;
+static_assert(leaf_head == leaf_cell_head && (flag_overflow | flag_packed) == leaf_not_plain);
 // The longest row a packed cell opens to: a stored row is bounded by its varint lengths far below this.
 constexpr uint32_t packed_max = uint32_t(1) << 30;
 constexpr uint64_t ts_mask = (uint64_t(1) << 48) - 1;

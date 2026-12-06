@@ -732,6 +732,21 @@ step cursor::next(std::string& key, std::string& row, uint64_t& commit_ts, page_
     return step::row;
 }
 
+step cursor::next_cells(cell_run& out, size_t max, page_no& missing)
+{
+    out.n = 0;
+    const char* bytes = nullptr;
+    if (const step st = seek(bytes, missing); st != step::row)
+        return st;
+    const level& top = m_path.back();
+    const int left = m_reverse ? top.index + 1 : page_view(bytes).cells() - top.index;
+    out.page = bytes;
+    out.at = static_cast<uint16_t>(top.index);
+    out.dir = m_reverse ? -1 : 1;
+    out.n = static_cast<uint16_t>(std::min<size_t>(max, static_cast<size_t>(left)));
+    return step::row;
+}
+
 step cursor::next_run(row_run& out, size_t max, std::string& key, std::string& row, page_no& missing)
 {
     out.n = 0;

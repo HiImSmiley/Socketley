@@ -558,6 +558,19 @@ step txn_cursor::next_run_merged(row_run& out, size_t max)
     return st;
 }
 
+bool txn_cursor::next_cells(cell_run& out, size_t max, step& st)
+{
+    out.n = 0;
+    const bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
+    if (own || m_have || !m_store || m_store_end || (m_gone && *m_gone) || !m_runs.empty())
+        return false;
+    if (!m_store->next_cells(out, max, st))
+        return false;
+    if (st == step::end)
+        m_store_end = true;
+    return true;
+}
+
 void txn_cursor::when_ready(std::function<void()> ready)
 {
     if (m_waiting)

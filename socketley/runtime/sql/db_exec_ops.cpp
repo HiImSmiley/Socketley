@@ -20,6 +20,7 @@
 #include "db_json.h"
 #include "db_jsonpath.h"
 #include "db_keys.h"
+#include "db_pages.h"
 #include "db_partition.h"
 #include "db_pg_keywords.h"
 
@@ -612,6 +613,73 @@ struct scan_tally
     ~scan_tally() { flush(); }
 };
 
+// A top-n's bound of one integer key at a fixed place, its worst kept value copied for one page's cells: true for a row
+// that cannot enter the top-n.
+template <class T>
+auto int_cut(T worst, bool desc, size_t col, uint32_t off)
+{
+    return [worst, desc, col, off](std::string_view row) {
+        const auto* p = reinterpret_cast<const uint8_t*>(row.data());
+        T v;
+        if (short_head_clear(p, row.size(), col) && off + sizeof(T) <= row.size() - 2)
+            std::memcpy(&v, p + 2 + off, sizeof(T));
+        else if (datum d; read_fixed_slow(row, col, fixed_field{off, sizeof(T) == 4 ? phys::int32 : phys::int64}, d))
+        {
+            if constexpr (sizeof(T) == 4)
+                v = d.i32;
+            else
+                v = d.i64;
+        }
+        else
+            return false;
+        return desc ? v <= worst : v >= worst;
+    };
+}
+
+// The cells of a run on their page that the scan's checks on stored bytes pass, viewed into `run`, outside the
+// coroutine so the loop keeps its state in registers; the cells taken, short of c.n at the first one not all inline or
+// past the range (`past`).  `pass1` counts the rows the stored check alone passed through the filter, `read` the rows
+// inside the range (pg_stat's tuples read).
+template <class Past, class Check>
+size_t take_cells(const cell_run& c, const range_check& rc, bool reverse, bool inside, bool begun, bool by_bound,
+                  const Past& past_bound, bool by_contains, const Check& check, row_run& run, uint32_t& pass1,
+                  uint32_t& read, bool& past)
+{
+    size_t k = 0, m = 0;
+    uint32_t p1 = 0, r = 0;
+    const bool clear = inside && begun;
+    for (int i = c.at; k < c.n; ++k, i += c.dir)
+    {
+        const char *key, *row;
+        uint16_t klen, rlen;
+        if (!leaf_cell_plain(c.page, static_cast<uint16_t>(i), key, klen, row, rlen))
+            break;
+        const std::string_view kv(key, klen), rv(row, rlen);
+        if (!clear)
+        {
+            if (!inside && (reverse ? rc.below(kv) : rc.above(kv)))
+            {
+                past = true;
+                break;
+            }
+            if (reverse ? rc.above(kv) : rc.below(kv))
+                continue;
+        }
+        ++r;
+        int passed = 0;
+        if ((by_bound && past_bound(rv)) || (by_contains && (passed = check(rv)) == 0))
+            continue;
+        run.keys[m] = kv;
+        run.rows[m] = rv;
+        ++m;
+        p1 += passed == 1;
+    }
+    run.n = m;
+    pass1 = p1;
+    read = r;
+    return k;
+}
+
 stream scan_op(const scan_node& n, env& e, const row_ref* outer)
 {
     evaluator kev, fev;
@@ -632,6 +700,8 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     for (size_t i = 0; i < n.columns.size(); ++i)
         if (n.columns[i] == hidden_row_id)
             row_ids.push_back(static_cast<uint16_t>(i));
+    // No column of a row is read (count(*), a filter the stored check decides): its row is only counted.
+    const bool blind = dec.reads_nothing() && row_ids.empty();
     row_run run;
     uint32_t decided = 0;   // the rows of `out` the stored check alone has passed through the filter
     const auto reshape = [&] {
@@ -745,10 +815,19 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
             else
             {
                 auto cur = e.t->scan(n.tree, start_key(rc, n.reverse), n.reverse, start_key(rc, !n.reverse), true);
+                bool by_run = false;   // the next cell is not all inline: next_run brings it
                 for (bool past = false; !past;)
                 {
                     // A run is decoded whole before the batch can be handed on: its rows view pages only until then.
-                    const step st = cur->next_run(run, (want ? want : batch_rows) - out.rows);
+                    // A store that shows its cells in place has them checked on the page, and only the rows that pass
+                    // viewed for the decoder; a cell not all inline comes by next_run, alone.
+                    const size_t room = (want ? want : batch_rows) - out.rows;
+                    cell_run cells;
+                    step st = step::row;
+                    const bool in_place = !by_run && cur->next_cells(cells, room, st);
+                    by_run = false;
+                    if (!in_place)
+                        st = cur->next_run(run, room);
                     if (st == step::wait)
                     {
                         co_await wait_awaiter{e, [&](std::function<void()> cb) { cur->when_ready(std::move(cb)); }};
@@ -761,16 +840,71 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     }
                     if (st == step::end)
                         break;
-                    // The rows of a run come in key order, so its last row inside the range clears every bound check.
-                    const bool inside = !(n.reverse ? rc.below(run.keys[run.n - 1]) : rc.above(run.keys[run.n - 1]));
-                    bool decode_failed = false;
                     const bool on_bytes = bound || !contains.empty();   // a check on the stored row before its decoding
-                    // The rows read, counted in a block without a suspension so it stays out of the coroutine's frame.
+                    uint32_t passes = 0;
+                    bool inside = true, begun = true;
+                    if (in_place)
                     {
-                        uint64_t seen = 0;
-                        for (size_t i = 0; i < run.n; ++i)
+                        // The cells come in key order: the last one inside clears the far end's check, the first one
+                        // the near end's.
+                        const page_view pv(cells.page);
+                        inside = !(n.reverse ? rc.below(pv.key(cells.last())) : rc.above(pv.key(cells.last())));
+                        begun = !(n.reverse ? rc.above(pv.key(cells.at)) : rc.below(pv.key(cells.at)));
+                        if (inside && begun && !on_bytes && blind)   // count(*): the cells are the rows
                         {
-                            const std::string_view k = run.keys[i];
+                            tally.read += cells.n;
+                            out.rows = static_cast<uint16_t>(out.rows + cells.n);
+                            cur->took(cells.n);
+                            run.n = 0;
+                        }
+                        else
+                        {
+                            uint32_t read = 0;
+                            const auto take = [&](const auto& cut) {
+                                return take_cells(cells, rc, n.reverse, inside, begun, bound.has_value(), cut,
+                                                  !contains.empty(), check, run, passes, read, past);
+                            };
+                            // A bound of one integer key is checked against a copy of its worst value, not through it.
+                            const bool one = bound && !bound->worst->empty() && !(*bound->worst_n)[0] &&
+                                             bound->keys->size() == 1;
+                            const size_t k =
+                                one && bound_at.rep == phys::int32
+                                    ? take(int_cut<int32_t>((*bound->worst)[0].i32, (*bound->keys)[0].desc, bound_col,
+                                                            bound_at.offset))
+                                : one && bound_at.rep == phys::int64
+                                    ? take(int_cut<int64_t>((*bound->worst)[0].i64, (*bound->keys)[0].desc, bound_col,
+                                                            bound_at.offset))
+                                    : take(past_bound);
+                            cur->took(k);
+                            tally.read += read;
+                            by_run = k == 0 && !past;
+                        }
+                        inside = begun = true;   // what run holds passed every check
+                    }
+                    else
+                    {
+                        inside = !(n.reverse ? rc.below(run.keys[run.n - 1]) : rc.above(run.keys[run.n - 1]));
+                        begun = !(n.reverse ? rc.above(run.keys[0]) : rc.below(run.keys[0]));
+                    }
+                    bool decode_failed = false;
+                    // A run whose rows are all inside and read for no column (count(*)) is counted, not walked.
+                    if (!in_place && inside && begun && !on_bytes && blind)
+                    {
+                        tally.read += run.n;
+                        out.rows = static_cast<uint16_t>(out.rows + run.n);
+                        run.n = 0;
+                    }
+                    // The run's counters in locals, not the frame: the decoder's call would make every row reload them.
+                    uint16_t rows = out.rows;
+                    uint32_t seen = 0;
+                    const bool clear = inside && begun, by_bound = !in_place && bound.has_value(),
+                               by_contains = !in_place && !contains.empty();
+                    const decode_target* const tg = targets.data();
+                    for (size_t i = 0, rn = run.n; i < rn; ++i)
+                    {
+                        const std::string_view k = run.keys[i];
+                        if (!clear)
+                        {
                             if (!inside && (n.reverse ? rc.below(k) : rc.above(k)))
                             {
                                 past = true;
@@ -778,29 +912,31 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                             }
                             if (n.reverse ? rc.above(k) : rc.below(k))
                                 continue;
-                            ++seen;
-                            int passed = 0;
-                            if (on_bytes && ((bound && past_bound(run.rows[i])) ||
-                                             (!contains.empty() && (passed = check(run.rows[i])) == 0)))
-                                continue;
-                            if (!dec.decode(run.rows[i], out.values, targets.data(), out.rows))
-                            {
-                                decode_failed = true;
-                                break;
-                            }
-                            for (const uint16_t c : row_ids)
-                            {
-                                keys::reader rd(k);
-                                int64_t id = 0;
-                                rd.take_int(id);
-                                out.cols[c].values[out.rows].i64 = id;
-                                out.cols[c].set_null(out.rows, false);
-                            }
-                            ++out.rows;
-                            decided += passed == 1;
                         }
-                        tally.read += seen;
+                        ++seen;
+                        int passed = 0;
+                        if ((by_bound && past_bound(run.rows[i])) || (by_contains && (passed = check(run.rows[i])) == 0))
+                            continue;
+                        if (!blind && !dec.decode(run.rows[i], out.values, tg, rows))
+                        {
+                            decode_failed = true;
+                            break;
+                        }
+                        for (const uint16_t c : row_ids)
+                        {
+                            keys::reader rd(k);
+                            int64_t id = 0;
+                            rd.take_int(id);
+                            out.cols[c].values[rows].i64 = id;
+                            out.cols[c].set_null(rows, false);
+                        }
+                        ++rows;
+                        passes += passed == 1;
                     }
+                    out.rows = rows;
+                    // In place, take_cells counted the page's rows already.
+                    tally.read += in_place ? 0 : seen;
+                    decided += passes;
                     if (decode_failed)
                     {
                         e.fail(db_error{"XX001", "a stored row that does not decode"});
@@ -3736,6 +3872,10 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
     const bool sorted = n.kind == node_kind::sort_agg;
     // ROLLUP, CUBE: the set holding every other set's keys is grouped from the rows, the others from its groups.
     const size_t finest = derive_set(n);
+    // Every call a count(*) without FILTER: a batch without keys is counted at once.
+    const bool counts_only = std::all_of(n.aggs.begin(), n.aggs.end(), [](const agg_call& c) {
+        return !c.filter && !c.distinct && c.order.empty() && c.func->agg->fast == agg_fast::count_star;
+    });
     for (;;)
     {
         // The passes: the child's rows first, then each partition spilled on the way.
@@ -3896,6 +4036,13 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                         {
                             const size_t set = derive ? finest : si;
                             stop = r;
+                            // Without keys every row has the one group, whose states a count(*) alone never reads per row.
+                            if (!nkeys && n.grouping_sets.empty())
+                            {
+                                if (!counts_only)
+                                    std::fill(states + r, states + in->rows, p.groups[0].aggs.data());
+                                stop = in->rows;
+                            }
                             // The last group's states, so a run of one group (no keys, sorted keys) indexes the deque once.
                             uint32_t last_g = group_index::none;
                             agg_state* last_s = nullptr;
@@ -3978,8 +4125,7 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                     // Without keys every row has the one group: the batch counts at once.
                                     if (nkeys == 0 && n.grouping_sets.empty() && !f)
                                     {
-                                        if (stop > r)
-                                            states[r][a].v.i64 += stop - r;
+                                        p.groups[0].aggs[a].v.i64 += stop - r;
                                         break;
                                     }
                                     for (uint16_t i = r; i < stop; ++i)

@@ -210,6 +210,9 @@ public:
     // The next rows, at most `max`, each good until the next call: the store's run while no own change is left to
     // merge, else one row.
     step next_run(row_run& out, size_t max);
+    // The store's cells on their page while no own change is left to merge; false otherwise (then next_run).
+    bool next_cells(cell_run& out, size_t max, step& st);
+    void took(size_t k) { m_store->took(k); }
     void when_ready(std::function<void()> ready);
 
 private:
