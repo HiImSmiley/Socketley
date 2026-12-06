@@ -312,6 +312,9 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     }
     if (m->e.p->writes_temp)
         m->e.t->writes_checked();
+    // A split only where nothing writes: each range's run reads the tree as the statement's snapshot holds it.
+    if (m->e.opt.split > 1 && !m->e.p->writes && !m->e.opt.analyze && m->e.p->first.empty() && m->e.p->after.empty())
+        m->e.split = exec::split_of(*m->e.p->root);
     m->root = m->e.p->first.empty() && m->e.p->after.empty() ? exec::build(*m->e.p->root, m->e, nullptr) : exec::changes_then_root(m->e);
     m->run();
 }

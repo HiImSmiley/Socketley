@@ -296,6 +296,21 @@ struct env
     };
     std::vector<scan_bound> bounds;
 
+    // A split of the plan (exec_options::split): `top` runs once per range of `scan`'s stored keys and its results are
+    // combined; `cut` is the range the scan runs over in the run going on, [lo, hi) with an empty side unbounded.
+    struct split_plan
+    {
+        const node* top{nullptr};
+        const node* scan{nullptr};
+    };
+    std::optional<split_plan> split;
+    struct key_cut
+    {
+        const node* scan{nullptr};
+        std::string lo, hi;
+    };
+    std::optional<key_cut> cut;
+
     // The sublinks run so far, by their instruction and their encoded arguments (none for an uncorrelated one).
     std::map<std::pair<const void*, std::string>, std::unique_ptr<sublink_run>> sublinks;
     // A sublink that suspended, which the operator waits on before it evaluates again.
@@ -374,6 +389,9 @@ eval_status run_scalar(const program& p, const row_ref* outer, env& e, evaluator
 
 // The operator of a plan node, its outer row read from `outer` (null at the top).
 stream build(const node& n, env& e, const row_ref* outer);
+// Where a plan may be split (exec_options::split): its first aggregate of calls a split can combine, or top-n, whose
+// input reaches one forward sequential scan through filters, projections and the probe sides of hash joins alone.
+std::optional<env::split_plan> split_of(const node& root);
 // The statement's root, after the plan's `first` subplans (WITH's changes) have each run to their end.
 stream changes_then_root(env& e);
 // The modify and lock nodes (db_exec_modify.cpp).

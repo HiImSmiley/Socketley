@@ -199,6 +199,8 @@ const std::map<std::string, std::string>& default_gucs()
         {"transaction_read_only", "off"},
         {"work_mem", "4MB"},
         {"hash_mem_multiplier", "2"},
+        {"max_parallel_workers_per_gather", "2"},
+        {"debug_parallel_query", "off"},
     };
     return d;
 }
@@ -2727,6 +2729,9 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
             o.hash_mem = static_cast<uint64_t>(static_cast<double>(o.work_mem) * m);
         o.now_us = mono_us;
         o.analyze = w.p->analyze;
+        // Without shards to run the ranges the split runs them here, one after the other: only when forced, for tests.
+        if (setting("debug_parallel_query") != "off")
+            o.split = static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)) + 1;
         uint64_t timeout = 0;
         if (duration_ms(setting("statement_timeout"), timeout) && timeout)
             o.deadline_us = mono_us() + timeout * 1000;
@@ -3139,6 +3144,23 @@ db_error db_session::set_guc(const std::string& name, std::string value)
         if (v < 1 || v > 1000)
             return db_error{"22023", std::string(g) + " is outside the valid range for parameter \"hash_mem_multiplier\" (1 .. 1000)"};
         value = g;
+    }
+    else if (name == "max_parallel_workers_per_gather")
+    {
+        char* end = nullptr;
+        const long v = std::strtol(value.c_str(), &end, 10);
+        if (value.empty() || *end)
+            return db_error{"22023", "invalid value for parameter \"max_parallel_workers_per_gather\": \"" + value + "\""};
+        if (v < 0 || v > 1024)
+            return db_error{"22023", std::to_string(v) + " is outside the valid range for parameter \"max_parallel_workers_per_gather\" (0 .. 1024)"};
+        value = std::to_string(v);
+    }
+    else if (name == "debug_parallel_query")
+    {
+        const std::string v = lower(value);
+        if (v != "off" && v != "on" && v != "regress" && v != "true" && v != "false")
+            return db_error{"22023", "invalid value for parameter \"debug_parallel_query\": \"" + value + "\""};
+        value = v == "true" ? "on" : v == "false" ? "off" : v;
     }
     else if (name == "extra_float_digits")
     {

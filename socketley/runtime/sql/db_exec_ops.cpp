@@ -339,6 +339,21 @@ std::string start_key(const range_check& rc, bool reverse)
     return rc.hi_inc ? keys::prefix_end(*rc.hi) : *rc.hi;
 }
 
+// A probe narrowed to a split's range [lo, hi): the later start and the earlier stop win.
+void cut_probe(const env::key_cut& c, range_check& rc)
+{
+    if (!c.lo.empty() && start_key(rc, false) < c.lo)
+    {
+        rc.lo = c.lo;
+        rc.lo_inc = true;
+    }
+    if (const std::string stop = start_key(rc, true); !c.hi.empty() && (stop.empty() || stop > c.hi))
+    {
+        rc.hi = c.hi;
+        rc.hi_inc = false;
+    }
+}
+
 // The table row's columns asked for into the batch's next row; the hidden row id is the key's int8.
 bool decode_into(const std::vector<type_ref>& table_columns, const std::vector<uint16_t>& want, std::string_view row,
                  std::string_view key, batch& out, db_error& err, const missing_values* missing = nullptr)
@@ -585,6 +600,9 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     for (;;)
     {
         SQL_TRY_EVAL(open_ranges(n.range, outer, e, kev, probes));
+        if (e.cut && e.cut->scan == &n)
+            for (range_check& rc : probes)
+                cut_probe(*e.cut, rc);
         reshape();
         bound.reset();
         if (!n.point && !e.opt.analyze)
@@ -6461,8 +6479,281 @@ stream changes_then_root(env& e)
     SQL_FAIL();
 }
 
+namespace
+{
+
+stream build_op(const node& n, env& e, const row_ref* outer);
+
+// Whether a split can combine an aggregate call's results: count, and an integer sum, min or max.
+bool split_combines(const agg_call& c)
+{
+    if (c.distinct || !c.order.empty() || !c.func || !c.func->agg)
+        return false;
+    switch (c.func->agg->fast)
+    {
+    case agg_fast::count_star:
+    case agg_fast::count_any:
+    case agg_fast::sum_i16:
+    case agg_fast::sum_i32:
+    case agg_fast::min_i16:
+    case agg_fast::min_i32:
+    case agg_fast::min_i64:
+    case agg_fast::max_i16:
+    case agg_fast::max_i32:
+    case agg_fast::max_i64: return true;
+    default: return false;
+    }
+}
+
+// The scan a split below `n` cuts, or null.
+const node* split_scan(const node& n)
+{
+    switch (n.kind)
+    {
+    case node_kind::scan:
+    {
+        const auto& s = static_cast<const scan_node&>(n);
+        return s.point || s.reverse || !s.tree ? nullptr : &n;
+    }
+    case node_kind::project:
+    case node_kind::filter: return n.children.empty() || !n.children[0] ? nullptr : split_scan(*n.children[0]);
+    case node_kind::hash_join:
+    {
+        // Each probe row lands in one range; RIGHT and FULL would give the built side's unmatched rows per range.
+        const auto t = static_cast<const hash_join_node&>(n).type;
+        if (t == join_type::right || t == join_type::full || n.children.size() != 2 || !n.children[0])
+            return nullptr;
+        return split_scan(*n.children[0]);
+    }
+    default: return nullptr;
+    }
+}
+
+// A split's runs combined: an aggregate's groups merged call by call, or a top-n's rows ordered again.
+struct split_merge
+{
+    const node& top;
+    bool agg{false};
+    size_t nk{0};
+    std::vector<agg_fast> how;
+    std::vector<type_ref> types;
+    row_buffer rows;                                        // a group's keys and results, or a top-n's rows
+    std::unordered_multimap<uint64_t, size_t> groups;       // a group's row by its keys' hash
+    explicit split_merge(const node& t) : top(t)
+    {
+        agg = t.kind == node_kind::hash_agg || t.kind == node_kind::sort_agg;
+        types = t.out;
+        if (agg)
+        {
+            const auto& a = static_cast<const aggregate_node&>(t);
+            nk = a.keys.size();
+            for (const agg_call& c : a.aggs)
+                how.push_back(c.func->agg->fast);
+        }
+    }
+    void add(const batch& b)
+    {
+        for (uint16_t r = 0; r < b.rows; ++r)
+        {
+            if (!agg)
+            {
+                rows.add(b, r);
+                continue;
+            }
+            uint64_t h = nk;
+            for (size_t k = 0; k < nk; ++k)
+                h = h * 0x9E3779B97F4A7C15ull + (b.cols[k].null(r) ? 0x51 : hash(b.cols[k].type.oid, b.cols[k].values[r]));
+            size_t at = SIZE_MAX;
+            for (auto [it, end] = groups.equal_range(h); it != end && at == SIZE_MAX; ++it)
+            {
+                const std::span<const datum> v = rows.rows[it->second];
+                const std::span<const uint8_t> vn = rows.nulls[it->second];
+                bool same = true;
+                for (size_t k = 0; k < nk && same; ++k)
+                    same = vn[k] == b.cols[k].null(r) &&
+                           (vn[k] || compare(b.cols[k].type.oid, v[k], b.cols[k].values[r]) == 0);
+                if (same)
+                    at = it->second;
+            }
+            if (at == SIZE_MAX)
+            {
+                groups.emplace(h, rows.rows.size());
+                rows.add(b, r);
+                continue;
+            }
+            const std::span<datum> v = rows.rows[at];
+            const std::span<uint8_t> vn = rows.nulls[at];
+            for (size_t i = 0; i < how.size(); ++i)
+            {
+                const column& c = b.cols[nk + i];
+                datum& g = v[nk + i];
+                if (c.null(r))
+                    continue;
+                if (vn[nk + i])
+                {
+                    g = c.values[r];
+                    vn[nk + i] = 0;
+                    continue;
+                }
+                switch (how[i])
+                {
+                case agg_fast::count_star:
+                case agg_fast::count_any:
+                case agg_fast::sum_i16:
+                case agg_fast::sum_i32: g.i64 += c.values[r].i64; break;
+                case agg_fast::min_i16:
+                case agg_fast::min_i32:
+                case agg_fast::min_i64:
+                    if (compare(c.type.oid, c.values[r], g) < 0)
+                        g = c.values[r];
+                    break;
+                default:
+                    if (compare(c.type.oid, c.values[r], g) > 0)
+                        g = c.values[r];
+                    break;
+                }
+            }
+        }
+    }
+};
+
+stream split_op(const node& top, env& e, const row_ref* outer)
+{
+    const env::split_plan sp = *e.split;
+    e.split.reset();   // the runs build the top itself
+    const auto& sc = static_cast<const scan_node&>(*sp.scan);
+    batch out;
+    evaluator ev;
+    std::vector<evaluator> kev;
+    for (;;)
+    {
+        std::vector<std::string> keys;
+        struct slot
+        {
+            bool fired{false};
+            std::function<void()> wake;
+        };
+        for (;;)
+        {
+            auto s = std::make_shared<slot>();
+            const step st = e.t->split_keys(sc.tree, e.opt.split, keys, [s] {
+                if (s->wake)
+                    std::exchange(s->wake, nullptr)();
+                else
+                    s->fired = true;
+            });
+            if (st == step::error)
+            {
+                e.fail(e.t->read_error());
+                SQL_FAIL();
+            }
+            if (st != step::wait)
+                break;
+            co_await wait_awaiter{e, [s](std::function<void()> cb) {
+                if (s->fired)
+                    cb();
+                else
+                    s->wake = std::move(cb);
+            }};
+        }
+        split_merge m(top);
+        m.rows.types = m.types;
+        for (size_t i = 0; i <= keys.size(); ++i)
+        {
+            e.cut = env::key_cut{sp.scan, i ? keys[i - 1] : std::string(), i < keys.size() ? keys[i] : std::string()};
+            stream run = build(top, e, outer);
+            for (;;)
+            {
+                const batch* b = co_await run.next();
+                if (e.failed())
+                    SQL_FAIL();
+                if (!b)
+                    break;
+                m.add(*b);
+            }
+        }
+        e.cut.reset();
+        std::vector<size_t> order(m.rows.rows.size());
+        for (size_t i = 0; i < order.size(); ++i)
+            order[i] = i;
+        size_t take = order.size();
+        if (!m.agg)
+        {
+            // The ranges' top rows in the order again, cut to the count.
+            const auto& sn = static_cast<const sort_node&>(top);
+            datum d{};
+            bool null = false;
+            SQL_TRY_EVAL(run_scalar(*sn.count, outer, e, ev, d, null));
+            const int64_t count = null ? -1 : sn.count->type.oid == types::int4 ? d.i32 : d.i64;
+            keyed kk;
+            kev.resize(sn.keys.size());
+            batch kb;
+            for (size_t i = 0; i < order.size();)
+            {
+                shape(kb, m.types);
+                while (i < order.size() && kb.rows < batch_rows)
+                    m.rows.put(i++, kb);
+                SQL_TRY_EVAL(key_batch(sn.keys, kb, outer, e, kev, kk));
+            }
+            std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+                return compare_keys(sn.keys, kk.k[a], kk.kn[a], kk.k[b], kk.kn[b]) < 0;
+            });
+            if (count >= 0 && static_cast<uint64_t>(count) < take)
+                take = static_cast<size_t>(count);
+        }
+        for (size_t i = 0; i < take;)
+        {
+            shape(out, m.types);
+            while (i < take && out.rows < batch_rows)
+                m.rows.put(order[i++], out);
+            co_yield &out;
+        }
+        co_yield nullptr;
+    }
+}
+
+}   // namespace
+
+std::optional<env::split_plan> split_of(const node& root)
+{
+    for (const node* n = &root; n;)
+    {
+        if (n->kind == node_kind::hash_agg || n->kind == node_kind::sort_agg)
+        {
+            const auto& a = static_cast<const aggregate_node&>(*n);
+            if (a.grouping_sets.empty() && std::all_of(a.aggs.begin(), a.aggs.end(), split_combines) &&
+                !n->children.empty() && n->children[0])
+                if (const node* s = split_scan(*n->children[0]))
+                    return env::split_plan{n, s};
+        }
+        if (n->kind == node_kind::top_n)
+        {
+            const auto& t = static_cast<const sort_node&>(*n);
+            if (t.count && !t.offset && !n->children.empty() && n->children[0])
+                if (const node* s = split_scan(*n->children[0]))
+                    return env::split_plan{n, s};
+        }
+        // Above it only what runs its input once.
+        switch (n->kind)
+        {
+        case node_kind::project:
+        case node_kind::filter:
+        case node_kind::limit:
+        case node_kind::sort:
+        case node_kind::top_n:
+        case node_kind::hash_agg:
+        case node_kind::sort_agg:
+        case node_kind::unique: n = n->children.empty() ? nullptr : n->children[0].get(); break;
+        default: n = nullptr; break;
+        }
+    }
+    return std::nullopt;
+}
+
 stream build(const node& n, env& e, const row_ref* outer)
 {
+    if (e.split && e.split->top == &n)
+        return split_op(n, e, outer);
     if (e.opt.analyze)
         return instrumented(n, build_op(n, e, outer));
     return build_op(n, e, outer);

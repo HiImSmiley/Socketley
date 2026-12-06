@@ -842,6 +842,7 @@ struct exec_options
     std::function<void(std::function<void()>)> later;   // runs a parked statement again on a later loop turn
     socketley::file_io* io{nullptr};      // the spill files' reads and writes on the ring; none: plain calls
     bool analyze{false};                  // EXPLAIN ANALYZE: each node counts its rows, loops and time
+    uint32_t split{0};                    // a read-only plan's largest scan cut into up to this many key ranges, 0: none
 };
 
 // A statement being run: start() runs it as far as it goes in this turn; `done` runs once, with the row count or the

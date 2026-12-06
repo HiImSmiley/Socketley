@@ -157,6 +157,15 @@ public:
     // The commit_ts of the newest committed row under `key` (0 for none), for a writer's first-updater check: newer
     // than its snapshot means a concurrent commit changed it (40001 under REPEATABLE READ, re-read under READ COMMITTED).
     virtual step newest_ts(tree_id t, std::string_view key, uint64_t& commit_ts, std::function<void()> ready) = 0;
+    // Keys that cut tree `t` at `s` into up to `want` ranges of about as many leaves (btree::split_keys); none where the
+    // store keeps no pages.
+    virtual step split_keys(const snapshot& s, tree_id t, size_t want, std::vector<std::string>& out,
+                            std::function<void()> ready)
+    {
+        (void)s, (void)t, (void)want, (void)ready;
+        out.clear();
+        return step::row;
+    }
 
     // A row of a commit in the log but not yet durable and published, which a writer holding the lock its committer
     // gave up at the log (early lock release) reads instead of the published state; `lsn` is the bundle's.

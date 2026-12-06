@@ -609,6 +609,48 @@ bool count_pages(page_source& s, page_no root, uint64_t& pages, page_no& missing
     return true;
 }
 
+bool split_keys(page_source& s, page_no root, size_t want, std::vector<std::string>& out, page_no& missing)
+{
+    out.clear();
+    size_t height = 1;
+    for (page_no p = root;; ++height)
+    {
+        const char* bytes = s.page(p);
+        if (!bytes)
+            return missing = p, false;
+        const page_view v(bytes);
+        if (v.kind() != page_kind::inner)
+            break;
+        p = child_at(v, -1);
+    }
+    if (height == 1 || want < 2)
+        return true;
+    // The keys of the leaves' parents, left to right: one per leaf but the first.
+    std::vector<std::string> keys;
+    std::vector<std::pair<page_no, size_t>> todo{{root, 1}};
+    while (!todo.empty())
+    {
+        const auto [p, depth] = todo.back();
+        todo.pop_back();
+        const char* bytes = s.page(p);
+        if (!bytes)
+            return missing = p, false;
+        const page_view v(bytes);
+        if (depth + 1 == height)
+        {
+            for (uint16_t k = 0; k < v.cells(); ++k)
+                keys.emplace_back(v.key(k));
+            continue;
+        }
+        for (int k = static_cast<int>(v.cells()); k-- > -1;)
+            todo.push_back({child_at(v, k), depth + 1});
+    }
+    const size_t leaves = keys.size() + 1, n = std::min(want, leaves);
+    for (size_t i = 1; i < n; ++i)
+        out.push_back(std::move(keys[i * leaves / n - 1]));
+    return true;
+}
+
 // ── the cursor ──────────────────────────────────────────────────────────────
 
 step cursor::seek(const char*& leaf, page_no& missing)

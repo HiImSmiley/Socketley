@@ -571,6 +571,23 @@ for q in "SELECT count(*), sum(y.b) FROM ga x JOIN ga y ON x.t = y.t WHERE x.id 
          "SELECT x.t, y.* FROM ga x RIGHT JOIN (SELECT * FROM ga WHERE id < 30) y ON x.c = y.c + 1000000007"; do
     same_rows "join columns: ${q:0:60}" "$q"
 done
+# A split: the largest scan cut into key ranges, its aggregate or top-n run per range and the runs combined.  Without
+# shards the ranges run here one after the other, which debug_parallel_query forces as it forces Postgres' workers.
+splitq() {   # splitq <port>: the rows of each query with the split forced
+    run "$1" -v ON_ERROR_STOP=0 -At -c "SET debug_parallel_query = on" -c "SET max_parallel_workers_per_gather = 7" \
+        -c "SHOW max_parallel_workers_per_gather" \
+        -c "SELECT count(*), count(a), sum(b), min(a), max(a), min(b), max(b) FROM ga WHERE id % 3 = 1" \
+        -c "SELECT a, count(*), sum(b), max(id) FROM ga GROUP BY a ORDER BY a" \
+        -c "SELECT count(*), sum(n), sum(s) FROM (SELECT b % 997 g, count(*) n, sum(b) s FROM ga GROUP BY 1) x" \
+        -c "SELECT id, b FROM ga ORDER BY b DESC, id LIMIT 7" \
+        -c "SELECT id, t FROM ga WHERE id % 5 = 0 ORDER BY t, id LIMIT 4" \
+        -c "SELECT count(*), sum(y.b) FROM ga x JOIN ga y ON x.t = y.t WHERE x.id < 3000" \
+        -c "SELECT count(*), max(b) FROM ga WHERE id > 19990" \
+        -c "SELECT count(*), sum(b) FROM ga WHERE id < 0" \
+        -c "SET max_parallel_workers_per_gather = -1" 2>&1 | sed 's/^psql:[^E]*ERROR/ERROR/'
+}
+ok "$(splitq "$P")" "$(splitq "$PGP")" "a split's ranges combined: count, sum, min, max by groups, top-n, a join's probe side"
+
 # hash_mem_multiplier: Postgres' setting, a hash aggregate's bound before it spills.
 hm() {   # hm <port>: SHOW, a value, two refusals, and the same groups under a bound far below and far above them
     run "$1" -v ON_ERROR_STOP=0 -At -c "SHOW hash_mem_multiplier" -c "SET hash_mem_multiplier = 1.50" -c "SHOW hash_mem_multiplier" \
