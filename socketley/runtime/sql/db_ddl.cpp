@@ -2293,19 +2293,6 @@ bool ddl::create_schema(const ast::create_schema_statement& s)
     return true;
 }
 
-namespace
-{
-
-// The extensions built in (plan 6.2), at the version Postgres 18 ships; plpgsql is in every database from the start.
-struct builtin_extension
-{
-    std::string_view name, version;
-};
-constexpr builtin_extension builtin_extensions[] = {{"pgcrypto", "1.3"}, {"uuid-ossp", "1.1"}, {"citext", "1.8"},
-                                                      {"vector", "0.8.7"}};
-
-}   // namespace
-
 bool ddl::create_extension(const ast::create_extension_statement& s)
 {
     m_out.tag = "CREATE EXTENSION";
@@ -5921,6 +5908,13 @@ bool ddl::comment(const ast::comment_statement& s)
         if (!r)
             return false;
         d.object = r->id;
+    }
+    else if (s.object == "extension")
+    {
+        const extension_desc* x = m_cur->extension(s.name.last());
+        if (!x)
+            return fail("42704", "extension \"" + s.name.last() + "\" does not exist", s.name.loc);
+        d.object = x->id;
     }
     else
         return fail("0A000", "COMMENT ON " + s.object + " is not supported yet", s.loc);

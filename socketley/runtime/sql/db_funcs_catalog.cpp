@@ -81,6 +81,21 @@ CATALOG_FN(f_last_wal_receive_lsn, "pg_last_wal_receive_lsn", pg_lsn)
 CATALOG_FN(f_last_wal_replay_lsn, "pg_last_wal_replay_lsn", pg_lsn)
 CATALOG_FN(f_acldefault, "acldefault", text_array)
 CATALOG_FN(f_type_visible, "pg_type_is_visible", bool_)
+CATALOG_FN(f_function_visible, "pg_function_is_visible", bool_)
+CATALOG_FN(f_collation_visible, "pg_collation_is_visible", bool_)
+CATALOG_FN(f_operator_visible, "pg_operator_is_visible", bool_)
+CATALOG_FN(f_opclass_visible, "pg_opclass_is_visible", bool_)
+CATALOG_FN(f_opfamily_visible, "pg_opfamily_is_visible", bool_)
+CATALOG_FN(f_conversion_visible, "pg_conversion_is_visible", bool_)
+CATALOG_FN(f_statistics_obj_visible, "pg_statistics_obj_is_visible", bool_)
+CATALOG_FN(f_ts_config_visible, "pg_ts_config_is_visible", bool_)
+CATALOG_FN(f_ts_dict_visible, "pg_ts_dict_is_visible", bool_)
+CATALOG_FN(f_ts_parser_visible, "pg_ts_parser_is_visible", bool_)
+CATALOG_FN(f_ts_template_visible, "pg_ts_template_is_visible", bool_)
+CATALOG_FN(f_tablespace_location, "pg_tablespace_location", text)
+CATALOG_FN(f_char_to_encoding, "pg_char_to_encoding", int4)
+CATALOG_FN(f_database_encoding, "getdatabaseencoding", name)
+CATALOG_FN(f_describe_object, "pg_describe_object", text)
 CATALOG_FN(f_format_type, "format_type", text)
 CATALOG_FN(f_to_regtype, "to_regtype", regtype)
 CATALOG_FN(f_to_regclass, "to_regclass", regclass)
@@ -279,6 +294,24 @@ void register_catalog(registry& g)
     add_fn(g, "pg_relation_is_updatable", {oid, bool_}, int4, f_relation_is_updatable, true, S);
     add_fn(g, "pg_column_is_updatable", {oid, int2, bool_}, bool_, f_column_is_updatable, true, S);
     add_fn(g, "pg_type_is_visible", {oid}, bool_, f_type_visible, true, S);
+    add_fn(g, "pg_function_is_visible", {oid}, bool_, f_function_visible, true, S);
+    add_fn(g, "pg_collation_is_visible", {oid}, bool_, f_collation_visible, true, S);
+    add_fn(g, "pg_operator_is_visible", {oid}, bool_, f_operator_visible, true, S);
+    add_fn(g, "pg_opclass_is_visible", {oid}, bool_, f_opclass_visible, true, S);
+    add_fn(g, "pg_opfamily_is_visible", {oid}, bool_, f_opfamily_visible, true, S);
+    add_fn(g, "pg_conversion_is_visible", {oid}, bool_, f_conversion_visible, true, S);
+    add_fn(g, "pg_statistics_obj_is_visible", {oid}, bool_, f_statistics_obj_visible, true, S);
+    add_fn(g, "pg_ts_config_is_visible", {oid}, bool_, f_ts_config_visible, true, S);
+    add_fn(g, "pg_ts_dict_is_visible", {oid}, bool_, f_ts_dict_visible, true, S);
+    add_fn(g, "pg_ts_parser_is_visible", {oid}, bool_, f_ts_parser_visible, true, S);
+    add_fn(g, "pg_ts_template_is_visible", {oid}, bool_, f_ts_template_visible, true, S);
+    add_fn(g, "pg_tablespace_location", {oid}, text, f_tablespace_location, true, S);
+    add_fn(g, "pg_char_to_encoding", {name}, int4, f_char_to_encoding, true, S);
+    add_fn(g, "getdatabaseencoding", {}, name, f_database_encoding, true, S);
+    add_fn(g, "pg_describe_object", {oid, oid, int4}, text, f_describe_object, true, S);
+    add_srf(g, "pg_available_extensions", {}, record);
+    const_cast<func_info&>(*g.by_name["pg_available_extensions"].back()).out_columns = {
+        {"name", name}, {"default_version", text}, {"comment", text}};
     add_fn(g, "format_type", {oid, int4}, text, f_format_type, false, S);
     add_fn(g, "to_regtype", {text}, regtype, f_to_regtype, true, S);
     add_fn(g, "to_regclass", {text}, regclass, f_to_regclass, true, S);

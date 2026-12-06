@@ -522,6 +522,17 @@ std::string options_text(const std::vector<std::string>& options)
     return s + "}";
 }
 
+// The extension a built-in type belongs to (citext's, pgvector's), null for one of the core.
+const char* extension_of_type(type_oid o)
+{
+    if (o == types::citext || o == types::citext_array)
+        return "citext";
+    if (o == types::vector || o == types::vector_array || o == types::halfvec || o == types::halfvec_array ||
+        o == types::sparsevec || o == types::sparsevec_array)
+        return "vector";
+    return nullptr;
+}
+
 // Whether `r`'s bare name finds it: the session's temporary schema, then the search path, the first to hold the name.
 bool relation_visible(const catalog_view& cat, const system_context& cx, const relation_desc& r)
 {
@@ -1150,6 +1161,50 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     }
     else if (name == "pg_type_is_visible")
         out = user_type(cat, cx, static_cast<oid>(num(0))).visible ? "t" : "f";
+    // The first schema on the path that holds a function of its name and arguments holds it (pg_catalog's are first).
+    else if (name == "pg_function_is_visible")
+    {
+        const function_desc* f = cat.function(static_cast<oid>(num(0)));
+        bool visible = !f;
+        if (f)
+        {
+            const std::vector<type_oid> sig = f->signature();
+            for (const std::string& p : cx.search_path)
+            {
+                const schema_desc* sc = cat.schema(p);
+                if (sc && std::any_of(cat.functions().begin(), cat.functions().end(), [&](const function_desc& g) {
+                        return g.schema == sc->id && g.name == f->name && g.signature() == sig;
+                    }))
+                {
+                    visible = sc->id == f->schema;
+                    break;
+                }
+            }
+        }
+        out = visible ? "t" : "f";
+    }
+    else if (name == "pg_collation_is_visible")
+    {
+        const collation_desc* c = cat.collation(static_cast<oid>(num(0)));
+        bool visible = !c;
+        if (c)
+            for (const std::string& p : cx.search_path)
+                if (const schema_desc* sc = cat.schema(p); sc && cat.collation(sc->id, c->name))
+                {
+                    visible = sc->id == c->schema;
+                    break;
+                }
+        out = visible ? "t" : "f";
+    }
+    // Operators, operator classes and families, conversions, text search objects: only pg_catalog's exist here.
+    else if (name == "pg_operator_is_visible" || name == "pg_opclass_is_visible" || name == "pg_opfamily_is_visible" ||
+             name == "pg_conversion_is_visible" || name == "pg_statistics_obj_is_visible" ||
+             name == "pg_ts_config_is_visible" || name == "pg_ts_dict_is_visible" ||
+             name == "pg_ts_parser_is_visible" || name == "pg_ts_template_is_visible")
+        out = "t";
+    // pg_default and pg_global are in the data directory, which Postgres gives as the empty string.
+    else if (name == "pg_tablespace_location")
+        out = "";
     else if (name == "format_type")
     {
         if (!args.empty() && args[0])
@@ -1332,6 +1387,69 @@ bool catalog_call(std::string_view name, std::span<const std::optional<std::stri
     }
     else if (name == "pg_encoding_to_char")
         out = num(0) == 6 ? "UTF8" : num(0) == 0 ? "SQL_ASCII" : "";
+    else if (name == "pg_char_to_encoding")
+        out = arg(0) == "UTF8" || arg(0) == "utf8" ? "6" : arg(0) == "SQL_ASCII" ? "0" : "-1";
+    else if (name == "getdatabaseencoding")
+        out = "UTF8";
+    // An object as pg_describe_object names it: relations, functions, types, schemas and extensions; NULL otherwise.
+    else if (name == "pg_describe_object")
+    {
+        const oid cls = static_cast<oid>(num(0)), id = static_cast<oid>(num(1));
+        const auto qualified = [&](oid schema, const std::string& nm) {
+            const schema_desc* sc = cat.schema(schema);
+            const bool on_path = schema == pg_catalog_namespace ||
+                                 (sc && std::find(cx.search_path.begin(), cx.search_path.end(), sc->name) !=
+                                            cx.search_path.end());
+            return on_path || !sc ? quote_identifier(nm) : quote_identifier(sc->name) + "." + quote_identifier(nm);
+        };
+        if (cls == 1259)
+        {
+            if (const relation_desc* r = cat.relation(id))
+            {
+                using K = relation_desc::kind;
+                const char* what = r->k == K::view                ? "view "
+                                   : r->k == K::materialized_view ? "materialized view "
+                                   : r->k == K::sequence          ? "sequence "
+                                   : r->k == K::composite         ? "type "
+                                                                  : "table ";
+                out = what + qualified(r->schema, r->name);
+            }
+            else
+                for (const auto& r : cat.relations())
+                    for (const index_desc& x : r->indexes)
+                        if (x.id == id)
+                            out = "index " + qualified(r->schema, x.name);
+        }
+        else if (cls == 1255)
+        {
+            if (const function_desc* f = cat.function(id))
+            {
+                std::string a;
+                for (const type_oid at : f->signature())
+                    a += (a.empty() ? "" : ",") + format_type(cat, at, -1, cx.search_path);
+                out = std::string(f->procedure ? "procedure " : "function ") + qualified(f->schema, f->name) + "(" + a + ")";
+            }
+        }
+        else if (cls == 1247)
+        {
+            if (const std::string ty = format_type(cat, static_cast<type_oid>(id), -1, cx.search_path); !ty.empty() && ty != "???")
+                out = "type " + ty;
+        }
+        else if (cls == 2615)
+        {
+            for (const schema_desc& sc : cat.schemas())
+                if (sc.id == id)
+                    out = "schema " + quote_identifier(sc.name);
+        }
+        else if (cls == 3079)
+        {
+            if (id == 13677)
+                out = "extension plpgsql";
+            for (const extension_desc& x : cat.extensions())
+                if (x.id == id)
+                    out = "extension " + quote_identifier(x.name);
+        }
+    }
     else if (name == "pg_get_serial_sequence")
     {
         // The table by the rules of an identifier, quotes kept and the rest folded; the column as written.
@@ -1575,6 +1693,16 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             for (system_row& r : cx.slots())
                 out.push_back(std::move(r));
     }
+    else if (name == "pg_available_extensions")
+    {
+        for (const builtin_extension& x : builtin_extensions)
+        {
+            const extension_desc* in = cat.extension(x.name);
+            const bool installed = x.name == "plpgsql" || in;
+            out.push_back({t(std::string(x.name)), t(std::string(x.version)),
+                           installed ? t(in ? in->version : std::string(x.version)) : null, t(std::string(x.comment))});
+        }
+    }
     else if (name == "pg_extension")
     {
         // plpgsql is in every database, as Postgres installs it; the others are what CREATE EXTENSION recorded.
@@ -1687,9 +1815,18 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
             const type_info* i = info(o);
             if (!i)
                 continue;
+            // An extension's type is in the schema CREATE EXTENSION put it in, and absent where it did not run.
+            oid ns = pg_catalog_namespace;
+            if (const char* ext = extension_of_type(o))
+            {
+                const extension_desc* x = cat.extension(ext);
+                if (!x)
+                    continue;
+                ns = x->schema;
+            }
             const bool pseudo = i->cat == category::pseudo || o == 2287;
             const auto io = type_io_procs(o, false);
-            out.push_back({n(o), t(std::string(i->name)), n(pg_catalog_namespace), n(10), n(i->length),
+            out.push_back({n(o), t(std::string(i->name)), n(ns), n(10), n(i->length),
                            b(i->length > 0 && i->length <= 8), t(pseudo ? "p" : "b"),
                            ch(pseudo ? 'P' : static_cast<char>(i->cat)),
                            b(i->preferred), b(true), t(","), n(0), n(0), n(i->element), n(i->array), n(io[0]), n(io[1]),
@@ -1861,14 +1998,27 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
         }
         for (const schema_desc& s : cat.schemas())
             class_of[s.id] = 2615;
+        for (const extension_desc& x : cat.extensions())
+            class_of[x.id] = 3079;
         for (const comment_desc& c : cat.comments())
             if (const auto k = class_of.find(c.object); k != class_of.end())
                 out.push_back({n(c.object), n(k->second), n(c.sub), t(c.text)});
-        bool public_noted = false;
-        for (const comment_desc& c : cat.comments())
-            public_noted = public_noted || (c.object == public_namespace && c.sub == 0);
-        if (!public_noted && cat.schema(public_namespace))
+        const auto noted = [&](oid id) {
+            return std::any_of(cat.comments().begin(), cat.comments().end(),
+                               [&](const comment_desc& c) { return c.object == id && c.sub == 0; });
+        };
+        if (!noted(public_namespace) && cat.schema(public_namespace))
             out.push_back({n(public_namespace), n(2615), n(0), t("standard public schema")});
+        // The languages' and the extensions' own, as their install scripts write them.
+        for (const auto& [id, text] : {std::pair<oid, const char*>{12, "built-in functions"},
+                                      {13, "dynamically-loaded C functions"}, {14, "SQL-language functions"},
+                                      {plpgsql_language_oid, "PL/pgSQL procedural language"}})
+            out.push_back({n(id), n(2612), n(0), t(text)});
+        out.push_back({n(13677), n(3079), n(0), t("PL/pgSQL procedural language")});
+        for (const extension_desc& x : cat.extensions())
+            for (const builtin_extension& b : builtin_extensions)
+                if (b.name == x.name && !noted(x.id))
+                    out.push_back({n(x.id), n(3079), n(0), t(std::string(b.comment))});
     }
     else if (name == "pg_init_privs")
     {
@@ -1889,6 +2039,11 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     }
     else if (name == "pg_depend")
     {
+        // An extension's types are its members, so pg_dump leaves them to CREATE EXTENSION.
+        for (type_oid o = 1; o < 16384; ++o)
+            if (const char* ext = extension_of_type(o))
+                if (const extension_desc* x = cat.extension(ext))
+                    out.push_back({n(1247), n(o), n(0), n(3079), n(x->id), n(0), t("e")});
         // A view's _RETURN rule: internal to the view, and normal on each relation its query names.
         for (const auto& r : all_relations(cat))
             if (has_rule(*r))

@@ -2080,6 +2080,11 @@ const std::vector<system_table>& system_tables()
         {12004, pc, "pg_indexes",
          {{"schemaname", N}, {"tablename", N}, {"indexname", N}, {"tablespace", N}, {"indexdef", T}}},
         {12005, pc, "pg_views", {{"schemaname", N}, {"viewname", N}, {"viewowner", N}, {"definition", T}}},
+        {12081, pc, "pg_available_extensions",
+         {{"name", N}, {"default_version", T}, {"installed_version", T}, {"comment", T}}},
+        // No foreign servers, so no user mappings.
+        {12338, pc, "pg_user_mappings",
+         {{"umid", O}, {"srvid", O}, {"srvname", N}, {"umuser", O}, {"usename", N}, {"umoptions", TA}}},
         {12013, pc, "pg_policies",
          {{"schemaname", N}, {"tablename", N}, {"policyname", N}, {"permissive", T}, {"roles", types::name_array},
           {"cmd", T}, {"qual", T}, {"with_check", T}}},

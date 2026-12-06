@@ -71,6 +71,8 @@ CREATE UNIQUE INDEX book_author_title ON book (author_id, title);
 CREATE VIEW cheap AS SELECT id, title, price FROM book WHERE price < 10;
 CREATE SEQUENCE ticket START 100 INCREMENT 5;
 COMMENT ON TABLE book IS 'the books';
+CREATE EXTENSION citext;
+CREATE FUNCTION price_with_tax(p numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS 'SELECT p * 1.19';
 INSERT INTO author (name, born, mood) VALUES ('Ada', '1815-12-10', 'happy'), ('Grace', '1906-12-09', NULL), ('O''Brien', NULL, 'sad');
 INSERT INTO book (author_id, title, price, tags, meta)
     SELECT 1 + g % 3, 'title ' || g, (g % 40) * 0.75, ARRAY['t' || g % 5, 'x'], ('{"n": ' || g || ', "s": "a\tb"}')::jsonb
@@ -88,7 +90,8 @@ done
 
 # psql's \d family, each answered as Postgres answers it.
 # \dt+'s Size is the engine's own pages, so its column is left out of the comparison and checked below.
-for cmd in '\dt' '\di' '\dv' '\ds' '\dT' '\dn' '\d author' '\d book' '\d cheap' '\d ticket' '\dt+ book' '\d+ author'; do
+for cmd in '\dt' '\di' '\dv' '\ds' '\dT' '\dn' '\d author' '\d book' '\d cheap' '\d ticket' '\dt+ book' '\d+ author' \
+           '\df price_with_tax' '\dx'; do
     if [ "$cmd" = '\dt+ book' ]; then
         want=$(run "$PGP" shop -A -c "$cmd" | sed -E 's/^(([^|]*\|){6})[^|]*/\1size/')
         got=$(run "$P" shop -A -c "$cmd" | sed -E 's/^(([^|]*\|){6})[^|]*/\1size/')
@@ -102,6 +105,14 @@ for cmd in '\dt' '\di' '\dv' '\ds' '\dT' '\dn' '\d author' '\d book' '\d cheap' 
         diff <(printf '%s\n' "$want") <(printf '%s\n' "$got") | head -${SQL_TOOLS_DIFF:-12} | sed 's/^/      /'
     fi
 done
+
+# The rest of the family answers without an error, though its rows are this catalog's (operators, conversions ...).
+bad=""
+for cmd in '\df+ price_with_tax' '\do' '\dc' '\dC' '\dD' '\dAc' '\dAf' '\db' '\dX' '\deu' '\des' '\dF' '\dFd' \
+           '\dFp' '\dFt' '\dL' '\dO' '\dx+ citext' '\dy' '\dRp' '\dRs' '\ddp' '\dconfig work_mem' '\l'; do
+    run "$P" shop -c "$cmd" >/dev/null || bad="$bad $cmd"
+done
+ok "${bad:-none}" none "psql's other \\d commands answer without an error"
 
 # The sizes are the pages the trees hold: the table's and its three indexes' add up, and more rows take more pages.
 sizes() { run "$P" shop -At -c "SELECT pg_relation_size('book') > 0, pg_indexes_size('book') >= 3 * 8192,

@@ -436,6 +436,18 @@ struct extension_desc
     oid schema{public_namespace};
 };
 
+// The extensions built in (plan 6.2), at the version Postgres 18 ships, with pg_available_extensions' comment.
+struct builtin_extension
+{
+    std::string_view name, version, comment;
+};
+inline constexpr builtin_extension builtin_extensions[] = {
+    {"citext", "1.8", "data type for case-insensitive character strings"},
+    {"pgcrypto", "1.3", "cryptographic functions"},
+    {"plpgsql", "1.0", "PL/pgSQL procedural language"},
+    {"uuid-ossp", "1.1", "generate universally unique identifiers (UUIDs)"},
+    {"vector", "0.8.7", "vector data type and ivfflat and hnsw access methods"}};
+
 // A publication (pg_publication) with its tables (pg_publication_rel: columns, row filter) and schemas
 // (pg_publication_namespace), each with an OID of its own as Postgres gives them.
 struct publication_desc

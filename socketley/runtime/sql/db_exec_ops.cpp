@@ -6089,6 +6089,15 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
                 }
             }
         }
+        else if (f == "pg_available_extensions")
+            for (const builtin_extension& x : builtin_extensions)
+            {
+                datum nm{}, v{}, c{};
+                nm.s = out.values.copy(x.name);
+                v.s = out.values.copy(x.version);
+                c.s = out.values.copy(x.comment);
+                emit({{nm, false}, {v, false}, {c, false}});
+            }
         else if (f == "pg_options_to_table")
         {
             // reloptions' "name=value" items, each split at its first '='.
