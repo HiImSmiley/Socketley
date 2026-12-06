@@ -62,6 +62,8 @@ enum op : uint8_t
     op_park = 'P',     // a moving session's state too large to go with its descriptor, to the owner ahead of it
     op_graph = 'G',    // an hnsw read of a mirror, to the owner, whose graph answers with the nearest table keys
     op_graph_view = 'A',   // a mirror asks the owner for an hnsw graph's memfd, given through the shards' mailbox
+    op_range = 'F',    // a range of a query's split, to a shard that mirrors its database
+    op_range_cancel = 'Z',   // that range's query ended before it answered
 };
 
 // The graph's hnsw index of `table` in the owner's catalog: the tree a mirror names may be one an older catalog had.
@@ -128,6 +130,9 @@ private:
     std::shared_ptr<bool> m_alive;
 };
 
+// The most a range's rows may be; past it the range runs on the shard that asked.
+constexpr size_t most_range = 64u << 20;
+
 std::string frame(op o)
 {
     std::string f(socketley::sql::shard_marker);
@@ -187,6 +192,73 @@ db::db_error decode_error(std::string_view in, uint32_t from)
     if (r.flag(ok) && (ok || (r.bytes(e.sqlstate, 16) && r.bytes(e.message, most_row) && r.bytes(e.detail, most_row))))
         return ok ? db::db_error{} : e;
     return {"57P03", "shard " + std::to_string(from) + " did not answer"};
+}
+
+void put_ask(writer& w, const db::fragment_ask& a)
+{
+    w.bytes(a.database);
+    w.bytes(a.user);
+    w.flag(a.superuser);
+    w.u32(static_cast<uint32_t>(a.groups.size()));
+    for (const auto& g : a.groups)
+        w.bytes(g);
+    w.u32(static_cast<uint32_t>(a.gucs.size()));
+    for (const auto& [k, v] : a.gucs)
+    {
+        w.bytes(k);
+        w.bytes(v);
+    }
+    w.bytes(a.sql);
+    w.u32(static_cast<uint32_t>(a.param_types.size()));
+    for (size_t i = 0; i < a.param_types.size(); ++i)
+    {
+        w.u32(a.param_types[i]);
+        const bool has = i < a.params.size() && a.params[i];
+        w.flag(has);
+        w.bytes(has ? std::string_view(*a.params[i]) : std::string_view{});
+    }
+    w.u32(a.at.catalog_page);
+    w.u64(a.at.commit_ts);
+    w.u64(a.at.lsn);
+    w.u64(a.version);
+    w.u64(a.gen);
+    w.u32(a.top);
+    w.u64(a.print);
+    w.bytes(a.lo);
+    w.bytes(a.hi);
+}
+
+bool get_ask(reader& r, db::fragment_ask& a)
+{
+    uint32_t n = 0;
+    if (!r.bytes(a.database, most_row) || !r.bytes(a.user, most_row) || !r.flag(a.superuser) || !r.u32(n) ||
+        n > r.left())
+        return false;
+    a.groups.resize(n);
+    for (auto& g : a.groups)
+        if (!r.bytes(g, most_row))
+            return false;
+    if (!r.u32(n) || n > r.left())
+        return false;
+    a.gucs.resize(n);
+    for (auto& [k, v] : a.gucs)
+        if (!r.bytes(k, most_row) || !r.bytes(v, most_row))
+            return false;
+    if (!r.bytes(a.sql, most_row) || !r.u32(n) || n > r.left())
+        return false;
+    a.param_types.resize(n);
+    a.params.resize(n);
+    for (uint32_t i = 0; i < n; ++i)
+    {
+        bool has = false;
+        std::string v;
+        if (!r.u32(a.param_types[i]) || !r.flag(has) || !r.bytes(v, most_row))
+            return false;
+        if (has)
+            a.params[i] = std::move(v);
+    }
+    return r.u32(a.at.catalog_page) && r.u64(a.at.commit_ts) && r.u64(a.at.lsn) && r.u64(a.version) &&
+           r.u64(a.gen) && r.u32(a.top) && r.u64(a.print) && r.bytes(a.lo, most_row) && r.bytes(a.hi, most_row);
 }
 
 // The client's end of a TLS connection's pair, on the shard that took it.
@@ -529,6 +601,24 @@ void sql_run::shard_call(uint64_t ticket, std::string_view payload)
                 return answer_ticket(ticket, {});
         if (const auto it = m_dbs.find(name); it != m_dbs.end())
             it->second->store().warm(pages);
+        return answer_ticket(ticket, {});
+    }
+    case op_range:
+    {
+        auto a = std::make_shared<db::fragment_ask>();
+        uint32_t from = 0;
+        uint64_t id = 0;
+        if (!get_ask(r, *a) || !r.u32(from) || !r.u64(id))
+            return answer_ticket(ticket, {});
+        return run_range(std::move(a), from, id, ticket);
+    }
+    case op_range_cancel:
+    {
+        uint32_t from = 0;
+        uint64_t id = 0;
+        if (r.u32(from) && r.u64(id))
+            if (const auto it = m_ranges.find({from, id}); it != m_ranges.end())
+                it->second.second->cancel();
         return answer_ticket(ticket, {});
     }
     case op_unmirror:
@@ -1164,6 +1254,96 @@ void sql_run::search_graph(uint64_t ticket, const std::string& db, db::tree_id t
     if (g->st == db::vec::hnsw_graph::state::building)
         return g->waiters.push_back(run);
     run();
+}
+
+// ── a query's split over the shards (plan 13.x) ─────────────────────────────
+
+std::vector<uint32_t> sql_run::far_shards(const std::string& database) const
+{
+    std::vector<uint32_t> out;
+    const auto g = sharded() && m_peers && !m_stopped ? global_view() : nullptr;
+    const db::database_desc* d = g ? g->database(database) : nullptr;
+    if (!d)
+        return out;
+    const uint32_t owner = owner_of(*d);
+    for (uint32_t s = 0; s < m_nshards; ++s)
+        if (s != m_shard && s != owner)
+            out.push_back(s);
+    return out;
+}
+
+uint32_t sql_run::split_shards(const std::string& database) const
+{
+    return static_cast<uint32_t>(far_shards(database).size());
+}
+
+uint64_t sql_run::split_range(const db::fragment_ask& a, uint32_t nth, std::function<void(bool, std::string)> done)
+{
+    const std::vector<uint32_t> to = far_shards(a.database);
+    if (to.empty())
+    {
+        done(false, {});
+        return 0;
+    }
+    const uint32_t s = to[nth % to.size()];
+    const uint64_t id = ++m_split_seq;
+    writer w(frame(op_range));
+    put_ask(w, a);
+    w.u32(m_shard);
+    w.u64(id);
+    m_split_open[id] = s;
+    m_peers->call(s, w.take(), [this, alive = m_alive, id, done = std::move(done)](bool ok, std::string_view reply) {
+        if (!*alive)
+            return;
+        m_split_open.erase(id);
+        reader r(reply);
+        bool ran = false;
+        std::string rows;
+        if (ok && r.flag(ran) && ran && r.bytes(rows, most_range))
+            return done(true, std::move(rows));
+        done(false, {});
+    });
+    return id;
+}
+
+void sql_run::split_cancel(uint64_t id)
+{
+    const auto it = m_split_open.find(id);
+    if (it == m_split_open.end() || !m_peers)
+        return;
+    writer w(frame(op_range_cancel));
+    w.u32(m_shard);
+    w.u64(id);
+    m_peers->call(it->second, w.take(), [](bool, std::string_view) {});
+    m_split_open.erase(it);
+}
+
+void sql_run::run_range(std::shared_ptr<db::fragment_ask> a, uint32_t from, uint64_t id, uint64_t ticket)
+{
+    // Read where the database is mirrored and its pages are ready; elsewhere the asking shard runs the range itself.
+    const auto it = m_mirrors.find(a->database);
+    if (m_stopped || it == m_mirrors.end() || !it->second->ready())
+    {
+        if (const auto g = m_stopped ? nullptr : global_view())
+            if (const db::database_desc* d = g->database(a->database); d && owner_of(*d) != m_shard)
+                ask_mirror(*d);
+        return answer_ticket(ticket, {});
+    }
+    auto s = std::make_shared<db::db_session>(*it->second, a->user, a->database, a->superuser);
+    s->set_cluster(this);
+    m_ranges[{from, id}] = {it->second, s};
+    s->fragment(*a, [this, alive = m_alive, from, id, ticket](db::db_error e, std::string rows) {
+        if (!*alive)
+            return;
+        writer w;
+        const bool ran = e.sqlstate.empty() && rows.size() <= most_range;
+        w.flag(ran);
+        if (ran)
+            w.bytes(rows);
+        answer_ticket(ticket, w.take());
+        // The session goes on a later turn, not inside its own call.
+        after(0, [this, from, id] { m_ranges.erase({from, id}); });
+    });
 }
 
 void sql_run::send_warm()

@@ -313,8 +313,24 @@ void statement_run::start(std::function<void(db_error, uint64_t rows)> done)
     if (m->e.p->writes_temp)
         m->e.t->writes_checked();
     // A split only where nothing writes: each range's run reads the tree as the statement's snapshot holds it.
-    if (m->e.opt.split > 1 && !m->e.p->writes && !m->e.opt.analyze && m->e.p->first.empty() && m->e.p->after.empty())
-        m->e.split = exec::split_of(*m->e.p->root);
+    const bool may_split = !m->e.p->writes && !m->e.opt.analyze && m->e.p->first.empty() && m->e.p->after.empty();
+    if (m->e.opt.fragment)
+    {
+        // Another shard's range: the split's top over the range, which the shard that asked combines.
+        const auto& f = *m->e.opt.fragment;
+        const auto sp = may_split ? exec::split_of(*m->e.p->root) : std::nullopt;
+        uint32_t ix = UINT32_MAX;
+        if (!sp || plan_print(*m->e.p->root, sp->top, ix) != f.print || ix != f.top)
+            return m->finish(db_error{"XX000", "a range's plan differs from the one of the shard that asked"});
+        m->e.cut = exec::env::key_cut{sp->scan, f.lo, f.hi};
+        ++exec::g_ranges_for_others;
+        m->root = exec::build(*sp->top, m->e, nullptr);
+        m->run();
+        return;
+    }
+    if (m->e.opt.split > 1 && may_split)
+        if ((m->e.split = exec::split_of(*m->e.p->root)) && m->e.split->scan->rows < m->e.opt.split_rows)
+            m->e.split.reset();
     m->root = m->e.p->first.empty() && m->e.p->after.empty() ? exec::build(*m->e.p->root, m->e, nullptr) : exec::changes_then_root(m->e);
     m->run();
 }

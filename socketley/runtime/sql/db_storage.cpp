@@ -611,6 +611,26 @@ snapshot disk_store::taken_at(const shared_pages::published& v)
     return make_snapshot(v.r, v.version);
 }
 
+snapshot disk_store::taken_at(const root& r, uint64_t version)
+{
+    shared_pages::published v;
+    v.r = r;
+    v.version = version;
+    return taken_at(v);
+}
+
+bool disk_store::shown_at(uint64_t version, uint64_t& schema_gen) const
+{
+    // Only a published version: the pages it reaches are mapped for the other shards.
+    if (!m_shared || m_reader)
+        return false;
+    const shared_pages::published pb = m_shared->read_root();
+    if (pb.version != version)
+        return false;
+    schema_gen = pb.schema_gen;
+    return true;
+}
+
 void disk_store::bring(page_no p, std::function<void()> then)
 {
     // Page 0 is no page of a tree: a cursor asked before it waited for anything has nothing to bring.

@@ -871,6 +871,9 @@ struct plan
 
 // The bytes every statement of the process spilled to temp files so far (metrics, EXPLAIN ANALYZE).
 uint64_t spill_bytes_written();
+// The ranges of splits this process ran for other shards, and those whose rows other shards sent it.
+uint64_t ranges_run_for_others();
+uint64_t ranges_run_elsewhere();
 
 // ── index entries ───────────────────────────────────────────────────────────
 
@@ -933,7 +936,32 @@ struct exec_options
     uint8_t iterative_scan{0};            // 0 off, 1 relaxed_order, 2 strict_order
     uint64_t max_scan_tuples{20000};
     rel_stats_maps* stats{nullptr};       // pg_stat's counters the scans add to; none: not counted
+    double split_rows{0};                 // only a scan the planner expects at least this many rows of
+    // A split's ranges past the first run on other shards: `run` answers a range's rows of the split's top (named by its
+    // preorder index and the plan's print) as encode_row strings behind a u32 length each, or false when no shard took
+    // it, and the range then runs here; `cancel` ends the ranges still running elsewhere.
+    struct remote_ranges
+    {
+        std::function<void(uint32_t top, uint64_t print, std::string lo, std::string hi,
+                           std::function<void(bool ok, std::string rows)> done)> run;
+        std::function<void()> cancel;
+    };
+    std::shared_ptr<remote_ranges> remote;
+    // A range of another shard's split: only the split's top runs, over [lo, hi) of its scan.
+    struct fragment_range
+    {
+        uint32_t top{0};
+        uint64_t print{0};
+        std::string lo, hi;
+    };
+    std::optional<fragment_range> fragment;
 };
+
+// A plan's shape as a fragment checks it (node kinds and scanned trees in preorder), and `top`'s preorder index.
+uint64_t plan_print(const node& root, const node* top, uint32_t& index);
+// A split's top rows as a fragment sends them back, and as split_op reads them.
+void put_rows(const batch& b, std::string& out);
+bool get_rows(std::string_view in, const std::vector<type_ref>& types, batch& b, size_t& at);
 
 // A statement being run: start() runs it as far as it goes in this turn; `done` runs once, with the row count or the
 // error, after the transaction's state for it is set (an error aborts it as db_txn says).

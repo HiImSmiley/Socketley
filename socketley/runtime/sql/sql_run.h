@@ -223,6 +223,10 @@ public:
     // pg_stat_activity and pg_cancel/terminate_backend: this shard's sessions, which are all of its databases'.
     std::vector<db::backend_activity> backends() const override;
     int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) override;
+    // A split's ranges on the shards that mirror the database, neither this one nor its owner.
+    uint32_t split_shards(const std::string& database) const override;
+    uint64_t split_range(const db::fragment_ask& ask, uint32_t nth, std::function<void(bool, std::string)> done) override;
+    void split_cancel(uint64_t id) override;
     struct counters
     {
         uint64_t accepted{0}, signed_in{0}, auth_failures{0}, transactions{0}, queries{0}, query_timeouts{0};
@@ -479,6 +483,15 @@ private:
     };
     std::unordered_map<uint32_t, parked_state> m_parked;
     uint64_t m_parked_serial{0};
+    // Ranges of this shard's splits out on other shards, by id: the shard each went to.
+    std::map<uint64_t, uint32_t> m_split_open;
+    uint64_t m_split_seq{0};
+    // Ranges of other shards' splits running here, by the asking shard and its id: the mirror, kept while its session
+    // reads it, and the session.
+    std::map<std::pair<uint32_t, uint64_t>, std::pair<std::shared_ptr<db::db_engine>, std::shared_ptr<db::db_session>>>
+        m_ranges;
+    std::vector<uint32_t> far_shards(const std::string& database) const;
+    void run_range(std::shared_ptr<db::fragment_ask> a, uint32_t from, uint64_t id, uint64_t ticket);
     std::map<std::string, std::vector<std::weak_ptr<client_link>>, std::less<>> m_mirror_waiters;
     std::multiset<uint32_t> m_peer_askers;   // connection numbers of sessions whose request came from another shard
     handed_meta* m_incoming{nullptr};        // what came with a connection being adopted now

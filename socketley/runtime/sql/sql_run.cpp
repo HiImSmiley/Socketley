@@ -2605,6 +2605,8 @@ std::string sql_run::stats() const
         line(o, "db_plan_cache_hits", hits);
         line(o, "db_plan_cache_entries", plans);
         line(o, "db_point_statements", db::point_statements_run());
+        line(o, "db_ranges_run_elsewhere", db::ranges_run_elsewhere());
+        line(o, "db_ranges_run_for_others", db::ranges_run_for_others());
         line(o, "db_plan_cache_text_bytes", plan_text);
         line(o, "db_wal_bytes", wal);
         line(o, "db_file_pages", file_pages);

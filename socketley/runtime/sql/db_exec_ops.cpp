@@ -7376,9 +7376,81 @@ stream split_op(const node& top, env& e, const row_ref* outer)
         }
         split_merge m(top);
         m.rows.types = m.types;
-        for (size_t i = 0; i <= keys.size(); ++i)
+        const size_t n = keys.size() + 1;
+        const auto lo_of = [&keys](size_t i) { return i ? keys[i - 1] : std::string(); };
+        const auto hi_of = [&keys, n](size_t i) { return i + 1 < n ? keys[i] : std::string(); };
+        // The ranges past the first go to the other shards while this one runs the first.
+        struct far
         {
-            e.cut = env::key_cut{sp.scan, i ? keys[i - 1] : std::string(), i < keys.size() ? keys[i] : std::string()};
+            size_t open{0};
+            std::vector<uint8_t> got;   // 0: running, 1: its rows came, 2: it runs here
+            std::vector<std::string> rows;
+            std::function<void()> wake;
+        };
+        struct far_guard
+        {
+            std::shared_ptr<exec_options::remote_ranges> r;
+            std::shared_ptr<far> f;
+            ~far_guard()
+            {
+                if (r && f->open && r->cancel)
+                    r->cancel();
+            }
+        };
+        auto fr = std::make_shared<far>();
+        fr->got.assign(n, 2);
+        fr->rows.resize(n);
+        // Another shard runs a range only of what reads the same everywhere: no volatile call, no subplan.
+        const bool far_ok = n > 1 && !outer && e.opt.remote && e.p->subplans.empty() && split_steady(top);
+        const far_guard guard{far_ok ? e.opt.remote : nullptr, fr};
+        if (guard.r)
+        {
+            uint32_t ix = 0;
+            const uint64_t print = plan_print(*e.p->root, &top, ix);
+            fr->open = n - 1;
+            for (size_t i = 1; i < n; ++i)
+                fr->got[i] = 0;
+            for (size_t i = 1; i < n; ++i)
+                guard.r->run(ix, print, lo_of(i), hi_of(i), [fr, i](bool ok, std::string rows) {
+                    if (fr->got[i])
+                        return;
+                    fr->got[i] = ok ? 1 : 2;
+                    fr->rows[i] = std::move(rows);
+                    if (--fr->open == 0 && fr->wake)
+                        std::exchange(fr->wake, nullptr)();
+                });
+        }
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (i && guard.r)
+            {
+                if (fr->open)
+                    co_await wait_awaiter{e, [fr](std::function<void()> cb) {
+                        if (fr->open)
+                            fr->wake = std::move(cb);
+                        else
+                            cb();
+                    }};
+                if (e.failed())
+                    SQL_FAIL();
+                if (fr->got[i] == 1)
+                {
+                    ++g_ranges_elsewhere;
+                    const std::string rows = std::exchange(fr->rows[i], {});
+                    batch kb;
+                    for (size_t at = 0; at < rows.size();)
+                    {
+                        if (!get_rows(rows, m.types, kb, at))
+                        {
+                            e.fail(db_error{"XX000", "a shard's rows of a range did not decode"});
+                            SQL_FAIL();
+                        }
+                        m.add(kb);
+                    }
+                    continue;
+                }
+            }
+            e.cut = env::key_cut{sp.scan, lo_of(i), hi_of(i)};
             stream run = build(top, e, outer);
             for (;;)
             {
@@ -7431,6 +7503,50 @@ stream split_op(const node& top, env& e, const row_ref* outer)
 }
 
 }   // namespace
+
+uint64_t g_ranges_elsewhere = 0, g_ranges_for_others = 0;
+
+bool split_steady(const node& n)
+{
+    const auto steady = [](const program& p) { return !p.volatile_; };
+    const auto all = [&](const std::vector<program>& v) { return std::all_of(v.begin(), v.end(), steady); };
+    const auto opt = [&](const std::optional<program>& p) { return !p || steady(*p); };
+    bool ok = true;
+    switch (n.kind)
+    {
+    case node_kind::scan: ok = opt(static_cast<const scan_node&>(n).filter); break;
+    case node_kind::filter: ok = steady(static_cast<const filter_node&>(n).predicate); break;
+    case node_kind::project: ok = all(static_cast<const project_node&>(n).exprs); break;
+    case node_kind::hash_join:
+    {
+        const auto& j = static_cast<const hash_join_node&>(n);
+        ok = all(j.left_keys) && all(j.right_keys) && opt(j.extra);
+        break;
+    }
+    case node_kind::hash_agg:
+    case node_kind::sort_agg:
+    {
+        const auto& a = static_cast<const aggregate_node&>(n);
+        ok = all(a.keys);
+        for (const agg_call& c : a.aggs)
+            ok = ok && all(c.args) && opt(c.filter) && all(c.order);
+        break;
+    }
+    case node_kind::sort:
+    case node_kind::top_n:
+    {
+        const auto& t = static_cast<const sort_node&>(n);
+        ok = opt(t.count) && opt(t.offset);
+        for (const sort_key& k : t.keys)
+            ok = ok && steady(k.expr);
+        break;
+    }
+    default: return false;
+    }
+    for (const auto& c : n.children)
+        ok = ok && c && split_steady(*c);
+    return ok;
+}
 
 std::optional<env::split_plan> split_of(const node& root)
 {
@@ -7555,3 +7671,89 @@ void copy_row(const batch& src, uint16_t row, batch& dst)
 }
 
 }   // namespace socketley::sql::db::exec
+
+namespace socketley::sql::db
+{
+
+uint64_t ranges_run_for_others() { return exec::g_ranges_for_others; }
+uint64_t ranges_run_elsewhere() { return exec::g_ranges_elsewhere; }
+
+uint64_t plan_print(const node& root, const node* top, uint32_t& index)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+    uint32_t at = 0;
+    const auto walk = [&](const auto& self, const node& n) -> void {
+        if (&n == top)
+            index = at;
+        ++at;
+        h = (h ^ (static_cast<uint64_t>(n.kind) + 1)) * 0x100000001b3ull;
+        if (n.kind == node_kind::scan)
+            h = (h ^ static_cast<const scan_node&>(n).tree) * 0x100000001b3ull;
+        h = (h ^ n.out.size()) * 0x100000001b3ull;
+        for (const auto& c : n.children)
+            if (c)
+                self(self, *c);
+            else
+                h = (h ^ 0xff) * 0x100000001b3ull;
+    };
+    walk(walk, root);
+    return h;
+}
+
+void put_rows(const batch& b, std::string& out)
+{
+    const size_t nc = b.cols.size();
+    std::vector<type_ref> types(nc);
+    for (size_t c = 0; c < nc; ++c)
+        types[c] = b.cols[c].type;
+    std::vector<datum> v(nc);
+    std::unique_ptr<bool[]> nulls(new bool[nc]);
+    std::string row;
+    for (uint16_t r = 0; r < b.rows; ++r)
+    {
+        for (size_t c = 0; c < nc; ++c)
+        {
+            nulls[c] = b.cols[c].null(r);
+            v[c] = b.cols[c].values[r];
+        }
+        row.clear();
+        encode_row(types, v, std::span<const bool>(nulls.get(), nc), row);
+        const uint32_t len = static_cast<uint32_t>(row.size());
+        out.append(reinterpret_cast<const char*>(&len), 4);
+        out += row;
+    }
+}
+
+bool get_rows(std::string_view in, const std::vector<type_ref>& types, batch& b, size_t& at)
+{
+    const size_t nc = types.size();
+    b.reset(nc);
+    for (size_t c = 0; c < nc; ++c)
+        b.cols[c].type = types[c];
+    std::vector<uint16_t> want(nc);
+    for (size_t c = 0; c < nc; ++c)
+        want[c] = static_cast<uint16_t>(c);
+    std::vector<datum> v(nc);
+    std::unique_ptr<bool[]> nulls(new bool[nc]);
+    while (at < in.size() && b.rows < batch_rows)
+    {
+        uint32_t len = 0;
+        if (in.size() - at < 4)
+            return false;
+        std::memcpy(&len, in.data() + at, 4);
+        at += 4;
+        if (in.size() - at < len ||
+            !decode_row(types, in.substr(at, len), want, b.values, v, std::span<bool>(nulls.get(), nc)))
+            return false;
+        at += len;
+        for (size_t c = 0; c < nc; ++c)
+        {
+            b.cols[c].values[b.rows] = v[c];
+            b.cols[c].set_null(b.rows, nulls[c]);
+        }
+        ++b.rows;
+    }
+    return true;
+}
+
+}   // namespace socketley::sql::db

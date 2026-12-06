@@ -523,6 +523,7 @@ struct row_out final : sink
     std::vector<bool> force_quote;
     std::vector<std::string> names;   // FORMAT json's keys
     bool json_after_first{false};     // FORCE_ARRAY: a row after the first starts with its comma
+    std::string* encoded{nullptr};       // a fragment's: the rows as put_rows writes them
 
     std::vector<bool> records;   // the columns whose values are records or arrays of them
     void columns(const std::vector<std::string>&, const std::vector<type_ref>& t) override
@@ -547,6 +548,12 @@ struct row_out final : sink
     bool full() const { return limit && sent >= limit; }
     bool rows(const batch& b) override
     {
+        if (encoded)
+        {
+            put_rows(b, *encoded);
+            sent += b.rows;
+            return true;
+        }
         if (copy)
         {
             std::vector<type_ref> ts;
@@ -805,6 +812,143 @@ struct db_session::work
     std::unique_ptr<statement_run> run;
     std::function<void(db_error, std::string)> done;
 };
+
+// A fragment's statement as it ends: the rows it gave or its error, handed on once.
+struct db_session::fragment_run final : pg::result_sink
+{
+    exec_options::fragment_range f;
+    std::string rows;
+    db_error err;
+    std::function<void(db_error, std::string)> done;
+    void columns(std::span<const pg::column>) override {}
+    void row(std::span<const pg::text_value>) override {}
+    void complete(std::string_view) override {}
+    void suspended() override {}
+    void empty() override {}
+    void notice(const pg::sql_error&) override {}
+    void error(const pg::sql_error& e) override
+    {
+        if (err.sqlstate.empty())
+            err = db_error{e.sqlstate, e.message};
+    }
+    void copy_in(uint16_t, bool) override {}
+    void copy_out(uint16_t, bool) override {}
+    void copy_data(std::string_view) override {}
+    void finished() override
+    {
+        if (done)
+            std::exchange(done, nullptr)(std::move(err), std::move(rows));
+    }
+};
+
+void db_session::split_far(const work& w, const std::vector<std::pair<datum, bool>>& params, exec_options& o)
+{
+    // A statement of its own text that has written nothing yet: another shard's run of a range reads what this one does.
+    const std::string& text = w.p->sql;
+    if (!m_cluster || m_mysql || text.empty() || w.p->analyze || !m_txn || m_txn->bytes() || m_trigger_depth)
+        return;
+    const uint32_t shards = m_cluster->split_shards(m_database);
+    const uint32_t ways = std::min<uint32_t>(
+        shards, static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)));
+    if (!ways)
+        return;
+    o.split = ways + 1;
+    o.split_rows = far_split_rows;
+    struct far
+    {
+        std::shared_ptr<fragment_ask> ask;
+        bool none{false};
+        uint32_t next{0};
+        std::vector<uint64_t> open;
+    };
+    auto f = std::make_shared<far>();
+    // The statement as the other shards take it: its text, its parameters' text, the settings that differ.
+    auto base = std::make_shared<fragment_ask>();
+    base->database = m_database;
+    base->user = m_user;
+    base->superuser = m_superuser;
+    if (m_groups)
+        base->groups = *m_groups;
+    base->sql = text;
+    const auto& defaults = default_gucs();
+    for (const auto& [k, v] : m_gucs)
+        if (k.rfind("transaction_", 0) != 0 && k != "is_superuser" && k != "session_authorization")
+            if (const auto it = defaults.find(k); it == defaults.end() || it->second != v)
+                base->gucs.emplace_back(k, v);
+    const std::vector<type_ref>& types = w.keep->params;
+    for (size_t i = 0; i < params.size(); ++i)
+    {
+        base->param_types.push_back(i < types.size() ? types[i].oid : 0);
+        if (params[i].second || i >= types.size())
+        {
+            base->params.emplace_back();
+            continue;
+        }
+        std::string s;
+        to_text(types[i], params[i].first, s, &m_zone);
+        base->params.emplace_back(std::move(s));
+    }
+    o.remote = std::make_shared<exec_options::remote_ranges>();
+    std::weak_ptr<bool> alive = m_alive;
+    o.remote->run = [this, alive, f, base, ways](uint32_t top, uint64_t print, std::string lo, std::string hi,
+                                                 std::function<void(bool, std::string)> done) {
+        if (alive.expired() || !m_txn || f->none)
+            return done(false, {});
+        if (!f->ask)
+        {
+            if (!m_txn->shared_state(base->at, base->version, base->gen))
+            {
+                f->none = true;
+                return done(false, {});
+            }
+            f->ask = base;
+        }
+        fragment_ask a = *f->ask;
+        a.top = top;
+        a.print = print;
+        a.lo = std::move(lo);
+        a.hi = std::move(hi);
+        if (const uint64_t id = m_cluster->split_range(a, f->next++ % ways, std::move(done)))
+            f->open.push_back(id);
+    };
+    o.remote->cancel = [this, alive, f] {
+        if (alive.expired())
+            return;
+        for (const uint64_t id : std::exchange(f->open, {}))
+            m_cluster->split_cancel(id);
+    };
+}
+
+void db_session::fragment(const fragment_ask& a, std::function<void(db_error, std::string)> done)
+{
+    set_groups(a.groups);
+    for (const auto& [k, v] : a.gucs)
+        if (!set_guc(k, v).sqlstate.empty())
+        {
+        }
+    m_fragment = std::make_unique<fragment_run>();
+    m_fragment->f = exec_options::fragment_range{a.top, a.print, a.lo, a.hi};
+    m_fragment->done = std::move(done);
+    const auto fail = [this](db_error e) {
+        m_fragment->error(to_pg(e));
+        m_fragment->finished();
+    };
+    m_next_txn.level = isolation::repeatable_read;
+    m_next_txn.read_only = true;
+    if (db_error e = ensure_txn(); !e.sqlstate.empty())
+        return fail(std::move(e));
+    if (!m_txn->snapshot_at(a.at, a.version, a.gen))
+        return fail(db_error{"XX000", "the asking shard's snapshot is not read here"});
+    pg::statement_shape shape;
+    pg::sql_error err;
+    std::vector<pg::text_value> params(a.params.size());
+    for (size_t i = 0; i < params.size(); ++i)
+        if (a.params[i])
+            params[i] = {false, *a.params[i]};
+    if (!prepare_statement("", a.sql, a.param_types, shape, err) || !bind_portal("", "", params, err))
+        return fail(db_error{err.sqlstate, err.message});
+    execute("", 0, *m_fragment);
+}
 
 db_session::db_session(db_engine& e, std::string user, std::string database, bool superuser)
     : m_engine(e), m_user(std::move(user)), m_database(std::move(database)), m_superuser(superuser)
@@ -2770,6 +2914,9 @@ void db_session::run_statement(const ast::statement& s, std::function<void(db_er
         }
         auto p = std::make_shared<prepared>();
         p->runs_plan = true;
+        // Its own text among the query's statements, which another shard's run of a range of it parses again.
+        if (s.loc < m_query_text.size() && s.len)
+            p->sql = m_query_text.substr(s.loc, s.len);
         // The tree is the simple query's; it is borrowed for the statement's binding, never freed here.
         pg::sql_error err;
         bind_error be;
@@ -3038,6 +3185,7 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
     w.out.globals.database = m_database;
     w.out.limit = max_rows;
     w.out.parked = std::move(parked);
+    w.out.encoded = m_fragment ? &m_fragment->rows : nullptr;
     w.done = std::move(done);
     if (prepare)
         prepare(w);
@@ -3084,6 +3232,10 @@ void db_session::run_query(std::shared_ptr<prepared> p, std::vector<std::pair<da
         // Without shards to run the ranges the split runs them here, one after the other: only when forced, for tests.
         if (setting("debug_parallel_query") != "off")
             o.split = static_cast<uint32_t>(std::strtoul(setting("max_parallel_workers_per_gather").c_str(), nullptr, 10)) + 1;
+        else if (m_fragment)
+            o.fragment = m_fragment->f;
+        else
+            split_far(w, *params_held, o);
         if (!m_engine.mirror())
             o.vectors = &m_engine.vectors();
         else

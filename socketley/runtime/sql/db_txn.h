@@ -301,6 +301,11 @@ public:
             take_snapshot();
         m_began = true;
     }
+    // A fragment of another shard's query: its snapshot, the state `r` of `version` with schema generation `gen`,
+    // before any statement; false when this store cannot read it.
+    bool snapshot_at(const root& r, uint64_t version, uint64_t gen);
+    // The state its snapshot reads, as another shard takes it with snapshot_at; false when none can.
+    bool shared_state(root& r, uint64_t& version, uint64_t& gen) const;
     void set_access(isolation level, bool read_only, bool deferrable)
     {
         m_opt.level = level;

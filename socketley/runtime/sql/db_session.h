@@ -39,6 +39,8 @@ void own_row_types(db_engine& e, oid db);
 // ANALYZE of the tables db_engine::due_analyses names, each by a session of the engine's own.
 void run_due_analyses(db_engine& e, std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
+struct fragment_ask;
+
 // The runtime's databases as a session reaches them (sql_run, which owns their engines): socketley_global's view,
 // and what CREATE and DROP DATABASE ask of the runtime.
 class cluster_host
@@ -61,6 +63,35 @@ public:
     virtual std::vector<backend_activity> backends() const = 0;
     // A cancel or an end of session `pid` asked by `user`: 1 done, 0 no such session, -1 not allowed.
     virtual int signal_backend(uint32_t pid, bool terminate, const std::string& user, bool superuser) = 0;
+    // The other shards a split of a query on `database` may run its ranges on (0: none).
+    virtual uint32_t split_shards(const std::string& /*database*/) const { return 0; }
+    // A range of a split to the `nth` of them: `done` with its rows, or false when it was not run there; the id
+    // given back cancels it.
+    virtual uint64_t split_range(const fragment_ask& /*ask*/, uint32_t /*nth*/,
+                                 std::function<void(bool, std::string)> done)
+    {
+        done(false, {});
+        return 0;
+    }
+    virtual void split_cancel(uint64_t /*id*/) {}
+};
+
+// A range of another shard's split (exec_options::fragment): the statement as that shard's session runs it, read at its
+// snapshot.
+struct fragment_ask
+{
+    std::string database, user;
+    bool superuser{false};
+    std::vector<std::string> groups;
+    std::vector<std::pair<std::string, std::string>> gucs;   // those that differ from a new session's
+    std::string sql;
+    std::vector<uint32_t> param_types;
+    std::vector<std::optional<std::string>> params;          // their text
+    root at{};
+    uint64_t version{0}, gen{0};
+    uint32_t top{0};
+    uint64_t print{0};
+    std::string lo, hi;
 };
 
 struct pl_stmt;
@@ -138,6 +169,8 @@ public:
     uint64_t point_reads() const { return m_point_reads; }
     // A client's cancel, or with `deadline` the runtime's timeout, which Postgres words as statement_timeout.
     void cancel(bool deadline = false);
+    // A fragment_ask run in this new session: `done` with the split top's rows (put_rows) or the error.
+    void fragment(const fragment_ask& ask, std::function<void(db_error, std::string)> done);
     db_error cancelled() const;
 
     // A setting as SHOW gives it; empty for one that does not exist.
@@ -237,6 +270,7 @@ public:
     struct prepared;
     struct portal_state;
     struct work;
+    struct fragment_run;
     struct pl_run;
 
 private:
@@ -460,6 +494,11 @@ private:
     uint64_t m_hub{0};
     uint32_t m_pid{0};                    // the backend pid clients see (the connection's number)
     cluster_host* m_cluster{nullptr};
+    std::unique_ptr<fragment_run> m_fragment;   // this session runs a range of another shard's split
+    // The planner's rows of a scan below which a split's ranges are not worth another shard's round.
+    static constexpr double far_split_rows = 50000;
+    // A split's ranges to the other shards (exec_options::remote), where this statement allows it.
+    void split_far(const work& w, const std::vector<std::pair<datum, bool>>& params, exec_options& o);
     // The temporary schema, named at the session's first DDL and dropped with all in it when the session ends.
     std::string m_temp_name;
     std::vector<ddl_effect::on_commit> m_on_commit;

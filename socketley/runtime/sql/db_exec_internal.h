@@ -415,6 +415,9 @@ stream build(const node& n, env& e, const row_ref* outer);
 // Where a plan may be split (exec_options::split): its first aggregate of calls a split can combine, or top-n, whose
 // input reaches one forward sequential scan through filters, projections and the probe sides of hash joins alone.
 std::optional<env::split_plan> split_of(const node& root);
+// Whether `n` and what is below it call nothing volatile, so another shard's run of it reads what this one would.
+bool split_steady(const node& n);
+extern uint64_t g_ranges_elsewhere, g_ranges_for_others;
 // The statement's root, after the plan's `first` subplans (WITH's changes) have each run to their end.
 stream changes_then_root(env& e);
 // The modify and lock nodes (db_exec_modify.cpp).

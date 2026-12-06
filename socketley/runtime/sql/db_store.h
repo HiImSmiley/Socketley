@@ -57,6 +57,8 @@ public:
 
     const root& at() const { return m_root; }
     bool valid() const { return m_store != nullptr; }
+    // The version it reads: the owner's pinned version, or the published one another shard took.
+    uint64_t version() const { return m_epoch; }
 
 private:
     friend class store;
@@ -239,6 +241,10 @@ public:
     virtual uint64_t taken_gen() const { return 0; }
     // Of that state, the generation of what binds a statement (the catalog but ANALYZE's statistics).
     virtual uint64_t taken_schema_gen() const { return 0; }
+    // The owner: whether `version` is the state its readers take now, and its schema generation then.
+    virtual bool shown_at(uint64_t /*version*/, uint64_t& /*schema_gen*/) const { return false; }
+    // Another shard: the state `r` of `version`, which the shard that took it keeps pinned until this one has it.
+    virtual snapshot taken_at(const root& /*r*/, uint64_t /*version*/) { return {}; }
 
 protected:
     friend class snapshot;

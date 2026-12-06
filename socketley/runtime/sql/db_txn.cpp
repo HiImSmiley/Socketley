@@ -872,6 +872,32 @@ void txn::stop_waiting(db_error e)
         r(std::move(e));
 }
 
+bool txn::snapshot_at(const root& r, uint64_t version, uint64_t gen)
+{
+    m_snap = m_mgr.m_store.taken_at(r, version);
+    if (!m_snap.valid())
+        return false;
+    m_snap_ms = m_mgr.now();
+    m_snap_gone = std::make_shared<bool>(false);
+    m_snap_gen = gen;
+    m_began = true;
+    return true;
+}
+
+bool txn::shared_state(root& r, uint64_t& version, uint64_t& gen) const
+{
+    if (!m_snap.valid())
+        return false;
+    r = m_snap.at();
+    version = m_snap.version();
+    if (m_mgr.mirror())
+    {
+        gen = m_snap_gen;
+        return version != 0;
+    }
+    return m_mgr.m_store.shown_at(version, gen);
+}
+
 void txn::drop_snapshot()
 {
     m_snap = snapshot();
