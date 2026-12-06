@@ -146,13 +146,20 @@ sig() {   # <signal> <node>: to its worker processes
     local p; for p in $(pids_of "$2"); do grep -qa socketley "/proc/$p/cmdline" 2>/dev/null && kill "-$1" "$p" 2>/dev/null; done
 }
 # Both followers frozen: a commit at the leader has no majority, so it is not answered; the leader dies with it.
-FR=$(echo " a b c " | sed "s/ $L / /" | xargs)
-for n in $FR; do sig STOP "$n"; done
-PGPASSWORD=app-pw PGCONNECT_TIMEOUT=5 timeout 3 "$(psql_bin)" -XAtq -h 127.0.0.1 -p "$(port_of "$L")" -U app -d shop \
-    -c "INSERT INTO acct VALUES (700, 1)" > "$T/frozen.out" 2>&1
-rc=$?
+# The lead may move between finding it and the freeze (to the catalog's leader): refused for that, tried again.
+for _ in 1 2 3 4 5; do
+    L=$(leader_of shop)
+    FR=$(echo " a b c " | sed "s/ $L / /" | xargs)
+    for n in $FR; do sig STOP "$n"; done
+    PGPASSWORD=app-pw PGCONNECT_TIMEOUT=5 timeout 3 "$(psql_bin)" -XAtq -h 127.0.0.1 -p "$(port_of "$L")" -U app -d shop \
+        -c "INSERT INTO acct VALUES (700, 1)" > "$T/frozen.out" 2>&1
+    rc=$?
+    grep -qE "does not lead|no longer leads|leadership is moving" "$T/frozen.out" || break
+    for n in $FR; do sig CONT "$n"; done
+    sleep 1
+done
 [ "$rc" = 0 ] && echo 700 >> "$T/acked"
-same "a commit while both followers are frozen is not answered" "$rc" "124"
+same "a commit at $L while both followers are frozen is not answered" "$rc $(head -c 300 "$T/frozen.out")" "124 "
 t0=$(date +%s%N)
 sig 9 "$L"
 for n in $FR; do sig CONT "$n"; done
@@ -242,16 +249,29 @@ want=$(q "$L" "SELECT count(*) FROM acct")
 # A COPY of 200000 rows at the leader: every row in the log (a node takes no page loads), done in seconds, on every node;
 # its write set passes --max-tx-bytes / 8, where a write set elsewhere moves to pages, which a node does not either.
 w "CREATE TABLE big (id int, v text)" > /dev/null
-# At shop's leader once its lead has come to rest with the catalog's (after the stop above) and it holds the table.
-for _ in $(seq 1 300); do
-    L=$(leader_of shop)
-    [ -n "$L" ] && [ "$L" = "$(leader_of socketley_global)" ] && [ "$(q "$L" "SELECT count(*) FROM big")" = 0 ] && break
-    sleep 0.1
+# At shop's leader once its lead has come to rest with the catalog's for two seconds (the nodes frozen above elect
+# when they wake, before the leader's heartbeat reaches them) and it holds the table; a lead that moves during the COPY
+# refuses it, which is tried once more at the new leader.
+for try in 1 2; do
+    stable=0 was=""
+    for _ in $(seq 1 600); do
+        L=$(leader_of shop)
+        if [ -n "$L" ] && [ "$L" = "$(leader_of socketley_global)" ] && [ "$(q "$L" "SELECT count(*) FROM big")" = 0 ]; then
+            [ "$L" = "$was" ] && stable=$((stable + 1)) || stable=0
+            was=$L
+            [ "$stable" -ge 20 ] && break
+        else
+            stable=0 was=""
+        fi
+        sleep 0.1
+    done
+    t0=$SECONDS
+    out=$(seq 1 200000 | sed 's/$/\tsome text of a row/' |
+          PGPASSWORD=app-pw timeout 120 "$(psql_bin)" -XAtq -h 127.0.0.1 -p "$(port_of "$L")" -U app -d shop -c "COPY big FROM STDIN" 2>&1)
+    took=$((SECONDS - t0))
+    case "$out" in *"does not lead"*|*"no longer leads"*|*"leadership is moving"*) [ "$try" = 1 ] && continue;; esac
+    break
 done
-t0=$SECONDS
-out=$(seq 1 200000 | sed 's/$/\tsome text of a row/' |
-      PGPASSWORD=app-pw timeout 120 "$(psql_bin)" -XAtq -h 127.0.0.1 -p "$(port_of "$L")" -U app -d shop -c "COPY big FROM STDIN" 2>&1)
-took=$((SECONDS - t0))
 [ "$took" -le 20 ] && same "a COPY of 200000 rows at leader $L in ${took} s" "$out" "" \
     || bad "a COPY of 200000 rows at leader $L within 20 s" "${took} s: $out"
 for n in a b c; do
