@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "../../shared/sql/pg_hash.h"
+#include "db_collation.h"
 #include "db_pgcatalog.h"
 
 namespace socketley::sql::db
@@ -46,7 +47,8 @@ const column_desc* column_at(const relation_desc& r, int16_t attnum)
     return nullptr;
 }
 
-std::vector<type_ref> key_types(const relation_desc& r)
+// The key's parts' types as their column or expression has them, each in its own collation.
+std::vector<type_ref> own_types(const relation_desc& r)
 {
     std::vector<type_ref> out;
     size_t e = 0;
@@ -55,6 +57,15 @@ std::vector<type_ref> key_types(const relation_desc& r)
         const column_desc* c = a ? column_at(r, a) : nullptr;
         out.push_back(c ? c->type : !a && e < r.partitioning->expr_types.size() ? r.partitioning->expr_types[e++] : type_ref{});
     }
+    return out;
+}
+
+std::vector<type_ref> key_types(const relation_desc& r)
+{
+    std::vector<type_ref> out = own_types(r);
+    const std::vector<uint32_t>& colls = r.partitioning->collations;
+    for (size_t i = 0; i < out.size(); ++i)
+        out[i].coll = collatable(out[i].oid) && i < colls.size() ? colls[i] : 0;
     return out;
 }
 
@@ -146,6 +157,19 @@ bool partition_hash(type_ref t, const datum& d, uint64_t& out)
 {
     namespace pg = socketley::sql::pg;
     const uint64_t seed = pg::hash_partition_seed;
+    // hashtextextended under a nondeterministic collation: its sort key with the NUL ending it, so equals hash alike.
+    if (const collator* c = collatable(t.oid) && t.coll ? collator_of(t.coll) : nullptr; c && !c->deterministic)
+    {
+        std::string_view v = d.s.view();
+        if (t.oid == types::bpchar)
+            while (!v.empty() && v.back() == ' ')
+                v.remove_suffix(1);
+        std::string k;
+        c->key(v, k);
+        k.push_back('\0');
+        out = pg::hash_bytes_extended(k, seed);
+        return true;
+    }
     switch (t.oid)
     {
     // hashcharextended, hashint2extended, hashint4extended, hashoidextended: the value as a 32-bit word.
@@ -214,6 +238,7 @@ std::string partition_key_text(const relation_desc& parent)
     const char s = parent.partitioning->strategy;
     std::string out = s == 'l' ? "LIST (" : s == 'h' ? "HASH (" : "RANGE (";
     const std::vector<std::string> parts = key_sql(parent);
+    const std::vector<type_ref> keyed = key_types(parent), own = own_types(parent);
     for (size_t i = 0; i < parts.size(); ++i)
     {
         // An expression as pg_get_partkeydef prints it: a call as it is, anything else in parentheses of its own.
@@ -223,6 +248,8 @@ std::string partition_key_text(const relation_desc& parent)
             ++n;
         const bool call = n > 0 && n < x.size() && x[n] == '(' && x.back() == ')';
         out += (i ? ", " : "") + (parent.partitioning->columns[i] || call ? parts[i] : "(" + parts[i] + ")");
+        if (keyed[i].coll != own[i].coll)
+            out += collate_clause(keyed[i].coll);
     }
     return out + ")";
 }
@@ -258,6 +285,16 @@ std::vector<std::string> own_quals(const catalog_view& cat, const relation_desc&
     const partition_key& key = *parent.partitioning;
     const std::vector<type_ref> ts = key_types(parent);
     const std::vector<std::string> cols = key_sql(parent);
+    // A part compared in a collation other than its own is relabeled to its opclass's type, as Postgres prints it.
+    std::vector<std::string> cmp = cols;
+    {
+        const std::vector<type_ref> own = own_types(parent);
+        for (size_t i = 0; i < cmp.size() && i < own.size(); ++i)
+            if (own[i].coll != ts[i].coll)
+                cmp[i] = "(" + cols[i] + ")::" +
+                         (ts[i].oid == types::varchar ? std::string("text") : format_type(ts[i].oid, -1));
+    }
+    const auto value = [&](size_t i, const std::string& v) { return pg_const(ts[i], v) + collate_clause(ts[i].coll); };
     const auto ands = [](const std::vector<std::string>& v) {
         if (v.size() == 1)
             return v[0];
@@ -314,13 +351,13 @@ std::vector<std::string> own_quals(const catalog_view& cat, const relation_desc&
         }
         std::optional<std::string> op;
         if (values.size() == 1)
-            op = "(" + cols[0] + " = " + pg_const(ts[0], values[0]) + ")";
+            op = "(" + cmp[0] + " = " + value(0, values[0]) + ")";
         else if (!values.empty())
         {
             std::string arr;
             for (size_t i = 0; i < values.size(); ++i)
-                arr += (i ? ", " : "") + pg_const(ts[0], values[i]);
-            op = "(" + cols[0] + " = ANY (ARRAY[" + arr + "]))";
+                arr += (i ? ", " : "") + value(0, values[i]);
+            op = "(" + cmp[0] + " = ANY (ARRAY[" + arr + "]))";
         }
         const std::string nulltest = "(" + cols[0] + (null ? " IS NULL)" : " IS NOT NULL)");
         if (!op)
@@ -367,7 +404,7 @@ std::vector<std::string> own_quals(const catalog_view& cat, const relation_desc&
     if (!for_default)
         out = nulltests;
     const size_t n = cols.size();
-    const auto lit = [&](size_t i, const partition_bound::value& v) { return pg_const(ts[i], *v.text); };
+    const auto lit = [&](size_t i, const partition_bound::value& v) { return value(i, *v.text); };
     const auto finite = [](const partition_bound::value& v) { return !v.inf && v.text; };
     size_t i = 0;
     for (; i < n; ++i)
@@ -376,7 +413,7 @@ std::vector<std::string> own_quals(const catalog_view& cat, const relation_desc&
             break;
         if (range_part_key(ts[i], b.from[i], nullptr) != range_part_key(ts[i], b.to[i], nullptr))
             break;
-        out.push_back("(" + cols[i] + " = " + lit(i, b.from[i]) + ")");
+        out.push_back("(" + cmp[i] + " = " + lit(i, b.from[i]) + ")");
     }
     std::vector<std::string> lower_arms, upper_arms;
     bool next_lower = true, next_upper = true;
@@ -392,12 +429,12 @@ std::vector<std::string> own_quals(const catalog_view& cat, const relation_desc&
             if (next_lower && finite(l))
             {
                 const char* op = j - i < arm ? " = " : (j == n - 1 || (ln && ln->inf < 0)) ? " >= " : " > ";
-                lo.push_back("(" + cols[j] + op + lit(j, l) + ")");
+                lo.push_back("(" + cmp[j] + op + lit(j, l) + ")");
             }
             if (next_upper && finite(u))
             {
                 const char* op = j - i < arm ? " = " : (un && un->inf > 0) ? " <= " : " < ";
-                hi.push_back("(" + cols[j] + op + lit(j, u) + ")");
+                hi.push_back("(" + cmp[j] + op + lit(j, u) + ")");
             }
             if (j + 1 - i > arm)
             {
@@ -453,16 +490,24 @@ std::optional<std::string> partition_constraint_def(const catalog_view& cat, con
     return s + ")";
 }
 
+std::string collate_clause(uint32_t coll)
+{
+    const collator* c = coll ? collator_of(coll) : nullptr;
+    return c ? " COLLATE " + quote_identifier(c->name) : std::string();
+}
+
 std::string bound_condition(const catalog_view& cat, const relation_desc& parent, const partition_bound& b, oid self)
 {
     using K = partition_bound::kind;
-    const std::vector<type_ref> ts = key_types(parent);
+    const std::vector<type_ref> ts = key_types(parent), own = own_types(parent);
     const std::vector<std::string> cols = key_sql(parent);
+    // A key in a collation of its own compares in it: the literal's explicit COLLATE wins over the column's.
     const auto lit = [&](size_t i, const std::string& v) {
         std::string q = "CAST('";
         for (const char ch : v)
             q += ch == '\'' ? std::string("''") : std::string(1, ch);
-        return q + "' AS " + format_type(ts[i].oid, ts[i].typmod) + ")";
+        return q + "' AS " + format_type(ts[i].oid, ts[i].typmod) + ")" +
+               (ts[i].coll != own[i].coll ? collate_clause(ts[i].coll) : std::string());
     };
     const auto not_null = [&] {
         std::string s;
@@ -905,6 +950,26 @@ void prune_level(const partition_router::level& lv, const partition_router::limi
 }
 
 }   // namespace
+
+bool partition_router::prunes_in(size_t column, uint32_t coll) const
+{
+    const auto same = [](uint32_t a, uint32_t b) {
+        return (a == collations::default_ ? 0u : a) == (b == collations::default_ ? 0u : b);
+    };
+    std::vector<const level*> todo{m_top.get()};
+    while (!todo.empty())
+    {
+        const level* l = todo.back();
+        todo.pop_back();
+        for (size_t i = 0; i < l->key.size(); ++i)
+            if (l->key[i] == column && collatable(l->key_types[i].oid) && !same(l->key_types[i].coll, coll))
+                return false;
+        for (const level::part& p : l->parts)
+            if (p.sub)
+                todo.push_back(p.sub.get());
+    }
+    return true;
+}
 
 std::vector<bool> partition_router::prune(const limits& l) const
 {

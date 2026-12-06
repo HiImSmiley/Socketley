@@ -968,6 +968,8 @@ public:
     bool plan_dml_as(const query& q, const relation_desc& r, int leaf_rte, node_ptr& out);
     // A routed insert's leaves, each its own insert of the leaf's columns; `q` gives RETURNING and row security.
     bool route_leaves(const relation_desc& r, modify_node& m, const query* q);
+    bool partition_bound(const relation_desc& r, program& out);
+    bool partition_check(const relation_desc& r, target_table& t, uint8_t paths = 3);
     // An INSERT's ON CONFLICT on one leaf: the table's arbiters as the leaf's attached indexes, SET over its columns.
     bool conflict_on_leaf(const relation_desc& r, const partition_router::leaf& l, const layout& row, const query& q,
                           modify_node& lm);
@@ -1158,6 +1160,13 @@ private:
     // whether its conditions pruned it.
     int m_leaf_rte{-1}, m_leaf{-1};
     bool m_leaf_pruned{false};
+    // A partition read for its table, named as EXPLAIN names it: the table's alias, numbered when several are read.
+    std::map<std::pair<const query*, uint16_t>, std::string> m_shown;
+    const std::string& shown_alias(const query& q, uint16_t rte) const
+    {
+        const auto it = m_shown.find({&q, rte});
+        return it != m_shown.end() ? it->second : q.rtable[rte].alias;
+    }
     bool plan_routed_insert(const query& q, node_ptr& out);
     bool plan_leaf_changes(const query& q, node_ptr& out);
     column_reads m_reads;
@@ -2577,7 +2586,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
             return false;
         filter = std::move(pr);
     }
-    const std::string& alias = e.through_view ? e.view_from_alias : e.alias;
+    const std::string& alias = e.through_view ? e.view_from_alias : shown_alias(q, rte);
     const std::string on = " on " + r.name + (!alias.empty() && alias != r.name ? " " + alias : "");
     if (by_gin)
     {
@@ -3356,6 +3365,12 @@ bool prunes_as(type_oid column, type_oid constant)
            ((column == types::text || column == types::varchar) && (constant == types::text || constant == types::varchar));
 }
 
+// The collation `col op k` compares in: an explicit COLLATE's, else the column's (a constant or parameter has none).
+uint32_t clause_collation(const bound::expr& col, const bound::expr& k)
+{
+    return k.explicit_coll ? k.type.coll : col.type.coll;
+}
+
 }   // namespace
 
 bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const bound::expr*>& preds,
@@ -3392,7 +3407,8 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
             const auto& cc = static_cast<const bound::column&>(*col);
             const int number = static_cast<const bound::param&>(*k).number;
             if (!cc.levels_up && cc.rte == rte && cc.attno && cc.attno <= e.types.size() && number > 0 &&
-                e.types[cc.attno - 1u].oid == k->type.oid)
+                e.types[cc.attno - 1u].oid == k->type.oid && !k->explicit_coll &&
+                e.router->prunes_in(cc.attno - 1u, clause_collation(*col, *k)))
                 by_params.push_back({static_cast<uint16_t>(cc.attno - 1u),
                                      op == "<=" ? 'l' : op == ">=" ? 'g' : op[0], static_cast<uint32_t>(number - 1)});
             continue;
@@ -3402,7 +3418,8 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
         const auto& cc = static_cast<const bound::column&>(*col);
         const auto& kc = static_cast<const bound::constant&>(*k);
         if (cc.levels_up || cc.rte != rte || cc.attno == 0 || cc.attno > e.types.size() || kc.null ||
-            !prunes_as(e.types[cc.attno - 1u].oid, kc.type.oid))
+            !prunes_as(e.types[cc.attno - 1u].oid, kc.type.oid) ||
+            (e.router && !e.router->prunes_in(cc.attno - 1u, clause_collation(*col, *k))))
             continue;
         const size_t a = cc.attno - 1u;
         datum d{};
@@ -3416,7 +3433,9 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
             continue;
         }
         std::string key;
-        row_part_key(e.types[a], d, key);
+        type_ref in = e.types[a];
+        in.coll = clause_collation(*col, *k);
+        row_part_key(in, d, key);
         if ((op == ">" || op == ">=") && (lim.lo[a].empty() || key > lim.lo[a]))
         {
             lim.lo[a] = key;
@@ -3526,11 +3545,14 @@ bool planner::partitioned(const query& q, uint16_t rte, const std::vector<const 
         return true;
     }
     bool row_id = false;
+    const size_t read = static_cast<size_t>(std::count(keep.begin(), keep.end(), true));
+    size_t nth = 0;
     for (size_t i = 0; i < e.inh_children.size(); ++i)
     {
         if ((i < keep.size() && !keep[i]) || (one_leaf && static_cast<int>(i) != m_leaf))
             continue;
         const uint16_t c = e.inh_children[i];
+        m_shown[{&q, c}] = read > 1 ? e.alias + "_" + std::to_string(++nth) : e.alias;
         const std::vector<int16_t>& map = e.inh_maps[i];
         // The parent's columns as the leaf's, NULL for one it lacks.
         std::vector<target_entry> targets(e.types.size());
@@ -6053,12 +6075,13 @@ bool planner::plan_leaf_changes(const query& q, node_ptr& out)
 {
     const range_entry& target = q.rtable[q.result_rte];
     const relation_desc& r = *target.rel;
-    // An UPDATE whose SET reaches the key may move rows: the table's routed insert takes them.
+    // An UPDATE whose SET reaches the key may move rows: the table's routed insert takes them, and refuses those that
+    // leave the bound of a table that is itself a partition.
     std::shared_ptr<modify_node> move;
     if (q.cmd == query::command::update)
     {
         auto router = partition_router::build(*m_o.bind->catalog, r, m_o.time_zone);
-        bool keyed = false;
+        bool keyed = r.partition_of != 0;
         for (const auto& [col, v] : q.set)
             keyed = keyed || keys_column(router->top(), col);
         if (keyed)
@@ -6185,6 +6208,41 @@ bool planner::plan_routed_insert(const query& q, node_ptr& out)
     return true;
 }
 
+// The rows a partition takes, ExecPartitionCheck's: its bound and those of the tables above it, over its own row.
+bool planner::partition_bound(const relation_desc& r, program& out)
+{
+    const catalog_view& cat = *m_o.bind->catalog;
+    std::string cond;
+    for (const relation_desc* at = &r; at->partition_of;)
+    {
+        const relation_desc* up = cat.relation(at->partition_of);
+        if (!up)
+            return fail("XX000", "the table relation \"" + at->name + "\" is a partition of is gone");
+        cond += (cond.empty() ? "" : " AND ") + ("(" + bound_condition(cat, *up, at->bound, at->id) + ")");
+        at = up;
+    }
+    layout own;
+    for (size_t i = 0; i < r.columns.size(); ++i)
+        own.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
+    bound::expr_ptr e;
+    return bind_text(cond, r, type_ref{types::bool_, -1}, e) && compile(*e, own, out);
+}
+
+// A row written into a partition by name, or changed there by a BEFORE trigger after routing, must still be one of it.
+bool planner::partition_check(const relation_desc& r, target_table& t, uint8_t paths)
+{
+    if (!r.partition_of)
+        return true;
+    target_table::check ck;
+    if (!partition_bound(r, ck.expr))
+        return false;
+    ck.name = r.name;
+    ck.partition = true;
+    ck.paths = paths;
+    t.checks.push_back(std::move(ck));
+    return true;
+}
+
 bool planner::route_leaves(const relation_desc& r, modify_node& m, const query* qp)
 {
     m.router = partition_router::build(*m_o.bind->catalog, r, m_o.time_zone);
@@ -6202,12 +6260,22 @@ bool planner::route_leaves(const relation_desc& r, modify_node& m, const query* 
             m.key_exprs.push_back(std::move(p));
         }
     }
+    // A routed table that is itself a partition takes only the rows of its own bound.
+    if (r.partition_of)
+    {
+        m.bound.emplace();
+        if (!partition_bound(r, *m.bound))
+            return false;
+        m.table.dropped.clear();
+        for (const column_desc& c : r.columns)
+            m.table.dropped.push_back(c.dropped);
+    }
     for (const partition_router::leaf& l : m.router->leaves())
     {
         const relation_desc& lr = *l.rel;
         auto lm = make<modify_node>(node_kind::insert);
         if (!make_target(lr, lm->table) || !row_triggers(lr, nullptr, node_kind::insert, *lm) ||
-            !published_identity(lr, node_kind::insert))
+            !published_identity(lr, node_kind::insert) || (!lm->before_row.empty() && !partition_check(lr, lm->table, 1)))
             return false;
         lm->label = " on " + lr.name;
         for (size_t c = 0; c < lr.columns.size(); ++c)
@@ -6262,7 +6330,6 @@ bool planner::conflict_on_leaf(const relation_desc& r, const partition_router::l
 {
     const relation_desc& lr = *l.rel;
     const conflict_clause& cc = *q.on_conflict;
-    const catalog_view& cat = *m_o.bind->catalog;
     const layout none;
     modify_node::conflict c;
     oid primary = 0;
@@ -6342,23 +6409,8 @@ bool planner::conflict_on_leaf(const relation_desc& r, const partition_router::l
     if (!cc.do_update)
         return true;
     // The row DO UPDATE makes stays in the leaf: its bound and its tables' above it, over the leaf's columns.
-    std::string cond;
-    for (const relation_desc* at = &lr; at->partition_of;)
-    {
-        const relation_desc* up = cat.relation(at->partition_of);
-        if (!up)
-            break;
-        cond += (cond.empty() ? "" : " AND ") + ("(" + bound_condition(cat, *up, at->bound, at->id) + ")");
-        at = up;
-    }
-    if (cond.empty())
-        return true;
-    layout own;
-    for (size_t i = 0; i < lr.columns.size(); ++i)
-        own.cols[{0, static_cast<uint16_t>(i + 1)}] = static_cast<uint16_t>(i);
-    bound::expr_ptr e;
     target_table::check ck;
-    if (!bind_text(cond, lr, type_ref{types::bool_, -1}, e) || !compile(*e, own, ck.expr))
+    if (!partition_bound(lr, ck.expr))
         return false;
     ck.name = lr.name;
     ck.stays = true;
@@ -6382,7 +6434,8 @@ bool planner::plan_dml_as(const query& q, const relation_desc& r, int leaf_rte, 
                         : q.cmd == query::command::update ? node_kind::update
                                                           : node_kind::delete_;
     auto m = make<modify_node>(k);
-    if (!make_target(r, m->table) || !row_triggers(r, &q, k, *m) || !published_identity(r, k))
+    if (!make_target(r, m->table) || !row_triggers(r, &q, k, *m) || !published_identity(r, k) ||
+        (leaf_rte < 0 && k != node_kind::delete_ && !partition_check(r, m->table)))
         return false;
     m->label = " on " + r.name + (target.alias != r.name && !target.through_view ? " " + target.alias : "");
     // Row security's checks of the new row, before the table's own: the row inserted or updated, and the one an ON
@@ -6663,7 +6716,8 @@ bool planner::copy_from(const relation_desc& r, const std::vector<uint16_t>& col
             return false;
         }
     auto m = make<modify_node>(node_kind::insert);
-    if (!routed && (!make_target(r, m->table) || !row_triggers(r, nullptr, node_kind::insert, *m)))
+    if (!routed && (!make_target(r, m->table) || !row_triggers(r, nullptr, node_kind::insert, *m) ||
+                    !partition_check(r, m->table)))
         return false;
     m->label = " on " + r.name;
     m->copy = true;
@@ -6837,7 +6891,9 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
             name = "tableoid";
         else if (c.attno <= r.names.size())
             name = r.names[c.attno - 1];
-        return q.rtable.size() > 1 || m_qualify ? r.alias + "." + name : name;
+        // A table's partitions read for it count as the table, so a query of one table names its columns bare.
+        const bool several = std::count_if(q.rtable.begin(), q.rtable.end(), [](const range_entry& x) { return x.inh_parent < 0; }) > 1;
+        return several || m_qualify ? shown_alias(q, c.rte) + "." + name : name;
     }
     case bound::kind::constant:
     {
@@ -6863,7 +6919,7 @@ std::string planner::deparse(const bound::expr& e, const query& q) const
         std::string s = "'";
         for (const char ch : shown)
             s += ch == '\'' ? std::string("''") : std::string(1, ch);
-        return s + "'::" + type_name(c.type);
+        return s + "'::" + type_name(c.type) + (c.explicit_coll ? collate_clause(c.type.coll) : std::string());
     }
     case bound::kind::param: return "$" + std::to_string(static_cast<const bound::param&>(e).number);
     case bound::kind::call:

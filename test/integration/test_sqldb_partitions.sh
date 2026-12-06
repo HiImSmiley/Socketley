@@ -19,6 +19,11 @@
 #   * a key over expressions: a row routed or moved by its columns instead of the expression's value, an expression
 #     Postgres refuses (constant, volatile, system column, aggregate, subquery, generated column), a unique key, a key
 #     column dropped or retyped, a renamed column left in the key's text
+#   * a key in a collation: rows routed, bounds overlapping and hashed by the bytes instead of the collation (ICU, and
+#     a nondeterministic one whose equal strings must land together), pruning by a condition in another collation, a
+#     unique key or an attached table in another one, a key's collation dropped under it
+#   * a row written into a partition by name (INSERT, UPDATE, COPY), moved inside a partitioned partition or changed
+#     by a BEFORE trigger after routing that leaves the partition's bound or one above it, taken instead of refused
 #   * psql's \d+ of them, a pg_dump that differs from Postgres' or does not restore with the rows where they were
 
 set -uo pipefail
@@ -352,6 +357,96 @@ SELECT tableoid::regclass, a, bb FROM ex1 ORDER BY a;
 \d pk3
 \d+ ex1
 \d+ ex1_1
+-- a row written into a partition by name, or changed there after routing, stays inside its bound and those above it
+CREATE TABLE pt (a int, b text) PARTITION BY RANGE (a);
+CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (10) PARTITION BY LIST (b);
+CREATE TABLE pt1x PARTITION OF pt1 FOR VALUES IN ('x');
+CREATE TABLE pt1y PARTITION OF pt1 FOR VALUES IN ('y');
+INSERT INTO pt1 VALUES (50, 'x');
+INSERT INTO pt1x VALUES (5, 'y');
+INSERT INTO pt1x VALUES (50, 'x');
+INSERT INTO pt1x VALUES (NULL, 'x');
+INSERT INTO pt1x VALUES (5, 'x');
+UPDATE pt1x SET b = 'y';
+UPDATE pt1 SET a = 50;
+UPDATE pt1 SET b = 'y';
+SELECT tableoid::regclass, * FROM pt;
+INSERT INTO pt1y VALUES (6, 'y') ON CONFLICT DO NOTHING;
+CREATE FUNCTION ptb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := 'x'; RETURN NEW; END $$;
+CREATE TRIGGER ptb BEFORE INSERT ON pt1y FOR EACH ROW EXECUTE FUNCTION ptb();
+INSERT INTO pt VALUES (3, 'y');
+SELECT tableoid::regclass, * FROM pt ORDER BY a;
+-- keys in a collation: the column's, one of the key's own, a nondeterministic one for list and hash
+CREATE TABLE cr (a text COLLATE "en-x-icu", b int) PARTITION BY RANGE (a);
+CREATE TABLE cr1 PARTITION OF cr FOR VALUES FROM ('a') TO ('m');
+CREATE TABLE cr2 PARTITION OF cr FOR VALUES FROM ('m') TO ('zzz');
+INSERT INTO cr VALUES ('B', 1), ('b', 2), ('N', 3), ('n', 4), ('ä', 5), ('Z', 6);
+INSERT INTO cr VALUES ('ZZZZ', 7);
+INSERT INTO cr1 VALUES ('Z', 8);
+SELECT tableoid::regclass, a, b FROM cr ORDER BY b;
+UPDATE cr SET a = 'M' WHERE b = 1;
+SELECT tableoid::regclass, a, b FROM cr WHERE b = 1;
+CREATE TABLE cr3 (a text COLLATE "C", b int);
+ALTER TABLE cr ATTACH PARTITION cr3 FOR VALUES FROM ('zzz') TO ('zzzz');
+EXPLAIN (COSTS OFF) SELECT * FROM cr WHERE a = 'n';
+EXPLAIN (COSTS OFF) SELECT * FROM cr WHERE a = 'n' COLLATE "C";
+EXPLAIN (COSTS OFF) SELECT * FROM cr WHERE a < 'c';
+CREATE TABLE ck (a text, b int) PARTITION BY RANGE (a COLLATE "en-x-icu");
+CREATE TABLE ck1 PARTITION OF ck FOR VALUES FROM ('a') TO ('m');
+CREATE TABLE ck2 PARTITION OF ck FOR VALUES FROM ('m') TO ('zzz');
+INSERT INTO ck VALUES ('B', 1), ('N', 2);
+SELECT tableoid::regclass, a FROM ck ORDER BY b;
+EXPLAIN (COSTS OFF) SELECT * FROM ck WHERE a = 'N';
+EXPLAIN (COSTS OFF) SELECT * FROM ck WHERE a = 'N' COLLATE "en-x-icu";
+ALTER TABLE ck ADD PRIMARY KEY (a);
+CREATE TABLE cm (a text COLLATE "en-x-icu", b text) PARTITION BY RANGE (a, b COLLATE "C");
+CREATE TABLE cm1 PARTITION OF cm FOR VALUES FROM ('a', 'a') TO ('m', 'm');
+SELECT pg_get_partkeydef('ck'::regclass), pg_get_partkeydef('cr'::regclass), pg_get_partkeydef('cm'::regclass);
+SELECT c.relname, k0.collname, k1.collname FROM pg_partitioned_table p JOIN pg_class c ON c.oid = p.partrelid LEFT JOIN pg_collation k0 ON k0.oid = p.partcollation[0] LEFT JOIN pg_collation k1 ON k1.oid = p.partcollation[1] WHERE c.relname IN ('cr', 'cm') ORDER BY 1;
+CREATE TABLE cv (a varchar(10)) PARTITION BY LIST (a COLLATE "en-x-icu");
+CREATE TABLE cv1 PARTITION OF cv FOR VALUES IN ('a', 'b');
+CREATE TABLE ce (a text, b int) PARTITION BY RANGE (lower(a) COLLATE "en-x-icu");
+CREATE TABLE ce1 PARTITION OF ce FOR VALUES FROM ('a') TO ('m');
+INSERT INTO ce VALUES ('Bee', 1);
+CREATE TABLE cn (a int) PARTITION BY RANGE (a COLLATE "C");
+CREATE COLLATION ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
+CREATE TABLE cl (a text COLLATE ci) PARTITION BY LIST (a);
+CREATE TABLE cl1 PARTITION OF cl FOR VALUES IN ('abc');
+CREATE TABLE cl2 PARTITION OF cl FOR VALUES IN ('ABC');
+CREATE TABLE cl2 PARTITION OF cl FOR VALUES IN ('xyz', 'XYZ');
+CREATE TABLE cld PARTITION OF cl DEFAULT;
+INSERT INTO cl VALUES ('ABC'), ('aBc'), ('xyz'), ('q');
+SELECT tableoid::regclass, a FROM cl ORDER BY a COLLATE "C";
+EXPLAIN (COSTS OFF) SELECT * FROM cl WHERE a = 'Abc';
+CREATE TABLE ch (a text COLLATE ci) PARTITION BY HASH (a);
+CREATE TABLE ch0 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 0);
+CREATE TABLE ch1 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 1);
+CREATE TABLE ch2 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 2);
+CREATE TABLE ch3 PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER 3);
+INSERT INTO ch VALUES ('abc'), ('ABC'), ('hello'), ('HELLO'), ('Straße'), ('STRASSE'), ('x'), ('y'), ('z'), ('Q');
+SELECT tableoid::regclass, a FROM ch ORDER BY a COLLATE "C";
+CREATE TABLE cd (a text COLLATE "de-x-icu") PARTITION BY HASH (a);
+CREATE TABLE cd0 PARTITION OF cd FOR VALUES WITH (MODULUS 3, REMAINDER 0);
+CREATE TABLE cd1 PARTITION OF cd FOR VALUES WITH (MODULUS 3, REMAINDER 1);
+CREATE TABLE cd2 PARTITION OF cd FOR VALUES WITH (MODULUS 3, REMAINDER 2);
+INSERT INTO cd VALUES ('abc'), ('ABC'), ('hello'), ('x');
+SELECT tableoid::regclass, a FROM cd ORDER BY a COLLATE "C";
+DROP COLLATION ci;
+CREATE COLLATION sv (provider = icu, locale = 'sv');
+CREATE TABLE cz (a text) PARTITION BY RANGE (a COLLATE sv);
+CREATE TABLE cz1 PARTITION OF cz FOR VALUES FROM ('a') TO ('z');
+INSERT INTO cz VALUES ('ö');
+DROP COLLATION sv;
+DROP COLLATION sv CASCADE;
+\d+ cr
+\d+ cr1
+\d+ ck
+\d+ ck1
+\d+ cm1
+\d+ cv1
+\d+ ce1
+\d+ cl2
+\d+ cld
 SQL
 
 run() { PGPASSWORD=postgres timeout 120 "$(psql_bin)" -X -e -v ON_ERROR_STOP=0 -v VERBOSITY=default \
@@ -381,6 +476,14 @@ for q in "SELECT * FROM pk WHERE a = \$1|11|3" "SELECT * FROM pk WHERE a < \$1|5
     else echo "$out" | sed 's/^/    /'; echo "  FAIL: $sql with $arg: $got leaves never run, want $want"; red=1; fi
 done
 
+# COPY into a partition refuses a row outside its bound; socketley names no line in a constraint's CONTEXT yet, so
+# this one is read for its message alone.
+got=$(printf '7\tz\n' | PGPASSWORD=postgres timeout 30 "$(psql_bin)" -X "host=127.0.0.1 port=$P user=postgres dbname=postgres" \
+          -c 'COPY pt1x FROM STDIN' 2>&1 | grep '^ERROR')
+if [ "$got" = 'ERROR:  new row for relation "pt1x" violates partition constraint' ]; then
+    echo "  PASS: COPY into a partition refuses a row outside its bound"
+else echo "  FAIL: COPY into a partition took a row outside its bound: $got"; red=1; fi
+
 # pg_dump writes what Postgres' pg_dump writes of the same tables (its version lines and \restrict key aside), and
 # what it writes restores into a new database with every row in the partition Postgres has it in.
 dump() { PGPASSWORD=postgres timeout 60 "$(pg_tool pg_dump)" --no-owner "host=127.0.0.1 port=$1 user=postgres dbname=$2" 2>&1 |
@@ -396,7 +499,10 @@ fi
 rows() { PGPASSWORD=postgres timeout 60 "$(psql_bin)" -X -At "host=127.0.0.1 port=$1 user=postgres dbname=$2" -c \
              "SELECT tableoid::regclass::text, id, s FROM h UNION ALL SELECT tableoid::regclass::text, n, k FROM l
               UNION ALL SELECT tableoid::regclass::text, a, b::text FROM u UNION ALL SELECT tableoid::regclass::text, a, bb FROM ex1
-              UNION ALL SELECT tableoid::regclass::text, a, NULL FROM ex3 ORDER BY 1, 2, 3" 2>&1; }
+              UNION ALL SELECT tableoid::regclass::text, a, NULL FROM ex3 UNION ALL SELECT tableoid::regclass::text, b, a COLLATE \"C\" FROM cr
+              UNION ALL SELECT tableoid::regclass::text, NULL, a COLLATE \"C\" FROM ch
+              UNION ALL SELECT tableoid::regclass::text, NULL, a COLLATE \"C\" FROM cl
+              ORDER BY 1, 2, 3" 2>&1; }
 PGPASSWORD=postgres "$(psql_bin)" -X -q "host=127.0.0.1 port=$P user=postgres dbname=postgres" -c "CREATE DATABASE restored" >/dev/null 2>&1
 PGPASSWORD=postgres timeout 60 "$(psql_bin)" -X -q -v ON_ERROR_STOP=1 "host=127.0.0.1 port=$P user=postgres dbname=restored" \
     -f "$T/skl.dump" > "$T/restore.out" 2>&1

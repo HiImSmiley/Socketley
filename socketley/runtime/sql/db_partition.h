@@ -32,6 +32,9 @@ std::string bound_text(const relation_desc& parent, const partition_bound& b);
 // pg_get_partkeydef's: RANGE (a, b).
 std::string partition_key_text(const relation_desc& parent);
 
+// " COLLATE <name>" as ruleutils writes it, empty for no collation or one not known.
+std::string collate_clause(uint32_t coll);
+
 // A partition's constraint as SQL over the key's columns (get_qual_from_partbound): the rows bound `b` takes, never
 // NULL; a DEFAULT bound's is what none of the other partitions (all but `self`) take.
 std::string bound_condition(const catalog_view& cat, const relation_desc& parent, const partition_bound& b, oid self);
@@ -89,6 +92,9 @@ public:
     };
     // Which leaves rows meeting `l` can be in (Postgres' partition pruning at plan time).
     std::vector<bool> prune(const limits& l) const;
+    // Whether a condition on parent column `column` compared in collation `coll` may prune: every key part over the
+    // column compares in that collation (Postgres' PartCollMatchesExprColl).
+    bool prunes_in(size_t column, uint32_t coll) const;
 
     const level& top() const { return *m_top; }
 

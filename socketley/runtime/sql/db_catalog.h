@@ -191,7 +191,8 @@ inline constexpr uint16_t trigger_row = 1, trigger_before = 2, trigger_insert = 
                           trigger_update = 16, trigger_truncate = 32, trigger_instead = 64;
 
 // PARTITION BY (pg_partitioned_table): r range, l list or h hash, over a key whose parts are columns by attnum, or 0
-// for the next of `exprs` (an expression over the table's columns as written, its type, and the columns it reads).
+// for the next of `exprs` (an expression over the table's columns as written, its type, and the columns it reads),
+// each part compared in its collation (partcollation, 0 for the default or a type that has none).
 struct partition_key
 {
     char strategy{'r'};
@@ -199,6 +200,7 @@ struct partition_key
     std::vector<std::string> exprs;
     std::vector<type_ref> expr_types;
     std::vector<int16_t> expr_columns;
+    std::vector<uint32_t> collations;
 };
 // A partition's bound (relpartbound): per key part a value in its type's text form, NULL as none; a range's sides
 // take MINVALUE (inf -1) and MAXVALUE (inf 1).

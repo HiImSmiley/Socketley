@@ -492,6 +492,17 @@ std::string failing_row(const target_table& t, const table_row& r, const zone* t
     return out + ").";
 }
 
+// A routed table's row outside the bound of the partition the table itself is.
+eval_status partition_violation(const modify_node& n, const datum* v, const bool* null, env& e)
+{
+    table_row r;
+    r.v.assign(v, v + n.table.columns.size());
+    r.null.assign(null, null + n.table.columns.size());
+    e.fail(db_error{"23514", "new row for relation \"" + n.router->parent().name + "\" violates partition constraint",
+                    failing_row(n.table, r, e.cx.tz)});
+    return eval_status::error;
+}
+
 eval_status not_null_violation(const target_table& t, const table_row& r, size_t c, env& e)
 {
     e.fail(db_error{"23502", "null value in column \"" + (c < t.names.size() ? t.names[c] : std::string("?")) +
@@ -598,6 +609,12 @@ eval_status check_row(const target_table& t, table_row& r, env& e, std::vector<e
         {
             e.fail(db_error{"0A000", "invalid ON UPDATE specification",
                             "The result tuple would appear in a different partition than the original tuple."});
+            return eval_status::error;
+        }
+        if (t.checks[k].partition && (c.null(0) || !c.values[0].b))
+        {
+            e.fail(db_error{"23514", "new row for relation \"" + t.checks[k].name + "\" violates partition constraint",
+                            failing_row(t, r, e.cx.tz)});
             return eval_status::error;
         }
         if (!c.null(0) && !c.values[0].b)
@@ -2138,6 +2155,7 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
     std::vector<datum> row(keyed);
     std::unique_ptr<bool[]> nulls(new bool[keyed]);
     std::vector<evaluator> kev(n.key_exprs.size());
+    evaluator bev;
     for (;;)
     {
         const batch* in = co_await child.next();
@@ -2154,6 +2172,8 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
         // The key's expressions over the whole batch, once.
         for (size_t k = 0; k < n.key_exprs.size(); ++k)
             SQL_TRY_EVAL(run_program(n.key_exprs[k], in, in->rows, outer, e, kev[k]));
+        if (n.bound)
+            SQL_TRY_EVAL(run_program(*n.bound, in, in->rows, outer, e, bev));
         for (uint16_t r = 0; r < in->rows; ++r)
         {
             for (size_t c = 0; c < width; ++c)
@@ -2167,6 +2187,9 @@ stream route_over(const modify_node& n, env& e, const row_ref* outer, stream chi
                 nulls[width + k] = v.null(r);
                 row[width + k] = v.values[r];
             }
+            if (n.bound)
+                if (const column& b = bev.regs[n.bound->result]; b.null(r) || !b.values[r].b)
+                    SQL_TRY_EVAL(partition_violation(n, row.data(), nulls.get(), e));
             const partition_router::level* failed = nullptr;
             const int leaf = n.router->route(std::span<const datum>(row.data(), keyed),
                                              std::span<const bool>(nulls.get(), keyed), &failed);
@@ -2253,6 +2276,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
     std::unique_ptr<bool[]> pn(new bool[move_width + move_keys + 1]);
     batch kb;
     std::vector<evaluator> kev(move_keys);
+    evaluator bev;
     const auto fresh_moved = [&] {
         moved.reset(n.move_map.size());
         for (size_t k = 0; k < n.move_map.size(); ++k)
@@ -2876,7 +2900,7 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                             pn[k] = m < 0 || nw.null[static_cast<size_t>(m)];
                             pv[k] = m < 0 ? datum{} : nw.v[static_cast<size_t>(m)];
                         }
-                        if (move_keys)
+                        if (move_keys || n.move->bound)
                         {
                             kb.reset(move_width);
                             kb.rows = 1;
@@ -2893,6 +2917,13 @@ stream modify_over(const modify_node& n, env& e, const row_ref* outer, stream ch
                                 pn[move_width + k] = v.null(0);
                                 pv[move_width + k] = v.values[0];
                             }
+                        }
+                        // A row the table's own partition no longer takes is refused, even where its leaf stays the same.
+                        if (n.move->bound)
+                        {
+                            SQL_TRY_EVAL(run_program(*n.move->bound, &kb, 1, outer, e, bev));
+                            if (const column& b = bev.regs[n.move->bound->result]; b.null(0) || !b.values[0].b)
+                                SQL_TRY_EVAL(partition_violation(*n.move, pv.data(), pn.get(), e));
                         }
                         to = n.move->router->route(std::span<const datum>(pv.data(), pv.size()),
                                                    std::span<const bool>(pn.get(), pv.size()));

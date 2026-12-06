@@ -1953,9 +1953,18 @@ bool ddl::partition_key_of(relation_desc& r, const ast::create_table_statement& 
         }
         if (!e.opclass.parts.empty())
             return fail("0A000", "operator classes in a partition key are not supported", s.partition_loc);
-        if ((!e.collation.parts.empty() && e.collation.parts.back() != "C" && e.collation.parts.back() != "default") ||
-            (c && c->collation))
-            return fail("0A000", "a partition key compares in the C collation only", s.partition_loc);
+        // The part compares in its COLLATE's collation, else in its column's or expression's.
+        uint32_t coll = collatable(type.oid) ? type.coll : 0;
+        if (!e.collation.parts.empty())
+        {
+            oid named = 0;
+            if (!column_collation(e.collation, type, named))
+                return false;
+            coll = named;
+        }
+        if (coll == collations::conflict)
+            return fail("42P22", "could not determine which collation to use for partition expression",
+                        s.partition_loc);
         if (k.strategy == 'h' && !hashable_for_partitions(type))
             return fail("42704", "data type " + format_type(type.oid, type.typmod) +
                                      " has no default operator class for access method \"hash\"" +
@@ -1970,6 +1979,7 @@ bool ddl::partition_key_of(relation_desc& r, const ast::create_table_statement& 
                         s.partition_loc);
         // Postgres takes a column twice in a key (RANGE (a, a)), as a key of two parts.
         k.columns.push_back(c ? c->attnum : int16_t{0});
+        k.collations.push_back(coll);
     }
     r.partitioning = std::move(k);
     return true;
@@ -2023,8 +2033,36 @@ bool ddl::unique_covers_key(const relation_desc& r)
             m_err.detail = std::string(what) + " constraints cannot be used when partition keys include expressions.";
             return false;
         }
-        for (const int16_t a : r.partitioning->columns)
-            if (std::find(x.columns.begin(), x.columns.end(), a) == x.columns.end())
+        // A key part is covered by an index part on its column in its collation.
+        const auto part_collation = [&](size_t j) -> uint32_t {
+            const std::string name = j < x.collation.size() ? x.collation[j] : std::string();
+            if (name.empty())
+            {
+                for (const column_desc& c : r.columns)
+                    if (c.attnum == x.columns[j])
+                        return c.collation;
+                return 0;
+            }
+            if (name == "default")
+                return 0;
+            if (const predefined_collation* p = predefined_collation_named(name))
+                return p->id;
+            for (const collation_desc& d : m_cur->collations())
+                if (d.name == name)
+                    return d.id;
+            return collations::conflict;
+        };
+        const auto same = [](uint32_t a, uint32_t b) {
+            return (a == collations::default_ ? 0u : a) == (b == collations::default_ ? 0u : b);
+        };
+        for (size_t i = 0; i < r.partitioning->columns.size(); ++i)
+        {
+            const int16_t a = r.partitioning->columns[i];
+            const uint32_t want = i < r.partitioning->collations.size() ? r.partitioning->collations[i] : 0;
+            bool covered = false;
+            for (size_t j = 0; j < x.columns.size() && !covered; ++j)
+                covered = x.columns[j] == a && same(part_collation(j), want);
+            if (!covered)
             {
                 const column_desc* c = nullptr;
                 for (const column_desc& y : r.columns)
@@ -2037,6 +2075,7 @@ bool ddl::unique_covers_key(const relation_desc& r)
                                "\" which is part of the partition key.";
                 return false;
             }
+        }
     }
     return true;
 }
@@ -5545,11 +5584,30 @@ bool ddl::drop_collation(const ast::qname& n, bool if_exists, bool cascade)
     if (!must_own(found->owner, "collation", found->name))
         return false;
     const collation_desc d = *found;
-    // The columns of tables, the domains and the indexes that order by it, as pg_depend lists them.
+    // The columns of tables, the domains and the indexes that order by it, as pg_depend lists them; a table whose
+    // partition key compares in it goes whole, its columns and partitions with it.
     std::vector<std::string> users;
     std::vector<std::pair<oid, std::string>> columns;
+    std::vector<oid> keyed;
+    const auto keyed_by = [&](const relation_desc& r) {
+        return r.partitioning && std::find(r.partitioning->collations.begin(), r.partitioning->collations.end(),
+                                           d.id) != r.partitioning->collations.end();
+    };
+    const auto goes_whole = [&](const relation_desc& r) {
+        for (const relation_desc* x = &r; x; x = x->partition_of ? m_cur->relation(x->partition_of) : nullptr)
+            if (keyed_by(*x))
+                return true;
+        return false;
+    };
     for (const auto& r : m_cur->relations())
     {
+        if (keyed_by(*r))
+        {
+            users.push_back("table " + r->name);
+            keyed.push_back(r->id);
+        }
+        if (goes_whole(*r))
+            continue;
         for (const column_desc& c : r->columns)
             if (!c.dropped && c.collation == d.id)
             {
@@ -5580,6 +5638,10 @@ bool ddl::drop_collation(const ast::qname& n, bool if_exists, bool cascade)
             all += (all.empty() ? "" : "\n") + ("drop cascades to " + u);
         notice("drop cascades to " + std::to_string(users.size()) + " other objects\nDETAIL:  " + all);
     }
+    std::set<oid> gone;
+    for (const oid t : keyed)
+        if (const relation_desc* now = m_cur->relation(t); now && !gone.count(t) && !drop_relation(*now, true, gone))
+            return false;
     // A column goes as ALTER TABLE ... DROP COLUMN ... CASCADE takes it; a domain or an index ordered by it too.
     for (const auto& [rid, col] : columns)
     {
@@ -6536,6 +6598,8 @@ bool ddl::attach_partition(relation_desc& parent, const ast::alter_table_cmd& c)
             return fail("42804", "child table is missing column \"" + pc.name + "\"");
         if (tc->type.oid != pc.type.oid || tc->type.typmod != pc.type.typmod)
             return fail("42804", "child table \"" + t->name + "\" has different type for column \"" + pc.name + "\"");
+        if (tc->collation != pc.collation)
+            return fail("42804", "child table \"" + t->name + "\" has different collation for column \"" + pc.name + "\"");
         if (pc.not_null && !tc->not_null)
             return fail("42804", "column \"" + pc.name + "\" in child table \"" + t->name + "\" must be marked NOT NULL");
     }

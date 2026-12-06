@@ -369,8 +369,10 @@ std::string encode(const relation_desc& d)
         w.list(d.partitioning->expr_types, [&](const type_ref& t) {
             w.u(t.oid);
             w.i(t.typmod);
+            w.u(t.coll);
         });
         w.list(d.partitioning->expr_columns, [&](int16_t c) { w.i(c); });
+        w.list(d.partitioning->collations, [&](uint32_t c) { w.u(c); });
     }
     w.u(d.partition_of);
     const auto values = [&](const std::vector<partition_bound::value>& v) {
@@ -630,11 +632,15 @@ bool decode(std::string_view row, relation_desc& d)
             {
                 t.oid = static_cast<type_oid>(r.u());
                 t.typmod = static_cast<int32_t>(r.i());
+                t.coll = static_cast<uint32_t>(r.u());
             }
             k.expr_columns.resize(r.count());
             for (int16_t& c : k.expr_columns)
                 c = static_cast<int16_t>(r.i());
-            if (k.exprs.size() != k.expr_types.size() ||
+            k.collations.resize(r.count());
+            for (uint32_t& c : k.collations)
+                c = static_cast<uint32_t>(r.u());
+            if (k.exprs.size() != k.expr_types.size() || k.collations.size() != k.columns.size() ||
                 static_cast<size_t>(std::count(k.columns.begin(), k.columns.end(), 0)) != k.exprs.size())
                 return false;
             d.partitioning = std::move(k);

@@ -643,6 +643,8 @@ struct target_table
         uint8_t paths{3};
         // A partition's bound over the row ON CONFLICT DO UPDATE makes: a row that would leave it is refused.
         bool stays{false};
+        // A partition's bound over a row written into it by name, refused as Postgres' ExecPartitionCheck does.
+        bool partition{false};
     };
     std::vector<check> checks;
     std::vector<std::string> domain_not_null;         // per column, its domain's name when the domain is NOT NULL
@@ -819,6 +821,7 @@ struct modify_node final : node
     std::vector<std::unique_ptr<modify_node>> leaves;
     std::shared_ptr<const partition_router> router;
     std::vector<program> key_exprs;   // the router's expressions over the table's row, their values after its columns
+    std::optional<program> bound;     // a routed table that is itself a partition: the rows its bound takes
     std::vector<std::vector<int16_t>> leaf_maps;
     // UPDATE of a leaf whose SET reaches the partition key: a row the router sends to another leaf leaves this one and
     // is inserted by `move`, the table's routed insert; `move_map` is this leaf's column per table column.
