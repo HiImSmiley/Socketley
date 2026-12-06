@@ -115,12 +115,10 @@ char* buffer_pool::take(page_no& p)
             p = m_file_pages++;
     } while (p == 0);
     slot& s = m_map[p];
+    // No published root reaches a fresh page, so it is shown at once; a page number used again was a disk page's.
     if (!s.bytes)
-    {
-        // No published root reaches a fresh page, so it is shown at once.
         give_frame(s);
-        shown(p, s);
-    }
+    shown(p, s, false);
     if (!s.dirty)
         ++m_dirty;
     s.dirty = true;
@@ -177,10 +175,16 @@ void buffer_pool::give_frame(slot& s)
     s.bytes = s.f->bytes;
 }
 
-void buffer_pool::shown(page_no p, const slot& s)
+void buffer_pool::shown(page_no p, const slot& s, bool on_disk)
 {
-    if (m_shared)
-        m_shared->map_page(p, s.shared == no_frame ? shared_pages::owner_only : s.shared);
+    if (!m_shared)
+        return;
+    if (s.shared != no_frame)
+        m_shared->map_page(p, s.shared);
+    else if (on_disk)
+        m_shared->unmap_page(p);
+    else
+        m_shared->map_page(p, shared_pages::owner_only);
 }
 
 void buffer_pool::drop_frame(page_no p, const slot& s)
@@ -278,7 +282,7 @@ bool buffer_pool::read_now(page_no p, std::string& why)
     slot& s = m_map[p];
     give_frame(s);
     std::memcpy(s.bytes, f->bytes, page_size);
-    shown(p, s);
+    shown(p, s, true);
     s.referenced = true;
     m_clock.push_back(p);
     ++m_reads;
@@ -325,7 +329,7 @@ void buffer_pool::fetch(page_no p, std::function<void(bool, const std::string&)>
             slot& s = m_map[p];
             give_frame(s);
             std::memcpy(s.bytes, f->bytes, page_size);
-            shown(p, s);
+            shown(p, s, true);
             s.referenced = true;
             m_clock.push_back(p);
             ++m_reads;

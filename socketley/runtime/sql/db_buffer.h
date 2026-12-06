@@ -137,7 +137,8 @@ private:
     char* take(page_no& p);
     // A frame for a page, the shared region's while it has one; shown() maps it there once its bytes are in.
     void give_frame(slot& s);
-    void shown(page_no p, const slot& s);
+    // `on_disk`: its bytes are the page file's, which a shard without a frame of it reads there itself.
+    void shown(page_no p, const slot& s, bool on_disk);
     // A page's frame given back: unmapped, and a shared one reused once no other shard can still be reading it.
     void drop_frame(page_no p, const slot& s);
     bool read_now(page_no p, std::string& why);
