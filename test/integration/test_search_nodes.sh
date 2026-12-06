@@ -111,14 +111,19 @@ L=none; for _ in $(seq 1 300); do L=$(leader); [ "$L" != none ] && break; sleep 
 O=$(for n in a b c; do [ $n != "$L" ] && echo $n; done | tr '\n' ' ')
 pid_of() { ss -ltnpH "sport = :${PORT[$1]}" | grep -o 'pid=[0-9]*' | cut -d= -f2 | grep -vx "$SOCKETLEY_DPID" | head -1; }
 declare -A OP; for n in $O; do OP[$n]=$(pid_of $n); kill -STOP "${OP[$n]}"; done
-t1=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":901,"title":"cut off"}]' | task_of)
-t2=$(api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":902,"title":"cut off too"}]' | task_of)
+# Both sent at once: under load the leader can step down, having heard no majority for an election timeout, before a
+# second request reaches it -- and a write it refuses outright is no write left waiting either.
+api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":901,"title":"cut off"}]' > "$T/w1" & w1=$!
+api "${PORT[$L]}" POST /indexes/books/documents --data '[{"id":902,"title":"cut off too"}]' > "$T/w2" & w2=$!
+wait "$w1" "$w2"
+t1=$(task_of < "$T/w1"); t2=$(task_of < "$T/w2")
 lp=$(pid_of "$L"); kill -STOP "$lp"
 for n in $O; do kill -9 "${OP[$n]}"; done
 for n in $O; do for _ in $(seq 1 50); do [ -z "$(pid_of $n)" ] && break; sleep 0.1; done; "$BIN" start s$n >/dev/null 2>&1; done
 NL=none; for _ in $(seq 1 300); do for n in $O; do [ "$(stat_of s$n cluster_role)" = leader ] && NL=$n; done; [ "$NL" != none ] && break; sleep 0.1; done
 kill -CONT "$lp"
-same "a cut-off leader's two writes both end failed once another leads" "$([ "$NL" != none ] && echo led) $(wait_task "${PORT[$L]}" "$t1") $(wait_task "${PORT[$L]}" "$t2")" "led failed failed"
+ended=$(for t in $t1 $t2; do wait_task "${PORT[$L]}" "$t"; done | sort -u | tr '\n' ' ')
+same "a cut-off leader's writes all end failed once another leads" "$([ "$NL" != none ] && echo led) $([ -n "$t1$t2" ] && echo took) $ended" "led took failed "
 
 echo "  Results: $PASS/$TOTAL passed ($FAIL failed)"
 [ "$FAIL" -eq 0 ] && [ "$TOTAL" -eq 18 ] || exit 1

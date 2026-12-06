@@ -420,8 +420,10 @@ void search_run::schedule()
         return;
     task* head = nullptr;
     size_t head_at = open_from();
+    // While a snapshot comes in, a proposal of this node's waits for its entry behind the copy's tasks.
+    const bool restoring = m_cluster && m_cluster->restoring;
     for (; head_at < m_tasks.size(); ++head_at)
-        if (m_tasks[head_at]->status == "enqueued")
+        if (m_tasks[head_at]->status == "enqueued" && !(restoring && m_tasks[head_at]->held))
         {
             head = m_tasks[head_at].get();
             break;

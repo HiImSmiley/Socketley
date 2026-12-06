@@ -53,6 +53,28 @@ leader_write() {
     return 1
 }
 
+# A write leader_write's way, then its task read on the node that took it and the write sent again when it ended failed
+# (that node lost the leadership before a majority held it), as a client reading its task does. Prints the task uid.
+leader_write_sure() {
+    local path=$1 data=$2 l a t s
+    for _ in $(seq 1 100); do
+        l=$(leader); [ "$l" = none ] && { sleep 0.1; continue; }
+        a=$(api "${PORT[$l]}" POST "$path" --data "$data"); t=$(task_of <<<"$a")
+        [ -z "$t" ] && { echo "    (a write refused at $l: ${a:0:160})" >&2; sleep 0.1; continue; }
+        s=$(wait_task "${PORT[$l]}" "$t")
+        [ "$s" = succeeded ] && { echo "$t"; return 0; }
+        echo "    (task $t taken at $l ended ${s:-unread}: written again)" >&2
+    done
+    return 1
+}
+
+# The port of the node that leads now, waited for; the first node's while none does.
+leader_port() {
+    local l
+    for _ in $(seq 1 150); do l=$(leader); [ "$l" != none ] && { echo "${PORT[$l]}"; return 0; }; sleep 0.1; done
+    echo "${PORT[a]}"
+}
+
 # Waits until no task on port $1 is enqueued or processing.
 wait_idle() {
     for _ in $(seq 1 200); do

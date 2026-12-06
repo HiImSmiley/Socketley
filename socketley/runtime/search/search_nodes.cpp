@@ -227,7 +227,9 @@ void search_run::stop_cluster()
 
 bool search_run::cluster_follower() const
 {
-    return m_cluster && m_cluster->node->current_role() != raft::role::leader;
+    // A leader still installing a snapshot writes nothing either: its indexes lack what its log stands for.
+    return m_cluster && (m_cluster->node->current_role() != raft::role::leader || m_cluster->restoring ||
+                         m_cluster->restore_pending);
 }
 
 std::string search_run::cluster_leader_url() const
@@ -255,19 +257,24 @@ void search_run::cluster_tick()
     }
     if (m_cluster->restore_idle_wait)
         cluster_restored();
-    if (m_cluster->restore_pending && !m_cluster->restoring)
+    if (m_cluster->restore_pending && !m_cluster->restoring && !cluster_leader_url().empty())
     {
-        if (!cluster_leader_url().empty())
-        {
-            raft::snapshot s = std::move(*m_cluster->restore_pending);
-            m_cluster->restore_pending.reset();
-            cluster_restore(s);
-        }
-        else if (m_cluster->node->current_role() == raft::role::leader)
-            // It leads without the indexes its own log stands for: another leads, and this one copies from it.
-            for (const raft::node_id other : m_cluster->node->voters())
-                if (other != m_cluster->id && m_cluster->node->transfer_leadership(other))
-                    break;
+        raft::snapshot s = std::move(*m_cluster->restore_pending);
+        m_cluster->restore_pending.reset();
+        cluster_restore(s);
+    }
+    // It leads without the indexes its own log stands for (an install waiting, or one whose copy is still coming in):
+    // the voter furthest along leads, and this one copies from it.
+    raft::node& rn = *m_cluster->node;
+    if ((m_cluster->restore_pending || m_cluster->restoring) && rn.current_role() == raft::role::leader &&
+        rn.transferee() == raft::no_node)
+    {
+        raft::node_id best = raft::no_node;
+        for (const raft::node_id other : rn.voters())
+            if (other != m_cluster->id && (best == raft::no_node || rn.match_index(other) > rn.match_index(best)))
+                best = other;
+        if (best != raft::no_node)
+            rn.transfer_leadership(best);
     }
     for (auto& p : m_cluster->peers)
         if (p.peer && !p.out.empty())
@@ -688,9 +695,13 @@ void search_run::cluster_restore(const raft::snapshot& snap)
     if (leader.empty() || c.restoring)
     {
         // Kept for when a leader is known, or the copy in flight has ended, rather than taken as installed.
-        c.restore_pending = snap;
+        if (!c.restore_pending || c.restore_pending->index < snap.index)
+            c.restore_pending = snap;
         return;
     }
+    // A snapshot kept from before is this one's or older: this install covers it.
+    if (c.restore_pending && c.restore_pending->index <= snap.index)
+        c.restore_pending.reset();
     c.applied = std::max(c.applied, snap.index);
     c.snap_index = snap.index;
     c.restoring = true;
@@ -717,9 +728,10 @@ void search_run::cluster_restored()
     cluster_state& c = *m_cluster;
     if (!c.restoring)
         return;
-    // Once the copy's own tasks have run, the entries held run after it.
+    // Once the copy's own tasks have run, the entries held run after it -- a proposal of this node's waits for its
+    // entry among them.
     for (size_t at = open_from(); at < m_tasks.size(); ++at)
-        if (const auto& t = m_tasks[at]; t->status == "enqueued" || t->status == "processing")
+        if (const auto& t = m_tasks[at]; (t->status == "enqueued" && !t->held) || t->status == "processing")
         {
             c.restore_idle_wait = true;
             return;
@@ -727,8 +739,18 @@ void search_run::cluster_restored()
     c.restore_idle_wait = false;
     c.restoring = false;
     c.applied_uid = std::max(c.applied_uid, c.restore_uid);
+    // A copy's tasks took this node's own uids, not the log's: one this node proposes comes after the log's last.
+    m_next_task = std::max(m_next_task, c.applied_uid + 1);
     std::vector<raft::entry> held = std::move(c.held_back);
     c.held_back.clear();
+    // A newer snapshot came meanwhile: what it covers is its install's, and what follows it waits for that install.
+    if (c.restore_pending)
+    {
+        for (raft::entry& e : held)
+            if (e.index > c.restore_pending->index)
+                c.held_back.push_back(std::move(e));
+        held.clear();
+    }
     for (const raft::entry& e : held)
         cluster_apply_entry(e);
     // Where the node stands now, as after entries run: a restart asks from here, not from before the snapshot.
