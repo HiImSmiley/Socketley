@@ -1420,29 +1420,30 @@ WANT
 check iso 'SELECT pg_typeof(1::int2::oid8), 5::int8::oid8, (-5)::int8::oid8, '\''18446744073709551615'\''::oid8::int8' "$(cat <<'WANT'
  pg_typeof | oid8 |         oid8         | int8 
 -----------+------+----------------------+------
- oid8      | 5    | 18446744073709551611 |   -1
+ oid8      |    5 | 18446744073709551611 |   -1
 (1 row)
+
 WANT
 )"
 check iso 'SELECT 42::oid::oid8, oid8(7::oid), pg_typeof(oid8(7::oid))' "$(cat <<'WANT'
  oid8 | oid8 | pg_typeof 
 ------+------+-----------
- 42   | 7    | oid8
+   42 |    7 | oid8
 (1 row)
 WANT
 )"
 check iso 'SELECT max(x), min(x) FROM (VALUES ('\''5'\''::oid8), ('\''-1'\''::oid8), ('\''3'\''::oid8)) v(x)' "$(cat <<'WANT'
          max          | min 
 ----------------------+-----
- 18446744073709551615 | 3
+ 18446744073709551615 |   3
 (1 row)
 WANT
 )"
 check iso 'SELECT x FROM (VALUES ('\''5'\''::oid8), ('\''-1'\''::oid8), ('\''3'\''::oid8)) v(x) ORDER BY x' "$(cat <<'WANT'
           x           
 ----------------------
- 3
- 5
+                    3
+                    5
  18446744073709551615
 (3 rows)
 WANT
@@ -1497,7 +1498,7 @@ WANT
 check iso 'SELECT '\''1'\''::oid8::text, '\''1'\''::text::oid8' "$(cat <<'WANT'
  text | oid8 
 ------+------
- 1    | 1
+ 1    |    1
 (1 row)
 WANT
 )"
@@ -1541,7 +1542,7 @@ WANT
 check iso 'SELECT oid8larger(1, '\''-1'\''), oid8smaller(1, '\''-1'\''), btoid8cmp(1, '\''-1'\''), btoid8cmp(2, 2)' "$(cat <<'WANT'
       oid8larger      | oid8smaller | btoid8cmp | btoid8cmp 
 ----------------------+-------------+-----------+-----------
- 18446744073709551615 | 1           |        -1 |         0
+ 18446744073709551615 |           1 |        -1 |         0
 (1 row)
 WANT
 )"
@@ -1570,9 +1571,9 @@ WANT
 check iso 'SELECT * FROM pg19_o8 ORDER BY k' "$(cat <<'WANT'
           k           | v 
 ----------------------+---
- 0                    | 4
- 5                    | 2
- 9223372036854775808  | 3
+                    0 | 4
+                    5 | 2
+  9223372036854775808 | 3
  18446744073709551615 | 1
 (4 rows)
 WANT
@@ -1580,7 +1581,7 @@ WANT
 check iso 'SELECT * FROM pg19_o8 WHERE k > '\''9223372036854775807'\'' ORDER BY k' "$(cat <<'WANT'
           k           | v 
 ----------------------+---
- 9223372036854775808  | 3
+  9223372036854775808 | 3
  18446744073709551615 | 1
 (2 rows)
 WANT
@@ -3123,6 +3124,89 @@ check iso 'SELECT oid, castsource::regtype, casttarget::regtype, castfunc, castc
 -------+-------------------+------------+----------+-------------+------------
  10141 | character varying | text       |        0 | i           | b
 (1 row)
+WANT
+)"
+
+# regprocedure of a built-in by its signature, schema-qualified or not; RESET's refusals in Postgres' order
+check iso 'SELECT '\''pg_catalog.lower(text)'\''::regprocedure, '\''int4eq(int4, int4)'\''::regprocedure, '\''now()'\''::regprocedure, '\''substr(text,int,int)'\''::regprocedure' "$(cat <<'WANT'
+ regprocedure |      regprocedure       | regprocedure |         regprocedure         
+--------------+-------------------------+--------------+------------------------------
+ lower(text)  | int4eq(integer,integer) | now()        | substr(text,integer,integer)
+(1 row)
+WANT
+)"
+check iso 'SELECT '\''lower(int4)'\''::regprocedure' "$(cat <<'WANT'
+ERROR:  function "lower(int4)" does not exist
+LINE 1: SELECT 'lower(int4)'::regprocedure
+               ^
+WANT
+)"
+check iso 'SELECT '\''lower(nosuch)'\''::regprocedure' "$(cat <<'WANT'
+ERROR:  type "nosuch" does not exist
+LINE 1: SELECT 'lower(nosuch)'::regprocedure
+               ^
+WANT
+)"
+check iso 'SELECT '\''lower(text'\''::regprocedure' "$(cat <<'WANT'
+ERROR:  expected a right parenthesis
+LINE 1: SELECT 'lower(text'::regprocedure
+               ^
+WANT
+)"
+check iso 'RESET escape_string_warning' "$(cat <<'WANT'
+ERROR:  unrecognized configuration parameter "escape_string_warning"
+WANT
+)"
+check iso 'RESET transaction_isolation' "$(cat <<'WANT'
+ERROR:  parameter "transaction_isolation" cannot be reset
+WANT
+)"
+check iso 'RESET seed' "$(cat <<'WANT'
+ERROR:  parameter "seed" cannot be reset
+WANT
+)"
+check iso 'RESET server_version' "$(cat <<'WANT'
+ERROR:  parameter "server_version" cannot be changed
+WANT
+)"
+check iso 'RESET max_locks_per_transaction' "$(cat <<'WANT'
+ERROR:  parameter "max_locks_per_transaction" cannot be changed without restarting the server
+WANT
+)"
+check iso 'RESET nosuch.x' "$(cat <<'WANT'
+
+WANT
+)"
+
+# the catalog columns Postgres 19 added, which pg_dump 19 and psql 19 read
+check iso 'SELECT attrelid::regclass, attname, atttypid::regtype FROM pg_attribute WHERE attname IN ('\''fdwconnection'\'', '\''puballsequences'\'', '\''prexcept'\'', '\''slotsync_skip_reason'\'', '\''subretaindeadtuples'\'', '\''submaxretention'\'', '\''subretentionactive'\'', '\''subserver'\'', '\''subwalrcvtimeout'\'', '\''rngconstruct2'\'', '\''rngconstruct3'\'', '\''rngmltconstruct0'\'', '\''rngmltconstruct1'\'', '\''rngmltconstruct2'\'', '\''tableid'\'') AND attrelid::regclass::text NOT LIKE '\''pg_stats_ext%'\'' OR (attrelid = '\''pg_stats'\''::regclass AND attname = '\''attnum'\'') ORDER BY 1::text, 2' "$(cat <<'WANT'
+        attrelid         |       attname        | atttypid 
+-------------------------+----------------------+----------
+ pg_stats                | attnum               | smallint
+ pg_foreign_data_wrapper | fdwconnection        | oid
+ pg_publication_rel      | prexcept             | boolean
+ pg_publication          | puballsequences      | boolean
+ pg_range                | rngconstruct2        | regproc
+ pg_range                | rngconstruct3        | regproc
+ pg_range                | rngmltconstruct0     | regproc
+ pg_range                | rngmltconstruct1     | regproc
+ pg_range                | rngmltconstruct2     | regproc
+ pg_replication_slots    | slotsync_skip_reason | text
+ pg_subscription         | submaxretention      | integer
+ pg_subscription         | subretaindeadtuples  | boolean
+ pg_subscription         | subretentionactive   | boolean
+ pg_subscription         | subserver            | oid
+ pg_subscription         | subwalrcvtimeout     | text
+ pg_stats                | tableid              | oid
+(16 rows)
+WANT
+)"
+check iso 'CREATE TABLE pg19_st (a int, b text); INSERT INTO pg19_st VALUES (1, '\''x'\''), (2, '\''y'\''); ANALYZE pg19_st; SELECT tablename, tableid = '\''pg19_st'\''::regclass AS same, attname, attnum FROM pg_stats WHERE tablename = '\''pg19_st'\'' ORDER BY attnum; DROP TABLE pg19_st' "$(cat <<'WANT'
+ tablename | same | attname | attnum 
+-----------+------+---------+--------
+ pg19_st   | t    | a       |      1
+ pg19_st   | t    | b       |      2
+(2 rows)
 WANT
 )"
 

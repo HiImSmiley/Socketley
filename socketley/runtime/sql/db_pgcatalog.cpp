@@ -1881,13 +1881,13 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
     {
         for (const publication_desc& x : cat.publications())
             out.push_back({n(x.id), t(x.name), n(role_oid(role_catalog(cat, cx.global.get()), x.owner)), b(x.all_tables),
-                           b(x.insert), b(x.update), b(x.remove), b(x.truncate), b(x.via_root), ch(x.generated)});
+                           b(false), b(x.insert), b(x.update), b(x.remove), b(x.truncate), b(x.via_root), ch(x.generated)});
     }
     else if (name == "pg_publication_rel")
     {
         for (const publication_desc& x : cat.publications())
             for (const auto& r : x.tables)
-                out.push_back({n(r.id), n(x.id), n(r.relation), r.where ? t(*r.where) : null,
+                out.push_back({n(r.id), n(x.id), n(r.relation), b(false), r.where ? t(*r.where) : null,
                                r.columns.empty() ? null : array(r.columns)});
     }
     else if (name == "pg_publication_namespace")
@@ -2490,7 +2490,7 @@ bool system_rows(uint32_t relation, const catalog_view& cat, const system_contex
                 for (const double x : f.common_freq)
                     freqs.push_back(float4_text(static_cast<float>(x)));
                 // The average width and the correlation are not gathered here: NULL, as for a column never analyzed.
-                out.push_back({t(schema_name(cat, r->schema)), t(r->name), t(c.name), b(false),
+                out.push_back({t(schema_name(cat, r->schema)), t(r->name), n(r->id), t(c.name), n(c.attnum), b(false),
                                t(float4_text(static_cast<float>(f.null_frac))), null,
                                t(float4_text(static_cast<float>(f.distinct))), values(f.common),
                                freqs.empty() ? null : t(array_text(freqs)), values(f.bounds), null, null,

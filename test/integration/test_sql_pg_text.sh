@@ -1,8 +1,8 @@
 #!/bin/bash
-# What psql shows of the sql runtime's answers, as Postgres 18 shows them: column names, an error's position, hint and
+# What psql shows of the sql runtime's answers, as Postgres 19 shows them: column names, an error's position, hint and
 # detail, and values' text under the session's DateStyle, IntervalStyle, TimeZone and extra_float_digits, given at
 # startup (PGDATESTYLE, PGTZ, PGOPTIONS' -c) or by SET and RESET; date and time input read in that DateStyle with the
-# zone abbreviations and names Postgres reads.  The expected text is Postgres 18.7's for the same statements.
+# zone abbreviations and names Postgres reads.  The expected text is Postgres 19.0's for the same statements.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -824,7 +824,7 @@ WANT
 )" 'CREATE TABLE ptx_c1 (a int)' 'COPY ptx_c1 FROM STDIN WITH (FORMAT csv, FORCE_NULL (b))'
 drop_ptx
 check_in iso $'' "$(cat <<'WANT'
-ERROR:  header requires a Boolean value or "match"
+ERROR:  header requires a Boolean value, an integer value greater than or equal to zero, or the string "match"
 WANT
 )" 'CREATE TABLE ptx_c1 (a int)' 'COPY ptx_c1 FROM STDIN WITH (HEADER maybe)'
 drop_ptx
@@ -1643,7 +1643,6 @@ WANT
 )" 'CREATE TABLE ptx_p2 (id int PRIMARY KEY)' 'INSERT INTO ptx_p2 VALUES (1)' 'CREATE TABLE ptx_f2 (a int REFERENCES ptx_p2 NOT ENFORCED DEFERRABLE INITIALLY DEFERRED, b int)' 'SELECT conname, condeferrable, condeferred, conenforced, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = '\''ptx_f2'\''::regclass' 'INSERT INTO ptx_f2 VALUES (5, 1), (1, 2)' 'DELETE FROM ptx_p2' 'INSERT INTO ptx_p2 VALUES (1)' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey ENFORCED' 'DELETE FROM ptx_f2 WHERE a = 5' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey ENFORCED' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey NOT DEFERRABLE' 'SELECT condeferrable, condeferred, conenforced, convalidated FROM pg_constraint WHERE conname = '\''ptx_f2_a_fkey'\''' 'INSERT INTO ptx_f2 VALUES (6, 3)' 'DELETE FROM ptx_p2' 'ALTER TABLE ptx_f2 ALTER CONSTRAINT ptx_f2_a_fkey DEFERRABLE INITIALLY DEFERRED NOT ENFORCED' 'SELECT condeferrable, condeferred, conenforced, convalidated, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = '\''ptx_f2_a_fkey'\''' 'DELETE FROM ptx_p2' 'SELECT * FROM ptx_f2'
 drop_ptx
 check_in iso $'' "$(cat <<'WANT'
-ERROR:  cannot alter enforceability of constraint "zz" of relation "ptx_f2"
 ERROR:  constraint "aa" of relation "ptx_f2" is not a foreign key constraint
 ERROR:  constraint "ptx_p2_pkey" of relation "ptx_p2" is not a foreign key constraint
 ERROR:  constraints cannot be altered to be NOT VALID

@@ -19,8 +19,9 @@ PG_PORT=""
 
 pg_bin() {
     if [ -n "${PG_BIN:-}" ]; then echo "$PG_BIN"; return 0; fi
-    # Postgres 18 is the plan's oracle and opponent: it when installed, else the newest.
+    # Postgres 19, the version sql answers as, is the oracle and opponent: it when installed, else 18, else the newest.
     local d v=${SQL_PG_VERSION:-}
+    [ -z "$v" ] && [ -x /usr/lib/postgresql/19/bin/postgres ] && v=19
     [ -z "$v" ] && [ -x /usr/lib/postgresql/18/bin/postgres ] && v=18
     if [ -n "$v" ]; then d=/usr/lib/postgresql/$v/bin; [ -x "$d/postgres" ] && echo "$d"; return 0; fi
     for d in $(ls -d /usr/lib/postgresql/*/bin 2>/dev/null | sort -t/ -k5 -n -r); do

@@ -133,7 +133,15 @@ std::string reg_name(type_oid t, std::string s, const catalog_view* cat, const s
         std::string_view sig = io_proc_signature(id);
         if (sig.empty())
             if (const func_info* f = function_of(id))
-                return t == types::regproc ? std::string(f->name) : s;
+            {
+                if (t == types::regproc)
+                    return std::string(f->name);
+                // regprocedureout: each argument as format_type writes it, joined by a bare comma.
+                std::string sig = std::string(f->name) + '(';
+                for (size_t i = 0; i < f->args.size(); ++i)
+                    sig += (i ? "," : "") + format_type(f->args[i], -1);
+                return sig + ')';
+            }
         return sig.empty() ? s : t == types::regproc ? std::string(sig.substr(0, sig.find('('))) : std::string(sig);
     }
     if (t == types::regnamespace && cat)
@@ -2260,7 +2268,7 @@ system_context db_session::system() const
                            s.active_pid ? t(std::to_string(s.active_pid)) : std::nullopt, std::nullopt, std::nullopt,
                            t(pg::format_lsn(s.restart)), t(pg::format_lsn(s.confirmed)), t(lost ? "lost" : "reserved"),
                            std::nullopt, b(s.two_phase), std::nullopt, std::nullopt, b(false),
-                           lost ? t("wal_removed") : std::nullopt, b(s.failover), b(false)});
+                           lost ? t("wal_removed") : std::nullopt, b(s.failover), b(false), std::nullopt});
         }
         return out;
     };
@@ -3119,10 +3127,20 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             m_gucs = m_reset;
             m_report_dirty = true;
         }
-        else if (m_reset.count(r.name) && !read_only_guc(r.name))
+        else
         {
-            if (db_error e = set_guc(r.name, m_reset.at(r.name)); !e.sqlstate.empty())
-                return done(e, {});
+            // Postgres' refusals in its order: an unknown name, one marked GUC_NO_RESET, one this session cannot change.
+            const std::string name = lower(r.name);
+            if (name == "transaction_isolation" || name == "transaction_read_only" ||
+                name == "transaction_deferrable" || name == "seed")
+                return done(db_error{"0A000", "parameter \"" + name + "\" cannot be reset"}, {});
+            if (!known_setting(name, m_gucs))
+                return done(db_error{"42704", "unrecognized configuration parameter \"" + r.name + "\""}, {});
+            if (read_only_guc(name))
+                return done(set_guc(name, {}), {});
+            if (m_reset.count(name))
+                if (db_error e = set_guc(name, m_reset.at(name)); !e.sqlstate.empty())
+                    return done(e, {});
         }
         return done({}, "RESET");
     }

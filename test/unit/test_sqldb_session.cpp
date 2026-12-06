@@ -254,8 +254,8 @@ TEST_CASE("what pg_dump 18 and psql's \\d ask: LOCK TABLE, a sequence's row, rul
     // The rest of what pg_dump's catalog queries call.
     CHECK(f.run(s, "SELECT 'pg_catalog'::regnamespace::oid, 'public'::regnamespace").rows == rows{{"11", "public"}});
     CHECK(f.run(s, "SELECT 'nowhere'::regnamespace").state == "3F000");
-    CHECK(f.run(s, "SELECT (acldefault('r', 10))[1] LIKE '%=arwdDxtm/%', (acldefault('n', 10))[1] LIKE '%=UC/%', "
-                   "(acldefault('f', 10))[1] LIKE '=X/%', cardinality(acldefault('r', 10))")
+    CHECK(f.run(s, "SELECT (acldefault('r', 10))[1]::text LIKE '%=arwdDxtm/%', (acldefault('n', 10))[1]::text LIKE '%=UC/%', "
+                   "(acldefault('f', 10))[1]::text LIKE '=X/%', cardinality(acldefault('r', 10))")
               .rows == rows{{"t", "t", "t", "1"}});
     CHECK(f.run(s, "SELECT * FROM pg_options_to_table(ARRAY['fillfactor=70', 'x'])").rows ==
           rows{{"fillfactor", "70"}, {"x", "<null>"}});
@@ -384,7 +384,7 @@ TEST_CASE("SET and SHOW, and the database read back from its files")
     fixture f;
     {
         db::db_session s(*f.e, "app", "app", true);
-        CHECK(f.run(s, "SHOW server_version").rows == std::vector<std::vector<std::string>>{{"18.0"}});
+        CHECK(f.run(s, "SHOW server_version").rows == std::vector<std::vector<std::string>>{{"19.0"}});
         REQUIRE(f.run(s, "SET statement_timeout = '5s'").state.empty());
         CHECK(f.run(s, "SHOW statement_timeout").rows == std::vector<std::vector<std::string>>{{"5s"}});
         // An integer setting is kept in its unit, rounded, and shown in the largest unit dividing it, as Postgres.
@@ -2072,7 +2072,7 @@ TEST_CASE("JSON_ARRAY of a query aggregates its one column, NULLs left out and t
     CHECK(f.run(s, "SELECT pg_typeof(JSON_ARRAY(SELECT 1))::text").rows == rows{{"json"}});
     CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT x FROM (VALUES (2), (1)) v(x) ORDER BY 1)").rows == rows{{"[1, 2]"}});
     CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT '{\"a\":1}' FORMAT JSON)").rows == rows{{"[{\"a\":1}]"}});
-    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT 1 WHERE false) IS NULL").rows == rows{{"t"}});
+    CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT 1 WHERE false), JSON_ARRAY(SELECT 1 WHERE false RETURNING jsonb)").rows == rows{{"[]", "[]"}});
     CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT x::text FROM (VALUES ('a')) v(x) RETURNING text)").rows == rows{{"[\"a\"]"}});
     CHECK(f.run(s, "SELECT JSON_ARRAY(SELECT 1, 2)").state == "42601");
     // A value in parentheses is still a value, not a query.

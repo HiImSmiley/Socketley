@@ -414,6 +414,8 @@ void register_catalog(registry& g)
     add_fn(g, "pg_get_triggerdef", {oid}, text, f_get_triggerdef, true, S);
     add_fn(g, "pg_relation_is_publishable", {regclass}, bool_, f_publishable, true, S);
     add_srf(g, "pg_partition_ancestors", {regclass}, regclass);
+    // pg_partition_root: NULL for a relation outside a partition tree, which every one is here (psql 19's \d reads it).
+    add_fn(g, "pg_partition_root", {regclass}, regclass, f_partkeydef, true, S);
 }
 
 }   // namespace socketley::sql::db::fn

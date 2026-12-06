@@ -920,35 +920,31 @@ bool binder::regproc_oid(std::string& text, bool signature, ast::loc_t loc)
     }
     const std::string name = flat.substr(0, flat.find('('));
     // A built-in function by its signature (regprocedure's 'lower(text)'), each argument a type as regtype reads it.
-    if (const size_t open = text.find('('), close = text.rfind(')');
-        m_cx.catalog && open != std::string::npos && close != std::string::npos && close > open)
+    if (const size_t open = text.find('('); open != std::string::npos)
     {
-        reg_globals g;
-        g.global = m_cx.global.get();
-        g.accounts = m_cx.accounts.get();
-        g.database = m_cx.database_name;
+        const size_t close = text.rfind(')');
+        if (close == std::string::npos || close < open)
+            return fail("22P02", "expected a right parenthesis", loc);
         std::vector<type_oid> want;
-        bool known = true;
         std::string_view rest = std::string_view(text).substr(open + 1, close - open - 1);
-        while (known && rest.find_first_not_of(" \t\n") != std::string_view::npos)
+        while (rest.find_first_not_of(" \t\n") != std::string_view::npos)
         {
             const size_t comma = rest.find(',');
-            std::string_view arg = rest.substr(0, comma);
-            arg.remove_prefix(std::min(arg.size(), arg.find_first_not_of(" \t\n")));
-            arg.remove_suffix(arg.size() - std::min(arg.size(), arg.find_last_not_of(" \t\n") + 1));
-            const std::optional<oid> id = reg_in(types::regtype, *m_cx.catalog, g, arg);
-            known = id.has_value();
-            if (known)
-                want.push_back(static_cast<type_oid>(*id));
+            std::string arg(rest.substr(0, comma));
+            arg.erase(0, arg.find_first_not_of(" \t\n"));
+            arg.erase(arg.find_last_not_of(" \t\n") + 1);
+            if (!regtype_oid(arg, loc))
+                return false;
+            want.push_back(static_cast<type_oid>(std::strtoul(arg.c_str(), nullptr, 10)));
             rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
         }
-        if (known)
-            for (const func_info& f : functions())
-                if (f.name == name && f.oid && f.args == want)
-                {
-                    text = std::to_string(f.oid);
-                    return true;
-                }
+        for (const func_info& f : functions())
+            if (f.name == name && f.oid && f.args == want)
+            {
+                text = std::to_string(f.oid);
+                return true;
+            }
+        return fail("42883", "function \"" + text + "\" does not exist", loc);
     }
     // A built-in function by its name alone, when one function has it.
     uint32_t found = 0;

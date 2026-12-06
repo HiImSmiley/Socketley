@@ -335,7 +335,7 @@ TEST_CASE("a cleartext sign-in over a local connection answers AuthenticationOk,
     CHECK(r.front().type == 'R');
     CHECK(socketley::bytes::load_be32(r.front().body.data()) == 0);
     const auto p = params_of(r);
-    CHECK(p.at("server_version").starts_with("18.0 (socketley "));
+    CHECK(p.at("server_version").starts_with("19.0 (socketley "));
     CHECK(p.at("application_name") == "web");
     CHECK(p.at("session_authorization") == "app");
     CHECK(p.at("server_encoding") == "UTF8");

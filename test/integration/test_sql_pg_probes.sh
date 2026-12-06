@@ -5,7 +5,7 @@
 # and the catalog rows pgjdbc reads (pg_proc, pg_get_keywords, a foreign key's index), enum labels in an open
 # transaction (55P04), the newer types, and pg_regress' date, time and numeric finds ('now' read at the transaction's
 # start, zones by name and interval, variance's digits, every regexp match over the whole string), named row types,
-# json_populate_record, domains inside composites and ALTER TYPE on a composite whose records are stored.  The expected text is Postgres 18.7's for the same script.
+# json_populate_record, domains inside composites and ALTER TYPE on a composite whose records are stored.  The expected text is Postgres 19.0's for the same script.
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -2916,7 +2916,7 @@ probe pr_srf "$(cat <<'WANT'
 
  count | count 
 -------+-------
-   494 |    78
+   499 |    78
 (1 row)
 
     typname    |    typinput    |    typoutput    |    typreceive    |     typsend      
@@ -3910,56 +3910,37 @@ probe pr_scs "$(cat <<'WANT'
  on
 (1 row)
 
+ERROR:  non-standard string literals are not supported
  standard_conforming_strings 
 -----------------------------
- off
+ on
 (1 row)
 
-WARNING:  nonstandard use of escape in a string literal
-LINE 1: SELECT 'a\tb' AS x, 'a\\b' AS y, E'c\td' AS z, 'plain' AS w
-               ^
-HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
-WARNING:  nonstandard use of \\ in a string literal
-LINE 1: SELECT 'a\tb' AS x, 'a\\b' AS y, E'c\td' AS z, 'plain' AS w
-                            ^
-HINT:  Use the escape string syntax for backslashes, e.g., E'\\'.
-     x     |  y  |     z     |   w   
------------+-----+-----------+-------
- a       b | a\b | c       d | plain
+  x   |  y   |     z     |   w   
+------+------+-----------+-------
+ a\tb | a\\b | c       d | plain
 (1 row)
 
-WARNING:  nonstandard use of \' in a string literal
+ERROR:  syntax error at or near "', '"
 LINE 1: SELECT 'it\'s', 'x''y'
-               ^
-HINT:  Use '' to write quotes in strings, or use the escape string syntax (E'...').
- ?column? | ?column? 
-----------+----------
- it's     | x'y
-(1 row)
-
-WARNING:  nonstandard use of \\ in a string literal
-LINE 1: SELECT N'n\\m'
-                ^
-HINT:  Use the escape string syntax for backslashes, e.g., E'\\'.
+                     ^
  bpchar 
 --------
- n\m
+ n\\m
 (1 row)
 
-WARNING:  nonstandard use of escape in a string literal
-LINE 1: SELECT length('a\
-                      ^
-HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
  length 
 --------
-      3
+      4
 (1 row)
 
- ?column?  
------------
- q       r
+ERROR:  unrecognized configuration parameter "escape_string_warning"
+ ?column? 
+----------
+ q\tr
 (1 row)
 
+ERROR:  unrecognized configuration parameter "escape_string_warning"
 ERROR:  parameter "standard_conforming_strings" requires a Boolean value
  standard_conforming_strings 
 -----------------------------
@@ -3971,17 +3952,10 @@ ERROR:  parameter "standard_conforming_strings" requires a Boolean value
  a\tb
 (1 row)
 
-WARNING:  nonstandard use of escape in a string literal
-LINE 1: SELECT 'a\x41b', 'a\101b'
-               ^
-HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
-WARNING:  nonstandard use of escape in a string literal
-LINE 1: SELECT 'a\x41b', 'a\101b'
-                         ^
-HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
+ERROR:  non-standard string literals are not supported
  ?column? | ?column? 
 ----------+----------
- aAb      | aAb
+ a\x41b   | a\101b
 (1 row)
 
  ?column? 
@@ -3989,13 +3963,9 @@ HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
  in\tx
 (1 row)
 
-WARNING:  nonstandard use of escape in a string literal
-LINE 1: SELECT 'out\tx'
-               ^
-HINT:  Use the escape string syntax for escapes, e.g., E'\r\n'.
- ?column?  
------------
- out     x
+ ?column? 
+----------
+ out\tx
 (1 row)
 
  ?column? 
@@ -4180,19 +4150,22 @@ WANT
     'SELECT '\''1e1000000'\''::json' \
     'SELECT * FROM pg_input_error_info('\''{"a":1e1000000}'\'', '\''jsonb'\'')'
 probe pr_scs2 "$(cat <<'WANT'
-ERROR:  unsafe use of string constant with Unicode escapes
-LINE 1: SELECT U&'d\0061t'
-               ^
-DETAIL:  String constants with Unicode escapes cannot be used when "standard_conforming_strings" is off.
+ERROR:  non-standard string literals are not supported
+ ?column? 
+----------
+ dat
+(1 row)
+
  dat 
 -----
    1
 (1 row)
 
-ERROR:  unsafe use of string constant with Unicode escapes
-LINE 1: SELECT 'x', U&'d!0061t' UESCAPE '!'
-                    ^
-DETAIL:  String constants with Unicode escapes cannot be used when "standard_conforming_strings" is off.
+ ?column? | ?column? 
+----------+----------
+ x        | dat
+(1 row)
+
  ?column? 
 ----------
  dat

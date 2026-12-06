@@ -1227,7 +1227,12 @@ bool ddl::add_constraint(relation_desc& r, const ast::constraint& c, bool existi
                 }
         }
         if (!ref)
-            ref = lookup(c.ref_table, false, "relation");
+        {
+            // A missing referenced table is named without a position, as Postgres' table_openrv names it.
+            ast::qname unplaced = c.ref_table;
+            unplaced.loc = 0;
+            ref = lookup(unplaced, false, "relation");
+        }
         if (!ref)
             return false;
         if (ref->k != relation_desc::kind::table)

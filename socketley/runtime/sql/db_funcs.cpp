@@ -2681,20 +2681,28 @@ void add_op(registry& r, std::string_view op, type_oid l, type_oid rt, type_oid 
 {
     const func_info* f = add_fn(r, op, l ? std::vector<type_oid>{l, rt} : std::vector<type_oid>{rt}, result, fn);
     r.ops.push_back(operator_info{op, l, rt, result, f->oid, commutator, negator});
-    // Its function also under the name and OID Postgres gives it (int4eq, 65), callable so and in pg_proc.
-    if (const pg_operator_row* pg = pg_operator_of(op, l, rt); pg && pg->code && !r.by_oid.contains(pg->code))
+}
+
+// Each operator's function also under the name and OID Postgres gives it (int4eq, 65), callable so and in pg_proc,
+// made after every function is registered so a function of that name and arguments (jsonb_contains) is not doubled.
+void alias_operator_functions(registry& r)
+{
+    for (const operator_info& op : r.ops)
     {
+        const pg_operator_row* pg = pg_operator_of(op.name, op.left, op.right);
+        if (!pg || !pg->code || r.by_oid.contains(pg->code))
+            continue;
+        const func_info* f = r.by_oid.at(op.func);
         const auto& same = r.by_name[std::string(pg->code_name)];
-        if (std::ranges::none_of(same, [&](const func_info* g) { return g->args == f->args; }))
-        {
-            func_info alias = *f;
-            alias.oid = pg->code;
-            alias.name = pg->code_name;
-            r.funcs.push_back(std::move(alias));
-            const func_info* p = &r.funcs.back();
-            r.by_name[std::string(p->name)].push_back(p);
-            r.by_oid[p->oid] = p;
-        }
+        if (std::ranges::any_of(same, [&](const func_info* g) { return g->args == f->args; }))
+            continue;
+        func_info alias = *f;
+        alias.oid = pg->code;
+        alias.name = pg->code_name;
+        r.funcs.push_back(std::move(alias));
+        const func_info* p = &r.funcs.back();
+        r.by_name[std::string(p->name)].push_back(p);
+        r.by_oid[p->oid] = p;
     }
 }
 
@@ -3363,6 +3371,7 @@ registry& reg()
         vec::register_functions(g);
         register_mysql(g);
         register_estimators(g);
+        fn::alias_operator_functions(g);
         return x;
     }();
     return *r;
