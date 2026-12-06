@@ -3460,6 +3460,9 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                         {
                             const size_t set = derive ? finest : si;
                             stop = r;
+                            // The last group's states, so a run of one group (no keys, sorted keys) indexes the deque once.
+                            uint32_t last_g = group_index::none;
+                            agg_state* last_s = nullptr;
                             while (stop < in->rows)
                             {
                                 const uint16_t i = stop++;
@@ -3516,7 +3519,12 @@ stream aggregate_op(const aggregate_node& n, env& e, const row_ref* outer)
                                             p.dense[kw - p.dense_lo] = g;
                                     }
                                 }
-                                states[i] = p.groups[g].aggs.data();
+                                if (g != last_g)
+                                {
+                                    last_g = g;
+                                    last_s = p.groups[g].aggs.data();
+                                }
+                                states[i] = last_s;
                                 // A grouping set's batch runs whole, past the bound by at most a batch of groups per set.
                                 if (spilling && n.grouping_sets.empty())
                                     break;
