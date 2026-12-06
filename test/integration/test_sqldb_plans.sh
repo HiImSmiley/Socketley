@@ -509,7 +509,9 @@ ALTER TABLE tc ADD COLUMN s text DEFAULT 'zabz';
 INSERT INTO tc SELECT g, CASE WHEN g % 5 > 0 THEN g END, CASE WHEN g % 4 = 0 THEN NULL WHEN g % 4 = 1 THEN 'ü' || g || 'ab' ELSE 'k' || g END
   FROM generate_series(3001, 6000) g;
 CREATE SEQUENCE sq;
-ANALYZE tb; ANALYZE tc;"
+CREATE TABLE td (id int PRIMARY KEY, s text);
+INSERT INTO td SELECT g, 'w' || g || repeat('-', g % 40) || 'z' || (g % 1000) FROM generate_series(1, 9000) g;
+ANALYZE tb; ANALYZE tc; ANALYZE td;"
 run "$P" -c "$TB" >/dev/null
 run "$PGP" -c "$TB" >/dev/null
 for q in "SELECT v FROM tb ORDER BY v LIMIT 20" "SELECT id, v FROM tb ORDER BY v DESC NULLS LAST, id LIMIT 15" \
@@ -527,7 +529,10 @@ for q in "SELECT count(*) FROM tb WHERE s LIKE '%ab%'" "SELECT id FROM tb WHERE 
          "SELECT id, s FROM tb WHERE s LIKE '%9%' AND v > 100" "SELECT id FROM tb WHERE s LIKE '%ab%' OR v < 3" \
          "SELECT id FROM tb WHERE NOT (s LIKE '%ab%')" "SELECT count(*) FROM tb WHERE s NOT LIKE '%ab%'" \
          "SELECT id FROM tb WHERE s LIKE '%x1%' AND s LIKE '%2%'" "SELECT id, s FROM tc WHERE s LIKE '%ab%'" \
-         "SELECT count(*) FROM tc WHERE s LIKE '%ü3%'" "SELECT id FROM tc WHERE a > 2 AND s LIKE '%k%'"; do
+         "SELECT count(*) FROM tc WHERE s LIKE '%ü3%'" "SELECT id FROM tc WHERE a > 2 AND s LIKE '%k%'" \
+         "SELECT count(*), sum(id) FROM td WHERE s LIKE '%12%'" "SELECT id FROM td WHERE s LIKE '%z%'" \
+         "SELECT id, s FROM td WHERE s LIKE '%-z99%'" "SELECT count(*) FROM td WHERE s LIKE '%------------------z1%'" \
+         "SELECT id FROM td WHERE s LIKE '%w9%' AND id > 8000" "SELECT count(*) FROM td WHERE s LIKE '%7-%'"; do
     same_rows "stored LIKE: ${q:0:60}" "$q"
 done
 # ROLLUP and CUBE make the finest set's groups from the rows and the other sets' from those groups, also past work_mem.

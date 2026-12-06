@@ -12,6 +12,7 @@
 
 #include "../../shared/util/nh_hash.h"
 #include "../../shared/util/small_vector.h"
+#include "../../shared/util/substr_find.h"
 #include "db_datetime.h"
 #include "db_exec_internal.h"
 #include "db_funcs_registry.h"
@@ -482,7 +483,8 @@ struct stored_contains
 {
     uint16_t col{0};      // the stored column
     uint32_t start{0};
-    std::string lit;
+    socketley::substr_finder lit;
+    bool whole{false};    // the check is the whole filter, so a row whose field holds `lit` passes it
 };
 
 std::vector<stored_contains> contains_checks(const scan_node& n)
@@ -527,7 +529,7 @@ std::vector<stored_contains> contains_checks(const scan_node& n)
         if (col == hidden_row_id || col >= n.table_columns.size() || n.table_columns[col].oid != types::text)
             continue;
         if (const auto at = fixed_start(n.table_columns, col))
-            out.push_back({col, *at, std::string(lit)});
+            out.push_back({col, *at, socketley::substr_finder(lit), r == p.result});
     }
     return out;
 }
@@ -553,7 +555,9 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
         if (n.columns[i] == hidden_row_id)
             row_ids.push_back(static_cast<uint16_t>(i));
     row_run run;
+    uint32_t decided = 0;   // the rows of `out` the stored check alone has passed through the filter
     const auto reshape = [&] {
+        decided = 0;
         shape(out, n.out);
         for (size_t i = 0; i < targets.size(); ++i)
             targets[i] = decode_target{out.cols[i].values, out.cols[i].nulls};
@@ -562,13 +566,18 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
     };
     // A top-n above whose first key is a stored column at a fixed place: a row past its last kept one is not decoded.
     const std::vector<stored_contains> contains = e.opt.analyze ? std::vector<stored_contains>{} : contains_checks(n);
-    const auto lacks = [&](std::string_view row) {
+    // 0: a row the checks drop, 1: one they pass, 2: one only the filter decides (a NULL, a row older than the column)
+    const auto check = [&](std::string_view row) {
+        int r = 1;
         for (const stored_contains& c : contains)
-            if (std::string_view f; read_bytes_at(row, c.col, c.start, f) &&
-                                    !memmem(f.data(), f.size(), c.lit.data(), c.lit.size()))
-                return true;
-        return false;
+            if (std::string_view f; !read_bytes_at(row, c.col, c.start, f))
+                r = 2;
+            else if (!c.lit.in(f))
+                return 0;
+        return r;
     };
+    const bool decides = contains.size() == 1 && contains[0].whole;
+    const auto filter_needed = [&] { return n.filter && !(decides && decided == out.rows); };
     std::optional<env::scan_bound> bound;   // a copy: e.bounds may grow while this scan runs
     size_t bound_col = 0;
     fixed_field bound_at;
@@ -681,7 +690,9 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                         }
                         if (n.reverse ? rc.above(k) : rc.below(k))
                             continue;
-                        if (on_bytes && ((bound && past_bound(run.rows[i])) || (!contains.empty() && lacks(run.rows[i]))))
+                        int passed = 0;
+                        if (on_bytes && ((bound && past_bound(run.rows[i])) ||
+                                         (!contains.empty() && (passed = check(run.rows[i])) == 0)))
                             continue;
                         if (!dec.decode(run.rows[i], out.values, targets.data(), out.rows))
                         {
@@ -697,6 +708,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                             out.cols[c].set_null(out.rows, false);
                         }
                         ++out.rows;
+                        decided += passed == 1;
                     }
                     if (decode_failed)
                     {
@@ -705,7 +717,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                     }
                     if (out.rows == batch_rows || (want && out.rows >= want))
                     {
-                        if (n.filter)
+                        if (filter_needed())
                             SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                         if (out.rows)
                             co_yield &out;
@@ -717,7 +729,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
             }
             if (out.rows == batch_rows)
             {
-                if (n.filter)
+                if (filter_needed())
                     SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
                 if (out.rows)
                     co_yield &out;
@@ -725,7 +737,7 @@ stream scan_op(const scan_node& n, env& e, const row_ref* outer)
                 co_await checkpoint_awaiter{e};
             }
         }
-        if (out.rows && n.filter)
+        if (out.rows && filter_needed())
             SQL_TRY_EVAL(filter_batch(n, *n.filter, out, outer, e, fev));
         if (out.rows)
             co_yield &out;

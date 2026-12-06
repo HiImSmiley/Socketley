@@ -627,3 +627,41 @@ TEST_CASE("parse_when: each form a person types for a time, and the refusals")
                             "2026-11-01T03:00+1", "2026-11-01T03:00Q"})
         CHECK_MESSAGE(!parse_when(bad, now, t), bad);
 }
+
+#include "shared/util/substr_find.h"
+#include <sys/mman.h>
+
+TEST_CASE("substr_finder finds what string_view::find finds, also at a page's end and in a haystack's last places")
+{
+    // Two pages, the second not readable, so a load past the first page's end faults.
+    char* const map = static_cast<char*>(mmap(nullptr, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    REQUIRE(map != MAP_FAILED);
+    REQUIRE(mprotect(map + 4096, 4096, PROT_NONE) == 0);
+    std::mt19937 rng(7);
+    const char alphabet[] = "ab-z9";
+    int found = 0;
+    for (int round = 0; round < 20000; ++round)
+    {
+        const size_t h = rng() % 70, m = 1 + rng() % 20;
+        std::string needle, hay;
+        for (size_t i = 0; i < m; ++i)
+            needle += alphabet[rng() % 3];
+        for (size_t i = 0; i < h; ++i)
+            hay += alphabet[rng() % (round % 2 ? 3 : 5)];
+        if (h >= m && rng() % 3 == 0)
+            hay.replace(rng() % (h - m + 1), m, needle);
+        // The haystack at the very end of the readable page and at the start of the mapping.
+        char* const at_end = map + 4096 - h;
+        std::memcpy(at_end, hay.data(), h);
+        const socketley::substr_finder f(needle);
+        const bool want = hay.find(needle) != std::string::npos;
+        found += want;
+        CHECK_MESSAGE(f.in(std::string_view(at_end, h)) == want, hay << " / " << needle);
+        std::memcpy(map, hay.data(), h);
+        CHECK_MESSAGE(f.in(std::string_view(map, h)) == want, hay << " / " << needle);
+    }
+    CHECK(found > 2000);
+    CHECK(socketley::substr_finder("").in(""));
+    CHECK(!socketley::substr_finder("ab").in("a"));
+    munmap(map, 8192);
+}
