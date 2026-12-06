@@ -182,6 +182,20 @@ void stream_run::pump_dir_moves(int64_t now_ms)
                          });
     }
     std::erase_if(m_dir_moves, [&](const dir_move& m) { return m.phase == 2 && now_ms - m.since_ms > 3600000; });
+    // The produce commands held for a move, run again: one whose partition still moves is held once more.
+    if (!m_dir_parked.empty())
+    {
+        auto parked = std::move(m_dir_parked);
+        m_dir_parked.clear();
+        for (auto& [ticket, payload] : parked)
+            command(ticket, payload);
+    }
+}
+
+bool stream_run::dir_moving(std::string_view topic, int32_t index) const
+{
+    return std::any_of(m_dir_moves.begin(), m_dir_moves.end(),
+                       [&](const dir_move& m) { return m.phase < 2 && m.index == index && m.topic == topic; });
 }
 
 bool stream_run::alter_replica_log_dirs(const std::shared_ptr<kconn>& c, int16_t v, int32_t corr, k::reader& r)

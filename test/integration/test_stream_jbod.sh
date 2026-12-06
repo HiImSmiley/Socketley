@@ -10,6 +10,7 @@
 #   * every partition of a new topic on one directory (directories that tie on free bytes)
 #   * DescribeLogDirs naming a directory without its partitions, or a partition where it is not
 #   * a move between directories that loses, reorders or doubles a record written during it, or that a restart undoes
+#   * a produce refused while its partition moves, so the records after it are lost
 #   * a corrupt sealed segment the scrub passes over, or a clean one it calls corrupt
 #   * UpdateFeatures not kept, a dry run that changes, metadata.version changed
 set -uo pipefail
@@ -63,9 +64,14 @@ python3 -c 'import sys
 for i in range(1, 2001): print("r%05d-%s" % (i, "x" * 400))' > "$T/want"
 head -1500 "$T/want" | "$BIN" s produce t --partition "$XP" >/dev/null 2>&1
 echo "{\"version\":1,\"partitions\":[{\"topic\":\"t\",\"partition\":$XP,\"replicas\":[0],\"log_dirs\":[\"$D2\"]}]}" > "$T/mv.json"
+# The last 500 written one every 10 ms from before the move is asked until after it is done, so the move meets them.
+( tail -500 "$T/want" | while IFS= read -r l; do printf '%s\n' "$l"; sleep 0.01; done |
+  "$BIN" s produce t --partition "$XP" > "$T/prod.out" 2>&1; echo $? > "$T/prod.rc" ) &
+prod=$!
 out=$(KT kafka-reassign-partitions.sh --execute --reassignment-json-file "$T/mv.json")
 grep -qi 'successfully started' <<<"$out" && ok || bad "kafka-reassign-partitions.sh starts the move to the other directory" "$(tail -3 <<<"$out")"
-tail -500 "$T/want" | "$BIN" s produce t --partition "$XP" >/dev/null 2>&1
+wait "$prod"
+[ "$(cat "$T/prod.rc")" = 0 ] && ok || bad "a produce while its partition moves is held until it is placed, not refused" "$(head -c 300 "$T/prod.out")"
 for _ in $(seq 1 300); do [ -d "$D2/$X" ] && [ ! -d "$D1/$X" ] && break; sleep 0.1; done
 [ -d "$D2/$X" ] && [ ! -d "$D1/$X" ] && ok || bad "$X lies in the other directory after the move, and no longer in the first" "$(ls "$D1" | tr '\n' ' ') | $(ls "$D2" | tr '\n' ' ')"
 for _ in $(seq 1 20); do

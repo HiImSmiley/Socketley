@@ -4592,6 +4592,12 @@ void stream_run::command(uint64_t ticket, std::string_view payload)
             bool value_null = false;
             if (r.left() > 0)
                 r.flag(value_null);
+            // Held while its partition moves to another directory, as a Kafka producer retries it: not refused.
+            if (dir_moving(name, static_cast<int32_t>(part)))
+            {
+                m_dir_parked.emplace_back(ticket, std::string(payload));
+                return;
+            }
             partition* p = local(name, static_cast<int32_t>(part));
             if (!p)
                 return answer("error: partition " + std::to_string(part) + " of " + name + " is not led here");
