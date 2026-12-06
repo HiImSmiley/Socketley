@@ -229,7 +229,12 @@ bool compiler::expr_of(const bound::expr& e, reg& out)
             if (m_explicit_coll.count(r))
             {
                 if (explicit_coll && i.coll != t.coll)
-                    return fail("42P21", "collation mismatch between explicit collations", e.loc);
+                {
+                    const collator* x = collator_of(i.coll);
+                    const collator* y = collator_of(t.coll);
+                    return fail("42P21", "collation mismatch between explicit collations \"" + (x ? x->name : "?") +
+                                             "\" and \"" + (y ? y->name : "?") + "\"", e.loc);
+                }
                 i.coll = t.coll, explicit_coll = true, conflict = false;
             }
             else if (!explicit_coll && i.coll && i.coll != t.coll)
