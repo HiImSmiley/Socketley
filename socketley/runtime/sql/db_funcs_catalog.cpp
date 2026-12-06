@@ -297,6 +297,19 @@ void register_catalog(registry& g)
         f.vol = volatility::stable;
         f.out_columns = {{"pubid", types::oid}, {"relid", types::oid}, {"attrs", types::int2vector}, {"qual", types::text}};
     }
+    // Postgres 19's, which its tablesync calls: the rows of one table, a publication that is none passed over.
+    add_srf(g, "pg_get_publication_tables", {text_array, types::oid}, record);
+    {
+        auto& f = const_cast<func_info&>(*g.by_name["pg_get_publication_tables"].back());
+        f.vol = volatility::stable;
+        f.out_columns = {{"pubid", types::oid}, {"relid", types::oid}, {"attrs", types::int2vector}, {"qual", types::text}};
+    }
+    add_srf(g, "pg_get_publication_sequences", {text}, record);
+    {
+        auto& f = const_cast<func_info&>(*g.by_name["pg_get_publication_sequences"].back());
+        f.vol = volatility::stable;
+        f.out_columns = {{"relid", types::oid}};
+    }
     add_srf(g, "pg_get_sequence_data", {regclass}, record);
     const_cast<func_info&>(*g.by_name["pg_get_sequence_data"].back()).out_columns = {
         {"last_value", int8}, {"is_called", bool_}};

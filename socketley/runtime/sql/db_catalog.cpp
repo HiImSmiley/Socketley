@@ -2218,6 +2218,8 @@ const std::vector<system_table>& system_tables()
           {"creation_time", types::timestamptz}}},
         {12015, pc, "pg_publication_tables",
          {{"pubname", N}, {"schemaname", N}, {"tablename", N}, {"attnames", types::name_array}, {"rowfilter", T}}},
+        // Postgres 19's, which its subscriber reads: empty, as no publication here publishes sequences.
+        {12016, pc, "pg_publication_sequences", {{"pubname", N}, {"schemaname", N}, {"sequencename", N}}},
         {12014, pc, "pg_replication_slots",
          {{"slot_name", N}, {"plugin", N}, {"slot_type", T}, {"datoid", O}, {"database", N}, {"temporary", B},
           {"active", B}, {"active_pid", I4}, {"xmin", T}, {"catalog_xmin", T},

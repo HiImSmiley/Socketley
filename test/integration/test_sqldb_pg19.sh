@@ -7,7 +7,8 @@
 # type oid8, GRANTED BY, CHECKPOINT's options, ALTER CONSTRAINT [NOT] ENFORCED of a CHECK, CREATE SCHEMA's forward
 # foreign keys, the settings 19 changed, REPACK beside CLUSTER, WAIT FOR LSN, the catalog views 19 added, the warning
 # for a password near its VALID UNTIL, the plans of IS DISTINCT FROM NULL and NOT IN, table_privileges, aclexplode and
-# aclitem, pg_settings, PL/pgSQL's CONTEXT lines, pg_operator and pg_cast. The expected text is Postgres 19.0's for the
+# aclitem, pg_settings, PL/pgSQL's CONTEXT lines, pg_operator and pg_cast, and the publication's sequences a 19
+# subscriber asks for. The expected text is Postgres 19.0's for the
 # same statements.
 set -uo pipefail
 
@@ -3361,6 +3362,79 @@ checkf iso 'SELECT datname, confl_tablespace, confl_lock, confl_snapshot, confl_
 WANT
 )"
 checkf iso 'SELECT count(*) FROM pg_stat_user_functions' "$(cat <<'WANT'
+ count 
+-------
+     0
+(1 row)
+WANT
+)"
+# What a Postgres 19 subscriber asks its publisher at CREATE SUBSCRIPTION: the sequences beside the tables.
+check iso 'CREATE TABLE pg19_pubt (id int PRIMARY KEY); CREATE PUBLICATION pg19_pub FOR TABLE pg19_pubt' "$(cat <<'WANT'
+
+WANT
+)"
+check iso 'SELECT * FROM pg_publication_sequences' "$(cat <<'WANT'
+ pubname | schemaname | sequencename 
+---------+------------+--------------
+(0 rows)
+WANT
+)"
+check iso 'SELECT * FROM pg_get_publication_sequences('\''pg19_pub'\'')' "$(cat <<'WANT'
+ relid 
+-------
+(0 rows)
+WANT
+)"
+check iso 'SELECT * FROM pg_get_publication_sequences('\''nopub'\'')' "$(cat <<'WANT'
+ERROR:  publication "nopub" does not exist
+WANT
+)"
+check iso 'SELECT attname, atttypid::regtype FROM pg_attribute WHERE attrelid = '\''pg_publication_sequences'\''::regclass ORDER BY attnum' "$(cat <<'WANT'
+   attname    | atttypid 
+--------------+----------
+ pubname      | name
+ schemaname   | name
+ sequencename | name
+(3 rows)
+WANT
+)"
+check iso 'SELECT DISTINCT n.nspname, c.relname, c.relkind, gpt.attrs FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace JOIN (SELECT (pg_get_publication_tables(VARIADIC array_agg(pubname::text))).* FROM pg_publication WHERE pubname IN ('\''pg19_pub'\'')) AS gpt ON gpt.relid = c.oid UNION ALL SELECT DISTINCT s.schemaname, s.sequencename, '\''S'\''::"char" AS relkind, NULL::int2vector AS attrs FROM pg_catalog.pg_publication_sequences s WHERE s.pubname IN ('\''pg19_pub'\'')' "$(cat <<'WANT'
+ nspname |  relname  | relkind | attrs 
+---------+-----------+---------+-------
+ public  | pg19_pubt | r       | 1
+(1 row)
+WANT
+)"
+
+# The tablesync of a Postgres 19 subscriber: one table's column list and row filter, from pg_get_publication_tables of
+# the subscription's publications and the table's OID.
+check iso 'CREATE TABLE pg19_pt2 (id int PRIMARY KEY, v text, w int); CREATE TABLE pg19_pu2 (id int PRIMARY KEY); CREATE PUBLICATION pg19_p1 FOR TABLE pg19_pt2 (id, v) WHERE (id > 1), pg19_pu2; CREATE PUBLICATION pg19_p2 FOR TABLE pg19_pt2' "$(cat <<'WANT'
+
+WANT
+)"
+check iso 'SELECT DISTINCT  (CASE WHEN (array_length(gpt.attrs, 1) = c.relnatts)   THEN NULL ELSE gpt.attrs END)  FROM pg_get_publication_tables(ARRAY['\''pg19_p1'\''], '\''pg19_pt2'\''::regclass) gpt,  pg_class c WHERE c.oid = gpt.relid' "$(cat <<'WANT'
+ attrs 
+-------
+ 1 2
+(1 row)
+WANT
+)"
+check iso 'SELECT DISTINCT pg_get_expr(gpt.qual, gpt.relid)  FROM pg_get_publication_tables(ARRAY['\''pg19_p1'\''], '\''pg19_pt2'\''::regclass) gpt' "$(cat <<'WANT'
+ pg_get_expr 
+-------------
+ (id > 1)
+(1 row)
+WANT
+)"
+check iso 'SELECT p.pubname, g.attrs, g.qual IS NULL AS unfiltered FROM pg_get_publication_tables(ARRAY['\''pg19_p1'\'', '\''pg19_p2'\''], '\''pg19_pt2'\''::regclass) g JOIN pg_publication p ON p.oid = g.pubid ORDER BY 1' "$(cat <<'WANT'
+ pubname | attrs | unfiltered 
+---------+-------+------------
+ pg19_p1 | 1 2   | f
+ pg19_p2 | 1 2 3 | t
+(2 rows)
+WANT
+)"
+check iso 'SELECT count(*) FROM pg_get_publication_tables(ARRAY['\''pg19_p1'\''], 0) a, pg_get_publication_tables(ARRAY['\''nop'\''], '\''pg19_pu2'\''::regclass) b' "$(cat <<'WANT'
  count 
 -------
      0

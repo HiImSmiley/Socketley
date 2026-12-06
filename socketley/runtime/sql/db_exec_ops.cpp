@@ -6466,10 +6466,13 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
         }
         else if (f == "pg_get_publication_tables")
         {
-            // VARIADIC arr hands the names as one array, a plain call as one text each.
+            // VARIADIC arr hands the names as one array, a plain call as one text each; (names, relid) one table's.
+            const bool one = n.args.size() == 2 && n.args[1].type.oid == types::oid;
             std::vector<std::string> names;
-            for (size_t i = 0; i < n.args.size(); ++i)
+            for (size_t i = 0; i < (one ? 1 : n.args.size()); ++i)
             {
+                if (nulls[i])
+                    continue;
                 if (n.args[i].type.oid != types::text_array)
                 {
                     names.emplace_back(args[i].s.view());
@@ -6484,7 +6487,21 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             }
             std::vector<std::vector<std::optional<std::string>>> rows;
             db_error err;
-            if (!e.cx.host || !e.cx.host->publication_tables(names, rows, err))
+            if (one)
+            {
+                if (nulls[1])
+                    names.clear();
+                const std::string relid = std::to_string(static_cast<uint32_t>(args[1].i32));
+                for (const std::string& name : names)
+                {
+                    std::vector<std::vector<std::optional<std::string>>> of;
+                    if (e.cx.host && e.cx.host->publication_tables({name}, of, err))
+                        for (auto& r : of)
+                            if (r.size() > 1 && r[1] == relid)
+                                rows.push_back(std::move(r));
+                }
+            }
+            else if (!e.cx.host || !e.cx.host->publication_tables(names, rows, err))
             {
                 e.fail(err.sqlstate.empty() ? db_error{"0A000", "pg_get_publication_tables needs a session"} : err);
                 SQL_FAIL();
@@ -6906,6 +6923,17 @@ stream function_scan_op(const function_scan_node& n, env& e, const row_ref* oute
             };
             emit({text_or_null(input_err.message), text_or_null(input_err.detail), text_or_null({}),
                   text_or_null(input_err.sqlstate)});
+        }
+        else if (f == "pg_get_publication_sequences")
+        {
+            // No publication publishes sequences: a name that is none is refused, as Postgres refuses it.
+            std::vector<std::vector<std::optional<std::string>>> rows;
+            db_error err;
+            if (!e.cx.host || !e.cx.host->publication_tables({std::string(args[0].s.view())}, rows, err))
+            {
+                e.fail(err.sqlstate.empty() ? db_error{"0A000", "pg_get_publication_sequences needs a session"} : err);
+                SQL_FAIL();
+            }
         }
         else if (f == "pg_listening_channels")
         {
