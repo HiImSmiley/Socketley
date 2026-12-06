@@ -50,7 +50,7 @@ w() {   # <statement> [database]: at whichever node takes it
     for i in $(seq 1 60); do
         for n in $UP; do
             out=$(q "$n" "$1" "${2:-shop}")
-            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"does not exist"*|*"leadership is moving"*|*"could not learn"*) continue;; esac
+            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"timeout expired"*|*"does not exist"*|*"leadership is moving"*|*"could not learn"*) continue;; esac
             echo "$out"; return 0
         done
         sleep 0.25
