@@ -61,7 +61,7 @@ const char* operator_of(metric m);
 bool index_dims_ok(std::string_view method, type_oid t, int32_t typmod, db_error& e);
 
 // The graph's arrays live in one memfd reserved whole and sparse, so the database's other shards map it once and search
-// it themselves (a view); the owner changes it under a seqlock its views check after each search.
+// it themselves (a view); the owner only appends and stamps nodes and publishes their count after them.
 class hnsw_graph : public std::enable_shared_from_this<hnsw_graph>
 {
 public:
@@ -130,7 +130,6 @@ public:
     // Searches on helper threads share it; the loop takes it alone to apply a commit.
     mutable socketley::writer_first_lock rw;
     // The owner: its views told a change begins, and after it what they may read (count, entry, state).
-    void begin_change();
     void publish(bool ready);
     // The owner: its views told the graph is no longer the index's.
     void retire();

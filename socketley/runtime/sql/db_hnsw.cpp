@@ -160,11 +160,8 @@ struct hnsw_graph::scratch : walk
 struct hnsw_graph::head
 {
     uint64_t magic;
-    std::atomic<uint64_t> version;   // the seqlock: odd while the owner changes the graph
-    std::atomic<uint32_t> count;     // the nodes a view may read
+    std::atomic<uint64_t> snap;      // the nodes a view may read, the entry and its level, in one word: see pack_snap
     std::atomic<uint32_t> state;     // 0 building, 1 ready, 2 gone
-    std::atomic<int64_t> entry;
-    std::atomic<int32_t> top;
     std::atomic<uint32_t> dim;
     uint32_t type, metric, m, efc;
 };
@@ -173,6 +170,12 @@ static_assert(sizeof(std::atomic<uint64_t>) == 8 && std::atomic<uint64_t>::is_al
 namespace
 {
 thread_local hnsw_graph::scratch t_walk;
+
+// count in the high 32 bits, top + 1 in 5 bits, entry + 1 in 27 bits (most_nodes is 2^26, max_level 15).
+uint64_t pack_snap(uint32_t count, int64_t entry, int top)
+{
+    return uint64_t{count} << 32 | static_cast<uint64_t>(top + 1) << 27 | static_cast<uint64_t>(entry + 1);
+}
 }
 
 bool opclass_for(std::string_view method, std::string_view name, type_oid t, const std::string& type_name, opclass& out,
@@ -318,8 +321,7 @@ hnsw_graph::hnsw_graph(opclass c, uint32_t m, uint32_t ef_construction)
     h->metric = static_cast<uint32_t>(c.m);
     h->m = m;
     h->efc = ef_construction;
-    h->entry.store(-1, std::memory_order_relaxed);
-    h->top.store(-1, std::memory_order_relaxed);
+    h->snap.store(pack_snap(0, -1, -1), std::memory_order_relaxed);
 }
 
 hnsw_graph::~hnsw_graph()
@@ -395,26 +397,16 @@ bool hnsw_graph::fits(std::string_view prepared) const
     return m_n == 0 || dims_of(prepared) == m_dim;
 }
 
-void hnsw_graph::begin_change()
-{
-    if (m_base)
-        memfd_region::begin_write(m_head->version);
-}
-
 void hnsw_graph::publish(bool ready)
 {
     if (!m_base)
         return;
     head* h = m_head;
-    h->count.store(m_n, std::memory_order_relaxed);
-    h->entry.store(m_entry, std::memory_order_relaxed);
-    h->top.store(m_top, std::memory_order_relaxed);
     h->dim.store(static_cast<uint32_t>(m_dim), std::memory_order_relaxed);
+    // Released after the new nodes' vectors, keys, levels and stamps, which a view reads only below this count.
+    h->snap.store(pack_snap(m_n, m_entry, m_top), std::memory_order_release);
     if (ready && h->state.load(std::memory_order_relaxed) == 0)
         h->state.store(1, std::memory_order_release);
-    // An odd version is the change begun before, which ends here.
-    if (const uint64_t v = h->version.load(std::memory_order_relaxed); v & 1)
-        memfd_region::end_write(h->version, v);
 }
 
 void hnsw_graph::retire()
@@ -629,7 +621,7 @@ void hnsw_graph::layer(const char* q, const std::vector<uint32_t>& entry, size_t
         }
         for (const uint32_t nb : s.nb)
         {
-            // A view's read torn by a change can name a node past what it may read; the seqlock throws the walk away.
+            // A link the owner wrote after a view's snapshot can name a node past the count it may read.
             if (nb >= limit || !s.mark(nb))
                 continue;
             const float d = dist(q, at(nb));
@@ -872,6 +864,9 @@ void hnsw_graph::walk_down(const char* q, size_t ef, uint64_t oldest, int64_t en
 void hnsw_graph::search(std::string_view q, size_t ef, uint64_t oldest,
                         std::vector<std::pair<float, uint32_t>>& out) const
 {
+    // A published graph is walked as its views walk it, so the owner's searches never wait for its writer.
+    if (m_base && search_view(q, ef, oldest, out))
+        return;
     std::shared_lock hold(rw);
     walk_down(q.data(), ef, oldest, m_entry, m_top, m_n, out);
 }
@@ -879,26 +874,14 @@ void hnsw_graph::search(std::string_view q, size_t ef, uint64_t oldest,
 bool hnsw_graph::search_view(std::string_view q, size_t ef, uint64_t oldest,
                              std::vector<std::pair<float, uint32_t>>& out) const
 {
-    const head* h = m_head;
-    for (int attempt = 0; attempt < 4; ++attempt)
-    {
-        const uint64_t v = h->version.load(std::memory_order_acquire);
-        if (h->state.load(std::memory_order_acquire) != 1)
-            return false;
-        if (v & 1)
-        {
-            std::this_thread::yield();
-            continue;
-        }
-        const uint32_t limit = h->count.load(std::memory_order_relaxed);
-        walk_down(q.data(), ef, oldest, h->entry.load(std::memory_order_relaxed),
-                  h->top.load(std::memory_order_relaxed), limit, out);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (h->version.load(std::memory_order_relaxed) == v)
-            return true;
-    }
-    out.clear();
-    return false;
+    if (m_head->state.load(std::memory_order_acquire) != 1)
+        return false;
+    // Nodes are only appended and stamped, so a walk beside the owner's writes reads every node below its count whole;
+    // a link list it reads mid-rewrite names nodes still, and those past the count are skipped.
+    const uint64_t s = m_head->snap.load(std::memory_order_acquire);
+    walk_down(q.data(), ef, oldest, static_cast<int64_t>(s & ((uint64_t{1} << 27) - 1)) - 1,
+              static_cast<int>((s >> 27) & 31) - 1, static_cast<uint32_t>(s >> 32), out);
+    return true;
 }
 
 size_t hnsw_graph::memory() const
@@ -928,7 +911,7 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
     tree_id last = 0;
     hnsw_graph* g = nullptr;
     std::unique_lock<socketley::writer_first_lock> hold;
-    // Each graph's changes inside one write of its seqlock, published to its views once they are all in.
+    // Each graph's changes are published to its views once they are all in.
     const auto done_with = [&] {
         if (g && hold.owns_lock())
             g->publish(false);
@@ -943,8 +926,6 @@ void hnsw_registry::published(const commit& c, uint64_t ts)
             g = it == m_graphs.end() ? nullptr : it->second.get();
             hold = g && g->st == hnsw_graph::state::ready ? std::unique_lock(g->rw)
                                                            : std::unique_lock<socketley::writer_first_lock>();
-            if (hold.owns_lock())
-                g->begin_change();
         }
         if (!g)
             continue;

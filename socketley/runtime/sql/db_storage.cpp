@@ -1601,12 +1601,13 @@ void disk_store::pump()
                 young.push_back(p);
                 return true;
             });
-            // A bundle applied with later ones is published with the last of them.
-            if (!j->merged)
-                m_versions->publish(j->after, std::move(j->replaced), std::move(young));
+            // Before the commits are visible, so a snapshot that holds one finds its rows in an index's graph too.
             if (on_published)
                 for (size_t i = 0; i < j->commits.size() && i < j->ts.size(); ++i)
                     on_published(j->commits[i], j->ts[i]);
+            // A bundle applied with later ones is published with the last of them.
+            if (!j->merged)
+                m_versions->publish(j->after, std::move(j->replaced), std::move(young));
             // Another shard reads the catalog again when a bundle wrote its rows; its snapshots hold across ANALYZE's.
             bool cat = false, schema = false;
             for (const db::commit& cm : j->commits)

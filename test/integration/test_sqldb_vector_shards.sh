@@ -12,6 +12,8 @@
 #     published to the views
 #   * a view kept after DROP INDEX and CREATE INDEX: the mirror searching a graph no longer the index's
 #   * a torn read under a writer returned as an answer: rows out of distance order or missing
+#   * a mirror's search that has to begin again whenever the owner writes, so under a steady writer it gives up on its
+#     view and asks the owner for nearly every search
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -175,9 +177,15 @@ out=$(run write)
 ok "$(get seen "$out")" "24" "rows the owner inserted and deleted are in and out of every shard's next search"
 out=$(run reindex)
 ok "$(get wrong "$out")" "0" "after DROP INDEX and CREATE INDEX every shard searches the new graph"
+asks0=$(stat_sum graph_asks)
+views0=$(stat_sum graph_views)
 out=$(run torn)
+asks=$(( $(stat_sum graph_asks) - asks0 ))
+views=$(( $(stat_sum graph_views) - views0 ))
 ok "$(get torn_bad "$out")" "0" "searches beside a writer answer ten rows in distance order"
 ok "$(get torn_reads "$out")" "many" "the readers ran beside the writer"
+ok "$([ "$asks" -le 6 ] && [ "$views" -ge 100 ] && echo yes || echo "no (asks $asks, views $views)")" "yes" \
+    "beside the writer the mirrors keep searching their views without asking the owner"
 ok "$("$BIN" stats vs 2>/dev/null | awk -F: '$1=="move_refused" {s+=$2} END {print s+0}')" "0" "no move refused"
 
 echo ""
