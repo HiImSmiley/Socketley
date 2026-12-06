@@ -28,10 +28,61 @@ program& program::operator=(const program& o)
     return *this;
 }
 
+namespace
+{
+struct column_pool
+{
+    std::vector<std::vector<column>> free;
+    size_t held{0};   // the columns in `free`
+};
+thread_local column_pool t_columns;
+constexpr size_t pool_columns = 1024;   // 4 MB a thread at most
+}
+
+std::vector<column> take_columns(size_t n)
+{
+    auto& f = t_columns.free;
+    // Among the last few kept, one of exactly n columns, else the last one wider.
+    size_t pick = f.size();
+    for (size_t i = f.size(); i-- > 0 && f.size() - i <= 8;)
+    {
+        if (f[i].size() == n)
+        {
+            pick = i;
+            break;
+        }
+        if (f[i].size() > n && pick == f.size())
+            pick = i;
+    }
+    std::vector<column> v;
+    if (pick < f.size())
+    {
+        v.swap(f[pick]);
+        f.erase(f.begin() + static_cast<std::ptrdiff_t>(pick));
+        t_columns.held -= v.size();
+    }
+    v.resize(n);
+    return v;
+}
+
+void give_columns(std::vector<column>& v)
+{
+    if (v.empty() || t_columns.held + v.size() > pool_columns)
+        return;
+    t_columns.held += v.size();
+    t_columns.free.push_back(std::move(v));
+    v.clear();
+}
+
+batch::~batch() { give_columns(cols); }
+
 void batch::reset(size_t ncols)
 {
     rows = 0;
-    cols.resize(ncols);
+    if (cols.empty() && ncols)
+        cols = take_columns(ncols);
+    else
+        cols.resize(ncols);
     for (column& c : cols)
         std::fill(std::begin(c.nulls), std::end(c.nulls), 0);
     values.clear();

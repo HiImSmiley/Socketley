@@ -383,7 +383,9 @@ bool domain_set::check(type_oid domain, type_ref t, const datum& v, bool null, d
 
 eval_status run_program(const program& p, const batch* input, uint16_t rows, const row_ref* outer, env& e, evaluator& ev)
 {
-    if (ev.regs.size() < p.regs.size())
+    if (ev.regs.empty())
+        ev.regs = take_columns(p.regs.size());
+    else if (ev.regs.size() < p.regs.size())
         ev.regs.resize(p.regs.size());
     for (size_t r = 0; r < p.regs.size(); ++r)
         ev.regs[r].type = p.regs[r];

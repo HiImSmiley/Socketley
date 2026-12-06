@@ -53,8 +53,17 @@ struct batch
     uint16_t rows{0};
     std::vector<column> cols;
     arena values;
+    batch() = default;
+    batch(batch&&) = default;
+    batch& operator=(batch&&) = default;
+    ~batch();
     void reset(size_t ncols);
 };
+
+// Column vectors of batches and evaluators that ended, kept within the thread for the next statement's: a column's
+// 4 KB is then neither allocated nor zeroed again.  take_columns gives `n` columns, give_columns keeps `v`'s.
+std::vector<column> take_columns(size_t n);
+void give_columns(std::vector<column>& v);
 
 // ── expressions ─────────────────────────────────────────────────────────────
 

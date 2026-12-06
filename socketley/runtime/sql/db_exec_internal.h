@@ -239,6 +239,10 @@ struct evaluator
     size_t resume_pc{SIZE_MAX};
     uint16_t resume_row{0};
     std::vector<std::array<uint64_t, 4>> resume_masks;
+    evaluator() = default;
+    evaluator(evaluator&&) = default;
+    evaluator& operator=(evaluator&&) = default;
+    ~evaluator() { give_columns(regs); }
 };
 
 enum class eval_status : uint8_t { ok, wait, error };
