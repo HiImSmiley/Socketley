@@ -4515,7 +4515,7 @@ void db_session::fill_view(const ddl_effect::view_fill& f, std::function<void(db
     const std::string view = r->name;
     const bool concurrently = f.concurrently;
     std::weak_ptr<bool> alive = m_alive;
-    auto fill = [this, alive, insert, concurrently, done]() {
+    std::function<void()> fill = [this, alive, insert, concurrently, done]() {
         run_internal_tag(insert, true, [alive, concurrently, done](db_error e, uint64_t, std::string tag) {
             if (alive.expired())
                 return;
@@ -4533,7 +4533,55 @@ void db_session::fill_view(const ddl_effect::view_fill& f, std::function<void(db
     };
     if (!concurrently)
         return fill();
-    // refresh_by_match_merge: the new rows may hold no two equal ones without a NULL.
+    // refresh_by_match_merge: the rows no longer there go, the new ones come; a row matches by the unique index's
+    // columns and every column's text, as Postgres' join on the key and the record image.
+    std::vector<std::string> cols;
+    for (const column_desc& c : r->columns)
+        if (!c.dropped)
+            cols.push_back(quote_identifier(c.name));
+    std::string match;
+    for (const index_desc& x : r->indexes)
+        if (x.unique && !x.where_sql && x.valid && std::none_of(x.columns.begin(), x.columns.end(), [](int16_t a) {
+                return a == 0;
+            }))
+        {
+            for (const int16_t a : x.columns)
+                if (const column_desc* c = a > 0 && static_cast<size_t>(a) <= r->columns.size() ? &r->columns[a - 1] : nullptr)
+                    match += (match.empty() ? "" : " AND ") + ("n." + quote_identifier(c->name)) + " = m." +
+                             quote_identifier(c->name);
+            break;
+        }
+    for (const std::string& c : cols)
+        match += " AND n." + c + "::text IS NOT DISTINCT FROM m." + c + "::text";
+    std::string list;
+    for (const std::string& c : cols)
+        list += (list.empty() ? "" : ", ") + c;
+    const std::string mv = quote_identifier(sc->name) + "." + quote_identifier(r->name);
+    const std::string newdata = "(" + r->view_sql + ") n(" + list + ")";
+    const std::string del = "DELETE FROM " + mv + " m WHERE NOT EXISTS (SELECT 1 FROM " + newdata + " WHERE " + match + ")";
+    const std::string ins = "INSERT INTO " + mv + " SELECT n.* FROM " + newdata + " WHERE NOT EXISTS (SELECT 1 FROM " + mv +
+                            " m WHERE " + match + ")";
+    const tree_id tree = r->tree;
+    fill = [this, alive, del, ins, tree, done]() {
+        // ExclusiveLock, as Postgres': readers go on, another refresh or a writer waits.
+        m_txn->lock_table(tree, table_mode::exclusive, lock_wait::block, [this, alive, del, ins, done](db_error e) {
+            if (alive.expired())
+                return;
+            if (!e.sqlstate.empty())
+                return done(e, 0);
+            run_internal_tag(del, true, [this, alive, ins, done](db_error e, uint64_t, std::string) {
+                if (alive.expired())
+                    return;
+                if (!e.sqlstate.empty())
+                    return done(e, 0);
+                run_internal_tag(ins, true, [alive, done](db_error e, uint64_t, std::string) {
+                    if (!alive.expired())
+                        done(e, 0);
+                }, nullptr, true);
+            }, nullptr, true);
+        });
+    };
+    // The new rows may hold no two equal ones without a NULL.
     auto first = std::make_shared<std::vector<std::optional<std::string>>>();
     run_internal_tag("SELECT x::text FROM (" + r->view_sql + ") x WHERE x IS NOT NULL GROUP BY 1 HAVING count(*) > 1 LIMIT 1",
                      true, [alive, first, view, fill, done](db_error e, uint64_t rows, std::string) {

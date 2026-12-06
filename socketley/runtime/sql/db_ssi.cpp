@@ -113,14 +113,17 @@ db_error ssi::read(sxact& r, tree_id t, std::string_view lo, std::string_view hi
     return {};
 }
 
-db_error ssi::write(sxact& w, tree_id t, std::string_view key)
+db_error ssi::write(sxact& w, tree_id t, std::string_view key, bool record)
 {
     if (w.doomed)
         return serialization_failure("Canceled on identification as a pivot, during conflict in checking.");
-    w.wrote = true;
-    auto& keys = w.writes[t];
-    if (keys.find(key) == keys.end())
-        keys.emplace(key);
+    if (record)
+    {
+        w.wrote = true;
+        auto& keys = w.writes[t];
+        if (keys.find(key) == keys.end())
+            keys.emplace(key);
+    }
     for (auto& [id, rp] : m_all)
     {
         sxact& r = *rp;

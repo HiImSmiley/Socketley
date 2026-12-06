@@ -744,12 +744,20 @@ db_error txn::serial_read(tree_id t, std::string_view lo, std::string_view hi, b
     return e ? fail_with(std::move(e)) : db_error{};
 }
 
-db_error txn::serial_write(tree_id t, std::string_view key)
+db_error txn::serial_write(tree_id t, std::string_view key, bool record)
 {
     if (!m_sx)
         return {};
-    db_error e = m_mgr.m_ssi->write(*m_sx, t, key);
+    db_error e = m_mgr.m_ssi->write(*m_sx, t, key, record);
     return e ? fail_with(std::move(e)) : db_error{};
+}
+
+db_error txn::unique_violation(tree_id t, std::string_view key, bool soft)
+{
+    if (db_error e = serial_write(t, key, false))
+        return e;
+    return soft ? db_error{"23505", "duplicate key value violates unique constraint", {}}
+                : fail("23505", "duplicate key value violates unique constraint");
 }
 
 void txn::serial_end(bool committed, uint64_t commit_ts)
@@ -1482,7 +1490,7 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
     if (created_here(t))
         return done(write(t, key, std::move(row)));
     std::weak_ptr<txn> self = weak_from_this();
-    auto finish = [self, t, key, row = std::move(row), done, probe, duplicate](lock_status st) mutable {
+    auto finish = [self, t, key, row = std::move(row), done, probe](lock_status st) mutable {
         auto p = self.lock();
         if (!p)
             return;
@@ -1493,14 +1501,14 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
         // A committed row under the key, at the newest state, makes it a duplicate: a pending one first.
         std::optional<std::string> in_flight;
         if (p->pending_row(t, key, in_flight))
-            return done(in_flight ? duplicate(*p, probe) : p->write(t, key, std::move(row)));
+            return done(in_flight ? p->unique_violation(t, key, probe) : p->write(t, key, std::move(row)));
         auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
-        p->read_at(*latest, t, key, [self, latest, t, key, row = std::move(row), done, probe, duplicate](step s, std::string) mutable {
+        p->read_at(*latest, t, key, [self, latest, t, key, row = std::move(row), done, probe](step s, std::string) mutable {
             auto q = self.lock();
             if (!q)
                 return;
             if (s == step::row)
-                return done(duplicate(*q, probe));
+                return done(q->unique_violation(t, key, probe));
             done(q->write(t, key, std::move(row)));
         });
     };
@@ -1550,8 +1558,7 @@ void txn::check_unique(tree_id index, std::string prefix, std::function<void(db_
         size_t live = 0;
         auto skip = p->pending_under(index, prefix, live);
         if (live)
-            return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
-                              : p->fail("23505", "duplicate key value violates unique constraint"));
+            return done(p->unique_violation(index, prefix, probe));
         auto latest = std::make_shared<snapshot>(p->m_mgr.m_store.latest());
         std::shared_ptr<cursor> c = p->m_mgr.m_store.scan(*latest, index, prefix, false);
         p->unique_scan(c, latest, index, prefix, std::move(skip), std::move(done), probe);
@@ -1589,8 +1596,7 @@ void txn::unique_scan(std::shared_ptr<cursor> c, std::shared_ptr<snapshot> s, tr
         const auto* o = own(index, k);
         if ((o && !*o) || skip->count(k))
             continue;
-        return done(probe ? db_error{"23505", "duplicate key value violates unique constraint", {}}
-                          : fail("23505", "duplicate key value violates unique constraint"));
+        return done(unique_violation(index, prefix, probe));
     }
 }
 

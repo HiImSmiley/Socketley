@@ -158,6 +158,7 @@ private:
     bool create_table(const ast::create_table_statement& s);
     bool create_index(const ast::create_index_statement& s);
     bool index_options(const std::vector<ast::option>& with, std::vector<std::string>& out);
+    bool gin_options(const std::vector<ast::option>& with, std::vector<std::string>& out);
     std::string nextval_text(oid schema, const std::string& name) const;
     void follow_sequence(const relation_desc& before, const relation_desc& after);
     bool create_sequence(const ast::create_sequence_statement& s);
@@ -1710,6 +1711,35 @@ bool ddl::create_table(const ast::create_table_statement& s)
     return true;
 }
 
+// A GIN index's WITH options, as reloptions keeps them: fastupdate and gin_pending_list_limit (64 and up).
+bool ddl::gin_options(const std::vector<ast::option>& with, std::vector<std::string>& out)
+{
+    for (const ast::option& o : with)
+    {
+        if (o.name == "fastupdate")
+        {
+            static constexpr std::string_view words[] = {"on", "off", "true", "false", "yes", "no", "1", "0", "t", "f"};
+            if (o.k != ast::option::kind::none &&
+                std::find(std::begin(words), std::end(words), o.value) == std::end(words))
+                return fail("22023", "invalid value for boolean option \"fastupdate\": " + o.value, o.loc);
+        }
+        else if (o.name == "gin_pending_list_limit")
+        {
+            int64_t v = 0;
+            const auto [p, ec] = std::from_chars(o.value.data(), o.value.data() + o.value.size(), v);
+            if (o.k != ast::option::kind::number || ec != std::errc{} || p != o.value.data() + o.value.size())
+                return fail("22023", "invalid value for integer option \"gin_pending_list_limit\": " + o.value, o.loc);
+            if (v < 64 || v > 2147483647)
+                return fail("22023", "value " + o.value + " out of bounds for option \"gin_pending_list_limit\"\n"
+                                     "DETAIL:  Valid values are between \"64\" and \"2147483647\".", o.loc);
+        }
+        else
+            return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+        out.push_back(o.name + "=" + (o.k == ast::option::kind::none ? std::string("true") : o.value));
+    }
+    return true;
+}
+
 // A btree's WITH options, as reloptions keeps them: fillfactor (10 to 100) and deduplicate_items.
 bool ddl::index_options(const std::vector<ast::option>& with, std::vector<std::string>& out)
 {
@@ -1758,26 +1788,9 @@ bool ddl::create_index(const ast::create_index_statement& s)
             return fail("0A000", "access method \"gin\" does not support unique indexes", s.loc);
         if (!s.include.empty())
             return fail("0A000", "access method \"gin\" does not support included columns", s.loc);
-        for (const ast::option& o : s.with)
-            if (o.name == "fastupdate")
-            {
-                static constexpr std::string_view words[] = {"on", "off", "true", "false", "yes", "no", "1", "0", "t", "f"};
-                if (o.k != ast::option::kind::none &&
-                    std::find(std::begin(words), std::end(words), o.value) == std::end(words))
-                    return fail("22023", "invalid value for boolean option \"fastupdate\": " + o.value, o.loc);
-            }
-            else if (o.name == "gin_pending_list_limit")
-            {
-                int64_t v = 0;
-                const auto [p, ec] = std::from_chars(o.value.data(), o.value.data() + o.value.size(), v);
-                if (o.k != ast::option::kind::number || ec != std::errc{} || p != o.value.data() + o.value.size())
-                    return fail("22023", "invalid value for integer option \"gin_pending_list_limit\": " + o.value, o.loc);
-                if (v < 64 || v > 2147483647)
-                    return fail("22023", "value " + o.value + " out of bounds for option \"gin_pending_list_limit\"\n"
-                                         "DETAIL:  Valid values are between \"64\" and \"2147483647\".", o.loc);
-            }
-            else
-                return fail("22023", "unrecognized parameter \"" + o.name + "\"", o.loc);
+        std::vector<std::string> given;
+        if (!gin_options(s.with, given))
+            return false;
     }
     // A hash index is a B+-tree here, held to what Postgres' hash access method takes: one key, equality alone.
     if (hash)
@@ -1868,10 +1881,7 @@ bool ddl::create_index(const ast::create_index_statement& s)
         return false;
     for (const std::string& n : s.include)
         cols += (cols.empty() ? "" : "_") + n;
-    if (gin)
-        for (const ast::option& o : s.with)
-            x.options.push_back(o.name + "=" + (o.k == ast::option::kind::none ? std::string("true") : o.value));
-    else if (!index_options(s.with, x.options))
+    if (gin ? !gin_options(s.with, x.options) : !index_options(s.with, x.options))
         return false;
     x.unique = s.unique;
     x.nulls_not_distinct = s.nulls_not_distinct;
@@ -2134,6 +2144,13 @@ bool ddl::refresh(const ast::refresh_statement& s)
     }
     if (!not_in_use(*r, "REFRESH MATERIALIZED VIEW"))
         return false;
+    // CONCURRENTLY merges the new rows into the same trees (refresh_by_match_merge): readers go on reading them.
+    if (s.concurrently)
+    {
+        m_out.view_rows = ddl_effect::view_fill{r->id, true};
+        m_out.view = m_cur;
+        return true;
+    }
     // New, empty trees as TRUNCATE makes them; the old ones go with the commit.
     relation_desc n = *r;
     m_out.dropped.push_back(n.tree);
@@ -4915,7 +4932,9 @@ bool ddl::alter_index(const ast::alter_table_statement& s)
         case T::reset_options:
         {
             std::vector<std::string> given;
-            if (c.t == T::set_options && !index_options(c.options, given))
+            const auto ix = std::find_if(r.indexes.begin(), r.indexes.end(), [&](const index_desc& i) { return i.id == id; });
+            const bool gin = ix != r.indexes.end() && ix->method == "gin";
+            if (c.t == T::set_options && !(gin ? gin_options(c.options, given) : index_options(c.options, given)))
                 return false;
             for (index_desc& i : r.indexes)
                 if (i.id == id)

@@ -52,7 +52,8 @@ public:
     // A read of [lo, hi] (hi_end: to the tree's end) of tree `t`; a conflict out to each concurrent writer there.
     db_error read(sxact& r, tree_id t, std::string_view lo, std::string_view hi, bool hi_end);
     // A write of `key`: a conflict in from each concurrent transaction that read it.
-    db_error write(sxact& w, tree_id t, std::string_view key);
+    // `record` false: the write a unique violation stopped, checked as Postgres' _bt_check_unique does, not kept.
+    db_error write(sxact& w, tree_id t, std::string_view key, bool record = true);
     // Before the commit: a doomed transaction or a pivot whose others have not committed yet fails here.
     db_error precommit(sxact& x);
     void committed(sxact& x, uint64_t commit_ts);

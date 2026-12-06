@@ -597,7 +597,10 @@ private:
     uint64_t m_safe_wait{0};
     std::function<void(db_error)> m_safe_ready;
     db_error serial_read(tree_id t, std::string_view lo, std::string_view hi, bool hi_end);
-    db_error serial_write(tree_id t, std::string_view key);
+    db_error serial_write(tree_id t, std::string_view key, bool record = true);
+    // 23505 for a committed or pending row under `key`; SERIALIZABLE first checks the conflict the write would have
+    // made, as _bt_check_unique does, so a rw-conflict the violation would mask still ends with 40001.
+    db_error unique_violation(tree_id t, std::string_view key, bool soft);
     void serial_end(bool committed, uint64_t commit_ts);
     void abort_level();
     // 25P02 (or what ended it from outside, once) when the transaction cannot go on.
