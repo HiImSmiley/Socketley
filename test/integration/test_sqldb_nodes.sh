@@ -67,11 +67,13 @@ w() {   # <statement> [database] -> the answer
     for i in $(seq 1 60); do
         for n in $UP; do
             out=$(q "$n" "$1" "${2:-shop}")
-            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"does not exist"*|*"too many entries"*|*"leadership is moving"*) continue;; esac
+            case "$out" in *"does not lead"*|*"read-only transaction"*|*"no longer leads"*|*"is not known"*|*"could not connect"*|*"does not exist"*|*"too many entries"*|*"leadership is moving"*|*"could not learn"*) continue;; esac
             echo "$out"; return 0
         done
         sleep 0.25
     done
+    # What each node says of its groups' leaders and logs, so a red run shows why no node took the write.
+    for n in $UP; do echo "    nodes on $n:"; "$BIN" "$n" nodes 2>&1 | sed 's/^/      /'; done >&2
     echo "$out"; return 1
 }
 # The first node whose `nodes` says it leads `db`.
@@ -101,6 +103,13 @@ out=$(w "CREATE TABLE acct (id int PRIMARY KEY, bal int NOT NULL)")
 same "a table made at shop's leader" "$out" ""
 out=$(w "INSERT INTO acct SELECT g, 100 FROM generate_series(1, 50) g")
 same "50 rows written at the leader" "$out" ""
+leaders() { for n in a b c; do "$BIN" $n nodes 2>/dev/null; done | awk -F'\t' '$3=="leader" {print $1}' | sort | tr '\n' ' '; }
+got=""; for _ in $(seq 1 50); do got=$(leaders); [ "$got" = "fromzero postgres shop socketley_global " ] && break; sleep 0.1; done
+same "nodes lists fromzero, shop, postgres and socketley_global on every node, one leader each" "$got" "fromzero postgres shop socketley_global "
+# Every database's leader moves to the catalog's, so Postgres clients find one primary.
+lead_nodes() { for n in a b c; do "$BIN" $n nodes 2>/dev/null | awk -F'\t' -v n=$n '$3=="leader" {print n}'; done | sort -u | tr '\n' ' '; }
+got=""; for _ in $(seq 1 100); do got=$(lead_nodes); [ "$(echo $got | wc -w)" = 1 ] && break; sleep 0.1; done
+same "every database is led by the node that leads socketley_global" "$(echo $got | wc -w)|$(leader_of socketley_global) " "1|$got"
 L=$(leader_of shop)
 for n in a b c; do same "node $n reads the 50 rows" "$(wait_rows $n 50)" "50"; done
 same "the sum is alike on every node" "$(q a 'SELECT sum(bal) FROM acct')|$(q b 'SELECT sum(bal) FROM acct')|$(q c 'SELECT sum(bal) FROM acct')" "5000|5000|5000"
@@ -117,13 +126,6 @@ out=$(PGPASSWORD=app-pw timeout 30 "$(psql_bin)" -XAtq "host=127.0.0.1,127.0.0.1
 same "target_session_attrs=read-write finds leader $L among a, b, c and writes there" "$out" "998"
 same "the refused write left nothing" "$(q "$L" 'SELECT count(*) FROM acct WHERE id = 999')" "0"
 w "DELETE FROM acct WHERE id = 998" > /dev/null
-leaders() { for n in a b c; do "$BIN" $n nodes 2>/dev/null; done | awk -F'\t' '$3=="leader" {print $1}' | sort | tr '\n' ' '; }
-got=""; for _ in $(seq 1 50); do got=$(leaders); [ "$got" = "fromzero postgres shop socketley_global " ] && break; sleep 0.1; done
-same "nodes lists fromzero, shop, postgres and socketley_global on every node, one leader each" "$got" "fromzero postgres shop socketley_global "
-# Every database's leader moves to the catalog's, so Postgres clients find one primary.
-lead_nodes() { for n in a b c; do "$BIN" $n nodes 2>/dev/null | awk -F'\t' -v n=$n '$3=="leader" {print n}'; done | sort -u | tr '\n' ' '; }
-got=""; for _ in $(seq 1 100); do got=$(lead_nodes); [ "$(echo $got | wc -w)" = 1 ] && break; sleep 0.1; done
-same "every database is led by the node that leads socketley_global" "$(echo $got | wc -w)|$(leader_of socketley_global) " "1|$got"
 
 # Commits answered under load, then the leader killed: every answered one is on the new leader.
 L=$(leader_of shop)
@@ -153,8 +155,11 @@ t1=$(date +%s%N)
 [ -n "$NL" ] && [ $(( (t1 - t0) / 1000000 )) -lt 5000 ] && ok "node $NL leads shop $(( (t1 - t0) / 1000000 )) ms after $L was killed" \
     || bad "a new leader within 5 s" "$NL after $(( (t1 - t0) / 1000000 )) ms"
 acked=$(wc -l < "$T/acked")
-missing=0; for i in $(cat "$T/acked"); do [ "$(q "$NL" "SELECT count(*) FROM acct WHERE id = $i")" = 1 ] || missing=$((missing+1)); done
-same "every one of the $acked answered commits is on the new leader" "$missing" "0"
+# Read at the leader's commit index: a node elected a moment ago may not have applied the last terms' entries yet,
+# and the lead may move on to the catalog's leader meanwhile.
+ids=$(paste -sd, "$T/acked")
+got=$(w "SET socketley.read = leader; SELECT coalesce(string_agg(i::text, ',' ORDER BY i), 'none') FROM unnest(ARRAY[$ids]::int[]) i WHERE NOT EXISTS (SELECT 1 FROM acct WHERE id = i)")
+same "every one of the $acked answered commits is on the new leader (those missing)" "$got" "none"
 out=$(w "INSERT INTO acct VALUES (500, 7)")
 same "writes go on after the kill" "$out" ""
 NL=$(leader_of shop)
