@@ -48,6 +48,8 @@ struct server_conn
     bool trimming{false};
     // A read has brought bytes; the first is a single recv, so a client that asks once and closes owes no withdrawal.
     bool rd_heard{false};
+    // The overload::reason the runtime's limits turned it away for, kept to be told so in its protocol; -1 for none.
+    int8_t refused{-1};
     // Its answers are sent by the runtime itself (reads_singly()), so it reads a single read after each, into rbuf.
     bool rd_single{false};
     // The far side's end, met by the standing recv while no read was wanted, and taken up when one is.
@@ -145,6 +147,9 @@ public:
     virtual void serve(const std::shared_ptr<server_conn>& c) = 0;
     // Called once a connection is open and reading.
     virtual void accepted(const std::shared_ptr<server_conn>&) {}
+    // Whether a connection the runtime's limits turn away is still opened, its `refused` set, for accepted() to tell
+    // the client so in its protocol and close it; false closes it before a byte is read.
+    virtual bool answers_refusal() const { return false; }
     // Called when everything answered went; true when the runtime goes on writing to it itself.
     virtual bool written(const std::shared_ptr<server_conn>&) { return false; }
     // Called as each write takes `n` bytes, before written(); for a runtime that gives credit back as bytes leave.
@@ -360,6 +365,8 @@ private:
     // A connection's state made and counted for a descriptor that is this server's now: null (and it closed) when its
     // TLS session could not be made.
     std::shared_ptr<server_conn> open_conn(int fd);
+    // A connection the runtime's limits turned away, opened for answers_refusal(); false when it is closed unanswered.
+    bool answer_refusal(int fd);
     bool bind_one(int family, const sockaddr* a, socklen_t len, uint16_t port, bool shared, int& out, std::string& why);
     std::shared_ptr<server_conn> conn_of(io_request* req);
     // The buffer ring, set up before the first connection so its pages are not counted against one.
@@ -421,6 +428,9 @@ private:
     void check_live(const server_conn& c) const;
 #endif
     size_t m_max_conns;
+    // Connections open only to be told they were refused, at most refusing_max at once past which they close unanswered.
+    size_t m_refusing{0};
+    static constexpr size_t refusing_max = 64;
     bool m_bounded{false};
     size_t m_unfinished_max{unfinished_default};
     size_t m_unfinished{0};

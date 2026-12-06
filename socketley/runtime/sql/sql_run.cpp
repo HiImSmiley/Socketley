@@ -1737,6 +1737,25 @@ void sql_run::front_hooks::accepted(const std::shared_ptr<http::server_conn>& c)
             std::memcpy(l->key_secret.data() + i, &r, std::min<size_t>(8, l->key_secret.size() - i));
         }
     run.m_clients[l->number] = l;
+    // Turned away by the runtime's limits: told so as Postgres tells a client it cannot take, not by a silent close.
+    if (c->refused >= 0)
+    {
+        if (c->refused == static_cast<int8_t>(socketley::overload::reason::pressure))
+        {
+            l->shed = refusal("53200", "out of memory");
+            l->shed->detail = "The server is short of memory and takes no new connection until it has more.";
+        }
+        else
+            l->shed = refusal("53300", "sorry, too many clients already");
+        if (run.m_owner.get_protocol() == sql_instance::protocol::mysql)
+        {
+            l->my = std::make_unique<my::server_session>(*l);
+            l->my->refuse(*l->shed);
+        }
+        else
+            l->s = std::make_unique<pg::server_session>(*l);
+        return;
+    }
     // on_connect may turn it away before a byte is read; a handed one it saw on the shard that took it.
     if (!m && !run.m_lua.connect(l->addr, l->local, false))
     {

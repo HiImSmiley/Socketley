@@ -320,6 +320,13 @@ bool server_session::startup_packet(std::string_view packet)
     if (!read_startup(packet, v, why))
         return refuse("08P01", why);
     m_startup_raw.assign(packet);
+    if (const sql_error* e = m_io.turned_away())
+    {
+        send_error(*e, true);
+        m_phase = phase::closed;
+        m_io.close();
+        return false;
+    }
     if (m_direct_tls && m_io.alpn() != "postgresql")
         return refuse("08P01", "direct TLS without the ALPN protocol postgresql");
     if (physical_asked(v.get("replication")))

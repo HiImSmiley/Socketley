@@ -1431,7 +1431,10 @@ bool runtime_instance::admit_connection(int fd)
     }
     socketley::overload::reason why{};
     if (!m_overload.admit_connection(0, from, why))
+    {
+        m_last_refusal = why;
         return false;
+    }
     if (from)
         m_conn_networks.emplace(fd, peer);
     return true;

@@ -402,9 +402,14 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
     {
         // The flag's limit is the runtime's, the default this process's own.
         const size_t asked = m_rt.get_max_connections();
-        if (m_stopped || (asked ? m_rt.connections_full(m_conns.size(), asked) : m_conns.size() >= m_max_conns)
-            || !m_rt.admit_connection(fd))
-            m_loop.close_fd(fd);
+        const bool refused = !m_stopped && ((asked ? m_rt.connections_full(m_conns.size(), asked)
+                                                   : m_conns.size() >= m_max_conns) ||
+                                            !m_rt.admit_connection(fd));
+        if (m_stopped || refused)
+        {
+            if (m_stopped || !answer_refusal(fd))
+                m_loop.close_fd(fd);
+        }
         else if (auto c = open_conn(fd))
         {
             // The hook first, as for an adopted one: a hook that hands the connection to another process before a
@@ -422,6 +427,23 @@ void conn_server::accept_done(struct io_uring_cqe* cqe, bool v6)
     }
     if (!pending && !m_stopped && fd != -ECANCELED)
         v6 ? arm_accept6() : arm_accept();
+}
+
+bool conn_server::answer_refusal(int fd)
+{
+    if (!m_hooks.answers_refusal() || m_refusing >= refusing_max)
+        return false;
+    const auto why = static_cast<int8_t>(m_rt.last_refusal());
+    // open_conn closes the descriptor itself where it fails.
+    auto c = open_conn(fd);
+    if (!c)
+        return true;
+    c->refused = why;
+    ++m_refusing;
+    m_hooks.accepted(c);
+    if (!c->dead)
+        arm_read(c);
+    return true;
 }
 
 std::shared_ptr<server_conn> conn_server::conn_of(io_request* req)
@@ -1124,6 +1146,8 @@ void conn_server::close_conn(const std::shared_ptr<server_conn>& c)
     if (c->dead)
         return;
     c->dead = true;
+    if (c->refused >= 0)
+        --m_refusing;
     m_rt.connection_closed(c->fd);
     m_hooks.closing(c);
     m_unfinished -= c->counted;

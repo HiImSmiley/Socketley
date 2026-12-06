@@ -192,6 +192,8 @@ public:
     // A request this runtime refused under its own limit, counted with the others.
     void shed(socketley::overload::reason r) { m_overload.count(r); }
     const socketley::overload::gate& overload() const { return m_overload; }
+    // Why connections_full() or admit_connection() last turned a connection away.
+    socketley::overload::reason last_refusal() const { return m_last_refusal; }
 
     // Rate limiting (messages per second, 0 = unlimited)
     void set_rate_limit(double rate);
@@ -771,6 +773,7 @@ public:
         if (all < limit)
             return false;
         m_overload.count(socketley::overload::reason::connections);
+        m_last_refusal = socketley::overload::reason::connections;
         return true;
     }
 
@@ -1131,6 +1134,7 @@ private:
     uint32_t m_max_connections = 0;
     uint32_t m_max_per_network = 0;
     socketley::overload::gate m_overload;
+    socketley::overload::reason m_last_refusal{};
     // The peer of each connection counted against its network, only while a per-network bound is set.
     std::unordered_map<int, sockaddr_storage> m_conn_networks;
     // The runtime's own cgroup's memory.pressure, opened once and read at most once a second.

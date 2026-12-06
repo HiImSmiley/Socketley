@@ -289,6 +289,8 @@ error_info error_of(const pg::sql_error& e, std::string_view schema)
         set(1179, "25000");
     else if (s == "54000" || s == "53200")
         set(1041, "HY000");
+    else if (s == "53300")
+        set(1040, "08004", "Too many connections");
     return r;
 }
 
@@ -373,6 +375,18 @@ void server_session::start()
     build_handshake(m_payload, h);
     m_seq = 0;
     send_payload(m_payload);
+}
+
+void server_session::refuse(const pg::sql_error& e)
+{
+    const error_info i = error_of(e, {});
+    m_payload.clear();
+    // No capabilities agreed yet, so no SQLSTATE: a client reads all after the code as the message.
+    build_err(m_payload, 0, i.code, i.sqlstate, i.message);
+    m_seq = 0;
+    send_payload(m_payload);
+    m_phase = phase::closed;
+    m_io.close();
 }
 
 size_t server_session::feed(std::string_view bytes)

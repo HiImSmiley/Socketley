@@ -178,6 +178,9 @@ public:
     // A server of several shards takes the connection to the one that owns `database` once its startup packet is read;
     // true when it goes there, and this session ends without a word, its packet and what follows not consumed.
     virtual bool hand_over(std::string_view /*database*/) { return false; }
+    // The FATAL a connection the server's limits turned away is answered with once its startup packet is read; none
+    // for one it took.
+    virtual const sql_error* turned_away() const { return nullptr; }
     // A session that keeps its pipeline (keep_pipeline): an error the runtime answers by moving the connection
     // elsewhere, which then never reaches the client; true when it is so taken, else the error as it is to be sent.
     virtual bool redirect(sql_error& /*e*/) { return false; }

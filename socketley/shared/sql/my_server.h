@@ -103,6 +103,8 @@ public:
 
     // The greeting; sent once, before any feed().
     void start();
+    // A connection the server's limits turned away: an ERR in place of the handshake, then the end.
+    void refuse(const pg::sql_error& e);
     // The bytes the client sent and the session has not consumed; how many of them this call consumed.  While a
     // statement runs nothing is consumed; server_io::wake says when to feed again.
     size_t feed(std::string_view bytes);

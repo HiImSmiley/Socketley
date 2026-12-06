@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -87,6 +88,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     bool mirror_waited{false};   // waited once for this shard's mirror before going to the owner
     uint8_t hand_tries{0};       // handovers the owner's mailbox did not take yet
     std::string hand_db;         // the database hand_over() named
+    std::optional<pg::sql_error> shed;   // what a connection the runtime's limits turned away is told
     std::string held;
     bool held_lost{false};   // answers of this pipeline went out: it cannot run again elsewhere
     bool moving{false}, move_begun{false};
@@ -127,6 +129,7 @@ struct client_link final : socketley::http::server_conn, pg::server_io, my::serv
     std::string_view secret() const override { return key_secret; }
     void cancel(uint32_t pid, std::string_view secret) override;
     bool hand_over(std::string_view database) override;
+    const pg::sql_error* turned_away() const override { return shed ? &*shed : nullptr; }
     bool redirect(pg::sql_error& e) override;
     void pipeline_done() override;
     void pipeline_flushed() override;
@@ -251,6 +254,7 @@ private:
         sql_run& run;
         std::shared_ptr<socketley::http::server_conn> make_conn() override;
         void accepted(const std::shared_ptr<socketley::http::server_conn>& c) override;
+        bool answers_refusal() const override { return true; }
         void serve(const std::shared_ptr<socketley::http::server_conn>& c) override;
         bool keeps_open(const socketley::http::server_conn& c) const override;
         bool closes_idle(const socketley::http::server_conn& c) const override;
