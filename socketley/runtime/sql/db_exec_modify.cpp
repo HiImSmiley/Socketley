@@ -2750,3 +2750,448 @@ std::string stored_key_detail(const target_table& t, size_t x, std::string_view 
 }
 
 }   // namespace socketley::sql::db
+
+namespace socketley::sql::db
+{
+
+struct point_write::scratch
+{
+    exec::env e;
+    exec::table_row old, nw;
+    std::vector<exec::table_row> rows;    // INSERT's rows, made before the first is written
+    std::vector<exec::evaluator> sev, cev;
+    exec::evaluator vev;
+    arena out;
+    std::function<void(point_step, db_error)> done;
+};
+
+point_write::point_write() = default;
+point_write::~point_write() = default;
+
+namespace
+{
+
+// A change of the key, an index's, a foreign or a referenced key's column reaches past the row.
+std::vector<bool> reaching(const target_table& t)
+{
+    std::vector<bool> reach(t.columns.size(), false);
+    const auto mark = [&](std::span<const uint16_t> cols) {
+        for (const uint16_t c : cols)
+            if (c < reach.size())
+                reach[c] = true;
+    };
+    mark(t.key);
+    for (const auto& ix : t.indexes)
+        mark(ix.columns);
+    for (const auto& fk : t.foreign_keys)
+        mark(fk.columns);
+    for (const auto& rf : t.referenced_by)
+        mark(rf.key);
+    return reach;
+}
+
+// What every point change leaves to the executor: triggers, RETURNING, ON CONFLICT, the table's checks (row security's
+// among them), generated, ON UPDATE and expression columns, publication row filters, partial indexes.
+bool plain_change(const modify_node& m)
+{
+    const target_table& t = m.table;
+    if (!m.returning.empty() || m.on_conflict || m.copy || !m.before_row.empty() || !m.after_row.empty() ||
+        !t.checks.empty() || !t.generated.empty() || !t.on_update.empty() || !t.row_filters.empty() || !t.exprs.empty())
+        return false;
+    return std::none_of(t.indexes.begin(), t.indexes.end(), [](const auto& ix) { return ix.where.has_value(); });
+}
+
+bool point_insert_of(const modify_node& m, point_write& w)
+{
+    const target_table& t = m.table;
+    if (!plain_change(m) || !t.foreign_keys.empty() || m.children.size() != 1)
+        return false;
+    for (const auto& ix : t.indexes)
+        if (ix.unique || !ix.gin.empty())
+            return false;
+    const node* n = m.children[0].get();
+    if (n->kind == node_kind::project && n->children.size() == 1)
+    {
+        w.shape = static_cast<const project_node*>(n);
+        for (const program& x : w.shape->exprs)
+            if (x.volatile_)
+                return false;
+        n = n->children[0].get();
+    }
+    if (n->kind != node_kind::values)
+        return false;
+    w.values = static_cast<const values_node*>(n);
+    const size_t given = w.shape ? w.shape->exprs.size() : w.values->out.size();
+    if (w.values->rows.empty() || given < m.columns.size() || (t.key.empty() && w.values->rows.size() != 1))
+        return false;
+    for (const auto& row : w.values->rows)
+        for (const program& x : row)
+            if (x.volatile_)
+                return false;
+    for (size_t c = 0; c < t.columns.size(); ++c)
+        if (c < m.defaults.size() && m.defaults[c] && m.defaults[c]->volatile_ &&
+            std::find(m.columns.begin(), m.columns.end(), c) == m.columns.end())
+            return false;
+    w.insert = &m;
+    w.table = t.tree;
+    w.lock = table_mode::row_exclusive;
+    return true;
+}
+
+}   // namespace
+
+std::unique_ptr<point_write> point_write_of(const plan& p)
+{
+    if (!p.root || !p.subplans.empty() || !p.first.empty() || !p.after.empty() || !p.unpopulated.empty() || p.mysql ||
+        p.writes_temp || !p.before_statement.empty() || !p.after_statement.empty())
+        return nullptr;
+    auto w = std::make_unique<point_write>();
+    w->p = &p;
+    const node* n = p.root.get();
+    if (p.tag == "INSERT" && n->kind == node_kind::insert)
+        return point_insert_of(static_cast<const modify_node&>(*n), *w) ? std::move(w) : nullptr;
+    if (p.tag == "UPDATE" && n->kind == node_kind::update)
+    {
+        const auto& m = static_cast<const modify_node&>(*n);
+        const target_table& t = m.table;
+        if (!plain_change(m) || m.children.size() != 1 || m.children[0]->kind != node_kind::scan || m.set.empty() ||
+            t.key.empty() || m.row_from.size() != t.columns.size())
+            return nullptr;
+        const auto& s = static_cast<const scan_node&>(*m.children[0]);
+        if (s.tree != t.tree || !exec::point_of_scan(s, nullptr, w->read))
+            return nullptr;
+        const std::vector<bool> reach = reaching(t);
+        for (const auto& [c, prog] : m.set)
+            if (c >= reach.size() || reach[c] || prog.volatile_)
+                return nullptr;
+        w->child_columns = s.columns;
+        w->update = &m;
+        w->mode = exec::update_mode(t, m.set);
+        w->lock = table_mode::row_exclusive;
+        w->table = t.tree;
+        return w;
+    }
+    if (p.tag != "SELECT")
+        return nullptr;
+    const project_node* proj = nullptr;
+    if (n->kind == node_kind::project && n->children.size() == 1)
+    {
+        proj = static_cast<const project_node*>(n);
+        n = n->children[0].get();
+    }
+    if (n->kind != node_kind::lock_rows || n->children.size() != 1 || n->children[0]->kind != node_kind::scan)
+        return nullptr;
+    const auto& lk = static_cast<const lock_rows_node&>(*n);
+    const auto& s = static_cast<const scan_node&>(*n->children[0]);
+    if (lk.targets.size() != 1 || lk.targets[0].tree != s.tree || lk.wait != lock_wait::block ||
+        !exec::point_of_scan(s, proj, w->read) || lk.targets[0].key_types.size() != w->read.key_types.size())
+        return nullptr;
+    // The executor locks by the key's plain values: a descending key column or another type names another key.
+    for (size_t i = 0; i < w->read.key_types.size(); ++i)
+        if (w->read.key_desc[i] || lk.targets[0].key_types[i].oid != w->read.key_types[i].oid)
+            return nullptr;
+    w->mode = lk.mode;
+    w->lock = table_mode::row_share;
+    w->table = s.tree;
+    return w;
+}
+
+namespace
+{
+
+// The env as the statement's driver sets it for one run; `done` kept where a later turn finds it.
+exec::env& point_env(point_write& w, const std::shared_ptr<txn>& tx, std::span<const std::pair<datum, bool>> params,
+                     const eval_context& cx, std::function<void(point_step, db_error)> done)
+{
+    point_write::scratch& s = *w.s;
+    exec::env& e = s.e;
+    e.p = w.p;
+    e.t = tx;
+    s.out.clear();
+    e.cx = cx;
+    e.cx.out = &s.out;
+    e.err = {};
+    e.params.clear();
+    for (const auto& [d, null] : params)
+    {
+        e.params.values.push_back(d);
+        e.params.nulls.push_back(null);
+    }
+    e.param_types = w.p->params;
+    s.done = std::move(done);
+    return e;
+}
+
+// The env lets the transaction go before `done`, which may run this statement again at once.
+void point_end(point_write& w, point_step st, db_error err)
+{
+    point_write::scratch& s = *w.s;
+    s.e.t.reset();
+    auto d = std::move(s.done);
+    if (st == point_step::row)
+        ++exec::g_point_statements;
+    d(st, std::move(err));
+}
+
+db_error eval_error(const exec::env& e, const char* what)
+{
+    return e.failed() ? e.err : db_error{"XX000", what};
+}
+
+// INSERT's rows from `i` on, each written as write_change writes a new row whose table has no foreign or unique keys.
+void insert_from(point_write& w, std::weak_ptr<txn> wt, size_t i)
+{
+    point_write::scratch& s = *w.s;
+    const target_table& tt = w.insert->table;
+    const auto tx = wt.lock();
+    if (!tx)
+        return point_end(w, point_step::error, db_error{"57P01", "the transaction ended"});
+    if (i == s.rows.size())
+        return point_end(w, point_step::row, {});
+    exec::table_row& nr = s.rows[i];
+    tx->changed();
+    const bool feed = tx->captures();
+    std::string nrow = exec::encode_table_row(tt, nr);
+    std::string kept = feed ? nrow : std::string();
+    tx->insert(tt.tree, nr.key, std::move(nrow),
+               [&w, wt, i, kept = std::move(kept), feed](db_error err) {
+        point_write::scratch& s = *w.s;
+        const target_table& tt = w.insert->table;
+        exec::table_row& nr = s.rows[i];
+        const auto tx = wt.lock();
+        if (!tx)
+            return point_end(w, point_step::error, db_error{"57P01", "the transaction ended"});
+        if (err)
+        {
+            if (err.sqlstate == "23505")
+            {
+                err.message = "duplicate key value violates unique constraint \"" + exec::pkey_name(tt) + "\"";
+                err.detail = exec::key_detail(tt, tt.key, nr, s.e.cx.tz, "already exists.");
+            }
+            return point_end(w, point_step::error, std::move(err));
+        }
+        if (feed)
+            tx->capture(tt.tree, 'c', nr.key, std::string(), kept);
+        std::unique_ptr<bool[]> nn;
+        std::string nk, ne;
+        for (const auto& ix : tt.indexes)
+        {
+            index_entry(ix, tt.columns, nr.v, exec::nulls_of(nr, nn), tt.key, nr.key, nk, ne);
+            if (db_error e = tx->put(ix.tree, nk, ne))
+                return point_end(w, point_step::error, std::move(e));
+        }
+        ++w.count;
+        insert_from(w, wt, i + 1);
+    }, false, tt.key.empty() && tt.rowid_state != 0);
+}
+
+void run_point_insert(point_write& w, txn& t, std::span<const std::pair<datum, bool>> params, eval_context cx,
+                      std::function<void(point_step, db_error)> done)
+{
+    const modify_node& m = *w.insert;
+    const target_table& tt = m.table;
+    point_write::scratch& s = *w.s;
+    exec::env& e = point_env(w, t.shared_from_this(), params, cx, std::move(done));
+    // Every row made and checked before the first is written, so a wait before then leaves the executor nothing done.
+    const auto& vrows = w.values->rows;
+    s.rows.resize(vrows.size());
+    std::vector<bool> given(tt.columns.size(), false);
+    for (const uint16_t c : m.columns)
+        given[c] = true;
+    const size_t width = w.values->out.size();
+    batch b;
+    for (size_t r = 0; r < vrows.size(); ++r)
+    {
+        b.reset(width);
+        for (size_t c = 0; c < width; ++c)
+        {
+            datum d{};
+            bool null = false;
+            b.cols[c].type = w.values->out[c];
+            if (exec::run_scalar(vrows[r][c], nullptr, e, s.vev, d, null) != exec::eval_status::ok)
+                return point_end(w, point_step::error, eval_error(e, "a VALUES row did not evaluate"));
+            b.cols[c].set_null(0, null);
+            if (!null)
+                exec::copy_value(b.cols[c].type, d, b.values, b.cols[c].values[0]);
+        }
+        b.rows = 1;
+        exec::table_row& nr = s.rows[r];
+        nr.reset(tt.columns.size());
+        for (size_t i = 0; i < m.columns.size(); ++i)
+        {
+            const uint16_t c = m.columns[i];
+            const column* v = &b.cols[i];
+            if (w.shape)
+            {
+                s.sev.resize(w.shape->exprs.size());
+                const program& x = w.shape->exprs[i];
+                if (exec::run_program(x, &b, 1, nullptr, e, s.sev[i]) != exec::eval_status::ok)
+                    return point_end(w, point_step::error, eval_error(e, "a VALUES row did not evaluate"));
+                v = &s.sev[i].regs[x.result];
+            }
+            nr.null[c] = v->null(0);
+            if (!nr.null[c])
+                exec::copy_value(tt.columns[c], v->values[0], nr.a, nr.v[c]);
+        }
+        for (size_t c = 0; c < tt.columns.size(); ++c)
+            if (!given[c] && c < m.defaults.size() && m.defaults[c])
+            {
+                datum d{};
+                bool null = false;
+                if (exec::run_scalar(*m.defaults[c], nullptr, e, s.vev, d, null) != exec::eval_status::ok)
+                    return point_end(w, point_step::error, eval_error(e, "a default did not evaluate"));
+                nr.null[c] = null;
+                if (!null)
+                    exec::copy_value(tt.columns[c], d, nr.a, nr.v[c]);
+            }
+        if (exec::check_row(tt, nr, e, s.cev) != exec::eval_status::ok)
+            return point_end(w, point_step::error, eval_error(e, "a row check did not evaluate"));
+        for (const uint16_t c : tt.key)
+            if (nr.null[c])
+            {
+                exec::not_null_violation(tt, nr, c, e);
+                return point_end(w, point_step::error, e.err);
+            }
+        if (!tt.key.empty())
+            nr.key = exec::table_key_of(tt, nr);
+    }
+    if (tt.key.empty())
+    {
+        // A table without a primary key: the one row's id from the session, which may first reserve a block of them.
+        int64_t id = 0;
+        db_error err;
+        switch (cx.host ? cx.host->next_row_id(tt.rowid_state, id, err, [] {}) : session_host::answer::wait)
+        {
+        case session_host::answer::ok: break;
+        case session_host::answer::wait: return point_end(w, point_step::wait, {});
+        case session_host::answer::error: return point_end(w, point_step::error, std::move(err));
+        }
+        datum d{};
+        d.i64 = id;
+        const type_ref i8{types::int8, -1};
+        s.rows[0].key = exec::key_of(std::span<const type_ref>(&i8, 1), std::span<const datum>(&d, 1), {});
+    }
+    w.count = 0;
+    insert_from(w, t.weak_from_this(), 0);
+}
+
+}   // namespace
+
+void run_point_write(point_write& w, txn& t, std::span<const std::pair<datum, bool>> params, eval_context cx,
+                     std::function<void(point_step, db_error)> done)
+{
+    if (!w.s)
+        w.s = std::make_unique<point_write::scratch>();
+    // A transaction whose writes wait for the store to catch up waits in the executor.
+    if (t.held_back())
+        return done(point_step::wait, {});
+    if (w.insert)
+        return run_point_insert(w, t, params, cx, std::move(done));
+    const point_read& r = w.read;
+    const size_t nk = r.key_types.size();
+    datum kv[point_key_columns];
+    bool kn[point_key_columns]{};
+    for (size_t i = 0; i < nk; ++i)
+    {
+        // A NULL key column names no row, as the executor's range does.
+        const uint32_t at = r.key_params[i];
+        if (at >= params.size() || params[at].second)
+            return done(point_step::none, {});
+        kv[i] = params[at].first;
+    }
+    std::string key, row;
+    encode_key(r.key_types, std::span<const datum>(kv, nk), std::span<const bool>(kn, nk),
+               std::span<const bool>(r.key_desc, nk), key);
+    // As the executor: the row its snapshot holds, then its lock, which may find a newer one.
+    switch (t.get(r.tree, key, row, [] {}))
+    {
+    case step::wait: return done(point_step::wait, {});
+    case step::end: return done(point_step::none, {});
+    case step::error:
+        return done(point_step::error,
+                    t.read_error().sqlstate.empty() ? db_error{"XX000", "a read failed"} : t.read_error());
+    case step::row: break;
+    }
+    // The executor waits for a lock another holds, and tests a newer row against WHERE again: both are its to do.
+    exec::env& e0 = point_env(w, t.shared_from_this(), params, cx, std::move(done));
+    e0.t.reset();
+    std::weak_ptr<txn> wt = t.weak_from_this();
+    t.lock_row(r.tree, key, w.mode, lock_wait::skip, [&w, wt, key](txn::lock_outcome lo) {
+        point_write::scratch& s = *w.s;
+        const auto tx = wt.lock();
+        if (!tx)
+            return point_end(w, point_step::error, db_error{"57P01", "the transaction ended"});
+        switch (lo.k)
+        {
+        case txn::lock_outcome::kind::ok: break;
+        case txn::lock_outcome::kind::gone: return point_end(w, point_step::none, {});
+        case txn::lock_outcome::kind::error: return point_end(w, point_step::error, std::move(lo.err));
+        case txn::lock_outcome::kind::changed:
+        case txn::lock_outcome::kind::skipped: return point_end(w, point_step::wait, {});
+        }
+        const point_read& r = w.read;
+        w.count = 1;
+        if (!w.update)
+        {
+            socketley::small_vector<datum, 32> vals(r.stored.size());
+            socketley::small_vector<bool, 32> nulls(r.stored.size());
+            if (!decode_row(r.table_columns, lo.row, r.stored, s.out, std::span<datum>(vals.data(), vals.size()),
+                            std::span<bool>(nulls.data(), nulls.size()), r.missing.get()))
+                return point_end(w, point_step::error, db_error{"XX001", "a stored row that does not decode"});
+            w.text.resize(r.pick.size());
+            w.null.assign(r.pick.size(), false);
+            for (size_t i = 0; i < r.pick.size(); ++i)
+            {
+                w.null[i] = nulls[r.pick[i]];
+                w.text[i].clear();
+                if (!w.null[i])
+                    to_text(r.types[i], vals[r.pick[i]], w.text[i], s.e.cx.tz);
+            }
+            return point_end(w, point_step::row, {});
+        }
+        const modify_node& m = *w.update;
+        const target_table& tt = m.table;
+        if (!exec::decode_all(tt, lo.row, s.old))
+            return point_end(w, point_step::error, db_error{"XX001", "a stored row that does not decode"});
+        exec::env& e = s.e;
+        e.t = tx;
+        // The SET over the child's row as the scan gives it, the old row's columns in its order.
+        batch b;
+        b.reset(w.child_columns.size());
+        for (size_t c = 0; c < w.child_columns.size(); ++c)
+        {
+            b.cols[c].type = m.children[0]->out[c];
+            b.cols[c].values[0] = s.old.v[w.child_columns[c]];
+            b.cols[c].set_null(0, s.old.null[w.child_columns[c]]);
+        }
+        b.rows = 1;
+        s.nw.copy_from(tt, s.old);
+        s.sev.resize(m.set.size());
+        for (size_t k = 0; k < m.set.size(); ++k)
+        {
+            const program& prog = m.set[k].second;
+            if (exec::run_program(prog, &b, 1, nullptr, e, s.sev[k]) != exec::eval_status::ok)
+                return point_end(w, point_step::error, eval_error(e, "a SET value did not evaluate"));
+            const column& v = s.sev[k].regs[prog.result];
+            const uint16_t col = m.set[k].first;
+            s.nw.null[col] = v.null(0);
+            if (!v.null(0))
+                exec::copy_value(tt.columns[col], v.values[0], s.nw.a, s.nw.v[col]);
+        }
+        if (exec::check_row(tt, s.nw, e, s.cev) != exec::eval_status::ok)
+            return point_end(w, point_step::error, eval_error(e, "a row check did not evaluate"));
+        s.nw.key = key;
+        // What write_change does for a row whose indexes, keys and references stay: the row put, and its capture.
+        tx->changed();
+        const bool feed = tx->captures();
+        std::string nrow = exec::encode_table_row(tt, s.nw);
+        if (db_error err = tx->put(tt.tree, key, feed ? nrow : std::move(nrow)))
+            return point_end(w, point_step::error, std::move(err));
+        if (feed)
+            tx->capture(tt.tree, 'u', key,
+                        tt.full_identity || tx->keeps_before() ? exec::encode_table_row(tt, s.old) : std::string(), nrow);
+        point_end(w, point_step::row, {});
+    });
+}
+
+}   // namespace socketley::sql::db

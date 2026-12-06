@@ -721,7 +721,8 @@ struct db_session::prepared
     pg::statement_shape shape;
     bool runs_plan{false};             // SELECT, INSERT, UPDATE, DELETE, VALUES; the rest runs as a command
     std::unique_ptr<point_read> point; // the plan as a point read, when it is one
-    const plan* point_of{nullptr};     // the plan `point` was taken from
+    std::unique_ptr<point_write> point_change;   // or as a point UPDATE, FOR UPDATE or INSERT
+    const plan* point_of{nullptr};     // the plan `point` and `point_change` were taken from
     bool analyze{false};               // EXPLAIN ANALYZE's run: the nodes count their rows and time
     plan_error fold_error;             // a constant of the query that does not compute, Bind's error
 };
@@ -6059,6 +6060,7 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
     if (st.p && st.point_of != st.p.get())
     {
         st.point = point_read_of(*st.p);
+        st.point_change = st.point ? nullptr : point_write_of(*st.p);
         st.point_of = st.p.get();
     }
     if (!max_rows && st.point)
@@ -6073,8 +6075,74 @@ void db_session::execute(std::string_view name, uint32_t max_rows, pg::result_si
                                          point_select(ps, e, out, finish, parked);
                                      });
     }
+    if (!max_rows && st.point_change)
+    {
+        if (db_error e = ensure_txn(); !e.sqlstate.empty())
+            return finish(e, {});
+        if (st.made_at == catalog_for_statement())
+            return m_txn->lock_table(st.point_change->table, st.point_change->lock, lock_wait::block,
+                                     [this, alive, ps, &out, finish, parked](db_error e) {
+                                         if (alive.expired())
+                                             return;
+                                         point_change(ps, e, out, finish, parked);
+                                     });
+    }
     auto params = ps->params;
     run_query(ps->st, std::move(params), out, false, max_rows, finish, parked);
+}
+
+void db_session::point_change(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
+                              std::function<void(db_error, std::string)> finish, std::function<void()> parked)
+{
+    if (e.sqlstate.empty() && m_cancel)
+        e = cancelled();
+    if (!e.sqlstate.empty())
+    {
+        m_txn->abort_with(e);
+        return finish(e, {});
+    }
+    point_write& w = *ps->st->point_change;
+    // A read-only transaction's refusal, and the room a change needs, are the executor's to answer.
+    const auto executor = [this, ps, &out, finish, parked] {
+        auto params = ps->params;
+        run_query(ps->st, std::move(params), out, false, 0, finish, parked);
+    };
+    if (m_txn->read_only() || ((w.update || w.insert) && !room_to_write().sqlstate.empty()))
+        return executor();
+    if (db_error b = m_txn->statement_begin(); !b.sqlstate.empty())
+        return finish(b, {});
+    eval_context cx{nullptr, &m_zone, m_xact_start, m_id};
+    cx.statement_ts = pg_now_us();
+    cx.host = this;
+    std::weak_ptr<bool> alive = m_alive;
+    run_point_write(w, *m_txn, ps->params, cx, [this, alive, ps, &out, finish, executor](point_step st, db_error err) {
+        if (alive.expired() || !m_txn)
+            return;
+        if (st == point_step::error)
+            m_txn->abort_with(err);
+        m_txn->statement_end();
+        if (st == point_step::error)
+            return finish(err, {});
+        if (st == point_step::wait)
+            return executor();
+        point_write& w = *ps->st->point_change;
+        const uint64_t n = st == point_step::row ? w.count : 0;
+        if (w.update || w.insert)
+        {
+            // The rows it changed count toward its table's next analyze once the transaction commits.
+            if (n)
+                m_txn_changes[w.table] += n;
+        }
+        else if (n)
+        {
+            std::vector<pg::text_value> v(w.text.size());
+            for (size_t i = 0; i < w.text.size(); ++i)
+                if (!w.null[i])
+                    v[i] = {false, w.text[i]};
+            out.row(v);
+        }
+        finish({}, tag_of(*ps->st->p, n));
+    });
 }
 
 void db_session::point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,

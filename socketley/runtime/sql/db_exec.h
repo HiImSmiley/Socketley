@@ -924,4 +924,40 @@ enum class point_step : uint8_t { row, none, wait, error };
 point_step run_point_read(const point_read& r, txn& t, std::span<const std::pair<datum, bool>> params, const zone* tz,
                           std::vector<std::string>& text, std::vector<bool>& null, db_error& err);
 
+// An UPDATE WHERE the whole primary key = $n whose SET reads the row and the parameters alone and leaves the key,
+// indexed, foreign and referenced columns as they are, a point read FOR UPDATE/SHARE that waits on no lock, or an
+// INSERT of VALUES rows (plan sqldb_P61 4.5): the rows read, locked, made and written without operators or the
+// statement's driver.  A table with triggers, checks, row security, generated or ON UPDATE columns, publication row
+// filters, foreign keys or (INSERT) a unique or partial index goes the executor's way, as does a volatile value.
+struct point_write
+{
+    point_read read;                      // the key; FOR UPDATE: the columns given
+    const plan* p{nullptr};
+    const modify_node* update{nullptr};   // UPDATE's node
+    const modify_node* insert{nullptr};   // INSERT's node
+    const values_node* values{nullptr};   // INSERT: its rows
+    const project_node* shape{nullptr};   // INSERT: the projection over them, or null
+    std::vector<uint16_t> child_columns;  // UPDATE: the table column of each column its program read
+    row_mode mode{row_mode::update};
+    table_mode lock{table_mode::row_exclusive};
+    tree_id table{0};                     // the table it locks
+    // Once run: the rows changed, inserted or locked, and FOR UPDATE's row.
+    uint64_t count{0};
+    std::vector<std::string> text;
+    std::vector<bool> null;
+    struct scratch;
+    std::unique_ptr<scratch> s;           // the run's environment and rows, kept for the next run
+    point_write();
+    ~point_write();
+};
+// The point write plan `p` is, or null for any other plan.
+std::unique_ptr<point_write> point_write_of(const plan& p);
+// `done` once, maybe from a later turn: row (`count` rows changed, inserted or locked), none, error, or wait when the
+// executor must run the statement instead (a lock held by another, a newer version of the row, a page not in memory, a
+// row id not reserved yet), with nothing done but a row lock the executor takes too.
+void run_point_write(point_write& w, txn& t, std::span<const std::pair<datum, bool>> params, eval_context cx,
+                     std::function<void(point_step, db_error)> done);
+// The point reads and writes this process ran without the executor (metrics).
+uint64_t point_statements_run();
+
 }   // namespace socketley::sql::db

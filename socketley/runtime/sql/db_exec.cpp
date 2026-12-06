@@ -371,6 +371,59 @@ void statement_run::cancel(bool deadline)
         m->e.wake();
 }
 
+namespace exec
+{
+
+uint64_t g_point_statements = 0;
+
+bool point_of_scan(const scan_node& s, const project_node* proj, point_read& r)
+{
+    if (!s.point || s.filter || !s.range.lists.empty() || !s.range.lower ||
+        s.range.lower->columns.size() > point_key_columns)
+        return false;
+    r.tree = s.tree;
+    for (const program& k : s.range.lower->columns)
+    {
+        if (k.code.size() != 1 || k.code[0].op != opcode::param || k.result != k.code[0].a)
+            return false;
+        r.key_desc[r.key_types.size()] = r.key_types.size() < s.range.desc.size() && s.range.desc[r.key_types.size()];
+        r.key_types.push_back(k.type);
+        r.key_params.push_back(k.code[0].b);
+    }
+    r.table_columns = s.table_columns;
+    r.missing = s.missing;
+    for (const uint16_t c : s.columns)
+    {
+        if (c == hidden_row_id || c >= s.table_columns.size())
+            return false;
+        r.stored.push_back(c);
+    }
+    const auto give = [&](size_t at, type_ref t) {
+        if (at >= r.stored.size() || t.oid != s.table_columns[r.stored[at]].oid || t.oid == types::regclass ||
+            t.oid == types::regtype || t.oid == types::regproc || t.oid == types::regprocedure)
+            return false;
+        r.pick.push_back(static_cast<uint16_t>(at));
+        r.types.push_back(t);
+        return true;
+    };
+    if (proj)
+    {
+        for (const program& x : proj->exprs)
+            if (x.code.size() != 1 || x.code[0].op != opcode::column || x.result != x.code[0].a ||
+                !give(x.code[0].b, x.type))
+                return false;
+    }
+    else
+        for (size_t i = 0; i < s.out.size(); ++i)
+            if (!give(i, s.out[i]))
+                return false;
+    return true;
+}
+
+}   // namespace exec
+
+uint64_t point_statements_run() { return exec::g_point_statements; }
+
 std::unique_ptr<point_read> point_read_of(const plan& p)
 {
     if (!p.root || !p.subplans.empty() || p.tag != "SELECT" || !p.unpopulated.empty())
@@ -384,47 +437,9 @@ std::unique_ptr<point_read> point_read_of(const plan& p)
     }
     if (n->kind != node_kind::scan)
         return nullptr;
-    const auto& s = static_cast<const scan_node&>(*n);
-    if (!s.point || s.filter || !s.range.lists.empty() || !s.range.lower ||
-        s.range.lower->columns.size() > point_key_columns)
-        return nullptr;
     auto r = std::make_unique<point_read>();
-    r->tree = s.tree;
-    for (const program& k : s.range.lower->columns)
-    {
-        if (k.code.size() != 1 || k.code[0].op != opcode::param || k.result != k.code[0].a)
-            return nullptr;
-        r->key_desc[r->key_types.size()] = r->key_types.size() < s.range.desc.size() && s.range.desc[r->key_types.size()];
-        r->key_types.push_back(k.type);
-        r->key_params.push_back(k.code[0].b);
-    }
-    r->table_columns = s.table_columns;
-    r->missing = s.missing;
-    for (const uint16_t c : s.columns)
-    {
-        if (c == hidden_row_id || c >= s.table_columns.size())
-            return nullptr;
-        r->stored.push_back(c);
-    }
-    const auto give = [&](size_t at, type_ref t) {
-        if (at >= r->stored.size() || t.oid != s.table_columns[r->stored[at]].oid || t.oid == types::regclass ||
-            t.oid == types::regtype || t.oid == types::regproc || t.oid == types::regprocedure)
-            return false;
-        r->pick.push_back(static_cast<uint16_t>(at));
-        r->types.push_back(t);
-        return true;
-    };
-    if (proj)
-    {
-        for (const program& x : proj->exprs)
-            if (x.code.size() != 1 || x.code[0].op != opcode::column || x.result != x.code[0].a ||
-                !give(x.code[0].b, x.type))
-                return nullptr;
-    }
-    else
-        for (size_t i = 0; i < s.out.size(); ++i)
-            if (!give(i, s.out[i]))
-                return nullptr;
+    if (!exec::point_of_scan(static_cast<const scan_node&>(*n), proj, *r))
+        return nullptr;
     return r;
 }
 
@@ -472,6 +487,7 @@ point_step run_point_read(const point_read& r, txn& t, std::span<const std::pair
         if (!null[i])
             to_text(r.types[i], vals[r.pick[i]], text[i], tz);
     }
+    ++exec::g_point_statements;
     return point_step::row;
 }
 

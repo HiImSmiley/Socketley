@@ -32,6 +32,11 @@
 #     with a filter over the district's 3,000 customers where the name's index gives the rows in c_first's order
 #   * ANALYZE counting only committed rows: the schema's own query string analyzed 0 rows, and W7 planned as without
 #     statistics until autovacuum's turn; pg_stats missing, or showing a table's values to a role without SELECT
+#   * W4's point writes (UPDATE ... WHERE the key = $n, SELECT ... FOR UPDATE, INSERT ... VALUES, prepared) run
+#     without the executor where the change stays in the row, and by it where it does not: a trigger not fired, a
+#     CHECK, NOT NULL, duplicate key or foreign key let through, an index left without the row or on its old value, a
+#     serial's or a default's value lost, a lock not taken or not waited for, a newer row's change lost, a rolled back
+#     change kept, or other rows, tags and errors than Postgres
 set -uo pipefail
 
 BIN="${BIN:-$(dirname "$0")/../../bin/Release/socketley}"
@@ -598,6 +603,85 @@ hm() {   # hm <port>: SHOW, a value, two refusals, and the same groups under a b
             FROM (SELECT b % 5000 g, count(*) n, sum(c) s FROM ga GROUP BY 1) x" 2>&1 | sed 's/^psql:[^E]*ERROR/ERROR/'
 }
 ok "$(hm "$P")" "$(hm "$PGP")" "hash_mem_multiplier as Postgres keeps it, the groups the same under either bound"
+
+# W4's point writes through the extended protocol: the rows, tags, errors and locks as Postgres', and a change a
+# trigger, an index or a CHECK must see run by the executor.
+PW="CREATE TABLE pw (id int PRIMARY KEY, k int, q int NOT NULL, b numeric(12,2), t text);
+CREATE INDEX pw_k ON pw (k);
+INSERT INTO pw SELECT g, g % 10, g, g / 4.0, 'r' || g FROM generate_series(1, 2000) g;
+CREATE TABLE pwt (id int PRIMARY KEY, q int, n int DEFAULT 0);
+CREATE FUNCTION pwt_count() RETURNS trigger LANGUAGE plpgsql AS \$\$ BEGIN NEW.n := OLD.n + 1; RETURN NEW; END \$\$;
+CREATE TRIGGER pwt_n BEFORE UPDATE ON pwt FOR EACH ROW EXECUTE FUNCTION pwt_count();
+INSERT INTO pwt SELECT g, g, 0 FROM generate_series(1, 10) g;
+CREATE TABLE pwc (id int PRIMARY KEY, q int CHECK (q < 100));
+INSERT INTO pwc VALUES (1, 1);
+CREATE TABLE pwh (a int, b text);
+CREATE TABLE pwd (id int PRIMARY KEY, n int DEFAULT 42, s text DEFAULT 'd');
+CREATE TABLE pws (id serial PRIMARY KEY, v int);
+CREATE TABLE pwf (id int PRIMARY KEY, r int REFERENCES pw (id));"
+run "$P" -c "$PW" >/dev/null
+run "$PGP" -c "$PW" >/dev/null
+pw_run() {   # pw_run <port>: point writes and reads with \bind, the tags printed
+    timeout 60 "$PGB/psql" -X -At -v ON_ERROR_STOP=0 "host=127.0.0.1 port=$1 user=postgres dbname=postgres" -f - <<'SQL' 2>&1 |
+UPDATE pw SET q = q + $1, b = b * 2, t = t || $1::text WHERE id = $2 \bind 5 7 \g
+SELECT id, q, b, t FROM pw WHERE id = 7;
+UPDATE pw SET q = $1 WHERE id = $2 \bind 1 99999 \g
+UPDATE pw SET q = NULL WHERE id = $1 \bind 8 \g
+UPDATE pw SET k = $1 WHERE id = $2 \bind 42 9 \g
+SELECT id, k FROM pw WHERE k = 42;
+UPDATE pwt SET q = q + $1 WHERE id = $2 \bind 1 3 \g
+SELECT id, q, n FROM pwt WHERE id = 3;
+UPDATE pwc SET q = q + $1 WHERE id = $2 \bind 500 1 \g
+SELECT q, t FROM pw WHERE id = $1 FOR UPDATE \bind 7 \g
+SELECT q FROM pw WHERE id = $1 FOR UPDATE \bind 99999 \g
+BEGIN;
+UPDATE pw SET q = q + $1 WHERE id = $2 \bind 1 10 \g
+ROLLBACK;
+SELECT q FROM pw WHERE id = 10;
+INSERT INTO pw VALUES ($1, $2, $3, $4, $5) \bind 3001 77 7 1.25 x \g
+INSERT INTO pw (id, k, q) VALUES ($1, 77, $2), ($3, 77, $4) \bind 3002 1 3003 2 \g
+INSERT INTO pw (id, q) VALUES ($1, $2) \bind 7 1 \g
+INSERT INTO pw (id) VALUES ($1) \bind 3004 \g
+SELECT id, k, q, b, t FROM pw WHERE k = 77 ORDER BY id;
+INSERT INTO pwh VALUES ($1, $2) \bind 1 h \g
+SELECT a, b FROM pwh;
+INSERT INTO pwd (id) VALUES ($1) \bind 1 \g
+SELECT id, n, s FROM pwd;
+INSERT INTO pws (v) VALUES ($1) \bind 5 \g
+INSERT INTO pws (v) VALUES ($1) \bind 6 \g
+SELECT id, v FROM pws ORDER BY id;
+INSERT INTO pwf VALUES ($1, $2) \bind 1 999999 \g
+SQL
+        sed 's/^psql:[^E]*ERROR/ERROR/'
+}
+pw_lock() {   # pw_lock <port>: one session holds a row FOR UPDATE and changes it; another's change waits and adds to it
+    local port=$1 bg t0 t1
+    timeout 60 "$PGB/psql" -X -At -q "host=127.0.0.1 port=$port user=postgres dbname=postgres" -f - >/dev/null 2>&1 <<'SQL' &
+BEGIN;
+SELECT q FROM pw WHERE id = $1 FOR UPDATE \bind 20 \g
+SELECT pg_sleep(1.5);
+UPDATE pw SET q = q + $1 WHERE id = $2 \bind 100 20 \g
+COMMIT;
+SQL
+    bg=$!
+    sleep 0.5
+    t0=$(date +%s%N)
+    printf 'UPDATE pw SET q = q + $1 WHERE id = $2 \\bind 1 20 \\g\n' |
+        timeout 60 "$PGB/psql" -X -At "host=127.0.0.1 port=$port user=postgres dbname=postgres" -f - 2>&1
+    t1=$(date +%s%N)
+    wait "$bg"
+    [ $(( (t1 - t0) / 1000000 )) -ge 700 ] && echo waited || echo "did not wait"
+    run "$port" -At -c "SELECT q FROM pw WHERE id = 20"
+}
+p0=$("$BIN" stats db | sed -n 's/^db_point_statements://p')
+a=$(pw_run "$P")
+p1=$("$BIN" stats db | sed -n 's/^db_point_statements://p')
+ok "$a" "$(pw_run "$PGP")" "point writes: rows, tags and errors, triggers, indexes, CHECK, defaults, serial and a foreign key as on Postgres"
+ok "$(run "$P" -At -c "EXPLAIN SELECT id, k, q, b, t FROM pw WHERE k = 77" | grep -c 'pw_k')" 1 \
+   "point writes: the inserted rows are read back through the index pw_k"
+ok "$((p1 - p0))" "7" "point writes: two UPDATEs, a FOR UPDATE and four INSERTs that wrote ran without the executor"
+a=$(pw_lock "$P")
+ok "$a" "$(pw_lock "$PGP")" "point writes: a change waits for a row FOR UPDATE and adds to the newer row ($(echo $a))"
 
 echo ""
 echo "Results: $PASS/$TOTAL passed"

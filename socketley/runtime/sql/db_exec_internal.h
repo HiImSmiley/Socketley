@@ -371,6 +371,11 @@ struct env
 // The program over `in`'s first `rows` rows, with `outer` (may be null) as its outer row; the result in
 // `ev.regs[p.result]`.  wait: a sublink suspended (env::pending_sublink), the batch is to be evaluated again.
 eval_status run_program(const program& p, const batch* in, uint16_t rows, const row_ref* outer, env& e, evaluator& ev);
+// A point scan's key as its parameters and its columns as `proj` (null: the scan) gives them, into `r`; false for a
+// scan or projection that is no point read.
+bool point_of_scan(const scan_node& s, const project_node* proj, point_read& r);
+// The statements run as point reads or writes, counted by db_exec.
+extern uint64_t g_point_statements;
 // One value against a domain's NOT NULL and CHECKs: false with `err` for one it refuses.
 bool check_domain_value(const domain_program& d, const datum& v, bool null, env& e, db_error& err);
 // Each element of array `v` against `d`, a NULL element too.

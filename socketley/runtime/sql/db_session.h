@@ -310,6 +310,9 @@ private:
     // A prepared point read run without the executor, once its table lock answered `e`.
     void point_select(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
                       std::function<void(db_error, std::string)> finish, std::function<void()> parked);
+    // A prepared point UPDATE, FOR UPDATE or INSERT run without the executor, once its table lock answered `e`.
+    void point_change(std::shared_ptr<portal_state> ps, db_error e, pg::result_sink& out,
+                      std::function<void(db_error, std::string)> finish, std::function<void()> parked);
     void run_query(std::shared_ptr<prepared> p, std::vector<std::pair<datum, bool>> params, pg::result_sink& out,
                    bool send_columns, uint32_t max_rows, std::function<void(db_error, std::string)> done,
                    std::function<void()> parked = {}, std::function<void(work&)> prepare = {});
