@@ -106,17 +106,26 @@ same "50 rows written at the leader" "$out" ""
 leaders() { for n in a b c; do "$BIN" $n nodes 2>/dev/null; done | awk -F'\t' '$3=="leader" {print $1}' | sort | tr '\n' ' '; }
 got=""; for _ in $(seq 1 50); do got=$(leaders); [ "$got" = "fromzero postgres shop socketley_global " ] && break; sleep 0.1; done
 same "nodes lists fromzero, shop, postgres and socketley_global on every node, one leader each" "$got" "fromzero postgres shop socketley_global "
-# Every database's leader moves to the catalog's, so Postgres clients find one primary.
-lead_nodes() { for n in a b c; do "$BIN" $n nodes 2>/dev/null | awk -F'\t' -v n=$n '$3=="leader" {print n}'; done | sort -u | tr '\n' ' '; }
-got=""; for _ in $(seq 1 100); do got=$(lead_nodes); [ "$(echo $got | wc -w)" = 1 ] && break; sleep 0.1; done
-same "every database is led by the node that leads socketley_global" "$(echo $got | wc -w)|$(leader_of socketley_global) " "1|$got"
+# Every database's leader moves to the catalog's, so Postgres clients find one primary. Each database is asked for by
+# name: a database whose lead is still on its way there has no leader until the catalog's leader has its votes, and the
+# set of leading nodes is the one node meanwhile.
+led_by() { for n in a b c; do "$BIN" $n nodes 2>/dev/null | awk -F'\t' -v n=$n '$3=="leader" {print $1 "=" n}'; done | sort | tr '\n' ' '; }
+got=""; want="-"
+for _ in $(seq 1 200); do
+    got=$(led_by); X=$(grep -o 'socketley_global=[a-c]' <<<"$got" | cut -d= -f2)
+    want="fromzero=$X postgres=$X shop=$X socketley_global=$X "
+    [ -n "$X" ] && [ "$got" = "$want" ] && break; sleep 0.1
+done
+same "every database is led by the node that leads socketley_global" "$got" "$want"
 L=$(leader_of shop)
+# What the nodes said of their leads since the start, for a check below that finds the lead moved after all.
+leads_log() { echo; grep -E "term [0-9]+:|tick came" "$SOCKETLEY_DLOG" | tail -24 | sed 's/^/      /'; }
 for n in a b c; do same "node $n reads the 50 rows" "$(wait_rows $n 50)" "50"; done
 same "the sum is alike on every node" "$(q a 'SELECT sum(bal) FROM acct')|$(q b 'SELECT sum(bal) FROM acct')|$(q c 'SELECT sum(bal) FROM acct')" "5000|5000|5000"
 F=""; for n in a b c; do [ "$n" != "$L" ] && F=$n && break; done
 out=$(q "$F" "INSERT INTO acct VALUES (999, 1)")
 case "$out" in *"cannot execute INSERT in a read-only transaction"*"HINT:  This node follows its database's leader, node $L at 127.0.0.1:$(port_of $L)"*) ok "a write on follower $F is refused as a hot standby refuses it, naming leader $L";;
-    *) bad "a write on follower $F is refused as a hot standby refuses it, naming leader $L" "$out";; esac
+    *) bad "a write on follower $F is refused as a hot standby refuses it, naming leader $L" "$out$(leads_log)";; esac
 same "SHOW transaction_read_only on follower $F and leader $L" "$(q "$F" 'SHOW transaction_read_only')|$(q "$L" 'SHOW transaction_read_only')" "on|off"
 ts() { PGPASSWORD=app-pw PGCONNECT_TIMEOUT=5 timeout 30 "$(psql_bin)" -XAtq "host=127.0.0.1 port=$(port_of $1) user=app dbname=shop target_session_attrs=$2" -c 'SELECT 1' 2>&1 | grep -c '^1$'; }
 same "in_hot_standby: target_session_attrs=standby takes follower $F, not leader $L" "$(ts "$F" standby)|$(ts "$L" standby)" "1|0"
