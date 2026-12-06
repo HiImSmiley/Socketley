@@ -122,6 +122,7 @@ SELECT id, s FROM t WHERE s LIKE '${lk[r]}' ORDER BY id LIMIT 4;
 SELECT id FROM t WHERE id IN (${inl[r]}) ORDER BY id;
 SELECT id FROM t ORDER BY id LIMIT $r OFFSET $((r * 3));
 SELECT k FROM t GROUP BY 1 ORDER BY 1 DESC LIMIT $r;
+SELECT octet_length('a$r'::char(4)), bit_length('a$r'::char(4)), length('a$r'::char(4)), 'a$r'::char(4) || '|';
 SELECT '$r'::int + 1, '$r'::text || 'x', pg_typeof('$r'::int), pg_typeof('$r'::text), '$r'::int::text = '$r';
 SELECT 10 / ${dz[r]}, 10 % ${dz[r]};
 SELECT id / ${dz[r]} FROM t WHERE id = 3;

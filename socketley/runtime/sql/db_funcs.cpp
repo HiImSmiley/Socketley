@@ -2987,6 +2987,8 @@ registry& reg()
         add_fn(g, "length", {bytea}, int4, octet_length_fn);
         add_fn(g, "octet_length", {text}, int4, octet_length_fn);
         add_fn(g, "octet_length", {bytea}, int4, octet_length_fn);
+        // A char(n) counts its padding, as Postgres' bpcharoctetlen does, where the cast to text would drop it.
+        add_fn(g, "octet_length", {bpchar}, int4, octet_length_fn);
         add_fn(g, "lower", {text}, text, lower_fn);
         add_fn(g, "socketley_my_double", {text}, types::float8, my_double_fn);
         add_fn(g, "upper", {text}, text, upper_fn);
