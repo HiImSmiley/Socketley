@@ -15,6 +15,9 @@
 #   * a string assigned to a column with a typmod (varchar(3), char(3), timestamp(2), numeric(6,1)) through a
 #     parameter, lifted or bound by the client: stored without its length coercion (not rounded, not padded, a value
 #     too long not refused)
+#   * a plan chosen by a value kept for another: a partial index (WHERE n > 10) used for n > 5, a LIKE prefix's range
+#     for '%7', an IN list of two kept for three, LIMIT/OFFSET or a GROUP BY position taken as a value, a divisor of 0
+#     folded into the plan of a 2, a NULL lifted as a value
 #   * a value that does not read as its type (a date 'garbage') answered by the cached plan without Postgres' error
 #     and its position, or a division by zero, a duplicate key, a NOT NULL not raised
 #   * the lifted plan never used: a statement's third run with new values parsed and planned again (no plan cache hit,
@@ -68,6 +71,8 @@ CREATE TABLE pt1 PARTITION OF pt FOR VALUES FROM (0) TO (100);
 CREATE TABLE pt2 PARTITION OF pt FOR VALUES FROM (100) TO (200);
 INSERT INTO pt SELECT g, 'p' || g FROM generate_series(0, 199) g;
 CREATE TABLE tv (v varchar(3), c char(3), ts timestamp(2), n numeric(6,1));
+CREATE INDEX t_n_big ON t (n) WHERE n > 10;
+CREATE INDEX t_s ON t (s);
 ANALYZE;
 SQL
 )
@@ -76,6 +81,9 @@ out=$(run "$PGP" -v ON_ERROR_STOP=1 -c "$SCHEMA"); [ -z "$out" ] || echo "    po
 
 # Each shape four times; the fourth round's values are the ones a cached plan answers by (rounds 3 and 4).
 {
+# Values that change a decision Postgres takes on the literal, from one round to the next: a partial index's predicate
+# implied or not, a LIKE pattern with or without a prefix, an IN list's length, a divisor of zero.
+pv=(- 20 5 30 2); lk=(- 'x1%' '%7' 'x2%' '%1_'); inl=(- '1, 2' '3, 4, 5' '6, 7' '8, 9, 10'); dz=(- 2 0 5 0)
 for r in 1 2 3 4; do
     i=$((r * 11)); j=$((r * 13 + 2))
     cat <<SQL
@@ -108,6 +116,16 @@ UPDATE tv SET n = '$r.77', v = 'up$r' WHERE v = 'a$r' RETURNING v, n;
 INSERT INTO tv VALUES ('abc$r', 'x', NULL, NULL);
 INSERT INTO tv VALUES ('x', 'abc$r', NULL, NULL);
 INSERT INTO tv (n) VALUES ('12345$r.5');
+SELECT count(*), sum(id) FROM t WHERE n > ${pv[r]};
+SELECT id FROM t WHERE n > ${pv[r]} AND k = 3 ORDER BY id LIMIT 3;
+SELECT id, s FROM t WHERE s LIKE '${lk[r]}' ORDER BY id LIMIT 4;
+SELECT id FROM t WHERE id IN (${inl[r]}) ORDER BY id;
+SELECT id FROM t ORDER BY id LIMIT $r OFFSET $((r * 3));
+SELECT k FROM t GROUP BY 1 ORDER BY 1 DESC LIMIT $r;
+SELECT '$r'::int + 1, '$r'::text || 'x', pg_typeof('$r'::int), pg_typeof('$r'::text), '$r'::int::text = '$r';
+SELECT 10 / ${dz[r]}, 10 % ${dz[r]};
+SELECT id / ${dz[r]} FROM t WHERE id = 3;
+SELECT coalesce(NULL, $r), NULL::int + $r, $r IS NULL, $r = NULL, id FROM t WHERE d IS NULL OR id = $r ORDER BY id LIMIT 2;
 INSERT INTO tv VALUES (\$1, \$2, \$3, \$4) RETURNING v, octet_length(c), ts, n \\bind 'q$r' 'z' '2021-06-0$r 10:00:00.005' '0.0$r' \\g
 SQL
 done
