@@ -1000,6 +1000,12 @@ private:
     // An index scan's entry: the table's attno of each of its columns, 0 for an expression or the row id; the first
     // `second` are the index's own, the rest the primary key's.
     std::map<const node*, std::pair<std::vector<int16_t>, size_t>> m_entry_attnos;
+    // A new scan at the address of one a discarded plan freed starts with none of that one's notes.
+    void forget(const node* n)
+    {
+        m_scan_levels.erase(n);
+        m_entry_attnos.erase(n);
+    }
     std::vector<bound::expr_ptr> m_owned;                      // conditions copied into subqueries
     std::map<std::string, uint32_t> m_worktables;              // the WITH RECURSIVE being planned, by its name
     uint32_t m_next_worktable{0};
@@ -2396,6 +2402,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     else if (!best->idx)
     {
         auto s = make<scan_node>();
+        forget(s.get());
         s->tree = r.tree;
         s->table_columns = table_columns;
         s->missing = missing_values_of(r);
@@ -2415,6 +2422,7 @@ bool planner::relation_access(const query& q, uint16_t rte, const std::vector<co
     else
     {
         auto s = make<index_scan_node>();
+        forget(s.get());
         s->index = best->idx->tree;
         s->table = r.tree;
         for (const int16_t a : best->key)
