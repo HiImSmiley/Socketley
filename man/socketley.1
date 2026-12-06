@@ -27895,8 +27895,7 @@ libpq, pgjdbc, psycopg, asyncpg, pgx, node-postgres and the ORMs on them
 connect to it as to Postgres 18.
 It runs no Postgres; its tables, indexes and transactions are its own, kept
 in copy-on-write B+-trees of 8 KiB pages under a write-ahead log, with READ
-COMMITTED and REPEATABLE READ as Postgres runs them; SERIALIZABLE is refused
-with SQLSTATE 0A000 rather than run as something weaker.
+COMMITTED, REPEATABLE READ and SERIALIZABLE as Postgres runs them.
 .PP
 .nf
 .RS 4
@@ -36999,17 +36998,25 @@ Use it for legacy services, third-party processes, and fleet visibility for exte
 .B "Mixed"
 Use it for an embedded engine with daemon monitoring: maximum performance with fleet management.
 .SH LIMITATIONS
-.SS sql: no SERIALIZABLE yet
+.SS sql: SERIALIZABLE
 A
 .B sql
-database runs READ COMMITTED, its default, and REPEATABLE READ (snapshot
-isolation) as Postgres runs them.
-SERIALIZABLE is refused with SQLSTATE 0A000, "SERIALIZABLE is not supported
-yet; use REPEATABLE READ or READ COMMITTED", in each form a client can ask for
-it: BEGIN or START TRANSACTION ISOLATION LEVEL SERIALIZABLE, SET TRANSACTION,
-SET default_transaction_isolation and the startup parameter of that name.
-It is never run as REPEATABLE READ instead, since that lets write skew through
-that a client choosing SERIALIZABLE relies on not happening.
+database runs READ COMMITTED, its default, REPEATABLE READ (snapshot
+isolation) and SERIALIZABLE as Postgres runs them: SERIALIZABLE is Postgres'
+serializable snapshot isolation, and a transaction that would close a cycle of
+read/write dependencies ends with SQLSTATE 40001, "could not serialize access
+due to read/write dependencies among transactions", with Postgres' reason code
+in its DETAIL; the client retries it.
+What a transaction read is noted per key range, where Postgres notes index pages,
+so a write next to a range read but outside it conflicts with nothing here and
+may in Postgres.
+READ ONLY DEFERRABLE runs as READ ONLY.
+A session on a mirror moves to the owner for a SERIALIZABLE transaction, and a
+follower refuses one with 0A000 as a hot standby does.
+Over
+.B \-\-protocol mysql
+transaction_isolation = 'SERIALIZABLE' takes the same level, and its 40001 comes
+as error 1213, as InnoDB's SERIALIZABLE ends a transaction caught in a cycle.
 .PP
 Older versions of the rows are kept for the snapshots that still read them, up
 to a bound; past it the transaction holding the oldest snapshot ends with
@@ -37167,10 +37174,15 @@ and pg_constraint list the domains and their constraints.
 int[][] names the same type as int[], as in Postgres: an array type does not fix
 its number of dimensions.
 .IP \(bu 2
-Text compares byte by byte (the C collation); a column or an expression takes
-COLLATE "C", "POSIX" or "default", any other collation is 42704, and CREATE
-COLLATION is refused with 0A000, since ICU collations, case\-insensitive ones
-among them, come later.
+Text compares byte by byte (the C collation) unless a collation says otherwise:
+a column, an index part or an expression takes COLLATE of any of Postgres 18's
+predefined collations (ICU's "de\-x\-icu", "und\-x\-icu", ... with
+ICU's own rules, and "C", "POSIX", "ucs_basic", "pg_c_utf8", "pg_unicode_fast"),
+and CREATE COLLATION makes ICU ones (provider = icu, locale, rules,
+deterministic = false) and builtin or libc C ones; libc locales other than C
+and POSIX are refused with 0A000.
+An index part with a COLLATE of its own is kept and checked, but a range or an
+ORDER BY is read through it only when its collation is the column's.
 .IP \(bu 2
 A cursor's rows are made at DECLARE, as Postgres' snapshot fixes them, and held
 in memory, up to 256 MiB per session; past it the DECLARE ends with 54000.

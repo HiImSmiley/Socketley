@@ -761,7 +761,7 @@ else
                 "$ROOT/socketley/runtime/sql/db_exec.cpp" "$ROOT/socketley/runtime/sql/db_exec_eval.cpp" \
                 "$ROOT/socketley/runtime/sql/db_exec_ops.cpp" "$ROOT/socketley/runtime/sql/db_exec_modify.cpp" \
                 "$ROOT/socketley/runtime/sql/db_copy.cpp" "$ROOT/socketley/runtime/sql/db_exec_spill.cpp" \
-                "$ROOT/socketley/runtime/sql/db_sequence.cpp" "$ROOT/socketley/runtime/sql/db_txn.cpp" \
+                "$ROOT/socketley/runtime/sql/db_sequence.cpp" "$ROOT/socketley/runtime/sql/db_txn.cpp" "$ROOT/socketley/runtime/sql/db_ssi.cpp" \
                 "$ROOT/socketley/runtime/sql/db_locks.cpp" "$ROOT/socketley/runtime/sql/db_json.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_json.cpp" "$ROOT/socketley/runtime/sql/db_funcs_array.cpp" \
                 "$ROOT/socketley/runtime/sql/db_funcs_time.cpp" \

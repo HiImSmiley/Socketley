@@ -1,5 +1,7 @@
 #include "db_txn.h"
 
+#include "db_ssi.h"
+
 #include <algorithm>
 
 #include <fcntl.h>
@@ -54,9 +56,8 @@ bool isolation_of(std::string_view name, isolation& out, db_error& err)
     }
     if (lower_equals(n, "serializable"))
     {
-        // Run as REPEATABLE READ, it would let write skew through that the client chose SERIALIZABLE to prevent.
-        err = err_of("0A000", "SERIALIZABLE is not supported yet; use REPEATABLE READ or READ COMMITTED");
-        return false;
+        out = isolation::serializable;
+        return true;
     }
     err = err_of("22023", "invalid value for parameter \"transaction_isolation\": \"" + std::string(name) + "\"");
     return false;
@@ -64,7 +65,21 @@ bool isolation_of(std::string_view name, isolation& out, db_error& err)
 
 // ── manager ─────────────────────────────────────────────────────────────────
 
-txn_manager::txn_manager(store& s, lock_manager& l, options o) : m_store(s), m_locks(l), m_opt(std::move(o))
+txn_manager::~txn_manager() = default;
+
+void txn_manager::release_serializable()
+{
+    if (!m_ssi->any())
+        return;
+    uint64_t oldest = UINT64_MAX;
+    for (const auto& [id, t] : m_live)
+        if (const uint64_t ts = t->snapshot_ts())
+            oldest = std::min(oldest, ts);
+    m_ssi->release(oldest == UINT64_MAX ? m_store.latest().at().commit_ts : oldest);
+}
+
+txn_manager::txn_manager(store& s, lock_manager& l, options o)
+    : m_store(s), m_locks(l), m_opt(std::move(o)), m_ssi(std::make_unique<ssi>())
 {
     m_locks.set_spilled([this](uint32_t t, std::string_view key, uint64_t& owner, uint8_t& mode, uint32_t& level) {
         return spilled_lock(t, key, owner, mode, level);
@@ -318,7 +333,7 @@ void txn_manager::enforce_bound()
 
 // ── cursor ──────────────────────────────────────────────────────────────────
 
-step txn_cursor::next(std::string_view& key, std::string_view& row)
+step txn_cursor::next_merged(std::string_view& key, std::string_view& row)
 {
     if (m_gone && *m_gone)
         return step::error;
@@ -428,6 +443,79 @@ step txn_cursor::next(std::string_view& key, std::string_view& row)
     }
 }
 
+step txn_cursor::next(std::string_view& key, std::string_view& row)
+{
+    const step st = next_merged(key, row);
+    if (!m_serial)
+        return st;
+    if (st == step::row)
+    {
+        m_last.assign(key);
+        m_read_any = true;
+    }
+    else if (st == step::end || st == step::wait)
+        if (db_error e = note_read(st == step::end))
+        {
+            if (auto p = m_txn.lock())
+                p->m_read_error = p->fail_with(std::move(e));
+            return step::error;
+        }
+    return st;
+}
+
+step txn_cursor::next_run(row_run& out, size_t max)
+{
+    const step st = next_run_merged(out, max);
+    if (!m_serial)
+        return st;
+    if (st == step::row && out.n)
+    {
+        m_last.assign(out.keys[out.n - 1]);
+        m_read_any = true;
+    }
+    else if (st == step::end || st == step::wait)
+        if (db_error e = note_read(st == step::end))
+        {
+            if (auto p = m_txn.lock())
+                p->m_read_error = p->fail_with(std::move(e));
+            return step::error;
+        }
+    return st;
+}
+
+txn_cursor::~txn_cursor()
+{
+    if (!m_serial || m_noted_end)
+        return;
+    // A scan left early (a LIMIT): what it read counts; a cancel it calls for fails the transaction's next step.
+    if (db_error e = note_read(false))
+        if (auto p = m_txn.lock(); p && !p->m_unreported)
+        {
+            p->m_unreported = p->fail_with(std::move(e));
+        }
+}
+
+db_error txn_cursor::note_read(bool end)
+{
+    if (m_noted_end)
+        return {};
+    auto p = m_txn.lock();
+    if (!p || !p->m_sx)
+        return {};
+    m_noted_end = end;
+    // Forward [from, last] (to the stop or the tree's end once it ended); backward [last, from] (from the stop).
+    if (!m_reverse)
+    {
+        if (end)
+            return p->serial_read(m_tree, m_from, m_stop, m_stop.empty());
+        return m_read_any ? p->serial_read(m_tree, m_from, m_last, false) : db_error{};
+    }
+    const bool to_end = m_from.empty();
+    if (end)
+        return p->serial_read(m_tree, m_stop, m_from, to_end);
+    return m_read_any ? p->serial_read(m_tree, m_last, m_from, to_end) : db_error{};
+}
+
 bool txn_cursor::after(uint32_t a, uint32_t b) const
 {
     const int c = m_runs[a].key.compare(m_runs[b].key);
@@ -447,7 +535,7 @@ void txn_cursor::pass_run_key(std::string_view k)
     }
 }
 
-step txn_cursor::next_run(row_run& out, size_t max)
+step txn_cursor::next_run_merged(row_run& out, size_t max)
 {
     out.n = 0;
     const bool own = m_reverse ? m_rev != m_own.crend() : m_fwd != m_own.cend();
@@ -455,7 +543,7 @@ step txn_cursor::next_run(row_run& out, size_t max)
     if (own || m_have || !m_store || m_store_end || (m_gone && *m_gone) || !m_runs.empty())
     {
         std::string_view k, r;
-        const step st = next(k, r);
+        const step st = next_merged(k, r);
         if (st == step::row)
         {
             out.keys[0] = k;
@@ -633,9 +721,46 @@ txn::~txn()
 {
     if (m_state == state::active || m_state == state::aborted)
         rollback();
+    serial_end(false, 0);
     set_bytes(0);
     m_mgr.m_live.erase(m_id);
     m_mgr.m_spilling.erase(this);
+}
+
+db_error txn::fail_with(db_error e)
+{
+    db_error out = fail(std::move(e.sqlstate), std::move(e.message));
+    out.detail = std::move(e.detail);
+    out.hint = std::move(e.hint);
+    return out;
+}
+
+db_error txn::serial_read(tree_id t, std::string_view lo, std::string_view hi, bool hi_end)
+{
+    if (!m_sx)
+        return {};
+    db_error e = m_mgr.m_ssi->read(*m_sx, t, lo, hi, hi_end);
+    return e ? fail_with(std::move(e)) : db_error{};
+}
+
+db_error txn::serial_write(tree_id t, std::string_view key)
+{
+    if (!m_sx)
+        return {};
+    db_error e = m_mgr.m_ssi->write(*m_sx, t, key);
+    return e ? fail_with(std::move(e)) : db_error{};
+}
+
+void txn::serial_end(bool committed, uint64_t commit_ts)
+{
+    if (!m_sx)
+        return;
+    ssi_xact* x = std::exchange(m_sx, nullptr);
+    if (committed)
+        m_mgr.m_ssi->committed(*x, commit_ts);
+    else
+        m_mgr.m_ssi->aborted(*x);
+    m_mgr.release_serializable();
 }
 
 db_error txn::fail(std::string sqlstate, std::string message)
@@ -706,6 +831,8 @@ void txn::take_snapshot()
     m_snap = m_mgr.m_store.latest();
     m_snap_ms = m_mgr.now();
     m_snap_gone = std::make_shared<bool>(false);
+    if (m_opt.level == isolation::serializable && !m_sx && m_state == state::active)
+        m_sx = m_mgr.m_ssi->begin(m_snap.at().commit_ts, m_opt.read_only);
 }
 
 void txn::drop_snapshot()
@@ -722,8 +849,14 @@ db_error txn::statement_begin()
         return e;
     m_began = true;
     // A snapshot a writing transaction keeps for its whole length is taken where it can write.
-    if (m_mgr.mirror() && m_opt.level != isolation::read_committed && !m_opt.read_only)
-        return fail(std::string(needs_owner_state), "a writing transaction's snapshot");
+    if (m_mgr.mirror() && m_opt.level != isolation::read_committed && (!m_opt.read_only || m_opt.level == isolation::serializable))
+        return fail(std::string(needs_owner_state), "a writing or SERIALIZABLE transaction's snapshot");
+    if (m_opt.standby && m_opt.level == isolation::serializable)
+    {
+        db_error e = fail("0A000", "cannot use serializable mode in a hot standby");
+        e.hint = "You can use REPEATABLE READ instead.";
+        return e;
+    }
     if (m_opt.level == isolation::read_committed || !m_snap.valid())
     {
         take_snapshot();
@@ -897,6 +1030,11 @@ step txn::get(tree_id t, std::string_view key, std::string& row, std::function<v
     }
     if (!m_snap.valid())
         take_snapshot();
+    if (db_error e = serial_read(t, key, key, false))
+    {
+        m_read_error = std::move(e);
+        return step::error;
+    }
     row_view rv;
     const step st = m_mgr.m_store.get(m_snap, t, key, rv, std::move(ready));
     if (st == step::row)
@@ -978,6 +1116,14 @@ std::unique_ptr<txn_cursor> txn::scan(tree_id t, std::string_view from, bool rev
                 take_snapshot();
             c->m_store = m_mgr.m_store.scan(m_snap, t, from, reverse);
             c->m_gone = m_snap_gone;
+        }
+        if (m_sx)
+        {
+            c->m_serial = true;
+            c->m_txn = weak_from_this();
+            c->m_tree = t;
+            c->m_from.assign(from);
+            c->m_stop.assign(stop);
         }
     }
     const std::string f(from);
@@ -1148,7 +1294,7 @@ void txn::check_row(tree_id t, std::string key, std::function<void(lock_outcome)
             if (!p)
                 return;
             lock_outcome out;
-            if (s == step::row && p->m_opt.level == isolation::repeatable_read)
+            if (s == step::row && p->m_opt.level != isolation::read_committed)
             {
                 out.k = lock_outcome::kind::error;
                 out.err = p->fail("40001", "could not serialize access due to concurrent delete");
@@ -1165,7 +1311,7 @@ void txn::check_row(tree_id t, std::string key, std::function<void(lock_outcome)
     if (pend)
     {
         lock_outcome out;
-        if (m_opt.level == isolation::repeatable_read)
+        if (m_opt.level != isolation::read_committed)
         {
             out.k = lock_outcome::kind::error;
             out.err = fail("40001", in_flight ? "could not serialize access due to concurrent update"
@@ -1180,7 +1326,7 @@ void txn::check_row(tree_id t, std::string key, std::function<void(lock_outcome)
             out.k = lock_outcome::kind::gone;
         return done(std::move(out));
     }
-    if (newer && m_opt.level == isolation::repeatable_read)
+    if (newer && m_opt.level != isolation::read_committed)
     {
         // Whether the newer commit changed or deleted it decides the message, as in Postgres.
         auto latest = std::make_shared<snapshot>(m_mgr.m_store.latest());
@@ -1265,6 +1411,8 @@ void txn::insert(tree_id t, std::string key, std::string row, std::function<void
                  bool fresh, const load_hint* hint)
 {
     if (db_error e = writable())
+        return done(std::move(e));
+    if (db_error e = serial_write(t, key))
         return done(std::move(e));
     // A key past the load's last goes into it; any other is written over it.
     if (const auto l = m_loads.find(t); l != m_loads.end())
@@ -1556,6 +1704,8 @@ db_error txn::put(tree_id t, std::string_view key, std::string row)
 {
     if (db_error e = writable())
         return e;
+    if (db_error e = serial_write(t, key))
+        return e;
     m_schema_written = m_schema_written || t == catalog_tree;
     if (const auto l = m_loads.find(t); l != m_loads.end())
     {
@@ -1572,6 +1722,8 @@ db_error txn::put(tree_id t, std::string_view key, std::string row)
 db_error txn::erase(tree_id t, std::string_view key)
 {
     if (db_error e = writable())
+        return e;
+    if (db_error e = serial_write(t, key))
         return e;
     m_schema_written = m_schema_written || t == catalog_tree;
     if (const auto l = m_loads.find(t); l != m_loads.end())
@@ -1921,6 +2073,13 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
 {
     if (m_state != state::active)
         return done(usable(), 0);
+    // SERIALIZABLE's last check, after the deferred ones as Postgres makes it.
+    if (m_sx)
+        if (db_error e = m_mgr.m_ssi->precommit(*m_sx))
+        {
+            rollback();
+            return done(std::move(e), 0);
+        }
     // A log of every row cannot name a run's pages, which no other node and no restore holds: its rows go in.
     if (m_spilled && !m_runs_read && m_mgr.m_store.logs_rows())
     {
@@ -2059,6 +2218,7 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     if (c.changes.empty() && c.created.empty() && c.dropped.empty() && c.loaded.empty() && c.deltas.empty())
     {
         m_state = state::committed;
+        serial_end(true, m_mgr.m_store.latest().at().commit_ts);
         locks.release_transaction(session);
         // What it read under a lock given up at the log is answered for once it is on the disk.
         if (m_depends_lsn)
@@ -2075,11 +2235,20 @@ void txn::commit_now(std::function<void(db_error, uint64_t)> done)
     std::vector<db::commit> one;
     one.push_back(std::move(c));
     auto early = std::make_shared<bool>(false);
-    m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done, early, kept](bool ok, std::vector<uint64_t> ts) {
+    ssi_xact* sx = std::exchange(m_sx, nullptr);
+    m_mgr.m_store.commit(std::move(one), [self, &locks, &mgr, session, done, early, kept, sx](bool ok, std::vector<uint64_t> ts) {
         // A load its commit carries keeps its pages; one whose commit failed gives them back.
         if (ok)
             for (const auto& l : kept)
                 l->keep();
+        if (sx)
+        {
+            if (ok)
+                mgr.m_ssi->committed(*sx, ts.empty() ? mgr.m_store.latest().at().commit_ts : ts[0]);
+            else
+                mgr.m_ssi->aborted(*sx);
+            mgr.release_serializable();
+        }
         if (auto p = self.lock())
         {
             p->m_state = ok ? state::committed : state::rolled_back;
@@ -2147,6 +2316,7 @@ void txn::rollback()
     set_bytes(0);
     drop_snapshot();
     m_state = state::rolled_back;
+    serial_end(false, 0);
     m_mgr.m_locks.cancel(m_session);
     m_mgr.m_locks.release_transaction(m_session);
 }
@@ -2487,6 +2657,8 @@ bool txn::load_tree(tree_id t, bool ascending)
 db_error txn::load_put(tree_id t, std::string_view key, std::string row, uint32_t unique)
 {
     if (db_error e = writable())
+        return e;
+    if (db_error e = serial_write(t, key))
         return e;
     if (const auto l = m_loads.find(t); l != m_loads.end())
     {

@@ -151,7 +151,9 @@ std::string level_name(const txn_options& o)
 {
     if (!o.level_name.empty())
         return o.level_name;
-    return o.level == isolation::repeatable_read ? "repeatable read" : "read committed";
+    return o.level == isolation::serializable      ? "serializable"
+           : o.level == isolation::repeatable_read ? "repeatable read"
+                                                   : "read committed";
 }
 
 // The settings a session starts with, as Postgres 18 reports them; SHOW gives these, SET changes the writable ones.
@@ -995,7 +997,9 @@ std::vector<std::string> db_session::replay_state(char tx_at_start) const
     if (!block)
         return out;
     out.push_back(std::string("BEGIN ISOLATION LEVEL ") +
-                  (m_txn->level() == isolation::read_committed ? "READ COMMITTED" : "REPEATABLE READ") +
+                  (m_txn->level() == isolation::read_committed    ? "READ COMMITTED"
+                   : m_txn->level() == isolation::serializable ? "SERIALIZABLE"
+                                                               : "REPEATABLE READ") +
                   (m_txn->read_only() ? " READ ONLY" : " READ WRITE"));
     for (const auto& [k, v] : m_gucs)
         if (kept(k))
@@ -1735,8 +1739,10 @@ void db_session::sync_access()
     const bool read_only = (m_txn ? m_txn->read_only() : m_next_txn.read_only) || standby();
     // READ UNCOMMITTED runs as READ COMMITTED and is shown as it was asked for, as in Postgres.
     std::string& shown = m_gucs["transaction_isolation"];
-    if (level == isolation::repeatable_read || shown != "read uncommitted")
-        shown = level == isolation::repeatable_read ? "repeatable read" : "read committed";
+    if (level != isolation::read_committed || shown != "read uncommitted")
+        shown = level == isolation::serializable      ? "serializable"
+                : level == isolation::repeatable_read ? "repeatable read"
+                                                      : "read committed";
     m_gucs["transaction_read_only"] = read_only ? "on" : "off";
 }
 
@@ -2366,7 +2372,7 @@ bool db_session::read_through_leader(ast::stmt_kind kind, std::function<void(db_
     if (it == m_gucs.end() || it->second != "leader")
         return false;
     // A transaction that holds its snapshot already reads at it, whatever commits after.
-    if (m_txn && m_txn->level() == isolation::repeatable_read && m_txn->snapshot_ts())
+    if (m_txn && m_txn->level() != isolation::read_committed && m_txn->snapshot_ts())
         return false;
     std::weak_ptr<bool> alive = m_alive;
     r->read_index([this, alive, go = std::move(go)](bool ok) {
@@ -2824,9 +2830,8 @@ void db_session::run_transaction(const ast::statement& st, std::function<void(db
     using T = ast::transaction_statement::type;
     const auto options = [&](txn_options& o) -> db_error {
         if (s.isolation == "serializable")
-            return db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and REPEATABLE "
-                                     "READ, never a weaker level silently"};
-        if (s.isolation == "repeatable read")
+            o.level = isolation::serializable;
+        else if (s.isolation == "repeatable read")
             o.level = isolation::repeatable_read;
         else if (s.isolation == "read committed" || s.isolation == "read uncommitted")
             o.level = isolation::read_committed;
@@ -2963,7 +2968,9 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
         {
             isolation level = m_txn->level();
             bool read_only = m_txn->read_only();
-            if (t.isolation == "repeatable read")
+            if (t.isolation == "serializable")
+                level = isolation::serializable;
+            else if (t.isolation == "repeatable read")
                 level = isolation::repeatable_read;
             else if (!t.isolation.empty())
                 level = isolation::read_committed;
@@ -2978,7 +2985,9 @@ void db_session::run_set(const ast::statement& st, std::function<void(db_error, 
             m_txn->set_access(level, read_only);
             return done({}, "SET");
         }
-        if (t.isolation == "repeatable read")
+        if (t.isolation == "serializable")
+            o.level = isolation::serializable;
+        else if (t.isolation == "repeatable read")
             o.level = isolation::repeatable_read;
         else if (!t.isolation.empty())
             o.level = isolation::read_committed;
@@ -3217,10 +3226,9 @@ db_error db_session::set_guc(const std::string& name, std::string value)
     else if (name == "default_transaction_isolation")
     {
         const std::string v = lower(value);
-        if (v == "serializable")
-            return db_error{"0A000", "SERIALIZABLE is not supported: this database runs READ COMMITTED and "
-                                          "REPEATABLE READ, never a weaker level silently"};
-        m_default_txn.level = v == "repeatable read" ? isolation::repeatable_read : isolation::read_committed;
+        m_default_txn.level = v == "serializable"      ? isolation::serializable
+                              : v == "repeatable read" ? isolation::repeatable_read
+                                                       : isolation::read_committed;
         m_default_txn.level_name = v;
         if (!m_txn && !in_string())
         {

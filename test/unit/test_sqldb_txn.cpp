@@ -705,7 +705,7 @@ TEST_CASE("a full disk fails the commit with 53100 and lets its locks go; a read
     CHECK(e.lock(*e.begin(5, isolation::read_committed, true), "a", row_mode::share)->k == outcome::ok);
 }
 
-TEST_CASE("SERIALIZABLE is refused with 0A000 in all four forms, never run as REPEATABLE READ")
+TEST_CASE("SERIALIZABLE in all four forms and as the startup parameter runs as SERIALIZABLE, not REPEATABLE READ")
 {
     // The isolation names each form gives, read from the parser's trees as the session will read them.
     std::vector<std::string> names;
@@ -737,9 +737,8 @@ TEST_CASE("SERIALIZABLE is refused with 0A000 in all four forms, never run as RE
         INFO(n);
         isolation lvl = isolation::read_committed;
         db_error err;
-        CHECK_FALSE(isolation_of(n, lvl, err));
-        CHECK(err.sqlstate == "0A000");
-        CHECK(err.message == "SERIALIZABLE is not supported yet; use REPEATABLE READ or READ COMMITTED");
+        CHECK(isolation_of(n, lvl, err));
+        CHECK(lvl == isolation::serializable);
     }
     isolation lvl;
     db_error err;

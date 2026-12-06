@@ -69,7 +69,8 @@ if phase == "first":
     out("unique", state(c, "INSERT INTO items (id, name) VALUES (1, 'dup')"))
     out("syntax", state(c, "SELEC 1"))
     out("missing", state(c, "SELECT * FROM nothing_here"))
-    out("serializable", state(c, "BEGIN ISOLATION LEVEL SERIALIZABLE"))
+    out("serializable", state(c, "BEGIN ISOLATION LEVEL SERIALIZABLE") + ":" +
+        c.execute("SHOW transaction_isolation").fetchone()[0])
     c.execute("ROLLBACK")
     # Two connections: what one has not committed the other does not see.
     a = psycopg.connect(dsn)
@@ -152,7 +153,7 @@ ok "${got[notnull]:-}" 23502 "NOT NULL refuses with 23502"
 ok "${got[unique]:-}" 23505 "a duplicate key refuses with 23505"
 ok "${got[syntax]:-}" 42601 "a syntax error is 42601"
 ok "${got[missing]:-}" 42P01 "a missing table is 42P01"
-ok "${got[serializable]:-}" 0A000 "SERIALIZABLE is refused, never run weaker"
+ok "${got[serializable]:-}" ok:serializable "SERIALIZABLE runs as SERIALIZABLE, never weaker"
 ok "${got[isolated]:-}" 0 "an uncommitted row is not seen by the other connection"
 ok "${got[committed]:-}" 1 "once committed it is"
 ok "${got[rolled_back]:-}" 1 "a rolled back DELETE leaves the row"

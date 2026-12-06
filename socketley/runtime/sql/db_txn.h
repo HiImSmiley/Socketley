@@ -24,7 +24,10 @@
 namespace socketley::sql::db
 {
 
-enum class isolation : uint8_t { read_committed, repeatable_read };
+enum class isolation : uint8_t { read_committed, repeatable_read, serializable };
+
+class ssi;
+struct ssi_xact;
 
 // An error as the client sees it: a SQLSTATE and its message; empty for none.
 // The hint of a write refused on a node that follows: where the leader is, for target_session_attrs=read-write.
@@ -50,7 +53,7 @@ struct db_error
 };
 
 // The isolation level a name gives ("read committed", "repeatable read", ...), as BEGIN, SET TRANSACTION,
-// default_transaction_isolation and a startup parameter name it; SERIALIZABLE is refused here, for all of them.
+// default_transaction_isolation and a startup parameter name it.
 bool isolation_of(std::string_view name, isolation& out, db_error& err);
 
 struct txn_options
@@ -141,6 +144,7 @@ public:
     bool captures_since(uint64_t before) const;
 
     txn_manager(store& s, lock_manager& l, options o);
+    ~txn_manager();
     txn_manager(const txn_manager&) = delete;
     txn_manager& operator=(const txn_manager&) = delete;
 
@@ -188,12 +192,16 @@ private:
     bool m_keep_before{false};
     std::string m_spill_dir;
     uint64_t m_spill_seq{0};
+    std::unique_ptr<ssi> m_ssi;   // SERIALIZABLE's reads and conflicts
+    // Frees the SERIALIZABLE records no open snapshot overlaps.
+    void release_serializable();
 };
 
 // A merged scan: the transaction's own changes over its snapshot, in key order.
 class txn_cursor
 {
 public:
+    ~txn_cursor();
     // The next key and row (valid until the next call); `wait` like the store's cursor.
     step next(std::string_view& key, std::string_view& row);
     // The next rows, at most `max`, each good until the next call: the store's run while no own change is left to
@@ -231,6 +239,14 @@ private:
     bool m_reverse{false};
     bool m_have{false}, m_store_end{false};
     std::string_view m_key, m_row;   // the store's row not given yet, in its cursor until the next call
+    step next_merged(std::string_view& key, std::string_view& row);
+    step next_run_merged(row_run& out, size_t max);
+    // SERIALIZABLE: the range the scan has read, noted as it waits, ends or is dropped.
+    bool m_serial{false};
+    tree_id m_tree{0};
+    std::string m_stop, m_last;
+    bool m_read_any{false}, m_noted_end{false};
+    db_error note_read(bool end);
 };
 
 class txn : public std::enable_shared_from_this<txn>
@@ -560,6 +576,13 @@ private:
 
     // An error that ends what the transaction may do; returned to the step that met it.
     db_error fail(std::string sqlstate, std::string message);
+    // `e` as fail() gives it, its detail and hint kept.
+    db_error fail_with(db_error e);
+    // SERIALIZABLE: the transaction's record of reads and conflicts, from its first snapshot to its end.
+    ssi_xact* m_sx{nullptr};
+    db_error serial_read(tree_id t, std::string_view lo, std::string_view hi, bool hi_end);
+    db_error serial_write(tree_id t, std::string_view key);
+    void serial_end(bool committed, uint64_t commit_ts);
     void abort_level();
     // 25P02 (or what ended it from outside, once) when the transaction cannot go on.
     db_error usable();
